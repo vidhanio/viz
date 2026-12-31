@@ -1,0 +1,621 @@
+namespace viz.runtime
+
+// Phase 2k Core: live configuration reload, privacy-enforcing structured offline-readable
+// thread diagnostic logs built on `log` + `std.Log`, and deterministic graceful shutdown.
+
+/// Redaction placeholder replacing registered secrets in diagnostic logs.
+pub const LOG_REDACTED: str = "[REDACTED]"
+
+priv const OPS_MAX_CONFIG_BYTES: u64 = 65_536u64
+
+// ---------------------------------------------------------------------------
+// 1. Live Config Reloader
+// ---------------------------------------------------------------------------
+
+/// Monotonic generation counter incremented only on validated configuration swaps.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ConfigGeneration {
+    pub value: u64
+}
+
+pub fn ConfigGeneration.next(g: ConfigGeneration) -> ConfigGeneration {
+    ConfigGeneration { value: g.value + 1u64 }
+}
+
+/// Classification of a rejected live configuration reload attempt.
+@derive(Copy, Eq, Show)
+pub enum ReloadErrorKind { TooLarge, ReadFailed, InvalidToml, InvalidConfig }
+
+/// Structured diagnostic describing why a configuration reload was rejected.
+@derive(Eq, Show)
+pub struct ReloadError {
+    pub kind: ReloadErrorKind
+    pub source: str
+    pub detail: str
+}
+
+/// Outcome of attempting to reload the active runtime configuration.
+@derive(Eq, Show)
+pub enum ReloadOutcome {
+    Reloaded { generation: ConfigGeneration }
+    Rejected { generation: ConfigGeneration, error: ReloadError }
+}
+
+pub fn ReloadOutcome.is_reloaded(o: ReloadOutcome) -> bool { o is .Reloaded { .. } }
+
+pub fn ReloadOutcome.generation(o: ReloadOutcome) -> ConfigGeneration {
+    match o {
+        .Reloaded { generation } => generation
+        .Rejected { generation, .. } => generation
+    }
+}
+
+priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { ReloadError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ReloadError {
+            kind: .ReadFailed, source: path.clone(), detail: "unable to read configuration file"
+        }
+        std.Malformed { .. } => fail ReloadError {
+            kind: .InvalidToml, source: path.clone(), detail: "configuration file is not valid UTF-8"
+        }
+    }
+}
+
+priv fn ops_parse_settings(raw_toml: str, source_name: str) -> Settings fails { ReloadError } {
+    if raw_toml.len() > OPS_MAX_CONFIG_BYTES {
+        fail ReloadError { kind: .TooLarge, source: source_name.clone(), detail: "configuration exceeds 65536-byte limit" }
+    }
+    let snap = match (try config.Loader.new().with_toml_str(raw_toml, source_name).finish()) {
+        .Ok(s) => s
+        .Err(err) => {
+            let kind: ReloadErrorKind = if (try toml.parse(raw_toml)).is_err() { .InvalidToml } else { .InvalidConfig }
+            fail ReloadError { kind, source: source_name.clone(), detail: std.text.show(err) }
+        }
+    }
+    if (try load_settings_str(raw_toml, source_name)) is .Ok(settings) { return settings }
+    let detail: str = if !snap.contains("harnesses") {
+        match (try snap.decode<ServerConfig>()) {
+            .Err(err) => std.text.show(err)
+            .Ok(_) => "invalid runtime configuration values"
+        }
+    } else {
+        "invalid runtime configuration values"
+    }
+    fail ReloadError { kind: .InvalidConfig, source: source_name.clone(), detail }
+}
+
+/// Wraps active runtime `Settings` with a monotonic generation and atomic swap-on-valid reload.
+pub struct ConfigReloader {
+    priv active: Settings
+    priv generation: ConfigGeneration = ConfigGeneration { value: 1u64 }
+    priv source: str = "config.toml"
+}
+
+fn ConfigReloader.new(move settings: Settings, source_name: str = "config.toml") -> ConfigReloader {
+    ConfigReloader { active: move settings, generation: ConfigGeneration { value: 1u64 }, source: source_name.clone() }
+}
+
+pub fn ConfigReloader.from_toml(raw_toml: str, source_name: str = "config.toml") -> ConfigReloader fails { ReloadError } {
+    let settings = ops_parse_settings(raw_toml, source_name)?
+    ConfigReloader.new(move settings, source_name)
+}
+
+pub fn ConfigReloader.from_file(path: str) -> ConfigReloader needs { std.sys.Fs } fails { ReloadError } {
+    ConfigReloader.from_toml(ops_read_config_file(path)?, path)?
+}
+
+fn ConfigReloader.settings(r: ConfigReloader) -> view Settings from { r } { r.active }
+pub fn ConfigReloader.generation(r: ConfigReloader) -> ConfigGeneration { r.generation }
+pub fn ConfigReloader.source(r: ConfigReloader) -> view str from { r } { r.source }
+pub fn ConfigReloader.program(r: ConfigReloader) -> view str from { r } { r.active.program }
+pub fn ConfigReloader.warm_limits(r: ConfigReloader) -> WarmLimits { r.active.warm }
+pub fn ConfigReloader.agents(r: ConfigReloader) -> view viz.contract.AgentCatalog from { r } { r.active.agents }
+
+/// Validates `raw_toml` via the existing runtime config rules; swaps active config and increments
+/// generation only on success, preserving the prior working config intact on any error.
+pub fn ConfigReloader.reload_from_toml(mut r: ConfigReloader, raw_toml: str, source_name: str = "config.toml") -> ReloadOutcome {
+    match (try ops_parse_settings(raw_toml, source_name)) {
+        .Ok(next_settings) => {
+            r.active = next_settings
+            r.generation = r.generation.next()
+            r.source = source_name.clone()
+            .Reloaded { generation: r.generation }
+        }
+        .Err(error) => .Rejected { generation: r.generation, error }
+    }
+}
+
+/// Reads `path` via `std.sys.Fs` and delegates validation and atomic swap to `reload_from_toml`.
+pub fn ConfigReloader.reload_from_file(mut r: ConfigReloader, path: str) -> ReloadOutcome needs { std.sys.Fs } {
+    match (try ops_read_config_file(path)) {
+        .Ok(raw) => r.reload_from_toml(raw, path)
+        .Err(error) => .Rejected { generation: r.generation, error }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Offline-Readable Structured Thread Diagnostic Logs (`log` + `std.Log`)
+// ---------------------------------------------------------------------------
+
+/// Errors produced when writing or reading structured thread diagnostic logs.
+@derive(Copy, Eq, Show)
+pub enum LogError { InvalidPath, InvalidRecord, Io }
+
+/// Privacy filter enforcing that prompts, assistant answers, and registered secrets
+/// never appear in diagnostic logs.
+pub struct RedactionFilter {
+    priv secrets: Vec<std.Redacted<str>> = []
+}
+
+pub fn RedactionFilter.new() -> RedactionFilter { RedactionFilter {} }
+
+pub fn RedactionFilter.register_secret(mut f: RedactionFilter, secret: str) {
+    if secret.is_empty() { return }
+    for existing in f.secrets {
+        if std.Redacted.eq_str(existing, secret) { return }
+    }
+    let idx: u64 = 0u64
+    while idx < f.secrets.len() && std.Redacted.expose(f.secrets[idx]).len() >= secret.len() {
+        idx += 1u64
+    }
+    let updated: Vec<std.Redacted<str>> = Vec.with_capacity(f.secrets.len() + 1u64)
+    for i in 0..idx { updated.push(std.Redacted.new(std.Redacted.expose(f.secrets[i]).to_owned())) }
+    updated.push(std.Redacted.new(secret.clone()))
+    for i in idx..f.secrets.len() { updated.push(std.Redacted.new(std.Redacted.expose(f.secrets[i]).to_owned())) }
+    f.secrets = move updated
+}
+
+pub fn RedactionFilter.secret_count(f: RedactionFilter) -> u64 { f.secrets.len() }
+
+/// Returns true for field keys that may carry user prompts, assistant answers, or credentials.
+pub fn RedactionFilter.is_forbidden_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key.trim())
+    if lower.is_empty() { return false }
+    if lower.contains("prompt") || lower.contains("answer") || lower.contains("secret")
+        || lower.contains("token") || lower.contains("password") || lower.contains("passwd")
+        || lower.contains("api_key") || lower.contains("apikey") || lower.contains("authorization")
+        || lower.contains("credential") || lower.contains("private_key") || lower.contains("cookie")
+    {
+        return true
+    }
+    match lower {
+        "reply" | "response" | "completion" | "assistant" | "transcript" | "message_body" | "content" | "body" => true
+        _ => false
+    }
+}
+
+/// Replaces all registered secrets inside `text` with `LOG_REDACTED`.
+pub fn RedactionFilter.scrub_text(f: RedactionFilter, text: str) -> str {
+    let out = text.clone()
+    for secret in f.secrets {
+        let needle: view str = std.Redacted.expose(secret)
+        if !needle.is_empty() && out.contains(needle) {
+            out = out.replace(needle, LOG_REDACTED)
+        }
+    }
+    out
+}
+
+priv fn ops_scrub_value(f: RedactionFilter, v: log.OwnedValue) -> log.OwnedValue {
+    match v {
+        .Str(s) => .Str(f.scrub_text(s))
+        .Int(x) => .Int(x)
+        .Uint(x) => .Uint(x)
+        .Float(x) => .Float(x)
+        .Bool(b) => .Bool(b)
+    }
+}
+
+/// Strips forbidden prompt/answer/secret keys and scrubs remaining string field values.
+pub fn RedactionFilter.sanitize_owned_fields(f: RedactionFilter, fields: [log.OwnedField]) -> Vec<log.OwnedField> {
+    let out: Vec<log.OwnedField> = Vec.with_capacity(fields.len())
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if RedactionFilter.is_forbidden_key(field.key) { continue }
+        out.push(log.OwnedField { key: field.key.clone(), value: ops_scrub_value(f, field.value) })
+    }
+    out
+}
+
+/// Strips forbidden keys from borrowed `std.log.Field` slices and scrubs string values.
+pub fn RedactionFilter.sanitize_log_fields(f: RedactionFilter, fields: [std.log.Field]) -> Vec<log.OwnedField> {
+    let owned = log.own_fields(fields)
+    f.sanitize_owned_fields(owned.view_of())
+}
+
+/// Typed diagnostic log event submitted to `ThreadLogStore`.
+pub struct LogEvent {
+    pub level: std.log.Level = .Info
+    pub thread_id: Option<viz.contract.Thread> = .None
+    pub component: str
+    pub event: str
+    pub detail: str = ""
+    pub fields: Vec<log.OwnedField> = []
+}
+
+/// Returns true if `event.fields` contains any blocked prompt, answer, or secret key.
+pub fn RedactionFilter.has_forbidden_fields(event: LogEvent) -> bool {
+    for field in event.fields {
+        if RedactionFilter.is_forbidden_key(field.key) { return true }
+    }
+    false
+}
+
+/// Produces a sanitized copy of `event` with blocked fields stripped and secrets scrubbed.
+pub fn RedactionFilter.sanitize_event(f: RedactionFilter, event: LogEvent) -> LogEvent {
+    LogEvent {
+        level: event.level
+        thread_id: event.thread_id
+        component: f.scrub_text(event.component)
+        event: f.scrub_text(event.event)
+        detail: f.scrub_text(event.detail)
+        fields: f.sanitize_owned_fields(event.fields.view_of())
+    }
+}
+
+priv fn ops_owned_as_field(f: log.OwnedField) -> std.log.Field {
+    match f.value {
+        .Str(s) => .Str(f.key, s)
+        .Int(x) => .Int(f.key, x)
+        .Uint(x) => .Uint(f.key, x)
+        .Float(x) => .Float(f.key, x)
+        .Bool(b) => .Bool(f.key, b)
+    }
+}
+
+/// `std.Log` middleware layer that strips prompt/answer/secret fields and scrubs registered
+/// secrets before forwarding records to downstream sinks (`log.File`, `log.Ring`, `log.Stderr`).
+pub layer RedactingLog(filter: RedactionFilter): std.Log needs { std.Log } {
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let safe_owned = filter.sanitize_log_fields(fields)
+        let safe_fields: Vec<std.log.Field> = Vec.with_capacity(safe_owned.len())
+        for i in 0..safe_owned.len() { safe_fields.push(ops_owned_as_field(safe_owned[i])) }
+        std.Log.emit(level, filter.scrub_text(target), ctx, filter.scrub_text(msg), safe_fields)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let safe_owned = filter.sanitize_log_fields(fields)
+        let safe_fields: Vec<std.log.Field> = Vec.with_capacity(safe_owned.len())
+        for i in 0..safe_owned.len() { safe_fields.push(ops_owned_as_field(safe_owned[i])) }
+        std.Log.begin_span(level, filter.scrub_text(target), parent, filter.scrub_text(name), safe_fields)
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let safe_owned = filter.sanitize_log_fields(fields)
+        let safe_fields: Vec<std.log.Field> = Vec.with_capacity(safe_owned.len())
+        for i in 0..safe_owned.len() { safe_fields.push(ops_owned_as_field(safe_owned[i])) }
+        std.Log.end_span(move open, status, safe_fields)
+    }
+    ..
+}
+
+/// Typed diagnostic record decoded offline from `<state_dir>/logs/*.jsonl`.
+@derive(Eq)
+pub struct LogRecord {
+    pub timestamp: std.time.Timestamp
+    pub level: std.log.Level
+    pub thread_id: Option<viz.contract.Thread>
+    pub component: str
+    pub event: str
+    pub detail: str
+}
+
+/// Computes `<state_dir>/logs/thread-<N>.jsonl` or `<state_dir>/logs/server.jsonl`.
+pub fn thread_log_path(state_dir: str, thread_id: Option<viz.contract.Thread>) -> str {
+    let leaf = match thread_id {
+        .Some(t) => "thread-${t.value}.jsonl"
+        .None => "server.jsonl"
+    }
+    std.path.join(std.path.join(state_dir, "logs"), leaf)
+}
+
+/// Writes sanitized structured JSONL diagnostic records per thread (or server) using `log.File`
+/// and `std.Log`.
+pub struct ThreadLogStore {
+    priv state_dir: str
+    priv filter: RedactionFilter
+    priv min_level: std.log.Level = .Trace
+}
+
+pub fn ThreadLogStore.new(state_dir: str, move filter: RedactionFilter = RedactionFilter.new(), min_level: std.log.Level = .Trace) -> ThreadLogStore {
+    ThreadLogStore { state_dir: state_dir.clone(), filter: move filter, min_level }
+}
+
+pub fn ThreadLogStore.register_secret(mut store: ThreadLogStore, secret: str) {
+    store.filter.register_secret(secret)
+}
+
+pub fn ThreadLogStore.log_path(store: ThreadLogStore, thread_id: Option<viz.contract.Thread>) -> str {
+    thread_log_path(store.state_dir, thread_id)
+}
+
+priv fn ops_is_reserved_log_key(key: str) -> bool {
+    match key {
+        "thread_id" | "component" | "event" | "detail" => true
+        _ => false
+    }
+}
+
+/// Sanitizes `event`, writes one JSONL record to `<state_dir>/logs/thread-<N>.jsonl` (or
+/// `server.jsonl`) via `log.File`, and forwards the redacted event through `std.Log`.
+pub fn ThreadLogStore.record(store: ThreadLogStore, event: LogEvent) needs { std.Log, std.sys.Fs, std.sys.Clock } fails { LogError } {
+    if store.state_dir.is_empty() || store.state_dir.contains("\0") { fail .InvalidPath }
+    if !log.level_at_least(event.level, store.min_level) { return }
+    let clean = store.filter.sanitize_event(event)
+    let owned: Vec<log.OwnedField> = Vec.with_capacity(4u64 + clean.fields.len())
+    if clean.thread_id is .Some(t) { owned.push(log.OwnedField.uint("thread_id", t.value)) }
+    owned.push(log.OwnedField.str("component", clean.component))
+    owned.push(log.OwnedField.str("event", clean.event))
+    owned.push(log.OwnedField.str("detail", clean.detail))
+    for extra in clean.fields {
+        if !ops_is_reserved_log_key(extra.key) { owned.push(extra.clone()) }
+    }
+    let wire_fields: Vec<std.log.Field> = Vec.with_capacity(owned.len())
+    for i in 0..owned.len() { wire_fields.push(ops_owned_as_field(owned[i])) }
+    let cfg = log.File.Config {
+        path: thread_log_path(store.state_dir, clean.thread_id)
+        min_level: store.min_level
+        create_parent_dir: true
+    }
+    try {
+        provide { log.File(move cfg) } {
+            provide { RedactingLog(store.filter) } {
+                std.Log.log(clean.level, clean.component, clean.event, wire_fields)
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail .Io
+    }
+}
+
+priv fn ops_parse_level(raw: str) -> std.log.Level fails { LogError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "trace" => .Trace
+        "debug" => .Debug
+        "info" => .Info
+        "warn" | "warning" => .Warn
+        "error" => .Error
+        _ => fail .InvalidRecord
+    }
+}
+
+priv fn ops_parse_jsonl_record(line: str, fallback_thread: Option<viz.contract.Thread>) -> LogRecord fails { LogError } {
+    let .Ok(val) = try std.json.Value.parse(line) else { fail .InvalidRecord }
+    let .Some(ts_val) = val.get_view("ts") else { fail .InvalidRecord }
+    let .Some(ts_str) = ts_val.as_str() else { fail .InvalidRecord }
+    let .Ok(timestamp) = try std.time.parse_rfc3339(ts_str) else { fail .InvalidRecord }
+    let .Some(lvl_val) = val.get_view("level") else { fail .InvalidRecord }
+    let .Some(lvl_str) = lvl_val.as_str() else { fail .InvalidRecord }
+    let level = ops_parse_level(lvl_str)?
+
+    let component: str = if val.get_view("target") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let event: str = if val.get_view("msg") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let detail: str = ""
+    let thread_id: Option<viz.contract.Thread> = fallback_thread
+    if val.get_view("fields") is .Some(fields) {
+        if fields.get_view("thread_id") is .Some(tv) && tv.as_u64() is .Some(n) {
+            thread_id = .Some(viz.contract.Thread { value: n })
+        }
+        if fields.get_view("component") is .Some(cv) && cv.as_str() is .Some(s) { component = s }
+        if fields.get_view("event") is .Some(ev) && ev.as_str() is .Some(s) { event = s }
+        if fields.get_view("detail") is .Some(dv) && dv.as_str() is .Some(s) { detail = s }
+    }
+    LogRecord { timestamp, level, thread_id, component, event, detail }
+}
+
+priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.contract.Thread>, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
+    if limit == 0u64 { return [] }
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => fail .Io }
+    if !exists { return [] }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io
+        std.Malformed { .. } => fail .InvalidRecord
+    }
+    let all: Vec<LogRecord> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { all.push(ops_parse_jsonl_record(trimmed, fallback_thread)?) }
+    }
+    if all.len() <= limit { return all }
+    all.slice(all.len() - limit, all.len())
+}
+
+/// Offline reader for `<state_dir>/logs/thread-<N>.jsonl`; works with the server down and
+/// returns an empty `Vec` when no log file exists yet.
+pub fn read_thread_logs(state_dir: str, thread: viz.contract.Thread, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
+    if state_dir.is_empty() || state_dir.contains("\0") { fail .InvalidPath }
+    ops_read_log_file(thread_log_path(state_dir, .Some(thread)), .Some(thread), limit)?
+}
+
+/// Offline reader for `<state_dir>/logs/server.jsonl`; works with the server down and returns
+/// an empty `Vec` when no server log file exists yet.
+pub fn read_server_logs(state_dir: str, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
+    if state_dir.is_empty() || state_dir.contains("\0") { fail .InvalidPath }
+    ops_read_log_file(thread_log_path(state_dir, .None), .None, limit)?
+}
+
+// ---------------------------------------------------------------------------
+// 3. Graceful Shutdown Coordinator
+// ---------------------------------------------------------------------------
+
+/// Tracked OS child process identifier owned by the daemon.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ChildPid { pub value: u64 }
+
+/// Tracked runtime worker handle identifier.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct WorkerHandleId { pub value: u64 }
+
+/// Tracked active client subscription identifier.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SubscriptionId { pub value: u64 }
+
+/// Deterministic ordered daemon shutdown phases.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShutdownPhase { StopAccepting, CancelWorkers, DrainChildren, CloseStore, RemoveSocket, ReleaseLock }
+
+pub fn ShutdownPhase.all() -> Vec<ShutdownPhase> {
+    [.StopAccepting, .CancelWorkers, .DrainChildren, .CloseStore, .RemoveSocket, .ReleaseLock]
+}
+
+/// Inventory of any resources still held after shutdown completes.
+@derive(Eq, Show)
+pub struct LeakReport {
+    pub children: Vec<ChildPid>
+    pub workers: Vec<WorkerHandleId>
+    pub subscriptions: Vec<SubscriptionId>
+    pub lock_held: bool
+    pub store_open: bool
+    pub socket_bound: bool
+    pub accepting: bool
+}
+
+pub fn LeakReport.is_clean(r: LeakReport) -> bool {
+    r.children.is_empty() && r.workers.is_empty() && r.subscriptions.is_empty()
+        && !r.lock_held && !r.store_open && !r.socket_bound && !r.accepting
+}
+
+/// Structured failure returned when shutdown phases run out of order or resources leak.
+@derive(Eq, Show)
+pub enum ShutdownError {
+    OutOfOrder { expected: ShutdownPhase, actual: ShutdownPhase }
+    AlreadyCompleted
+    Incomplete { next: ShutdownPhase }
+    LeakedResources(LeakReport)
+}
+
+/// Verified summary of a completed graceful shutdown.
+@derive(Eq, Show)
+pub struct ShutdownReport {
+    pub phases: Vec<ShutdownPhase>
+    pub dropped_subscriptions: u64
+    pub cancelled_workers: u64
+    pub drained_children: u64
+}
+
+priv fn ops_remove_id<T: Eq + std.Clone>(mut items: Vec<T>, target: T) -> bool {
+    let next: Vec<T> = []
+    let removed = false
+    for i in 0..items.len() {
+        if items.get_cloned(i) is .Some(x) {
+            if x == target { removed = true } else { next.push(move x) }
+        }
+    }
+    if removed { items = move next }
+    removed
+}
+
+/// Tracks live workers, child PIDs, `StoreLock`, SQLite store, socket, and client subscriptions,
+/// enforcing deterministic ordered shutdown and zero-leak verification.
+pub struct ShutdownCoordinator {
+    priv accepting: bool = true
+    priv socket_bound: bool = false
+    priv store_open: bool = false
+    priv lock_held: bool = false
+    priv workers: Vec<WorkerHandleId> = []
+    priv children: Vec<ChildPid> = []
+    priv subscriptions: Vec<SubscriptionId> = []
+    priv completed_phases: Vec<ShutdownPhase> = []
+    priv dropped_subscriptions: u64 = 0u64
+    priv cancelled_workers: u64 = 0u64
+    priv drained_children: u64 = 0u64
+}
+
+pub fn ShutdownCoordinator.new() -> ShutdownCoordinator { ShutdownCoordinator {} }
+pub fn ShutdownCoordinator.mark_store_open(mut c: ShutdownCoordinator) { c.store_open = true }
+pub fn ShutdownCoordinator.mark_lock_held(mut c: ShutdownCoordinator) { c.lock_held = true }
+pub fn ShutdownCoordinator.mark_socket_bound(mut c: ShutdownCoordinator) { c.socket_bound = true }
+pub fn ShutdownCoordinator.mark_store_closed(mut c: ShutdownCoordinator) { c.store_open = false }
+pub fn ShutdownCoordinator.mark_lock_released(mut c: ShutdownCoordinator) { c.lock_held = false }
+pub fn ShutdownCoordinator.mark_socket_removed(mut c: ShutdownCoordinator) { c.socket_bound = false }
+
+pub fn ShutdownCoordinator.register_worker(mut c: ShutdownCoordinator, id: WorkerHandleId) {
+    if !c.workers.contains(id) { c.workers.push(id) }
+}
+
+pub fn ShutdownCoordinator.register_child(mut c: ShutdownCoordinator, pid: ChildPid) {
+    if !c.children.contains(pid) { c.children.push(pid) }
+}
+
+pub fn ShutdownCoordinator.register_subscription(mut c: ShutdownCoordinator, id: SubscriptionId) {
+    if !c.subscriptions.contains(id) { c.subscriptions.push(id) }
+}
+
+pub fn ShutdownCoordinator.drop_subscription(mut c: ShutdownCoordinator, id: SubscriptionId) -> bool {
+    let removed = ops_remove_id(mut c.subscriptions, id)
+    if removed { c.dropped_subscriptions += 1u64 }
+    removed
+}
+
+pub fn ShutdownCoordinator.cancel_worker(mut c: ShutdownCoordinator, id: WorkerHandleId) -> bool {
+    let removed = ops_remove_id(mut c.workers, id)
+    if removed { c.cancelled_workers += 1u64 }
+    removed
+}
+
+pub fn ShutdownCoordinator.reap_child(mut c: ShutdownCoordinator, pid: ChildPid) -> bool {
+    let removed = ops_remove_id(mut c.children, pid)
+    if removed { c.drained_children += 1u64 }
+    removed
+}
+
+pub fn ShutdownCoordinator.next_phase(c: ShutdownCoordinator) -> Option<ShutdownPhase> {
+    let ordered = ShutdownPhase.all()
+    if c.completed_phases.len() >= ordered.len() { .None } else { .Some(ordered[c.completed_phases.len()]) }
+}
+
+pub fn ShutdownCoordinator.completed_phases(c: ShutdownCoordinator) -> [ShutdownPhase] from { c } {
+    c.completed_phases.view_of()
+}
+
+pub fn ShutdownCoordinator.leak_report(c: ShutdownCoordinator) -> LeakReport {
+    LeakReport {
+        children: c.children.clone(), workers: c.workers.clone(), subscriptions: c.subscriptions.clone()
+        lock_held: c.lock_held, store_open: c.store_open, socket_bound: c.socket_bound, accepting: c.accepting
+    }
+}
+
+/// Advances shutdown by one phase, failing `ShutdownError.OutOfOrder` if phases are skipped
+/// or reordered.
+pub fn ShutdownCoordinator.advance_phase(mut c: ShutdownCoordinator, phase: ShutdownPhase) fails { ShutdownError } {
+    let .Some(expected) = c.next_phase() else { fail .AlreadyCompleted }
+    if phase != expected { fail .OutOfOrder { expected, actual: phase } }
+    if phase == .StopAccepting { c.accepting = false }
+    c.completed_phases.push(phase)
+}
+
+/// Verifies all six shutdown phases completed in order and zero children, workers, locks,
+/// stores, sockets, or subscriptions leaked.
+pub fn ShutdownCoordinator.verify_clean(c: ShutdownCoordinator) -> ShutdownReport fails { ShutdownError } {
+    if c.next_phase() is .Some(next) { fail .Incomplete { next } }
+    let report = c.leak_report()
+    if !report.is_clean() { fail .LeakedResources(report) }
+    ShutdownReport {
+        phases: c.completed_phases.clone()
+        dropped_subscriptions: c.dropped_subscriptions
+        cancelled_workers: c.cancelled_workers
+        drained_children: c.drained_children
+    }
+}
+
+/// Executes the full deterministic ordered shutdown sequence and verifies zero resource leaks.
+pub fn ShutdownCoordinator.execute(mut c: ShutdownCoordinator) -> ShutdownReport fails { ShutdownError } {
+    c.advance_phase(.StopAccepting)?
+    c.dropped_subscriptions += c.subscriptions.len()
+    c.subscriptions.clear()
+    c.advance_phase(.CancelWorkers)?
+    c.cancelled_workers += c.workers.len()
+    c.workers.clear()
+    c.advance_phase(.DrainChildren)?
+    c.drained_children += c.children.len()
+    c.children.clear()
+    c.advance_phase(.CloseStore)?
+    c.store_open = false
+    c.advance_phase(.RemoveSocket)?
+    c.socket_bound = false
+    c.advance_phase(.ReleaseLock)?
+    c.lock_held = false
+    c.verify_clean()?
+}

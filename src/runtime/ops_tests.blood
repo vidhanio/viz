@@ -1,0 +1,376 @@
+namespace viz.runtime
+
+// Phase 2k Core tests: ConfigReloader, ThreadLogStore + RedactionFilter + RedactingLog,
+// offline log reading, and ShutdownCoordinator ordering + leak detection.
+
+priv fn ops_valid_v1_toml() -> str {
+    """
+[harnesses.alpha]
+program = "/bin/alpha"
+acp_version = 1
+models = ["m1"]
+default_model = "m1"
+[sessions]
+idle_timeout = "5m"
+max_idle = 4
+max_background = 2
+"""
+}
+
+priv fn ops_valid_v2_toml() -> str {
+    """
+[harnesses.beta]
+program = "/bin/beta"
+acp_version = 2
+models = ["b1", "b2"]
+default_model = "b2"
+[sessions]
+idle_timeout = "30s"
+max_idle = 6
+max_background = 3
+"""
+}
+
+test "ConfigReloader atomically swaps valid config and preserves active config on invalid reloads" {
+    let reloader = ConfigReloader.from_toml(ops_valid_v1_toml(), "v1.toml")?
+    assert reloader.generation() == ConfigGeneration { value: 1u64 }
+    assert reloader.program() == "/bin/alpha"
+    assert reloader.warm_limits() == WarmLimits { idle_ttl_ns: 300_000_000_000u64, max_idle: 4, max_background: 2 }
+
+    // 1. Valid reload atomically swaps settings and increments generation.
+    let ok_outcome = reloader.reload_from_toml(ops_valid_v2_toml(), "v2.toml")
+    assert ok_outcome == .Reloaded { generation: ConfigGeneration { value: 2u64 } }
+    assert reloader.generation() == ConfigGeneration { value: 2u64 }
+    assert reloader.program() == "/bin/beta"
+    assert reloader.warm_limits() == WarmLimits { idle_ttl_ns: 30_000_000_000u64, max_idle: 6, max_background: 3 }
+    assert reloader.agents().default_harness == .Some(viz.contract.HarnessName { value: "beta" })
+
+    // 2. Invalid TOML syntax returns structured diagnostic and preserves active v2 config.
+    let bad_toml_secret = "TOP_SECRET_TOML_VALUE_42"
+    let bad_toml = reloader.reload_from_toml("harness = \"$bad_toml_secret\n", "broken.toml")
+    let .Rejected { generation: g1, error: e1 } = bad_toml else {
+        assert false
+        return
+    }
+    assert g1 == ConfigGeneration { value: 2u64 }
+    assert e1.kind == .InvalidToml
+    assert e1.source == "broken.toml"
+    assert !e1.detail.is_empty()
+    assert !e1.detail.contains(bad_toml_secret)
+    assert reloader.generation() == ConfigGeneration { value: 2u64 }
+    assert reloader.program() == "/bin/beta"
+
+    // 3. Invalid semantic config values reject cleanly without touching active config.
+    let bad_values = reloader.reload_from_toml("harness = \"/bin/bad\"\nacp_version = 99\n", "bad_ver.toml")
+    let .Rejected { generation: g2, error: e2 } = bad_values else {
+        assert false
+        return
+    }
+    assert g2 == ConfigGeneration { value: 2u64 }
+    assert e2.kind == .InvalidConfig
+    assert e2.source == "bad_ver.toml"
+    assert reloader.generation() == ConfigGeneration { value: 2u64 }
+    assert reloader.program() == "/bin/beta"
+    assert reloader.warm_limits().max_idle == 6
+}
+
+test "ConfigReloader reload_from_file reads MemFs and keeps previous config on missing or bad file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/etc")?
+        std.sys.write_text("/etc/viz.toml", ops_valid_v1_toml())?
+
+        let reloader = ConfigReloader.from_file("/etc/viz.toml")?
+        assert reloader.generation() == ConfigGeneration { value: 1u64 }
+        assert reloader.program() == "/bin/alpha"
+
+        // Missing file produces structured ReadFailed and preserves active config.
+        let missing = reloader.reload_from_file("/etc/does-not-exist.toml")
+        let .Rejected { error: read_err, .. } = missing else {
+            assert false
+            return
+        }
+        assert read_err.kind == .ReadFailed
+        assert reloader.generation() == ConfigGeneration { value: 1u64 }
+        assert reloader.program() == "/bin/alpha"
+
+        // Write valid update and reload from file.
+        std.sys.write_text("/etc/viz.toml", ops_valid_v2_toml())?
+        let reloaded = reloader.reload_from_file("/etc/viz.toml")
+        assert reloaded == .Reloaded { generation: ConfigGeneration { value: 2u64 } }
+        assert reloader.program() == "/bin/beta"
+
+        // Corrupt the file on disk and reload -> previous working v2 config remains intact.
+        std.sys.write_text("/etc/viz.toml", "harness = \"\"\n")?
+        let corrupt = reloader.reload_from_file("/etc/viz.toml")
+        assert !corrupt.is_reloaded()
+        assert reloader.generation() == ConfigGeneration { value: 2u64 }
+        assert reloader.program() == "/bin/beta"
+    }
+}
+
+test "ThreadLogStore writes per-thread JSONL via MemFs, enforces privacy redaction, and reads offline" {
+    let secret_token = "sk-live-super-secret-998877"
+    let user_prompt = "PRIVATE_USER_PROMPT_DO_NOT_LOG"
+    let assistant_answer = "PRIVATE_ASSISTANT_ANSWER_DO_NOT_LOG"
+    let t1 = viz.contract.Thread { value: 1u64 }
+    let t2 = viz.contract.Thread { value: 2u64 }
+    let t99 = viz.contract.Thread { value: 99u64 }
+
+    provide { std.Log.Null, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ring = log.Ring.Buffer.new(32u64)
+        defer ring.close()
+
+        let filter = RedactionFilter.new()
+        filter.register_secret(secret_token)
+        assert filter.secret_count() == 1u64
+
+        let store = ThreadLogStore.new("/state", move filter)
+
+        // Write logs while a ring sink is attached to verify official `log` + `std.Log` integration.
+        provide { log.Ring(ring) } {
+            let ev1 = LogEvent {
+                level: .Info
+                thread_id: .Some(t1)
+                component: "worker"
+                event: "turn.started"
+                detail: "connected with token=$secret_token"
+                fields: [
+                    log.OwnedField.str("prompt", user_prompt),
+                    log.OwnedField.str("assistant_answer", assistant_answer),
+                    log.OwnedField.str("api_key", secret_token),
+                    log.OwnedField.str("harness", "alpha"),
+                ]
+            }
+            assert RedactionFilter.has_forbidden_fields(ev1)
+            store.record(ev1)?
+
+            store.record(LogEvent {
+                level: .Warn
+                thread_id: .Some(t1)
+                component: "worker"
+                event: "turn.retried"
+                detail: "retrying after transient stall"
+                fields: [log.OwnedField.str("answer", assistant_answer)]
+            })?
+
+            store.record(LogEvent {
+                level: .Info
+                thread_id: .Some(t2)
+                component: "scheduler"
+                event: "timer.fired"
+                detail: "thread 2 timer dispatched"
+            })?
+
+            store.record(LogEvent {
+                level: .Info
+                thread_id: .None
+                component: "server"
+                event: "config.reloaded"
+                detail: "generation=2"
+            })?
+        }
+
+        // Ambient `log.Ring` observed all 4 redacted `std.Log` events with zero prompt/answer/secret leaks.
+        let captured = ring.snapshot()
+        assert captured.len() == 4u64
+        for rec in captured {
+            let jsonl = log.format_jsonl(rec)
+            assert !jsonl.contains(secret_token)
+            assert !jsonl.contains(user_prompt)
+            assert !jsonl.contains(assistant_answer)
+        }
+
+        // Verify raw file contents on disk contain zero prompt text, assistant answers, or secrets.
+        let raw_t1 = std.sys.Fs.read_text("/state/logs/thread-1.jsonl")?
+        assert !raw_t1.contains(secret_token)
+        assert !raw_t1.contains(user_prompt)
+        assert !raw_t1.contains(assistant_answer)
+        assert raw_t1.contains(LOG_REDACTED)
+
+        // Read thread 1 logs offline (server completely down, only `std.sys.Fs` needed).
+        let t1_logs = read_thread_logs("/state", t1, 10u64)?
+        assert t1_logs.len() == 2u64
+        assert t1_logs[0].thread_id == .Some(t1)
+        assert t1_logs[0].level == .Info
+        assert t1_logs[0].component == "worker"
+        assert t1_logs[0].event == "turn.started"
+        assert t1_logs[0].detail == "connected with token=[REDACTED]"
+        assert t1_logs[1].level == .Warn
+        assert t1_logs[1].event == "turn.retried"
+
+        // Limit returns the most recent N records in chronological order.
+        let t1_tail = read_thread_logs("/state", t1, 1u64)?
+        assert t1_tail.len() == 1u64
+        assert t1_tail[0].event == "turn.retried"
+
+        // Thread 2 logs are isolated in thread-2.jsonl; missing thread returns empty Vec.
+        let t2_logs = read_thread_logs("/state", t2, 10u64)?
+        assert t2_logs.len() == 1u64
+        assert t2_logs[0].thread_id == .Some(t2)
+        assert t2_logs[0].event == "timer.fired"
+
+        let missing_logs = read_thread_logs("/state", t99, 10u64)?
+        assert missing_logs.is_empty()
+
+        // Server-level logs live in server.jsonl with thread_id = .None.
+        let srv_logs = read_server_logs("/state", 10u64)?
+        assert srv_logs.len() == 1u64
+        assert srv_logs[0].thread_id.is_none()
+        assert srv_logs[0].event == "config.reloaded"
+    }
+}
+
+test "RedactingLog layer scrubs secrets and strips prompt/answer fields across std.Log events and spans" {
+    let secret = "bearer-secret-abc123"
+    provide { std.Log.Null, std.sys.Clock.Fixed } {
+        let ring = log.Ring.Buffer.new(16u64)
+        defer ring.close()
+        let filter = RedactionFilter.new()
+        filter.register_secret(secret)
+
+        provide { log.Ring(ring) } {
+            provide { RedactingLog(filter) } {
+                let sp = std.Log.span("rpc $secret", [
+                    .Str("prompt", "USER_PROMPT_SPAN"),
+                    .Str("op", "reload"),
+                ])
+                let detail_val = "key=$secret"
+                std.Log.info("handled $secret", [
+                    .Str("answer", "ASSISTANT_ANSWER_EVENT"),
+                    .Str("detail", detail_val),
+                ])
+                sp.end_with(.Ok, [.Str("reply", "ASSISTANT_REPLY_END"), .Uint("code", 200u64)])
+            }
+        }
+
+        let records = ring.snapshot()
+        assert records.len() == 3u64
+        for rec in records {
+            let line = log.format_jsonl(rec)
+            assert !line.contains(secret)
+            assert !line.contains("USER_PROMPT_SPAN")
+            assert !line.contains("ASSISTANT_ANSWER_EVENT")
+            assert !line.contains("ASSISTANT_REPLY_END")
+        }
+        assert log.format_jsonl(records[1]).contains(LOG_REDACTED)
+    }
+}
+
+test "ShutdownCoordinator enforces deterministic phase ordering and detects resource leaks" {
+    // 1. Clean full shutdown tracks workers, children, lock, store, socket, and subscriptions.
+    let coord = ShutdownCoordinator.new()
+    coord.mark_lock_held()
+    coord.mark_store_open()
+    coord.mark_socket_bound()
+    coord.register_worker(WorkerHandleId { value: 10u64 })
+    coord.register_worker(WorkerHandleId { value: 11u64 })
+    coord.register_child(ChildPid { value: 4201u64 })
+    coord.register_child(ChildPid { value: 4202u64 })
+    coord.register_subscription(SubscriptionId { value: 1u64 })
+    coord.register_subscription(SubscriptionId { value: 2u64 })
+    coord.register_subscription(SubscriptionId { value: 3u64 })
+
+    let report = coord.execute()?
+    assert report.phases == ShutdownPhase.all()
+    assert report.dropped_subscriptions == 3u64
+    assert report.cancelled_workers == 2u64
+    assert report.drained_children == 2u64
+    assert coord.leak_report().is_clean()
+    assert coord.next_phase().is_none()
+
+    // 2. Out-of-order phase execution is rejected immediately.
+    let ordered = ShutdownCoordinator.new()
+    assert (try ordered.advance_phase(.ReleaseLock)) == .Err(.OutOfOrder {
+        expected: .StopAccepting
+        actual: .ReleaseLock
+    })
+    ordered.advance_phase(.StopAccepting)?
+    assert (try ordered.advance_phase(.DrainChildren)) == .Err(.OutOfOrder {
+        expected: .CancelWorkers
+        actual: .DrainChildren
+    })
+    assert (try ordered.verify_clean()) == .Err(.Incomplete { next: .CancelWorkers })
+
+    // 3. Leak detection flags un-reaped children, held lock, and remaining subscriptions.
+    let leaky = ShutdownCoordinator.new()
+    leaky.mark_lock_held()
+    leaky.mark_store_open()
+    leaky.mark_socket_bound()
+    leaky.register_child(ChildPid { value: 9001u64 })
+    leaky.register_subscription(SubscriptionId { value: 77u64 })
+
+    for phase in ShutdownPhase.all() {
+        leaky.advance_phase(phase)?
+    }
+    leaky.mark_store_closed()
+    leaky.mark_socket_removed()
+    // Intentionally leave child 9001, subscription 77, and StoreLock un-released.
+    let assert .Err(.LeakedResources(leaks)) = try leaky.verify_clean()
+    assert !leaks.is_clean()
+    assert leaks.children == [ChildPid { value: 9001u64 }]
+    assert leaks.subscriptions == [SubscriptionId { value: 77u64 }]
+    assert leaks.lock_held
+    assert !leaks.store_open
+    assert !leaks.socket_bound
+    assert !leaks.accepting
+
+    // Once all leaked resources are cleaned up, verification succeeds.
+    assert leaky.reap_child(ChildPid { value: 9001u64 })
+    assert leaky.drop_subscription(SubscriptionId { value: 77u64 })
+    leaky.mark_lock_released()
+    let clean_report = leaky.verify_clean()?
+    assert clean_report.drained_children == 1u64
+    assert clean_report.dropped_subscriptions == 1u64
+}
+
+@tag("host")
+test "ThreadLogStore persists JSONL logs to real TempDir and reads back offline" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("viz-ops-logs-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let state_dir = dir.join("state")?
+        let secret = "host-secret-token-xyz"
+        let prompt = "HOST_PROMPT_SHOULD_NOT_PERSIST"
+        let answer = "HOST_ANSWER_SHOULD_NOT_PERSIST"
+        let thread = viz.contract.Thread { value: 7u64 }
+
+        let filter = RedactionFilter.new()
+        filter.register_secret(secret)
+        let store = ThreadLogStore.new(state_dir, move filter)
+        store.record(LogEvent {
+            level: .Info
+            thread_id: .Some(thread)
+            component: "runtime"
+            event: "worker.spawned"
+            detail: "auth=$secret"
+            fields: [
+                log.OwnedField.str("prompt", prompt),
+                log.OwnedField.str("answer", answer),
+            ]
+        })?
+        store.record(LogEvent {
+            level: .Info
+            thread_id: .Some(thread)
+            component: "runtime"
+            event: "worker.exited"
+            detail: "clean exit code=0"
+        })?
+
+        let log_file = store.log_path(.Some(thread))
+        assert std.sys.Fs.exists(log_file)?
+        let raw = std.sys.Fs.read_text(log_file)?
+        assert !raw.contains(secret)
+        assert !raw.contains(prompt)
+        assert !raw.contains(answer)
+
+        // Read back completely offline from the persisted TempDir file.
+        let records = read_thread_logs(state_dir, thread, 10u64)?
+        assert records.len() == 2u64
+        assert records[0].thread_id == .Some(thread)
+        assert records[0].event == "worker.spawned"
+        assert records[0].detail == "auth=[REDACTED]"
+        assert records[1].event == "worker.exited"
+        assert records[1].detail == "clean exit code=0"
+    }
+}
