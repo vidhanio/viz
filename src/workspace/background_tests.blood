@@ -2,16 +2,16 @@ namespace viz.workspace
 
 test "StopWork validates the current harness's item and only sends commands to a matching turn" {
     let env = std.sys.EnvMap.from([])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, viz.git.Git.Memory } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Random.Live, sql.sqlite.Memory, std.sys.Clock.Fixed, viz.git.Git.Memory } {
         viz.store.migrate()?
         std.sys.write_text("/cfg.toml", "detect_harnesses = false\n[harnesses.alpha]\ncommand = [\"alpha\"]\n[harnesses.beta]\ncommand = [\"beta\"]\n")?
-        let w = Workspace.new(viz.config.load("/cfg.toml", "/")?, time.TimeZone.utc(), [])
+        let w = Workspace.new(viz.config.load("/cfg.toml", "/")?, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
         let alpha = viz.types.HarnessName.new("alpha")
         let beta = viz.types.HarnessName.new("beta")
         let at = viz.types.Moment { ms: 1 }
-        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/repo", cwd: "/repo", harness: alpha.clone() }, at)?
+        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", cwd: "/repo", harness: alpha.clone() }, at)?
         let item = viz.bridge.Work { kind: .Terminal, id: "1", title: "sleep", can_stop: true }
-        assert w.start(thread, viz.store.Prompt.new(viz.protocol.Written.plain("hello"), .None), at)? == .Done
+        assert w.start(thread, viz.store.Prompt.new(viz.prompt.Written.plain("hello"), .None), at)? == .Done
         let turn = w.take_starts()[0].turn
         w.note_work(thread, alpha, .Some([item.clone()]), at)?
         assert w.stop_work(thread, .Terminal, "1")? == .Done

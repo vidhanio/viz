@@ -1,0 +1,22 @@
+namespace viz.stage
+
+test "a sheet shows its frames as large as they fit" {
+    assert arrange(1, 400, 300) == Grid { across: 1, shrink: 1 }
+    // Small ones stay as they are, side by side.
+    assert arrange(19, 200, 100).shrink == 1
+    // Whole windows shrink, until all of them can be seen at once.
+    let whole = arrange(24, 1440, 920)
+    assert whole.shrink > 1 && whole.across * (1440 / whole.shrink) <= SHEET_EDGE
+}
+
+test "what moved is measured, and framed" {
+    let still = image.Image { w: 100, h: 100, pixels: Vec.filled<u8>(40_000, 0u8) }
+    let moved = still.clone()
+    for x in 40u64..50 { moved.pixels[(50 * 100 + x) * 4] = 200u8 }
+    let (changed, edges) = compare([still.clone(), moved.clone(), moved])
+    // Ten pixels in ten thousand.
+    assert changed == [0, 1, 0]
+    assert edges.left == 24 && edges.right == 66 && edges.top == 34 && edges.bottom == 67
+    let (none, all) = compare([still.clone(), still])
+    assert none == [0, 0] && all.right == 100 && all.bottom == 100
+}

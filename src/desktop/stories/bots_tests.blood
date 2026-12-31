@@ -1,0 +1,108 @@
+namespace viz.desktop
+
+priv fn village() -> discord.Scene {
+    let town = discord.Scene.new(discord.GuildId.new(7))
+    town.add_person(discord.UserId.new(1), "Ana")
+    town.add_bot(discord.UserId.new(8), "ava", "town-key")
+    town.add_channel(discord.ChannelId.new(10), "dev")
+    town
+}
+
+priv fn bot_config() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+    std.sys.Fs.make_dir_all("/atlas/.git")?
+    std.sys.write_text("/ava", "town-key")?
+    std.sys.write_text("/config.toml", r#"
+detect_harnesses = false
+default_harness = "mock"
+[secrets]
+ava-key = "/ava"
+[harnesses.mock]
+command = ["mock"]
+"#)?
+    viz.config.load("/config.toml", "/")?
+}
+
+test "a bot joins Discord, answers in its timeline and starts afresh without losing the exchange" {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
+        let config = bot_config()?
+        provide { discord.Town.Memory(village()), viz.daemon.InMemory(config, 0) } {
+            let app = start_app("/atlas")?
+            let lead = app.model.projects[0].lead
+            step(mut app, .SelectThread(lead))
+            assert app.model.active == .Some(lead)
+            app.editor.set_text("A private draft")
+            step(mut app, .RunCommand(.BotNew))
+            step(mut app, .BotAction(.Name("ava")))
+            step(mut app, .BotAction(.About("You help Ana.")))
+            step(mut app, .BotAction(.Save))
+            let bot = app.model.active ?? fail std.NotFound {}
+            let i = app.model.current() ?? fail std.NotFound {}
+            assert app.model.threads[i].kind is .Bot { .. } && app.model.turns.is_empty() && app.editor.is_empty()
+            assert std.sys.Fs.read_text("${app.model.threads[i].cwd}/AGENTS.md")?.contains("You help Ana.")
+
+            step(mut app, .RunCommand(.Connect))
+            step(mut app, .BotAction(.Secret("missing")))
+            step(mut app, .BotAction(.Save))
+            assert text_in(framed(app)).contains("no secret called missing")
+            step(mut app, .BotAction(.Secret("ava-key")))
+            step(mut app, .BotAction(.Users("1")))
+            step(mut app, .BotAction(.Channels("10")))
+            step(mut app, .BotAction(.Save))
+            assert text_in(framed(app)).contains("Discord · Connected")
+            step(mut app, .RunCommand(.Connect))
+            assert app.bot_form is .Some(f) && f.page is .Connect(fields) && fields.secret == "ava-key" && fields.users == "1" && fields.channels == "10"
+            step(mut app, .BotAction(.Close))
+            step(mut app, .RunCommand(.Pause))
+            assert text_in(framed(app)).contains("Discord · Paused")
+            step(mut app, .RunCommand(.Pause))
+            step(mut app, .RunCommand(.Reconnect))
+            assert text_in(framed(app)).contains("Discord · Connected")
+
+            let _ = discord.Town.say(discord.UserId.new(1), discord.ChannelId.new(10), "<@8> run viz send discord:10 Hello", .None)?
+            watch(mut app)
+            assert discord.Town.take_deeds().any({ deed => deed is .Posted { text, .. } && text == "Hello" })
+            let scene = framed(app)
+            let words = text_in(scene)
+            assert words.contains("Ana · #dev") && words.contains("To #dev") && words.contains("Hello")
+            for label in ["Open Ana · #dev", "Open To #dev"] {
+                let rows = find_controls(scene, label)
+                assert rows.len() == 1 && rows[0].clickable
+                scene.input_with(mut app, .Activate { id: rows[0].id }, draw, on_motion)
+                assert app.errands.pop()? is .OpenLink(url) && url.contains("/10/")
+            }
+            step(mut app, .RunCommand(.Wipe))
+            assert app.bot_form is .Some(f) && f.page is .Wipe && !text_in(framed(app)).contains("Started afresh")
+            step(mut app, .BotAction(.Save))
+            let after = text_in(framed(app))
+            assert after.contains("Started afresh") && after.contains("Ana · #dev")
+            step(mut app, .RunCommand(.Disconnect))
+            assert app.details().connections.is_empty()
+
+            step(mut app, .RunCommand(.BotDelete))
+            assert text_in(framed(app)).contains("archived thread") && app.model.index(bot) is .Some
+            step(mut app, .BotAction(.Save))
+            assert app.model.index(bot) is .None && app.model.active is .None
+            step(mut app, .SelectThread(lead))
+            assert app.editor.text() == "A private draft"
+            let .Threads { threads, .. } = viz.client.Daemon.ask(.Archived {})? else { fail std.NotFound {} }
+            assert threads.any({ one => one.id == bot && one.kind is .Thread })
+        }
+    }
+}
+
+test "the project lead has connection and pause controls of its own" {
+    provide { viz.daemon.Memory } {
+        let config = bot_config()?
+        provide { discord.Town.Memory(village()), viz.daemon.InMemory(config, 1) } {
+            let app = start_app("/atlas")?
+            step(mut app, .SelectThread(app.model.projects[0].lead))
+            step(mut app, .RunCommand(.Connect))
+            step(mut app, .BotAction(.Secret("ava-key")))
+            step(mut app, .BotAction(.Save))
+            assert app.details().connections[0].connected
+            step(mut app, .RunCommand(.Pause))
+            assert app.model.threads[0].paused
+            assert !app.callable_commands().any({ one => one.choice is .Run(.Delete) })
+        }
+    }
+}

@@ -14,14 +14,14 @@ pub fn Hand.new(config: Config) -> Hand { Hand { config: config.clone() } }
 /// Does one thing, and returns how it went if anyone waits to hear.
 pub fn Hand.take(mut h: Hand, order: viz.connector.Outgoing, crew: Crew) -> Option<viz.connector.Note> needs { viz.blobs.Blobs, discord.Client, std.sys.Clock } {
     match order {
-        .Typing { channel } => h.typing.insert(channel, std.sys.Clock.now())
-        .Idle { channel } => { let _ = h.typing.remove(channel) }
+        .Typing { to: .Discord { at } } => h.typing.insert(at.channel, std.sys.Clock.now())
+        .Idle { to: .Discord { at } } => { let _ = h.typing.remove(at.channel) }
         .Do(call) => {
             let outcome = try { carry_out(h.config, crew, call.action)? } catch {
-                Refused { why } => failed(why)
-                discord.Error.InvalidResponse => failed("Discord's answer made no sense")
-                discord.Error.Refused { status, .. } => failed("Discord refused: HTTP $status")
-                discord.Error.Unreachable(reason) | discord.Error.InvalidRequest(reason) => failed("Discord refused: $reason")
+                Refused { why } => viz.connector.failed(why)
+                discord.Error.InvalidResponse => viz.connector.failed("Discord's answer made no sense")
+                discord.Error.Refused { status, .. } => viz.connector.failed("Discord refused: HTTP $status")
+                discord.Error.Unreachable(reason) | discord.Error.InvalidRequest(reason) => viz.connector.failed("Discord refused: $reason")
             }
             return answer(call, outcome)
         }
@@ -52,24 +52,24 @@ fn answer(call: viz.connector.Call, outcome: viz.connector.Outcome) -> Option<vi
     call.id.map { move id => .Did { call: id, outcome: outcome.clone() } }
 }
 
-fn failed(why: str) -> viz.connector.Outcome { viz.connector.Outcome { ok: false, text: why.clone(), link: .None } }
-
 priv struct Refused { why: str }
 
-priv fn carry_out(config: Config, crew: Crew, action: Action) -> viz.connector.Outcome
+priv fn carry_out(config: Config, crew: Crew, action: viz.connector.Action) -> viz.connector.Outcome
     needs { viz.blobs.Blobs, discord.Client }
     fails { discord.Error, Refused }
 {
-    let guild = check_channel(config, action.channel())?
+    let .Discord { at } = action.place()
+    let guild = check_channel(config, at.channel)?
     match action {
-        .Send { channel, text, attach } => say(crew, guild, channel, text, attach, .None)?
-        .Reply { channel, message, text, attach } => say(crew, guild, channel, text, attach, .Some(message))?
-        .React { channel, message, emoji } => {
-            discord.Client.add_reaction(channel, message, emoji)?
-            viz.connector.Outcome { ok: true, text: "reacted", link: .Some(discord.link(guild, channel, message)) }
+        .Send { text, attach, .. } => say(crew, guild, at.channel, text, attach, at.message)?
+        .React { emoji, .. } => {
+            let .Some(message) = at.message else { fail Refused { why: "say which message, like discord:${at.channel}/MESSAGE" } }
+            let mark = discord.Emoji.parse(emoji) catch { _ => fail Refused { why: "$emoji isn't an emoji, or name:id for one of the server's" } }
+            discord.Client.add_reaction(at.channel, message, mark)?
+            viz.connector.Outcome { ok: true, text: "reacted", link: .Some(discord.link(guild, at.channel, message)) }
         }
-        .Read { channel, last } => {
-            let messages = discord.Client.read_messages(channel, last, .None)?
+        .Read { last, .. } => {
+            let messages = discord.Client.read_messages(at.channel, last, .None)?
             let bots = crew.ids()
             let lines = [line_of(m, config.users, bots) for m in messages]
             viz.connector.Outcome { ok: true, text: std.text.join(lines, "\n"), link: .None }
@@ -93,7 +93,7 @@ priv fn check_channel(config: Config, channel: discord.ChannelId) -> Option<disc
 
 /// Posts `text`, in several messages if it is long. Only the first is a reply.
 priv fn say(
-    crew: Crew, guild: Option<discord.GuildId>, channel: discord.ChannelId, text: str, attach: Vec<Attachment>, reply_to: Option<discord.MessageId>,
+    crew: Crew, guild: Option<discord.GuildId>, channel: discord.ChannelId, text: str, attach: Vec<viz.connector.Attachment>, reply_to: Option<discord.MessageId>,
 ) -> viz.connector.Outcome
     needs { viz.blobs.Blobs, discord.Client }
     fails { discord.Error, Refused }
@@ -124,7 +124,7 @@ priv fn say(
 }
 
 /// Turns `@ava` into a real tag for each of viz's bots.
-priv fn tag_bots(text: str, bots: [(viz.types.BotName, discord.UserId)]) -> str {
+priv fn tag_bots(text: str, bots: [(str, discord.UserId)]) -> str {
     let out = ""
     let start = 0
     while start < text.len {
@@ -133,7 +133,7 @@ priv fn tag_bots(text: str, bots: [(viz.types.BotName, discord.UserId)]) -> str 
         out.push(text[start..at])
         let end = at + 1
         while end < text.len && viz.types.is_name_byte(text.byte(end)) { end += 1 }
-        let tag = text[at..end]
+        let tag = text[at..end].clone()
         if at == 0 || (!viz.types.is_name_byte(text.byte(at - 1)) && text.byte(at - 1) != '<') {
             for (name, id) in bots {
                 if tag == "@$name" { tag = "<@$id>"; break }

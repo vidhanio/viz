@@ -8,22 +8,28 @@ priv fn asked(id: i64, prompt: str) -> viz.protocol.PastTurn {
 
 test "a slash starts a command, and two are only text" {
     let review = acp.AvailableCommand { name: "review", description: "" }
-    let model = acp.AvailableCommand { name: "model", description: "", hint: .Some("which") }
+    let model = acp.AvailableCommand { name: "stop", description: "", hint: .Some("which") }
     let theirs = [review.clone(), model.clone()]
-    assert read_typed("hello /new", theirs) == .Say { skip: 0 }
-    assert read_typed("//model x", theirs) == .Say { skip: 1 }
-    assert read_typed("/new", theirs) == .Run { command: .New, argument: "" }
-    assert read_typed("/rename  Better name ", theirs) == .Run { command: .Rename, argument: "Better name" }
-    assert read_typed("/now", theirs) == .Run { command: .Now, argument: "" }
-    assert read_typed("/now go on", theirs) == .SayNow { skip: 5 }
+    let keys: Vec<str> = []
+    for binding in Command.binds() {
+        assert read_typed("/${binding.name}", theirs) == .Run { command: binding.command, argument: "" }
+        if binding.keys().is_empty() { continue }
+        assert !keys.contains(binding.keys())
+        keys.push(binding.keys())
+    }
+    assert read_typed("hello /thread new", theirs) == .Say { skip: 0 }
+    assert read_typed("//stop x", theirs) == .Say { skip: 1 }
+    assert read_typed("/thread new", theirs) == .Run { command: .New, argument: "" }
+    assert read_typed("/thread rename  Better name ", theirs) == .Run { command: .Rename, argument: "Better name" }
+    assert read_typed("/queue send-now", theirs) == .Run { command: .SendNow, argument: "" }
     // Viz's own command comes before the harness's.
-    assert read_typed("/model", theirs) == .Run { command: .Model, argument: "" }
+    assert read_typed("/thread set", theirs) == .Run { command: .Model, argument: "" }
     assert read_typed("/review this", theirs) == .Agent
     assert read_typed("/nope this", theirs) == .Unknown { name: "nope" }
     assert read_typed("/", theirs) == .Unknown { name: "" }
 
     assert command_text(review) == "/review"
-    assert command_text(model) == "//model "
+    assert command_text(model) == "//stop "
     assert command_text(acp.AvailableCommand { hint: .Some("what"), ..review }) == "/review "
 
     assert command_query("/re") == .Some("re") && command_query("/") == .Some("")
@@ -33,16 +39,16 @@ test "a slash starts a command, and two are only text" {
 test "commands ask the open thread, and decline only what was asked" {
     let model = two_threads()
     assert command_ask(model, .Rename, "New") == .Some(.Rename { title: "New" })
-    assert command_ask(model, .Now, "go") == .Some(.Send { prompt: "go", hurry: true })
+    assert command_ask(model, .SendNow, "") == .Some(.SendNow {}) && command_ask(model, .TakeBack, "") == .Some(.TakeBack {})
     assert command_ask(model, .Decline, "") is .None && command_ask(model, .Quit, "") is .None
     model.questions = [viz.protocol.Question { id: viz.types.QuestionId.new(4), text: "Sure?", kind: .Choice { choices: [] } }]
     assert command_ask(model, .Decline, "") == .Some(.Answer { question: viz.types.QuestionId.new(4), answer: .None })
-    assert [bind.name.clone() for bind in Command.binds() if bind.command.needs_argument()] == ["search", "rename"]
+    assert [bind.name.clone() for bind in Command.binds() if bind.command.needs_argument()] == ["search", "thread rename"]
 }
 
 test "earlier prompts come back one by one, and the draft after them" {
     let model = viz.session.Model { turns: [asked(1, "one"), asked(2, "two")] }
-    let draft = viz.protocol.Written.plain("draft")
+    let draft = viz.prompt.Written.plain("draft")
     assert recall(viz.session.Model {}, .None, draft, true) is .None
     assert recall(model, .None, draft, false) is .None
     let .Some((newest, second)) = recall(model, .None, draft, true) else { assert false; return }
@@ -52,11 +58,4 @@ test "earlier prompts come back one by one, and the draft after them" {
     let .Some((_, again)) = recall(model, first, oldest, false) else { assert false; return }
     let .Some((back, done)) = recall(model, again, newest, false) else { assert false; return }
     assert back == draft && done is .None
-}
-
-test "a prompt that comes back goes before what was written since" {
-    let prompt = viz.protocol.Written.plain("first")
-    assert brought_back(prompt, viz.protocol.Written.plain(" \n")) == prompt
-    let both = brought_back(prompt, viz.protocol.Written.plain("second")).text
-    assert both.starts_with("first") && both.ends_with("second")
 }

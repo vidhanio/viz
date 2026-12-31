@@ -17,12 +17,16 @@ test "desktop prompt keeps its position and keyboard focus while choosing a draf
     let mark = scene.rect_of(center.child("welcome").child("viz")) ?? fail std.NotFound {}
     let card = scene.rect_of(wrap.child("comp_card")) ?? fail std.NotFound {}
     let location = scene.rect_of(wrap.child("location")) ?? fail std.NotFound {}
-    assert card.w == 720.0 && card.y == mark.y + mark.h + 32.0
+    assert card.w == DOCK_WIDTH && card.y > mark.y + mark.h
     assert location.y >= card.y + card.h && location.w == card.w
     assert scene.rect_of(composer_id()) is .Some
 
     scene.input_with(mut app, .Activate { id: wrap.child("location").child("project") }, draw, prompt_input)
-    assert app.errands[0] is .Ask { request: .Repos { .. }, .. }
+    assert app.picker is .Some(PickerState { menu: .Projects, .. })
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut app, .Key { key: .Escape }, draw, prompt_input)
+    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+    assert app.picker is .None
     scene.input_with(mut app, .Focus { id: composer_id() }, draw, prompt_input)
     scene.input_with(mut app, .Commit { text: "/worktree" }, draw, prompt_input)
     let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
@@ -50,7 +54,7 @@ test "desktop prompt keeps Stop available when a running turn gains a queued rep
     let wrap = ui.key("root").child("workspace").child("center").child("comp_wrap")
     let card = wrap.child("comp_card")
     let actions = card.child("bar").child("right")
-    assert scene.rect_of(card) is .Some(r) && r.w == 720.0
+    assert scene.rect_of(card) is .Some(r) && r.w == DOCK_WIDTH
     assert scene.rect_of(wrap.child("location")) is .None
     assert scene.rect_of(actions.child("stop")) is .Some
     assert scene.rect_of(actions.child("send")) is .None
@@ -59,7 +63,17 @@ test "desktop prompt keeps Stop available when a running turn gains a queued rep
     scene.input_with(mut app, .Commit { text: "Next" }, draw, prompt_input)
     let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
     assert scene.rect_of(actions.child("stop")) is .Some
-    assert scene.rect_of(actions.child("send").child("lbl")) is .Some
+    assert scene.rect_of(actions.child("send")) is .Some
     scene.input_with(mut app, .Activate { id: actions.child("send") }, draw, prompt_input)
-    assert app.errands[0] is .Ask { request: .To { ask: .Send { prompt, hurry: false, .. }, .. }, .. } && prompt == "Next"
+    assert app.errands[0] is .Ask { request: .To { ask: .Send { prompt , .. }, .. }, .. } && prompt == "Next"
+}
+
+test "Send only accepts clicks once the draft has something to send" {
+    let s = Stage.of(App.new("/code/viz", viz.theme.Palette.standard()))
+    let _ = s.settle()
+    assert find_controls(s.scene, "Send").is_empty()
+    s.input(.Focus { id: composer_id() })
+    s.say("Hello")
+    let _ = s.settle()
+    assert find_controls(s.scene, "Send").any({ c => c.clickable })
 }

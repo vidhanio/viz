@@ -8,24 +8,14 @@ pub fn search(query: str, limit: u64) -> Vec<viz.protocol.Hit> needs { sql.Db } 
     if words.is_empty() || limit == 0 { return [] }
     let pattern = match_text(words)
     let hits = sql"""
-        SELECT thread, title, turn, started_at, words AS snippet FROM (
-            SELECT t.thread AS thread, th.title AS title, t.id AS turn, t.started_at AS started_at,
-                   prompt_fts.words AS words
-            FROM prompt_fts
-            JOIN turns t ON t.id = prompt_fts.rowid
-            JOIN threads th ON th.id = t.thread
-            WHERE prompt_fts MATCH $pattern AND t.undone IS NULL
-            UNION ALL
-            SELECT t.thread, th.title, t.id, t.started_at, entry_fts.words
-            FROM entry_fts
-            JOIN entries e ON e.id = entry_fts.rowid
-            JOIN turns t ON t.id = e.turn
-            JOIN threads th ON th.id = t.thread
-            WHERE entry_fts MATCH $pattern AND t.undone IS NULL
-        )
-        WHERE thread NOT IN (SELECT a.thread FROM away a)
-        GROUP BY turn
-        ORDER BY started_at DESC, turn DESC
+        SELECT t.thread AS thread, COALESCE(th.name, CASE th.kind WHEN 'lead' THEN p.name END, th.title) AS title, t.id AS turn, t.started_at AS started_at, found.words AS snippet
+        FROM (
+            SELECT s.words, CASE WHEN s.rowid % 2 = 0 THEN s.rowid / 2 ELSE (SELECT e.turn FROM entries e WHERE e.id = s.rowid / 2) END AS turn
+            FROM search s WHERE s.search MATCH $pattern
+        ) found
+        JOIN turns t ON t.id = found.turn JOIN threads th ON th.id = t.thread LEFT JOIN projects p ON p.id = th.project
+        GROUP BY t.id
+        ORDER BY t.started_at DESC, t.id DESC
         LIMIT $limit
     """.query_as<viz.protocol.Hit>()?
     for hit in mut hits { hit.snippet = excerpt(hit.snippet, words) }

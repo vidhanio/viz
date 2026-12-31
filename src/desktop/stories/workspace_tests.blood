@@ -10,13 +10,10 @@ priv fn one_repo() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails 
 
 /// Opens an initial desktop `App` seeded from the in-memory daemon.
 fn start_app(dir: str, palette: viz.theme.Palette = viz.theme.Palette.standard()) -> App
-    needs { viz.client.Daemon }
+    needs { viz.client.Daemon, std.sys.Clock }
     fails { viz.client.Error }
 {
-    let app = App.new(dir, palette)
-    app.seed_catalogue(viz.client.Daemon.ask(.Catalogue {})?)
-    let sink = ui.Cmds.new<Msg>()
-    update(mut app, .Answered { request: .Threads, after: .Nothing, reply: try viz.client.Daemon.ask(.Threads) }, mut sink)
+    let app = boot(dir, palette)?
     flush_sync(mut app)
     app
 }
@@ -50,19 +47,7 @@ priv fn render_frame(mut app: App) {
     assert r.w == 1440.0 && r.h == 920.0
 }
 
-/// Chooses the row that says what was undone.
-priv fn choose_undone(mut app: App) {
-    let scene = ui.Scene.open<Msg>(512u64, 1440.0, 920.0)
-    let shell = ui.FakeShell {}
-    scene.prefer(.Instant)
-    let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
-    let .Some(thread) = app.model.active else { assert false; return }
-    let row = ui.key("root").child("workspace").child("center").child("conv-$thread").child("page").child("conv_col").child("undone")
-    assert scene.rect_of(row) is .Some(r) && r.h < 32.0
-    scene.input_with(mut app, .Activate { id: row }, draw, prompt_input)
-}
-
-test "desktop follows a conversation through file edits, undo, redo, questions and command palette" (seed: u64) {
+test "desktop follows a conversation through file edits, questions and command palette" (seed: u64) {
     provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = one_repo()?
         provide { viz.daemon.InMemory(config, seed) } {
@@ -72,39 +57,27 @@ test "desktop follows a conversation through file edits, undo, redo, questions a
 
             // Send first prompt creating a file.
             let _ = app.editor.insert("run echo hi > made")
-            step(mut app, .Send { hurry: false })
+            step(mut app, .Send { queue: false })
             assert app.model.active is .Some
             assert app.editor.is_empty()
             assert std.sys.Fs.exists("/repo/made")?
             render_frame(mut app)
 
-            // Undo removes the file and restores the prompt into the composer.
-            step(mut app, .RunCommand(.Undo))
-            assert !std.sys.Fs.exists("/repo/made")?
-            assert app.editor.text() == "run echo hi > made"
-
-            // Where it was, a row offers it back. Redo restores the turn and clears the composer.
-            choose_undone(mut app)
-            step(mut app, .Tick)
-            assert app.model.undone == 0
-            assert std.sys.Fs.exists("/repo/made")?
-            assert app.editor.is_empty()
-
             // Ask a question and answer it through the desktop app.
             let _ = app.editor.insert("ask")
-            step(mut app, .Send { hurry: false })
+            step(mut app, .Send { queue: false })
             assert !app.model.questions.is_empty()
             render_frame(mut app)
             if app.asking is .Some(a) {
                 if a.typing() {
                     step(mut app, .AnswerText("teal"))
-                    step(mut app, .AnswerSubmit)
+                    step(mut app, .Answer(.Submit))
                 } else {
-                    step(mut app, .AnswerPick(0))
+                    step(mut app, .Answer(.Pick(0)))
                 }
             } else {
                 let _ = app.editor.insert("teal")
-                step(mut app, .Send { hurry: false })
+                step(mut app, .Send { queue: false })
             }
             assert app.model.questions.is_empty()
             // What was asked stays in the turn, with the answer.
@@ -113,14 +86,14 @@ test "desktop follows a conversation through file edits, undo, redo, questions a
             let scene = ui.Scene.open<Msg>(512u64, 1440.0, 920.0)
             scene.prefer(.Instant)
             let _ = scene.step_with(app, mut ui.FakeShell {}, ui.OutlineText {}, draw)
-            assert scene.rect_of(conversation_id(app).child("page").child("conv_col").child("turn-${asked.turn.id}").child("t${asked.turn.id}-e$at")) is .Some
+            assert scene.rect_of(turns_id(app).child("turn-${asked.turn.id}").child("t${asked.turn.id}-e$at")) is .Some
 
             // Command palette fuzzy search opens the Git inspector.
-            step(mut app, .OpenPalette)
+            step(mut app, .RunCommand(.Palette))
             assert app.picker is .Some
             step(mut app, .PickerQuery("git"))
             let items = app.picker_items()
-            assert !items.is_empty() && items[0].title == "/git"
+            assert !items.is_empty() && items[0].title == "/git status"
             render_frame(mut app)
             step(mut app, .PickerSubmit)
             assert app.picker is .None
@@ -130,7 +103,7 @@ test "desktop follows a conversation through file edits, undo, redo, questions a
     }
 }
 
-test "desktop inspects diffs across sources, quotes lines into the composer and commits files" (seed: u64) {
+test "desktop inspects diffs across sources, and quotes lines into the composer" (seed: u64) {
     provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = one_repo()?
         std.sys.write_text("/repo/old", "one\ntwo\n")?
@@ -139,14 +112,15 @@ test "desktop inspects diffs across sources, quotes lines into the composer and 
             let app = start_app("/repo")?
             watch(mut app)
 
-            // Open Git before any thread exists -> clean bad toast.
+            // A draft has no changes to inspect.
+            step(mut app, .NewThread)
             step(mut app, .SetInspector(.Git))
             assert app.toasts.latest() == .Some(.Bad("Open a thread first"))
 
             // Create a thread and make edits.
             for prompt in ["hello", "run echo a > made", "run echo one > old"] {
                 let _ = app.editor.insert(prompt)
-                step(mut app, .Send { hurry: false })
+                step(mut app, .Send { queue: false })
             }
 
             // Open Git inspector and inspect Thread, Uncommitted, and Turn views.
@@ -165,44 +139,62 @@ test "desktop inspects diffs across sources, quotes lines into the composer and 
             step(mut app, .QuoteLine(ql))
             assert app.editor.text() == "made:1\n> + a\n"
 
-            // Switch source to Uncommitted, open commit drawer, enter message and commit.
             step(mut app, .PickReviewSource(.Uncommitted))
-            assert app.review.source == .Some(.Uncommitted)
-            step(mut app, .GitCommitOpen)
-            assert app.commit_drawer is .Some
-            render_frame(mut app)
-            step(mut app, .GitCommitText("Add made and update old"))
-            step(mut app, .GitCommitSubmit)
-            assert app.commit_drawer is .None
-            assert app.toasts.latest() is .Some(.Good(_))
-            assert app.review.checkout is .Some(c) && c.uncommitted.is_empty()
+            assert app.review.source == .Some(.Uncommitted) && app.review.list().len() == 2
             render_frame(mut app)
         }
     }
 }
 
-test "desktop isolates drafts across tabs, filters sidebar and renders dark and light Base16 themes" (seed: u64) {
+test "desktop removes a worktree, and asks before files are lost" {
+    provide { viz.daemon.Memory, std.sys.SystemStdio } {
+        let config = one_repo()?
+        std.sys.write_text("/repo/old", "one\n")?
+        let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let wish = viz.protocol.Wish { at: .Directory { path: "/repo" }, title: "apart", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("apart")) }) }
+            let .Created { thread } = viz.client.Daemon.ask(.Create { wish })? else { fail std.NotFound {} }
+            let app = start_app("/repo")?
+            watch(mut app)
+            step(mut app, .SelectThread(thread))
+            let place = app.model.threads[app.model.index(thread) ?? fail std.NotFound {}].cwd.clone()
+            let _ = app.editor.insert("run echo half > made")
+            step(mut app, .Send { queue: false })
+            step(mut app, .SetInspector(.Git))
+            render_frame(mut app)
+            step(mut app, .RemoveWorktree)
+            assert app.picker is .Some(PickerState { menu: .RemoveWorktree { files, .. }, .. }) && files == ["made"]
+            assert std.sys.Fs.exists(place)?
+            step(mut app, .PickerChoose(1))
+            assert !std.sys.Fs.exists(place)? && app.toasts.latest() == .Some(.Good("Removed the worktree and branch apart"))
+            assert app.model.threads[app.model.index(thread) ?? fail std.NotFound {}].cwd == "/repo"
+        }
+    }
+}
+
+test "desktop keeps a draft for each thread, filters sidebar and renders dark and light Base16 themes" (seed: u64) {
     provide { viz.daemon.Memory, std.sys.SystemStdio } {
         let config = one_repo()?
         provide { viz.daemon.InMemory(config, seed) } {
             let app = start_app("/repo")?
             watch(mut app)
 
-            // Create first thread and leave a draft in it.
+            // Create the first thread and leave a draft in it.
+            step(mut app, .NewThread)
             let _ = app.editor.insert("First task")
-            step(mut app, .Send { hurry: false })
+            step(mut app, .Send { queue: false })
             let first = app.model.active ?? fail std.NotFound {}
             let _ = app.editor.insert("draft for first")
 
             // Create second thread and leave another draft in it.
             step(mut app, .NewThread)
             let _ = app.editor.insert("Second task")
-            step(mut app, .Send { hurry: false })
+            step(mut app, .Send { queue: false })
             let second = app.model.active ?? fail std.NotFound {}
             assert first != second
             let _ = app.editor.insert("draft for second")
 
-            // Switching tabs preserves each thread's draft independently.
+            // Each thread keeps its own draft.
             step(mut app, .SelectThread(first))
             assert app.editor.text() == "draft for first"
             step(mut app, .SelectThread(second))
@@ -210,8 +202,8 @@ test "desktop isolates drafts across tabs, filters sidebar and renders dark and 
 
             // Sidebar fuzzy filter narrows outline cleanly.
             step(mut app, .SidebarFilter("First"))
-            let found = viz.session.client.sidebar(app.model, app.dir, app.sidebar_filter)
-            assert found.groups.len() == 1 && found.groups[0].rows.len() == 1
+            let found = viz.session.client.sidebar(app.model, viz.session.client.SidebarView { query: app.sidebar_filter.clone() })
+            assert found.len() == 2 && found[0].kind is .Project { .. } && found[1].thread == .Some(first)
             render_frame(mut app)
 
             // Switch to a Light Base16 palette and verify clean headless render.
@@ -238,13 +230,14 @@ test "desktop guards stale replies, CJK truncation, narrow auto-layout, /quit an
             let _ = narrow_scene.step_with(app, mut sh, ui.OutlineText {}, draw)
             assert narrow_scene.rect_of(ui.key("root").child("workspace").child("center")) is .Some
 
+            step(mut app, .NewThread)
             // Non-ASCII CJK prompt (>64 bytes) truncates on valid UTF-8 boundary and resists double Enter.
             let cjk = "这是一段超过六十四个字节的中文提示词用来验证不会在多字节字符中间截断导致崩溃"
             let _ = app.editor.insert(cjk)
             let sink = ui.Cmds.new<Msg>()
-            update(mut app, .Send { hurry: false }, mut sink)
+            update(mut app, .Send { queue: false }, mut sink)
             let first_count = app.errands.len()
-            update(mut app, .Send { hurry: false }, mut sink)
+            update(mut app, .Send { queue: false }, mut sink)
             assert app.errands.len() == first_count
             // Even if the user types something else before .Created arrives, the captured CJK prompt is sent.
             app.editor.set_text("unrelated later draft")
@@ -263,7 +256,7 @@ test "desktop guards stale replies, CJK truncation, narrow auto-layout, /quit an
             // Typing /quit emits a real Quit effect on cmds.
             app.editor.set_text("/quit")
             let quit_cmds = ui.Cmds.new<Msg>()
-            update(mut app, .Send { hurry: false }, mut quit_cmds)
+            update(mut app, .Send { queue: false }, mut quit_cmds)
             let saw_quit = false
             quit_cmds.drain() { move eff => if eff is .Quit { saw_quit = true } }
             assert saw_quit
@@ -283,7 +276,7 @@ test "desktop fetches, decodes, renders assistant markdown images and opens ligh
 
             // Assistant replies with a local Markdown image; daemon ingests it to viz-blob://.
             let _ = app.editor.insert("Here is ![UI shot](shot.png)")
-            step(mut app, .Send { hurry: false })
+            step(mut app, .Send { queue: false })
             watch(mut app)
             flush_sync(mut app)
 
@@ -316,110 +309,52 @@ test "desktop fetches, decodes, renders assistant markdown images and opens ligh
     }
 }
 
-priv fn usage_window(now: viz.types.Moment, pct: u64, mins: Option<i64>) -> viz.usage.Window {
-    let resets_at: Option<viz.types.Moment> = match mins {
-        .Some(m) => .Some(viz.types.Moment { ms: now.ms + m * 60_000 })
-        .None => .None
-    }
-    viz.usage.Window { used_percent: viz.usage.Percent(pct), resets_at }
-}
-
-priv fn usage_story_input(mut scene: ui.Scene<Msg>, mut app: App, ev: ui.Input) {
-    scene.input_with(mut app, ev, draw, |mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> {
-        update(mut a, move msg, mut cmds)
-        cmds
-    })
-}
-
-test "desktop shows compact usage bars, reset countdowns and Go, scrollable in a short viewport" {
+test "desktop details show only Go for the DeepSeek harness" {
     provide { viz.daemon.Memory, std.sys.SystemStdio } {
-        let _ = one_repo()?
-        std.sys.write_text("/config.toml", "${std.sys.Fs.read_text("/config.toml")?}[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.codex]\ncommand = [\"mock\"]\n[harnesses.opencode]\ncommand = [\"mock\"]\n[harnesses.agy]\ncommand = [\"mock\"]\n")?
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/config.toml", r#"
+detect_harnesses = false
+[secrets]
+go = "/key"
+[usage.claude]
+[usage.opencode-go]
+token = "go"
+[harnesses.deep]
+name = "DeepSeek"
+command = ["claude-agent-acp"]
+icon = "deepseek"
+usage = ["opencode-go"]
+"#)?
         let config = viz.config.load("/config.toml", "/")?
-        let now = viz.types.Moment { ms: 1_000_000 }
+        let now = viz.types.Moment { ms: 1000000 }
+        let soon = viz.types.Moment { ms: now.ms + 7500000 }
         let quotas: Vec<viz.usage.Quota> = [
-            viz.usage.Quota {
-                provider: .Claude, updated_at: now
-                five_hour: .Some(usage_window(now, 42, .Some(45)))
-                weekly: .Some(usage_window(now, 18, .None))
-            },
-            viz.usage.Quota {
-                provider: .Codex, updated_at: now
-                five_hour: .Some(usage_window(now, 15, .Some(125)))
-                weekly: .Some(usage_window(now, 70, .Some(2 * 1440 + 180)))
-            },
-            viz.usage.Quota {
-                provider: .Opencode, updated_at: now
-                five_hour: .Some(usage_window(now, 62, .Some(125)))
-                weekly: .Some(usage_window(now, 88, .Some(2 * 1440 + 180)))
-                monthly: .Some(usage_window(now, 100, .Some(0)))
-            },
-            viz.usage.Quota {
-                provider: .Agy, group: .Some("Gemini Models"), updated_at: now
-                five_hour: .Some(usage_window(now, 35, .Some(12)))
-                weekly: .Some(usage_window(now, 100, .Some(300)))
-            },
-            viz.usage.Quota {
-                provider: .Agy, group: .Some("Claude and GPT models"), updated_at: now
-                five_hour: .Some(usage_window(now, 25, .Some(0)))
-                weekly: .Some(usage_window(now, 90, .Some(60)))
-            },
+            viz.usage.Quota { provider: "claude", windows: [viz.usage.Window { id: "session", label: "5h", used_percent: 42 }] },
+            viz.usage.Quota { provider: "opencode-go", problem: .Some("Check token"), windows: [
+                viz.usage.Window { id: "rolling", label: "5h", used_percent: 76, resets_at: .Some(soon), seconds: .Some(18000) },
+                viz.usage.Window { id: "weekly", label: "7d", used_percent: 91 },
+                viz.usage.Window { id: "monthly", label: "mo", used_percent: 100, resets_at: .Some(now) },
+            ] },
         ]
         provide { viz.usage.Usage.Memory(quotas), viz.daemon.InMemory(config, 1) } {
             let app = start_app("/repo")?
             watch(mut app)
             let _ = app.editor.insert("hello")
-            step(mut app, .Send { hurry: false })
+            step(mut app, .Send { queue: false })
             app.now = now
-            assert [q.label() for q in app.model.quotas] == ["Claude", "Codex", "OpenCode Go", "Antigravity · Gemini", "Antigravity · Claude/GPT"]
-
-            // Countdowns come from the shared quota API and include due windows.
-            let go = app.model.quotas[2]
-            assert (go.five_hour ?? fail std.NotFound {}).reset_text(now) == "2h 5m"
-            assert (go.weekly ?? fail std.NotFound {}).reset_text(now) == "2d 3h"
-            assert (go.monthly ?? fail std.NotFound {}).reset_text(now) == "due"
-            let claude = app.model.quotas[0]
-            assert (claude.five_hour ?? fail std.NotFound {}).reset_text(now) == "45m"
-            assert (claude.weekly ?? fail std.NotFound {}).reset_text(now).is_empty()
-
-            let scene = ui.Scene.open<Msg>(1024u64, 820.0, 260.0)
-            let sh = ui.FakeShell {}
+            app.details_wanted = .Some(true)
+            let groups = app.details().limits
+            assert groups.len() == 1 && groups[0].name == "OpenCode Go" && groups[0].icon == "opencode"
+            assert groups[0].windows[0].reset == "2h 5m" && groups[0].windows[0].ahead
+            assert groups[0].windows[2].reset == "due"
+            let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
+            let shell = ui.FakeShell {}
             scene.prefer(.Instant)
-            let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw)
-            let sidebar = ui.key("root").child("workspace").child("sidebar")
-            let list = sidebar.child("sb_list")
-            let usage = list.child("limits")
-            assert scene.rect_of(usage.child("hdr")) is .Some
-            assert scene.rect_of(usage.child("resets")) is .None
-
-            // Go has all three windows, each with its own labeled bar and countdown cell.
-            let gow = scene.rect_of(usage.child("q-OpenCode Go").child("name").child("p")) ?? fail std.NotFound {}
-            assert gow.w > 0.0
-            for j in ["5h", "7d", "mo"] {
-                let meter = usage.child("q-OpenCode Go").child("m-$j")
-                assert scene.rect_of(meter.child("w")) is .Some
-                assert scene.rect_of(meter.child("bar")) is .Some
-                assert scene.rect_of(meter.child("pct")) is .Some
-                assert scene.rect_of(meter.child("reset")) is .Some
-            }
-            // Bars follow each percentage: 62% < 88% < 100%.
-            let five = scene.rect_of(usage.child("q-OpenCode Go").child("m-5h").child("bar")) ?? fail std.NotFound {}
-            let week = scene.rect_of(usage.child("q-OpenCode Go").child("m-7d").child("bar")) ?? fail std.NotFound {}
-            let month = scene.rect_of(usage.child("q-OpenCode Go").child("m-mo").child("bar")) ?? fail std.NotFound {}
-            let f5 = scene.rect_of(usage.child("q-OpenCode Go").child("m-5h").child("bar").child("fill")) ?? fail std.NotFound {}
-            let fw = scene.rect_of(usage.child("q-OpenCode Go").child("m-7d").child("bar").child("fill")) ?? fail std.NotFound {}
-            let fm = scene.rect_of(usage.child("q-OpenCode Go").child("m-mo").child("bar").child("fill")) ?? fail std.NotFound {}
-            assert five.w > 0.0 && five.w == week.w && week.w == month.w
-            assert f5.w > 0.0 && f5.w < fw.w && fw.w < fm.w && (fm.w - month.w).abs() < 0.01
-
-            // In a short viewport the usage footer scrolls with the thread list, making every provider reachable.
-            let list_r = scene.rect_of(list) ?? fail std.NotFound {}
-            let last = usage.child("q-Antigravity · Claude/GPT")
-            usage_story_input(mut scene, mut app, .Wheel { x: list_r.x + 20.0, y: list_r.y + 20.0, dy: 800.0 })
-            let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw)
-            assert scene.scroll_of(list) > 0.0
-            let last_r = scene.rect_of(last) ?? fail std.NotFound {}
-            assert last_r.y >= list_r.y - 0.5 && last_r.y + last_r.h <= list_r.y + list_r.h + 0.5
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+            let gauges = ui.key("root").child("details").child("card").child("gauges")
+            assert scene.rect_of(gauges.child("group-0").child("icon")) is .Some
+            assert scene.rect_of(gauges.child("problem-0")) is .Some
+            for j in 0..3 { assert scene.rect_of(gauges.child("limit-0-$j").child("bar")) is .Some }
         }
     }
 }
@@ -431,16 +366,7 @@ fn flush_sync(mut app: App) needs { viz.client.Daemon } {
         let batch = std.mem.take(mut app.errands)
         if batch.is_empty() { break }
         for errand in batch {
-            match errand {
-                .Ask { request, after, seq } => {
-                    let reply = try viz.client.Daemon.ask(request)
-                    update(mut app, .Answered { request: request.clone(), after, seq, reply }, mut sink)
-                }
-                .FetchImage { digest } => {
-                    let outcome = fetch_and_decode_image(digest)
-                    update(mut app, .ImageDecoded { digest: digest.clone(), outcome }, mut sink)
-                }
-            }
+            update(mut app, provide { viz.host.Host.Memory([]) } { run_errand(errand) }, mut sink)
         }
     }
 }

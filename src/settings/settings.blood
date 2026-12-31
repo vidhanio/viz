@@ -37,6 +37,10 @@ pub struct Pick { pub key: str, pub value: str }
 @derive(Eq, Show, std.Json)
 pub struct Shown { pub key: str, pub value: str, pub name: str }
 
+/// What a turn ran on, and what that was set to.
+@derive(Eq, Show, std.Json)
+pub struct Ran { pub harness: viz.types.HarnessName, pub settings: Vec<Shown> }
+
 /// A pick the harness doesn't offer.
 @derive(Eq, Show)
 pub struct NotOffered { pub key: str, pub value: str, pub offers: Vec<str> }
@@ -149,9 +153,9 @@ pub fn shown(settings: [Setting], picks: [Pick]) -> Vec<Shown> {
     out
 }
 
-/// A setting that isn't what it was: what the harness calls it, and what it was and is, by name.
-@derive(Eq, Show, std.Json)
-pub struct Swap { pub key: str, pub name: str, pub was: str, pub now: str }
+/// A setting that isn't what it was, by the names of its choices.
+@derive(Eq, Show)
+pub struct Swap { pub key: str, pub was: str, pub now: str }
 
 /// What changed since the settings `were` those. What the harness didn't offer before, or doesn't any more, didn't change.
 pub fn swaps(were: [Shown], now: [Setting]) -> Vec<Swap> {
@@ -162,7 +166,7 @@ pub fn swaps(were: [Shown], now: [Setting]) -> Vec<Swap> {
         let old = were[at]
         // A harness can call the same thing something else, or two things the same.
         if old.value == after[i].value || old.name == after[i].name { continue }
-        out.push(Swap { key: old.key.clone(), name: now[i].name.clone(), was: old.name.clone(), now: after[i].name.clone() })
+        out.push(Swap { key: old.key.clone(), was: old.name.clone(), now: after[i].name.clone() })
     }
     out
 }

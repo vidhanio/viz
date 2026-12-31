@@ -39,29 +39,33 @@ priv fn furnish(config: str) -> viz.config.Config needs { std.sys.Env, std.sys.F
     read
 }
 
-/// The threads on laptop, as it lists them itself. This asks again if that is what fails.
+/// The work on laptop, as it lists that itself. This asks again if that is what fails.
 priv fn listed_there() -> Vec<viz.protocol.Thread> needs { Links } fails { viz.away.Silence } {
-    let first = try Links.ask(laptop(), .Threads)
-    match if first is .Ok(reply) { reply.clone() } else { Links.ask(laptop(), .Threads)? } {
-        .Threads { threads, .. } => threads
+    let first = try Links.ask(laptop(), .Threads {})
+    match if first is .Ok(reply) { reply.clone() } else { Links.ask(laptop(), .Threads {})? } {
+        .Threads { threads, .. } => [t.clone() for t in threads if !t.stays()]
         _ => []
     }
 }
+
+priv fn titles(threads: Vec<viz.protocol.Thread>) -> Vec<str> { [t.title.clone() for t in threads] }
 
 test "a thread on another machine is used like any other, and does its work there" (seed: u64) {
     provide { viz.daemon.Memory } {
         let there = furnish(LAPTOP)?
         provide { Links.InMemory(laptop(), there, seed) } {
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
+            provide { std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
                 provide { InMemory(here, seed + 1) } {
-                    let lead = sh("new lead")?
-                    let parent = viz.types.ThreadId.new(std.num.parse_i64(lead)?)
-                    assert sh("new --on laptop slow")? == "viz: no thread there has worked in github.com/ava/viz yet, so say which directory with --dir"
-                    let id = sh("new --on laptop --dir /repo --model large slow", .Some(parent))?
+                    let lead = sh("thread new lead")?
+                    let parent = tid(lead)?
+                    assert sh("thread new --on laptop slow")? == "viz: no project there is a clone of github.com/ava/viz, so say which folder with --dir"
+                    let id = sh("thread new --on laptop --dir /repo --model large slow", .Some(parent))?
+                    settle()
+                    assert id.starts_with("laptop:") && called("slow")?.parent == .Some(parent)
                     assert sh("send $id 'run echo hi > made'")? == ""
                     assert sh("wait $id")?.contains("- Run a command (completed, made  +1 −0)")
-                    assert sh("diff $id")?.contains("+hi")
+                    assert sh("git diff $id")?.contains("+hi")
                     assert !std.sys.Fs.exists("/repo/made")?
                     let _ = sh("send $id options")?
                     settle()
@@ -72,42 +76,42 @@ test "a thread on another machine is used like any other, and does its work ther
                     std.sys.Fs.write("/repo/shot.png", png)?
                     assert sh("send --attach shot.png $id look")? == ""
                     assert sh("wait $id")?.contains("[image image/png, ${png.len()} bytes]")
-                    assert sh("files --thread $id made")? == "made" && sh("files made")? == ""
-                    assert sh("files --on laptop --dir /repo made")? == "made"
+                    assert found_files("made", thread: .Some(tid(id)?))? == "made" && found_files("made")? == ""
+                    assert found_files("made", on: .Some(laptop()), dir: .Some("/repo"))? == "made"
 
                     // Whoever attaches it may lie about what it is, and that goes no further than here.
                     let lie = "text/plain\r\nviz-dialect: 0"
-                    let far = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+                    let far = tid(id)?
                     let note = viz.client.Daemon.put_blob(viz.blobs.Blob { bytes: std.bytes.of_str("a note"), mime: "text/markdown", name: .Some("note") })?
-                    let twice = [viz.protocol.Anchor { start: at, end: at + 1, target: .Blob { digest: note.digest.clone(), mime: lie.clone(), name: .Some("$lie") } } for at in [0u64, 2]]
+                    let twice = [viz.prompt.Anchor { start: at, end: at + 1, target: .Blob { digest: note.digest.clone(), mime: lie.clone(), name: .Some("$lie") } } for at in [0u64, 2]]
                     assert viz.client.Daemon.ask(.To { thread: far, ask: .Send { prompt: "a b", anchors: twice } })? == .Done
                     settle()
                     assert sh("show $id")?.contains("[link")
-                    let out = viz.protocol.Anchor { start: 0, end: 1, target: .File { path: "../etc/passwd" } }
+                    let out = viz.prompt.Anchor { start: 0, end: 1, target: .File { path: "../etc/passwd" } }
                     assert viz.client.Daemon.ask(.To { thread: far, ask: .Send { prompt: "a", anchors: [out] } })? is .Refused { .. }
 
                     let _ = sh("send $id wait-cancel")?
-                    let _ = sh("send $id 'me too'")?
+                    let _ = sh("send --queue $id 'me too'")?
                     settle()
-                    assert sh("show $id")?.contains("*waiting:* me too")
+                    assert sh("show $id")?.contains("*Queued:* me too")
                     assert sh("stop $id")? == "me too"
                     settle()
                     assert statuses(id)? == "completed completed completed completed cancelled"
 
-                    // It worked in that repository, so nobody has to say where it is again.
-                    let other = sh("new --on laptop other")?
-                    let known = viz.types.ThreadId.new(std.num.parse_i64(other)?)
+                    // That is a project there now, so nobody has to say where it is again.
+                    let other = sh("thread new --on laptop other")?
+                    let known = tid(other)?
                     assert viz.client.Daemon.ask(.To { thread: known, ask: .Rename { title: "a better name" } })? == .Done
                     settle()
-                    assert [thread.title.clone() for thread in listed_there()?] == ["a better name", "slow"]
-                    assert sh("threads")?.contains("a better name")
+                    assert titles(listed_there()?) == ["a better name", "slow"]
+                    assert sh("list")?.contains("a better name")
                     assert viz.client.Daemon.ask(.To { thread: known, ask: .Delete })? == .Done
-                    assert listed_there()?.len() == 1 && !sh("threads")?.contains("a better name")
-                    assert sh("new --on laptop --harness spare odd")? == "viz: no harness is called spare; choose mock"
+                    settle()
+                    assert titles(listed_there()?) == ["slow"] && !sh("list")?.contains("a better name")
+                    assert sh("thread new --on laptop --harness spare odd")? == "viz: no harness is called spare; choose mock"
                 }
             }
-            let note = viz.store.blob(viz.blobs.Digest.of("a note"))? ?? fail std.NotFound {}
-            assert note.mime == "text/markdown" && note.name == .Some("note")
+            assert viz.blobs.Blobs.get(viz.blobs.Digest.of("a note"))? is .Some(_)
         }
     }
 }
@@ -116,55 +120,39 @@ test "the folder of a thread on another machine is looked at like one here" (see
     provide { viz.daemon.Memory } {
         let there = furnish(LAPTOP)?
         provide { Links.InMemory(laptop(), there, seed) } {
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
+            provide { std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
                 provide { InMemory(here, seed + 1) } {
-                    let id = sh("new --on laptop --dir /repo far")?
+                    let id = sh("thread new --on laptop --dir /repo far")?
                     for command in ["echo hi > old", "git commit Begin", "git switch fix", "echo a > made", "git commit Make it", "echo ho > old"] {
                         let _ = sh("send $id 'run $command'")?
                         settle()
                     }
-                    assert patched(sh("diff --uncommitted $id")?) == "old" && patched(sh("diff --branch $id")?) == "made old"
-                    let stands = sh("checkout $id")?
-                    assert stands.contains("branch\tfix\nbase\tmain\t1 ahead, 0 behind\nnext\tCommit 1 file")
+                    assert patched(sh("git diff --uncommitted $id")?) == "old" && patched(sh("git diff --branch $id")?) == "made old"
+                    let stands = sh("git status $id")?
+                    assert standing(id, "Base")? == "main, 1 ahead, 0 behind" && standing(id, "Status")? == "1 uncommitted file · 1 commit ahead of main"
                     let lines = std.text.split(stands, "\n")
-                    assert patched(sh("diff --commit ${std.text.split(lines[lines.len() - 1], "\t")[0]} $id")?) == "made"
-                    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
-                    assert called(threads, "far")?.branch == .Some(viz.types.BranchName.new("fix"))
+                    assert patched(sh("git diff --commit ${std.text.split(lines[lines.len() - 1], "  ")[0]} $id")?) == "made"
+                    assert standing(id, "Branch")? == "fix"
 
                     std.sys.write_text("/repo/local", "private")?
                     let _ = sh("send $id 'run echo half > loose'")?
                     settle()
-                    assert sh("branches --on laptop")? == "fix\nmain"
-                    let copy = sh("new --on laptop --worktree --base fix --copy-uncommitted 'Finish it'")?
-                    assert sh("checkout $copy")?.starts_with("branch\tfinish-it\nbase\tfix")
-                    let patch = sh("diff --uncommitted $copy")?
+                    assert branch_names(.Some(laptop()))? == "fix\nmain"
+                    let copy = sh("thread new --on laptop --worktree --base fix --copy-uncommitted 'Finish it'")?
+                    assert standing(copy, "Branch")? == "finish-it" && standing(copy, "Base")?.starts_with("fix, ")
+                    let patch = sh("git diff --uncommitted $copy")?
                     assert patched(patch) == "loose old" && patch.contains("+half") && patch.contains("+ho")
                     let _ = sh("send $copy 'run rm loose'")?
                     settle()
-                    assert patched(sh("diff --uncommitted $copy")?) == "old"
-                    assert sh("diff --uncommitted $id")? == patch
+                    assert patched(sh("git diff --uncommitted $copy")?) == "old"
+                    assert sh("git diff --uncommitted $id")? == patch
 
-                    // It is committed and pushed over there, by its files and its harness. Nothing happens here.
-                    std.sys.write_text("/repo/old", "mine\n")?
-                    assert sh("draft-commit --all $id")? == "Change loose"
-                    let made = sh("commit --all -m 'From afar' $id")?
-                    assert made.len() == 40 && patched(sh("diff --commit $made $id")?) == "loose old" && sh("diff --commit $made $id")?.contains("+ho")
-                    assert sh("push $id")? == "" && sh("checkout $id")?.contains("upstream\t0 ahead, 0 behind")
-                    assert sh("pull $id")? == "viz: Nothing to pull" && !std.sys.Fs.exists("/repo/.git/commits")?
-
-                    // Land, PR, and clear all work on remote threads over relay.
-                    let remote_wt = sh("new --on laptop --worktree --base main 'Remote land'")?
-                    let _ = sh("send $remote_wt 'run echo remote > landed'")?
-                    settle()
-                    assert sh("commit --all -m 'Remote change' $remote_wt")?.len() == 40
-                    let pr_out = sh("pr --title 'Remote PR' --body 'From laptop' $remote_wt")?
-                    assert pr_out == "#1\thttps://github.com/ava/viz/pull/1"
-                    assert sh("checkout $remote_wt")?.contains("pr\t#1 · open\thttps://github.com/ava/viz/pull/1")
-                    let landed_id = sh("land -m 'Land remote' $remote_wt")?
-                    assert landed_id.len() == 40
-                    assert sh("clear $remote_wt")? == "removed worktree and branch"
-                    assert !sh("branches --on laptop")?.contains("remote-land")
+                    // Its worktree is removed over there too.
+                    let gone = standing(copy, "Folder")?
+                    assert sh("thread remove-worktree $copy")?.contains("aren't committed: old. Use --force")
+                    assert sh("thread remove-worktree --force $copy")? == "Removed the worktree and branch finish-it"
+                    assert standing(copy, "Folder")? != gone && branch_names(.Some(laptop()))? == "fix\nmain"
                 }
             }
         }
@@ -175,17 +163,16 @@ test "an agent hands work to another machine and waits for it" (seed: u64) {
     provide { viz.daemon.Memory } {
         let there = furnish(LAPTOP)?
         provide { Links.InMemory(laptop(), there, seed) } {
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
+            provide { std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
                 provide { InMemory(here, seed + 1) } {
-                    let lead = sh("new lead")?
-                    let _ = sh("send $lead 'run viz new --on laptop --dir /repo --as fast helper'")?
+                    let lead = sh("thread new lead")?
+                    let _ = sh("send $lead 'run viz thread new --on laptop --dir /repo --as fast helper'")?
                     settle()
-                    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
-                    let helpers = [thread.clone() for thread in threads if thread.title == "helper"]
-                    assert helpers.len() == 1 && helpers[0].machine == .Some(laptop()) && helpers[0].parent is .Some(_)
-                    let helper = helpers[0].id
-                    assert sh("settings $helper")?.contains("model\tlarge")
+                    let made = called("helper")?
+                    let helper = made.id
+                    assert work()?.len() == 2 && helper.machine == .Some(laptop()) && made.parent == .Some(tid(lead)?)
+                    assert table_rows(sh("thread set $helper")?).any({ row => row.starts_with("model large") })
                     let _ = sh("send $helper preview")?
                     settle()
                     assert sh("show $lead")?.contains("Tree cost: 0.08 USD")
@@ -200,11 +187,6 @@ test "an agent hands work to another machine and waits for it" (seed: u64) {
     }
 }
 
-priv fn called(threads: [viz.protocol.Thread], title: str) -> viz.protocol.Thread fails { std.NotFound } {
-    for thread in threads { if thread.title == title { return thread.clone() } }
-    fail std.NotFound {}
-}
-
 priv const DESKTOP: str = r#"
 detect_harnesses = false
 default_harness = "mock"
@@ -213,44 +195,41 @@ machines = ["laptop"]
 command = ["mock"]
 "#
 
-test "what runs on another machine is listed here too, with its children and bots, and can be taken part in" (seed: u64) {
+test "what runs on another machine is listed here too, with its projects, children and bots, and can be taken part in" (seed: u64) {
     provide { viz.daemon.Memory } {
         // It lists threads of a third machine, which are for it to tell us about and not ours to list.
         let there = furnish(DESKTOP)?
         provide { Links.InMemory(laptop(), there, seed) } {
-            let _ = Links.ask(laptop(), viz.protocol.Request.CreateBot { spec: viz.protocol.BotSpec { name: viz.types.BotName.new("ava") } })?
-            let .Created { thread: theirs } = Links.ask(laptop(), viz.protocol.Request.Create { wish: viz.protocol.Wish { from: "/repo", title: "theirs" } })? else { assert false; return }
-            let _ = Links.ask(laptop(), .To { thread: theirs, ask: .Send { prompt: "run viz new helper" } })?
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
+            let _ = Links.ask(laptop(), viz.protocol.Request.CreateBot { name: viz.types.BotName.new("ava") })?
+            let .Created { thread: theirs } = Links.ask(laptop(), viz.protocol.Request.Create { wish: viz.protocol.Wish { at: .Directory { path: "/repo" }, title: "theirs" } })? else { assert false; return }
+            let _ = Links.ask(laptop(), .To { thread: theirs, ask: .Send { prompt: "run viz thread new helper" } })?
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
                 provide { InMemory(here, seed + 1) } {
-                    let _ = sh("new ours")?
+                    let _ = sh("thread new ours")?
                     settle()
-                    let .Threads { threads, silent } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
-                    assert silent.is_empty() && threads.len() == 4
-                    let known = called(threads, "theirs")?
-                    let helper = called(threads, "helper")?
-                    let ours = called(threads, "ours")?
-                    assert helper.parent == .Some(known.id) && helper.machine == .Some(laptop())
-                    assert called(threads, "ava")?.bot is .Some(_) && ours.machine is .None && ours.origin is .Some(_) && ours.origin == known.origin
-                    let id = "${known.id}"
-                    let listed = sh("threads")?
-                    assert listed.contains("$id\tcompleted\tmock@laptop\ttheirs\t-\t")
+                    let .Threads { projects, silent, .. } = viz.client.Daemon.ask(.Threads {})? else { assert false; return }
+                    assert silent.is_empty() && work()?.len() == 3 && [p.machine for p in projects] == [.None, .Some(laptop())]
+                    let id = "${called("theirs")?.id}"
+                    assert id == "laptop:$theirs" && called("helper")?.parent == .Some(tid(id)?) && called("ours")?.id.machine is .None
+                    // A name means the one here first, and any other says where.
+                    assert sh("show repo")? == sh("show ${bot("repo")?}")? && sh("send laptop:repo hello")? == "" && sh("send ava hello")? == ""
+                    settle()
+                    assert sh("show laptop:repo")?.contains("echo: hello") && sh("show ava")?.contains("echo: hello") && statuses(bot("repo")?)? == ""
+                    assert has_thread(sh("list")?, "$id thread completed mock - repo", "theirs")
                     let _ = sh("send $id hello")?
                     assert sh("wait $id")?.contains("echo: hello")
-                    assert viz.client.Daemon.ask(.To { thread: known.id, ask: .Archive { archived: true } })? == .Done
+                    assert viz.client.Daemon.ask(.To { thread: tid(id)?, ask: .Archive { archived: true } })? == .Done
                     settle()
-                    assert !sh("threads")?.contains("theirs") && listed_there()?.len() == 2
+                    assert !sh("list")?.contains("theirs") && titles(listed_there()?) == ["helper"]
                     // It is archived, but not forgotten.
-                    let found = sh("search hello")?
-                    assert found.starts_with("$id\t") && found.contains("theirs\thello") && !found.contains("\n")
+                    assert table_rows(sh("search hello")?).any({ row => row.starts_with("$id ") && row.contains("theirs hello") })
                 }
-                // A parent that was deleted while nobody listened is nobody's parent here either.
+                // Nothing of it was kept here, so what happened while nobody listened is known as well.
                 assert Links.ask(laptop(), .To { thread: theirs, ask: .Delete })? == .Done
                 provide { InMemory(here, seed + 2) } {
                     settle()
-                    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
-                    assert called(threads, "helper")?.parent is .None
+                    assert titles(work()?).len() == 2 && called("helper")?.parent is .None
                 }
             }
         }
@@ -262,20 +241,23 @@ priv fn until(id: str, status: viz.protocol.Status) needs { viz.client.Daemon } 
     let _ = try viz.client.Daemon.listen() { news => !(news is .Changed(.Thread { thread }) && "${thread.id}" == id && thread.status == .Some(status)) }
 }
 
-/// Starts a thread on laptop, gives it work, stops it and gives it more, trying again as its owner would.
+/// Starts a thread on laptop, gives it work, stops it and gives it more. Whoever is told that something may have got there looks before
+/// they try again.
 priv fn works_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.sys.Fs, std.test.Asserts }
-    fails { cli.Usage, std.Malformed, std.Overflow, viz.client.Error, viz.away.Silence }
+    fails { cli.Usage, std.Malformed, viz.client.Error, viz.away.Silence }
 {
-    let start = "new --on laptop --dir /repo --worktree --base main --copy-uncommitted away"
+    settle()
+    let start = "thread new --on laptop --dir /repo --worktree --base main --copy-uncommitted away"
     let id = sh(start)?
     if id.starts_with("viz: ") {
-        assert !sh("threads")?.contains("\taway\t")
-        id = sh(start)?
+        settle()
+        let there = listed_there()?
+        id = if there.is_empty() { sh(start)? } else { "laptop:${there[0].id}" }
     }
+    assert id.starts_with("laptop:")
     settle()
     give(id, "wait-cancel", .Running, "running")?
-    let stopped = sh("stop --tree $id")?
-    assert stopped == "" || stopped.contains("tells it to stop as soon as it can")
+    if sh("stop --tree $id")? != "" && look(id)? == "running" { assert sh("stop --tree $id")? == "" }
     until(id, .Cancelled)
     assert look(id)? == "cancelled"
     give(id, "hello", .Completed, "cancelled completed")?
@@ -288,22 +270,20 @@ priv fn works_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.sys.Fs
     }
     // Whatever can't be searched is named.
     let found = sh("search hello")?
-    assert found.starts_with("$id\t") || found == "# laptop can't be reached, so it wasn't searched"
-    let remote = listed_there()?
-    assert remote.len() == 1 && remote[0].branch == .Some(viz.types.BranchName.new("away"))
+    assert found.contains("\n$id  ") || found.contains("# Could not search laptop.")
+    let stands = standing(id, "Branch")?
+    assert titles(listed_there()?) == ["away"] && (if stands == "" { standing(id, "Branch")? } else { stands }) == "away"
     settle()
-    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
-    assert threads.len() == 1
+    assert titles(work()?) == ["away"]
 }
 
 /// Sends `prompt`, and again if it didn't get there. Then the thread is `status`, and its turns went like `after`.
 priv fn give(id: str, prompt: str, status: viz.protocol.Status, after: str) needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.test.Asserts }
-    fails { cli.Usage, std.Malformed, std.Overflow, viz.client.Error }
+    fails { cli.Usage, std.Malformed, viz.client.Error }
 {
     let said = sh("send $id $prompt")?
     until(id, status)
-    // Whoever hears that it may have arrived looks first.
-    if said != "" && !(said == "viz: lost" && look(id)? == after) {
+    if said != "" && look(id)? != after {
         assert sh("send $id $prompt")? == ""
         until(id, status)
     }
@@ -311,7 +291,7 @@ priv fn give(id: str, prompt: str, status: viz.protocol.Status, after: str) need
 }
 
 /// `statuses`, trying again if that is what fails.
-priv fn look(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.Malformed, std.Overflow } {
+priv fn look(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.Malformed } {
     let first: Option<str> = try statuses(id)
     if first is .Some(found) && found != "not a thread" { return found }
     statuses(id)?
@@ -323,20 +303,20 @@ test "work on another machine starts, stops and arrives once, whichever call to 
     let order = seed / 8
     let call = if seed % 2 == 0 { "Links.ask" } else { "Links.listen" }
     let n = seed / 2 % 4
-    provide { std.sim.SimClockStore(), std.sim.SimClock, sql.sqlite.Memory } {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.Random.Live, sql.sqlite.Memory } {
         loop {
             viz.store.wipe_for_tests()?
             let env = std.sys.EnvMap.from([])?
             let struck = provide {
                 std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
-                viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
+                viz.git.Git.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
             } {
                 let there = furnish(LAPTOP)?
                 let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
                 let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
                 std.sys.write_text("/repo/unfinished", "half")?
                 provide { Links.InMemory(laptop(), there, order) } {
-                    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, Links.Faulty } {
+                    provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory, Links.Faulty } {
                         let here = furnish(HERE)?
                         provide { viz.usage.Usage.None, InMemory(here, order + 1) } { works_away()? }
                     }
@@ -352,130 +332,117 @@ test "work on another machine starts, stops and arrives once, whichever call to 
 
 test "a thread moves to another machine with its conversation, commits, edits and reminders, and carries on there" (seed: u64) {
     provide { viz.daemon.Memory } {
-        provide { viz.forge.Forge.None } {
-            let there = furnish(LAPTOP)?
-            provide { Links.InMemory(laptop(), there, seed) } {
-                provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
-                    let here = furnish(HERE)?
-                    provide { InMemory(here, seed + 1) } {
-                        let id = sh("new traveller")?
-                        let child = sh("new helper", .Some(viz.types.ThreadId.new(std.num.parse_i64(id)?)))?
-                        for prompt in ["remember the kiwi", "run git commit Begin", "run git switch fix", "run echo hi > made", "run git commit Make it", "run echo half > loose"] {
-                            let _ = sh("send $id '$prompt'")?
-                            settle()
-                        }
-                        std.sys.Fs.write("/repo/shot.png", picture(4, [30, 30, 200, 255])?)?
-                        std.sys.write_text("/repo/note", "a note")?
-                        assert sh("send --attach shot.png --attach note --attach shot.png $id look")? == ""
+        let there = furnish(LAPTOP)?
+        provide { Links.InMemory(laptop(), there, seed) } {
+            provide { std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
+                let here = furnish(HERE)?
+                provide { InMemory(here, seed + 1) } {
+                    let id = sh("thread new traveller")?
+                    let _ = sh("thread new helper", .Some(tid(id)?))?
+                    for prompt in ["remember the kiwi", "run git commit Begin", "run git switch fix", "run echo hi > made", "run git commit Make it", "run echo half > loose"] {
+                        let _ = sh("send $id '$prompt'")?
                         settle()
-                        std.sys.Fs.remove("/repo/shot.png")?
-                        std.sys.Fs.remove("/repo/note")?
-                        let _ = sh("send $id one-more")?
-                        settle()
-                        assert sh("undo $id")? == "no files changed" && sh("remind --thread $id 9h 'look again'")? == ""
-                        let stood = sh("checkout $id")?
-                        let edits = sh("diff --uncommitted $id")?
-
-                        assert sh("move $id laptop")? == "viz: no thread there has worked in github.com/ava/viz yet, so say which directory with --dir"
-                        assert sh("move --dir repo $id laptop")?.contains("say the whole path")
-                        assert sh("move --dir /nowhere $id laptop")?.starts_with("viz: /nowhere: ")
-                        assert sh("move $id desktop")? == "viz: desktop isn't under machines in the config"
-                        let odd = sh("new --harness spare odd")?
-                        assert sh("move --dir /repo $odd laptop")? == "viz: no harness is called spare"
-                        // Whatever couldn't move is as it was.
-                        assert sh("send $odd hello")? == "" && sh("timers")?.contains("\t$id\t")
-                        let _ = sh("send $id wait-cancel")?
-                        assert sh("move --dir /repo $id laptop")?.contains("stop the thread before moving it")
-                        let _ = sh("stop $id")?
-                        settle()
-
-                        // What came apart on the way isn't taken in.
-                        let .Shown { turns, .. } = viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show {} })? else { assert false; return }
-                        let torn = viz.protocol.PastTurn { turn: viz.protocol.Turn { anchors: [viz.protocol.Anchor { start: 0, end: 999, target: .File { path: "made" } }], ..turns[0].turn.clone() }, entries: [] }
-                        let parcel = viz.protocol.Parcel {
-                            key: viz.types.StartKey.new("torn"), site: .Directory { path: "/repo" }, title: "torn", title_locked: true, harness: viz.types.HarnessName.new("mock"), picks: [],
-                            turns: [torn], reminders: [], bundle: .None,
-                        }
-                        assert Links.ask(laptop(), .ReceiveMove { parcel })? is .Refused { .. }
-
-                        assert sh("move --dir /repo $id laptop")? == ""
-                        settle()
-                        assert sh("threads")?.contains("$id\tcancelled\tmock@laptop\ttraveller\t-\t")
-                        let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
-                        assert called(threads, "helper")?.parent == .Some(called(threads, "traveller")?.id) && child != id
-                        assert [thread.title.clone() for thread in listed_there()?] == ["traveller"]
-                        let shown = sh("show $id")?
-                        assert shown.contains("echo: remember the kiwi") && shown.contains("Run a command") && !shown.contains("one-more")
-                        let now_stood = sh("checkout $id")?
-                        assert [line.clone() for line in std.text.lines(now_stood) if !line.starts_with("seen\t")]
-                            == [line.clone() for line in std.text.lines(stood) if !line.starts_with("seen\t")]
-                            && stood.contains("branch\tfix\nbase\tmain\t1 ahead, 0 behind")
-                        assert sh("diff --uncommitted $id")? == edits && patched(edits) == "loose"
-                        // The folder it left is as it was.
-                        assert std.sys.Fs.read_text("/repo/loose")? == "half\n"
-
-                        // Here nothing of it is left to be found, or to be given to it.
-                        assert viz.store.search("kiwi", 9)?.is_empty() && viz.store.search("hello", 9)?.len() == 1
-                        assert sql"SELECT count(*) FROM turns WHERE thread = $id".scalar<i64>()? == 0 && sql"SELECT count(*) FROM inbox".scalar<i64>()? == 0
-                        assert sql"SELECT count(*) FROM entries".scalar<i64>()? == sql"SELECT count(*) FROM entry_fts".scalar<i64>()?
-
-                        // It says where it went, and there it knows what it ran on here.
-                        assert shown.contains("- Moved to laptop") && sh("set $id --model large")? == ""
-
-                        // Its reminder is laptop's to give now.
-                        assert sh("timers")?.contains("@laptop\t$id\t")
-                        let _ = sh("send $id 'what did I say?'")?
-                        settle()
-                        let after = sh("show $id")?
-                        assert after.contains("echo: <earlier_conversation>") && after.contains("User: remember the kiwi") && after.contains("- Model Small → Large")
-                        let _ = sh("send $id 'run echo new > new'")?
-                        settle()
-                        assert patched(sh("diff --uncommitted $id")?) == "loose new" && !std.sys.Fs.exists("/repo/new")?
-                        let found = sh("search kiwi")?
-                        assert found.starts_with("$id\t") && found.contains("remember")
-                        assert sh("move $id laptop")? == "viz: it runs on laptop already"
                     }
-                }
-                // All that was attached to it is there too, as what it was here.
-                let shot = picture(4, [30, 30, 200, 255])?
-                for (bytes, name, mime) in [(shot, "shot.png", "image/png"), (std.bytes.of_str("a note"), "note", "text/plain")] {
-                    let meta = viz.store.blob(viz.blobs.Digest.of(bytes))? ?? fail std.NotFound {}
-                    assert meta.name == .Some(name.clone()) && meta.mime == mime && viz.blobs.Blobs.get(meta.digest)? == .Some(bytes.clone())
+                    std.sys.Fs.write("/repo/shot.png", picture(4, [30, 30, 200, 255])?)?
+                    std.sys.write_text("/repo/note", "a note")?
+                    assert sh("send --attach shot.png --attach note --attach shot.png $id look")? == ""
+                    settle()
+                    std.sys.Fs.remove("/repo/shot.png")?
+                    std.sys.Fs.remove("/repo/note")?
+                    let _ = sh("send $id one-more")?
+                    settle()
+                    assert sh("timer add --thread $id 9h 'look again'")? == ""
+                    let stood = sh("git status $id")?
+                    let edits = sh("git diff --uncommitted $id")?
+
+                    assert sh("thread move $id laptop")? == "viz: no project there is a clone of github.com/ava/viz, so say which folder with --dir"
+                    assert sh("thread move --dir repo $id laptop")?.contains("say the whole path")
+                    assert sh("thread move --dir /nowhere $id laptop")?.starts_with("viz: /nowhere: ")
+                    assert sh("thread move $id desktop")? == "viz: desktop isn't under machines in the config"
+                    let odd = sh("thread new --harness spare odd")?
+                    assert sh("thread move --dir /repo $odd laptop")? == "viz: no harness is called spare; choose mock"
+                    // Whatever couldn't move is as it was.
+                    assert sh("send $odd hello")? == "" && table_rows(sh("timer list")?).any({ row => row.contains(" $id ") })
+                    let _ = sh("send $id wait-cancel")?
+                    assert sh("thread move --dir /repo $id laptop")?.contains("stop the thread before moving it")
+                    let _ = sh("stop $id")?
+                    settle()
+
+                    // What came apart on the way isn't taken in.
+                    let .Shown { turns, .. } = viz.client.Daemon.ask(.To { thread: tid(id)?, ask: .Show {} })? else { assert false; return }
+                    let torn = viz.protocol.PastTurn { turn: viz.protocol.Turn { anchors: [viz.prompt.Anchor { start: 0, end: 999, target: .File { path: "made" } }], ..turns[0].turn.clone() }, entries: [] }
+                    let parcel = viz.protocol.Parcel {
+                        site: .Directory { path: "/repo" }, title: "torn", title_locked: true, harness: viz.types.HarnessName.new("mock"), picks: [],
+                        turns: [torn], reminders: [], bundle: .None,
+                    }
+                    assert Links.ask(laptop(), .Adopt { parcel })? is .Refused { .. }
+
+                    let there = sh("thread move --dir /repo $id laptop")?
+                    settle()
+                    assert there.starts_with("laptop:") && titles(work()?).contains("traveller") && called("traveller")?.id == tid(there)?
+                    assert titles(listed_there()?) == ["traveller"]
+                    let shown = sh("show $there")?
+                    assert shown.contains("echo: remember the kiwi") && shown.contains("Run a command") && shown.contains("- Moved from $id")
+                    let now_stood = sh("git status $there")?
+                    assert [line.clone() for line in std.text.lines(now_stood) if !line.starts_with("Folder ")]
+                        == [line.clone() for line in std.text.lines(stood) if !line.starts_with("Folder ")]
+                        && standing(there, "Branch")? == "fix" && standing(there, "Base")? == "main, 1 ahead, 0 behind"
+                    assert sh("git diff --uncommitted $there")? == edits && patched(edits) == "loose"
+
+                    // The one here is in the archive as it was, and says where it went. So is the folder it left.
+                    assert std.sys.Fs.read_text("/repo/loose")? == "half\n" && sh("show $id")?.contains("- Moved to $there")
+                    assert !table_rows(sh("list")?).any({ row => row.starts_with("$id ") }) && sh("thread archive --undo $id")? == ""
+                    assert sh("send $id 'still here'")? == ""
+                    settle()
+                    assert sh("show $id --brief")?.contains("echo: still here") && sh("thread archive $id")? == ""
+
+                    // Its reminder is laptop's to give now.
+                    assert table_rows(sh("timer list")?).any({ row => row.contains(" $there ") }) && !table_rows(sh("timer list")?).any({ row => row.contains(" $id ") })
+                    assert sh("thread set $there --model large")? == ""
+                    let _ = sh("send $there 'what did I say?'")?
+                    settle()
+                    let after = sh("show $there")?
+                    assert after.contains("echo: <earlier_conversation>") && after.contains("User: remember the kiwi") && !after.contains("still here")
+                    let _ = sh("send $there 'run echo new > new'")?
+                    settle()
+                    assert patched(sh("git diff --uncommitted $there")?) == "loose new" && !std.sys.Fs.exists("/repo/new")?
+                    assert table_rows(sh("search kiwi")?).any({ row => row.starts_with("$there ") })
+                    assert sh("thread move $there laptop")? == "viz: it runs on laptop already" && sh("thread move $there desk")?.contains("so move it from there")
                 }
             }
+            // All that was attached to it is there too.
+            let shot = picture(4, [30, 30, 200, 255])?
+            for bytes in [shot, std.bytes.of_str("a note")] { assert viz.blobs.Blobs.get(viz.blobs.Digest.of(bytes))? == .Some(bytes.clone()) }
         }
     }
 }
 
-test "repositories and timers are listed from every machine, and a timer on any of them can be cancelled" (seed: u64) {
+test "timers are listed from every machine, and one on any of them can be cancelled" (seed: u64) {
     provide { viz.daemon.Memory } {
-        provide { viz.forge.Forge.None } {
-            let there = furnish(LAPTOP)?
-            std.sys.Fs.make_dir_all("/other/.git")?
-            provide { Links.InMemory(laptop(), there, seed) } {
-                provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
-                    let here = furnish(HERE)?
-                    provide { InMemory(here, seed + 1) } {
-                        assert sh("repos")? == "" && sh("repos --on laptop")? == ""
-                        let mine = sh("new mine")?
-                        let far = sh("new --on laptop --dir /repo far")?
-                        let _ = sh("new --on laptop --dir /other elsewhere")?
-                        assert sh("repos")? == "/repo\tgithub.com/ava/viz"
-                        let theirs = std.text.split(sh("repos --on laptop")?, "\n")
-                        assert theirs.len() == 2 && theirs.contains("/repo\tgithub.com/ava/viz") && theirs.contains("/other\t-")
-                        assert sh("repos --on desktop")?.contains("desktop isn't under machines")
+        let there = furnish(LAPTOP)?
+        provide { Links.InMemory(laptop(), there, seed) } {
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
+                let here = furnish(HERE)?
+                provide { InMemory(here, seed + 1) } {
+                    let mine = sh("thread new mine")?
+                    let far = sh("thread new --on laptop --dir /repo far")?
+                    settle()
+                    assert sh("timer add --thread $mine 5h here")? == "" && sh("timer add --thread $far 4h there")? == ""
+                    let planned = table_rows(sh("timer list")?)
+                    // Soonest first, whichever machine it is on.
+                    assert planned.len() == 2 && planned[0].contains(" $far ") && planned[0].ends_with(" there")
+                    assert planned[1].contains(" $mine ") && planned[1].ends_with(" here")
+                    let timer = std.text.split_whitespace(planned[0])[0].clone()
+                    assert sh("timer delete --on laptop $timer")? == ""
+                    assert sh("timer delete --on laptop $timer")? == "viz: there is no timer $timer"
+                    assert table_rows(sh("timer list")?) == [planned[1].clone()]
 
-                        settle()
-                        assert sh("remind --thread $mine 5h here")? == "" && sh("remind --thread $far 4h there")? == ""
-                        let planned = std.text.split(sh("timers")?, "\n")
-                        // Soonest first, whichever machine it is on.
-                        assert planned.len() == 2 && planned[0].contains("@laptop\t$far\t") && planned[0].ends_with("\tthere")
-                        assert planned[1].contains("\t$mine\t") && planned[1].ends_with("\there")
-                        let timer = std.text.split(planned[0], "@")[0].clone()
-                        assert sh("forget --on laptop $timer")? == ""
-                        assert sh("forget --on laptop $timer")? == "viz: there is no timer $timer"
-                        assert std.text.split(sh("timers")?, "\n") == [planned[1].clone()]
-                    }
+                    // A project there goes by its name as well.
+                    assert sh("project rename laptop:repo Atlas")? == ""
+                    settle()
+                    assert sh("send atlas hello")? == ""
+                    settle()
+                    assert sh("show laptop:atlas")?.contains("echo: hello") && table_rows(sh("project list")?).len() == 2
                 }
             }
         }
@@ -484,49 +451,48 @@ test "repositories and timers are listed from every machine, and a timer on any 
 
 test "timers of a machine that can't be reached are said to be missing" {
     provide { viz.daemon.Memory } {
-        provide { viz.forge.Forge.None } {
-            let here = furnish(HERE)?
-            provide { InMemory(here, 1) } {
-                let id = sh("new mine")?
-                let _ = sh("remind --thread $id 1h here")?
-                let lines = std.text.split(sh("timers")?, "\n")
-                assert lines.len() == 2 && lines[0] == "# laptop can't be reached, so its timers are missing" && lines[1].ends_with("\there")
-                assert sh("move --dir /repo $id laptop")?.starts_with("viz: ") && sh("timers")?.contains("\t$id\t")
-                assert sh("send $id hello")? == ""
-            }
+        let here = furnish(HERE)?
+        provide { InMemory(here, 1) } {
+            let id = sh("thread new mine")?
+            let _ = sh("timer add --thread $id 1h here")?
+            let lines = table_rows(sh("timer list")?)
+            assert lines.len() == 2 && lines[1] == "# Could not list timers on laptop." && lines[0].ends_with(" here")
+            assert sh("thread move --dir /repo $id laptop")?.starts_with("viz: ") && table_rows(sh("timer list")?).any({ row => row.contains(" $id ") })
+            assert sh("send $id hello")? == ""
         }
     }
 }
 
-/// Works on a thread here, moves it to laptop, and carries on, trying again as its owner would.
+/// Works on a thread here, moves it to laptop, and carries on. If nobody knows whether it arrived, its owner looks there first.
 priv fn moves_away() needs { viz.client.Daemon, Links, std.sys.Clock, std.sys.Fs, std.test.Asserts }
-    fails { cli.Usage, std.Malformed, std.Overflow, viz.client.Error, viz.away.Silence, std.sys.IoError }
+    fails { cli.Usage, std.Malformed, viz.client.Error, viz.away.Silence, std.sys.IoError, std.NotFound }
 {
-    let id = sh("new traveller")?
+    let id = sh("thread new traveller")?
     std.sys.write_text("/note", "a note")?
     for prompt in ["run git switch fix", "run echo hi > made", "run git commit Make it", "run echo half > loose", "--attach /note look"] {
         let _ = sh(if prompt.starts_with("--") { "send $id $prompt" } else { "send $id '$prompt'" })?
         until(id, .Completed)
     }
-    let _ = sh("remind --thread $id 9h later")?
+    let _ = sh("timer add --thread $id 9h later")?
+    let before = "completed completed completed completed completed"
+    let moved = sh("thread move --dir /repo $id laptop")?
     for _ in 0..4 {
-        let said = sh("move --dir /repo $id laptop")?
-        if said == "" || said == "viz: it runs on laptop already" { break }
+        if moved.starts_with("laptop:") { break }
+        // Nothing is lost whatever went wrong: it is still here, as it was.
+        assert called("traveller")?.id == tid(id)? && look(id)? == before
         settle()
+        let there = listed_there()?
+        moved = if there.is_empty() { sh("thread move --dir /repo $id laptop")? } else { "laptop:${there[0].id}" }
     }
     settle()
-    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
-    assert threads.len() == 1 && "${threads[0].id}" == id && threads[0].machine == .Some(laptop())
     let remote = listed_there()?
-    assert remote.len() == 1 && remote[0].branch == .Some(viz.types.BranchName.new("fix"))
-    let before = "completed completed completed completed completed"
-    assert look(id)? == before
-    give(id, "hello", .Completed, "$before completed")?
-    let edits = sh("diff --uncommitted $id")?
-    assert patched(if edits.starts_with("viz: ") { sh("diff --uncommitted $id")? } else { edits }) == "loose"
-    let planned = sh("timers")?
-    if planned.starts_with("# ") || planned.starts_with("viz: ") { planned = sh("timers")? }
-    assert std.text.lines(planned).len() == 1 && planned.contains("@laptop\t$id\t")
+    assert titles(remote) == ["traveller"] && moved == "laptop:${remote[0].id}" && look(moved)? == before
+    give(moved, "hello", .Completed, "$before completed")?
+    let edits = sh("git diff --uncommitted $moved")?
+    assert patched(if edits.starts_with("viz: ") { sh("git diff --uncommitted $moved")? } else { edits }) == "loose"
+    let planned = sh("timer list")?
+    if planned.contains("# ") || planned.starts_with("viz: ") { planned = sh("timer list")? }
+    assert table_rows(planned).any({ row => row.contains(" $moved ") })
 }
 
 test "a thread that moves arrives once and whole, whichever call to the other machine fails" (seed: u64) {
@@ -535,13 +501,13 @@ test "a thread that moves arrives once and whole, whichever call to the other ma
     let call = ["Links.ask", "Links.listen", "Links.ask", "Links.put_blob"][seed % 4]
     let step = if call == "Links.ask" { 4u64 } else { 2 }
     let n = if call == "Links.ask" { seed % 8 / 2 } else { seed / 4 % 2 }
-    provide { std.sim.SimClockStore(), std.sim.SimClock, sql.sqlite.Memory } {
+    provide { std.sim.SimClockStore(), std.sim.SimClock, std.sys.Random.Live, sql.sqlite.Memory } {
         loop {
             viz.store.wipe_for_tests()?
             let env = std.sys.EnvMap.from([])?
             let struck = provide {
                 std.sim.SimClockStore(), std.sim.SimClock, std.sys.Env.Fixed(move env), std.Log.Null, std.sys.MemFs,
-                viz.git.Git.Memory, viz.forge.Forge.None, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
+                viz.git.Git.Memory, viz.blobs.Blobs.Memory, discord.Town.Memory(discord.Scene.new(discord.GuildId.new(1))), Links.None, viz.fault.Fate.NthOf(call, n),
             } {
                 let there = furnish(LAPTOP)?
                 provide { Links.InMemory(laptop(), there, order) } {
@@ -562,146 +528,11 @@ test "a thread that moves arrives once and whole, whichever call to the other ma
     assert n > (if call == "Links.put_blob" { 0 } else { 8 })
 }
 
-/// The way to a machine that hears whatever it is asked, but whose answers get lost.
-priv layer Links.Mute: Links {
-    fn ask(_machine: viz.types.MachineName, _request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence } { fail viz.away.Silence.Lost }
-    fn put_blob(_machine: viz.types.MachineName, _blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence } { fail viz.away.Silence.Lost }
-    fn get_blob(_machine: viz.types.MachineName, _digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.away.Silence } { fail viz.away.Silence.Lost }
-    fn listen(_machine: viz.types.MachineName, _on: |viz.client.News| -> bool) fails { viz.away.Silence } { fail viz.away.Silence.Lost }
-}
-
-test "a thread that may have moved to a machine that is no longer in the config belongs to nobody until that is back" {
-    provide { viz.daemon.Memory } {
-        provide { viz.forge.Forge.None } {
-            let there = furnish(LAPTOP)?
-            provide { Links.InMemory(laptop(), there, 1) } {
-                provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
-                    let here = furnish(HERE)?
-                    let id = provide { Links.Mute, viz.usage.Usage.None, InMemory(here, 2) } {
-                        let id = sh("new traveller")?
-                        let _ = sh("send $id 'remember the kiwi'")?
-                        settle()
-                        let _ = sh("remind --thread $id 9h later")?
-                        assert sh("move --dir /repo $id laptop")? == "viz: lost"
-                        assert sh("send $id hello")? == "viz: it is on its way to laptop"
-                        id
-                    }
-                    let alone = furnish(HERE.replace("machines = [\"laptop\"]\n", ""))?
-                    provide { InMemory(alone, 3) } {
-                        settle()
-                        assert sh("threads")?.contains("$id\tcompleted\tmock\ttraveller") && sh("show $id")?.contains("echo: remember the kiwi")
-                        for line in ["send $id hello", "rename $id other", "undo $id", "move --dir /repo $id laptop"] {
-                            assert sh(line)?.starts_with("viz: it may have arrived on laptop, which isn't under machines")
-                        }
-                        assert sh("timers")? == ""
-                    }
-                    let again = furnish(HERE)?
-                    provide { InMemory(again, 4) } {
-                        settle()
-                        let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
-                        assert threads.len() == 1 && "${threads[0].id}" == id && threads[0].machine == .Some(laptop()) && listed_there()?.len() == 1
-                        assert sh("show $id")?.contains("echo: remember the kiwi") && sh("timers")?.contains("@laptop\t$id\t")
-                    }
-                }
-            }
-        }
-    }
-}
-
-test "a thread that comes back is the one that left, whatever is still heard of it where it was" (seed: u64) {
-    provide { viz.daemon.Memory } {
-        provide { viz.forge.Forge.None } {
-            let there = furnish(LAPTOP)?
-            provide { Links.InMemory(laptop(), there, seed) } {
-                provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
-                    let here = furnish(HERE)?
-                    provide { InMemory(here, seed + 1) } {
-                        let id = sh("new traveller")?
-                        let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
-                        let _ = sh("new helper", .Some(thread))?
-                        let _ = sh("send $id 'remember the kiwi'")?
-                        settle()
-                        assert sh("move --dir /repo $id laptop")? == ""
-                        settle()
-                        let _ = sh("send $id 'and the plum'")?
-                        settle()
-
-                        // Laptop sends it back, as it would for its own owner. It lists it as its own until it hears that it arrived.
-                        let far = listed_there()?[0]
-                        let .Shown { turns, .. } = Links.ask(laptop(), .To { thread: far.id, ask: .Show {} })? else { assert false; return }
-                        let parcel = viz.protocol.Parcel {
-                            key: viz.types.StartKey.new("back"), was: far.started_as.clone(), site: .Directory { path: "/repo" }, title: "traveller", title_locked: true,
-                            harness: far.harness.clone(), picks: [], turns, reminders: [], bundle: .None,
-                        }
-                        for site in ["repo", "../repo"] {
-                            let odd = viz.client.Daemon.ask(.ReceiveMove { parcel: viz.protocol.Parcel { site: .Directory { path: site.clone() }, ..parcel.clone() } })?
-                            assert odd is .Refused { why } && why.contains("say the whole path")
-                        }
-                        for _ in 0..2 { assert viz.client.Daemon.ask(.ReceiveMove { parcel: parcel.clone() })? == .Created { thread } }
-                        let _ = Links.ask(laptop(), .To { thread: far.id, ask: .Rename { title: "old news" } })?
-                        settle()
-                        let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { assert false; return }
-                        let back = called(threads, "traveller")?
-                        assert threads.len() == 2 && back.id == thread && back.machine is .None && back.cwd == "/repo" && called(threads, "helper")?.parent == .Some(thread)
-                        let found = std.text.lines(sh("search kiwi")?)
-                        assert !found.is_empty() && !found.any({ line => !line.starts_with("$id\t") })
-                        assert sh("show $id")?.contains("echo: <earlier_conversation>") && sh("send $id 'what did I say?'")? == ""
-                        settle()
-                        assert sh("show $id")?.contains("User: remember the kiwi") && listed_there()?.len() == 1
-                    }
-                }
-            }
-        }
-    }
-}
-
-
-test "moving a parent keeps its local child in tree costs and stop --tree with structured drafts" (seed: u64) {
-    provide { viz.daemon.Memory } {
-        provide { viz.forge.Forge.None } {
-            let there = furnish(LAPTOP)?
-            provide { Links.InMemory(laptop(), there, seed) } {
-                provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
-                    let here = furnish(HERE)?
-                    provide { InMemory(here, seed + 1) } {
-                        let parent = sh("new parent")?
-                        let parent_id = viz.types.ThreadId.new(std.num.parse_i64(parent)?)
-                        let child = sh("new child", .Some(parent_id))?
-                        let child_id = viz.types.ThreadId.new(std.num.parse_i64(child)?)
-                        let _ = sh("send $parent preview")?
-                        let _ = sh("send $child preview")?
-                        settle()
-                        assert sh("move --dir /repo $parent laptop")? == ""
-                        settle()
-                        // Moved parent still rolls up local child cost without double-counting.
-                        assert sh("show $parent")?.contains("Cost: 0.08 USD · Tree cost: 0.16 USD")
-                        assert sh("threads")?.contains("Cost: 0.08 USD · Tree cost: 0.16 USD")
-                        // Start turns on both the moved parent and its local child, queue an attached follow-up on child, and stop --tree on parent.
-                        let _ = sh("send $parent wait-cancel")?
-                        let _ = sh("send $child wait-cancel")?
-                        settle()
-                        let attached = viz.protocol.Written {
-                            text: "check @old please",
-                            anchors: [viz.protocol.Anchor { start: 6, end: 10, target: .File { path: "old" } }],
-                        }
-                        assert viz.client.Daemon.ask(.To { thread: child_id, ask: .Send { prompt: attached.text, anchors: attached.anchors } })? == .Done
-                        let stopped = viz.client.Daemon.ask(.To { thread: parent_id, ask: .Stop { tree: true } })?
-                        assert stopped is .Unsent { prompt } && prompt.text.contains("=== thread $child ===\ncheck @old please") && prompt.anchors.len() == 1
-                            && prompt.text[prompt.anchors[0].start..prompt.anchors[0].end] == "@old"
-                        settle()
-                        assert statuses(parent)? == "completed cancelled" && statuses(child)? == "completed cancelled"
-                    }
-                }
-            }
-        }
-    }
-}
-
 test "another machine's catalogue is asked through here, and changes to it are relayed" (seed: u64) {
     provide { viz.daemon.Memory } {
         let there = furnish(LAPTOP_CATALOGUE)?
         provide { Links.InMemory(laptop(), there, seed) } {
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
+            provide { std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
                 provide { InMemory(here, seed + 1) } {
                     let .Catalogue { catalogue: before } = viz.client.Daemon.ask(.Catalogue { on: .Some(laptop()) })? else { assert false; return }
@@ -727,22 +558,22 @@ test "another machine's catalogue is asked through here, and changes to it are r
     }
 }
 
-test "a bot gets questions and completion from another machine with the local child number" {
+test "a bot hears when what it started on another machine is done or asks, also of what it missed" {
     provide { viz.daemon.Memory } {
         let there = furnish(LAPTOP)?
         provide { Links.InMemory(laptop(), there, 1) } {
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
+            provide { std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
                 let here = furnish(HERE)?
                 provide { InMemory(here, 2) } {
-                    let _ = sh("bot new lead")?
-                    let lead = bot("lead")?
-                    let parent = Option.Some(viz.types.ThreadId.new(std.num.parse_i64(lead)?))
-                    let child = sh("run --on laptop --dir /repo ask", parent)?
+                    let _ = sh("bot new chief")?
+                    let lead = bot("chief")?
+                    let parent = Option.Some(tid(lead)?)
+                    let child = sh("run --detach --on laptop --dir /repo ask", parent)?
                     settle()
-                    assert sh("show $lead")?.contains("Child thread $child needs an answer")
+                    assert sh("show $lead")?.contains("Thread $child needs an answer")
                     assert sh("answer $child 1 '{\"color\":\"teal\"}'")? == ""
                     settle()
-                    assert sh("show $lead")?.contains("Child thread $child completed")
+                    assert sh("show $lead")?.contains("Thread $child completed")
                     assert statuses(lead)? == "completed completed"
                     // Lose every update for another successful turn. The snapshot alone should wake the bot once.
                     Simulation.advance_time(1_000_000_000)

@@ -47,12 +47,11 @@ fn Shelf.claim<L: ?Discard>(mut s: Shelf<L>, thread: viz.types.ThreadId, harness
 
 /// Exchanges bytes with every idle session (or only `only`), and collects what they said of themselves.
 /// Any `(thread, harness)` with a live turn is skipped (a runner owns or is claiming it); one whose thread has a turn
-/// with another harness or an active Git chore keeps its words until that is over. Those that ended with no words left go to `gone`.
+/// with another harness keeps its words until that is over. Those that ended with no words left go to `gone`.
 @inline
 fn Shelf.listen<L: ?Discard>(
     mut s: Shelf<L>,
     turns: [(viz.types.ThreadId, viz.types.HarnessName)],
-    blocked: [viz.types.ThreadId],
     now: u64,
     only: Option<viz.types.ThreadId>,
     exchange: |move str, mut L, mut viz.run.Session| -> (),
@@ -79,7 +78,7 @@ fn Shelf.listen<L: ?Discard>(
             continue
         }
         // The first batch may open a turn. Leave all later batches on their sessions until the workspace is free again.
-        let must_wait = turns.any({ turn => turn.0 == thread }) || blocked.any({ id => id == thread })
+        let must_wait = turns.any({ turn => turn.0 == thread })
             || heard.sessions.any({ one => one.thread == thread && !one.steps.is_empty() })
         let steps = if must_wait { [] } else { session.take_aside() }
         let delivered = !steps.is_empty()

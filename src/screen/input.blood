@@ -6,7 +6,7 @@ fn Screen.items(s: Screen) -> Vec<viz.session.client.Item> {
     let text = s.editor.text()
     if s.popup is .Some(popup) {
         let rows = s.choices(popup.menu)
-        return if popup.menu is .ConfirmClear { .. } { rows } else { viz.session.client.filter_items(rows, text) }
+        return if popup.menu is .RemoveWorktree { .. } { rows } else { viz.session.client.filter_items(rows, text) }
     }
     if viz.session.client.command_query(text) is .Some(query) { viz.session.client.filter_items(s.callable(), query) } else { [] }
 }
@@ -14,30 +14,17 @@ fn Screen.items(s: Screen) -> Vec<viz.session.client.Item> {
 /// Everything there is to choose in `menu`.
 priv fn Screen.choices(s: Screen, menu: viz.session.client.Menu) -> Vec<viz.session.client.Item> {
     match menu {
-        // A thread is deleted without asking here, unless its worktree may go too.
-        .Argument(_) | .Message { .. } | .PullRequest { .. } | .ConfirmDelete { .. } => []
-        .ConfirmClear { thread, checkout: c } => {
-            let files = if c.staged || !c.uncommitted.is_empty() { "dirty" } else { "clean" }
-            let merged = if c.is_merged() { "merged" } else { "unmerged" }
-            let ignored = if c.ignored.is_empty() { "none" } else { std.text.join(c.ignored, ", ") }
-            let ids = std.text.join(["$id" for id in c.affected], ", ")
-            let told = ["Cancel", c.root.clone(), "${c.route()} · $files · $merged", "Ignored files: $ignored", "Threads moving to main checkout: $ids"]
-            let all = [viz.session.client.Item { title: line.clone(), choice: .Cancel } for line in told]
-            all.push(viz.session.client.Item { title: "Force remove worktree and branch", choice: .ForceClear { thread, seen: c.seen.clone() } })
-            all
-        }
+        // Without a worktree to decide about, a dialog asks before a thread is deleted.
+        .Argument(_) | .ConfirmDelete { .. } => []
+        .RemoveWorktree { thread, files, after } => viz.session.client.remove_worktree_items(thread, files, after)
         .DeleteWorktree { thread } => viz.session.client.delete_worktree_items(thread)
-        .Commands => {
-            let all = viz.session.client.palette()
-            all.append_move(s.bot_items())
-            all
-        }
+        .Commands => s.callable()
         .Threads => viz.session.client.thread_items(s.model)
         .Models => {
             let machine = viz.session.client.thread_machine(s.model, s.machine)
             let harness = viz.session.client.thread_harness(s.model, s.preferred)
-            let current = viz.session.client.active_model(s.model, s.machine, s.preferred, s.dir, s.repo, s.fresh)
-            let cwd = viz.session.client.active_cwd(s.model, s.dir, s.repo)
+            let current = viz.session.client.active_model(s.model, s.machine, s.preferred, s.dir, s.folder, s.fresh)
+            let cwd = viz.session.client.active_cwd(s.model, s.dir, s.folder)
             viz.session.client.model_items(s.model, machine, harness, current, cwd)
         }
         .Worktrees => [
@@ -46,12 +33,12 @@ priv fn Screen.choices(s: Screen, menu: viz.session.client.Menu) -> Vec<viz.sess
         ]
         .Bases(names) => viz.session.client.base_items(names)
         .Edits(base) => viz.session.client.edit_items(base)
-        .Repos(repos) => viz.session.client.repo_items(s.dir, repos)
+        .Projects => viz.session.client.project_items(s.model)
         .Move(thread) => viz.session.client.move_items(s.model, s.machines, thread)
         .Machines => viz.session.client.machine_items(s.model, s.machines)
         .Values { key } => viz.session.client.setting_items(s.active_settings(), key)
         .Results { hits } => [viz.session.client.Item {
-            title: "${hit.title}  ·  ${hit.snippet}", hint: viz.session.client.home_of(s.model, hit.thread), choice: .Open(hit.thread),
+            title: "${hit.title}  ·  ${hit.snippet}", hint: viz.session.client.home_of(hit.thread), choice: .Open(hit.thread),
         } for hit in hits]
     }
 }
@@ -66,27 +53,28 @@ fn Screen.menu(mut s: Screen, move menu: viz.session.client.Menu) -> Effect {
 }
 
 fn Screen.dismiss(mut s: Screen) {
-    if s.popup.take() is .Some(Popup { menu, draft }) {
-        if menu is .Message { .. } { s.keep_message(s.editor.text()) }
-        if menu is .PullRequest { .. } { s.keep_pr_draft(s.editor.text()) }
-        s.editor = draft
-    }
+    if s.popup.take() is .Some(Popup { draft, .. }) { s.editor = draft }
     s.cursor = 0
 }
 
 fn Screen.run_command(mut s: Screen, cmd: viz.session.client.Command, argument: str) -> Effect {
+    if viz.session.client.misfit(cmd, s.model) is .Some(why) { s.toast = .Some(.Bad(why)); return .Draw }
     if argument.is_empty() && cmd.needs_argument() {
         return s.menu(.Argument(cmd))
     }
     match cmd {
+        .Palette => {
+            if s.info_only() { s.side = .Closed }
+            return s.menu(.Commands)
+        }
+        .BotNew | .BotDelete | .Pause | .Connect | .Disconnect | .Reconnect | .Wipe => return s.manage(cmd)
         .Quit => return .Quit
         .Editor => return .Edit
         .Copy => {
-            let .Some(text) = viz.session.client.last_reply(s.model, s.chatting()) else { s.toast = .Some(.Bad("Nothing to copy yet")); return .Draw }
+            let .Some(text) = viz.session.client.last_reply(s.model) else { s.toast = .Some(.Bad("Nothing to copy yet")); return .Draw }
             return .Copy(text)
         }
-        .Previous => return if s.model.neighbor(true) is .Some(id) { s.pick(id) } else { .Draw }
-        .Close => return if s.model.close_tab() is .Some(id) { s.pick(id) } else { s.new_chat() }
+        .Previous => return if s.model.previous() is .Some(id) { s.pick(id) } else { .Draw }
         .New => return s.new_chat()
         .NextQuestion => {
             let .Some(next) = viz.session.client.next_waiting(s.model) else { s.toast = .Some(.Bad("No pending questions")); return .Draw }
@@ -95,7 +83,7 @@ fn Screen.run_command(mut s: Screen, cmd: viz.session.client.Command, argument: 
         .Switch => return s.menu(.Threads)
         .Model => return s.open_models()
         .Move | .Machine if s.machines.is_empty() => s.toast = .Some(.Bad("No other machines in the config"))
-        .Repo => return .Ask(.Repos { on: s.machine.clone() })
+        .Project => return s.menu(.Projects)
         .Move => {
             let .Some(thread) = s.model.active else { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
             return s.menu(.Move(thread))
@@ -109,31 +97,33 @@ fn Screen.run_command(mut s: Screen, cmd: viz.session.client.Command, argument: 
         .Tree => s.left = .Some(s.tree_pane.width == 0)
         .Info => { s.side = if s.info_visible { .Closed } else { .Session }; s.panel.focused = false }
         .Git => return s.toggle_git()
-        .Details => s.details = !s.details
-        .Now if argument.is_empty() => return s.submit(true)
-        .Stop | .Rename | .Archive | .Delete | .Now | .Unsend | .Decline | .Undo | .Redo => {
+        .RemoveWorktree => return s.set_out(.RemoveWorktree {})
+        .Output => { s.output = !s.output; s.opened.clear() }
+        .Thinking => { s.thinking = !s.thinking; s.opened.clear() }
+        .Stop | .Rename | .Archive | .Delete | .SendNow | .TakeBack | .Decline => {
             let .Some(thread) = s.model.active else { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
             if cmd == .Delete && s.model.last_in_linked_worktree(thread) {
                 return s.menu(.DeleteWorktree { thread })
             }
+            if cmd == .Delete {
+                s.confirm("Delete", if viz.session.client.has_background(s.model) { "Its conversation is gone for good, and its background work ends." } else { "Its conversation is gone for good." }, .Delete)
+                return .Draw
+            }
             let .Some(ask) = viz.session.client.command_ask(s.model, cmd, argument) else { s.toast = .Some(.Bad("No pending question")); return .Draw }
-            return if cmd == .Now { .Compose(.To { thread, ask }) } else { .Ask(.To { thread, ask }) }
+            return .Ask(.To { thread, ask })
         }
     }
     .Draw
 }
 
-/// Enter. A working agent gets the prompt after the tool it is running, unless `hurry` cuts it off. With nothing written, Enter
-/// cuts it off for what is waiting already.
-fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
+/// Enter. A working agent hears the prompt on its way, unless it is to `queue`. With nothing written, what waits already is sent now.
+fn Screen.submit(mut s: Screen, queue: bool = false) -> Effect {
     let prompt = s.editor.text()
     if s.popup is .Some(Popup { menu: .Argument(cmd), .. }) {
         let arg = std.text.trim(prompt)
         if arg.is_empty() { return .Draw }
         return s.run_command(cmd, arg)
     }
-    if s.popup is .Some(Popup { menu: .Message { seen, paths }, .. }) { return s.commit(seen.clone(), paths.clone()) }
-    if s.popup is .Some(Popup { menu: .PullRequest { seen, draft }, .. }) { return s.propose_pr(seen.clone(), draft) }
     let items = s.items()
     if s.popup is .Some || !items.is_empty() {
         if s.cursor >= items.len() { return .Draw }
@@ -141,10 +131,9 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
         if item.choice is .File(path) { s.attach(.File { path: path.clone() }); return .Draw }
         if s.popup is .None { s.editor.clear() }
         s.dismiss()
-        if item.choice is .Call(c) && s.bot_choice(c) is .Some(deed) { return s.do_bot(deed) }
         if item.choice is .Call(c) {
             s.editor.set_text(viz.session.client.command_text(c))
-            return if c.hint is .None { s.send(hurry) } else { .Draw }
+            return if c.hint is .None { s.send(queue) } else { .Draw }
         }
         return match item.choice {
             .Run(cmd) => s.run_command(cmd, "")
@@ -152,58 +141,57 @@ fn Screen.submit(mut s: Screen, hurry: bool) -> Effect {
             .Open(thread) => s.pick(thread)
             .Model { harness, value } => s.choose_model(harness, value)
             .Note(why) => { s.toast = .Some(.Bad(why.clone())); .Draw }
-            .NewWorktree => .Ask(.Branches { from: s.dir.clone(), dir: s.repo.clone(), on: s.machine.clone() })
+            .NewWorktree => .Ask(.Branches { at: viz.session.client.site(s.dir, s.folder, s.machine), on: s.machine })
             .Base(base) => s.menu(.Edits(base.clone()))
             .Worktree(new) => { s.worktree = new.clone(); .Draw }
-            .Repo(path) => {
-                s.worktree = .None
-                s.repo = path.clone()
-                s.new_chat()
-            }
-            .Move { thread, to } if s.model.active == .Some(thread) => s.move_away(to)
+            .Project(project) => if s.model.active is .Some { s.pick(project.lead) } else { s.choose_machine(project.machine, .Some(project.path.clone())) }
+            .Move { thread, to } if s.model.active == .Some(thread) => s.set_out(.Move { to })
             .Machine(name) => s.choose_machine(name)
             .Set(pick) => s.choose(pick)
             .DeleteOnly(thread) => .Ask(.To { thread, ask: .Delete })
-            .DeleteAndClear(thread) if s.model.active == .Some(thread) => s.set_out(.Clear { force: false }, .DeleteThread)
-            .ForceClear { thread, seen } if s.model.active == .Some(thread) => s.set_out(.Clear { seen: .Some(seen.clone()), force: true })
-            .Cancel | .DeleteAndClear(_) | .ForceClear { .. } | .Move { .. } => .Draw
+            .DeleteWithWorktree(thread) if s.model.active == .Some(thread) => s.set_out(.RemoveWorktree {}, .DeleteThread)
+            .RemoveWorktree { thread, after } if s.model.active == .Some(thread) => s.set_out(.RemoveWorktree { force: true }, after)
+            .Cancel | .DeleteWithWorktree(_) | .RemoveWorktree { .. } | .Move { .. } => .Draw
         }
     }
     if std.text.trim(prompt).is_empty() {
-        if s.model.followup is .Some && s.model.active is .Some(thread) { return .Ask(.To { thread, ask: .Hurry }) }
-        return .Ignore
+        return if s.model.queue.is_empty() { .Ignore } else { s.run_command(.SendNow, "") }
     }
-    let now = hurry
     match viz.session.client.read_typed(prompt, s.model.commands) {
         .Say { skip } => s.editor.drop_first(skip)
-        // What follows is said, even if it reads like a command.
-        .SayNow { skip } => { s.editor.drop_first(skip); now = true }
         .Run { command, argument } => {
             if argument.is_empty() || command != .Rename { s.editor.clear() }
             return s.run_command(command, argument)
         }
-        .Agent => return s.send(now)
+        .Agent => return s.send(queue)
         .Unknown { .. } => { s.toast = .Some(.Bad("Unknown command")); return .Draw }
     }
     if s.model.active is .Some(thread) {
+        if s.asking is .Some { s.toast = .Some(.Bad("Answer the question first, with alt+q")); return .Draw }
         if !s.model.questions.is_empty() {
             let q = s.model.questions[0]
             return .Ask(.To { thread, ask: .Answer { question: q.id, answer: .Some(s.editor.text()) } })
         }
-        return s.send(now)
+        return s.send(queue)
     }
+    if s.starting is .Some { return .Draw }
     if s.preferred is .None { return s.open_models() }
     let title = ui.tokens.fit(std.text.trim(s.editor.text().replace("\n", " ")), 52, .Right)
+    s.starting = .Some(s.editor.written())
+    s.editor.clear()
+    s.recalled = .None
     .Ask(.Create { wish: viz.protocol.Wish {
-        on: s.machine.clone(), from: s.dir.clone(), dir: s.repo.clone(), worktree: s.worktree.clone(), harness: s.preferred.clone(), title, title_locked: false, picks: s.fresh.clone(),
+        on: s.machine, at: viz.session.client.site(s.dir, s.folder, s.machine), worktree: s.worktree.clone(), harness: s.preferred.clone(), title, title_locked: false, picks: s.fresh.clone(),
     } })
 }
 
 /// Sends what is in the box to the open thread, as it is.
-fn Screen.send(s: Screen, hurry: bool) -> Effect {
+fn Screen.send(mut s: Screen, queue: bool) -> Effect {
     let .Some(thread) = s.model.active else { return .Ignore }
-    let said = s.editor.written()
-    .Compose(.To { thread, ask: .Send { prompt: said.text, hurry, anchors: said.anchors } })
+    s.say(thread, s.editor.written(), queue)
+    s.editor.clear()
+    s.recalled = .None
+    .Draw
 }
 
 fn Screen.busy(s: Screen) -> bool {
@@ -211,7 +199,7 @@ fn Screen.busy(s: Screen) -> bool {
 }
 
 /// Attaches `target` where the caret is, or in place of what named it.
-fn Screen.attach(mut s: Screen, target: viz.protocol.Target) {
+fn Screen.attach(mut s: Screen, target: viz.prompt.Target) {
     let (from, to) = viz.session.edit.ends(s.editor.picked)
     if s.finding.take() is .Some(open) && target is .File { .. } { from = open.at }
     s.editor.attach(from, to, target)
@@ -221,7 +209,7 @@ fn Screen.attach(mut s: Screen, target: viz.protocol.Target) {
 
 /// Asks which files fit what is being named, if that changed. A recalled prompt names nothing until it is edited.
 fn Screen.look_up(mut s: Screen) -> Effect {
-    let named: Option<(u64, str)> = if s.popup is .None && s.asking is .None && s.recalled is .None { s.editor.mention() } else { .None }
+    let named: Option<(u64, str)> = if s.popup is .None && !s.answering() && s.recalled is .None { s.editor.mention() } else { .None }
     let .Some((at, query)) = named else { s.finding = .None; return .Draw }
     let before = s.finding.take() ?? viz.session.client.Finding { at, query: "" }
     let same = before.at == at
@@ -230,8 +218,7 @@ fn Screen.look_up(mut s: Screen) -> Effect {
     s.finding = .Some(viz.session.client.Finding { at, query: query.clone(), paths: before.paths, declined })
     if asked || declined { return .Draw }
     let request = s.files_like(query)
-    if !s.is_far() { return .Ask(request) }
-    // The keys don't wait for another machine. Whatever is typed until it answers is asked then.
+    // The keys don't wait. Whatever is typed until it answers is asked then.
     if s.naming is .None {
         s.naming = .Some(request.clone())
         s.errands.push(.Ask { request })
@@ -241,13 +228,7 @@ fn Screen.look_up(mut s: Screen) -> Effect {
 
 /// Asks which files fit `query` where the open thread works, or where the next one will.
 fn Screen.files_like(s: Screen, query: str) -> viz.protocol.Request {
-    viz.session.client.files_request(s.model, s.dir, s.repo, s.machine, query)
-}
-
-/// Whether that is on another machine.
-priv fn Screen.is_far(s: Screen) -> bool {
-    let .Some(thread) = s.model.active else { return s.machine is .Some(_) }
-    s.model.index(thread) is .Some(at) && s.model.threads[at].machine is .Some(_)
+    viz.session.client.files_request(s.model, s.dir, s.folder, s.machine, query)
 }
 
 /// Takes one event from the terminal. `now_ns` only ever tells a double click from two.
@@ -267,8 +248,7 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
         return s.mouse(kind, button, Cell { col: col.to_u64(), row: row.to_u64() }, mods, now_ns)
     }
     if ev is .Paste { span } {
-        // The panel's keys are no place for text, and the prompt isn't being written.
-        if !s.has_dialog() && (s.info_only() || s.in_panel()) { return .Ignore }
+        if !s.has_dialog() && s.info_only() { return .Ignore }
         let off = span.off.to_u64()
         let text = std.text.from_utf8_lossy(rx[off..off + span.len.to_u64()])
         if s.has_dialog() { s.dialog_paste(text) } else { s.paste(text) }
@@ -281,19 +261,38 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
     let marked = s.selected()
     let quotable = s.panel.timeline.marked
     if code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN { s.unmark() }
-    let armed = s.armed.take()
-    if tui.matches_chord(tui.chord('q', terminal.MOD_CTRL), ev) { return .Quit }
+    let stop_pending = std.mem.replace(mut s.stop_pending, false)
+    let shortcut: Option<viz.session.client.Command> = .None
+    if (mods & terminal.MOD_CTRL) != 0 {
+        for b in viz.session.client.Command.binds() {
+            if b.ctrl != 0 && tui.matches_chord(tui.chord(b.ctrl, terminal.MOD_CTRL), ev) { shortcut = .Some(b.command); break }
+        }
+    }
+    if shortcut == .Some(.Quit) { return .Quit }
     if s.has_dialog() { return s.dialog_key(code, mods, kind) }
     let ctrl = (mods & terminal.MOD_CTRL) != 0
     if ctrl && letter_of(code) == 'c' {
+        if s.answering() && s.asking is .Some(open) {
+            let selected = open.editor.selected()
+            return if selected.is_empty() { .Draw } else { .Copy(selected) }
+        }
         if !marked.is_empty() { return .Copy(marked) }
         let picked = s.with_editor() { mut e => e.selected() }
         if !picked.is_empty() { return .Copy(picked) }
         return if (mods & terminal.MOD_SHIFT) != 0 { .Ignore } else { s.clear_or_quit() }
     }
-    if s.info_visible && tui.matches_chord(tui.chord('o', terminal.MOD_CTRL), ev) { return s.toggle_more() }
+    if s.walk is .Some && s.walk_key(code) is .Some(done) { return done }
+    if (mods & terminal.MOD_ALT) != 0 && !ctrl && s.popup is .None && !s.answering() {
+        match letter_of(code) {
+            'q' if s.asking is .Some => return s.receive(.TakeUp)
+            'b' => return s.walk_sidebar()
+            't' => return s.walk_chat()
+            'r' => return s.walk_session()
+            _ => {}
+        }
+    }
     if s.info_only() {
-        if code == terminal.KEY_ESCAPE || tui.matches_chord(tui.chord('r', terminal.MOD_CTRL), ev) {
+        if code == terminal.KEY_ESCAPE || shortcut == .Some(.Info) {
             s.side = .Closed
             return .Draw
         }
@@ -302,50 +301,39 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
         }
         // Global shortcuts (palette, commands, new, git, tree) stay reachable even on narrow screens.
     }
-    if armed is .Some(.Lead) { return s.lead(ev) }
+    // An open question has all keys but those that scroll or leave, so that none of them does something behind it.
+    let asked = s.answering() && !s.in_panel() && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN
+    if asked && !s.typing_answer() { return s.press_answer(code, mods) }
     if tui.matches_chord(tui.chord('x', terminal.MOD_CTRL), ev) {
         let cut = if s.in_panel() { "" } else { s.with_editor() { mut e => let text = e.selected(); if !text.is_empty() { let _ = e.insert("") }
             text } }
         if !cut.is_empty() { s.edited(); return .Copy(cut) }
-        s.armed = .Some(.Lead)
         return .Draw
     }
-    if tui.matches_chord(tui.chord('v', terminal.MOD_CTRL), ev) { return if s.in_panel() { .Ignore } else { .Paste } }
-    if tui.matches_chord(tui.chord('n', terminal.MOD_CTRL), ev) { return s.new_chat() }
-    if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) || tui.matches_chord(tui.chord('k', terminal.MOD_CTRL), ev) {
-        if s.info_only() { s.side = .Closed }
-        return s.menu(.Commands)
+    if tui.matches_chord(tui.chord('v', terminal.MOD_CTRL), ev) { return .Paste }
+    if asked {
+        if code == terminal.KEY_UP || code == terminal.KEY_DOWN { let _ = s.move_row(if code == terminal.KEY_UP { .Up } else { .Down }, (mods & terminal.MOD_SHIFT) != 0); return .Draw }
+        return s.press_answer(code, mods)
     }
-    for bind in viz.session.client.Command.binds() {
-        if bind.ctrl != 0 && tui.matches_chord(tui.chord(bind.ctrl, terminal.MOD_CTRL), ev) { return s.run_command(bind.command, "") }
-    }
+    if shortcut is .Some(cmd) { return s.run_command(cmd, "") }
     if s.info_only() { return .Ignore }
-    let writing = s.popup is .Some(Popup { menu: .Message { .. }, .. })
-    let drafting_pr = s.popup is .Some(Popup { menu: .PullRequest { .. }, .. })
-    if writing && tui.matches_chord(tui.chord('d', terminal.MOD_CTRL), ev) { return s.draft_message() }
-    if drafting_pr && tui.matches_chord(tui.chord('d', terminal.MOD_CTRL), ev) { return s.draft_pr() }
-    if (writing || drafting_pr) && code == terminal.KEY_TAB { return .Draw }
     if s.in_panel() { return s.panel_key(code, mods, quotable) }
-    if s.popup is .None && s.asking is .Some && code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN {
-        if s.typing_answer() && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) { let _ = s.move_row(if code == terminal.KEY_UP { .Up } else { .Down }, (mods & terminal.MOD_SHIFT) != 0); return .Draw }
-        return s.answer(.Press { code, mods })
-    }
     if code == terminal.KEY_ESCAPE {
         if !marked.is_empty() {}
         else if s.popup is .Some { s.dismiss() }
-        else if s.finding is .Some(open) && !open.declined && !open.paths.is_empty() { s.finding = .Some(viz.session.client.Finding { declined: true, ..open.clone() }) }
+        else if s.finding is .Some(open) && !open.declined { s.finding = .Some(viz.session.client.Finding { declined: true, ..open.clone() }) }
         else if s.editor.text().starts_with("/") { s.editor.clear() }
         else if !s.reel.is_following_tail() { let _ = s.latest() }
         else if s.busy() {
-            if armed is .Some(.Stop) { return s.run_command(.Stop, "") }
-            s.armed = .Some(.Stop)
+            if stop_pending { return s.run_command(.Stop, "") }
+            s.stop_pending = true
         }
         return .Draw
     }
     if code == terminal.KEY_PAGE_UP { return s.scroll_up(s.page) }
     if code == terminal.KEY_PAGE_DOWN { return s.scroll_down(s.page) }
-    if code == terminal.KEY_ENTER && (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0 {
-        return s.submit(false)
+    if code == terminal.KEY_ENTER && (mods & terminal.MOD_SHIFT) == 0 {
+        return s.submit((mods & terminal.MOD_ALT) != 0)
     }
     if s.popup is .Some(Popup { menu: .Models, .. })
         && (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT)
@@ -354,24 +342,24 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
         return s.step_effort(code == terminal.KEY_RIGHT)
     }
     if code == terminal.KEY_TAB && ctrl {
-        let back = (mods & terminal.MOD_SHIFT) != 0
-        return if s.model.neighbor(back) is .Some(id) { s.pick(id) } else { .Draw }
+        return s.run_command(.Previous, "")
     }
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN || code == terminal.KEY_TAB {
         let n = s.items().len()
         if n > 0 {
-            s.cursor = (s.cursor + if code == terminal.KEY_UP { n - 1 } else { 1 }) % n
+            let back = code == terminal.KEY_UP || code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0
+            s.cursor = (s.cursor + if back { n - 1 } else { 1 }) % n
             return .Draw
         }
-        if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 { return s.run_command(.Harder, "") }
-        if code == terminal.KEY_TAB { return if s.model.neighbor(false) is .Some(id) { s.pick(id) } else { s.menu(.Threads) } }
+        if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 { return s.run_command(viz.session.client.SHIFT_TAB, "") }
+        if code == terminal.KEY_TAB { return if s.model.previous() is .Some(id) { s.pick(id) } else { s.menu(.Threads) } }
     }
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
         let way: Way = if code == terminal.KEY_UP { .Up } else { .Down }
         let extend = (mods & terminal.MOD_SHIFT) != 0
         if s.move_row(way, extend) || extend || s.popup is .Some { return .Draw }
         // What is waiting is the newest thing said.
-        if way == .Up && s.recalled is .None && s.model.followup is .Some { return s.run_command(.Unsend, "") }
+        if way == .Up && s.recalled is .None && viz.session.client.can_take_back(s.model) { return s.run_command(.TakeBack, "") }
         s.recall(way == .Up)
         return .Draw
     }
@@ -382,7 +370,7 @@ priv fn Screen.press(mut s: Screen, ev: terminal.Event, rx: [u8], now_ns: u64) -
 /// What is in the box isn't what it was, so it is no earlier prompt any more, and the first thing that fits it is another.
 priv fn Screen.edited(mut s: Screen) {
     s.cursor = 0
-    if s.popup is .None && s.asking is .None { s.recalled = .None }
+    if s.popup is .None && !s.answering() { s.recalled = .None }
 }
 
 /// Kitty's code for the first of the Shift, Ctrl, Alt and Super keys themselves.
@@ -403,6 +391,8 @@ const MOST_TEXT: u64 = 1_048_576
 
 fn Screen.paste(mut s: Screen, text: str) {
     if text.len() > MOST_TEXT { s.toast = .Some(.Bad("That is over ${MOST_TEXT >> 20} MiB of text. Put it in a file and attach that")); return }
+    if s.in_panel() { s.panel.narrow(text); return }
+    if s.answering() && !s.typing_answer() { return }
     let _ = s.with_editor() { mut e => paste_editor(mut e, text) }
     s.edited()
 }

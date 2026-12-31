@@ -1,6 +1,6 @@
 /// Snapshots of a thread's files, kept in the repository's own object store.
 ///
-/// A snapshot is a Git tree. `refs/viz/<thread>/<turn>/start` and `end`, and the same under `undo-<turn>`, point straight at trees, so Git never collects
+/// A snapshot is a Git tree. `refs/viz/<thread>/<turn>/start` and `end` point straight at trees, so Git never collects
 /// them, and `git log --all`, clones and pushes never show them. They are written through an index of viz's own: the
 /// owner's index, stash and branches are never touched.
 namespace viz.git
@@ -156,55 +156,20 @@ fn Index.diff(w: Index, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Proc
     w.git(all)?.stdout.clone()
 }
 
-fn Watch.keep(w: Watch, stretch: Stretch, edge: Edge, tree: Tree)
+fn Watch.keep(w: Watch, turn: viz.types.TurnId, edge: Edge, tree: Tree)
     needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError }
 {
-    let _ = w.disk.git(["update-ref", ref_name(w.thread, stretch, edge), tree.id.clone()])?
+    let _ = w.disk.git(["update-ref", ref_name(w.thread, turn, edge), tree.id.clone()])?
 }
 
-fn Watch.kept(w: Watch, stretch: Stretch, edge: Edge) -> Option<Tree> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
-    let id = w.disk.git(["for-each-ref", "--format=%(objectname)", ref_name(w.thread, stretch, edge)])?.stdout
+fn Watch.kept(w: Watch, turn: viz.types.TurnId, edge: Edge) -> Option<Tree> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let id = w.disk.git(["for-each-ref", "--format=%(objectname)", ref_name(w.thread, turn, edge)])?.stdout
     if std.text.trim(id).is_empty() { .None } else { .Some(tree_id(id)?) }
-}
-
-/// Lays out the wanted files in an index of their own.
-fn Index.plan(w: Index, now: Tree, past: Vec<Past>) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
-    let room = w.room()?
-    defer std.r#test.TempDir.close_quiet(move room)
-    let plan = w.inside(room)
-    let _ = plan.git(["read-tree", now.id.clone()])?
-    let wanted: Vec<Past> = []
-    // Everything goes before anything comes, as a directory may have to make way for a file.
-    for p in past {
-        let here = set_of(w.names(p.tree, now)?)
-        plan.each_of([path.clone() for path in p.paths if here.contains(path)], ["rm", "--cached", "--force", "--quiet"])?
-        let there = set_of(w.names(now, p.tree)?)
-        wanted.push(Past { tree: p.tree.clone(), paths: [path.clone() for path in p.paths if there.contains(path)] })
-    }
-    for p in wanted { plan.each_of(p.paths, ["restore", "--staged", "--source=${p.tree.id}"])? }
-    let goal = tree_id(plan.git(["write-tree"])?.stdout)?
-    // A file that comes back where a folder is now would take everything in it along.
-    let asked: Set<str> = Set.new()
-    for p in past { for path in p.paths { let _ = asked.insert(path.clone()) } }
-    for path in w.names(goal, now)? { if !asked.contains(path) { fail Error.Edited { path: path.clone() } } }
-    goal
 }
 
 /// One step for Git, which it refuses to begin if a file it would write has changed since `now`.
 fn Index.go(w: Index, now: Tree, goal: Tree) needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     if goal != now { let _ = w.git(["read-tree", "-m", "-u", now.id.clone(), goal.id.clone()])? }
-}
-
-/// Paths that are in `to`, and not the same in `from`.
-fn Index.names(w: Index, from: Tree, to: Tree) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
-    let raw = w.diff(["--name-only", "--diff-filter=d", "-z", from.id.clone(), to.id.clone(), "--"])?
-    [path.clone() for path in std.text.split(raw, "\0") if !path.is_empty()]
-}
-
-fn set_of(paths: Vec<str>) -> Set<str> {
-    let out: Set<str> = Set.new()
-    for path in paths { let _ = out.insert(path.clone()) }
-    out
 }
 
 /// Runs a command on `paths`, however many there are.
@@ -219,6 +184,14 @@ priv fn Index.each_of(w: Index, paths: Vec<str>, args: Vec<str>) needs { std.sys
     let _ = w.git(all)?
 }
 
+/// Whether the files that `w` follows are around `dir`, as far as their paths tell.
+pub fn Watch.holds(w: Watch, dir: str) -> bool { dir == w.disk.top || dir.starts_with("${w.disk.top}/") }
+
+/// Whether both follow the same checkout.
+pub fn Watch.beside(w: Watch, other: Watch) -> bool { w.disk.top == other.disk.top }
+
+pub fn Watch.place(w: Watch) -> str { w.disk.top.clone() }
+
 fn Watch.forget(w: Watch) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let names = w.disk.git(["for-each-ref", "--format=%(refname)", "refs/viz/${w.thread}/"])?.stdout
     for name in std.text.lines(names) { let _ = w.disk.git(["update-ref", "-d", name.clone()])? }
@@ -232,9 +205,8 @@ fn Watch.forget(w: Watch) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fai
     }
 }
 
-fn ref_name(thread: viz.types.ThreadId, stretch: Stretch, edge: Edge) -> str {
-    let name = match stretch { .Turn(turn) => "$turn", .Undo(turn) => "undo-$turn" }
-    "refs/viz/$thread/$name/${match edge { .Start => "start", .End => "end" }}"
+fn ref_name(thread: viz.types.ThreadId, turn: viz.types.TurnId, edge: Edge) -> str {
+    "refs/viz/$thread/$turn/${match edge { .Start => "start", .End => "end" }}"
 }
 
 fn Index.git(w: Index, args: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {

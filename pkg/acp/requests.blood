@@ -219,3 +219,22 @@ struct Titled { title: str }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 struct Prompt { session_id: SessionId, prompt: Vec<ContentBlock>, @std.Json(omit_empty) idempotency_key: Option<str> = .None }
+
+/// A message for the turn that is running. Without one the agent is to leave it, and not to begin a turn that nobody waits for.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Steer { session_id: SessionId, prompt: Vec<ContentBlock>, @std.Json(rename: "_meta") meta: SteerMeta = SteerMeta {} }
+
+@derive(Copy, std.Json)
+struct SteerMeta { steering: SteerWish = SteerWish {} }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct SteerWish { idle_behavior: SteerIdle = .PromptRequired }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+enum SteerIdle { PromptRequired }
+
+@derive(std.Json)
+struct SteerResult { outcome: str }

@@ -11,7 +11,7 @@ priv fn shelved(thread_num: i64, since: u64, background: bool, timeout: str = "1
     let session = viz.run.Session.open(place, .V2)?
     let link = viz.run.Scripted.new(thread_num.to_u64(), .V2)
     let prompt = if background { "background sleep 60" } else { "hello" }
-    session.run(viz.run.Spec { place: place.clone(), prompt: viz.protocol.Written.plain(prompt), first: true })
+    session.run(viz.run.Spec { place: place.clone(), prompt: viz.prompt.Written.plain(prompt), first: true })
     for _ in 0..200 {
         if session.is_ready() { session.prompt([.Text { text: prompt.clone() }]) }
         link.exchange(mut session)
@@ -57,7 +57,7 @@ test "shelf spares sessions with background work from idle reaping and eviction 
     assert full.kept.any({ one => one.place.thread == .Some(viz.types.ThreadId.new(100)) })
 }
 
-test "shelf listen skips active turns, holds aside during chores or other harnesses, and trims excess idle once work ends" {
+test "shelf listen skips active turns, holds aside during those of other harnesses, and trims excess idle once work ends" {
     let shelf = Shelf<viz.run.Scripted> { kept: [] }
     shelf.put(shelved(1, 100, true, "1s")?)
     let h = viz.types.HarnessName.new("mock")
@@ -65,100 +65,83 @@ test "shelf listen skips active turns, holds aside during chores or other harnes
     let t1 = viz.types.ThreadId.new(1)
 
     // Same-harness turn in flight -> skipped completely.
-    let heard = shelf.listen([(t1, h.clone())], [], 200, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
+    let heard = shelf.listen([(t1, h.clone())], 200, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
     assert heard.sessions.is_empty() && shelf.take_gone().is_empty()
 
-    // Stopping work on shelf via stop_work finishes it; during a chore, aside stays buffered until the chore ends.
+    // Once its work is stopped, listening takes the aside, and its idle clock starts afresh at t = 0.5s.
     assert shelf.stop_work(viz.workspace.StopOrder { thread: t1, harness: h.clone(), kind: .Terminal, id: "left-1" }, 300) { mut link, mut session =>
         for _ in 0..50 { link.exchange(mut session) }
     }
-    let during_chore = shelf.listen([], [t1], 400_000_000, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
-    assert during_chore.sessions.len() == 1 && during_chore.sessions[0].steps.is_empty() && during_chore.sessions[0].work == .Some([])
-    // Its aside is held while the chore runs, so it still counts as at work; once the chore ends, listening takes the aside
-    // and its idle clock starts afresh at t = 0.5s.
-    shelf.expired(1_400_000_000); assert shelf.take_gone().is_empty()
-    let after_chore = shelf.listen([], [], 500_000_000, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
-    assert after_chore.sessions.len() == 1 && !after_chore.sessions[0].steps.is_empty()
+    let after = shelf.listen([], 500_000_000, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
+    assert after.sessions.len() == 1 && !after.sessions[0].steps.is_empty()
     shelf.expired(1_100_000_000); assert shelf.take_gone().is_empty()
     shelf.expired(1_500_000_001); assert shelf.take_gone().len() == 1
 
     // Different-harness turn also holds aside.
     shelf.put(shelved(2, 100, true, "1s")?)
-    let other_turn = shelf.listen([(viz.types.ThreadId.new(2), other)], [], 200, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
+    let other_turn = shelf.listen([(viz.types.ThreadId.new(2), other)], 200, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
     assert other_turn.sessions.len() == 1 && other_turn.sessions[0].steps.is_empty()
 }
 
-test "two idle harnesses keep their permission requests while another thread works in the same checkout" {
+test "two idle harnesses ask for permission one after the other" {
     let env = std.sys.EnvMap.from([])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Random.Live, sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
         viz.store.migrate()?
         std.sys.Fs.make_dir_all("/repo/.git")?
-        std.sys.Fs.make_dir_all("/repo/sub")?
         std.sys.write_text("/cfg.toml", "detect_harnesses = false\n[harnesses.mock]\ncommand = [\"mock\"]\n[harnesses.spare]\ncommand = [\"mock\"]\n")?
-        let w = viz.workspace.Workspace.new(viz.config.load("/cfg.toml", "/")?, time.TimeZone.utc(), [])
+        let w = viz.workspace.Workspace.new(viz.config.load("/cfg.toml", "/")?, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
         let at = viz.types.Moment { ms: 1 }
-        let key = viz.types.StartKey.new("k")
-        let thread = viz.store.create_thread(viz.store.NewThread { title: "idle", repo: "/repo", cwd: "/repo", harness: viz.types.HarnessName.new("mock") }, at)?
-        let other = viz.store.create_thread(viz.store.NewThread { title: "busy", repo: "/repo", cwd: "/repo/sub", harness: viz.types.HarnessName.new("mock") }, at)?
-        let watch = viz.git.Git.follow("/repo/sub", other)? ?? fail std.NotFound {}
-        let seen = viz.git.Git.checkout(watch)?.seen
-        let .Act(chore) = w.begin(.To { thread: other, ask: .Push { seen } }, key, at)? else { fail std.NotFound {} }
+        let thread = viz.store.create_thread(viz.store.NewThread { title: "idle", cwd: "/repo", harness: viz.types.HarnessName.new("mock") }, at)?
 
         let shelf = Shelf<viz.run.Scripted> { kept: [] }
         for name in ["mock", "spare"] {
-            let kept = shelved(viz.types.Id.number(thread), 0, false)?
+            let kept = shelved(thread.number, 0, false)?
             kept.place.harness = viz.types.HarnessName.new(name)
             let ask = "{\"jsonrpc\":\"2.0\",\"id\":\"$name\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"scripted\",\"title\":\"$name\",\"options\":[]}}\n"
             kept.session.receive(std.bytes.of_str(ask))
             shelf.put(move kept)
             assert shelf.take_gone().is_empty()
         }
-        let busy = shelf.listen([], w.blocked_threads(), 1, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
-        assert busy.sessions.len() == 2 && busy.sessions.all({ one => one.steps.is_empty() })
-        w.hear_idle(busy, at)?
-        assert w.take_starts().is_empty()
-        let _ = w.acted(chore, .Ok(.Done))?
 
         for name in ["mock", "spare"] {
-            let heard = shelf.listen(w.live_turns(), w.blocked_threads(), 2, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
+            let heard = shelf.listen(w.live_turns(), 2, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
             w.hear_idle(heard, at)?
             let starts = w.take_starts()
             assert starts.len() == 1 && starts[0].spec is .None && starts[0].harness == viz.types.HarnessName.new(name)
-            let .Answered(.Shown { questions, .. }) = w.begin(.To { thread, ask: .Show {} }, key, at)? else { fail std.NotFound {} }
+            let .Answered(.Shown { questions, .. }) = w.begin(.To { thread, ask: .Show {} }, at)? else { fail std.NotFound {} }
             assert questions.len() == 1 && questions[0].text == name
             let kept = shelf.claim(thread, viz.types.HarnessName.new(name)) ?? fail std.NotFound {}
             w.ended(starts[0].turn, .Cancelled, at)?
             shelf.back(kept.place)
             shelf.put(move kept)
         }
-        let done = shelf.listen([], [], 4, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
+        let done = shelf.listen([], 4, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
         assert done.sessions.all({ one => one.steps.is_empty() })
     }
 }
 
 test "a stop during a settings visit reports failure and can be retried on return" {
     let env = std.sys.EnvMap.from([])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Random.Live, sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
         viz.store.migrate()?
         std.sys.write_text("/cfg.toml", "detect_harnesses = false\n[harnesses.mock]\ncommand = [\"mock\"]\n")?
-        let w = viz.workspace.Workspace.new(viz.config.load("/cfg.toml", "/")?, time.TimeZone.utc(), [])
+        let w = viz.workspace.Workspace.new(viz.config.load("/cfg.toml", "/")?, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
         let at = viz.types.Moment { ms: 1 }
-        let key = viz.types.StartKey.new("k")
-        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/repo", cwd: "/repo", harness: viz.types.HarnessName.new("mock") }, at)?
-        let shelf = Shelf<viz.run.Scripted> { kept: [shelved(viz.types.Id.number(thread), 0, true)?] }
-        let heard = shelf.listen([], [], 1, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
+        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", cwd: "/repo", harness: viz.types.HarnessName.new("mock") }, at)?
+        let shelf = Shelf<viz.run.Scripted> { kept: [shelved(thread.number, 0, true)?] }
+        let heard = shelf.listen([], 1, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
         w.hear_idle(heard, at)?
         let place = shelf.kept[0].place.clone()
         place.origin = .Inspect { session: shelf.kept[0].session.id() }
         let kept = shelf.take(place) ?? fail std.NotFound {}
         shelf.lend(place)
         let stop = viz.protocol.Request.To { thread, ask: .StopWork { kind: .Terminal, id: "left-1" } }
-        assert w.begin(stop, key, at)? is .Answered(.Done)
+        assert w.begin(stop, at)? is .Answered(.Done)
         let busy = deliver_stops(mut w) { order => shelf.stop_work(order, 2, { mut link, mut session => link.exchange(mut session) }) }
         assert busy is .Some(.Refused { .. })
         shelf.back(place)
         shelf.put(move kept)
-        assert w.begin(stop, key, at)? is .Answered(.Done)
+        assert w.begin(stop, at)? is .Answered(.Done)
         let retried = deliver_stops(mut w) { order => shelf.stop_work(order, 3, { mut link, mut session =>
             for _ in 0..50 { link.exchange(mut session) }
         }) }
@@ -168,44 +151,37 @@ test "a stop during a settings visit reports failure and can be retried on retur
 
 test "held words open their own turn before a queued prompt, and settings on an unprompted harness never spawn a second process" {
     let env = std.sys.EnvMap.from([])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Random.Live, sql.sqlite.Memory, std.sys.Clock.Fixed, std.Log.Null, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
         viz.store.migrate()?
         std.sys.Fs.make_dir_all("/repo/.git")?
         std.sys.write_text("/cfg.toml", "detect_harnesses = false\n[harnesses.mock]\ncommand = [\"mock\"]\n[harnesses.spare]\ncommand = [\"mock\"]\n")?
-        let w = viz.workspace.Workspace.new(viz.config.load("/cfg.toml", "/")?, time.TimeZone.utc(), [])
+        let w = viz.workspace.Workspace.new(viz.config.load("/cfg.toml", "/")?, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
         let at = viz.types.Moment { ms: 1 }
-        let key = viz.types.StartKey.new("k")
-        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/repo", cwd: "/repo", harness: viz.types.HarnessName.new("mock") }, at)?
-        let watch = viz.git.Git.follow("/repo", thread)? ?? fail std.NotFound {}
-        let seen = viz.git.Git.checkout(watch)?.seen
-        let .Act(chore) = w.begin(.To { thread, ask: .Push { seen } }, key, at)? else { fail std.NotFound {} }
+        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", cwd: "/repo", harness: viz.types.HarnessName.new("mock") }, at)?
 
         let shelf = Shelf<viz.run.Scripted> { kept: [] }
-        let kept = shelved(viz.types.Id.number(thread), 0, false)?
+        let kept = shelved(thread.number, 0, false)?
         kept.session.receive(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"scripted\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"bg\",\"content\":{\"type\":\"text\",\"text\":\"held news\"}}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"scripted\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}\n"))
         shelf.put(move kept)
 
-        // While the chore runs, a timer prompt queues; after the chore ends, held words take the thread first.
-        w.deliver(thread, "queued timer", .None, at)?
-        let _ = w.acted(chore, .Ok(.Done))?
-        assert w.take_starts().is_empty()
-        let heard = shelf.listen(w.live_turns(), w.blocked_threads(), 2, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
+        // What it said by itself takes the thread, and a timer waits for that.
+        let heard = shelf.listen(w.live_turns(), 2, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
         w.hear_idle(heard, at)?
-        w.go_on_all(at)?
+        w.deliver(thread, "queued timer", .None, at)?
         let starts = w.take_starts()
         assert starts.len() == 1 && starts[0].spec is .None && starts[0].harness == viz.types.HarnessName.new("mock")
 
         // Switch the thread's default harness to `spare` while `mock`'s unprompted turn is live:
         // asking for `mock`'s settings must answer directly without a Visit that would open a second process.
-        assert w.begin(.To { thread, ask: .Set { harness: .Some(viz.types.HarnessName.new("spare")), picks: [] } }, key, at)? is .Answered(.Done)
-        assert w.begin(.To { thread, ask: .Settings { harness: .Some(viz.types.HarnessName.new("mock")) } }, key, at)? is .Answered(.Settings { .. })
+        assert w.begin(.To { thread, ask: .Set { harness: .Some(viz.types.HarnessName.new("spare")), picks: [] } }, at)? is .Answered(.Done)
+        assert w.begin(.To { thread, ask: .Settings { harness: .Some(viz.types.HarnessName.new("mock")) } }, at)? is .Answered(.Settings { .. })
 
         // Once the unprompted turn ends, `go_on_all` starts the queued prompt as its own separate turn.
         let claimed = shelf.claim(thread, viz.types.HarnessName.new("mock")) ?? fail std.NotFound {}
         w.ended(starts[0].turn, .Completed, at)?
         shelf.back(claimed.place)
         shelf.put(move claimed)
-        let after = shelf.listen(w.live_turns(), w.blocked_threads(), 3, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
+        let after = shelf.listen(w.live_turns(), 3, .None) { move _cwd, mut link, mut session => link.exchange(mut session) }
         w.hear_idle(after, at)?
         w.go_on_all(at)?
         let next = w.take_starts()

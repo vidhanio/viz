@@ -46,8 +46,11 @@ pub fn cost_amount(amount: f64) -> str {
 /// What something cost: `0.42 USD`.
 pub fn cost_text(cost: acp.Cost) -> str { "${cost_amount(cost.amount)} ${cost.currency}" }
 
-/// The totals reported across a tree, keeping currencies separate.
-pub fn tree_cost(costs: viz.protocol.Costs) -> str { std.text.join([cost_text(cost) for cost in costs.tree], " + ") }
+/// What a thread cost with all that was asked for in it, keeping currencies separate. Nothing if that is no more than its own.
+pub fn tree_cost(costs: viz.protocol.Costs) -> Option<str> {
+    if costs.tree.is_empty() || costs.tree.len() == 1 && costs.own == .Some(costs.tree[0].clone()) { return .None }
+    .Some(std.text.join([cost_text(cost) for cost in costs.tree], " + "))
+}
 
 /// How long something took, for people: `4s`, `1m 15s`, `1h 2m`.
 pub fn elapsed_text(ms: i64) -> str {

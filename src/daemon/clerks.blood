@@ -12,8 +12,6 @@ enum Answer {
     Reply(viz.protocol.Reply)
     Kept(viz.blobs.BlobMeta)
     Fetched(Option<viz.blobs.Blob>)
-    /// It was about a thread on another machine, which may have done it.
-    Lost
     Failed { why: str }
 }
 
@@ -45,54 +43,30 @@ fn have_done(jobs: std.sync.Channel<Job>, move wish: Wish) -> Option<Answer> {
 
 /// Answers clients, one after another, until the daemon closes. One clerk may wait for a harness or another machine while the
 /// others go on.
-fn answer_clients(jobs: std.sync.Channel<Job>, owing: std.sync.Channel<()>) needs { Desk, Links, Pool, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, std.Log } {
+fn answer_clients(jobs: std.sync.Channel<Job>) needs { Desk, Links, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Fs } {
     loop {
         let taken = try jobs.recv()
         let .Ok(job) = move taken else { return }
         let Job { wish, answer } = move job
-        let outcome = fulfil(wish, owing)
+        let outcome = fulfil(wish)
         if outcome is .Failed { why } { viz.journal.write(.Error, .Daemon, "a request failed", [log.OwnedField.str("why", why)]) }
         let _ = answer.send(move outcome)
         std.sync.Sink.release(move answer)
     }
 }
 
-priv fn fulfil(wish: Wish, owing: std.sync.Channel<()>) -> Answer needs { Desk, Links, Pool, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, std.Log } {
+priv fn fulfil(wish: Wish) -> Answer needs { Desk, Links, Pool, viz.blobs.Blobs, viz.git.Git, std.Log, std.sys.Fs } {
     try {
         match wish {
-            .Ask(request) => .Reply(attend(request, owing)?)
-            .Keep(blob) => {
-                let meta = blob.meta()
-                viz.blobs.Blobs.put(meta.digest, blob.bytes)?
-                Desk.keep(meta)?
-                .Kept(meta)
+            .Ask(request) => .Reply(attend(request)?)
+            .Keep(blob) => .Kept(keep(blob)?)
+            .Fetch { digest, local_only } => {
+                let here = kept(digest)?
+                .Fetched(if here is .None && !local_only { fetch(digest, Desk.connected_machines())? } else { here })
             }
-            .Fetch { digest, local_only } => .Fetched(match Desk.kept(digest)? {
-                .Some(meta) => viz.blobs.Blobs.get(digest)?.map({ move bytes => viz.blobs.Blob { bytes, mime: meta.mime.clone(), name: meta.name.clone() } })
-                .None => if local_only { .None } else { fetch_remote_blob(digest)? }
-            })
         }
     } catch {
         std.sys.IoError { kind, path } => .Failed { why: "$path: ${kind.message()}" }
-        viz.away.Silence.Lost | viz.away.Silence.Unheard { .. } => .Lost
         e => .Failed { why: "$e" }
     }
-}
-
-/// Fetches a content-addressed blob from a connected remote machine, verifies its SHA-256 digest,
-/// and caches it locally so subsequent client requests stay local and fast.
-priv fn fetch_remote_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob>
-    needs { Desk, Links, viz.blobs.Blobs } fails { sql.Error, std.sys.IoError }
-{
-    for machine in Desk.connected_machines() {
-        let fetched = (try Links.get_blob(machine, digest)).ok() ?? continue
-        let .Some(blob) = fetched else { continue }
-        if blob.bytes.len() > viz.blobs.MAX_BYTES { continue }
-        let meta = blob.meta()
-        if meta.digest != digest { continue }
-        viz.blobs.Blobs.put(meta.digest, blob.bytes)?
-        Desk.keep(meta)?
-        return .Some(viz.blobs.Blob { bytes: blob.bytes, mime: meta.mime, name: meta.name })
-    }
-    .None
 }

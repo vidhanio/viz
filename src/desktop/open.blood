@@ -3,12 +3,6 @@
 /// screenshot capture, and deterministic headless story tests.
 namespace viz.desktop
 
-/// Default and minimum window sizes in points.
-priv const DEFAULT_W: f32 = 1440.0
-priv const DEFAULT_H: f32 = 920.0
-priv const MIN_W: f32 = 760.0
-priv const MIN_H: f32 = 560.0
-
 /// The app as it starts, with the threads, usage and timers that the daemon has, so that the first paint is populated.
 fn boot(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .None, initial_thread: Option<viz.types.ThreadId> = .None) -> App
     needs { viz.client.Daemon, std.sys.Clock }
@@ -18,15 +12,16 @@ fn boot(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .None, i
     app.now = now_moment()
     app.seed_catalogue(viz.client.Daemon.ask(.Catalogue {})?)
     let sink = ui.Cmds.new<Msg>()
-    update(mut app, .Answered { request: .Threads, after: .Nothing, reply: try viz.client.Daemon.ask(.Threads) }, mut sink)
+    for request in [viz.protocol.Request.Open { dir: dir.clone() }, .Threads {}] {
+        update(mut app, .Answered { request: request.clone(), after: .Nothing, reply: try viz.client.Daemon.ask(request) }, mut sink)
+    }
     if initial_thread is .Some(tid) {
         update(mut app, .SelectThread(tid), mut sink)
     }
-    for request in [viz.protocol.Request.Usage, .Timers] {
+    for request in [viz.protocol.Request.Usage, .Timers {}] {
         let reply = try viz.client.Daemon.ask(request)
         if reply is .Ok(_) { update(mut app, .Answered { request: request.clone(), after: .Nothing, reply }, mut sink) }
     }
-    app.enqueue(.Bots)
     app
 }
 
@@ -37,30 +32,30 @@ pub fn open(
     theme_note: Option<str> = .None,
     initial_thread: Option<viz.types.ThreadId> = .None,
 ) -> u8
-    needs { viz.client.Daemon, ui.WindowHost, BrandAssets, IconAssets, pty.PtySys, std.sys.Env, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
+    needs { viz.client.Daemon, viz.host.Host, ui.WindowHost, HarnessIconAssets, IconAssets, pty.PtySys, std.sys.Env, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
     fails { viz.client.Error }
 {
     let app = boot(dir, palette, theme_note, initial_thread)?
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
-    if !open_window(mut app, mut runner, .Full) { return 2u8 }
+    if !open_window(mut app, mut runner) { return 2u8 }
     let exit_code = run_live_loop(mut app, mut runner)
-    release_textures(mut app, mut runner)
+    let _ = runner.with_window(ui.app.MAIN) { mut win => release_textures(mut app, mut win) }
     exit_code
 }
 
 /// Opens the window of `app` with the keyboard in the prompt. False if the host has no window to give.
-fn open_window(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>, motion: ui.MotionPref) -> bool needs { ui.WindowHost } {
+fn open_window(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
     runner.set_quit_policy(.LastWindowClosed)
     // Nothing is waited for until the window is there.
     runner.wake_now()
-    let going = runner.next(mut app, { s, sh => declare_window(s, motion, mut sh) }, draw_window, update)
+    let going = runner.next(mut app, { s, sh => declare_window(s, mut sh) }, draw_window, update)
     going && runner.open_error_count() == 0 && runner.send(mut app, ui.app.MAIN, .FocusComposer, update)
 }
 
 /// Lets a person use the window until it closes, with whatever `app` already shows. Returns the exit code.
 fn run_live_loop(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> u8
-    needs { viz.client.Daemon, ui.WindowHost, BrandAssets, IconAssets, pty.PtySys, std.sys.Env, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
+    needs { viz.client.Daemon, viz.host.Host, ui.WindowHost, HarnessIconAssets, IconAssets, pty.PtySys, std.sys.Env, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
 {
     let inbox = std.sync.Channel.new<Msg>(256)
     defer std.sync.Channel.release(move inbox)
@@ -102,13 +97,15 @@ fn run_live_loop(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> u
                 }
             }
             if app.inspector is .Terminal {
-                app.sync_terminal_size(app.inspector_width(), std.num.max(80.0f32, app.viewport.h - 100.0))
+                if app.terminal.room is .Some(room) { app.sync_terminal_size(room.w, room.h) }
             }
             term_sess = step_terminal_session(move term_sess, mut app, mut runner)
             if app.terminal.pane.has_pending_media_sync() {
                 let _ = runner.with_window(ui.app.MAIN) { mut win => app.terminal.pane.sync_gpu_media(mut win) }
             }
             let _ = sync_frame(mut app, mut runner)
+            // Only a paste that was seen can be confirmed.
+            app.terminal.pane.mark_presented()
         }
         close_terminal_session(move term_sess)
         if runner.open_error_count() > 0u64 { exit_code = 2u8 }
@@ -125,45 +122,43 @@ fn run_live_loop(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> u
     exit_code
 }
 
-/// Gives back what the window's GPU holds, before the window closes.
-fn release_textures(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, BrandAssets, IconAssets } {
+/// Gives back what the GPU of `win` holds, before it closes.
+fn release_textures(mut app: App, mut win: ui.Window) needs { ui.WindowHost, HarnessIconAssets, IconAssets } {
     app.images.retire_all()
     app.marks.retire_all()
-    let _ = sync_images(mut app, mut runner)
-    let _ = runner.with_window(ui.app.MAIN) { mut win =>
-        app.theme.icons.release(mut win)
-        app.terminal.pane.release_gpu_media(mut win)
-    }
+    let _ = sync_images(mut app, mut win)
+    app.theme.icons.release(mut win)
+    app.terminal.pane.release_gpu_media(mut win)
 }
 
 priv fn is_slow_errand(e: Errand) -> bool {
     match e {
-        .Ask { request: .To { ask, .. }, .. } => viz.session.client.is_deed(ask) || ask is .Checkout { .. } | .Look { .. }
+        .Ask { request: .To { ask, .. }, .. } => viz.session.client.takes_time(ask) || ask is .Checkout | .Look { .. }
         _ => false
     }
 }
 
 /// The window alone, without anything that goes off by itself.
-fn declare_window(s: App, motion: ui.MotionPref, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+fn declare_window(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(DEFAULT_W, DEFAULT_H)
-            min: .Some(ui.app.Size.new(MIN_W, MIN_H))
+            initial_size: ui.Size.new(DEFAULT_W, DEFAULT_H)
+            min: .Some(ui.Size.new(MIN_W, MIN_H))
         }
         theme: s.theme.window_theme()
-        motion
+        motion: .Full
     }
     sh.window_with(ui.app.MAIN, s.window_title(), spec)
     sh.on_change(|info| Msg.WindowChanged(info))
 }
 
 priv fn declare_shell(s: App, woken_fd: i32, term_fd: Option<i32>, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    declare_window(s, .Full, mut sh)
+    declare_window(s, mut sh)
     sh.fd(woken_fd, .Noop)
     if term_fd is .Some(fd) { sh.fd(fd, .Noop) }
-    if s.model.running_since() is .Some || s.inspector is .Session && s.model.background is .Some {
+    if s.model.running_since() is .Some || s.shows_details() && s.model.background is .Some {
         sh.every("elapsed", std.time.millis(1000), .Tick)
-    } else if s.sidebar_open && !s.model.quotas.is_empty() || s.inspector is .Session && !s.model.timers.is_empty() {
+    } else if s.shows_details() && !(s.model.quotas.is_empty() && s.model.timers.is_empty()) {
         sh.every("countdown", std.time.millis(60_000), .Tick)
     }
     if !s.toasts.is_empty() { sh.every("toasts", std.time.millis(TOAST_BEAT_MS.to_i64()), .ToastBeat) }
@@ -226,29 +221,30 @@ fn sync_pointer(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs
     let .Some(slot) = runner.take_slot(ix) else { return }
     let cursor = pointer_cursor(slot.session.scene)
     let _ = slot.sh.set_cursor(cursor)
-    app.see_anchors(slot.session.scene)
     runner.restore_slot(ix, move slot)
 }
 
-/// Remembers where `scene` has what popovers hang from.
-fn App.see_anchors(mut s: App, scene: ui.Scene<Msg>) {
-    s.anchors.clear()
-    for id in anchor_ids() {
-        if scene.rect_of(id) is .Some(rect) { s.anchors.push((id, rect)) }
-    }
-}
-
-/// Brings the window and `app` in line after a frame: the pointer, where things are, the clipboard, the textures and the end
-/// of the conversation. True if there is something new to draw.
-fn sync_frame(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, BrandAssets, IconAssets } {
+/// Brings the window and `app` in line after a frame: the pointer, the clipboard, the textures and
+/// whatever depends on where things ended up. True if there is something new to draw.
+fn sync_frame(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, HarnessIconAssets, IconAssets } {
     sync_pointer(mut app, mut runner)
     sync_clipboard(mut app, mut runner)
-    let uploaded = sync_images(mut app, mut runner)
-    let moved = sync_tail(mut app, mut runner)
+    let uploaded = false
+    let _ = runner.with_window(ui.app.MAIN) { mut win => uploaded = sync_images(mut app, mut win) }
+    let moved = sync_scene(mut app, mut runner)
     if uploaded {
         let _ = runner.send(mut app, ui.app.MAIN, .ImagesUploaded, update)
     }
     uploaded || moved
+}
+
+priv fn sync_scene(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+    let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return false }
+    let .Some(slot) = runner.take_slot(ix) else { return false }
+    let moved = after_frame(mut app, mut slot.session.scene)
+    runner.restore_slot(ix, move slot)
+    if moved { runner.invalidate(ui.app.MAIN) }
+    moved
 }
 
 priv fn sync_clipboard(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
@@ -262,9 +258,9 @@ priv fn sync_clipboard(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>
         let _ = runner.with_window(ui.app.MAIN) { mut win =>
             pasted = win.clipboard_read()
         }
-        if pasted is .Some(text) {
-            let _ = runner.send(mut app, ui.app.MAIN, .PasteText(text), update)
-        }
+        // Without words there may be a picture.
+        if pasted is .Some(text) && !text.is_empty() { let _ = runner.send(mut app, ui.app.MAIN, .PasteText(text), update) }
+        else { app.errands.push(.ReadPicture) }
     }
     if std.mem.replace(mut app.terminal.want_paste, false) {
         let pasted: Option<str> = .None
@@ -279,12 +275,11 @@ priv fn sync_clipboard(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>
 
 /// Draws the icons and harness marks the window wants, uploads decoded bitmaps to its GPU and releases evicted textures.
 /// Returns true if any new textures were uploaded or failed, indicating a redraw is needed.
-fn sync_images(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, BrandAssets, IconAssets } {
-    let icons = false
-    let _ = runner.with_window(ui.app.MAIN) { mut win => icons = app.theme.sync_icons(app.scale, mut win) }
+fn sync_images(mut app: App, mut win: ui.Window) -> bool needs { ui.WindowHost, HarnessIconAssets, IconAssets } {
+    let icons = app.theme.sync_icons(app.scale, mut win)
     let wanted = wanted_marks(app)
     for key in app.marks.sync_wanted(wanted) {
-        if render_brand(key.brand, key.px, key.dark) is .Some(img) {
+        if render_icon(key.icon, key.px, key.dark) is .Some(img) {
             app.marks.pending.push((key, img))
         } else {
             app.marks.mark_broken(key)
@@ -299,33 +294,23 @@ fn sync_images(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> boo
     let failed: Vec<viz.blobs.Digest> = []
     let marks_uploaded: Vec<MarkTexture> = []
     let marks_failed: Vec<MarkKey> = []
-    let ran = runner.with_window(ui.app.MAIN) { mut win =>
-        for id in retire { win.release_image(id) }
-        for id in mark_retire { win.release_image(id) }
-        for (digest, img) in pending {
-            let id = win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
-            if !id.is_none() {
-                uploaded.push(CachedImage { digest: digest.clone(), id, w: img.w, h: img.h })
-            } else {
-                failed.push(digest.clone())
-            }
-        }
-        for (key, img) in mark_pending {
-            let id = win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
-            if !id.is_none() {
-                marks_uploaded.push(MarkTexture { key, id, px: img.w })
-            } else {
-                marks_failed.push(key)
-            }
+    for id in retire { win.release_image(id) }
+    for id in mark_retire { win.release_image(id) }
+    for (digest, img) in pending {
+        let id = win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+        if !id.is_none() {
+            uploaded.push(CachedImage { digest: digest.clone(), id, w: img.w, h: img.h })
+        } else {
+            failed.push(digest.clone())
         }
     }
-    if !ran {
-        // Window is not open yet; re-queue so the next loop tick uploads them.
-        app.images.retire.append_move(move retire)
-        app.images.pending.append_move(move pending)
-        app.marks.retire.append_move(move mark_retire)
-        app.marks.pending.append_move(move mark_pending)
-        return icons
+    for (key, img) in mark_pending {
+        let id = win.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+        if !id.is_none() {
+            marks_uploaded.push(MarkTexture { key, id, px: img.w })
+        } else {
+            marks_failed.push(key)
+        }
     }
     let changed = icons || !uploaded.is_empty() || !failed.is_empty() || !marks_uploaded.is_empty() || !marks_failed.is_empty()
     app.images.ready.append_move(move uploaded)
@@ -349,14 +334,22 @@ priv fn run_stream(inbox: std.sync.Channel<Msg>, waker_fd: i32) needs { viz.clie
 }
 
 /// Does what `errand` asks of the daemon, however long that takes. The answer is a message for `update`.
-fn run_errand(errand: Errand) -> Msg needs { viz.client.Daemon } {
+fn run_errand(errand: Errand) -> Msg needs { viz.client.Daemon, viz.host.Host } {
     match errand {
+        .ReadPicture => .PastePicture(read_picture())
+        .OpenLink(url) => if viz.host.Host.open(url) { .Noop } else { .CopyText(url.clone()) }
         .Ask { request, after, seq } => .Answered { request: request.clone(), after, seq, reply: try viz.client.Daemon.ask(request) }
         .FetchImage { digest } => .ImageDecoded { digest: digest.clone(), outcome: fetch_and_decode_image(digest) }
     }
 }
 
-priv fn run_errands(errands: std.sync.Channel<Errand>, inbox: std.sync.Channel<Msg>, waker_fd: i32) needs { viz.client.Daemon, std.os.Libc } {
+/// Has the daemon keep the picture on the clipboard.
+priv fn read_picture() -> Option<viz.prompt.Target> needs { viz.client.Daemon, viz.host.Host } {
+    let meta: viz.blobs.BlobMeta = (try viz.client.Daemon.put_blob(viz.host.Host.picture()?)).ok()?
+    .Some(.Blob { digest: meta.digest, mime: meta.mime, name: meta.name })
+}
+
+priv fn run_errands(errands: std.sync.Channel<Errand>, inbox: std.sync.Channel<Msg>, waker_fd: i32) needs { viz.client.Daemon, viz.host.Host, std.os.Libc } {
     loop {
         let .Ok(errand) = try errands.recv() else { return }
         if !publish(inbox, waker_fd, run_errand(errand)) { return }

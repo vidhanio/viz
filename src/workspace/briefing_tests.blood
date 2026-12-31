@@ -1,12 +1,10 @@
 namespace viz.workspace
 
-test "the ACP brief distinguishes a bot's replies and asynchronous children from ordinary agent turns" {
-    let thread = viz.types.ThreadId.new(4)
-    let agent = about_viz(thread, [])
-    assert agent.contains("viz thread 4") && agent.contains("waits for its answer") && !agent.contains("--on")
-    let bot = about_viz(thread, [viz.types.MachineName.new("laptop")], .Some(viz.types.BotName.new("ava")))
-    assert bot.contains("ava") && bot.contains("Read AGENTS.md") && bot.contains("viz say") && bot.contains("viz discord reply")
-    assert bot.contains("coding work to subagents") && !agent.contains("coding work to subagents")
-    assert bot.contains("viz search") && bot.contains("viz show 4")
-    assert bot.contains("wake you") && !bot.contains("waits for its answer") && bot.contains("--on MACHINE") && bot.contains("laptop")
+test "every agent hears how to work with others in a few lines, and one that stays also that it does no work itself" {
+    let agent = about_viz(viz.types.ThreadId.new(4), [])
+    assert agent.contains("thread 4") && agent.contains("viz run") && agent.contains("viz send") && !agent.contains("--on")
+    let bot = about_viz(viz.types.ThreadId.new(4), [viz.types.MachineName.new("laptop")], .Some("ava, a bot"))
+    assert bot.starts_with(agent[..200]) && bot.contains("You are ava, a bot") && bot.contains("--on laptop") && bot.contains("--detach") && bot.contains("search")
+    // Agents know the rest. Whatever is added here is paid for in every thread.
+    assert agent.len() < 700 && bot.len() < 1500
 }

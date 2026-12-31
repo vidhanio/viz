@@ -4,24 +4,24 @@ test "a parent starts children in their own worktrees and waits for each" (seed:
     provide { viz.daemon.Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
-            let root = sh("new lead")?
-            let parent = viz.types.ThreadId.new(std.num.parse_i64(root)?)
-            let one = sh("new --branch one first", .Some(parent))?
-            let two = sh("new --branch two second", .Some(parent))?
-            let three = sh("new third", .Some(parent))?
+            let root = sh("thread new lead")?
+            let parent = tid(root)?
+            let one = sh("thread new --branch one first", .Some(parent))?
+            let two = sh("thread new --branch two second", .Some(parent))?
+            let three = sh("thread new third", .Some(parent))?
             assert sh("send $one 'run echo hi > made'")? == ""
             assert sh("send $two crash")? == ""
             assert sh("send $three ask")? == ""
             let all = sh("wait $one $two $three")?
-            assert all.contains("=== thread $one: first ===") && all.contains("made  +1 −0")
-            assert all.contains("=== thread $two: second ===") && all.contains("the harness exited before finishing")
-            assert all.contains("=== thread $three: third ===") && all.contains("? 1: ")
+            assert all.contains("# Thread $one · first") && all.contains("made  +1 −0")
+            assert all.contains("# Thread $two · second") && all.contains("the harness exited before finishing")
+            assert all.contains("# Thread $three · third") && all.contains("? 1: ")
             assert sh("wait $one")?.contains("- Run a command (completed, made  +1 −0)")
             assert sh("wait $two")?.contains("**Failed:** the harness exited before finishing")
             assert sh("wait $three")?.contains("? 1: ")
             let _ = sh("send $one wait-cancel")?
             let ready = sh("wait $one $three --any --brief")?
-            assert ready.starts_with("=== thread $three: third ===") && ready.contains("? 1: ") && !ready.contains("thread $one:")
+            assert ready.starts_with("# Thread $three · third") && ready.contains("? 1: ") && !ready.contains("Thread $one ·")
             let _ = sh("stop $one")?
             assert sh("answer $three 1 teal")? == "viz: a form's answer is a JSON object"
             assert sh("answer $three 1 '{\"color\":\"teal\"}'")? == ""
@@ -31,30 +31,31 @@ test "a parent starts children in their own worktrees and waits for each" (seed:
     }
 }
 
-test "a bot keeps a home and a schedule, and is reminded on time" (seed: u64) {
+test "a bot is told what it is, and wakes itself" (seed: u64) {
     provide { viz.daemon.Memory } {
         let config = settings(seed)?
         provide { InMemory(config, 1) } {
-            let _ = sh("bot new keeper --harness mock --schedule 'tidy=0 3 * * *=tidy up'")?
-            let keeper = bot("keeper")?
-            assert std.sys.Fs.read_text("/state/bots/keeper/AGENTS.md")?.contains("viz remind")
-            let _ = sh("send $keeper brief")?
+            let keeper = sh("bot new keeper")?
+            let _ = sh("send keeper brief")?
+            let _ = sh("send repo brief")?
             settle()
-            let told = sh("show $keeper")?
-            assert told.contains("Read AGENTS.md") && told.contains("viz discord reply") && told.contains("wake you")
-            assert told.contains("viz search") && told.contains("viz show $keeper")
-            assert sh("timers")?.contains("\t$keeper\t") && sh("timers")?.contains(" 03:00")
-            let me: Option<viz.types.ThreadId> = .Some(viz.types.ThreadId.new(std.num.parse_i64(keeper)?))
-            assert sh("remind 1m stretch", me)? == "" && sh("remind --thread $keeper 30m 'not yet'")? == ""
-            let planned = sh("timers")?
-            assert planned.contains("\t-\tstretch") && planned.contains("\t-\tnot yet")
-            for line in std.text.split(planned, "\n") {
-                let timer = std.text.split(line, "\t")[0]
-                if line.contains("not yet") { assert sh("forget $timer")? == "" }
-            }
+            let told = sh("show keeper")?
+            assert told.contains("You are keeper, a bot") && told.contains("viz run --detach") && told.contains("viz search")
+            let plain = sh("run brief")?
+            assert plain.contains("You are an agent in viz") && !plain.contains("This thread is yours for good")
+            let _ = sh("send repo brief")?
             settle()
-            assert sh("show $keeper")?.contains("> stretch")
-            let left = sh("timers")?
+            assert sh("show repo")?.contains("the lead of the project repo")
+
+            let me: Option<viz.types.ThreadId> = .Some(tid(keeper)?)
+            assert sh("timer add 1m stretch", me)? == "" && sh("timer add --thread keeper 30m 'not yet'")? == ""
+            assert sh("timer add --repeat tidy '0 3 * * *' 'tidy up'", me)? == ""
+            let planned = sh("timer list")?
+            assert planned.contains("stretch") && planned.contains("not yet") && planned.contains("tidy (0 3 * * *)") && planned.contains(" 03:00")
+            for line in table_rows(planned) { if line.contains("not yet") { assert sh("timer delete ${std.text.split(line, " ")[0]}")? == "" } }
+            settle()
+            assert sh("show keeper")?.contains("> stretch")
+            let left = sh("timer list")?
             assert !left.contains("stretch") && !left.contains("not yet") && left.contains("tidy up")
         }
     }
@@ -65,22 +66,24 @@ test "a restart marks what was cut off, and nothing said to a bot is lost" (seed
         let config = settings(seed)?
         let ids: Vec<str> = []
         provide { InMemory(config, seed) } {
-            let _ = sh("bot new keeper --harness mock --schedule 'tidy=0 3 * * *=tidy up'")?
-            let _ = sh("bot new relay --harness mock")?
-            for _ in 0..12 { ids.push(sh("new t")?) }
+            let _ = sh("bot new keeper")?
+            let _ = sh("bot new relay")?
+            for _ in 0..12 { ids.push(sh("thread new t")?) }
             ids.push(bot("relay")?)
             for id in ids { let _ = sh("send $id wait-cancel")? }
             settle()
             for id in ids { assert statuses(id)? == "running" }
-            let keeper = viz.types.ThreadId.new(std.num.parse_i64(bot("keeper")?)?)
-            assert sh("message relay 'quartz delivery'", .Some(keeper))? == ""
+            let keeper = tid(bot("keeper")?)?
+            assert sh("send --queue relay 'quartz delivery'", .Some(keeper))? == ""
         }
         provide { InMemory(config, seed) } {
             for i in 0..12 { assert statuses(ids[i])? == "interrupted" }
             let _ = sh("send ${ids[0]} 'back again'")?
             settle()
             assert statuses(ids[0])? == "interrupted completed"
-            assert sh("show ${ids[12]}")?.contains("from keeper") && sh("search quartz")?.contains("quartz delivery")
+            // What waited for a bot when viz stopped is answered as if nothing had happened.
+            assert statuses(ids[12])? == "interrupted completed"
+            assert sh("show relay")?.contains("from keeper") && sh("search quartz")?.contains("quartz delivery")
         }
     }
 }
@@ -89,17 +92,17 @@ test "a tree reports each session once and stopping it returns all waiting promp
     provide { viz.daemon.Memory } {
         let config = settings()?
         provide { InMemory(config, 0) } {
-            let root = sh("new root")?
-            let child = sh("new child", .Some(viz.types.ThreadId.new(std.num.parse_i64(root)?)))?
-            let leaf = sh("new leaf", .Some(viz.types.ThreadId.new(std.num.parse_i64(child)?)))?
-            let other = sh("new other")?
+            let root = sh("thread new root")?
+            let child = sh("thread new child", .Some(tid(root)?))?
+            let leaf = sh("thread new leaf", .Some(tid(child)?))?
+            let other = sh("thread new other")?
             for id in [root.clone(), child.clone(), leaf.clone(), leaf.clone()] {
                 let _ = sh("send $id preview")?
                 let result = sh("wait $id")?
                 assert !result.contains("Tree cost")
             }
             assert sh("show $root")?.contains("Cost: 0.08 USD · Tree cost: 0.24 USD")
-            assert sh("threads")?.contains("Cost: 0.08 USD · Tree cost: 0.16 USD")
+            assert sh("show $child")?.contains("Cost: 0.08 USD · Tree cost: 0.16 USD")
             assert !sh("show $leaf")?.contains("Tree cost")
             for id in [root.clone(), child.clone(), leaf.clone(), other.clone()] { let _ = sh("send $id wait-cancel")? }
             settle()
@@ -114,62 +117,69 @@ test "a tree reports each session once and stopping it returns all waiting promp
     }
 }
 
-test "usage are what the providers of configured harnesses said, and nobody else is asked" {
+test "viz usage lists enabled subscriptions with their harnesses and problems" {
     provide { viz.daemon.Memory } {
-        let subscribed = "$CONFIG\n[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.work]\ncommand = [\"/nix/store/x/bin/codex-acp\"]\n[harnesses.agy]\ncommand = [\"agy\", \"acp\"]\n"
-        let at = viz.types.Moment { ms: 1000 }
-        let quotas: Vec<viz.usage.Quota> = [
-            viz.usage.Quota { provider: .Claude, five_hour: .Some(viz.usage.Window { used_percent: 42, resets_at: .Some(at) }), weekly: .Some(viz.usage.Window { used_percent: 18 }), updated_at: at }
-            viz.usage.Quota { provider: .Codex, five_hour: .Some(viz.usage.Window { used_percent: 88 }), updated_at: at }
-            // The owner is logged in there, but has no harness for it.
-            viz.usage.Quota { provider: .Opencode, weekly: .Some(viz.usage.Window { used_percent: 7 }), updated_at: at }
-            viz.usage.Quota { provider: .Agy, group: .Some("Gemini Models"), weekly: .Some(viz.usage.Window { used_percent: 100 }), updated_at: at }
-            viz.usage.Quota { provider: .Agy, group: .Some("Claude and GPT models"), five_hour: .Some(viz.usage.Window { used_percent: 0 }), updated_at: at }
-        ]
-        let silence = "# no provider has said how much is used"
-        provide { viz.usage.Usage.Memory(quotas) } {
-            let config = settings_from(subscribed)?
-            provide { InMemory(config, 1) } {
-                // Whoever asks gets what is known, and never waits for a provider.
-                assert sh("usage")? == silence
-                settle()
-                let said = std.text.lines(sh("usage")?)
-                assert said.len() == 9 && said[0].starts_with("Claude · as of ")
-                assert said[1].starts_with("  5h  █") && said[1].contains("42% · resets ") && said[2].contains("18%")
-                assert said[3].starts_with("Codex ·") && said[4].contains("88%")
-                assert said[5].starts_with("Antigravity · Gemini ·") && said[6].contains("100%")
-                assert said[7].starts_with("Antigravity · Claude/GPT ·") && said[8].contains("0%")
-            }
-            for text in [CONFIG.clone(), "usage = false\n$subscribed"] {
-                let config = settings_from(text)?
-                provide { InMemory(config, 1) } {
-                    settle()
-                    assert sh("usage")? == silence
-                }
-            }
+        let config = settings_from("$CONFIG\n[usage.claude]\n[usage.codex]\n[usage.antigravity]\nenabled = false\n[harnesses.work]\ncommand = ['mock']\nusage = ['claude', 'antigravity']")?
+        let q = viz.usage.Quota { provider: "claude", windows: [viz.usage.Window { id: "session", label: "5h", used_percent: 42 }] }
+        provide { viz.usage.Usage.Memory([q]), InMemory(config, 1) } {
+            settle()
+            let said = sh("usage")?
+            assert said.contains("Claude  harnesses: work") && said.contains("5h  42% used")
+            assert said.contains("Codex  harnesses: none") && said.contains("Unavailable: No limits reported")
+            assert !said.contains("Antigravity")
         }
     }
 }
 
-test "a bot is woken for detached child questions and outcomes without polling" {
+test "a bot or a lead is woken when what it started is done or asks, and not by what others started" (seed: u64) {
     provide { viz.daemon.Memory } {
-        let config = settings()?
-        provide { InMemory(config, 1) } {
-            let _ = sh("bot new lead --harness mock")?
-            let lead = bot("lead")?
-            let parent = Option.Some(viz.types.ThreadId.new(std.num.parse_i64(lead)?))
-            let one = sh("run hello", parent)?
-            let two = sh("run crash", parent)?
-            let three = sh("run ask", parent)?
+        let config = settings(seed)?
+        provide { InMemory(config, seed) } {
+            let _ = sh("bot new chief")?
+            let _ = sh("project add")?
+            for name in ["chief", "repo"] {
+                let me = Option.Some(tid(bot(name)?)?)
+                let one = sh("run --detach hello", me)?
+                let two = sh("run --detach crash", me)?
+                let three = sh("run --detach ask", me)?
+                let other = sh("run --detach other")?
+                settle()
+                let shown = sh("show $name")?
+                assert shown.contains("Thread $one completed. Read it with `viz show $one --brief`") && shown.contains("Thread $two failed")
+                assert shown.contains("Thread $three needs an answer") && sh("show $three --brief", me)?.contains("viz answer $three 1") && !shown.contains("Thread $other")
+                let _ = sh("stop $three")?
+                settle()
+                assert sh("show $name")?.contains("Thread $three cancelled")
+            }
+            // An ordinary thread isn't, as it waits itself.
+            let plain = sh("thread new plain")?
+            let _ = sh("run --detach hello", .Some(tid(plain)?))?
             settle()
-            let shown = sh("show $lead")?
-            assert shown.contains("Child thread $one completed") && shown.contains("Child thread $two failed")
-            assert shown.contains("Child thread $three needs an answer")
-            assert shown.contains("viz show $one --brief") && shown.contains("viz show $three --brief")
-            assert sh("show $three --brief", parent)?.contains("viz answer $three 1")
-            let _ = sh("stop $three")?
+            assert statuses(plain)? == ""
+        }
+    }
+}
+
+test "threads write to each other, say so, and stop once nobody else has a say" (seed: u64) {
+    provide { viz.daemon.Memory } {
+        let config = settings(seed)?
+        provide { InMemory(config, seed) } {
+            let ava = sh("bot new ava")?
+            let ben = sh("bot new ben")?
+            let _ = sh("send ava 'run viz send ben \"just between us\"'")?
             settle()
-            assert sh("show $lead")?.contains("Child thread $three cancelled")
+            let (sent, got) = (sh("show ava")?, sh("show ben")?)
+            assert sent.contains("→ ben ($ben): just between us") && got.contains("> just between us") && got.contains("*from ava*")
+            assert got.contains("Answer with `viz send $ava")
+            let _ = sh("send ava 'run viz send ava hello'")?
+            settle()
+            assert sh("show ava")?.contains("that is this thread") && statuses(ava)? == "completed completed"
+
+            // Nobody else has had a say for too long. The one who wrote is on another machine, which signed for that.
+            let far = viz.connector.Sender { thread: viz.types.ThreadId.parse("laptop:4") catch { _ => fail std.NotFound {} }, name: "cat", hops: 20 }
+            assert viz.client.Daemon.ask(.To { thread: tid(ava)?, ask: .Send { prompt: "run viz send ben again", from: .Some(far) } })? == .Done
+            settle()
+            assert sh("show ava")?.contains("writing to each other for a while") && !sh("show ben")?.contains("> again")
         }
     }
 }

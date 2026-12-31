@@ -23,7 +23,7 @@ pub layer Tty.Memory(pen: str, picture: Vec<u8>): Tty {
     fn edit(text: str) -> Option<str> { if pen.is_empty() { .None } else { .Some("$text$pen") } }
     fn copy(text: str) -> bool { board.with { mut b => b = Board { text: text.clone() } }; true }
     fn paste() -> Option<str> { board.with { mut b => .Some(b.text.clone()) } }
-    fn paste_image() -> Option<viz.blobs.Blob> { board.with { mut b => picture_of(b.picture) } }
+    fn paste_image() -> Option<viz.blobs.Blob> { board.with { mut b => viz.host.picture_of(b.picture) } }
 }
 
 priv fn holding(picture: Vec<u8>) -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { picture: picture.clone() }) }
@@ -42,11 +42,8 @@ pub layer Tty.Device: Tty needs { std.sys.Env, std.sys.Process } {
         let done: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["sh", "-c", r#"printf %s "$1" >/dev/tty"#, "sh", sequence]))
         done is .Some
     }
-    fn paste() -> Option<str> {
-        let bytes = clipped(PASTE, MOST_TEXT)?
-        .Some(std.text.from_utf8_lossy(bytes))
-    }
-    fn paste_image() -> Option<viz.blobs.Blob> { picture_of(clipped(PASTE_IMAGE, viz.blobs.MAX_BYTES)?) }
+    fn paste() -> Option<str> { viz.host.clipboard_text(MOST_TEXT) }
+    fn paste_image() -> Option<viz.blobs.Blob> { viz.host.clipboard_picture() }
 }
 
 /// The editor gets a private file, which is gone again whatever happens to it.
@@ -54,29 +51,6 @@ priv const EDIT: str = r#"
 d=$(mktemp -d) && trap 'rm -r "$d"' EXIT && f=$d/prompt.md && printf %s "$1" >"$f" &&
 ${VISUAL:-${EDITOR:-vi}} "$f" </dev/tty >/dev/tty 2>/dev/tty && cat "$f"
 "#
-
-/// These print at most `$1` bytes, in base64: pictures are bytes, and what a program prints has to be text.
-priv const PASTE: str = r#"{ wl-paste -n || xclip -o -selection clipboard || pbpaste; } 2>/dev/null | head -c "$1" | base64 | tr -d '\n'"#
-
-priv const PASTE_IMAGE: str = r#"
-for t in png jpeg webp; do
-  f=$({ wl-paste -t image/$t || xclip -o -selection clipboard -t image/$t; } 2>/dev/null | head -c "$1" | base64 | tr -d '\n')
-  if [ -n "$f" ]; then printf %s "$f"; exit; fi
-done
-"#
-
-/// Whoever owns the clipboard has to hand it over, and may hang. The screen waits this long.
-priv const PASTE_NS: u64 = 2_000_000_000
-
-/// What `script` finds on the clipboard, up to one byte over `most`: enough to say that it is too much. `None` if there is nothing.
-priv fn clipped(script: str, most: u64) -> Option<Vec<u8>> needs { std.sys.Process } {
-    let reader = std.sys.argv_command(["sh", "-c", script.clone(), "sh", "${most + 1}"])
-    reader.stdout = .Capture
-    reader.timeout_ns = PASTE_NS
-    let ran: Option<std.sys.Output> = try std.sys.Process.run(reader)
-    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(ran?.stdout, .Standard)
-    if bytes?.is_empty() { .None } else { bytes }
-}
 
 priv fn edited(text: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let editor = std.sys.argv_command(["sh", "-c", EDIT.clone(), "sh", text.clone()])

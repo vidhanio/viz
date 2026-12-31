@@ -1,21 +1,15 @@
-/// How everything in the window moves. All springs are critically damped: nothing overshoots.
+/// How things in the window come, go and answer the pointer. How fast is in `design.blood`.
 namespace viz.desktop
 
-/// Answers the pointer: washes, selections, ticks.
-const SPRING_FAST: motion.Spring = motion.Spring { duration: 0.12, bounce: 0.0 }
-/// What floats by the control it belongs to, and the small things above the composer.
-const SPRING_POPOVER: motion.Spring = motion.Spring { duration: 0.14, bounce: 0.0 }
-/// Dialogs, and what opens inside the conversation.
-const SPRING_MODAL: motion.Spring = motion.Spring { duration: 0.20, bounce: 0.0 }
-/// The panes at the sides.
-const SPRING_PANEL: motion.Spring = motion.Spring { duration: 0.22, bounce: 0.0 }
+/// Slides in from `dy` points below, and fades out where it is. For what lies over something else: it hides that from
+/// its first frame, as two texts on top of each other can't be read.
+fn appearing(spring: motion.Spring, dy: f32) -> ui.Style {
+    ui.Style { fade_exit: true, enter_dy: dy, transition: .Curve(spring) }
+}
 
-/// The same for a number `draw` works out itself.
-const PANEL_TOKEN: motion.Token = motion.Token { enter: SPRING_PANEL, exit: SPRING_PANEL }
-
-/// Fades in from `dy` points below, and out where it is. For whatever comes and goes.
-fn appearing(spring: motion.Spring, dy: f32 = 0.0) -> ui.Style {
-    ui.Style { fade_enter: true, fade_exit: true, enter_dy: dy, transition: .Curve(spring) }
+/// Fades in and out where it is. For what has nothing to read behind it.
+fn fading(spring: motion.Spring) -> ui.Style {
+    ui.Style { fade_enter: true, fade_exit: true, transition: .Curve(spring) }
 }
 
 /// The wash of control `key`, declared next: `rest`, and `over` under the pointer, one fading into the other.

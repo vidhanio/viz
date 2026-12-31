@@ -6,8 +6,6 @@ namespace viz.session.client
 pub enum Typed {
     /// Say it, without its first `skip` bytes: a second slash only says that the first is no command.
     Say { pub skip: u64 }
-    /// Say it at once, without the command that asked for that.
-    SayNow { pub skip: u64 }
     Run { pub command: Command, pub argument: str }
     /// One of the harness's own commands, which goes to it as it is.
     Agent
@@ -17,11 +15,10 @@ pub enum Typed {
 pub fn read_typed(prompt: str, commands: [acp.AvailableCommand]) -> Typed {
     if prompt.starts_with("//") { return .Say { skip: 1 } }
     if !prompt.starts_with("/") { return .Say { skip: 0 } }
-    let space = std.text.find(prompt, " ") ?? prompt.len()
     for bind in Command.binds() {
-        if bind.name != prompt[1..space] { continue }
+        let space = bind.name.len() + 1
+        if prompt != "/${bind.name}" && !prompt.starts_with("/${bind.name} ") { continue }
         let argument = std.text.trim(prompt[space..])
-        if bind.command == .Now && !argument.is_empty() { return .SayNow { skip: space + 1 } }
         return .Run { command: bind.command, argument }
     }
     let name = std.text.split_whitespace(prompt)[0][1..].clone()
@@ -30,8 +27,10 @@ pub fn read_typed(prompt: str, commands: [acp.AvailableCommand]) -> Typed {
 
 /// What has been typed of a command's name, while it is only that.
 pub fn command_query(text: str) -> Option<str> {
-    if !text.starts_with("/") || text.starts_with("//") || text.contains(" ") || text.contains("\n") { return .None }
-    .Some(text[1..].clone())
+    if !text.starts_with("/") || text.starts_with("//") || text.contains("\n") { return .None }
+    let query = text[1..].clone()
+    if query.contains(" ") && !Command.binds().any({ b => b.name.starts_with(query) }) { return .None }
+    .Some(query)
 }
 
 /// What picking one of the harness's commands writes. One that takes something waits for it to be typed. Where viz has a command
@@ -48,13 +47,11 @@ pub fn Command.needs_argument(cmd: Command) -> bool { cmd == .Rename || cmd == .
 pub fn command_ask(model: viz.session.Model, cmd: Command, argument: str) -> Option<viz.protocol.Ask> {
     match cmd {
         .Stop => .Some(.Stop {})
-        .Undo => .Some(.Undo {})
-        .Redo => .Some(.Redo)
         .Rename => .Some(.Rename { title: argument.clone() })
         .Archive => .Some(.Archive { archived: true })
         .Delete => .Some(.Delete)
-        .Unsend => .Some(.Unsend)
-        .Now => .Some(.Send { prompt: argument.clone(), hurry: true })
+        .TakeBack => .Some(.TakeBack {})
+        .SendNow => .Some(.SendNow {})
         .Decline if !model.questions.is_empty() => .Some(.Answer { question: model.questions[0].id, answer: .None })
         _ => .None
     }
@@ -70,21 +67,26 @@ pub struct Finding {
 }
 
 /// A prompt of the thread that is in the box again, and the draft it replaced.
-pub struct Recalled { pub at: u64, pub draft: viz.protocol.Written }
+pub struct Recalled { pub at: u64, pub draft: viz.prompt.Written }
+
+/// All that the owner said in the turns that are here, oldest first.
+priv fn asked_of(model: viz.session.Model) -> Vec<viz.prompt.Written> {
+    let out: Vec<viz.prompt.Written> = []
+    for past in model.turns {
+        if past.turn.source is .None { out.push(past.turn.asked()) }
+        for entry in past.entries { if entry is .Steer { said, source: .None } { out.push(said.clone()) } }
+    }
+    out
+}
 
 /// Goes one prompt back or forth from what is `recalled`, or from the `draft` in the box. Returns what to write there, and what is
 /// recalled then. `None` if there is nowhere to go.
-pub fn recall(model: viz.session.Model, recalled: Option<Recalled>, draft: viz.protocol.Written, older: bool) -> Option<(viz.protocol.Written, Option<Recalled>)> {
-    let prompts = [past.turn.asked() for past in model.turns if past.turn.source is .None]
+pub fn recall(model: viz.session.Model, recalled: Option<Recalled>, draft: viz.prompt.Written, older: bool) -> Option<(viz.prompt.Written, Option<Recalled>)> {
+    let prompts = asked_of(model)
     let at = if recalled is .Some(one) { std.num.min(one.at, prompts.len()) } else { prompts.len() }
     if older && at == 0 || !older && at >= prompts.len() { return .None }
     let kept = if recalled is .Some(one) { one.draft.clone() } else { draft.clone() }
     let next = if older { at - 1 } else { at + 1 }
     if next == prompts.len() { return .Some((kept, .None)) }
     .Some((prompts[next].clone(), .Some(Recalled { at: next, draft: kept })))
-}
-
-/// `prompt` back in the box to be changed, before the `draft` written since.
-pub fn brought_back(prompt: viz.protocol.Written, draft: viz.protocol.Written) -> viz.protocol.Written {
-    if std.text.trim(draft.text).is_empty() { prompt.clone() } else { viz.protocol.joined(.Some(prompt.clone()), draft) }
 }

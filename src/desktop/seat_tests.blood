@@ -1,14 +1,18 @@
 namespace viz.desktop
 
+fn click(x: f32, y: f32) needs { viz.scene.Seat } fails { viz.scene.Error } {
+    for input in [viz.scene.Input.Move { x, y }, .Press, .Release] { viz.scene.Seat.feed(input)? }
+}
+
 /// A daemon without threads that keeps every blob, and creates nothing.
 priv layer Bare: viz.client.Daemon {
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.client.Error } {
         match request {
             .Catalogue { .. } => .Catalogue { catalogue: viz.protocol.Catalogue { preferred: .Some(viz.types.HarnessName.new("mock")) } }
-            .Threads => .Threads { threads: [], silent: [] }
-            .Timers => .Timers { silent: [], timers: [] }
+            .Open { .. } => .Opened { project: .None }
+            .Threads { .. } => .Threads { threads: [], silent: [] }
+            .Timers { .. } => .Timers { silent: [], timers: [] }
             .Usage => .Usage { quotas: [] }
-            .Bots => .Bots { bots: [] }
             .Create { .. } => fail .Refused { why: "No room" }
             _ => fail .Down
         }
@@ -29,7 +33,7 @@ priv fn settle_bare() needs { viz.scene.Seat } {
 priv fn click_on(name: str) needs { viz.scene.Seat, std.test.Asserts } fails { viz.scene.Error } {
     let found = viz.scene.Seat.find(name, .None, .None)
     assert found.len() == 1 && found[0].clickable
-    viz.scene.Seat.feed(.Click { x: found[0].x + found[0].w * 0.5, y: found[0].y + found[0].h * 0.5 })?
+    click(found[0].x + found[0].w * 0.5, found[0].y + found[0].h * 0.5)?
 }
 
 /// What a key comes to in the scene, through the host's own decoder.
@@ -53,10 +57,10 @@ test "keys go by their names or as the character on them, and any other name is 
 test "the wheel turns down for more, and the lines of a text don't send it" {
     provide { Bare } {
         let app = App.new("/repo", viz.theme.Palette.standard())
-        let .Events(turned) = app.given(.Wheel { x: 10.5, y: 20.0, dy: 48.0 })? else { fail std.NotFound {} }
+        let .Events(turned) = app.given(.Wheel { x: 10.5, y: 20.0, dy: 48.0 }, viz.scene.Point {})? else { fail std.NotFound {} }
         assert turned[0].input(0.0, 0.0) is .Some(.Move { x, y }) && x == 10.5 && y == 20.0
         assert turned[1].input(10.5, 20.0) is .Some(.Wheel { x, dy, .. }) && x == 10.5 && dy == 48.0
-        let .Events(written) = app.given(.Text { text: "é\n" })? else { fail std.NotFound {} }
+        let .Events(written) = app.given(.Text { text: "é\n" }, viz.scene.Point {})? else { fail std.NotFound {} }
         assert written[0].input(0.0, 0.0) is .Some(.Key { key: .Char { ch: 233 }, .. })
         assert written[1].input(0.0, 0.0) is .Some(.Key { key: .Enter, mods }) && mods.shift
     }
@@ -115,7 +119,7 @@ test "the window is resized no smaller than it goes, its splitters drag, and it 
             settle_bare()
             let split = viz.scene.Seat.find("Resize sidebar", .None, .None)[0].clone()
             let (x, y) = (split.x + split.w * 0.5, split.y + split.h * 0.5)
-            viz.scene.Seat.feed(.Drag { from_x: x, from_y: y, to_x: x + 40.0, to_y: y })?
+            for input in [viz.scene.Input.Move { x, y }, .Press, .Move { x: x + 20.0, y }, .Move { x: x + 40.0, y }, .Release] { viz.scene.Seat.feed(input)? }
             settle_bare()
             assert std.f32.abs(viz.scene.Seat.find("Resize sidebar", .None, .None)[0].x - split.x - 40.0) < 1.0
             for (w, h, dark) in [(760u32, 720u32, false), (100, 100, true), (1440, 920, false)] {
@@ -144,7 +148,7 @@ test "whatever is broken or nameless is a fault" {
     let app = App.new("/repo", viz.theme.Palette.standard())
     let digest = viz.blobs.Digest.of("gone")
     app.images.broken.push(digest.clone())
-    app.marks.mark_broken(MarkKey { brand: .Pi, px: 16, dark: true })
+    app.marks.mark_broken(MarkKey { icon: .Pi, px: 16, dark: true })
     let scene = ui.Scene.open<Msg>(64, 400.0, 300.0)
     let shell = ui.FakeShell {}
     let _ = scene.step_with((), mut shell, ui.OutlineText {}, { _app, mut v =>
@@ -153,5 +157,5 @@ test "whatever is broken or nameless is a fault" {
             v.on_click(.Noop)
         }
     })
-    assert faults_in(app, scene) == ["no name: a control of 100.0×20.0 at 0.0, 0.0", "broken image: $digest", "broken mark: Brand.Pi at 16 px"]
+    assert faults_in(app, scene) == ["no name: a control of 100.0×20.0 at 0.0, 0.0", "broken image: $digest", "broken mark: HarnessIcon.Pi at 16 px"]
 }

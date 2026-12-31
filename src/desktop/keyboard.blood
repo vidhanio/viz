@@ -1,0 +1,88 @@
+/// Who has the keyboard. Whatever lies on top has it, and the prompt gets it back once that is gone. This is the one place that
+/// decides so: whatever opens or closes something only says that in `App`.
+namespace viz.desktop
+
+/// What takes the keys. A number tells one from the next of its kind.
+@derive(Copy, Eq, Show)
+enum Holder { Lightbox, BotDialog, Picker(u64), Menu, History, Find, Answer(u64), Question, Prompt }
+
+fn App.holder(s: App) -> Holder {
+    if s.lightbox is .Some { return .Lightbox }
+    if s.bot_form is .Some { return .BotDialog }
+    if s.picker is .Some(p) { return .Picker(p.serial) }
+    match s.popup {
+        .History => return .History
+        .Actions | .Compose | .Context => return .Menu
+        .Closed => {}
+    }
+    if s.find is .Some && s.center_width() > 0.0 { return .Find }
+    if s.asking is .Some(a) && !a.aside { return if a.typing() { .Answer(a.form.at) } else { .Question } }
+    .Prompt
+}
+
+/// Whether it lies over the window, which then has no keys of its own.
+fn Holder.is_over(h: Holder) -> bool { !(h is .Answer(_) | .Question | .Prompt) }
+
+/// What is focused for it. Menus and choices have nothing to write in: they only have keys, which `ui` keeps from what lies below.
+fn Holder.field(h: Holder, s: App) -> Option<ui.Id> {
+    let root = ui.key("root")
+    .Some(match h {
+        .Lightbox => lightbox_card_id()
+        .BotDialog => {
+            let panel = root.child("bot_dialog").child("panel")
+            match s.bot_form {
+                .Some(BotForm { page: .New(_), .. }) => panel.child("fields").child("name")
+                .Some(BotForm { page: .Connect(_), .. }) => panel.child("fields").child("secret")
+                _ => panel.child("footer").child("cancel")
+            }
+        }
+        .Picker(_) => { if s.picker is .Some(p) && menu_is_confirmation(p.menu) { return .None }; picker_field_id() }
+        .History => history_field_id()
+        .Find => find_field_id()
+        .Answer(_) => root.child("workspace").child("center").child("question_wrap").child("question_card").child("answer_input")
+        .Prompt => composer_id()
+        .Menu | .Question => return .None
+    })
+}
+
+/// Whether `msg` is something done around the prompt, whose writer then goes on writing.
+fn returns_to_prompt(msg: Msg) -> bool {
+    match msg {
+        .SelectThread(_) | .NewThread | .UndoToast(_) | .FindClose | .TypeAhead(_) | .FocusComposer | .QuoteLine(_)
+            | .Send { .. } | .StopTurn | .SendNow(_) | .TakeBack(_) | .RemoveAttachment(_) | .BrowseFiles | .StartCommand | .ClearDraft
+            | .HistoryChoose(_) | .InlineChoose(_) | .DropWords | .SetAside(true) => true
+        // What was taken back is there to be changed.
+        .Answered { reply: .Ok(.Unsent { .. }), .. } => true
+        _ => false
+    }
+}
+
+/// Gives the keyboard to whoever has it now, if that isn't who `had` it, or if it is to go back to the prompt.
+priv fn pass_keyboard(mut s: App, had: Holder, in_terminal: bool, back: bool, mut cmds: ui.Cmds<Msg>) {
+    let has = s.holder()
+    if has == had && !(back && !has.is_over()) { return }
+    if has.is_over() {
+        if !had.is_over() { s.left_terminal = in_terminal }
+    } else if s.inspector is .Terminal && (had.is_over() && s.left_terminal || !had.is_over() && in_terminal && !back) {
+        // A shell keeps the keyboard, whatever comes up beside it.
+        cmds.focus(terminal_pane_id())
+        return
+    }
+    if has is .Prompt { s.composer_focused = true }
+    if has.field(s) is .Some(id) { cmds.focus(id) }
+}
+
+/// The keys that answer the open question. A field that is typed in only leaves these to the card.
+fn bind_question(mut v: ui.View<Msg>, a: viz.session.client.Asking) {
+    let plain = ui.Mods {}
+    v.key(.Enter, plain, .Answer(.Submit))
+    v.key(.Escape, plain, .SetAside(true))
+    v.key(.Char { ch: 'd' }, ui.Mods { ctrl: true }, .Answer(.Decline))
+    v.key(.Tab, plain, .Answer(.Next))
+    v.key(.Tab, ui.Mods { shift: true }, .Answer(.Prev))
+    if a.typing() { return }
+    v.key(.Up, plain, .Answer(.Up))
+    v.key(.Down, plain, .Answer(.Down))
+    v.key(.Space, plain, .Answer(.Toggle))
+    for i in 0u32..9 { v.key(.Char { ch: '1' + i }, plain, .Answer(.Pick(i.to_u64()))) }
+}

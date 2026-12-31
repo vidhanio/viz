@@ -25,7 +25,7 @@ priv fn does_something(mut e: Editor, mut t: std.Tape) -> bool {
     match t.pick(11) {
         0 => {
             let (from, to) = ends(e.picked)
-            let target: viz.protocol.Target = if t.bool() { .File { path: "src/a.txt" } } else { .Blob { digest: viz.blobs.Digest.of(["1", "2"][t.pick(2)]), mime: "image/png" } }
+            let target: viz.prompt.Target = if t.bool() { .File { path: "src/a.txt" } } else { .Blob { digest: viz.blobs.Digest.of(["1", "2"][t.pick(2)]), mime: "image/png" } }
             e.attach(from, to, target)
             true
         }
@@ -59,7 +59,7 @@ priv fn does_something(mut e: Editor, mut t: std.Tape) -> bool {
 test "a new editor starts at its end, empty or not, and keeps whether it is one line" {
     let e = Editor.empty()
     assert e.is_empty() && e.text().is_empty() && e.caret() == 0 && !e.one_line
-    assert e.written() == viz.protocol.Written.plain("") && e.picked == ui.doc.Selection { anchor: 0, caret: 0 }
+    assert e.written() == viz.prompt.Written.plain("") && e.picked == ui.doc.Selection { anchor: 0, caret: 0 }
     let made = Editor.new("héllo")
     assert !made.is_empty() && made.text() == "héllo" && made.caret() == "héllo".len() && !made.one_line
     let title = Editor.new("title", true)
@@ -74,7 +74,7 @@ test "a new editor starts at its end, empty or not, and keeps whether it is one 
 }
 
 test "what is written round-trips through an editor, and loading keeps one line and forgets history" {
-    let said = viz.protocol.Written.plain("look at")
+    let said = viz.prompt.Written.plain("look at")
     said.attach(.File { path: "src/a.txt" })
     let e = Editor.of(said)
     assert e.text() == "look at @src/a.txt" && e.pills == said.anchors && e.caret() == e.text().len()
@@ -86,7 +86,7 @@ test "what is written round-trips through an editor, and loading keeps one line 
     assert !title.undo() && title.text() == "look at @src/a.txt"
     let loaded = Editor.new("abc")
     let _ = loaded.insert("d")
-    loaded.load(viz.protocol.Written.plain("z"))
+    loaded.load(viz.prompt.Written.plain("z"))
     assert loaded.text() == "z" && loaded.caret() == 1 && loaded.pills.is_empty() && !loaded.undo()
 }
 
@@ -105,11 +105,11 @@ test "setting or rewriting text forgets the history and what was attached" {
 }
 
 test "selecting, moving and going only land between letters and outside pills" {
-    let said = viz.protocol.Written.plain("ab")
+    let said = viz.prompt.Written.plain("ab")
     said.attach(.Blob { digest: viz.blobs.Digest.of("1"), mime: "image/png" })
     let e = Editor.of(said)
     let _ = e.insert(" cd")
-    assert e.text() == "ab [image] cd" && e.pills == [viz.protocol.Anchor { start: 3, end: 10, target: .Blob { digest: viz.blobs.Digest.of("1"), mime: "image/png" } }]
+    assert e.text() == "ab [image] cd" && e.pills == [viz.prompt.Anchor { start: 3, end: 10, target: .Blob { digest: viz.blobs.Digest.of("1"), mime: "image/png" } }]
 
     e.select(ui.doc.Selection { anchor: 4, caret: 6 })
     assert e.selected() == "[image]" && e.picked == ui.doc.Selection { anchor: 3, caret: 10 }
@@ -155,7 +155,7 @@ test "inserting and replacing take a pill whole, and attaching numbers another o
     assert e.pills[0].start == 6 && e.pills[0].end == 15
     e.attach(4, 5, .File { path: "b.txt" })
     assert e.text() == "see @b.txt [image 2] [image]" && e.pills.len() == 3 && is_whole(e)
-    assert e.pills[0] == viz.protocol.Anchor { start: 4, end: 10, target: .File { path: "b.txt" } }
+    assert e.pills[0] == viz.prompt.Anchor { start: 4, end: 10, target: .File { path: "b.txt" } }
     assert e.caret() == 10 && e.pills[1].start == 11 && e.pills[2].start == 21
 }
 
@@ -164,9 +164,9 @@ test "an attachment can replace a selection and drop_first moves or removes pill
     e.attach(8, 12, .File { path: "src/a" })
     assert e.text() == "look at @src/a" && e.pills.len() == 1
     e.drop_first(5)
-    assert e.text() == "at @src/a" && e.pills == [viz.protocol.Anchor { start: 3, end: 9, target: .File { path: "src/a" } }]
+    assert e.text() == "at @src/a" && e.pills == [viz.prompt.Anchor { start: 3, end: 9, target: .File { path: "src/a" } }]
     e.drop_first(3)
-    assert e.text() == "@src/a" && e.pills == [viz.protocol.Anchor { start: 0, end: 6, target: .File { path: "src/a" } }]
+    assert e.text() == "@src/a" && e.pills == [viz.prompt.Anchor { start: 0, end: 6, target: .File { path: "src/a" } }]
     e.drop_first(2)
     assert e.is_empty() && e.pills.is_empty()
 }
@@ -192,7 +192,7 @@ test "deleting back or forward removes a letter, a word or the selection, and sk
     e.select_all()
     assert e.delete_back() && e.is_empty()
 
-    let said = viz.protocol.Written.plain("see")
+    let said = viz.prompt.Written.plain("see")
     said.attach(.Blob { digest: viz.blobs.Digest.of("1"), mime: "image/png" })
     let p = Editor.of(said)
     let _ = p.insert(" now")
@@ -220,7 +220,7 @@ test "undo and redo put back letters, words, pills and selections alike" {
     let _ = e.insert("!")
     assert e.undo() && e.text() == "see @a.txt" && e.pills.len() == 1
     assert e.undo() && e.text() == "see " && e.pills.is_empty()
-    assert e.redo() && e.text() == "see @a.txt" && e.pills == [viz.protocol.Anchor { start: 4, end: 10, target: .File { path: "a.txt" } }]
+    assert e.redo() && e.text() == "see @a.txt" && e.pills == [viz.prompt.Anchor { start: 4, end: 10, target: .File { path: "a.txt" } }]
     assert e.redo() && e.text() == "see @a.txt!" && e.pills.len() == 1
     // A new edit forgets what could be repeated.
     let _ = e.insert("?")
@@ -310,18 +310,18 @@ test "mention finds an at sign at the start of a word, up to the caret" {
 }
 
 test "rewrite keeps pills whose words survive, moves them, and forgets what was replaced" {
-    let said = viz.protocol.Written.plain("see")
+    let said = viz.prompt.Written.plain("see")
     said.attach(.File { path: "a.txt" })
     let e = Editor.of(said)
-    assert e.text() == "see @a.txt" && e.pills == [viz.protocol.Anchor { start: 4, end: 10, target: .File { path: "a.txt" } }]
+    assert e.text() == "see @a.txt" && e.pills == [viz.prompt.Anchor { start: 4, end: 10, target: .File { path: "a.txt" } }]
     e.rewrite("So, see @a.txt?")
-    assert e.text() == "So, see @a.txt?" && e.pills == [viz.protocol.Anchor { start: 8, end: 14, target: .File { path: "a.txt" } }]
+    assert e.text() == "So, see @a.txt?" && e.pills == [viz.prompt.Anchor { start: 8, end: 14, target: .File { path: "a.txt" } }]
     e.rewrite("see @a.txt later")
-    assert e.pills == [viz.protocol.Anchor { start: 4, end: 10, target: .File { path: "a.txt" } }]
+    assert e.pills == [viz.prompt.Anchor { start: 4, end: 10, target: .File { path: "a.txt" } }]
     e.rewrite("see something else")
     assert e.pills.is_empty()
     // The same thing attached again and again is still all there after a visit elsewhere.
-    let repeated = viz.protocol.Written.plain("see")
+    let repeated = viz.prompt.Written.plain("see")
     for _ in 0..4 { repeated.attach(.File { path: "a.txt" }) }
     let many = Editor.of(repeated)
     many.rewrite("Do ${repeated.text}!")
@@ -338,7 +338,7 @@ test "whatever is done, no letter and nothing attached is ever cut in two" (seed
 
 test "all of it can be taken back and repeated, with what was attached" (seed: u64) {
     verify.property(name: "session_editor_history", seed: seed, trials: 200) { mut t =>
-        let start = viz.protocol.Written.plain("see")
+        let start = viz.prompt.Written.plain("see")
         start.attach(.File { path: "a.txt" })
         let e = Editor.of(start)
         for _ in 0..t.uint_span(1, 25) { let _ = does_something(mut e, mut t) }

@@ -1,8 +1,8 @@
 namespace viz.screen
 
-test "screen keeps a draft for each tab, and renames a thread without losing it" (seed: u64) {
+test "screen keeps a draft for each thread, and renames a thread without losing it" (seed: u64) {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
@@ -29,7 +29,7 @@ test "screen keeps a draft for each tab, and renames a thread without losing it"
 
 test "screen starts a thread on another machine, and says where it is" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let _ = one_repo()?
+        let _ = one_project()?
         // It has other harnesses than this machine.
         std.sys.write_text("/config.toml", "detect_harnesses = false\ndefault_harness = \"theirs\"\n[harnesses.theirs]\nname = \"Their Code\"\ncommand = [\"theirs\"]\n[harnesses.spare]\ncommand = [\"spare\"]\n")?
         let there = viz.config.load("/config.toml", "/")?
@@ -37,10 +37,10 @@ test "screen starts a thread on another machine, and says where it is" {
         let laptop = viz.types.MachineName.new("laptop")
         provide { viz.daemon.Links.InMemory(laptop, there, 1) } {
             // Someone worked on it there before.
-            let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { from: "/repo", title: "before" } }
+            let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { at: .Directory { path: "/repo" }, title: "before" } }
             assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
-                let _ = one_repo()?
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
+                let _ = one_project()?
                 std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
                 std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
                 let here = viz.config.load("/config.toml", "/")?
@@ -55,12 +55,12 @@ test "screen starts a thread on another machine, and says where it is" {
                     act(mut s, terminal.KEY_ENTER)
                     // Laptop doesn't have what is used here, so what it prefers is taken.
                     assert_shows(mut s, ["Their Code on laptop · Small · Low · Build"])
-                    say(mut s, "/model")
+                    say(mut s, "/thread set")
                     assert_shows(mut s, ["Choose model", "Their Code", "spare"])
                     assert [item.title.clone() for item in s.items()] == ["Small", "Large", "Small", "Large"]
                     assert [item.group.clone() for item in s.items()] == ["Their Code", "Their Code", "spare", "spare"]
                     act(mut s, terminal.KEY_ESCAPE)
-                    say(mut s, "/model")
+                    say(mut s, "/thread set")
                     act(mut s, terminal.KEY_DOWN)
                     act(mut s, terminal.KEY_ENTER)
                     assert_shows(mut s, ["Their Code on laptop · Large · Low · Build"])
@@ -71,13 +71,13 @@ test "screen starts a thread on another machine, and says where it is" {
                     say(mut s, "/search echo")
                     assert_shows(mut s, ["run echo hi > made  ·  run echo hi > made"])
                     act(mut s, terminal.KEY_ESCAPE)
-                    assert s.receive(.Update(.Machine { machine: laptop.clone(), silent: true })) is .Draw
-                    assert_shows(mut s, ["○ before", "viz · main · laptop", "○ Offline", "Runs on", "⎇ main"])
+                    assert s.receive(.Update(.Machine { machine: laptop, silent: true })) is .Draw
+                    assert_shows(mut s, ["○ before", "laptop", "○ Offline", "Runs on"])
                     // Back here there is only what is here.
                     say(mut s, "/machine")
                     act(mut s, terminal.KEY_ENTER)
                     assert_shows(mut s, ["Mock Code · Small · Low · Build"])
-                    say(mut s, "/model")
+                    say(mut s, "/thread set")
                     assert [item.title.clone() for item in s.items()] == ["Small", "Large"]
                     assert [item.group.clone() for item in s.items()] == ["Mock Code", "Mock Code"]
                 }
@@ -86,75 +86,99 @@ test "screen starts a thread on another machine, and says where it is" {
     }
 }
 
-test "screen picks one of another machine's repositories, and moves a thread there" {
+test "choosing a project for a draft keeps the prompt and model and uses the project's name" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        provide { viz.forge.Forge.None } {
-            let there = one_repo()?
-            std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
-            std.sys.Fs.make_dir_all("/other/.git")?
-            std.sys.write_text("/other/.git/origin", "git@github.com:ava/other.git")?
-            for name in ["notes.md", "origin.md"] { std.sys.write_text("/other/$name", "")? }
-            let laptop = viz.types.MachineName.new("laptop")
-            provide { viz.daemon.Links.InMemory(laptop, there, 1) } {
-                for dir in ["/repo", "/other"] {
-                    let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { from: dir.clone(), title: "before in $dir" } }
-                    assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
-                }
-                provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
-                    let _ = one_repo()?
-                    std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
-                    std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
-                    let here = viz.config.load("/config.toml", "/")?
-                    provide { viz.usage.Usage.None, viz.daemon.InMemory(here, 2) } {
-                        let s = begin("/repo")?
-                        watch(mut s)
-                        say(mut s, "/machine")
-                        say(mut s, "laptop")
-                        say(mut s, "/repo")
-                        assert_shows(mut s, ["Choose repository", "This repository", "/repo", "/other", "github.com/ava/other"])
-                        say(mut s, "/other")
-                        assert_shows(mut s, ["Mock Code on laptop · in other"])
-                        // Its files are over there. The keys don't wait for them, and what was typed meanwhile counts.
-                        write(mut s, "@not")
-                        assert s.errands.len() == 1 && s.items().is_empty()
-                        run_out(mut s)
-                        assert_shows(mut s, ["notes.md"])
-                        assert_hides(mut s, ["origin.md"])
-                        s.editor.clear()
-                        say(mut s, "run echo hi > made")
-                        watch(mut s)
-                        let .Some(far) = s.model.current() else { assert false; return }
-                        assert s.model.threads[far].cwd == "/other" && s.model.threads[far].machine == .Some(laptop.clone())
-                        assert_shows(mut s, ["made", "+1 -0"])
+        let config = one_project()?
+        std.sys.Fs.make_dir_all("/other/.git")?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            let .Opened { project: .Some(other) } = viz.client.Daemon.ask(.Open { dir: "/other" })? else { fail std.NotFound {} }
+            let _ = viz.client.Daemon.ask(.RenameProject { project: other.id, name: "Atlas" })?
+            watch(mut s)
+            say(mut s, "/thread set")
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_ENTER)
+            write(mut s, "draft for Atlas")
+            choose_command(mut s, "project list")
+            say(mut s, "Atlas")
+            assert s.model.active is .None && s.editor.text() == "draft for Atlas"
+            assert_shows(mut s, ["Mock Code · in Atlas · Large"])
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            let thread = s.model.threads[s.model.current() ?? fail std.NotFound {}]
+            assert thread.project == .Some(other.id) && thread.kind is .Thread && thread.cwd == "/other"
+        }
+    }
+}
 
-                        // Another machine has other repositories.
-                        say(mut s, "/machine")
-                        say(mut s, "This machine")
-                        assert_shows(mut s, ["Mock Code · Small"])
-                        assert_hides(mut s, ["in other"])
-                        say(mut s, "/move")
-                        assert_shows(mut s, ["Open a thread first"])
-                        say(mut s, "run echo mine > loose")
-                        watch(mut s)
-                        let .Some(id) = s.model.active else { assert false; return }
-                        say(mut s, "/move")
-                        assert_shows(mut s, ["Move thread to", "laptop"])
-                        say(mut s, "laptop")
-                        watch(mut s)
-                        // It is the same thread in the same tab, only elsewhere.
-                        assert s.model.active == .Some(id)
-                        assert_shows(mut s, ["run echo mine > loose", "Mock Code on laptop"])
-                        say(mut s, "carry on")
-                        watch(mut s)
-                        assert_shows(mut s, ["run echo mine > loose", "carry on", "Mock Code on laptop"])
-                        lead(mut s, 'g')
-                        assert_shows(mut s, ["A loose"])
-                        act(mut s, terminal.KEY_ESCAPE)
-                        say(mut s, "/move")
-                        say(mut s, "laptop")
-                        watch(mut s)
-                        assert_shows(mut s, ["it runs on laptop already"])
-                    }
+test "screen picks a project on another machine, and moves a thread there" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let there = one_project()?
+        std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
+        std.sys.Fs.make_dir_all("/other/.git")?
+        std.sys.write_text("/other/.git/origin", "git@github.com:ava/other.git")?
+        for name in ["notes.md", "origin.md"] { std.sys.write_text("/other/$name", "")? }
+        let laptop = viz.types.MachineName.new("laptop")
+        provide { viz.daemon.Links.InMemory(laptop, there, 1) } {
+            for dir in ["/repo", "/other"] {
+                let before: viz.protocol.Request = .Create { wish: viz.protocol.Wish { at: .Directory { path: dir.clone() }, title: "before in $dir" } }
+                assert viz.daemon.Links.ask(laptop, before)? is .Created { .. }
+            }
+            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
+                let _ = one_project()?
+                std.sys.write_text("/repo/.git/origin", "https://github.com/ava/viz")?
+                std.sys.write_text("/config.toml", "machines = [\"laptop\"]\n${std.sys.Fs.read_text("/config.toml")?}")?
+                let here = viz.config.load("/config.toml", "/")?
+                provide { viz.usage.Usage.None, viz.daemon.InMemory(here, 2) } {
+                    let s = begin("/repo")?
+                    watch(mut s)
+                    act(mut s, 'n', terminal.MOD_CTRL)
+                    say(mut s, "/project list")
+                    assert_shows(mut s, ["Choose a project", "laptop · /repo", "laptop · /other"])
+                    say(mut s, "/other")
+                    assert_shows(mut s, ["Mock Code on laptop · in other"])
+                    // Its files are over there. The keys don't wait for them, and what was typed meanwhile counts.
+                    let keys: Vec<u32> = ['@', 'n', 'o', 't']
+                    for key in keys { early(mut s, key) }
+                    assert s.errands.len() == 1 && s.items().is_empty()
+                    run_out(mut s)
+                    assert_shows(mut s, ["notes.md"])
+                    assert_hides(mut s, ["origin.md"])
+                    s.editor.clear()
+                    say(mut s, "run echo hi > made")
+                    watch(mut s)
+                    let .Some(far) = s.model.current() else { assert false; return }
+                    assert s.model.threads[far].cwd == "/other" && s.model.threads[far].id.machine == .Some(laptop)
+                    assert_shows(mut s, ["made", "+1 -0"])
+
+                    // Picking a machine clears the project.
+                    say(mut s, "/machine")
+                    say(mut s, "This machine")
+                    assert_shows(mut s, ["Mock Code · Small"])
+                    assert_hides(mut s, ["in other"])
+                    say(mut s, "/thread move")
+                    assert_shows(mut s, ["Open a thread first"])
+                    say(mut s, "run echo mine > loose")
+                    watch(mut s)
+                    let .Some(id) = s.model.active else { assert false; return }
+                    say(mut s, "/thread move")
+                    assert_shows(mut s, ["Move thread to", "laptop"])
+                    say(mut s, "laptop")
+                    watch(mut s)
+                    let moved = s.model.active ?? fail std.NotFound {}
+                    assert moved != id && moved.machine == .Some(laptop) && s.model.index(id) is .None
+                    assert_shows(mut s, ["run echo mine > loose", "Mock Code on laptop"])
+                    say(mut s, "carry on")
+                    watch(mut s)
+                    assert_shows(mut s, ["run echo mine > loose", "carry on", "Mock Code on laptop"])
+                    act(mut s, 'g', terminal.MOD_CTRL)
+                    assert_shows(mut s, ["A loose"])
+                    act(mut s, terminal.KEY_ESCAPE)
+                    say(mut s, "/thread move")
+                    say(mut s, "laptop")
+                    watch(mut s)
+                    assert_shows(mut s, ["it runs on laptop already"])
                 }
             }
         }
@@ -163,7 +187,7 @@ test "screen picks one of another machine's repositories, and moves a thread the
 
 test "screen can archive and delete threads, and moves on to the next one" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
@@ -178,65 +202,65 @@ test "screen can archive and delete threads, and moves on to the next one" {
             assert_shows(mut s, ["first thread", "second thread", "third thread"])
 
             // Archive the active thread (third); screen moves to another remaining thread.
-            say(mut s, "/archive")
+            say(mut s, "/thread archive")
             watch(mut s)
             assert_hides(mut s, ["third thread"])
             assert_shows(mut s, ["second thread"])
 
             // Delete the now-active thread; screen moves cleanly to the last remaining one.
             let doomed = s.model.threads[s.model.current() ?? fail std.NotFound {}].title.clone()
-            say(mut s, "/delete")
+            say(mut s, "/thread delete")
+            act(mut s, 'y')
             watch(mut s)
             assert_hides(mut s, [doomed])
-            assert s.model.threads.len() == 1
+            assert s.model.threads.len() == 2
         }
     }
 }
 
-test "screen cycles through waiting questions with Ctrl+X j" {
+test "screen cycles through waiting questions with the command palette" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         provide { viz.daemon.InMemory(config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
-            act(mut s, 'x', terminal.MOD_CTRL)
-            act(mut s, 'j')
+            choose_command(mut s, "next-question")
             assert_shows(mut s, ["No pending questions"])
             say(mut s, "ask")
             watch(mut s)
             let one = s.model.active
+            act(mut s, terminal.KEY_ESCAPE)
             act(mut s, 'n', terminal.MOD_CTRL)
             say(mut s, "survey")
             watch(mut s)
             let two = s.model.active
             assert one != two
-            act(mut s, 'x', terminal.MOD_CTRL)
-            act(mut s, 'j')
+            act(mut s, terminal.KEY_ESCAPE)
+            choose_command(mut s, "next-question")
             assert s.model.active == one
             assert_shows(mut s, ["Which colour?"])
-            act(mut s, 'x', terminal.MOD_CTRL)
-            act(mut s, 'j')
+            act(mut s, terminal.KEY_ESCAPE)
+            choose_command(mut s, "next-question")
             assert s.model.active == two
             assert_shows(mut s, ["How should I set up the store?"])
 
-            // A newly connected client sees preexisting waiting questions immediately on Ctrl+X j, and keeps them after reconnect.
-            let .Created { thread: idle_id } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: "Idle", from: "/repo" } })? else { fail std.NotFound {} }
+            // A newly connected client sees preexisting waiting questions immediately on the command palette, and keeps them after reconnect.
+            let .Created { thread: idle_id } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: "Idle", at: .Directory { path: "/repo" } } })? else { fail std.NotFound {} }
             let _ = viz.client.Daemon.ask(.To { thread: idle_id, ask: .Send { prompt: "hello" } })?
             watch(mut s)
             let fresh = begin("/repo")?
             watch(mut fresh)
             assert fresh.model.active == .Some(idle_id)
             assert_shows(mut fresh, ["?"])
-            act(mut fresh, 'x', terminal.MOD_CTRL)
-            act(mut fresh, 'j')
+            choose_command(mut fresh, "next-question")
             assert fresh.model.active == one || fresh.model.active == two
             let jumped = fresh.model.active
             // Simulated reconnect (.Behind reloads .Threads) rebuilds waiting from the authoritative list.
             fresh.model.waiting.clear()
-            let _ = dispatch(mut fresh, fresh.receive(.Refresh))
+            play(mut fresh, fresh.receive(.Refresh))
             assert fresh.model.waiting.len() == 2
-            act(mut fresh, 'x', terminal.MOD_CTRL)
-            act(mut fresh, 'j')
+            act(mut fresh, terminal.KEY_ESCAPE)
+            choose_command(mut fresh, "next-question")
             assert fresh.model.active != jumped && (fresh.model.active == one || fresh.model.active == two)
         }
     }
@@ -244,96 +268,63 @@ test "screen cycles through waiting questions with Ctrl+X j" {
 
 test "screen shows the cost of a child beside its parent's own session cost" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         provide { viz.daemon.InMemory(config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "preview")
             watch(mut s)
             assert_shows(mut s, ["0.08 USD"])
-            assert_hides(mut s, ["Tree cost", "Turns", "Tools", "Harness", "Status", "Directory"])
-            click_on(mut s, "More", 100, 140, 40)
-            assert_shows(mut s, ["Turns", "Tools"])
-            act(mut s, 'o', terminal.MOD_CTRL)
-            assert_hides(mut s, ["Turns", "Tools"])
-            act(mut s, 'o', terminal.MOD_CTRL)
-            let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: "Child", from: "/repo", parent: s.model.active } })? else { fail std.NotFound {} }
+            assert_hides(mut s, ["With subagents"])
+            let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: "Child", at: .Directory { path: "/repo" }, parent: s.model.active } })? else { fail std.NotFound {} }
             for _ in 0..2 {
                 let _ = viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "preview" } })?
                 watch(mut s)
-                assert_shows(mut s, ["0.08 USD", "Tree cost", "0.16 USD"])
+                assert_shows(mut s, ["0.08 USD", "With subagents", "0.16 USD"])
             }
         }
     }
 }
 
-test "screen shows how much of each subscription is used at the foot of the agents, as soon as the daemon hears" {
+test "terminal details show only Go for the DeepSeek harness" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let _ = one_repo()?
-        std.sys.write_text("/config.toml", "${std.sys.Fs.read_text("/config.toml")?}[harnesses.claude]\ncommand = [\"mock\"]\n[harnesses.codex]\ncommand = [\"mock\"]\n[harnesses.opencode]\ncommand = [\"mock\"]\n[harnesses.agy]\ncommand = [\"mock\"]\n")?
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/config.toml", r#"
+detect_harnesses = false
+[secrets]
+go = "/key"
+[usage.claude]
+[usage.opencode-go]
+token = "go"
+[harnesses.deep]
+name = "DeepSeek"
+command = ["claude-agent-acp"]
+icon = "deepseek"
+usage = ["opencode-go"]
+"#)?
         let config = viz.config.load("/config.toml", "/")?
-        let at = viz.types.Moment { ms: 1_000_000 }
-        let soon = viz.types.Moment { ms: at.ms + 2 * 3_600_000 + 5 * 60_000 }
-        let due = viz.types.Moment { ms: at.ms - 1 }
-        let twenty = viz.types.Moment { ms: at.ms + 20 * 60_000 }
-        let days = viz.types.Moment { ms: at.ms + (3 * 24 + 4) * 3_600_000 }
+        let now = viz.types.Moment { ms: 1000000 }
+        let soon = viz.types.Moment { ms: now.ms + 7500000 }
         let quotas: Vec<viz.usage.Quota> = [
-            viz.usage.Quota {
-                provider: .Claude, updated_at: at,
-                five_hour: .Some(viz.usage.Window { used_percent: 42, resets_at: .Some(soon) }),
-                weekly: .Some(viz.usage.Window { used_percent: 18 }),
-                monthly: .Some(viz.usage.Window { used_percent: 7 }),
-            }
-            viz.usage.Quota { provider: .Codex, five_hour: .Some(viz.usage.Window { used_percent: 90, resets_at: .Some(due) }), updated_at: at }
-            viz.usage.Quota {
-                provider: .Opencode, updated_at: at,
-                five_hour: .Some(viz.usage.Window { used_percent: 76, resets_at: .Some(twenty) }),
-                weekly: .Some(viz.usage.Window { used_percent: 51, resets_at: .Some(days) }),
-            }
-            viz.usage.Quota { provider: .Agy, group: .Some("Gemini Models"), weekly: .Some(viz.usage.Window { used_percent: 100 }), updated_at: at }
-            viz.usage.Quota { provider: .Agy, group: .Some("Claude and GPT models"), five_hour: .Some(viz.usage.Window { used_percent: 25 }), updated_at: at }
+            viz.usage.Quota { provider: "claude", windows: [viz.usage.Window { id: "session", label: "5h", used_percent: 42 }] },
+            viz.usage.Quota { provider: "opencode-go", problem: .Some("Check token"), windows: [
+                viz.usage.Window { id: "rolling", label: "5h", used_percent: 76, resets_at: .Some(soon), seconds: .Some(18000) },
+                viz.usage.Window { id: "weekly", label: "7d", used_percent: 91 },
+                viz.usage.Window { id: "monthly", label: "mo", used_percent: 100, resets_at: .Some(now) },
+                viz.usage.Window { id: "shared", label: "Shared 5h", used_percent: 8, resets_at: .Some(soon) },
+            ] },
         ]
         provide { viz.usage.Usage.Memory(quotas), viz.daemon.InMemory(config, 1) } {
-            for title in ["one", "two", "three", "four"] { let _ = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "/repo", title: title.clone() } })? }
             let s = begin("/repo")?
-            // The screen opens without them.
-            assert_hides(mut s, ["Limits"])
-            let heard = false
-            let _ = try viz.client.Daemon.listen() { news =>
-                if news is .Changed(.Usage { .. }) { heard = true }
-                let _ = dispatch(mut s, s.receive(news_for_screen(news)))
-                !heard
-            }
-            assert heard
-            s.now = at
-            assert_shows(mut s, [
-                "Limits", "Claude", "5h", "42%", "↻2h 5m", "7d", "18%", "mo", "7%",
-                "Codex", "90%", "↻due", "OpenCode Go", "76%", "↻20m", "51%", "↻3d 4h",
-                "Antigravity · Gemini", "100%", "Antigravity · Claude/GPT", "25%",
-            ])
-            assert_hides(mut s, [" 0%"])
-            let shown = frame(mut s, 140, 40)
-            assert shown.contains("█") && shown.contains("░")
-            // A client that comes later, or lost touch, asks for them.
-            let late = begin("/repo")?
-            let _ = dispatch(mut late, late.receive(.Refresh))
-            run_out(mut late)
-            late.now = at
-            assert_shows(mut late, ["OpenCode Go", "76%", "↻20m"])
-
-            // A short pane scrolls the list to every provider without moving the conversation.
-            let seen: Vec<str> = []
-            for _ in 0..24 {
-                let _ = wheel(mut s, 5, 5, true, 140, 10)
-                let shown = frame(mut s, 140, 10)
-                assert s.reel.is_following_tail()
-                for name in ["Claude", "Codex", "OpenCode Go", "Antigravity · Gemini", "Antigravity · Claude/GPT"] {
-                    if shown.contains(name) && !seen.contains(name) { seen.push(name.clone()) }
-                }
-            }
-            for name in ["Claude", "Codex", "OpenCode Go", "Antigravity · Gemini", "Antigravity · Claude/GPT"] { assert seen.contains(name) }
-            let short = frame(mut s, 140, 10)
-            assert short.contains("Antigravity · Claude/GPT") && short.contains("25%")
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            s.now = now
+            assert_shows(mut s, ["Limits", "OpenCode Go", "Unavailable", "Check token", "5h      76% used", "↻2h 5m", "Ahead of pace", "7d      91% used", "mo     100% used", "↻due"])
+            assert_hides(mut s, ["42%", "Claude", "█", "░"])
+            s.side = .Session
+            let narrow = frame(mut s, 28, 32)
+            assert narrow.contains("Shared 5h") && narrow.contains("8% used   ↻2h 5m") && narrow.contains("mo    100% used")
         }
     }
 }
@@ -360,33 +351,32 @@ fn click_on(mut s: Screen, text: str, from: u64, width: u16, height: u16) needs 
     let .Some((col, row)) = at else { assert false; return }
     let .Some(ix) = app.click(col, row) else { assert false; return }
     let .Some(msg) = app.rt.msg_at(ix) else { assert false; return }
-    let _ = dispatch(mut s, s.receive(msg))
+    play(mut s, s.receive(msg))
 }
 
 /// The rows of the list, without what is beside it.
 priv fn list_of(frame: str) -> str { std.text.join([ui.tokens.fit(row, 32, .Right) for row in std.text.lines(frame)], "\n") }
 
-test "screen lists threads by what they need, leaves idle children to the session pane, and opens them from there" {
+test "screen lists active children, and opens the threads they started from the session pane" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         provide { viz.daemon.InMemory(config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "boss")
             watch(mut s)
             let boss = s.model.active
-            assert_hides(mut s, ["Subagents", "Needs you", "Working", "ctrl+x l"])
+            assert_hides(mut s, ["Subagents", "Needs you", "Working", "/list"])
             let ids: Vec<viz.types.ThreadId> = []
             for title in ["Idle kid", "Asking kid", "Busy kid"] {
-                let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: title.clone(), from: "/repo", parent: boss } })? else { fail std.NotFound {} }
+                let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { title: title.clone(), at: .Directory { path: "/repo" }, parent: boss } })? else { fail std.NotFound {} }
                 ids.push(thread)
             }
             let _ = viz.client.Daemon.ask(.To { thread: ids[1], ask: .Send { prompt: "ask" } })?
             let _ = viz.client.Daemon.ask(.To { thread: ids[2], ask: .Send { prompt: "delegate sleep 30" } })?
             watch(mut s)
             let list = list_of(frame(mut s))
-            let places = [std.text.find(list, text)? for text in ["Needs you", "? Asking kid", "Working", "⠋ Busy kid", "Recent", "boss", "1 more   ctrl+x l"]]
-            for i in 1..places.len() { assert places[i - 1] < places[i] }
+            assert list.contains("boss") && list.contains("? Asking kid") && list.contains("⠋ Busy kid")
             assert !list.contains("Idle kid")
             let narrow = std.text.lines(frame(mut s, 80, 24))
             assert narrow[0].contains("boss") && narrow[0].contains("1 waiting · 1 working")
@@ -395,30 +385,29 @@ test "screen lists threads by what they need, leaves idle children to the sessio
             assert s.popup is .Some(Popup { menu: .Threads, .. })
             act(mut s, terminal.KEY_ESCAPE)
             act(mut s, 'b', terminal.MOD_CTRL)
-            assert frame(mut s, 80, 24).contains("Agents")
+            assert frame(mut s, 80, 24).contains("+ New thread")
             act(mut s, 'b', terminal.MOD_CTRL)
-            assert !frame(mut s, 80, 24).contains("Agents")
+            assert !frame(mut s, 80, 24).contains("+ New thread")
             s.left = .None
-            assert !frame(mut s, 95, 24).contains("Agents")
-            assert frame(mut s, 96, 24).contains("Agents")
-            assert !std.text.lines(frame(mut s, 108, 24))[0].contains("boss")
-            // All of them are in the session pane, and in the list of every thread.
+            assert !frame(mut s, 95, 24).contains("+ New thread")
+            assert frame(mut s, 96, 24).contains("+ New thread")
+            assert std.text.lines(frame(mut s, 108, 24))[0].contains("boss")
+            // One that was just made is in the pane beside it, and the list of every thread has all of them.
             assert_shows(mut s, ["Subagents", "Idle kid"])
-            s.finding = .Some(viz.session.client.Finding { at: 0, query: "x", paths: ["x"] })
-            click_on(mut s, "1 more", 0, 140, 40)
-            assert s.popup is .Some(Popup { menu: .Threads, .. }) && s.items().len() == 4
+            click_on(mut s, "boss", 30, 140, 40)
+            assert s.popup is .Some(Popup { menu: .Threads, .. }) && s.items().len() == 5
             act(mut s, terminal.KEY_ESCAPE)
-            click_on(mut s, "Idle kid", 100, 140, 40)
-            assert s.model.active == .Some(ids[0])
-            assert std.text.lines(frame(mut s))[0].contains("Idle kid")
+            click_on(mut s, "Asking kid", 100, 140, 40)
+            assert s.model.active == .Some(ids[1])
+            assert std.text.lines(frame(mut s))[0].contains("Asking kid")
             assert_hides(mut s, ["Subagents"])
 
             // A session that the harness runs by itself has a status, but can't be opened.
-            let _ = dispatch(mut s, s.receive(.Pick(ids[2])))
+            play(mut s, s.receive(.Pick(ids[2])))
             assert_shows(mut s, ["Subagents", "⠋ Look around", "Working"])
 
             // Where there is no room for the pane beside it, a child takes its place.
-            let _ = dispatch(mut s, s.receive(.Pick(boss ?? fail std.NotFound {})))
+            play(mut s, s.receive(.Pick(boss ?? fail std.NotFound {})))
             act(mut s, 'r', terminal.MOD_CTRL)
             s.side = .Session
             assert frame(mut s, 40, 12).contains("Session") && s.info_only()
@@ -431,11 +420,12 @@ test "screen lists threads by what they need, leaves idle children to the sessio
 
 test "the panes beside the conversation scroll by themselves, as far as they go, and the list follows the open thread" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         provide { viz.daemon.InMemory(config, 0) } {
-            for i in 10..40 { let _ = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "/repo", title: "job $i" } })? }
+            for i in 10..40 { let _ = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { at: .Directory { path: "/repo" }, title: "job $i" } })? }
             let s = begin("/repo")?
             watch(mut s)
+            click_at(mut s, "older")
             for _ in 0..3 {
                 say(mut s, "preview")
                 watch(mut s)
@@ -448,31 +438,29 @@ test "the panes beside the conversation scroll by themselves, as far as they go,
 
             // The wheel moves only what is under it, and stops at both ends.
             for _ in 0..40 { let _ = wheel(mut s, 5, 5, true, 140, 16) }
-            // A gap, a section title and 30 threads, 15 rows of which are in sight.
-            assert s.tree_pane.top == 17 && s.reel.is_following_tail() && s.info_pane.top == 0
+            let end = s.tree_pane.top
+            let bottom = list_of(frame(mut s, 140, 16))
+            assert end > 0 && bottom.contains("job 10") && bottom.contains("Show less")
+            assert s.reel.is_following_tail() && s.info_pane.top == 0
             // News of a thread doesn't move it.
             let _ = viz.client.Daemon.ask(.To { thread: open, ask: .Rename { title: "Renamed" } })?
             watch(mut s)
             let _ = frame(mut s, 140, 16)
-            assert s.tree_pane.top == 17
+            assert s.tree_pane.top == end
             let up = wheel(mut s, 5, 5, false, 140, 16)
-            assert s.tree_pane.top == 14 && up.contains("Agents")
+            assert s.tree_pane.top == end - 3 && up.contains("+ New thread")
 
-            act(mut s, 'o', terminal.MOD_CTRL)
-            assert frame(mut s, 140, 16).contains("Tools")
             for _ in 0..40 { let _ = wheel(mut s, 130, 5, true, 140, 16) }
-            assert s.info_pane.top > 0 && s.tree_pane.top == 14 && s.reel.is_following_tail()
-            // The end of the session is in sight.
-            assert std.text.lines(frame(mut s, 140, 16))[15].contains("Tools")
+            assert s.tree_pane.top == end - 3 && s.reel.is_following_tail()
             let chat = wheel(mut s, 60, 5, false, 140, 16)
-            assert !s.reel.is_following_tail() && s.tree_pane.top == 14 && !chat.is_empty()
+            assert !s.reel.is_following_tail() && s.tree_pane.top == end - 3 && !chat.is_empty()
 
             // Switching brings either end into sight, and starts at the top of the session.
             let last = s.tree_pane
-            let nodes = viz.session.outline(s.model.threads)
+            let nodes = [node for node in viz.session.outline(s.model.threads) if s.model.threads[node.index].kind is .Thread]
             for at in [nodes.len() - 1, 0] {
                 let thread = s.model.threads[nodes[at].index].clone()
-                let _ = dispatch(mut s, s.receive(.Pick(thread.id)))
+                play(mut s, s.receive(.Pick(thread.id)))
                 assert list_of(frame(mut s, 140, 16)).contains(thread.title)
                 assert s.info_pane.top == 0
             }
@@ -483,7 +471,7 @@ test "the panes beside the conversation scroll by themselves, as far as they go,
 
 test "screen shows background terminals in the session pane, lets the owner stop one, hides when unreported, and keeps detached subagents Working" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         provide { viz.daemon.InMemory(config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
@@ -506,9 +494,8 @@ test "screen shows background terminals in the session pane, lets the owner stop
         }
 
         // A v1 harness reports no background list, so the Background section stays hidden.
-        viz.store.wipe_for_tests()?
-        let v1_config = one_repo_of(true)?
-        provide { viz.daemon.InMemory(v1_config, 0) } {
+        let v1_config = one_project_of(true)?
+        provide { sql.sqlite.Memory, viz.daemon.InMemory(v1_config, 0) } {
             let s = begin("/repo")?
             watch(mut s)
             say(mut s, "background sleep 60")
@@ -518,7 +505,7 @@ test "screen shows background terminals in the session pane, lets the owner stop
     }
 }
 
-test "screen shows the open thread's schedule, updates when it changes, and cancels only reminders" {
+test "screen shows the open thread's schedule, updates when it changes, and cancels repeating timers and reminders" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
         std.sys.Fs.make_dir_all("/repo/.git")?
         std.sys.write_text("/config.toml", r#"detect_harnesses = false
@@ -529,21 +516,15 @@ command = ["mock"]
 "#)?
         let config = viz.config.load("/config.toml", "/")?
         provide { viz.daemon.InMemory(config, 0) } {
-            let _ = viz.client.Daemon.ask(.CreateBot { spec: viz.protocol.BotSpec {
-                name: viz.types.BotName.new("keeper"),
-                harness: .Some(viz.types.HarnessName.new("mock")),
-                schedules: [viz.protocol.BotSchedule {
-                    name: "tidy",
-                    cron: viz.timer.Cron.parse("0 3 * * *") catch { _ => fail std.NotFound {} },
-                    prompt: "Tidy up",
-                }],
-            } })?
+            let .Created { thread: keeper } = viz.client.Daemon.ask(.CreateBot { name: viz.types.BotName.new("keeper") })? else { fail std.NotFound {} }
+            let _ = viz.client.Daemon.ask(.To { thread: keeper, ask: .Remind { when: "0 3 * * *", repeat: .Some("tidy"), prompt: "Tidy up" } })?
             let s = begin("/repo")?
             watch(mut s)
-            s.now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
-            // A bot's repeating timer shows, and has no cancel mark.
-            assert_shows(mut s, ["Scheduled", "Tidy up"])
-            assert_hides(mut s, ["×"])
+            click_at(mut s, "keeper")
+            assert_shows(mut s, ["Scheduled", "tidy", "Tidy up"])
+            click_on(mut s, "×", 100, 140, 40)
+            watch(mut s)
+            assert_hides(mut s, ["Scheduled", "Tidy up"])
 
             // A reminder another client sets appears at once, and clicking its row cancels it.
             act(mut s, 'n', terminal.MOD_CTRL)
@@ -562,9 +543,9 @@ command = ["mock"]
             // One forgotten by someone else disappears too.
             let _ = viz.client.Daemon.ask(.To { thread, ask: .Remind { when: "2h", prompt: "Later" } })?
             watch(mut s)
-            let .Timers { timers, .. } = viz.client.Daemon.ask(.Timers)? else { assert false; return }
-            let later = timers.find({ one => one.thread == .Some(thread) && one.timer.prompt == "Later" }) ?? fail std.NotFound {}
-            let _ = viz.client.Daemon.ask(.Forget { timer: later.timer.id, on: .None })?
+            let .Timers { timers, .. } = viz.client.Daemon.ask(.Timers {})? else { assert false; return }
+            let later = timers.find({ one => one.thread == thread && one.prompt == "Later" }) ?? fail std.NotFound {}
+            let _ = viz.client.Daemon.ask(.Forget { timer: later.id, on: .None })?
             watch(mut s)
             assert_hides(mut s, ["Scheduled", "Later"])
 
@@ -575,6 +556,49 @@ command = ["mock"]
             std.sim.ClockCtrl.advance(14_400_000_000_000)
             watch(mut s)
             assert_hides(mut s, ["Scheduled"])
+        }
+    }
+}
+
+test "the sidebar opens bots and leads, reveals older threads and folds the whole project" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            assert s.model.projects.len() == 1
+            let project = s.model.projects[0].clone()
+            let _ = viz.client.Daemon.ask(.RenameProject { project: project.id, name: "Atlas" })?
+            let .Created { thread: ava } = viz.client.Daemon.ask(.CreateBot { name: viz.types.BotName.new("ava") })? else { fail std.NotFound {} }
+            for n in 1..8 {
+                let wish = viz.protocol.Wish { title: "Task $n", at: .Directory { path: "/repo" } }
+                let _ = viz.client.Daemon.ask(.Create { wish })?
+            }
+            watch(mut s)
+            let list = list_of(frame(mut s))
+            assert std.text.find(list, "ava")? < std.text.find(list, "Atlas")?
+            assert list.contains("2 older") && !list.contains("Bots")
+            click_at(mut s, "ava")
+            assert s.model.active == .Some(ava)
+            click_at(mut s, "2 older")
+            assert s.model.active == .Some(ava)
+            let all = list_of(frame(mut s))
+            for n in 1..8 { assert all.contains("Task $n") }
+            click_at(mut s, "Show less")
+            assert list_of(frame(mut s)).contains("2 older")
+            click_at(mut s, "⌄ Atlas")
+            assert !list_of(frame(mut s)).contains("Task") && s.model.active == .Some(ava)
+            click_at(mut s, "Atlas")
+            assert s.model.active == .Some(project.lead)
+            click_at(mut s, "› Atlas")
+            assert list_of(frame(mut s)).contains("Task")
+            say(mut s, "/bot pause")
+            watch(mut s)
+            assert_shows(mut s, ["Paused"])
+            click_at(mut s, "ava")
+            say(mut s, "/project list")
+            say(mut s, "Atlas")
+            assert s.model.active == .Some(project.lead)
         }
     }
 }

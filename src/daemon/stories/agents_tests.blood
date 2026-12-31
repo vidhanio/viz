@@ -5,17 +5,17 @@ namespace viz.daemon
 fn typed(line: str, thread: Option<viz.types.ThreadId> = .None, stdin: str = "") -> (u8, str, str)
     needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { cli.Usage, std.Malformed }
 {
-    let given = cli.parse<viz.command.Typed>(words(line))?
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(stdin)
         let code: u8 = 1
-        try { code = viz.command.run(given.command, viz.command.Here { dir: "/repo", thread }, given.json)? } catch {
+        try { code = viz.command.run(viz.command.parse(words(line))?, viz.command.Here { dir: "/repo", thread })? } catch {
             viz.command.Refused { why } | viz.client.Error.Refused { why } => return (1, "", why.clone())
             viz.client.Error.Down => return (1, "", "down")
             viz.client.Error.Lost => return (1, "", "lost")
             viz.client.Error.Confused { why } | viz.client.Error.Unreachable { why } => return (1, "", why.clone())
             viz.client.Error.Foreign => return (1, "", "foreign")
             std.sys.IoError { path, .. } => return (1, "", path.clone())
+            _ => ?
         }
         (code, std.text.trim_end(std.sys.Stdio.Capture.stdout_text()?).clone(), std.text.trim_end(std.sys.Stdio.Capture.stderr_text()?).clone())
     }
@@ -31,13 +31,22 @@ test "an agent runs other agents, and answers them with what viz prints" (seed: 
     provide { viz.daemon.Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
-            let lead = sh("new lead")?
-            let me: Option<viz.types.ThreadId> = .Some(viz.types.ThreadId.new(std.num.parse_i64(lead)?))
+            let lead = sh("thread new lead")?
+            let me: Option<viz.types.ThreadId> = .Some(tid(lead)?)
+
+            let helper = sh("bot new helper")?
+            assert sh("send helper hello")? == ""
+            settle()
+            assert sh("show helper")? == sh("show $helper")?
+            assert sh("wait helper $lead")? == sh("wait $helper $lead")?
+            assert sh("timer add --thread helper 1h check")? == ""
+            assert sh("timer list")?.contains("check")
+            assert sh("show missing")? == "viz: There is no bot or project called missing."
 
             let (code, said, aside) = typed("run 'run echo hi > made'", me)?
             assert code == 0 && said.starts_with("*completed") && std.sys.Fs.exists("/repo/made")?
             let made = aside["viz: thread ".len..].clone()
-            assert sh("threads")?.contains("$made\tcompleted\tmock\trun echo hi > made\t$lead")
+            assert has_thread(sh("list")?, "$made thread completed mock $lead repo", "run echo hi > made")
 
             let (code, said, aside) = typed("run ask", me)?
             let child = aside["viz: thread ".len..].clone()
@@ -64,17 +73,15 @@ test "an agent runs other agents, and answers them with what viz prints" (seed: 
             assert code == 124 && both.contains("*completed") && both.contains("*running")
 
             let (code, _, why) = typed("wait $made $lead", me)?
-            assert code == 1 && why == "thread $lead is your own, so waiting for it would never end"
+            assert code == 1 && why == "Thread $lead cannot wait for itself."
 
             assert sh("stop $slow")? == ""
             let (code, said, _) = typed("wait $slow --brief", me)?
             assert code == 4 && said.starts_with("*cancelled")
 
             // A question that a stop took back isn't waited for.
-            let (_, _, aside) = typed("run --detach ask", me)?
+            let (_, stopped, aside) = typed("run --detach ask", me)?
             assert aside == ""
-            let asking = sh("threads")?
-            let stopped = std.text.split(std.text.lines(asking)[0], "\t")[0].clone()
             let (code, _, _) = typed("wait $stopped", me)?
             assert code == 3
             assert sh("stop $stopped")? == ""
@@ -85,32 +92,7 @@ test "an agent runs other agents, and answers them with what viz prints" (seed: 
             assert code == 0
             let (_, said, _) = typed("wait $made --brief", me)?
             assert said.contains("model=small")
-            assert typed("send $made -", me)? == (1u8, "", "nothing came on stdin")
-        }
-    }
-}
-
-test "a script reads the same as objects" (seed: u64) {
-    provide { viz.daemon.Memory } {
-        let config = settings(seed)?
-        provide { InMemory(config, seed) } {
-            let (code, new, aside) = typed("--json new first")?
-            assert code == 0 && aside == "" && new.starts_with(r#"{"thread":1,"title":"first","dir":"/repo","branch":"#) && new.ends_with(r#","machine":null}"#)
-            let (code, run, aside) = typed("run --json --detach ask")?
-            assert code == 0 && aside == "" && run.starts_with(r#"{"thread":2,"title":"ask","dir":"/repo","#)
-            assert typed("send 1 preview --json")? == (0u8, r#"{"thread":1}"#, "")
-            let (code, said, aside) = typed("wait 1 2 --json")?
-            assert code == 3 && aside == ""
-            let each = std.text.lines(said)
-            assert each.len() == 2
-            assert each.any({ line => line.starts_with(r#"{"thread":1,"title":"first","turn":"#) && line.contains(r#""status":"completed","reply":"The client now reconnects"#) && line.contains(r#""tools":1,"#) })
-            assert each.any({ line => line.starts_with(r#"{"thread":2,"#) && line.contains(r#""status":"asking""#) && line.contains(r#""kind":"form","schema":{"#) })
-            let (_, brief, _) = typed("show 2 --brief --json")?
-            assert brief.contains(r#""status":"asking""#)
-            let (_, list, _) = typed("threads --json")?
-            assert list.contains(r#"{"thread":2,"title":"ask","status":"asking","harness":"mock","parent":null"#)
-            assert typed("diff 1 --json")?.1 == r#"{"thread":1,"files":[],"patch":""}"#
-            assert typed("stop 2 --json")?.1 == r#"{"thread":2}"#
+            assert typed("send $made -", me)? == (1u8, "", "Standard input is empty.")
         }
     }
 }
@@ -119,29 +101,29 @@ test "what isn't there is refused by every command, and nothing changed is said"
     provide { viz.daemon.Memory } {
         let config = settings()?
         provide { InMemory(config, 1) } {
-            for line in ["stop 99", "stop --tree 99", "hurry 99", "unsend 99", "answer 99 1 x", "show 99", "diff 99", "send 99 hi", "wait 99",
-                "rename 99 t", "settings 99", "archive 99", "delete 99", "redo 99", "files --thread 99"]
+            for line in ["stop 99", "stop --tree 99", "queue send-now 99", "queue edit 99", "answer 99 1 x", "show 99", "git diff 99", "send 99 hi", "wait 99",
+                "thread rename 99 t", "thread set 99", "thread archive 99", "thread delete 99"]
             {
                 let said = sh(line)?
                 assert said == "viz: there is no thread 99"
             }
-            assert sh("new --harness none x")? == "viz: no harness is called none; choose mock or spare"
+            assert sh("thread new --harness none x")? == "viz: no harness is called none; choose mock or spare"
 
-            let one = sh("new one")?
-            let two = sh("new two")?
+            let one = sh("thread new one")?
+            let two = sh("thread new two")?
             let _ = sh("send $one options")?
             settle()
-            assert typed("diff $one")? == (0u8, "", "viz: nothing changed")
+            assert typed("git diff $one")? == (0u8, "", "viz: No changes.")
             let _ = sh("send $one ask")?
             settle()
             assert sh("answer $one 5 x")? == "viz: question 5 isn't open; answer 1"
 
-            assert sh("archive $one 99 $two")? == "viz: there is no thread 99"
-            let left = sh("threads")?
-            assert !left.contains("\tone\t") && !left.contains("\ttwo\t")
-            assert sh("archive --undo $one $two")? == ""
-            let back = sh("threads")?
-            assert back.contains("\tone\t") && back.contains("\ttwo\t")
+            assert sh("thread archive $one 99 $two")? == "viz: there is no thread 99"
+            let left = sh("list")?
+            assert !left.contains("  one") && !left.contains("  two")
+            assert sh("thread archive --undo $one $two")? == ""
+            let back = sh("list")?
+            assert back.contains("  one") && back.contains("  two")
         }
     }
 }

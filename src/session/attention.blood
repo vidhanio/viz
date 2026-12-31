@@ -4,12 +4,12 @@ namespace viz.session
 @derive(Copy, Eq, Hash, Show)
 pub enum Attention { Idle, Working, Blocked }
 
-/// Whether `id` or a thread it works for has a tab here.
+/// Whether `id` or a thread it works for was opened here.
 priv fn Model.is_open_here(s: Model, id: viz.types.ThreadId) -> bool {
     let at = id
     // A parent is always older than its child, but never trust a stored tree to end.
     for _ in 0..s.threads.len() + 1 {
-        if s.tabs.contains(at) { return true }
+        if s.recent.contains(at) { return true }
         let .Some(i) = s.index(at) else { return false }
         let .Some(parent) = s.threads[i].parent else { return false }
         at = parent
@@ -31,6 +31,12 @@ pub fn Model.attention(s: Model) -> Attention {
 /// How a thread is doing, as one sign.
 @derive(Copy, Eq, Show)
 pub enum ThreadSign { Offline, Waiting, Running, Failed, Idle }
+
+/// The one of two that the owner would rather know of.
+pub fn ThreadSign.or(one: ThreadSign, other: ThreadSign) -> ThreadSign {
+    let order: Vec<ThreadSign> = [.Waiting, .Running, .Failed, .Offline]
+    order.find({ sign => sign == one || sign == other }) ?? .Idle
+}
 
 /// How `thread` is doing in `model`: unseen machines first, then questions, then the latest turn.
 pub fn thread_sign(model: Model, thread: viz.protocol.Thread) -> ThreadSign {

@@ -5,7 +5,6 @@ namespace viz.desktop
 priv const TERM_SCROLLBACK: u64 = 4_000u64
 priv const TERM_DEFAULT_ROWS: u64 = 24u64
 priv const TERM_DEFAULT_COLS: u64 = 80u64
-priv const TERM_FONT_PT: f32 = 13.0
 
 /// Background PTY worker command channel payload.
 enum TermCmd {
@@ -27,54 +26,9 @@ pub struct TerminalState {
     last_h: f32 = 0.0
     pending_cmds: Vec<TermCmd> = []
     want_paste: bool = false
-}
-
-/// Converts a linear `ui.Color` into `ui.terminal.Srgb`.
-priv fn srgb_of(c: ui.Color) -> ui.terminal.Srgb {
-    ui.terminal.Srgb {
-        r: ui.linear_to_srgb_u8(c.r)
-        g: ui.linear_to_srgb_u8(c.g)
-        b: ui.linear_to_srgb_u8(c.b)
-    }
-}
-
-/// Maps viz's Base16 `Theme` into a complete 16-color `ui.terminal.Theme`.
-fn terminal_theme(t: Theme) -> ui.terminal.Theme {
-    let fg = srgb_of(t.text)
-    let bg = srgb_of(t.code_bg)
-    let cursor = srgb_of(t.accent)
-    let cursor_text = srgb_of(t.canvas)
-    let dim_black = srgb_of(t.canvas)
-    let red = srgb_of(t.danger)
-    let green = srgb_of(t.ok)
-    let yellow = srgb_of(t.warn)
-    let blue = srgb_of(t.accent)
-    let magenta = srgb_of(t.thought)
-    let cyan = srgb_of(t.link)
-    let white = srgb_of(t.text)
-    let bright_black = srgb_of(t.text_faint)
-    let bright_white = srgb_of(t.text_strong)
-    let hi_red = srgb_of(ui.Color.mix_srgb(t.danger, t.text_strong, 0.22))
-    let hi_green = srgb_of(ui.Color.mix_srgb(t.ok, t.text_strong, 0.22))
-    let hi_yellow = srgb_of(ui.Color.mix_srgb(t.warn, t.text_strong, 0.22))
-    let hi_blue = srgb_of(ui.Color.mix_srgb(t.accent, t.text_strong, 0.22))
-    let hi_magenta = srgb_of(ui.Color.mix_srgb(t.thought, t.text_strong, 0.22))
-    let hi_cyan = srgb_of(ui.Color.mix_srgb(t.link, t.text_strong, 0.22))
-    ui.terminal.Theme {
-        fg
-        bg
-        cursor
-        cursor_text
-        selection_bg: srgb_of(t.selected)
-        selection_alpha: 0.60
-        match_bg: srgb_of(ui.Color.mix_srgb(t.code_bg, t.warn, 0.35))
-        active_match_bg: srgb_of(ui.Color.mix_srgb(t.code_bg, t.accent, 0.55))
-        link_color: cyan
-        ansi: [
-            dim_black, red, green, yellow, blue, magenta, cyan, white,
-            bright_black, hi_red, hi_green, hi_yellow, hi_blue, hi_magenta, hi_cyan, bright_white,
-        ]
-    }
+    wheel: Wheel = Wheel {}
+    /// How much room the grid had in the last frame.
+    room: Option<ui.Size> = .None
 }
 
 /// Creates a Base16-themed embedded terminal state without spawning a shell yet.
@@ -149,7 +103,9 @@ fn translate_terminal_input(
             if key is .Char { ch } && ((ev.mods.ctrl && ev.mods.shift) || ev.mods.cmd) {
                 if ch == 'c' || ch == 'C' { return .Some(.Copy) }
                 if ch == 'v' || ch == 'V' { return .None }
+                if ch == 'f' || ch == 'F' { return .Some(.OpenFind) }
             }
+            if ev.mods.ctrl && ev.mods.shift && key is .Up | .Down { return .Some(.JumpPrompt(if key is .Up { -1 } else { 1 })) }
             let k = vt_key(key)?
             let text = match key {
                 .Space if !mods.ctrl && !mods.alt && !mods.super_key => " "
@@ -180,11 +136,6 @@ fn translate_terminal_input(
         })
         .Move => .Some(.PointerMove { col, row, x_pt: ev.x, y_pt: ev.y, mods })
         .Up { button } => .Some(.PointerUp { button: vt_button(button), col, row, x_pt: ev.x, y_pt: ev.y, mods })
-        .Wheel { dy, .. } => {
-            let step = std.f32.round(-dy / 18.0).to_i64()
-            let delta = if step == 0 && dy != 0.0 { if dy > 0.0 { -1 } else { 1 } } else { step }
-            .Some(.Scroll { delta_lines: delta, mods, col, row, x_pt: ev.x, y_pt: ev.y })
-        }
         .Focus => .Some(.Focus(true))
         .Blur => .Some(.Focus(false))
         _ => .None
@@ -194,7 +145,7 @@ fn translate_terminal_input(
 /// Ensures a local shell PTY is queued to spawn when entering the Terminal pane live.
 fn App.ensure_terminal_started(mut s: App) {
     if s.offline || s.terminal.running { return }
-    let cwd = viz.session.client.active_cwd(s.model, s.dir, s.repo)
+    let cwd = viz.session.client.active_cwd(s.model, s.dir, s.folder)
     s.terminal.cwd = cwd.clone()
     s.terminal.running = true
     s.terminal.exited = .None
@@ -202,9 +153,9 @@ fn App.ensure_terminal_started(mut s: App) {
     s.terminal.pending_cmds.push(.Spawn { cwd, size })
 }
 
-/// Restarts the embedded shell in the active thread's working directory.
+/// Restarts the shell in the open thread’s folder.
 fn App.restart_terminal(mut s: App) {
-    let cwd = viz.session.client.active_cwd(s.model, s.dir, s.repo)
+    let cwd = viz.session.client.active_cwd(s.model, s.dir, s.folder)
     let kind: ui.terminal.ThemeKind = if s.theme.dark { .Dark } else { .Light }
     let pane = ui.terminal.PaneState.with_scrollback(
         TERM_DEFAULT_ROWS,
@@ -243,7 +194,13 @@ fn App.apply_terminal_actions(mut s: App, actions: [ui.terminal.PaneAction]) {
             .RequestPaste => { s.terminal.want_paste = true }
             .TitleChanged(title) => { s.terminal.title = title.clone() }
             .CwdChanged(cwd) => { s.terminal.cwd = cwd.clone() }
-            .OpenLink(_) | .Bell | .OscExt(_) | .TmuxControl(_) => {}
+            .OpenLink(.Url(url)) => s.errands.push(.OpenLink(url.clone()))
+            // Which program a file is for is anyone's guess, but its path goes anywhere.
+            .OpenLink(.File { path, .. }) => {
+                s.clipboard_write = .Some(path.clone())
+                s.say(.Good("Copied the path"))
+            }
+            .Bell | .OscExt(_) | .TmuxControl(_) => {}
         }
     }
 }
@@ -263,10 +220,17 @@ fn App.on_terminal_input(mut s: App, ev: ui.InputEvent) {
         s.terminal.want_paste = true
         return
     }
+    // Whoever sees that the shell is gone and presses Enter wants another one.
+    if !s.terminal.running && ev.kind is .Key { key: .Enter, .. } { s.restart_terminal(); return }
     if ev.kind is .Focus { s.terminal.focused = true; s.composer_focused = false }
     if ev.kind is .Blur { s.terminal.focused = false }
     let size = s.terminal.pane.term.size()
-    let .Some(inp) = translate_terminal_input(ev, s.terminal.pane.metrics, size) else { return }
+    let inp: ui.terminal.PaneInput = if ev.kind is .Wheel { dy, .. } {
+        let lines = s.terminal.wheel.turn(0.0 - dy, 18.0)
+        if lines == 0 { return }
+        let (col, row) = s.terminal.pane.metrics.hit_cell(ev.x, ev.y, size)
+        .Scroll { delta_lines: lines, mods: vt_mods(ev.mods), col, row, x_pt: ev.x, y_pt: ev.y }
+    } else { translate_terminal_input(ev, s.terminal.pane.metrics, size) ?? return }
     let actions: Vec<ui.terminal.PaneAction> = []
     let now_ns = (std.num.max(0i64, s.now.ms)).to_u64() * 1_000_000u64
     s.terminal.pane.handle_input(inp, now_ns, mut actions)
@@ -301,13 +265,13 @@ fn draw_terminal_inspector(mut v: ui.View<Msg>, s: App) {
     let t = s.theme
     let width = s.inspector_width()
     let title = if !s.terminal.title.is_empty() { s.terminal.title.clone() } else { "Shell" }
-    let cwd = if !s.terminal.cwd.is_empty() { s.terminal.cwd.clone() } else { viz.session.client.active_cwd(s.model, s.dir, s.repo) }
+    let cwd = if !s.terminal.cwd.is_empty() { s.terminal.cwd.clone() } else { viz.session.client.active_cwd(s.model, s.dir, s.folder) }
     v.col("term_root", ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
         draw_inspector_tabs(mut v, s, .Terminal)
         hairline_h(mut v, "th_sep", t)
-        let sub_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(12.0, 6.0) })
-        v.row("term_sub", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, justify: .SpaceBetween, gap: 8.0, style: sub_st }) { mut v =>
-            v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        let sub_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(ROOMY, SNUG) })
+        v.row("term_sub", ui.Box { w: .Fill, h: .Fixed { pt: SUB_BAR }, align: .Center, justify: .SpaceBetween, gap: GAP, style: sub_st }) { mut v =>
+            v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: SNUG, align: .Center }) { mut v =>
                 let dot_color = if s.terminal.running { t.ok } else if s.terminal.exited is .Some(c) && c != 0u32 { t.danger } else { t.text_faint }
                 status_dot(mut v, "dot", dot_color, 6.0)
                 let t_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_strong) })
@@ -316,10 +280,10 @@ fn draw_terminal_inspector(mut v: ui.View<Msg>, s: App) {
                 let short_cwd = std.path.file_name(cwd) ?? cwd.clone()
                 v.text("cwd", fit_label(mut v, short_cwd, font_mono_small(), width * 0.35), p_st)
                 if s.terminal.exited is .Some(code) {
-                    badge(mut v, "exit", "exit $code", if code == 0u32 { t.text_muted } else { t.danger }, t.surface_raised)
+                    badge(mut v, "exit", if code == 0u32 { "ended · Enter restarts" } else { "exit $code · Enter restarts" }, if code == 0u32 { t.text_muted } else { t.danger }, t.surface_raised)
                 }
             }
-            v.row("ctrls", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+            v.row("ctrls", ui.Box { w: .Hug, h: .Hug, gap: HAIR }) { mut v =>
                 lucide_btn(mut v, "restart", .RefreshCw, false, t, .TerminalRestart)
                 v.describe_click_label("Restart shell")
             }
@@ -331,7 +295,9 @@ fn draw_terminal_inspector(mut v: ui.View<Msg>, s: App) {
         }
         v.on_input(|move ev| -> ui.Reply<Msg> {
             match ev.kind {
-                .Key { key: .Char { ch }, .. } if (ev.mods.ctrl || ev.mods.cmd) && (ch == '`' || ch == 'k' || ch == 'p' || ch == 'b' || ch == 'g' || ch == 'r' || ch == 'q') => .Pass
+                // The shell has all keys but the way out of it.
+                .Key { key: .Tab, .. } if ev.mods.ctrl || ev.mods.cmd => .Pass
+                .Key { key: .Char { ch }, .. } if ev.mods.ctrl && ch == '`' || ev.mods.cmd && viz.session.client.shortcut(ch) is .Some => .Pass
                 .Down { .. } | .Move | .Up { .. } | .Wheel { .. } | .Key { .. } | .KeyUp { .. } | .Text { .. } | .Composing { .. } | .Focus | .Blur => .Send(.TerminalInput(move ev))
                 _ => .Pass
             }
@@ -348,6 +314,8 @@ fn step_terminal_session(
     mut runner: ui.app.Runner<ui.app.Main, Msg>,
 ) -> Option<ui.terminal.LocalSession> needs { pty.PtySys, std.sys.Env, std.os.Libc, ui.WindowHost } {
     let sess_opt = move current
+    // A shell starts at the size it is going to have, so what it prints first is laid out for that.
+    if app.terminal.last_w <= 0.0 { return move sess_opt }
     let cmds = std.mem.take(mut app.terminal.pending_cmds)
     for cmd in cmds {
         match cmd {
@@ -412,7 +380,8 @@ fn step_terminal_session(
     }
     if eof || sess.is_eof() || sess.try_wait() is .Some(_) {
         let status = sess.close()
-        let code = status.code() ?? 0u32
+        // A shell says it this way when a signal ended what it ran.
+        let code = status.code() ?? (128u32 + (status.signal() ?? 0u32))
         let _ = runner.send(mut app, ui.app.MAIN, .TerminalExited(code), update)
         return .None
     }

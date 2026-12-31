@@ -6,12 +6,28 @@ namespace viz.session.client
 /// What a client is waiting to confirm after an `.Err(.Lost)` reply.
 @derive(Eq, Show)
 pub enum Unsure {
-    /// A turn of the open thread later than `after`, or a new follow-up that wasn't `waiting` then.
-    Prompt { pub text: str, pub after: Option<viz.types.TurnId>, pub waiting: Option<viz.protocol.Written> }
-    /// A queued follow-up that may have been unsent; if gone and not sent, bring it back.
-    Followup { pub said: viz.protocol.Written, pub after: Option<viz.types.TurnId> }
+    /// Something said in the open thread `after` that, or a new message that wasn't `waiting` then.
+    Prompt { pub text: str, pub after: Mark, pub waiting: Vec<viz.types.QueuedId> }
+    /// Waiting messages that may have been taken back. Those that are gone and weren't heard are.
+    TakenBack { pub waiting: Vec<viz.protocol.Queued>, pub after: Mark }
     /// A newly created thread whose id wasn't in `known`.
     Thread { pub title: str, pub known: Vec<viz.types.ThreadId> }
+}
+
+/// How far a thread was: its latest turn, and how often that was steered.
+@derive(Copy, Eq, Show)
+pub struct Mark { priv turn: Option<viz.types.TurnId>, priv steered: u64 }
+
+priv fn mark(model: viz.session.Model) -> Mark {
+    let last = model.turns.len()
+    Mark { turn: last_turn(model), steered: if last == 0 { 0 } else { steers(model.turns[last - 1]).len() } }
+}
+
+/// What the owner told a turn while it ran.
+priv fn steers(past: viz.protocol.PastTurn) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in past.entries { if entry is .Steer { said, source: .None } { out.push(said.text.clone()) } }
+    out
 }
 
 /// What a client does when nobody knows whether a request was done.
@@ -19,48 +35,54 @@ pub enum Unsure {
 pub enum Lost {
     /// Asking again does no harm.
     Harmless
-    /// The folder tells what came of it.
-    Folder
     /// The threads tell, once they are here again, and maybe settle what is `unsure`.
     Threads { pub unsure: Option<Unsure> }
 }
 
 /// How to find out what came of `request`, whose answer was lost.
 pub fn look_after(request: viz.protocol.Request, after: After, model: viz.session.Model) -> Lost {
-    let last = last_turn(model)
     match request {
-        .To { ask: .Send { prompt, .. }, .. } if after == .ClearComposer => .Threads { unsure: .Some(.Prompt { text: prompt.clone(), after: last, waiting: model.followup.clone() }) }
-        .To { ask: .Unsend | .Stop { .. }, .. } => .Threads { unsure: if model.followup is .Some(said) { .Some(.Followup { said: said.clone(), after: last }) } else { .None } }
+        .To { ask: .Send { prompt, .. }, .. } if after == .ClearComposer => .Threads { unsure: .Some(.Prompt { text: prompt.clone(), after: mark(model), waiting: [one.id for one in model.queue] }) }
+        .To { ask: .TakeBack { message }, .. } => .Threads { unsure: taken_back(model, message) }
+        .To { ask: .Stop { .. }, .. } => .Threads { unsure: taken_back(model, .None) }
         .Create { wish } => .Threads { unsure: .Some(.Thread { title: wish.title.clone(), known: [t.id for t in model.threads] }) }
-        .To { ask, .. } if is_deed(ask) && !(ask is .Move { .. }) => .Folder
-        .To { ask: .Show { .. } | .Look { .. } | .Checkout { .. } | .Settings { .. } | .Files { .. }, .. } | .Threads | .Repos { .. } | .Branches { .. }
-            | .Catalogue { .. } | .Harnesses { .. } | .Settings { .. } | .Timers | .Search { .. } | .Files { .. } | .FilesHere { .. } => .Harmless
+        .To { ask: .Show { .. } | .Look { .. } | .Checkout { .. } | .Settings { .. } | .Files { .. }, .. } | .Threads { .. } | .Archived { .. } | .Branches { .. }
+            | .Catalogue { .. } | .Harnesses { .. } | .Settings { .. } | .Timers { .. } | .Search { .. } | .Files { .. } | .Usage | .Open { .. } => .Harmless
         _ => .Threads { unsure: .None }
     }
 }
 
-/// Whether `text` appears as a user turn in `model` strictly after `after`.
-priv fn prompt_was_asked(model: viz.session.Model, text: str, after: Option<viz.types.TurnId>) -> bool {
+priv fn taken_back(model: viz.session.Model, message: Option<viz.types.QueuedId>) -> Option<Unsure> {
+    let waiting = [one.clone() for one in model.queue if one.source is .None && (message is .None || message == .Some(one.id))]
+    if waiting.is_empty() { .None } else { .Some(.TakenBack { waiting, after: mark(model) }) }
+}
+
+/// Whether the agent heard `text` from the owner after that.
+priv fn was_heard(model: viz.session.Model, text: str, after: Mark) -> bool {
     model.turns.any({ past =>
-        past.turn.source is .None
-            && viz.protocol.includes(past.turn.prompt, text)
-            && !(after is .Some(id) && past.turn.id <= id)
+        if after.turn is .Some(id) && past.turn.id < id { return false }
+        let known = after.turn == .Some(past.turn.id)
+        let told = steers(past)
+        !known && past.turn.source is .None && past.turn.prompt == text || told[std.num.min(if known { after.steered } else { 0 }, told.len())..].any({ said => said == text })
     })
 }
 
-/// Checks whether a lost `.Send` has appeared in `model` (as a turn or queued follow-up).
-/// Returns the confirmed prompt text if resolved.
+/// Checks whether a lost `.Send` has appeared in `model`, heard or waiting. Returns the confirmed prompt if so.
 pub fn resolve_lost_prompt(unsure: Unsure, model: viz.session.Model) -> Option<str> {
     let .Prompt { text, after, waiting } = unsure else { return .None }
-    let waits = model.followup is .Some(next) && model.followup != waiting && viz.protocol.includes(next.text, text)
-    if waits || prompt_was_asked(model, text, after) { .Some(text.clone()) } else { .None }
+    let waits = model.queue.any({ one => one.source is .None && one.said.text == text && !waiting.contains(one.id) })
+    if waits || was_heard(model, text, after) { .Some(text.clone()) } else { .None }
 }
 
-/// Checks whether a lost `.Unsend`/`.Stop` removed the queued follow-up without sending it.
-/// Returns `Some(written)` when the draft should be restored to the composer.
-pub fn resolve_lost_followup(unsure: Unsure, model: viz.session.Model) -> Option<viz.protocol.Written> {
-    let .Followup { said, after } = unsure else { return .None }
-    if model.followup is .None && !prompt_was_asked(model, said.text, after) { .Some(said.clone()) } else { .None }
+/// What a lost `.TakeBack` or `.Stop` did take back, for the composer.
+pub fn resolve_taken_back(unsure: Unsure, model: viz.session.Model) -> Option<viz.prompt.Written> {
+    let .TakenBack { waiting, after } = unsure else { return .None }
+    let back: Option<viz.prompt.Written> = .None
+    for one in waiting {
+        if model.queue.any({ next => next.id == one.id }) || was_heard(model, one.said.text, after) { continue }
+        back = .Some(viz.prompt.joined(back, one.said))
+    }
+    back
 }
 
 /// Finds a newly created thread matching `unsure` that wasn't in `known`.

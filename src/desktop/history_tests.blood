@@ -1,6 +1,6 @@
 namespace viz.desktop
 
-priv fn said(text: str) -> viz.protocol.Written { viz.protocol.Written { text: text.clone() } }
+priv fn said(text: str) -> viz.prompt.Written { viz.prompt.Written { text: text.clone() } }
 
 test "earlier prompts come back one by one, and then the draft" {
     let app = App.new("/code", viz.theme.Palette.standard())

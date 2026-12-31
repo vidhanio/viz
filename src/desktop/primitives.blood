@@ -20,7 +20,7 @@ fn badge<Msg>(mut v: ui.View<Msg>, key: str, text: str, fg: ui.Color, bg: ui.Col
         color: .Some(fg)
         font: font_meta_medium()
         corners: .Capsule
-        pad: ui.Insets.xy(7.0, 2.0)
+        pad: ui.Insets.xy(SNUG, HAIR)
     })
     v.text_box(key, text, .Hug, .Hug, st)
 }
@@ -29,31 +29,31 @@ fn badge<Msg>(mut v: ui.View<Msg>, key: str, text: str, fg: ui.Color, bg: ui.Col
 fn btn_primary<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg) {
     let wash = pressable(mut v, key, t.text, t.text_strong)
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+        font: font_button()
         pressed_bg: .Some(t.text_muted)
         color: .Some(t.canvas)
         corners: .Rounded
-        radius: 6.0
-        pad: ui.Insets.xy(10.0, 4.0)
+        radius: RADIUS_CONTROL
+        pad: ui.Insets.xy(ROOMY, TIGHT)
         ..wash
     })
-    v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
+    v.button_box(key, label, .Hug, .Fixed { pt: CONTROL }, st, move msg)
 }
 
 fn btn_secondary<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg, hover: Hover = .Fades) {
     let wash = wash_of(mut v, key, t.surface_raised, t.hover, hover)
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+        font: font_button()
         pressed_bg: .Some(t.selected)
         border_w: 1.0
         border: .Some(t.border)
         color: .Some(t.text)
         corners: .Rounded
-        radius: 6.0
-        pad: ui.Insets.xy(9.0, 4.0)
+        radius: RADIUS_CONTROL
+        pad: ui.Insets.xy(GAP, TIGHT)
         ..wash
     })
-    v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
+    v.button_box(key, label, .Hug, .Fixed { pt: CONTROL }, st, move msg)
 }
 
 /// Subtle transparent ghost button that reveals a surface wash on hover.
@@ -61,16 +61,16 @@ fn btn_ghost<Msg>(mut v: ui.View<Msg>, key: str, label: str, active: bool, t: Th
     let wash = pressable(mut v, key, if active { t.surface_raised } else { ui.Color.clear() }, t.hover)
     let fg = if active { t.text_strong } else { t.text_muted }
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+        font: font_button()
         pressed_bg: .Some(t.selected)
         color: .Some(fg)
         hover_color: .Some(t.text_strong)
         corners: .Rounded
-        radius: 6.0
-        pad: ui.Insets.xy(8.0, 4.0)
+        radius: RADIUS_CONTROL
+        pad: ui.Insets.xy(GAP, TIGHT)
         ..wash
     })
-    v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
+    v.button_box(key, label, .Hug, .Fixed { pt: CONTROL }, st, move msg)
 }
 
 /// Crisp circular status indicator dot.
@@ -82,14 +82,14 @@ fn status_dot<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color, size: f32 = 7
 /// How much of something is used, in the ink its number has.
 fn meter<Msg>(mut v: ui.View<Msg>, key: str, percent: f32, ink: ui.Color, t: Theme) {
     let used = std.num.clamp(percent / 100.0, 0.0f32, 1.0f32)
-    let track = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(t.border, t.text_muted, 0.16)), corners: .Capsule, clip_children: true })
+    let track = v.style(ui.Style { bg: .Some(t.meter_track()), corners: .Capsule, clip_children: true })
     let fill = v.style(ui.Style { bg: .Some(if used <= 0.0 { ui.Color.clear() } else { ink }), corners: .Capsule })
     let cols: [ui.GridTrack; 2] = if used <= 0.0 { [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }] }
         else if used >= 1.0 { [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }] }
         else { [.Fr { n: used }, .Fr { n: 1.0 - used }] }
-    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: track }, cols) { mut v =>
-        v.rect("fill", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: fill })
-        v.spacer("rest", .Fill, .Fixed { pt: 5.0 })
+    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: METER_HEIGHT }, style: track }, cols) { mut v =>
+        v.rect("fill", ui.Box { w: .Fill, h: .Fixed { pt: METER_HEIGHT }, style: fill })
+        v.spacer("rest", .Fill, .Fixed { pt: METER_HEIGHT })
     }
 }
 
@@ -101,8 +101,7 @@ fn working_spinner<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color, size: f3
 /// The card of what floats beside the control it belongs to.
 fn floating_card<Msg>(mut v: ui.View<Msg>, t: Theme) -> ui.StyleId {
     v.style(ui.Style {
-        overlay: true, blocks_input: false, bg: .Some(t.floating), border_w: 1.0, border: .Some(t.border), radius: 8.0, pad: ui.Insets.all(4.0),
-        shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: if t.dark { 0.36 } else { 0.14 },
+        overlay: true, blocks_input: false, pad: ui.Insets.all(TIGHT), ..raised(t, .Popover)
     })
 }
 
@@ -158,8 +157,8 @@ fn shelter(mut v: ui.View<Msg>) { v.on_input(|move _ev| -> ui.Reply<Msg> { .Pass
 
 /// Darkens the window behind a dialog, and closes it when clicked. It lies apart from the dialog, so that one can
 /// slide in while this only fades.
-fn scrim(mut v: ui.View<Msg>, key: str, dark: f32, move dismiss: Msg) {
-    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000u32, dark)), overlay: true, blocks_input: true, ..appearing(SPRING_MODAL) })
+fn scrim(mut v: ui.View<Msg>, key: str, tint: ui.Color, move dismiss: Msg) {
+    let style = v.style(ui.Style { bg: .Some(tint), frost: 1.0, overlay: true, blocks_input: true, ..fading(SPRING_MODAL) })
     v.rect(key, ui.Box { w: .Fill, h: .Fill, style })
     v.on_click(move dismiss)
     v.decorative()
@@ -167,17 +166,14 @@ fn scrim(mut v: ui.View<Msg>, key: str, dark: f32, move dismiss: Msg) {
 
 /// A dialog in the middle of the window, over a scrim. Escape or a click beside it sends `dismiss`.
 fn dialog(mut v: ui.View<Msg>, key: str, title: str, t: Theme, move dismiss: Msg, body: |mut ui.View<Msg>| -> ()) {
-    scrim(mut v, "$key-scrim", if t.dark { 0.40 } else { 0.20 }, dismiss.clone())
-    let layer = v.style(ui.Style { overlay: true, blocks_input: true, ..appearing(SPRING_MODAL, 8.0) })
-    let card = v.style(ui.Style {
-        bg: .Some(t.floating), border_w: 1.0, border: .Some(t.border), radius: 12.0, pad: ui.Insets.all(20.0),
-        shadow_blur: 32.0, shadow_dy: 10.0, shadow_alpha: if t.dark { 0.48 } else { 0.18 },
-    })
+    scrim(mut v, "$key-scrim", t.dim(), dismiss.clone())
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true, ..appearing(SPRING_MODAL, GAP) })
+    let card = v.style(ui.Style { pad: ui.Insets.all(VAST), ..raised(t, .Dialog) })
     v.col(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: layer }) { mut v =>
         v.on_click(dismiss.clone())
         v.describe_click_label("Close dialog")
         v.key(.Escape, ui.Mods {}, dismiss.clone())
-        v.col("panel", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 14.0, style: card }) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed { pt: DIALOG_WIDTH }, h: .Hug, gap: WIDE, style: card }) { mut v =>
             v.describe_dialog()
             v.text("title", title, v.style(ui.Style { font: font_title(), color: .Some(t.text_strong) }))
             body(mut v)

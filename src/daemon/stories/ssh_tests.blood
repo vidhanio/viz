@@ -74,7 +74,7 @@ priv fn Site.arrivals(s: Site) -> str needs { std.sys.Process } { s.run(r#"grep 
 fn Site.start(s: Site, side: str) needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } {
     let _ = s.run(r#"
 unset VIZ_THREAD VIZ_STATE VIZ_CONFIG
-PATH=$PWD/bin:$PATH VIZ_STATE=$PWD/$1 VIZ_CONFIG=$PWD/$1/config.toml XDG_RUNTIME_DIR=$PWD/run bin/viz serve >>"$1.log" 2>&1 </dev/null &
+PATH=$PWD/bin:$PATH VIZ_STATE=$PWD/$1 VIZ_CONFIG=$PWD/$1/config.toml XDG_RUNTIME_DIR=$PWD/run bin/viz daemon run >>"$1.log" 2>&1 </dev/null &
 echo $! >"$1.pid""#, [side.clone()])
     provide { viz.client.Daemon.Socket("${s.dir}/$side/viz.sock") } { arrive() }
 }
@@ -114,65 +114,70 @@ priv fn Site.story(s: Site) -> Vec<str>
     let slow = "--dir ${s.dir}/work slow"
     let out: Vec<str> = [s.connect()]
     s.start("near")
-    out.push(s.until("near", "new --on far $slow", "nothing is serving")?)
-    out.push(s.until("near", "new --on nobody $slow", "nobody: ")?)
-    out.push(s.sh("near", "threads")?)
+    out.push(s.until("near", "thread new --on far $slow", "No daemon at")?)
+    out.push(s.until("near", "thread new --on nobody $slow", "nobody: ")?)
+    out.push(std.text.join(table_rows(s.sh("near", "list")?), "\n"))
 
     s.start("far")
-    let id = s.sh("near", "new --on far $slow")?
-    let number: Option<i64> = try std.num.parse_i64(id)
-    if number is .None { out.push(id); return out }
+    let id = s.sh("near", "thread new --on far $slow")?
+    if !id.starts_with("far:") { out.push(id); return out }
     let arrivals = s.arrivals()
     let _ = s.sh("near", "send $id 'run echo hi'")?
     out.push(s.until("near", "show $id", "(completed)")?)
-    let _ = s.sh("far", "new --dir ${s.dir} theirs")?
-    out.push(s.until("near", "threads", "@far\ttheirs")?)
+    let theirs = s.sh("far", "thread new --dir ${s.dir} theirs")?
+    out.push(s.until("near", "show far:$theirs", "")?)
     out.push(if s.arrivals() == arrivals { "one connection" } else { "$arrivals connections, then ${s.arrivals()}" })
 
     // All of it goes over the one connection, more than a request usually may hold.
-    let moves = s.sh("near", "new --dir ${s.dir}/mine moves")?
+    let left = s.sh("near", "thread new --dir ${s.dir}/mine moves")?
     let _ = s.run("echo kept >note")
-    let _ = s.sh("near", "send --attach ${s.dir}/note $moves look")?
-    out.push(s.until("near", "threads", "\tcompleted\tmock\tmoves")?)
-    out.push(s.sh("near", "move --dir ${s.dir}/theirs $moves far")?)
-    let _ = s.sh("near", "send $moves 'run wc -c <big; pwd'")?
-    let landed = s.until("near", "show $moves", "3000000\n${s.dir}/far/worktrees/theirs-")?
+    let _ = s.sh("near", "send --attach ${s.dir}/note $left look")?
+    out.push(s.until("near", "show $left", "note")?)
+    let _ = s.sh("near", "wait $left")?
+    let moved = s.sh("near", "thread move --dir ${s.dir}/theirs $left far")?
+    if !moved.starts_with("far:") { out.push(moved); return out }
+    out.push(s.until("near", "show $left", "Moved to $moved")?.replace(moved, "there"))
+    let _ = s.sh("near", "send $moved 'run wc -c <big; pwd'")?
+    let landed = s.until("near", "show $moved", "3000000\n${s.dir}/far/worktrees/theirs-")?
     out.push(if landed.starts_with("3000000") { "moved" } else { landed })
-    out.push(s.attaches(moves)?)
-    // While it works it can't leave.
-    out.push(s.until("far", "threads", "\tcompleted\tmock\tmoves")?)
-    // Its machine sends it back, and it is the thread that left.
-    let lines = [std.text.split(line, "\t")[0].clone() for line in std.text.lines(s.sh("far", "threads")?) if line.contains("\tmoves\t") && !line.contains("@")]
-    if lines.len() != 1 { out.push(s.sh("far", "threads")?); return out }
-    out.push(s.sh("far", "move --dir ${s.dir}/mine ${lines[0]} near")?)
-    let _ = s.sh("near", "send $moves 'run wc -c <big; pwd; echo again'")?
-    let back = s.until("near", "show $moves", "3000000\n${s.dir}/near/worktrees/mine-")?
-    out.push(if back.starts_with("3000000") { "and back" } else { back })
-    out.push(s.until("far", "threads", "@near\tmoves")?)
-    out.push(std.text.join([line.clone() for line in std.text.lines(s.sh("near", "threads")?) if line.contains("\tmoves\t") && (line.contains("@") || !line.starts_with("$moves\t"))], "\n"))
+    out.push(s.attaches(moved)?)
+    let _ = s.sh("near", "wait $moved")?
+    // From there it can come back, as another thread once more.
+    let back = s.sh("far", "thread move --dir ${s.dir}/mine ${moved["far:".len..]} near")?
+    if !back.starts_with("near:") { out.push(back); return out }
+    let _ = s.sh("near", "send ${back["near:".len..]} 'run wc -c <big; pwd; echo again'")?
+    let home = s.until("near", "show ${back["near:".len..]}", "3000000\n${s.dir}/near/worktrees/mine-")?
+    out.push(if home.starts_with("3000000") { "and back" } else { home })
 
     out.push(if s.stop("far") { "far stops" } else { "far lingers" })
     s.start("far")
     out.push(s.until("near", "send $id hang", "")?)
-    out.push(s.until("far", "threads", "\trunning\t")?)
+    out.push(s.until("far", "list", "  running  ")?)
     s.hang_up()
-    out.push(s.until("near", "stop $id", "as soon as it can")?)
-    out.push(s.until("near", "threads", "offline")?)
-    out.push(s.until("far", "threads", "\trunning\t")?)
+    // Nobody can be told anything there now. Its owner hears that, and tells it again.
+    let lost = ""
+    for _ in 0..600 {
+        if table_rows(s.sh("near", "list")?).any({ row => row.starts_with("$id ") && row.contains(" offline ") }) { lost = "offline"; break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    out.push(if lost.is_empty() { "far is still online" } else { lost })
+    out.push(if s.sh("near", "stop $id")?.starts_with("viz: ") { "not told" } else { "told" })
+    out.push(s.until("far", "list", "  running  ")?)
     out.push(s.connect())
-    out.push(s.until("far", "threads", "\tcancelled\t")?)
-    out.push(s.until("near", "threads", "\tcancelled\t")?)
+    out.push(s.until("near", "stop $id", "")?)
+    out.push(s.until("near", "list", "  cancelled  ")?)
+    out.push(s.until("far", "list", "  cancelled  ")?)
     out
 }
 
 /// Attaches something to a thread that runs on `far`, and says of it what no header can carry. Returns all that `far` keeps then: what
 /// came with the thread, and this.
 priv fn Site.attaches(s: Site, thread: str) -> str needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix } fails { std.Malformed } {
-    let id = viz.types.ThreadId.new(std.num.parse_i64(thread) catch { std.Overflow { .. } => fail std.Malformed { at: 0 }, _ => ? })
+    let id = tid(thread)?
     provide { viz.client.Daemon.Socket("${s.dir}/near/viz.sock") } {
         let answer: std.Result<viz.protocol.Reply, viz.client.Error> = try {
             let meta = viz.client.Daemon.put_blob(viz.blobs.Blob { bytes: std.bytes.of_str("sent"), mime: "text/plain" })?
-            let lie = viz.protocol.Anchor { start: 0, end: 2, target: .Blob { digest: meta.digest, mime: "text/plain\r\nviz-dialect: 0", name: .Some("a\r\nb") } }
+            let lie = viz.prompt.Anchor { start: 0, end: 2, target: .Blob { digest: meta.digest, mime: "text/plain\r\nviz-dialect: 0", name: .Some("a\r\nb") } }
             viz.client.Daemon.ask(.To { thread: id, ask: .Send { prompt: "it", anchors: [lie] } })?
         }
         if answer != .Ok(.Done) { return "$answer" }
@@ -193,9 +198,8 @@ priv fn troubles(built: str) -> Vec<str>
     let seen: Vec<str> = site.story() catch { cli.Usage { .. } => ["not a command of viz"], std.Malformed { .. } => ["not text"] }
     site.hang_up()
     let want = [
-        "", "nothing is serving", "nobody: ", "", "(completed)", "@far\ttheirs", "one connection", "\tcompleted\tmock\tmoves", "", "moved", "keptsent",
-        "\tcompleted\tmock\tmoves", "", "and back", "@near\tmoves", "", "far stops", "", "\trunning\t",
-        "as soon as it can", "offline", "\trunning\t", "", "\tcancelled\t", "\tcancelled\t",
+        "", "No daemon at", "nobody: ", "# far is offline.\n# nobody is offline.", "(completed)", "", "one connection", "note", "Moved to there", "moved", "keptsent", "and back",
+        "far stops", "", "  running  ", "offline", "not told", "  running  ", "", "", "  cancelled  ", "  cancelled  ",
     ]
     let out = ["step $i: ${seen[i]}" for i in 0..seen.len() if i >= want.len() || seen[i] != want[i]]
     if seen.len() < want.len() { out.push("it ended after step ${seen.len()}") }

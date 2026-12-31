@@ -3,8 +3,8 @@ namespace viz.screen
 
 /// What can be typed after a slash: viz's own commands, then those of the open thread's harness.
 fn Screen.callable(s: Screen) -> Vec<viz.session.client.Item> {
-    let all = viz.session.client.palette()
-    all.append_move(s.bot_items())
+    let all = viz.session.client.palette(s.model)
+    for item in mut all { if !item.keys.is_empty() { item.hint.push("   ${item.keys}") } }
     for c in s.model.commands {
         let description = std.text.join(std.text.split_whitespace(c.description), " ")
         let hint = if description.is_empty() { "(agent)" } else { "$description   (agent)" }
@@ -13,65 +13,11 @@ fn Screen.callable(s: Screen) -> Vec<viz.session.client.Item> {
     all
 }
 
-/// The key after Ctrl+X. One that means nothing is dropped.
-fn Screen.lead(mut s: Screen, ev: terminal.Event) -> Effect {
-    for bind in viz.session.client.Command.binds() {
-        if bind.after != 0 && (tui.matches_chord(tui.chord(bind.after, 0), ev) || tui.matches_chord(tui.chord(bind.after, terminal.MOD_CTRL), ev)) {
-            return s.run_command(bind.command, "")
-        }
-    }
-    .Draw
-}
-
 /// Leaves a picker, then empties the prompt, then quits.
 fn Screen.clear_or_quit(mut s: Screen) -> Effect {
     if s.popup is .Some { s.dismiss(); return .Draw }
-    if s.asking is .Some || s.editor.is_empty() { return .Quit }
+    if s.editor.is_empty() { return .Quit }
     s.editor.clear()
     s.recalled = .None
     .Draw
-}
-
-/// A key and what it does.
-priv struct Hint { key: str, does: str }
-
-/// Every key that does something here: those of the panel that has them, those that follow Ctrl+X, then those that work without it.
-priv fn Screen.hints(s: Screen) -> Vec<Hint> {
-    let panel: Vec<(str, str)> = if s.in_panel() {
-        [("↑ ↓", "Choose a file or line"), ("enter", "Open or close it"), ("← →", "Look from elsewhere"), ("/", "Filter files"), ("s", "Unified / Split diff"), ("a", "Show all diff rows"), ("tab", "Quote the line"), ("space", "Tick for the commit"), ("g", "Do the next step"), ("c", "Commit what is ticked"), ("d", "Have the message written"), ("p", "Push or pull"), ("m", "Merge into base"), ("M", "Merge keeping commits"), ("x", "Remove worktree"), ("r", "Open pull request"), ("f", "Full width and back"), ("esc", "Back to the prompt")]
-    } else { [] }
-    let all = [Hint { key: key.clone(), does: does.clone() } for (key, does) in panel]
-    for b in viz.session.client.Command.binds() { if b.after != 0 { all.push(Hint { key: viz.session.client.letter(b.after), does: b.hint.clone() }) } }
-    let direct: Vec<(str, str)> = if s.in_panel() { [] } else if s.asking is .Some {
-        [("enter", "Accept"), ("tab", "Next field"), ("space", "Pick one of several"), ("esc", "Decline")]
-    } else {
-        [("enter", "Send"), ("enter enter", "Send now"), ("esc esc", "Stop"), ("↑", "Earlier prompts"), ("tab", "Next tab"), ("shift+tab", "Think harder")]
-    }
-    for (key, does) in direct { all.push(Hint { key: key.clone(), does: does.clone() }) }
-    all.push(Hint { key: "ctrl+p / k", does: "Commands" })
-    all.push(Hint { key: "pgup", does: "Scroll back" })
-    all
-}
-
-/// How many columns of keys fit after Ctrl+X, and how many rows they take.
-fn lead_shape(s: Screen, width: u64) -> (u64, u64) {
-    let columns = std.num.max(1u64, width / 30)
-    (columns, (s.hints().len() + columns - 1) / columns)
-}
-
-fn lead_menu(s: Screen, mut v: tui.View<Msg>, width: u64) {
-    let (columns, rows) = lead_shape(s, width)
-    let hints = s.hints()
-    for r in 0..rows {
-        v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(s.gutter.to_u8()), background: v.theme.raised) { v =>
-            for c in 0..columns {
-                let i = r + c * rows
-                if i >= hints.len() { continue }
-                v.row(width: cells(30), height: cells(1), padding: tui.Insets { right: 2 }) { v =>
-                    v.text("${hints[i].key}  ", foreground: ink(v, .Accent), bold: true)
-                    label(mut v, hints[i].does, .Quiet)
-                }
-            }
-        }
-    }
 }

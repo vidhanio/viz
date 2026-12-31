@@ -24,7 +24,14 @@ priv struct InitializedWire {
     agent_capabilities: AgentCapabilities = AgentCapabilities {}
     auth_methods: Option<Vec<acp.Open<AuthMethodWire>>>
     agent_info: Option<acp.Implementation>
+    @std.Json(rename: "_meta") meta: Option<InitializedMeta> = .None
 }
+
+@derive(Copy, std.Json)
+priv struct InitializedMeta { steering: Option<Supported> = .None }
+
+@derive(Copy, std.Json)
+priv struct Supported { supported: bool = false }
 
 @derive(std.Json)
 priv struct AuthMethodWire {
@@ -46,9 +53,9 @@ priv fn AuthMethodWire.value(w: AuthMethodWire) -> acp.AuthMethod {
 }
 
 fn Initialized.read(json: str) -> Initialized fails { acp.Error } {
-    let InitializedWire { protocol_version, agent_capabilities, auth_methods, agent_info } = acp.read<InitializedWire>(json)?
+    let InitializedWire { protocol_version, agent_capabilities, auth_methods, agent_info, meta } = acp.read<InitializedWire>(json)?
     if protocol_version != 1 { fail .UnsupportedVersion { offered: [protocol_version] } }
-    Initialized { capabilities: agent_capabilities, auth_methods: [m.value() for m in acp.Open.known(auth_methods ?? [])], info: agent_info }
+    Initialized { capabilities: agent_capabilities, auth_methods: [m.value() for m in acp.Open.known(auth_methods ?? [])], info: agent_info, steering: meta is .Some(InitializedMeta { steering: .Some(Supported { supported: true }) }) }
 }
 
 @derive(std.Json)

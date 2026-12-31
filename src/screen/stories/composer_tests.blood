@@ -10,21 +10,17 @@ test "screen cuts, copies and pastes between the prompt, the conversation and th
             write(mut s, "one two")
             act(mut s, terminal.KEY_LEFT, terminal.MOD_SHIFT | terminal.MOD_CTRL)
             act(mut s, 'x', terminal.MOD_CTRL)
-            assert s.editor.text() == "one " && Tty.paste() == .Some("two") && s.armed is .None
+            assert s.editor.text() == "one " && Tty.paste() == .Some("two")
             act(mut s, 'v', terminal.MOD_CTRL)
             act(mut s, 'v', terminal.MOD_CTRL)
             assert s.editor.text() == "one twotwo"
-            // With nothing selected Ctrl+X still waits for a key.
-            act(mut s, 'x', terminal.MOD_CTRL)
-            assert s.armed == .Some(.Lead)
-            act(mut s, 'e')
+            choose_command(mut s, "editor")
             assert s.editing
             write_outside(mut s)
             assert s.editor.text() == "one twotwo, edited"
             act(mut s, terminal.KEY_ENTER)
             watch(mut s)
-            act(mut s, 'x', terminal.MOD_CTRL)
-            act(mut s, 'y')
+            choose_command(mut s, "copy")
             assert Tty.paste() == .Some("echo: one twotwo, edited") && s.toast == .Some(.Good("Copied"))
             // An earlier prompt that something is pasted into is a new one.
             act(mut s, terminal.KEY_UP)
@@ -42,25 +38,16 @@ test "screen cuts, copies and pastes between the prompt, the conversation and th
     }
 }
 
-test "what follows /now is said, even if it reads like a command" {
-    let s = Screen { dir: "/repo" }
-    s.model.active = .Some(viz.types.ThreadId.new(1))
-    for said in ["/delete", "/quit"] {
-        s.editor.set_text("/now $said")
-        assert s.submit(false) is .Compose(.To { ask: .Send { prompt, hurry: true, .. }, .. }) && prompt == said
-    }
-}
-
 test "screen goes on with a list, shows Markdown as it is written, and sends the exact draft" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
             write(mut s, "- first")
             act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
             write(mut s, "**second**")
-            act(mut s, terminal.KEY_ENTER, terminal.MOD_ALT)
+            act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
             act(mut s, terminal.KEY_ENTER, terminal.MOD_SHIFT)
             write(mut s, "done")
             let draft = "- first\n- **second**\ndone"

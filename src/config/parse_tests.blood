@@ -13,12 +13,13 @@ test "a full config parses into typed values" {
 machines = ["studio"]
 worktree_setup = ["tools/setup", "--quick"]
 
+[secrets]
+key = "~/extra"
 [harnesses.claude]
 name = "Claude Code"
 command = ["claude-agent-acp", "--verbose"]
 idle_timeout = "1h"
-env.API_KEY = { env = "API_KEY" }
-env.EXTRA = { file = "~/extra" }
+env.API_KEY.secret = "key"
 
 [presets.quick]
 harness = "claude"
@@ -28,7 +29,7 @@ effort = "low"
     let harness = file.harnesses.get_str("claude")?
     assert harness.name == .Some("Claude Code") && harness.command == ["claude-agent-acp", "--verbose"]
     assert harness.idle_timeout == .Some(viz.timer.Span.minutes(60)) && file.idle_timeout == viz.timer.Span.minutes(15)
-    assert harness.env.get_str("API_KEY")? == Secret.Env("API_KEY") && harness.env.get_str("EXTRA")? == Secret.File("~/extra")
+    assert harness.env.get_str("API_KEY")? == Secret { secret: "key" }
     assert file.presets.get_str("quick")? == Preset { harness: .Some(viz.types.HarnessName.new("claude")), effort: .Some("low") }
 }
 
@@ -47,7 +48,7 @@ test "what is wrong is refused in one line that says where" {
         // Keys nobody knows, at every depth.
         ("extra = 1\n", "extra: unknown key"),
         ("${ONE}extra = 1\n", "harnesses.a.extra: unknown key"),
-        ("${ONE}env.K = { file = \"/x\", extra = 1 }\n", "harnesses.a.env.K.extra: unknown key"),
+        ("${ONE}env.K = { secret = \"key\", extra = 1 }\n", "harnesses.a.env.K.extra: unknown key"),
         ("[presets.p]\nextra = 1\n", "presets.p.extra: unknown key"),
         ("[bots.b]\nharness = \"a\"\n", "bots: unknown key"),
         // Names.
@@ -74,12 +75,23 @@ test "what is wrong is refused in one line that says where" {
     assert syntax.starts_with("line ") && syntax.contains("column ") && !syntax.contains("\n")
 }
 
-test "a secret is named by one file or variable, and one written into the config isn't shown" {
-    let sources = "{ file = \"..\" } or { env = \"..\" }"
-    for (value, why) in [
-        ("\"hunter2\"", "expected $sources, found Str"), ("{}", "expected $sources, found Other"),
-        ("{ file = \"/hunter2\", env = \"K\" }", "expected only one of file or env, found Other"), ("{ env = 1 }", "env: expected str, found Number"),
+
+test "usage and secrets say which key is wrong and what is allowed" {
+    for (text, key, allowed) in [
+        ("usage = false", "usage", "table"),
+        ("[usage.other]", "usage.other", "opencode-go"),
+        ("[usage.antigravity]\nfolder = 'x'", "usage.antigravity.folder", "command"),
+        ("[usage.opencode-go]", "usage.opencode-go.token", "required"),
+        ("[secrets]\nwork='/key'\n[usage.opencode-go]\ntoken='other'", "usage.opencode-go.token", "work"),
+        ("${ONE}env.K.secret = 'missing'", "harnesses.a.env.K.secret", "none declared"),
+        ("${ONE}env.K.file = '/key'", "harnesses.a.env.K.file", "unknown key"),
+        ("${ONE}env.K.env = 'KEY'", "harnesses.a.env.K.env", "unknown key"),
+        ("${ONE}icon = 'codex'", "harnesses.a.icon", "openai"),
+        ("${ONE}usage = ['agy']", "harnesses.a.usage", "antigravity"),
+        ("${ONE}usage = ['claude']\n[usage.codex]", "harnesses.a.usage", "codex"),
     ] {
-        assert refusal("${ONE}env.K = $value\n") == "harnesses.a.env.K: $why"
+        let why = refusal(text)
+        assert why.contains(key) && why.contains(allowed)
     }
+    assert refusal("${ONE}usage = ['opencode-go']\n[usage.opencode-go]\nenabled = false").is_empty()
 }

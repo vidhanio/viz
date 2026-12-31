@@ -13,13 +13,14 @@ fn configuration(world: viz.scene.WorldSpec, local: bool) -> viz.config.Config f
     if specs.is_empty() { specs.push(viz.scene.HarnessSpec { id: "codex", name: "Codex" }) }
     let preferred = harness(world.default_harness ?? specs[0].id)?
     let config = viz.config.Config { machines: [], default_harness: .Some(preferred.clone()), harnesses: Map.new() }
+    for q in world.quotas { config.usage.insert(q.provider.clone(), "") }
     for spec in specs {
         let id = harness(spec.id)?
         if config.harnesses.contains(id) || spec.name.trim().is_empty() { fail viz.scene.Error { message: "duplicate or unnamed harness '$id'" } }
         let command: Vec<str> = [spec.id.clone()]
         command.append_move(spec.args.clone())
         config.harnesses.insert(id, viz.config.Harness {
-            command, name: .Some(spec.name.clone()), brand: spec.brand.clone(), env: Map.new(), idle_timeout: viz.timer.Span.minutes(15),
+            command, name: .Some(spec.name.clone()), icon: spec.icon.clone(), usage: spec.usage.clone(), env: Map.new(), idle_timeout: viz.timer.Span.minutes(15),
         })
     }
     if !config.harnesses.contains(preferred) { fail viz.scene.Error { message: "unknown default harness '$preferred'" } }
@@ -74,26 +75,39 @@ priv fn quiesce() needs { viz.daemon.Simulation } fails { viz.scene.Error } {
     fail viz.scene.Error { message: "seeding did not settle in $BUDGET beats" }
 }
 
+priv fn set_timers(thread: viz.types.ThreadId, timers: [viz.scene.TimerSeed]) needs { viz.client.Daemon } fails { viz.scene.Error } {
+    for timer in timers { let _ = ask(.To { thread, ask: .Remind { when: timer.when.clone(), repeat: timer.repeat.clone(), prompt: timer.prompt.clone() } })? }
+}
+
 fn seed(scene: viz.scene.Scene) needs { viz.client.Daemon, viz.daemon.Simulation } fails { viz.scene.Error } {
     let world = scene.file.world
     viz.daemon.Simulation.set_scenarios(world.scenarios) catch { e => fail viz.scene.Error { message: "$e" } }
     for blob in scene.images {
         let _ = viz.client.Daemon.put_blob(blob) catch { e => fail viz.scene.Error { message: "image ${blob.name}: $e" } }
     }
-    for spec in world.bots { let _ = ask(.CreateBot { spec: spec.clone() })? }
+    for spec in world.bots {
+        let name = viz.types.BotName.parse(spec.name) catch { _ => fail viz.scene.Error { message: "${spec.name} is no name for a bot" } }
+        let .Created { thread } = ask(.CreateBot { name, about: spec.about.clone() })? else { fail viz.scene.Error { message: "could not create the bot ${spec.name}" } }
+        for prompt in spec.prompts {
+            let _ = ask(.To { thread, ask: .Send { prompt: prompt.clone() } })?
+            quiesce()?
+        }
+        set_timers(thread, spec.timers)?
+        if spec.paused { let _ = ask(.To { thread, ask: .Pause { paused: true } })? }
+    }
     quiesce()?
     for item in world.threads {
         let wish = viz.protocol.Wish {
-            from: item.dir.clone(), title: item.title.clone() ?? "New thread", title_locked: item.title.is_some(),
+            at: .Directory { path: item.dir.clone() }, title: item.title.clone() ?? "New thread", title_locked: item.title.is_some(),
         }
-        if item.machine is .Some(name) { wish.on = .Some(machine_name(name)?); wish.dir = .Some(item.dir.clone()) }
+        if item.machine is .Some(name) { wish.on = .Some(machine_name(name)?) }
         if item.harness is .Some(id) { wish.harness = .Some(harness(id)?) }
         let .Created { thread } = ask(.Create { wish })? else { fail viz.scene.Error { message: "could not create thread in ${item.dir}" } }
         for prompt in item.prompts {
             let _ = ask(.To { thread, ask: .Send { prompt: prompt.clone() } })?
             quiesce()?
         }
-        for timer in item.timers { let _ = ask(.To { thread, ask: .Remind { when: timer.when.clone(), prompt: timer.prompt.clone() } })? }
+        set_timers(thread, item.timers)?
         if item.title is .Some(title) { let _ = ask(.To { thread, ask: .Rename { title: title.clone() } })? }
     }
     for spec in world.machines { if spec.offline { viz.daemon.Simulation.set_online(machine_name(spec.name)?, false) } }

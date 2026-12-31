@@ -84,20 +84,26 @@ priv fn out_of(command: Command) -> Option<str> {
     match command { .Capture { out, .. } => .Some(out.clone()), .Watch { out, .. } => out.clone(), .Test { .. } | .Preview { .. } => .None }
 }
 
-/// Lists `frames` in the `manifest.json` of `out`, by where they are from there.
-fn write_manifest(out: str, frames: [Frame]) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// What `manifest.json` lists.
+@derive(std.Json)
+struct Manifest { shots: Vec<Frame>, films: Vec<Film> }
+
+/// Lists everything in the `manifest.json` of `out`, by where it is from there.
+fn write_manifest(out: str, frames: [Frame], films: [Film]) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out)?
     let listed = [Frame { file: std.path.relative(out, one.file), ..one.clone() } for one in frames]
-    std.sys.write_text(std.path.join(out, "manifest.json"), "${std.json.encode_pretty(listed)}\n")?
+    let filmed = [Film { sheet: std.path.relative(out, one.sheet), frames: [std.path.relative(out, file) for file in one.frames], ..one.clone() } for one in films]
+    std.sys.write_text(std.path.join(out, "manifest.json"), "${std.json.encode_pretty(Manifest { shots: listed, films: filmed })}\n")?
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, Terminal, ui.WindowHost, pty.PtySys, viz.desktop.BrandAssets, viz.desktop.IconAssets } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Terminal, ui.WindowHost, pty.PtySys, viz.desktop.HarnessIconAssets, viz.desktop.IconAssets } {
         let command = cli.parse_versioned<Command>("stage", viz.types.VERSION, std.os.args()) catch { usage => return cli.report(usage) }
         let jobs = plan(command) catch { viz.scene.Error { message } => { std.sys.Stdio.eprintln("stage: $message"); return 1 } }
         // One that fails doesn't keep the others from being played.
         let failed = 0u8
         let frames: Vec<Frame> = []
+        let films: Vec<Film> = []
         for (scene, job) in jobs {
             let seed = scene.file.seed
             let report = try {
@@ -121,11 +127,12 @@ pub fn main() -> u8 {
                 viz.scene.Error { message } => { std.sys.Stdio.eprintln("stage: ${name_of(job.surface)}: $message"); failed = 1; continue }
                 e => { std.sys.Stdio.eprintln("stage: database: $e"); return 1 }
             }
+            films.append_move(report.films.clone())
             frames.append_move(move report.frames)
             std.sys.Stdio.write_out("ok ${scene.name} ${name_of(job.surface)} (${report.steps} steps, ${report.beats} beats)\n") catch { e => { std.sys.Stdio.eprintln("stage: $e"); return 1 } }
         }
         if out_of(command) is .Some(out) {
-            write_manifest(out, frames) catch { std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("stage: $path: ${kind.message()}"); return 1 } }
+            write_manifest(out, frames, films) catch { std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("stage: $path: ${kind.message()}"); return 1 } }
         }
         failed
     }

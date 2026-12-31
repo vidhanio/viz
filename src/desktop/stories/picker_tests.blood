@@ -15,32 +15,15 @@ test "picker rows are grouped, human readable, and only show real desktop keycap
     let items = app.menu_choices(.Commands)
     assert !items.is_empty()
 
-    // Built-in hints are prose; TUI chords never leak into the desktop palette.
-    for item in items {
-        assert !item.hint.contains("ctrl+")
-        assert !item.hint.contains("ctrl+x")
-        assert !item.hint.contains("shift+tab")
-    }
-
-    let git_at = items.find_index({ one => one.title == "/git" }) ?? items.len()
+    let git_at = items.find_index({ one => one.title == "/git status" }) ?? items.len()
     assert git_at < items.len()
-    assert picker_words(items[git_at]) == ("Git panel: what changed", "/git")
-    assert picker_group(items[git_at]) == "Workspace"
-    let git_caps = picker_keycaps(items[git_at])
-    assert git_caps.len() == 2 && git_caps[0] == "Ctrl" && git_caps[1] == "G"
-
-    let search_at = items.find_index({ one => one.title == "/search" }) ?? items.len()
-    assert search_at < items.len() && picker_keycaps(items[search_at]).is_empty()
-    let harder_at = items.find_index({ one => one.title == "/harder" }) ?? items.len()
-    assert harder_at < items.len()
-    let harder_caps = picker_keycaps(items[harder_at])
-    assert harder_caps.len() == 2 && harder_caps[0] == "Shift" && harder_caps[1] == "Tab"
-
-    // Commands arrive in contiguous sections: Threads, Agent, then Workspace.
-    let agent = items.find_index({ one => picker_group(one) == "Agent" }) ?? items.len()
-    let workspace = items.find_index({ one => picker_group(one) == "Workspace" }) ?? items.len()
-    assert picker_group(items[0]) == "Threads"
-    assert agent < workspace && workspace < items.len()
+    assert picker_group(items[git_at]) == "git"
+    assert picker_keycaps(items[git_at]) == ["Ctrl", "G"]
+    for item in items {
+        if item.choice is .Run(command) && picker_keycaps(item).len() > 0 {
+            assert !viz.session.client.keys_of(command).is_empty()
+        }
+    }
 
     // Confirmations are explicit, unfiltered choices with a safe default.
     let delete_menu: viz.session.client.Menu = .ConfirmDelete { thread: viz.types.ThreadId.new(1), title: "Review" }
@@ -60,13 +43,14 @@ test "desktop palette searches first, aligns desktop keycaps, and confirms delet
             watch(mut app)
 
             // Have an open thread so palette commands and deletion have real targets.
+            step(mut app, .NewThread)
             let _ = app.editor.insert("hello")
-            step(mut app, .Send { hurry: false })
+            step(mut app, .Send { queue: false })
             assert app.model.active is .Some
 
             // Open palette focuses the stable `picker_field_id` path.
             let focus_cmds = ui.Cmds.new<Msg>()
-            update(mut app, .OpenPalette, mut focus_cmds)
+            update(mut app, .RunCommand(.Palette), mut focus_cmds)
             let focused = false
             focus_cmds.drain() { move eff => if eff is .Focus { key } && key == picker_field_id() { focused = true } }
             assert focused && app.picker is .Some
@@ -78,21 +62,21 @@ test "desktop palette searches first, aligns desktop keycaps, and confirms delet
             let root = ui.key("root")
             let card = root.child("picker_backdrop").child("picker_card")
             let .Some(card_rect) = scene.rect_of(card) else { assert false; return }
-            assert card_rect.w == 560.0
+            assert card_rect.w == PALETTE_WIDTH
             let .Some(field_rect) = scene.rect_of(picker_field_id()) else { assert false; return }
-            assert field_rect.h == 26.0
+            assert field_rect.h > 0.0
             let .Some(wrap_rect) = scene.rect_of(card.child("pq_wrap")) else { assert false; return }
-            assert wrap_rect.h == 28.0
+            assert wrap_rect.h == PALETTE_FIELD && wrap_rect.h > CONTROL
 
-            // Rows are 34pt high; keycaps sit right-aligned at 18pt high.
+            // Rows stack without gaps and keycaps sit on the right.
             let list = card.child("p_list").child("rows")
             let .Some(row0) = scene.rect_of(list.child("pi-0")) else { assert false; return }
             let .Some(row1) = scene.rect_of(list.child("pi-1")) else { assert false; return }
-            assert row0.h == 34.0 && row1.y == row0.y + 34.0
-            let .Some(keys) = scene.rect_of(list.child("pi-0").child("keys")) else { assert false; return }
+            assert row0.h == PICKER_ROW && row1.y == row0.y + PICKER_ROW
+            let .Some(keys) = scene.rect_of(list.child("pi-1").child("keys")) else { assert false; return }
             assert keys.x > row0.x + row0.w * 0.5
-            let .Some(cap0) = scene.rect_of(list.child("pi-0").child("keys").child("k-0")) else { assert false; return }
-            assert cap0.h == 18.0
+            let .Some(cap0) = scene.rect_of(list.child("pi-1").child("keys").child("k-0")) else { assert false; return }
+            assert cap0.h == KEYCAP
 
             // Theme switch changes derived Base16 fills/inks and still lays out the palette.
             let dark_theme = app.theme
@@ -108,7 +92,7 @@ test "desktop palette searches first, aligns desktop keycaps, and confirms delet
             // Search narrows the palette and Enter runs the first match.
             step(mut app, .PickerQuery("git"))
             let filtered = app.picker_items()
-            assert !filtered.is_empty() && filtered[0].title == "/git"
+            assert !filtered.is_empty() && filtered[0].title == "/git status"
             let search_scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
             let search_sh = ui.FakeShell {}
             search_scene.prefer(.Instant)
@@ -139,4 +123,17 @@ test "desktop palette searches first, aligns desktop keycaps, and confirms delet
             assert app.picker is .None
         }
     }
+}
+
+test "clicking the palette hints moves the selection and closes the palette" {
+    let s = Stage.of(talking_app())
+    s.send(.RunCommand(.Palette))
+    let _ = s.settle()
+    let foot = ui.key("root").child("picker_backdrop").child("picker_card").child("footer")
+    s.click_at(foot.child("down"))
+    assert s.app.picker is .Some(p) && p.cursor == 1
+    s.click_at(foot.child("up"))
+    assert s.app.picker is .Some(p) && p.cursor == 0
+    s.click_at(foot.child("esc"))
+    assert s.app.picker is .None
 }

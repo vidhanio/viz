@@ -1,0 +1,121 @@
+/// Runs the connections of bots and leads to services outside viz.
+namespace viz.daemon
+
+/// What the desk has for those who run the connections.
+pub enum HubCmd {
+    Post(viz.workspace.Post)
+    /// These should run now, and no others.
+    Sync(Vec<viz.connector.Wire>)
+}
+
+/// Reads the secrets of all connections that should run, and tells the workspace.
+fn rewire(mut w: viz.workspace.Workspace) -> Vec<viz.connector.Wire> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let owner = w.owner()
+    let wires: Vec<viz.connector.Wire> = []
+    for plan in w.plans()? {
+        let login: std.Result<viz.connector.Login, str> = match try viz.secrets.read(plan.file) {
+            .Ok(secret) => .Ok(plan.reach.login(secret, owner))
+            .Err(e) => .Err(e.why.clone())
+        }
+        wires.push(viz.connector.Wire { thread: plan.thread, name: plan.name.clone(), connector: plan.reach.connector(), login })
+    }
+    w.rewire(wires)?
+}
+
+priv linear struct Active {
+    thread: viz.types.ThreadId
+    connector: str
+    generation: u64
+    sink: std.sync.Sink<viz.connector.Outgoing>
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+priv linear struct SpawnOrder { wire: viz.connector.Wire, mail: std.sync.Channel<viz.connector.Outgoing> }
+
+priv fn stop_active(move entry: Active) needs { std.tasks.Tasks } {
+    let Active { sink, task, .. } = move entry
+    sink.close()
+    let _ = std.tasks.Task.join(move task)
+    std.sync.Sink.release(move sink)
+}
+
+/// Starts and stops connections as the desk says, and passes on what goes out, until the daemon closes.
+fn run_hub(hub: std.sync.Channel<HubCmd>, notes: std.sync.Channel<viz.connector.Note>, crew: std.sync.Shared<std.sync.Mutex<viz.connector.discord.Crew>>)
+    needs {
+        viz.blobs.Blobs, std.Log, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks,
+    }
+{
+    let orders = std.sync.Channel.unbounded<SpawnOrder>()
+    defer std.sync.Channel.close_drain(move orders) { move order =>
+        let SpawnOrder { mail, .. } = move order
+        std.sync.Channel.release(move mail)
+    }
+    scope {
+        let active: Vec<Active> = Vec.new_linear<Active>()
+        defer active.drain_with { move entry => stop_active(move entry) }
+        while (try hub.recv()) is .Ok(cmd) {
+            match cmd {
+                .Post(post) => {
+                    let gone = true
+                    for i in 0..active.len() {
+                        if active[i].thread != post.thread || active[i].connector != post.connector { continue }
+                        gone = active[i].sink.send(post.message.clone()) is .Err
+                        break
+                    }
+                    if gone { reject(post.message, notes, "the connection to ${post.connector} is gone") }
+                }
+                .Sync(desired) => {
+                    let kept: Vec<Active> = Vec.new_linear<Active>()
+                    let running: Vec<u64> = []
+                    while (try active.pop_linear()) is .Ok(entry) {
+                        if desired.any({ want => want.generation == entry.generation }) {
+                            running.push(entry.generation)
+                            kept.push_linear(move entry)
+                        } else { stop_active(move entry) }
+                    }
+                    while (try kept.pop_linear()) is .Ok(entry) { active.push_linear(move entry) }
+                    kept.drain_with { move entry => stop_active(move entry) }
+                    for want in desired {
+                        if running.contains(want.generation) || want.login is .Err(_) { continue }
+                        let mail = std.sync.Channel.unbounded<viz.connector.Outgoing>()
+                        let sink = mail.sink()
+                        let sent = orders.send(SpawnOrder { wire: want.clone(), mail })
+                        if move sent is .Err(refused) {
+                            let (.Closed { item } | .Full { item }) = move refused
+                            let SpawnOrder { mail: unsent, .. } = move item
+                            std.sync.Channel.release(move unsent)
+                            std.sync.Sink.release(move sink)
+                            continue
+                        }
+                        let task = fork {
+                            if orders.try_recv() is .Ok(order) {
+                                let SpawnOrder { wire, mail: inbox } = move order
+                                defer std.sync.Channel.release(move inbox)
+                                match wire.login {
+                                    .Ok(.Discord(config)) => { let _ = viz.connector.discord.run(wire, config, crew, inbox, notes) }
+                                    .Err(_) => {}
+                                }
+                            }
+                        }
+                        active.push_linear(Active { thread: want.thread, connector: want.connector.clone(), generation: want.generation, sink, task })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whoever waits for something that can't be done any more still gets an answer.
+priv fn reject(message: viz.connector.Outgoing, notes: std.sync.Channel<viz.connector.Note>, why: str) {
+    if message is .Do(call) && call.id is .Some(id) { let _ = notes.send(.Did { call: id, outcome: viz.connector.failed(why) }) }
+}
+
+/// This computer's time zone, or UTC if it can't be read.
+priv fn local_zone() -> time.TimeZone needs { std.Log, std.sys.Fs } {
+    let why = try { return time.TimeZone.parse(std.sys.Fs.read(std.sys.Fs.resolve("/etc/localtime")?)?)? } catch {
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}"
+        time.TzError { kind, .. } => "it isn't a time zone: $kind"
+    }
+    viz.journal.write(.Warn, .Daemon, "this computer's time zone can't be read, so it is UTC", [log.OwnedField.str("why", why)])
+    time.TimeZone.utc()
+}

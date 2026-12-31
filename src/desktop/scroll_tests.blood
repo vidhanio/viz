@@ -1,0 +1,17 @@
+namespace viz.desktop
+
+test "small turns of the wheel add up to lines, and turning back answers at once" {
+    let w = Wheel {}
+    let lines = 0i64
+    for _ in 0..9 { lines += w.turn(4.0, 18.0) }
+    assert lines == 2
+    assert w.turn(10.0, 18.0) == 0 && w.turn(-18.0, 18.0) == -1
+    assert w.turn(90.0, 18.0) == 5
+    assert scrolled(3, -5, 10) == 0 && scrolled(3, 20, 10) == 10
+}
+
+test "a scrollbar has its thumb where it is held" {
+    assert line_under(0.0, 100.0, 10, 40) == 0
+    assert line_under(50.0, 100.0, 10, 40) == 15
+    assert line_under(500.0, 100.0, 10, 40) == 30
+}

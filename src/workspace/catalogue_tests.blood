@@ -27,12 +27,12 @@ command = ["beta"]
 [harnesses.gamma]
 command = ["gamma"]
 "#)?
-        let w = Workspace.new(cfg, time.TimeZone.utc(), [])
+        let w = Workspace.new(cfg, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
         // Default harness is claimed first; concurrent claims are deduplicated.
         let .Some(p1) = w.probe(at_ms(1_000)) else { assert false; return }
         let .Some(p2) = w.probe(at_ms(1_000)) else { assert false; return }
         assert "${p1.visit.place.harness}" == "beta" && "${p2.visit.place.harness}" == "alpha"
-        assert p1.visit.place.origin == .Inspect { session: .None } && p1.visit.prompt is .None
+        assert p1.visit.place.origin == .Inspect { session: .None }
         // At most two probes are in flight, even when another harness is due.
         assert w.probe(at_ms(1_000)) is .None
 
@@ -91,7 +91,7 @@ command = ["beta"]
 [harnesses.gamma]
 command = ["gamma"]
 "#)?
-        let w = Workspace.new(cfg, time.TimeZone.utc(), [])
+        let w = Workspace.new(cfg, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
         let snapshot = w.catalogue.snapshot
         assert snapshot.preferred == .Some(viz.types.HarnessName.new("beta"))
         assert [o.harness.id.clone() for o in snapshot.offers] == [
@@ -112,7 +112,7 @@ command = ["alpha"]
 [harnesses.beta]
 command = ["beta"]
 "#)?
-        let w = Workspace.new(first, time.TimeZone.utc(), [])
+        let w = Workspace.new(first, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
         let .Some(in_flight) = w.probe(at_ms(1_000)) else { assert false; return }
         let .Some(beta_probe) = w.probe(at_ms(1_000)) else { assert false; return }
         let kept: Vec<viz.settings.Setting> = [make_setting("model", "b1", ["b1"])]
@@ -151,7 +151,7 @@ default_harness = "alpha"
 [harnesses.alpha]
 command = ["alpha"]
 "#)?
-        let w = Workspace.new(cfg, time.TimeZone.utc(), [])
+        let w = Workspace.new(cfg, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
         let alpha = viz.types.HarnessName.new("alpha")
         let base: Vec<viz.settings.Setting> = [make_setting("model", "small", ["small", "large"]), make_setting("effort", "low", ["low", "high"])]
 
@@ -192,7 +192,7 @@ command = ["dsh"]
 [harnesses.spare]
 command = ["spare"]
 "#)?
-        let w = Workspace.new(cfg, time.TimeZone.utc(), [])
+        let w = Workspace.new(cfg, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
         let spare = viz.types.HarnessName.new("spare")
         let dsh = viz.types.HarnessName.new("dsh")
 
@@ -231,14 +231,14 @@ test "detected harnesses are asked after the default and configured ones, two at
         let env = std.sys.EnvMap.from([("PATH", "$dir/bin".clone())])?
         provide { std.sys.Env.Fixed(move env) } {
             let config = viz.config.load("$dir/config.toml", "/")?
-            let w = Workspace.new(config, time.TimeZone.utc(), [])
+            let w = Workspace.new(config, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
             let ids = [o.harness.id.clone() for o in w.catalogue.snapshot.offers]
             assert ids == [
                 viz.types.HarnessName.new("work"), viz.types.HarnessName.new("spare"),
                 viz.types.HarnessName.new("claude"), viz.types.HarnessName.new("codex"),
             ]
-            assert w.catalogue.snapshot.offers[2].harness.brand == .Some("claude")
-            assert w.catalogue.snapshot.offers[3].harness.brand == .Some("codex")
+            assert w.catalogue.snapshot.offers[2].harness.icon == .Some("claude")
+            assert w.catalogue.snapshot.offers[3].harness.icon == .Some("openai")
             // The configured ones are asked before any detected one, and only two are in flight.
             let .Some(first) = w.probe(at_ms(1_000)) else { assert false; return }
             let .Some(second) = w.probe(at_ms(1_000)) else { assert false; return }

@@ -282,3 +282,62 @@ test "a v2 harness reports background terminals, tools and subagents, deduplicat
     let v1 = by_hand(.V1, .New, r#"{"protocolVersion":1}"#)?
     assert v1.work() is .None
 }
+
+priv fn answered(request: u64, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$request,\"result\":$result}" }
+
+priv const HEARD: str = r#"{"sessionUpdate":"user_message","messageId":"n","content":[]}"#
+priv const REFUSED: str = r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32800,"message":"Request cancelled"}}"#
+
+/// A v2 harness at work on its prompt, told `key` as request 4.
+priv fn steered(key: viz.types.QueuedId) -> Harness fails { acp.Error } {
+    let h = prompted()?
+    let _ = h.receive(RECEIPT)?
+    // There is no work to add it to before that.
+    assert !h.steer(key, [.Text { text: "left" }])
+    let _ = tells(mut h, RUNNING)?
+    assert h.steer(key, [.Text { text: "left" }])
+    h
+}
+
+/// A v1 harness that says it is `able` to do that, asked something as request 3.
+priv fn v1_prompted(able: str) -> Harness fails { acp.Error } {
+    let h = by_hand(.V1, .New, "{\"protocolVersion\":1$able}")?
+    let _ = h.receive(answered(2, r#"{"sessionId":"s"}"#))?
+    let _ = h.prompt_blocks([.Text { text: "go" }], true)?
+    h
+}
+
+test "a v2 turn that is steered ends only once it is known whether it heard that" {
+    let key = viz.types.QueuedId.new(7)
+    let taken = Said.Steered { key, taken: true }
+    let added = answered(4, r#"{"messageId":"n"}"#)
+    let h = steered(key)?
+    assert tells(mut h, HEARD)? == [] && h.receive(added)? == [taken.clone()] && tells(mut h, IDLE)? == DONE
+    // It rested before it said so, with the message in what it did.
+    let h = steered(key)?
+    assert tells(mut h, HEARD)? == [] && tells(mut h, IDLE)? == [] && h.receive(added)? == [taken.clone(), DONE[0]]
+    // The message came after that rest, so there is more to do.
+    let h = steered(key)?
+    assert tells(mut h, IDLE)? == [] && tells(mut h, HEARD)? == [] && h.receive(added)? == [taken.clone()]
+    assert tells(mut h, RUNNING)? == [] && tells(mut h, IDLE)? == DONE
+    let h = steered(key)?
+    assert tells(mut h, IDLE)? == [] && tells(mut h, RUNNING)? == [] && h.receive(added)? == [taken.clone()] && tells(mut h, IDLE)? == DONE
+    // It never heard it.
+    let h = steered(key)?
+    assert tells(mut h, IDLE)? == [] && h.receive(REFUSED)? == [.Steered { key, taken: false }, DONE[0]]
+    // Nobody waits for that once the turn is to stop.
+    let h = steered(key)?
+    assert tells(mut h, IDLE)? == [] && h.cancel()? == CANCELLED && h.receive(added)? == []
+}
+
+test "a v1 harness is only steered if it says it can be, and its turn ends once that is settled" {
+    let key = viz.types.QueuedId.new(7)
+    let ended = answered(3, r#"{"stopReason":"end_turn"}"#)
+    let h = v1_prompted("")?
+    assert !h.steer(key, [.Text { text: "left" }]) && h.receive(ended)? == DONE
+    for (outcome, taken) in [("injected", true), ("promptRequired", false)] {
+        let h = v1_prompted(r#","_meta":{"steering":{"supported":true}}"#)?
+        assert h.steer(key, [.Text { text: "left" }]) && h.receive(ended)? == []
+        assert h.receive(answered(4, "{\"outcome\":\"$outcome\"}"))? == [.Steered { key, taken }, DONE[0]]
+    }
+}

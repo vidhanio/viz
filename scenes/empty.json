@@ -11,11 +11,10 @@
         }
       }
     ],
-    "harnesses": [{ "id": "codex", "name": "Codex", "brand": "codex" }],
+    "harnesses": [{ "id": "codex", "name": "Codex", "icon": "openai" }],
     "machines": [{ "name": "studio", "repos": [{ "path": "/projects/prism", "files": { "README.md": "# Prism\n" } }] }]
   },
   "steps": [
-    { "do": "see", "text": "No threads yet", "only": "desktop" },
     { "do": "see", "text": "/projects/atlas" },
     { "do": "shot", "name": "01-dark" },
     { "do": "theme", "dark": false },
@@ -28,8 +27,8 @@
     { "do": "shot", "name": "04-narrow" },
     { "do": "resize", "w": 1440, "h": 920, "only": "desktop" },
     { "do": "resize", "w": 140, "h": 40, "only": "tui" },
-    { "do": "type", "text": "/re" },
-    { "do": "see", "text": "Rename thread" },
+    { "do": "type", "text": "/thread re" },
+    { "do": "see", "text": "Change the thread title" },
     { "do": "shot", "name": "05-commands" }
   ]
 }

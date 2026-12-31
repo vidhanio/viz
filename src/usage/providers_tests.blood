@@ -1,67 +1,70 @@
 namespace viz.usage
 
-/// What viz makes of an answer, as `5h used@reset, week used@reset`. A reset is in seconds since 1970.
-priv fn read_as(provider: Provider, answer: str) -> str fails { std.json.Bad } {
-    let (five_hour, weekly) = windows(provider, std.json.Value.parse(answer)?)
-    "5h ${shown(five_hour)}, week ${shown(weekly)}"
+test "Claude reports weekly model allowances and spend alongside the session" {
+    let v = std.json.Value.parse(r#"{"five_hour":{"utilization":41.6,"resets_at":"2027-01-15T08:00:00Z"},"seven_day":{"utilization":18},"seven_day_sonnet":{"utilization":30},"model_scoped":[{"display_name":"Opus","utilization":87}],"extra_usage":{"is_enabled":true,"used_credits":2,"monthly_limit":8}}"#)?
+    let windows = (claude().parse)(v)
+    assert [w.label.clone() for w in windows] == ["5h", "7d", "Opus", "Sonnet", "mo"]
+    assert windows[0].used_percent == 42 && windows[0].resets_at == .Some(viz.types.Moment { ms: 1800000000000 })
+    assert windows[2].seconds == .Some(WEEK) && windows[4].used_percent == 25
+    let spend = claude_windows(std.json.Value.parse(r#"{"spend":{"enabled":true,"used":{"amount_minor":135,"currency":"USD","exponent":2},"limit":{"amount_minor":500,"currency":"USD","exponent":2}}}"#)?)
+    assert spend[0].id == "monthly_spend" && spend[0].used_percent == 27
+    assert claude_windows(std.json.Value.parse(r#"{"extra_usage":{"is_enabled":false,"utilization":80}}"#)?).is_empty()
 }
 
-priv fn shown(window: Option<Window>) -> str {
-    let .Some(w) = window else { return "-" }
-    if w.resets_at is .Some(at) { "${w.used_percent}@${at.ms / 1000}" } else { "${w.used_percent}" }
+test "Codex labels by duration and distinguishes the credit limit from a monthly plan" {
+    let v = std.json.Value.parse(r#"{"rate_limit":{"primary_window":{"used_percent":9,"limit_window_seconds":604800},"secondary_window":{"used_percent":61,"limit_window_seconds":18000,"reset_at":1800000000}},"individual_limit":{"remaining_percent":26}}"#)?
+    let windows = codex_windows(v)
+    assert [w.label.clone() for w in windows] == ["7d", "5h", "Credits"]
+    assert windows[1].resets_at == .Some(viz.types.Moment { ms: 1800000000000 }) && windows[2].used_percent == 74
+    let monthly = codex_windows(std.json.Value.parse(r#"{"plan_type":"free","rate_limit":{"primary_window":{"used_percent":21}}}"#)?)
+    assert monthly[0].label == "mo"
+    let explicit = codex_windows(std.json.Value.parse(r#"{"rate_limit":{"primary_window":{"used_percent":72,"limit_window_seconds":2592000}}}"#)?)
+    assert explicit[0].label == "mo" && explicit[0].seconds == .Some(2592000)
 }
 
-test "the windows of every provider are found, wherever and however it writes them" {
-    let cases: Vec<(Provider, str, str)> = [
-        (.Claude, r#"{"five_hour":{"utilization":41.6,"resets_at":"2027-01-15T08:00:00Z"},"seven_day":{"utilization":18}}"#, "5h 42@1800000000, week 18"),
-        (.Claude, r#"{"five_hour":null,"seven_day":{"utilization":18,"resets_at":null},"seven_day_opus":{"utilization":99}}"#, "5h -, week 18"),
-        (.Codex, r#"{"rate_limit":{"primary_window":{"used_percent":61,"limit_window_seconds":18000},"secondary_window":{"used_percent":9,"limit_window_seconds":604800,"reset_at":1800000000}}}"#, "5h 61, week 9@1800000000"),
-        // The week first, as some plans have it, or alone.
-        (.Codex, r#"{"rate_limit":{"primary_window":{"used_percent":9,"limit_window_seconds":604800},"secondary_window":{"used_percent":61,"limit_window_seconds":18000}}}"#, "5h 61, week 9"),
-        (.Codex, r#"{"rate_limit":{"primary_window":{"used_percent":9,"limit_window_seconds":604800},"secondary_window":null}}"#, "5h -, week 9"),
-        // A window of another length, or that doesn't say, isn't taken for either.
-        (.Codex, r#"{"rate_limit":{"primary_window":{"used_percent":70,"limit_window_seconds":2592000},"secondary_window":{"used_percent":70}}}"#, "5h -, week -"),
-        (.Codex, r#"{"five_hour":{"utilization":1}}"#, "5h -, week -"), (.Claude, "[1]", "5h -, week -"),
-    ]
-    for (provider, answer, want) in cases { assert "$answer: ${read_as(provider, answer)?}" == "$answer: $want" }
-}
-
-test "what is used is a whole percentage between nothing and all" {
-    for (said, used) in [("0", "0"), ("0.4", "0"), ("99.5", "100"), ("100", "100"), ("250.5", "100"), ("1e300", "100"), ("-3", "0"), ("\"40\"", "-"), ("null", "-")] {
-        assert "$said: ${read_as(.Claude, "{\"five_hour\":{\"utilization\":$said}}")?}" == "$said: 5h $used, week -"
-    }
-}
-
-test "a reset is read from words or seconds, and one that makes no sense is left out" {
-    for (said, at) in [
-        ("1800000000", "@1800000000"), ("\"2027-01-15T08:00:00Z\"", "@1800000000"), ("\" 2027-01-15T09:00:00.25+01:00\"", "@1800000000"),
-        ("0", ""), ("-5", ""), ("1800000000000", ""), ("9223372036854775807", ""), ("\"soon\"", ""), ("\"\"", ""), ("{}", ""), ("null", ""),
-    ] {
-        for key in ["resets_at", "reset_at"] {
-            assert "$said: ${read_as(.Claude, "{\"five_hour\":{\"utilization\":7,\"$key\":$said}}")?}" == "$said: 5h 7$at, week -"
-        }
-    }
-}
-
-test "OpenCode Go uses its three subscription meters, skips missing percentages and reads reset dates" {
-    let at = viz.types.Moment { ms: 1 }
-    let q = go_usage(std.json.Value.parse(r#"{"usage":{"rolling":{"percent":1.7,"resetsAt":"2027-01-15T08:00:00Z"},"weekly":{"percent":75},"monthly":{"percent":100,"limited":true}}}"#)?, at)?
-    assert shown(q.five_hour) == "2@1800000000" && shown(q.weekly) == "75" && shown(q.monthly) == "100"
-    assert q.label() == "OpenCode Go" && q.meters().len() == 3
-    let partial = go_usage(std.json.Value.parse(r#"{"usage":{"rolling":null,"weekly":{},"monthly":{"percent":0}}}"#)?, at)?
-    assert partial.meters().len() == 1 && shown(partial.monthly) == "0"
-    assert (try go_usage(std.json.Value.parse("{}")?, at)) is .Err(_)
-}
-
-test "an explicitly configured OpenCode Go key takes precedence over the login file" {
-    let env = std.sys.EnvMap.from([("HOME", "/home/demo")])?
-    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+test "Go uses the named secret and reports only windows with percentages" {
+    provide { std.sys.MemFs } {
         std.sys.write_text("/key", "demo-key\n")?
-        std.sys.write_text("/cfg.toml", "detect_harnesses = false\n[harnesses.work]\ncommand = [\"opencode2\", \"acp\"]\nenv.OPENCODE_API_KEY.file = \"/key\"\n")?
-        let config = viz.config.load("/cfg.toml", "/")?
-        assert Poller.new(config).providers() == [.Opencode]
-        let source = Source {}.configured(config)
-        let .Some(login) = login_of(.Opencode, source)? else { fail std.NotFound {} }
-        assert login.token.expose() == "demo-key"
+        assert credentials(opencode_go(), "/key")?.token.expose() == "demo-key"
+        assert (try credentials(opencode_go(), "/missing")) is .Err(_)
+    }
+    let windows = go_windows(std.json.Value.parse(r#"{"usage":{"rolling":{"percent":1.7,"resetsAt":"2027-01-15T08:00:00Z"},"weekly":{},"monthly":{"percent":101}}}"#)?)
+    assert windows.len() == 2 && windows[0].used_percent == 2 && windows[1].used_percent == 100
+    assert windows[0].resets_at == .Some(viz.types.Moment { ms: 1800000000000 }) && windows[1].seconds is .None
+}
+
+test "login files come from the supplied folder and errors never quote their contents" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/auth.json", r#"{"tokens":{"access_token":"demo","account_id":"work"}}"#)?
+        let login = credentials(codex(), "/")?
+        assert login.token.expose() == "demo" && login.headers == [("ChatGPT-Account-Id", "work")]
+        std.sys.write_text("/.credentials.json", r#"{"claudeAiOauth":{"accessToken":"example"}}"#)?
+        assert credentials(claude(), "/")?.token.expose() == "example"
+        std.sys.write_text("/auth.json", "secret-data")?
+        assert (try credentials(codex(), "/")) is .Err(Unavailable { why: "Sign in to Codex again" })
+    }
+}
+
+test "a rejected login keeps the last reading without exposing the response or credentials" {
+    provide { std.sys.Host, std.Log.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { std.sys.MemFs } {
+            std.sys.write_text("/.credentials.json", r#"{"claudeAiOauth":{"accessToken":"fake-token"}}"#)?
+            let settings: Map<str, str> = Map.new()
+            settings.insert("claude", "/")
+            let poller = Poller.new(settings)
+            provide { Usage.Live(Source {}) } {
+                http.ClientStubCtrl.on_get("/api/oauth/usage", 200u16, r#"{"five_hour":{"utilization":39}}"#)
+                poller.ask("claude")
+                let sent = http.ClientStubCtrl.requests()
+                assert sent.len() == 1 && sent[0].headers.get("authorization") == .Some("Bearer fake-token")
+                assert sent[0].headers.get("anthropic-beta") == .Some("oauth-2025-04-20")
+                let before = poller.quotas()[0]
+                assert before.windows[0].used_percent == 39
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.on_get("/api/oauth/usage", 401u16, "private response")
+                poller.ask("claude")
+                assert poller.quotas() == [Quota { problem: .Some("Sign in to Claude again"), ..before.clone() }]
+            }
+        }
     }
 }

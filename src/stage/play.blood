@@ -16,8 +16,8 @@ bundle Terminal = { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal.Host
 
 /// What each machine has to itself. The links are those of the machines before it.
 bundle Machine = {
-    std.sim.SimClockStore, std.sim.SimClock, std.sys.Env.Empty, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-    viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Empty,
+    std.sim.SimClockStore, std.sim.SimClock, std.sys.Env.Empty, std.Log.Null, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs,
+    viz.git.Git.Memory, viz.blobs.Blobs.Memory, discord.Town.Empty,
 }
 
 /// How many other machines a scene may have. Databases can only be provided where a program or test begins, so each of them
@@ -50,7 +50,7 @@ fn prepare_local(scene: viz.scene.Scene) -> viz.config.Config
 fn play(scene: viz.scene.Scene, job: Job) -> RunReport
     needs {
         viz.client.Daemon, viz.daemon.Simulation, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random,
-        std.tasks.Tasks, Terminal, ui.WindowHost, pty.PtySys, viz.desktop.BrandAssets, viz.desktop.IconAssets,
+        std.tasks.Tasks, Terminal, ui.WindowHost, pty.PtySys, viz.desktop.HarnessIconAssets, viz.desktop.IconAssets,
     }
     fails { viz.scene.Error }
 {
@@ -62,12 +62,14 @@ fn play(scene: viz.scene.Scene, job: Job) -> RunReport
         (.Desktop, true) => {
             let live = viz.desktop.LiveDesktop.open(dir, palette)?
             match try { provide { viz.desktop.LiveSeat(live) } { run_scene(scene, .None, shade, job.pace_ms)? } } {
-                .Ok(report) => { if job.hold { provide { Lived } { live.interact()? } } else { live.close() }; report }
+                .Ok(report) => { if job.hold { provide { viz.host.Host.Device, Lived } { live.interact()? } } else { live.close() }; report }
                 .Err(e) => { live.close(); fail e }
             }
         }
         (.Desktop, false) => {
-            if job.out.is_some() { provide { viz.desktop.HeadlessSeat(dir, palette) } { return run_scene(scene, job.out, shade, job.pace_ms)? } }
+            if job.out.is_some() {
+                provide { viz.desktop.HeadlessSeat(dir, palette) } { return run_scene(scene, job.out, shade, job.pace_ms)? }
+            }
             provide { viz.desktop.CpuSeat(dir, palette) } { run_scene(scene, .None, shade, job.pace_ms)? }
         }
         (.Tui, true) => provide { viz.screen.Tty.Device } {

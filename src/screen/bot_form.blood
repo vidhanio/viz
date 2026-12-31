@@ -1,43 +1,34 @@
-/// The form that creates and edits a bot, and the question before one is deleted. Both lie over the workspace and take every key.
+/// The forms for a new bot and a Discord connection.
 namespace viz.screen
 
 @derive(Copy, Eq, Show)
-enum BotField { Name, Harness, Status, Workspace, Token, Users, Channels, Schedules, Instructions }
+enum BotField { Name, About, Secret, Users, Channels }
 
 priv fn BotField.label(f: BotField) -> str {
     match f {
-        .Name => "Name", .Harness => "Harness", .Status => "Status", .Workspace => "Workspace", .Token => "Discord token", .Users => "Discord users"
-        .Channels => "Channels", .Schedules => "Schedules", .Instructions => "AGENTS.md"
+        .Name => "Name", .About => "Who is it?", .Secret => "Secret name", .Users => "User IDs", .Channels => "Channel IDs"
     }
 }
 
-/// What it takes, shown while it is empty.
-priv fn BotField.hint(f: BotField, kept: bool) -> str {
+priv fn BotField.hint(f: BotField) -> str {
     match f {
         .Name => "Letters, digits, - and _"
-        .Workspace => "Default folder"
-        .Token => if kept { "Stored. Type to replace it" } else { "env:NAME, file:/path or the token" }
-        .Users => "IDs of those it answers, with commas"
-        .Channels => "IDs of channels it reads, with commas"
-        .Schedules => "daily = 0 9 * * * = What to do"
-        .Instructions => "Who it is and how it works"
-        .Harness | .Status => ""
+        .About => "What the bot does"
+        .Secret => "Name in the config"
+        .Users => "Trusted users, separated by commas"
+        .Channels => "Allowed channels, separated by commas"
     }
 }
 
-/// Whether it has rows of its own. The others are one row, and are picked from or typed.
-priv fn BotField.is_long(f: BotField) -> bool { f is .Schedules | .Instructions }
+priv fn BotField.is_long(f: BotField) -> bool { f is .About }
 
 struct BotEntry { field: BotField, input: tui.TextInputState, was: str }
 
 struct BotForm {
-    original: Option<viz.protocol.Bot> = .None
+    thread: Option<viz.types.ThreadId> = .None
     entries: Vec<BotEntry>
     /// The one that has the keys.
     at: u64 = 0
-    harnesses: Vec<viz.types.HarnessName> = []
-    harness: u64 = 0
-    enabled: bool = true
     /// Why it wasn't saved, until something is changed.
     trouble: str = ""
     /// Esc was pressed with something unsaved. Another one leaves it.
@@ -49,63 +40,37 @@ priv fn entry(field: BotField, text: str = "") -> BotEntry {
     BotEntry { field, input: input.with_text(text.clone()), was: text.clone() }
 }
 
-/// A form for a bot that isn't there yet.
-fn BotForm.blank(harnesses: Vec<viz.types.HarnessName>, harness: u64) -> BotForm {
-    let fields: [BotField; 9] = [.Name, .Harness, .Status, .Workspace, .Token, .Users, .Channels, .Schedules, .Instructions]
-    BotForm { entries: [entry(field) for field in fields], harnesses: harnesses.clone(), harness }
-}
+fn BotForm.blank() -> BotForm { BotForm { entries: [entry(.Name), entry(.About)] } }
 
-/// A form for `bot` as it is now. A bot keeps its name.
-fn BotForm.of(bot: viz.protocol.Bot, instructions: str, harnesses: Vec<viz.types.HarnessName>) -> BotForm {
-    let all = harnesses.clone()
-    if !all.contains(bot.harness) { all.push(bot.harness.clone()) }
+fn BotForm.discord(thread: viz.protocol.Thread) -> BotForm {
+    let fields = viz.session.client.DiscordFields.of(thread)
     BotForm {
-        original: .Some(bot.clone()), harness: all.find_index({ one => one == bot.harness }) ?? 0, harnesses: all, enabled: bot.enabled
-        entries: [
-            entry(.Harness), entry(.Status), entry(.Workspace, bot.workspace), entry(.Token, viz.session.client.token_text(bot)),
-            entry(.Users, viz.session.client.users_text(bot)), entry(.Channels, viz.session.client.channels_text(bot)),
-            entry(.Schedules, std.text.join([schedule_line(one) for one in bot.schedules], "\n")), entry(.Instructions, instructions),
-        ]
+        thread: .Some(thread.id),
+        entries: [entry(.Secret, fields.secret), entry(.Users, fields.users), entry(.Channels, fields.channels)],
     }
 }
-
-/// A schedule on one line: its name, when, and what to say. A line break in that is written `\n`.
-priv fn schedule_line(one: viz.protocol.BotSchedule) -> str { "${one.name} = ${one.cron} = ${one.prompt.replace("\\", "\\\\").replace("\n", "\\n")}" }
-
-priv fn unescaped(text: str) -> str { std.text.join([part.replace("\\n", "\n") for part in std.text.split(text, "\\\\")], "\\") }
 
 fn BotForm.text(f: BotForm, field: BotField) -> str {
     if f.entries.find_index({ one => one.field == field }) is .Some(i) { f.entries[i].input.text() } else { "" }
 }
 
-/// Whether that field isn't what it was.
-priv fn BotForm.changed(f: BotForm, field: BotField) -> bool { f.entries.any({ one => one.field == field && one.input.text() != one.was }) }
-
-priv fn BotForm.is_changed(f: BotForm) -> bool {
-    f.entries.any({ one => one.input.text() != one.was }) || f.original is .Some(bot) && (f.enabled != bot.enabled || f.harnesses[f.harness] != bot.harness)
-}
+priv fn BotForm.is_changed(f: BotForm) -> bool { f.entries.any({ one => one.input.text() != one.was }) }
 
 fn BotForm.go_to(mut f: BotForm, i: u64) { if i < f.entries.len() { f.at = i } }
 
 /// What to send, or what is wrong with it.
-fn BotForm.spec(f: BotForm) -> std.Result<viz.protocol.BotSpec, str> {
-    let schedules: Vec<viz.session.client.ScheduleFields> = []
-    for line in std.text.lines(f.text(.Schedules)) {
-        if std.text.trim(line).is_empty() { continue }
-        let parts = std.text.splitn(line, "=", 3)
-        if parts.len() != 3 { return .Err("Write a schedule as name = cron = what to do") }
-        schedules.push(viz.session.client.ScheduleFields { name: parts[0].clone(), cron: parts[1].clone(), prompt: unescaped(std.text.trim(parts[2])) })
+fn BotForm.request(f: BotForm, model: viz.session.Model) -> std.Result<viz.protocol.Request, str> {
+    if f.thread is .Some(id) {
+        let .Some(i) = model.index(id) else { return .Err("This thread is gone.") }
+        let fields = viz.session.client.DiscordFields { secret: f.text(.Secret), users: f.text(.Users), channels: f.text(.Channels) }
+        return fields.request(model.threads[i])
     }
-    viz.session.client.bot_spec_from_form(viz.session.client.BotFields {
-        original: f.original.clone(), name: f.text(.Name), harness: if f.harness < f.harnesses.len() { "${f.harnesses[f.harness]}" } else { "" }
-        workspace: f.text(.Workspace), enabled: f.enabled, token: f.text(.Token), users: f.text(.Users), channels: f.text(.Channels), schedules
-        instructions: if f.changed(.Instructions) { .Some(f.text(.Instructions)) } else { .None }
-    })
+    viz.session.client.BotFields { name: f.text(.Name), about: f.text(.About) }.request()
 }
 
 /// A key for whatever lies over the workspace.
 fn Screen.dialog_key(mut s: Screen, code: u32, mods: u8, kind: u8) -> Effect {
-    if s.bots.doomed is .Some {
+    if s.bots.confirm is .Some {
         return if code == 'y' || code == 'Y' { s.do_bot(.Confirm) } else if code == 'n' || code == terminal.KEY_ESCAPE { s.do_bot(.Cancel) } else { .Ignore }
     }
     let ctrl = (mods & terminal.MOD_CTRL) != 0
@@ -122,7 +87,8 @@ fn Screen.dialog_key(mut s: Screen, code: u32, mods: u8, kind: u8) -> Effect {
 /// Text that was pasted while the form is open.
 fn Screen.dialog_paste(mut s: Screen, text: str) {
     let .Some(form) = s.bots.form.take() else { return }
-    if !(form.entries[form.at].field is .Harness | .Status) { let _ = form.entries[form.at].input.paste(text); form.trouble = "" }
+    let _ = form.entries[form.at].input.paste(text)
+    form.trouble = ""
     s.bots.form = .Some(form)
 }
 
@@ -132,15 +98,6 @@ priv fn BotForm.press(mut f: BotForm, code: u32, mods: u8, kind: u8) {
     let next = (f.at + 1) % count
     let last = (f.at + count - 1) % count
     if code == terminal.KEY_TAB { f.at = if (mods & terminal.MOD_SHIFT) != 0 { last } else { next }; return }
-    if field is .Harness | .Status {
-        let back = code == terminal.KEY_LEFT
-        if code == ' ' || code == terminal.KEY_RIGHT || back {
-            if field is .Status { f.enabled = !f.enabled }
-            else if !f.harnesses.is_empty() { f.harness = (f.harness + if back { f.harnesses.len() - 1 } else { 1 }) % f.harnesses.len() }
-            f.trouble = ""
-            return
-        }
-    }
     if field.is_long() {
         if code == terminal.KEY_ENTER { let _ = f.entries[f.at].input.insert("\n"); f.trouble = ""; return }
         let (_, row) = f.entries[f.at].input.cursor_coords()
@@ -150,21 +107,14 @@ priv fn BotForm.press(mut f: BotForm, code: u32, mods: u8, kind: u8) {
     } else {
         if code == terminal.KEY_UP { f.at = last; return }
         if code == terminal.KEY_DOWN || code == terminal.KEY_ENTER { f.at = next; return }
-        if field is .Harness | .Status { return }
     }
     if f.entries[f.at].input.handle_key(tui.KeyEvent { code, mods, kind }) is .Changed { f.trouble = "" }
 }
 
-/// Columns for what a field is called.
-priv const FIELD: u64 = 15
-
-/// Dimming strength behind a floating dialog, out of 255.
-priv const BACKDROP_DIM: u8 = 120
-
 /// Draws what lies over the workspace, if anything does.
 fn bot_dialogs(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
-    if s.bots.doomed is .Some(name) {
-        draw_delete_dialog(mut v, name, width, height)
+    if s.bots.confirm is .Some(one) {
+        draw_confirmation(mut v, one, width, height)
         return
     }
     let .Some(form) = s.bots.form.take() else { return }
@@ -172,33 +122,34 @@ fn bot_dialogs(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64) {
     s.bots.form = .Some(form)
 }
 
-priv fn draw_delete_dialog(mut v: tui.View<Msg>, name: viz.types.BotName, width: u64, height: u64) {
-    let wide = std.num.min(std.u64.saturating_sub(width, 2), 48)
+priv fn draw_confirmation(mut v: tui.View<Msg>, one: Confirmation, width: u64, height: u64) {
+    let (verb, note) = (one.verb.clone(), one.note.clone())
+    let wide = std.num.min(std.u64.saturating_sub(width, 2), CONFIRM_COLS)
     let pad_x: u8 = if wide >= 16 { 2 } else { 1 }
-    let pad_y: u8 = if height >= 10 { 1 } else { 0 }
-    let gap: u8 = if height >= 10 { 1 } else { 0 }
-    v.overlay("bot-delete", tui.Overlay {
+    let gap: u8 = if height >= DIALOG_AIR { 1 } else { 0 }
+    v.overlay("bot-confirm", tui.Overlay {
         width: cells(wide),
         height: .Hug,
         max_height: std.num.max(std.u64.saturating_sub(height, 2), 1).to_u16(),
         gap,
         background: v.theme.overlay,
-        padding: tui.Insets.xy(pad_x, pad_y),
+        border: hairline(true), border_color: v.theme.border,
+        padding: tui.Insets { left: pad_x - 1, right: pad_x, top: gap, bottom: gap },
         backdrop: true,
         backdrop_alpha: BACKDROP_DIM,
         trap_focus: true,
     }) { v =>
-        v.text("Delete $name?", width: .Fill, height: cells(1), foreground: ink(v, .Text), bold: true)
+        v.text("$verb ${terminal.sanitize(one.title)}?", width: .Fill, height: cells(1), foreground: ink(v, .Text), bold: true)
         v.box_keyed("prompt", width: .Fill, height: .Hug, min_height: 0, clip: true) { v =>
-            v.text("It stops, and its schedules go. Its thread is archived, and its files stay where they are.", width: .Fill, wrap: true, foreground: ink(v, .Quiet))
+            v.text(note, width: .Fill, wrap: true, foreground: ink(v, .Quiet))
         }
         v.row_keyed("actions", width: .Fill, height: cells(1), gap: 1, justify: .End) { v =>
             v.row_keyed("cancel", height: cells(1), padding: tui.Insets.x(1), hover_background: v.theme.selected) { v =>
-                v.text("Cancel", foreground: ink(v, .Quiet))
+                v.text("Cancel (n)", foreground: ink(v, .Quiet))
             }
             v.on_click(.Bot(.Cancel))
             v.row_keyed("ok", height: cells(1), padding: tui.Insets.x(1), background: v.theme.selected) { v =>
-                v.text("Delete", foreground: ink(v, .Danger), bold: true)
+                v.text("$verb (y)", foreground: ink(v, .Danger), bold: true)
             }
             v.on_click(.Bot(.Confirm))
         }
@@ -206,10 +157,10 @@ priv fn draw_delete_dialog(mut v: tui.View<Msg>, name: viz.types.BotName, width:
 }
 
 priv fn draw_form(mut f: BotForm, mut v: tui.View<Msg>, width: u64, height: u64) {
-    let wide = std.num.min(std.u64.saturating_sub(width, 2), 84)
-    let tall = std.num.min(std.u64.saturating_sub(height, 2), 28)
+    let wide = std.num.min(std.u64.saturating_sub(width, 2), FORM_COLS)
+    let tall = std.num.min(std.u64.saturating_sub(height, 2), if f.thread is .Some { DISCORD_ROWS } else { BOT_ROWS })
     let pad_x = if wide >= 16 { 2u64 } else { 1u64 }
-    let pad_y = if tall >= 10 { 1u64 } else { 0u64 }
+    let pad_y = if tall >= DIALOG_AIR { 1u64 } else { 0u64 }
     let gap = if tall >= 8 { 1u64 } else { 0u64 }
     let inner = std.u64.saturating_sub(wide, 2 * pad_x)
     // Padding, the title (plus a blank line when tall enough), what is wrong and the keys take the other rows.
@@ -219,12 +170,13 @@ priv fn draw_form(mut f: BotForm, mut v: tui.View<Msg>, width: u64, height: u64)
     let shown = std.num.min(count, if long { std.num.max(std.u64.saturating_sub(room, 5), 1) } else { room })
     let start = window(f.at, count, shown)
     let grown = std.u64.saturating_sub(room, shown)
-    let title = if f.original is .Some(bot) { "Edit ${bot.name}" } else { "New bot" }
+    let title = if f.thread is .Some { "Connect to Discord" } else { "New bot" }
     v.overlay("bot-form", tui.Overlay {
         width: cells(wide),
         height: cells(tall),
         background: v.theme.overlay,
-        padding: tui.Insets.xy(pad_x.to_u8(), pad_y.to_u8()),
+        border: hairline(true), border_color: v.theme.border,
+        padding: tui.Insets { left: pad_x.to_u8() - 1, right: pad_x.to_u8(), top: pad_y.to_u8(), bottom: pad_y.to_u8() },
         backdrop: true,
         backdrop_alpha: BACKDROP_DIM,
         trap_focus: true,
@@ -254,40 +206,28 @@ priv fn draw_form(mut f: BotForm, mut v: tui.View<Msg>, width: u64, height: u64)
 priv fn BotForm.draw_field(mut f: BotForm, mut v: tui.View<Msg>, i: u64, inner: u64, grown: u64) {
     let here = i == f.at
     let field = f.entries[i].field
-    let kept = viz.session.client.keeps_token(f.original, f.text(.Token))
     let text = f.entries[i].input.text()
     let room = std.u64.saturating_sub(inner, FIELD + 2)
     let ground = if here { v.theme.selected } else { v.theme.overlay }
     v.row_keyed("field-$i", width: .Fill, height: cells(1), background: ground, hover_background: v.theme.selected) { v =>
         v.text(if here { "› " } else { "  " }, foreground: ink(v, .Accent), background: ground)
-        v.text(if field is .Instructions && f.original is .None { "Description" } else { field.label() }, width: cells(FIELD), foreground: ink(v, if here { .Accent } else { .Quiet }), bold: here)
-        match field {
-            .Harness => label(mut v, if f.harness < f.harnesses.len() { "${if here { "‹ " } else { "" }}${f.harnesses[f.harness]}${if here { " ›" } else { "" }}" } else { "Default" }, .Text)
-            .Status => label(mut v, if f.enabled { "[✓] Enabled" } else { "[ ] Paused" }, if f.enabled { .Ok } else { .Quiet })
-            _ => if field.is_long() || !here {
-                let lines = std.text.lines(text)
-                let first = if lines.is_empty() { field.hint(kept) } else if is_secret(field, text) { "•".repeat(8) } else { terminal.sanitize(lines[0]) }
-                let after = if lines.len() > 1 { "  ${lines.len()} lines" } else { "" }
-                label(mut v, "${ui.tokens.fit_with(first, std.u64.saturating_sub(room, after.len()), .Right, v.width_method)}$after", if lines.is_empty() { .Faint } else { .Text })
-            } else if is_secret(field, text) {
-                // Nobody looking on should read it.
-                let dots = tui.TextInputState.single_line().with_text("•".repeat(std.text.char_count(text)))
-                field_input(mut v, mut dots, "", room, 1, ground)
-            } else { field_input(mut v, mut f.entries[i].input, field.hint(kept), room, 1, ground) }
-        }
+        v.text(field.label(), width: cells(FIELD), foreground: ink(v, if here { .Accent } else { .Quiet }), bold: here)
+        if field.is_long() || !here {
+            let lines = std.text.lines(text)
+            let first = if lines.is_empty() { field.hint() } else { terminal.sanitize(lines[0]) }
+            let after = if lines.len() > 1 { "  ${lines.len()} lines" } else { "" }
+            label(mut v, "${ui.tokens.fit_with(first, std.u64.saturating_sub(room, after.len()), .Right, v.width_method)}$after", if lines.is_empty() { .Faint } else { .Text })
+        } else { field_input(mut v, mut f.entries[i].input, field.hint(), room, 1, ground) }
     }
     v.on_click(.Bot(.Field(i)))
     if here && field.is_long() && grown > 0 {
         v.row(width: .Fill, height: cells(grown), padding: tui.Insets { left: 2 }) { v =>
-            field_input(mut v, mut f.entries[i].input, field.hint(kept), inner - 2, grown, v.theme.base)
+            field_input(mut v, mut f.entries[i].input, field.hint(), std.u64.saturating_sub(inner, 2), grown, v.theme.base)
         }
     }
 }
 
-/// A token itself, and not where to find one.
-priv fn is_secret(field: BotField, text: str) -> bool { field is .Token && !text.is_empty() && !"env:".starts_with(text) && !"file:".starts_with(text) && !text.starts_with("env:") && !text.starts_with("file:") }
-
-priv fn field_input(mut v: tui.View<Msg>, mut input: tui.TextInputState, hint: str, width: u64, height: u64, ground: tui.Color) {
+priv fn field_input(mut v: tui.View<Msg>, mut input: tui.TextInputState, hint: str, width: u64, height: u64, ground: ui.tokens.PackedColor) {
     input.sync_scroll_with(width.to_u16(), height.to_u16(), v.width_method)
     tui.text_input_themed(mut v, "input", mut input, hint, tui.TextInputOptions { width: cells(width), height: cells(height), background: ground })
 }

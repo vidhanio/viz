@@ -3,7 +3,7 @@ namespace viz.session.client
 
 /// What a row is about.
 @derive(Copy, Eq, Show)
-pub enum SystemIcon { Handoff, Settings, Machine, Session, Compaction, Undone, Stopped, Failed, Done }
+pub enum SystemIcon { Handoff, Settings, Machine, Session, Compaction, Stopped, Failed, Done }
 
 @derive(Copy, Eq, Show)
 pub enum SystemTone { Quiet, Busy, Bad }
@@ -17,25 +17,49 @@ pub struct SystemRow {
     pub command: Option<Command> = .None
 }
 
-/// The entry at `place` in `model.turns[turn]` as a row, if viz says it. That a thread moved is for `moved_rows`.
+/// The entry at `place` in `model.turns[turn]` as a row, if viz says it. What happened between turns is for `after_rows`.
 pub fn system_row(model: viz.session.Model, turn: u64, place: u64) -> Option<SystemRow> {
     match model.turns[turn].entries[place] {
         .Compacted { state, .. } => .Some(compaction_row(model.turns, turn, place, state))
-        .System { event: .Harness { from, to, model: swap } } => {
-            let models = if swap is .Some(one) { " · ${one.was} → ${one.now}" } else { "" }
-            .Some(SystemRow { icon: .Handoff, text: "Handed over from ${model.name_of(from)} to ${model.name_of(to)}$models" })
-        }
-        .System { event: .Settings { changes } } =>
-            .Some(SystemRow { icon: .Settings, text: std.text.join(["${one.name} ${one.was} → ${one.now}" for one in changes], " · ") })
+        .System { event: .Handoff { from, to } } =>
+            .Some(SystemRow { icon: .Handoff, text: "Handed off from ${whole_setup(model, from)} to ${whole_setup(model, to)}" })
+        .System { event: .Settings { from, to } } => .Some(SystemRow { icon: .Settings, text: "Changed from ${setup(from, to)} to ${setup(to, from)}" })
+        .System { event: .Mode { from, to } } => .Some(SystemRow { icon: .Settings, text: "Mode changed from $from to $to" })
         .System { event: .SessionLost } => .Some(SystemRow { icon: .Session, text: "Session lost · Started over with the conversation so far" })
         _ => .None
     }
 }
 
-/// Where a thread went after `past`. It only moves between turns, so this goes below how the turn ended.
-pub fn moved_rows(past: viz.protocol.PastTurn) -> Vec<SystemRow> {
+/// All that a turn ran on, as in `Codex · Astra · High · Build`.
+priv fn whole_setup(model: viz.session.Model, ran: viz.settings.Ran) -> str {
+    let parts: Vec<str> = [model.name_of(ran.harness)]
+    for key in [viz.settings.MODEL, viz.settings.EFFORT, viz.settings.MODE] { if ran.settings.find({ one => one.key == key }) is .Some(one) { parts.push(one.name) } }
+    std.text.join(parts, " · ")
+}
+
+/// The model and effort that a turn ran on, and what else differs from the `other` one but the mode, which has a row of its own.
+priv fn setup(ran: viz.settings.Ran, other: viz.settings.Ran) -> str {
+    let parts: Vec<str> = []
+    for one in ran.settings {
+        if one.key == viz.settings.MODEL || one.key == viz.settings.EFFORT { parts.push(one.name.clone()); continue }
+        let was = other.settings.find({ old => old.key == one.key })
+        if one.key != viz.settings.MODE && was is .Some(old) && old.name != one.name { parts.push("${one.key} ${one.name}") }
+    }
+    std.text.join(parts, " · ")
+}
+
+/// What happened after `past`, before the next turn. It goes below how that ended.
+pub fn after_rows(past: viz.protocol.PastTurn) -> Vec<SystemRow> {
     let out: Vec<SystemRow> = []
-    for entry in past.entries { if entry is .System { event: .Moved { to } } { out.push(SystemRow { icon: .Machine, text: "Moved to $to" }) } }
+    if past.turn.ending is .Some(viz.protocol.Ending { how: .Completed, .. }) && past.is_unanswered() { out.push(SystemRow { icon: .Session, text: "Nobody was answered" }) }
+    for entry in past.entries {
+        match entry {
+            .System { event: .MovedTo { thread } } => out.push(SystemRow { icon: .Machine, text: "Moved to $thread" })
+            .System { event: .MovedFrom { thread } } => out.push(SystemRow { icon: .Machine, text: "Moved from $thread" })
+            .System { event: .FreshStart } => out.push(SystemRow { icon: .Session, text: "Started afresh" })
+            _ => {}
+        }
+    }
     out
 }
 
@@ -52,12 +76,6 @@ pub fn ending_row(turn: viz.protocol.Turn) -> Option<SystemRow> {
         .Interrupted => SystemRow { icon: .Stopped, text: "Interrupted" }
         .Failed { .. } => SystemRow { icon: .Failed, text: ending.how.owner_error() ?? "Failed", tone: .Bad }
     })
-}
-
-/// What was undone after the last turn, as long as it can be redone.
-pub fn undone_row(model: viz.session.Model) -> Option<SystemRow> {
-    if model.undone == 0 { return .None }
-    .Some(SystemRow { icon: .Undone, text: "${counted(model.undone, "turn")} undone · Redo", command: .Some(.Redo) })
 }
 
 /// Its harness never says how much a compaction took out, but how full the context was before and after.

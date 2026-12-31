@@ -2,7 +2,7 @@
 namespace viz.screen
 
 /// The rows of a prompt.
-fn prompt_rows(said: viz.protocol.Written, width: u64, links: LinkView) -> Vec<Line> {
+fn prompt_rows(said: viz.prompt.Written, width: u64, links: LinkView) -> Vec<Line> {
     let text = ""
     let from = 0u64
     for a in said.anchors {
@@ -18,7 +18,7 @@ fn prompt_rows(said: viz.protocol.Written, width: u64, links: LinkView) -> Vec<L
 }
 
 /// The same without Markdown, where a name wouldn't come through it whole.
-priv fn plain_prompt(said: viz.protocol.Written, width: u64) -> Vec<Line> {
+priv fn plain_prompt(said: viz.prompt.Written, width: u64) -> Vec<Line> {
     let line = Line {}
     let from = 0u64
     for a in said.anchors {

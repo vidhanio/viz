@@ -4,10 +4,12 @@ namespace viz.session
 
 pub struct Model {
     pub threads: Vec<viz.protocol.Thread> = []
+    pub projects: Vec<viz.protocol.Project> = []
     /// Machines that can't be heard now. Their threads are as they were last seen.
     pub silent: Vec<viz.types.MachineName> = []
     pub active: Option<viz.types.ThreadId> = .None
-    pub tabs: Vec<viz.types.ThreadId> = []
+    /// Threads that were open here, latest last.
+    pub recent: Vec<viz.types.ThreadId> = []
     pub turns: Vec<viz.protocol.PastTurn> = []
     /// There are older turns than `turns`.
     pub has_more: bool = false
@@ -17,11 +19,8 @@ pub struct Model {
     earlier_turns: u64 = 0
     earlier_tools: u64 = 0
     pub questions: Vec<viz.protocol.Question> = []
-    /// How many turns were undone since the last one, and can be redone.
-    pub undone: u64 = 0
-    /// What waits for the running turn.
-    pub discord_waiting: Vec<str> = []
-    pub followup: Option<viz.protocol.Written> = .None
+    /// What waits, in the order it will be heard.
+    pub queue: Vec<viz.protocol.Queued> = []
     /// What the open thread's harness can be called to do.
     pub commands: Vec<acp.AvailableCommand> = []
     /// What the open thread's harness runs beside the conversation. `None` if it doesn't say.
@@ -31,14 +30,14 @@ pub struct Model {
     /// Threads known to have an open question.
     pub waiting: Vec<viz.types.ThreadId> = []
     drafts: Vec<Draft> = []
-    /// What people call the harnesses heard of so far.
-    names: Map<viz.types.HarnessName, str> = Map.new()
-    /// The mark each of those carries, where viz knows it.
-    brands: Map<viz.types.HarnessName, str> = Map.new()
+    /// How many times the open thread was asked for without an answer yet, and what was heard since the first.
+    opening: u64 = 0
+    meanwhile: Vec<viz.protocol.Update> = []
+    harnesses: Map<viz.types.HarnessName, viz.protocol.Harness> = Map.new()
     /// Model catalogues, keyed by machine name ("" for this machine).
     pub catalogues: Map<str, viz.protocol.Catalogue> = Map.new()
     /// Timers of every machine, as the daemon last gathered them.
-    pub timers: Vec<viz.protocol.Scheduled> = []
+    pub timers: Vec<viz.protocol.Timer> = []
     /// How much of the owner's subscriptions is used.
     pub quotas: Vec<viz.usage.Quota> = []
 }
@@ -46,12 +45,13 @@ pub struct Model {
 /// What a model knows from the daemon alone. Two models that heard the same have equal ones, whatever order they heard it in.
 @derive(Eq, Show)
 pub struct Told {
-    /// By number, as clients sort them for themselves.
+    /// By id, as clients sort them for themselves.
     pub threads: Vec<viz.protocol.Thread>
+    pub projects: Vec<viz.protocol.Project>
     pub silent: Vec<viz.types.MachineName>
-    /// Listed threads with an open question, by number.
+    /// Listed threads with an open question, by id.
     pub waiting: Vec<viz.types.ThreadId>
-    pub timers: Vec<viz.protocol.Scheduled>
+    pub timers: Vec<viz.protocol.Timer>
     pub quotas: Vec<viz.usage.Quota>
     /// The thread that all below is of.
     pub active: Option<viz.types.ThreadId>
@@ -60,9 +60,7 @@ pub struct Told {
     pub turn_count: u64
     pub tool_count: u64
     pub questions: Vec<viz.protocol.Question>
-    pub undone: u64
-    pub discord_waiting: Vec<str> = []
-    pub followup: Option<viz.protocol.Written>
+    pub queue: Vec<viz.protocol.Queued>
     pub commands: Vec<acp.AvailableCommand>
     pub background: Option<Vec<viz.protocol.Background>>
 }
@@ -82,19 +80,22 @@ priv fn machine_key(on: Option<viz.types.MachineName>) -> str { if on is .Some(m
 /// Learns what people call these. This machine's own name for a harness is learnt first, and stays.
 pub fn Model.meet(mut s: Model, harnesses: [viz.protocol.Harness]) {
     for one in harnesses {
-        if !s.names.contains(one.id) { s.names.insert(one.id.clone(), one.name.clone()) }
-        if one.brand is .Some(brand) && !s.brands.contains(one.id) { s.brands.insert(one.id.clone(), brand.clone()) }
+        if !s.harnesses.contains(one.id) { s.harnesses.insert(one.id.clone(), one.clone()) }
     }
 }
 
-/// The brand of `harness`, if viz knows it.
-pub fn Model.brand_of(s: Model, harness: viz.types.HarnessName) -> Option<str> { s.brands.get_cloned(harness) }
+pub fn Model.icon_of(s: Model, harness: viz.types.HarnessName) -> Option<str> { s.harnesses.get_view(harness)?.icon.clone() }
+
+pub fn Model.usage_of(s: Model, harness: viz.types.HarnessName) -> Vec<str> {
+    let h = s.harnesses.get_view(harness) ?? return []
+    h.usage.clone()
+}
+
 /// Keeps `catalogue` for `on` and updates known harness names.
 pub fn Model.see_catalogue(mut s: Model, on: Option<viz.types.MachineName>, catalogue: viz.protocol.Catalogue) {
     if on is .None {
         for offer in catalogue.offers {
-            s.names.insert(offer.harness.id.clone(), offer.harness.name.clone())
-            if offer.harness.brand is .Some(brand) { s.brands.insert(offer.harness.id.clone(), brand.clone()) }
+            s.harnesses.insert(offer.harness.id.clone(), offer.harness.clone())
         }
     } else {
         s.meet([offer.harness.clone() for offer in catalogue.offers])
@@ -114,24 +115,42 @@ pub fn Model.catalogue_stale(s: Model, on: Option<viz.types.MachineName>, revisi
 }
 
 /// Keeps the timers the daemon last gathered.
-pub fn Model.see_timers(mut s: Model, move timers: Vec<viz.protocol.Scheduled>) {
+pub fn Model.see_timers(mut s: Model, move timers: Vec<viz.protocol.Timer>) {
     s.timers = move timers
 }
 
 /// What people call the harness.
-pub fn Model.name_of(s: Model, harness: viz.types.HarnessName) -> str { s.names.get(harness) ?? "$harness" }
+pub fn Model.name_of(s: Model, harness: viz.types.HarnessName) -> str { if s.harnesses.get_view(harness) is .Some(h) { h.name.clone() } else { "$harness" } }
 
 pub fn Model.index(s: Model, id: viz.types.ThreadId) -> Option<u64> { s.threads.find_index({ t => t.id == id }) }
 
 /// Whether nobody knows how `thread` is doing now.
-pub fn Model.lost_sight(s: Model, thread: viz.protocol.Thread) -> bool { thread.machine is .Some(machine) && s.silent.contains(machine) }
+pub fn Model.lost_sight(s: Model, thread: viz.protocol.Thread) -> bool { thread.id.machine is .Some(machine) && s.silent.contains(machine) }
 
 pub fn Model.current(s: Model) -> Option<u64> { s.index(s.active?) }
 
 /// Takes in the open thread as it is now, and nothing about another one.
 pub fn Model.opened(mut s: Model, shown: viz.protocol.Reply) {
-    let .Shown { thread, turns, questions, followup, discord_waiting, commands, background, has_more, turn_count, tool_count, undone } = shown else { return }
-    if s.active != .Some(thread.id) { return }
+    if !s.show(shown) { return }
+    // The answer may be older than the news that overtook it.
+    for update in s.meanwhile.clone() { let _ = s.take_in(update) }
+}
+
+/// Notes that `request` is on its way. News that comes before its answer isn't lost to it.
+pub fn Model.asked(mut s: Model, request: viz.protocol.Request) { if opens(request) { s.opening += 1 } }
+
+/// Notes that `request` was answered, once that is taken in.
+pub fn Model.heard_back(mut s: Model, request: viz.protocol.Request) {
+    if !opens(request) { return }
+    s.opening = std.u64.saturating_sub(s.opening, 1)
+    if s.opening == 0 { s.meanwhile.clear() }
+}
+
+priv fn opens(request: viz.protocol.Request) -> bool { request is .To { ask: .Show { before: .None }, .. } }
+
+priv fn Model.show(mut s: Model, shown: viz.protocol.Reply) -> bool {
+    let .Shown { thread, turns, questions, queue, commands, background, has_more, turn_count, tool_count } = shown else { return false }
+    if s.active != .Some(thread.id) { return false }
     s.upsert(thread)
     s.turns = turns.clone()
     s.has_more = has_more
@@ -139,12 +158,11 @@ pub fn Model.opened(mut s: Model, shown: viz.protocol.Reply) {
     s.earlier_turns = std.u64.saturating_sub(turn_count, turns.len())
     s.earlier_tools = std.u64.saturating_sub(tool_count, tools_in(turns))
     s.questions = questions.clone()
-    s.followup = followup.clone()
-    s.discord_waiting = discord_waiting.clone()
+    s.queue = queue.clone()
     s.commands = commands.clone()
     s.background = background.clone()
-    s.undone = undone
     s.note_questions(thread.id, !questions.is_empty())
+    true
 }
 
 /// Puts the turns that were asked for in front of `first`. False if that isn't the first turn here any more.
@@ -176,17 +194,19 @@ pub fn Model.tool_count(s: Model) -> u64 { s.earlier_tools + tools_in(s.turns) }
 /// shows a page of them, so compare one with a fresh model by as many turns as that one has.
 pub fn Model.told(s: Model, latest: u64 = std.u64.MAX) -> Told {
     let threads = s.threads.clone()
-    threads.sort_by_key { t => t.id.number() }
+    threads.sort_by_key { t => "${t.id}" }
+    let projects = s.projects.clone()
+    projects.sort_by_key { p => "${p.lead}" }
     let silent = s.silent.clone()
     silent.sort_by_key { machine => "$machine" }
     let left_out = std.u64.saturating_sub(s.turns.len(), latest)
     Told {
         // A question in a thread that isn't listed shows nowhere, and a fresh model can't know of it.
         waiting: [t.id for t in threads if s.waiting.contains(t.id)],
-        threads, silent, timers: s.timers.clone(), quotas: s.quotas.clone(),
+        threads, projects, silent, timers: s.timers.clone(), quotas: s.quotas.clone(),
         active: s.active, turns: s.turns.slice(left_out, s.turns.len()), has_more: s.has_more || left_out > 0,
-        turn_count: s.turn_count(), tool_count: s.tool_count(), questions: s.questions.clone(), undone: s.undone,
-        discord_waiting: s.discord_waiting.clone(), followup: s.followup.clone(), commands: s.commands.clone(), background: s.background.clone(),
+        turn_count: s.turn_count(), tool_count: s.tool_count(), questions: s.questions.clone(),
+        queue: s.queue.clone(), commands: s.commands.clone(), background: s.background.clone(),
     }
 }
 
@@ -199,7 +219,7 @@ pub fn Model.running_since(s: Model) -> Option<viz.types.Moment> {
 
 /// Recent (harness, model) pairs on `on`, the latest used first.
 pub fn Model.recent_pairs(s: Model, on: Option<viz.types.MachineName>) -> Vec<RecentModel> {
-    let used = [i for i in 0..s.threads.len() if s.threads[i].machine == on]
+    let used = [i for i in 0..s.threads.len() if s.threads[i].id.machine == on]
     used.sort_by { a, b => s.threads[b].updated_at.ms.cmp(s.threads[a].updated_at.ms) }
     let cat = s.catalogue(on)
     let out: Vec<RecentModel> = []
@@ -218,12 +238,13 @@ pub fn Model.recent_pairs(s: Model, on: Option<viz.types.MachineName>) -> Vec<Re
     out
 }
 
-/// Whether `id` is the only thread here that works in its worktree, and that isn't the repository itself.
+/// Whether `id` is the only thread here that works in its worktree, and that isn't the project's own folder.
 pub fn Model.last_in_linked_worktree(s: Model, id: viz.types.ThreadId) -> bool {
     let .Some(i) = s.index(id) else { return false }
     let t = s.threads[i]
-    if t.cwd == t.repo || t.cwd.starts_with("${t.repo}/") { return false }
-    !s.threads.any({ other => other.id != id && other.cwd == t.cwd && other.machine == t.machine })
+    let .Some(project) = s.project_of(t) else { return false }
+    if t.cwd == project.path || t.cwd.starts_with("${project.path}/") { return false }
+    !s.threads.any({ other => other.id != id && other.cwd == t.cwd && other.id.machine == t.id.machine })
 }
 
 priv fn Model.note_questions(mut s: Model, id: viz.types.ThreadId, open: bool) {
@@ -253,12 +274,17 @@ priv fn Model.upsert(mut s: Model, thread: viz.protocol.Thread) {
 }
 
 pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
+    if s.opening > 0 { s.meanwhile.push(change.clone()) }
+    s.take_in(change)
+}
+
+fn Model.take_in(mut s: Model, change: viz.protocol.Update) -> Change {
     match change {
         .Deleted { .. } => .Reload
         .Machine { machine, silent } => {
             s.silent.retain { one => one != machine }
             if !silent { return .Reload }
-            s.silent.push(machine.clone())
+            s.silent.push(machine)
             .Threads
         }
         .Thread { thread } => {
@@ -266,6 +292,11 @@ pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
             s.upsert(thread)
             .Threads
         }
+        .Project { project } => {
+            if s.projects.find_index({ p => p.lead == project.lead }) is .Some(i) { s.projects[i] = project.clone() } else { s.projects.push(project.clone()) }
+            .Threads
+        }
+        .ProjectRemoved { .. } => .Reload
         .In { thread, event } => {
             if event is .Questions { questions } { s.note_questions(thread, !questions.is_empty()) }
             if s.active == .Some(thread) { s.follow(thread, event) } else if event is .Questions { .. } { .Threads } else { .Unchanged }
@@ -273,27 +304,23 @@ pub fn Model.update(mut s: Model, change: viz.protocol.Update) -> Change {
         .CatalogueChanged { .. } => .Unchanged
         .Usage { quotas } => { s.quotas = quotas.clone(); .Threads }
         .Did { .. } => .Unchanged
-        .TimersChanged | .Bots => .Unchanged
+        .TimersChanged => .Unchanged
     }
 }
 
 /// Something happened in the open thread. What doesn't fit on what is known of it means that something was missed.
 priv fn Model.follow(mut s: Model, thread: viz.types.ThreadId, event: viz.protocol.Event) -> Change {
     match event {
-        .Rewound => return .Reopen(thread)
+        .Replaced => return .Reopen(thread)
         .Folder => {}
         .Notice { .. } => return .Unchanged
         .Questions { questions } => s.questions = questions.clone()
-        .DiscordWaiting { messages } => s.discord_waiting = messages.clone()
-        .Followup { prompt } => s.followup = prompt.clone()
+        .Queue { queue } => s.queue = queue.clone()
         .Commands { commands } => s.commands = commands.clone()
         .Background { work } => s.background = work.clone()
         .Turn { turn } => {
             if s.place_of(turn.id) is .Some(i) { s.turns[i].turn = turn.clone() }
-            else {
-                s.turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries: [] })
-                s.undone = 0
-            }
+            else { s.turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries: [] }) }
         }
         .Entry { turn, place, entry } => {
             let .Some(i) = s.place_of(turn) else { return .Reopen(thread) }

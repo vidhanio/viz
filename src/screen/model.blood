@@ -8,7 +8,7 @@ enum Errand {
     Picture { digest: viz.blobs.Digest }
 }
 
-enum Effect { Quit, Ignore, Draw, Ask(viz.protocol.Request), Compose(viz.protocol.Request), Edit, Copy(str)
+enum Effect { Quit, Ignore, Draw, Ask(viz.protocol.Request), Edit, Copy(str)
     /// Read the clipboard through the terminal if it lets viz, or else as `PasteHere` does.
     Paste
     /// Read the clipboard of the desktop viz runs on.
@@ -20,15 +20,6 @@ enum Effect { Quit, Ignore, Draw, Ask(viz.protocol.Request), Compose(viz.protoco
 /// An open menu has the prompt box. What was being written waits in `draft`.
 struct Popup { menu: viz.session.client.Menu, draft: viz.session.edit.Editor }
 
-/// What the last key set up for the next one.
-@derive(Copy, Eq, Show)
-enum Armed {
-    /// Ctrl+X: the next key names a command.
-    Lead
-    /// Esc while the agent worked: another one stops it.
-    Stop
-}
-
 struct Screen {
     dir: str
     /// Default harness for new threads on the selected machine.
@@ -36,14 +27,14 @@ struct Screen {
     machines: Vec<viz.types.MachineName> = []
     /// Where the thread that the next prompt creates runs, if not here.
     machine: Option<viz.types.MachineName> = .None
-    /// The repository it works in over there, if not the one viz was opened in.
-    repo: Option<str> = .None
+    folder: Option<str> = .None
+    folds: viz.session.client.Folds = viz.session.client.Folds.new()
     worktree: Option<viz.git.NewWorktree> = .None
     model: viz.session.Model = viz.session.Model {}
     initial: bool = true
     wanted: Option<viz.session.client.Wanted> = .None
     unsure: Option<viz.session.client.Unsure> = .None
-    armed: Option<Armed> = .None
+    stop_pending: bool = false
     /// Set while the owner writes in their editor and the terminal isn't ours.
     editing: bool = false
     /// Chosen for the thread that the next prompt creates.
@@ -83,12 +74,12 @@ struct Screen {
     cursor: u64 = 0
     left: Option<bool> = .None
     motion: Motion = Motion {}
-    more: bool = false
-    reveal_more: bool = false
     side: Side = .Auto
     info_visible: bool = false
-    /// Shows thoughts, long titles, plans, links and long changes in full.
-    details: bool = false
+    /// Shows what tools put out, long titles, plans, links and long changes in full.
+    output: bool = false
+    /// Shows thoughts in full.
+    thinking: bool = false
     /// Whether the terminal renders OSC 8 hyperlinks.
     osc8: bool = false
     toast: Option<viz.session.client.Toast> = .None
@@ -104,15 +95,14 @@ struct Screen {
     panel: Panel = Panel {}
     bots: Bots = Bots {}
     errands: Vec<Errand> = []
-    /// The one of them that changes a folder or writes a message, until it is answered.
+    /// The first prompt of a thread that is being made.
+    starting: Option<viz.prompt.Written> = .None
+    /// What the arrows go through, in place of the mouse.
+    walk: Option<Walk> = .None
+    /// Where the last frame drew the open menu.
+    menu_pane: Pane = Pane {}
+    /// The one of them that takes its time with a folder, until it is answered.
     doing: Option<viz.protocol.Request> = .None
-    /// The commit message as it was when the harness was asked for a better one.
-    drafted_over: str = ""
-    pr_drafted_over: str = ""
-    /// Commit messages that were begun and not sent.
-    messages: Map<viz.types.ThreadId, str> = Map.new()
-    /// Pull request drafts that were begun and not opened.
-    pr_drafts: Map<viz.types.ThreadId, str> = Map.new()
 }
 
 /// Nothing yet, and whatever comes is followed.
@@ -130,13 +120,12 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
             s.pictures.broken.clear()
             // It may have changed while nobody listened.
             s.errands.push(.Ask { request: .Usage })
-            s.errands.push(.Ask { request: .Timers })
-            s.errands.push(.Ask { request: .Bots })
+            s.errands.push(.Ask { request: .Timers {} })
             s.errands.push(.Ask { request: .Catalogue {} })
             if viz.session.client.thread_machine(s.model, s.machine) is .Some(m) {
                 s.errands.push(.Ask { request: .Catalogue { on: .Some(m) } })
             }
-            .Ask(.Threads)
+            .Ask(.Threads {})
         }
         .Update(update) => {
             if update is .In { thread, event: .Notice { severity, title, description } } {
@@ -145,50 +134,39 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
                 return .Draw
             }
             if update is .CatalogueChanged { on, revision } {
-                if s.model.catalogue_stale(on, revision) { s.errands.push(.Ask { request: .Catalogue { on: on.clone() } }) }
-                return .Ignore
-            }
-            if update is .Bots {
-                s.errands.push(.Ask { request: .Bots })
-                s.read_bot()
+                if s.model.catalogue_stale(on, revision) { s.errands.push(.Ask { request: .Catalogue { on } }) }
                 return .Ignore
             }
             if update is .TimersChanged {
-                s.errands.push(.Ask { request: .Timers })
+                s.errands.push(.Ask { request: .Timers {} })
                 return .Ignore
             }
             if update is .Machine { machine, silent } {
-                if !silent { s.errands.push(.Ask { request: .Catalogue { on: .Some(machine.clone()) } }) }
-                s.errands.push(.Ask { request: .Timers })
+                if !silent { s.errands.push(.Ask { request: .Catalogue { on: .Some(machine) } }) }
+                s.errands.push(.Ask { request: .Timers {} })
             }
             match s.model.update(update) {
                 .Unchanged => .Ignore
                 .Threads => .Draw
-                .Conversation => { if viz.session.client.may_touch_files(update) { s.panel.review.stale = true; s.read_bot() }; s.sync_question(); s.find_prompt(); .Draw }
-                .Reload => .Ask(.Threads)
+                .Conversation => { if viz.session.client.may_touch_files(update) { s.panel.review.stale = true }; s.sync_question(); s.find_prompt(); .Draw }
+                .Reload => .Ask(.Threads {})
                 .Reopen(thread) => .Ask(.To { thread, ask: .Show {} })
             }
         }
+        .TakeUp => { s.walk = .None; s.panel.focused = false; s.set_aside(false); .Draw }
         .Choose(i) => s.answer(.Pick(i))
-        .AnswerAct(btn) => s.answer(.Button(btn))
+        .Answer(step) => s.answer(step)
         .SetEffort(val) => s.set_effort(val)
-        .CloseTab(id) => {
-            if s.model.active == .Some(id) {
-                if s.model.close_tab() is .Some(next) { s.pick(next) } else { s.new_chat() }
-            } else {
-                s.model.tabs.retain { tab => tab != id }
-                .Draw
-            }
-        }
         .StopWork { kind, id } => if s.model.active is .Some(thread) { .Ask(.To { thread, ask: .StopWork { kind, id: id.clone() } }) } else { .Ignore }
-        .CancelTimer { timer, machine } => .Ask(viz.session.client.cancel_request(timer, machine))
+        .CancelTimer { timer, thread } => .Ask(viz.session.client.cancel_request(timer, thread))
+        .FoldRow(row) => { s.folds.choose(row); .Draw }
+        .Run(cmd) => s.run_command(cmd, "")
         .New => s.new_chat()
         .Pick(id) => {
             // Whoever opens a thread from the session pane wants to see it.
             if s.info_only() { s.side = .Closed }
             s.pick(id)
         }
-        .More => s.toggle_more()
         .Latest => s.latest()
         .Bot(deed) => s.do_bot(deed)
         .Everyone => {
@@ -198,15 +176,22 @@ fn Screen.receive(mut s: Screen, msg: Msg) -> Effect {
             s.menu(.Threads)
         }
         .Look(source) => s.pick_source(source)
-        .ToggleDir(dir) => { s.panel.focused = true; s.panel.review.toggle_dir(dir); .Draw }
+        .ToggleDir(dir) => {
+            s.panel.focused = true
+            if s.panel.review.filter.is_empty() {
+                s.panel.inside = false
+                s.panel.directory = .Some(dir.clone())
+                s.panel.review.toggle_dir(dir)
+            }
+            .Draw
+        }
         .List(row) => s.pick_row(row)
         .ToggleSplitDiff => { s.panel.focused = true; s.panel.review.split_diff = !s.panel.review.split_diff; .Draw }
         .ToggleDiffFull => { s.panel.focused = true; s.panel.diff_full = !s.panel.diff_full; .Draw }
-        .Git(key) => { s.panel.focused = true; s.panel_key(key, 0, .None) }
-        .Next => { s.panel.focused = true; s.next_step() }
+        .Git(key) => { s.panel.focused = true; s.panel_key(key, terminal.MOD_ALT, .None) }
         .Answered { request, after, reply } => s.answered(request, reply, after)
         .Pictured { digest, picture } => s.got_picture(digest, picture)
-        .Select(i) => { s.cursor = i; s.submit(false) }
+        .Select(i) => { s.cursor = i; s.submit() }
     }
 }
 
@@ -222,12 +207,11 @@ fn Screen.reset_view(mut s: Screen) {
     s.reel = at_tail()
     s.opened = []
     s.info_pane.top = 0
-    s.more = false
-    s.reveal_more = false
     s.prepended = false
     s.recalled = .None
     s.finding = .None
     s.asking = .None
+    s.walk = .None
     s.held = .None
     s.unsure = .None
     s.toast = .None
@@ -237,8 +221,8 @@ fn Screen.reset_view(mut s: Screen) {
 
 fn Screen.pick(mut s: Screen, id: viz.types.ThreadId) -> Effect {
     s.switch_to(.Some(id))
-    if s.model.index(id) is .Some(i) && s.model.threads[i].machine is .Some(m) {
-        let on = Option.Some(m.clone())
+    if id.machine is .Some(m) {
+        let on = Option.Some(m)
         if s.model.catalogue(on) is .None { s.errands.push(.Ask { request: .Catalogue { on } }) }
     }
     .Ask(.To { thread: id, ask: .Show {} })
@@ -251,33 +235,56 @@ fn Screen.new_chat(mut s: Screen) -> Effect {
 }
 
 fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protocol.Reply, after: viz.session.client.After = .Nothing) -> Effect {
-    if reply is .Done | .Unsent { .. } && request is .To { thread, ask: .Stop { .. } | .Hurry } && s.model.active == .Some(thread) { s.model.stop() }
-    if request is .To { thread, ask } && viz.session.client.is_deed(ask) { return s.did(thread, ask, reply, after) }
+    if reply is .Done | .Unsent { .. } && request is .To { thread, ask: .Stop { .. } } && s.model.active == .Some(thread) { s.model.stop() }
+    if request is .To { thread, ask } && viz.session.client.takes_time(ask) { return s.did(thread, ask, reply, after) }
     match reply {
         .Refused { why } => {
             // The panel has room to say so itself.
             match request {
                 .To { thread, ask } if ask is .Checkout { .. } | .Look { .. } => s.saw_nothing(thread, ask, why)
-                .Bots | .Bot { .. } | .CreateBot { .. } | .UpdateBot { .. } | .ReconnectBot { .. } | .DeleteBot { .. } => s.refused_bot(request, why)
+                .To { thread, ask: .Show { before: .None } } if thread.machine is .Some && s.model.active == .Some(thread) && s.model.current() is .None => {
+                    s.switch_to(.None)
+                    s.toast = .Some(.Bad(why.clone()))
+                }
+                .CreateBot { .. } | .To { ask: .Connect { .. }, .. } if s.bots.form is .Some => {
+                    if s.bots.form.take() is .Some(form) { form.trouble = why.clone(); s.bots.form = .Some(form) }
+                }
+                .To { thread, ask: .Send { prompt, anchors, .. } } if after == .ClearComposer => {
+                    s.unsend(thread, viz.prompt.Written { text: prompt.clone(), anchors: anchors.clone() })
+                    s.toast = .Some(.Bad(why.clone()))
+                }
+                .Create { .. } => {
+                    if s.starting.take() is .Some(prompt) { s.unsend_start(prompt) }
+                    s.toast = .Some(.Bad(why.clone()))
+                }
                 _ => { s.wanted = .None; s.toast = .Some(.Bad(why.clone())) }
             }
             return .Draw
         }
-        .Threads { threads, silent } => {
-            s.model.replace_threads(threads, silent)
+        .Threads { threads, projects, silent } => {
+            s.model.replace_threads(threads, projects, silent)
             for m in s.machines {
-                if !silent.contains(m) && s.model.catalogue(.Some(m.clone())) is .None {
-                    s.errands.push(.Ask { request: .Catalogue { on: .Some(m.clone()) } })
+                if !silent.contains(m) && s.model.catalogue(.Some(m)) is .None {
+                    s.errands.push(.Ask { request: .Catalogue { on: .Some(m) } })
                 }
             }
-            if s.unsure is .Some(.Thread { .. }) && s.find_thread() is .Some(thread) { return s.accept(request, .Created { thread }) }
+            if s.unsure is .Some(.Thread { .. }) {
+                if s.find_thread() is .Some(thread) { return s.accept(request, .Created { thread }) }
+                if s.starting.take() is .Some(prompt) { s.unsend_start(prompt) }
+            }
+            // A newly created thread can answer before its machine lists it.
+            if s.model.active is .Some(thread) && thread.machine is .Some && s.model.current() is .None {
+                return .Ask(.To { thread, ask: .Show {} })
+            }
             if s.initial || s.model.active is .Some && s.model.current() is .None {
                 s.initial = false
-                return if viz.session.client.first_reachable(s.model) is .Some(id) { s.pick(id) } else { s.new_chat() }
+                if viz.session.client.first_reachable(s.model) is .Some(id) { return s.pick(id) }
+                return s.new_chat()
             }
             if s.model.active is .Some(thread) { return .Ask(.To { thread, ask: .Show {} }) }
         }
-        .Shown { .. } => {
+        .Shown { thread, .. } => {
+            if thread.archived && s.model.active == .Some(thread.id) { return s.new_chat() }
             if request is .To { ask: .Show { before: .Some(first) }, .. } {
                 if s.model.prepend_older(first, reply) { s.prepended = true }
                 return .Draw
@@ -285,17 +292,18 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             s.model.opened(reply)
             s.sync_question()
             s.find_prompt()
-            s.find_followup()
+            s.find_taken_back()
             s.timeline = Timeline {}
-            s.read_bot()
             return s.look_again()
         }
         .Created { thread } => {
-            // Keep the first prompt visible if sending it fails.
-            s.model.created(thread)
+            if request is .CreateBot { .. } { s.bots.form = .None; return s.pick(thread) }
             s.worktree = .None
             s.fresh = []
-            return s.send(false)
+            // Its owner may look at another thread by now.
+            if s.model.active is .None { s.model.created(thread) } else { s.errands.push(.Ask { request: .Threads {} }) }
+            s.toast = .None
+            if s.starting.take() is .Some(prompt) { s.say(thread, prompt, false) }
         }
         .Hits { hits, silent } => {
             let missed = if silent.is_empty() { "" } else { "${std.text.join(["$machine" for machine in silent], ", ")} can't be searched now" }
@@ -314,46 +322,26 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
             s.toast = if request is .To { thread, ask: .Set { .. } } && s.model.active == .Some(thread) && s.busy() {
                 .Some(.Good("Applies on next turn"))
             } else { .None }
-            if request is .DeleteBot { name } {
-                s.toast = .Some(.Good("Deleted $name"))
-                s.bots.page = .None
-                s.errands.push(.Ask { request: .Bots })
-                return .Ask(.Threads)
-            }
+            if request is .To { ask: .Connect { .. }, .. } { s.bots.form = .None }
             if request is .To { ask: .Archive { archived: true } | .Delete, .. } {
-                return .Ask(.Threads)
+                return .Ask(.Threads {})
             }
             if s.popup is .Some(Popup { menu: .Argument(_), .. }) && request is .To { ask: .Rename { .. }, .. } {
                 s.dismiss()
                 return .Draw
             }
-            if after == .ClearComposer && request is .To { thread, ask: .Send { prompt, .. } } {
-                if s.model.active == .Some(thread) && s.editor.text() == prompt {
-                    s.editor.clear()
-                    s.recalled = .None
-                    let _ = s.latest()
-                }
+            if after == .ClearComposer && request is .To { thread, ask: .Send { .. } } && s.model.active == .Some(thread) {
                 if s.model.index(thread) is .None { return .Ask(.To { thread, ask: .Show {} }) }
             }
             // A form keeps its own text, and the draft with it.
-            if request is .To { thread, ask: .Answer { answer: .Some(_), .. } } && s.model.active == .Some(thread) && s.asking is .None
-                || request is .To { thread, ask: .Rename { .. } } && s.model.active == .Some(thread) {
+            if request is .To { thread, ask: .Answer { answer: .Some(said), .. } } && s.model.active == .Some(thread) && s.editor.text() == said
+                || request is .To { thread, ask: .Rename { .. } } && s.model.active == .Some(thread) && s.editor.text().starts_with("/") {
                 s.editor.clear()
             }
         }
         .Checkout { checkout } => if request is .To { thread, .. } { return s.saw_checkout(thread, checkout) }
         .Diff { change } => if request is .To { thread, ask: .Look { view } } { s.saw_change(thread, view, change) }
-        .Undone { prompt, restored } => {
-            // The prompt comes back to be said better, unless something else is being written.
-            if request is .To { thread, .. } && s.model.active == .Some(thread) && s.popup is .None && s.editor.is_empty() { s.editor.load(prompt) }
-            s.toast = .Some(.Good("Undone: ${restored.summary()}"))
-        }
-        .Redone { prompt, restored } => {
-            if request is .To { thread, .. } && s.model.active == .Some(thread) && s.popup is .None && s.editor.text() == prompt.text { s.editor.clear() }
-            s.toast = .Some(.Good("Redone: ${restored.summary()}"))
-        }
         .Catalogue { catalogue } => if request is .Catalogue { on } { return s.saw_catalogue(on, catalogue) }
-        .Repos { repos } => return s.menu(.Repos(repos.clone()))
         .Branches { names } => return s.menu(.Bases(names.clone()))
         // Another machine may answer after more was typed.
         .Files { paths } => if s.finding is .Some(open) && s.files_like(open.query) == request {
@@ -362,9 +350,7 @@ fn Screen.accept(mut s: Screen, request: viz.protocol.Request, reply: viz.protoc
         }
         .Usage { quotas } => s.model.quotas = quotas.clone()
         .Timers { timers, .. } => s.model.see_timers(timers.clone())
-        .Bots { bots } => s.bots.all = bots.clone()
-        .Bot { bot, instructions } => return s.saw_bot(request, bot, instructions)
-        .Settings { .. } | .Harnesses { .. } | .Committed { .. } | .Landed { .. } | .Cleared { .. } | .Proposed { .. } | .Drafted { .. } | .DraftedPr { .. } | .Calling { .. } | .Found { .. } => {}
+        .Settings { .. } | .Harnesses { .. } | .WorktreeRemoved { .. } | .WouldLose { .. } | .Calling { .. } | .Opened { .. } => {}
     }
     .Draw
 }

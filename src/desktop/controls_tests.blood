@@ -97,9 +97,9 @@ test "every control has a name, whatever is open" {
         for app in mut all {
             for (w, h) in [(1440.0f32, 920.0f32), (760.0, 720.0)] {
                 app.viewport = ui.Size { w, h }
-                for tab in [InspectorTab.Closed, .Session, .Git, .Terminal] {
+                for tab in [InspectorTab.Closed, .Git, .Terminal] {
                     app.inspector = tab
-                    for popup in [Popup.Closed, .Context, .Actions, .Git, .Compose, .History] {
+                    for popup in [Popup.Closed, .Actions, .Compose, .History] {
                         app.popup = popup
                         let expected: Vec<str> = if popup is .Closed { [] } else { ["Close popover"] }
                         assert_named(app, expected)
@@ -110,33 +110,19 @@ test "every control has a name, whatever is open" {
     }
 }
 
-test "the prompt, the terminal, the splitters and the drawers say what they are" {
+test "the prompt, the terminal and the splitters say what they are" {
     provide { std.sys.SystemStdio } {
         let app = App.new("/repo", viz.theme.Palette.standard())
         app.inspector = .Terminal
         assert_named(app, ["Prompt", "Terminal", "Resize sidebar", "Resize inspector"])
-
-        let review = reviewing_app()
-        let .Some(checkout) = review.review.checkout else { fail std.NotFound {} }
-        review.commit_drawer = .Some(CommitDrawer { seen: checkout.seen.clone() })
-        assert_named(review, ["Close commit"])
-        review.commit_drawer = .None
-        review.pr_drawer = .Some(PrDrawer { seen: checkout.seen.clone() })
-        assert_named(review, ["Close pull request"])
     }
 }
 
 test "a dialog can be closed from beside it, and its card is no control but keeps clicks to itself" {
     provide { std.sys.SystemStdio } {
         let app = App.new("/repo", viz.theme.Palette.standard())
-        app.bot_modal = true
-        app.bot_form = .Some(BotForm { schedules: [viz.session.client.ScheduleFields { name: "daily" }, viz.session.client.ScheduleFields {}] })
-        assert_named(app, ["Close dialog", "Remove schedule daily", "Remove schedule 2"])
-        // Without the schedules, the lines of its files are in sight.
-        app.bot_form = .Some(BotForm { instructions: "one\ntwo" })
-        assert_named(app, ["Add a line after line 1 of Description", "Remove line 2 of Description"])
-
-        app.bot_deleting = true
+        app.bot_action(.New)
+        assert_named(app, ["Close dialog", "Create bot"])
         let scene = framed(app)
         let closers = find_controls(scene, "Close dialog")
         assert closers.len() == 1
@@ -158,7 +144,7 @@ test "pictures say what they open, and the one that is open says how it closes" 
     let app = App.new("/repo", viz.theme.Palette.standard())
     let digest = viz.blobs.Digest.of("a picture")
     app.images.ready.push(CachedImage { digest: digest.clone(), id: ui.ImageId { raw: 1u32 }, w: 64, h: 32 })
-    let sent = viz.protocol.Anchor { start: 0, end: 7, target: .Blob { digest: digest.clone(), mime: "image/png" } }
+    let sent = viz.prompt.Anchor { start: 0, end: 7, target: .Blob { digest: digest.clone(), mime: "image/png" } }
     let scene = drawn(small()) { mut v =>
         v.col("root", ui.Box.fill()) { mut v =>
             draw_inline_image(mut v, 0, "Shot", digest, app.images, app.theme)

@@ -1,0 +1,31 @@
+namespace viz.usage
+
+/// What `program` prints. It is stopped, with all it started, after `patience_ms`, once it printed more than an answer
+/// can be, or when viz closes. What it complains of is dropped, as that may hold secrets.
+priv fn run_usage(program: str, args: Vec<str>, patience_ms: u64) -> std.json.Value needs { std.sys.Clock, std.sys.Process } fails { Unavailable } {
+    let words: Vec<str> = [program.clone()]
+    words.append_move(args.clone())
+    let command = std.sys.argv_command(words)
+    let until = std.sys.Clock.now() + patience_ms * 1_000_000
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }) catch {
+        e => fail Unavailable { why: "couldn't run $program: ${e.kind.message()}" }
+    }
+    let said = std.bytes.Bytes.new()
+    let ended: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        while said.len() <= LONGEST_ANSWER {
+            if child.read_stdout_within(mut said, std.u64.saturating_sub(until, std.sys.Clock.now()))? == 0 { break }
+        }
+        if said.len() > LONGEST_ANSWER { .None } else { child.wait_within(std.u64.saturating_sub(until, std.sys.Clock.now()))? }
+    }
+    std.sys.IoChild.abort(move child)
+    if said.len() > LONGEST_ANSWER { fail Unavailable { why: "$program: the answer is too long" } }
+    match ended {
+        .Ok(.Some(.Code { code: 0 })) => {}
+        .Ok(.Some(.Code { code })) => fail Unavailable { why: "$program: exit status $code" }
+        .Ok(.Some(_)) => fail Unavailable { why: "$program was killed" }
+        .Ok(.None) => fail Unavailable { why: "$program took too long" }
+        .Err(e) => fail Unavailable { why: if e.kind is .TimedOut { "$program took too long" } else { "$program: ${e.kind.message()}" } }
+    }
+    let text = std.bytes.to_str(said.view_of()) catch { _ => fail Unavailable { why: "$program: the answer isn't text" } }
+    std.json.Value.parse(text) catch { _ => fail Unavailable { why: "$program: the answer isn't JSON" } }
+}

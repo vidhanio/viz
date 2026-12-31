@@ -22,11 +22,8 @@ pub enum LimitTone { Normal, Warn, Danger }
 /// Percent of a limit that is nearly full.
 pub const NEARLY_FULL_PERCENT: u64 = 85
 
-priv const WARN_PERCENT: u64 = 70
-
-/// How loudly `used` should be shown: danger at `NEARLY_FULL_PERCENT`, warning from 70 percent.
-pub fn limit_tone(used: viz.usage.Percent) -> LimitTone {
-    if used >= NEARLY_FULL_PERCENT { .Danger } else if used >= WARN_PERCENT { .Warn } else { .Normal }
+pub fn limit_tone(used: viz.usage.Percent, ahead: bool = false) -> LimitTone {
+    if used >= 90 { .Danger } else if used >= 80 || ahead { .Warn } else { .Normal }
 }
 
 /// A key as a label: `model` is `Model`. UTF-8 safe for any leading scalar.
@@ -74,23 +71,13 @@ pub fn may_touch_files(update: viz.protocol.Update) -> bool {
     }
 }
 
-/// Whether `ask` changes the thread's folder or commits to it.
-pub fn is_deed(ask: viz.protocol.Ask) -> bool {
-    ask is .Commit { .. } | .Push { .. } | .Pull { .. } | .Land { .. } | .Clear { .. } | .Propose { .. } | .DraftMessage { .. } | .DraftPr { .. }
-        | .Move { .. }
-}
+/// Whether `ask` takes its time with the thread's folder, so that clients do one of these at a time.
+pub fn takes_time(ask: viz.protocol.Ask) -> bool { ask is .RemoveWorktree { .. } | .Move { .. } }
 
 /// What is being done for `request`, if it is one of the things that takes its time.
 pub fn doing_label(request: viz.protocol.Request) -> str {
     match request {
-        .To { ask: .Commit { .. }, .. } => "Committing…"
-        .To { ask: .Push { .. }, .. } => "Pushing…"
-        .To { ask: .Pull { .. }, .. } => "Pulling…"
-        .To { ask: .Land { .. }, .. } => "Merging…"
-        .To { ask: .Clear { .. }, .. } => "Removing worktree…"
-        .To { ask: .Propose { .. }, .. } => "Opening pull request…"
-        .To { ask: .DraftMessage { .. }, .. } => "Writing a message…"
-        .To { ask: .DraftPr { .. }, .. } => "Drafting pull request…"
+        .To { ask: .RemoveWorktree { .. }, .. } => "Removing worktree…"
         .To { ask: .Move { to, .. }, .. } => "Moving to $to…"
         _ => ""
     }

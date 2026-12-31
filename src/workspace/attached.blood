@@ -9,38 +9,28 @@ fn files_in(dir: str, query: str) -> viz.protocol.Reply needs { viz.git.Git } {
     let paths = viz.git.Git.list_files(dir) catch { e => return refused(e.message()) }
     let matcher = fuzzy.Matcher.new(.Smart)
     // One whose name nobody could write can't be attached.
-    paths.retain { path => viz.protocol.Target.File { path: path.clone() }.is_sound() }
+    paths.retain { path => viz.prompt.Target.File { path: path.clone() }.is_sound() }
     .Files { paths: [paths[hit.index].clone() for hit in matcher.rank_lines(query, paths, OFFERED, .Fuzzy)] }
 }
 
 /// What someone wrote with what they attach to it, or why that can't be.
-priv fn settle_anchors(text: str, anchors: Vec<viz.protocol.Anchor>) -> std.Result<viz.protocol.Written, str> needs { sql.Db } fails { sql.Error } {
-    let said = viz.protocol.Written { text: text.clone(), anchors: anchors.clone() }
+priv fn settle_anchors(text: str, anchors: Vec<viz.prompt.Anchor>) -> std.Result<viz.prompt.Written, str> needs { viz.blobs.Blobs } {
+    let said = viz.prompt.Written { text: text.clone(), anchors: anchors.clone() }
     if anchors.any({ a => !a.target.is_sound() }) { return .Err("a file is attached by its path from where the thread works, and can't be outside it") }
     if !said.is_sound() { return .Err("an attachment isn't where the prompt says") }
-    for a in mut said.anchors {
-        let .Blob { digest, name, .. } = a.target else { continue }
-        let .Some(meta) = viz.store.blob(digest)? else { return .Err("nothing was uploaded as $digest") }
-        // Its sender may have it wrong, and agents are told.
-        a.target = .Blob { digest: digest.clone(), mime: meta.mime.clone(), name: name.clone() }
-    }
-    if too_much(said)? is .Some(why) { return .Err(why) }
-    .Ok(said)
-}
-
-/// Why `said` attaches more than one prompt can have, if it does. A picture goes along each time it is attached, anything else as a
-/// link to one file.
-fn too_much(said: viz.protocol.Written) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    let total: i64 = 0
+    let total: u64 = 0
     let linked: Vec<viz.blobs.Digest> = []
-    for a in said.anchors {
-        let .Blob { digest, mime, .. } = a.target else { continue }
-        if !viz.blobs.is_picture(mime) {
-            if linked.contains(digest) { continue }
-            linked.push(digest.clone())
-        }
-        if viz.store.blob(digest)? is .Some(meta) { total += meta.size }
+    for a in mut said.anchors {
+        let .Blob { digest, mime: told, name } = a.target else { continue }
+        let held = viz.blobs.Blobs.get(digest) catch { std.sys.IoError { kind, path } => return .Err("$path: ${kind.message()}") }
+        let .Some(bytes) = held else { return .Err("nothing was uploaded as $digest") }
+        // Its sender may have it wrong, and agents are told.
+        let mime = viz.blobs.mime_of(bytes, told)
+        // A picture goes along each time it is attached, anything else as a link to one file.
+        if viz.blobs.is_picture(mime) || !linked.contains(digest) { total += bytes.len() }
+        linked.push(digest.clone())
+        a.target = .Blob { digest: digest.clone(), mime, name: name.clone() }
     }
-    if total <= viz.blobs.MAX_PROMPT_BYTES.to_i64() { return .None }
-    .Some("a prompt can have ${viz.blobs.MAX_PROMPT_BYTES >> 20} MiB attached to it, and this is more")
+    if total > viz.blobs.MAX_PROMPT_BYTES { return .Err("a prompt can have ${viz.blobs.MAX_PROMPT_BYTES >> 20} MiB attached to it, and this is more") }
+    .Ok(said)
 }

@@ -11,7 +11,7 @@
         }
       }
     ],
-    "harnesses": [{ "id": "codex", "name": "Codex", "brand": "codex" }],
+    "harnesses": [{ "id": "codex", "name": "Codex", "icon": "openai" }],
     "scenarios": {
       "Can you trace why the bars flash on resize?": {
         "steps": [
@@ -81,10 +81,12 @@
     { "do": "see", "text": "Worked for 2m", "only": "desktop" },
     { "do": "shot", "name": "03-answered" },
     { "do": "click", "name": "Expand Done just test chart", "only": "desktop" },
-    { "do": "key", "key": "t", "mods": ["ctrl"], "only": "tui" },
+    { "do": "key", "key": "p", "mods": ["ctrl"], "only": "tui" },
+    { "do": "type", "text": "output", "only": "tui" },
+    { "do": "key", "key": "Enter", "only": "tui" },
     { "do": "see", "text": "12 passed in 84 ms" },
     { "do": "shot", "name": "04-unfolded" },
-    { "do": "click", "name": "Toggle activity details", "only": "desktop" },
+    { "do": "key", "key": "t", "mods": ["ctrl"] },
     { "do": "key", "key": "PageUp", "only": "tui" },
     { "do": "see", "text": "The picture shows a blank frame", "only": "tui" },
     { "do": "see", "text": "Keeping the texture avoids the blank frame", "only": "desktop" },

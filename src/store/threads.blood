@@ -3,40 +3,75 @@ namespace viz.store
 pub struct NewThread {
     /// Its number, if one was reserved.
     pub id: Option<viz.types.ThreadId> = .None
+    /// Only of a bot.
+    pub name: Option<viz.types.BotName> = .None
     pub title: str
     /// Whether its title was chosen explicitly, and no harness may replace it.
     pub title_locked: bool = true
-    pub repo: str
+    pub project: Option<viz.types.ProjectId> = .None
     pub cwd: str
     pub harness: viz.types.HarnessName
+    /// Who asked for it, on any machine.
     pub parent: Option<viz.types.ThreadId> = .None
-    pub bot: Option<viz.types.BotName> = .None
-    /// The request it was started by, if that came from another machine.
-    pub started_as: Option<viz.types.StartKey> = .None
+}
+
+@derive(sql.Row)
+priv struct ThreadRow {
+    id: viz.types.ThreadId
+    kind: str
+    name: Option<viz.types.BotName>
+    title: str
+    project: Option<viz.types.ProjectId>
+    cwd: str
+    harness: viz.types.HarnessName
+    settings: viz.protocol.Tuned
+    parent: Option<viz.types.ThreadId>
+    started_by: Option<str>
+    paused: bool
+    archived: bool
+    updated_at: viz.types.Moment
+    status: Option<viz.protocol.Status>
+    ended_at: Option<viz.types.Moment>
+}
+
+priv fn ThreadRow.read(row: ThreadRow) -> viz.protocol.Thread fails { sql.Error } {
+    let kind: viz.protocol.Kind = match (row.kind, row.name) {
+        ("thread", .None) => .Thread
+        ("lead", .None) => .Lead
+        ("bot", .Some(name)) => .Bot { name: name.clone() }
+        _ => fail sql.Error.Decode
+    }
+    let parent: Option<viz.types.ThreadId> = if row.started_by is .Some(far) { .Some(viz.types.ThreadId.parse(far) catch { _ => fail sql.Error.Decode }) } else { row.parent }
+    viz.protocol.Thread {
+        id: row.id, kind, title: row.title.clone(), project: row.project, cwd: row.cwd.clone(), harness: row.harness.clone(), settings: row.settings.clone(), parent,
+        paused: row.paused, archived: row.archived, updated_at: row.updated_at, status: row.status, ended_at: row.ended_at,
+    }
 }
 
 priv fn select_threads(rest: sql.Query) -> sql.Query {
     sql"""
-        SELECT t.id, t.title, t.repo, t.cwd, t.origin, t.branch, t.pr, t.harness, t.parent, t.archived, t.updated_at, t.started_as,
-               COALESCE(a.costs, '{}') AS costs,
-               COALESCE(a.waiting, 0) AS waiting,
-               a.machine, COALESCE(a.bot, t.bot) AS bot,
-               COALESCE(a.shown, CASE WHEN s.thread IS NOT NULL THEN json_object('settings', json(s.settings), 'picks', json(s.picks)) END, '[]') AS settings,
-               COALESCE(a.status, (SELECT u.status FROM turns u WHERE u.thread = t.id AND u.undone IS NULL ORDER BY u.id DESC LIMIT 1)) AS status
-        FROM threads t LEFT JOIN seats s ON s.thread = t.id AND s.harness = t.harness
-             LEFT JOIN away a ON a.thread = t.id ${rest}
+        SELECT t.id, t.kind, t.name, COALESCE(t.name, CASE t.kind WHEN 'lead' THEN p.name END, t.title) AS title, t.project, t.cwd, t.harness,
+               COALESCE(CASE WHEN s.thread IS NOT NULL THEN json_object('settings', json(s.settings), 'picks', json(s.picks)) END, '[]') AS settings,
+               t.parent, t.started_by, t.paused, t.archived, t.updated_at, u.status, u.ended_at
+        FROM threads t LEFT JOIN projects p ON p.id = t.project
+             LEFT JOIN sessions s ON s.thread = t.id AND s.harness = t.harness
+             LEFT JOIN turns u ON u.id = (SELECT max(l.id) FROM turns l WHERE l.thread = t.id) ${rest}
     """
 }
 
-pub fn create_thread(new: NewThread, now: viz.types.Moment) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
-    insert_thread(new, now).scalar<viz.types.ThreadId>()?
+priv fn read_threads(rest: sql.Query) -> Vec<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
+    [row.read()? for row in select_threads(rest).query_as<ThreadRow>()?]
 }
 
-/// Returns its number. One that no order started gets a key too, as machines know a thread that moves by it.
+pub fn create_thread(new: NewThread, now: viz.types.Moment) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } { insert_thread(new, now).scalar<viz.types.ThreadId>()? }
+
+/// Returns its number. A parent on another machine is no row here, so it is kept by name.
 fn insert_thread(new: NewThread, now: viz.types.Moment) -> sql.Query {
+    let kind = if new.name is .Some { "bot" } else { "thread" }
+    let started_by: Option<str> = if new.parent is .Some(id) && id.machine is .Some { .Some("$id") } else { .None }
     sql"""
-        INSERT INTO threads (id, title, title_locked, repo, cwd, harness, parent, bot, started_as, updated_at)
-        VALUES (${new.id}, ${new.title}, ${new.title_locked}, ${new.repo}, ${new.cwd}, ${new.harness}, ${new.parent}, ${new.bot}, COALESCE(${new.started_as}, lower(hex(randomblob(16)))), $now)
+        INSERT INTO threads (id, kind, name, title, title_locked, project, cwd, harness, parent, started_by, updated_at)
+        VALUES (${new.id}, $kind, ${new.name}, ${new.title}, ${new.title_locked}, ${new.project}, ${new.cwd}, ${new.harness}, ${new.parent}, $started_by, $now)
         RETURNING id
     """
 }
@@ -44,106 +79,61 @@ fn insert_thread(new: NewThread, now: viz.types.Moment) -> sql.Query {
 /// A number for a thread that isn't there yet. No other thread ever gets it.
 pub fn reserve_thread() -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
     sql.tx_write { tx =>
-        let id = tx.scalar<viz.types.ThreadId>(sql"INSERT INTO threads (title, repo, cwd, harness, updated_at) VALUES ('', '', '', '', 0) RETURNING id")?
+        let id = tx.scalar<viz.types.ThreadId>(sql"INSERT INTO threads (title, cwd, harness, updated_at) VALUES ('', '', '', 0) RETURNING id")?
         let _ = tx.exec(sql"DELETE FROM threads WHERE id = $id")?
         id
     }?
 }
 
-/// The thread that `key` started, if it did.
-pub fn thread_started_as(key: viz.types.StartKey) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id FROM threads WHERE started_as = $key".scalar_opt<viz.types.ThreadId>()?
-}
-
-/// Records where `repo` here was cloned from. Returns the threads that this is news about.
-pub fn note_origin(repo: str, origin: Option<viz.types.Origin>) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
-    sql.column<viz.types.ThreadId>(sql"""
-        UPDATE threads SET origin = $origin WHERE repo = $repo AND origin IS NOT $origin AND id NOT IN (SELECT a.thread FROM away a) RETURNING id
-    """)?
-}
-
-/// Records which branch is checked out in `cwd` here. Returns the threads that this is news about.
-pub fn note_branch(cwd: str, branch: Option<viz.types.BranchName>) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
-    sql.column<viz.types.ThreadId>(sql"""
-        UPDATE threads SET branch = $branch, pr = NULL WHERE cwd = $cwd AND branch IS NOT $branch AND id NOT IN (SELECT a.thread FROM away a) RETURNING id
-    """)?
-}
-
-/// Records the pull request for threads in `cwd` here. Returns the threads that this is news about.
-pub fn note_pr(cwd: str, pr: Option<viz.forge.PullRequest>) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
-    sql.column<viz.types.ThreadId>(sql"""
-        UPDATE threads SET pr = $pr WHERE cwd = $cwd AND pr IS NOT $pr AND id NOT IN (SELECT a.thread FROM away a) RETURNING id
-    """)?
-}
-
-@derive(Copy, sql.Row)
-priv struct Moved { id: viz.types.ThreadId }
-
 /// Moves threads from a removed worktree directory `from` back to `to`. Returns the threads that moved.
-pub fn move_cwd(owner: viz.types.ThreadId, from: str, to: str) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+pub fn move_cwd(from: str, to: str) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
     sql.tx_write { tx =>
-        let rows = tx.query_as<Moved>(sql"""
-            UPDATE threads SET cwd = $to, branch = NULL, pr = NULL
-            WHERE (cwd = $from OR substr(cwd, 1, length($from)+1) = $from || '/')
-            AND id NOT IN (SELECT thread FROM away) RETURNING id
-        """)?
+        let rows = tx.query_as<Numbered>(sql"UPDATE threads SET cwd = $to WHERE cwd = $from OR substr(cwd, 1, length($from) + 1) = $from || '/' RETURNING id")?
         let moved = [row.id for row in rows]
-        for id in moved {
-            let _ = tx.exec(sql"UPDATE seats SET session = NULL, seen = NULL WHERE thread = $id")?
-            let _ = tx.exec(sql"UPDATE turns SET given_up = 1 WHERE thread = $id")?
-        }
-        let _ = tx.exec(sql"DELETE FROM deeds WHERE thread = $owner")?
+        for id in moved { let _ = tx.exec(sql"UPDATE sessions SET session = NULL, seen = NULL WHERE thread = $id")? }
         moved
     }?
 }
 
-/// Where threads here work, but for archived ones.
-pub fn directories() -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    sql.column<str>(sql"SELECT DISTINCT t.cwd FROM threads t LEFT JOIN away a ON a.thread = t.id WHERE a.thread IS NULL AND t.archived = 0")?
-}
-
-/// Where threads here last worked in a clone of `origin`.
-pub fn checkout_of(origin: viz.types.Origin) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    sql"""
-        SELECT t.repo FROM threads t LEFT JOIN away a ON a.thread = t.id WHERE a.thread IS NULL AND t.origin = $origin
-        ORDER BY t.updated_at DESC, t.id DESC LIMIT 1
-    """.scalar_opt<str>()?
-}
-
-/// The repositories threads worked in on this machine, latest first.
-pub fn repositories() -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    sql.column<str>(sql"""
-        SELECT t.repo FROM threads t LEFT JOIN away a ON a.thread = t.id WHERE a.thread IS NULL
-        GROUP BY t.repo ORDER BY MAX(t.updated_at) DESC
-    """)?
-}
-
 /// Threads outside the archive, latest activity first.
 pub fn threads() -> Vec<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
-    let listed = select_threads(sql"WHERE t.archived = 0 ORDER BY t.updated_at DESC, t.id DESC").query_as<viz.protocol.Thread>()?
-    report_all_costs(mut listed)?
+    let listed = read_threads(sql"WHERE t.archived = 0 ORDER BY t.updated_at DESC, t.id DESC")?
+    report_costs(mut listed)?
     listed
 }
 
 /// Archived threads, latest activity first.
 pub fn archived_threads() -> Vec<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
-    select_threads(sql"WHERE t.archived = 1 ORDER BY t.updated_at DESC, t.id DESC").query_as<viz.protocol.Thread>()?
+    read_threads(sql"WHERE t.archived = 1 ORDER BY t.updated_at DESC, t.id DESC")?
 }
 
 pub fn thread(id: viz.types.ThreadId) -> Option<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
-    select_threads(sql"WHERE t.id = $id").query_opt<viz.protocol.Thread>()?
+    let .Some(row) = select_threads(sql"WHERE t.id = $id").query_opt<ThreadRow>()? else { return .None }
+    .Some(row.read()?)
 }
 
 /// The same thread as it appears to clients, including reported costs.
 pub fn listed(id: viz.types.ThreadId) -> Option<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
     let .Some(t) = thread(id)? else { return .None }
     let batch: Vec<viz.protocol.Thread> = [t.clone()]
-    report_all_costs(mut batch)?
+    report_costs(mut batch)?
     .Some(batch[0].clone())
 }
 
-pub fn bot_thread(bot: viz.types.BotName) -> Option<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
-    select_threads(sql"WHERE t.bot = $bot").query_opt<viz.protocol.Thread>()?
+pub fn bot(name: viz.types.BotName) -> Option<viz.protocol.Thread> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = select_threads(sql"WHERE t.name = $name").query_opt<ThreadRow>()? else { return .None }
+    .Some(row.read()?)
+}
+
+/// Whether a thread works in `dir`.
+pub fn lives_in(dir: str) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM threads WHERE cwd = $dir".scalar<i64>()? > 0 }
+
+/// Whether a bot lives in `dir`. That is no project, though it is a repository.
+pub fn is_home(dir: str) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM threads WHERE kind = 'bot' AND cwd = $dir".scalar<i64>()? > 0 }
+
+/// The thread here that asked for this one.
+pub fn parent_of(id: viz.types.ThreadId) -> Option<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT parent FROM threads WHERE id = $id AND parent IS NOT NULL".scalar_opt<viz.types.ThreadId>()?
 }
 
 /// Moves a thread to another harness. What each harness has there stays, for when the thread comes back.
@@ -151,45 +141,48 @@ pub fn change_harness(id: viz.types.ThreadId, harness: viz.types.HarnessName) ne
     let _ = sql"UPDATE threads SET harness = $harness WHERE id = $id".exec()?
 }
 
-pub fn rename_thread(id: viz.types.ThreadId, title: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"UPDATE threads SET title = $title, title_locked = 1 WHERE id = $id".exec()? > 0
+pub fn rename_thread(id: viz.types.ThreadId, title: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE threads SET title = $title, title_locked = 1 WHERE id = $id".exec()?
 }
 
-/// Takes the title a harness chose, if the owner hasn't named the thread.
+/// Takes the title a harness chose, if the owner hasn't named the thread. Bots and leads go by other names.
 pub fn auto_rename_thread(id: viz.types.ThreadId, title: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"UPDATE threads SET title = $title WHERE id = $id AND title_locked = 0 AND title <> $title".exec()? > 0
+    sql"UPDATE threads SET title = $title WHERE id = $id AND kind = 'thread' AND title_locked = 0 AND title <> $title".exec()? > 0
 }
 
-pub fn archive_thread(id: viz.types.ThreadId, archived: bool) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"UPDATE threads SET archived = $archived WHERE id = $id".exec()? > 0
+pub fn archive_thread(id: viz.types.ThreadId, archived: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE threads SET archived = $archived WHERE id = $id".exec()?
 }
 
-/// Detaches a bot's name from its thread and archives it so history stays readable and the bot name can be reused.
-pub fn detach_bot_thread(id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE threads SET bot = NULL, archived = 1 WHERE id = $id".exec()?
+pub fn pause_thread(id: viz.types.ThreadId, paused: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE threads SET paused = $paused WHERE id = $id".exec()?
 }
 
-/// Updates a bot thread's working directory (repo and cwd) when its workspace changes.
-pub fn update_bot_workspace(id: viz.types.ThreadId, workspace: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE threads SET repo = $workspace, cwd = $workspace WHERE id = $id".exec()?
+/// Has every harness start a new session in a thread, with what it is set to.
+pub fn clear_sessions(id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE sessions SET session = NULL, seen = NULL, lost = 0 WHERE thread = $id".exec()?
+}
+
+/// Makes a bot's thread an ordinary one in the archive, with nothing left to do. Its name is free again.
+pub fn retire_bot(id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        let _ = tx.exec(sql"DELETE FROM connections WHERE thread = $id")?
+        let _ = tx.exec(sql"DELETE FROM timers WHERE thread = $id")?
+        let _ = tx.exec(sql"DELETE FROM queue WHERE thread = $id")?
+        let _ = tx.exec(sql"UPDATE threads SET kind = 'thread', title = name, name = NULL, paused = 0, archived = 1 WHERE id = $id AND kind = 'bot'")?
+    }?
 }
 
 /// Deletes a thread and everything said in it. Its children stay, without a parent.
-pub fn delete_thread(id: viz.types.ThreadId) -> bool needs { sql.Db } fails { sql.Error } {
+pub fn delete_thread(id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
     sql.tx_write { tx =>
         forget_words(tx, id)?
-        tx.exec(sql"DELETE FROM threads WHERE id = $id")? > 0
+        let _ = tx.exec(sql"DELETE FROM threads WHERE id = $id")?
     }?
 }
 
 /// Has no search find what was said in a thread. Its turns must still be there, as they tell what that is.
 fn forget_words(tx: sql.Tx, id: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"""
-        DELETE FROM entry_fts WHERE rowid IN (
-            SELECT e.id FROM entries e JOIN turns t ON t.id = e.turn WHERE t.thread = $id
-        )
-    """)?
-    let _ = tx.exec(sql"""
-        DELETE FROM prompt_fts WHERE rowid IN (SELECT t.id FROM turns t WHERE t.thread = $id)
-    """)?
+    let _ = tx.exec(sql"DELETE FROM search WHERE rowid IN (SELECT 2 * id FROM turns WHERE thread = $id)")?
+    let _ = tx.exec(sql"DELETE FROM search WHERE rowid IN (SELECT 2 * e.id + 1 FROM entries e JOIN turns t ON t.id = e.turn WHERE t.thread = $id)")?
 }

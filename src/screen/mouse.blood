@@ -35,9 +35,8 @@ priv fn Pane.row(p: Pane, c: Cell, rows: u64) -> u64 { std.num.min(std.u64.satur
 fn Screen.mouse(mut s: Screen, kind: u8, button: u8, cell: Cell, mods: u8, now_ns: u64) -> Effect {
     if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
         let up = kind == terminal.MOUSE_SCROLL_UP
-        let items = s.items()
-        if (s.popup is .Some || !items.is_empty()) && !items.is_empty() {
-            let n = items.len()
+        if s.menu_pane.holds(cell) {
+            let n = std.num.max(s.items().len(), 1)
             s.cursor = (s.cursor + if up { n - 1 } else { 1 }) % n
             return .Draw
         }
@@ -52,8 +51,7 @@ fn Screen.mouse(mut s: Screen, kind: u8, button: u8, cell: Cell, mods: u8, now_n
         s.held = .None
         if !held.moved && held.area is .Chat && held.grain is .Place {
             let row = s.chat_pane.row(cell, s.timeline.lines.len())
-            if row < s.timeline.lines.len() && s.timeline.lines[row].copy is .Some(code) { return .Copy(code.clone()) }
-            if s.toggle_fold(row) { return .Draw }
+            if s.touch(row) is .Some(done) { return done }
         }
         if !held.moved && held.area is .Panel && held.grain is .Place {
             let row = s.panel.pane.row(cell, s.panel.timeline.lines.len())
@@ -70,17 +68,10 @@ fn Screen.mouse(mut s: Screen, kind: u8, button: u8, cell: Cell, mods: u8, now_n
     .Draw
 }
 
-/// A click on the row of a tool shows what it put out, or hides it again. One on a group does so with its tools.
-priv fn Screen.toggle_fold(mut s: Screen, row: u64) -> bool {
-    if s.details || row >= s.timeline.lines.len() { return false }
-    let .Some(fold) = s.timeline.lines[row].fold else { return false }
-    if s.opened.contains(fold) { s.opened.retain { one => one != fold } } else { s.opened.push(fold) }
-    true
-}
-
 priv fn Screen.grab(mut s: Screen, cell: Cell, extend: bool, now_ns: u64) {
     let marks = (s.timeline.marked, s.panel.timeline.marked)
     s.unmark()
+    s.walk = .None
     // The keys go where the mouse does.
     s.panel.focused = s.panel.area.holds(cell)
     let area: Area = if s.chat_pane.holds(cell) { .Chat } else if s.panel.pane.holds(cell) { .Panel } else if s.prompt_pane.holds(cell) { .Prompt } else { s.clicked = .None; return }
@@ -174,4 +165,4 @@ fn Screen.with_editor<T>(mut s: Screen, act: (mut viz.session.edit.Editor) -> T)
     act(mut s.editor)
 }
 
-fn Screen.typing_answer(s: Screen) -> bool { s.popup is .None && s.asking is .Some(open) && open.typing() }
+fn Screen.typing_answer(s: Screen) -> bool { s.answering() && s.asking is .Some(open) && open.typing() }

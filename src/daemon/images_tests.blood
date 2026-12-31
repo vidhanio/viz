@@ -39,13 +39,9 @@ test "ingest_turn_images stores valid images, skips non-images and code, and ded
         std.sys.write_text("/repo/out/secret.txt", "not an image")?
 
         let md = "Look:\n![Preview](out/preview.png)\n![Encoded](out/my%20shot.png)\n![Fake](out/secret.txt)\n![Missing](out/gone.png)\n![Web](https://example.com/x.png)\n`![Code](out/preview.png)`"
-        let (rewrites, metas) = ingest_turn_images("/repo", [(0u64, md), (2u64, "Again ![same](file:///repo/out/preview.png)")])
+        let rewrites = ingest_turn_images("/repo", [(0u64, md), (2u64, "Again ![same](file:///repo/out/preview.png)")])
         let digest = viz.blobs.Digest.of(png)
 
-        assert metas.len() == 1
-        assert metas[0].digest == digest
-        assert metas[0].mime == "image/png"
-        assert metas[0].name == .Some("preview.png")
         assert viz.blobs.Blobs.get(digest)? == .Some(png)
 
         assert rewrites.len() == 2

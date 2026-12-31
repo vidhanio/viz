@@ -14,7 +14,7 @@ priv struct TurnRow {
     id: viz.types.TurnId
     status: viz.protocol.Status
     prompt: str
-    anchors: str
+    attachments: str
     source: Option<str>
     error: Option<str>
     detail: Option<str>
@@ -36,87 +36,72 @@ priv fn turn_of(row: TurnRow) -> viz.protocol.Turn fails { sql.Error } {
         (.Failed, .Some(error), detail, .Some(at)) => .Some(viz.protocol.Ending { how: .Failed { error: error.clone(), detail: detail.clone() }, at })
         _ => fail sql.Error.Decode
     }
-    viz.protocol.Turn { id: row.id, prompt: row.prompt.clone(), anchors: read<Vec<viz.protocol.Anchor>>(row.anchors)?, source: source_of(row.source)?, started_at: row.started_at, ending }
+    viz.protocol.Turn { id: row.id, prompt: row.prompt.clone(), anchors: read<Vec<viz.prompt.Anchor>>(row.attachments)?, source: source_of(row.source)?, started_at: row.started_at, ending }
 }
 
 /// The thread already has a running turn.
 @derive(Copy, Eq, Show)
 pub struct Busy {}
 
-/// Only a prompt taken from the inbox has a receipt. Starting its turn consumes the receipt in the same transaction.
+/// Only a prompt taken from the queue has a receipt. Starting its turn consumes the receipt in the same transaction.
 pub struct Prompt {
-    pub said: viz.protocol.Written
+    pub said: viz.prompt.Written
     pub source: Option<viz.connector.Source>
-    priv receipt: Option<i64> = .None
+    priv receipt: Option<viz.types.QueuedId> = .None
 }
 
-pub fn Prompt.new(said: viz.protocol.Written, source: Option<viz.connector.Source>) -> Prompt {
+pub fn Prompt.new(said: viz.prompt.Written, source: Option<viz.connector.Source>) -> Prompt {
     Prompt { said: said.clone(), source: source.clone() }
 }
 
 @derive(sql.Row)
 priv struct Waiting {
-    id: i64
-    thread: viz.types.ThreadId
+    id: viz.types.QueuedId
     prompt: str
-    anchors: str
+    attachments: str
     source: Option<str>
-    received_at: viz.types.Moment
+    steers: bool
 }
 
-/// Inbox priorities: what the owner said to a working agent, then a nudge, which belongs to the turn before, then the rest.
-priv const FOLLOWUP: i64 = 2
-priv const NUDGE: i64 = 1
-
-/// Keeps what waits for the thread's running turn, in place of what did.
-pub fn save_followup(thread: viz.types.ThreadId, prompt: Option<viz.protocol.Written>, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
-    sql.tx_write { tx =>
-        let _ = tx.exec(sql"DELETE FROM inbox WHERE thread = $thread AND priority = $FOLLOWUP")?
-        if prompt is .Some(said) {
-            let anchors = std.json.encode(said.anchors)
-            let _ = tx.exec(sql"INSERT INTO inbox (thread, prompt, anchors, received_at, priority) VALUES ($thread, ${said.text}, $anchors, $now, $FOLLOWUP)")?
-        }
-    }?
-}
-
-/// Keeps a prompt until its thread is free.
-pub fn enqueue(thread: viz.types.ThreadId, prompt: str, source: Option<viz.connector.Source>, now: viz.types.Moment)
+/// Keeps a message until its thread is free, or its running turn hears it if it `steers` that.
+pub fn enqueue(thread: viz.types.ThreadId, said: viz.prompt.Written, source: Option<viz.connector.Source>, now: viz.types.Moment, steers: bool = false)
     needs { sql.Db } fails { sql.Error }
 {
+    let anchors = std.json.encode(said.anchors)
     let origin: Option<str> = if source is .Some(s) { .Some(std.json.encode(s)) } else { .None }
-    let priority = if source is .Some(.Nudge) { NUDGE } else { 0 }
-    let _ = sql"""
-        INSERT INTO inbox (thread, prompt, source, received_at, priority) VALUES ($thread, $prompt, $origin, $now, $priority)
-    """.exec()?
+    let _ = sql"INSERT INTO queue (thread, prompt, attachments, source, received_at, steers) VALUES ($thread, ${said.text}, $anchors, $origin, $now, $steers)".exec()?
 }
 
+/// What waits for the thread, in the order it will be heard: first what steers.
+pub fn queue(thread: viz.types.ThreadId) -> Vec<viz.protocol.Queued> needs { sql.Db } fails { sql.Error } {
+    [viz.protocol.Queued {
+        id: row.id, said: viz.prompt.Written { text: row.prompt.clone(), anchors: read<Vec<viz.prompt.Anchor>>(row.attachments)? }
+        source: source_of(row.source)?, steers: row.steers
+    } for row in sql"""
+        SELECT id, prompt, attachments, source, steers FROM queue WHERE thread = $thread ORDER BY steers DESC, id
+    """.query_as<Waiting>()?]
+}
+
+/// The first message that waits for the thread, to start a turn with.
 pub fn waiting(thread: viz.types.ThreadId) -> Option<Prompt> needs { sql.Db } fails { sql.Error } {
-    let row = sql"""
-        SELECT id, thread, prompt, anchors, source, received_at FROM inbox
-        WHERE thread = $thread ORDER BY priority DESC, id LIMIT 1
-    """.query_opt<Waiting>()?
-    let .Some(next) = row else { return .None }
-    .Some(Prompt { said: viz.protocol.Written { text: next.prompt.clone(), anchors: read<Vec<viz.protocol.Anchor>>(next.anchors)? }, source: source_of(next.source)?, receipt: .Some(next.id) })
+    let all = queue(thread)?
+    if all.is_empty() { return .None }
+    let next = all[0]
+    .Some(Prompt { said: next.said.clone(), source: next.source.clone(), receipt: .Some(next.id) })
 }
 
-/// A short view of the same inbox that dispatch consumes. Discord posts keep their own source and receipt.
-pub fn discord_waiting(thread: viz.types.ThreadId) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let messages: Vec<str> = []
-    for row in sql"""
-        SELECT id, thread, prompt, anchors, source, received_at FROM inbox
-        WHERE thread = $thread AND json_extract(source, '$.from') = 'discord' ORDER BY id LIMIT 20
-    """.query_as<Waiting>()? {
-        if source_of(row.source)? is .Some(.Discord { post }) {
-            let place = if post.channel_name is .Some(channel) { "#$channel" } else { "DM" }
-            messages.push("Discord $place · ${post.author}: ${row.prompt}")
-        }
-    }
-    messages
+/// Has a waiting message steer the running turn after all.
+pub fn steer_with(message: viz.types.QueuedId) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE queue SET steers = 1 WHERE id = $message".exec()?
 }
 
-/// Threads with a prompt waiting in the inbox, in order of arrival.
+pub fn unqueue(message: viz.types.QueuedId) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM queue WHERE id = $message".exec()?
+}
+
+/// Threads that something waits for, in order of arrival.
 pub fn waiting_threads() -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
-    sql.column<viz.types.ThreadId>(sql"SELECT thread FROM inbox GROUP BY thread ORDER BY MIN(id)")?
+    sql.column<viz.types.ThreadId>(sql"SELECT thread FROM queue GROUP BY thread ORDER BY MIN(id)")?
 }
 
 /// Records a prompt as running, before anything acts on it.
@@ -130,15 +115,14 @@ pub fn Prompt.start(p: Prompt, thread: viz.types.ThreadId, now: viz.types.Moment
     try {
         sql.tx_write { tx =>
             if p.receipt is .Some(receipt) {
-                if tx.exec(sql"DELETE FROM inbox WHERE id = $receipt AND thread = $thread")? != 1 { fail sql.Error.NotFound }
+                if tx.exec(sql"DELETE FROM queue WHERE id = $receipt AND thread = $thread")? != 1 { fail sql.Error.NotFound }
             }
             let _ = tx.exec(sql"UPDATE threads SET updated_at = $now, archived = 0 WHERE id = $thread")?
-            let _ = tx.exec(sql"UPDATE turns SET given_up = 1 WHERE thread = $thread AND undone IS NOT NULL")?
             let turn = tx.scalar<viz.types.TurnId>(sql"""
-                INSERT INTO turns (thread, status, prompt, anchors, source, started_at)
+                INSERT INTO turns (thread, status, prompt, attachments, source, started_at)
                 VALUES ($thread, 'running', $prompt, $anchors, $origin, $now) RETURNING id
             """)?
-            let _ = tx.exec(sql"INSERT INTO prompt_fts (rowid, words) VALUES ($turn, $prompt)")?
+            let _ = tx.exec(sql"INSERT INTO search (rowid, words) VALUES (2 * $turn, $prompt)")?
             turn
         }?
     } catch {
@@ -158,37 +142,31 @@ pub fn end_turn(turn: viz.types.TurnId, end: viz.protocol.End, now: viz.types.Mo
     }?
 }
 
-/// Preserve unfinished work for the owner to retry. Never replay a queued message automatically.
-pub fn interrupt_turns(now: viz.types.Moment) -> i64 needs { sql.Db } fails { sql.Error } {
+/// Ends the turns that were running when viz stopped. What waits stays there, and starts once viz is back.
+pub fn interrupt_turns(now: viz.types.Moment) -> u64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write { tx =>
-        let active = tx.exec(sql"UPDATE turns SET status = 'interrupted', ended_at = $now WHERE status = 'running'")?
-        let pending = tx.query_as<Waiting>(sql"SELECT id, thread, prompt, anchors, source, received_at FROM inbox ORDER BY id")?
-        for item in pending {
-            let turn = tx.scalar<viz.types.TurnId>(sql"""
-                INSERT INTO turns (thread, status, prompt, anchors, source, started_at, ended_at)
-                VALUES (${item.thread}, 'interrupted', ${item.prompt}, ${item.anchors}, ${item.source}, ${item.received_at}, $now) RETURNING id
-            """)?
-            let _ = tx.exec(sql"UPDATE turns SET given_up = 1 WHERE thread = ${item.thread} AND undone IS NOT NULL")?
-            let _ = tx.exec(sql"INSERT INTO prompt_fts (rowid, words) VALUES ($turn, ${item.prompt})")?
-            let _ = tx.exec(sql"UPDATE threads SET updated_at = $now WHERE id = ${item.thread}")?
-        }
-        active + tx.exec(sql"DELETE FROM inbox")?
+        let cut = tx.query_as<CutOff>(sql"UPDATE turns SET status = 'interrupted', ended_at = $now WHERE status = 'running' RETURNING thread")?
+        for one in cut { let _ = tx.exec(child_notice(one.thread, "interrupted", now))? }
+        cut.len()
     }?
 }
+
+@derive(Copy, sql.Row)
+priv struct CutOff { thread: viz.types.ThreadId }
 
 /// The thread's latest `limit` turns before turn `before`, oldest first.
 pub fn turns(thread: viz.types.ThreadId, before: Option<viz.types.TurnId>, limit: u64) -> Vec<viz.protocol.Turn> needs { sql.Db } fails { sql.Error } {
     let upto = before ?? viz.types.TurnId.new(std.i64.MAX)
     let page = sql"""
-        SELECT id, status, prompt, anchors, source, error, detail, started_at, ended_at FROM turns
-        WHERE thread = $thread AND id < $upto AND undone IS NULL ORDER BY id DESC LIMIT $limit
+        SELECT id, status, prompt, attachments, source, error, detail, started_at, ended_at FROM turns
+        WHERE thread = $thread AND id < $upto ORDER BY id DESC LIMIT $limit
     """.query_as<TurnRow>()?
     page.reverse()
     [turn_of(row)? for row in page]
 }
 
 /// Notes what `turn` runs on.
-pub fn save_ran(turn: viz.types.TurnId, ran: viz.protocol.Ran) needs { sql.Db } fails { sql.Error } {
+pub fn save_ran(turn: viz.types.TurnId, ran: viz.settings.Ran) needs { sql.Db } fails { sql.Error } {
     let body = std.json.encode(ran)
     let _ = sql"UPDATE turns SET ran = $body WHERE id = $turn".exec()?
 }
@@ -197,42 +175,86 @@ pub fn save_ran(turn: viz.types.TurnId, ran: viz.protocol.Ran) needs { sql.Db } 
 pub fn ran_on(turn: viz.types.TurnId) -> Option<viz.types.HarnessName> needs { sql.Db } fails { sql.Error } {
     let found = sql"SELECT ran FROM turns WHERE id = $turn AND ran IS NOT NULL".scalar_opt<str>()?
     let .Some(body) = found else { return .None }
-    .Some(read<viz.protocol.Ran>(body)?.harness)
+    .Some(read<viz.settings.Ran>(body)?.harness)
 }
 
 /// What the thread's latest turn ran on, as far as anyone knows.
-pub fn last_ran(thread: viz.types.ThreadId) -> Option<viz.protocol.Ran> needs { sql.Db } fails { sql.Error } {
-    let found = sql"SELECT ran FROM turns WHERE thread = $thread AND undone IS NULL AND ran IS NOT NULL ORDER BY id DESC LIMIT 1".scalar_opt<str>()?
+pub fn last_ran(thread: viz.types.ThreadId) -> Option<viz.settings.Ran> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT ran FROM turns WHERE thread = $thread AND ran IS NOT NULL ORDER BY id DESC LIMIT 1".scalar_opt<str>()?
     let .Some(body) = found else { return .None }
-    .Some(read<viz.protocol.Ran>(body)?)
+    .Some(read<viz.settings.Ran>(body)?)
 }
 
 /// How many turns a thread has, and how many tools ran in them.
 pub fn totals(thread: viz.types.ThreadId) -> (u64, u64) needs { sql.Db } fails { sql.Error } {
-    let turns = sql"SELECT count(*) FROM turns WHERE thread = $thread AND undone IS NULL".scalar<i64>()?
+    let turns = sql"SELECT count(*) FROM turns WHERE thread = $thread".scalar<i64>()?
     let tools = sql"""
         SELECT count(*) FROM turns t JOIN entries e ON e.turn = t.id AND json_extract(e.body, '$$.kind') = 'tool'
-        WHERE t.thread = $thread AND t.undone IS NULL
+        WHERE t.thread = $thread
     """.scalar<i64>()?
     (turns.to_u64(), tools.to_u64())
 }
 
 /// Stores the entry at `place` in a turn, replacing what was there.
 pub fn save_entry(turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entry) needs { sql.Db } fails { sql.Error } {
-    let body = std.json.encode(entry)
-    let words = viz.transcript.Entry.words(entry)
+    sql.tx_write { tx => put_entry(tx, turn, place, entry)? }?
+}
+
+/// The turn heard this waiting message, which is now the entry at `place`.
+pub fn save_steer(turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entry, message: viz.types.QueuedId) needs { sql.Db } fails { sql.Error } {
     sql.tx_write { tx =>
-        let id = tx.scalar<i64>(sql"""
-            INSERT INTO entries (turn, place, body) VALUES ($turn, $place, $body)
-            ON CONFLICT (turn, place) DO UPDATE SET body = excluded.body
-            RETURNING id
-        """)?
-        let _ = tx.exec(sql"DELETE FROM entry_fts WHERE rowid = $id")?
-        let _ = tx.exec(sql"INSERT INTO entry_fts (rowid, words) VALUES ($id, $words)")?
+        put_entry(tx, turn, place, entry)?
+        let _ = tx.exec(sql"DELETE FROM queue WHERE id = $message")?
     }?
 }
 
+fn put_entry(tx: sql.Tx, turn: viz.types.TurnId, place: u64, entry: viz.transcript.Entry) needs { sql.Db } fails { sql.Error } {
+    let body = std.json.encode(entry)
+    let words = viz.transcript.Entry.words(entry)
+    let id = tx.scalar<i64>(sql"""
+        INSERT INTO entries (turn, position, body) VALUES ($turn, $place, $body)
+        ON CONFLICT (turn, position) DO UPDATE SET body = excluded.body
+        RETURNING id
+    """)?
+    let _ = tx.exec(sql"DELETE FROM search WHERE rowid = 2 * $id + 1")?
+    let _ = tx.exec(sql"INSERT INTO search (rowid, words) VALUES (2 * $id + 1, $words)")?
+}
+
 pub fn entries(turn: viz.types.TurnId) -> Vec<viz.transcript.Entry> needs { sql.Db } fails { sql.Error } {
-    let bodies = sql.column<str>(sql"SELECT body FROM entries WHERE turn = $turn ORDER BY place")?
+    let bodies = sql.column<str>(sql"SELECT body FROM entries WHERE turn = $turn ORDER BY position")?
     [read<viz.transcript.Entry>(body)? for body in bodies]
 }
+
+/// Adds what viz has to say after a thread's latest turn. False if it has none.
+pub fn add_after(thread: viz.types.ThreadId, event: viz.transcript.SystemEvent) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(turn) = sql"SELECT max(id) FROM turns WHERE thread = $thread HAVING max(id) IS NOT NULL".scalar_opt<viz.types.TurnId>()? else { return false }
+    let place = sql"SELECT COALESCE(max(position) + 1, 0) FROM entries WHERE turn = $turn".scalar<i64>()?
+    save_entry(turn, place.to_u64(), .System { event: event.clone() })?
+    true
+}
+
+/// The last turn before the thread was made to start afresh. No session is told of it, or of any before it.
+pub fn wiped_after(thread: viz.types.ThreadId) -> Option<viz.types.TurnId> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT t.id FROM turns t JOIN entries e ON e.turn = t.id
+        WHERE t.thread = $thread AND json_extract(e.body, '$$.kind') = 'system' AND json_extract(e.body, '$$.event.is') = 'fresh_start'
+        ORDER BY t.id DESC LIMIT 1
+    """.scalar_opt<viz.types.TurnId>()?
+}
+
+/// Tells the bot or the lead that asked for `child` how that is doing, unless it is paused.
+fn child_notice(child: viz.types.ThreadId, message: str, now: viz.types.Moment) -> sql.Query {
+    let source = std.json.encode(viz.connector.Source.Child { thread: child })
+    sql"""
+        INSERT INTO queue (thread, prompt, source, received_at)
+        SELECT p.id, $message, $source, $now FROM threads c JOIN threads p ON p.id = c.parent
+        WHERE c.id = $child AND p.kind <> 'thread' AND NOT p.paused
+    """
+}
+
+pub fn child_question(child: viz.types.ThreadId, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+    let _ = child_notice(child, QUESTION, now).exec()?
+}
+
+/// What a bot or a lead hears of a thread that has a question.
+pub const QUESTION: str = "needs an answer"

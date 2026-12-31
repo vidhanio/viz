@@ -1,7 +1,7 @@
 /// Pure tests for the shell completion engine across specs, quoting, cursors, flags and live values.
 namespace viz.command
 
-priv fn viz_spec() -> cli.Spec { cli.with_version(cli.describe<Typed>("viz"), viz.types.VERSION) }
+priv fn viz_spec() -> cli.Spec { cli.with_version(cli.describe<Cli>("viz"), viz.types.VERSION) }
 
 priv struct ThreadOpts {
     status: Option<viz.protocol.Status> = .None
@@ -14,15 +14,13 @@ priv struct ThreadOpts {
 
 priv fn story_thread(id: i64, title: str, harness: str, updated_ms: i64, opts: ThreadOpts = ThreadOpts {}) -> viz.protocol.Thread {
     viz.protocol.Thread {
-        id: viz.types.ThreadId.new(id),
+        id: viz.types.ThreadId { machine: opts.machine.clone().map({ move m => viz.types.MachineName.new(m) }), number: id },
+        kind: if opts.bot is .Some(name) { .Bot { name: viz.types.BotName.new(name) } } else { .Thread },
         title: title.clone(),
-        repo: "/repo",
         cwd: "/repo",
         harness: viz.types.HarnessName.new(harness),
         settings: viz.protocol.Tuned { all: opts.shown.clone() },
         parent: .None,
-        bot: opts.bot.clone().map({ move b => viz.types.BotName.new(b) }),
-        machine: opts.machine.clone().map({ move m => viz.types.MachineName.new(m) }),
         archived: opts.archived,
         updated_at: viz.types.Moment { ms: updated_ms },
         status: opts.status,
@@ -38,6 +36,16 @@ priv fn setting(key: str, name: str, current: str, choices: Vec<viz.settings.Cho
     viz.settings.Setting { key: key.clone(), name: name.clone(), current: current.clone(), choices: choices.clone(), id: key.clone(), control: .Select }
 }
 
+priv fn project(id: i64, name: str, path: str, machine: Option<str> = .None) -> viz.protocol.Project {
+    viz.protocol.Project {
+        id: viz.types.ProjectId.new(id), machine: machine.clone().map({ move m => viz.types.MachineName.new(m) }), name: name.clone(), path: path.clone(), lead: viz.types.ThreadId.new(100 + id),
+    }
+}
+
+priv fn timer(id: i64, thread: viz.types.ThreadId, prompt: str) -> viz.protocol.Timer {
+    viz.protocol.Timer { id: viz.types.TimerId.new(id), thread, due_at: viz.types.Moment { ms: 900 }, repeat: .None, prompt: prompt.clone() }
+}
+
 priv fn sample_snapshot() -> Snapshot {
     let t1 = story_thread(1, "Older finished", "demo", 100, status: .Some(.Completed), shown: [
         viz.settings.Shown { key: "model", value: "flash", name: "Flash" },
@@ -48,7 +56,7 @@ priv fn sample_snapshot() -> Snapshot {
     ])
     let t3 = story_thread(3, "Working hard", "spare", 200, status: .Some(.Running))
     let t4 = story_thread(4, "Remote idle", "demo", 250, status: .Some(.Completed), machine: .Some("laptop"))
-    let t5 = story_thread(5, "Bot thread", "demo", 150, status: .Some(.Completed), bot: .Some("keeper"))
+    let t5 = story_thread(5, "keeper", "demo", 150, status: .Some(.Completed), bot: .Some("keeper"))
     let arch1 = story_thread(10, "Old archived", "demo", 50, status: .Some(.Completed), archived: true)
     let arch2 = story_thread(11, "Recent archived", "demo", 400, status: .Some(.Completed), archived: true)
 
@@ -92,13 +100,6 @@ priv fn sample_snapshot() -> Snapshot {
         setting("effort", "Effort", "max", [choice("max", "Max")]),
     ])
 
-    let remote_repos: Map<viz.types.MachineName, Vec<viz.protocol.Repo>> = Map.new()
-    remote_repos.insert(viz.types.MachineName.new("laptop"), [
-        viz.protocol.Repo { path: "/home/me/viz", origin: viz.types.Origin.parse("git@github.com:me/viz.git") },
-    ])
-
-    let uncommitted: Map<viz.types.ThreadId, Vec<str>> = Map.new()
-    uncommitted.insert(viz.types.ThreadId.new(1), ["src/a.blood", "src/b.blood", "-weird.txt"])
 
     let commits: Map<viz.types.ThreadId, Vec<viz.git.CommitInfo>> = Map.new()
     commits.insert(viz.types.ThreadId.new(1), [
@@ -119,24 +120,13 @@ priv fn sample_snapshot() -> Snapshot {
         presets: [
             PresetInfo { name: "fast", preset: viz.config.Preset { harness: .Some(viz.types.HarnessName.new("spare")), model: .Some("lite"), effort: .Some("low") } },
         ],
-        bots: [viz.types.BotName.new("keeper"), viz.types.BotName.new("relay")],
+        secrets: ["discord", "other"],
         settings: settings_map,
-        repos: [viz.protocol.Repo { path: "/work/viz", origin: viz.types.Origin.parse("git@github.com:me/viz.git") }],
-        remote_repos,
+        projects: [project(1, "viz", "/work/viz"), project(2, "Atlas", "/work/atlas"), project(1, "viz", "/home/me/viz", .Some("laptop"))],
         branches: [viz.types.BranchName.new("main"), viz.types.BranchName.new("fix/retry")],
         timers: [
-            viz.protocol.Scheduled {
-                timer: viz.protocol.Timer { id: viz.types.TimerId.new(7), thread: viz.types.ThreadId.new(1), due_at: viz.types.Moment { ms: 900 }, repeat: .None, prompt: "Check logs" },
-                thread: .Some(viz.types.ThreadId.new(1)),
-                machine: .None,
-            },
-            viz.protocol.Scheduled {
-                timer: viz.protocol.Timer { id: viz.types.TimerId.new(9), thread: viz.types.ThreadId.new(4), due_at: viz.types.Moment { ms: 950 }, repeat: .None, prompt: "Remote check" },
-                thread: .Some(viz.types.ThreadId.new(4)),
-                machine: .Some(viz.types.MachineName.new("laptop")),
-            },
+            timer(7, viz.types.ThreadId.new(1), "Check logs"), timer(9, viz.types.ThreadId { machine: .Some(viz.types.MachineName.new("laptop")), number: 4 }, "Remote check"),
         ],
-        uncommitted,
         commits,
         files: ["notes.txt", "my notes.txt", "src/", "docs/"],
     }
@@ -149,15 +139,15 @@ test "subcommands hide hidden variants and recurse into nested subcommands" {
     let data = Snapshot {}
     let top = complete_with(spec, [""], 0, data)
     let names = vals(top)
-    assert names.contains("new") && names.contains("send") && names.contains("completions") && names.contains("discord")
+    assert names.contains("thread") && names.contains("send") && names.contains("completions") && names.contains("bot")
     assert !names.contains("greet") && !names.contains("complete")
     // Descriptions come from the command help text.
     let .Some(send_cand) = top.find({ c => c.value == "send" }) else { assert false; return }
-    assert send_cand.description.contains("prompt")
+    assert send_cand.description.contains("Write to a thread")
 
-    let sub = vals(complete_with(spec, ["discord", ""], 1, Snapshot {}))
-    assert sub == ["reply", "send", "react", "read"]
-    assert vals(complete_with(spec, ["discord", "re"], 1, Snapshot {})) == ["reply", "react", "read"]
+    let sub = vals(complete_with(spec, ["bot", ""], 1, Snapshot {}))
+    assert sub == ["list", "new", "pause", "wipe", "connect", "disconnect", "reconnect", "delete"]
+    assert vals(complete_with(spec, ["bot", "re"], 1, Snapshot {})) == ["reconnect"]
 }
 
 test "unknown commands produce no completions" {
@@ -165,7 +155,7 @@ test "unknown commands produce no completions" {
     let data = sample_snapshot()
     assert complete_with(spec, ["bogus", ""], 1, data).is_empty()
     assert complete_with(spec, ["bogus", "--"], 1, data).is_empty()
-    assert complete_with(spec, ["discord", "bogus", ""], 2, data).is_empty()
+    assert complete_with(spec, ["bot", "bogus", ""], 2, data).is_empty()
 }
 
 test "thread completion sorts latest first, describes title and status, and filters by command" {
@@ -173,28 +163,32 @@ test "thread completion sorts latest first, describes title and status, and filt
     let data = sample_snapshot()
     // General thread list: latest first (2=300, 4=250, 3=200, 5=150, 1=100).
     let all = complete_with(spec, ["show", ""], 1, data)
-    assert vals(all) == ["2", "4", "3", "5", "1"]
+    assert vals(all) == ["2", "laptop:4", "3", "keeper", "1"]
     assert all[0].description == "Needs choice (waiting)"
-    assert all[1].description == "Remote idle (completed, @laptop)"
-    assert all[2].description == "Working hard (running)"
+    assert all[1].description == "Remote idle (completed)"
+    assert all[2].description == "Working hard (running)" && all[3].description == "bot (completed)"
+
+    // A name that two share says which machine, or it wouldn't be one.
+    let remote = story_thread(8, "echo", "demo", 10, machine: .Some("laptop"), bot: .Some("echo"))
+    let other = story_thread(9, "echo", "demo", 20, machine: .Some("desk"), bot: .Some("echo"))
+    assert vals(complete_with(spec, ["show", ""], 1, Snapshot { threads: [remote.clone()] })) == ["echo"]
+    assert vals(complete_with(spec, ["show", ""], 1, Snapshot { threads: [remote, other] })) == ["desk:9", "laptop:8"]
 
     // `answer` only lists waiting threads.
     assert vals(complete_with(spec, ["answer", ""], 1, sample_snapshot())) == ["2"]
 
-    // `stop`, `hurry`, `unsend` only list running threads.
+    // Only running threads can be stopped or have queued prompts.
     assert vals(complete_with(spec, ["stop", ""], 1, sample_snapshot())) == ["2", "3"]
-    assert vals(complete_with(spec, ["hurry", ""], 1, sample_snapshot())) == ["2", "3"]
-    assert vals(complete_with(spec, ["unsend", ""], 1, sample_snapshot())) == ["2", "3"]
+    assert vals(complete_with(spec, ["queue", "send-now", ""], 2, sample_snapshot())) == ["2", "3"]
+    assert vals(complete_with(spec, ["queue", "edit", ""], 2, sample_snapshot())) == ["2", "3"]
 
-    // `delete` only lists idle threads.
-    assert vals(complete_with(spec, ["delete", ""], 1, sample_snapshot())) == ["4", "5", "1"]
-
-    // `move` excludes running threads and bots.
-    assert vals(complete_with(spec, ["move", ""], 1, sample_snapshot())) == ["4", "1"]
+    // Bots and leads stay, and what runs is left alone.
+    for verb in ["delete", "move"] { assert vals(complete_with(spec, ["thread", verb.clone(), ""], 2, sample_snapshot())) == ["laptop:4", "1"] }
+    assert vals(complete_with(spec, ["bot", "wipe", ""], 2, sample_snapshot())) == ["keeper"]
 
     // `archive` lists active threads; `archive --undo` lists archived threads latest first.
-    assert vals(complete_with(spec, ["archive", ""], 1, sample_snapshot())) == ["2", "4", "3", "5", "1"]
-    let undo = complete_with(spec, ["archive", "--undo", ""], 2, sample_snapshot())
+    assert vals(complete_with(spec, ["thread", "archive", ""], 2, sample_snapshot())) == ["2", "laptop:4", "3", "1"]
+    let undo = complete_with(spec, ["thread", "archive", "--undo", ""], 3, sample_snapshot())
     assert vals(undo) == ["11", "10"]
     assert undo[0].description == "Recent archived (archived)"
 }
@@ -214,52 +208,47 @@ test "questions, answers, turns, commits and uncommitted files follow the chosen
 
     // Turns newest first.
     assert vals(complete_with(spec, ["show", "--before", "", "2"], 2, sample_snapshot())) == ["21", "20"]
-    // Commits and uncommitted files.
-    assert vals(complete_with(spec, ["diff", "--commit", "", "1"], 2, sample_snapshot())) == ["deadbeef"]
-    assert vals(complete_with(spec, ["commit", "-m", "msg", "1", ""], 4, sample_snapshot())) == ["src/a.blood", "src/b.blood", "-weird.txt"]
+    // Commits.
+    assert vals(complete_with(spec, ["git", "diff", "--commit", "", "1"], 3, sample_snapshot())) == ["deadbeef"]
 }
 
-test "harnesses, models, efforts, modes, options, presets, machines, repos, branches and timers" {
+test "harnesses, models, efforts, modes, options, presets, machines, projects, branches and timers" {
     let spec = viz_spec()
-    let hs = complete_with(spec, ["new", "--harness", ""], 2, sample_snapshot())
+    let hs = complete_with(spec, ["thread", "new", "--harness", ""], 3, sample_snapshot())
     assert vals(hs) == ["demo", "spare"]
     assert hs[0].description == "Demo Agent (default)"
     // Remote harnesses with `--on`.
-    assert vals(complete_with(spec, ["new", "--on", "laptop", "--harness", ""], 4, sample_snapshot())) == ["far"]
+    assert vals(complete_with(spec, ["thread", "new", "--on", "laptop", "--harness", ""], 5, sample_snapshot())) == ["far"]
 
     // Models/efforts/modes follow `--harness`, else thread's harness, else `--as` preset's harness.
-    assert vals(complete_with(spec, ["new", "--harness", "spare", "--model", ""], 4, sample_snapshot())) == ["lite", "heavy"]
-    assert vals(complete_with(spec, ["new", "--as", "fast", "--model", ""], 4, sample_snapshot())) == ["lite", "heavy"]
-    assert vals(complete_with(spec, ["set", "3", "--model", ""], 3, sample_snapshot())) == ["lite", "heavy"]
-    assert vals(complete_with(spec, ["set", "1", "--effort", ""], 3, sample_snapshot())) == ["low", "high"]
-    assert vals(complete_with(spec, ["set", "1", "--mode", ""], 3, sample_snapshot())) == ["build", "plan"]
+    assert vals(complete_with(spec, ["thread", "new", "--harness", "spare", "--model", ""], 5, sample_snapshot())) == ["lite", "heavy"]
+    assert vals(complete_with(spec, ["thread", "new", "--as", "fast", "--model", ""], 5, sample_snapshot())) == ["lite", "heavy"]
+    assert vals(complete_with(spec, ["thread", "set", "3", "--model", ""], 4, sample_snapshot())) == ["lite", "heavy"]
+    assert vals(complete_with(spec, ["thread", "set", "1", "--effort", ""], 4, sample_snapshot())) == ["low", "high"]
+    assert vals(complete_with(spec, ["thread", "set", "1", "--mode", ""], 4, sample_snapshot())) == ["build", "plan"]
     // Explicit `--harness` overrides thread's own harness.
-    assert vals(complete_with(spec, ["set", "1", "--harness", "spare", "--model", ""], 5, sample_snapshot())) == ["lite", "heavy"]
+    assert vals(complete_with(spec, ["thread", "set", "1", "--harness", "spare", "--model", ""], 6, sample_snapshot())) == ["lite", "heavy"]
 
     // `--option` completes extra keys with `=`, then values after `key=`.
-    let keys = complete_with(spec, ["set", "1", "--option", ""], 3, sample_snapshot())
+    let keys = complete_with(spec, ["thread", "set", "1", "--option", ""], 4, sample_snapshot())
     assert vals(keys) == ["thinking="]
     assert keys[0].description == "Thinking budget"
-    assert vals(complete_with(spec, ["set", "1", "--option", "thinking="], 3, sample_snapshot())) == ["thinking=auto", "thinking=deep"]
-    assert vals(complete_with(spec, ["set", "1", "--option", "thinking=d"], 3, sample_snapshot())) == ["thinking=deep"]
+    assert vals(complete_with(spec, ["thread", "set", "1", "--option", "thinking="], 4, sample_snapshot())) == ["thinking=auto", "thinking=deep"]
+    assert vals(complete_with(spec, ["thread", "set", "1", "--option", "thinking=d"], 4, sample_snapshot())) == ["thinking=deep"]
 
-    // Presets, machines, repos, dirs, branches, timers, bots.
-    let ps = complete_with(spec, ["new", "--as", ""], 2, sample_snapshot())
+    // Presets, machines, projects, folders, branches, timers.
+    let ps = complete_with(spec, ["thread", "new", "--as", ""], 3, sample_snapshot())
     assert vals(ps) == ["fast"] && ps[0].description == "spare · lite · low"
-    assert vals(complete_with(spec, ["harnesses", "--on", ""], 2, sample_snapshot())) == ["laptop", "box"]
-    assert vals(complete_with(spec, ["move", "--dir", "", "1", "laptop"], 2, sample_snapshot())) == ["/home/me/viz"]
-    assert vals(complete_with(spec, ["new", "--on", "laptop", "--dir", ""], 4, sample_snapshot())) == ["/home/me/viz"]
-    assert vals(complete_with(spec, ["new", "--dir", ""], 2, sample_snapshot())) == ["src/", "docs/", "/work/viz"]
-    assert vals(complete_with(spec, ["new", "--base", ""], 2, sample_snapshot())) == ["main", "fix/retry"]
-    assert vals(complete_with(spec, ["forget", ""], 1, sample_snapshot())) == ["7"]
-    assert vals(complete_with(spec, ["forget", "--on", "laptop", ""], 3, sample_snapshot())) == ["9"]
-    assert vals(complete_with(spec, ["message", ""], 1, sample_snapshot())) == ["keeper", "relay"]
-
-    // `settings` `whose` adapts to `--on` and `--harness`.
-    let both = vals(complete_with(spec, ["settings", ""], 1, sample_snapshot()))
-    assert both.contains("2") && both.contains("demo")
-    assert vals(complete_with(spec, ["settings", "--on", "laptop", ""], 3, sample_snapshot())) == ["far"]
-    assert vals(complete_with(spec, ["settings", "--harness", "demo", ""], 3, sample_snapshot())) == ["2", "4", "3", "5", "1"]
+    // One here goes before one elsewhere with the same name.
+    assert vals(complete_with(spec, ["project", "remove", ""], 2, sample_snapshot())) == ["viz", "Atlas", "laptop:viz"]
+    assert vals(complete_with(spec, ["thread", "new", "--on", ""], 3, sample_snapshot())) == ["laptop", "box"]
+    assert vals(complete_with(spec, ["bot", "connect", "discord", "--secret", "d"], 4, sample_snapshot())) == ["discord"]
+    assert vals(complete_with(spec, ["thread", "move", "--dir", "", "1", "laptop"], 3, sample_snapshot())) == ["/home/me/viz"]
+    assert vals(complete_with(spec, ["thread", "new", "--on", "laptop", "--dir", ""], 5, sample_snapshot())) == ["/home/me/viz"]
+    assert vals(complete_with(spec, ["thread", "new", "--dir", ""], 3, sample_snapshot())) == ["src/", "docs/", "/work/viz", "/work/atlas"]
+    assert vals(complete_with(spec, ["thread", "new", "--base", ""], 3, sample_snapshot())) == ["main", "fix/retry"]
+    assert vals(complete_with(spec, ["timer", "delete", ""], 2, sample_snapshot())) == ["7"]
+    assert vals(complete_with(spec, ["timer", "delete", "--on", "laptop", ""], 4, sample_snapshot())) == ["9"]
 
     // Static choices & files.
     assert vals(complete_with(spec, ["completions", ""], 1, sample_snapshot())) == ["bash", "zsh", "fish", "nushell"]
@@ -273,10 +262,10 @@ test "known_settings falls back to thread settings and presets without a catalog
     }
     let spec = viz_spec()
     // Thread 2 reported `pro`, thread 1 reported `flash` and `low` on `demo`.
-    assert vals(complete_with(spec, ["set", "2", "--model", ""], 3, data)) == ["pro", "flash"]
-    assert vals(complete_with(spec, ["set", "2", "--effort", ""], 3, Snapshot { threads: sample_snapshot().threads, presets: sample_snapshot().presets })) == ["low"]
+    assert vals(complete_with(spec, ["thread", "set", "2", "--model", ""], 4, data)) == ["pro", "flash"]
+    assert vals(complete_with(spec, ["thread", "set", "2", "--effort", ""], 4, Snapshot { threads: sample_snapshot().threads, presets: sample_snapshot().presets })) == ["low"]
     // Preset `fast` adds `lite` and `low` for `spare`.
-    assert vals(complete_with(spec, ["new", "--harness", "spare", "--model", ""], 4, Snapshot { threads: sample_snapshot().threads, presets: sample_snapshot().presets })) == ["lite"]
+    assert vals(complete_with(spec, ["thread", "new", "--harness", "spare", "--model", ""], 5, Snapshot { threads: sample_snapshot().threads, presets: sample_snapshot().presets })) == ["lite"]
 }
 
 test "live settings come from the catalogue when it has the harness, without waiting for a harness" {
@@ -294,89 +283,42 @@ test "live settings come from the catalogue when it has the harness, without wai
     })
     let data = Snapshot { catalogues }
     let spec = viz_spec()
-    assert vals(complete_with(spec, ["new", "--model", "demo/"], 2, data)) == ["demo/flash", "demo/pro"]
-    assert vals(complete_with(spec, ["new", "--harness", "demo", "--model", ""], 4, data)) == ["flash", "pro"]
-    assert vals(complete_with(spec, ["new", "--harness", "demo", "--effort", ""], 4, data)) == ["low", "high"]
-    assert vals(complete_with(spec, ["new", "--harness", "demo", "--mode", ""], 4, data)) == ["build", "plan"]
+    assert vals(complete_with(spec, ["thread", "new", "--model", "demo/"], 3, data)) == ["demo/flash", "demo/pro"]
+    assert vals(complete_with(spec, ["thread", "new", "--harness", "demo", "--model", ""], 5, data)) == ["flash", "pro"]
+    assert vals(complete_with(spec, ["thread", "new", "--harness", "demo", "--effort", ""], 5, data)) == ["low", "high"]
+    assert vals(complete_with(spec, ["thread", "new", "--harness", "demo", "--mode", ""], 5, data)) == ["build", "plan"]
 }
 
 test "equals syntax, quoting, cursor in the middle, double-dash, repeated ids and options after ids" {
     let spec = viz_spec()
 
     // `--opt=value` and `--option=key=value`.
-    assert vals(complete_with(spec, ["new", "--harness=s"], 1, sample_snapshot())) == ["--harness=spare"]
-    assert vals(complete_with(spec, ["set", "1", "--model=f"], 2, sample_snapshot())) == ["--model=flash"]
-    assert vals(complete_with(spec, ["set", "1", "--option=thinking=a"], 2, sample_snapshot())) == ["--option=thinking=auto"]
-    assert complete_with(spec, ["set", "1", "--unknown=x"], 2, sample_snapshot()).is_empty()
+    assert vals(complete_with(spec, ["thread", "new", "--harness=s"], 2, sample_snapshot())) == ["--harness=spare"]
+    assert vals(complete_with(spec, ["thread", "set", "1", "--model=f"], 3, sample_snapshot())) == ["--model=flash"]
+    assert vals(complete_with(spec, ["thread", "set", "1", "--option=thinking=a"], 3, sample_snapshot())) == ["--option=thinking=auto"]
+    assert complete_with(spec, ["thread", "set", "1", "--unknown=x"], 3, sample_snapshot()).is_empty()
 
     // Quoting: unclosed quotes at cursor and quoted values before cursor.
     assert vals(complete_with(spec, ["send", "--attach", "\"my"], 2, sample_snapshot())) == ["my notes.txt"]
-    assert vals(complete_with(spec, ["set", "1", "--model=\"fl"], 2, sample_snapshot())) == ["--model=flash"]
-    assert vals(complete_with(spec, ["new", "--harness", "\"spare\"", "--model", ""], 4, sample_snapshot())) == ["lite", "heavy"]
+    assert vals(complete_with(spec, ["thread", "set", "1", "--model=\"fl"], 3, sample_snapshot())) == ["--model=flash"]
+    assert vals(complete_with(spec, ["thread", "new", "--harness", "\"spare\"", "--model", ""], 5, sample_snapshot())) == ["lite", "heavy"]
 
     // Cursor in the middle picks up context from words after cursor.
-    assert vals(complete_with(spec, ["set", "--model", "", "3"], 2, sample_snapshot())) == ["lite", "heavy"]
-    assert vals(complete_with(spec, ["archive", "", "--undo"], 1, sample_snapshot())) == ["11", "10"]
-    let mid_flags = vals(complete_with(spec, ["send", "--", "1", "--now"], 1, sample_snapshot()))
-    assert mid_flags.contains("--attach") && !mid_flags.contains("--now")
+    assert vals(complete_with(spec, ["thread", "set", "--model", "", "3"], 3, sample_snapshot())) == ["lite", "heavy"]
+    assert vals(complete_with(spec, ["thread", "archive", "", "--undo"], 2, sample_snapshot())) == ["11", "10"]
+    let mid_flags = vals(complete_with(spec, ["send", "--", "1", "--queue"], 1, sample_snapshot()))
+    assert mid_flags.contains("--attach") && !mid_flags.contains("--queue")
 
     // `--` disables option completion and allows hyphen-prefixed positional values.
     assert complete_with(spec, ["send", "--", "--"], 2, sample_snapshot()).is_empty()
-    assert vals(complete_with(spec, ["commit", "-m", "hi", "1", "--", "-w"], 5, sample_snapshot())) == ["-weird.txt"]
 
     // Repeated positional ids exclude values already present before or after the cursor.
-    assert vals(complete_with(spec, ["wait", "2", "4", ""], 3, sample_snapshot())) == ["3", "5", "1"]
-    assert vals(complete_with(spec, ["wait", "", "2"], 1, sample_snapshot())) == ["4", "3", "5", "1"]
-    assert vals(complete_with(spec, ["commit", "-m", "hi", "1", "src/a.blood", ""], 5, sample_snapshot())) == ["src/b.blood", "-weird.txt"]
+    assert vals(complete_with(spec, ["wait", "2", "laptop:4", ""], 3, sample_snapshot())) == ["3", "keeper", "1"]
+    assert vals(complete_with(spec, ["wait", "", "2"], 1, sample_snapshot())) == ["laptop:4", "3", "keeper", "1"]
 
-    // Options after positional ids work; repeatable `--attach` remains offered while single-use `--now` disappears.
-    let after_id = vals(complete_with(spec, ["send", "1", "--now", "--attach", "notes.txt", "--"], 5, sample_snapshot()))
-    assert after_id.contains("--attach") && !after_id.contains("--now")
-}
-
-/// Synthetic CLI with a global `--json` flag and a new subcommand to verify spec-driven completion needs no extra table.
-@derive(cli.Command)
-priv struct FutureRoot {
-    @cli.Command(help: "Print JSON output")
-    json: bool
-    sub: FutureSub
-}
-
-@derive(cli.Command)
-priv enum FutureSub {
-    @cli.Command(help: "Create, send and wait")
-    Run {
-        @cli.Command(help: "Return immediately")
-        detach: bool
-        @cli.Command(positional: true, complete: "none", help: "Prompt")
-        prompt: str
-    }
-    @cli.Command(help: "Archive several threads")
-    Archive {
-        @cli.Command(help: "Bring back")
-        undo: bool
-        @cli.Command(positional: true, complete: "@thread:archive", help: "Threads")
-        threads: Vec<viz.types.ThreadId>
-    }
-}
-
-test "spec walker automatically picks up new commands, global flags and multi-id archive" {
-    let spec = cli.describe<FutureRoot>("viz")
-    assert vals(complete_with(spec, [""], 0, Snapshot {})) == ["run", "archive"]
-    // Global `--json` completes at root and inside subcommands, and parses before a subcommand.
-    assert vals(complete_with(spec, ["--j"], 0, Snapshot {})) == ["--json"]
-    assert vals(complete_with(spec, ["run", "--"], 1, Snapshot {})).contains("--json")
-    assert vals(complete_with(spec, ["run", "--"], 1, Snapshot {})).contains("--detach")
-    assert vals(complete_with(spec, ["--json", "r"], 1, Snapshot {})) == ["run"]
-    assert !vals(complete_with(spec, ["--json", "run", "--"], 2, Snapshot {})).contains("--json")
-    // The same of viz itself.
-    assert vals(complete_with(viz_spec(), ["--j"], 0, Snapshot {})) == ["--json"]
-    assert vals(complete_with(viz_spec(), ["threads", "--"], 1, Snapshot {})).contains("--json")
-    assert vals(complete_with(viz_spec(), ["--json", "run", "--harness", ""], 3, sample_snapshot())) == ["demo", "spare"]
-    assert vals(complete_with(viz_spec(), ["archive", "1", ""], 2, sample_snapshot())).len() > 0
-    assert !vals(complete_with(viz_spec(), ["archive", "1", ""], 2, sample_snapshot())).contains("1")
-    // Repeated archive ids exclude already-chosen ids.
-    assert vals(complete_with(spec, ["archive", "--undo", "11", ""], 3, sample_snapshot())) == ["10"]
+    // Options after positional ids work; repeatable `--attach` remains offered while single-use `--queue` disappears.
+    let after_id = vals(complete_with(spec, ["send", "1", "--queue", "--attach", "notes.txt", "--"], 5, sample_snapshot()))
+    assert after_id.contains("--attach") && !after_id.contains("--queue")
 }
 
 test "format_candidates sanitizes fields and shell scripts cover all four shells" {

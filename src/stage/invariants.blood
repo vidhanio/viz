@@ -8,11 +8,11 @@ fn ask(request: viz.protocol.Request) -> viz.protocol.Reply needs { viz.client.D
 
 priv fn shadow() needs { viz.scene.Seat, viz.client.Daemon } fails { viz.scene.Error } {
     let fresh = viz.session.Model { active: viz.scene.Seat.told(0).active }
-    let .Threads { threads, silent } = ask(.Threads)? else { fail viz.scene.Error { message: "expected Threads" } }
-    fresh.replace_threads(threads, silent)
+    let .Threads { threads, projects, silent } = ask(.Threads {})? else { fail viz.scene.Error { message: "expected Threads" } }
+    fresh.replace_threads(threads, projects, silent)
     let .Usage { quotas } = ask(.Usage)? else { fail viz.scene.Error { message: "expected Usage" } }
     fresh.quotas = quotas.clone()
-    let .Timers { timers, .. } = ask(.Timers)? else { fail viz.scene.Error { message: "expected Timers" } }
+    let .Timers { timers, .. } = ask(.Timers {})? else { fail viz.scene.Error { message: "expected Timers" } }
     fresh.see_timers(timers.clone())
     if fresh.active is .Some(thread) {
         if fresh.current() is .Some(i) && fresh.lost_sight(fresh.threads[i]) {

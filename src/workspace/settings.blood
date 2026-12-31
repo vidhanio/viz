@@ -23,10 +23,10 @@ priv fn seat_effort(seat: viz.store.Seat) -> Option<str> {
     .Some(tuned[i].current.clone())
 }
 
-/// Where `thread` talks to `harness`, which has `seat` in it. Bots read about viz in their own directory.
+/// Where `thread` talks to `harness`, which has `seat` in it.
 fn Workspace.place_in(w: Workspace, thread: viz.protocol.Thread, harness: viz.types.HarnessName, config: viz.config.Harness, seat: viz.store.Seat) -> viz.run.Place {
     let origin: viz.bridge.Origin = if seat.session is .Some(session) { .Resume(session.clone()) } else { .New }
-    let brief = about_viz(thread.id, w.machines, thread.bot)
+    let brief = about_viz(thread.id, w.machines(), who_is(thread))
     viz.run.Place { thread: .Some(thread.id), harness: harness.clone(), config: config.clone(), cwd: thread.cwd.clone(), origin, brief: .Some(brief) }
 }
 
@@ -128,17 +128,9 @@ pub fn Workspace.opened(mut w: Workspace, visit: Visit, outcome: std.Result<Open
             }
             .Settings { harness: harness.clone(), settings: viz.settings.tuned(said.settings, visit.picks) }
         }
-        .Draft => {
-            let message = message_in(said.said)
-            if message.is_empty() { refused("$harness had nothing to say") } else { .Drafted { message } }
-        }
-        .DraftPr => {
-            let (title, body) = pr_in(said.said)
-            if title.is_empty() { refused("$harness had nothing to say") } else { .DraftedPr { title, body } }
-        }
         .Set { thread, more, carried_effort } => if settle_in(thread, harness, said)? { w.choose(thread, harness, said.settings, more, carried_effort)? } else { refused("there is no thread $thread") }
-        .Create { thread, wish, key } => {
-            let next = w.create_thread(wish, key, harness, .Some(Ready { thread, said: said.clone() }), now)?
+        .Create { thread, tenant } => {
+            let next = w.create_thread(Tenant { ready: .Some(Ready { thread, said: said.clone() }), ..tenant.clone() }, now)?
             // The session was opened for a thread that there won't be.
             if next is .Answered(.Refused { .. }) { w.forget(thread) }
             return next

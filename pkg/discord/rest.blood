@@ -106,7 +106,7 @@ priv fn retry_after_ns(header: Option<str>, body: str) -> u64 {
 }
 
 priv fn perform(base: str, token: std.Redacted<str>, request: Request) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.Log } fails { Error }
 {
     let req = build_http_request(base, token, request, "viz-${random_word()}-${random_word()}")?
     provide { http.ClientFetch(fetch_config(base)), http.DnsLookup } {

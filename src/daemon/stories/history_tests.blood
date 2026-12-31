@@ -1,53 +1,17 @@
 namespace viz.daemon
 
-test "undone turns are forgotten until redone, with what they did to files" (seed: u64) {
-    provide { viz.daemon.Memory } {
-        let config = settings(seed)?
-        provide { InMemory(config, seed) } {
-            let id = sh("new t")?
-            assert sh("undo $id")? == "viz: there is nothing to undo"
-            for prompt in ["'good morning'", "'run echo hi > made'", "'run rm made'"] {
-                let _ = sh("send $id $prompt")?
-                settle()
-            }
-            assert !std.sys.Fs.exists("/repo/made")?
-            assert sh("undo $id")? == "made  +1 −0" && std.sys.Fs.read_text("/repo/made")? == "hi\n"
-            assert sh("undo $id")? == "made  +0 −1" && !std.sys.Fs.exists("/repo/made")?
-            assert statuses(id)? == "completed" && sh("search made")? == ""
-            // Redo goes one undo at a time, and a session that heard an undone turn is good again after it.
-            assert sh("redo $id")? == "made  +1 −0" && statuses(id)? == "completed completed"
-            assert sh("redo $id")? == "made  +0 −1" && sh("redo $id")? == "viz: there is nothing to redo"
-            let _ = sh("send $id again")?
-            settle()
-            assert sh("show $id")?.contains("echo: again")
-            // The harness still remembers an undone turn, so the next one starts it afresh with what is left.
-            let _ = sh("undo $id")?
-            let _ = sh("send $id 'what now?'")?
-            assert sh("undo $id")? == "viz: stop the thread before undoing what it did"
-            settle()
-            let shown = sh("show $id")?
-            assert shown.contains("User: good morning") && !shown.contains("User: again")
-            assert sh("redo $id")? == "viz: there is nothing to redo"
-            assert sh("undo $id --from 1")? == "no files changed" && statuses(id)? == ""
-            assert sh("undo $id --from 1")? == "viz: the thread has no turn 1"
-        }
-    }
-}
-
-test "git failing now and then costs no turn, and an undo always ends" (seed: u64) {
+test "git failing now and then costs no turn" (seed: u64) {
     provide { viz.daemon.Memory, viz.fault.Fate.Seeded(seed) } {
         let config = settings(seed)?
         provide { viz.git.Git.Faulty } {
             provide { InMemory(config, seed) } {
                 let id = ""
-                while id.is_empty() || id.starts_with("viz: ") { id = sh("new t")? }
+                while id.is_empty() || id.starts_with("viz: ") { id = sh("thread new t")? }
                 for prompt in ["'run echo hi > made'", "'good morning'"] {
                     let _ = sh("send $id $prompt")?
                     settle()
                 }
                 assert statuses(id)? == "completed completed"
-                for _ in 0..200 { if statuses(id)?.is_empty() { break }; let _ = sh("undo $id")? }
-                assert statuses(id)? == ""
             }
         }
     }
@@ -57,11 +21,11 @@ test "a search finds old turns by their words and ignores what isn't one" {
     provide { viz.daemon.Memory } {
         let config = settings()?
         provide { InMemory(config, 1) } {
-            let id = sh("new 'from the shell'")?
+            let id = sh("thread new 'from the shell'")?
             let _ = sh("send $id 'remember the milk'")?
             settle()
             for words in ["milk", "rememb"] { assert sh("search $words")?.contains("from the shell") }
-            assert sh("search -- '*** - \"'")? == ""
+            assert table_rows(sh("search -- '*** - \"'")?).is_empty()
         }
     }
 }
@@ -70,38 +34,17 @@ test "what happens to files after a turn's last word is still its doing" (seed: 
     provide { viz.daemon.Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
-            let id = sh("new t")?
+            let id = sh("thread new t")?
             let _ = sh("send $id hang")?
             settle()
             std.sys.write_text("/repo/late", "hi\n")?
             let _ = sh("stop $id")?
             settle()
             let recorded: Vec<str> = []
-            if viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show {} })? is .Shown { turns, .. } {
+            if viz.client.Daemon.ask(.To { thread: tid(id)?, ask: .Show {} })? is .Shown { turns, .. } {
                 for entry in turns[0].entries { if entry is .Changed { change } { for file in change.files { recorded.push(file.path.clone()) } } }
             }
             assert recorded == ["late"]
-            assert sh("undo $id")?.contains("late") && !std.sys.Fs.exists("/repo/late")?
-        }
-    }
-}
-
-test "redo brings back what was last undone, never a branch that was given up" (seed: u64) {
-    provide { viz.daemon.Memory } {
-        let config = settings(seed)?
-        provide { InMemory(config, seed) } {
-            let id = sh("new t")?
-            for (order, said) in [("send $id one", ""), ("send $id two", ""), ("undo $id", "-"), ("send $id three", ""), ("undo $id", "-"), ("redo $id", "-")] {
-                let printed = sh(order)?
-                assert said == "-" && !printed.starts_with("viz:") || printed == said
-                settle()
-            }
-            let shown = sh("show $id")?
-            assert shown.contains("> three") && !shown.contains("> two")
-            assert sh("redo $id")? == "viz: there is nothing to redo"
-            // Giving up a branch holds however far back a later undo goes.
-            for order in ["undo", "undo", "redo", "redo"] { let _ = sh("$order $id")? }
-            assert !sh("show $id")?.contains("> two") && sh("show $id")?.contains("> three")
         }
     }
 }
@@ -119,14 +62,14 @@ test "a child session's words come together as it said them, and a message waits
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
             for harness in ["mock", "spare"] {
-                let id = sh("new --harness $harness helped")?
-                let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+                let id = sh("thread new --harness $harness helped")?
+                let thread = tid(id)?
                 let _ = sh("send $id 'delegate sleep 30'")?
-                let _ = sh("send $id meanwhile")?
+                let _ = sh("send --queue $id meanwhile")?
                 settle()
                 // A tool of its own is over and it spoke since, but its child still works.
-                let .Shown { turns, followup, tool_count, .. } = page(thread)? else { assert false; return }
-                assert turns.len() == 1 && turns[0].turn.ending is .None && followup is .Some && tool_count == 1
+                let .Shown { turns, queue, tool_count, .. } = page(thread)? else { assert false; return }
+                assert turns.len() == 1 && turns[0].turn.ending is .None && queue.len() == 1 && tool_count == 1
                 let children = [entry.clone() for entry in turns[0].entries if entry is .Subagent { .. }]
                 assert children.len() == 1
                 if children[0] is .Subagent { title, status, messages, truncated, .. } {
@@ -135,7 +78,9 @@ test "a child session's words come together as it said them, and a message waits
                 }
                 sleep_it_off()
                 settle()
-                assert statuses(id)? == "cancelled completed"
+                let _ = sh("send $id enough")?
+                settle()
+                assert statuses(id)? == "completed completed"
                 let shown = sh("show $id")?
                 // The whole message took the place of what was heard of it.
                 assert shown.contains("- Subagent: Look around (completed)\n\n  > Looking around.\n  > It printed:")
@@ -149,8 +94,8 @@ test "however much tools put out, a thread opens with the end of what the latest
     provide { viz.daemon.Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
-            let id = sh("new flooded")?
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let id = sh("thread new flooded")?
+            let thread = tid(id)?
             let _ = sh("send $id 'flood 1 40'")?
             // Nothing that a tool makes is stored or sent before it is over.
             let early = 0u64
@@ -181,8 +126,8 @@ test "however much changed, a thread opens with the latest patches, and lists th
     provide { viz.daemon.Memory } {
         let config = settings(0)?
         provide { InMemory(config, 1) } {
-            let id = sh("new edited")?
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let id = sh("thread new edited")?
+            let thread = tid(id)?
             let patch = std.text.repeat("+ more\n", 30_000)
             for n in 0..60 {
                 let turn = viz.store.start_turn(thread, "edit $n", .None, viz.types.Moment { ms: 1000 })?
@@ -208,8 +153,8 @@ test "a long thread is shown a page at a time, and says how to see what came bef
     provide { viz.daemon.Memory } {
         let config = settings(0)?
         provide { InMemory(config, 1) } {
-            let id = sh("new long")?
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let id = sh("thread new long")?
+            let thread = tid(id)?
             let _ = sh("send $id preview")?
             settle()
             assert !sh("show $id")?.contains("--before")
@@ -221,7 +166,7 @@ test "a long thread is shown a page at a time, and says how to see what came bef
             let .Shown { turns, has_more, turn_count, tool_count, .. } = page(thread)? else { assert false; return }
             assert turns.len() == 50 && has_more && turn_count == 56 && tool_count == 56
             let hint = "viz show --before ${turns[0].turn.id} $id"
-            assert sh("show $id")?.starts_with("# older turns: $hint\n")
+            assert sh("show $id")?.starts_with("Older turns: $hint\n")
             let older = sh(hint["viz ".len..].clone())?
             assert older.contains("> preview") && older.contains("> msg-5\n") && !older.contains("> msg-6\n") && !older.contains("--before")
             // Who waits for a thread only gets its last turn, and no such advice.

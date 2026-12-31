@@ -1,9 +1,9 @@
 namespace viz.screen
 
-priv fn shown(said: viz.protocol.Written, width: u64 = 60) -> str { std.text.join([row.text.clone() for row in prompt_rows(said, width, .Osc8)], "\n") }
+priv fn shown(said: viz.prompt.Written, width: u64 = 60) -> str { std.text.join([row.text.clone() for row in prompt_rows(said, width, .Osc8)], "\n") }
 
 test "a prompt is read as Markdown, with its own line breaks" {
-    let said = viz.protocol.Written { text: "Fix **this** now\nand `that`\n\n- one\n- two" }
+    let said = viz.prompt.Written { text: "Fix **this** now\nand `that`\n\n- one\n- two" }
     assert shown(said) == "Fix this now\nand that\n\n• one\n• two"
     let rows = prompt_rows(said, 60, .Osc8)
     assert rows.all({ row => row.ink is .Prompt }) && rows[0].spans.any({ s => s.face.bold }) && rows[1].spans.any({ s => s.face.code })
@@ -12,8 +12,8 @@ test "a prompt is read as Markdown, with its own line breaks" {
 test "a name that is attached keeps its underscores, and is marked over every row it takes" {
     let name = "@src/__init__/a_very_long_name.py"
     let text = "read $name _now_"
-    let anchor = viz.protocol.Anchor { start: 5, end: 5 + name.len(), target: .File { path: "src/__init__/a_very_long_name.py" } }
-    let said = viz.protocol.Written { text, anchors: [anchor] }
+    let anchor = viz.prompt.Anchor { start: 5, end: 5 + name.len(), target: .File { path: "src/__init__/a_very_long_name.py" } }
+    let said = viz.prompt.Written { text, anchors: [anchor] }
     assert shown(said) == "read $name now"
     for width in [60u64, 12] {
         let pills = ""
@@ -23,6 +23,6 @@ test "a name that is attached keeps its underscores, and is marked over every ro
 }
 
 test "lines quoted from a file keep their signs" {
-    let text = shown(viz.protocol.Written { text: "old:1-2\n> + new\n> - was\n\nwhy?\n\n> - a list in a quote" })
+    let text = shown(viz.prompt.Written { text: "old:1-2\n> + new\n> - was\n\nwhy?\n\n> - a list in a quote" })
     assert text.contains("+ new") && text.contains("- was") && text.contains("why?") && text.contains("│ • a list in a quote")
 }

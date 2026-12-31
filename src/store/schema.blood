@@ -1,257 +1,134 @@
-/// Threads, turns, entries and timers in SQLite. Times are Unix milliseconds.
+/// Everything viz remembers, in SQLite. Times are Unix milliseconds and end in `_at`. Text that holds more than one thing is JSON.
+///
+/// Only what nobody else knows is kept: Git knows branches, and other machines know their threads.
 namespace viz.store
 
 priv const SCHEMA: str = r#"
-CREATE TABLE threads (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    title      TEXT NOT NULL,
-    repo       TEXT NOT NULL,
-    cwd        TEXT NOT NULL,
-    harness    TEXT NOT NULL,
-    session    TEXT,
-    parent     INTEGER REFERENCES threads(id) ON DELETE SET NULL,
-    bot        TEXT UNIQUE,
-    archived   INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL
+-- The root of a Git repository. Threads refer to it, so that it can move.
+CREATE TABLE projects (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL CHECK (name <> ''),
+    path TEXT NOT NULL UNIQUE
 ) STRICT;
+
+-- A `thread` is one piece of work. A `bot` has a `name` and a folder of its own. A `lead` looks after its project, whose name it goes by.
+CREATE TABLE threads (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind         TEXT NOT NULL DEFAULT 'thread' CHECK (kind IN ('thread', 'bot', 'lead')),
+    name         TEXT UNIQUE,
+    project      INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+    -- Who asked for it: a thread here, or one of another machine, as `laptop:12`.
+    parent       INTEGER REFERENCES threads(id) ON DELETE SET NULL,
+    started_by   TEXT,
+    title        TEXT NOT NULL,
+    -- Its owner named it, so no harness does.
+    title_locked INTEGER NOT NULL DEFAULT 1,
+    cwd          TEXT NOT NULL,
+    harness      TEXT NOT NULL,
+    paused       INTEGER NOT NULL DEFAULT 0,
+    archived     INTEGER NOT NULL DEFAULT 0,
+    updated_at   INTEGER NOT NULL,
+    UNIQUE (id, kind),
+    CHECK ((kind = 'bot') = (name IS NOT NULL)),
+    CHECK (kind <> 'bot' OR project IS NULL),
+    CHECK (kind <> 'lead' OR project IS NOT NULL),
+    CHECK (kind = 'thread' OR archived = 0),
+    CHECK (kind <> 'thread' OR paused = 0),
+    CHECK (parent IS NULL OR started_by IS NULL)
+) STRICT;
+CREATE UNIQUE INDEX threads_lead ON threads(project) WHERE kind = 'lead';
+CREATE INDEX threads_project ON threads(project);
 CREATE INDEX threads_parent ON threads(parent);
 
 CREATE TABLE turns (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    thread     INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    status     TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled', 'interrupted')),
-    prompt     TEXT NOT NULL,
-    source     TEXT,
-    error      TEXT,
-    started_at INTEGER NOT NULL,
-    ended_at   INTEGER
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread      INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    status      TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled', 'interrupted')),
+    prompt      TEXT NOT NULL,
+    attachments TEXT NOT NULL DEFAULT '[]',
+    -- Where the prompt came from. NULL if its owner wrote it in viz.
+    source      TEXT,
+    -- Why it failed, in words for anyone, and more for its owner.
+    error       TEXT,
+    detail      TEXT,
+    -- What it ran on, where that isn't what the turn before it ran on.
+    ran         TEXT,
+    started_at  INTEGER NOT NULL,
+    ended_at    INTEGER
 ) STRICT;
 CREATE INDEX turns_thread ON turns(thread, id);
 CREATE UNIQUE INDEX turns_one_running ON turns(thread) WHERE status = 'running';
 
+-- What was said and done in a turn, at its position there.
 CREATE TABLE entries (
-    id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    turn  INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
-    place INTEGER NOT NULL,
-    body  TEXT NOT NULL,
-    UNIQUE (turn, place)
-) STRICT;
-
-CREATE TABLE timers (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    thread   INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    due_at   INTEGER NOT NULL,
-    name     TEXT,
-    cron     TEXT,
-    prompt   TEXT NOT NULL,
-    UNIQUE (thread, name)
+    turn     INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    body     TEXT NOT NULL,
+    UNIQUE (turn, position)
 ) STRICT;
-CREATE INDEX timers_due ON timers(due_at);
+CREATE INDEX entries_usage ON entries(turn, position) WHERE json_extract(body, '$.kind') = 'usage';
+CREATE INDEX entries_tools ON entries(turn) WHERE json_extract(body, '$.kind') = 'tool';
 
-CREATE VIRTUAL TABLE prompt_fts USING fts5(words);
-CREATE VIRTUAL TABLE entry_fts USING fts5(words);
-"#
-
-priv const INBOX: str = r#"
-CREATE TABLE inbox (
+-- Messages that wait for a thread. One that `steers` is heard by the running turn, any other gets a turn of its own.
+CREATE TABLE queue (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     thread      INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     prompt      TEXT NOT NULL,
+    attachments TEXT NOT NULL DEFAULT '[]',
     source      TEXT,
-    received_at INTEGER NOT NULL,
-    priority    INTEGER NOT NULL
+    steers      INTEGER NOT NULL DEFAULT 0,
+    received_at INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX inbox_order ON inbox(thread, priority DESC, id);
-"#
+CREATE INDEX queue_order ON queue(thread, steers DESC, id);
 
-/// Each harness has its own session and settings in a thread. `usual` is what new threads start from.
-priv const SEATS: str = r#"
-CREATE TABLE seats (
+-- A reminder goes off once. One that repeats has a name and a cron line.
+CREATE TABLE timers (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    due_at INTEGER NOT NULL,
+    name   TEXT,
+    cron   TEXT,
+    prompt TEXT NOT NULL,
+    UNIQUE (thread, name),
+    CHECK ((name IS NULL) = (cron IS NULL))
+) STRICT;
+CREATE INDEX timers_due ON timers(due_at);
+
+-- Each harness has a session and settings of its own in a thread, for when that comes back to it.
+CREATE TABLE sessions (
     thread   INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     harness  TEXT NOT NULL,
     session  TEXT,
+    -- The last turn it took part in.
     seen     INTEGER,
     settings TEXT NOT NULL DEFAULT '[]',
     picks    TEXT NOT NULL DEFAULT '[]',
-    shown    TEXT NOT NULL DEFAULT '[]',
+    -- It took the place of one that the harness lost, and no turn has said so yet.
+    lost     INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (thread, harness)
 ) STRICT;
-INSERT INTO seats (thread, harness, session, seen)
-    SELECT t.id, t.harness, t.session, (SELECT MAX(u.id) FROM turns u WHERE u.thread = t.id) FROM threads t WHERE t.session IS NOT NULL;
-ALTER TABLE threads DROP COLUMN session;
-CREATE TABLE usual (
-    harness  TEXT PRIMARY KEY,
-    settings TEXT NOT NULL,
-    picks    TEXT NOT NULL
+
+-- How a bot or a lead is reached outside viz. `secret` is a name in the config, never the secret.
+CREATE TABLE connections (
+    thread    INTEGER NOT NULL,
+    kind      TEXT NOT NULL CHECK (kind IN ('bot', 'lead')),
+    connector TEXT NOT NULL,
+    secret    TEXT,
+    reach     TEXT NOT NULL,
+    PRIMARY KEY (thread, connector),
+    FOREIGN KEY (thread, kind) REFERENCES threads(id, kind) ON DELETE CASCADE
 ) STRICT;
-"#
 
-/// An undone turn names the turn its undo began with.
-priv const UNDONE: str = "ALTER TABLE turns ADD COLUMN undone INTEGER;"
-
-/// An undone turn is given up once a new turn takes its place.
-priv const GIVEN_UP: str = "ALTER TABLE turns ADD COLUMN given_up INTEGER NOT NULL DEFAULT 0;"
-
-/// Tools were kept as whatever title their harness gave them.
-priv const ACTS: str = r#"
-UPDATE entries
-    SET body = json_set(json_remove(body, '$.title'), '$.act', json_object('kind', 'other', 'title', json_extract(body, '$.title')))
-    WHERE json_extract(body, '$.kind') = 'tool';
-"#
-
-/// Harnesses now answer live from warm ACP sessions instead of a stale `usual` cache.
-priv const DROP_USUAL: str = "DROP TABLE IF EXISTS usual;"
-
-/// A thread that belongs to another machine. That machine has the conversation; here is where to find it, and how it was last
-/// seen. `standing` is a `viz.away.Standing`: it is there as `far`, or `asked` is the order that starts it.
-/// Over there, `started_as` is that order's key, so that giving it twice starts one thread. `bot` is a bot of that machine,
-/// which may have the name of one here. `origin` is where a thread's repository was cloned from, on any machine.
-priv const AWAY: str = r#"
-CREATE TABLE away (
-    thread    INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
-    machine   TEXT NOT NULL,
-    standing  TEXT NOT NULL CHECK (standing IN ('asking', 'asked', 'there', 'stopping')),
-    asked     TEXT,
-    far       INTEGER,
-    status    TEXT CHECK (status IN ('running', 'completed', 'failed', 'cancelled', 'interrupted')),
-    shown     TEXT NOT NULL DEFAULT '[]',
-    bot       TEXT,
-    UNIQUE (machine, far),
-    CHECK ((standing IN ('asking', 'asked')) = (asked IS NOT NULL)),
-    CHECK ((standing IN ('there', 'stopping')) = (far IS NOT NULL))
+-- When the last turn ended that viz heard of from another machine.
+CREATE TABLE machines (
+    name    TEXT PRIMARY KEY,
+    seen_at INTEGER NOT NULL
 ) STRICT;
-ALTER TABLE threads ADD COLUMN started_as TEXT;
-CREATE UNIQUE INDEX threads_started_as ON threads(started_as);
-ALTER TABLE threads ADD COLUMN origin TEXT;
+
+-- The words of prompts and entries. A row's number is twice that of a turn, or one more than twice that of an entry.
+CREATE VIRTUAL TABLE search USING fts5(words);
 "#
 
-/// What a list shows of a seat's settings follows from the settings and picks beside it.
-priv const DROP_SHOWN: str = "ALTER TABLE seats DROP COLUMN shown;"
-
-/// A title given by its owner stays; one a harness chose may change until then.
-priv const TITLE_LOCKED: str = "ALTER TABLE threads ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 1;"
-
-priv const BRANCH: str = "ALTER TABLE threads ADD COLUMN branch TEXT;"
-
-/// What is being done to a thread's folder. A row that is still here when viz starts was cut short.
-priv const DEEDS: str = r#"
-CREATE TABLE deeds (
-    thread    INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
-    seen      TEXT NOT NULL,
-    deed      TEXT NOT NULL
-) STRICT;
-"#
-
-/// Orders still waiting for another machine used to carry only a branch.
-priv const WORKTREES: str = r#"
-UPDATE away SET asked = json_set(json_remove(asked, '$.branch'), '$.worktree', json_object('branch', json_extract(asked, '$.branch')))
-WHERE json_type(asked, '$.branch') = 'text';
-"#
-
-/// The branch's pull request, when known, so the sidebar can show it.
-priv const PR: str = "ALTER TABLE threads ADD COLUMN pr TEXT;"
-
-/// A thread on its way to `machine`: `body` is the parcel, and `retry` says that it may have arrived. In `arrivals` is where one that
-/// comes from another machine is about to be laid out. A row that is still there when viz starts was cut short.
-///
-/// Every thread has a key in `started_as`, and `away.key` is the one it has over there, so that a thread that comes back is known. It
-/// `was` started as something else where it came from. `away.parent` is the number its parent there has there.
-priv const MOVES: str = r#"
-CREATE TABLE moves (
-    thread INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
-    machine TEXT NOT NULL,
-    key TEXT NOT NULL UNIQUE,
-    body TEXT NOT NULL,
-    retry INTEGER NOT NULL DEFAULT 0
-) STRICT;
-CREATE TABLE arrivals (
-    key TEXT PRIMARY KEY,
-    root TEXT NOT NULL,
-    path TEXT NOT NULL,
-    branch TEXT NOT NULL
-) STRICT;
-UPDATE threads SET started_as = lower(hex(randomblob(16))) WHERE started_as IS NULL;
-ALTER TABLE threads ADD COLUMN was TEXT;
-ALTER TABLE away ADD COLUMN key TEXT;
-ALTER TABLE away ADD COLUMN parent INTEGER;
-"#
-
-/// What is attached to prompts. The bytes are files, under their digest.
-priv const BLOBS: str = r#"
-CREATE TABLE blobs (
-    digest     TEXT PRIMARY KEY,
-    mime       TEXT NOT NULL,
-    size       INTEGER NOT NULL,
-    name       TEXT,
-    width      INTEGER,
-    height     INTEGER,
-    created_at INTEGER NOT NULL
-) STRICT;
-ALTER TABLE turns ADD COLUMN anchors TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE inbox ADD COLUMN anchors TEXT NOT NULL DEFAULT '[]';
-"#
-
-/// A pending stop remembers its scope. Other machines report their own costs, including their descendants.
-priv const TREES: str = r#"
-ALTER TABLE away ADD COLUMN stop_tree INTEGER NOT NULL DEFAULT 0 CHECK (stop_tree = 0 OR standing = 'stopping');
-ALTER TABLE away ADD COLUMN costs TEXT;
-ALTER TABLE away ADD COLUMN waiting INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE turns ADD COLUMN detail TEXT;
-CREATE INDEX entries_usage ON entries(turn, place) WHERE json_extract(body, '$.kind') = 'usage';
-"#
-
-/// Counts a thread's tools without reading what they did.
-priv const TOOLS: str = r#"
-CREATE INDEX entries_tools ON entries(turn) WHERE json_extract(body, '$.kind') = 'tool';
-"#
-
-/// What a turn `ran` on is a `viz.protocol.Ran`, kept where it isn't what the turn before it ran on. A seat that `lost` its session has
-/// another one, and no turn has said so yet.
-priv const RAN: str = r#"
-ALTER TABLE turns ADD COLUMN ran TEXT;
-ALTER TABLE seats ADD COLUMN lost INTEGER NOT NULL DEFAULT 0;
-"#
-
-/// Persistent bots live in state (with malleable `AGENTS.md` in their workspace).
-priv const BOTS: str = r#"
-CREATE TABLE bots (
-    name       TEXT PRIMARY KEY,
-    harness    TEXT NOT NULL,
-    workspace  TEXT NOT NULL,
-    enabled    INTEGER NOT NULL DEFAULT 1,
-    discord    TEXT,
-    schedules  TEXT NOT NULL DEFAULT '[]',
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-) STRICT;
-"#
-
-/// Brings the database up to date.
-pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate(migrations())?
-}
-
-fn migrations() -> Vec<sql.Migration> {
-    [
-        sql.Migration { version: 1, name: "initial", up: SCHEMA.clone() },
-        sql.Migration { version: 2, name: "inbox", up: INBOX.clone() },
-        sql.Migration { version: 3, name: "seats", up: SEATS.clone() },
-        sql.Migration { version: 4, name: "undone", up: UNDONE.clone() },
-        sql.Migration { version: 5, name: "given_up", up: GIVEN_UP.clone() },
-        sql.Migration { version: 6, name: "acts", up: ACTS.clone() },
-        sql.Migration { version: 7, name: "drop_usual", up: DROP_USUAL.clone() },
-        sql.Migration { version: 8, name: "away", up: AWAY.clone() },
-        sql.Migration { version: 9, name: "drop_shown", up: DROP_SHOWN.clone() },
-        sql.Migration { version: 10, name: "title_locked", up: TITLE_LOCKED.clone() },
-        sql.Migration { version: 11, name: "branch", up: BRANCH.clone() },
-        sql.Migration { version: 12, name: "deeds", up: DEEDS.clone() },
-        sql.Migration { version: 13, name: "worktrees", up: WORKTREES.clone() },
-        sql.Migration { version: 14, name: "pr", up: PR.clone() },
-        sql.Migration { version: 15, name: "moves", up: MOVES.clone() },
-        sql.Migration { version: 16, name: "blobs", up: BLOBS.clone() },
-        sql.Migration { version: 17, name: "trees", up: TREES.clone() },
-        sql.Migration { version: 18, name: "tools", up: TOOLS.clone() },
-        sql.Migration { version: 19, name: "ran", up: RAN.clone() },
-        sql.Migration { version: 20, name: "bots", up: BOTS.clone() },
-    ]
-}
+/// Lays out a new database. One that something else laid out is refused.
+pub fn migrate() needs { sql.Db } fails { sql.Error } { let _ = sql.migrate([sql.Migration { version: 1, name: "viz 0.2", up: SCHEMA.clone() }])? }

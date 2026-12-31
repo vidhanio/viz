@@ -1,0 +1,104 @@
+namespace viz.desktop
+
+/// A project with enough idle threads to have older ones.
+priv fn atlas() -> App {
+    let app = App.new("/atlas", viz.theme.Palette.standard())
+    let bot = fixture_thread(1, "ava")
+    bot.kind = .Bot { name: viz.types.BotName.new("ava") }
+    let lead = fixture_thread(2, "Atlas")
+    lead.kind = .Lead
+    let id = viz.types.ProjectId.new(1)
+    lead.project = .Some(id)
+    app.model.projects = [viz.protocol.Project { id, name: "Atlas", path: "/atlas", lead: lead.id }]
+    app.model.threads = [bot, lead]
+    app.now = viz.types.Moment { ms: 86_400_000 }
+    for n in 3i64..10i64 {
+        let job = fixture_thread(n, "Task $n")
+        job.project = .Some(id)
+        job.updated_at = viz.types.Moment { ms: n }
+        app.model.threads.push(job)
+    }
+    app
+}
+
+test "a bot comes first, the project opens its lead and older threads fold away again" {
+    let s = Stage.of(atlas())
+    let _ = s.settle()
+    let list = ui.key("root").child("workspace").child("sidebar").child("sb_list")
+    let bot = list.child("thr-1")
+    let project = list.child("thr-2")
+    let more = list.child("older-2").child("more")
+    let old = list.child("thr-3")
+    assert s.rect(bot).y < s.rect(project).y && s.rect(project).y < s.rect(list.child("thr-9")).y
+    assert s.rect(old).h == 0.0 && s.rect(more).h > 0.0
+    s.input(.Activate { id: project })
+    assert s.app.model.active == .Some(viz.types.ThreadId.new(2))
+    s.input(.Activate { id: bot })
+    assert s.app.model.active == .Some(viz.types.ThreadId.new(1))
+    s.input(.Activate { id: more })
+    assert s.rect(old).h > 0.0 && text_in(s.scene).contains("Show less")
+    s.input(.Activate { id: more })
+    assert s.rect(old).h == 0.0 && s.rect(more).h > 0.0
+    s.input(.Activate { id: more })
+    let fold = s.rect(project.child("top").child("fold"))
+    assert fold.w > 0.0
+    s.input(.Down { x: fold.x + fold.w / 2.0, y: fold.y + fold.h / 2.0 })
+    s.input(.Up { x: fold.x + fold.w / 2.0, y: fold.y + fold.h / 2.0 })
+    assert s.rect(old).h == 0.0 && s.rect(more).h == 0.0 && s.rect(list.child("thr-9")).h == 0.0
+    assert s.app.model.active == .Some(viz.types.ThreadId.new(1))
+    s.input(.Activate { id: project.child("top").child("fold") })
+    assert s.rect(old).h == 0.0 && s.rect(more).h > 0.0
+    let quiet = atlas()
+    quiet.now = viz.types.Moment { ms: 864_000_000 }
+    let sleepy = Stage.of(quiet)
+    let _ = sleepy.settle()
+    assert sleepy.rect(project).h > 0.0 && sleepy.rect(more).h == 0.0 && sleepy.rect(list.child("thr-9")).h == 0.0
+    sleepy.click_at(project.child("top").child("fold"))
+    assert sleepy.rect(list.child("thr-9")).h > 0.0
+
+}
+
+test "a project on another machine opens its own lead or gives a draft its folder" {
+    let app = atlas()
+    let machine = viz.types.MachineName.new("studio")
+    let lead = viz.types.ThreadId { machine: .Some(machine), number: 2 }
+    app.model.projects.push(viz.protocol.Project {
+        id: viz.types.ProjectId.new(1), machine: .Some(machine), name: "Atlas", path: "/work/atlas", lead,
+    })
+    let away = fixture_thread(2, "Atlas")
+    away.id = lead
+    away.kind = .Lead
+    away.project = .Some(viz.types.ProjectId.new(1))
+    app.model.threads.push(away)
+    app.model.created(viz.types.ThreadId.new(1))
+    let s = Stage.of(app)
+    s.send(.RunCommand(.Project))
+    assert s.app.picker_items()[1].hint.contains("studio")
+    s.send(.PickerChoose(1))
+    assert s.app.model.active == .Some(lead)
+    s.send(.NewThread)
+    s.app.editor.set_text("Check the build")
+    s.send(.RunCommand(.Project))
+    s.send(.PickerChoose(1))
+    assert s.app.model.active is .None && s.app.machine == .Some(machine) && s.app.folder == .Some("/work/atlas")
+    s.send(.Send { queue: false })
+    assert s.app.errands.any({ one => one is .Ask { request: .Create { wish }, .. } && wish.on == .Some(machine) && wish.at == .Directory { path: "/work/atlas" } })
+}
+
+test "a project heading offers the lead's actions" {
+    let s = Stage.of(atlas())
+    let _ = s.settle()
+    provide { ui.WindowHost } { s.right_click(in_workspace("sidebar").child("sb_list").child("thr-2")) }
+    let rows = s.app.menu_rows()
+    assert rows.any({ row => row.label == "Pause" }) && !rows.any({ row => row.label.contains("Delete") })
+}
+
+test "right-clicking a bot offers its actions and pauses that bot" {
+    let s = Stage.of(atlas())
+    let _ = s.settle()
+    provide { ui.WindowHost } { s.right_click(in_workspace("sidebar").child("sb_list").child("thr-1")) }
+    let rows = s.app.menu_rows()
+    assert rows.any({ row => row.label == "Delete bot…" }) && !rows.any({ row => row.label.contains("Rename") })
+    s.click_at(find_controls(s.scene, "Pause")[0].id)
+    assert s.app.errands.any({ one => one is .Ask { request: .To { thread, ask: .Pause { paused: true } }, .. } && thread == viz.types.ThreadId.new(1) })
+}

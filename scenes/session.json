@@ -11,7 +11,7 @@
         }
       }
     ],
-    "harnesses": [{ "id": "codex", "name": "Codex", "brand": "codex" }],
+    "harnesses": [{ "id": "codex", "name": "Codex", "icon": "openai" }],
     "threads": [
       { "dir": "/projects/atlas", "title": "Smooth chart updates", "timers": [{ "when": "30m", "prompt": "Check CI results" }] }
     ],
@@ -31,12 +31,12 @@
   },
   "steps": [
     { "do": "click", "name": "Smooth chart updates", "only": "desktop" },
-    { "do": "key", "key": "x", "mods": ["ctrl"], "only": "tui" },
-    { "do": "key", "key": "l", "only": "tui" },
+    { "do": "key", "key": "p", "mods": ["ctrl"], "only": "tui" },
+    { "do": "type", "text": "list", "only": "tui" },
+    { "do": "key", "key": "Enter", "only": "tui" },
     { "do": "key", "key": "Enter", "only": "tui" },
     { "do": "type", "text": "Audit the keyboard and keep a preview running." },
     { "do": "key", "key": "Enter" },
-    { "do": "click", "name": "Toggle session details", "only": "desktop" },
     { "do": "see", "text": "Check CI" },
     { "do": "shot", "name": "01-session" },
     { "do": "wait", "ms": 720000 },
@@ -44,14 +44,11 @@
     { "do": "shot", "name": "02-later" },
     { "do": "resume" },
     { "do": "shot", "name": "03-running" },
-    { "do": "click", "name": "More", "only": "desktop" },
-    { "do": "key", "key": "o", "mods": ["ctrl"], "only": "tui" },
-    { "do": "shot", "name": "04-more" },
     { "do": "theme", "dark": false },
-    { "do": "shot", "name": "05-light" },
+    { "do": "shot", "name": "04-light" },
     { "do": "theme", "dark": true },
     { "do": "resize", "w": 760, "h": 720, "only": "desktop" },
     { "do": "resize", "w": 80, "h": 24, "only": "tui" },
-    { "do": "shot", "name": "06-narrow" }
+    { "do": "shot", "name": "05-narrow" }
   ]
 }

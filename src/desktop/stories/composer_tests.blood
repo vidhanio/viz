@@ -1,18 +1,6 @@
 /// Someone at a live window: the pointer and the keys go where they would.
 namespace viz.desktop
 
-priv fn Stage.input(mut s: Stage, ev: ui.Input) {
-    s.scene.input_with(mut s.app, ev, draw, on_motion)
-    let _ = s.settle()
-}
-
-priv fn Stage.key(mut s: Stage, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { s.input(.Key { key, mods }) }
-
-/// Text a host gives to whatever has the keyboard.
-priv fn Stage.say(mut s: Stage, text: str) { s.input(.Commit { text: text.clone() }) }
-
-priv fn Stage.write(mut s: Stage, text: str) { for ch in text.chars() { s.key(.Char { ch }) } }
-
 test "the effort is dragged, clicked and stepped in the model picker, which stays open" {
     let s = Stage.of(choosing_app())
     let _ = s.settle()
@@ -85,6 +73,10 @@ test "letters stay with whatever else takes them" {
     let s = Stage.of(talking_app())
     let _ = s.settle()
     s.key(.Char { ch: 'f' }, ui.Mods { ctrl: true })
+    assert s.app.picker is .Some(p) && p.menu == .Argument(.Search)
+    s.key(.Escape)
+    s.send(.FindOpen)
+    let _ = s.settle()
     assert s.app.find is .Some
     s.write("the")
     assert s.app.find is .Some(f) && f.query == "the" && s.app.editor.is_empty()
@@ -113,16 +105,19 @@ test "the plus menu clears a draft, which can be had back" {
 test "a message shows what can be done with it while the pointer is over it, and moves nothing" {
     let s = Stage.of(talking_app())
     let _ = s.settle()
-    let turn = conversation_id(s.app).child("page").child("conv_col").child("turn-2")
+    let port = s.rect(conversation_id(s.app))
+    s.input(.Wheel { x: port.x + GAP, y: port.y + GAP, dy: -s.scene.scroll_of(conversation_id(s.app)) })
+    let turn = turns_id(s.app).child("turn-2")
     let before = s.rect(turn)
     let user = s.rect(turn.child("user"))
-    assert s.scene.rect_of(turn.child("user").child("copy")) is .None
+    let bubble = s.rect(turn.child("user").child("words").child("said"))
+    let copy = turn.child("user").child("copy_slot").child("copy")
+    assert s.scene.rect_of(copy) is .None
     s.input(.Move { x: user.x + user.w - 30.0, y: user.y + user.h * 0.5 })
-    assert s.rect(turn) == before
-    s.input(.Activate { id: turn.child("user").child("copy") })
+    assert s.rect(turn) == before && s.rect(turn.child("user").child("words").child("said")) == bubble
+    s.click_at(copy)
     let asked = s.app.model.turns[1].turn.clone()
     assert s.app.clipboard_write is .Some(text) && text == asked.prompt
     assert s.app.copied is .Some(key) && key == prompt_key(asked.id)
-    assert s.scene.rect_of(turn.child("user").child("rewind")) is .Some
-    assert s.scene.rect_of(turn.child("closing").child("copy")) is .Some
+    assert s.scene.rect_of(turn.child("closing").child("copy_slot").child("copy")) is .Some
 }

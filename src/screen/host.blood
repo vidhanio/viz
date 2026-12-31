@@ -6,11 +6,10 @@ enum Msg {
     Refresh
     Offline
     Pick(viz.types.ThreadId)
-    CloseTab(viz.types.ThreadId)
+    Run(viz.session.client.Command)
     New
     /// Lists every thread.
     Everyone
-    More
     /// Back to the end of the conversation.
     Latest
     Select(u64)
@@ -22,25 +21,22 @@ enum Msg {
     List(u64)
     ToggleSplitDiff
     ToggleDiffFull
-    /// And on what to do next, or on something else its keys do.
-    Next
     Git(u32)
     /// What came of errands.
     Answered { request: viz.protocol.Request, after: viz.session.client.After, reply: std.Result<viz.protocol.Reply, viz.client.Error> }
     Pictured { digest: viz.blobs.Digest, picture: Option<Picture> }
     /// A click on something to pick or submit/decline in a question.
     Choose(u64)
-    AnswerAct(AnswerButton)
+    /// Goes to the question that was left aside.
+    TakeUp
+    Answer(viz.session.client.AnswerStep)
     /// A click to stop one background item in the Session pane.
     StopWork { kind: viz.tool.WorkKind, id: str }
-    /// A click on something about a bot.
+    FoldRow(viz.session.client.Row)
     Bot(BotDeed)
     /// A click to cancel a scheduled timer.
-    CancelTimer { timer: viz.types.TimerId, machine: Option<viz.types.MachineName> }
+    CancelTimer { timer: viz.types.TimerId, thread: viz.types.ThreadId }
 }
-
-@derive(Copy, Eq, Show)
-enum AnswerButton { Prev, Next, Submit, Decline }
 
 /// Opens the terminal workspace with `palette`. The screen never touches the filesystem.
 pub fn open(dir: str, palette: viz.theme.Palette, theme_note: Option<str> = .None) -> u8
@@ -65,8 +61,10 @@ fn show(move s: Screen, palette: viz.theme.Palette) -> u8
     defer std.sync.Channel.release(move messages)
     let changes = std.sync.Channel.unbounded<viz.session.Attention>()
     defer std.sync.Channel.release(move changes)
-    let errands = std.sync.Channel.unbounded<Errand>()
-    defer std.sync.Channel.release(move errands)
+    let deeds = std.sync.Channel.unbounded<Errand>()
+    defer std.sync.Channel.release(move deeds)
+    let looks = std.sync.Channel.unbounded<Errand>()
+    defer std.sync.Channel.release(move looks)
     {
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
@@ -75,22 +73,25 @@ fn show(move s: Screen, palette: viz.theme.Palette) -> u8
         scope {
             let listener = fork { follow(messages, waker) }
             let reporter = fork { viz.herdr.follow(changes) }
-            // One may wait for a remote while the other commits.
-            let runner = fork { run_errands(errands, messages, waker) }
-            let other = fork { run_errands(errands, messages, waker) }
+            // Prompts and answers get there in the order they were given. Of looks, one may wait for another machine while the other goes on.
+            let doer = fork { run_errands(deeds, messages, waker) }
+            let looker = fork { run_errands(looks, messages, waker) }
+            let other = fork { run_errands(looks, messages, waker) }
             // The editor needs the terminal to itself, so the screen closes and opens again.
             loop {
                 let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, cfg)
                 rt.set_theme(painted(palette, caps.color))
-                result = run_screen(mut rt, mut s, cfg, wake, messages, changes, errands)
+                result = run_screen(mut rt, mut s, cfg, wake, messages, changes, deeds, looks)
                 if !std.mem.replace(mut s.editing, false) { break }
                 write_outside(mut s)
             }
             messages.close()
             changes.close()
-            errands.close()
+            deeds.close()
+            looks.close()
             std.tasks.Task.cancel(move listener)
-            std.tasks.Task.cancel(move runner)
+            std.tasks.Task.cancel(move doer)
+            std.tasks.Task.cancel(move looker)
             std.tasks.Task.cancel(move other)
             std.tasks.Task.join_ok(move reporter)
         }
@@ -108,8 +109,8 @@ priv const HOST_TICK_IDLE_NS: u64 = 60_000_000_000
 priv fn run_screen(
     mut rt: tui.Runtime<Msg>, mut s: Screen, cfg: tui.RunConfig,
     wake: terminal.WakeChannel, messages: std.sync.Channel<Msg>, changes: std.sync.Channel<viz.session.Attention>,
-    errands: std.sync.Channel<Errand>,
-) -> i32 needs { Tty, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, viz.client.Daemon } {
+    deeds: std.sync.Channel<Errand>, looks: std.sync.Channel<Errand>,
+) -> i32 needs { Tty, std.sys.Clock, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, viz.client.Daemon } {
     let h = tui.open_host(cfg)
     if !h.is_tty() { return terminal.Host.close(move h) }
     let ws = h.size()
@@ -132,7 +133,10 @@ priv fn run_screen(
         if rx_dirty { rt.mark_dirty() }
         if rx_quit { break }
         s.want_pictures()
-        for errand in std.mem.take(mut s.errands) { let _ = errands.send(errand.clone()) }
+        for errand in s.take_errands() {
+            if errand.is_deed() { let _ = deeds.send(errand.clone()) }
+            else { let _ = looks.send(errand.clone()) }
+        }
         if rt.modes.want != 0 && !h.apply(mut rt.modes) { status = 1; break }
         if s.osc8 != rt.caps.osc8 { s.osc8 = rt.caps.osc8; rt.mark_dirty() }
         s.send_pictures()
@@ -200,12 +204,12 @@ fn step_event(mut rt: tui.Runtime<Msg>, mut s: Screen, ev: terminal.Event, now: 
     }
     let routed = rt.route_event(ev)
     let effect: Effect = match routed {
-        .Some(ix) => if rt.msg_at(ix) is .Some(msg) { s.receive(msg) } else { .Ignore }
+        .Some(ix) => if rt.msg_at(ix) is .Some(msg) { s.walk = .None; s.receive(msg) } else { .Ignore }
         .None => s.key(ev, rt.rx.view_of(), now)
     }
     let next = dispatch(mut s, effect)
     if next is .Redraw { rt.mark_dirty() }
-    if next is .None && routed is .None && is_ctrl_c(ev) { .Quit } else { next }
+    if next is .None && routed is .None && !s.answering() && is_ctrl_c(ev) { .Quit } else { next }
 }
 
 /// Tells the terminal something that isn't a frame, past a multiplexer if there is one.
@@ -281,6 +285,7 @@ fn write_outside(mut s: Screen) needs { Tty } {
 /// A screen that starts with this machine's model catalogue.
 fn begin(dir: str) -> Screen needs { viz.client.Daemon } fails { viz.client.Error } {
     let s = Screen { dir: dir.clone() }
+    if viz.client.Daemon.ask(.Open { dir: dir.clone() })? is .Refused { why } { s.toast = .Some(.Bad(why)) }
     if viz.client.Daemon.ask(.Catalogue {})? is .Catalogue { catalogue } {
         s.see_catalogue(.None, catalogue)
     }
@@ -300,6 +305,22 @@ priv fn follow(messages: std.sync.Channel<Msg>, waker: terminal.Waker)
         let _ = waker.wake()
         true
     }
+}
+
+/// Whether the daemon has to hear of it in the order it was asked for. What takes its time doesn't hold up the rest.
+priv fn Errand.is_deed(e: Errand) -> bool {
+    match e {
+        .Ask { request: .Create { .. }, .. } => true
+        .Ask { request: .To { ask: .Show { .. } | .Checkout | .Look { .. } | .Files { .. } | .Settings { .. }, .. }, .. } => false
+        .Ask { request: .To { ask, .. }, .. } => !viz.session.client.takes_time(ask)
+        _ => false
+    }
+}
+
+/// What is to be done now. The screen does what the caller says came of it.
+fn Screen.take_errands(mut s: Screen) -> Vec<Errand> {
+    for errand in s.errands { if errand is .Ask { request, .. } { s.model.asked(request) } }
+    std.mem.take(mut s.errands)
 }
 
 fn run_errand(errand: Errand) -> Msg needs { viz.client.Daemon } {
@@ -324,20 +345,27 @@ priv fn run_errands(errands: std.sync.Channel<Errand>, messages: std.sync.Channe
 /// Takes in what came of `request`.
 fn Screen.answered(mut s: Screen, request: viz.protocol.Request, reply: std.Result<viz.protocol.Reply, viz.client.Error>, after: viz.session.client.After) -> Effect {
     if s.doing == .Some(request.clone()) { s.doing = .None }
+    if request is .To { ask: .Answer { .. }, .. } { s.asking = viz.session.client.heard_answer(s.asking.take()) }
+    let next = s.take_answer(request, reply, after)
+    s.model.heard_back(request)
+    next
+}
+
+priv fn Screen.take_answer(mut s: Screen, request: viz.protocol.Request, reply: std.Result<viz.protocol.Reply, viz.client.Error>, after: viz.session.client.After) -> Effect {
     // However that went, it can be asked for again.
     if request is .To { thread, ask: .Show { before: .Some(_) } } && s.model.active == .Some(thread) { s.model.loading_older = false }
     if s.naming == .Some(request.clone()) {
         s.naming = .None
-        let next = s.answered(request, reply, after)
+        let next = s.take_answer(request, reply, after)
         // More of the name may have been typed since.
         return if next is .Draw && !(s.finding is .Some(open) && s.files_like(open.query) == request) { s.look_up() } else { next }
     }
     match reply {
         .Ok(answer) => s.accept(request, answer, after)
         .Err(.Lost) => s.lost(request, after)
-        .Err(.Down) => s.accept(request, .Refused { why: "Daemon offline" })
-        .Err(.Foreign) => s.accept(request, .Refused { why: "The daemon is another version. Close viz and open it again" })
-        .Err(.Confused { why }) | .Err(.Unreachable { why }) | .Err(.Refused { why }) => s.accept(request, .Refused { why: why.clone() })
+        .Err(.Down) => s.accept(request, .Refused { why: "Daemon offline" }, after)
+        .Err(.Foreign) => s.accept(request, .Refused { why: "The daemon is another version. Close viz and open it again" }, after)
+        .Err(.Confused { why }) | .Err(.Unreachable { why }) | .Err(.Refused { why }) => s.accept(request, .Refused { why: why.clone() }, after)
     }
 }
 
@@ -376,18 +404,12 @@ fn dispatch(mut s: Screen, action: Effect) -> tui.Action
                 return .Redraw
             }
             .PasteHere => {
-                if s.popup is .None && s.asking is .None && Tty.paste_image() is .Some(blob) { next = .Attach(blob); continue }
+                if s.popup is .None && !s.answering() && !s.in_panel() && Tty.paste_image() is .Some(blob) { next = .Attach(blob); continue }
                 if Tty.paste() is .Some(text) { s.paste(text) } else { s.toast = .Some(.Bad("Couldn't read the clipboard. Try your terminal's own paste key")) }
                 return .Redraw
             }
-            .Ask(request) => {
-                let reply = try viz.client.Daemon.ask(request)
-                next = s.answered(request, reply, .Nothing)
-            }
-            .Compose(request) => {
-                let reply = try viz.client.Daemon.ask(request)
-                next = s.answered(request, reply, .ClearComposer)
-            }
+            // The screen goes on, and hears the answer when there is one.
+            .Ask(request) => { s.errands.push(.Ask { request }); return .Redraw }
         }
     }
 }

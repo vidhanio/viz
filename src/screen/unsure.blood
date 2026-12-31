@@ -4,13 +4,13 @@ namespace viz.screen
 /// Asks how things are now. What comes back settles it, now or whenever it does come.
 fn Screen.lost(mut s: Screen, request: viz.protocol.Request, after: viz.session.client.After) -> Effect {
     s.toast = .Some(.Bad("viz didn't answer. That may have worked"))
+    if after == .ClearComposer && request is .To { thread, ask: .Send { prompt, anchors, .. } } { s.unsend(thread, viz.prompt.Written { text: prompt.clone(), anchors: anchors.clone() }) }
     match viz.session.client.look_after(request, after, s.model) {
         .Harmless => return .Draw
-        // The message is still there.
-        .Folder => { s.panel.review.stale = true; return .Draw }
         .Threads { unsure } => if unsure is .Some { s.unsure = unsure.clone() }
     }
-    .Ask(.Threads)
+    s.panel.review.stale = true
+    .Ask(.Threads {})
 }
 
 /// Takes the prompt out of the box once its turn is there, or once it waits for one.
@@ -22,11 +22,11 @@ fn Screen.find_prompt(mut s: Screen) {
     s.toast = .None
 }
 
-/// Brings back what was taken back after all: it neither waits any more nor was asked.
-fn Screen.find_followup(mut s: Screen) {
+/// Brings back what was taken back after all: it neither waits any more nor was heard.
+fn Screen.find_taken_back(mut s: Screen) {
     let .Some(unsure) = s.unsure else { return }
-    if !(unsure is .Followup { .. }) { return }
-    let mine = viz.session.client.resolve_lost_followup(unsure, s.model)
+    if !(unsure is .TakenBack { .. }) { return }
+    let mine = viz.session.client.resolve_taken_back(unsure, s.model)
     s.unsure = .None
     s.toast = .None
     if mine is .Some(prompt) { s.bring_back(prompt) }

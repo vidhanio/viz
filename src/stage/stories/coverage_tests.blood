@@ -13,10 +13,8 @@ priv fn Coverage.entry(mut c: Coverage, item: viz.transcript.Entry) {
         .Subagent { .. } => c.mark("Subagent")
         .Plan { .. } => c.mark("Plan")
         .Question { .. } => c.mark("Question")
-        // All corpus edits are attributed to tools. No standalone changes, compactions or handoffs.
-        .Changed { .. } | .Compacted { .. } | .System { .. } => {}
-        // Scripted Finish supplies no token totals. Bot editing doesn't run a Discord conversation.
-        .Took { .. } | .Discord { .. } | .Said { .. } | .Told { .. } => {}
+        // The rest has stories of its own in the clients.
+        _ => {}
     }
 }
 
@@ -41,8 +39,8 @@ priv fn menu_tag(menu: viz.session.client.Menu) -> str {
         .Models => "menu:Models"
         .Machines => "menu:Machines"
         // Secondary dialogs & confirmations covered by dedicated desktop/screen stories.
-        .Move | .Repos | .Worktrees | .Bases | .Edits | .Values | .Results | .Argument
-        | .Message | .PullRequest | .ConfirmClear | .DeleteWorktree | .ConfirmDelete => ""
+        .Move | .Projects | .Worktrees | .Bases | .Edits | .Values | .Results | .Argument
+        | .RemoveWorktree | .DeleteWorktree | .ConfirmDelete => ""
     }
 }
 
@@ -67,23 +65,23 @@ priv fn Coverage.observe(mut c: Coverage, world: viz.scene.WorldSpec) needs { vi
         if offers.any({ o => o.name == label }) { c.mark(review_tag(source)) }
     }
     // Track Command / Thread / Model / Machine menus.
-    if text.contains("Command palette") || text.contains("Filter commands") || text.contains("Switch thread") { c.mark(menu_tag(.Commands)) }
-    if text.contains("Filter threads") || text.contains("Switch agent") || text.contains("Threads") { c.mark(menu_tag(.Threads)) }
+    if text.contains("/thread new") && text.contains("/thread archive") { c.mark(menu_tag(.Commands)) }
+    if text.contains("Switch thread") { c.mark(menu_tag(.Threads)) }
     if text.contains("Small") && text.contains("Large") { c.mark(menu_tag(.Models)) }
     if text.contains("studio") && (text.contains("This machine") || text.contains("Machine")) { c.mark(menu_tag(.Machines)) }
 }
 
 priv fn observe_scene(scene: viz.scene.Scene, mut c: Coverage)
-    needs { viz.scene.Seat, viz.daemon.Simulation, viz.client.Daemon, std.sys.Fs } fails { viz.scene.Error }
+    needs { viz.scene.Seat, viz.daemon.Simulation, viz.client.Daemon, std.sys.Fs, std.sys.Clock } fails { viz.scene.Error }
 {
-    let now = scene.file.now_ms
-    let _ = settle(now)?
+    let hand = Hand { now: scene.file.now_ms }
+    let _ = settle(hand.now)?
     verify(.None)?
     c.observe(scene.file.world)
     for step in scene.file.steps {
         if !enabled(step) { continue }
-        perform(scene, step, .None, mut now)?
-        let _ = settle(now)?
+        perform(scene, step, .None, mut hand)?
+        let _ = settle(hand.now)?
         verify(if step is .ExpectError { text } { .Some(text.clone()) } else { .None })?
         c.observe(scene.file.world)
         match step {
@@ -116,7 +114,7 @@ test "omitting a surface fails the coverage gate with its missing names" {
 }
 
 test "the scene corpus reaches every required surface in each client" {
-    provide { std.sys.Host, std.tasks.PoolTasks, viz.desktop.BrandAssets, viz.desktop.IconAssets } {
+    provide { std.sys.Host, std.tasks.PoolTasks, viz.desktop.HarnessIconAssets, viz.desktop.IconAssets } {
         for surface in [viz.scene.Surface.Tui, viz.scene.Surface.Desktop] {
             let c = Coverage {}
             for path in viz.scene.list("scenes")? {

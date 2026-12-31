@@ -33,6 +33,7 @@
 ///   background COMMAND  leaves a shell command running in a terminal and ends the turn. Once that is over it says so, though nobody asked
 ///   detach COMMAND  has a child session run a shell command and ends the turn, but not that session
 /// Only v2 says what it left running, one thing at a time, and lets a terminal be cancelled.
+/// Said to a turn that runs, `enough` ends it. Anything else the agent repeats, and goes on.
 /// Whoever runs the script improvises an answer to anything else.
 namespace acp
 
@@ -97,6 +98,8 @@ pub struct Skills {
     pub instructions: bool = true
     /// Images in a prompt.
     pub images: bool = true
+    /// Takes a message during a turn. In v2 all do.
+    pub steering: bool = true
     /// Offers model, effort and mode options.
     pub options: bool = true
     /// Advertises `session/options`; when false, inspection falls back to `session/new`.
@@ -216,14 +219,18 @@ fn Actor.instruct(mut a: Actor, request: jsonrpc.Request) -> Option<str> {
     .None
 }
 
-/// What it does for `text`.
-fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
+/// The line of a prompt that says what to do.
+fn order_in(text: str) -> str {
     let lines = std.text.split(text, "\n")
     let order: str = std.text.trim(lines[lines.len() - 1])
-    if order.starts_with("@") {
-        let at = std.text.find(order, " ") ?? 0
-        if at > 0 { order = order[at + 1..].clone() }
-    }
+    if !order.starts_with("@") { return order }
+    let at = std.text.find(order, " ") ?? 0
+    if at > 0 { order[at + 1..].clone() } else { order }
+}
+
+/// What it does for `text`.
+fn Actor.act(mut a: Actor, text: str) -> (Vec<Beat>, Effect) {
+    let order = order_in(text)
     if !a.routes.is_empty() { a.playback = a.routes.get_cloned(order).map({ move scenario => Playback { scenario } }) }
     if a.playback.is_some() { return (a.advance(.Start), .Nothing) }
     a.question = "q"

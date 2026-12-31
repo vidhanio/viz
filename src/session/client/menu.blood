@@ -167,7 +167,7 @@ pub fn model_row(items: [Item], harness: Option<viz.types.HarnessName>, model: O
 
 /// What a new worktree can start from.
 pub fn base_items(names: [viz.types.BranchName]) -> Vec<Item> {
-    let all = [Item { title: "Current checkout", hint: "HEAD", choice: .Base(.None) }]
+    let all = [Item { title: "Current commit", hint: "HEAD", choice: .Base(.None) }]
     for name in names { all.push(Item { title: "$name", choice: .Base(.Some(name.clone())) }) }
     all
 }
@@ -180,37 +180,43 @@ pub fn edit_items(base: Option<viz.types.BranchName>) -> Vec<Item> {
     } for copy in [false, true]]
 }
 
-/// The repository viz was opened in, at `dir`, then the others.
-pub fn repo_items(dir: str, repos: [viz.protocol.Repo]) -> Vec<Item> {
-    let all = [Item { title: "This repository", hint: dir.clone(), choice: .Repo(.None) }]
-    for repo in repos {
-        all.push(Item {
-            title: repo.path.clone()
-            hint: if repo.origin is .Some(origin) { origin.name() } else { "" }
-            choice: .Repo(.Some(repo.path.clone()))
-        })
-    }
-    all
+/// Every project, the latest used first.
+pub fn project_items(model: viz.session.Model) -> Vec<Item> {
+    [Item {
+        title: project.name.clone(), hint: if project.machine is .Some(m) { "$m · ${project.path}" } else { project.path.clone() }, choice: .Project(project.clone()),
+    } for project in model.projects]
 }
 
 /// Where the next thread can run.
 pub fn machine_items(model: viz.session.Model, machines: [viz.types.MachineName]) -> Vec<Item> {
     let all = [Item { title: "This machine", choice: .Machine(.None) }]
-    for name in machines { all.push(Item { title: "$name", hint: reach(model, name), choice: .Machine(.Some(name.clone())) }) }
+    for name in machines { all.push(Item { title: "$name", hint: reach(model, name), choice: .Machine(.Some(name)) }) }
     all
 }
 
 /// Where `thread` can carry on.
 pub fn move_items(model: viz.session.Model, machines: [viz.types.MachineName], thread: viz.types.ThreadId) -> Vec<Item> {
-    [Item { title: "$name", hint: reach(model, name), choice: .Move { thread, to: name.clone() } } for name in machines]
+    [Item { title: "$name", hint: reach(model, name), choice: .Move { thread, to: name } } for name in machines]
 }
 
 priv fn reach(model: viz.session.Model, name: viz.types.MachineName) -> str { if model.silent.contains(name) { "offline" } else { "" } }
 
+/// Whether to remove the worktree of `thread` although `files` would be lost.
+pub fn remove_worktree_items(thread: viz.types.ThreadId, files: [str], after: After) -> Vec<Item> {
+    let shown = std.text.join(files[..std.num.min(files.len(), LOSSES_SHOWN)].to_vec(), ", ")
+    [
+        Item { title: "Keep the worktree", choice: .Cancel },
+        Item { title: "Delete ${counted_files(files.len())} and the worktree", hint: if files.len() > LOSSES_SHOWN { "$shown…" } else { shown }, choice: .RemoveWorktree { thread, after } },
+    ]
+}
+
+/// How many of the files that would be lost are named.
+pub const LOSSES_SHOWN: u64 = 3
+
 /// What to do with the worktree that only `thread` works in.
 pub fn delete_worktree_items(thread: viz.types.ThreadId) -> Vec<Item> {
     [
-        Item { title: "Delete & remove worktree", hint: "If clean and merged", choice: .DeleteAndClear(thread) },
+        Item { title: "Delete & remove worktree", choice: .DeleteWithWorktree(thread) },
         Item { title: "Delete thread only", hint: "Keep the worktree", choice: .DeleteOnly(thread) },
     ]
 }
@@ -255,6 +261,6 @@ pub fn filter_items(items: Vec<Item>, query: str) -> Vec<Item> {
 }
 
 /// The machine a thread runs on, or nothing if it is this one.
-pub fn home_of(model: viz.session.Model, thread: viz.types.ThreadId) -> str {
-    if model.index(thread) is .Some(at) && model.threads[at].machine is .Some(name) { "$name" } else { "" }
+pub fn home_of(thread: viz.types.ThreadId) -> str {
+    if thread.machine is .Some(name) { "$name" } else { "" }
 }

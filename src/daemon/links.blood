@@ -70,24 +70,21 @@ fn silence(machine: viz.types.MachineName, error: viz.client.Error) -> viz.away.
     }
 }
 
-/// Answers a client, doing whatever that takes. If another machine is silent, `owing` hears, as it may have missed something.
-fn attend(request: viz.protocol.Request, owing: std.sync.Channel<()>) -> viz.protocol.Reply
-    needs { Desk, Links, Pool, viz.blobs.Blobs, std.Log, viz.forge.Forge, viz.git.Git } fails { sql.Error, viz.away.Silence }
+/// Answers a client, doing whatever that takes.
+fn attend(request: viz.protocol.Request) -> viz.protocol.Reply
+    needs { Desk, Links, Pool, viz.blobs.Blobs, std.Log, std.sys.Fs, viz.git.Git } fails { sql.Error }
 {
     let step = Desk.begin(request)?
     loop {
         step = match step {
             .Answered(reply) => return reply
-            .Unknown => fail viz.away.Silence.Lost
             .Ask(errand) => {
-                let outcome = try run_errand(errand) { digest => Desk.kept(digest)? }
-                let next = Desk.hear_back(errand, outcome)?
-                // Only now is it written down that something is owed.
-                if outcome is .Err(_) { let _ = owing.send(()) }
-                next
+                let outcome = try run_errand(errand)
+                Desk.hear_back(errand, outcome)?
             }
-            .Act(chore) => Desk.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed))?
-            .Fetch(enquiry) => return Desk.enquired(enquiry, fetch(enquiry.watch))?
+            .MakeBot(nest) => return Desk.bot_made(nest, try nest.build())?
+            .RemoveWorktree(removal) => return Desk.worktree_removed(removal, try viz.git.Git.clear(removal.watch, removal.force))?
+            .Pack(packing) => Desk.packed(packing, try viz.git.Git.bundle(packing.watch))?
             .Visit(visit) => Desk.opened(visit, try Pool.visit(visit))?
             .MakeWorktree(plot) => return house(plot) { made => try Desk.worktree_made(plot, made) }?
         }
@@ -107,31 +104,19 @@ fn house(plot: viz.workspace.Plot, made: |std.Result<viz.git.Worktree, viz.git.E
     housed?.reply?
 }
 
-/// Asks a remote what is new. False if it didn't answer.
-fn fetch(watch: viz.git.Watch) -> bool needs { std.Log, viz.git.Git } {
-    let answer = try viz.git.Git.fetch(watch)
-    if answer is .Err(e) { viz.journal.write(.Info, .Git, "couldn't fetch", [log.OwnedField.str("why", e.message())]) }
-    answer is .Ok(_)
-}
-
-/// Asks another machine, once it has everything that goes with the request. `known` says what the store knows of a blob: a client may
-/// have called it anything.
-@inline
-fn run_errand(errand: viz.workspace.Errand, known: |viz.blobs.Digest| -> Option<viz.blobs.BlobMeta>) -> viz.protocol.Reply needs { Links, viz.blobs.Blobs } fails { viz.away.Silence } {
-    for digest in errand.request.attached() {
-        // One that isn't here may be there. That machine will tell.
-        let .Some(meta) = known(digest) else { continue }
-        carry(errand.machine, meta)?
-    }
+/// Asks another machine, once it has everything that goes with the request.
+fn run_errand(errand: viz.workspace.Errand) -> viz.protocol.Reply needs { Links, viz.blobs.Blobs } fails { viz.away.Silence } {
+    for digest in errand.request.attached() { carry(errand.machine, digest)? }
     Links.ask(errand.machine, errand.request)?
 }
 
-priv fn carry(machine: viz.types.MachineName, meta: viz.blobs.BlobMeta) needs { Links, viz.blobs.Blobs } fails { viz.away.Silence } {
-    let held = viz.blobs.Blobs.get(meta.digest) catch { std.sys.IoError { kind, path } => fail viz.away.Silence.Unheard { why: "$path: ${kind.message()}" } }
+priv fn carry(machine: viz.types.MachineName, digest: viz.blobs.Digest) needs { Links, viz.blobs.Blobs } fails { viz.away.Silence } {
+    let held = viz.blobs.Blobs.get(digest) catch { std.sys.IoError { kind, path } => fail viz.away.Silence.Unheard { why: "$path: ${kind.message()}" } }
+    // One that isn't here may be there. That machine will tell.
     let .Some(bytes) = held else { return }
-    let _ = Links.put_blob(machine, viz.blobs.Blob { bytes, mime: meta.mime.clone(), name: meta.name.clone() }) catch {
+    let _ = Links.put_blob(machine, viz.blobs.Blob { bytes, mime: "" }) catch {
         // Nothing was asked yet, so a lost answer costs nothing.
-        viz.away.Silence.Lost => fail viz.away.Silence.Unheard { why: "$machine didn't take ${meta.name ?? "what is attached"}" }
+        viz.away.Silence.Lost => fail viz.away.Silence.Unheard { why: "$machine didn't take what is attached" }
         _ => ?
     }
 }
@@ -151,36 +136,14 @@ priv fn pause(mut retries: schedule.Driver) -> u64 needs { std.sys.Clock } {
     }
 }
 
-/// How long to trust that nobody owes anything. What is owed is in the database, and `owing` only spares it the asking.
-priv const RECHECK_NS: u64 = 60_000_000_000
-
-/// Tells other machines what they still have to hear, whenever `owing` says there may be something, until the daemon closes.
-fn keep_reminding(owing: std.sync.Channel<()>) needs { Desk, Links, viz.blobs.Blobs, std.Log, std.sys.Clock } {
-    let retries = patience()
-    loop {
-        let settled = remind() catch { e => { viz.journal.write(.Error, .Machine, "what others have to hear was lost", [log.OwnedField.str("why", "$e")]); false } }
-        if settled { retries.reset() }
-        if owing.recv_timeout(if settled { RECHECK_NS } else { pause(mut retries) }) is .Err(.Closed) { return }
-    }
-}
-
-/// Says everything owed once more. False if some of it still wasn't heard.
-priv fn remind() -> bool needs { Desk, Links, viz.blobs.Blobs } fails { sql.Error } {
-    for errand in Desk.owed()? {
-        let outcome = try run_errand(errand) { digest => Desk.kept(digest)? }
-        if outcome is .Ok(_) { let _ = Desk.hear_back(errand, outcome)? }
-    }
-    Desk.owed()?.is_empty()
-}
-
 /// Hears what threads on `machine` do, until the daemon closes.
-fn stay_in_touch(machine: viz.types.MachineName, owing: std.sync.Channel<()>, closing: std.sync.WaitFlag) needs { Desk, Links, std.Log, std.sys.Clock } {
+fn stay_in_touch(machine: viz.types.MachineName, closing: std.sync.WaitFlag) needs { Desk, Links, std.Log, std.sys.Clock } {
     let retries = patience()
     loop {
         let ended = try Links.listen(machine) { news =>
             if news is .Behind { viz.journal.write(.Info, .Machine, "in touch", [log.OwnedField.str("machine", "$machine")]) }
             retries.reset()
-            let caught_up = hear(machine, news, owing) catch { e => { viz.journal.write(.Error, .Machine, "its news was lost", [log.OwnedField.str("machine", "$machine"), log.OwnedField.str("why", "$e")]); false } }
+            let caught_up = hear(machine, news) catch { e => { viz.journal.write(.Error, .Machine, "its news was lost", [log.OwnedField.str("machine", "$machine"), log.OwnedField.str("why", "$e")]); false } }
             caught_up && !closing.is_set()
         }
         Desk.lost(machine)
@@ -191,13 +154,12 @@ fn stay_in_touch(machine: viz.types.MachineName, owing: std.sync.Channel<()>, cl
     }
 }
 
-/// Takes in what `machine` said. After a silence, its threads may have changed, and it may have missed something. False if that
-/// couldn't be made up for, and so has to begin again.
-priv fn hear(machine: viz.types.MachineName, news: viz.client.News, owing: std.sync.Channel<()>) -> bool needs { Desk, Links } fails { sql.Error } {
+/// Takes in what `machine` said. After a silence, everything may have changed there. False if that couldn't be made up for, and so has to
+/// begin again.
+priv fn hear(machine: viz.types.MachineName, news: viz.client.News) -> bool needs { Desk, Links } fails { sql.Error } {
     if news is .Changed(update) { Desk.overheard(machine, update)?; return true }
-    let _ = owing.send(())
-    let listed = try Links.ask(machine, .Threads)
-    let .Ok(.Threads { threads, .. }) = listed else { return false }
-    Desk.reunited(machine, threads)?
+    let listed = try Links.ask(machine, .Threads { everywhere: false })
+    let .Ok(.Threads { threads, projects, .. }) = listed else { return false }
+    Desk.reunited(machine, threads, projects)?
     true
 }

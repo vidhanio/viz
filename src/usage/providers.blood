@@ -1,104 +1,86 @@
-/// Asks the real providers: over HTTPS and with the login that each one's own program keeps on this computer, or by having that program ask.
 namespace viz.usage
 
-/// Where to ask, and how patiently. A test has somewhere else, and less patience.
-pub struct Source {
-    pub claude: str = "https://api.anthropic.com/api/oauth/usage"
-    pub codex: str = "https://chatgpt.com/backend-api/wham/usage"
-    pub go_key: Option<std.Redacted<str>> = .None
-    pub opencode: str = "https://opencode.ai/inference/go/v1/usage"
-    /// The program that knows how much of Antigravity is used.
-    pub agy: str = "agy"
-    /// How long an answer may take, in milliseconds.
-    pub patience_ms: u64 = 6_000
-    /// The same for a program, which has to start and log in before it asks.
-    pub program_patience_ms: u64 = 20_000
-    /// How often each is asked.
-    pub every_ns: u64 = POLL_NS
-    /// Whether these are on this computer, and so may be asked without TLS.
-    pub local: bool = false
+/// Register a subscription here. Its request and parser live together in its own file.
+pub fn presets() -> Vec<Preset> { [claude(), codex(), opencode_go(), antigravity()] }
+
+pub fn preset(id: str) -> Option<Preset> { presets().find({ p => p.id == id }) }
+
+pub struct Preset {
+    pub id: str
+    pub name: str
+    pub icon: str
+    pub glyph: str
+    request: Request
+    parse: fn(std.json.Value) -> Vec<Window>
 }
 
-/// Use the same credentials as the explicitly configured OpenCode harness.
-pub fn Source.configured(source: Source, config: viz.config.Config) -> Source {
-    let go_key: Option<std.Redacted<str>> = if config.usage && configured(config, .Opencode) is .Some(harness) {
-        harness.env.get_cloned("OPENCODE_API_KEY")
-    } else { .None }
-    Source { go_key, agy: agy_program(config), ..source.clone() }
+priv enum Request {
+    Folder { usual: str, url: str, file: str, login: fn(std.json.Value) -> Option<Login> }
+    Token { url: str }
+    Command { usual: str, args: Vec<str> }
 }
 
-/// An answer is some hundred bytes.
-const LONGEST_ANSWER: u64 = 262_144
+pub fn Preset.key(p: Preset) -> str {
+    match p.request { .Folder { .. } => "folder", .Token { .. } => "token", .Command { .. } => "command" }
+}
 
-/// The providers at `source`.
-pub layer Usage.Live(source: Source): Usage
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots }
-{
-    fn ask(provider: Provider) -> Vec<Quota> fails { Unavailable } {
-        let url = match provider {
-            .Claude => source.claude.clone()
-            .Codex => source.codex.clone()
-            .Opencode => source.opencode.clone()
-            .Agy => {
-                let answer = agy_usage(source.agy, source.program_patience_ms)?
-                return agy_quotas(answer, asked_at())?
-            }
-        }
-        let .Some(login) = login_of(provider, source)? else { return [] }
-        let answer = fetch(url, login, source)?
-        if provider is .Opencode { return [go_usage(answer, asked_at())?] }
-        let (five_hour, weekly) = windows(provider, answer)
-        if five_hour is .None && weekly is .None { fail Unavailable { why: NO_USAGE } }
-        [Quota { provider, five_hour, weekly, updated_at: asked_at() }]
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Settings {
+    pub enabled: bool = true
+    pub folder: Option<str> = .None
+    pub token: Option<str> = .None
+    pub command: Option<str> = .None
+}
+
+pub fn Settings.value(s: Settings, p: Preset) -> str {
+    match p.request {
+        .Folder { usual, .. } => (s.folder ?? usual).clone()
+        .Command { usual, .. } => (s.command ?? usual).clone()
+        .Token { .. } => (s.token ?? "").clone()
     }
 }
 
-const NO_USAGE: str = "its answer has no limits that viz knows"
+@derive(Copy)
+pub struct Source {
+    pub patience_ms: u64 = 6_000
+    pub program_patience_ms: u64 = 20_000
+    pub every_ns: u64 = POLL_NS
+}
+
+const LONGEST_ANSWER: u64 = 262_144
+const NO_USAGE: str = "No limits reported"
+
+pub layer Usage.Live(source: Source): Usage
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    fn ask(provider: str, path: str) -> Quota fails { Unavailable } {
+        let p = preset(provider) ?? fail Unavailable { why: NO_USAGE }
+        let answer = match p.request {
+            .Command { args, .. } => run_usage(path, args, source.program_patience_ms)?
+            .Folder { url, .. } | .Token { url } => fetch(p, url, credentials(p, path)?, source)?
+        }
+        let windows = (p.parse)(answer).clone()
+        if windows.is_empty() { fail Unavailable { why: NO_USAGE } }
+        Quota { provider: provider.clone(), windows, updated_at: asked_at() }
+    }
+}
 
 priv fn asked_at() -> viz.types.Moment needs { std.sys.Clock } { viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 } }
 
 /// What to show a provider so that it knows whom it is asked about.
 priv struct Login { token: std.Redacted<str>, headers: Vec<(str, str)> = [] }
 
-/// `None` if the owner never logged in, or did so with something other than a subscription.
-priv fn login_of(provider: Provider, source: Source) -> Option<Login> needs { std.sys.Env, std.sys.Fs } fails { Unavailable } {
-    match provider {
-        .Claude => {
-            let kept = read_json("${home("CLAUDE_CONFIG_DIR", ".claude")?}/.credentials.json")? ?? return .None
-            let token = text_at(kept.get_view("claudeAiOauth") ?? return .None, "accessToken") ?? return .None
-            .Some(Login { token: std.Redacted.new(token), headers: [("anthropic-beta", "oauth-2025-04-20")] })
-        }
-        .Codex => {
-            let kept = read_json("${home("CODEX_HOME", ".codex")?}/auth.json")? ?? return .None
-            let tokens = kept.get_view("tokens") ?? return .None
-            let token = text_at(tokens, "access_token") ?? return .None
-            let headers: Vec<(str, str)> = []
-            if text_at(tokens, "account_id") is .Some(account) { headers.push(("ChatGPT-Account-Id", account)) }
-            .Some(Login { token: std.Redacted.new(token), headers })
-        }
-        .Opencode => {
-            if source.go_key is .Some(key) { return .Some(Login { token: key.clone() }) }
-            if std.sys.Env.var_non_empty("OPENCODE_API_KEY") is .Some(key) { return .Some(Login { token: std.Redacted.new(key) }) }
-            let kept = read_json("${home("XDG_DATA_HOME", ".local/share")?}/opencode/auth.json")? ?? return .None
-            let token = text_at(kept.get_view("opencode-go") ?? return .None, "key") ?? return .None
-            .Some(Login { token: std.Redacted.new(token) })
-        }
-        // Its program asks, and shows its login to nobody.
-        .Agy => .None
+priv fn credentials(p: Preset, path: str) -> Login needs { std.sys.Fs } fails { Unavailable } {
+    if p.request is .Token { .. } {
+        let token = viz.secrets.read(path) catch { _ => fail Unavailable { why: "Check the ${p.name} token" } }
+        return Login { token }
     }
-}
-
-/// The directory that `variable` names, or else `usual` in the owner's home.
-priv fn home(variable: str, usual: str) -> str needs { std.sys.Env } fails { Unavailable } {
-    if std.sys.Env.var_non_empty(variable) is .Some(dir) { return dir }
-    "${std.sys.home_dir() ?? fail Unavailable { why: "there is no home directory to find its login in" }}/$usual"
-}
-
-/// `None` if there is no such file. What is wrong with one is never told in its own words, as it holds secrets.
-priv fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Unavailable } {
-    if (try std.sys.Fs.exists(path)) == .Ok(false) { return .None }
-    let text = std.sys.Fs.read_text(path) catch { _ => fail Unavailable { why: "couldn't read $path" } }
-    .Some(std.json.Value.parse(text) catch { _ => fail Unavailable { why: "$path isn't JSON" } })
+    let .Folder { file, login, .. } = p.request else { fail Unavailable { why: NO_USAGE } }
+    let again = Unavailable { why: "Sign in to ${p.name} again" }
+    let raw = std.sys.Fs.read_text(std.path.join(path, file)) catch { _ => fail again.clone() }
+    let kept = std.json.Value.parse(raw) catch { _ => fail again.clone() }
+    (login(kept) ?? fail again).clone()
 }
 
 /// The text at `key`, unless it is missing or empty.
@@ -107,79 +89,21 @@ fn text_at(value: std.json.Value, key: str) -> Option<str> {
     if text.is_empty() { .None } else { .Some(text.clone()) }
 }
 
-priv fn fetch(url: str, login: Login, source: Source) -> std.json.Value
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Unavailable }
+priv fn fetch(p: Preset, url: str, login: Login, source: Source) -> std.json.Value
+    needs { http.Client } fails { Unavailable }
 {
     let ms = source.patience_ms
     let request = http.ClientRequest.get(url).with_max_response_bytes(LONGEST_ANSWER)
         .with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms })
         .with_bearer(login.token.expose()) catch { _ => fail Unavailable { why: "its login can't be sent" } }
     for (name, value) in login.headers { request = request.with_header(name, value) catch { _ => fail Unavailable { why: "$name can't be sent" } } }
-    let answer = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: source.local, allow_private_ips: source.local }), http.DnsLookup } {
-        // This names the request and the status, never a header or the body.
-        http.Client.execute(request) catch { e => fail Unavailable { why: e.describe() } }
+    let answer = http.Client.execute(request) catch { _ => fail Unavailable { why: "Could not reach ${p.name}" } }
+    if answer.status == 401 || answer.status == 403 {
+        fail Unavailable { why: if p.request is .Token { .. } { "Check the ${p.name} token" } else { "Sign in to ${p.name} again" } }
     }
-    if !answer.is_ok() { fail Unavailable { why: "$url: HTTP ${answer.status}" } }
-    let body = std.bytes.to_str(answer.body.view_of()) catch { _ => fail Unavailable { why: "$url: the answer isn't text" } }
-    std.json.Value.parse(body) catch { _ => fail Unavailable { why: "$url: the answer isn't JSON" } }
-}
-
-priv fn go_usage(answer: std.json.Value, updated_at: viz.types.Moment) -> Quota fails { Unavailable } {
-    let usage = answer.get_view("usage") ?? fail Unavailable { why: NO_USAGE }
-    let q = Quota {
-        provider: .Opencode, updated_at,
-        five_hour: go_window(usage, "rolling"), weekly: go_window(usage, "weekly"), monthly: go_window(usage, "monthly"),
-    }
-    if q.meters().is_empty() { fail Unavailable { why: NO_USAGE } }
-    q
-}
-
-priv fn go_window(usage: std.json.Value, name: str) -> Option<Window> {
-    let w = usage.get_view(name)?
-    let percent = w.get_view("percent")?.as_f64()?
-    .Some(Window { used_percent: percent_of(percent)?, resets_at: moment_of(first(w, ["resetsAt"])) })
-}
-
-/// The 5-hour and the weekly window in what `provider` answered.
-priv fn windows(provider: Provider, answer: std.json.Value) -> (Option<Window>, Option<Window>) {
-    match provider {
-        .Claude => (window_at(answer, "five_hour"), window_at(answer, "seven_day"))
-        // It has two places for windows, and which of them is in which depends on the plan.
-        .Codex => {
-            let (five_hour, weekly): (Option<Window>, Option<Window>) = (.None, .None)
-            let .Some(limits) = answer.get_view("rate_limit") else { return (.None, .None) }
-            for place in ["primary_window", "secondary_window"] {
-                let .Some(one) = limits.get_view(place) else { continue }
-                match span_of(one) {
-                    .Some(.FiveHour) => five_hour = window_of(one)
-                    .Some(.Week) => weekly = window_of(one)
-                    .None => {}
-                }
-            }
-            (five_hour, weekly)
-        }
-        .Opencode | .Agy => (.None, .None)
-    }
-}
-
-@derive(Copy, Eq)
-priv enum Span { FiveHour, Week }
-
-priv const HOUR_S: f64 = 3600.0
-
-/// Which window one is by how long it lasts, give or take a fifth. `None` for one of another length, or that doesn't say.
-priv fn span_of(window: std.json.Value) -> Option<Span> {
-    let hours = window.get_view("limit_window_seconds")?.as_f64()? / HOUR_S
-    if hours >= 4.0 && hours <= 6.0 { return .Some(.FiveHour) }
-    if hours >= 134.4 && hours <= 201.6 { return .Some(.Week) }
-    .None
-}
-
-priv fn window_at(answer: std.json.Value, key: str) -> Option<Window> { window_of(answer.get_view(key)?) }
-
-priv fn window_of(value: std.json.Value) -> Option<Window> {
-    let used = first(value, ["utilization", "used_percent"])?.as_f64()?
-    .Some(Window { used_percent: percent_of(used)?, resets_at: moment_of(first(value, ["resets_at", "reset_at"])) })
+    if !answer.is_ok() { fail Unavailable { why: "HTTP ${answer.status}" } }
+    let body = std.bytes.to_str(answer.body.view_of()) catch { _ => fail Unavailable { why: "The answer isn't text" } }
+    std.json.Value.parse(body) catch { _ => fail Unavailable { why: "The answer isn't JSON" } }
 }
 
 /// The nearest whole percentage. Some go on counting past the limit.
@@ -198,5 +122,21 @@ fn moment_of(value: Option<std.json.Value>) -> Option<viz.types.Moment> {
     let said = value?
     if said.as_i64() is .Some(seconds) { return if seconds > 0 && seconds < 100_000_000_000 { .Some(viz.types.Moment { ms: seconds * 1000 }) } else { .None } }
     let at = (try std.time.parse_rfc3339(std.text.trim(said.as_str()?))).ok()?
+    if at.ns <= 0 { return .None }
     .Some(viz.types.Moment { ms: at.ns / 1_000_000 })
 }
+
+/// What is in the list at `key`. Nothing if there is none.
+priv fn list_at(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(list) = value.get_view(key) else { return [] }
+    if !list.is_array() { return [] }
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(one) { out.push(one.to_owned()) } }
+    out
+}
+
+priv const SESSION: u64 = 18_000
+priv const DAY: u64 = 86_400
+priv const WEEK: u64 = 604_800
+
+priv fn number(v: std.json.Value, key: str) -> Option<f64> { v.get_view(key)?.as_f64() }

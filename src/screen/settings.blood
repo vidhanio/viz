@@ -2,7 +2,7 @@ namespace viz.screen
 
 /// Settings as they stand for the open thread or new-thread draft, from the cached catalogue.
 fn Screen.active_settings(s: Screen) -> Vec<viz.settings.Setting> {
-    viz.session.client.active_settings(s.model, s.machine, s.preferred, s.dir, s.repo, s.fresh)
+    viz.session.client.active_settings(s.model, s.machine, s.preferred, s.dir, s.folder, s.fresh)
 }
 
 /// Applies `catalogue` for `on`, updating known machines and keeping `preferred` valid.
@@ -20,16 +20,7 @@ fn Screen.see_catalogue(mut s: Screen, on: Option<viz.types.MachineName>, catalo
 fn Screen.saw_catalogue(mut s: Screen, on: Option<viz.types.MachineName>, catalogue: viz.protocol.Catalogue) -> Effect {
     s.see_catalogue(on, catalogue)
     match s.wanted.take() {
-        .Some(.Machine) => {
-            if s.machine != on { s.worktree = .None }
-            s.repo = .None
-            s.machine = on.clone()
-            s.fresh = []
-            if !(s.preferred is .Some(name) && catalogue.offers.any({ o => o.harness.id == name })) {
-                s.preferred = catalogue.preferred.clone()
-            }
-            return s.new_chat()
-        }
+        .Some(.Machine) => return s.new_chat()
         .Some(.Model) => return s.open_models()
         .Some(.Pick { key }) => return s.want_option(key, false)
         .Some(.Step { key }) => return s.want_option(key, true)
@@ -51,7 +42,7 @@ fn Screen.open_models(mut s: Screen) -> Effect {
     }
     let _ = s.menu(.Models)
     let harness = viz.session.client.thread_harness(s.model, s.preferred)
-    let current = viz.session.client.active_model(s.model, s.machine, s.preferred, s.dir, s.repo, s.fresh)
+    let current = viz.session.client.active_model(s.model, s.machine, s.preferred, s.dir, s.folder, s.fresh)
     s.cursor = viz.session.client.model_row(s.items(), harness, current)
     .Draw
 }
@@ -82,19 +73,18 @@ fn Screen.want_option(mut s: Screen, key: str, stepping: bool) -> Effect {
 }
 
 /// Switches the target machine for a new thread, using the cached catalogue if available.
-fn Screen.choose_machine(mut s: Screen, name: Option<viz.types.MachineName>) -> Effect {
+fn Screen.choose_machine(mut s: Screen, name: Option<viz.types.MachineName>, folder: Option<str> = .None) -> Effect {
+    if s.machine != name || s.folder != folder { s.worktree = .None }
+    if s.machine != name { s.fresh = [] }
+    s.folder = folder.clone()
+    s.machine = name
     if s.model.catalogue(name) is .Some(cat) {
-        if s.machine != name { s.worktree = .None }
-        s.repo = .None
-        s.machine = name.clone()
-        s.fresh = []
-        if !(s.preferred is .Some(h) && cat.offers.any({ o => o.harness.id == h })) {
-            s.preferred = cat.preferred.clone()
-        }
+        if !(s.preferred is .Some(h) && cat.offers.any({ o => o.harness.id == h })) { s.preferred = cat.preferred.clone() }
         return s.new_chat()
     }
+    s.preferred = .None
     s.wanted = .Some(.Machine)
-    .Ask(.Catalogue { on: name.clone() })
+    .Ask(.Catalogue { on: name })
 }
 
 /// Switches to `harness` and optional `value` in one `Ask.Set`, or updates the new-thread draft.
@@ -103,7 +93,7 @@ fn Screen.choose_model(mut s: Screen, harness: viz.types.HarnessName, value: Opt
         let picks: Vec<viz.settings.Pick> = if value is .Some(v) { [viz.settings.Pick { key: viz.settings.MODEL.clone(), value: v.clone() }] } else { [] }
         return .Ask(.To { thread, ask: .Set { harness: .Some(harness.clone()), picks } })
     }
-    match viz.session.client.pick_draft_model(s.model, s.machine, s.dir, s.repo, s.preferred, s.fresh, harness, value) {
+    match viz.session.client.pick_draft_model(s.model, s.machine, s.dir, s.folder, s.preferred, s.fresh, harness, value) {
         .Ok((next_h, next_fresh)) => { s.preferred = next_h; s.fresh = next_fresh }
         .Err(why) => s.toast = .Some(.Bad(why.message()))
     }
@@ -169,12 +159,15 @@ priv fn effort_rank(value: str) -> u8 {
 fn agent_line(s: Screen, mut v: tui.View<Msg>) {
     let harness = viz.session.client.harness_label(s.model, s.preferred)
     let parts: Vec<str> = [if viz.session.client.thread_machine(s.model, s.machine) is .Some(machine) { "$harness on $machine" } else { harness }]
-    if s.model.active is .None && s.repo is .Some(path) { parts.push("in ${std.path.file_name_view(path) ?? path}") }
+    if s.model.active is .None && s.folder is .Some(path) {
+        let project = s.model.projects.find({ p => p.machine == s.machine && p.path == path })
+        parts.push(if project is .Some(p) { "in ${p.name}" } else { "in $path" })
+    }
     if s.model.active is .None && s.worktree is .Some(new) {
         parts.push(if new.base is .Some(name) { "new worktree from $name" } else { "new worktree" })
         if new.copy_uncommitted { parts.push("copy uncommitted work") }
     }
-    let set = viz.session.client.thread_settings(s.model, s.machine, s.preferred, s.dir, s.repo, s.fresh)
+    let set = viz.session.client.thread_settings(s.model, s.machine, s.preferred, s.dir, s.folder, s.fresh)
     for key in [viz.settings.MODEL, viz.settings.EFFORT, viz.settings.MODE] {
         for one in set { if one.key == key { parts.push(one.name.clone()) } }
     }

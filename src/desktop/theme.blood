@@ -51,16 +51,21 @@ pub struct Theme {
     pub number: ui.Color
     /// Special / deprecated (`base0F`).
     pub special: ui.Color
-    /// Diff line wash for additions.
-    pub added_bg: ui.Color
-    /// Diff line wash for deletions.
-    pub removed_bg: ui.Color
     /// Code block background.
     pub code_bg: ui.Color
     /// User message bubble fill.
     pub user_bubble: ui.Color
     /// The icons in these inks, once a window has them.
     icons: IconSet = IconSet {}
+}
+
+/// Another number whenever a drawing in this theme may come out different.
+fn Theme.stamp(t: Theme) -> u64 {
+    let all = t.icons.stamp()
+    for one in [t.surface, t.text, t.accent, t.user_bubble] {
+        all = std.Hash.hash((all, ui.linear_to_srgb_u8(one.r), ui.linear_to_srgb_u8(one.g), ui.linear_to_srgb_u8(one.b)))
+    }
+    all
 }
 
 /// Builds a cohesive desktop theme from any dark or light Base16 `Palette`.
@@ -81,20 +86,21 @@ pub fn Theme.from_palette(p: viz.theme.Palette) -> Theme {
     let b0D = slot(p, 0x0D)
     let b0E = slot(p, 0x0E)
     let b0F = slot(p, 0x0F)
-    let frame = if dark { b00 } else { ui.Color.mix_srgb(b01, b02, 0.26) }
-    let pane = if dark { b01 } else { ui.Color.mix_srgb(b00, b01, 0.42) }
-    let raised = if dark { ui.Color.mix_srgb(pane, b02, 0.6) } else { ui.Color.from_rgb(0xffffffu32, 1.0) }
+    let ink = slot(p, 0x07)
+    let pane = b00
+    let raised = ui.Color.mix_srgb(b00, b01, if dark { 0.58 } else { 0.18 })
+    let message = ui.Color.mix_srgb(b01, b02, if dark { 0.42 } else { 0.55 })
     Theme {
         dark,
-        canvas: frame,
-        sidebar: frame,
+        canvas: pane,
+        sidebar: pane,
         surface: pane,
         surface_raised: raised,
-        floating: if dark { ui.Color.mix_srgb(raised, b03, 0.13) } else { raised },
-        floating_selected: if dark { ui.Color.mix_srgb(raised, b04, 0.26) } else { ui.Color.mix_srgb(b02, b0D, 0.11) },
-        hover: ui.Color.mix_srgb(pane, b02, 0.68),
-        selected: ui.Color.mix_srgb(b02, b0D, if dark { 0.08 } else { 0.11 }),
-        border: ui.Color.mix_srgb(pane, b03, if dark { 0.26 } else { 0.38 }),
+        floating: raised,
+        floating_selected: ui.Color.mix_srgb(raised, ink, if dark { 0.095 } else { 0.065 }),
+        hover: ui.Color.mix_srgb(pane, ink, 0.045),
+        selected: message,
+        border: ink.with_alpha(if dark { 0.10 } else { 0.13 }),
         border_focus: b0D,
         text: b05,
         text_strong: b06,
@@ -109,10 +115,8 @@ pub fn Theme.from_palette(p: viz.theme.Palette) -> Theme {
         thought: b0E,
         number: b09,
         special: b0F,
-        added_bg: ui.Color.mix_srgb(b00, b0B, if dark { 0.14 } else { 0.16 }),
-        removed_bg: ui.Color.mix_srgb(b00, b08, if dark { 0.14 } else { 0.16 }),
-        code_bg: ui.Color.mix_srgb(b00, b01, 0.62),
-        user_bubble: raised,
+        code_bg: if dark { b00 } else { b01 },
+        user_bubble: message,
     }
 }
 
@@ -139,28 +143,89 @@ pub fn Theme.syntax_color(t: Theme, tone: syntax.Tone) -> ui.Color {
 
 priv fn slot(p: viz.theme.Palette, s: viz.theme.Slot) -> ui.Color { ui.Color.from_rgb(p.base(s).rgb(), 1.0) }
 
-/// The editor extends one inset beyond the text on each side.
-const REPLY_WIDTH: f32 = 696.0
-const DOCK_WIDTH: f32 = REPLY_WIDTH + 24.0
+fn Theme.sidebar_ink(t: Theme, row: viz.session.client.Row, selected: bool) -> ui.Color {
+    if selected { t.text_strong }
+    else if row.sign is .Offline { t.text_faint }
+    else if row.sign is .Waiting || !(row.kind is .Thread) { t.text }
+    else { t.text_muted }
+}
 
-priv fn typeface(size: f32, pitch: f32, face: u8, numbers: bool = false) -> ui.Font {
-    ui.Font {
-        size_pt: size, line_height: pitch, trim_line_height: false, face, explicit_face: true,
-        letter_spacing: if face == ui.FACE_MONO { 0.0 } else { -0.04 }, tabular_digits: numbers
+fn Theme.bubble(t: Theme, here: bool) -> ui.Color {
+    if here { ui.Color.mix_srgb(t.user_bubble, t.warn, 0.14) } else { t.user_bubble }
+}
+
+fn Theme.dim(t: Theme, image: bool = false) -> ui.Color {
+    let opacity = if image { if t.dark { 0.72f32 } else { 0.44 } } else if t.dark { 0.52 } else { 0.22 }
+    (if t.dark { t.canvas } else { t.text_strong }).with_alpha(opacity)
+}
+
+/// Converts a linear `ui.Color` into `ui.terminal.Srgb`.
+priv fn srgb_of(c: ui.Color) -> vt.Rgb {
+    vt.Rgb {
+        r: ui.linear_to_srgb_u8(c.r)
+        g: ui.linear_to_srgb_u8(c.g)
+        b: ui.linear_to_srgb_u8(c.b)
     }
 }
 
-pub fn font_body() -> ui.Font { typeface(14.0, PROSE_LINE, ui.FACE_REGULAR) }
-pub fn font_body_bold() -> ui.Font { typeface(14.0, PROSE_LINE, ui.FACE_SEMIBOLD) }
-pub fn font_ui() -> ui.Font { typeface(13.0, 16.0, ui.FACE_REGULAR) }
-pub fn font_ui_medium() -> ui.Font { typeface(13.0, 16.0, ui.FACE_MEDIUM) }
-pub fn font_ui_semibold() -> ui.Font { typeface(13.0, 16.0, ui.FACE_SEMIBOLD) }
-pub fn font_meta() -> ui.Font { typeface(12.0, 16.0, ui.FACE_REGULAR, true) }
-pub fn font_meta_medium() -> ui.Font { typeface(12.0, 16.0, ui.FACE_MEDIUM, true) }
-pub fn font_title() -> ui.Font { typeface(15.0, 20.0, ui.FACE_SEMIBOLD) }
-pub fn font_heading(level: u8) -> ui.Font {
-    let size = if level <= 1 { 17.0 } else if level == 2 { 15.0 } else { 14.0 }
-    typeface(size, 1.5 * size, ui.FACE_SEMIBOLD)
+/// Maps viz's Base16 `Theme` into a complete 16-color `ui.terminal.Theme`.
+fn terminal_theme(t: Theme) -> ui.terminal.Theme {
+    let fg = srgb_of(t.text)
+    let bg = srgb_of(t.code_bg)
+    let cursor = srgb_of(t.accent)
+    let cursor_text = srgb_of(t.canvas)
+    let dim_black = srgb_of(t.canvas)
+    let red = srgb_of(t.danger)
+    let green = srgb_of(t.ok)
+    let yellow = srgb_of(t.warn)
+    let blue = srgb_of(t.accent)
+    let magenta = srgb_of(t.thought)
+    let cyan = srgb_of(t.link)
+    let white = srgb_of(t.text)
+    let bright_black = srgb_of(t.text_faint)
+    let bright_white = srgb_of(t.text_strong)
+    let hi_red = srgb_of(ui.Color.mix_srgb(t.danger, t.text_strong, 0.22))
+    let hi_green = srgb_of(ui.Color.mix_srgb(t.ok, t.text_strong, 0.22))
+    let hi_yellow = srgb_of(ui.Color.mix_srgb(t.warn, t.text_strong, 0.22))
+    let hi_blue = srgb_of(ui.Color.mix_srgb(t.accent, t.text_strong, 0.22))
+    let hi_magenta = srgb_of(ui.Color.mix_srgb(t.thought, t.text_strong, 0.22))
+    let hi_cyan = srgb_of(ui.Color.mix_srgb(t.link, t.text_strong, 0.22))
+    ui.terminal.Theme {
+        fg
+        bg
+        cursor
+        cursor_text
+        selection_bg: srgb_of(t.selected)
+        selection_alpha: 0.60
+        match_bg: srgb_of(ui.Color.mix_srgb(t.code_bg, t.warn, 0.35))
+        active_match_bg: srgb_of(ui.Color.mix_srgb(t.code_bg, t.accent, 0.55))
+        link_color: cyan
+        ansi: [
+            dim_black, red, green, yellow, blue, magenta, cyan, white,
+            bright_black, hi_red, hi_green, hi_yellow, hi_blue, hi_magenta, hi_cyan, bright_white,
+        ]
+    }
 }
-pub fn font_mono() -> ui.Font { typeface(13.0, 20.0, ui.FACE_MONO, true) }
-pub fn font_mono_small() -> ui.Font { typeface(12.0, 16.0, ui.FACE_MONO, true) }
+
+/// Restrained Base16 diff washes laid over the code background.
+priv fn diff_add_bg(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.code_bg, t.ok, if t.dark { 0.10 } else { 0.05 }) }
+priv fn diff_removed_bg(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.code_bg, t.danger, if t.dark { 0.10 } else { 0.05 }) }
+priv fn diff_gap_bg(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.code_bg, t.surface_raised, 0.55) }
+
+fn Theme.danger_rest(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.surface, t.danger, 0.16) }
+fn Theme.danger_hover(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.surface, t.danger, 0.25) }
+fn Theme.danger_pressed(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.surface, t.danger, 0.34) }
+fn Theme.danger_edge(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.border, t.danger, 0.45) }
+
+fn Theme.command_bg(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.surface_raised, t.thought, 0.16) }
+fn Theme.picked_bg(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.surface_raised, t.accent, 0.36) }
+fn Theme.focus_edge(t: Theme, glow: f32) -> ui.Color { ui.Color.mix_srgb(t.border, t.border_focus, 0.6 * glow) }
+fn Theme.idle_send(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.surface_raised, t.text, 0.42) }
+fn Theme.keycap_bg(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.floating_selected, t.text_strong, if t.dark { 0.16 } else { 0.10 }) }
+fn Theme.meter_track(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.border, t.text_muted, 0.16) }
+fn Theme.slider_track(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.border, t.text_muted, 0.35) }
+
+fn Theme.toast_bg(t: Theme, accent: ui.Color) -> ui.Color { ui.Color.mix_srgb(t.surface, accent, if t.dark { 0.14 } else { 0.10 }) }
+fn Theme.toast_edge(t: Theme, accent: ui.Color) -> ui.Color { ui.Color.mix_srgb(t.border, accent, 0.50) }
+fn Theme.match_block(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.surface, t.warn, 0.08) }
+fn Theme.match_text(t: Theme, here: bool) -> ui.Color { ui.Color.mix_srgb(t.surface, t.warn, if here { 0.55 } else { 0.28 }) }

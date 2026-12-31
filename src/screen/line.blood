@@ -2,7 +2,7 @@
 namespace viz.screen
 
 @derive(Copy, Eq, Show)
-enum Ink { Body, Prompt, From, Aside, Bad, Good, Question, Kept, Added, Removed }
+enum Ink { Body, Prompt, Aside, Bad, Question, Kept, Added, Removed }
 
 @derive(Copy, Eq, Show)
 struct Face {
@@ -48,6 +48,7 @@ struct Line {
     /// What this shows of a picture, in place of text.
     art: Option<Art> = .None
     /// What a click on this row opens or closes.
+    thread: Option<viz.types.ThreadId> = .None
     fold: Option<Fold> = .None
     /// Text copied when clicking a code-block header row.
     copy: Option<str> = .None

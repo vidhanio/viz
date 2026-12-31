@@ -9,7 +9,7 @@ priv fn has_box_border(text: str) -> bool {
 
 test "bot form and delete confirmation dialogs render without box borders across sizes" {
     let s = Screen { dir: "/projects/atlas" }
-    s.bots.form = .Some(BotForm.blank([viz.types.HarnessName.new("codex")], 0))
+    s.bots.form = .Some(BotForm.blank())
     for (w, h) in [(140u16, 34u16), (80, 24), (40, 12), (28, 8)] {
         let app = tui.TestApp.new<Msg>(w, h)
         let _ = app.draw() { mut v => draw(mut s, mut v) }
@@ -20,7 +20,7 @@ test "bot form and delete confirmation dialogs render without box borders across
     }
 
     s.bots.form = .None
-    s.bots.doomed = .Some(viz.types.BotName.new("nova"))
+    s.bots.confirm = .Some(Confirmation { thread: viz.types.ThreadId.new(1), title: "nova", verb: "Delete", note: "The bot stops.", ask: .Delete })
     for (w, h) in [(140u16, 34u16), (80, 24), (40, 12), (28, 8)] {
         let app = tui.TestApp.new<Msg>(w, h)
         let _ = app.draw() { mut v => draw(mut s, mut v) }

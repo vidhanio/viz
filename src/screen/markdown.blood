@@ -22,9 +22,6 @@ struct Page {
 /// What a list item or a quote gives back when it ends.
 struct Nest { under: str, in_list: bool }
 
-/// The longest rule drawn between two paragraphs.
-priv const RULE: u64 = 60
-
 fn markdown(text: str, width: u64, links: LinkView = .Inline, pictures: Pictures = Pictures {}) -> Vec<Line> {
     let page = Page { width, links, pictures: pictures.clone() }
     md.parse_events(text, .Document) { batch, mut inlines => page.batch(batch, mut inlines) }

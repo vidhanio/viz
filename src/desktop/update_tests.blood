@@ -11,7 +11,7 @@ priv fn two_open() -> App {
     let app = App.new("/code", viz.theme.Palette.standard())
     app.initial = false
     app.preferred = .Some(viz.types.HarnessName.new("mock"))
-    app.model.replace_threads([agent_thread(1, .None, .Completed), agent_thread(2, .None, .Completed)], [])
+    app.model.replace_threads([agent_thread(1, .None, .Completed), agent_thread(2, .None, .Completed)], [], [])
     app.model.created(viz.types.ThreadId.new(1))
     app
 }
@@ -21,17 +21,6 @@ priv fn to_first(ask: viz.protocol.Ask, reply: viz.protocol.Reply, after: viz.se
 }
 
 priv fn answered(after: viz.session.client.After) -> Msg { to_first(.Answer { question: viz.types.QuestionId.new(1), answer: .Some("yes") }, .Done, after) }
-
-test "what follows /now is said, even if it reads like a command" {
-    let app = two_open()
-    let sink = ui.Cmds.new<Msg>()
-    for said in ["/delete", "/quit", "//x"] {
-        app.errands.clear()
-        app.editor.set_text("/now $said")
-        update(mut app, .Send { hurry: false }, mut sink)
-        assert asks(app) == [.Send { prompt: said.clone(), hurry: true, anchors: [] }]
-    }
-}
 
 test "shift+tab answers at once from the catalogue without asking for settings first" {
     let app = two_open()
@@ -57,16 +46,16 @@ test "a thread whose creation was in doubt gets what was written for it, not wha
     update(mut app, .NewThread, mut sink)
     app.errands.clear()
     app.editor.set_text("first")
-    update(mut app, .Send { hurry: false }, mut sink)
+    update(mut app, .Send { queue: false }, mut sink)
     let .Some(.Ask { request, .. }) = app.errands.find({ _ => true }) else { assert false; return }
     update(mut app, .Answered { request, after: .Nothing, reply: .Err(.Lost) }, mut sink)
     app.editor.set_text("second")
     app.errands.clear()
     let made = agent_thread(3, .None, .Completed)
     made.title = "first"
-    update(mut app, .Answered { request: .Threads, after: .Nothing, reply: .Ok(.Threads { threads: [made], silent: [] }) }, mut sink)
+    update(mut app, .Answered { request: .Threads {}, after: .Nothing, reply: .Ok(.Threads { threads: [made], silent: [] }) }, mut sink)
     assert app.model.active == .Some(viz.types.ThreadId.new(3)) && app.creating_draft is .None
-    assert asks(app).contains(.Send { prompt: "first", hurry: false, anchors: [] })
+    assert asks(app).contains(.Send { prompt: "first" , anchors: [] })
 }
 
 test "an answer clears the prompt only if it was written there" {
@@ -81,24 +70,12 @@ test "an answer clears the prompt only if it was written there" {
     assert app.editor.is_empty()
 }
 
-test "a pull request that was drafted meanwhile doesn't replace what its owner wrote" {
-    let app = two_open()
-    let sink = ui.Cmds.new<Msg>()
-    let here = viz.types.ThreadId.new(1)
-    app.pr_drafts.insert(here, "Mine")
-    update(mut app, to_first(.DraftPr {}, .DraftedPr { title: "Theirs", body: "" }), mut sink)
-    assert app.pr_drafts.get(here)? == "Mine"
-    let _ = app.pr_drafts.remove(here)
-    update(mut app, to_first(.DraftPr {}, .DraftedPr { title: "Theirs", body: "" }), mut sink)
-    assert app.pr_drafts.get(here)? == "Theirs"
-}
-
 test "a thread that is opened from a pane over the conversation is shown" {
     let app = two_open()
     let sink = ui.Cmds.new<Msg>()
-    app.inspector = .Session
+    app.inspector = .Terminal
     update(mut app, .SelectThread(viz.types.ThreadId.new(2)), mut sink)
-    assert app.inspector is .Session
+    assert app.inspector is .Terminal
     app.viewport = ui.Size { w: 860.0, h: 700.0 }
     update(mut app, .SelectThread(viz.types.ThreadId.new(1)), mut sink)
     assert app.inspector is .Closed && app.center_width() > 0.0

@@ -1,64 +1,190 @@
-/// Carries bots' conversations to and from outside services, one namespace per service.
+/// Carries the conversations of bots and leads to and from services outside viz. Each service has a namespace of its own, and this one says
+/// what they have in common. A new one adds a case to `Reach`, `Login`, `Place` and `Source`.
 namespace viz.connector
 
-/// Where a prompt came from, when nobody typed it in viz.
+/// Who is listened to on a service, and where. Its login is a secret, which is kept apart.
+@derive(Eq, Show, std.Json, viz.wire.Shape)
+@std.Json(tag: "connector", rename_all: "snake_case")
+pub enum Reach {
+    Discord { reach: viz.connector.discord.Reach }
+}
+
+/// What the service is called in commands. A thread has at most one connection to each.
+pub fn Reach.connector(r: Reach) -> str { match r { .Discord { .. } => "discord" } }
+
+/// What its owner goes by on each service. They are always listened to.
+@derive(Copy, Eq, Show)
+pub struct Owner { pub discord: Option<discord.UserId> = .None }
+
+/// All it takes to be on a service.
+@derive(Show)
+pub enum Login { Discord(viz.connector.discord.Config) }
+
+pub fn Reach.login(r: Reach, secret: std.Redacted<str>, owner: Owner) -> Login {
+    match r { .Discord { reach } => .Discord(reach.config(secret, owner.discord)) }
+}
+
+/// Whether nothing changed that a running connection would have to hear of.
+pub fn Login.same(a: Login, b: Login) -> bool { match (a, b) { (.Discord(x), .Discord(y)) => x.same(y) } }
+
+/// Where something can be said outside viz, or a message there: `discord:CHANNEL` or `discord:CHANNEL/MESSAGE`.
+@derive(Copy, Eq, std.Json)
+@std.Json(tag: "on", rename_all: "snake_case")
+pub enum Place { Discord { at: viz.connector.discord.Spot } }
+
+impl std.Show for Place { fn show(x: Self, mut s: str) { match x { .Discord { at } => s.push("discord:$at") } } }
+
+@derive(Copy, Eq, Show)
+pub struct NoPlace {}
+
+pub fn Place.parse(text: str) -> Place fails { NoPlace } {
+    let rest = text.strip_prefix("discord:") ?? fail NoPlace {}
+    .Discord { at: viz.connector.discord.Spot.parse(rest)? }
+}
+
+pub fn Place.connector(p: Place) -> str { match p { .Discord { .. } => "discord" } }
+
+impl cli.Value for Place {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text: str = cli.Value.read(move texts)?
+        Place.parse(text) catch { NoPlace {} => fail cli.ValueError { text, expected: "a place, like discord:CHANNEL or discord:CHANNEL/MESSAGE" } }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// A file that goes along. A shell keeps it with the daemon before it asks for this.
+@derive(Eq, Show, std.Json)
+pub struct Attachment { pub name: str, pub digest: Option<viz.blobs.Digest> = .None }
+
+/// Something to do outside viz.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "act", rename_all: "snake_case")
+pub enum Action {
+    /// Says something there. At a message, it is an answer to that.
+    Send { to: Place, text: str, attach: Vec<Attachment> = [] }
+    React { to: Place, emoji: str }
+    /// The `last` messages there, oldest first.
+    Read { from: Place, last: u64 }
+}
+
+pub fn Action.place(a: Action) -> Place { match a { .Send { to, .. } | .React { to, .. } => to, .Read { from, .. } => from } }
+
+/// What was sent, with the names of the files, as there may be nothing else.
+pub fn caption(text: str, files: Vec<Attachment>) -> str {
+    let out = text.clone()
+    for file in files {
+        if !out.is_empty() { out.push(" ") }
+        out.push("[${terminal.sanitize(file.name)}]")
+    }
+    out
+}
+
+/// A thread that writes to another one.
+@derive(Eq, Show, std.Json)
+pub struct Sender {
+    pub thread: viz.types.ThreadId
+    /// The daemon of that thread fills in the rest.
+    pub name: str = ""
+    /// How many messages threads have sent each other since something else came up.
+    pub hops: viz.types.Hops = 1
+}
+
+/// Where a prompt came from, when its owner didn't write it in viz.
 @derive(Eq, Show, std.Json)
 @std.Json(tag: "from", rename_all: "snake_case")
 pub enum Source {
     Discord { post: viz.connector.discord.Post }
-    /// Another bot. `hops` counts the messages bots have sent each other since a person last spoke.
-    Bot { name: viz.types.BotName, hops: viz.types.Hops }
+    /// Another thread. `waits` if that started this one, and hears when the turn is over.
+    Thread { sender: Sender, waits: bool }
+    /// How a thread that this one started is doing.
     Child { thread: viz.types.ThreadId }
     Timer { name: Option<str> }
-    /// viz itself, when a person seems to have been left without an answer.
-    Nudge
     /// The harness spoke or acted between turns, without a new prompt.
     Harness
 }
 
-/// The message a person sent the bot and expects an answer to, if that is what this is.
-pub fn Source.from_person(source: Source) -> Option<viz.connector.discord.Post> {
+/// Where a person waits for an answer, if one does.
+pub fn Source.from_person(source: Source) -> Option<Place> {
     match source {
-        .Discord { post } if !post.by_bot && post.why != .Nearby => .Some(post.clone())
+        .Discord { post } if !post.by_bot && post.why != .Nearby => .Some(.Discord { at: post.spot() })
         _ => .None
     }
 }
 
-/// The prompt as the bot sees it, saying where it came from.
+/// What a message that came in is to its receiver, who is busy with what came from `busy_with`, if with anything. `None` if it isn't meant for
+/// them after all. `unaddressed` says that it named nobody.
+pub fn Source.heard(source: Source, busy_with: Option<Source>, unaddressed: bool) -> Option<Source> {
+    match source {
+        .Discord { post } => {
+            let earlier: Option<viz.connector.discord.Post> = if busy_with is .Some(.Discord { post: one }) { .Some(one.clone()) } else { .None }
+            .Some(.Discord { post: post.heard_after(earlier, unaddressed)? })
+        }
+        _ => .Some(source.clone())
+    }
+}
+
+/// Where it came from, in a few words for people.
+pub fn Source.label(source: Source) -> str {
+    match source {
+        .Discord { post } => "${post.author} · Discord · ${post.place()}"
+        .Thread { sender, .. } => sender.name.clone()
+        .Timer { name } => name.clone() ?? "Reminder"
+        .Child { thread } => "Thread $thread"
+        .Harness => "Background"
+    }
+}
+
+/// The prompt as an agent sees it, saying where it came from.
 pub fn Source.introduce(source: Source, prompt: str) -> str {
     match source {
         .Discord { post } => "${post.heading()}\n$prompt"
-        .Bot { name, .. } => "[From the bot $name, in viz. Reply with: viz message $name \"...\"]\n$prompt"
-        .Timer { name: .Some(name) } => "[Your schedule \"$name\"]\n$prompt"
+        .Thread { sender, waits: true } => "[From thread ${sender.thread}, \"${sender.name}\", which reads your answer here]\n$prompt"
+        .Thread { sender, waits: false } => "[From thread ${sender.thread}, \"${sender.name}\". Answer with `viz send ${sender.thread} \"...\"`]\n$prompt"
+        .Timer { name: .Some(name) } => "[Your timer \"$name\"]\n$prompt"
         .Timer { name: .None } => "[Your reminder]\n$prompt"
-        .Child { thread } => "[viz] Child thread $thread $prompt. Check it with `viz show $thread --brief`."
-        .Nudge => "[viz] $prompt"
+        .Child { thread } => "[viz] Thread $thread $prompt. Read it with `viz show $thread --brief`."
         .Harness => prompt.clone()
     }
 }
 
-/// Something a bot asked a service to do. `id` is there when someone waits to hear how it went.
+/// Something to do outside viz. `id` is there when someone waits to hear how it went.
 @derive(Eq, Show)
-pub struct Call { pub id: Option<viz.types.CallId>, pub action: viz.connector.discord.Action }
+pub struct Call { pub id: Option<viz.types.CallId>, pub action: Action }
 
-/// How a call went. `text` is what the bot reads.
+/// How a call went. `text` is what the agent reads.
 @derive(Eq, Show, std.Json)
 pub struct Outcome { pub ok: bool, pub text: str, pub link: Option<str> }
+
+pub fn failed(why: str) -> Outcome { Outcome { ok: false, text: why.clone(), link: .None } }
 
 /// What viz asks a connector to do.
 @derive(Eq, Show)
 pub enum Outgoing {
-    /// Shows that the bot is writing in `channel`, until it is `Idle`.
-    Typing { channel: discord.ChannelId }
-    Idle { channel: discord.ChannelId }
+    /// Shows that someone is writing there, until they are `Idle`.
+    Typing { to: Place }
+    Idle { to: Place }
     Do(Call)
+}
+
+/// One connection that runs, or should.
+pub struct Wire {
+    pub thread: viz.types.ThreadId
+    /// What the thread is called, for others who tag it.
+    pub name: str
+    pub connector: str
+    /// No other connection ever has this number.
+    pub generation: u64 = 0
+    /// Or why it has none.
+    pub login: std.Result<Login, str>
 }
 
 /// What the desk is told between turns.
 pub enum Note {
-    Gateway { bot: viz.types.BotName, generation: u64, problem: Option<str> }
-    /// Someone said something to the bot.
-    Message { bot: viz.types.BotName, text: str, post: viz.connector.discord.Post, unaddressed: bool }
+    /// The connection works now, or doesn't because of `problem`.
+    Gateway { generation: u64, problem: Option<str> }
+    /// Someone said something to the thread. `unaddressed` if it named nobody.
+    Message { thread: viz.types.ThreadId, text: str, source: Source, unaddressed: bool }
     Did { call: viz.types.CallId, outcome: Outcome }
     /// The next timer may be due sooner than before.
     TimersChanged

@@ -36,15 +36,6 @@ pub fn Workspace.live_turns(w: Workspace) -> Vec<(viz.types.ThreadId, viz.types.
     [(l.thread, l.harness.clone()) for l in w.live]
 }
 
-/// Threads currently blocked by an active Git chore, recorded when each chore began.
-pub fn Workspace.blocked_threads(w: Workspace) -> Vec<viz.types.ThreadId> {
-    let out: Vec<viz.types.ThreadId> = []
-    for chore in w.chores {
-        for id in chore.threads { if !out.contains(id) { out.push(id) } }
-    }
-    out
-}
-
 /// Requests to stop background work on shelved sessions, oldest first.
 pub fn Workspace.take_stop_orders(mut w: Workspace) -> Vec<StopOrder> { std.mem.take(mut w.stop_orders) }
 
@@ -140,7 +131,7 @@ pub fn Workspace.hear_idle(mut w: Workspace, hearsay: Hearsay, now: viz.types.Mo
                     opened = .Some(turn)
                     w.follow(turn, .Heard(news.clone()), .None, now)?
                 }
-                .Opened(_) | .Wrote(_) | .Background(_) => {}
+                .Opened(_) | .Steered { .. } | .Wrote(_) | .Background(_) => {}
             }
         }
     }
@@ -184,15 +175,15 @@ priv fn Workspace.update_past(mut w: Workspace, thread: viz.types.ThreadId, news
 priv fn Workspace.take_up(
     mut w: Workspace, thread: viz.protocol.Thread, harness_name: viz.types.HarnessName, now: viz.types.Moment,
 ) -> viz.types.TurnId needs { sql.Db } fails { sql.Error } {
-    let incoming = viz.store.Prompt.new(viz.protocol.Written.plain(""), .Some(.Harness))
+    let incoming = viz.store.Prompt.new(viz.prompt.Written.plain(""), .Some(.Harness))
     let turn = try { incoming.start(thread.id, now)? } catch {
         viz.store.Busy {} => fail sql.Error.Busy
         _ => ?
     }
     let seat = seat_in(thread.id, harness_name)?
-    viz.store.save_ran(turn, viz.protocol.Ran { harness: harness_name.clone(), settings: viz.settings.shown(seat.settings, []) })?
+    viz.store.save_ran(turn, viz.settings.Ran { harness: harness_name.clone(), settings: viz.settings.shown(seat.settings, []) })?
     w.live.push(Live {
-        thread: thread.id, harness: harness_name.clone(), bot: thread.bot.clone(), source: .Some(.Harness), turn, lane: Lane {},
+        thread: thread.id, harness: harness_name.clone(), source: .Some(.Harness), turn,
         transcript: viz.transcript.Transcript {}, unsaved: .None, touched: [], told: (0, 0), questions: [], commands: [],
         next_question: viz.types.QuestionId.new(1),
     })

@@ -1,0 +1,37 @@
+namespace viz.usage
+
+/// Has a program that does what `script` says asked, and says why that came to nothing, without the path, or `answered`.
+priv fn ask_program(dir: str, script: str, patience_ms: u64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/agy", "#!/bin/sh\n$script\n")?
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["chmod", "+x", "$dir/agy"]))?
+    let answer = run_usage("$dir/agy", ["usage", "--json"], patience_ms) catch { Unavailable { why } => return why.replace("$dir/", "") }
+    answer.encode()
+}
+
+test "a program that fails, says nonsense, says too much or never ends is given up on" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("viz-agy")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let dir = std.r#test.TempDir.path(place).clone()
+        for (script, want) in [
+            (r#"echo secret >&2; echo "[\"$*\"]""#, r#"["usage --json"]"#),
+            ("echo secret; echo secret >&2; exit 3", "agy: exit status 3"),
+            ("echo secret", "agy: the answer isn't JSON"),
+            ("", "agy: the answer isn't JSON"),
+            (r#"printf '"\377"'"#, "agy: the answer isn't text"),
+            (r"kill -9 $$", "agy was killed"),
+            ("while :; do echo 0123456789012345678901234567890123456789; done", "agy: the answer is too long"),
+        ] { assert "$script: ${ask_program(dir, script, 10_000)?}" == "$script: $want" }
+
+        // One that hangs is stopped along with what it started, whether or not it still has something to say.
+        for script in [r#"sleep 60 & echo $! >"$(dirname "$0")/pid"; wait"#, r#"exec >&-; sleep 60 & echo $! >"$(dirname "$0")/pid"; wait"#] {
+            let start = std.sys.Clock.now()
+            assert ask_program(dir, script, 300)? == "agy took too long"
+            assert std.sys.Clock.now() - start < 5_000_000_000
+            let pid = std.text.trim(std.sys.Fs.read_text("$dir/pid")?)
+            let gone = r#"for _ in $(seq 200); do kill -0 "$1" 2>/dev/null || exit 0; sleep .01; done; exit 1"#
+            assert std.sys.Process.run_status(std.sys.argv_command(["sh", "-c", gone, "sh", pid]))?.status is .Code { code: 0 }
+        }
+        assert (try run_usage("$dir/nowhere/agy", [], 300)) is .Err(_)
+    }
+}

@@ -4,15 +4,12 @@ priv fn at(id: i64) -> viz.types.ThreadId { viz.types.ThreadId.new(id) }
 
 priv fn thread_at(id: viz.types.ThreadId, status: Option<viz.protocol.Status>, machine: Option<viz.types.MachineName> = .None) -> viz.protocol.Thread {
     viz.protocol.Thread {
-        id,
+        id: viz.types.ThreadId { machine, number: id.number },
         title: "Thread",
-        repo: "/repo",
         cwd: "/repo",
         harness: viz.types.HarnessName.new("mock"),
         settings: viz.protocol.Tuned { all: [] },
         parent: .None,
-        bot: .None,
-        machine: machine.clone(),
         archived: false,
         updated_at: viz.types.Moment { ms: 0 },
         status,
@@ -44,10 +41,6 @@ priv fn turn_event(finished: bool) -> viz.protocol.Event {
     }
 }
 
-priv fn only_seen() -> viz.git.Seen fails { std.NotFound } {
-    viz.git.Seen.parse("main:c0ffee:beefbeefbeefbeefbeefbeefbeefbeefbeefbeef") ?? fail std.NotFound {}
-}
-
 priv fn to(move ask: viz.protocol.Ask) -> viz.protocol.Request {
     .To { thread: at(1), ask }
 }
@@ -61,11 +54,11 @@ test "a thread's sign follows its machine, question and latest turn" {
     let first = at(1)
     let second = at(2)
 
-    let running = thread_at(first, .Some(.Running), .Some(laptop.clone()))
-    let silent = viz.session.Model { silent: [laptop.clone()], waiting: [first] }
+    let running = thread_at(first, .Some(.Running), .Some(laptop))
+    let silent = viz.session.Model { silent: [laptop], waiting: [running.id] }
     assert viz.session.thread_sign(silent, running) == .Offline
 
-    let asked = viz.session.Model { waiting: [first] }
+    let asked = viz.session.Model { waiting: [first, running.id] }
     assert viz.session.thread_sign(asked, running) == .Waiting
     assert viz.session.thread_sign(asked, thread_at(first, .Some(.Failed))) == .Waiting
     assert viz.session.thread_sign(asked, thread_at(second, .Some(.Running))) == .Running
@@ -87,13 +80,14 @@ test "a plan step's sign names every status" {
     assert step_sign(.Other("Blocked")) == .Pending
 }
 
-test "a limit's tone turns to warning at 70 and danger at nearly full" {
+test "a limit's tone turns to warning at 80 or ahead of pace and danger at 90" {
     assert NEARLY_FULL_PERCENT == 85
+    assert limit_tone(20, true) == .Warn
     assert limit_tone(0) == .Normal
-    assert limit_tone(69) == .Normal
-    assert limit_tone(70) == .Warn
-    assert limit_tone(84) == .Warn
-    assert limit_tone(85) == .Danger
+    assert limit_tone(79) == .Normal
+    assert limit_tone(80) == .Warn
+    assert limit_tone(89) == .Warn
+    assert limit_tone(90) == .Danger
     assert limit_tone(100) == .Danger
 }
 
@@ -131,7 +125,7 @@ test "only updates that finish work or change a folder may touch files" {
     assert !may_touch_files(in_event(tool_event(.Other("later"))))
     assert may_touch_files(in_event(.Entry { turn: viz.types.TurnId.new(1), place: 0, entry: .Changed { change: viz.change.Change { files: [], patch: "" } } }))
     assert !may_touch_files(in_event(.Entry { turn: viz.types.TurnId.new(1), place: 0, entry: .Text { text: "hello" } }))
-    assert !may_touch_files(in_event(.Rewound))
+    assert !may_touch_files(in_event(.Replaced))
     assert !may_touch_files(in_event(.Questions { questions: [] }))
 
     let idle: viz.protocol.Update = .Thread { thread: thread_at(at(1), .None) }
@@ -142,58 +136,6 @@ test "only updates that finish work or change a folder may touch files" {
     assert !may_touch_files(offline)
     let usage: viz.protocol.Update = .Usage { quotas: [] }
     assert !may_touch_files(usage)
-}
-
-test "deeds are the asks that change the folder or move the thread" {
-    let seen = only_seen()?
-    for ask in [
-        viz.protocol.Ask.Commit { seen: seen.clone(), paths: ["a"], message: "m" },
-        .Push { seen: seen.clone() },
-        .Pull { seen: seen.clone() },
-        .Land {},
-        .Clear {},
-        .Propose { title: "t", body: "b" },
-        .DraftMessage { seen: seen.clone(), paths: [] },
-        .DraftPr {},
-        .Move { to: viz.types.MachineName.new("laptop") },
-    ] { assert is_deed(ask) }
-
-    for ask in [
-        viz.protocol.Ask.Show {},
-        .Send { prompt: "p" },
-        .Hurry,
-        .Unsend,
-        .Stop {},
-        .Undo {},
-        .Redo,
-        .Look { view: .Branch },
-        .Checkout {},
-        .Set {},
-        .Files { query: "x" },
-        .Settings {},
-        .Answer { question: viz.types.QuestionId.new(1), answer: .None },
-        .Rename { title: "t" },
-        .Archive { archived: true },
-        .Delete,
-        .Remind { when: "1h", prompt: "p" },
-        .Say { text: "hi" },
-        .Message { bot: viz.types.BotName.new("ava"), text: "hi" },
-    ] { assert !is_deed(ask) }
-}
-
-test "doing labels name each errand and nothing else" {
-    let seen = only_seen()?
-    assert doing_label(to(.Commit { seen: seen.clone(), paths: [], message: "" })) == "Committing…"
-    assert doing_label(to(.Push { seen: seen.clone() })) == "Pushing…"
-    assert doing_label(to(.Pull { seen: seen.clone() })) == "Pulling…"
-    assert doing_label(to(.Land {})) == "Merging…"
-    assert doing_label(to(.Clear {})) == "Removing worktree…"
-    assert doing_label(to(.Propose { title: "t", body: "b" })) == "Opening pull request…"
-    assert doing_label(to(.DraftMessage { seen: seen.clone(), paths: [] })) == "Writing a message…"
-    assert doing_label(to(.DraftPr {})) == "Drafting pull request…"
-    assert doing_label(to(.Move { to: viz.types.MachineName.new("laptop") })) == "Moving to laptop…"
-    assert doing_label(to(.Show {})) == ""
-    assert doing_label(.Threads) == ""
 }
 
 test "choices used lately come first in recent order and the rest follow" {
@@ -264,4 +206,11 @@ test "the spinner shares a beat, skips missed frames and comes back around" {
     assert spinner(0) == "⠋" && spinner(SPIN_NS - 1) == "⠋"
     assert spinner(SPIN_NS) == "⠙" && spinner(SPIN_NS * 9) == "⠏"
     assert spinner(SPIN_NS * 10) == "⠋"
+}
+
+test "what takes its time is done one at a time, and says what it is" {
+    for (ask, label) in [(viz.protocol.Ask.RemoveWorktree {}, "Removing worktree…"), (.Move { to: viz.types.MachineName.new("laptop") }, "Moving to laptop…")] {
+        assert takes_time(ask) && doing_label(to(ask.clone())) == label
+    }
+    assert !takes_time(.Show {}) && doing_label(to(.Show {})) == "" && doing_label(.Threads) == ""
 }

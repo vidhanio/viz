@@ -1,8 +1,8 @@
-/// The daemon as `viz serve` runs it: a real socket, database and Git, harnesses that are processes, and signals.
+/// The daemon as `viz daemon run` runs it: a real socket, database and Git, harnesses that are processes, and signals.
 namespace viz.daemon
 
 /// Answers every prompt, except that it lingers over one that says so until it is cancelled. It writes a file when told to scribble,
-/// and always writes down who it is, and every prompt with an image. `flood` runs 160 tools that put out 64 KiB each. A commit message is only for someone in an empty folder of its own.
+/// and always writes down who it is, and every prompt with an image. `flood` runs 160 tools that put out 64 KiB each.
 priv const AGENT: str = r#"
 echo $$ >>"${0%/*}/pids"; echo "$$ $PWD" >>"${0%/*}/homes"
 options() { printf '"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"%s","options":[{"value":"small","name":"Small"},{"value":"large","name":"Large"}]}]' "$1"; }
@@ -17,10 +17,6 @@ while read -r line; do
     *'"session/cancel"'*) answer "$asked" '{"stopReason":"cancelled"}';;
     *linger*) asked=$id;;
     *scribble*) echo scribbled >scribble; answer "$id" '{"stopReason":"end_turn"}';;
-    *'commit message only'*)
-      [ -z "$(ls -A)" ] && said=Drafted || said="Among files"
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$said"
-      answer "$id" '{"stopReason":"end_turn"}';;
     *flood*)
       text=$(printf '%65000s' '' | tr ' ' x); i=0
       while [ $i -lt 160 ]; do
@@ -35,28 +31,6 @@ while read -r line; do
     *'"session/prompt"'*) answer "$id" '{"stopReason":"end_turn"}';;
   esac
 done
-"#
-
-/// A numeric head, with a lookup that cannot finish until the client lets it.
-priv const GH: str = r#"#!/bin/sh
-set -eu
-home=${0%/*}
-case "$*" in
-  "pr list --head 42 --state all --limit 1 --json number,title,url,state,isDraft,statusCheckRollup")
-    if test -e "$home/answer"; then touch "$home/offline"; exit 1; fi
-    touch "$home/checking"
-    i=0
-    while ! test -e "$home/answer" && test "$i" -lt 200; do sleep 0.02; i=$((i+1)); done
-    echo '[{"number":7,"title":"Numeric","url":"https://example.test/pull/7","state":"OPEN","isDraft":false,"statusCheckRollup":[]}]';;
-  "pr create --head 42 --base main "*)
-    touch "$home/creating"
-    i=0
-    while ! test -e "$home/publish" && test "$i" -lt 300; do sleep 0.02; i=$((i+1)); done
-    echo https://example.test/pull/8
-    echo "Created pull request";;
-  "pr view 42"*) echo '{"number":42,"title":"Wrong","url":"https://example.test/pull/42","state":"OPEN"}';;
-  *) echo '[]';;
-esac
 "#
 
 /// Runs `script` in a shell, and returns what it printed, or its complaint.
@@ -90,7 +64,7 @@ fn arrive() needs { viz.client.Daemon, std.sys.Clock } {
 
 /// Starts a thread in `dir`, and sends it `prompt`.
 fn starts(dir: str, prompt: str) -> viz.types.ThreadId needs { viz.client.Daemon } fails { viz.client.Error } {
-    let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: dir.clone(), title: "t" } })? else {
+    let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { at: .Directory { path: dir.clone() }, title: "t" } })? else {
         fail viz.client.Error.Confused { why: "no thread" }
     }
     let _ = viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: prompt.clone() } })?
@@ -158,29 +132,6 @@ priv fn works(dir: str) -> Vec<str>
     out.append_move(move odd)
     let jammed = crowds(dir)?
     out.append_move(move jammed)
-    let wrong = acts(dir)?
-    out.append_move(move wrong)
-    let first = begins(dir)?
-    out.append_move(move first)
-    let made = shell_out(r#"
-        set -e
-        git init -qb main "$1/recover"; cd "$1/recover"
-        git config user.name t; git config user.email t@example.com; git config commit.gpgsign false; git config core.hooksPath /dev/null
-        echo original >file; mkdir sub; echo keep >sub/note; git add .; git commit -qm Original
-        git worktree add -qb unfinished "$1/recover-land"; git worktree add -qb gone "$1/recover-clear"
-        cd "$1/recover-land"; echo changed >file; git commit -qam Change
-    "#, [dir.clone()])
-    if !made.is_empty() { out.push(made) }
-    for path in ["recover-land", "recover-clear", "recover-clear/sub"] {
-        let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "$dir/$path", title: path.clone() } })? else { out.push("no $path"); continue }
-        if path != "recover-clear/sub" {
-            let _ = shell_out(r#"echo "$2" >"$1.seen""#, ["$dir/$path", seen_in(thread)?.seen.word()])
-        }
-    }
-    let numbers = numeric(dir, false)?
-    out.append_move(move numbers)
-    let landed = lands(dir)?
-    out.append_move(move landed)
     let noisy = starts(dir, "noisy")?
     out.push(went(noisy, "failed")?)
     if viz.client.Daemon.ask(.To { thread: noisy, ask: .Show {} })? is .Shown { turns, .. } {
@@ -215,22 +166,11 @@ priv fn works(dir: str) -> Vec<str>
     out.push("another daemon: ${claimed(dir)}")
     out.push("another protocol: ${status_of(dir, "1", r#"{"do":"threads"}"#)?}")
     out.push("nonsense: ${status_of(dir, viz.protocol.dialect(), r#"{"do":"dance"}"#)?}")
-    // Git would take such a tree for an option, so nobody gets to name one.
-    let tree = viz.git.Tree.new("c0ffee0000000000000000000000000000000000")
-    let push = std.json.encode(viz.protocol.Request.To { thread: viz.types.ThreadId.new(1), ask: .Push { seen: viz.git.Seen { branch: .None, head: .None, tree: tree.clone() } } })
-    out.push("trees: ${status_of(dir, viz.protocol.dialect(), push)?} ${status_of(dir, viz.protocol.dialect(), push.replace("$tree", "--output=x"))?}")
+    // Git would take such a commit for an option, so nobody gets to name one.
+    let commit = "c0ffee0000000000000000000000000000000000"
+    let look = std.json.encode(viz.protocol.Request.To { thread: viz.types.ThreadId.new(1), ask: .Look { view: .Commit { commit: viz.types.CommitId.new(commit) } } })
+    out.push("commits: ${status_of(dir, viz.protocol.dialect(), look)?} ${status_of(dir, viz.protocol.dialect(), look.replace(commit, "--output=x"))?}")
     out.push("a blob too big: ${status_of(dir, viz.protocol.dialect(), std.text.repeat(" ", viz.blobs.MAX_BYTES + 1), "blobs")?}")
-    out
-}
-
-/// The first time it stops the daemon by itself, in the middle of something.
-priv fn leaves(dir: str, again: bool) -> Vec<str>
-    needs { http.Tls, viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Unix, std.tasks.Tasks } fails { viz.client.Error }
-{
-    if again { return returns(dir)? }
-    let out = works(dir)?
-    let odd = cut_short(dir)?
-    out.append_move(move odd)
     out
 }
 
@@ -264,25 +204,12 @@ priv fn attaches(dir: str, thread: viz.types.ThreadId) -> str
 }
 
 /// What it sees when the daemon was stopped meanwhile, and started again.
-priv fn returns(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { viz.client.Error } {
+priv fn returns(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock } fails { viz.client.Error } {
     arrive()
     let cut_off = viz.types.ThreadId.new(2)
     let out: Vec<str> = [went(cut_off, "interrupted")?]
     let _ = viz.client.Daemon.ask(.To { thread: cut_off, ask: .Send { prompt: "hello again" } })?
     out.push(went(cut_off, "interrupted completed")?)
-    let base = shell_out(r#"cd "$1/recover"; git status --porcelain; cat file mine; git branch --list gone"#, [dir.clone()])
-    if base != "?? mine\noriginal\nkeep\n" { out.push("unfinished landing or branch removal: $base") }
-    if viz.client.Daemon.ask(.Threads)? is .Threads { threads, .. } {
-        let moved = [t.id for t in threads if t.title.starts_with("recover-clear") && t.cwd == "$dir/recover"]
-        if moved.len() != 2 { out.push("moved $moved") }
-    }
-    if left_of(dir, "arriving") != "" { out.push("half an arrival: ${left_of(dir, "arriving")}") }
-    let numbers = numeric(dir, true)?
-    out.append_move(move numbers)
-    let published = publishing(dir)?
-    out.append_move(move published)
-    let wrong = recovers(dir)?
-    out.append_move(move wrong)
     out
 }
 
@@ -296,7 +223,7 @@ priv fn agents_left(dir: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails
 }
 
 test "the real daemon runs harnesses until a signal stops it, and carries on when it is back" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, http.TlsNone, systemd.Notify.None } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, http.TlsNone, tls.Disabled, systemd.Notify.None } {
         // A signal ends the process if any thread was started before it was watched for, and here the client's is.
         let watched = std.sys.Signals.open([.Term])?
         defer { let _ = try std.sys.Signals.close(move watched) }
@@ -304,15 +231,11 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
         let place = std.r#test.TempDir.with_prefix("viz-serve")?
         defer std.r#test.TempDir.close_quiet(move place)
         let dir = std.r#test.TempDir.path(place).clone()
-        std.sys.write_text("$dir/gh", GH)?
-        assert shell_out(r#"chmod +x "$1/gh""#, [dir.clone()]).is_empty()
-        let path = environment.get("PATH") ?? ""
-        environment = std.sys.EnvMap.set(move environment, "PATH", "$dir:$path")?
         std.sys.write_text("$dir/agent", AGENT)?
         std.sys.write_text("$dir/config.toml", "detect_harnesses = false\ndefault_harness = \"sh\"\nworktree_setup = [\"sh\", \"$dir/setup\"]\nworktree_setup_timeout = \"5s\"\n[harnesses.sh]\ncommand = [\"/bin/sh\", \"$dir/agent\"]\n")?
         std.sys.write_text("$dir/setup", SETUP)?
         let config = viz.config.load("$dir/config.toml", "/")?
-        let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone() }
+        let places = Places { me: viz.types.MachineName.new("here"), socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone() }
         provide { std.sys.Env.Fixed(move environment), log.File(viz.journal.file(dir)), sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {
             viz.store.migrate()?
             sql.Db.exec_script("CREATE TRIGGER IF NOT EXISTS no_room BEFORE INSERT ON threads WHEN NEW.title = 'No room' BEGIN SELECT RAISE(ABORT, 'no room'); END;")?
@@ -323,8 +246,8 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
                 let ended: Option<()> = .None
                 scope {
                     let client: std.tasks.Task<std.Result<Vec<str>, viz.client.Error>, std.tasks.NoError> = fork {
-                        let out = provide { viz.client.Daemon.Socket(places.socket) } { try { leaves(dir, again)? } }
-                        if again || out is .Err(_) { let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15) }
+                        let out = provide { viz.client.Daemon.Socket(places.socket) } { try { if again { returns(dir)? } else { works(dir)? } } }
+                        let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)
                         out
                     }
                     ended = try serve(places, config)
@@ -332,7 +255,7 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
                 }
                 let want: Vec<str> = if again { ["interrupted", "interrupted completed"] } else { ["completed", "attached: completed completed, but that is over 20 MiB, the most viz attaches", std.text.join(["running" for _ in 0..12], " "),
                     "failed", "the harness exited before finishing: missing API key", "completed failed", "the harness exited before finishing", "the harness exited before finishing: late-stderr-line",
-                    "wait: 160 tools", "show: 160 tools", "another daemon: taken", "another protocol: 426", "nonsense: 422", "trees: 200 422", "a blob too big: 413"] }
+                    "wait: 160 tools", "show: 160 tools", "another daemon: taken", "another protocol: 426", "nonsense: 422", "commits: 200 422", "a blob too big: 413"] }
                 if seen is .Err(e) { std.sys.Stdio.eprintln("client: $e, server: $ended") }
                 let found = seen?
                 for one in found { if !want.contains(one) { std.sys.Stdio.eprintln(one) } }
@@ -343,7 +266,6 @@ test "the real daemon runs harnesses until a signal stops it, and carries on whe
                 assert [part.clone() for part in parts if !told.contains(part)] == []
                 let all_logs = std.text.join(viz.journal.read(dir, .None, 500)?, "\n")
                 assert !all_logs.contains("missing API key") && !all_logs.contains("late-stderr-line") && !all_logs.contains("turn-1-stale-warning")
-                if !again { lose_power(dir)? }
                 assert ended is .Some && agents_left(dir)? == 0 && open_files()? == before
             }
         }

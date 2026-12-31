@@ -1,100 +1,5 @@
-/// Worktree setup, interrupted Git operations and recovery in the same daemon as serve_tests.blood.
+/// Worktree setup and recovery in the same daemon as serve_tests.blood.
 namespace viz.daemon
-
-/// Stops the daemon while a hook runs. Until then nobody else can use the folder. Returns what is odd about that.
-fn cut_short(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { viz.client.Error } {
-    let out: Vec<str> = []
-    let thread = worker("$dir/acting")?
-    let _ = shell_out(r#"ln -s acting "$1/aside""#, [dir.clone()])
-    let .Created { thread: beside } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "$dir/aside", title: "t" } })? else { return ["no thread"] }
-    let _ = shell_out(r#"cd "$1/acting"; printf '#!/bin/sh\ntouch "$PWD/../hooked"\nsleep 60\n' >.git/hooks/pre-commit; chmod +x .git/hooks/pre-commit"#, [dir.clone()])
-    let seen = seen_in(thread)?.seen
-    scope {
-        let commit = fork { try viz.client.Daemon.ask(.To { thread, ask: .Commit { seen: seen.clone(), paths: ["a"], message: "Never" } }) }
-        for _ in 0..500 {
-            if (try std.sys.Fs.exists("$dir/hooked")) == .Ok(true) { break }
-            std.sys.Clock.sleep(std.time.millis(10))
-        }
-        // Deleting a thread would take along what is written down about the commit.
-        for ask in [viz.protocol.Ask.Send { prompt: "hello" }, .Undo {}, .Redo, .Push { seen: seen.clone() }, .Delete] {
-            for one in [thread, beside] {
-                let reply = try viz.client.Daemon.ask(.To { thread: one, ask: ask.clone() })
-                if !(reply is .Ok(.Refused { why })) || !why.contains("committing in that folder") { out.push("meanwhile: $reply") }
-            }
-        }
-        let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)
-        let _ = std.tasks.Task.join(move commit)
-    }
-    out
-}
-
-/// Leaves behind what a `git commit`, a `git merge` and viz would if the computer lost power in the middle. In another folder viz was
-/// pushing while someone else's `git` had the index.
-fn lose_power(dir: str) needs { sql.Db, std.sys.Process } fails { sql.Error } {
-    // A thread from another machine was being laid out.
-    let _ = shell_out(r#"cd "$1/work"; git worktree add -q -b arriving "$1/worktrees/half/arriving-1" main"#, [dir.clone()])
-    let half = viz.git.Worktree { root: "$dir/work", path: "$dir/worktrees/half/arriving-1", new_branch: .Some(viz.types.BranchName.new("arriving")) }
-    viz.store.expect_arrival(viz.types.StartKey.new("half"), half)?
-    for known in viz.store.threads()? {
-        let thread = known.id
-        if known.cwd == "$dir/recover-land" {
-            let word = shell_out(r#"
-                set -e; cd "$1/recover-land"
-                mkdir -p "$(git rev-parse --git-path viz)"
-                git rev-parse HEAD >"$(git rev-parse --git-path viz)/$2.index.landing"
-                cat "$1/recover-land.seen"
-                cd "$1/recover"; git checkout -q unfinished -- file; echo keep >mine
-            "#, [dir.clone(), "$thread"])
-            viz.store.begin_deed(thread, viz.git.Seen.parse(std.text.trim(word)) ?? fail sql.Error.Decode, .Land {})?
-        }
-        if known.cwd == "$dir/recover-clear" {
-            let word = shell_out(r#"cat "$1/recover-clear.seen""#, [dir.clone()])
-            let seen = viz.git.Seen.parse(std.text.trim(word)) ?? fail sql.Error.Decode
-            viz.store.begin_deed(thread, seen, .Clear { root: known.cwd.clone(), repo: "$dir/recover", branch: seen.branch.clone(), force: false })?
-            let _ = shell_out(r#"git -C "$1/recover" worktree remove "$1/recover-clear""#, [dir.clone()])
-        }
-        if known.cwd == "$dir/acting" {
-            let _ = within(dir, r#"
-                echo fresh >fresh; git add -N fresh
-                sh -c 'echo $$' >".git/viz/$2.index.pid"; pid=$(cat ".git/viz/$2.index.pid"); touch .git/index.lock ".git/next-index-$pid.lock"; echo "pid $pid" >.git/index~pid.lock
-            "#, "$thread")
-            viz.store.begin_deed(thread, viz.git.Seen.parse("main:-:0000000000000000000000000000000000000000") ?? return, .Commit { paths: ["a", "fresh"], message: "Never" })?
-        }
-        if known.cwd == "$dir/halfway" {
-            let _ = within(dir, "cd ../halfway; git checkout -q origin/main -- again; echo mine >mine; cp b was; echo only >b; git add b; mv was b")
-            let seen = std.text.trim(within(dir, "cat ../halfway.seen"))
-            viz.store.begin_deed(thread, viz.git.Seen.parse(seen) ?? return, .Pull)?
-        }
-        if known.cwd == "$dir/topic" {
-            let _ = within(dir, r#"cd ../topic; sh -c 'echo $$' >".git/viz/$2.index.pid"; touch .git/index.lock; echo "pid 1" >.git/index~pid.lock"#, "$thread")
-            viz.store.begin_deed(thread, viz.git.Seen.parse("topic:-:0000000000000000000000000000000000000000") ?? return, .Push)?
-        }
-    }
-}
-
-/// The folder can be used again after `cut_short` and `lose_power`, with every edit in it.
-fn recovers(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process } fails { viz.client.Error } {
-    let out: Vec<str> = []
-    if within(dir, "git status --porcelain") != " M a\n?? fresh\n" || within(dir, "git log -1 --format=%s") != "again\n" { out.push("after the restart: ${within(dir, "git status --porcelain")}") }
-    if within(dir, "ls .git/*.lock .git/viz/*.pid 2>/dev/null") != "" { out.push("still locked") }
-    let others = within(dir, "cd ../topic; ls .git/*.lock .git/viz/*.pid 2>/dev/null")
-    if others != ".git/index.lock\n.git/index~pid.lock\n" { out.push("the locks of others: $others") }
-    // The pull never happened, and what was written since is still there.
-    let halfway = within(dir, "cd ../halfway; git status --porcelain; git log -1 --format=%s")
-    if halfway != "MM b\n?? mine\ntheirs\n" || within(dir, "cd ../halfway; git show :b") != "only\n" { out.push("after half a pull: $halfway") }
-    let _ = within(dir, "cd ../halfway; rm mine; git reset -q")
-    let other = worker("$dir/halfway")?
-    let pulled = viz.client.Daemon.ask(.To { thread: other, ask: .Pull { seen: seen_in(other)?.seen } })?
-    if pulled != .Done || within(dir, "cat ../halfway/again") != "theirs\n" { out.push("$pulled") }
-
-    let _ = within(dir, "rm .git/hooks/pre-commit")
-    let thread = worker("$dir/acting")?
-    let done = viz.client.Daemon.ask(.To { thread, ask: .Commit { seen: seen_in(thread)?.seen, paths: ["a", "fresh"], message: "At last" } })?
-    if !(done is .Committed { .. }) { out.push("$done") }
-    let pushed = viz.client.Daemon.ask(.To { thread, ask: .Push { seen: seen_in(thread)?.seen } })?
-    if pushed != .Done || within(dir, "git -C ../remote.git log -1 --format=%s main") != "At last\n" { out.push("$pushed") }
-    out
-}
 
 /// Starts worktrees in the dirty repository. Setup must see the copied files before the first prompt.
 fn copied_work(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process } fails { viz.client.Error } {
@@ -102,11 +7,11 @@ fn copied_work(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Process 
     let original = shell_out(ORACLE, [dir.clone(), "uncommitted"])
     // main and the checkout both changed long. Refusing must leave the name free.
     let conflict = viz.git.NewWorktree { base: .Some(viz.types.BranchName.new("main")), copy_uncommitted: true }
-    let wish = viz.protocol.Wish { from: "$dir/work", title: "Try again", worktree: .Some(conflict) }
+    let wish = viz.protocol.Wish { at: .Directory { path: "$dir/work" }, title: "Try again", worktree: .Some(conflict) }
     let refused = viz.client.Daemon.ask(.Create { wish })?
     if !(refused is .Refused { why } && why.contains("long")) { out.push("conflict: $refused") }
     let release = viz.git.NewWorktree { base: .Some(viz.types.BranchName.new("release")), copy_uncommitted: true }
-    let copy = viz.protocol.Wish { from: "$dir/work", title: "Try again", worktree: .Some(release) }
+    let copy = viz.protocol.Wish { at: .Directory { path: "$dir/work" }, title: "Try again", worktree: .Some(release) }
     let answer = viz.client.Daemon.ask(.Create { wish: copy })?
     let .Created { thread: copied } = answer else { return ["copy failed: $answer"] }
     let .Shown { thread: linked, .. } = viz.client.Daemon.ask(.To { thread: copied, ask: .Show {} })? else { return ["no copied thread"] }
@@ -135,7 +40,7 @@ echo copied
 
 /// Asks for a thread in a new worktree of its own, on a branch named after `title`.
 priv fn branches_off(dir: str, title: str, picks: Vec<viz.settings.Pick> = []) -> std.Result<viz.protocol.Reply, viz.client.Error> needs { viz.client.Daemon } {
-    try viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "$dir/work", title: title.clone(), worktree: .Some(viz.git.NewWorktree {}), picks: picks.clone() } })
+    try viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { at: .Directory { path: "$dir/work" }, title: title.clone(), worktree: .Some(viz.git.NewWorktree {}), picks: picks.clone() } })
 }
 
 /// Bundles a branch as another machine's viz would, with one commit, and nothing staged or edited above it.
@@ -148,7 +53,7 @@ git bundle create -q "$1/packed" refs/packed ^main; git update-ref -d refs/packe
 base64 -w0 "$1/packed"
 "#
 
-/// Threads from another machine are laid out while everybody else goes on, and arrive once. Of those that can't stay nothing is left.
+/// Threads from another machine are laid out while everybody else goes on. Of those that can't stay nothing is left.
 fn receives(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { viz.client.Error } {
     let out: Vec<str> = []
     let data = shell_out(PACKED, [dir.clone()])
@@ -156,31 +61,27 @@ fn receives(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.
     for (branch, title) in [("broken", "Broken"), ("crowded", "No room"), ("crawls", "Crawls")] {
         let bundle = std.json.decode<viz.git.Bundle>("{\"branch\":\"$branch\",\"base\":\"main\",\"data\":\"$data\"}") catch { e => return ["$e: $data"] }
         parcels.insert(branch.clone(), viz.protocol.Parcel {
-            key: viz.types.StartKey.new("parcel-$branch"), site: .Directory { path: "$dir/work" }, title: title.clone(), title_locked: true, harness: viz.types.HarnessName.new("sh"),
+            site: .Directory { path: "$dir/work" }, title: title.clone(), title_locked: true, harness: viz.types.HarnessName.new("sh"),
             picks: [], turns: [], reminders: [], bundle: .Some(bundle),
         })
     }
-    let broken = viz.client.Daemon.ask(.ReceiveMove { parcel: parcels.get("broken") ?? return ["no parcel"] })?
+    let broken = viz.client.Daemon.ask(.Adopt { parcel: parcels.get("broken") ?? return ["no parcel"] })?
     if !(broken is .Refused { why }) || !why.contains("setup error") || left_of(dir, "broken") != "" { out.push("a broken arrival: $broken ${left_of(dir, "broken")}") }
-    let crowded = try viz.client.Daemon.ask(.ReceiveMove { parcel: parcels.get("crowded") ?? return ["no parcel"] })
+    let crowded = try viz.client.Daemon.ask(.Adopt { parcel: parcels.get("crowded") ?? return ["no parcel"] })
     if crowded is .Ok(_) || left_of(dir, "crowded") != "" { out.push("an arrival without its thread: $crowded ${left_of(dir, "crowded")}") }
     let crawls = parcels.get("crawls") ?? return ["no parcel"]
     scope {
-        let first = fork { try viz.client.Daemon.ask(.ReceiveMove { parcel: crawls.clone() }) }
+        let first = fork { try viz.client.Daemon.ask(.Adopt { parcel: crawls.clone() }) }
         for _ in 0..500 {
             if (try std.sys.Fs.exists("$dir/crawling")) == .Ok(true) { break }
             std.sys.Clock.sleep(std.time.millis(10))
         }
-        let listed = try viz.client.Daemon.ask(.Threads)
+        let listed = try viz.client.Daemon.ask(.Threads {})
         if !(listed is .Ok(.Threads { threads, .. })) || threads.any({ one => one.title == "Crawls" }) { out.push("during an arrival: $listed") }
-        let again = try viz.client.Daemon.ask(.ReceiveMove { parcel: crawls.clone() })
-        if again != .Err(.Lost) { out.push("the same parcel meanwhile: $again") }
         let _ = shell_out(r#"touch "$1/walk""#, [dir.clone()])
         let came = std.tasks.Task.join_ok(move first)
-        let after = try viz.client.Daemon.ask(.ReceiveMove { parcel: crawls.clone() })
-        if !(came is .Ok(.Created { .. })) || after != came { out.push("a slow arrival: $came, then $after") }
+        if !(came is .Ok(.Created { .. })) { out.push("a slow arrival: $came") }
     }
-    if left_of(dir, "crawls") == "" || left_of(dir, "crawls-moved") != "" { out.push("it arrived twice: ${left_of(dir, "crawls-moved")}") }
     let log = shell_out(r#"cd "$1/work"; git log --format=%s main..crawls"#, [dir.clone()])
     if log != "Travelled\n" { out.push("what arrived: $log") }
     out
@@ -208,7 +109,7 @@ fn sets_up(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.s
             std.sys.Clock.sleep(std.time.millis(10))
         }
         // Both are being set up now. Others look, start threads and even want the same name.
-        let listed = try viz.client.Daemon.ask(.Threads)
+        let listed = try viz.client.Daemon.ask(.Threads {})
         if !(listed is .Ok(.Threads { threads, .. })) || threads.any({ one => one.title == "Slow" }) { out.push("during a setup: $listed") }
         let race = [fork { branches_off(dir, "Slow") } for _ in 0u64..4]
         race.drain_with { move one => let other = std.tasks.Task.join_ok(move one); if !(other is .Ok(.Created { .. })) { out.push("a racer: $other") } }
@@ -225,17 +126,6 @@ fn sets_up(dir: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, std.s
     if names != "slow\nslow-2\nslow-3\nslow-4\nslow-5\n" { out.push("racing for a name: $names") }
 
     if left_of(dir, "slow-2") == "" { out.push("left_of sees nothing") }
-
-    // An order that comes again while it is carried out starts nothing else. Whoever sent it asks once more.
-    let order = viz.protocol.Order {
-        key: viz.types.StartKey.new("again"), site: .Directory { path: "$dir/work" }, worktree: .Some(viz.git.NewWorktree {}), harness: .Some(viz.types.HarnessName.new("sh")), title: "Twice", picks: [],
-    }
-    let first = scope {
-        let several = [fork { try viz.client.Daemon.ask(.Host { order: order.clone() }) } for _ in 0u64..3]
-        several.drain_with { move one => let came = std.tasks.Task.join_ok(move one); if !(came is .Ok(.Created { .. }) | .Err(.Lost)) { out.push("ordered: $came") } }
-        viz.client.Daemon.ask(.Host { order: order.clone() })?
-    }
-    if !(first is .Created { .. }) || left_of(dir, "twice") == "" || left_of(dir, "twice-2") != "" { out.push("ordered thrice: $first") }
 
     // A session that was opened to see what can be picked can't move to the worktree, so it ends.
     let tuned = branches_off(dir, "Tuned", [viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "large" }])?

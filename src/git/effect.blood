@@ -20,14 +20,14 @@ pub service Git {
     /// The branch checked out there, with what nobody pushed and what isn't committed. This reads every file that changed, so it may
     /// take long.
     fn bundle(watch: Watch) -> Bundle fails { Error }
-    /// Where a bundle is to be laid out in the repository around `dir`: in a new worktree, on a branch that is neither there yet nor
-    /// `awaited`. Nothing is made.
-    fn place(dir: str, bundle: Bundle, awaited: Vec<viz.types.BranchName>) -> Worktree fails { Error }
+    /// Where a bundle is to be laid out in the repository around `dir`: in a new worktree, on a branch that isn't there yet. Nothing is
+    /// made.
+    fn place(dir: str, bundle: Bundle) -> Worktree fails { Error }
     /// Lays a bundle out there. This may ask the remote and runs the owner's setup command, so it takes long. If it fails nothing is
     /// left of it.
     fn unbundle(bundle: Bundle, at: Worktree) fails { Error }
-    /// The branch checked out around `dir`. `None` outside Git, and when a commit is checked out by itself.
-    fn branch(dir: str) -> Option<viz.types.BranchName> fails { Error }
+    /// Lets the worktrees of the repository at `root` find it again after it was moved.
+    fn repair(root: str) fails { Error }
     /// Starts following the files around `dir` for a thread. `None` where there is nothing to follow.
     fn follow(dir: str, thread: viz.types.ThreadId) -> Option<Watch> fails { Error }
     /// How the checkout stands. This and `files` can be asked while a turn is followed.
@@ -36,34 +36,21 @@ pub service Git {
     /// How the files are now, for whoever follows them from one moment to the next.
     fn snapshot(watch: Watch) -> Tree fails { Error }
     fn compare(watch: Watch, from: Tree, to: Tree) -> viz.change.Change fails { Error }
-    /// Keeps a snapshot as the start or end of a stretch, replacing the one there.
-    fn keep(watch: Watch, stretch: Stretch, edge: Edge, tree: Tree) fails { Error }
-    fn kept(watch: Watch, stretch: Stretch, edge: Edge) -> Option<Tree> fails { Error }
-    /// How the files of `now` would be with `past` put back. Writes none of them. No path is in `past` twice.
-    fn plan(watch: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error }
-    /// Makes the files as in `goal`. Changes nothing if they aren't as in `now` any more.
-    fn go(watch: Watch, now: Tree, goal: Tree) fails { Error }
-    /// Commits `paths` whole, with everything the owner staged left as it is, and runs their hooks. What a hook said comes with the error.
-    /// This, `push` and `pull` do nothing unless the checkout is still as in `seen`.
-    fn commit(watch: Watch, seen: Seen, paths: Vec<str>, message: str) -> viz.types.CommitId fails { Error }
-    /// Pushes the branch, and never by force.
-    fn push(watch: Watch, seen: Seen) fails { Error }
-    /// Moves on to what is on the remote, if nothing here is in the way.
-    fn pull(watch: Watch, seen: Seen) fails { Error }
-    /// Merges the branch into its base (squashing by default, or keeping commits). Never touches a file on conflict.
-    fn land(watch: Watch, seen: Seen, mode: LandMode, message: Option<str>) -> LandOutcome fails { Error }
-    /// Removes a linked worktree, and deletes the branch if merged (or forced). Never deletes the main repository.
-    fn clear(watch: Watch, seen: Seen, force: bool) -> Cleared fails { Error }
-    /// Asks the remote what is new. Nothing happens without one.
-    fn fetch(watch: Watch) fails { Error }
-    /// Tidies up after a `deed` that was cut short: it was either done, or leaves nothing behind.
-    fn mend(watch: Watch, seen: Seen, deed: Deed) -> Option<Cleared> fails { Error }
+    /// Keeps a snapshot as the start or end of a turn, replacing the one there.
+    fn keep(watch: Watch, turn: viz.types.TurnId, edge: Edge, tree: Tree) fails { Error }
+    fn kept(watch: Watch, turn: viz.types.TurnId, edge: Edge) -> Option<Tree> fails { Error }
+    /// Removes a linked worktree, with its branch if that is merged. Refuses to lose files unless `force`d.
+    fn clear(watch: Watch, force: bool) -> Cleared fails { Error }
     /// Lets go of every snapshot of a thread. False when Git couldn't.
     fn forget(dir: str, thread: viz.types.ThreadId) -> bool
 }
 
 /// The `git` program. New worktrees go under `dir`.
 pub layer Git.Program(dir: str, setup: Option<Setup>): Git needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // Git publishes .git/worktrees/<name> before writing commondir. Even listing branches
+    // reads that file. Keep registration and removal apart from each other and their readers.
+    let trees: std.sync.Mutex<()> = tree_lock()
+    defer close_lock(move trees)
     fn init(folder: str) fails { Error } {
         let _ = run_git(folder, ["init", "--quiet"]) catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
@@ -77,28 +64,36 @@ pub layer Git.Program(dir: str, setup: Option<Setup>): Git needs { std.sys.Clock
         try { files_under(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn branches(from: str) -> Vec<viz.types.BranchName> fails { Error } {
-        try { [b.name.clone() for b in branches(from)?] } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+        try { trees.with { mut _ => [b.name.clone() for b in branches(from)?] } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn add_worktree(from: str, new: NewWorktree, title: str) -> Worktree fails { Error } {
-        try { add_worktree(dir, from, new, title, setup)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+        try {
+            let made = trees.with { mut _ => add_worktree(dir, from, new, title)? }
+            configure(trees, made, setup)?
+            made
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn drop_worktree(made: Worktree) fails { Error } {
-        try { drop_worktree(made)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+        try { trees.with { mut _ => drop_worktree(made)? } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn bundle(w: Watch) -> Bundle fails { Error } {
         try { w.pack()? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
-    fn place(from: str, bundle: Bundle, awaited: Vec<viz.types.BranchName>) -> Worktree fails { Error } {
+    fn place(from: str, bundle: Bundle) -> Worktree fails { Error } {
         try {
             let root = main_root(from)? ?? fail Error.OutsideRepository
-            bundle.place(dir, root, branches(root)?, awaited)?
+            trees.with { mut _ => bundle.place(dir, root, branches(root)?)? }
         } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn unbundle(bundle: Bundle, at: Worktree) fails { Error } {
-        try { bundle.unpack(at, setup)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+        try {
+            let work = bundle.take_in(at.root)?
+            trees.with { mut _ => bundle.unpack(at, work)? }
+            configure(trees, at, setup)?
+        } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
-    fn branch(from: str) -> Option<viz.types.BranchName> fails { Error } {
-        try { branch_of(from)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    fn repair(root: str) fails { Error } {
+        try { trees.with { mut _ => repair(root)? } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn follow(from: str, thread: viz.types.ThreadId) -> Option<Watch> fails { Error } {
         try { watch(from, thread)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
@@ -115,42 +110,31 @@ pub layer Git.Program(dir: str, setup: Option<Setup>): Git needs { std.sys.Clock
     fn compare(w: Watch, from: Tree, to: Tree) -> viz.change.Change fails { Error } {
         try { w.disk.compare(from, to)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
-    fn keep(w: Watch, stretch: Stretch, edge: Edge, tree: Tree) fails { Error } {
-        try { w.keep(stretch, edge, tree)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    fn keep(w: Watch, turn: viz.types.TurnId, edge: Edge, tree: Tree) fails { Error } {
+        try { w.keep(turn, edge, tree)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
-    fn kept(w: Watch, stretch: Stretch, edge: Edge) -> Option<Tree> fails { Error } {
-        try { w.kept(stretch, edge)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    fn kept(w: Watch, turn: viz.types.TurnId, edge: Edge) -> Option<Tree> fails { Error } {
+        try { w.kept(turn, edge)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
-    fn plan(w: Watch, now: Tree, past: Vec<Past>) -> Tree fails { Error } {
-        try { w.disk.plan(now, past)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
-    }
-    fn go(w: Watch, now: Tree, goal: Tree) fails { Error } {
-        try { w.disk.go(now, goal)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
-    }
-    fn commit(w: Watch, seen: Seen, paths: Vec<str>, message: str) -> viz.types.CommitId fails { Error } {
-        try { w.commit(seen, paths, message)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
-    }
-    fn push(w: Watch, seen: Seen) fails { Error } {
-        try { w.push(seen)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
-    }
-    fn pull(w: Watch, seen: Seen) fails { Error } {
-        try { w.pull(seen)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
-    }
-    fn land(w: Watch, seen: Seen, mode: LandMode, message: Option<str>) -> LandOutcome fails { Error } {
-        try { w.land(seen, mode, message)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
-    }
-    fn clear(w: Watch, seen: Seen, force: bool) -> Cleared fails { Error } {
-        try { w.clear(seen, force)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
-    }
-    fn fetch(w: Watch) fails { Error } {
-        try { w.fetch()? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
-    }
-    fn mend(w: Watch, seen: Seen, deed: Deed) -> Option<Cleared> fails { Error } {
-        try { w.mend(seen, deed)? } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
+    fn clear(w: Watch, force: bool) -> Cleared fails { Error } {
+        try { trees.with { mut _ => w.clear(force)? } } catch { std.sys.IoError { kind, path } => fail unreadable(kind, path), _ => ? }
     }
     fn forget(from: str, thread: viz.types.ThreadId) -> bool {
         let done: Option<()> = try { if watch(from, thread)? is .Some(w) { w.forget()? } }
         done is .Some
+    }
+}
+
+priv fn tree_lock() -> std.sync.Mutex<()> { std.sync.Mutex.new(()) }
+
+priv fn close_lock(move trees: std.sync.Mutex<()>) { let _ = std.sync.Mutex.into_inner(move trees) }
+
+/// Setup can wait for other worktrees. Only take the lock again to undo a failed setup.
+priv fn configure(trees: std.sync.Mutex<()>, made: Worktree, setup: Option<Setup>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error }
+{
+    if setup is .Some(wanted) {
+        set_up(made.path, wanted) catch { e => trees.with { mut _ => abandon(made, e)? } }
     }
 }
 
@@ -170,7 +154,7 @@ pub fn Trail.begin(dir: str, thread: viz.types.ThreadId, turn: viz.types.TurnId)
 priv fn Followed.start(dir: str, thread: viz.types.ThreadId, turn: viz.types.TurnId) -> Option<Followed> needs { Git } fails { Error } {
     let .Some(watch) = Git.follow(dir, thread)? else { return .None }
     let last = Git.snapshot(watch)?
-    Git.keep(watch, .Turn(turn), .Start, last)?
+    Git.keep(watch, turn, .Start, last)?
     .Some(Followed { watch, last })
 }
 
@@ -183,7 +167,7 @@ priv fn Trail.advance(mut t: Trail) -> Option<viz.change.Change> needs { Git } f
     let .Some(Followed { watch, last }) = t.at.clone() else { return .None }
     let now = Git.snapshot(watch)?
     if now == last { return .None }
-    Git.keep(watch, .Turn(t.turn), .End, now)?
+    Git.keep(watch, t.turn, .End, now)?
     let change = Git.compare(watch, last, now)?
     t.at = .Some(Followed { watch, last: now })
     .Some(change)

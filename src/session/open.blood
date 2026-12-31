@@ -1,0 +1,70 @@
+namespace viz.session
+
+struct Draft { thread: Option<viz.types.ThreadId>, said: viz.prompt.Written }
+
+/// Opens `id`, which makes it the most recent.
+pub fn Model.created(mut s: Model, id: viz.types.ThreadId) {
+    s.active = .Some(id)
+    s.recent.retain { one => one != id }
+    s.recent.push(id)
+}
+
+/// The thread that was open before this one.
+pub fn Model.previous(s: Model) -> Option<viz.types.ThreadId> {
+    let last: Option<viz.types.ThreadId> = .None
+    for id in s.recent { if s.active != .Some(id) { last = .Some(id) } }
+    last
+}
+
+/// Puts `said` in front of what is being written for `thread`, which isn't the open one.
+pub fn Model.keep_draft(mut s: Model, thread: Option<viz.types.ThreadId>, said: viz.prompt.Written) {
+    let kept = s.drafts.find_index({ draft => draft.thread == thread })
+    let later = if kept is .Some(i) && (try s.drafts.swap_remove(i)) is .Ok(draft) { draft.said } else { viz.prompt.Written.plain("") }
+    s.drafts.push(Draft { thread, said: viz.prompt.brought_back(said, later) })
+}
+
+/// Trade the current editor contents for the draft belonging to the new selection.
+pub fn Model.select(mut s: Model, next: Option<viz.types.ThreadId>, said: viz.prompt.Written) -> viz.prompt.Written {
+    if s.active == next { return said.clone() }
+    if !said.text.is_empty() { s.drafts.push(Draft { thread: s.active, said: said.clone() }) }
+    s.turns.clear()
+    s.has_more = false
+    s.loading_older = false
+    s.earlier_turns = 0
+    s.earlier_tools = 0
+    s.stopping = .None
+    s.questions.clear()
+    s.queue.clear()
+    s.commands.clear()
+    s.background = .None
+    s.active = next
+    if next is .Some(id) { s.created(id) }
+    let kept = s.drafts.find_index({ draft => draft.thread == next }) ?? return viz.prompt.Written.plain("")
+    let draft = s.drafts.swap_remove(kept) ?? return viz.prompt.Written.plain("")
+    draft.said
+}
+
+pub fn Model.replace_threads(mut s: Model, threads: [viz.protocol.Thread], projects: [viz.protocol.Project], silent: [viz.types.MachineName]) {
+    s.threads = threads.to_vec()
+    s.projects = projects.to_vec()
+    s.silent = silent.to_vec()
+    s.recent = [id for id in s.recent if s.index(id) is .Some]
+    s.waiting = [t.id for t in s.threads if t.waiting]
+}
+
+/// What stands above a conversation, in any client.
+@derive(Eq, Show)
+pub struct Heading {
+    /// The project it is in, with the machine if that is another one. Empty for a bot, a lead and a thread that isn't there yet.
+    pub project: str = ""
+    pub title: str = "New thread"
+}
+
+pub fn Model.heading(s: Model) -> Heading {
+    let .Some(i) = s.current() else { return Heading {} }
+    let thread = s.threads[i]
+    // A bot has none, and a lead goes by its project's name.
+    let project = if thread.kind is .Thread && s.project_of(thread) is .Some(found) { found.name.clone() } else { "" }
+    let machine = if thread.id.machine is .Some(m) { "$m" } else { "" }
+    Heading { project: std.text.join([part.clone() for part in [machine, project] if !part.is_empty()], " · "), title: thread.title.clone() }
+}

@@ -1,35 +1,40 @@
 namespace viz.protocol
 
 /// A conversation, with where its latest turn stands.
-@derive(Eq, Show, sql.Row, std.Json)
+@derive(Eq, Show, std.Json)
 pub struct Thread {
     pub id: viz.types.ThreadId
+    pub kind: Kind = .Thread
+    /// A bot's name, or a lead's project's.
     pub title: str
-    pub repo: str
+    /// The project that `cwd` is in, on the machine of the thread. `None` outside any.
+    pub project: Option<viz.types.ProjectId> = .None
     pub cwd: str
-    /// Where `repo` was cloned from. Threads with the same one work on the same project, on whichever machine.
-    pub origin: Option<viz.types.Origin> = .None
-    /// The branch that was checked out in `cwd` when viz last looked, which is at least after every turn there.
-    pub branch: Option<viz.types.BranchName> = .None
-    /// The pull request of that branch when viz last looked.
-    pub pr: Option<viz.forge.PullRequest> = .None
     pub harness: viz.types.HarnessName
     /// What its harness is set to for the next turn.
-    pub settings: Tuned
-    pub parent: Option<viz.types.ThreadId>
-    pub bot: Option<viz.types.BotName>
-    /// The machine it belongs to, if not this one. `cwd` and `repo` are over there.
-    pub machine: Option<viz.types.MachineName> = .None
-    /// The order it was started by if that came from another machine, or a key of its own.
-    pub started_as: Option<viz.types.StartKey> = .None
-    pub archived: bool
+    pub settings: Tuned = Tuned { all: [] }
+    /// The thread that asked for it, on any machine.
+    pub parent: Option<viz.types.ThreadId> = .None
+    /// Only a bot or a lead can be.
+    pub paused: bool = false
+    pub archived: bool = false
     pub updated_at: viz.types.Moment
     /// Status of the latest turn; `.None` before the first.
-    pub status: Option<Status>
+    pub status: Option<Status> = .None
+    /// When that turn ended.
+    pub ended_at: Option<viz.types.Moment> = .None
     pub costs: Costs = Costs {}
+    /// Where a bot or a lead can be reached outside viz.
+    pub connections: Vec<Connection> = []
     /// Whether this thread currently has an open question awaiting an answer.
     pub waiting: bool = false
 }
+
+/// Whether it is there for good, and wakes when its threads need it.
+pub fn Thread.stays(t: Thread) -> bool { !(t.kind is .Thread) }
+
+/// Whether its latest turn is over, however that went.
+pub fn Thread.is_done(t: Thread) -> bool { t.status is .Some(status) && status != .Running }
 
 /// The settings a list of threads shows.
 @derive(Eq, Show, std.Json)
@@ -41,6 +46,12 @@ pub struct Tuned { pub all: Vec<viz.settings.Shown> }
 pub struct Costs {
     pub own: Option<acp.Cost> = .None
     pub tree: Vec<acp.Cost> = []
+}
+
+/// Adds to what the whole tree cost.
+pub fn Costs.add(mut c: Costs, cost: acp.Cost) {
+    if cost.amount == 0.0 { return }
+    if c.tree.find_index({ other => other.currency == cost.currency }) is .Some(i) { c.tree[i].amount += cost.amount } else { c.tree.push(cost.clone()) }
 }
 
 /// A turn found by its words.

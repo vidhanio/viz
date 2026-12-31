@@ -50,17 +50,17 @@ test "load_from_config reads [theme] from config.toml and defaults cleanly" {
         let path = "$dir/config.toml"
         let missing = load_from_config(path)?
         assert missing == Palette.standard()
-        std.sys.write_text(path, "usage = false\n")?
+        std.sys.write_text(path, "")?
         let plain = load_from_config(path)?
         assert plain == Palette.standard()
-        std.sys.write_text(path, "usage = false\n[theme]\n$SLOTS")?
+        std.sys.write_text(path, "[theme]\n$SLOTS")?
         let configured = load_from_config(path)?
         assert configured.base(Slot(0)).rgb() == 0x101112
-        std.sys.write_text(path, "usage = false\n[theme]\nbase00 = \"blue\"\n")?
+        std.sys.write_text(path, "[theme]\nbase00 = \"blue\"\n")?
         assert config_refusal(path) == "theme.base00: \"blue\" isn't a colour such as \"#92bafa\""
-        std.sys.write_text(path, "usage = false\n[theme]\n$SLOTS extra = \"#ffffff\"\n")?
+        std.sys.write_text(path, "[theme]\n$SLOTS extra = \"#ffffff\"\n")?
         assert config_refusal(path) == "theme.extra: unknown colour"
-        std.sys.write_text(path, "usage = false\ntheme = 1\n")?
+        std.sys.write_text(path, "theme = 1\n")?
         assert config_refusal(path) == "theme: must be a table of base00..base0F"
     }
 }

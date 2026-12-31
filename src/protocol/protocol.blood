@@ -8,54 +8,40 @@ pub const LONGEST: u64 = 128 * 1024 * 1024
 @std.Json(tag: "do", rename_all: "snake_case")
 pub enum Request {
     Catalogue { on: Option<viz.types.MachineName> = .None }
-    /// Something for one thread. It goes to the machine that the thread runs on.
+    /// Something for one thread, on whichever machine that is.
     To { thread: viz.types.ThreadId, ask: Ask }
-    Threads
+    /// Threads outside the archive, bots, leads and projects. `everywhere` includes what other machines in reach have.
+    Threads { everywhere: bool = true }
     /// Archived threads, latest activity first.
-    Archived
+    Archived { everywhere: bool = true }
+    /// Makes sure that the project around this folder is known and has its lead.
+    Open { dir: str }
+    RenameProject { project: viz.types.ProjectId, on: Option<viz.types.MachineName> = .None, name: str }
+    /// It is in another folder now. Its worktrees are told.
+    MoveProject { project: viz.types.ProjectId, on: Option<viz.types.MachineName> = .None, path: str }
+    /// Forgets a project, its lead and what was said to that. Only one without other threads can go. Nothing in its folder changes.
+    RemoveProject { project: viz.types.ProjectId, on: Option<viz.types.MachineName> = .None }
     Create { wish: Wish }
-    /// Bases for a new worktree in this repository.
-    Branches { from: str, on: Option<viz.types.MachineName> = .None, dir: Option<str> = .None }
-    /// The same question, sent to the machine that has the checkout.
-    BranchesHere { site: Site }
+    /// Bases for a new worktree.
+    Branches { at: Site, on: Option<viz.types.MachineName> = .None }
     /// What threads can run on, here or `on` another machine.
     Harnesses { on: Option<viz.types.MachineName> = .None }
     /// How much of the owner's subscriptions is used, as this machine's daemon last heard.
     Usage
     /// What there is to choose in a new thread on `harness`, here or `on` another machine.
     Settings { on: Option<viz.types.MachineName> = .None, harness: Option<viz.types.HarnessName> = .None }
-    /// What is planned, on every machine.
-    Timers
-    /// What one machine's viz asks of another's for `Timers`.
-    TimersHere
-    /// The repositories threads worked in, here or `on` another machine.
-    Repos { on: Option<viz.types.MachineName> = .None }
+    /// What is planned.
+    Timers { everywhere: bool = true }
     Forget { timer: viz.types.TimerId, on: Option<viz.types.MachineName> = .None }
-    /// Files whose paths fit `query`, best first, where a thread would work that `Create` made with the same words. For one that is there
-    /// already, there is `Ask.Files`.
-    Files { from: str, on: Option<viz.types.MachineName> = .None, dir: Option<str> = .None, query: str }
-    /// The same question, sent to the machine that has the files.
-    FilesHere { site: Site, query: str }
-    /// Finds old turns by their words, on every machine.
-    Search { query: str }
-    /// What one machine's viz asks of another's for `Create`. The answer is the same.
-    Host { order: Order }
-    /// The same for `Ask.Move`. The answer is `Created`, however often it is sent.
-    ReceiveMove { parcel: Parcel }
-    /// What one machine's viz asks of another's for `Search`.
-    SearchHere { query: str }
-    /// Persistent bots stored in daemon state.
-    Bots
-    /// One bot's operational state plus its live `AGENTS.md` from disk.
-    Bot { name: viz.types.BotName }
-    /// Creates a persistent bot, its workspace, thread, schedules, and connector immediately.
-    CreateBot { spec: BotSpec }
-    /// Updates a persistent bot's settings, workspace files, schedules, and connector live.
-    UpdateBot { spec: BotSpec }
-    /// Retry Discord after a portal or credential change.
-    ReconnectBot { name: viz.types.BotName }
-    /// Deletes a bot from state and stops its connector. Optionally deletes its thread too.
-    DeleteBot { name: viz.types.BotName, delete_thread: bool = false }
+    /// Files whose paths fit `query`, best first, where a thread would work that `Create` made there. For one that is there already,
+    /// there is `Ask.Files`.
+    Files { at: Site, on: Option<viz.types.MachineName> = .None, query: str }
+    /// Finds old turns by their words.
+    Search { query: str, everywhere: bool = true }
+    /// Takes in a thread that moves here from another machine. The answer is `Created`.
+    Adopt { parcel: Parcel }
+    /// Makes a bot with a folder of its own. `about` says who it is, and starts its AGENTS.md.
+    CreateBot { name: viz.types.BotName, about: str = "", harness: Option<viz.types.HarnessName> = .None }
 }
 
 /// What can be asked of a thread.
@@ -64,44 +50,27 @@ pub enum Request {
 pub enum Ask {
     /// Its latest turns, or those `before` one.
     Show { before: Option<viz.types.TurnId> = .None }
-    /// Has it carry on `to` another machine, in `dir` over there or in that machine's checkout of the same repository.
+    /// Has it carry on `to` another machine, in `dir` over there or in that machine's clone of its project. Once it is there, the one here
+    /// is archived.
     Move { to: viz.types.MachineName, dir: Option<str> = .None }
-    /// While a turn runs, this waits until no tool does, along with whatever waits already. With `hurry`, it cuts the turn off.
-    /// What `anchors` attach has to be there already: a client uploads it first.
-    Send { prompt: str, hurry: bool = false, anchors: Vec<Anchor> = [] }
-    /// Cuts the running turn off for what is waiting.
-    Hurry
-    /// Takes back what is waiting.
-    Unsend
-    /// Stops the running turn, and takes back what is waiting.
+    /// Starts a turn. One that is running hears this on its way, unless its harness can't: then this runs after it, as it does with `queue`.
+    /// What `anchors` attach has to be there already: a client uploads it first. `from` is the thread whose agent wrote it, if it wasn't the owner.
+    Send { prompt: str, queue: bool = false, anchors: Vec<viz.prompt.Anchor> = [], from: Option<viz.connector.Sender> = .None }
+    /// Has the running turn hear this waiting message, or the first one. If it can't, or was told already, it is stopped for it.
+    SendNow { message: Option<viz.types.QueuedId> = .None }
+    /// Takes back this waiting message, or all that the owner wrote. One the harness was given is on its way.
+    TakeBack { message: Option<viz.types.QueuedId> = .None }
+    /// Stops the running turn, and takes back what the owner wrote that is waiting.
     Stop { tree: bool = false }
     /// Stops one thing the thread's harness runs beside the conversation.
     StopWork { kind: viz.tool.WorkKind, id: str }
-    /// Takes back the last turn, or `from` and all that followed it, with what they did to files.
-    Undo { from: Option<viz.types.TurnId> = .None }
-    /// Takes back the latest undo, unless there was a turn since.
-    Redo
     /// What changed in its folder, as `view` has it.
     Look { view: viz.git.View }
-    /// How its folder stands in Git: the branch, what that goes into, and what isn't committed or pushed. With `fetch` it asks
-    /// the remote first, unless it did within the last minute.
-    Checkout { fetch: bool = false }
-    /// Commits those files whole. This, `Push` and `Pull` are refused if its folder isn't as in `seen` any more, or while an agent works there.
-    Commit { seen: viz.git.Seen, paths: Vec<str>, message: str }
-    /// Pushes the branch. Never by force.
-    Push { seen: viz.git.Seen }
-    /// Moves on to what was pushed by others, if nothing is in the way.
-    Pull { seen: viz.git.Seen }
-    /// Merges the branch into its base (squashing by default, or keeping commits). Never touches a file on conflict.
-    Land { seen: Option<viz.git.Seen> = .None, mode: viz.git.LandMode = .Squash, message: Option<str> = .None }
-    /// Removes a linked worktree, and deletes its branch if merged (or forced).
-    Clear { seen: Option<viz.git.Seen> = .None, force: bool = false }
-    /// Opens a GitHub pull request for the branch.
-    Propose { seen: Option<viz.git.Seen> = .None, title: str, body: str, draft: bool = false }
-    /// Has its harness draft a pull request title and description in an isolated session.
-    DraftPr { seen: Option<viz.git.Seen> = .None }
-    /// Has its harness write a message for such a commit, in a session of its own that the thread never hears of.
-    DraftMessage { seen: viz.git.Seen, paths: Vec<str> }
+    /// How its folder stands in Git: the branch, what that goes into, and what isn't committed or pushed.
+    Checkout
+    /// Removes the worktree it works in, and the branch if that is merged. It goes on in the project's own folder. Without `force`, nothing
+    /// is done if files would be lost, and the answer is `WouldLose`.
+    RemoveWorktree { force: bool = false }
     /// Moves it to another harness, or changes what its harness is set to, from its next turn on.
     Set { harness: Option<viz.types.HarnessName> = .None, picks: Vec<viz.settings.Pick> = [] }
     /// Files under where it works whose paths fit `query`, best first.
@@ -112,33 +81,42 @@ pub enum Ask {
     Answer { question: viz.types.QuestionId, answer: Option<str> }
     Rename { title: str }
     Archive { archived: bool }
+    /// Deletes a thread and what was said in it. A bot is no more after this, but what was said stays, as an archived thread.
     Delete
-    /// Gives it a prompt later: `when` is `1h30m` or `2027-01-05 09:00`.
-    Remind { when: str, prompt: str }
-    /// Shows the owner a message from the bot whose thread this is.
-    Say { text: str }
-    /// Gives another bot a message from the bot whose thread this is.
-    Message { bot: viz.types.BotName, text: str }
-    /// Has the thread's bot do something on Discord. How it went follows as a `Did` update.
-    Discord { action: viz.connector.discord.Action }
+    /// Has a bot or a lead start afresh. What was said stays to be read and searched.
+    Wipe
+    /// A bot or a lead that is paused hears nothing by itself: no timers, no news of its threads and nobody outside viz.
+    Pause { paused: bool }
+    /// Sets how a bot or a lead can be reached outside viz. `secret` is what the config calls its login.
+    Connect { secret: Option<str>, reach: viz.connector.Reach }
+    /// Ends that.
+    Disconnect { connector: str }
+    /// Tries again, after something was changed on the other side.
+    Reconnect { connector: str }
+    /// Gives it a prompt later: `when` is `1h30m` or `2027-01-05 09:00`. With a name to `repeat` under, it is a cron line. A thread has one
+    /// timer of each name, so this replaces that.
+    Remind { when: str, repeat: Option<str> = .None, prompt: str }
+    /// Has a bot or a lead do something outside viz, where it is connected. How it went follows as a `Did` update.
+    Act { action: viz.connector.Action }
 }
 
-/// A repository that threads worked in.
+/// A message that waits for its thread.
 @derive(Eq, Show, std.Json)
-pub struct Repo { pub path: str, pub origin: Option<viz.types.Origin> = .None }
-
-/// A timer of `machine`, or of this one. `timer` has the numbers it goes by over there; `thread` is the number here, if the
-/// thread was ever listed here.
-@derive(Eq, Show, std.Json)
-pub struct Scheduled { pub timer: Timer, pub thread: Option<viz.types.ThreadId>, pub machine: Option<viz.types.MachineName> = .None }
+pub struct Queued {
+    pub id: viz.types.QueuedId
+    pub said: viz.prompt.Written
+    /// Where it came from, if the owner didn't write it here.
+    @std.Json(omit_empty)
+    pub source: Option<viz.connector.Source> = .None
+    /// The running turn is to hear it. Otherwise it gets a turn of its own after that one.
+    pub steers: bool = false
+}
 
 /// All of a thread, on its way to another machine. Its harness starts afresh there and is told what was said, as sessions can't move.
 @derive(Eq, Show, std.Json)
 pub struct Parcel {
-    /// The same parcel always makes the same thread, however often it comes.
-    pub key: viz.types.StartKey
-    /// What it was started as where it comes from. A machine that it left before knows it by that.
-    pub was: Option<viz.types.StartKey> = .None
+    /// The thread that asked for it.
+    pub parent: Option<viz.types.ThreadId> = .None
     pub site: Site
     pub title: str
     pub title_locked: bool
@@ -146,7 +124,7 @@ pub struct Parcel {
     pub picks: Vec<viz.settings.Pick>
     pub turns: Vec<PastTurn>
     /// What the last of them ran on.
-    pub ran: Option<Ran> = .None
+    pub ran: Option<viz.settings.Ran> = .None
     pub reminders: Vec<Timer>
     /// `None` if it worked outside Git.
     pub bundle: Option<viz.git.Bundle>
@@ -157,10 +135,7 @@ pub struct Parcel {
 pub struct Wish {
     /// The machine it runs on, if it isn't this one.
     pub on: Option<viz.types.MachineName> = .None
-    /// The directory it was asked for in, on this machine. It works there, or in the other machine's checkout of the same repository.
-    pub from: str
-    /// Where it works instead: as seen from `from`, or a whole path on the other machine.
-    pub dir: Option<str> = .None
+    pub at: Site
     pub worktree: Option<viz.git.NewWorktree> = .None
     pub harness: Option<viz.types.HarnessName> = .None
     pub preset: Option<viz.types.PresetName> = .None
@@ -179,68 +154,53 @@ pub enum Reply {
     /// What threads can run on: harnesses, and other `machines` by name. Of whichever machine was asked.
     Harnesses { harnesses: Vec<Harness>, preferred: Option<viz.types.HarnessName>, machines: Vec<viz.types.MachineName> }
     Done
-    /// Of this machine and every other one. Those of a `silent` machine are as they were last seen.
-    Threads { threads: Vec<Thread>, silent: Vec<viz.types.MachineName> }
+    /// Those of a `silent` machine are as they were last seen.
+    Threads { threads: Vec<Thread>, projects: Vec<Project> = [], silent: Vec<viz.types.MachineName> = [] }
+    /// The project of a folder. `None` outside any Git repository.
+    Opened { project: Option<Project> }
     /// Empty when the harness never ran, as only it knows.
     Settings { harness: viz.types.HarnessName, settings: Vec<viz.settings.Setting> }
     Created { thread: viz.types.ThreadId }
     Branches { names: Vec<viz.types.BranchName> }
-    /// A page of a thread's `turns`. `has_more` if there are older ones, and `turn_count` and `tool_count` are of all of them. `followup` is what
-    /// waits for the running turn, `commands` is what the thread's harness can be called to do, as it last said, and `background` is
-    /// what goes on beside it. After the latest page, `undone` turns can still be redone.
+    /// A page of a thread's `turns`. `has_more` if there are older ones, and `turn_count` and `tool_count` are of all of them. `queue` is what
+    /// waits, in order, `commands` is what the thread's harness can be called to do, as it last said, and `background` is
+    /// what goes on beside it.
     Shown {
         thread: Thread
         turns: Vec<PastTurn>
         questions: Vec<Question>
-        followup: Option<Written>
-        discord_waiting: Vec<str> = []
+        queue: Vec<Queued> = []
         commands: Vec<acp.AvailableCommand> = []
         /// What goes on beside the conversation. `None` if the harness doesn't say.
         background: Option<Vec<Background>> = .None
         has_more: bool
         turn_count: u64
         tool_count: u64
-        undone: u64
     }
     /// This was waiting, and won't run now.
-    Unsent { prompt: Written }
-    /// `prompt` is what the first of the undone turns was asked.
-    Undone { prompt: Written, restored: viz.git.Restored }
-    Redone { prompt: Written, restored: viz.git.Restored }
+    Unsent { prompt: viz.prompt.Written }
     /// The answer to `Look`.
     Diff { change: viz.change.Change }
     Checkout { checkout: viz.git.Checkout }
-    Committed { commit: viz.types.CommitId }
-    Landed { outcome: viz.git.LandOutcome }
-    Cleared { removed_worktree: bool, deleted_branch: bool }
-    Proposed { pr: viz.forge.PullRequest }
-    /// The answer to `DraftMessage`. Nothing was committed.
-    Drafted { message: str }
-    /// The answer to `DraftPr`. No pull request was opened.
-    DraftedPr { title: str, body: str }
-    Repos { repos: Vec<Repo> }
-    /// Soonest first. `silent` machines couldn't be asked.
-    Timers { timers: Vec<Scheduled>, silent: Vec<viz.types.MachineName> }
+    WorktreeRemoved { cleared: viz.git.Cleared }
+    /// These files are nowhere else, so the worktree is still there.
+    WouldLose { files: Vec<str> }
+    /// Soonest first. A timer is on the machine of its thread. `silent` machines couldn't be asked.
+    Timers { timers: Vec<Timer>, silent: Vec<viz.types.MachineName> = [] }
     /// As seen from the directory that was asked about.
     Files { paths: Vec<str> }
     /// `silent` machines couldn't be asked.
-    Hits { hits: Vec<Hit>, silent: Vec<viz.types.MachineName> }
-    /// The answer to `SearchHere`, with the threads that `hits` are in.
-    Found { hits: Vec<Hit>, threads: Vec<Thread> }
+    Hits { hits: Vec<Hit>, silent: Vec<viz.types.MachineName> = [] }
     /// The call was passed on.
     Calling { call: viz.types.CallId }
     /// Empty until a provider has answered.
     Usage { quotas: Vec<viz.usage.Quota> }
-    /// Every bot stored on this daemon.
-    Bots { bots: Vec<Bot> }
-    /// One bot's runtime state along with its current `AGENTS.md`.
-    Bot { bot: Bot, instructions: str }
     Refused { why: str }
 }
 
 /// A harness: what viz calls it, what people do, and the mark it carries if viz knows it.
 @derive(Eq, Show, std.Json, viz.wire.Shape)
-pub struct Harness { pub id: viz.types.HarnessName, pub name: str, pub brand: Option<str> = .None }
+pub struct Harness { pub id: viz.types.HarnessName, pub name: str, pub icon: Option<str> = .None, pub usage: Vec<str> = [] }
 
 @derive(Eq, Show, std.Json)
 pub struct Catalogue {
@@ -308,13 +268,16 @@ pub fn dialect() -> str {
 @derive(Eq, Show, std.Json)
 pub struct PastTurn { pub turn: Turn, pub entries: Vec<viz.transcript.Entry> }
 
-/// All its agent wrote in the turn, as it wrote it, or only what a bot `said` to its owner. `None` if that is nothing.
-pub fn PastTurn.reply_text(past: PastTurn, said: bool = false) -> Option<str> {
+/// All its agent wrote in the turn, as it wrote it. `None` if that is nothing.
+pub fn PastTurn.reply_text(past: PastTurn) -> Option<str> {
     let parts: Vec<str> = []
-    for entry in past.entries {
-        if (entry is .Said { .. } || !said && entry is .Text { .. }) && entry.copy_text() is .Some(text) { parts.push(text) }
-    }
+    for entry in past.entries { if entry is .Text { .. } && entry.copy_text() is .Some(text) { parts.push(text) } }
     if parts.is_empty() { .None } else { .Some(std.text.join(parts, "\n\n")) }
+}
+
+/// Whether a person outside viz wrote to it in this turn, and it did nothing there.
+pub fn PastTurn.is_unanswered(past: PastTurn) -> bool {
+    past.turn.source is .Some(source) && source.from_person() is .Some && !past.entries.any({ e => e is .Act { action, .. } && !(action is .Read { .. }) })
 }
 
 /// Something a harness asked its owner. `id` is unique within the thread's running turn.
@@ -339,6 +302,8 @@ pub enum Update {
     CatalogueChanged { on: Option<viz.types.MachineName>, revision: u64 }
     Thread { thread: Thread }
     Deleted { thread: viz.types.ThreadId }
+    Project { project: Project }
+    ProjectRemoved { project: viz.types.ProjectId, machine: Option<viz.types.MachineName> = .None }
     In { thread: viz.types.ThreadId, event: Event }
     Did { call: viz.types.CallId, outcome: viz.connector.Outcome }
     /// Another machine fell silent, or can be heard again. What its threads did meanwhile wasn't told, so look again.
@@ -347,8 +312,6 @@ pub enum Update {
     Usage { quotas: Vec<viz.usage.Quota> }
     /// What is planned changed: a timer was set, fired, moved or forgotten. Ask for them again.
     TimersChanged
-    /// Bots were created, edited, paused, or deleted. Ask for them again.
-    Bots
 }
 
 /// What happened in a thread.
@@ -356,9 +319,9 @@ pub enum Update {
 @std.Json(tag: "is", rename_all: "snake_case")
 pub enum Event {
     Turn { turn: Turn }
-    /// Turns were undone or redone. Ask for the thread again to see which are left.
-    Rewound
-    /// Something was committed, pushed or pulled in its folder. Look again.
+    /// What the thread holds was replaced. Ask for it again.
+    Replaced
+    /// It works in another folder now, so what is known of the files is old.
     Folder
     /// Something the harness wants the owner to know now. It is no part of the conversation.
     Notice { severity: acp.NoticeSeverity, title: str, description: Option<str> }
@@ -367,9 +330,8 @@ pub enum Event {
     /// The words at `place` go on with `more`, which begins `from` bytes in.
     Grew { turn: viz.types.TurnId, place: u64, from: u64, more: str }
     Questions { questions: Vec<Question> }
-    /// What waits for the running turn is now this.
-    Followup { prompt: Option<Written> }
-    DiscordWaiting { messages: Vec<str> }
+    /// What waits is now this, in order.
+    Queue { queue: Vec<Queued> }
     /// The thread's harness can now be called to do these, and nothing else.
     Commands { commands: Vec<acp.AvailableCommand> }
     /// What goes on beside the conversation now. `None` if the harness doesn't say, or is gone.

@@ -50,13 +50,6 @@ struct Picture {
 
 fn Pictures.find(p: Pictures, digest: viz.blobs.Digest) -> Option<Picture> { p.loaded.find({ one => one.digest == digest }) }
 
-/// `bytes` as something to attach, if they are a picture that models take.
-fn picture_of(bytes: Vec<u8>) -> Option<viz.blobs.Blob> {
-    let header = image.probe(bytes, image.Caps.default())?
-    let mime = header.format.mime()
-    if viz.blobs.is_picture(mime) { .Some(viz.blobs.Blob { bytes: bytes.clone(), mime: mime.clone() }) } else { .None }
-}
-
 /// Asks for the next picture that the open thread shows, latest first, and forgets those of other threads. One at a time: it takes a
 /// while to come and to be scaled, and other errands wait behind it. Terminals without Kitty graphics keep pictures as pills.
 fn Screen.want_pictures(mut s: Screen) {
@@ -70,7 +63,7 @@ fn Screen.want_pictures(mut s: Screen) {
         while e > 0 {
             e -= 1
             match past.entries[e] {
-                .Text { text } | .Said { text } => {
+                .Text { text } => {
                     for digest in viz.session.content.extract_blob_digests(text) {
                         if !wanted.contains(digest) { wanted.push(digest.clone()) }
                     }
@@ -168,11 +161,11 @@ priv fn drawn(digest: viz.blobs.Digest, bytes: Vec<u8>) -> Picture fails { image
 priv fn in_cells(a: u64, b: u64) -> u64 { std.num.max(1u64, (a + b / 2) / b) }
 
 /// Draws one row of Kitty Unicode placeholder cells on `ground`.
-fn Picture.paint(p: Picture, mut v: tui.View<Msg>, row: u64, ground: tui.Color) {
+fn Picture.paint(p: Picture, mut v: tui.View<Msg>, row: u64, ground: ui.tokens.PackedColor) {
     let cells = ""
     for col in 0..p.cols {
         cells.push("\u{10EEEE}")
         for mark in [MARKS[row], MARKS[col]] { if std.text.Char.check(mark) is .Some(c) { cells.push_char(c) } }
     }
-    v.span(cells, foreground: tui.Color.hex(p.id), background: ground)
+    v.span(cells, foreground: ui.tokens.PackedColor.hex(p.id), background: ground)
 }

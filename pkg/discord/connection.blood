@@ -24,7 +24,7 @@ pub fn run(
     stop: std.sync.Atomic<bool>,
     gateway_url: str = GATEWAY,
     on: Event -> (),
-) -> Stopped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log } {
+) -> Stopped needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.Log } {
     provide { http.DnsLookup } {
         let jitter_seed: u64 = random_word()
         let rng: std.rand.Rng = std.rand.seeded(jitter_seed)
@@ -112,7 +112,7 @@ priv fn pump(
     stop: std.sync.Atomic<bool>,
     on: Event -> (),
     mut backoff: schedule.Driver,
-) -> Pump needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> Pump needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let outcome: Pump = pump_loop(mut ws, mut session, stop, on, mut backoff)
     http.WsConn.abort(move ws)
     outcome
@@ -124,7 +124,7 @@ priv fn pump_loop(
     stop: std.sync.Atomic<bool>,
     on: Event -> (),
     mut backoff: schedule.Driver,
-) -> Pump needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> Pump needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     loop {
         if stop.load(std.sync.Ordering.Acquire) { return Pump.Stopped }
         if !flush_frames(mut ws, mut session) {
@@ -198,7 +198,7 @@ priv fn pump_loop(
 }
 
 priv fn flush_frames(mut ws: http.WsConn, mut session: Session) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let frames: Vec<str> = Session.take_output(mut session)
     for frame in move frames {
         let deadline: u64 = std.sys.Clock.now().saturating_add(10_000_000_000u64)

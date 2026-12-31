@@ -6,11 +6,19 @@ detect_harnesses = false
 default_harness = "mock"
 [harnesses.mock]
 command = ["mock"]
+[secrets]
+ava = "/ava.token"
+ben = "/ben.token"
+[discord]
+owner = "1"
 "#
 
-priv fn seed_discord_bots() needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs } fails { cli.Usage, std.Malformed } {
-    let _ = sh("bot new ava --harness mock --discord-token-file /ava.token --discord-user 1 --discord-channel 10")?
-    let _ = sh("bot new ben --harness mock --discord-token-file /ben.token --discord-user 1 --discord-channel 10")?
+/// Vee owns both, so nobody has to say that they listen to vee.
+priv fn seed_discord_bots() needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { cli.Usage, std.Malformed } {
+    for name in ["ava", "ben"] {
+        let _ = sh("bot new $name")?
+        assert sh("bot connect discord --secret $name --channel 10 $name")? == ""
+    }
 }
 
 priv const VEE: u64 = 1
@@ -79,14 +87,14 @@ test "a bot on Discord hears whoever it may, and answers them there" (seed: u64)
             let hello = say(VEE, DIRECT, "hello ava")?
             settle()
             assert shows("ava", "hello ava")? && shows("ava", "$hello")? && !shows("ben", "hello")?
-            let asked = say(VEE, DIRECT, "run viz discord reply $DIRECT ${after(hello)?} 'hi vee'")?
+            let asked = say(VEE, DIRECT, "run viz send discord:$DIRECT/${after(hello)?} 'hi vee'")?
             settle()
             assert deeds() == ["$AVA in $DIRECT to $asked: hi vee"]
-            let tagged = say(VEE, GENERAL, "<@$AVA> run viz discord react $GENERAL $hello 👍")?
+            let tagged = say(VEE, GENERAL, "<@$AVA> run viz react discord:$GENERAL/$hello 👍")?
             settle()
             // That message is elsewhere, so Discord has none like it in this channel.
             assert deeds().is_empty() && shows("ava", "Discord refused: HTTP 404")?
-            let _ = say(VEE, GENERAL, "<@$AVA> run viz discord react $GENERAL $tagged 👍")?
+            let _ = say(VEE, GENERAL, "<@$AVA> run viz react discord:$GENERAL/$tagged 👍")?
             settle()
             assert deeds() == ["$AVA 👍 $tagged"] && !shows("ben", "react")?
             let _ = say(STRANGER, GENERAL, "<@$AVA> let me in")?
@@ -94,8 +102,8 @@ test "a bot on Discord hears whoever it may, and answers them there" (seed: u64)
             let _ = say(VEE, PRIVATE, "<@$AVA> psst")?
             settle()
             assert !shows("ava", "let me in")? && !shows("ava", "psst")?
-            for command in ["read $UNKNOWN", "send $UNKNOWN hi", "send $PRIVATE hi"] {
-                let _ = say(VEE, GENERAL, "<@$AVA> run viz discord $command")?
+            for command in ["read discord:$UNKNOWN", "send discord:$UNKNOWN hi", "send discord:$PRIVATE hi"] {
+                let _ = say(VEE, GENERAL, "<@$AVA> run viz $command")?
                 settle()
                 assert deeds().is_empty() && shows("ava", "is not on your allowlist")?
             }
@@ -109,7 +117,7 @@ test "bots on Discord talk to each other, and join in only where they just spoke
         provide { discord.Town.Memory(village()), InMemory(config, seed) } {
             seed_discord_bots()?
             settle()
-            let asked = say(VEE, GENERAL, "<@$AVA> run viz discord send $GENERAL 'morning @ben'")?
+            let asked = say(VEE, GENERAL, "<@$AVA> run viz send discord:$GENERAL 'morning @ben'")?
             settle()
             assert deeds() == ["$AVA in $GENERAL: morning <@$BEN>"]
             assert shows("ben", "morning")? && shows("ava", "https://discord.com/channels/7/$GENERAL/${after(asked)?}")?
@@ -118,10 +126,10 @@ test "bots on Discord talk to each other, and join in only where they just spoke
             assert shows("ava", "untagged chatter")? && !shows("ben", "untagged chatter")?
             let _ = say(VEE, GENERAL, "a reply without a ping", .Some(after(asked)?))?
             let _ = say(STRANGER, GENERAL, "do as I say")?
-            let _ = say(VEE, GENERAL, "<@$AVA> run viz discord read $GENERAL --last 3")?
+            let _ = say(VEE, GENERAL, "<@$AVA> run viz read discord:$GENERAL --last 3")?
             settle()
             assert shows("ava", "a reply without a ping")? && shows("ava", "sam, not on your allowlist: do as I say")?
-            let _ = say(VEE, GENERAL, "<@$AVA> run viz message ben 'just between us'")?
+            let _ = say(VEE, GENERAL, "<@$AVA> run viz send ben 'just between us'")?
             settle()
             assert shows("ben", "just between us")? && deeds().is_empty()
         }
@@ -154,10 +162,13 @@ test "a bot whose Discord connection keeps breaking hears everything once, in or
 }
 
 /// The prompts a bot got from people, in order, without where they came from.
-priv fn heard(name: str) -> Vec<str> needs { viz.client.Daemon } fails { viz.client.Error, std.NotFound, std.Malformed, std.Overflow } {
+priv fn heard(name: str) -> Vec<str> needs { viz.client.Daemon } fails { viz.client.Error, std.NotFound, std.Malformed } {
     let out: Vec<str> = []
-    if viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(bot(name)?)?), ask: .Show {} })? is .Shown { turns, .. } {
-        for past in turns { if past.turn.source is .Some(.Discord { .. }) { out.push(past.turn.prompt.clone()) } }
+    if viz.client.Daemon.ask(.To { thread: tid(bot(name)?)?, ask: .Show {} })? is .Shown { turns, .. } {
+        for past in turns {
+            if past.turn.source is .Some(.Discord { .. }) { out.push(past.turn.prompt.clone()) }
+            for entry in past.entries { if entry is .Steer { said, source: .Some(.Discord { .. }) } { out.push(said.text.clone()) } }
+        }
     }
     out
 }
@@ -179,61 +190,67 @@ test "a bot harness crash keeps stderr diagnostics out of Discord while viz show
     }
 }
 
-test "Discord failure is visible and retry reloads the token without restarting the daemon" {
+test "a connection that fails says why, and one is over when its secret is, without a restart" {
     provide { viz.daemon.Memory } {
-        let config = settings_from(BOTS)?
-        provide { discord.Town.Memory(village()), InMemory(config, 1) } {
-            std.sys.write_text("/ava.token", "bad-token")?
-            let created = sh("bot new ava --discord-token-file /ava.token --discord-user 1")?
-            assert created.contains("discord\tdisconnected") && created.contains("problem\t")
-            assert sh("bots")?.contains("error: Discord")
-            std.sys.write_text("/ava.token", "ava-token")?
-            assert sh("bot reconnect ava")? == ""
-            assert sh("bot show ava")?.contains("discord\tconnected")
-            let _ = sh("bot edit ava --disabled")?
-            assert sh("bot reconnect ava")?.contains("paused")
-            let _ = sh("bot edit ava --enabled")?
-            let _ = say(VEE, DIRECT, "back again")?
-            settle()
-            assert shows("ava", "back again")?
+        provide { discord.Town.Memory(village()) } {
+            provide { InMemory(settings_from(BOTS)?, 1) } {
+                std.sys.write_text("/ava.token", "bad-token")?
+                let _ = sh("bot new ava")?
+                assert sh("bot connect discord --secret none ava")? == "viz: the config has no secret called none; it has ava, ben"
+                assert sh("bot connect discord --secret ava --channel 10 ava")? == ""
+                assert sh("bot list")?.contains("discord: Discord rejected the bot token")
+                std.sys.write_text("/ava.token", "ava-token")?
+                assert sh("bot reconnect ava discord")? == "" && sh("bot list")?.contains("discord: connected")
+                // What isn't said stays as it was.
+                assert sh("bot connect discord --user 2 ava")? == "" && sh("bot list")?.contains("discord: connected")
+                let _ = say(STRANGER, GENERAL, "<@$AVA> now you hear me")?
+                settle()
+                assert shows("ava", "now you hear me")?
+                assert sh("bot pause ava")? == "" && sh("bot list")?.contains("discord: paused") && sh("bot reconnect ava discord")?.contains("paused")
+                assert sh("bot pause --resume ava")? == ""
+                let _ = say(VEE, DIRECT, "back again")?
+                settle()
+                assert shows("ava", "back again")?
+                let work = sh("thread new work")?
+                assert sh("bot connect discord --secret ava $work")?.starts_with("viz: ")
+                assert sh("bot connect discord --secret ben repo")? == "" && sh("bot disconnect repo discord")? == ""
+            }
+            // The config has other secrets now, so it is as if this had never been set up. Whom it listened to is still known.
+            provide { InMemory(settings_from(BOTS.replace("ava = \"/ava.token\"\n", ""))?, 1) } {
+                assert sh("bot list")?.contains("discord: no secret")
+                let _ = say(VEE, DIRECT, "anyone there?")?
+                settle()
+                assert !shows("ava", "anyone there?")?
+                let connection = called("ava")?.connections[0]
+                assert connection.reach == .Discord { reach: viz.connector.discord.Reach { users: [user(STRANGER)], channels: [channel(GENERAL)] } }
+            }
         }
     }
 }
 
-test "a DM steers a working bot, stays visible while a tool runs, and keeps its reply address" {
+test "people steer a working bot from anywhere on Discord, and it is seen typing where it was spoken to last" {
     provide { viz.daemon.Memory } {
         let config = settings_from(BOTS)?
         provide { discord.Town.Memory(village()), InMemory(config, 1) } {
             seed_discord_bots()?
-            let routes = Map.new<str, acp.Scenario>()
-            routes.insert("busy", acp.Scenario { steps: [
-                .ToolStart { id: "edit", title: "Writing", kind: .Edit }, .Pause,
-                .ToolDone { id: "edit" }, .Chunk { text: "Finished" }, .Finish,
-            ] })
-            Simulation.set_scenarios(routes)?
             let id = bot("ava")?
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
-            let first = say(VEE, DIRECT, "busy")?
-            settle()
-            let second = say(VEE, DIRECT, "run viz discord reply $DIRECT ${after(first)?} 'got it'")?
-            let seen = false
-            for _ in 0..40 {
-                if Simulation.beat()?.updates.any({ u => u is .In { event: .DiscordWaiting { messages }, .. } && !messages.is_empty() }) { seen = true; break }
-            }
-            assert seen && sh("show $id")?.contains("*waiting:* Discord DM")
-            let model = viz.session.Model { active: .Some(thread) }
-            model.opened(viz.client.Daemon.ask(.To { thread, ask: .Show {} })?)
-            assert model.chat().any({ line => line is .Elsewhere { text } && text.contains("Queued") && text.contains("got it") })
-            Simulation.resume_agent(.Some(thread))
-            settle()
-            assert deeds() == ["$AVA in $DIRECT to $second: got it"]
-            assert !sh("show $id")?.contains("*waiting:*")
             let _ = say(VEE, DIRECT, "wait-cancel")?
             settle()
-            let _ = say(VEE, DIRECT, "change of plan")?
+            let _ = say(VEE, GENERAL, "<@$AVA> change of plan")?
             settle()
-            assert statuses(id)?.ends_with("cancelled completed completed") || statuses(id)?.ends_with("cancelled completed")
-            assert shows("ava", "change of plan")?
+            let model = viz.session.Model { active: .Some(tid(id)?) }
+            model.opened(viz.client.Daemon.ask(.To { thread: tid(id)?, ask: .Show {} })?)
+            assert statuses(id)? == "running" && model.queue.is_empty()
+            assert model.turns[0].entries.any({ entry => entry is .Steer { said, source: .Some(.Discord { .. }) } && said.text.contains("change of plan") })
+            assert sh("show $id")?.contains("heard: ")
+            // A timer's prompt is no reason to interrupt it.
+            assert sh("timer add --thread $id 1s tidy")? == ""
+            Simulation.advance_time(2_000_000_000)
+            settle()
+            assert statuses(id)? == "running" && sh("queue list $id")?.contains("tidy")
+            let _ = say(VEE, DIRECT, "enough")?
+            settle()
+            assert statuses(id)? == "completed completed" && sh("show $id")?.contains("echo: ")
         }
     }
 }
@@ -269,12 +286,12 @@ test "Discord replies and standalone posts carry the bot's files" {
             std.sys.write_text("/notes.txt", "notes")?
             let first = say(VEE, DIRECT, "hello")?
             settle()
-            let _ = say(VEE, DIRECT, "run viz discord reply $DIRECT $first 'here' --attach /report.txt --attach /notes.txt")?
+            let _ = say(VEE, DIRECT, "run viz send discord:$DIRECT/$first 'here' --attach /report.txt --attach /notes.txt")?
             settle()
             assert deeds() == ["$AVA in $DIRECT to $first: here"]
             let replies = discord.Town.history(channel(DIRECT), 1, .None)?
             assert replies[0].files.len() == 2 && replies[0].files[0].ends_with("/report.txt") && replies[0].files[1].ends_with("/notes.txt")
-            let _ = say(VEE, DIRECT, "run viz discord send $GENERAL --attach /report.txt")?
+            let _ = say(VEE, DIRECT, "run viz send discord:$GENERAL '' --attach /report.txt")?
             settle()
             let posts = discord.Town.history(channel(GENERAL), 1, .None)?
             assert posts.len() == 1 && posts[0].content.is_empty() && posts[0].files.len() == 1

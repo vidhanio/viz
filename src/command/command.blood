@@ -6,165 +6,122 @@ namespace viz.command
 pub struct Refused { pub why: str }
 
 /// The daemon's no. It may quote a hook, a remote or a harness.
-priv fn no(why: str) -> Refused { Refused { why: safe(why) } }
-
-priv fn unheard(harness: viz.types.HarnessName) -> Refused { no("$harness hasn't said what it offers; it does when it first runs") }
-
-priv fn conflicts(files: Vec<str>) -> Refused { no("conflicts in: ${std.text.join(files, ", ")}") }
+fn no(why: str) -> Refused { Refused { why: safe(why) } }
 
 /// `text` without anything that a terminal would take for more than text. What others named or wrote, as files, commits, hooks and
 /// agents do, can't clear the screen, recolour it or pass for viz. Tabs and line breaks stay.
-priv fn safe(text: str) -> str { std.text.join([terminal.sanitize(part) for part in std.text.split(text, "\t")], "\t") }
+fn safe(text: str) -> str { std.text.join([terminal.sanitize(part) for part in std.text.split(text, "\t")], "\t") }
 
-/// Does what was typed, short of opening the terminal workspace or serving, and returns the status to exit with. With `json`, what
-/// is printed is one object a line, as `report` and `summary` make them.
-pub fn run(typed: Cli, here: Here, json: bool = false) -> u8
+/// Execute one shell command and return the process exit code.
+pub fn run(typed: Cli, here: Here) -> u8
     needs { viz.client.Daemon, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
 {
     let read = typed.reading_stdin()?
-    match read {
-        .Send { attach, now, thread, prompt } if !attach.is_empty() => {
-            let said = viz.protocol.Written.plain(prompt)
+    match read.action {
+        .Send { attach, queue, to: .Thread(thread), prompt } if !attach.is_empty() => {
+            let said = viz.prompt.Written.plain(prompt)
             for path in attach { said.attach(upload(std.path.join(here.dir, path))?) }
-            emit(viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: said.text, hurry: now, anchors: said.anchors } })?, .Some(thread), json)?
+            emit(viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: said.text, queue, anchors: said.anchors, from: here.sender() } })?)?
         }
-        .Run { setup, detach, timeout, prompt } => return start(setup, detach, deadline(timeout, here), prompt, here, json)?
+        .Run { setup, detach, timeout, prompt } => return start(setup, detach, deadline(timeout, here), prompt, here)?
         .Wait { brief, any, timeout, threads } => {
-            if threads.is_empty() { fail Refused { why: "give at least one thread id" } }
-            if here.thread is .Some(own) && threads.contains(own) { fail Refused { why: "thread $own is your own, so waiting for it would never end" } }
-            return follow(threads, any, brief, deadline(timeout, here), json)?
+            if threads.is_empty() { fail Refused { why: "Specify at least one thread or bot." } }
+            if here.thread is .Some(own) && threads.contains(own) { fail Refused { why: "Thread $own cannot wait for itself." } }
+            return follow(threads, any, brief, deadline(timeout, here))?
         }
         .Show { brief: true, before, thread } => {
             let reply = viz.client.Daemon.ask(.To { thread, ask: .Show { before } })?
-            if json { print(brief_json(reply)?)? } else { for line in brief_lines(reply)? { print(line)? } }
+            for line in brief_lines(reply)? { print(line)? }
         }
-        .Archive { undo, threads } if threads.len() != 1 => {
-            if threads.is_empty() { fail Refused { why: "give at least one thread id" } }
+        .Project { action } if !(action is .Add { .. }) => {
+            let (_, projects) = everything()?
+            let request: viz.protocol.Request = match action {
+                .Rename { project, name } => { let p = project_called(projects, project)?; .RenameProject { project: p.id, on: p.machine, name: name.clone() } }
+                .Move { project, dir } => {
+                    let p = project_called(projects, project)?
+                    .MoveProject { project: p.id, on: p.machine, path: if p.machine is .None { std.path.normalize(std.path.join(here.dir, dir)) } else { dir.clone() } }
+                }
+                .Remove { project } => { let p = project_called(projects, project)?; .RemoveProject { project: p.id, on: p.machine } }
+                _ => {
+                    for line in table(["Project", "Lead", "Folder"], [[p.name.clone(), "${p.lead}", p.path.clone()] for p in projects]) { print(safe(line))? }
+                    return 0
+                }
+            }
+            emit(viz.client.Daemon.ask(request)?)?
+        }
+        .Bot { action: .List } => {
+            let (threads, _) = everything()?
+            let rows = [bot_row(t) for t in threads if t.kind is .Bot { .. }]
+            rows.append_move([bot_row(t) for t in threads if t.kind is .Lead])
+            for line in table(["Name", "Kind", "Thread", "Status", "Connections"], rows) { print(safe(line))? }
+        }
+        .Bot { action: .Connect { action: .Discord { secret, user, channel, thread } } } => {
+            // What isn't said stays as it was.
+            let (threads, _) = everything()?
+            let known = threads.find({ t => t.id == thread }) ?? fail no("There is no bot or lead $thread.")
+            let (kept, reach) = match known.connections.find({ c => c.reach is .Discord { .. } }) {
+                .Some(viz.protocol.Connection { secret: old, reach: .Discord { reach }, .. }) => (old.clone(), reach.clone())
+                _ => { (Option<str>.None, viz.connector.discord.Reach {}) }
+            }
+            if !user.is_empty() { reach.users = user.clone() }
+            if !channel.is_empty() { reach.channels = channel.clone() }
+            let named = if secret is .Some { secret.clone() } else { kept }
+            if named is .None { fail no("Name the secret that holds its token with --secret.") }
+            emit(viz.client.Daemon.ask(.To { thread, ask: .Connect { secret: named, reach: .Discord { reach } } })?)?
+        }
+        .Queue { action: .List { thread } } => {
+            let reply = viz.client.Daemon.ask(.To { thread, ask: .Show {} })?
+            if reply is .Refused { why } { fail no(why) }
+            if reply is .Shown { queue, .. } {
+                let rows: Vec<Vec<str>> = []
+                for one in queue { rows.push(["${one.id}", viz.session.client.waiting_label(one), one.said.text.clone()]) }
+                for line in table(["Message", "From", "Text"], move rows) { print(line)? }
+            }
+        }
+        .Thread { action: .Archive { undo, threads } } if threads.len() != 1 => {
+            if threads.is_empty() { fail Refused { why: "Specify at least one thread or bot." } }
             // One that can't be doesn't keep the others.
             let refused: Vec<str> = []
             for thread in threads {
                 let reply = viz.client.Daemon.ask(.To { thread, ask: .Archive { archived: !undo } })?
-                if reply is .Refused { why } { refused.push(why.clone()) } else { emit(reply, .Some(thread), json)? }
+                if reply is .Refused { why } { refused.push(why.clone()) } else { emit(reply)? }
             }
             if !refused.is_empty() { fail no(std.text.join(refused, "; ")) }
         }
-        .Watch => watch()?
-        .Bot { action: .New { name, harness, workspace, description, disabled, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, schedule } } => {
-            let discord = parse_bot_discord(
-                .None, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, false,
-            )?
-            let schedules = parse_bot_schedules(schedule)?
-            let spec = viz.protocol.BotSpec {
-                name: name.clone(),
-                harness: harness.clone(),
-                workspace: workspace.clone(),
-                enabled: !disabled,
-                instructions: description.clone(),
-                discord,
-                keep_token: false,
-                schedules,
-            }
-            emit(viz.client.Daemon.ask(.CreateBot { spec })?, .None, json)?
-        }
-        .Bot { action: .Edit { name, harness, workspace, instructions, enabled, disabled, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, clear_discord, schedule, clear_schedules } } => {
-            if enabled && disabled { fail Refused { why: "choose --enabled or --disabled, not both" } }
-            let existing = match viz.client.Daemon.ask(.Bot { name: name.clone() })? {
-                .Bot { bot, .. } => bot
-                .Refused { why } => fail no(why)
-                _ => fail Refused { why: "could not read bot $name" }
-            }
-            let next_enabled = if enabled { true } else if disabled { false } else { existing.enabled }
-            let next_discord = parse_bot_discord(
-                existing.discord, discord_token_env, discord_token_file, discord_token, discord_user, discord_channel, discord_gateway, discord_api, clear_discord,
-            )?
-            let next_schedules = if clear_schedules { [] } else if !schedule.is_empty() { parse_bot_schedules(schedule)? } else { existing.schedules }
-            let spec = viz.protocol.BotSpec {
-                name: name.clone(),
-                harness: if harness is .Some { harness.clone() } else { .Some(existing.harness) },
-                workspace: if workspace is .Some { workspace.clone() } else { .Some(existing.workspace) },
-                enabled: next_enabled,
-                instructions: instructions.clone(),
-                discord: next_discord,
-                keep_token: true,
-                schedules: next_schedules,
-            }
-            emit(viz.client.Daemon.ask(.UpdateBot { spec })?, .None, json)?
-        }
-        .Pr { title: .None, body, draft, seen, thread } => {
-            let seen: Option<viz.git.Seen> = if seen is .Some(_) { seen.clone() } else {
-                match viz.client.Daemon.ask(.To { thread, ask: .Checkout {} })? {
-                    .Checkout { checkout } => .Some(checkout.seen)
-                    .Refused { why } => fail no(why)
-                    _ => fail no("could not inspect checkout")
-                }
-            }
-            let reply = viz.client.Daemon.ask(.To { thread, ask: .DraftPr { seen: seen.clone() } })?
-            let (draft_title, draft_body) = match reply {
-                .DraftedPr { title, body: drafted } => (title, drafted)
-                .Refused { why } => fail no(why)
-                _ => fail Refused { why: "could not draft pull request" }
-            }
-            let use_body = if body is .Some(b) { b.clone() } else { draft_body }
-            let ask = viz.protocol.Ask.Propose { seen: seen.clone(), title: draft_title, body: use_body, draft }
-            emit(viz.client.Daemon.ask(.To { thread, ask })?, .Some(thread), json)?
-        }
         _ => {
-            let known = read.clone()
-            if read.looks_at() is .Some(thread) {
-                match viz.client.Daemon.ask(.To { thread, ask: .Checkout {} })? {
-                    .Checkout { checkout } => known = read.knowing(checkout)
-                    .Refused { why } => fail no(why)
-                    _ => {}
-                }
-            }
-            let .Some(request) = known.request(here)? else { return 0 }
-            let thread: Option<viz.types.ThreadId> = if request is .To { thread, .. } { .Some(thread) } else { .None }
-            if request is .To { ask: .Discord { .. }, .. } {
-                let files = discord_files(mut request, here.dir)?
+            let .Some(request) = read.request(here)? else { return 0 }
+            if request is .To { ask: .Act { .. }, .. } {
+                let files = attached_files(mut request, here.dir)?
                 for blob in files { let _ = viz.client.Daemon.put_blob(blob)? }
                 let done = call(request)?
-                print(if json { outcome(thread, done) } else { safe(done) })?
-            } else { emit(viz.client.Daemon.ask(request)?, thread, json)? }
+                print(safe(done))?
+            } else { emit(viz.client.Daemon.ask(request)?)? }
         }
     }
     0
 }
 
-/// Prints a reply to something asked of the thread `asked`, or of none.
-priv fn emit(reply: viz.protocol.Reply, asked: Option<viz.types.ThreadId>, json: bool)
-    needs { viz.client.Daemon, std.sys.Clock, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
-{
-    if !json {
-        for line in lines(reply)? { print(line)? }
-        if reply is .Diff { change } && change.files.is_empty() { std.sys.Stdio.eprintln("viz: nothing changed") }
-        return
-    }
-    // Where it was put is worth knowing at once. If it can't be asked about, its number still has to be told.
-    if reply is .Created { thread } && viz.client.Daemon.ask(.To { thread, ask: .Show {} })? is .Shown { thread: now, .. } {
-        print(made(now))?
-        return
-    }
-    print(report(reply, asked)?)?
+priv fn emit(reply: viz.protocol.Reply) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    for line in lines(reply)? { print(line)? }
+    if reply is .Diff { change } && change.files.is_empty() { std.sys.Stdio.eprintln("viz: No changes.") }
 }
 
 /// The command, with what stands for `-` read from stdin.
 priv fn Cli.reading_stdin(c: Cli) -> Cli needs { std.sys.Stdio } fails { std.sys.IoError, Refused } {
-    match c {
-        .Send { attach, now, thread, prompt } => .Send { attach: attach.clone(), now, thread, prompt: or_stdin(prompt)? }
+    Cli { action: match c.action {
+        .Send { attach, queue, to, prompt } => .Send { attach: attach.clone(), queue, to, prompt: or_stdin(prompt)? }
         .Run { setup, detach, timeout, prompt } => .Run { setup: setup.clone(), detach, timeout, prompt: or_stdin(prompt)? }
-        .Remind { thread, when, prompt } => .Remind { thread, when: when.clone(), prompt: or_stdin(prompt)? }
-        .Say { text } => .Say { text: or_stdin(text)? }
-        .Message { bot, text } => .Message { bot: bot.clone(), text: or_stdin(text)? }
-        _ => c.clone()
-    }
+        .Timer { action: .Add { repeat, thread, when, prompt } } => .Timer { action: .Add { repeat: repeat.clone(), thread, when: when.clone(), prompt: or_stdin(prompt)? } }
+        _ => c.action.clone()
+    } }
 }
 
 priv fn or_stdin(text: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Refused } {
     if text != "-" { return text.clone() }
     let bytes = std.sys.Stdio.read_all_bytes(viz.blobs.MAX_BYTES)?
-    let read = try { bytes.to_str()? } catch { _ => fail Refused { why: "what came on stdin isn't UTF-8 text" } }
+    let read = try { bytes.to_str()? } catch { _ => fail Refused { why: "Standard input must be UTF-8." } }
     let said = std.text.trim_end(read)
-    if said.is_empty() { fail Refused { why: "nothing came on stdin" } }
+    if said.is_empty() { fail Refused { why: "Standard input is empty." } }
     said.clone()
 }
 
@@ -177,35 +134,35 @@ priv fn deadline(timeout: Option<viz.timer.Span>, here: Here) -> u64 needs { std
     std.u64.saturating_add(std.sys.Clock.now(), patience)
 }
 
-/// Bots get their answer in their inbox. Other callers wait unless they detach.
-priv fn start(setup: Setup, detach: bool, until: u64, prompt: str, here: Here, json: bool) -> u8
+/// Starts a thread and waits for its answer, unless told not to. A bot or a lead is woken when it is done, so those never wait.
+priv fn start(setup: viz.session.client.Setup, detach: bool, until: u64, prompt: str, here: Here) -> u8
     needs { viz.client.Daemon, std.sys.Clock, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
 {
     // Until its harness gives it a better one, what was asked is what it is called.
     let title = ui.tokens.fit(std.text.trim(prompt.replace("\n", " ")), 52, .Right)
-    let wish = setup.wish(here, title)?
-    let background = detach || wish.parent is .Some(parent) && viz.client.Daemon.ask(.Bots)? is .Bots { bots } && bots.any({ b => b.thread == .Some(parent) })
+    let wish = wish(setup, here, title)?
+    let background = detach || here.thread is .Some(own) && everything()?.0.any({ t => t.id == own && t.stays() })
     wish.title_locked = false
     let thread = match viz.client.Daemon.ask(.Create { wish })? {
         .Created { thread } => thread
         .Refused { why } => fail no(why)
-        _ => fail Refused { why: "no thread was made" }
+        _ => fail Refused { why: "Could not create a thread." }
     }
     // Said at once, for whoever gives up before the answer comes.
-    if !json && !background { std.sys.Stdio.eprintln("viz: thread $thread") }
-    if viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: prompt.clone() } })? is .Refused { why } { fail no("thread $thread was made, but $why") }
+    if !background { std.sys.Stdio.eprintln("viz: thread $thread") }
+    if viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: prompt.clone(), from: here.sender() } })? is .Refused { why } { fail no("Created thread $thread. Send failed: $why") }
     if background {
-        emit(.Created { thread }, .None, json)?
+        emit(.Created { thread })?
         return 0
     }
-    follow([thread], false, true, until, json)?
+    follow([thread], false, true, until)?
 }
 
 /// Waits for the threads, prints how they got on and returns the status that says it.
-priv fn follow(threads: [viz.types.ThreadId], any: bool, brief: bool, until: u64, json: bool) -> u8
+priv fn follow(threads: [viz.types.ThreadId], any: bool, brief: bool, until: u64) -> u8
     needs { viz.client.Daemon, std.sys.Clock, std.sys.Stdio } fails { viz.client.Error, std.sys.IoError, Refused }
 {
-    let replies = wait(threads, any, until, json)?
+    let replies = wait(threads, any, until)?
     let states: Vec<State> = []
     let working: Vec<viz.types.ThreadId> = []
     let now = viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 }
@@ -215,303 +172,52 @@ priv fn follow(threads: [viz.types.ThreadId], any: bool, brief: bool, until: u64
         let state = Gist.of(turns, questions, now).state
         states.push(state)
         if state is .Running { working.push(thread.id) }
-        if json { continue }
-        if threads.len() > 1 { print(safe("=== thread ${thread.id}: ${thread.title} ==="))? }
+        if threads.len() > 1 { print(safe("# Thread ${thread.id} · ${thread.title}"))? }
         for line in if brief { brief_lines(reply)? } else { lines(reply, true)? } { print(line)? }
     }
-    if !working.is_empty() && !json {
-        std.sys.Stdio.eprintln("viz: still working; to go on waiting: viz wait ${std.text.join(["$id" for id in working], " ")}")
+    if !working.is_empty() {
+        std.sys.Stdio.eprintln("viz: Still working. Continue with viz wait ${std.text.join(["$id" for id in working], " ")}")
     }
     exit_of(states)
 }
 
 /// Has the daemon keep the file at `path`, to be attached.
-priv fn upload(path: str) -> viz.protocol.Target needs { viz.client.Daemon, std.sys.Fs } fails { viz.client.Error, std.sys.IoError, Refused } {
+priv fn upload(path: str) -> viz.prompt.Target needs { viz.client.Daemon, std.sys.Fs } fails { viz.client.Error, std.sys.IoError, Refused } {
     let meta = viz.client.Daemon.put_blob(local_file(path)?)?
     .Blob { digest: meta.digest, mime: meta.mime, name: meta.name }
 }
 
 priv fn local_file(path: str) -> viz.blobs.Blob needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let name = std.path.file_name_view(path).map({ move name => name.clone() })
-    if std.sys.Fs.stat(path)?.len > viz.blobs.MAX_BYTES { fail Refused { why: "$path is over ${viz.blobs.MAX_BYTES >> 20} MiB, the most viz attaches" } }
+    if std.sys.Fs.stat(path)?.len > viz.blobs.MAX_BYTES { fail Refused { why: "$path exceeds the ${viz.blobs.MAX_BYTES >> 20} MiB attachment limit." } }
     let bytes = std.sys.Fs.read_regular_bounded(path, viz.blobs.MAX_BYTES)?.into_vec()
     let mime = std.mime.from_path(path) ?? std.mime.sniff(bytes)
     viz.blobs.Blob { bytes, mime: mime.clone(), name }
 }
 
-/// Read files where the command ran. The connector only ever opens blobs by digest.
-pub fn discord_files(mut request: viz.protocol.Request, dir: str) -> Vec<viz.blobs.Blob> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let .To { thread, ask: .Discord { action } } = request else { return [] }
-    let paths = match action {
-        .Reply { attach, .. } | .Send { attach, .. } => attach.clone()
-        _ => return []
-    }
-    if paths.len() > 10 { fail no("attach at most 10 files") }
+/// Reads the files that go along with what `request` sends outside viz, where the command ran. Connectors only open what the daemon keeps.
+pub fn attached_files(mut request: viz.protocol.Request, dir: str) -> Vec<viz.blobs.Blob> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .To { thread, ask: .Act { action: .Send { to, text, attach } } } = request else { return [] }
+    if attach.is_empty() { return [] }
+    if attach.len() > 10 { fail no("Attach at most 10 files.") }
     let blobs: Vec<viz.blobs.Blob> = []
-    let files: Vec<viz.connector.discord.Attachment> = []
+    let files: Vec<viz.connector.Attachment> = []
     let total = 0u64
-    for path in paths {
+    for path in attach {
         let blob = local_file(std.path.join(dir, path.name))?
         total += blob.bytes.len()
-        if total > viz.blobs.MAX_PROMPT_BYTES { fail no("attachments exceed 40 MiB") }
-        files.push(viz.connector.discord.Attachment { name: blob.name.clone() ?? "file", digest: .Some(viz.blobs.Digest.of(blob.bytes)) })
+        if total > viz.blobs.MAX_PROMPT_BYTES { fail no("Attachments exceed 40 MiB.") }
+        files.push(viz.connector.Attachment { name: blob.name.clone() ?? "file", digest: .Some(viz.blobs.Digest.of(blob.bytes)) })
         blobs.push(blob)
     }
-    let ready: viz.connector.discord.Action = match action {
-        .Reply { channel, message, text, .. } => .Reply { channel, message, text: text.clone(), attach: files }
-        .Send { channel, text, .. } => .Send { channel, text: text.clone(), attach: files }
-        _ => return []
-    }
-    request = .To { thread, ask: .Discord { action: ready } }
+    request = .To { thread, ask: .Act { action: .Send { to, text: text.clone(), attach: files } } }
     blobs
 }
 
-/// A reply as what a shell prints, `safe` for a terminal. Only a patch is as Git has it, or it wouldn't apply.
-pub fn lines(reply: viz.protocol.Reply, waiting: bool = false) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
-    if reply is .Diff { change } { patch_lines(change) } else { [safe(line) for line in raw_lines(reply, waiting)?] }
-}
-
-/// What is only done prints nothing.
-priv fn raw_lines(reply: viz.protocol.Reply, waiting: bool = false) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
-    match reply {
-        .Threads { threads, silent } => [thread_line(t, t.machine is .Some(machine) && silent.contains(machine)) for t in threads]
-        .Branches { names } => ["$name" for name in names]
-        .Created { thread } => ["$thread"]
-        .Settings { harness, settings } => {
-            if settings.is_empty() { fail unheard(harness) }
-            ["${s.key}\t${s.current}\t${std.text.join([c.value.clone() for c in s.choices], " ")}" for s in settings]
-        }
-        .Hits { hits, silent } => {
-            let out = ["# $machine can't be reached, so it wasn't searched" for machine in silent]
-            for hit in hits { out.push("${hit.thread}\t${local_time(hit.started_at)?}\t${hit.title}\t${hit.snippet}") }
-            out
-        }
-        .Repos { repos } => ["${repo.path}\t${if repo.origin is .Some(o) { o.name() } else { "-" }}" for repo in repos]
-        .Timers { timers, silent } => {
-            let out = ["# $machine can't be reached, so its timers are missing" for machine in silent]
-            for scheduled in timers {
-                let t = scheduled.timer
-                let suffix = if scheduled.machine is .Some(name) { "@$name" } else { "" }
-                out.push("${t.id}$suffix\t${if scheduled.thread is .Some(id) { "$id" } else { "-" }}\t${local_time(t.due_at)?}\t${if t.repeat is .Some(repeat) { repeat.name.clone() } else { "-" }}\t${t.prompt}")
-            }
-            out
-        }
-        .Unsent { prompt } => [prompt.text.clone()]
-        .Shown { thread, turns, questions, followup, discord_waiting, has_more, undone, .. } => {
-            let out: Vec<str> = if has_more && !turns.is_empty() { ["# older turns: viz show --before ${turns[0].turn.id} ${thread.id}\n"] } else { [] }
-            let model = viz.session.Model { turns: turns.clone(), undone }
-            for i in 0..turns.len() { out.push(turn_text(model, i)) }
-            if viz.session.client.undone_row(model) is .Some(row) { out.push("- ${row.text}\n") }
-            for question in questions { out.push(question_text(thread.id, question)) }
-            for message in discord_waiting { out.push("*waiting:* ${safe(message)}") }
-            if followup is .Some(prompt) { out.push("*waiting:* ${prompt.text}") }
-            if !waiting {
-                let costs = cost_line(thread.costs)
-                if !costs.is_empty() { out.push(costs) }
-            }
-            out
-        }
-        .Checkout { checkout } => checkout_lines(checkout)?
-        .Committed { commit } => ["$commit"]
-        .Landed { outcome } => match outcome {
-            .Landed { commit } => ["$commit"]
-            .Conflicts { files } => fail conflicts(files)
-        }
-        .Cleared { removed_worktree, deleted_branch } => {
-            if removed_worktree && deleted_branch { ["removed worktree and branch"] }
-            else if removed_worktree { ["removed worktree"] }
-            else { [] }
-        }
-        .Proposed { pr } => ["#${pr.number}\t${safe(pr.url)}"]
-        .Drafted { message } => [message.clone()]
-        .DraftedPr { title, body } => [viz.session.client.pr_text(title, body)]
-        .Files { paths } => paths.clone()
-        .Undone { restored, .. } | .Redone { restored, .. } => [restored.summary()]
-        .Catalogue { catalogue } => {
-            let lines: Vec<str> = []
-            for offer in catalogue.offers {
-                let id = offer.harness.id
-                if offer.problem is .Some(why) { lines.push("# $id: $why") }
-                if offer.settings is .Some(settings) {
-                    if viz.settings.find(settings, viz.settings.MODEL) is .Some(i) {
-                        for c in settings[i].choices {
-                            let mark = if c.value == settings[i].current { "\tdefault" } else { "" }
-                            lines.push("$id\t${c.value}\t${c.name}$mark")
-                        }
-                    } else { lines.push("$id\t-\t${offer.harness.name}\tdefault") }
-                } else if offer.problem is .None { lines.push("# $id: checking") }
-            }
-            lines
-        }
-        .Harnesses { harnesses, preferred, machines } => {
-            let out = ["${h.id}\t${h.name}${if preferred == .Some(h.id.clone()) { "\tdefault" } else { "" }}" for h in harnesses]
-            if !machines.is_empty() { out.push("# machines for --on: ${std.text.join(["$m" for m in machines], ", ")}") }
-            out
-        }
-        .Usage { quotas } => if quotas.is_empty() { ["# no provider has said how much is used"] } else { [quota_line(q)? for q in quotas] }
-        .Bots { bots } => [bot_line(b) for b in bots]
-        .Bot { bot, instructions } => bot_detail_lines(bot, instructions)
-        .Refused { why } => fail no(why)
-        .Diff { .. } | .Found { .. } | .Done | .Calling { .. } => []
-    }
-}
-
-priv fn bot_line(b: viz.protocol.Bot) -> str {
-    let state = if b.enabled { "active" } else { "paused" }
-    let disc = if b.problem is .Some(why) { "error: ${safe(why)}" }
-        else if b.discord_connected { "discord" }
-        else if b.discord is .Some { if b.enabled { "discord (connecting)" } else { "discord (paused)" } }
-        else { "-" }
-    let sched = if b.schedules.is_empty() { "-" } else { "${b.schedules.len()} schedules" }
-    let thread = if b.thread is .Some(id) { "$id" } else { "-" }
-    "${b.name}\t$state\t${b.harness}\t${safe(b.workspace)}\t$disc\t$sched\t$thread"
-}
-
-priv fn bot_detail_lines(b: viz.protocol.Bot, instructions: str) -> Vec<str> {
-    let out: Vec<str> = [
-        "bot\t${b.name}",
-        "state\t${if b.enabled { "active" } else { "paused" }}",
-        "harness\t${b.harness}",
-        "workspace\t${safe(b.workspace)}",
-        "thread\t${if b.thread is .Some(id) { "$id" } else { "-" }}",
-    ]
-    if b.discord is .Some(d) {
-        let token_desc = match d.token {
-            .Env { name } => "env:$name"
-            .File { path } => "file:$path"
-            .Inline { .. } => "inline:(stored)"
-        }
-        out.push("discord\t${if b.discord_connected { "connected" } else if !b.enabled { "paused" } else if b.problem is .Some { "disconnected" } else { "connecting" }}\t$token_desc\tusers=${d.users.len()}\tchannels=${d.channels.len()}")
-    }
-    if b.problem is .Some(why) { out.push("problem\t${safe(why)}") }
-    for s in b.schedules { out.push("schedule\t${safe(s.name)}\t${s.cron}\t${safe(s.prompt)}") }
-    if !std.text.trim(instructions).is_empty() {
-        out.push("--- AGENTS.md ---")
-        out.push(safe(std.text.trim_end(instructions)))
-    }
-    out
-}
-
-priv fn parse_bot_schedules(raw: [str]) -> Vec<viz.protocol.BotSchedule> fails { Refused } {
-    let out: Vec<viz.protocol.BotSchedule> = []
-    for item in raw {
-        let parts = std.text.splitn(item, "=", 3)
-        if parts.len() != 3 { fail Refused { why: "write --schedule as NAME=CRON=PROMPT" } }
-        let cron = viz.timer.Cron.parse(parts[1]) catch { e => fail Refused { why: "schedule \"${parts[0]}\": ${e.message()}" } }
-        out.push(viz.protocol.BotSchedule { name: parts[0].clone(), cron, prompt: parts[2].clone() })
-    }
-    out
-}
-
-priv fn parse_bot_discord(
-    existing: Option<viz.protocol.BotDiscord>,
-    token_env: Option<str>,
-    token_file: Option<str>,
-    token_inline: Option<str>,
-    users_raw: [str],
-    channels_raw: [str],
-    gateway: Option<str>,
-    api: Option<str>,
-    clear: bool,
-) -> Option<viz.protocol.BotDiscord> fails { Refused } {
-    if clear { return .None }
-    let token_count: u64 = (if token_env is .Some { 1u64 } else { 0u64 })
-        + (if token_file is .Some { 1u64 } else { 0u64 })
-        + (if token_inline is .Some { 1u64 } else { 0u64 })
-    if token_count > 1u64 {
-        fail Refused { why: "choose only one of --discord-token-env, --discord-token-file, or --discord-token" }
-    }
-    let any_discord = token_count > 0u64 || !users_raw.is_empty() || !channels_raw.is_empty() || gateway is .Some || api is .Some
-    if !any_discord { return existing.clone() }
-    let token: viz.protocol.BotToken = match (token_env, token_file, token_inline) {
-        (.Some(name), _, _) => .Env { name: name.clone() }
-        (_, .Some(path), _) => .File { path: path.clone() }
-        (_, _, .Some(value)) => .Inline { value: value.clone() }
-        _ => match existing {
-            .Some(old) => old.token.clone()
-            .None => fail Refused { why: "provide --discord-token-env, --discord-token-file, or --discord-token" }
-        }
-    }
-    let users: Vec<discord.UserId> = if !users_raw.is_empty() {
-        let parsed: Vec<discord.UserId> = []
-        for u in users_raw {
-            parsed.push(discord.UserId.from_str(u) catch { _ => fail Refused { why: "\"$u\" is not a Discord user id" } })
-        }
-        parsed
-    } else if existing is .Some(old) {
-        old.users.clone()
-    } else { [] }
-    let channels: Vec<discord.ChannelId> = if !channels_raw.is_empty() {
-        let parsed: Vec<discord.ChannelId> = []
-        for c in channels_raw {
-            parsed.push(discord.ChannelId.from_str(c) catch { _ => fail Refused { why: "\"$c\" is not a Discord channel id" } })
-        }
-        parsed
-    } else if existing is .Some(old) {
-        old.channels.clone()
-    } else { [] }
-    let next_gateway: Option<str> = if gateway is .Some { gateway.clone() } else if existing is .Some(old) { old.gateway.clone() } else { .None }
-    let next_api: Option<str> = if api is .Some { api.clone() } else if existing is .Some(old) { old.api.clone() } else { .None }
-    .Some(viz.protocol.BotDiscord { token, users, channels, gateway: next_gateway, api: next_api })
-}
-
-/// How much of a subscription is used, when that starts over, and when the provider said so.
-priv fn quota_line(q: viz.usage.Quota) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
-    let name = q.label()
-    let rows: Vec<str> = ["$name · as of ${local_time(q.updated_at)?}"]
-    for (span, w) in q.meters() {
-        let n = (w.used_percent + 2) / 5
-        let bar = "█".repeat(n)
-        bar.push("░".repeat(20 - n))
-        let reset = if w.resets_at is .Some(at) { " · resets ${local_time(at)?}" } else { "" }
-        rows.push("  $span  $bar ${w.used_percent}%$reset")
-    }
-    std.text.join(rows, "\n")
-}
-
-/// A thread in the list. If its machine was `lost`, nobody knows how it is doing.
-priv fn thread_line(t: viz.protocol.Thread, lost: bool) -> str {
-    let status = if lost { "offline" } else if t.status is .Some(status) { "$status" } else { "new" }
-    let harness = if t.machine is .Some(machine) { "${t.harness}@$machine" } else { "${t.harness}" }
-    let parent = if t.parent is .Some(id) { "$id" } else { "-" }
-    let costs = cost_line(t.costs)
-    let suffix = if costs.is_empty() { "" } else { "\t$costs" }
-    "${t.id}\t$status\t$harness\t${t.title}\t$parent\t${std.text.join([s.name.clone() for s in t.settings.all], " · ")}$suffix"
-}
-
-priv fn cost_line(costs: viz.protocol.Costs) -> str {
-    let parts: Vec<str> = []
-    if costs.own is .Some(cost) { parts.push("Cost: ${viz.session.cost_text(cost)}") }
-    if !costs.tree.is_empty() { parts.push("Tree cost: ${viz.session.tree_cost(costs)}") }
-    std.text.join(parts, " · ")
-}
-
-/// The patch, after a line for each file that is too big or too binary to be in it. Tools that read patches skip those.
-priv fn patch_lines(change: viz.change.Change) -> Vec<str> {
-    let shown = if change.patch.is_empty() { [] } else { viz.change.worth_showing(change.files) }
-    let out = ["# ${safe(viz.change.describe([file.clone()])).replace("\n", " ")}, not shown" for file in change.files if !shown.contains(file.path)]
-    // Printing ends it with a newline again.
-    if change.patch.ends_with("\n") { out.push(change.patch[..change.patch.len() - 1].clone()) }
-    out
-}
-
-priv fn apart(d: viz.git.Drift) -> str { "${d.ahead} ahead, ${d.behind} behind" }
-
-priv fn checkout_lines(c: viz.git.Checkout) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError } {
-    let out = ["branch\t${if c.seen.branch is .Some(name) { "$name" } else { "-" }}"]
-    if c.base is .Some(base) { out.push("base\t${base.name}\t${apart(base.drift)}") }
-    if c.upstream is .Some(drift) { out.push("upstream\t${apart(drift)}") }
-    if c.pr is .Some(pr) { out.push("pr\t${pr.line()}\t${safe(pr.url)}") }
-    out.push("next\t${c.advice()}")
-    out.push("seen\t${c.seen.word()}")
-    for one in c.commits { out.push("${one.id.short()}\t${local_time(one.at)?}\t${one.summary}") }
-    out
-}
-
 /// One subscription covers the whole set. Keep the first ready turn even if another starts while its peers finish. At `until` those
-/// that aren't ready are returned as they are, unless `any` of them was. With `json` each is printed as soon as it is ready.
-priv fn wait(threads: [viz.types.ThreadId], any: bool, until: u64, json: bool) -> Vec<viz.protocol.Reply>
-    needs { viz.client.Daemon, std.sys.Clock, std.sys.Stdio } fails { viz.client.Error }
+/// that aren't ready are returned as they are, unless `any` of them was.
+priv fn wait(threads: [viz.types.ThreadId], any: bool, until: u64) -> Vec<viz.protocol.Reply>
+    needs { viz.client.Daemon } fails { viz.client.Error }
 {
     let ready: Map<viz.types.ThreadId, viz.protocol.Reply> = Map.new()
     let problem: Option<viz.client.Error> = .None
@@ -520,7 +226,6 @@ priv fn wait(threads: [viz.types.ThreadId], any: bool, until: u64, json: bool) -
             if ready.contains(id) || !concerns(news, id) { continue }
             let reply = viz.client.Daemon.ask(.To { thread: id, ask: .Show {} }) catch { e => { problem = .Some(e); return false } }
             if reply is .Shown { turns, questions, .. } && !turns.is_empty() && questions.is_empty() && turns[turns.len() - 1].turn.ending is .None { continue }
-            if json { let _ = tell(reply) }
             ready.insert(id, latest(reply))
             if any || !(reply is .Shown { .. }) { return false }
         }
@@ -531,7 +236,6 @@ priv fn wait(threads: [viz.types.ThreadId], any: bool, until: u64, json: bool) -
         for id in threads {
             if ready.contains(id) { continue }
             let reply = viz.client.Daemon.ask(.To { thread: id, ask: .Show {} })?
-            if json { let _ = tell(reply) }
             ready.insert(id, latest(reply))
         }
     }
@@ -540,61 +244,24 @@ priv fn wait(threads: [viz.types.ThreadId], any: bool, until: u64, json: bool) -
     out
 }
 
-/// Prints a thread as an object, and says whether that reached anyone. A refusal is told after all are in.
-priv fn tell(reply: viz.protocol.Reply) -> bool needs { std.sys.Clock, std.sys.Stdio } {
-    let .Ok(line) = try brief_json(reply) else { return false }
-    (try print(line)) is .Ok(_)
-}
-
 /// A thread as it was shown, with only its latest turn.
 priv fn latest(reply: viz.protocol.Reply) -> viz.protocol.Reply {
-    let .Shown { thread, turns, questions, followup, discord_waiting, commands, background, turn_count, tool_count, undone, .. } = reply else { return reply.clone() }
+    let .Shown { thread, turns, questions, queue, commands, background, turn_count, tool_count, .. } = reply else { return reply.clone() }
     let last: Vec<viz.protocol.PastTurn> = []
     if !turns.is_empty() { last.push(turns[turns.len() - 1].clone()) }
-    .Shown { thread: thread.clone(), turns: last, questions: questions.clone(), followup: followup.clone(), discord_waiting: discord_waiting.clone(), commands: commands.clone(), background: background.clone(), has_more: false, turn_count, tool_count, undone }
-}
-
-/// What someone checking on a thread wants: how its last turn is doing, what it said last, and what it asks.
-fn brief_lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { Refused } {
-    match reply {
-        .Refused { why } => fail no(why)
-        .Shown { thread, turns, questions, .. } => {
-            let raw: Vec<str> = if turns.is_empty() { ["nothing yet"] } else { [brief(turns[turns.len() - 1], viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 })] }
-            for question in questions { raw.push(question_text(thread.id, question)) }
-            [safe(line) for line in raw]
-        }
-        _ => []
-    }
-}
-
-/// The same as one JSON object.
-priv fn brief_json(reply: viz.protocol.Reply) -> str needs { std.sys.Clock } fails { Refused } {
-    match reply {
-        .Refused { why } => fail no(why)
-        .Shown { thread, turns, questions, .. } => summary(thread, turns, questions, viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 })
-        _ => fail Refused { why: "the thread wasn't shown" }
-    }
-}
-
-/// A turn as how it is doing, then its last words.
-fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
-    let gist = Gist.of([past.clone()], [], now)
-    let why = if gist.error is .Some(error) { ": $error" } else { "" }
-    let now_doing = if gist.doing.is_empty() { "" } else { " · ${gist.doing}" }
-    let head = "*${past.turn.status()}$why · ${viz.session.elapsed_text(gist.took_ms)} · ${viz.session.client.counted(gist.tools, "tool")}$now_doing*"
-    if gist.words.is_empty() { head } else { "$head\n\n${gist.words}" }
+    .Shown { thread: thread.clone(), turns: last, questions: questions.clone(), queue: queue.clone(), commands: commands.clone(), background: background.clone(), has_more: false, turn_count, tool_count }
 }
 
 /// Whether the thread may have stopped working because of `news`.
 priv fn concerns(news: viz.client.News, id: viz.types.ThreadId) -> bool {
     match news {
         .Behind | .Changed(.Machine { silent: false, .. }) => true
-        .Changed(.Deleted { thread }) | .Changed(.In { thread, event: .Turn { .. } | .Questions { .. } | .Rewound }) => thread == id
+        .Changed(.Deleted { thread }) | .Changed(.In { thread, event: .Turn { .. } | .Questions { .. } | .Replaced }) => thread == id
         _ => false
     }
 }
 
-/// Has a bot do something on Discord, waits for it, and returns how it went.
+/// Has something done outside viz, waits for it, and returns how it went.
 priv fn call(request: viz.protocol.Request) -> str needs { viz.client.Daemon } fails { viz.client.Error, Refused } {
     let asked: Option<std.Result<viz.protocol.Reply, viz.client.Error>> = .None
     let waiting_for: Option<viz.types.CallId> = .None
@@ -617,142 +284,9 @@ priv fn call(request: viz.protocol.Request) -> str needs { viz.client.Daemon } f
         }
     }?
     if asked is .Some(reply) && reply? is .Refused { why } { fail no(why) }
-    let .Some(done) = outcome else { fail Refused { why: "lost track of it; read the channel to see whether it worked" } }
+    let .Some(done) = outcome else { fail Refused { why: "Lost the reply. Check whether it was done before you try again." } }
     if !done.ok { fail no(done.text) }
     done.text.clone()
-}
-
-/// Prints every change as one line of JSON until the daemon stops.
-priv fn watch() needs { viz.client.Daemon, std.sys.Stdio } fails { viz.client.Error } {
-    viz.client.Daemon.listen() { news =>
-        let line = match news {
-            .Changed(update) => std.json.encode(update)
-            .Behind => r#"{"changed":"behind"}"#
-        }
-        // Whoever was reading has gone.
-        (try print(line)) is .Ok(_)
-    }?
-}
-
-/// `model.turns[n]`, for people.
-fn turn_text(model: viz.session.Model, n: u64) -> str {
-    let past = model.turns[n]
-    let parts: Vec<str> = if past.turn.source is .Some(.Harness) && past.turn.prompt.is_empty() { ["*turn ${past.turn.id}*"] }
-        else { ["> ${past.turn.prompt.replace("\n", "\n> ")}", "*turn ${past.turn.id}*"] }
-    if past.turn.source is .Some(source) { parts.push("*${source_text(source)}*") }
-    for place in 0..past.entries.len() {
-        let entry = past.entries[place]
-        if entry.is_blank() { continue }
-        parts.push(match entry {
-            .Usage { .. } | .Took { .. } => continue
-            .Compacted { .. } | .System { .. } => if viz.session.client.system_row(model, n, place) is .Some(row) { "- ${row.text}" } else { continue }
-            .Text { text } => text.clone()
-            .Thought { text } => {
-                let shown = ["*${std.text.trim(line)}*" for line in std.text.lines(text) if !std.text.trim(line).is_empty()]
-                if shown.is_empty() { continue }
-                std.text.join(shown, "\n")
-            }
-            .Tool { act, status, changes, .. } => {
-                let files = viz.change.files_of(changes)
-                let title = viz.transcript.short_title(act)
-                if act.only_changed(files) is .Some { "- $title${viz.change.count_lines(files)} (${status.as_str()})" }
-                else if files.is_empty() { "- $title (${status.as_str()})" }
-                else { "- $title (${status.as_str()}, ${viz.change.describe(files)})" }
-            }
-            .Subagent { title, status, messages, truncated, .. } => {
-                let said = std.text.join([one.text.clone() for one in messages], "\n")
-                let head = "- Subagent: ${title ?? "Subagent"} (${status.as_str()})"
-                if std.text.trim(said).is_empty() { head } else { "$head\n\n  > ${if truncated { "…" } else { "" }}${std.text.trim(said).replace("\n", "\n  > ")}" }
-            }
-            .Changed { change } => "- ${viz.change.describe(change.files)}"
-            .Plan { plan: .Markdown { content, path }, .. } => if path is .Some(file) { "*plan in $file*\n\n$content" } else { "*plan*\n\n$content" }
-            .Plan { plan: .Items(steps), .. } => std.text.join(["- ${step.content} (${step.status.as_str()})" for step in steps], "\n")
-            .Discord { action, outcome, .. } => discord_text(action, outcome)
-            .Said { text } => "→ owner: $text"
-            .Told { bot, text } => "→ $bot: $text"
-            .Question { .. } => if viz.session.client.answered_question(entry) is .Some(q) { "- ${viz.session.client.question_summary(q)}" } else { continue }
-        })
-    }
-    match past.turn.ending {
-        .Some(viz.protocol.Ending { how: .Completed, .. }) => {}
-        .Some(viz.protocol.Ending { how, .. }) if how is .Failed { .. } => if how.owner_error() is .Some(error) { parts.push("**Failed:** $error") }
-        _ => parts.push("*${past.turn.status()}*")
-    }
-    for row in viz.session.client.moved_rows(past) { parts.push("- ${row.text}") }
-    "${std.text.join(parts, "\n\n")}\n"
-}
-
-/// Where a prompt came from, for people.
-fn source_text(source: viz.connector.Source) -> str {
-    match source {
-        .Discord { post } => {
-            let place = if post.channel_name is .Some(name) { "in #$name" } else { "in a direct message" }
-            "from ${post.author} via Discord, $place · ${post.link}"
-        }
-        .Bot { name, .. } => "from $name"
-        .Timer { name: .Some(name) } => "schedule $name"
-        .Timer { name: .None } => "reminder"
-        .Child { thread } => "from thread $thread"
-        .Nudge => "from viz"
-        .Harness => "from the harness"
-    }
-}
-
-priv fn discord_text(action: viz.connector.discord.Action, outcome: Option<viz.connector.Outcome>) -> str {
-    let what = match action {
-        .Send { text, attach } => "→ Discord: ${viz.connector.discord.caption(text, attach)}"
-        .Reply { text, attach } => "↳ Discord: ${viz.connector.discord.caption(text, attach)}"
-        .React { emoji, .. } => "reacted $emoji on Discord"
-        .Read { last, .. } => "read the last $last messages on Discord"
-    }
-    match outcome {
-        .None => "$what (sending)"
-        .Some(done) if !done.ok => "$what (failed: ${done.text})"
-        .Some(done) => if done.link is .Some(link) { "$what · $link" } else { what }
-    }
-}
-
-/// A question, and what to run to answer it.
-fn question_text(thread: viz.types.ThreadId, question: viz.protocol.Question) -> str {
-    let lines: Vec<str> = ["? ${question.id}: ${question.text}"]
-    let answer = "viz answer $thread ${question.id}"
-    match question.kind {
-        .Choice { choices } => {
-            for choice in choices { lines.push("  ${choice.id.as_str()}: ${choice.name}") }
-            let first = if choices.is_empty() { "…" } else { choices[0].id.as_str() }
-            lines.push("  $answer ${quoted(first)}")
-        }
-        .Form { schema } => { lines.push("  $schema"); lines.push("  $answer ${quoted(filled(schema))}") }
-        .Url { url, .. } => { lines.push("  $url"); lines.push("  Go there, then: $answer 'done'") }
-    }
-    std.text.join(lines, "\n")
-}
-
-/// `text` as one word of a shell's command line.
-priv fn quoted(text: str) -> str { "'${text.replace("'", r#"'\''"#)}'" }
-
-/// An answer that fits the form, to show how one is written: what it starts with, and something for what it must have.
-priv fn filled(schema: str) -> str {
-    let .Some(form) = viz.session.Form.parse(schema) else { return "{…}" }
-    let demanding = form.fields.any({ f => f.required })
-    for field in mut form.fields {
-        if demanding && !field.required { continue }
-        match field.kind {
-            .One | .Many => if field.chosen.is_empty() { field.chosen.push(0) }
-            .Text => if field.text.is_empty() { field.text = "…" }
-            .Number { .. } => if field.text.is_empty() { field.text = "1" }
-        }
-    }
-    form.at = form.fields.len()
-    match try form.next() {
-        .Ok(.Some(json)) => json.clone()
-        _ => "{…}"
-    }
-}
-
-priv fn local_time(at: viz.types.Moment) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
-    let local = std.time.local(std.time.Timestamp { ns: at.ms * 1_000_000 })?
-    "${std.time.format_date(local.date)} ${std.time.format_time(local.time)}"
 }
 
 priv fn print(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }

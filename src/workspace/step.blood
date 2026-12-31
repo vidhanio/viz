@@ -9,113 +9,98 @@ pub enum Step {
     Ask(Errand)
     /// Have a session with a harness ready, and pass it on to `opened`.
     Visit(Visit)
-    /// Do this with `viz.git.act`, and tell `acted` how it went.
-    Act(Chore)
+    /// Have Git remove this worktree with `Watch.clear`, and tell `worktree_removed` how it went.
+    RemoveWorktree(Removal)
+    /// Have Git bundle the branch of a thread that moves, and tell `packed`.
+    Pack(Packing)
     /// Have Git build this worktree and set it up, and tell `worktree_made`. If nobody lives in it then, have Git take it away again.
     MakeWorktree(Plot)
-    /// Have Git ask the remote what is new, and tell `enquired` whether it could.
-    Fetch(Enquiry)
-    /// It was asked, but the answer was lost, and nobody can know whether it was done.
-    Unknown
+    /// Build the folder of a bot, and tell `bot_made`.
+    MakeBot(Nest)
 }
 
-/// Something to ask another machine.
-@derive(Eq, Show)
-pub struct Errand { pub machine: viz.types.MachineName, pub request: viz.protocol.Request, purpose: Purpose }
-
-@derive(Eq, Show)
-enum Purpose {
-    /// It is about this thread of ours, which is over there.
-    Relay { thread: viz.types.ThreadId, stopping: Option<StopTree> = .None }
-    /// Someone wants to know what it offers.
-    Browse
-    /// A thread of ours is to go there. `first` as long as it can't have got it.
-    Transfer { thread: viz.types.ThreadId, key: viz.types.StartKey, first: bool }
-    Search(Hunt)
-}
-
-/// A session that is needed at `place`, with the harness set to `picks`. One with a `prompt` is only for that, and is ended after it.
-pub struct Visit { pub place: viz.run.Place, pub picks: Vec<viz.settings.Pick>, reason: Reason, pub prompt: Option<str> = .None }
+/// A session that is needed at `place`, with the harness set to `picks`.
+pub struct Visit { pub place: viz.run.Place, pub picks: Vec<viz.settings.Pick>, reason: Reason }
 
 enum Reason {
     /// Someone wants to know what there is to choose.
     Look
-    /// Someone wants a commit message.
-    Draft
-    /// Someone wants a pull request title and body.
-    DraftPr
     /// The owner chose these for the thread.
     Set { thread: viz.types.ThreadId, more: Vec<viz.settings.Pick>, carried_effort: Option<str> = .None }
     /// This number is reserved for the thread.
-    Create { thread: viz.types.ThreadId, wish: viz.protocol.Wish, key: Option<viz.types.StartKey> }
+    Create { thread: viz.types.ThreadId, tenant: Tenant }
 }
 
 /// What a session that was visited says of itself.
 pub struct Opened {
     pub session: Option<acp.SessionId>
     pub settings: Vec<viz.settings.Setting>
-    /// The last thing it said to the prompt.
-    pub said: str = ""
 }
 
 /// There is no session, because of `why`.
 @derive(Eq, Show)
 pub struct NotOpened { pub why: str }
 
-/// Starts on `request`. `key` is one that was never used.
-pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, key: viz.types.StartKey, now: viz.types.Moment) -> Step
-    needs { sql.Db, viz.git.Git } fails { sql.Error }
-{
+pub fn Workspace.begin(mut w: Workspace, request: viz.protocol.Request, now: viz.types.Moment) -> Step needs { sql.Db, viz.blobs.Blobs, viz.git.Git } fails { sql.Error } {
+    if w.elsewhere(request) is .Some(step) { return step }
     .Answered(match request {
-        .To { thread, ask: .Stop { tree: true } } => return w.stop_tree(thread, now)?
-        .To { thread, ask } => return if viz.store.away(thread)? is .Some(away) { relay(away, ask)? } else { w.ask_here(thread, ask, key, now)? }
-        .Create { wish } => {
-            if wish.parent is .Some(id) && viz.store.thread(id)? is .None { return .Answered(refused("there is no thread $id to work for")) }
-            return if wish.on is .Some(machine) { w.send_away(machine, wish, key, now)? } else { w.create(wish, .None, now)? }
+        .To { thread, ask: unsigned } => {
+            let (ask, told) = match w.sign(thread, unsigned)? { .Ok(pair) => pair, .Err(why) => return .Answered(refused(why)) }
+            if thread.machine is .Some(machine) { return w.relay(machine, thread, ask, told) }
+            let .Some(found) = viz.store.thread(thread)? else { return .Answered(refused("there is no thread $thread")) }
+            let step = w.ask_here(found, ask, now)?
+            if told is .Some(letter) && !(step is .Answered(.Refused { .. })) { w.keep_letter(letter)? }
+            return step
         }
-        .Branches { from, on: .Some(machine), dir } => match site_on(machine, from, dir) {
-            .Ok(site) => return browse(machine, .BranchesHere { site })
-            .Err(why) => refused(why)
-        }
-        .Branches { from, on: .None, dir } => bases(dir_of(from, dir))
-        .BranchesHere { site } => match directory(site)? { .Ok(dir) => bases(dir), .Err(why) => refused(why) }
-        .Host { order } => return w.receive(order, now)?
-        .ReceiveMove { parcel } => return w.take_in(parcel, now)?
-        .Catalogue { on: .Some(machine) } => return browse(machine, .Catalogue {})
-        .Catalogue { on: .None } => .Catalogue { catalogue: w.catalogue.snapshot.clone() }
-        .Harnesses { on: .Some(machine) } => return browse(machine, .Harnesses {})
-        .Harnesses { on: .None } => .Harnesses { harnesses: w.named_harnesses(), preferred: w.default_harness.clone(), machines: w.machines.clone() }
-        .Usage => .Usage { quotas: w.quotas.clone() }
-        .Settings { on: .Some(machine), harness } => return browse(machine, .Settings { harness: harness.clone() })
-        .Settings { on: .None, harness } => return w.offers(harness)
-        .Search { query } => return w.gather(.Words { query: query.clone(), hits: viz.store.search(query, MOST_HITS)? })
-        .SearchHere { query } => found_here(query)?
-        .Files { from, on: .Some(machine), dir, query } => match site_on(machine, from, dir) {
-            .Ok(site) => return browse(machine, .FilesHere { site, query: query.clone() })
-            .Err(why) => refused(why)
-        }
-        .Files { from, on: .None, dir, query } => files_in(dir_of(from, dir), query)
-        .FilesHere { site, query } => match directory(site)? { .Ok(dir) => files_in(dir, query), .Err(why) => refused(why) }
-        .Threads => .Threads { threads: w.list_threads()?, silent: w.silent.clone() }
-        .Archived => .Threads { threads: viz.store.archived_threads()?, silent: [] }
-        .Repos { on: .Some(machine) } => return browse(machine, .Repos {})
-        .Repos { on: .None } => .Repos { repos: [viz.protocol.Repo {
-            path: path.clone(), origin: viz.git.Git.origin(path) ?? .None,
-        } for path in viz.store.repositories()?] }
-        .Timers => return w.gather(.Timers(scheduled()?))
-        .TimersHere => .Timers { timers: scheduled()?, silent: [] }
-        .Forget { timer, on: .Some(machine) } => return browse(machine, .Forget { timer })
-        .Forget { timer, on: .None } => if viz.store.delete_timer(timer)? {
+        .Create { wish } => return if wish.on is .Some(machine) { w.send_away(machine, wish) } else { w.create(wish, now)? }
+        .Adopt { parcel } => return w.take_in(parcel, now)?
+        .Threads { everywhere } => w.list(everywhere)?
+        .Archived { everywhere } => return w.gather(.Archived(viz.store.archived_threads()?), everywhere)
+        .Timers { everywhere } => return w.gather(.Timers(viz.store.timers()?), everywhere)
+        .Search { query, everywhere } => return w.gather(.Words { query: query.clone(), hits: viz.store.search(query, MOST_HITS)? }, everywhere)
+        .Open { dir } => w.open(dir, now)?
+        .RenameProject { project, name, .. } => w.rename_project(project, name)?
+        .MoveProject { project, path, .. } => w.move_project(project, path)?
+        .RemoveProject { project, .. } => w.remove_project(project)?
+        .CreateBot { name, about, harness } => return w.create_bot(name, about, harness)?
+        .Branches { at, .. } => match directory(at)? { .Ok(dir) => bases(dir), .Err(why) => refused(why) }
+        .Files { at, query, .. } => match directory(at)? { .Ok(dir) => files_in(dir, query), .Err(why) => refused(why) }
+        .Catalogue { .. } => .Catalogue { catalogue: w.catalogue.snapshot.clone() }
+        .Harnesses { .. } => .Harnesses { harnesses: w.named_harnesses(), preferred: w.default_harness.clone(), machines: w.machines() }
+        .Usage => .Usage { quotas: w.reported_usage() }
+        .Settings { harness, .. } => return w.offers(harness)
+        .Forget { timer, .. } => if viz.store.delete_timer(timer)? {
             w.timers_changed()
             .Done
         } else { refused("there is no timer $timer") }
-        .Bots => w.list_bots()?
-        .Bot { name } => w.get_bot(name)?
-        .CreateBot { spec } => w.create_bot(spec, now)?
-        .UpdateBot { spec } => w.update_bot(spec, now)?
-        .ReconnectBot { name } => w.reconnect_bot(name)?
-        .DeleteBot { name, delete_thread } => w.delete_bot(name, delete_thread)?
     })
+}
+
+/// Asks another machine, if `request` says so and is no more than a question to it.
+priv fn Workspace.elsewhere(w: Workspace, request: viz.protocol.Request) -> Option<Step> needs { viz.git.Git } {
+    let (machine, there): (viz.types.MachineName, viz.protocol.Request) = match request {
+        .Catalogue { on: .Some(machine) } => (machine, .Catalogue {})
+        .Harnesses { on: .Some(machine) } => (machine, .Harnesses {})
+        .Settings { on: .Some(machine), harness } => (machine, .Settings { harness: harness.clone() })
+        .Forget { timer, on: .Some(machine) } => (machine, .Forget { timer })
+        .RenameProject { project, on: .Some(machine), name } => (machine, .RenameProject { project, name: name.clone() })
+        .MoveProject { project, on: .Some(machine), path } => (machine, .MoveProject { project, path: path.clone() })
+        .RemoveProject { project, on: .Some(machine) } => (machine, .RemoveProject { project })
+        .Branches { at, on: .Some(machine) } => match site_on(machine, at) { .Ok(site) => (machine, .Branches { at: site }), .Err(why) => return .Some(.Answered(refused(why))) }
+        .Files { at, on: .Some(machine), query } => match site_on(machine, at) { .Ok(site) => (machine, .Files { at: site, query: query.clone() }), .Err(why) => return .Some(.Answered(refused(why))) }
+        _ => return .None
+    }
+    .Some(w.errand(machine, there, .Relay {}))
+}
+
+/// The other machines there are.
+fn Workspace.machines(w: Workspace) -> Vec<viz.types.MachineName> { [one.machine for one in w.mirrors] }
+
+priv fn Workspace.list(w: Workspace, everywhere: bool) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let (threads, projects) = (w.list_threads()?, viz.store.projects()?)
+    if !everywhere { return .Threads { threads, projects } }
+    for one in w.mirrors { threads.append_cloned(one.threads); projects.append_cloned(one.projects) }
+    .Threads { threads, projects, silent: w.silent() }
 }
 
 priv fn bases(dir: str) -> viz.protocol.Reply needs { viz.git.Git } {
@@ -124,61 +109,62 @@ priv fn bases(dir: str) -> viz.protocol.Reply needs { viz.git.Git } {
 }
 
 priv fn Workspace.named_harnesses(w: Workspace) -> Vec<viz.protocol.Harness> {
-    [viz.protocol.Harness { id: id.clone(), name: config.name.clone() ?? "$id", brand: config.brand.clone() } for (id, config) in w.harnesses.entries()]
+    [viz.protocol.Harness { id: id.clone(), name: config.name.clone() ?? "$id", icon: config.icon.clone(), usage: config.usage.clone() } for (id, config) in w.harnesses.entries()]
 }
 
 /// Does what is asked of a thread of this machine.
-priv fn Workspace.ask_here(mut w: Workspace, thread: viz.types.ThreadId, ask: viz.protocol.Ask, key: viz.types.StartKey, now: viz.types.Moment) -> Step
-    needs { sql.Db, viz.git.Git } fails { sql.Error }
-{
-    if !(ask is .Move { .. } | .Show | .Look { .. } | .Checkout { .. }) && w.on_its_way(thread)? is .Some(why) {
-        // Nobody can be asked any more. Whatever arrived there stays there.
-        if !(ask is .Delete && viz.store.leaving_for(thread)? is .Some(machine) && !w.machines.contains(machine)) { return .Answered(refused(why)) }
-    }
-    if viz.store.thread(thread)? is .None { return .Answered(refused("there is no thread $thread")) }
+priv fn Workspace.ask_here(mut w: Workspace, found: viz.protocol.Thread, ask: viz.protocol.Ask, now: viz.types.Moment) -> Step needs { sql.Db, viz.blobs.Blobs, viz.git.Git } fails { sql.Error } {
+    let thread = found.id
     .Answered(match ask {
-        .Move { to, dir } => return w.send_off(thread, to, dir, key)?
+        .Move { to, dir } => return w.send_off(thread, to, dir)?
         .Set { harness, picks } => return w.set(thread, harness, picks)?
         .Settings { harness } => return w.settings(thread, harness)?
+        .RemoveWorktree { force } => return w.remove_worktree(thread, force)?
+        .Stop { tree: true } => return w.stop_tree(thread)?
         .Show { before } => w.show(thread, before)?
-        .Send { prompt, hurry, anchors } => match settle_anchors(prompt, anchors)? {
+        .Send { prompt, queue, anchors, from } => match settle_anchors(prompt, anchors) {
             .Err(why) => refused(why)
-            .Ok(said) => if w.find(thread) is .Some(i) { w.add(i, said, hurry, now)? } else { w.start(thread, viz.store.Prompt.new(said, .None), now)? }
+            .Ok(said) => {
+                let source = source_of(found, from)
+                if w.find(thread) is .Some(i) { w.add(i, said, source, !queue, now)?; .Done } else { w.start(thread, viz.store.Prompt.new(said, source), now)? }
+            }
         }
-        .Hurry => {
-            if w.find(thread) is .Some(i) { w.hurry(i) }
-            .Done
-        }
-        .Unsend => {
-            if w.find(thread) is .Some(i) && w.take_back(i, now)? is .Some(prompt) { .Unsent { prompt: prompt.clone() } } else { refused("nothing is waiting") }
-        }
-        .Stop { tree: true } => return w.stop_tree(thread, now)?,
-        .Stop { tree: false } => if w.find(thread) is .Some(i) { w.stop(i, now)? } else { .Done }
+        .SendNow { message } => w.send_now(thread, message)?
+        .TakeBack { message } => if w.take_back(thread, message)? is .Some(prompt) { .Unsent { prompt } } else { refused("nothing is waiting that you can take back") }
+        .Stop { tree: false } => if w.find(thread) is .Some(i) { w.stop(i)? } else { .Done }
         .StopWork { kind, id } => w.stop_work(thread, kind, id)?
         .Answer { question, answer } => w.answer(thread, question, answer)?
-        .Undo { from } => w.undo_turns(thread, from)?
-        .Redo => w.redo_turns(thread)?
-        .Look { view } => w.look(thread, view)?
-        .Checkout { fetch } => return w.stand(thread, fetch, now)?
-        .Commit { .. } | .Push { .. } | .Pull { .. } | .Land { .. } | .Clear { .. } | .Propose { .. } => return w.set_out(thread, ask)?
-        .DraftMessage { seen, paths } => return w.draft(thread, seen, paths)?
-        .DraftPr { seen } => return w.draft_pr(thread, seen)?
-        .Files { query } => if viz.store.thread(thread)? is .Some(found) { files_in(found.cwd, query) } else { refused("there is no thread $thread") }
-        .Rename { title } => {
-            if !viz.store.rename_thread(thread, title)? { return .Answered(refused("there is no thread $thread")) }
-            w.thread_changed(thread)?
-            if w.find(thread) is .Some(i) { w.live[i].commands.push(.SetTitle { title: title.clone() }) }
-            .Done
-        }
+        .Look { view } => look(found, view)?
+        .Checkout => checkout(found)
+        .Files { query } => files_in(found.cwd, query)
+        .Rename { title } => w.rename(found, title)?
         .Archive { archived } => {
-            if !viz.store.archive_thread(thread, archived)? { return .Answered(refused("there is no thread $thread")) }
+            if found.stays() { return .Answered(refused("${found.title} stays. Pause it if it should be quiet")) }
+            viz.store.archive_thread(thread, archived)?
             w.thread_changed(thread)?
             .Done
         }
-        .Delete => w.delete(thread)?
-        .Remind { when, prompt } => w.remind(thread, when, prompt, now)?
-        .Say { text } => w.say(thread, text)?
-        .Message { bot, text } => w.message(thread, bot, text, now)?
-        .Discord { action } => w.call(thread, action)?
+        .Delete => w.delete(found)?
+        .Wipe => w.wipe(found)?
+        .Pause { paused } => w.pause(found, paused)?
+        .Connect { secret, reach } => w.connect(found, secret, reach)?
+        .Disconnect { connector } => w.disconnect(thread, connector)?
+        .Reconnect { connector } => w.connect_again(found, connector)?
+        .Remind { when, repeat, prompt } => w.remind(thread, when, repeat, prompt, now)?
+        .Act { action } => w.act(thread, action)?
     })
+}
+
+priv fn Workspace.rename(mut w: Workspace, thread: viz.protocol.Thread, title: str) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    if std.text.trim(title).is_empty() { return refused("a thread needs a name") }
+    match thread.kind {
+        .Bot { .. } => return refused("a bot keeps its name")
+        // It goes by its project's.
+        .Lead => return if thread.project is .Some(project) { w.rename_project(project, title)? } else { .Done }
+        .Thread => {}
+    }
+    viz.store.rename_thread(thread.id, title)?
+    w.thread_changed(thread.id)?
+    if w.find(thread.id) is .Some(i) { w.live[i].commands.push(.SetTitle { title: title.clone() }) }
+    .Done
 }

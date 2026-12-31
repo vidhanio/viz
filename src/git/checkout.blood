@@ -1,5 +1,5 @@
-/// How a checkout stands: its branch, what that goes into, and what isn't committed or pushed. The next step follows from that
-/// alone, so everyone who asks for it hears the same.
+/// How a checkout stands: its branch, what that goes into, and what isn't committed or pushed. viz only looks. Agents and the owner
+/// have `git` for the rest.
 namespace viz.git
 
 /// How far two branches went apart, in commits.
@@ -11,193 +11,56 @@ pub struct Drift { pub ahead: u64 = 0, pub behind: u64 = 0 }
 pub struct Base {
     pub name: viz.types.BranchName
     pub drift: Drift
-    /// Whether it is a branch here. One that is only known from the remote can be compared with, but nothing can be merged into it.
-    pub local: bool
-    /// Proof for branch deletion. Equal file contents alone do not establish ancestry.
+    /// Whether the base has everything the branch did, by its commits or squashed.
     pub merged: bool
-    /// Whether a merge would leave the base tree unchanged.
-    pub noop: bool
 }
 
 @derive(Eq, Show, std.Json)
 pub struct CommitInfo { pub id: viz.types.CommitId, pub summary: str, pub at: viz.types.Moment }
 
-/// The destination as inspected, including where it was checked out.
 @derive(Eq, Show, std.Json)
-pub struct Destination {
-    pub name: viz.types.BranchName
-    pub tip: viz.types.CommitId
-    pub holder: Option<str>
-}
-
-@derive(Eq, Show, std.Json)
-pub struct Seen {
-    pub into: Option<Destination> = .None
+pub struct Checkout {
+    pub root: str
+    /// Whether it is a worktree beside the project's own checkout.
+    pub linked: bool
     /// `None` when a commit is checked out by itself.
     pub branch: Option<viz.types.BranchName>
     /// `None` before the first commit.
     pub head: Option<viz.types.CommitId>
-    /// The files, committed or not.
-    pub tree: Tree
-}
-
-/// Where a branch is pushed and fetched: the name of a remote, or an address.
-@derive(Eq, viz.types.Name)
-@viz.types.Name(like: "remote", what: "a Git remote")
-struct Remote { priv text: str }
-
-/// A single shell word. Hex keeps whitespace in the destination path unambiguous.
-pub fn Seen.word(s: Seen) -> str {
-    let suffix = if s.into is .Some(d) { ":${d.name}:${d.tip}:${std.enc.hex_str(d.holder ?? "")}" } else { "" }
-    "${if s.branch is .Some(name) { "$name" } else { "-" }}:${if s.head is .Some(id) { "$id" } else { "-" }}:${s.tree}$suffix"
-}
-
-pub fn Seen.parse(word: str) -> Option<Seen> {
-    let parts = std.text.splitn(word, ":", 6)
-    if parts.len() != 3 && parts.len() != 6 { return .None }
-    let into: Option<Destination> = if parts.len() == 6 {
-        let name = viz.types.BranchName.parse(parts[3]) catch { viz.types.BadName {} => return .None }
-        let tip = viz.types.CommitId.parse(parts[4]) catch { viz.types.BadName {} => return .None }
-        .Some(Destination { name, tip, holder: if parts[5].is_empty() { .None } else { .Some(try { std.enc.hex_decode_vec(parts[5])?.into_str()? } catch { std.Malformed {} => return .None }) } })
-    } else { .None }
-    let branch: Option<viz.types.BranchName> = if parts[0] == "-" { .None } else { .Some(viz.types.BranchName.parse(parts[0]) catch { viz.types.BadName {} => return .None }) }
-    let head: Option<viz.types.CommitId> = if parts[1] == "-" { .None } else { .Some(viz.types.CommitId.parse(parts[1]) catch { viz.types.BadName {} => return .None }) }
-    .Some(Seen { into, branch, head, tree: Tree.parse(parts[2]) catch { viz.types.BadName {} => return .None } })
-}
-
-@derive(Eq, Show, std.Json)
-pub struct Checkout {
-    /// Whether it is a worktree beside the repository's main one.
-    pub linked: bool
-    pub root: str
-    pub ignored: Vec<str> = []
-    pub affected: Vec<viz.types.ThreadId> = []
     /// `None` for the main branch, which goes nowhere.
     pub base: Option<Base>
     /// How far the branch is from what was last pushed and fetched. `None` if it never was.
     pub upstream: Option<Drift>
-    /// Whether there is anywhere to push it.
-    pub remote: bool
     /// The files that aren't as in the last commit.
     pub uncommitted: Vec<str>
-    /// Whether the owner's index isn't as in the last commit. A file can be, and still be staged otherwise, so `uncommitted` doesn't tell.
-    pub staged: bool
-    pub seen: Seen
     /// Those that aren't in the base yet, or without one simply the latest. Newest first, and no more than fit a list.
     pub commits: Vec<CommitInfo>
-    /// The branch's pull request, if one is known.
-    pub pr: Option<viz.forge.PullRequest> = .None
 }
 
-/// Something to do about a checkout.
-@derive(Eq, Show)
-pub enum Act {
-    Commit { files: u64 }
-    Push { commits: u64 }
-    /// A push that sets the upstream.
-    Publish
-    Pull { commits: u64 }
-    Merge { commits: u64, into: viz.types.BranchName }
-}
+/// Whether the base has everything that was committed here.
+pub fn Checkout.is_merged(c: Checkout) -> bool { c.head is .None || c.base is .Some(base) && base.merged }
 
-/// Why something can't be done.
-@derive(Copy, Eq, Show)
-pub enum Reason {
-    NoBranch, WentApart(Drift), BaseElsewhere, Done,
-    Clean, NoRemote, Pushed, Behind(u64), Pulled, Uncommitted, Staged,
-    Dirty, NoBase, NothingToMerge, BaseDirty, NotLinked, Unmerged,
-}
-
-/// The one next step.
-pub fn next(c: Checkout) -> std.Result<Act, Reason> {
-    if c.seen.branch is .None { return .Err(.NoBranch) }
-    if c.commit() is .Ok(act) { return .Ok(act) }
-    let pull = c.pull()
-    if pull is .Ok(_) || pull is .Err(.WentApart(_) | .Staged) { return pull }
-    let push = c.push()
-    if push is .Ok(.Push { commits }) { return .Ok(.Push { commits }) }
-    if c.base is .Some(base) && base.drift.ahead > 0 && !c.integrated() {
-        if base.local { return .Ok(.Merge { commits: base.drift.ahead, into: base.name.clone() }) }
-        return if push is .Ok(.Publish) { .Ok(.Publish) } else { .Err(.BaseElsewhere) }
+/// What isn't committed, merged or pushed, for people.
+pub fn Checkout.summary(c: Checkout) -> str {
+    let parts: Vec<str> = []
+    if !c.uncommitted.is_empty() { parts.push(counted(c.uncommitted.len(), "uncommitted file")) }
+    if c.base is .Some(base) {
+        if !base.merged { parts.push("${counted(base.drift.ahead, "commit")} ahead of ${base.name}") }
+        else if c.uncommitted.is_empty() { parts.push("Merged into ${base.name}") }
     }
-    if push is .Ok(.Publish) && c.base is .None { .Ok(.Publish) } else { .Err(.Done) }
-}
-
-pub fn Checkout.integrated(c: Checkout) -> bool {
-    c.is_merged() || c.base is .Some(b) && b.noop || c.pr is .Some(pr) && pr.state == .Merged
-}
-
-/// Whether all commits on this branch are already in its base.
-pub fn Checkout.is_merged(c: Checkout) -> bool {
-    c.seen.head is .None || c.base is .Some(base) && (base.merged || base.drift.ahead == 0)
-}
-
-/// Whether there is something to commit.
-pub fn Checkout.commit(c: Checkout) -> std.Result<Act, Reason> {
-    if c.seen.branch is .None { return .Err(.NoBranch) }
-    if c.uncommitted.is_empty() { .Err(.Clean) } else { .Ok(.Commit { files: c.uncommitted.len() }) }
-}
-
-/// Whether the branch can be pushed, as far as was last fetched.
-pub fn Checkout.push(c: Checkout) -> std.Result<Act, Reason> {
-    if c.seen.branch is .None { return .Err(.NoBranch) }
-    if c.seen.head is .None { return .Err(.Pushed) }
-    let .Some(drift) = c.upstream else { return if c.remote { .Ok(.Publish) } else { .Err(.NoRemote) } }
-    if drift.behind > 0 { return .Err(if drift.ahead > 0 { .WentApart(drift) } else { .Behind(drift.behind) }) }
-    if drift.ahead > 0 { .Ok(.Push { commits: drift.ahead }) } else { .Err(.Pushed) }
-}
-
-/// Whether what was fetched can simply be moved on to.
-pub fn Checkout.pull(c: Checkout) -> std.Result<Act, Reason> {
-    if c.seen.branch is .None { return .Err(.NoBranch) }
-    let drift = c.upstream ?? Drift {}
-    if drift.behind == 0 { return .Err(.Pulled) }
-    if drift.ahead > 0 { return .Err(.WentApart(drift)) }
-    if !c.uncommitted.is_empty() { return .Err(.Uncommitted) }
-    if c.staged { .Err(.Staged) } else { .Ok(.Pull { commits: drift.behind }) }
-}
-
-pub fn Act.message(a: Act) -> str {
-    match a {
-        .Commit { files } => "Commit ${counted(files, "file")}"
-        .Push { commits } => "Push ${counted(commits, "commit")}"
-        .Publish => "Push the branch for the first time"
-        .Pull { commits } => "Pull ${counted(commits, "commit")}"
-        .Merge { commits, into } => "Merge ${counted(commits, "commit")} into $into"
+    if c.upstream is .Some(drift) {
+        if drift.ahead > 0 { parts.push("${drift.ahead} to push") }
+        if drift.behind > 0 { parts.push("${drift.behind} to pull") }
     }
+    if parts.is_empty() { "Nothing to commit" } else { std.text.join(parts, " · ") }
 }
-
-pub fn Reason.message(r: Reason) -> str {
-    match r {
-        .NoBranch => "No branch is checked out"
-        .WentApart(drift) => "It went apart from what was pushed: $drift"
-        .BaseElsewhere => "Everything is committed. What it goes into is only on the remote"
-        .Done => "Nothing to commit, push or merge"
-        .Clean => "Nothing to commit"
-        .NoRemote => "There is nowhere to push: the branch has no remote that Git could use, and there is no origin"
-        .Pushed => "Nothing to push"
-        .Behind(commits) => "Pull first: ${counted(commits, "commit")} on the remote ${if commits == 1 { "isn't" } else { "aren't" }} here yet"
-        .Pulled => "Nothing to pull"
-        .Uncommitted => "Commit first: pulling wants every file as in the last commit"
-        .Staged => "Commit or unstage first: what you staged isn't in any file, and pulling would lose it"
-        .Dirty => "Commit or discard uncommitted edits first"
-        .NoBase => "This branch has no base to merge into"
-        .NothingToMerge => "There are no commits to merge into the base branch"
-        .BaseDirty => "The checkout holding the base branch has uncommitted edits in the way"
-        .NotLinked => "Only a linked worktree can be cleared, not the main repository"
-        .Unmerged => "This branch still has commits that aren't in its base"
-    }
-}
-
-/// The next step, or why there is none, for people.
-pub fn Checkout.advice(c: Checkout) -> str { match next(c) { .Ok(act) => act.message(), .Err(reason) => reason.message() } }
 
 /// What there is to push and pull, or for a branch that was never pushed, how far it is from its base.
 pub fn Checkout.drift(c: Checkout) -> Drift { if c.upstream is .Some(drift) { drift } else if c.base is .Some(base) { base.drift } else { Drift {} } }
 
 /// The branch that is checked out, or the commit without one.
 pub fn Checkout.here(c: Checkout) -> str {
-    if c.seen.branch is .Some(branch) { "$branch" } else if c.seen.head is .Some(head) { head.short() } else { "no branch" }
+    if c.branch is .Some(branch) { "$branch" } else if c.head is .Some(head) { head.short() } else { "no branch" }
 }
 
 /// `fix-login → main`.
@@ -212,4 +75,4 @@ pub fn Drift.arrows(d: Drift) -> str {
     if up.is_empty() || down.is_empty() { "$up$down" } else { "$up $down" }
 }
 
-priv fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }

@@ -1,7 +1,5 @@
 /// Full Git review inspector panel: branch route, source switcher (`Branch | Uncommitted | Thread | Turn`),
-/// compact commit-ticked file list, Base16 highlighted diff viewer with one-click quoting and honest row limits,
-/// inline Commit & PR drawers,
-/// conflict banner, and primary smart next-step action.
+/// compact file list, Base16 highlighted diff viewer with one-click quoting and honest row limits, and how it all stands.
 namespace viz.desktop
 
 /// Unchanged lines kept beside every edit.
@@ -17,9 +15,9 @@ fn draw_git_inspector(mut v: ui.View<Msg>, s: App) {
     v.col("git_root", ui.Box { w: .Fixed { pt: s.inspector_width() }, h: .Fill }) { mut v =>
         draw_inspector_tabs(mut v, s, .Git)
         hairline_h(mut v, "gh_sep", t)
-        // Compact branch route + PR badge strip.
-        v.row("git_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-            v.row("route", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        // Compact branch route.
+        v.row("git_hdr", ui.Box { w: .Fill, h: .Fixed { pt: SUB_BAR }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(ROOMY, 0.0) }) { mut v =>
+            v.row("route", ui.Box { w: .Fill, h: .Hug, gap: SNUG, align: .Center }) { mut v =>
                 lucide_icon(mut v, "ic", .GitBranch, .Accent, t)
                 let st = v.style(ui.Style { font: font_ui_semibold(), color: .Some(t.text_strong) })
                 if r.checkout is .Some(c) && c.base is .Some(base) {
@@ -30,14 +28,11 @@ fn draw_git_inspector(mut v: ui.View<Msg>, s: App) {
                 } else {
                     v.text_box("r", if r.checkout is .Some(c) { c.here() } else { "Git" }, .Fill, .Hug, st)
                 }
-                if r.checkout is .Some(c) && c.pr is .Some(pr) {
-                    draw_pr_badge(mut v, pr, t)
-                }
             }
         }
         hairline_h(mut v, "gr_sep", t)
         // Source segmented switcher (or Back button when inspecting one commit).
-        v.row("sources", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        v.row("sources", ui.Box { w: .Fill, h: .Hug, gap: TIGHT, align: .Center, pad: ui.Insets.xy(ROOMY, GAP) }) { mut v =>
             if r.commit is .Some(ci) {
                 lucide_secondary_btn(mut v, "back", .ArrowLeft, "Back", t, .BackFromCommit)
                 lucide_icon(mut v, "cic", .GitCommitHorizontal, .Faint, t)
@@ -49,39 +44,16 @@ fn draw_git_inspector(mut v: ui.View<Msg>, s: App) {
                 draw_sources(mut v, labels, active, t)
             }
         }
-        // Conflict or detailed error banner.
-        if r.conflicts is .Some(c) {
-            let bg = ui.Color.mix_srgb(t.surface, t.warn, 0.14)
-            let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(12.0, 8.0) })
-            v.col("conflicts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st }) { mut v =>
-                v.row("ch", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    lucide_icon(mut v, "ic", .TriangleAlert, .Warn, t)
-                    let msg_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.warn) })
-                    v.text_box("m", "Merge conflicts with ${c.base}: ${std.text.join(c.files, ", ")}", .Fill, .Hug, msg_st)
-                }
-                btn_primary(mut v, "res", "Ask agent to resolve conflicts", t, .GitResolveConflicts)
-            }
-            hairline_h(mut v, "gc_sep", t)
-        }
-        if !r.trouble.is_empty() {
-            let bg = ui.Color.mix_srgb(t.surface, t.danger, 0.12)
-            let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(12.0, 8.0) })
-            v.col("trouble", ui.Box { w: .Fill, h: .Hug, style: st }) { mut v =>
-                let txt = v.style(ui.Style { font: font_mono_small(), color: .Some(t.danger) })
-                v.text_box("err", r.trouble, .Fill, .Hug, txt)
-            }
-            hairline_h(mut v, "gt_sep", t)
-        }
         // Compact file navigation above the pinned file header and scrollable diff rows.
         match r.shown {
             .Nothing => {
-                v.col("git_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0) }) { mut v =>
+                v.col("git_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(ROOMY) }) { mut v =>
                     let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
                     v.text("loading", "Loading changes…", st)
                 }
             }
             .Trouble(why) => {
-                v.col("git_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0) }) { mut v =>
+                v.col("git_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(ROOMY) }) { mut v =>
                     let st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
                     v.text_box("why", why, .Fill, .Hug, st)
                 }
@@ -95,68 +67,43 @@ fn draw_git_inspector(mut v: ui.View<Msg>, s: App) {
                         draw_selected_diff(mut v, r, change, s.diff_full, width - 241.0, t)
                     }
                 } else {
-                    v.col("git_body", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                    v.col("git_body", ui.Box { h: .Fill, gap: GAP }) { mut v =>
                         draw_file_list(mut v, r, t, false)
                         draw_selected_diff(mut v, r, change, s.diff_full, width, t)
                     }
                 }
             }
         }
-        // Inline Commit drawer or PR drawer above footer.
-        if s.commit_drawer is .Some(d) {
-            hairline_h(mut v, "cd_sep", t)
-            draw_commit_drawer(mut v, d, r.chosen().len(), s.doing is .Some, t)
-        } else if s.pr_drawer is .Some(d) {
-            hairline_h(mut v, "pd_sep", t)
-            draw_pr_drawer(mut v, d, s.doing is .Some, t)
-        }
         hairline_h(mut v, "gf_sep", t)
-        // Footer: secondary Git action pills + primary smart next-step button.
         draw_git_footer(mut v, s)
-    }
-}
-
-/// The number of the pull request, and how its checks are doing.
-priv fn draw_pr_badge(mut v: ui.View<Msg>, pr: viz.forge.PullRequest, t: Theme) {
-    let (check, ink): (Option<(Lucide, Ink)>, ui.Color) = match pr.checks {
-        .Passing => (.Some((.Check, .Ok)), t.ok)
-        .Failing => (.Some((.X, .Danger)), t.danger)
-        .Pending => (.Some((.Clock, .Faint)), t.text_muted)
-        .NoChecks => (.None, t.text_muted)
-    }
-    let pill = v.style(ui.Style { bg: .Some(t.surface_raised), corners: .Capsule, pad: ui.Insets.xy(7.0, 2.0) })
-    v.row("pr", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill }) { mut v =>
-        lucide_icon(mut v, "ic", .GitPullRequest, .Muted, t)
-        v.text("n", "#${pr.number}", v.style(ui.Style { font: font_meta_medium(), color: .Some(ink) }))
-        if check is .Some((icon, tint)) { lucide_icon(mut v, "check", icon, tint, t) }
     }
 }
 
 /// What the review compares, with the one on show underlined in the accent.
 priv fn draw_sources(mut v: ui.View<Msg>, labels: [str], active: u64, t: Theme) {
-    v.row("tabs", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+    v.row("tabs", ui.Box { w: .Fill, h: .Hug, gap: HAIR }) { mut v =>
         for i in 0..labels.len() {
             let here = i == active
-            v.col_ix(i, ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+            v.col_ix(i, ui.Box { w: .Hug, h: .Hug, gap: HAIR }) { mut v =>
                 let wash = pressable(mut v, "tab", ui.Color.clear(), t.hover)
                 let tab = v.style(ui.Style {
                     font: font_ui_medium()
                     color: .Some(if here { t.text_strong } else { t.text_muted })
                     pressed_bg: .Some(t.selected)
                     corners: .Rounded
-                    radius: 6.0
-                    pad: ui.Insets.xy(10.0, 5.0)
+                    radius: RADIUS_CONTROL
+                    pad: ui.Insets.xy(ROOMY, TIGHT)
                     ..wash
                 })
-                v.button_box("tab", labels[i], .Hug, .Fixed { pt: 26.0 }, tab, .PickReviewSource(viz.session.client.REVIEW_SOURCES[i]))
+                v.button_box("tab", labels[i], .Hug, .Fixed { pt: CONTROL }, tab, .PickReviewSource(viz.session.client.REVIEW_SOURCES[i]))
                 v.describe(if here { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
                 if here {
                     // One line under whichever tab is on show: it glides from the last one.
                     let line = v.style(ui.Style { bg: .Some(t.accent), corners: .Capsule, transition: .Curve(SPRING_MODAL) })
-                    v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: line })
+                    v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: HAIR }, style: line })
                     v.shared("review-tab-bar")
                 } else {
-                    v.spacer("rest", .Fill, .Fixed { pt: 2.0 })
+                    v.spacer("rest", .Fill, .Fixed { pt: HAIR })
                 }
             }
         }
@@ -173,20 +120,20 @@ priv fn draw_file_list(mut v: ui.View<Msg>, r: viz.session.client.Review, t: The
         v.text("empty", "No changes in this view", st)
         return
     }
-    v.col("nav", ui.Box { w: if split { .Fixed { pt: 240.0 } } else { .Fill }, h: if split { .Fill } else { .Hug } }) { mut v =>
+    v.col("nav", ui.Box { w: if split { .Fixed { pt: FILE_TREE_WIDTH } } else { .Fill }, h: if split { .Fill } else { .Hug } }) { mut v =>
         let rows = r.tree_rows()
-        if items.len() >= FILTER_LEAST {
-            v.row("search", ui.Box { h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(15.0, 0.0) }) { mut v =>
+        if items.len() >= FILTER_LEAST || !r.filter.is_empty() {
+            v.row("search", ui.Box { h: .Fixed { pt: CONTROL }, gap: SNUG, align: .Center, pad: ui.Insets.xy(15.0, 0.0) }) { mut v =>
                 lucide_icon(mut v, "ic", .Search, .Faint, t)
-                v.field("filter", "Filter files…", r.filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: bare_field(mut v, r.filter, t) }, |move q| Msg.ReviewFilter(move q))
+                v.field("filter", "Filter files…", r.filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: CONTROL }, style: bare_field(mut v, r.filter, t) }, |move q| Msg.ReviewFilter(move q))
             }
         }
         // Bounded height keeps file navigation compact and leaves the diff the rest of the pane.
-        v.scroll("files", ui.Box { h: if split { .Fill } else { .Hug }, max_h: if split { v.height() } else { FILES_ROOM }, gap: 1.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        v.scroll("files", ui.Box { h: if split { .Fill } else { .Hug }, max_h: if split { v.height() } else { FILES_ROOM }, gap: HAIR, pad: ui.Insets.xy(GAP, TIGHT) }) { mut v =>
             for row in rows {
                 if row.file_index is .Some(i) && items[i] is .File(f) {
                     let selected = i == r.cursor
-                    draw_file_row(mut v, i, f, row, r.ticked(f.path), selected, nav_style(mut v, "row-$i", selected, t), t)
+                    draw_file_row(mut v, i, f, row, selected, nav_style(mut v, "row-$i", selected, t), t)
                     v.on_click(.SelectReviewRow(i))
                 } else {
                     draw_dir_row(mut v, row, nav_style(mut v, "dir-${row.path}", false, t), t)
@@ -195,7 +142,7 @@ priv fn draw_file_list(mut v: ui.View<Msg>, r: viz.session.client.Review, t: The
                 }
             }
             if rows.is_empty() && !r.filter.is_empty() {
-                v.text("none", "No matching files", v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint), pad: ui.Insets.xy(7.0, 4.0) }))
+                v.text("none", "No matching files", v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint), pad: ui.Insets.xy(SNUG, TIGHT) }))
             }
             for i in 0..items.len() {
                 let .Commit(c) = items[i] else { continue }
@@ -212,14 +159,14 @@ priv const FILTER_LEAST: u64 = 8
 
 priv fn nav_style(mut v: ui.View<Msg>, key: str, selected: bool, t: Theme) -> ui.StyleId {
     let wash = pressable(mut v, key, if selected { t.selected } else { ui.Color.clear() }, if selected { t.selected } else { t.hover })
-    v.style(ui.Style { corners: .Rounded, radius: 6.0, pad: ui.Insets.xy(7.0, 3.5), ..wash })
+    v.style(ui.Style { corners: .Rounded, radius: RADIUS_CONTROL, pad: ui.Insets.xy(SNUG, 3.5), ..wash })
 }
 
 /// Moves a row of the tree in under the one above it.
 priv fn draw_indent(mut v: ui.View<Msg>, depth: u64) { if depth > 0 { v.spacer("in", .Fixed { pt: std.num.min(depth, 8).to_f32() * 12.0 }, .Hug) } }
 
 priv fn draw_dir_row(mut v: ui.View<Msg>, row: viz.session.client.FileTreeRow, style: ui.StyleId, t: Theme) {
-    v.row("dir-${row.path}", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center, style }) { mut v =>
+    v.row("dir-${row.path}", ui.Box { w: .Fill, h: .Hug, gap: TIGHT, align: .Center, style }) { mut v =>
         draw_indent(mut v, row.depth)
         lucide_icon(mut v, "arr", if row.collapsed { .ChevronRight } else { .ChevronDown }, .Faint, t, .Small)
         v.text_box("p", viz.session.client.truncate_utf8(row.name, 44), .Fill, .Hug, v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_muted) }))
@@ -232,25 +179,16 @@ priv fn draw_counts(mut v: ui.View<Msg>, added: u64, removed: u64, t: Theme) {
     if removed > 0 { v.text("d", "-$removed", v.style(ui.Style { font: font_meta_medium(), color: .Some(t.danger) })) }
 }
 
-priv fn draw_file_row(mut v: ui.View<Msg>, i: u64, f: viz.change.File, node: viz.session.client.FileTreeRow, tick: Option<bool>, selected: bool, row_st: ui.StyleId, t: Theme) {
-    v.row("row-$i", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center, style: row_st }) { mut v =>
+priv fn draw_file_row(mut v: ui.View<Msg>, i: u64, f: viz.change.File, node: viz.session.client.FileTreeRow, selected: bool, row_st: ui.StyleId, t: Theme) {
+    v.row("row-$i", ui.Box { w: .Fill, h: .Hug, gap: TIGHT, align: .Center, style: row_st }) { mut v =>
         draw_indent(mut v, node.depth)
-        if tick is .Some(checked) {
-            let wash = pressable(mut v, "cb-$i", t.surface_raised, t.hover)
-            let cb_st = v.style(ui.Style { corners: .Rounded, radius: 4.0, ..wash })
-            v.row("cb-$i", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: cb_st }) { mut v =>
-                if checked { lucide_icon(mut v, "ic", .Check, .Ok, t, .Small, v.style(ui.Style { fade_enter: true, transition: .Curve(SPRING_FAST) })) }
-            }
-            v.on_click(.ToggleTick(f.path.clone()))
-            v.describe_click_label(if checked { "Leave ${f.path} out of the commit" } else { "Commit ${f.path}" })
-        }
         let (letter, fate_ink) = match f.fate {
             .Added => ("A", t.ok)
             .Deleted => ("D", t.danger)
             .Modified => ("M", t.accent)
         }
         let fate_st = v.style(ui.Style { font: font_meta_medium(), color: .Some(fate_ink) })
-        v.row("st", ui.Box { w: .Fixed { pt: 12.0 }, h: .Hug, justify: .Center }) { mut v =>
+        v.row("st", ui.Box { w: .Fixed { pt: ROOMY }, h: .Hug, justify: .Center }) { mut v =>
             v.text("v", letter, fate_st)
         }
         let p_st = v.style(ui.Style { font: font_mono_small(), color: .Some(if selected { t.text_strong } else { t.text }) })
@@ -264,7 +202,7 @@ priv fn draw_file_row(mut v: ui.View<Msg>, i: u64, f: viz.change.File, node: viz
 }
 
 priv fn draw_commit_row(mut v: ui.View<Msg>, i: u64, c: viz.git.CommitInfo, selected: bool, row_st: ui.StyleId, t: Theme) {
-    v.row("row-$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: row_st }) { mut v =>
+    v.row("row-$i", ui.Box { w: .Fill, h: .Hug, gap: SNUG, align: .Center, style: row_st }) { mut v =>
         lucide_icon(mut v, "ci", .GitCommitHorizontal, if selected { .Accent } else { .Faint }, t)
         let id_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.accent) })
         v.text("id", c.id.short(), id_st)
@@ -273,7 +211,17 @@ priv fn draw_commit_row(mut v: ui.View<Msg>, i: u64, c: viz.git.CommitInfo, sele
     }
 }
 
+/// A filter can hide the selected file, including when a refresh replaces the list.
+fn App.match_review(mut s: App) {
+    if s.review.filter.is_empty() { return }
+    let matches = s.review.filtered_files()
+    if matches.contains(s.review.cursor) { return }
+    s.review.cursor = if matches.is_empty() { 0 } else { matches[0] }
+    s.diff_full = false
+}
+
 priv fn draw_selected_diff(mut v: ui.View<Msg>, r: viz.session.client.Review, change: viz.change.Change, diff_full: bool, width: f32, t: Theme) {
+    if !r.filter.is_empty() && !r.filtered_files().contains(r.cursor) { return }
     let .Some(.File(target)) = r.current() else { return }
     let stamp = std.Hash.hash((diff_stamp(change, width, r.cursor, t), std.Hash.hash(target.path), std.Hash.hash(std.json.encode(r.expanded_folds)), (diff_full, r.split_diff)))
     let .Some(memo) = v.begin_memo("diff_card", stamp) else { return }
@@ -290,7 +238,7 @@ priv fn draw_selected_diff(mut v: ui.View<Msg>, r: viz.session.client.Review, ch
         if df.rows.is_empty() {
             let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
             let message = if df.file.binary { "Binary file — no text rows to preview" } else { "Omitted from patch — file is too large to preview" }
-            v.col("empty_diff", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.col("empty_diff", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(WIDE) }) { mut v =>
                 v.text("nodiff", message, st)
             }
         } else {
@@ -299,7 +247,7 @@ priv fn draw_selected_diff(mut v: ui.View<Msg>, r: viz.session.client.Review, ch
             let limit = if diff_full { total } else { std.num.min(total, viz.session.client.DIFF_ROW_LIMIT) }
             let spans = viz.session.content.highlight_folded(viz.session.content.diff_language(target.path), df.rows, shown, limit)
             // The border of the pane covers its first point.
-            v.scroll("diff_rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 1.0, top: 4.0, bottom: 4.0 } }) { mut v =>
+            v.scroll("diff_rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: HAIR, top: TIGHT, bottom: TIGHT } }) { mut v =>
                 if r.split_diff && width >= SPLIT_LEAST { split_lines(mut v, shown[..limit], spans, width, t) }
                 else { diff_rows(mut v, shown, spans, limit, width, "dr", t) }
             }
@@ -313,7 +261,7 @@ priv fn draw_selected_diff(mut v: ui.View<Msg>, r: viz.session.client.Review, ch
 }
 
 fn diff_stamp(change: viz.change.Change, width: f32, index: u64, t: Theme) -> u64 {
-    std.Hash.hash((std.Hash.hash(change.patch), std.Hash.hash(std.json.encode(change.files)), (width.to_u64(), index, t.icons.stamp())))
+    std.Hash.hash((std.Hash.hash(change.patch), std.Hash.hash(std.json.encode(change.files)), (width.to_u64(), index, t.stamp())))
 }
 
 /// A diff without folds, as expanded tool output has it.
@@ -362,15 +310,15 @@ priv fn split_lines(mut v: ui.View<Msg>, rows: [viz.session.content.DiffRow], sp
 
 /// `split` says whether old and new are side by side, where there is room for that.
 priv fn draw_file_header(mut v: ui.View<Msg>, file: viz.change.File, split: Option<bool>, t: Theme) {
-    let head = v.style(ui.Style { bg: .Some(t.surface_raised), pad: ui.Insets.xy(12.0, 0.0) })
-    v.row("dh", ui.Box { w: .Fill, h: .Fixed { pt: 33.0 }, gap: 6.0, align: .Center, style: head }) { mut v =>
+    let head = v.style(ui.Style { bg: .Some(t.surface_raised), pad: ui.Insets.xy(ROOMY, 0.0) })
+    v.row("dh", ui.Box { w: .Fill, h: .Fixed { pt: DIFF_HEADER }, gap: SNUG, align: .Center, style: head }) { mut v =>
         let (letter, fate_ink) = match file.fate {
             .Added => ("A", t.ok)
             .Deleted => ("D", t.danger)
             .Modified => ("M", t.accent)
         }
         let letter_st = v.style(ui.Style { font: font_meta_medium(), color: .Some(fate_ink) })
-        v.row("st", ui.Box { w: .Fixed { pt: 16.0 }, h: .Hug, justify: .Center }) { mut v =>
+        v.row("st", ui.Box { w: .Fixed { pt: WIDE }, h: .Hug, justify: .Center }) { mut v =>
             v.text("v", letter, letter_st)
         }
         let (dir, name) = split_path(file.path)
@@ -382,7 +330,7 @@ priv fn draw_file_header(mut v: ui.View<Msg>, file: viz.change.File, split: Opti
         } else {
             v.spacer("sp", .Fill, .Hug)
         }
-        v.row("counts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.row("counts", ui.Box { w: .Hug, h: .Hug, gap: SNUG, align: .Center }) { mut v =>
             if file.binary {
                 let bin_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_faint) })
                 v.text("bin", "binary", bin_st)
@@ -404,14 +352,14 @@ priv fn draw_diff_row(mut v: ui.View<Msg>, key: str, row: viz.session.content.Di
     let row_st = v.style(ui.Style {
         bg: .Some(bg)
         hover_bg: .Some(if row.place is .Some || row.kind is .Fold { .. } { t.hover } else { bg })
-        pad: ui.Insets { left: 0.0, top: 1.5, right: 8.0, bottom: 1.5 }
+        pad: ui.Insets { left: 0.0, top: 1.5, right: GAP, bottom: 1.5 }
     })
     let bar_st = v.style(ui.Style { bg: .Some(bar), corners: .Sharp })
     let num = if row.place is .Some(p) { "${p.line}" } else { "" }
     let n_st = v.style(ui.Style { font: font_mono_small(), color: .Some(t.text_faint) })
     let s_st = v.style(ui.Style { font: font_mono_small(), color: .Some(sign_ink) })
-    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start, style: row_st }) { mut v =>
-        v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: bar_st })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: SNUG, align: .Start, style: row_st }) { mut v =>
+        v.rect("bar", ui.Box { w: .Fixed { pt: HAIR }, h: .Fill, style: bar_st })
         v.row("n", ui.Box { w: .Fixed { pt: gutter }, h: .Hug, justify: .End }) { mut v =>
             if row.place is .Some(_) { v.text("v", num, n_st) }
             else { lucide_icon(mut v, "gap", if row.kind is .Gap { .Ellipsis } else { .ChevronDown }, .Faint, t, .Small) }
@@ -447,19 +395,14 @@ priv fn draw_diff_limit(mut v: ui.View<Msg>, limit: u64, total: u64, t: Theme) {
     let (summary, action) = viz.session.client.diff_limit_copy(limit, total)
     let foot = v.style(ui.Style {
         bg: .Some(t.surface.with_alpha(if t.dark { 0.72 } else { 0.82 }))
-        pad: ui.Insets.xy(10.0, 6.0)
+        pad: ui.Insets.xy(ROOMY, SNUG)
     })
-    v.row("limit", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: foot }) { mut v =>
+    v.row("limit", ui.Box { w: .Fill, h: .Hug, gap: GAP, align: .Center, justify: .SpaceBetween, style: foot }) { mut v =>
         let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
         v.text("summary", summary, st)
         btn_secondary(mut v, "show_all", action, t, .ToggleDiffFull, .AtOnce)
     }
 }
-
-/// Restrained Base16 diff washes laid over the code background.
-priv fn diff_add_bg(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.code_bg, t.ok, if t.dark { 0.10 } else { 0.05 }) }
-priv fn diff_removed_bg(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.code_bg, t.danger, if t.dark { 0.10 } else { 0.05 }) }
-priv fn diff_gap_bg(t: Theme) -> ui.Color { ui.Color.mix_srgb(t.code_bg, t.surface_raised, 0.55) }
 
 /// Largest available row line number within the rendered slice, so the gutter fits old and new lines.
 priv fn diff_max_line(rows: [viz.session.content.DiffRow], limit: u64) -> u64 {
@@ -478,7 +421,7 @@ priv fn diff_gutter_width(mut v: ui.View<Msg>, rows: [viz.session.content.DiffRo
     std.num.max(20.0, v.measure_text(sample, font_mono_small()) + 2.0)
 }
 
-/// Splits a repository path into its directory prefix and file name without touching the filesystem.
+/// Splits a project path into its folder and file name.
 priv fn split_path(path: str) -> (str, str) {
     let slash = std.text.rfind(path, "/") catch { std.NotFound {} => return ("", path.clone()) }
     (path[0..slash + 1].clone(), path[slash + 1..].clone())
@@ -493,71 +436,14 @@ priv fn elide_start(s: str, max_bytes: u64) -> str {
     "…${s[at..]}"
 }
 
-priv fn draw_commit_drawer(mut v: ui.View<Msg>, d: CommitDrawer, count: u64, busy: bool, t: Theme) {
-    let f_st = v.style(ui.Style {
-        font: font_ui()
-        bg: .Some(t.canvas)
-        color: .Some(t.text_strong)
-        border_w: 1.0
-        border: .Some(t.border)
-        corners: .Rounded
-        radius: 8.0
-        pad: ui.Insets.xy(9.0, 6.0)
-    })
-    v.col("commit_drawer", ui.Box { style: v.style(appearing(SPRING_MODAL)), w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
-        v.row("ch", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-            section_label(mut v, "lbl", "Commit ${viz.session.client.counted_files(count)}", t)
-            lucide_btn(mut v, "x", .X, false, t, .GitCommitClose)
-            v.describe_click_label("Close commit")
-        }
-        v.field("cmsg", "Commit message…", d.message, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitCommitText(move m))
-        v.row("cacts", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
-            lucide_secondary_btn(mut v, "draft", .Sparkles, if busy { "Drafting…" } else { "AI Draft" }, t, .GitCommitDraft)
-            btn_primary(mut v, "go", "Commit", t, .GitCommitSubmit)
-        }
-    }
-}
-
-priv fn draw_pr_drawer(mut v: ui.View<Msg>, d: PrDrawer, busy: bool, t: Theme) {
-    let f_st = v.style(ui.Style {
-        font: font_ui()
-        bg: .Some(t.canvas)
-        color: .Some(t.text_strong)
-        border_w: 1.0
-        border: .Some(t.border)
-        corners: .Rounded
-        radius: 8.0
-        pad: ui.Insets.xy(9.0, 6.0)
-    })
-    v.col("pr_drawer", ui.Box { style: v.style(appearing(SPRING_MODAL)), w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
-        v.row("ph", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-            section_label(mut v, "lbl", if d.draft { "Draft pull request" } else { "Pull request" }, t)
-            lucide_btn(mut v, "x", .X, false, t, .GitPrClose)
-            v.describe_click_label("Close pull request")
-        }
-        v.field("ptitle", "Pull request title…", d.title, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitPrTitle(move m))
-        v.field("pbody", "Description (optional)…", d.body, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: f_st }, |move m| Msg.GitPrBody(move m))
-        v.row("pacts", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
-            lucide_secondary_btn(mut v, "draft", .Sparkles, if busy { "Drafting…" } else { "AI Draft" }, t, .GitPrDraft)
-            btn_primary(mut v, "go", if d.draft { "Open Draft PR" } else { "Open PR" }, t, .GitPrSubmit)
-        }
-    }
-}
-
+/// How the checkout stands, and the one thing to do about it here.
 priv fn draw_git_footer(mut v: ui.View<Msg>, s: App) {
     let t = s.theme
-    let next_lbl = s.review.next_label(s.doing, .None)
-    v.row("git_foot", ui.Box { style: bar_style(mut v), gap: 4.0, align: .Center, pad: ui.Insets.all(10.0) }) { mut v =>
-        if s.doing is .Some {
-            working_spinner(mut v, "busy", t.accent)
-            section_label(mut v, "status", next_lbl, t)
-        } else {
-            if s.commit_drawer is .None && s.pr_drawer is .None && s.review.conflicts is .None && !next_lbl.is_empty() {
-                btn_primary(mut v, "next", next_lbl, t, .GitNextStep)
-            }
-            v.spacer("gap", .Fill, .Hug)
-            lucide_btn(mut v, "actions", .Ellipsis, false, t, .Popup(.Git))
-            v.describe_click_label("Git actions")
+    v.row("git_foot", ui.Box { style: bar_style(mut v), gap: SNUG, align: .Center, pad: ui.Insets.all(ROOMY) }) { mut v =>
+        if s.doing is .Some { working_spinner(mut v, "busy", t.accent) }
+        v.text_box("status", s.review.standing(s.doing), .Fill, .Hug, v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) }))
+        if s.doing is .None && s.review.checkout is .Some(checkout) && checkout.linked {
+            btn_ghost(mut v, "remove", "Remove worktree", false, t, .RemoveWorktree)
         }
     }
 }

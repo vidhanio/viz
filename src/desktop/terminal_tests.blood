@@ -35,6 +35,23 @@ test "terminal input adapter translates keys, text, mouse, wheel, and focus" {
     assert translate_terminal_input(focus, metrics, size) is .Some(.Focus(true))
 }
 
+priv fn to_shell(kind: ui.InputKind) -> ui.InputEvent {
+    ui.InputEvent { kind: kind.clone(), x: 0.0, y: 0.0, rect: ui.Rect.new(0.0, 0.0, 640.0, 400.0), mods: ui.Mods {}, time_ns: 0 }
+}
+
+test "a shell that ended starts again on Enter, small turns of the wheel wait for a whole line, and links go where they lead" {
+    let s = App.new("/repo", viz.theme.Palette.standard())
+    s.on_terminal_input(to_shell(.Wheel { dx: 0.0, dy: -7.0, precise: true }))
+    assert s.terminal.wheel.left == 7.0
+    s.terminal.exited = .Some(130u32)
+    s.on_terminal_input(to_shell(.Key { key: .Char { ch: 'x' }, repeat: false }))
+    assert !s.terminal.running
+    s.on_terminal_input(to_shell(.Key { key: .Enter, repeat: false }))
+    assert s.terminal.running && s.terminal.exited is .None && s.terminal.pending_cmds.any({ one => one is .Spawn { .. } })
+    s.apply_terminal_actions([.OpenLink(.Url("https://viz.dev")), .OpenLink(.File { path: "/repo/a.blood", line: .None, col: .None })])
+    assert s.errands.any({ one => one is .OpenLink(url) && url == "https://viz.dev" }) && s.clipboard_write == .Some("/repo/a.blood")
+}
+
 test "terminal state renders ANSI output inside a desktop frame cleanly" {
     let palette = viz.theme.Palette.standard()
     let app = App.new("/tmp/demo", palette)

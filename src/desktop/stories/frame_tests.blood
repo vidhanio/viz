@@ -32,9 +32,9 @@ test "dragging the splitters resizes the panes, a double click resets them, and 
     w.prefer(.Instant)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
 
-    // The inspector starts closed, and the center floats 8pt inside the frame.
+    // The inspector starts closed, and the center fills the space beside the sidebar.
     assert pane_rect(w, "inspector") == ui.Rect.zero()
-    assert pane_rect(w, "center") == ui.Rect { x: 264.0, y: 8.0, w: 1168.0, h: 904.0 }
+    assert pane_rect(w, "center") == ui.Rect { x: 264.0, y: 0.0, w: 1176.0, h: 920.0 }
 
     // Grabbed 3pt off its left edge, the sidebar splitter follows the pointer without a jump.
     drag(mut w, mut app, 259.0, [300.0, 340.0, 359.0])
@@ -47,12 +47,14 @@ test "dragging the splitters resizes the panes, a double click resets them, and 
     assert pane_rect(w, "sidebar").w == 416.0
 
     // The inspector opens from its toggle and grows leftwards out of the center alone.
-    w.input_with(mut app, .Key { key: .Char { ch: 'r' }, mods: ui.Mods { ctrl: true } }, draw, on_frame)
+    app.inspector = .Git
+    w.invalidate()
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
-    let session = pane_rect(w, "inspector")
-    assert session.w == 300.0 && session.x + session.w == 1432.0
-    drag(mut w, mut app, session.x - 4.0, [session.x - 64.0])
-    assert pane_rect(w, "inspector").w == 360.0
+    let git = pane_rect(w, "inspector")
+    assert git.w == app.widths.inspector && git.x + git.w == 1440.0
+    let wider = git.w + 60.0
+    drag(mut w, mut app, git.x - 4.0, [git.x - 64.0])
+    assert pane_rect(w, "inspector").w == wider
     assert pane_rect(w, "sidebar").w == 416.0
     assert pane_rect(w, "center").w == app.center_width()
 
@@ -62,14 +64,14 @@ test "dragging the splitters resizes the panes, a double click resets them, and 
     assert pane_rect(w, "sidebar").w == 256.0
     w.input_with(mut app, .Move { x: 260.0, y: 400.0 }, draw, on_frame)
     w.input_with(mut app, .Move { x: 262.0, y: 400.0 }, draw, on_frame)
-    assert app.widths.sidebar == 256.0 && app.widths.session == 360.0
+    assert app.widths.sidebar == 256.0 && app.widths.inspector == wider
 
     // Hiding a pane in the middle of its drag ends the drag.
     w.input_with(mut app, .Down { x: 260.0, y: 400.0 }, draw, on_frame)
     w.input_with(mut app, .Key { key: .Char { ch: 'b' }, mods: ui.Mods { ctrl: true } }, draw, on_frame)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
     w.input_with(mut app, .Move { x: 400.0, y: 400.0 }, draw, on_frame)
-    assert pane_rect(w, "center").x == 8.0 && app.widths.sidebar == 256.0
+    assert pane_rect(w, "center").x == 0.0 && app.widths.sidebar == 256.0
 
     assert app.editor.text() == "half a thought"
     assert w.rect_of(composer_id()) is .Some

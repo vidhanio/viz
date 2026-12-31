@@ -4,12 +4,15 @@ namespace viz.desktop
 
 /// What the pane on the right shows.
 @derive(Copy, Eq, Show)
-pub enum InspectorTab { Closed, Session, Git, Bot, Terminal }
+pub enum InspectorTab { Closed, Git, Terminal }
 
 /// Background work handed off from `update` to the desktop app's worker tasks.
 enum Errand {
     Ask { request: viz.protocol.Request, after: viz.session.client.After = .Nothing, seq: u64 = 0 }
     FetchImage { digest: viz.blobs.Digest }
+    /// Has the daemon keep the picture on the clipboard, if there is one.
+    ReadPicture
+    OpenLink(str)
 }
 
 /// Top-level message enum delivered to `viz.desktop.update`.
@@ -44,14 +47,8 @@ pub enum Msg {
 
     // --- Navigation & layout ---
     BotAction(BotAction)
-    ThreadInfo(viz.types.ThreadId)
     SelectThread(viz.types.ThreadId)
     NewThread
-    CloseTab(viz.types.ThreadId)
-    CloseActiveTab
-    NextTab { back: bool }
-    /// By its place from the left. The ninth is always the last.
-    PickTab(u64)
     ToggleSidebar
     SetInspector(InspectorTab)
     ToggleInspectorFull
@@ -60,15 +57,23 @@ pub enum Msg {
     ResetPane(SidePane)
     ToggleDetails
     SidebarFilter(str)
+    FoldProject(viz.session.client.Row)
+    /// The pointer goes down at a point of the page, moves with the button held, and lets go.
+    PressWords { x: f32, y: f32, clicks: u32, extend: bool, advances: Advances }
+    DragWords { x: f32, y: f32 }
+    DropWords
+    CopyWords
+    /// Opens the menu of what was right-clicked.
+    OpenContext(Context)
     LoadOlder
     /// Back to the end of the conversation.
     JumpToLatest
     ToggleExpand(str)
     CopyText(str)
+    /// Opens a page in the browser.
+    OpenLink(str)
     CopyOutput { key: str, text: str }
     ClearCopy(u64)
-    /// Takes back this turn and all after it.
-    Rewind(viz.types.TurnId)
     FindOpen
     FindQuery(str)
     FindNext(bool)
@@ -76,14 +81,16 @@ pub enum Msg {
 
     // --- Composer & editing ---
     ComposerInput { ev: ui.InputEvent, spot: Spot }
+    /// Has this line of the prompt first in sight.
+    PromptScroll(u64)
     /// A letter was typed where nothing takes one.
     TypeAhead(u32)
-    Send { hurry: bool }
+    Send { queue: bool }
     StopTurn
     StopWork { kind: viz.tool.WorkKind, id: str }
-    CancelTimer { timer: viz.types.TimerId, machine: Option<viz.types.MachineName> }
-    HurryFollowup
-    UnsendFollowup
+    CancelTimer(viz.types.TimerId)
+    SendNow(viz.types.QueuedId)
+    TakeBack(viz.types.QueuedId)
     RemoveAttachment(u64)
     BrowseFiles
     StartCommand
@@ -93,31 +100,38 @@ pub enum Msg {
     HistoryChoose(u64)
     InlineChoose(u64)
     PasteText(str)
+    /// What came of looking for a picture on the clipboard.
+    PastePicture(Option<viz.prompt.Target>)
     FocusComposer
 
     // --- Questions / permissions ---
-    AnswerPick(u64)
+    Answer(viz.session.client.AnswerStep)
     AnswerText(str)
-    AnswerSubmit
-    AnswerDecline
-    AnswerTab(bool)
+    /// Leaves the open question for later, or takes it up again.
+    SetAside(bool)
 
     // --- Command palette & contextual pickers ---
     Popup(Popup)
-    OpenPalette
+    /// Moves through the open popup's menu, and does what it is on.
+    MenuMove(bool)
+    MenuRun
     OpenMenu(viz.session.client.Menu)
     RunCommand(viz.session.client.Command)
+    /// The same with `thread`, which opens if the command is about the open one.
+    RunOn { thread: viz.types.ThreadId, command: viz.session.client.Command }
     PickerQuery(str)
     PickerChoose(u64)
     PickerMove(bool)
     /// The wheel turned this many points over the picker's rows.
     PickerWheel(f32)
+    /// Has this row first in sight.
+    PickerScroll(u64)
     PickerSubmit
     SetEffort(str)
     StepEffort { harder: bool }
     DismissPicker
 
-    // --- Git review & deeds ---
+    // --- Git review ---
     PickReviewSource(viz.session.client.ReviewSource)
     SelectReviewRow(u64)
     ReviewFilter(str)
@@ -126,25 +140,8 @@ pub enum Msg {
     ToggleSplitDiff
     OpenCommit(viz.git.CommitInfo)
     BackFromCommit
-    ToggleTick(str)
     QuoteLine(viz.session.content.QuotedLine)
-    GitNextStep
-    GitCommitOpen
-    GitCommitDraft
-    GitCommitText(str)
-    GitCommitSubmit
-    GitCommitClose
-    GitPushPull
-    GitLand(viz.git.LandMode)
-    GitClear(bool)
-    GitPrOpen(bool)
-    GitPrDraft
-    GitPrTitle(str)
-    GitPrBody(str)
-    GitPrSubmit
-    GitPrClose
-    GitResolveConflicts
-    GitRefresh
+    RemoveWorktree
     ToggleDiffFull
 
     // --- Embedded terminal ---

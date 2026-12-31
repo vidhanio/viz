@@ -52,7 +52,7 @@ fn Screen.pasted(mut s: Screen, body: str) -> Effect {
             }
         }
         "DONE" => {
-            if picture_of(reading.bytes) is .Some(blob) { return .Attach(blob) }
+            if viz.host.picture_of(reading.bytes) is .Some(blob) { return .Attach(blob) }
             if reading.bytes.is_empty() || reading.mime != PLAIN { return .PasteHere }
             s.paste(std.text.from_utf8_lossy(reading.bytes))
             return .Draw

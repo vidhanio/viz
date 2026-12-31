@@ -1,11 +1,11 @@
 /// The harnesses viz knows on its own: their names, their marks, and the program to look for on `PATH`.
 namespace viz.config
 
-/// One harness viz knows: what it is called, its brand, and how it is started.
+/// One harness viz knows: what it is called, its icon, and how it is started.
 pub struct Known {
     pub id: str
     pub name: str
-    pub brand: str
+    pub icon: Option<str> = .None
     pub command: Vec<str>
     /// Another program that speaks the same protocol, when the first is absent.
     pub alternative: Option<Vec<str>> = .None
@@ -14,20 +14,20 @@ pub struct Known {
 /// All harnesses viz knows, in the order it lists them.
 pub fn all() -> Vec<Known> {
     [
-        Known { id: "claude", name: "Claude Code", brand: "claude", command: ["claude-agent-acp"] },
-        Known { id: "codex", name: "Codex", brand: "codex", command: ["codex-acp"] },
-        Known { id: "opencode", name: "OpenCode", brand: "opencode", command: ["opencode", "acp"], alternative: .Some(["opencode2", "acp"]) },
-        Known { id: "omp", name: "Oh My Pi", brand: "omp", command: ["omp", "acp"] },
-        Known { id: "pi", name: "Pi", brand: "pi", command: ["pi-acp"] },
-        Known { id: "dsh", name: "DeepSeek Harness", brand: "dsh", command: ["dsh", "--profile", "acp"] },
-        Known { id: "agy", name: "Antigravity", brand: "agy", command: ["agy", "acp"] },
-        Known { id: "gemini", name: "Gemini CLI", brand: "gemini", command: ["gemini", "--acp"] },
-        Known { id: "cursor", name: "Cursor", brand: "cursor", command: ["cursor-agent", "acp"] },
-        Known { id: "amp", name: "Amp", brand: "amp", command: ["amp-acp"] },
-        Known { id: "goose", name: "Goose", brand: "goose", command: ["goose", "acp"] },
-        Known { id: "copilot", name: "GitHub Copilot", brand: "copilot", command: ["copilot", "--acp"] },
-        Known { id: "qwen", name: "Qwen Code", brand: "qwen", command: ["qwen", "--acp"] },
-        Known { id: "kimi", name: "Kimi", brand: "kimi", command: ["kimi", "acp"] },
+        Known { id: "claude", name: "Claude Code", icon: .Some("claude"), command: ["claude-agent-acp"] },
+        Known { id: "codex", name: "Codex", icon: .Some("openai"), command: ["codex-acp"] },
+        Known { id: "opencode", name: "OpenCode", icon: .Some("opencode"), command: ["opencode", "acp"], alternative: .Some(["opencode2", "acp"]) },
+        Known { id: "omp", name: "Oh My Pi", icon: .Some("oh-my-pi"), command: ["omp", "acp"] },
+        Known { id: "pi", name: "Pi", icon: .Some("pi"), command: ["pi-acp"] },
+        Known { id: "dsh", name: "DeepSeek Harness", icon: .Some("deepseek"), command: ["dsh", "--profile", "acp"] },
+        Known { id: "agy", name: "Antigravity", icon: .Some("antigravity"), command: ["agy", "acp"] },
+        Known { id: "gemini", name: "Gemini CLI", command: ["gemini", "--acp"] },
+        Known { id: "cursor", name: "Cursor", command: ["cursor-agent", "acp"] },
+        Known { id: "amp", name: "Amp", command: ["amp-acp"] },
+        Known { id: "goose", name: "Goose", command: ["goose", "acp"] },
+        Known { id: "copilot", name: "GitHub Copilot", command: ["copilot", "--acp"] },
+        Known { id: "qwen", name: "Qwen Code", command: ["qwen", "--acp"] },
+        Known { id: "kimi", name: "Kimi", command: ["kimi", "acp"] },
     ]
 }
 
@@ -41,7 +41,7 @@ pub fn is_known_id(id: str) -> bool {
 pub struct Detected {
     pub id: str
     pub name: str
-    pub brand: str
+    pub icon: Option<str> = .None
     pub command: Vec<str>
 }
 
@@ -57,21 +57,9 @@ pub fn detect() -> Vec<Detected> needs { std.sys.Fs, std.sys.Env } {
             if !find_program(alternative[0], dirs) { continue }
             alternative.clone()
         }
-        out.push(Detected { id: known.id.clone(), name: known.name.clone(), brand: known.brand.clone(), command })
+        out.push(Detected { id: known.id.clone(), name: known.name.clone(), icon: known.icon.clone(), command })
     }
     out
-}
-
-/// The brand of a configured harness, from its command's program first and its id second.
-pub fn brand_for(id: str, command: [str]) -> Option<str> {
-    if !command.is_empty() {
-        let program = std.path.file_name(command[0]) ?? command[0].clone()
-        for known in all() {
-            if program == known.command[0] || known.alternative is .Some(other) && program == other[0] { return .Some(known.brand.clone()) }
-        }
-    }
-    for known in all() { if known.id == id { return .Some(known.brand.clone()) } }
-    .None
 }
 
 priv fn find_program(program: str, dirs: Vec<str>) -> bool needs { std.sys.Fs } {

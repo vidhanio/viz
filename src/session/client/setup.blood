@@ -3,7 +3,7 @@ namespace viz.session.client
 
 /// The machine it runs on. `None` is this one.
 pub fn thread_machine(model: viz.session.Model, next: Option<viz.types.MachineName>) -> Option<viz.types.MachineName> {
-    if model.current() is .Some(i) { model.threads[i].machine.clone() } else { next.clone() }
+    if model.current() is .Some(i) { model.threads[i].id.machine } else { next }
 }
 
 pub fn thread_harness(model: viz.session.Model, next: Option<viz.types.HarnessName>) -> Option<viz.types.HarnessName> {
@@ -11,9 +11,9 @@ pub fn thread_harness(model: viz.session.Model, next: Option<viz.types.HarnessNa
 }
 
 /// The directory the open thread works in, or where a new thread will.
-pub fn active_cwd(model: viz.session.Model, dir: str, repo: Option<str>) -> str {
+pub fn active_cwd(model: viz.session.Model, dir: str, folder: Option<str>) -> str {
     if model.current() is .Some(i) { return model.threads[i].cwd.clone() }
-    repo.clone() ?? dir.clone()
+    folder.clone() ?? dir.clone()
 }
 
 priv fn pick_value(picks: [viz.settings.Pick], key: str) -> Option<str> {
@@ -56,10 +56,10 @@ pub fn active_model(
     machine: Option<viz.types.MachineName>,
     next: Option<viz.types.HarnessName>,
     dir: str,
-    repo: Option<str>,
+    folder: Option<str>,
     fresh: [viz.settings.Pick],
 ) -> Option<str> {
-    let offered = active_settings(model, machine, next, dir, repo, fresh)
+    let offered = active_settings(model, machine, next, dir, folder, fresh)
     if viz.settings.find(offered, viz.settings.MODEL) is .Some(i) { return .Some(offered[i].current.clone()) }
     if model.current() is .Some(i) {
         for one in model.threads[i].settings.all { if one.key == viz.settings.MODEL { return .Some(one.value.clone()) } }
@@ -75,12 +75,12 @@ pub fn active_settings(
     machine: Option<viz.types.MachineName>,
     next: Option<viz.types.HarnessName>,
     dir: str,
-    repo: Option<str>,
+    folder: Option<str>,
     fresh: [viz.settings.Pick],
 ) -> Vec<viz.settings.Setting> {
     let on = thread_machine(model, machine)
     let harness = thread_harness(model, next)
-    let cwd = active_cwd(model, dir, repo)
+    let cwd = active_cwd(model, dir, folder)
     if model.current() is .Some(i) {
         let t = model.threads[i]
         let cur_model = t.settings.all.find({ s => s.key == viz.settings.MODEL }).map({ move s => s.value })
@@ -100,18 +100,18 @@ pub fn thread_settings(
     machine: Option<viz.types.MachineName>,
     next: Option<viz.types.HarnessName>,
     dir: str,
-    repo: Option<str>,
+    folder: Option<str>,
     fresh: [viz.settings.Pick],
 ) -> Vec<viz.settings.Shown> {
     if model.current() is .Some(i) {
         let reported = model.threads[i].settings.all
         if !reported.is_empty() { return reported.clone() }
-        let base = catalogue_settings(model, model.threads[i].machine, .Some(model.threads[i].harness.clone()), model.threads[i].cwd)
+        let base = catalogue_settings(model, model.threads[i].id.machine, .Some(model.threads[i].harness.clone()), model.threads[i].cwd)
         return viz.settings.shown(base, [])
     }
     if model.active is .None {
         let cur_model = pick_value(fresh, viz.settings.MODEL)
-        let base = catalogue_settings(model, machine, next, active_cwd(model, dir, repo), cur_model)
+        let base = catalogue_settings(model, machine, next, active_cwd(model, dir, folder), cur_model)
         return viz.settings.shown(base, fresh)
     }
     []
@@ -123,14 +123,14 @@ pub fn pick_draft_model(
     model: viz.session.Model,
     machine: Option<viz.types.MachineName>,
     dir: str,
-    repo: Option<str>,
+    folder: Option<str>,
     current_harness: Option<viz.types.HarnessName>,
     fresh: [viz.settings.Pick],
     harness: viz.types.HarnessName,
     value: Option<str>,
 ) -> std.Result<(Option<viz.types.HarnessName>, Vec<viz.settings.Pick>), viz.settings.NotOffered> {
-    let cwd = active_cwd(model, dir, repo)
-    let before = active_settings(model, machine, current_harness, dir, repo, fresh)
+    let cwd = active_cwd(model, dir, folder)
+    let before = active_settings(model, machine, current_harness, dir, folder, fresh)
     let old_effort: Option<str> = if viz.settings.find(before, viz.settings.EFFORT) is .Some(i) {
         .Some(before[i].current.clone())
     } else {
@@ -173,10 +173,15 @@ pub fn option_missing_message(
     "$name has no $key to choose"
 }
 
-/// Asks which files fit `query` where it works: in `repo` on `machine`, or else in `dir`.
-pub fn files_request(model: viz.session.Model, dir: str, repo: Option<str>, machine: Option<viz.types.MachineName>, query: str) -> viz.protocol.Request {
+/// Where a new thread will work: in `folder` on `machine`, if one was chosen, or else in `dir`, or in the other machine's clone of that.
+pub fn site(dir: str, folder: Option<str>, machine: Option<viz.types.MachineName>) -> viz.protocol.Site {
+    if folder is .Some(path) { .Directory { path: path.clone() } } else if machine is .Some { .CloneOf { path: dir.clone() } } else { .Directory { path: dir.clone() } }
+}
+
+/// Asks which files fit `query` where the open thread works, or a new one will.
+pub fn files_request(model: viz.session.Model, dir: str, folder: Option<str>, machine: Option<viz.types.MachineName>, query: str) -> viz.protocol.Request {
     if model.active is .Some(thread) { return .To { thread, ask: .Files { query: query.clone() } } }
-    .Files { from: dir.clone(), dir: repo.clone(), on: machine.clone(), query: query.clone() }
+    .Files { at: site(dir, folder, machine), on: machine, query: query.clone() }
 }
 
 /// What becomes of a wish for a setting, now that it is known what there is to choose.
@@ -205,9 +210,9 @@ pub fn settle(wanted: Option<Wanted>, offered: [viz.settings.Setting]) -> Settle
     .Choose(viz.settings.Pick { key: key.clone(), value: setting.choices[(at + 1) % count].value.clone() })
 }
 
-/// The thread to open first. One that can't be reached now is a poor start.
+/// The thread to open first. One that can't be reached now is a poor start, and so is a bot or lead that nobody talked to yet.
 pub fn first_reachable(model: viz.session.Model) -> Option<viz.types.ThreadId> {
-    model.threads.find({ t => !model.lost_sight(t) }).map({ move t => t.id })
+    model.threads.find({ t => !model.lost_sight(t) && !(t.stays() && t.status is .None) }).map({ move t => t.id })
 }
 
 /// The next thread that waits for an answer, after the open one if that waits too.

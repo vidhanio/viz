@@ -1,0 +1,182 @@
+/// Someone who leaves the mouse alone: whatever comes up on top takes the keys, and gives them back to the prompt.
+namespace viz.desktop
+
+/// The open thread asks `questions`, as the daemon would tell.
+priv fn Stage.is_asked(mut s: Stage, questions: Vec<viz.protocol.Question>) {
+    s.send(.Stream(.News(.Changed(.In { thread: s.app.model.active ?? viz.types.ThreadId.new(0), event: .Questions { questions: questions.clone() } }))))
+    let _ = s.settle()
+}
+
+priv fn where_to(id: i64, kind: viz.protocol.QuestionKind) -> viz.protocol.Question { viz.protocol.Question { id: viz.types.QuestionId.new(id), text: "Where to?", kind: kind.clone() } }
+
+/// The answer that was sent since the last time.
+priv fn Stage.answer(mut s: Stage) -> Option<str> {
+    let sent: Option<str> = .None
+    for one in std.mem.take(mut s.app.errands) {
+        if one is .Ask { request, .. } && request is .To { ask: .Answer { answer, .. }, .. } { sent = .Some(if answer is .Some(said) { said.clone() } else { "declined" }) }
+    }
+    sent
+}
+
+priv fn two_places() -> viz.protocol.QuestionKind {
+    .Choice { choices: [acp.Choice { id: acp.ChoiceId.new(name), name: name.clone(), kind: .AllowOnce } for name in ["staging", "production"]] }
+}
+
+test "a question is answered with the keys alone" {
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    s.is_asked([where_to(1, two_places())])
+    s.key(.Down)
+    s.key(.Enter)
+    assert s.answer() == .Some("production")
+    s.is_asked([where_to(2, two_places())])
+    s.key(.Char { ch: '1' })
+    assert s.answer() == .Some("staging")
+    s.is_asked([where_to(3, two_places())])
+    s.key(.Escape)
+    assert s.answer() is .None && s.app.holder() is .Prompt
+    s.key(.Tab)
+    s.key(.Char { ch: 'd' }, ui.Mods { ctrl: true })
+    assert s.answer() == .Some("declined")
+}
+
+test "a form takes what is typed without a click, field by field" {
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    s.is_asked([where_to(4, .Form { schema: r#"{"type":"object","required":["title"],"properties":{"title":{"type":"string","title":"Title"},"who":{"type":"array","title":"Who","items":{"type":"string","enum":["design","support"]}},"note":{"type":"string","title":"Note"}}}"# })])
+    s.write("Preview")
+    s.key(.Enter)
+    s.key(.Down)
+    s.key(.Space)
+    s.key(.Enter)
+    s.write("soon")
+    // Back to the first, and on again: what is there stays.
+    s.key(.Tab)
+    s.write("!")
+    s.key(.Tab, ui.Mods { shift: true })
+    s.key(.Enter)
+    let sent = s.answer() ?? ""
+    if sent.is_empty() { s.key(.Enter); sent = s.answer() ?? "" }
+    assert sent.contains("Preview!") && sent.contains("support") && !sent.contains("design") && sent.contains("soon")
+    // The prompt has the keyboard again once nothing is asked.
+    s.is_asked([])
+    s.say("go on")
+    assert s.app.editor.text() == "go on"
+}
+
+test "a menu is walked with the arrows, and Escape gives the keyboard back" {
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    s.send(.Popup(.Actions))
+    let _ = s.settle()
+    s.key(.Down)
+    s.key(.Down)
+    s.key(.Enter)
+    assert s.app.find is .Some && s.app.popup is .Closed
+    s.key(.Escape)
+    s.send(.Popup(.Compose))
+    let _ = s.settle()
+    s.key(.Up)
+    assert s.app.menu_at == .Some(s.app.menu_rows().len() - 1)
+    s.key(.Escape)
+    assert s.app.popup is .Closed
+    s.say("hello")
+    assert s.app.editor.text() == "hello"
+}
+
+test "deleting is confirmed with the keys, and nothing reaches the prompt behind it" {
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    s.send(.RunCommand(.Delete))
+    let _ = s.settle()
+    let count = s.app.picker_items().len()
+    assert s.app.picker is .Some && count > 1
+    s.write("x")
+    assert s.app.editor.is_empty()
+    s.key(.Up)
+    assert s.app.picker is .Some(p) && p.cursor == count - 1
+    s.key(.Escape)
+    assert s.app.picker is .None
+    s.say("y")
+    assert s.app.editor.text() == "y"
+}
+
+test "a dialog is typed into at once, and can be left while it saves" {
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    s.send(.BotAction(.New))
+    let _ = s.settle()
+    s.write("ava")
+    assert s.app.bot_form is .Some(f) && f.page is .New(fields) && fields.name == "ava" && s.app.editor.is_empty()
+    s.app.bot_busy = true
+    s.key(.Escape)
+    assert s.app.bot_form is .None
+}
+
+test "Escape puts away the commands, and only then stops the turn" {
+    let s = Stage.of(talking_app())
+    s.app.model.turns[1].turn.ending = .None
+    let _ = s.settle()
+    s.send(.FocusComposer)
+    s.say("/mo")
+    assert !s.app.inline_suggestions().is_empty()
+    s.key(.Escape)
+    assert s.app.inline_suggestions().is_empty() && s.app.errands.is_empty() && s.app.editor.text() == "/mo"
+    s.key(.Escape)
+    assert s.app.errands.any({ one => one is .Ask { request: .To { ask: .Stop { .. }, .. }, .. } })
+    // Typing on asks for them again.
+    s.say("d")
+    assert !s.app.inline_suggestions().is_empty()
+}
+
+test "a file takes the place of what named it, and only that" {
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    s.send(.FocusComposer)
+    s.say("see @cha")
+    s.app.finding = .Some(viz.session.client.Finding { at: 4, query: "cha", paths: ["src/chart.blood"] })
+    s.scene.invalidate()
+    let _ = s.settle()
+    s.key(.Home)
+    assert s.app.inline_suggestions().is_empty()
+    s.key(.End)
+    s.app.finding = .Some(viz.session.client.Finding { at: 4, query: "cha", paths: ["src/chart.blood"] })
+    s.send(.InlineChoose(0))
+    let _ = s.settle()
+    assert s.app.editor.pills.len() == 1 && s.app.editor.text().starts_with("see ") && !s.app.editor.text().contains("@cha")
+    s.say("now")
+    assert s.app.editor.text().ends_with("now")
+}
+
+test "a question arriving mid-sentence leaves numbers and Enter with the draft" {
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    s.click_at(composer_id())
+    s.say("Try ")
+    s.is_asked([where_to(1, two_places())])
+    assert s.app.asking is .Some(a) && a.aside
+    s.say("1")
+    s.key(.Enter)
+    assert s.answer() is .None && s.app.editor.text() == "Try 1"
+    s.key(.Tab)
+    assert s.app.asking is .Some(a) && !a.aside
+    s.key(.Down)
+    s.key(.Enter)
+    assert s.answer() == .Some("production")
+}
+
+test "the question strip reopens the same question and keeps the draft" {
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    s.is_asked([where_to(1, two_places())])
+    s.key(.Escape)
+    let strip = in_workspace("center").child("question_aside").child("card")
+    assert s.rect(strip).h > 0.0 && text_in(s.scene).contains("Where to?")
+    s.say("later")
+    s.click_at(strip)
+    assert s.app.holder() is .Question && s.answer() is .None
+    s.key(.Enter)
+    assert s.answer() == .Some("staging")
+    s.is_asked([])
+    assert s.app.editor.text() == "later" && s.rect(strip).h == 0.0
+}

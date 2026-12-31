@@ -1,19 +1,30 @@
-/// The short brief ACP receives when a session opens or resumes. Project instructions stay in the project.
+/// What an agent is told of viz when its session opens. Instructions for its project stay in the project.
 namespace viz.workspace
 
-fn about_viz(thread: viz.types.ThreadId, machines: [viz.types.MachineName], bot: Option<viz.types.BotName> = .None) -> str {
-    let away = if machines.is_empty() { "" } else { " Add `--on MACHINE` to work remotely (${std.text.join(["$m" for m in machines], ", ")})." }
-    if bot is .Some(name) {
-        return """
-        You are $name, a bot in viz thread $thread. Read AGENTS.md in your project.
-        Before asking someone to repeat themselves, check `viz search "keywords"` or your own history with `viz show $thread`.
-        Send progress and results where you were asked. Use `viz say "text"` in viz or `viz discord reply CHANNEL MESSAGE "text"` on Discord. Add `--attach PATH` for each file on Discord.
-        Prefer delegating coding work to subagents with `viz run "task"`. Keep this thread focused on decisions, progress and results.
-        You get a child ID immediately. End your turn while it works. Questions and results wake you.$away
-        """
+/// `stays` is there for a bot or a lead: what it is.
+fn about_viz(thread: viz.types.ThreadId, machines: [viz.types.MachineName], stays: Option<str> = .None) -> str {
+    let away = if machines.is_empty() { "" } else { "\n`--on ${std.text.join(["$m" for m in machines], "|")}` has another machine do it." }
+    let base = """
+    You are an agent in viz, in thread $thread. Your owner reads what you write here, and can write to you while you work.
+    `viz run "task"` gives work to another agent and waits for its answer; `--detach` returns its thread at once.
+    `viz send THREAD "text"` writes to a thread, `viz show THREAD` reads one, and `viz search "words"` finds what was said before. `viz --help` has the rest.$away
+    """
+    let .Some(who) = stays else { return base }
+    """
+    $base
+
+    You are $who. This thread is yours for good. You may not remember all of it, so search it before you ask anyone to repeat something.
+    Look things up yourself, but leave the work to others: start a thread with `viz run --detach "task"`, say so, and end your turn. You are woken when it is done or has a question.
+    A message from elsewhere says where it is from and how to answer there. Whoever sent it doesn't see what you write here.
+    `viz timer add 1h30m "task"` wakes you later.
+    """
+}
+
+/// What a bot or a lead is, in words for itself.
+fn who_is(thread: viz.protocol.Thread) -> Option<str> {
+    match thread.kind {
+        .Thread => .None
+        .Bot { name } => .Some("$name, a bot. This folder is yours, and its AGENTS.md says who you are: keep that up to date")
+        .Lead => .Some("the lead of the project ${thread.title}: you know what goes on in it and who works on what. `viz list` shows its threads")
     }
-    """
-    You are an agent in viz thread $thread. Reply directly here. Your owner can steer you while you work.
-    When useful or requested, `viz run "task"` delegates to another agent and waits for its answer. Use `--detach` to get its ID immediately.$away
-    """
 }

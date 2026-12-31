@@ -19,14 +19,15 @@ test "what runs next follows the open thread, or else what was chosen" {
     assert harness_label(none, .None) == "Choose model"
     assert [one.name.clone() for one in thread_settings(none, .Some(tower()), .Some(other()), "/repo", .None, fresh)] == ["Medium"]
     assert model_selector_label(none, .Some(other()), thread_settings(none, .Some(tower()), .Some(other()), "/repo", .None, fresh)) == "Other · Medium"
-    assert files_request(none, "/repo", .None, .Some(tower()), "a") == .Files { from: "/repo", dir: .None, on: .Some(tower()), query: "a" }
+    assert files_request(none, "/repo", .None, .Some(tower()), "a") == .Files { at: .CloneOf { path: "/repo" }, on: .Some(tower()), query: "a" }
 
     let open = two_threads()
-    open.active = .Some(at(2))
+    let there = open.threads[1].id
+    open.active = .Some(there)
     assert thread_machine(open, .Some(tower())) == .Some(laptop())
     assert thread_harness(open, .Some(other())) == .Some(mock())
     assert [one.name.clone() for one in thread_settings(open, .Some(tower()), .Some(other()), "/repo", .None, fresh)] == ["Large"]
-    assert files_request(open, "/repo", .None, .None, "a") == .To { thread: at(2), ask: .Files { query: "a" } }
+    assert files_request(open, "/repo", .None, .None, "a") == .To { thread: there, ask: .Files { query: "a" } }
 
     // A thread that isn't listed yet has no settings to show.
     open.active = .Some(at(9))
@@ -52,6 +53,8 @@ test "the first thread to open can be reached, and waiting ones take turns" {
     assert first_reachable(model) == .Some(at(1))
     model.threads = [thread_at(at(2), .None, .Some(laptop()))]
     assert first_reachable(model) is .None
+    model.threads = [viz.protocol.Thread { kind: .Lead, ..thread_at(at(1), .None) }, thread_at(at(2), .None)]
+    assert first_reachable(model) == .Some(at(2))
     assert next_waiting(model) is .None
 
     model.waiting = [at(1), at(2)]

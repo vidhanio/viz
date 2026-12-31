@@ -46,6 +46,8 @@ pub struct Session {
     priv stirred_at: u64 = 0
     /// It said that it is done with what it began between turns.
     priv rested: bool = false
+    /// What the owner said to the turn that the harness wasn't told yet.
+    priv steers: Vec<(viz.types.QueuedId, viz.prompt.Written)> = []
     /// Questions it waits with.
     priv open: Vec<jsonrpc.Id> = []
     /// What was last told of the work beside the conversation. `None` as long as nothing was.
@@ -87,6 +89,7 @@ pub fn Session.run(mut s: Session, spec: Spec) requires s.is_free() {
     s.rested = false
     s.told_work = .None
     s.next = .Some(spec.clone())
+    s.steers.clear()
     s.tune(spec.picks)
 }
 
@@ -134,6 +137,7 @@ pub fn Session.order(mut s: Session, command: Command, now: u64) {
         }
         .Choose { id, choice } => { s.answered(id); s.hear(s.harness.choose(id, choice)) }
         .Submit { id, answer } => { s.answered(id); s.hear(s.harness.submit(id, answer)) }
+        .Steer { id, said } => s.steers.push((id, said.clone()))
         .SetTitle { title } => s.harness.set_title(title)
         .StopWork { kind, id } => { let _ = match kind {
             .Terminal => s.harness.cancel_terminal(acp.TerminalId.new(id))
@@ -302,6 +306,7 @@ priv fn Session.hear(mut s: Session, all: Vec<viz.bridge.Said>) {
                 if !between { s.steps.push(.Heard(news.clone())) }
                 else if s.was_asked || news is .Title(_) | .Notice { .. } { s.rested = false; s.aside.push(.Heard(news.clone())) }
             }
+            .Steered { key, taken } => s.steps.push(.Steered { id: key, taken })
             .Wrote(tool) => if !between { s.steps.push(.Wrote(tool.clone())) }
             .Commands(commands) => if between { s.aside.push(.Commands(commands.clone())) } else { s.steps.push(.Commands(commands.clone())) }
             .Settings => if s.stage is .Opening && s.place.origin is .Inspect { .. } && !s.harness.is_opening() {
@@ -327,10 +332,24 @@ priv fn Session.advance(mut s: Session) fails { acp.Error } {
 
 /// Gives a harness that is ready for its turn the prompt. What that attaches is read only now that it is known what the harness takes.
 pub fn Session.feed(mut s: Session) needs { viz.blobs.Blobs } {
+    if s.stage is .Working && !s.steers.is_empty() { s.steer() }
     if !s.is_ready() { return }
     let .Some(spec) = s.next else { return }
-    let blocks = spec.blocks(s.harness.capabilities().images) catch { std.sys.IoError { kind, path } => { s.break_off("$path: ${kind.message()}"); return } }
+    let blocks = blocks_of(spec.prompt, s.place.cwd, s.harness.capabilities().images) catch { std.sys.IoError { kind, path } => { s.break_off("$path: ${kind.message()}"); return } }
     s.prompt(blocks)
+}
+
+/// Says to the running turn what the owner wants it to know, once there is work for that to go to.
+priv fn Session.steer(mut s: Session) needs { viz.blobs.Blobs } {
+    let able = s.harness.capabilities()
+    if able.steers && !(s.harness.state() is .Running | .RequiresAction) { return }
+    for (id, said) in std.mem.take(mut s.steers) {
+        let sent = able.steers && match try blocks_of(said, s.place.cwd, able.images) {
+            .Ok(blocks) => s.harness.steer(id, blocks)
+            .Err(_) => false
+        }
+        if !sent { s.steps.push(.Steered { id, taken: false }) }
+    }
 }
 
 /// Whether only the prompt is missing for the turn to begin.

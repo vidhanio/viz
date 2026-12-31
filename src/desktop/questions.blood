@@ -2,21 +2,11 @@
 namespace viz.desktop
 
 /// Renders the active question card directly above or in place of the composer.
-fn draw_question_card(mut v: ui.View<Msg>, a: viz.session.client.Asking, t: Theme) {
-    let card = v.style(ui.Style {
-        bg: .Some(t.surface_raised)
-        border_w: 1.0
-        border: .Some(t.border)
-        corners: .Rounded
-        radius: 10.0
-        pad: ui.Insets.all(14.0)
-        shadow_blur: 18.0
-        shadow_dy: 4.0
-        shadow_alpha: if t.dark { 0.30 } else { 0.10 }
-    })
-    let dock = v.style(appearing(SPRING_POPOVER, 6.0))
-    v.col("question_wrap", ui.Box { style: dock, w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 14.0 } }) { mut v =>
-        v.col("question_card", ui.Box { w: .Fill, h: .Hug, max_w: DOCK_WIDTH, gap: 10.0, style: card }) { mut v =>
+fn draw_question_card(mut v: ui.View<Msg>, a: viz.session.client.Asking, t: Theme, aside: f32) {
+    let card = v.style(ui.Style { pad: ui.Insets.all(WIDE), ..raised(t, .Dock) })
+    let dock = v.style(appearing(SPRING_POPOVER, SNUG))
+    v.col("question_wrap", ui.Box { style: dock, w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: WIDE, right: WIDE + aside, bottom: WIDE } }) { mut v =>
+        v.col("question_card", ui.Box { w: .Fill, h: .Hug, max_w: DOCK_WIDTH, gap: ROOMY, style: card }) { mut v =>
             // What it is all about, unless the only title there is says so.
             if !a.title.is_empty() && (a.form.at >= a.form.fields.len() || !a.form.fields[a.form.at].title.is_empty() && a.form.fields[a.form.at].title != a.title) {
                 v.text_box("about", a.title, .Fill, .Hug, v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) }))
@@ -25,9 +15,9 @@ fn draw_question_card(mut v: ui.View<Msg>, a: viz.session.client.Asking, t: Them
                 v.row("confirm", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
                     let st = v.style(ui.Style { font: font_title(), color: .Some(t.text_strong) })
                     v.text("q", "Go ahead?", st)
-                    v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                        btn_ghost(mut v, "dec", "Decline", false, t, .AnswerDecline)
-                        btn_primary(mut v, "ok", "Confirm", t, .AnswerSubmit)
+                    v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: GAP }) { mut v =>
+                        btn_ghost(mut v, "dec", "Decline", false, t, .Answer(.Decline))
+                        btn_primary(mut v, "ok", "Confirm", t, .Answer(.Submit))
                     }
                 }
                 return
@@ -47,17 +37,17 @@ fn draw_question_card(mut v: ui.View<Msg>, a: viz.session.client.Asking, t: Them
                     border_w: 1.0
                     border: .Some(t.border)
                     corners: .Rounded
-                    radius: 7.0
-                    pad: ui.Insets.xy(10.0, 6.0)
+                    radius: RADIUS_CONTROL
+                    pad: ui.Insets.xy(ROOMY, SNUG)
                     ..wash
                 })
                 let txt = v.style(ui.Style { font: font_mono_small(), color: .Some(t.link) })
-                v.row("url", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: link_st }) { mut v =>
+                v.row("url", ui.Box { h: .Hug, gap: GAP, align: .Center, style: link_st }) { mut v =>
                     lucide_icon(mut v, "ic", .ExternalLink, .Link, t)
                     v.text_box("lbl", url, .Fill, .Hug, txt)
                 }
-                v.on_click(.CopyText(url.clone()))
-                v.describe_click_label("Copy $url")
+                v.on_click(.OpenLink(url.clone()))
+                v.describe_click_label("Open $url")
             } else if !field.hint.is_empty() {
                 let h_st = v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) })
                 v.text_box("hint", field.hint, .Fill, .Hug, h_st)
@@ -71,28 +61,29 @@ fn draw_question_card(mut v: ui.View<Msg>, a: viz.session.client.Asking, t: Them
                     border_w: 1.0
                     border: .Some(t.border)
                     corners: .Rounded
-                    radius: 8.0
-                    pad: ui.Insets.xy(10.0, 6.0)
+                    radius: RADIUS_CONTROL
+                    pad: ui.Insets.xy(ROOMY, SNUG)
                 })
-                v.field("answer_input", placeholder, field.text, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: f_st }, |move next| Msg.AnswerText(move next))
+                v.field("answer_input", placeholder, field.text, ui.FieldSpec { w: .Fill, h: .Fixed { pt: FIELD_HEIGHT }, style: f_st }, |move next| Msg.AnswerText(move next))
             } else {
-                v.col("picks", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.col("picks", ui.Box { w: .Fill, h: .Hug, gap: SNUG }) { mut v =>
                     for i in 0..field.picks.len() {
                         let pick = field.picks[i]
                         let chosen = field.chosen.contains(i)
-                        let wash = pressable(mut v, "pick-$i", if chosen { t.accent_soft } else { t.surface_raised }, t.hover)
+                        let here = i == a.form.cursor
+                        let wash = pressable(mut v, "pick-$i", if chosen { t.accent_soft } else if here { t.hover } else { t.surface_raised }, t.hover)
                         let row_st = v.style(ui.Style {
                             border_w: 1.0
-                            border: .Some(if chosen { t.accent } else { t.border })
+                            border: .Some(if chosen { t.accent } else if here { t.border_focus } else { t.border })
                             corners: .Rounded
-                            radius: 8.0
-                            pad: ui.Insets.xy(10.0, 7.0)
+                            radius: RADIUS_CONTROL
+                            pad: ui.Insets.xy(ROOMY, SNUG)
                             ..wash
                         })
-                        v.col("pick-$i", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: row_st }) { mut v =>
+                        v.col("pick-$i", ui.Box { w: .Fill, h: .Hug, gap: HAIR, style: row_st }) { mut v =>
                             let p_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(if chosen { t.accent } else { t.text_strong }) })
                             if field.kind is .Many {
-                                v.row("tick", ui.Box { h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                v.row("tick", ui.Box { h: .Hug, gap: SNUG, align: .Center }) { mut v =>
                                     lucide_icon(mut v, "ic", if chosen { .Check } else { .Circle }, if chosen { .Accent } else { .Faint }, t)
                                     v.text_box("n", pick.name, .Fill, .Hug, p_st)
                                 }
@@ -104,7 +95,7 @@ fn draw_question_card(mut v: ui.View<Msg>, a: viz.session.client.Asking, t: Them
                                 v.text_box("h", pick.hint, .Fill, .Hug, h_st)
                             }
                         }
-                        v.on_click(.AnswerPick(i))
+                        v.on_click(.Answer(.Pick(i)))
                     }
                 }
             }
@@ -112,20 +103,35 @@ fn draw_question_card(mut v: ui.View<Msg>, a: viz.session.client.Asking, t: Them
                 // The agent's own choices may already decline. This one leaves the question without an answer.
                 match a.answers {
                     .Url => {}
-                    .Choice => btn_ghost(mut v, "decline", "Dismiss", false, t, .AnswerDecline)
-                    .Form => btn_ghost(mut v, "decline", "Decline", false, t, .AnswerDecline)
+                    .Choice => btn_ghost(mut v, "decline", "Dismiss", false, t, .Answer(.Decline))
+                    .Form => btn_ghost(mut v, "decline", "Decline", false, t, .Answer(.Decline))
                 }
-                v.row("right", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                v.row("right", ui.Box { w: .Hug, h: .Hug, gap: GAP }) { mut v =>
                     if a.form.fields.len() > 1 {
-                        btn_secondary(mut v, "prev", "Prev", t, .AnswerTab(true))
-                        btn_secondary(mut v, "next", "Next", t, .AnswerTab(false))
+                        btn_secondary(mut v, "prev", "Prev", t, .Answer(.Prev))
+                        btn_secondary(mut v, "next", "Next", t, .Answer(.Next))
                     }
                     if a.typing() || field.kind is .Many {
                         let submit_lbl = if a.form.at + 1 < a.form.fields.len() { "Continue" } else { "Submit" }
-                        btn_primary(mut v, "submit", submit_lbl, t, .AnswerSubmit)
+                        btn_primary(mut v, "submit", submit_lbl, t, .Answer(.Submit))
                     }
                 }
             }
         }
+    }
+}
+
+/// An open question that was left for later, right above the prompt.
+fn draw_question_aside(mut v: ui.View<Msg>, a: viz.session.client.Asking, t: Theme, aside: f32) {
+    let card = v.style(ui.Style { bg: .Some(t.accent_soft), hover_bg: .Some(t.hover), corners: .Rounded, radius: RADIUS_CONTROL, pad: ui.Insets.xy(ROOMY, 0.0) })
+    v.col("question_aside", ui.Box { align: .Center, pad: ui.Insets { left: WIDE, right: WIDE + aside } }) { mut v =>
+        v.row("card", ui.Box { h: .Fixed { pt: CONTROL }, max_w: DOCK_WIDTH, gap: GAP, align: .Center, style: card }) { mut v =>
+            status_dot(mut v, "dot", t.accent, 7.0)
+            v.text_box("title", viz.session.client.truncate_utf8(std.text.replace(a.title, "\n", " "), 90), .Fill, .Hug, v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text_strong) }))
+            v.text("act", "Answer", v.style(ui.Style { font: font_ui(), color: .Some(t.text_muted) }))
+            keycap_chord(mut v, "keys", ["Tab"], false, t)
+        }
+        v.on_click(.SetAside(false))
+        v.describe_click_label("Answer the question")
     }
 }

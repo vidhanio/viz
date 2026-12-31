@@ -25,7 +25,7 @@ test "between-turn output stays in aside, take_up finishes on idle in v2 and aft
         let s = Session.open(place, ver)?
         let a = Scripted.new(1, ver)
         // Run Turn 1: leave a background command running.
-        s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("background sleep 1; echo done"), first: true })
+        s.run(Spec { place: place.clone(), prompt: viz.prompt.Written.plain("background sleep 1; echo done"), first: true })
         let t = 0u64
         for _ in 0..200 {
             if s.is_ready() { s.prompt([.Text { text: "background sleep 1; echo done" }]) }
@@ -65,7 +65,7 @@ test "between-turn output stays in aside, take_up finishes on idle in v2 and aft
     let place = place_for(["mock", "--v1"])
     let s = Session.open(place, .V1)?
     let a = Scripted.new(2, .V1)
-    s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("background sleep 1; echo hi"), first: true })
+    s.run(Spec { place: place.clone(), prompt: viz.prompt.Written.plain("background sleep 1; echo hi"), first: true })
     for _ in 0..200 {
         if s.is_ready() { s.prompt([.Text { text: "background sleep 1; echo hi" }]) }
         a.exchange(mut s)
@@ -91,7 +91,7 @@ test "a whole unprompted turn unread before a prompt is sent becomes aside, and 
     let place = place_for(["mock"])
     let s = Session.open(place, .V2)?
     let a = Scripted.new(4, .V2)
-    s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("background sleep 0; echo old"), first: true })
+    s.run(Spec { place: place.clone(), prompt: viz.prompt.Written.plain("background sleep 0; echo old"), first: true })
     for _ in 0..200 {
         if s.is_ready() { s.prompt([.Text { text: "background sleep 0; echo old" }]) }
         a.exchange(mut s)
@@ -104,7 +104,7 @@ test "a whole unprompted turn unread before a prompt is sent becomes aside, and 
     assert !a.is_silent()
 
     // The owner sends a new prompt. Before it is written, the already-waiting turn is read between turns.
-    s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("real"), first: false })
+    s.run(Spec { place: place.clone(), prompt: viz.prompt.Written.plain("real"), first: false })
     assert s.is_ready()
     // Force short reads, including a partial first line. The real process must poll again until it runs out of bytes.
     let polls = 0u64
@@ -148,7 +148,7 @@ test "a question in the same batch as idle stays open through take_up, and a dea
     let place = place_for(["mock"])
     let s = Session.open(place, .V2)?
     let a = Scripted.new(5, .V2)
-    s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("hello"), first: true })
+    s.run(Spec { place: place.clone(), prompt: viz.prompt.Written.plain("hello"), first: true })
     for _ in 0..200 {
         if s.is_ready() { s.prompt([.Text { text: "hello" }]) }
         a.exchange(mut s)
@@ -167,7 +167,7 @@ test "a question in the same batch as idle stays open through take_up, and a dea
     // Rested then died before claim: `take_up` finishes Completed. Died without resting: Failed.
     let rested = Session.open(place, .V2)?
     let b = Scripted.new(6, .V2)
-    rested.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("hello"), first: true })
+    rested.run(Spec { place: place.clone(), prompt: viz.prompt.Written.plain("hello"), first: true })
     for _ in 0..200 {
         if rested.is_ready() { rested.prompt([.Text { text: "hello" }]) }
         b.exchange(mut rested)
@@ -185,7 +185,7 @@ test "Scripted.look_after cancels on Kill and dies on kill $PPID" {
     let place = place_for(["mock"])
     let s = Session.open(place, .V2)?
     let a = Scripted.new(3, .V2)
-    s.run(Spec { place: place.clone(), prompt: viz.protocol.Written.plain("background sleep 5; echo never"), first: true })
+    s.run(Spec { place: place.clone(), prompt: viz.prompt.Written.plain("background sleep 5; echo never"), first: true })
     for _ in 0..200 {
         if s.is_ready() { s.prompt([.Text { text: "background sleep 5; echo never" }]) }
         a.exchange(mut s)
@@ -202,7 +202,7 @@ test "Scripted.look_after cancels on Kill and dies on kill $PPID" {
     assert !s.take_aside().any({ step => step is .Heard(.Text { .. }) })
 
     // Harness dying between turns via `kill $PPID`.
-    s.run(Spec { place, prompt: viz.protocol.Written.plain("background sleep 1; kill $$PPID"), first: false })
+    s.run(Spec { place, prompt: viz.prompt.Written.plain("background sleep 1; kill $$PPID"), first: false })
     for _ in 0..200 {
         if s.is_ready() { s.prompt([.Text { text: "background sleep 1; kill $$PPID" }]) }
         a.exchange(mut s)

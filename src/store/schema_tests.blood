@@ -1,163 +1,20 @@
-/// Databases of older vizzes, brought up to date with what is in them, and what is left of one after a crash.
+/// What a database is like when it is new, wiped or left by a crash, and that one of another viz is let alone.
 namespace viz.store
 
 priv fn at(ms: i64) -> viz.types.Moment { viz.types.Moment { ms } }
-
-/// Brings a new database as far as viz once had it, before migration `version`.
-priv fn migrate_before(version: i64) needs { sql.Db } fails { sql.Error } {
-    let older = [step.clone() for step in migrations() if step.version < version]
-    let _ = sql.migrate(older)?
-}
-
-/// A thread as every version could have stored it.
-priv fn old_thread(title: str) -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
-    sql"INSERT INTO threads (title, repo, cwd, harness, updated_at) VALUES ($title, '/r', '/r', 'claude', 1) RETURNING id".scalar<viz.types.ThreadId>()?
-}
-
-/// A turn that ended, as every version could have stored it.
-priv fn old_turn(thread: viz.types.ThreadId, prompt: str) -> viz.types.TurnId needs { sql.Db } fails { sql.Error } {
-    let turn = sql"INSERT INTO turns (thread, status, prompt, started_at, ended_at) VALUES ($thread, 'completed', $prompt, 2, 3) RETURNING id".scalar<viz.types.TurnId>()?
-    let _ = sql"INSERT INTO prompt_fts (rowid, words) VALUES ($turn, $prompt)".exec()?
-    turn
-}
-
-priv fn found(id: viz.types.ThreadId) -> viz.protocol.Thread needs { sql.Db } fails { sql.Error, std.NotFound } { thread(id)? ?? fail std.NotFound {} }
 
 /// Whether nothing in the database is broken or points nowhere.
 priv fn is_sound() -> bool needs { sql.Db } fails { sql.Error } {
     sql.column<str>(sql"PRAGMA integrity_check")? == ["ok"] && sql.column<str>(sql"PRAGMA foreign_key_check")?.is_empty()
 }
 
-test "whichever version a database is from, all that was in it can still be read and carried on" {
-    for version in 2..migrations().len().to_i64() + 2 {
-        provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-            migrate_before(version)?
-            let thread = old_thread("old")?
-            let turn = old_turn(thread, "remember")?
-            let _ = sql"INSERT INTO entries (turn, place, body) VALUES ($turn, 0, '{\"kind\":\"text\",\"text\":\"words\"}')".exec()?
-            let _ = sql"INSERT INTO timers (thread, due_at, name, cron, prompt) VALUES ($thread, 9, 'daily', '0 9 * * *', 'wake')".exec()?
-            migrate()?
-            assert is_sound()?
-            assert [(t.id, t.title.clone(), t.status) for t in threads()?] == [(thread, "old", .Some(viz.protocol.Status.Completed))]
-            let past = turns(thread, .None, 9)?
-            assert past.len() == 1 && past[0].asked() == viz.protocol.Written.plain("remember") && past[0].ending == .Some(viz.protocol.Ending { how: .Completed, at: at(3) })
-            assert entries(turn)? == [.Text { text: "words" }] && search("remember", 9)?.len() == 1
-            assert [t.prompt.clone() for t in timers()?] == ["wake"]
-            end_turn(start_turn(thread, "go on", .None, at(4))?, .Completed, at(5))?
-            assert turns(thread, .None, 9)?.len() == 2
-            // Being up to date already is fine.
-            migrate()?
-        }
-    }
-}
-
-test "a session from before each harness had its own goes on after an upgrade" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        migrate_before(3)?
-        let (used, fresh) = (old_thread("used")?, old_thread("fresh")?)
-        let _ = old_turn(used, "one")?
-        let last = old_turn(used, "two")?
-        let _ = sql"UPDATE threads SET session = 's1' WHERE id = $used".exec()?
-        migrate()?
-        let claude = viz.types.HarnessName.new("claude")
-        assert seat(used, claude)? is .Some(kept) && kept.session == .Some(acp.SessionId.new("s1")) && kept.seen == .Some(last)
-        assert seat(fresh, claude)? is .None
-    }
-}
-
-test "tools stored by their harness's title are still there after an upgrade" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        migrate_before(6)?
-        let turn = old_turn(old_thread("a")?, "go")?
-        let old = r#"{"kind":"tool","id":"1","title":"say \"hi\"","status":"completed"}"#
-        let _ = sql"INSERT INTO entries (turn, place, body) VALUES ($turn, 0, $old)".exec()?
-        save_entry(turn, 1, .Text { text: "a title" })?
-        migrate()?
-        assert entries(turn)? == [
-            .Tool { id: acp.ToolCallId.new("1"), act: .Other { title: "say \"hi\"" }, status: .Completed }, .Text { text: "a title" },
-        ]
-    }
-}
-
-test "a thread is listed with its settings after an upgrade that stops keeping how they are shown" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        migrate_before(9)?
-        let id = old_thread("a")?
-        let _ = sql"INSERT INTO seats (thread, harness, picks, shown) VALUES ($id, 'claude', '[{\"key\":\"model\",\"value\":\"big\"}]', '[{\"stale\":1}]')".exec()?
-        migrate()?
-        assert [s.value.clone() for s in found(id)?.settings.all] == ["big"]
-    }
-}
-
-test "a thread from before titles could be locked keeps the one its owner gave it" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        migrate_before(10)?
-        let id = old_thread("named")?
-        migrate()?
-        assert !auto_rename_thread(id, "chosen")? && found(id)?.title == "named"
-    }
-}
-
-/// An order as it was written before threads could choose a base for their worktree.
-priv fn order_from_before(branch: str) -> str {
-    let rest = r#""site":{"is":"directory","path":"/there"},"harness":"claude","title":"far","picks":[]"#
-    "{\"key\":\"k\",\"branch\":$branch,$rest}"
-}
-
-test "an order that waited for another machine through an upgrade still asks for its branch" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        migrate_before(13)?
-        let (asked, plain) = (old_thread("asked")?, old_thread("plain")?)
-        let with_branch = order_from_before("\"fix/login\"")
-        let without = order_from_before("null")
-        let _ = sql"INSERT INTO away (thread, machine, standing, asked) VALUES ($asked, 'laptop', 'asked', $with_branch), ($plain, 'desk', 'asked', $without)".exec()?
-        migrate()?
-        for (thread, branch) in [(asked, true), (plain, false)] {
-            let due: Option<viz.git.NewWorktree> = if branch { .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/login")) }) } else { .None }
-            assert away(thread)? is .Some(kept) && kept.standing is .Asked { order } && order.title == "far" && order.worktree == due
-        }
-    }
-}
-
-test "every thread has a key of its own to move by after an upgrade, and one that an order started keeps it" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        migrate_before(15)?
-        let (a, b, ordered) = (old_thread("a")?, old_thread("b")?, old_thread("ordered")?)
-        let _ = sql"UPDATE threads SET started_as = 'order' WHERE id = $ordered".exec()?
-        migrate()?
-        let keys = [found(id)?.started_as.clone() for id in [a, b, ordered]]
-        assert keys[0] is .Some && keys[1] is .Some && keys[0] != keys[1]
-        assert keys[2] == .Some(viz.types.StartKey.new("order")) && thread_started_as(viz.types.StartKey.new("order"))? == .Some(ordered)
-    }
-}
-
-test "what waited through an upgrade has nothing attached, and a stop was for one thread" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        migrate_before(16)?
-        let (busy, far) = (old_thread("busy")?, old_thread("far")?)
-        let _ = sql"INSERT INTO inbox (thread, prompt, received_at, priority) VALUES ($busy, 'next', 3, 0)".exec()?
-        let _ = sql"INSERT INTO away (thread, machine, standing, far) VALUES ($far, 'laptop', 'stopping', 70)".exec()?
-        migrate()?
-        assert waiting(busy)? is .Some(next) && next.said == viz.protocol.Written.plain("next")
-        assert [one.standing.clone() for one in unsettled_away()?] == [viz.away.Standing.Stopping { far: viz.types.ThreadId.new(70), tree: false }]
-    }
-}
-
-test "nobody knows what turns from before an upgrade ran on, and no session is lost by it" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        migrate_before(19)?
-        let id = old_thread("a")?
-        let turn = old_turn(id, "go")?
-        let _ = sql"INSERT INTO seats (thread, harness, session, seen) VALUES ($id, 'claude', 's1', $turn)".exec()?
-        migrate()?
-        let kept = seat(id, viz.types.HarnessName.new("claude"))? ?? fail std.NotFound {}
-        assert last_ran(id)? is .None && !kept.lost && !kept.loses(acp.SessionId.new("s1")) && kept.loses(acp.SessionId.new("s2"))
-        let ran = viz.protocol.Ran { harness: viz.types.HarnessName.new("claude"), settings: [viz.settings.Shown { key: "model", value: "a", name: "Opus" }] }
-        save_ran(turn, ran)?
-        assert last_ran(id)? == .Some(ran)
-        // Whatever an undone turn ran on doesn't count.
-        mark_undone(id, turn)?
-        assert last_ran(id)? is .None && undone(id)? == 1
+test "a database that an older viz laid out is refused, and stays as it was" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = sql.migrate([sql.Migration { version: 1, name: "threads", up: "CREATE TABLE threads (id INTEGER PRIMARY KEY, repo TEXT)" }])?
+        let _ = sql"INSERT INTO threads (repo) VALUES ('/r')".exec()?
+        let outcome = try migrate()
+        assert outcome is .Err(_)
+        assert sql.column<str>(sql"SELECT repo FROM threads")? == ["/r"]
     }
 }
 
@@ -170,7 +27,7 @@ priv fn dump() -> Vec<str> needs { sql.Db } fails { sql.Error } {
     for item in sql"SELECT name, COALESCE(sql, '') AS made FROM sqlite_master ORDER BY name".query_as<Named>()? {
         out.push("${item.name}: ${item.made}")
         // The index of words keeps its pages as it likes. That it finds nothing is in `traces`.
-        if !item.made.starts_with("CREATE") || !item.made.contains(" TABLE ") || item.name.contains("_fts_") { continue }
+        if !item.made.starts_with("CREATE") || !item.made.contains(" TABLE ") || item.name.starts_with("search") { continue }
         out.push("${item.name} has ${sql.unsafe_raw("SELECT count(*) FROM ${item.name}").scalar<i64>()?} rows")
     }
     out
@@ -178,25 +35,27 @@ priv fn dump() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 
 /// What a story leaves behind in a database, and the numbers it was given.
 priv fn traces() -> Vec<str> needs { sql.Db } fails { sql.Error, Busy } {
-    let out: Vec<str> = ["${threads()?.len()} threads", "${timers()?.len()} timers", "${search("hello", 9)?.len()} hits"]
-    let new = NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("mock"), bot: .Some(viz.types.BotName.new("ava")) }
+    let out: Vec<str> = ["${threads()?.len()} threads", "${projects()?.len()} projects", "${timers()?.len()} timers", "${search("hello", 9)?.len()} hits"]
+    let mock = viz.types.HarnessName.new("mock")
+    let project = create_project("/r", mock, at(5))?
+    let new = NewThread { title: "t", project: .Some(project), cwd: "/r", harness: mock }
     let id = create_thread(new, at(5))?
     let turn = start_turn(id, "hello", .None, at(5))?
     save_entry(turn, 0, .Text { text: "hello yourself" })?
     let timer = add_reminder(id, at(5), "wake")?
-    enqueue(id, "next", .None, at(5))?
-    save_followup(id, .Some(viz.protocol.Written.plain("and this")), at(5))?
+    enqueue(id, viz.prompt.Written.plain("next"), .None, at(5))?
+    enqueue(id, viz.prompt.Written.plain("and this"), .None, at(5), true)?
     // A parent that isn't there is refused, so rows are still held to each other.
-    let orphan = try create_thread(NewThread { parent: .Some(viz.types.ThreadId.new(99)), bot: .None, ..new }, at(5))
+    let orphan = try create_thread(NewThread { parent: .Some(viz.types.ThreadId.new(99)), ..new }, at(5))
     out.push("$id $turn $timer ${search("hello", 9)?.len()} ${orphan is .Err}")
     out
 }
 
 test "a wiped database is like a new one" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         migrate()?
         let fresh = dump()?
-        assert fresh.contains("threads has 0 rows") && fresh.contains("sqlite_sequence has 0 rows") && fresh.contains("prompt_fts has 0 rows")
+        assert fresh.contains("threads has 0 rows") && fresh.contains("sqlite_sequence has 0 rows") && fresh.contains("projects has 0 rows")
         let first = traces()?
         for _ in 0..2 {
             assert dump()? != fresh
@@ -226,7 +85,7 @@ test "wherever a crash cuts off the log, the database is sound and has every tur
         let log: Vec<u8> = []
         provide { sql.sqlite.Open("$dir/viz.db", .{}) } {
             migrate()?
-            let thread = create_thread(NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("h") }, at(1))?
+            let thread = create_thread(NewThread { title: "t", cwd: "/r", harness: viz.types.HarnessName.new("h") }, at(1))?
             saved.push(std.sys.Fs.read("$dir/viz.db-wal")?.len())
             for _ in 0..4 {
                 let turn = start_turn(thread, "prompt", .None, at(1))?
@@ -249,5 +108,117 @@ test "wherever a crash cuts off the log, the database is sound and has every tur
             cut += 1337
         }
         assert saved.len() == 5 && saved[4] == log.len()
+    }
+}
+
+priv fn moment(ms: i64) -> viz.types.Moment { viz.types.Moment { ms } }
+
+priv fn mock() -> viz.types.HarnessName { viz.types.HarnessName.new("mock") }
+
+priv fn ava() -> viz.types.BotName { viz.types.BotName.new("ava") }
+
+priv fn new_bot() -> viz.types.ThreadId needs { sql.Db } fails { sql.Error } {
+    create_thread(NewThread { name: .Some(ava()), title: "", cwd: "/state/bots/ava", harness: mock() }, moment(1))?
+}
+
+priv fn kept(id: viz.types.ThreadId) -> viz.protocol.Thread needs { sql.Db } fails { sql.Error, std.NotFound } { thread(id)? ?? fail std.NotFound {} }
+
+priv fn reach(channel: u64) -> viz.connector.Reach {
+    .Discord { reach: viz.connector.discord.Reach { users: [discord.UserId.new(42)], channels: [discord.ChannelId.new(channel)] } }
+}
+
+test "a project has one lead that goes by its name and is in no archive" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let id = create_project("/code/atlas", mock(), moment(1))?
+        let project = project(id)? ?? fail std.NotFound {}
+        assert project.name == "atlas" && project_at("/code/atlas")? == .Some(project.clone())
+        assert kept(project.lead)?.kind == .Lead && kept(project.lead)?.title == "atlas" && kept(project.lead)?.cwd == "/code/atlas"
+        rename_project(id, "Atlas Charts")?
+        assert kept(project.lead)?.title == "Atlas Charts"
+        assert (try create_project("/code/atlas", mock(), moment(2))) is .Err(_)
+        assert (try archive_thread(project.lead, true)) is .Err(_)
+        assert (try sql"INSERT INTO threads (kind, project, title, cwd, harness, updated_at) VALUES ('lead', $id, '', '/', 'mock', 1)".exec()) is .Err(_)
+        assert (try sql"INSERT INTO threads (kind, title, cwd, harness, updated_at) VALUES ('lead', '', '/', 'mock', 1)".exec()) is .Err(_)
+    }
+}
+
+test "a project that moves takes along the threads that worked in it, and not those in worktrees or beside it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let id = create_project("/code/atlas", mock(), moment(1))?
+        let lead = (project(id)? ?? fail std.NotFound {}).lead
+        let made: Vec<viz.types.ThreadId> = []
+        for cwd in ["/code/atlas", "/code/atlas/src", "/code/atlas-2", "/worktrees/fix"] {
+            made.push(create_thread(NewThread { title: cwd.clone(), project: .Some(id), cwd: cwd.clone(), harness: mock() }, moment(2))?)
+        }
+        save_warm_session(made[1], mock(), acp.SessionId.new("s"))?
+        assert move_project(id, "/new")? == [lead, made[0], made[1]]
+        assert [kept(one)?.cwd.clone() for one in made] == ["/new", "/new/src", "/code/atlas-2", "/worktrees/fix"]
+        assert kept(lead)?.cwd == "/new" && project_at("/code/atlas")? is .None
+        // A session belongs to the folder that it was started in.
+        assert seat(made[1], mock())? is .Some(seat) && seat.session is .None
+    }
+}
+
+test "a bot that is deleted leaves an archived thread without timers or connections, and its name is free" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let id = new_bot()?
+        assert kept(id)?.kind == .Bot { name: ava() } && kept(id)?.title == "ava" && is_home("/state/bots/ava")?
+        assert (try new_bot()) is .Err(_) && (try archive_thread(id, true)) is .Err(_)
+        end_turn(start_turn(id, "hello", .None, moment(2))?, .Completed, moment(3))?
+        let _ = add_reminder(id, moment(9), "wake")?
+        assert connect(id, .Some("discord"), reach(1))?
+        retire_bot(id)?
+        assert kept(id)?.kind == .Thread && kept(id)?.archived && kept(id)?.title == "ava"
+        assert timers()?.is_empty() && connections()?.is_empty() && search("hello", 9)?.len() == 1
+        assert bot(ava())? is .None && new_bot()? != id
+    }
+}
+
+test "only a bot or a lead can be reached outside viz, and a secret that the config lost is forgotten" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let bot = new_bot()?
+        let work = create_thread(NewThread { title: "work", cwd: "/", harness: mock() }, moment(1))?
+        assert !connect(work, .Some("a"), reach(1))? && connections()?.is_empty()
+        assert connect(bot, .Some("a"), reach(1))? && connect(bot, .Some("b"), reach(2))?
+        let all = connections()?
+        assert all.len() == 1 && all[0].secret == .Some("b") && all[0].reach == reach(2)
+        keep_secrets(["b"])?
+        assert connections()?[0].secret == .Some("b")
+        keep_secrets(["a"])?
+        assert connections()?[0].secret is .None && connections()?[0].reach == reach(2)
+        assert disconnect(bot, "discord")? && !disconnect(bot, "discord")?
+    }
+}
+
+test "words are found until the thread that they were said in is gone" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let ids = [create_thread(NewThread { title: name.clone(), cwd: "/", harness: mock() }, moment(1))? for name in ["one", "two"]]
+        for id in ids {
+            let turn = start_turn(id, "about quartz", .None, moment(2))?
+            save_entry(turn, 0, .Text { text: "granite is harder" })?
+            // What is still being written is found by its latest words alone.
+            save_entry(turn, 0, .Text { text: "basalt is harder" })?
+            end_turn(turn, .Completed, moment(3))?
+        }
+        assert search("quartz", 9)?.len() == 2 && search("basalt", 9)?.len() == 2 && search("granite", 9)?.is_empty()
+        delete_thread(ids[0])?
+        assert [hit.thread for hit in search("quartz", 9)?] == [ids[1]] && [hit.thread for hit in search("basalt", 9)?] == [ids[1]]
+        assert sql"SELECT count(*) FROM search".scalar<i64>()? == 2
+    }
+}
+
+test "a family is a thread with all that was asked for in it, however far down" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let root = create_thread(NewThread { title: "root", cwd: "/", harness: mock() }, moment(1))?
+        let child = create_thread(NewThread { title: "child", parent: .Some(root), cwd: "/", harness: mock() }, moment(1))?
+        let leaf = create_thread(NewThread { title: "leaf", parent: .Some(child), cwd: "/", harness: mock() }, moment(1))?
+        let _ = create_thread(NewThread { title: "other", cwd: "/", harness: mock() }, moment(1))?
+        assert family(root)? == [root, child, leaf] && family(child)? == [child, leaf] && family(leaf)? == [leaf]
     }
 }

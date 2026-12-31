@@ -1,8 +1,8 @@
 namespace viz.daemon
 
 pub bundle Memory = {
-    std.sim.SimClockStore, std.sim.SimClock, std.sys.Env.Empty, std.Log.Null, sql.sqlite.Memory, std.sys.MemFs,
-    viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory, discord.Town.Empty, Links.None, viz.usage.Usage.None,
+    std.sim.SimClockStore, std.sim.SimClock, std.sys.Env.Empty, std.Log.Null, std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs,
+    viz.git.Git.Memory, viz.blobs.Blobs.Memory, discord.Town.Empty, Links.None, viz.usage.Usage.None,
 }
 
 @derive(Copy, Eq, Show)
@@ -49,9 +49,9 @@ priv struct Probing {
     with: Kept<viz.run.Scripted>
 }
 
-/// A bot that is on Discord, and what it was told to do there but hasn't yet.
+/// A thread that is on Discord, and what it was told to do there but hasn't yet.
 priv struct Member {
-    bot: viz.types.BotName
+    wire: viz.connector.Wire
     id: discord.UserId
     ear: viz.connector.discord.Ear
     hand: viz.connector.discord.Hand
@@ -81,12 +81,12 @@ priv struct World {
 /// images if it says `--blind`. Time passes during listening or by explicit advance, and
 /// `seed` decides who gets to act first. Listening ends as `Down` once nothing is left to
 /// happen. Providing it again over the same database is a restart. Agents can `echo TEXT > PATH`, `rm PATH`, `git switch BRANCH`,
-/// `git commit SUMMARY`, `git push` and use viz.
-/// Bots are stored in daemon state and logged into `discord.Town` dynamically. Other machines are `Links.InMemory`, or there are none.
+/// `git commit SUMMARY`, `git push`, `git merge --squash` (into the base branch, committed there) and use viz.
+/// Connections lead to `discord.Town`. Other machines are `Links.InMemory`, or there are none.
 pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon, Simulation
-    needs { std.sim.ClockCtrl, Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.usage.Usage }
+    needs { std.sim.ClockCtrl, Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.git.Git, viz.usage.Usage }
 {
-    let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
+    let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, viz.types.MachineName.new("here"), seed)
     defer close_world(move world)
 
     fn beat() -> Pulse fails { viz.client.Error } {
@@ -111,7 +111,7 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon, Sim
     fn set_online(machine: viz.types.MachineName, online: bool) {
         world.with_mutex { mut w =>
             if online { let _ = w.offline.remove(machine) }
-            else if w.neighbours.contains(machine) && w.offline.insert(machine.clone()) { w.workspace.lost(machine) }
+            else if w.neighbours.contains(machine) && w.offline.insert(machine) { w.workspace.lost(machine) }
         }
     }
     fn set_scenarios(routes: Map<str, acp.Scenario>) fails { viz.client.Error } {
@@ -123,38 +123,18 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon, Sim
 
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.client.Error } {
         try { world.with_mutex { mut w => w.attend(request)? } } catch {
-            viz.away.Silence.Lost | viz.away.Silence.Unheard { .. } => fail viz.client.Error.Lost
             e => fail viz.client.Error.Confused { why: "$e" }
         }
     }
     fn put_blob(blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.client.Error } {
         viz.client.weigh(blob)?
-        try { keep(blob)? } catch {
-            std.sys.IoError { kind, path } => fail viz.client.Error.Confused { why: "$path: ${kind.message()}" }
-            e => fail viz.client.Error.Confused { why: "$e" }
-        }
+        keep(blob) catch { std.sys.IoError { kind, path } => fail viz.client.Error.Confused { why: "$path: ${kind.message()}" } }
     }
     fn get_blob(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.client.Error } {
         try {
-            if viz.store.blob(digest)? is .Some(meta) {
-                return viz.blobs.Blobs.get(digest)?.map({ move bytes => viz.blobs.Blob { bytes, mime: meta.mime.clone(), name: meta.name.clone() } })
-            }
-            let remotes = world.with_mutex { mut w => w.workspace.connected_machines() }
-            for machine in remotes {
-                let fetched = (try Links.get_blob(machine, digest)).ok() ?? continue
-                let .Some(blob) = fetched else { continue }
-                if blob.bytes.len() > viz.blobs.MAX_BYTES { continue }
-                let meta = blob.meta()
-                if meta.digest != digest { continue }
-                viz.blobs.Blobs.put(meta.digest, blob.bytes)?
-                viz.store.save_blob(meta, now())?
-                return .Some(viz.blobs.Blob { bytes: blob.bytes, mime: meta.mime, name: meta.name })
-            }
-            .None
-        } catch {
-            std.sys.IoError { kind, path } => fail viz.client.Error.Confused { why: "$path: ${kind.message()}" }
-            e => fail viz.client.Error.Confused { why: "$e" }
-        }
+            let here = kept(digest)?
+            if here is .Some(_) { here } else { fetch(digest, world.with_mutex { mut w => w.workspace.connected_machines() })? }
+        } catch { std.sys.IoError { kind, path } => fail viz.client.Error.Confused { why: "$path: ${kind.message()}" } }
     }
     fn listen(on: |viz.client.News| -> bool) fails { viz.client.Error } {
         if !on(.Behind) { return }
@@ -187,34 +167,24 @@ pub layer InMemory(config: viz.config.Config, seed: u64): viz.client.Daemon, Sim
 /// Another machine's whole viz in memory, for an `InMemory` to be linked with. Provide it over a database and files of its own.
 /// Each time someone listens, a moment passes there. Listening ends as `Unheard` once nothing is left to happen.
 pub layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Config, seed: u64): Links
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.git.Git }
 {
-    let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, seed)
+    let world: std.sync.Shared<std.sync.Mutex<World>> = open_world(config, machine, seed)
     defer close_world(move world)
 
     fn ask(asked: viz.types.MachineName, request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.away.Silence } {
         if asked != machine { return Links.ask(asked, request)? }
         try { world.with_mutex { mut w => w.attend(request)? } } catch {
-            viz.away.Silence.Lost | viz.away.Silence.Unheard { .. } => fail viz.away.Silence.Lost
             e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost }
         }
     }
     fn put_blob(asked: viz.types.MachineName, blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.away.Silence } {
         if asked != machine { return Links.put_blob(asked, blob)? }
-        try { keep(blob)? } catch {
-            std.sys.IoError { kind, path } => { std.Log.error("$machine: $path: ${kind.message()}"); fail viz.away.Silence.Lost }
-            e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost }
-        }
+        keep(blob) catch { std.sys.IoError { kind, path } => { std.Log.error("$machine: $path: ${kind.message()}"); fail viz.away.Silence.Lost } }
     }
     fn get_blob(asked: viz.types.MachineName, digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.away.Silence } {
         if asked != machine { return Links.get_blob(asked, digest)? }
-        try {
-            let .Some(meta) = viz.store.blob(digest)? else { return .None }
-            viz.blobs.Blobs.get(digest)?.map({ move bytes => viz.blobs.Blob { bytes, mime: meta.mime.clone(), name: meta.name.clone() } })
-        } catch {
-            std.sys.IoError { kind, path } => { std.Log.error("$machine: $path: ${kind.message()}"); fail viz.away.Silence.Lost }
-            e => { std.Log.error("$machine: $e"); fail viz.away.Silence.Lost }
-        }
+        kept(digest) catch { std.sys.IoError { kind, path } => { std.Log.error("$machine: $path: ${kind.message()}"); fail viz.away.Silence.Lost } }
     }
     fn listen(asked: viz.types.MachineName, on: |viz.client.News| -> bool) fails { viz.away.Silence } {
         if asked != machine { return Links.listen(asked, on)? }
@@ -228,73 +198,49 @@ pub layer Links.InMemory(machine: viz.types.MachineName, config: viz.config.Conf
     }
 }
 
-priv fn keep(blob: viz.blobs.Blob) -> viz.blobs.BlobMeta needs { sql.Db, viz.blobs.Blobs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
-    let meta = blob.meta()
-    viz.blobs.Blobs.put(meta.digest, blob.bytes)?
-    viz.store.save_blob(meta, now())?
-    meta
-}
-
 /// `attend`, for a world.
 priv fn World.attend(mut w: World, request: viz.protocol.Request) -> viz.protocol.Reply
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git } fails { sql.Error, viz.away.Silence }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.git.Git } fails { sql.Error }
 {
     w.still = 0
     if request is .To { thread, ask: .Send { .. } } { w.listen_idle(.Some(thread))? }
-    let step = w.workspace.begin(request, viz.types.StartKey.new("k${w.rng.below(std.u64.MAX)}"), now())?
+    let step = w.workspace.begin(request, now())?
     let reply = loop {
         step = match step {
             .Answered(reply) => break reply
-            .Unknown => fail viz.away.Silence.Lost
             .Ask(errand) => {
-                let outcome: std.Result<viz.protocol.Reply, viz.away.Silence> = if w.offline.contains(errand.machine) { .Err(viz.away.Silence.Lost) } else { try run_errand(errand) { digest => viz.store.blob(digest)? } }
+                let outcome: std.Result<viz.protocol.Reply, viz.away.Silence> = if w.offline.contains(errand.machine) { .Err(viz.away.Silence.Lost) } else { try run_errand(errand) }
                 w.workspace.hear_back(errand, outcome)?
             }
-            .Act(chore) => w.workspace.acted(chore, try viz.git.act(chore.watch, chore.seen, chore.deed))?
-            .Fetch(enquiry) => .Answered(w.workspace.enquired(enquiry, fetch(enquiry.watch), now())?)
+            .RemoveWorktree(removal) => .Answered(w.workspace.worktree_removed(removal, try viz.git.Git.clear(removal.watch, removal.force))?)
+            .Pack(packing) => w.workspace.packed(packing, try viz.git.Git.bundle(packing.watch))?
             .Visit(visit) => {
                 let outcome = try w.visit(visit)
                 w.workspace.opened(visit, outcome, now())?
             }
-            .MakeWorktree(plot) => .Answered(house(plot) { made => try w.workspace.worktree_made(plot, made, now()) }?)
+            .MakeBot(nest) => .Answered(w.workspace.bot_made(nest, try nest.build(), now())?)
+            .MakeWorktree(plot) => .Answered(house(plot) { made => .Ok(w.workspace.worktree_made(plot, made, now())) }?)
         }
     }
-    for check in w.workspace.take_checks() {
-        w.workspace.saw_pr(check, try viz.forge.Forge.current(check.dir, check.branch))?
-    }
-    if w.workspace.take_bots_dirty() { w.reconcile_bots() }
-    if reply is .Bot { bot, .. } {
-        let refreshed = match viz.store.bot(bot.name)? {
-            .Some(stored) => w.workspace.bot_view(stored)?
-            .None => bot.clone()
-        }
-        let instructions = read_instructions(refreshed.workspace)
-        reply = .Bot { bot: refreshed, instructions }
-    }
+    w.reconnect()?
     w.forget_sessions()
     w.deliver_stop_orders() ?? reply
 }
 
-/// Syncs bot workspaces on MemFs and updates in-memory Discord connectors for `discord.Town`.
-priv fn World.reconcile_bots(mut w: World) needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.git.Git } {
-    let writes = w.workspace.take_bot_writes()
-    let specs = sync_bots("/", time.TimeZone.utc(), writes, mut w.workspace) catch {
-        e => { std.Log.error("bot sync failed: $e"); [] }
-    }
+/// Logs in to `discord.Town` whoever should be there now.
+priv fn World.reconnect(mut w: World) needs { discord.Town, sql.Db, std.sys.Fs } fails { sql.Error } {
+    if !w.workspace.take_rewiring() { return }
     let next: Vec<Member> = []
-    for spec in specs {
-        let .Some(id) = discord.Town.log_in(spec.config.token) else {
-            w.workspace.gateway(spec.name, spec.generation, .Some("Discord rejected the bot token"))
+    for wire in rewire(mut w.workspace)? {
+        if w.members.find({ one => one.wire.generation == wire.generation }) is .Some(same) { next.push(same); continue }
+        let .Ok(.Discord(config)) = wire.login else { continue }
+        let .Some(id) = discord.Town.log_in(config.token) else {
+            w.workspace.gateway(wire.generation, .Some("Discord rejected the bot token"))?
             continue
         }
-        w.workspace.gateway(spec.name, spec.generation, .None)
-        w.crew.join(spec.name, id)
-        next.push(Member {
-            bot: spec.name.clone(),
-            id,
-            ear: viz.connector.discord.Ear.new(spec.name, spec.config),
-            hand: viz.connector.discord.Hand.new(spec.config),
-        })
+        w.workspace.gateway(wire.generation, .None)?
+        w.crew.join(wire.name, id)
+        next.push(Member { wire: wire.clone(), id, ear: viz.connector.discord.Ear.new(wire.thread, config), hand: viz.connector.discord.Hand.new(config) })
     }
     w.members = next
 }
@@ -324,6 +270,7 @@ priv fn World.open(mut w: World, place: viz.run.Place) -> Kept<viz.run.Scripted>
     let cmd = place.config.command
     let skills = acp.Skills {
         images: !cmd.contains("--blind")
+        steering: !cmd.contains("--aloof")
         options: !cmd.contains("--plain")
         advertise_options: !cmd.contains("--no-options")
         logged_out: cmd.contains("--logged-out")
@@ -346,19 +293,16 @@ priv fn World.keep(mut w: World, move kept: Kept<viz.run.Scripted>) needs { std.
 
 priv fn World.visit(mut w: World, visit: viz.workspace.Visit) -> viz.workspace.Opened needs { std.sys.Clock } fails { viz.workspace.NotOpened } {
     let Kept { place, session, link, since } = w.open(visit.place)?
-    let outcome = try {
-        let ready = prepare(mut session, visit.picks, std.u64.MAX, { mut s => link.exchange(mut s) })?
-        viz.workspace.Opened { said: hear_out(mut session, visit, std.u64.MAX, { mut s => link.exchange(mut s) })?, ..ready }
-    }
-    if visit.prompt is .None && !only_looked(place, session) { w.keep(Kept { place, session, link, since }) }
+    let outcome = try { prepare(mut session, visit.picks, std.u64.MAX, { mut s => link.exchange(mut s) })? }
+    if !only_looked(place, session) { w.keep(Kept { place, session, link, since }) }
     else { w.idle.back(place) }
     outcome?
 }
 
-priv fn World.listen_idle(mut w: World, only: Option<viz.types.ThreadId>) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.git.Git } fails { sql.Error } {
+priv fn World.listen_idle(mut w: World, only: Option<viz.types.ThreadId>) needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let at = std.sys.Clock.now()
     let moment = now()
-    let heard = w.idle.listen(w.workspace.live_turns(), w.workspace.blocked_threads(), at, only) { move cwd, mut link, mut session =>
+    let heard = w.idle.listen(w.workspace.live_turns(), at, only) { move cwd, mut link, mut session =>
         link.look_after(at, { cmd => shell(cwd, cmd, moment) })
         link.exchange(mut session)
     }
@@ -371,7 +315,7 @@ priv fn World.listen_idle(mut w: World, only: Option<viz.types.ThreadId>) needs 
 }
 
 /// Lets a moment pass on every other machine, and takes in what is heard of it. False once nothing is left to happen there.
-priv fn World.hear_neighbours(mut w: World) -> bool needs { Links, sql.Db, viz.blobs.Blobs, viz.git.Git } fails { sql.Error } {
+priv fn World.hear_neighbours(mut w: World) -> bool needs { Links, sql.Db, std.sys.Clock } fails { sql.Error } {
     let busy = false
     for machine in w.neighbours.clone() {
         if w.offline.contains(machine) { continue }
@@ -382,54 +326,42 @@ priv fn World.hear_neighbours(mut w: World) -> bool needs { Links, sql.Db, viz.b
         let idle = ended is .Err(.Unheard { .. }) && !heard.is_empty()
         for news in heard {
             match news {
-                .Changed(update) => w.workspace.overheard(machine, update)?
+                .Changed(update) => w.workspace.overheard(machine, update, now())?
                 .Behind => if !w.workspace.hears(machine) { w.catch_up_with(machine)? }
             }
         }
         if !idle && ended is .Err(_) { w.workspace.lost(machine) }
         if !idle { busy = true }
     }
-    for errand in w.workspace.owed()? {
-        if w.offline.contains(errand.machine) { continue }
-        busy = true
-        let outcome = try run_errand(errand) { digest => viz.store.blob(digest)? }
-        if outcome is .Ok(_) { let _ = w.workspace.hear_back(errand, outcome)? }
-    }
     w.forget_sessions()
     busy
 }
 
-priv fn World.catch_up_with(mut w: World, machine: viz.types.MachineName) needs { Links, sql.Db, viz.git.Git } fails { sql.Error } {
-    let listed = try Links.ask(machine, .Threads)
-    if listed is .Ok(.Threads { threads, .. }) { w.workspace.reunited(machine, threads)? }
+priv fn World.catch_up_with(mut w: World, machine: viz.types.MachineName) needs { Links, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let listed = try Links.ask(machine, .Threads { everywhere: false })
+    if listed is .Ok(.Threads { threads, projects, .. }) { w.workspace.reunited(machine, threads, projects, now())? }
 }
 
 priv fn close_world(move world: std.sync.Shared<std.sync.Mutex<World>>) { std.sync.Shared.release_mutex(move world) }
 
-priv fn open_world(config: viz.config.Config, seed: u64) -> std.sync.Shared<std.sync.Mutex<World>>
-    needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.git.Git }
+priv fn open_world(config: viz.config.Config, me: viz.types.MachineName, seed: u64) -> std.sync.Shared<std.sync.Mutex<World>>
+    needs { discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs }
 {
-    let zone = time.TimeZone.utc()
+    let world = World {
+        workspace: viz.workspace.Workspace.new(config, me, time.TimeZone.utc(), "/state"), idle: Shelf<viz.run.Scripted> { kept: [] }, neighbours: config.machines.clone(),
+        members: [], rng: std.rand.seeded(seed), usage: viz.usage.Poller.new(config.usage),
+    }
     try {
         viz.store.migrate()?
         let _ = viz.store.interrupt_turns(now())?
-        viz.workspace.settle_threads(config.machines)?
-        discover_bot_folders("/state", config)?
-    } catch {
-        e => std.Log.error("the world has no database: $e")
-    }
-    let workspace = viz.workspace.Workspace.new(config, zone, [], "/state")
-    let world = World {
-        workspace, idle: Shelf<viz.run.Scripted> { kept: [] }, neighbours: config.machines.clone(), members: [], rng: std.rand.seeded(seed),
-        usage: viz.usage.Poller.new(config),
-    }
-    world.reconcile_bots()
+        world.reconnect()?
+    } catch { e => std.Log.error("the world has no database: $e") }
     std.sync.Shared.new_mutex(world)
 }
 
 /// Lets a moment pass, and returns what clients hear of it. `None` once nothing can happen before `until`.
 priv fn World.step(mut w: World, until: Option<viz.types.Moment>) -> Option<Vec<viz.protocol.Update>>
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git, viz.usage.Usage } fails { sql.Error }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.git.Git, viz.usage.Usage } fails { sql.Error }
 {
     if until.is_some() { std.sys.Clock.sleep(std.time.nanos(STEP_NS)) }
     if std.sys.Clock.now() >= w.usage_due {
@@ -519,21 +451,21 @@ priv fn World.is_silent(w: World, ticking: bool) -> bool needs { sql.Db, std.sys
         && !w.idle.kept.any({ one => !one.link.is_silent() || one.session.has_aside() })
 }
 
-/// Whether no turn will move until someone does something. A lane waits a while before it cuts its turn off for a follow-up.
+/// Whether no turn will move until someone does something.
 priv fn World.is_stuck(w: World) -> bool {
-    w.playing.is_empty() || w.still * STEP_NS > viz.workspace.SETTLE_MS.to_u64() * 1_000_000 + STEP_NS
+    w.playing.is_empty() || w.still > 1
 }
 
 /// Moves one turn along. True once it is over.
 priv fn World.play(mut w: World, mut p: Playing) -> bool
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git } fails { sql.Error }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.git.Git } fails { sql.Error }
 {
     let id = p.turn
     let at = std.sys.Clock.now()
     let moment = now()
     p.with.link.look_after(at, { cmd => shell(p.with.place.cwd, cmd, moment) })
     if p.with.session.is_ready() { p.with.link.look(mut p.with.session) }
-    let end = beat(mut p.with.session, mut p.trail, w.workspace.take_commands(id, moment), { mut s => p.with.link.exchange(mut s) },
+    let end = beat(mut p.with.session, mut p.trail, w.workspace.take_commands(id), { mut s => p.with.link.exchange(mut s) },
         { step, change => w.workspace.follow(id, step, change, moment)? })
     if p.wakes_at is .Some(at) && std.sys.Clock.now() >= at { p.wakes_at = .None; p.with.link.ran("") }
     match p.with.link.take_command() {
@@ -556,25 +488,23 @@ priv fn World.play(mut w: World, mut p: Playing) -> bool
     let .Some(how) = end else { return false }
     let candidates = w.workspace.image_candidates(id)
     if !candidates.is_empty() {
-        let (rewrites, metas) = ingest_turn_images(p.with.place.cwd, candidates)
-        for meta in metas { viz.store.save_blob(meta, now())? }
+        let rewrites = ingest_turn_images(p.with.place.cwd, candidates)
         if !rewrites.is_empty() { w.workspace.rewrite_entries(id, rewrites)? }
     }
-    let branch = (try viz.git.Git.branch(p.with.place.cwd)).ok()
-    wrap_up(mut w.workspace, id, how, p.trail.changed(), branch)?
+    wrap_up(mut w.workspace, id, how, p.trail.changed())?
     true
 }
 
 /// Does what an agent asks of viz. What it asks of Discord takes a while.
 priv fn World.use_viz(mut w: World, mut p: Playing, command: str)
-    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, viz.blobs.Blobs, viz.forge.Forge, viz.git.Git } fails { sql.Error }
+    needs { Links, discord.Town, sql.Db, std.Log, std.sys.Clock, std.sys.Fs, viz.blobs.Blobs, viz.git.Git } fails { sql.Error }
 {
     let here = viz.command.Here { dir: p.with.place.cwd.clone(), thread: p.with.place.thread }
     let printed = try {
-        let typed = cli.parse<viz.command.Cli>(words(command["viz ".len..].clone()))?
-        if typed.looks_at() is .Some(thread) && w.attend(.To { thread, ask: .Checkout {} })? is .Checkout { checkout } { typed = typed.knowing(checkout) }
+        let threads = if w.attend(.Threads {})? is .Threads { threads, .. } { threads } else { [] }
+        let typed = viz.command.parse_among(words(command["viz ".len..].clone()), threads)?
         let .Some(request) = typed.request(here)? else { p.with.link.ran("viz: not in this shell"); return }
-        for blob in viz.command.discord_files(mut request, here.dir)? { let _ = keep(blob)? }
+        for blob in viz.command.attached_files(mut request, here.dir)? { let _ = keep(blob)? }
         let reply = w.attend(request)?
         if reply is .Calling { call } { p.calling = .Some(call); return }
         std.text.join(viz.command.lines(reply)?, "\n")
@@ -582,16 +512,15 @@ priv fn World.use_viz(mut w: World, mut p: Playing, command: str)
         viz.command.Refused { why } => "viz: $why"
         cli.Usage { .. } => "viz: usage"
         std.sys.IoError { path, .. } => "viz: $path"
-        viz.away.Silence.Lost | viz.away.Silence.Unheard { .. } => "viz: lost"
         _ => ?
     }
     p.with.link.ran(printed)
 }
 
-/// Lets each bot do or hear one thing on Discord, or dawdle. False once nothing is left to do or hear.
+/// Lets everyone do or hear one thing on Discord, or dawdle. False once nothing is left to do or hear.
 priv fn World.chat(mut w: World) -> bool needs { viz.blobs.Blobs, discord.Town, sql.Db, std.sys.Clock } fails { sql.Error } {
     for post in w.workspace.take_posts() {
-        if w.members.find_index({ member => member.bot == post.bot }) is .Some(i) { w.members[i].mail.push(post.message.clone()) }
+        if w.members.find_index({ member => member.wire.thread == post.thread }) is .Some(i) { w.members[i].mail.push(post.message.clone()) }
     }
     let busy = false
     for i in 0..w.members.len() {
@@ -627,19 +556,25 @@ priv fn Member.act(mut m: Member, mut notes: Vec<viz.connector.Note>, crew: viz.
 /// Hears the next thing Discord says. False if it says nothing.
 priv fn Member.listen(mut m: Member, mut notes: Vec<viz.connector.Note>, mut crew: viz.connector.discord.Crew) -> bool needs { discord.Town } {
     let .Some(event) = discord.Town.next(m.id) else { return false }
-    if event is .Ready { me } { crew.join(m.bot, me) }
+    if event is .Ready { me } { crew.join(m.wire.name, me) }
     provide { discord.Client.InTown(m.id) } { if m.ear.hear(event, crew) is .Some(note) { notes.push(note.clone()) } }
     true
 }
 
-/// Splits a command line at its spaces, but not inside single quotes.
+/// Splits a command line at its spaces, but not inside quotes of either kind.
 fn words(line: str) -> Vec<str> {
     let out: Vec<str> = []
-    let quoted = false
-    for part in std.text.split(line, "'") {
-        if quoted { out.push(part.clone()) } else { for word in std.text.split(part, " ") { if !word.is_empty() { out.push(word.clone()) } } }
-        quoted = !quoted
+    let word: Option<str> = .None
+    let quote: Option<u32> = .None
+    for c in line.chars() {
+        if quote == .Some(c) { quote = .None; continue }
+        if quote is .None && (c == '\'' || c == '"') { quote = .Some(c); word = .Some(word.take() ?? ""); continue }
+        if quote is .None && c == ' ' { if word.take() is .Some(whole) { out.push(whole.clone()) }; continue }
+        let so_far = word.take() ?? ""
+        so_far.push_char(std.text.Char(c))
+        word = .Some(move so_far)
     }
+    if word is .Some(whole) { out.push(whole.clone()) }
     out
 }
 
@@ -657,6 +592,7 @@ priv fn run_command(cwd: str, command: str, at: viz.types.Moment) -> str needs {
         let repo = viz.git.MemRepo.around(cwd)? ?? fail viz.git.Error.OutsideRepository
         let said = command["git ".len..].clone()
         if said == "push" { repo.push()?; return "" }
+        if said == "merge --squash" { repo.squash(at)?; return "" }
         if said.starts_with("switch ") { repo.switch(viz.types.BranchName.parse(said["switch ".len..].clone())?)?; return "" }
         if said.starts_with("commit ") { return "${repo.commit(said["commit ".len..].clone(), at)?}" }
     }

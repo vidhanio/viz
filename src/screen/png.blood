@@ -16,7 +16,7 @@ struct Sheet { cols: u64, rows: u64, ground: ui.Color, shapes: Vec<Shape> = [], 
 fn Sheet.size(s: Sheet) -> (f32, f32) { (s.cols.to_f32() * CELL_W, s.rows.to_f32() * CELL_H) }
 
 /// What `g` looks like in `palette`. A terminal without colours shows its own two, whatever the grid asks for.
-fn Sheet.of(g: terminal.Grid, palette: viz.theme.Palette, depth: terminal.ColorDepth) -> Sheet {
+fn Sheet.of(g: terminal.Grid, palette: viz.theme.Palette, depth: std.sys.ColorDepth) -> Sheet {
     let colourless = depth is .Mono
     let ground = ui.Color.from_rgb(palette.base(0x00).rgb(), 1.0)
     let s = Sheet { cols: g.cols, rows: g.rows, ground }
@@ -164,7 +164,7 @@ priv fn shapes_of(text: str, x: f32, y: f32, ink: ui.Color) -> Option<Vec<Shape>
     .Some(out)
 }
 
-priv fn paint_sheet(_id: ui.app.Main, s: Sheet, mut v: ui.View<Msg>) {
+priv fn paint_sheet(s: Sheet, mut v: ui.View<Msg>) {
     // The size at which the font is as wide as a cell.
     let probe = ui.Font.aligned(100.0, ui.FACE_MONO, .Left)
     let advance = v.measure_text("MMMMMMMMMM", probe) / 10.0
@@ -185,22 +185,25 @@ priv fn paint_sheet(_id: ui.app.Main, s: Sheet, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn sheet_shell(s: Sheet, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    let (w, h) = s.size()
-    sh.window_with(ui.app.MAIN, "viz", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(w, h), min: .None } })
+/// What draws sheets. It is kept from one to the next, as opening a window takes far longer than drawing in it.
+struct Printer { priv scene: ui.Scene<Msg>, priv win: ui.Window }
+
+fn open_printer() -> std.sync.Shared<std.sync.Mutex<Printer>> needs { ui.WindowHost } {
+    std.sync.Shared.new_mutex(Printer { scene: ui.Scene.open<Msg>(1024, 640.0, 480.0), win: ui.Window.open(640.0, 480.0, "viz", .Dark, .Headless {}) })
 }
 
-/// Writes a PNG of it to `path`.
-fn Sheet.write(s: Sheet, path: str) -> bool needs { ui.WindowHost } {
-    let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>()
-    defer runner.close()
-    let state = s.clone()
-    for _ in 0u64..16 {
-        if !runner.next(mut state, sheet_shell, paint_sheet, { mut _s, move _msg, mut _cmds => {} }) || runner.open_error_count() > 0 { return false }
-        if !runner.is_open(ui.app.MAIN) { continue }
-        let ok = false
-        let _ = runner.with_window(ui.app.MAIN) { mut win => ok = win.screenshot(path) }
-        return ok
-    }
-    false
+fn close_printer(move printer: std.sync.Shared<std.sync.Mutex<Printer>>) needs { ui.WindowHost } {
+    std.sync.Shared.release_mutex_with(move printer) { move p => p.win.close() }
+}
+
+/// Writes a PNG of `sheet` to `path`.
+fn Printer.print(mut p: Printer, sheet: Sheet, path: str) -> bool needs { ui.WindowHost } {
+    let (w, h) = sheet.size()
+    p.win.set_logical_size(w.to_u32(), h.to_u32())
+    let state = sheet.clone()
+    p.scene.input_with(mut state, .Resize { width: w, height: h }, paint_sheet) { mut _s, move _msg, move cmds => move cmds }
+    p.scene.invalidate()
+    let kind = p.scene.step_host_with(sheet, mut p.win, paint_sheet)
+    let _ = p.win.present_offscreen(mut p.scene, kind, false)
+    p.win.screenshot(path)
 }

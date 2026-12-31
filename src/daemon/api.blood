@@ -48,7 +48,6 @@ layer Counter(jobs: std.sync.Channel<Job>): http.WorkerHandler {
             .Some(.Kept(kept)) => http.Response.json(200, kept)
             .Some(.Fetched(.Some(blob))) => blob_response(blob)
             .Some(.Fetched(.None)) => http.Response.error_json(viz.client.NOT_FOUND, "unknown", "there is no such blob")
-            .Some(.Lost) => http.Response.error_json(viz.client.LOST, "lost", "another machine never answered")
             .Some(.Failed { why }) => http.Response.error_json(500, "storage", why)
             .None => http.Response.error_json(503, "closing", "viz is closing")
         })
@@ -67,10 +66,8 @@ priv fn wish_of(route: u32, req: http.Request) -> Wish fails { http.Answered } {
 }
 
 priv fn blob_response(blob: viz.blobs.Blob) -> http.Response {
-    let name = ""
-    std.enc.push_percent(mut name, blob.name ?? "", .Component)
     // Whatever a browser would make of it, it is only data.
-    http.Response.bytes(200, blob.bytes.clone()).with_content_type(blob.mime).with_header(viz.client.NAME, name).with_header("x-content-type-options", "nosniff")
+    http.Response.bytes(200, blob.bytes.clone()).with_content_type(blob.mime).with_header("x-content-type-options", "nosniff")
 }
 
 /// Whether a client said it speaks another protocol. Those who don't say, like curl, are on their own.

@@ -2,26 +2,14 @@
 /// Wanted widths outlive a narrow window: they are fitted to it on every draw, never overwritten by it.
 namespace viz.desktop
 
-/// Dark frame showing around each raised pane. The splitters live inside it.
-const GUTTER: f32 = 8.0
-priv const PANE_RADIUS: f32 = 10.0
-/// Narrowest the main pane gets before its neighbors have to give way.
-priv const MAIN_MIN: f32 = 440.0
-priv const SIDEBAR_MIN: f32 = 200.0
-priv const SIDEBAR_MAX: f32 = 480.0
-priv const INSPECTOR_MIN: f32 = 260.0
-priv const INSPECTOR_MAX: f32 = 800.0
-
 /// A pane whose width a splitter changes.
 @derive(Copy, Eq, Show)
 pub enum SidePane { Sidebar, Inspector }
 
-/// Widths the user asked for. Git keeps its own, since diffs need more room than session facts.
 @derive(Copy, Eq)
 pub struct WantedWidths {
     pub sidebar: f32 = 256.0
-    pub session: f32 = 300.0
-    pub git: f32 = 440.0
+    pub inspector: f32 = 440.0
 }
 
 /// Widths that fit the window now. A hidden pane is `0`.
@@ -51,8 +39,9 @@ fn App.panes(s: App) -> Panes { s.panes_with(s.inspector) }
 priv fn App.panes_with(s: App, tab: InspectorTab) -> Panes {
     let alone = s.tab_alone(tab)
     let beside = !(tab is .Closed) && !alone
-    let room = s.viewport.w - GUTTER * (if beside { 3.0 } else { 2.0 })
-    let sidebar = if s.sidebar_open && !(s.inspector_full && (tab is .Git | .Terminal)) {
+    let show = s.sidebar_open && !(s.inspector_full && (tab is .Git | .Terminal))
+    let room = s.viewport.w - (if show { GUTTER } else { 0.0 }) - (if beside { GUTTER } else { 0.0 })
+    let sidebar = if show {
         let kept = MAIN_MIN + if beside { INSPECTOR_MIN } else { 0.0 }
         fit(s.widths.sidebar, SIDEBAR_MIN, std.num.min(SIDEBAR_MAX, room - kept))
     } else {
@@ -61,28 +50,25 @@ priv fn App.panes_with(s: App, tab: InspectorTab) -> Panes {
     let rest = std.num.max(0.0f32, room - sidebar)
     if alone { return Panes { sidebar, center: 0.0, inspector: rest } }
     if !beside { return Panes { sidebar, center: rest, inspector: 0.0 } }
-    let wanted = if tab is .Git | .Terminal { s.widths.git } else { s.widths.session }
-    let inspector = fit(wanted, INSPECTOR_MIN, std.num.min(INSPECTOR_MAX, rest - MAIN_MIN))
+    let inspector = fit(s.widths.inspector, INSPECTOR_MIN, std.num.min(INSPECTOR_MAX, rest - MAIN_MIN))
     Panes { sidebar, center: std.num.max(0.0f32, rest - inspector), inspector }
 }
 
 /// Width of the conversation pane, or `0` while the inspector covers it.
 fn App.center_width(s: App) -> f32 { s.panes().center }
 
-/// Moves one splitter. Only the main pane pays for it: the pane on the far side keeps the width it shows.
+/// Moves one splitter within the space the main pane can spare.
 fn App.resize_pane(mut s: App, pane: SidePane, to: f32) {
     let now = s.panes()
     let main = if s.inspector_alone() { now.inspector } else { now.center }
     match pane {
         .Sidebar => {
             if now.sidebar <= 0.0 { return }
-            if now.center > 0.0 && now.inspector > 0.0 { s.want_inspector(now.inspector) }
             s.widths.sidebar = fit(to, SIDEBAR_MIN, std.num.min(SIDEBAR_MAX, now.sidebar + main - MAIN_MIN))
         }
         .Inspector => {
             if now.center <= 0.0 || now.inspector <= 0.0 { return }
-            if now.sidebar > 0.0 { s.widths.sidebar = now.sidebar }
-            s.want_inspector(fit(to, INSPECTOR_MIN, std.num.min(INSPECTOR_MAX, now.inspector + main - MAIN_MIN)))
+            s.widths.inspector = fit(to, INSPECTOR_MIN, std.num.min(INSPECTOR_MAX, now.inspector + main - MAIN_MIN))
         }
     }
 }
@@ -92,43 +78,27 @@ fn App.reset_pane(mut s: App, pane: SidePane) {
     let first = WantedWidths {}
     s.resize_pane(pane, match pane {
         .Sidebar => first.sidebar
-        .Inspector => if s.inspector is .Git | .Terminal { first.git } else { first.session }
+        .Inspector => first.inspector
     })
-}
-
-priv fn App.want_inspector(mut s: App, width: f32) {
-    if s.inspector is .Git | .Terminal { s.widths.git = width } else { s.widths.session = width }
 }
 
 /// Clamps `x`, letting `least` win when the window has no room for it.
 priv fn fit(x: f32, least: f32, most: f32) -> f32 { std.num.max(least, std.num.min(x, most)) }
 
-/// Raised, rounded pane sitting on the window frame. One that takes the place of another fades in.
-fn pane_style(mut v: ui.View<Msg>, t: Theme) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(t.surface)
-        border_w: 1.0
-        border: .Some(t.border)
-        radius: PANE_RADIUS
-        clip_children: true
-        fade_enter: true
-        transition: .Curve(SPRING_PANEL)
-    })
-}
-
 /// Draggable gutter that resizes `pane`, `open` of the way there. A double click resets it.
 /// Widths come from where the gutter was when pressed, so the edge stays under the pointer.
 fn splitter(mut v: ui.View<Msg>, key: str, s: App, pane: SidePane, open: f32) {
     let line = v.style(ui.Style {
-        hover_bg: .Some(s.theme.border)
+        bg: .Some(s.theme.border)
+        hover_bg: .Some(s.theme.text_faint)
         pressed_bg: .Some(s.theme.accent)
         inherit_hover: true
         corners: .Capsule
     })
-    v.col(key, ui.Box { w: .Fixed { pt: GUTTER * open }, h: .Fill, align: .Center, pad: ui.Insets.xy(0.0, PANE_RADIUS) }) { mut v =>
-        v.rect("line", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: line })
+    v.col(key, ui.Box { w: .Fixed { pt: GUTTER * open }, h: .Fill, align: .Center }) { mut v =>
+        v.rect("line", ui.Box { w: .Fixed { pt: RULE }, h: .Fill, style: line })
     }
-    let right = s.viewport.w - GUTTER
+    let right = s.viewport.w
     // Pressing takes the keyboard from the composer, so letting go hands it back.
     let refocus = s.center_width() > 0.0 && s.picker is .None && s.lightbox is .None
     v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {

@@ -151,6 +151,11 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
             if !wanted.idempotency_key.is_empty() { s.taken.insert(wanted.idempotency_key.clone(), message.clone()) }
             s.actor.reply(request.id, "{\"messageId\":${std.json.encode(message)}}")
             s.actor.update("{\"sessionUpdate\":\"user_message\",\"messageId\":${std.json.encode(message)},\"content\":[${acp.text_block(words)}]}")
+            if s.busy {
+                s.say("heard: $words")
+                if acp.order_in(words) == "enough" { s.end(.EndTurn) }
+                return .Nothing
+            }
             s.busy = true
             s.state("running")
             let (beats, effect) = s.actor.act(words)

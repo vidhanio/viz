@@ -42,9 +42,6 @@ priv fn grouped_end(items: [viz.session.client.Item], start: u64, limit: u64) ->
     if i == start && start < items.len() { start + 1 } else { i }
 }
 
-/// Below this many columns, as on a phone, text goes right up to the sides. The empty rows above and below it stay.
-priv const NARROW: u64 = 64
-
 /// Whether the session pane is all there is room for.
 fn Screen.info_only(s: Screen) -> bool { s.info_visible && s.gutter == 0 }
 
@@ -52,10 +49,10 @@ fn draw(mut s: Screen, mut v: tui.View<Msg>) {
     s.motion = Motion {}
     let width = v.width().to_u64()
     let height = v.height().to_u64()
-    if width < 28 || height < 8 { label(mut v, "viz  ·  enlarge terminal", .Faint); return }
-    let list = s.left ?? (width >= 96)
-    s.info_visible = match s.side { .Auto => width >= if list { 108 } else { 96 }, .Session => true, .Closed | .Git => false }
-    s.gutter = if width < NARROW { 0 } else { 2 }
+    if width < MIN_COLS || height < MIN_ROWS { label(mut v, "viz  ·  enlarge terminal", .Faint); return }
+    let list = s.left ?? (width >= AUTO_SIDEBAR)
+    s.info_visible = match s.side { .Auto => width >= if list { AUTO_DETAILS } else { AUTO_SIDEBAR }, .Session => true, .Closed | .Git => false }
+    s.gutter = if width < NARROW { 0 } else { GUTTER }
     s.chat_pane = Pane {}
     s.prompt_pane = Pane {}
     s.link_pane = Pane {}
@@ -63,12 +60,17 @@ fn draw(mut s: Screen, mut v: tui.View<Msg>) {
     s.info_pane = Pane { top: s.info_pane.top }
     s.panel.area = Pane {}
     s.panel.pane = Pane {}
-    workspace(mut s, mut v, width, height, list)
+    s.menu_pane = Pane {}
+    v.col(width: .Fill, height: .Fill) { v => workspace(mut s, mut v, width, height, list) }
     bot_dialogs(mut s, mut v, width, height)
 }
 
 /// Everything but what lies over it.
 priv fn workspace(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64, list: bool) {
+    if s.walk is .Some(.Sidebar { .. }) && width < SIDEBAR_BESIDE {
+        sidebar(mut s, mut v, width, height)
+        return
+    }
     if s.info_only() {
         s.measure(width)
         session(mut s, mut v, 0, width, height)
@@ -77,30 +79,23 @@ priv fn workspace(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u64, 
     let docked: Option<u64> = if s.shows_git() { s.git_width(width) } else { .None }
     // Without a place of its own the panel takes the conversation's.
     let inside = s.shows_git() && docked is .None
-    let right = if docked is .Some(columns) { columns } else if s.info_visible { if width >= 130 { 30u64 } else { 28u64 } } else { 0u64 }
-    let left = if list && !(inside && s.panel.full) && width - right >= 80 { if width >= 130 { 32u64 } else { 26u64 } } else { 0u64 }
+    let right = if docked is .Some(columns) { columns } else if s.info_visible { details_width(width) } else { 0u64 }
+    let left = if list && !(inside && s.panel.full) && width - right >= SIDEBAR_BESIDE { sidebar_width(width) } else { 0u64 }
     let center = width - left - right
-    let pad = if width < NARROW { 0u64 } else if center > 55 { 2u64 } else { 1u64 }
+    let pad = page_padding(width, center)
     let inner = center - 2 * pad
     s.measure(inner)
     v.row(width: .Fill, height: .Fill, background: v.theme.base) { v =>
-        let listed = left > 0 && agents(mut s, mut v, left, height)
-        let top = if listed { 0u64 } else { 1u64 }
-        v.col(width: .Fill, height: .Fill) { v =>
-            if !listed { tabs(mut s, mut v, center, left == 0) }
-            v.col(width: .Fill, height: .Fill, padding: tui.Insets.x(pad.to_u8()), clip: true) { v =>
-                conversation(mut s, mut v, inner, height - top, left + pad, top, inside)
+        if left > 0 { sidebar(mut s, mut v, left, height) }
+        v.col(width: .Fill, height: .Fill, border: hairline(left > 0), border_color: v.theme.border) { v =>
+            heading(mut s, mut v, center, left == 0)
+            v.col(width: .Fill, height: .Fill, padding: tui.Insets { left: if left > 0 { pad.to_u8() - 1 } else { pad.to_u8() }, right: pad.to_u8() }, clip: true) { v =>
+                conversation(mut s, mut v, inner, height - 1, left + pad, 1, inside)
             }
         }
         if docked is .Some(_) { git_panel(mut s, mut v, left + center, 0, right, height) } else if right > 0 { session(mut s, mut v, left + center, right, height) }
     }
 }
-
-/// Empty rows above and below text, in the conversation and in the box.
-priv const AIR: u64 = 1
-
-/// Columns of the button for a new one.
-priv const PLUS: u64 = 3
 
 priv fn activity(s: Screen) -> str {
     if s.offline { return "Offline" }
@@ -119,41 +114,29 @@ priv fn activity(s: Screen) -> str {
     std.text.join(parts, " · ")
 }
 
-priv fn tabs(mut s: Screen, mut v: tui.View<Msg>, width: u64, counts: bool) {
-    let summary = if counts { ui.tokens.fit(activity(s), std.u64.saturating_sub(width, 16), .Right) } else { "" }
-    let room = std.u64.saturating_sub(width, PLUS + if summary.is_empty() { 0u64 } else { summary.str_width() + 2 })
-    let items = s.model.tab_items()
-    let total = items.len()
-    let shown = std.num.min(total, std.num.max(1u64, room / 18))
-    let start = window(items.find_index({ tab => tab.active }) ?? 0, total, shown)
-    let size = std.num.min(32u64, room / std.num.max(1u64, shown))
-    v.row(width: .Fill, height: cells(1), background: v.theme.raised) { v =>
-        for i in start..start + shown {
-            let tab = items[i]
-            v.row_keyed("tab-$i", width: cells(size), height: .Fill, padding: tui.Insets.x(1),
-                background: if tab.active { v.theme.base } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
-                if tab.sign is .Some(sign) {
-                    let (mark, meaning) = sign_of(if s.offline { .Offline } else { sign })
-                    if mark != QUIET { s.motion.mark(mut v, mark, meaning) }
-                }
-                label(mut v, tab.title, if tab.active { .Text } else { .Faint }, tab.active)
-                if tab.id is .Some(id) && size >= 10 {
-                    v.row_keyed("close-$id", height: .Fill, hover_background: v.theme.selected) { v =>
-                        v.text(" ×", foreground: ink(v, .Faint))
-                    }
-                    v.on_click(.CloseTab(id))
-                }
+/// Which thread this is. `alone` says how the others are doing too, as no list beside it does.
+priv fn heading(mut s: Screen, mut v: tui.View<Msg>, width: u64, alone: bool) {
+    let summary = if alone { ui.tokens.fit(activity(s), std.u64.saturating_sub(width, 16), .Right) } else { "" }
+    let words = s.model.heading()
+    v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(1), background: v.theme.base) { v =>
+        v.row_keyed("heading", width: .Fill, height: .Fill, hover_background: v.theme.selected) { v =>
+            if s.model.current() is .Some(i) {
+                let (mark, meaning) = sign_of(if s.offline { .Offline } else { viz.session.thread_sign(s.model, s.model.threads[i]) })
+                if mark != QUIET { s.motion.mark(mut v, mark, meaning) }
             }
-            if tab.id is .Some(id) { v.on_click(.Pick(id)) }
+            if !words.project.is_empty() && width >= NARROW { v.text("${terminal.sanitize(words.project)} / ", foreground: ink(v, .Faint)) }
+            label(mut v, words.title, .Text, true)
         }
-        v.col_keyed("plus", width: cells(PLUS), height: .Fill, padding: tui.Insets.x(1), hover_background: v.theme.selected) { v =>
-            label(mut v, "+", .Accent, true)
-        }
-        v.on_click(.New)
+        v.on_click(.Run(.Switch))
         if !summary.is_empty() {
-            v.spacer(.Fill, cells(1))
-            v.text("$summary  ", foreground: ink(v, .Quiet))
+            v.text("  $summary", foreground: ink(v, .Quiet))
             v.on_click(.Everyone)
+        }
+        if alone {
+            v.col_keyed("plus", width: cells(PLUS), height: .Fill, padding: tui.Insets.x(1), hover_background: v.theme.selected) { v =>
+                label(mut v, "+", .Accent, true)
+            }
+            v.on_click(.New)
         }
     }
 }
@@ -165,30 +148,29 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     let items = s.items()
     s.width_method = v.width_method
     let wrapped = wrap(s.editor.text(), s.editor.caret(), s.wrap_width, s.width_method)
-    let answering = s.popup is .None && s.asking is .Some
+    let answering = s.answering()
     let lines = if answering && s.asking is .Some(open) { std.num.min(question_height(open, s.wrap_width), std.num.min(std.num.max(5u64, height / 2), height - 4)) }
         else { std.num.min(wrapped.rows.len(), std.num.min(std.num.max(5u64, height / 3), height - 4)) }
     // Empty rows between the box and the status line, and under everything.
-    let gap = if height >= 12 { 1u64 } else { 0u64 }
-    let margin = if height >= 20 && s.gutter > 0 { 1u64 } else { 0u64 }
-    let waiting = s.waiting(width - 2 * s.gutter - 6)
+    let gap = if height >= STATUS_GAP { 1u64 } else { 0u64 }
+    let margin = if height >= STATUS_MARGIN && s.gutter > 0 { 1u64 } else { 0u64 }
+    let waiting = s.waiting()
     let asked = if s.model.questions.is_empty() || s.popup is .Some || height < lines + 6 { 0u64 } else { 1 }
     // The status line lies under the box.
     let room = height - lines - 2 * AIR - gap - 1 - margin - asked
     let held = std.num.min(waiting.len(), room)
     let space = room - held
-    let (_, lead_rows) = lead_shape(s, width)
     let effort_row = if s.popup is .Some(Popup { menu: .Models, .. }) && s.effort_setting() is .Some && space >= 3 { 1u64 } else { 0u64 }
     let menu_room = std.u64.saturating_sub(space, effort_row)
     let grouped = menu_room >= 2 && s.popup is .Some && s.editor.text().is_empty() && items.any({ one => !one.group.is_empty() })
-    let (m_start, m_end, m_rows) = if grouped { grouped_window(items, s.cursor, std.num.min(10u64, menu_room)) } else {
-        let count = std.num.min(7u64, std.num.min(items.len(), menu_room))
+    let (m_start, m_end, m_rows) = if grouped { grouped_window(items, s.cursor, std.num.min(GROUP_ROWS, menu_room)) } else {
+        let count = std.num.min(MENU_ROWS, std.num.min(items.len(), menu_room))
         let first = window(s.cursor, items.len(), count)
         (first, first + count, count)
     }
     let clipped_more = m_end < items.len() || m_start > 0
     let more_row = if clipped_more && m_rows + effort_row < space { 1u64 } else { 0u64 }
-    let n = if s.armed is .Some(.Lead) { std.num.min(lead_rows, space) } else { m_rows + more_row + effort_row }
+    let n = m_rows + more_row + effort_row
     let rows = space - n
     let count = s.timeline.lines.len()
     s.page = std.num.max(rows, 1u64)
@@ -206,9 +188,10 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
                 s.chat_pane = Pane { x: x + s.gutter, y: top + above, width: std.u64.saturating_sub(width, 2 * s.gutter), height: end - first, top: first }
                 let start = s.timeline.start_of(first)
                 let (from, to): (u64, u64) = if s.timeline.marked is .Some(marked) { viz.session.edit.ends(marked) } else { (0, 0) }
+                let walked = s.walked_row()
                 for i in first..end {
                     let line = s.timeline.lines[i]
-                    paint_line(mut v, line, s.pictures, s.gutter, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), v.theme.base)
+                    paint_line(mut v, line, s.pictures, s.gutter, std.num.max(std.u64.saturating_sub(from, start), line.lead), std.u64.saturating_sub(to, start), if walked == .Some(i) { v.theme.selected } else { v.theme.base })
                     if line.spin_col is .Some(col) { s.motion.nodes.push((v.last_node, col)) }
                     if line.elapsed is .Some(elapsed) {
                         let offset = 2 + WORKING.str_width()
@@ -223,8 +206,8 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
             }
         }
     }
-    if n > 0 && s.armed is .Some(.Lead) { v.col(width: .Fill, height: cells(n), clip: true) { v => lead_menu(s, mut v, width) } }
-    else if n > 0 {
+    s.menu_pane = Pane { x, y: top + rows, width, height: n }
+    if n > 0 {
         for i in m_start..m_end {
             let item = items[i]
             if grouped && !item.group.is_empty() && (i == m_start || item.group != items[i - 1].group) {
@@ -267,7 +250,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
     let barred = s.gutter > 0
     let bar = ink(v, if s.in_panel() || s.has_dialog() { .Faint } else { .Accent })
     v.col(width: .Fill, height: cells(lines + 2 * AIR), padding: tui.Insets { top: AIR.to_u8(), left: if barred { s.gutter.to_u8() - 1 } else { 0 }, right: s.gutter.to_u8() },
-        background: v.theme.raised, border: if barred { .LeftThick } else { .None }, border_color: bar) { v =>
+        background: v.theme.raised, border: hairline(barred), border_color: bar) { v =>
         if answering && s.asking is .Some(open) {
             v.col(width: .Fill, height: cells(lines), clip: true) { v => question(open, mut v, s.wrap_width, lines, mut s.question_top, asked == 0) }
         } else { text_box(mut v, "prompt", s.editor, wrapped, lines, mut s.composer_top, hint, draft(s.editor.text()), s.in_panel() || s.has_dialog()) }
@@ -297,7 +280,7 @@ priv fn conversation(mut s: Screen, mut v: tui.View<Msg>, width: u64, height: u6
 priv fn draw_effort_bar(setting: viz.settings.Setting, gutter: u64, width: u64, mut v: tui.View<Msg>) {
     let ordered = effort_ordered(setting.choices)
     v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(gutter.to_u8()), background: v.theme.raised, gap: 1) { v =>
-        v.text("Effort:", foreground: ink(v, .Quiet), bold: true)
+        v.text("Effort", foreground: ink(v, .Quiet), bold: true)
         for i in 0..ordered.len() {
             let c = ordered[i]
             let on = c.value == setting.current
@@ -306,7 +289,7 @@ priv fn draw_effort_bar(setting: viz.settings.Setting, gutter: u64, width: u64, 
             }
             v.on_click(.SetEffort(c.value.clone()))
         }
-        if width >= 54 {
+        if width >= MENU_ARROWS {
             v.spacer(.Fill, cells(1))
             v.text("←/→", foreground: ink(v, .Faint))
         }
@@ -341,24 +324,20 @@ fn menu_hint(title: str, hint: str, room: u64, method: ui.tokens.WidthMethod) ->
 /// What an empty prompt box is for.
 priv fn Screen.box_hint(s: Screen) -> str {
     let .Some(open) = s.popup else {
-        if s.model.questions.is_empty() { return if s.model.followup is .Some { "Enter to send now" } else { "Ask anything…" } }
-        return if s.model.questions[0].kind is .Choice { .. } { "Choice ID" } else { "Answer as JSON" }
+        if s.model.questions.is_empty() { return if !s.model.queue.is_empty() { "Enter to send now" } else { "Ask anything…" } }
+        return "Alt+Q to answer"
     }
     match open.menu {
         .Argument(.Search) => "Search saved conversations"
         .Argument(.Rename) => "New title"
         .Argument(_) => ""
-        .Message { .. } => if s.doing is .Some(.To { ask: .DraftMessage { .. }, .. }) { "Writing a message…" }
-            else { "What does the commit do?   ctrl+d writes it" }
-        .PullRequest { .. } => if s.doing is .Some(.To { ask: .DraftPr { .. }, .. }) { "Drafting pull request…" }
-            else { "Title on line 1, description below   ctrl+d drafts it" }
-        .ConfirmClear { .. } => "Permanent removal · ↑ to confirm · Esc to cancel"
+        .RemoveWorktree { .. } => "Some files aren't committed"
         .DeleteWorktree { .. } | .ConfirmDelete { .. } => if viz.session.client.has_background(s.model) { "Delete thread · ends background work" } else { "Delete thread" }
         .Commands => "Commands"
-        .Threads => "Switch agent"
+        .Threads => "Switch thread"
         .Models => "Choose model"
         .Move(_) => if viz.session.client.has_background(s.model) { "Move thread to · ends background work" } else { "Move thread to" }
-        .Repos(_) => "Choose repository"
+        .Projects => "Choose a project"
         .Machines => "Choose machine"
         .Worktrees => "Where to work"
         .Bases(_) => "Choose base branch"
@@ -372,8 +351,10 @@ priv fn Screen.box_hint(s: Screen) -> str {
 priv fn Screen.notice(s: Screen, nothing_fits: bool) -> Option<(str, ui.tokens.Ink)> {
     if s.offline { .Some(("Offline", .Danger)) }
     else if s.model.is_stopping() { .Some(("Stopping…", .Warn)) }
-    else if s.armed is .Some(.Stop) && s.busy() { .Some(("esc again to stop", .Warn)) }
-    else if nothing_fits && s.popup is .Some(open) && !(open.menu is .Argument(_) | .Message { .. } | .PullRequest { .. }) { .Some(("No matches", .Faint)) }
+    else if s.stop_pending && s.busy() { .Some(("esc again to stop", .Warn)) }
+    else if s.walk is .Some(.Sidebar { .. }) { .Some((SIDEBAR_HINT, .Quiet)) }
+    else if s.walk is .Some { .Some((WALK_HINT, .Quiet)) }
+    else if nothing_fits && s.popup is .Some(open) && !(open.menu is .Argument(_)) { .Some(("No matches", .Faint)) }
     else if !s.reel.is_following_tail() && s.chat_pane.height > 0 { .Some((LATEST, .Accent)) }
     else { .None }
 }
@@ -389,24 +370,19 @@ priv fn empty_state(s: Screen, mut v: tui.View<Msg>, width: u64, rows: u64) {
     let used = 1 + if cat { CAT_ROWS + 1 } else { 0u64 } + if keys { 2u64 } else { 0 }
     v.spacer(.Fill, cells((rows - used) / 2))
     if cat { draw_cat_logo(mut v, .Quiet); blank(mut v) }
-    let cwd = viz.session.client.active_cwd(s.model, s.dir, s.repo)
-    let branch: Option<viz.types.BranchName> = if s.model.current() is .Some(i) { s.model.threads[i].branch.clone() }
-        else if s.model.threads.find({ t => t.cwd == cwd && t.branch is .Some && t.machine == s.machine }) is .Some(t) { t.branch.clone() }
-        else { .None }
+    let cwd = viz.session.client.active_cwd(s.model, s.dir, s.folder)
+    let branch = s.branch()
     let place = if branch is .Some(branch) { "$cwd  ·  $branch" } else { cwd }
     centered(mut v, folder_line(place, width, v.width_method), width, .Quiet)
     if keys {
         blank(mut v)
-        centered(mut v, "ctrl+p commands  ·  ctrl+x keys  ·  @ files", width, .Faint)
+        centered(mut v, "/ commands  ·  @ files", width, .Faint)
     }
 }
 
 priv fn centered(mut v: tui.View<Msg>, text: str, width: u64, meaning: ui.tokens.Ink) {
     v.text_untrusted(ui.tokens.fit_with(text, width, .Right, v.width_method), width: .Fill, height: cells(1), align: .Center, foreground: ink(v, meaning))
 }
-
-/// How strongly changed lines take the colour of what happened to them, out of 255.
-priv const PATCH_TINT: u8 = 45
 
 /// Bitmask of the OSC 8 link slot packed into a terminal cell's upper lane.
 priv const LINK_MASK: u64 = (1u64 << (64u64 - ui.tokens.CELL_FLAGS_SHIFT)) - 1u64
@@ -465,27 +441,13 @@ fn line_text(mut v: tui.View<Msg>, line: Line, meaning: ui.tokens.Ink) {
 }
 
 /// Draws a row on `ground`. The bytes in `from..to` are selected.
-fn paint_line(mut v: tui.View<Msg>, line: Line, pictures: Pictures, gutter: u64, from: u64, to: u64, ground: tui.Color) {
-    let meaning: ui.tokens.Ink = match line.ink {
-        .Body | .Prompt => .Text
-        .From => .Link
-        .Aside => .Faint
-        .Bad => .Danger
-        .Good => .Ok
-        .Question => .Accent
-        .Kept => .Quiet
-        .Added | .Removed => .Text
-    }
-    let background = if ground != v.theme.base { ground } else { match line.ink {
-        .Prompt | .From => v.theme.raised
-        .Added => tui.Color.tint(v.theme.base, ink(v, .Ok), PATCH_TINT)
-        .Removed => tui.Color.tint(v.theme.base, ink(v, .Danger), PATCH_TINT)
-        _ => v.theme.base
-    } }
+fn paint_line(mut v: tui.View<Msg>, line: Line, pictures: Pictures, gutter: u64, from: u64, to: u64, ground: ui.tokens.PackedColor) {
+    let meaning = line_ink(line)
+    let background = line_ground(v, line, ground)
     // What someone else said has a bar beside it, which also tells it apart without colours.
-    let barred = gutter > 0 && line.ink is .Prompt | .From
+    let barred = gutter > 0 && line.ink is .Prompt
     v.row(width: .Fill, height: cells(1), padding: tui.Insets { left: if barred { gutter.to_u8() - 1 } else { gutter.to_u8() }, right: gutter.to_u8() }, background: background,
-        border: if barred { .LeftThick } else { .None }, border_color: ink(v, if line.ink is .From { .Link } else { .Accent })) { v =>
+        border: hairline(barred), border_color: v.theme.border) { v =>
         if line.art is .Some(art) && pictures.find(art.digest) is .Some(picture) {
             v.rich(width: .Fill, height: cells(1)) { v => picture.paint(mut v, art.row, background) }
         } else if line.spans.is_empty() && from >= to {

@@ -78,7 +78,7 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
             let instructed = if s.actor.skills.instructions { r#""systemPrompt":{},"# } else { "" }
             let opts = if s.actor.skills.advertise_options { r#","options":{}"# } else { "" }
             let auth = if s.actor.skills.logged_out { r#"[{"id":"key","name":"API key"}]"# } else { "[]" }
-            s.actor.reply(request.id, "{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"scripted\",\"version\":\"1\"},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":${s.actor.skills.images}},\"sessionCapabilities\":{$instructed\"delete\":{}$opts,\"title\":{},\"close\":{}},\"auth\":{\"status\":{},\"logout\":{}}},\"authMethods\":$auth}")
+            s.actor.reply(request.id, "{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"scripted\",\"version\":\"1\"},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":${s.actor.skills.images}},\"sessionCapabilities\":{$instructed\"delete\":{}$opts,\"title\":{},\"close\":{}},\"auth\":{\"status\":{},\"logout\":{}}},\"authMethods\":$auth,\"_meta\":{\"steering\":{\"supported\":${s.actor.skills.steering}}}}")
         }
         "session/new" => {
             if s.actor.skills.logged_out { s.actor.refuse(request.id, acp.AUTH_REQUIRED, "login required"); return .Nothing }
@@ -129,6 +129,13 @@ priv fn Script.asked(mut s: Script, request: jsonrpc.Request) -> acp.Effect {
             let (beats, effect) = s.actor.act(told.words())
             for beat in beats { s.play(beat) }
             return effect
+        }
+        "_session/steering" if s.actor.skills.steering => {
+            if s.turn is .None { s.actor.reply(request.id, r#"{"outcome":"promptRequired","reason":"noRunningTurn"}"#); return .Nothing }
+            s.actor.reply(request.id, r#"{"outcome":"injected"}"#)
+            let words = told.words()
+            s.say("heard: $words")
+            if acp.order_in(words) == "enough" { s.end(.EndTurn) }
         }
         _ => s.actor.refuse(request.id, jsonrpc.ERR_METHOD_NOT_FOUND, "not in the script")
     }

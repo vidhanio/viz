@@ -1,0 +1,70 @@
+/// The computer viz is looked at on: its clipboard, and its browser. Desktops have no common way in, so this runs what they come with.
+namespace viz.host
+
+pub service Host {
+    /// The picture on the clipboard, if there is one.
+    fn picture() -> Option<viz.blobs.Blob>
+    /// Opens a page in the browser. False if that couldn't be done.
+    fn open(url: str) -> bool
+}
+
+pub layer Host.Device: Host needs { std.sys.Process } {
+    fn picture() -> Option<viz.blobs.Blob> { clipboard_picture() }
+    fn open(url: str) -> bool {
+        if !viz.session.content.safe_link(url) { return false }
+        let opener = std.sys.argv_command(["sh", "-c", OPEN.clone(), "sh", url.clone()])
+        opener.stdout = .Capture
+        opener.timeout_ns = OPEN_NS
+        let done: Option<std.sys.Output> = try std.sys.Process.run(opener)
+        done is .Some
+    }
+}
+
+/// A computer with `bytes` on its clipboard and no browser.
+pub layer Host.Memory(bytes: Vec<u8>): Host {
+    fn picture() -> Option<viz.blobs.Blob> { picture_of(bytes) }
+    fn open(url: str) -> bool { false }
+}
+
+/// The browser may be started by this, so it is left on its own.
+priv const OPEN: str = r#"
+if command -v xdg-open >/dev/null; then open=xdg-open; else open=open; fi
+command -v $open >/dev/null && { setsid -f $open "$1" || $open "$1"; } </dev/null >/dev/null 2>&1
+"#
+
+priv const OPEN_NS: u64 = 5_000_000_000
+
+/// These print at most `$1` bytes, in base64: pictures are bytes, and what a program prints has to be text.
+priv const TEXT: str = r#"{ wl-paste -n || xclip -o -selection clipboard || pbpaste; } 2>/dev/null | head -c "$1" | base64 | tr -d '\n'"#
+
+priv const PICTURE: str = r#"
+for t in png jpeg webp; do
+  f=$({ wl-paste -t image/$t || xclip -o -selection clipboard -t image/$t; } 2>/dev/null | head -c "$1" | base64 | tr -d '\n')
+  if [ -n "$f" ]; then printf %s "$f"; exit; fi
+done
+"#
+
+/// Whoever owns the clipboard has to hand it over, and may hang. This is how long to wait.
+priv const PASTE_NS: u64 = 2_000_000_000
+
+/// What `script` finds on the clipboard, up to one byte over `most`: enough to say that it is too much. `None` if there is nothing.
+priv fn clipped(script: str, most: u64) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let reader = std.sys.argv_command(["sh", "-c", script.clone(), "sh", "${most + 1}"])
+    reader.stdout = .Capture
+    reader.timeout_ns = PASTE_NS
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(reader)
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(ran?.stdout, .Standard)
+    if bytes?.is_empty() { .None } else { bytes }
+}
+
+/// The words on the clipboard, up to one byte over `most`.
+pub fn clipboard_text(most: u64) -> Option<str> needs { std.sys.Process } { .Some(std.text.from_utf8_lossy(clipped(TEXT, most)?)) }
+
+pub fn clipboard_picture() -> Option<viz.blobs.Blob> needs { std.sys.Process } { picture_of(clipped(PICTURE, viz.blobs.MAX_BYTES)?) }
+
+/// `bytes` as something to attach, if they are a picture that models take.
+pub fn picture_of(bytes: Vec<u8>) -> Option<viz.blobs.Blob> {
+    let header = image.probe(bytes, image.Caps.default())?
+    let mime = header.format.mime()
+    if viz.blobs.is_picture(mime) { .Some(viz.blobs.Blob { bytes: bytes.clone(), mime: mime.clone() }) } else { .None }
+}

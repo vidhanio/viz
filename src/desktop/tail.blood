@@ -30,37 +30,24 @@ fn conversation_id(s: App) -> ui.Id {
 /// Scrolls the conversation in `scene` to its end if it follows that. Returns whether another frame is due.
 fn follow_tail(mut app: App, mut scene: ui.Scene<Msg>) -> bool {
     // Nothing that lies over the conversation should be scrolled in its place.
-    if app.picker is .Some || app.lightbox is .Some || app.bot_modal || !(app.popup is .Closed) || !scene.drag_id().is_none() { return false }
+    if app.picker is .Some || app.lightbox is .Some || app.bot_form is .Some || !(app.popup is .Closed) || !scene.drag_id().is_none() { return false }
     let id = conversation_id(app)
     let (.Some(port), .Some(page)) = (scene.rect_of(id), scene.rect_of(id.child("page"))) else { return false }
     let before = app.tail.following
     let at = scene.scroll_of(id)
     let down = app.tail.see(app.model.active, at, page.h - port.h - at)
-    if down > 0.0 {
-        // The left margin, where nothing within the conversation scrolls.
-        scene.input_with(mut app, .Wheel { x: port.x + 4.0, y: port.y + port.h / 2.0, dy: down }, draw) { mut a, move msg, move cmds =>
-            update(mut a, move msg, mut cmds)
-            move cmds
-        }
-    }
-    down > 0.0 || app.tail.following != before
-}
-
-fn sync_tail(mut app: App, mut runner: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
-    let .Some(ix) = runner.find_slot(ui.app.MAIN) else { return false }
-    let .Some(slot) = runner.take_slot(ix) else { return false }
-    let found = follow_find(mut app, mut slot.session.scene)
-    let moved = found || follow_tail(mut app, mut slot.session.scene)
-    runner.restore_slot(ix, move slot)
-    if moved { runner.invalidate(ui.app.MAIN) }
-    moved
+    if down > 0.0 { let _ = scroll_by(mut scene, id, down) }
+    // The way back to the end comes or goes.
+    let turned = app.tail.following != before
+    if turned { scene.invalidate() }
+    down > 0.0 || turned
 }
 
 /// The way back to the end, over the foot of the conversation.
-fn draw_latest(mut v: ui.View<Msg>, s: App) {
+fn draw_latest(mut v: ui.View<Msg>, s: App, aside: f32) {
     if s.tail.following || s.tail.thread != s.model.active { return }
-    let style = v.style(appearing(SPRING_POPOVER, 6.0))
-    v.row("latest_row", ui.Box { w: .Fill, h: .Hug, justify: .Center, style, pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 4.0 } }) { mut v =>
+    let style = v.style(appearing(SPRING_POPOVER, SNUG))
+    v.row("latest_row", ui.Box { w: .Fill, h: .Hug, justify: .Center, style, pad: ui.Insets { left: ROOMY, top: TIGHT, right: ROOMY + aside, bottom: TIGHT } }) { mut v =>
         lucide_secondary_btn(mut v, "latest", .ArrowDown, "Jump to latest", s.theme, .JumpToLatest)
     }
 }

@@ -4,6 +4,9 @@ priv struct TuiState {
     s: Screen
     app: tui.TestApp<Msg>
     palette: viz.theme.Palette
+    pointer: viz.scene.Point = viz.scene.Point {}
+    /// Whether the button is down.
+    held: bool = false
 }
 
 priv fn start_seat(dir: str, palette: viz.theme.Palette) -> std.sync.Shared<std.sync.Mutex<TuiState>>
@@ -31,7 +34,7 @@ priv fn TuiState.hear(mut t: TuiState, news: [viz.client.News]) needs { Tty, viz
 
 priv fn TuiState.drain(mut t: TuiState) -> bool needs { Tty, viz.client.Daemon } {
     if t.s.errands.is_empty() { return false }
-    for errand in std.mem.take(mut t.s.errands) { t.deliver(run_errand(errand)) }
+    for errand in t.s.take_errands() { t.deliver(run_errand(errand)) }
     true
 }
 
@@ -93,13 +96,9 @@ priv fn TuiState.feed(mut t: TuiState, input: viz.scene.Input) needs { Tty, viz.
             for ev in events { t.event(ev) }
         }
         .PasteImage { blob } => { let _ = dispatch(mut t.s, .Attach(blob.clone())); t.app.rt.mark_dirty() }
-        .Click { x, y } => { t.mouse(terminal.MOUSE_PRESS, x, y); t.mouse(terminal.MOUSE_RELEASE, x, y) }
-        .Move { x, y } => t.mouse(terminal.MOUSE_MOVE, x, y)
-        .Drag { from_x, from_y, to_x, to_y } => {
-            t.mouse(terminal.MOUSE_PRESS, from_x, from_y)
-            t.mouse(terminal.MOUSE_DRAG, to_x, to_y)
-            t.mouse(terminal.MOUSE_RELEASE, to_x, to_y)
-        }
+        .Move { x, y } => { t.pointer = viz.scene.Point { x, y }; t.mouse(if t.held { terminal.MOUSE_DRAG } else { terminal.MOUSE_MOVE }, x, y) }
+        .Press => { t.held = true; t.mouse(terminal.MOUSE_PRESS, t.pointer.x, t.pointer.y) }
+        .Release => { t.held = false; t.mouse(terminal.MOUSE_RELEASE, t.pointer.x, t.pointer.y) }
         .Wheel { x, y, dy } => {
             let kind = if dy < 0.0 { terminal.MOUSE_SCROLL_UP } else { terminal.MOUSE_SCROLL_DOWN }
             for _ in 0..std.num.max(1u64, dy.abs().to_u64()) { t.mouse(kind, x, y) }
@@ -188,6 +187,8 @@ pub layer TuiCaptureSeat(dir: str, palette: viz.theme.Palette): viz.scene.Seat
 {
     let state: std.sync.Shared<std.sync.Mutex<TuiState>> = start_seat(dir, palette)?
     defer close_seat(move state)
+    let printer: std.sync.Shared<std.sync.Mutex<Printer>> = open_printer()
+    defer close_printer(move printer)
 
     fn surface() -> viz.scene.Surface { .Tui }
     fn feed(input: viz.scene.Input) fails { viz.scene.Error } { state.with_mutex { mut t => t.feed(input)? } }
@@ -205,7 +206,8 @@ pub layer TuiCaptureSeat(dir: str, palette: viz.theme.Palette): viz.scene.Seat
     fn capture(path: str) fails { viz.scene.Error } {
         state.with_mutex { mut t =>
             if path.ends_with(".png") {
-                if !Sheet.of(t.app.rt.grid, t.palette, t.app.rt.theme.depth).write(path) { fail viz.scene.Error { message: "could not write $path" } }
+                let sheet = Sheet.of(t.app.rt.grid, t.palette, t.app.rt.theme.depth)
+                if !printer.with_mutex({ mut p => p.print(sheet, path) }) { fail viz.scene.Error { message: "could not write $path" } }
             } else { t.save(path)? }
         }
     }

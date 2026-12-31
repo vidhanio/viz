@@ -2,12 +2,12 @@
 namespace viz.desktop
 
 @derive(Copy, Eq, Hash, Show)
-pub enum Brand { Viz, Claude, Codex, OpenCode, Pi, Omp, Dsh, Agy }
+pub enum HarnessIcon { Viz, Claude, OpenAI, OpenCode, Pi, OhMyPi, DeepSeek, Antigravity }
 
-pub fn Brand.parse(text: str) -> Option<Brand> {
+pub fn HarnessIcon.parse(text: str) -> Option<HarnessIcon> {
     match text {
-        "viz" => .Some(.Viz), "claude" => .Some(.Claude), "codex" => .Some(.Codex), "opencode" => .Some(.OpenCode), "pi" => .Some(.Pi),
-        "omp" => .Some(.Omp), "dsh" => .Some(.Dsh), "agy" => .Some(.Agy), _ => .None,
+        "viz" => .Some(.Viz), "claude" => .Some(.Claude), "openai" => .Some(.OpenAI), "opencode" => .Some(.OpenCode), "pi" => .Some(.Pi),
+        "oh-my-pi" => .Some(.OhMyPi), "deepseek" => .Some(.DeepSeek), "antigravity" => .Some(.Antigravity), _ => .None,
     }
 }
 
@@ -18,16 +18,8 @@ pub fn mark_px(size: f32, scale: f32) -> u32 {
     if !(rounded >= 1.0) { 1u32 } else if rounded > 512.0 { 512u32 } else { rounded.to_u32() }
 }
 
-/// How much of its square the official artwork fills, so a letter tile looks the same size.
-const MARK_FILL: f32 = 0.88
-
-pub const SIZE_SELECTOR: f32 = 16.0
-pub const SIZE_PICKER: f32 = 16.0
-pub const SIZE_INSPECTOR: f32 = 14.0
-pub const SIZE_SIDEBAR: f32 = 12.0
-
 @derive(Copy, Eq, Hash, Show)
-pub struct MarkKey { pub brand: Brand, pub px: u32, pub dark: bool }
+pub struct MarkKey { pub icon: HarnessIcon, pub px: u32, pub dark: bool }
 
 @derive(Copy)
 pub struct MarkTexture { pub key: MarkKey, pub id: ui.ImageId, pub px: u32 }
@@ -85,16 +77,17 @@ pub fn wanted_marks(s: App) -> Vec<MarkKey> {
     }
     for thread in s.model.threads { if !names.contains(thread.harness) { names.push(thread.harness.clone()) } }
     let out: Vec<MarkKey> = []
-    out.push(MarkKey { brand: .Viz, px: mark_px(26.0, s.scale), dark: s.theme.dark })
-    for brand in [Brand.Claude, .Codex, .OpenCode, .Agy] {
-        out.push(MarkKey { brand, px: mark_px(14.0, s.scale), dark: s.theme.dark })
+    out.push(MarkKey { icon: .Viz, px: mark_px(26.0, s.scale), dark: s.theme.dark })
+    for p in viz.usage.presets() {
+        let icon = HarnessIcon.parse(p.icon) ?? continue
+        out.push(MarkKey { icon, px: mark_px(SIZE_INSPECTOR, s.scale), dark: s.theme.dark })
     }
     if s.model.turns.is_empty() { out.push(welcome_mark(s)) }
     for name in names {
-        let .Some(text) = s.model.brand_of(name) else { continue }
-        let .Some(brand) = Brand.parse(text) else { continue }
+        let .Some(text) = s.model.icon_of(name) else { continue }
+        let .Some(icon) = HarnessIcon.parse(text) else { continue }
         for size in sizes {
-            let key = MarkKey { brand, px: mark_px(size, s.scale), dark: s.theme.dark }
+            let key = MarkKey { icon, px: mark_px(size, s.scale), dark: s.theme.dark }
             if !out.contains(key) { out.push(key) }
         }
     }
@@ -121,9 +114,9 @@ pub fn letter_of(name: str) -> str {
 
 /// Shows a harness's mark at `size` points, or its letter tile when viz doesn't know it.
 pub fn harness_mark<Msg>(mut v: ui.View<Msg>, key: str, s: App, harness: viz.types.HarnessName, size: f32) {
-    let brand: Option<Brand> = match s.model.brand_of(harness) { .Some(text) => Brand.parse(text), .None => .None }
-    if brand is .Some(b) {
-        brand_mark(mut v, key, s, b, size)
+    let icon: Option<HarnessIcon> = match s.model.icon_of(harness) { .Some(text) => HarnessIcon.parse(text), .None => .None }
+    if icon is .Some(b) {
+        icon_mark(mut v, key, s, b, size)
         return
     }
     draw_letter_tile(mut v, key, s.model.name_of(harness), size, s.theme)
@@ -133,7 +126,7 @@ priv fn draw_letter_tile<Msg>(mut v: ui.View<Msg>, key: str, name: str, size: f3
     let side = size * MARK_FILL
     let tile = v.style(ui.Style { bg: .Some(t.accent_soft), corners: .Rounded, radius: side * 0.24 })
     let text_st = v.style(ui.Style {
-        font: ui.Font { size_pt: std.num.max(7.0, side * 0.6), face: ui.FACE_SEMIBOLD, explicit_face: true }
+        font: font_mark(side)
         color: .Some(t.text_muted)
     })
     v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
@@ -143,11 +136,11 @@ priv fn draw_letter_tile<Msg>(mut v: ui.View<Msg>, key: str, name: str, size: f3
     }
 }
 
-/// Renders `brand` at exactly `px` by `px` device pixels directly from its embedded SVG (via `pkg/svg`)
+/// Renders `icon` at exactly `px` by `px` device pixels directly from its embedded SVG (via `pkg/svg`)
 /// or PNG (resized via `pkg/image`).
-pub fn render_brand(brand: Brand, px: u32, dark: bool) -> Option<DecodedImage> needs { BrandAssets } {
+pub fn render_icon(icon: HarnessIcon, px: u32, dark: bool) -> Option<DecodedImage> needs { HarnessIconAssets } {
     let side = std.num.max(1u32, px)
-    let (fmt, bytes) = brand_asset(brand, dark) ?? return .None
+    let (fmt, bytes) = icon_asset(icon, dark) ?? return .None
     match fmt {
         .Svg => {
             let surf = (try svg.render(bytes, side.to_u64(), side.to_u64())).ok() ?? return .None
@@ -165,8 +158,8 @@ pub fn render_brand(brand: Brand, px: u32, dark: bool) -> Option<DecodedImage> n
     }
 }
 
-fn brand_mark<Msg>(mut v: ui.View<Msg>, key: str, s: App, b: Brand, size: f32) {
-        let wanted = MarkKey { brand: b, px: mark_px(size, s.scale), dark: s.theme.dark }
+fn icon_mark<Msg>(mut v: ui.View<Msg>, key: str, s: App, b: HarnessIcon, size: f32) {
+        let wanted = MarkKey { icon: b, px: mark_px(size, s.scale), dark: s.theme.dark }
         if s.marks.find(wanted) is .Some(id) {
             v.image_styled(key, ui.Size { w: size, h: size }, id, ui.StyleId.none())
             return

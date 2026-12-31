@@ -10,25 +10,23 @@ test "what is attached reaches the agent in the order it was written, in either 
         std.sys.write_text("/repo/my notes.txt", "remember")?
         std.sys.write_text("/repo/src/screen.blood", "")?
         provide { InMemory(config, seed) } {
-            let id = sh("new t")?
+            let id = sh("thread new t")?
             assert sh("send --attach shot.png --attach 'my notes.txt' --attach /repo/again.png $id look")? == ""
             let shown = sh("wait $id")?
             let notes = viz.blobs.Digest.of("remember")
             let image = "[image image/png, ${png.len()} bytes]"
             assert shown.contains("look [shot.png] [my notes.txt] [again.png]")
             assert shown.contains("echo: look") && shown.contains("$image\n[link my notes.txt file://${viz.blobs.Blobs.path(notes)}]\n$image")
-            // The same picture twice is kept once.
-            assert sql"SELECT count(*) FROM blobs".scalar<i64>()? == 2
             let kept = viz.client.Daemon.get_blob(viz.blobs.Digest.of(png))? ?? fail std.NotFound {}
             assert kept.bytes == png && kept.mime == "image/png"
             assert viz.client.Daemon.get_blob(viz.blobs.Digest.of("nothing"))? is .None
 
             // Words around what is attached stay around it.
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let thread = tid(id)?
             let prompt = "compare @src/screen.blood with [it] please"
-            let anchors: Vec<viz.protocol.Anchor> = [
-                viz.protocol.Anchor { start: 8, end: 25, target: .File { path: "src/screen.blood" } },
-                viz.protocol.Anchor { start: 31, end: 35, target: .Blob { digest: viz.blobs.Digest.of(png), mime: "text/plain" } },
+            let anchors: Vec<viz.prompt.Anchor> = [
+                viz.prompt.Anchor { start: 8, end: 25, target: .File { path: "src/screen.blood" } },
+                viz.prompt.Anchor { start: 31, end: 35, target: .Blob { digest: viz.blobs.Digest.of(png), mime: "text/plain" } },
             ]
             assert viz.client.Daemon.ask(.To { thread, ask: .Send { prompt, anchors: anchors.clone() } })? == .Done
             assert sh("wait $id")?.contains("echo: compare \n[link src/screen.blood file:///repo/src/screen.blood]\n with \n$image\n please")
@@ -36,15 +34,11 @@ test "what is attached reaches the agent in the order it was written, in either 
             assert turns[1].turn.anchors[0] == anchors[0]
             assert turns[1].turn.anchors[1].target is .Blob { mime: "image/png", .. }
 
-            // A prompt that waits, one that joins it and one that was undone keep theirs.
+            // A prompt that waits and one that joins it keep theirs.
             assert sh("send $id wait-cancel")? == ""
             assert sh("send --attach shot.png $id one")? == "" && sh("send --attach shot.png $id two")? == ""
             assert sh("stop $id")? == "one [shot.png]\n\ntwo [shot.png]"
             settle()
-            assert sh("send --attach shot.png $id 'run echo hi > made'")? == ""
-            let _ = sh("wait $id")?
-            let .Undone { prompt: back, .. } = viz.client.Daemon.ask(.To { thread, ask: .Undo {} })? else { fail std.NotFound {} }
-            assert back.text == "run echo hi > made [shot.png]" && back.digests() == [viz.blobs.Digest.of(png)]
         }
     }
 }
@@ -55,7 +49,7 @@ test "a harness that takes no images gets links to them" (seed: u64) {
         let png = picture(4, [30, 200, 30, 255])?
         std.sys.Fs.write("/repo/shot.png", png)?
         provide { InMemory(config, seed) } {
-            let id = sh("new t")?
+            let id = sh("thread new t")?
             assert sh("send --attach shot.png $id look")? == ""
             assert sh("wait $id")?.contains("[link shot.png file://${viz.blobs.Blobs.path(viz.blobs.Digest.of(png))}]")
         }
@@ -73,8 +67,8 @@ test "nothing too big or unknown is attached" {
         std.sys.Fs.write("/repo/over", big)?
         std.sys.write_text("/repo/c", "one more")?
         provide { InMemory(config, 0) } {
-            let id = sh("new t")?
-            assert sh("send --attach over $id look")? == "viz: /repo/over is over 20 MiB, the most viz attaches"
+            let id = sh("thread new t")?
+            assert sh("send --attach over $id look")? == "viz: /repo/over exceeds the 20 MiB attachment limit."
             assert (try viz.client.Daemon.put_blob(viz.blobs.Blob { bytes: big, mime: "" })) is .Err(.Refused { .. })
             assert sh("send --attach gone $id look")? == "viz: /repo/gone"
             assert sh("send --attach a --attach b --attach c $id look")? == "viz: a prompt can have 40 MiB attached to it, and this is more"
@@ -82,14 +76,14 @@ test "nothing too big or unknown is attached" {
             assert sh("send --attach a --attach b --attach a $id look")? == ""
             settle()
             assert statuses(id)? == "completed"
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
-            let unknown = viz.protocol.Anchor { start: 0, end: 2, target: .Blob { digest: viz.blobs.Digest.of("unknown"), mime: "" } }
+            let thread = tid(id)?
+            let unknown = viz.prompt.Anchor { start: 0, end: 2, target: .Blob { digest: viz.blobs.Digest.of("unknown"), mime: "" } }
             assert viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "it", anchors: [unknown] } })? is .Refused { .. }
-            let outside = viz.protocol.Anchor { start: 1, end: 9, target: .File { path: "c" } }
+            let outside = viz.prompt.Anchor { start: 1, end: 9, target: .File { path: "c" } }
             assert viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "it", anchors: [outside] } })? is .Refused { .. }
             // A file is one of the folder the thread works in.
             for path in ["", "/etc/passwd", "../etc/passwd", "src/../../etc/passwd", "..", "a\nb", "a\u{1b}[31m", "a\u{9b}m"] {
-                let file = viz.protocol.Anchor { start: 0, end: 2, target: .File { path: path.clone() } }
+                let file = viz.prompt.Anchor { start: 0, end: 2, target: .File { path: path.clone() } }
                 assert viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "it", anchors: [file] } })?
                     == .Refused { why: "a file is attached by its path from where the thread works, and can't be outside it" }
             }
@@ -98,7 +92,7 @@ test "nothing too big or unknown is attached" {
     }
 }
 
-test "a picture weighs as much each time it is attached, also to what waits already" {
+test "a picture weighs as much each time it is attached to a prompt" {
     provide { viz.daemon.Memory } {
         let config = settings()?
         // Whatever comes after the picture itself counts too. Two of these fit a prompt.
@@ -107,21 +101,19 @@ test "a picture weighs as much each time it is attached, also to what waits alre
         std.sys.Fs.write("/repo/shot.png", heavy)?
         std.sys.write_text("/repo/note", "a note")?
         provide { InMemory(config, 0) } {
-            let id = sh("new t")?
+            let id = sh("thread new t")?
             let much = "viz: a prompt can have 40 MiB attached to it, and this is more"
             assert sh("send --attach shot.png --attach shot.png --attach shot.png $id look")? == much && statuses(id)? == ""
             assert sh("send $id wait-cancel")? == ""
-            assert sh("send --attach shot.png $id first")? == "" && sh("send --attach note $id second")? == ""
-            assert sh("send --attach shot.png --attach shot.png $id third")? == "$much, with what waits already"
-            // What was refused leaves no trace, and what waited still does.
-            assert sh("send --attach shot.png $id fourth")? == ""
-            assert sh("unsend $id")? == "first [shot.png]\n\nsecond [note]\n\nfourth [shot.png]"
+            // Each that waits is a prompt of its own, so they don't weigh together.
+            assert sh("send --queue --attach shot.png --attach shot.png $id first")? == "" && sh("send --queue --attach note --attach shot.png $id second")? == ""
+            assert sh("queue edit $id")? == "first [shot.png] [shot.png]\n\nsecond [note] [shot.png]"
             let _ = sh("stop $id")?
             settle()
 
-            // It is called what it was called last, unless nobody says. Its kind is said in any way, but never in one that can't be passed on.
+            // Its kind is said in any way, but never in one that can't be passed on.
             let named = viz.client.Daemon.put_blob(viz.blobs.Blob { bytes: std.bytes.of_str("a note"), mime: "Text/Markdown" })?
-            assert named.mime == "text/markdown" && viz.client.Daemon.get_blob(named.digest)?.and_then({ move blob => blob.name }) == .Some("note")
+            assert named.mime == "text/markdown"
             for mime in ["IMAGE/PNG", "text/plain\r\nviz-dialect: 0", "text/pläin", ""] {
                 assert viz.client.Daemon.put_blob(viz.blobs.Blob { bytes: std.bytes.of_str(mime), mime: mime.clone() })?.mime == "application/octet-stream"
             }
@@ -135,17 +127,16 @@ test "files are found by some letters of their path, where a thread works or any
         std.sys.Fs.make_dir_all("/repo/src/screen")?
         for path in ["README.md", "src/main.blood", "src/screen/editor.blood", "src/screen/view.blood"] { std.sys.write_text("/repo/$path", "")? }
         provide { InMemory(config, 0) } {
-            assert std.text.lines(sh("files")?).len() == 4
-            assert sh("files edit")? == "src/screen/editor.blood"
-            assert std.text.lines(sh("files scrblood")?) == ["src/screen/view.blood", "src/screen/editor.blood"]
-            assert sh("files nothing")? == ""
-            assert sh("files --dir src/screen vie")? == "view.blood"
-            assert sh("files --dir /nowhere")? == ""
-            let id = sh("new --branch other t")?
+            assert std.text.lines(found_files("")?).len() == 4
+            assert found_files("edit")? == "src/screen/editor.blood"
+            assert std.text.lines(found_files("scrblood")?) == ["src/screen/view.blood", "src/screen/editor.blood"]
+            assert found_files("nothing")? == ""
+            assert found_files("vie", dir: .Some("src/screen"))? == "view.blood"
+            assert found_files("", dir: .Some("/nowhere"))? == ""
+            let id = sh("thread new --branch other t")?
             let _ = sh("send $id 'run echo hi > only-here'")?
             let _ = sh("wait $id")?
-            assert sh("files --thread $id only")? == "only-here" && sh("files only")? == ""
-            assert sh("files --thread $id --dir src x")? == "viz: a thread knows where it works, so leave out --on and --dir"
+            assert found_files("only", thread: .Some(tid(id)?))? == "only-here" && found_files("only")? == ""
         }
     }
 }
@@ -158,13 +149,13 @@ test "assistant markdown images are ingested into blobs and survive source remov
         std.sys.write_text("/repo/notes.txt", "plain text")?
         let digest = viz.blobs.Digest.of(png)
         provide { InMemory(config, seed) } {
-            let id = sh("new t")?
+            let id = sh("thread new t")?
             let prompt = "Here:\n![Preview](shot.png)\n![Uri](file:///repo/shot.png)\n![NotImg](notes.txt)\n![Web](https://example.com/x.png)\n`![Code](shot.png)`"
             assert sh("send $id '$prompt'")? == ""
             let _ = sh("wait $id")?
             // Remove the original file on disk: the ingested blob must remain served.
             std.sys.Fs.remove("/repo/shot.png")?
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let thread = tid(id)?
             let .Shown { turns, .. } = viz.client.Daemon.ask(.To { thread, ask: .Show {} })? else { fail std.NotFound {} }
             let .Text { text } = turns[0].entries[0] else { assert false; return }
             assert text.contains("![Preview](viz-blob://$digest)")
@@ -173,7 +164,7 @@ test "assistant markdown images are ingested into blobs and survive source remov
             assert text.contains("![Web](https://example.com/x.png)")
             assert text.contains("`![Code](shot.png)`")
             let kept = viz.client.Daemon.get_blob(digest)? ?? fail std.NotFound {}
-            assert kept.bytes == png && kept.mime == "image/png" && kept.name == .Some("shot.png")
+            assert kept.bytes == png && kept.mime == "image/png"
         }
     }
 }

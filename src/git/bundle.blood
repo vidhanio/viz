@@ -19,11 +19,9 @@ fn Bundle.name_among(b: Bundle, local: Vec<Branch>) -> viz.types.BranchName fail
     name
 }
 
-/// Where `b` is to be laid out in the repository at `root`, among branches that are there and others that are `awaited`.
-fn Bundle.place(b: Bundle, state: str, root: str, local: Vec<Branch>, awaited: Vec<viz.types.BranchName>) -> Worktree fails { Error } {
-    let all = local.clone()
-    for name in awaited { all.push(Branch { name: name.clone(), checked_out: true }) }
-    let branch = b.name_among(all)?
+/// Where `b` is to be laid out in the repository at `root`, among the branches that are there.
+fn Bundle.place(b: Bundle, state: str, root: str, local: Vec<Branch>) -> Worktree fails { Error } {
+    let branch = b.name_among(local)?
     Worktree { path: worktree_path(state, root, branch), root: root.clone(), new_branch: .Some(branch) }
 }
 
@@ -79,22 +77,20 @@ priv fn Index.checkpoint(w: Index, parent: str) -> str needs { std.sys.Env, std.
 
 /// Lays `b` out at the place that was chosen for it: its branch, what was staged, and every other edit. If anything goes wrong nothing
 /// is left of it, as all of it is still where it came from. A folder or a branch that somebody else made there meanwhile stays theirs.
-fn Bundle.unpack(b: Bundle, at: Worktree, setup: Option<Setup>)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
+fn Bundle.unpack(b: Bundle, at: Worktree, work: viz.types.CommitId)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
 {
     let .Some(branch) = at.new_branch else { fail Error.WorktreeExists }
     if !claim_folder(at.path)? { fail Error.WorktreeExists }
     // Until the branch is made, one of that name is somebody else's.
     let made = Worktree { new_branch: .None, ..at.clone() }
     try {
-        let work = b.take_in(at.root)?
         let _ = run_git(at.root, ["branch", "--", "$branch", "$work~2"])?
         made = at.clone()
         let _ = run_git(at.root, ["worktree", "add", "--quiet", "--", at.path.clone(), "$branch"])?
         let _ = run_git(at.path, ["read-tree", "-m", "-u", "HEAD", "$work"])?
         let _ = run_git(at.path, ["read-tree", "$work^"])?
         if b.base is .Some(base) { let _ = run_git(at.path, ["config", "--local", "branch.$branch.gh-merge-base", "$base"])? }
-        if setup is .Some(wanted) { set_up(at.path, wanted)? }
     } catch {
         std.sys.IoError { kind, path } => abandon(made, unreadable(kind, path))?
         e => abandon(made, e)?
@@ -102,7 +98,7 @@ fn Bundle.unpack(b: Bundle, at: Worktree, setup: Option<Setup>)
 }
 
 /// Takes in the commits, and returns the last. Those they build on may have been pushed since anyone fetched here.
-priv fn Bundle.take_in(b: Bundle, dir: str) -> viz.types.CommitId needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn Bundle.take_in(b: Bundle, dir: str) -> viz.types.CommitId needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix("viz-move")?
     defer std.r#test.TempDir.close_quiet(move temp)
     let file = temp.join("work.bundle")?

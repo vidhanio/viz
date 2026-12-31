@@ -1,128 +1,50 @@
 namespace viz.store
 
-impl sql.FromVal for viz.protocol.Costs {
-    fn from_val(v: sql.Val) -> Self fails { sql.Error } { read<viz.protocol.Costs>(sql.FromVal.from_val(v)?)? }
-}
+@derive(sql.Row)
+priv struct UsageRow { thread: viz.types.ThreadId, body: str }
 
 @derive(sql.Row)
-priv struct NodeRow {
-    id: viz.types.ThreadId
-    parent: Option<viz.types.ThreadId>
-    machine: Option<viz.types.MachineName>
-    costs: Option<str>
-}
+priv struct NodeRow { id: viz.types.ThreadId, parent: viz.types.ThreadId }
 
-@derive(sql.Row)
-priv struct UsageRow {
-    thread: viz.types.ThreadId
-    body: str
-}
+/// `root` and all that was asked for in it, or in one of those, archived or not.
+pub fn family(root: viz.types.ThreadId) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } { list_family(root, list_children()?) }
 
-/// In-memory view of the full parent graph and per-thread costs, loaded in a single pass.
-priv struct TreeIndex {
-    children: Map<viz.types.ThreadId, Vec<viz.types.ThreadId>>
-    owners: Map<viz.types.ThreadId, viz.types.MachineName>
-    costs: Map<viz.types.ThreadId, viz.protocol.Costs>
-}
-
-priv fn TreeIndex.load(with_costs: bool) -> TreeIndex needs { sql.Db } fails { sql.Error } {
-    let rows = sql"""
-        SELECT t.id, t.parent, a.machine, a.costs
-        FROM threads t LEFT JOIN away a ON a.thread = t.id
-        ORDER BY t.id
-    """.query_as<NodeRow>()?
+/// Who started whom.
+priv fn list_children() -> Map<viz.types.ThreadId, Vec<viz.types.ThreadId>> needs { sql.Db } fails { sql.Error } {
     let children: Map<viz.types.ThreadId, Vec<viz.types.ThreadId>> = Map.new()
-    let owners: Map<viz.types.ThreadId, viz.types.MachineName> = Map.new()
-    let costs: Map<viz.types.ThreadId, viz.protocol.Costs> = Map.new()
-    for row in rows {
-        if row.parent is .Some(parent) {
-            let kids = children.get(parent) ?? []
-            kids.push(row.id)
-            children.insert(parent, kids)
-        }
-        if row.machine is .Some(machine) {
-            owners.insert(row.id, machine.clone())
-            if with_costs && row.costs is .Some(text) {
-                costs.insert(row.id, read<viz.protocol.Costs>(text)?)
-            }
-        }
+    for row in sql"SELECT id, parent FROM threads WHERE parent IS NOT NULL".query_as<NodeRow>()? {
+        let all = children.get(row.parent) ?? []
+        all.push(row.id)
+        children.insert(row.parent, all)
     }
-    if with_costs {
-        let usages = sql"""
-            SELECT u.thread, e.body FROM entries e JOIN turns u ON u.id = e.turn
-            WHERE u.undone IS NULL AND json_extract(e.body, '$$.kind') = 'usage'
-            ORDER BY u.id DESC, e.place DESC
-        """.query_as<UsageRow>()?
-        for row in usages {
-            if owners.contains(row.thread) || costs.contains(row.thread) { continue }
-            if read<viz.transcript.Entry>(row.body)? is .Usage { context } {
-                costs.insert(row.thread, viz.protocol.Costs { own: context.cost.clone() })
-            }
-        }
-    }
-    TreeIndex { children, owners, costs }
+    children
 }
 
-priv fn TreeIndex.owner_of(idx: TreeIndex, id: viz.types.ThreadId) -> Option<viz.types.MachineName> {
-    if (try idx.owners.get(id)) is .Ok(machine) { .Some(machine) } else { .None }
-}
-
-priv fn TreeIndex.family(idx: TreeIndex, root: viz.types.ThreadId) -> Vec<viz.types.ThreadId> {
-    let seen: Vec<viz.types.ThreadId> = [root]
+priv fn list_family(root: viz.types.ThreadId, children: Map<viz.types.ThreadId, Vec<viz.types.ThreadId>>) -> Vec<viz.types.ThreadId> {
     let out: Vec<viz.types.ThreadId> = [root]
-    let i = 0u64
-    while i < seen.len() {
-        let parent = seen[i]
-        let parent_machine = idx.owner_of(parent)
-        for child in idx.children.get(parent) ?? [] {
-            if seen.contains(child) { continue }
-            seen.push(child)
-            let child_machine = idx.owner_of(child)
-            // Skip children owned by the same remote machine as their parent; that machine already aggregates/stops them.
-            let same_remote = parent_machine is .Some && child_machine == parent_machine
-            if !same_remote { out.push(child) }
-        }
-        i += 1
+    let at = 0u64
+    while at < out.len() {
+        for id in children.get(out[at]) ?? [] { if !out.contains(id) { out.push(id) } }
+        at += 1
     }
     out
 }
 
-priv fn TreeIndex.costs_of(idx: TreeIndex, root: viz.types.ThreadId) -> viz.protocol.Costs {
-    let base = idx.costs.get(root) ?? viz.protocol.Costs {}
-    let ids = idx.family(root)
-    if ids.len() == 1 { return base }
-    let out = viz.protocol.Costs { own: base.own.clone() }
-    if !base.tree.is_empty() {
-        for cost in base.tree { add_cost(mut out, cost) }
-    } else if base.own is .Some(own) {
-        add_cost(mut out, own)
-    }
-    for id in ids[1..] {
-        let branch = idx.costs.get(id) ?? viz.protocol.Costs {}
-        if !branch.tree.is_empty() {
-            for cost in branch.tree { add_cost(mut out, cost) }
-        } else if branch.own is .Some(cost) {
-            add_cost(mut out, cost)
+/// Fills in what each thread cost, and what it cost with all that was asked for in it.
+fn report_costs(mut listed: Vec<viz.protocol.Thread>) needs { sql.Db } fails { sql.Error } {
+    let own: Map<viz.types.ThreadId, acp.Cost> = Map.new()
+    // Only the latest report of a thread counts.
+    let reports = sql"""
+        SELECT u.thread, e.body FROM entries e JOIN turns u ON u.id = e.turn WHERE json_extract(e.body, '$$.kind') = 'usage' ORDER BY u.id, e.position
+    """.query_as<UsageRow>()?
+    for row in reports {
+        if read<viz.transcript.Entry>(row.body)? is .Usage { context } {
+            if context.cost is .Some(cost) { own.insert(row.thread, cost.clone()) } else { let _ = own.remove(row.thread) }
         }
     }
-    out
-}
-
-/// Include archived children and cross-machine children not already covered by the same remote machine as their parent.
-pub fn family(root: viz.types.ThreadId) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
-    TreeIndex.load(false)?.family(root)
-}
-
-/// Populates reported own and tree costs for every thread in `listed` in a single pass.
-fn report_all_costs(mut listed: Vec<viz.protocol.Thread>) needs { sql.Db } fails { sql.Error } {
-    if listed.is_empty() { return }
-    let idx = TreeIndex.load(true)?
-    for t in mut listed { t.costs = idx.costs_of(t.id) }
-}
-
-priv fn add_cost(mut c: viz.protocol.Costs, cost: acp.Cost) {
-    if cost.amount == 0.0 { return }
-    if c.tree.find_index({ other => other.currency == cost.currency }) is .Some(i) {
-        c.tree[i].amount += cost.amount
-    } else { c.tree.push(cost.clone()) }
+    let children = list_children()?
+    for t in mut listed {
+        t.costs = viz.protocol.Costs { own: own.lookup(t.id) }
+        for id in list_family(t.id, children) { if own.lookup(id) is .Some(cost) { t.costs.add(cost) } }
+    }
 }

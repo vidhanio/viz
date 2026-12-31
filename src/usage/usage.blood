@@ -6,63 +6,41 @@ namespace viz.usage
 @derive(Eq, Show)
 pub struct Unavailable { pub why: str }
 
-/// The providers. Asking one leaves the computer and takes its time, so only the daemon's `Poller` does.
 pub service Usage {
-    /// One for each group of models that has limits of its own. None at all if the owner isn't logged in there.
-    fn ask(provider: Provider) -> Vec<Quota> fails { Unavailable }
+    fn ask(provider: str, path: str) -> Quota fails { Unavailable }
 }
 
-/// How often to ask again.
 pub const POLL_NS: u64 = 300_000_000_000
 
-/// Asks the providers again and again, and remembers the last each of them said.
 pub struct Poller { accounts: Vec<Account> }
 
-struct Account {
-    provider: Provider
-    quotas: Vec<Quota> = []
-    /// Why it said nothing last time, so that it is logged once and not on every try.
-    trouble: Option<str> = .None
-}
+struct Account { path: str, quota: Quota }
 
-/// Asks only providers that `config` has a harness of. The tokens of others are never read, nor any if the owner doesn't want it.
-pub fn Poller.new(config: viz.config.Config) -> Poller {
-    if !config.usage { return Poller { accounts: [] } }
-    let all: Vec<Provider> = [.Claude, .Codex, .Opencode, .Agy]
-    Poller { accounts: [Account { provider } for provider in all if configured(config, provider) is .Some] }
-}
-
-/// Whether a harness is called what the provider's program is, or runs it: `claude`, or something like `/bin/claude-agent-acp`.
-fn configured(config: viz.config.Config, provider: Provider) -> Option<viz.config.Harness> {
-    let name = provider.as_str()
-    for (id, harness) in config.harnesses.entries() {
-        if harness.detected { continue }
-        let program = std.path.file_name(harness.command[0]) ?? ""
-        if "$id" == name || program == name || program.starts_with("$name-") || provider is .Opencode && program == "opencode2" { return .Some(harness.clone()) }
+pub fn Poller.new(settings: Map<str, str>) -> Poller {
+    let accounts: Vec<Account> = []
+    for p in presets() {
+        let path = settings.get_cloned(p.id) ?? continue
+        let quota = Quota { provider: p.id.clone(), problem: .Some("Waiting for first check") }
+        accounts.push(Account { path, quota })
     }
-    .None
+    Poller { accounts }
 }
 
-pub fn Poller.providers(p: Poller) -> Vec<Provider> { [one.provider for one in p.accounts] }
+pub fn Poller.providers(p: Poller) -> Vec<str> { [one.quota.provider.clone() for one in p.accounts] }
 
-/// What is known of all of them.
-pub fn Poller.quotas(p: Poller) -> Vec<Quota> {
-    let out: Vec<Quota> = []
-    for one in p.accounts { for quota in one.quotas { out.push(quota.clone()) } }
-    out
-}
+pub fn Poller.quotas(p: Poller) -> Vec<Quota> { [one.quota.clone() for one in p.accounts] }
 
-/// Asks `provider` once more. One that doesn't answer keeps what it said before.
-pub fn Poller.ask(mut p: Poller, provider: Provider) needs { Usage, std.Log } {
-    let i = p.accounts.find_index({ one => one.provider == provider }) ?? return
-    let said = try Usage.ask(provider)
-    match said {
-        .Ok(quotas) => p.accounts[i] = Account { provider, quotas }
+/// A failed check never erases the last successful reading.
+pub fn Poller.ask(mut p: Poller, provider: str) needs { Usage, std.Log } {
+    let i = p.accounts.find_index({ one => one.quota.provider == provider }) ?? return
+    let said = try Usage.ask(provider, p.accounts[i].path)
+    match move said {
+        .Ok(quota) => p.accounts[i].quota = quota
         .Err(Unavailable { why }) => {
-            if p.accounts[i].trouble != .Some(why.clone()) {
-                viz.journal.write(.Warn, .Daemon, "a provider didn't say how much is used", [log.OwnedField.str("provider", provider.as_str()), log.OwnedField.str("why", why)])
+            if p.accounts[i].quota.problem != .Some(why.clone()) {
+                viz.journal.write(.Warn, .Daemon, "subscription unavailable", [log.OwnedField.str("provider", provider), log.OwnedField.str("why", why)])
             }
-            p.accounts[i].trouble = .Some(why.clone())
+            p.accounts[i].quota.problem = .Some(why)
         }
     }
 }

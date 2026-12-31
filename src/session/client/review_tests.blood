@@ -1,53 +1,23 @@
 namespace viz.session.client
 
-priv fn sample_checkout(linked: bool, uncommitted: Vec<str>, remote: bool) -> viz.git.Checkout fails { viz.types.BadName } {
-    let seen = viz.git.Seen {
-        branch: .Some(viz.types.BranchName.new("feat/desktop"))
-        head: .None
-        tree: viz.git.Tree.parse("4b825dc642cb6eb9a060e54bf8d69288fbee4904")?
-    }
-    viz.git.Checkout {
-        root: "/tmp/repo"
-        seen
-        linked
-        remote
-        base: .None
-        upstream: .None
-        uncommitted: uncommitted.clone()
-        staged: false
-        commits: []
+priv fn sample_checkout(linked: bool) -> viz.git.Checkout {
+    viz.git.Checkout { root: "/tmp/repo", linked, branch: .Some(viz.types.BranchName.new("fix")), head: .None, base: .None, upstream: .None, uncommitted: ["a"], commits: [] }
+}
+
+test "a worktree begins with its whole branch, and a shared folder with what the thread did" {
+    for (linked, source) in [(true, ReviewSource.Branch), (false, .Thread)] {
+        let r = Review {}
+        assert r.standing(.None) == ""
+        r.apply_checkout(sample_checkout(linked), viz.types.Moment { ms: 100 })
+        assert r.source == .Some(source) && r.standing(.None) == "1 uncommitted file"
+        assert r.standing(.Some(.To { thread: at(1), ask: .RemoveWorktree {} })) == "Removing worktree…"
     }
 }
 
-test "review source defaults from worktree kind" {
-    let linked = Review {}
-    let should_fetch = linked.apply_checkout(sample_checkout(true, ["a.blood"], true)?, viz.types.Moment { ms: 100 })
-    assert linked.source == .Some(.Branch)
-    assert should_fetch
-    // Second checkout does not re-fetch.
-    assert !linked.apply_checkout(sample_checkout(true, ["a.blood"], true)?, viz.types.Moment { ms: 200 })
-
-    let shared = Review {}
-    assert !shared.apply_checkout(sample_checkout(false, [], false)?, viz.types.Moment { ms: 100 })
-    assert shared.source == .Some(.Thread)
-}
-
-test "review tick and untick track uncommitted files" {
-    let r = Review {}
-    let _ = r.apply_checkout(sample_checkout(true, ["a.blood", "b.blood"], false)?, viz.types.Moment { ms: 1 })
-    assert r.ticked("a.blood") == .Some(true)
-    assert r.ticked("other.blood") == .None
-    assert r.chosen() == ["a.blood", "b.blood"]
-
-    assert r.toggle_tick("a.blood")
-    assert r.ticked("a.blood") == .Some(false)
-    assert r.chosen() == ["b.blood"]
-    assert !r.toggle_tick("other.blood")
-
-    // Refreshing drops unticked entries that are no longer uncommitted.
-    let _ = r.apply_checkout(sample_checkout(true, ["b.blood"], false)?, viz.types.Moment { ms: 2 })
-    assert r.unticked.is_empty()
-    assert r.chosen() == ["b.blood"]
+test "what came of removing a worktree is one line" {
+    assert outcome(.Refused { why: "it is busy" }) == .Some(.Bad("it is busy"))
+    assert outcome(.WorktreeRemoved { cleared: viz.git.Cleared {} }) == .Some(.Good("Removed the worktree"))
+    assert outcome(.WouldLose { files: ["a"] }) is .None
 }
 
 test "review view respects commit and turn fallback" {
@@ -58,43 +28,6 @@ test "review view respects commit and turn fallback" {
 
     r.commit = .Some(viz.git.CommitInfo { id: viz.types.CommitId.new("deadbeef"), summary: "init", at: viz.types.Moment { ms: 0 } })
     assert r.view(.Some(tid)) == .Some(.Commit { commit: viz.types.CommitId.new("deadbeef") })
-}
-
-test "conflicts prompt names base and files" {
-    let c = Conflicts { base: viz.types.BranchName.new("main"), files: ["a.blood", "b.blood"] }
-    assert c.prompt() == "Merge main into this branch and resolve the merge conflicts in: a.blood, b.blood."
-}
-
-test "a checkout says what stands in the way of merging and pull requests" {
-    let base = viz.git.Base { name: viz.types.BranchName.new("main"), drift: viz.git.Drift { ahead: 1, behind: 0 }, local: true, merged: false, noop: false }
-    let clean = sample_checkout(true, [], true)?
-    clean.seen.head = .Some(viz.types.CommitId.new("deadbeef"))
-    assert land_ask(clean, .Squash).err() == .Some(.NoBase) && no_pr(clean) == .Some(.NoBase)
-    clean.base = .Some(base)
-    assert land_ask(clean, .Squash).ok() == .Some(.Land { seen: .Some(clean.seen.clone()), mode: .Squash })
-    assert no_pr(clean) is .None
-    assert sync_ask(clean).ok() == .Some(.Push { seen: clean.seen.clone() })
-    let behind = viz.git.Checkout { upstream: .Some(viz.git.Drift { ahead: 0, behind: 2 }), ..clean.clone() }
-    assert sync_ask(behind).ok() == .Some(.Pull { seen: clean.seen.clone() })
-    behind.uncommitted = ["a"]
-    assert sync_ask(behind).err() == .Some(.Uncommitted)
-    let local = viz.git.Checkout { remote: false, ..clean.clone() }
-    assert no_pr(local) == .Some(.NoRemote) && sync_ask(local).err() is .Some
-    let dirty = viz.git.Checkout { uncommitted: ["a"], ..clean.clone() }
-    assert land_ask(dirty, .Squash).err() == .Some(.Dirty) && !is_spent(dirty)
-    clean.seen.branch = .None
-    assert land_ask(clean, .Squash).err() == .Some(.NoBranch) && no_pr(clean) == .Some(.NoBranch)
-}
-
-test "what came of a deed is one line" {
-    let landed = viz.protocol.Ask.Land {}
-    assert deed_toast(landed, .Refused { why: "\nhook failed\nline 3" }) == .Some(.Bad("hook failed …"))
-    assert deed_toast(landed, .Refused { why: "" }) == .Some(.Bad("That didn't work"))
-    assert deed_toast(landed, .Landed { outcome: .Conflicts { files: ["a"] } }) == .Some(.Bad("Merge conflicts in 1 file"))
-    assert deed_toast(.Clear {}, .Cleared { removed_worktree: true, deleted_branch: false }) == .Some(.Good("Removed worktree"))
-    assert deed_toast(.DraftPr {}, .DraftedPr { title: "t", body: "" }) is .None
-    assert pr_text("t", "") == "t" && pr_text("t", "b") == "t\n\nb"
-    assert Conflicts.of(.None, ["a"]).base == viz.types.BranchName.new("main")
 }
 
 priv fn changed(paths: [str]) -> Review {
@@ -157,21 +90,4 @@ test "a long diff says how much of it is shown" {
     assert diff_limit_copy(220, 514) == ("Showing 220 of 514 rows", "Show all 514")
     assert diff_limit_copy(514, 514) == ("Showing all 514 rows", "Show first 220")
     assert diff_limit_copy(220, 220) == ("", "") && diff_limit_copy(5, 5) == ("", "")
-}
-
-priv fn able(r: Review, checkout: viz.git.Checkout) -> Vec<str> { ["${one.act.label()}${if one.enabled { "" } else { "?" }}" for one in r.actions(checkout)] }
-
-test "what can be done about a folder depends on how it stands" {
-    let r = Review {}
-    let dirty = sample_checkout(true, ["a"], false)?
-    assert able(r, dirty) == ["Commit", "Push?", "Land?", "PR?", "Clear worktree?"]
-    // With every file left out there is nothing to commit.
-    r.unticked = ["a"]
-    assert able(r, dirty)[0] == "Commit?"
-    let shared = sample_checkout(false, [], true)?
-    shared.seen.head = .Some(viz.types.CommitId.new("deadbeef"))
-    shared.base = .Some(viz.git.Base { name: viz.types.BranchName.new("main"), drift: viz.git.Drift { ahead: 1, behind: 0 }, local: true, merged: false, noop: false })
-    assert able(r, shared) == ["Commit?", "Push", "Land", "PR"]
-    shared.upstream = .Some(viz.git.Drift { ahead: 0, behind: 2 })
-    assert able(r, shared)[1] == "Pull"
 }

@@ -31,7 +31,7 @@ priv fn activity_story_draw(s: App, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: root }) { mut v =>
         draw_tool(mut v, "tool", s, .Run { command: "seq 1 400" }, .Completed, .Some(story_tool_output()), [story_diff()])
         draw_thinking(mut v, "think", s, "First thought heading\nA longer second paragraph of reasoning.")
-        draw_plan_card(mut v, "plan", story_plan(), s.images, t, REPLY_WIDTH, true)
+        draw_plan_card(mut v, "plan", story_plan(), s, true)
         draw_subagent(mut v, "sub", s, .Some("Look around"), .InProgress, [
             viz.transcript.Message { text: "Looking around." }
             viz.transcript.Message { text: "It printed hello." }
@@ -142,9 +142,9 @@ test "desktop conversation expands a tool row by keyboard and keeps its inline d
             let app = start_app("/repo")?
             watch(mut app)
             let _ = app.editor.insert("run echo hello > made")
-            step(mut app, .Send { hurry: false })
+            step(mut app, .Send { queue: false })
             let _ = app.editor.insert("plans")
-            step(mut app, .Send { hurry: false })
+            step(mut app, .Send { queue: false })
             act_render(mut app)
 
             assert app.model.turns.len() == 2
@@ -152,7 +152,7 @@ test "desktop conversation expands a tool row by keyboard and keeps its inline d
             let turn = app.model.turns[0].turn.id
             let tool_i = app.model.turns[0].entries.find_index({ e => e is .Tool { .. } }) ?? fail std.NotFound {}
             let ek = "t${turn}-e${tool_i}"
-            let head = ui.key("root").child("workspace").child("center").child("conv-$tid").child("page").child("conv_col")
+            let head = ui.key("root").child("workspace").child("center").child("conv-$tid").child("page").child("lane").child("turns")
                 .child("turn-$turn").child(ek).child("head")
             let w = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
             let sh = ui.FakeShell {}
@@ -168,7 +168,7 @@ test "desktop conversation expands a tool row by keyboard and keeps its inline d
             w.input_with(mut app, .Key { key: .Enter }, draw, activity_story_on)
             assert app.expanded.contains(ek)
             let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
-            let entry = ui.key("root").child("workspace").child("center").child("conv-$tid").child("page").child("conv_col")
+            let entry = ui.key("root").child("workspace").child("center").child("conv-$tid").child("page").child("lane").child("turns")
                 .child("turn-$turn").child(ek)
             assert w.rect_of(entry.child("body")) is .Some
             assert w.rect_of(entry.child("body").child("panel").child("diff-0")) is .Some

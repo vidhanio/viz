@@ -8,31 +8,30 @@ priv bundle Terminal = { terminal.TermWakeCtlSys, terminal.TermWakeSys, terminal
 priv const EXIT_NOT_CONFIGURED: u8 = 6
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone, Terminal, systemd.UnixDgramSys, ui.WindowHost, viz.desktop.BrandAssets, viz.desktop.IconAssets, pty.PtySys, ui.terminal.KittyTransferSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.TlsNone, tls.Unaudited, Terminal, systemd.UnixDgramSys, ui.WindowHost, viz.desktop.HarnessIconAssets, viz.desktop.IconAssets, pty.PtySys, ui.terminal.KittyTransferSys } {
         let raw = std.os.args()
-        let (typed, json): (viz.command.Cli, bool) = if raw.is_empty() { (.Tui, false) } else {
-            let given = cli.parse_versioned<viz.command.Typed>("viz", viz.types.VERSION, raw) catch { usage => return misused(usage, raw) }
-            (given.command.clone(), given.json)
-        }
-        let journald = typed is .Serve && systemd.is_stderr_journal()
+        let data = state_dir()
+        let socket = socket_in(data)
+        let journald = false
         try {
-            if typed is .Greet { return greet()? }
-            if typed is .Completions { shell } {
+            let typed = provide { viz.client.Daemon.Socket(socket.clone()) } {
+                if raw.is_empty() { viz.command.Cli { action: .Tui } } else { viz.command.parse(raw)? }
+            }
+            journald = typed.action is .Daemon { action: .Run } && systemd.is_stderr_journal()
+            if typed.action is .Greet { return greet()? }
+            if typed.action is .Completions { shell } {
                 std.sys.Stdio.write_out(viz.command.shell_script(shell))?
                 return 0
             }
-            if typed is .Complete { cursor, words } {
+            if typed.action is .Complete { cursor, words } {
                 return complete_cli(words, cursor)
             }
-            let data = state_dir()
-            if typed is .Logs { last, thread } {
+            if typed.action is .Daemon { action: .Logs { last, thread } } {
                 let found = viz.journal.read(data, thread, last ?? 50)?
-                if json { std.sys.Stdio.write_out("${viz.command.logged(found)}\n")? }
-                else { for line in found { std.sys.Stdio.write_out("$line\n")? } }
+                for line in found { std.sys.Stdio.write_out("$line\n")? }
                 return 0
             }
-            let socket = socket_in(data)
-            if typed is .Serve {
+            if typed.action is .Daemon { action: .Run } {
                 // Read service-manager variables and adopt any socket-activated listener before stripping them from child environments.
                 let notify_socket = systemd.notify_socket_from_env()
                 let watchdog = systemd.watchdog_from_env()
@@ -49,37 +48,25 @@ pub fn main() -> u8 {
             }
             let dir = std.path.resolve(".")?
             provide { viz.client.Daemon.Socket(socket) } {
-                if typed is .Tui { return tui(dir)? }
-                if typed is .Desktop { thread } { return desktop(dir, thread)? }
-                viz.command.run(typed, viz.command.Here { dir, thread: own_thread() }, json)?
+                if typed.action is .Tui { return tui(dir)? }
+                if typed.action is .Desktop { thread } { return desktop(dir, thread)? }
+                viz.command.run(typed, viz.command.Here { dir, thread: own_thread() })?
             }
         } catch {
-            std.sys.IoError { kind, path } => report("io", "$path: ${kind.message()}", json, 1, journald)
-            viz.client.Error.Down => report("down", "nothing is serving there; start it with viz serve", json, 1, journald)
-            viz.client.Error.Lost => report("lost", "viz never answered. It may have been done, so look before trying again", json, 1, journald)
-            viz.client.Error.Confused { why } => report("confused", "the daemon's answer made no sense: $why", json, 1, journald)
-            viz.client.Error.Unreachable { why } => report("unreachable", "couldn't get to $why", json, 1, journald)
-            viz.client.Error.Foreign => report("foreign", "the daemon speaks another protocol; update viz here or there, and restart it", json, 1, journald)
-            viz.client.Error.Refused { why } | viz.command.Refused { why } => report("refused", why, json, 1, journald)
-            viz.config.Error { message } => report("config", "config: $message", json, EXIT_NOT_CONFIGURED, journald)
-            systemd.BadActivation { message } => report("config", "socket activation: $message", json, EXIT_NOT_CONFIGURED, journald)
-            viz.daemon.AlreadyServing {} => report("refused", "another viz is serving this directory", json, 1, journald)
-            e => report("io", "database: $e", json, 1, journald)
+            cli.Usage { code, kind, message, usage } => return cli.report(cli.Usage { code, kind, message, usage })
+            std.sys.IoError { kind, path } => report("$path: ${kind.message()}", 1, journald)
+            viz.client.Error.Down => report("Daemon unavailable. Start with viz daemon run.", 1, journald)
+            viz.client.Error.Lost => report("Lost the daemon reply. Check the result before retrying.", 1, journald)
+            viz.client.Error.Confused { why } => report("Invalid daemon reply: $why", 1, journald)
+            viz.client.Error.Unreachable { why } => report("Cannot reach $why", 1, journald)
+            viz.client.Error.Foreign => report("Protocol mismatch. Update viz on both machines and restart the daemon.", 1, journald)
+            viz.client.Error.Refused { why } | viz.command.Refused { why } => report(why, 1, journald)
+            viz.config.Error { message } => report("config: $message", EXIT_NOT_CONFIGURED, journald)
+            systemd.BadActivation { message } => report("socket activation: $message", EXIT_NOT_CONFIGURED, journald)
+            viz.daemon.AlreadyServing {} => report("A daemon already uses this state folder.", 1, journald)
+            e => report("database: $e", 1, journald)
         }
     }
-}
-
-/// A command line that wasn't understood, or one that asked for help.
-priv fn misused(move usage: cli.Usage, raw: [str]) -> u8 needs { std.sys.Stdio } {
-    let asked_json = false
-    for word in raw {
-        if word == "--" { break }
-        if word == "--json" { asked_json = true }
-    }
-    if !asked_json || usage.code == 0 { return cli.report(usage) }
-    let code = usage.code
-    std.sys.Stdio.eprintln(viz.command.failure("usage", std.text.trim(cli.show(usage))))
-    code
 }
 
 /// Loads the owner's Base16 palette from the `[theme]` table in config.toml, falling back to standard.
@@ -109,11 +96,11 @@ priv fn tui(dir: str) -> u8
 
 /// Opens the native Blood desktop app, for threads in `dir`, sharing the owner's Base16 theme.
 priv fn desktop(dir: str, initial_thread: Option<viz.types.ThreadId>) -> u8
-    needs { viz.client.Daemon, ui.WindowHost, viz.desktop.BrandAssets, viz.desktop.IconAssets, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
+    needs { viz.client.Daemon, ui.WindowHost, viz.desktop.HarnessIconAssets, viz.desktop.IconAssets, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { viz.client.Error }
 {
     let (palette, theme_note) = load_theme()
-    viz.desktop.open(dir, palette, theme_note, initial_thread)?
+    provide { viz.host.Host.Device } { viz.desktop.open(dir, palette, theme_note, initial_thread)? }
 }
 
 /// Tells a viz elsewhere where this one is. `ssh` runs commands without the owner's settings, so without VIZ_STATE it is
@@ -121,7 +108,7 @@ priv fn desktop(dir: str, initial_thread: Option<viz.types.ThreadId>) -> u8
 priv fn greet() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio, std.sys.Unix } fails { std.sys.IoError } {
     let home = std.sys.home_dir() ?? "/"
     let socket = socket_in(state_dir())
-    let fd = std.sys.Unix.connect(socket) catch { _ => return report("down", "nothing is serving $socket; start it with viz serve") }
+    let fd = std.sys.Unix.connect(socket) catch { _ => return report("No daemon at $socket. Start with viz daemon run.") }
     std.sys.Net.close_quiet(move fd)
     std.sys.Stdio.write_out(std.json.encode(viz.client.Welcome { socket, home }))?
     0
@@ -162,6 +149,12 @@ priv fn config_path() -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty("VIZ_CONFIG") ?? "$config/viz/config.toml"
 }
 
+/// What this machine calls itself.
+priv fn own_name() -> viz.types.MachineName needs { std.sys.Process } {
+    let said: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(["uname", "-n"]))
+    viz.types.MachineName.from_host(if said is .Some(out) { out.stdout.clone() } else { "" })
+}
+
 /// The thread whose harness ran this program.
 priv fn own_thread() -> Option<viz.types.ThreadId> needs { std.sys.Env } {
     let .Some(id) = std.sys.Env.var_non_empty("VIZ_THREAD") else { return .None }
@@ -172,7 +165,7 @@ priv fn own_thread() -> Option<viz.types.ThreadId> needs { std.sys.Env } {
 priv fn serve(dir: str, socket: str, move activated: Option<std.os.Fd>)
     needs {
         http.Tls, systemd.Notify, std.Log, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net,
-        std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
+        std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.sys.Unix, std.tasks.Tasks,
     }
     fails { sql.Error, std.sys.IoError, viz.config.Error, viz.daemon.AlreadyServing }
 {
@@ -202,16 +195,15 @@ priv fn serve(dir: str, socket: str, move activated: Option<std.os.Fd>)
         }
         provide { sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {
             viz.store.migrate()?
-            let places = viz.daemon.Places { socket: socket.clone(), data: dir.clone(), room: room(dir)?, config: cfg_path }
+            let places = viz.daemon.Places { me: own_name(), socket: socket.clone(), data: dir.clone(), room: room(dir)?, config: cfg_path }
             viz.daemon.serve(places, config, viz.usage.Source {}, std.mem.replace(mut pending, .None))?
         }
         viz.journal.write(.Info, .Daemon, "stopped")
     }
 }
 
-/// Says why there is nothing to show. With `json` it is an object, and `kind` tells the failures apart.
-priv fn report(kind: str, message: str, json: bool = false, code: u8 = 1, journald: bool = false) -> u8 needs { std.sys.Stdio } {
+priv fn report(message: str, code: u8 = 1, journald: bool = false) -> u8 needs { std.sys.Stdio } {
     let prefix = if journald { systemd.syslog_prefix(.Error) } else { "" }
-    std.sys.Stdio.eprintln(if json { viz.command.failure(kind, message) } else { "${prefix}viz: ${terminal.sanitize(message)}" })
+    std.sys.Stdio.eprintln("${prefix}viz: ${terminal.sanitize(message)}")
     code
 }

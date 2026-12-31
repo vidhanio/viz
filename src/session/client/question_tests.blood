@@ -32,6 +32,6 @@ test "a question keeps its title apart from its fields" {
     model.questions = [viz.protocol.Question {
         id: viz.types.QuestionId.new(3), text: "Run\n this?", kind: .Choice { choices: [acp.Choice { id: acp.ChoiceId.new("y"), name: "Yes" }] }
     }]
-    let .Some(asking) = sync_asking(.None, model) else { assert false; return }
+    let .Some(asking) = sync_asking(.None, model, false) else { assert false; return }
     assert asking.title == "Run this?" && asking.form.fields[0].title.is_empty()
 }

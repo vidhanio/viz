@@ -60,7 +60,7 @@ priv fn borrowed(f: log.OwnedField) -> std.log.Field from { f } {
 
 /// Goes with every line about a turn.
 pub fn about(thread: viz.types.ThreadId, turn: viz.types.TurnId, harness: viz.types.HarnessName) -> Vec<log.OwnedField> {
-    [log.OwnedField.int(THREAD, viz.types.Id.number(thread)), log.OwnedField.int("turn", viz.types.Id.number(turn)), log.OwnedField.str("harness", "$harness")]
+    [log.OwnedField.int(THREAD, thread.number), log.OwnedField.int("turn", viz.types.Id.number(turn)), log.OwnedField.str("harness", "$harness")]
 }
 
 /// The field that `read` picks lines by.
@@ -90,7 +90,7 @@ fn plain(line: str, thread: Option<viz.types.ThreadId>) -> Option<str> needs { s
     let fields = root.get("fields")
     if thread is .Some(id) {
         let whose: Option<i64> = if fields is .Some(all) && all.get(THREAD) is .Some(field) { field.as_i64() } else { .None }
-        if whose != .Some(viz.types.Id.number(id)) { return .None }
+        if whose != .Some(id.number) { return .None }
     }
     let at = std.time.parse_rfc3339(text_at(root, "ts")) catch { std.Malformed { .. } => return .None }
     let local = std.time.local(at)?

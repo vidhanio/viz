@@ -23,7 +23,7 @@ priv fn settle_seat() needs { viz.scene.Seat, viz.daemon.Simulation, std.sys.Clo
 priv fn click_seat(name: str) needs { viz.scene.Seat, viz.daemon.Simulation, std.sys.Clock, std.test.Asserts } fails { viz.scene.Error, viz.client.Error } {
     let found = viz.scene.Seat.find(name, .None, .None)
     assert found.len() == 1 && found[0].clickable
-    viz.scene.Seat.feed(.Click { x: found[0].x + found[0].w * 0.5, y: found[0].y + found[0].h * 0.5 })?
+    click(found[0].x + found[0].w * 0.5, found[0].y + found[0].h * 0.5)?
     settle_seat()?
 }
 
@@ -52,20 +52,23 @@ priv fn talk() needs { viz.scene.Seat, viz.client.Daemon, viz.daemon.Simulation,
     assert viz.scene.Seat.text().contains("and done")
 
     let told = viz.scene.Seat.told(std.u64.MAX)
-    assert told.threads.len() == 1 && told.active == .Some(told.threads[0].id)
+    // The project's lead, and the thread that was just made.
+    assert told.threads.len() == 2
+    let id = told.active ?? fail viz.scene.Error { message: "no thread is open" }
+    assert told.threads.any({ one => one.id == id && one.kind is .Thread })
     assert told.turns.len() == 2 && told.turns.all({ t => t.turn.ending is .Some })
     // Nothing of what was told in passing got lost.
     let fresh = viz.session.Model {}
-    if viz.client.Daemon.ask(.Threads)? is .Threads { threads, silent } { fresh.replace_threads(threads, silent) }
-    let _ = fresh.select(told.active, viz.protocol.Written { text: "" })
-    fresh.opened(viz.client.Daemon.ask(.To { thread: told.threads[0].id, ask: .Show {} })?)
+    if viz.client.Daemon.ask(.Threads {})? is .Threads { threads, projects, silent } { fresh.replace_threads(threads, projects, silent) }
+    let _ = fresh.select(told.active, viz.prompt.Written { text: "" })
+    fresh.opened(viz.client.Daemon.ask(.To { thread: id, ask: .Show {} })?)
     assert fresh.told().turns == told.turns && fresh.told().threads == told.threads
 
     assert viz.scene.Seat.find("Close inspector", .None, .None).is_empty()
     click_seat("Toggle Git review")?
     assert viz.scene.Seat.text().contains("made")
     assert viz.scene.Seat.faults() == []
-    click_seat("Toggle session details")?
+    click_seat("Toggle details")?
     click_seat("Close inspector")?
     assert viz.scene.Seat.find("Close inspector", .None, .None).is_empty()
     assert viz.scene.Seat.faults() == [] && viz.scene.Seat.error_toast() is .None
@@ -97,7 +100,7 @@ test "the same conversation is had in a headless window, whose pictures are as l
         let place = std.r#test.TempDir.with_prefix("viz-seat")?
         defer std.r#test.TempDir.close_quiet(move place)
         let dir = std.r#test.TempDir.path(place).clone()
-        provide { viz.daemon.Memory, ui.WindowHost, BrandAssets, IconAssets } {
+        provide { viz.daemon.Memory, ui.WindowHost, HarnessIconAssets, IconAssets } {
             let config = seat_repo()?
             provide { viz.daemon.InMemory(config, seed) } {
                 provide { HeadlessSeat("/repo", viz.theme.Palette.standard()) } {
@@ -121,11 +124,11 @@ test "the same conversation is had in a headless window, whose pictures are as l
 }
 
 test "a window on a screen keeps the size it has there, whatever a scene asks for" {
-    provide { viz.daemon.Memory, ui.WindowHost, BrandAssets, IconAssets } {
+    provide { viz.daemon.Memory, ui.WindowHost, HarnessIconAssets, IconAssets } {
         let config = seat_repo()?
         provide { viz.daemon.InMemory(config, 1) } {
             // The host of a headless window takes any size, as a Wayland one does.
-            let live = LiveDesktop { desk: open_headless("/repo", viz.theme.Palette.standard())?, palette: viz.theme.Palette.standard() }
+            let live = LiveDesktop { desk: open_live("/repo", viz.theme.Palette.standard(), ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x))?, palette: viz.theme.Palette.standard() }
             defer live.close()
             provide { LiveSeat(live) } {
                 viz.scene.Seat.hear([.Behind])
@@ -160,7 +163,7 @@ test "an open overlay backdrop intercepts clicks on obscured controls behind it"
                 assert viz.scene.Seat.find("Close inspector", .None, .None).is_empty()
 
                 // Open the command palette overlay.
-                viz.scene.Seat.feed(.Key { key: "k", mods: [.Ctrl] })?
+                viz.scene.Seat.feed(.Key { key: "p", mods: [.Ctrl] })?
                 settle_seat()?
                 assert viz.scene.Seat.faults() == []
                 assert !viz.scene.Seat.find("Close picker", .None, .None).is_empty()
@@ -169,7 +172,7 @@ test "an open overlay backdrop intercepts clicks on obscured controls behind it"
                 assert viz.scene.Seat.find("Toggle Git review", .None, .None).is_empty()
 
                 // Clicking its coordinates hits the backdrop (dismissing the picker), NOT the Git toggle.
-                viz.scene.Seat.feed(.Click { x: gx, y: gy })?
+                click(gx, gy)?
                 settle_seat()?
                 assert viz.scene.Seat.find("Close picker", .None, .None).is_empty()
                 assert viz.scene.Seat.find("Close inspector", .None, .None).is_empty()

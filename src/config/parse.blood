@@ -21,7 +21,16 @@ pub fn parse(text: str) -> File fails { Error } {
         check_name("presets", entry.key)?
         let _: Preset = decode(entry.value, "presets.${entry.key}")?
     }
+    for entry in entries(doc.get("usage"), "usage")? {
+        let path = "usage.${entry.key}"
+        let p = viz.usage.preset(entry.key) ?? fail Error { message: "$path: expected one of ${usage_names()}" }
+        for field in entries(.Some(entry.value.clone()), path)? {
+            if field.key != "enabled" && field.key != p.key() { fail Error { message: "$path.${field.key}: expected enabled or ${p.key()}" } }
+        }
+        let _: viz.usage.Settings = decode(entry.value, path)?
+    }
     let file: File = decode(doc, "")?
+    validate(file)?
     if file.worktree_setup is .Some(command) && (command.is_empty() || command[0].is_empty()) {
         fail Error { message: "worktree_setup: expected a command and its arguments" }
     }
@@ -52,4 +61,44 @@ priv fn resolve_default(raw: Option<str>, harnesses: Map<str, HarnessSpec>) -> O
     }
     if !harnesses.contains_str(name) && !viz.config.is_known_id(name) { fail Error { message: "default_harness: undefined harness \"${name}\"" } }
     .Some(name.clone())
+}
+
+priv fn usage_names() -> str { std.text.join([p.id.clone() for p in viz.usage.presets()], ", ") }
+
+priv fn allowed(names: [str]) -> str { if names.is_empty() { "(none declared)" } else { std.text.join([name.clone() for name in names], ", ") } }
+
+priv fn check_secret(file: File, key: str, name: str) fails { Error } {
+    if !file.secrets.contains_str(name) {
+        fail Error { message: "$key: unknown secret '$name', expected one of ${allowed(file.secrets.keys_view())}" }
+    }
+}
+
+priv fn validate(file: File) fails { Error } {
+    for (name, path) in file.secrets.entries() {
+        check_name("secrets", name)?
+        if path.trim().is_empty() { fail Error { message: "secrets.$name: expected a file path" } }
+    }
+    for (id, settings) in file.usage.entries() {
+        let p = viz.usage.preset(id) ?? continue
+        if settings.token is .Some(token) { check_secret(file, "usage.$id.token", token)? }
+        if !settings.enabled { continue }
+        if settings.value(p).trim().is_empty() {
+            let expected = if p.key() == "token" { "one of ${allowed(file.secrets.keys_view())}" } else { "a non-empty ${p.key()}" }
+            fail Error { message: "usage.$id.${p.key()}: required while enabled, expected $expected" }
+        }
+    }
+    let icons = [icon.clone() for k in all() if k.icon is .Some(icon)]
+    for (id, h) in file.harnesses.entries() {
+        if h.icon is .Some(icon) && !icons.contains(icon) {
+            fail Error { message: "harnesses.$id.icon: unknown icon '$icon', expected one of ${allowed(icons)}" }
+        }
+        for (key, ref) in h.env.entries() { check_secret(file, "harnesses.$id.env.$key.secret", ref.secret)? }
+        for i in 0..h.usage.len() {
+            let name = h.usage[i]
+            let key = "harnesses.$id.usage"
+            if viz.usage.preset(name) is .None { fail Error { message: "$key: unknown type '$name', expected one of ${usage_names()}" } }
+            if !file.usage.contains_str(name) { fail Error { message: "$key: missing [usage.$name], declared types: ${allowed(file.usage.keys_view())}" } }
+            if h.usage[..i].any({ earlier => earlier == name }) { fail Error { message: "$key: $name is there twice" } }
+        }
+    }
 }

@@ -28,12 +28,23 @@ pub struct WorldSpec {
     /// Other machines, which have the same harnesses.
     pub machines: Vec<MachineSpec> = []
     pub quotas: Vec<viz.usage.Quota> = []
-    pub bots: Vec<viz.protocol.BotSpec> = []
+    pub bots: Vec<BotSeed> = []
     pub threads: Vec<ThreadSeed> = []
     /// What an agent does for a prompt. It repeats one that isn't here.
     pub scenarios: Map<str, acp.Scenario> = Map.new()
     /// Pictures for `paste_image`.
     pub images: Vec<Picture> = []
+}
+
+/// A bot: who it is, what it was told and what it has planned.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct BotSeed {
+    pub name: str
+    pub about: str = ""
+    pub paused: bool = false
+    pub prompts: Vec<str> = []
+    pub timers: Vec<TimerSeed> = []
 }
 
 /// A repository with one commit of `files`, then `commits`, and `dirty` files that aren't committed.
@@ -59,7 +70,8 @@ pub struct CommitSpec {
 pub struct HarnessSpec {
     pub id: str
     pub name: str
-    pub brand: Option<str> = .None
+    pub icon: Option<str> = .None
+    pub usage: Vec<str> = []
     /// What sets its script apart, like `--v1` or `--blind`.
     pub args: Vec<str> = []
 }
@@ -88,7 +100,7 @@ pub struct ThreadSeed {
 /// A prompt for later: `when` is `1h30m` or `2027-01-05 09:00`.
 @derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields: true)
-pub struct TimerSeed { pub when: str, pub prompt: str }
+pub struct TimerSeed { pub when: str, pub repeat: Option<str> = .None, pub prompt: str }
 
 /// A picture: its bytes in `base64`, or a `path` as seen from the scene's directory.
 @derive(Eq, Show, std.Json)
@@ -99,8 +111,16 @@ pub struct Picture { pub name: str, pub base64: Option<str> = .None, pub path: O
 @derive(std.Json, Eq, Show)
 @std.Json(tag: "do", rename_all: "snake_case")
 pub enum Step {
-    /// Clicks the control called `name`. `scope` is what is said beside the one that is meant, and `nth` counts from 0.
-    Click { name: str, scope: Option<str> = .None, nth: Option<u64> = .None, only: Option<Surface> = .None }
+    /// Clicks the control called `name`, twice or more in a row with `times`. `scope` is what is said beside the one that is meant,
+    /// and `nth` counts from 0.
+    Click { name: str, scope: Option<str> = .None, nth: Option<u64> = .None, times: u32 = 1, only: Option<Surface> = .None }
+    /// Moves the pointer to a control, over everything on the way, and leaves it there.
+    Hover { name: str, scope: Option<str> = .None, nth: Option<u64> = .None, only: Option<Surface> = .None }
+    /// Presses the button on a control and keeps it down until `release`.
+    Press { name: str, scope: Option<str> = .None, nth: Option<u64> = .None, only: Option<Surface> = .None }
+    /// Moves the pointer by this much, over everything on the way. After `press` that is a drag.
+    Move { dx: f32, dy: f32, only: Option<Surface> = .None }
+    Release { only: Option<Surface> = .None }
     Key { key: str, mods: Vec<Mod> = [], only: Option<Surface> = .None }
     Type { text: str, only: Option<Surface> = .None }
     Paste { text: str, only: Option<Surface> = .None }
@@ -118,8 +138,10 @@ pub enum Step {
     Hide { text: str, only: Option<Surface> = .None }
     /// The step before led to this error. Any other error fails the scene.
     ExpectError { text: str }
-    /// Where `capture` takes a picture.
+    /// Where `capture` takes a picture, once everything came to rest.
     Shot { name: str }
+    /// Films the first `ms` of whatever the next step sets off: every frame, and a sheet of them all where they differ.
+    Film { name: str, ms: u64 = 300, only: Option<Surface> = .None }
 }
 
 /// A scene that was read, with its pictures.

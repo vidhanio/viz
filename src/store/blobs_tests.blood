@@ -1,0 +1,20 @@
+namespace viz.store
+
+priv fn named(text: str) -> viz.blobs.Digest { viz.blobs.Digest.of(std.bytes.of_str(text)) }
+
+test "a blob is mentioned by who attached it, waits with it, or shows it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
+        migrate()?
+        let thread = new_bot()?
+        assert mentioned_blobs()?.is_empty()
+        let turn = start_turn(thread, "look", .None, moment(1))?
+        let _ = sql"UPDATE turns SET attachments = ${"[{\"digest\":\"${named("asked")}\"}]"} WHERE id = $turn".exec()?
+        let _ = sql"INSERT INTO queue (thread, prompt, attachments, received_at) VALUES ($thread, 'then', ${"[\"${named("waits")}\"]"}, 1)".exec()?
+        for (at, body) in [(0i64, "{\"text\":\"![shot](viz-blob://${named("shown")})\"}"), (1i64, "{\"text\":\"commit ${named("not one")}\"}")] {
+            let _ = sql"INSERT INTO entries (turn, position, body) VALUES ($turn, $at, $body)".exec()?
+        }
+        let found = mentioned_blobs()?
+        assert found.len() == 3
+        for one in ["asked", "waits", "shown"] { assert found.contains(named(one)) }
+    }
+}

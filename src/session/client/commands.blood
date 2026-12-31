@@ -3,68 +3,11 @@
 namespace viz.session.client
 
 /// Every workspace command. The palette, slash commands, hints, and shortcut maps all derive from here.
-@derive(Copy, Eq, Show, Bound)
+@derive(Copy, Eq, Show)
 pub enum Command {
-    @Bound(hint: "New thread", after: "n", ctrl: "n")
-    New
-    @Bound(hint: "Switch thread", after: "l")
-    Switch
-    @Bound(hint: "Switch model", after: "m")
-    Model
-    @Bound(hint: "How hard it thinks", after: "t")
-    Effort
-    @Bound(hint: "Think harder, or least again   shift+tab")
-    Harder
-    @Bound(hint: "Switch mode")
-    Mode
-    @Bound(hint: "New thread on another machine", after: "o")
-    Machine
-    @Bound(hint: "Choose repository for a new thread")
-    Repo
-    @Bound(hint: "Move thread to another machine")
-    Move
-    @Bound(hint: "Choose worktree", after: "v")
-    Worktree
-    @Bound(hint: "Write in your editor", after: "e")
-    Editor
-    @Bound(hint: "Copy the last reply", after: "y")
-    Copy
-    @Bound(hint: "Next waiting question", after: "j")
-    NextQuestion
-    @Bound(hint: "Stop turn", after: "x")
-    Stop
-    @Bound(hint: "Undo last turn", after: "u")
-    Undo
-    @Bound(hint: "Redo", after: "z")
-    Redo
-    @Bound(hint: "Git panel: what changed", after: "g")
-    Git
-    @Bound(hint: "Send now, without waiting", after: "s")
-    Now
-    @Bound(hint: "Edit what is waiting", after: "k")
-    Unsend
-    @Bound(hint: "Previous tab", after: "p")
-    Previous
-    @Bound(hint: "Close tab", after: "w", ctrl: "w")
-    Close
-    @Bound(hint: "Search history", after: "f")
-    Search
-    @Bound(hint: "Rename thread", after: "r")
-    Rename
-    @Bound(hint: "Archive thread", after: "a")
-    Archive
-    @Bound(hint: "Delete thread")
-    Delete
-    @Bound(hint: "Everything in full, or a row each", after: "d", ctrl: "t")
-    Details
-    @Bound(hint: "Agents pane", after: "b", ctrl: "b")
-    Tree
-    @Bound(hint: "Session pane", after: "i", ctrl: "r")
-    Info
-    @Bound(hint: "Decline question")
-    Decline
-    @Bound(hint: "Close viz", after: "q", ctrl: "q")
-    Quit
+    Stop, Search, Switch, New, Rename, Archive, Delete, Model, Move, TakeBack, SendNow, Git, Project
+    BotNew, BotDelete, Pause, Wipe, Connect, Disconnect, Reconnect
+    Palette, Tree, Info, Quit, Effort, Harder, Mode, Machine, Worktree, RemoveWorktree, Editor, Copy, NextQuestion, Previous, Output, Thinking, Decline
 }
 
 /// Follow-up behavior attached to a daemon request.
@@ -94,6 +37,7 @@ pub struct Item {
     pub hint: str = ""
     pub group: str = ""
     pub search: str = ""
+    pub keys: str = ""
     pub choice: Choice
 }
 
@@ -110,16 +54,16 @@ pub enum Choice {
     /// `None` selects this machine.
     Machine(Option<viz.types.MachineName>)
     Move { pub thread: viz.types.ThreadId, pub to: viz.types.MachineName }
-    /// `None` selects the repository viz opened in.
-    Repo(Option<str>)
+    Project(viz.protocol.Project)
     NewWorktree
     Base(Option<viz.types.BranchName>)
     Worktree(Option<viz.git.NewWorktree>)
     Set(viz.settings.Pick)
     Cancel
-    ForceClear { pub thread: viz.types.ThreadId, pub seen: viz.git.Seen }
+    /// Remove its worktree, whatever is lost, and then go on with `after`.
+    RemoveWorktree { pub thread: viz.types.ThreadId, pub after: After }
     DeleteOnly(viz.types.ThreadId)
-    DeleteAndClear(viz.types.ThreadId)
+    DeleteWithWorktree(viz.types.ThreadId)
     /// Attach a file path at the current `@` mention.
     File(str)
 }
@@ -132,46 +76,76 @@ pub enum Menu {
     Models
     Machines
     Move(viz.types.ThreadId)
-    Repos(Vec<viz.protocol.Repo>)
+    Projects
     Worktrees
     Bases(Vec<viz.types.BranchName>)
     Edits(Option<viz.types.BranchName>)
     Values { pub key: str }
     Results { pub hits: Vec<viz.protocol.Hit> }
     Argument(Command)
-    Message { pub seen: viz.git.Seen, pub paths: Vec<str> }
-    PullRequest { pub seen: viz.git.Seen, pub draft: bool = false }
-    ConfirmClear { pub thread: viz.types.ThreadId, pub checkout: viz.git.Checkout }
+    /// The worktree that `thread` works in is to go, and these files with it.
+    RemoveWorktree { pub thread: viz.types.ThreadId, pub files: Vec<str>, pub after: After }
     DeleteWorktree { pub thread: viz.types.ThreadId }
     ConfirmDelete { pub thread: viz.types.ThreadId, pub title: str }
 }
 
-/// Metadata generated for each `Command` variant by `@derive(Bound)`.
+/// An action available in a client. A zero key means palette only.
 pub struct Bind {
     pub name: str
+    pub group: str = ""
     pub hint: str
     pub command: Command
-    /// Key after Ctrl+X (`0` for none).
-    pub after: u32 = 0
-    /// Direct Ctrl+key shortcut (`0` for none).
     pub ctrl: u32 = 0
 }
 
 pub struct BoundAttrs {
-    pub hint: str = ""
-    pub after: str = ""
+    pub command: str = ""
     pub ctrl: str = ""
 }
 
-@deriver(viz.session.client.derive_bound, attrs: viz.session.client.BoundAttrs, uses: [viz.session.client.Bind, viz.session.client.key_of, std.Vec])
-pub trait Bound { fn binds() -> Vec<Bind> }
+@deriver(viz.session.client.derive_bound, attrs: viz.session.client.BoundAttrs, uses: [viz.session.client.Command, viz.session.client.Bind, std.Vec])
+pub trait Bound { fn bindings() -> Vec<Bind> }
 
-/// The ASCII code point of `name`'s first byte, or `0` when empty.
-pub fn key_of(name: str) -> u32 { if name.is_empty() { 0 } else { name.byte(0).to_u32() } }
+pub const SHIFT_TAB: Command = .Harder
 
-/// Human-readable shortcut text for `b` (e.g. `ctrl+n` or `ctrl+x m`).
+/// Shell actions available in clients, followed by controls for the client itself.
+/// Those of `Bot` come last, as they are only for the few threads that stay.
+pub fn Command.binds() -> Vec<Bind> {
+    let rows = Action.bindings()
+    rows.append_move(Thread.bindings())
+    rows.append_move(Queue.bindings())
+    rows.append_move(Git.bindings())
+    rows.append_move(Project.bindings())
+    rows.append_move([
+        Bind { command: .Palette, name: "commands", hint: "Find a command.", ctrl: 'p' },
+        Bind { command: .Tree, name: "projects", hint: "Show or hide projects.", ctrl: 'b' },
+        Bind { command: .Info, name: "details", hint: "Show or hide thread details.", ctrl: 'r' },
+        Bind { command: .Quit, name: "quit", hint: "Quit viz.", ctrl: 'q' },
+        Bind { command: .Effort, name: "effort", hint: "Choose the reasoning effort." },
+        Bind { command: .Harder, name: "cycle-effort", hint: "Switch to the next effort level." },
+        Bind { command: .Mode, name: "mode", hint: "Choose the agent mode." },
+        Bind { command: .Machine, name: "machine", hint: "Choose a machine for a new thread." },
+        Bind { command: .Worktree, name: "worktree", hint: "Choose a worktree for a new thread." },
+        Bind { command: .Editor, name: "editor", hint: "Write a prompt in your editor." },
+        Bind { command: .Copy, name: "copy", hint: "Copy the latest reply." },
+        Bind { command: .NextQuestion, name: "next-question", hint: "Open the next unanswered question." },
+        Bind { command: .Previous, name: "previous", hint: "Return to the previous thread." },
+        Bind { command: .Output, name: "output", hint: "Show or hide tool output.", ctrl: 'o' },
+        Bind { command: .Thinking, name: "thinking", hint: "Show or hide the agent's thinking.", ctrl: 't' },
+        Bind { command: .Decline, name: "decline", hint: "Decline the current question." },
+    ])
+    rows.append_move(Bot.bindings())
+    rows
+}
+
+pub fn shortcut(ch: u32) -> Option<Command> {
+    if ch == 0 { return .None }
+    for bind in Command.binds() { if bind.ctrl == ch { return .Some(bind.command) } }
+    .None
+}
+
 pub fn Bind.keys(b: Bind) -> str {
-    if b.ctrl != 0 { "ctrl+${letter(b.ctrl)}" } else if b.after != 0 { "ctrl+x ${letter(b.after)}" } else { "" }
+    if b.ctrl != 0 { "ctrl+${letter(b.ctrl)}" } else if b.command == SHIFT_TAB { "shift+tab" } else { "" }
 }
 
 /// The shortcut for `command`.
@@ -184,15 +158,29 @@ pub fn letter(key: u32) -> str {
     out
 }
 
-/// Standard command palette items for all visible built-in `Command`s.
-pub fn palette() -> Vec<Item> {
-    [Item { title: "/${b.name}", hint: "${b.hint}   ${b.keys()}", choice: .Run(b.command) } for b in Command.binds()]
+/// Why `command` is nothing to do with what is open. Bots and leads stay, and a bot keeps its name.
+pub fn misfit(command: Command, model: viz.session.Model) -> Option<str> {
+    let open: Option<viz.protocol.Thread> = if model.current() is .Some(i) { .Some(model.threads[i].clone()) } else { .None }
+    match command {
+        .Archive | .Move | .RemoveWorktree | .Delete if open is .Some(one) && one.stays() => .Some("Only an ordinary thread can do that")
+        .Rename if open is .Some(one) && one.kind is .Bot { .. } => .Some("A bot keeps its name")
+        .Pause | .Wipe | .Connect if !(open is .Some(one) && one.stays()) => .Some("Open a bot or project first")
+        .BotDelete if !(open is .Some(one) && one.kind is .Bot { .. }) => .Some("Open a bot first")
+        .Reconnect | .Disconnect if !(open is .Some(one) && !one.connections.is_empty()) => .Some("Nothing is connected here")
+        _ => .None
+    }
 }
 
-/// What the agent last said in `model`. While `chatting`, that is only what a bot said to its owner.
-pub fn last_reply(model: viz.session.Model, chatting: bool) -> Option<str> {
+/// The commands that fit what is open.
+pub fn palette(model: viz.session.Model = viz.session.Model {}) -> Vec<Item> {
+    [Item { title: "/${b.name}", hint: b.hint.clone(), group: b.group.clone(), keys: b.keys(), choice: .Run(b.command) }
+        for b in Command.binds() if misfit(b.command, model) is .None]
+}
+
+/// What the agent last said in `model`.
+pub fn last_reply(model: viz.session.Model) -> Option<str> {
     for n in 0..model.turns.len() {
-        if model.turns[model.turns.len() - 1 - n].reply_text(chatting) is .Some(text) { return .Some(text) }
+        if model.turns[model.turns.len() - 1 - n].reply_text() is .Some(text) { return .Some(text) }
     }
     .None
 }

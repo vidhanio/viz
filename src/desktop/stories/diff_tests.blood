@@ -33,7 +33,7 @@ test "desktop review shows a compact file nav, pinned useful header, highlighted
             let app = start_app("/repo")?
             watch(mut app)
             let _ = app.editor.insert("hello")
-            step(mut app, .Send { hurry: false })
+            step(mut app, .Send { queue: false })
 
             // A 280-line newly added TypeScript file exercises syntax highlighting and the 220-row cap.
             let big = ""

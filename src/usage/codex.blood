@@ -1,0 +1,39 @@
+namespace viz.usage
+
+priv fn codex() -> Preset {
+    Preset {
+        id: "codex", name: "Codex", icon: "openai", glyph: "◎",
+        request: .Folder { usual: "~/.codex", url: "https://chatgpt.com/backend-api/wham/usage", file: "auth.json", login: codex_login },
+        parse: codex_windows,
+    }
+}
+
+priv fn codex_login(kept: std.json.Value) -> Option<Login> {
+    let tokens = kept.get_view("tokens")?
+    let token = text_at(tokens, "access_token")?
+    let headers: Vec<(str, str)> = []
+    if text_at(tokens, "account_id") is .Some(account) { headers.push(("ChatGPT-Account-Id", account)) }
+    .Some(Login { token: std.Redacted.new(token), headers })
+}
+
+priv fn codex_windows(answer: std.json.Value) -> Vec<Window> {
+    let out: Vec<Window> = []
+    let monthly = text_at(answer, "plan_type") is .Some("free") | .Some("go")
+    if answer.get_view("rate_limit") is .Some(limits) {
+        for id in ["primary_window", "secondary_window"] {
+            let v = limits.get_view(id) ?? continue
+            let used = number(v, "used_percent") ?? continue
+            let used_percent = percent_of(used) ?? continue
+            let fallback = if id == "secondary_window" { WEEK } else if monthly { 30 * DAY } else { SESSION }
+            let seconds = if v.get_view("limit_window_seconds") is .Some(length) { length.as_u64() ?? continue } else { fallback }
+            if seconds == 0 { continue }
+            let label = if seconds >= 28 * DAY { "mo" } else if seconds % DAY == 0 { "${seconds / DAY}d" }
+                else if seconds % 3600 == 0 { "${seconds / 3600}h" } else { "${seconds / 60}m" }
+            out.push(Window { id: id.clone(), label, used_percent, seconds: .Some(seconds), resets_at: moment_of(first(v, ["reset_at"])) })
+        }
+    }
+    if answer.get_view("individual_limit") is .Some(v) && number(v, "remaining_percent") is .Some(left) && percent_of(100.0 - left) is .Some(used_percent) {
+        out.push(Window { id: "individual", label: "Credits", used_percent, resets_at: moment_of(first(v, ["reset_at", "resets_at"])) })
+    }
+    out
+}

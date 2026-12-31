@@ -2,12 +2,6 @@
 /// and click-to-zoom lightbox for `viz.desktop`.
 namespace viz.desktop
 
-/// Maximum logical display dimensions for inline assistant images inside the 840pt column.
-priv const MAX_INLINE_W: f32 = 540.0
-priv const MAX_INLINE_H: f32 = 380.0
-/// Maximum logical display dimensions for user-attached thumbnails inside the 620pt bubble.
-priv const MAX_THUMB_W: f32 = 320.0
-priv const MAX_THUMB_H: f32 = 220.0
 /// Maximum pixel edge uploaded to the GPU (keeps 2x Retina sharp while capping VRAM usage).
 priv const MAX_TEXTURE_PX: u32 = 2048
 /// Maximum number of images retained per thread (bounds GPU memory well below renderer texture slot limits).
@@ -131,7 +125,7 @@ fn collect_thread_images(turns: [viz.protocol.PastTurn]) -> Vec<viz.blobs.Digest
         while e > 0 && wanted.len() < MAX_CACHED_IMAGES {
             e -= 1
             match past.entries[e] {
-                .Text { text } | .Said { text } => {
+                .Text { text } | .Plan { plan: .Markdown { content: text, .. }, .. } => {
                     for digest in viz.session.content.extract_blob_digests(text) {
                         if wanted.len() >= MAX_CACHED_IMAGES { break }
                         if !wanted.contains(digest) { wanted.push(digest.clone()) }
@@ -211,17 +205,17 @@ fn draw_inline_image(mut v: ui.View<Msg>, ix: u64, alt: str, digest: viz.blobs.D
             border: .Some(t.border)
             hover_border: .Some(t.border_focus)
             corners: .Rounded
-            radius: 10.0
+            radius: RADIUS_CARD
             clip_children: true
         })
-        let img_st = v.style(ui.Style { corners: .Rounded, radius: 9.0 })
-        v.col_ix(ix, ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+        let img_st = v.style(ui.Style { corners: .Rounded, radius: RADIUS_CARD })
+        v.col_ix(ix, ui.Box { w: .Hug, h: .Hug, gap: SNUG }) { mut v =>
             v.col("card", ui.Box { w: .Hug, h: .Hug, style: frame }) { mut v =>
                 v.on_click(.OpenLightbox(.Some((digest.clone(), caption.clone()))))
                 v.describe_click_label(if caption.is_empty() { "Open image" } else { "Open image: $caption" })
                 v.image_styled("img", size, img.id, img_st)
             }
-            v.row("meta", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.row("meta", ui.Box { w: .Hug, h: .Hug, gap: GAP, align: .Center }) { mut v =>
                 if !caption.is_empty() {
                     let cap_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
                     v.text("cap", caption, cap_st)
@@ -238,26 +232,29 @@ fn draw_inline_image(mut v: ui.View<Msg>, ix: u64, alt: str, digest: viz.blobs.D
         border_w: 1.0
         border: .Some(t.border)
         corners: .Rounded
-        radius: 10.0
-        pad: ui.Insets.xy(12.0, 9.0)
+        radius: RADIUS_CARD
+        pad: ui.Insets.xy(ROOMY, GAP)
     })
     let label = if images.find_pending(digest) is .Some((w, h)) {
         if caption.is_empty() { "Image · ${w}×${h}" } else { "$caption · ${w}×${h}" }
     } else if images.broken.contains(digest) {
         if caption.is_empty() { "Image unavailable" } else { "Image unavailable: $caption" }
+    } else if !images.wanted.contains(digest) {
+        // Only the latest are kept.
+        if caption.is_empty() { "Older image" } else { "Older image: $caption" }
     } else {
         if caption.is_empty() { "Loading image…" } else { "Loading image: $caption" }
     }
     let ink = if images.broken.contains(digest) { t.text_faint } else { t.text_muted }
     let txt_st = v.style(ui.Style { font: font_meta(), color: .Some(ink) })
-    v.row_ix(ix, ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: card }) { mut v =>
+    v.row_ix(ix, ui.Box { w: .Hug, h: .Hug, gap: GAP, align: .Center, style: card }) { mut v =>
         lucide_icon(mut v, "tag", .Image, .Link, t)
         v.text("lbl", label, txt_st)
     }
 }
 
 /// Renders compact thumbnails for user-attached images inside a prompt bubble, constrained to never overflow 560pt.
-fn draw_user_image_thumbs(mut v: ui.View<Msg>, anchors: [viz.protocol.Anchor], images: ImageStore, t: Theme, width: f32) {
+fn draw_user_image_thumbs(mut v: ui.View<Msg>, anchors: [viz.prompt.Anchor], images: ImageStore, t: Theme, width: f32) {
     let thumbs: Vec<(viz.blobs.Digest, str, CachedImage)> = []
     for a in anchors {
         if a.target is .Blob { digest, mime, .. } && viz.blobs.is_picture(mime) {
@@ -269,7 +266,7 @@ fn draw_user_image_thumbs(mut v: ui.View<Msg>, anchors: [viz.protocol.Anchor], i
     if thumbs.is_empty() { return }
     let count = thumbs.len()
     let per_w = std.num.min(MAX_THUMB_W, std.num.max(1.0f32, (width - 10.0 * (count - 1).to_f32()) / count.to_f32() - 2.0))
-    v.row("thumbs", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+    v.row("thumbs", ui.Box { w: .Hug, h: .Hug, gap: GAP, align: .Center }) { mut v =>
         for ti in 0..count {
             let (digest, label, img) = thumbs[ti]
             let size = fit_image_size(img.w, img.h, per_w, MAX_THUMB_H)
@@ -279,10 +276,10 @@ fn draw_user_image_thumbs(mut v: ui.View<Msg>, anchors: [viz.protocol.Anchor], i
                 border: .Some(t.border)
                 hover_border: .Some(t.border_focus)
                 corners: .Rounded
-                radius: 8.0
+                radius: RADIUS_CONTROL
                 clip_children: true
             })
-            let img_st = v.style(ui.Style { corners: .Rounded, radius: 7.0 })
+            let img_st = v.style(ui.Style { corners: .Rounded, radius: RADIUS_CONTROL })
             v.col("th-$ti", ui.Box { w: .Hug, h: .Hug, style: frame }) { mut v =>
                 v.on_click(.OpenLightbox(.Some((digest.clone(), label.clone()))))
                 v.describe_click_label("Open $label")
@@ -296,36 +293,30 @@ fn draw_user_image_thumbs(mut v: ui.View<Msg>, anchors: [viz.protocol.Anchor], i
 fn draw_lightbox(mut v: ui.View<Msg>, s: App, digest: viz.blobs.Digest, caption: str) {
     let t = s.theme
     let .Some(img) = s.images.find_ready(digest) else { return }
-    let max_w = std.num.max(240.0f32, s.viewport.w - 140.0)
-    let max_h = std.num.max(200.0f32, s.viewport.h - 170.0)
-    let size = fit_image_size(img.w, img.h, max_w, max_h)
+    // A small one is enlarged, but not until it is only squares.
+    let max_w = std.num.min(std.num.max(240.0f32, s.viewport.w - 140.0), img.w.to_f32() * 4.0)
+    let max_h = std.num.min(std.num.max(200.0f32, s.viewport.h - 170.0), img.h.to_f32() * 4.0)
+    let size = fit_image_size(img.w, img.h, max_w, max_h, true)
     let backdrop = v.style(ui.Style {
         overlay: true
         blocks_input: true
-        ..appearing(SPRING_MODAL, 8.0)
+        ..appearing(SPRING_MODAL, GAP)
     })
     let card = v.style(ui.Style {
-        bg: .Some(t.surface_raised)
-        border_w: 1.0
-        border: .Some(t.border)
-        corners: .Rounded
-        radius: 12.0
-        pad: ui.Insets.all(14.0)
-        shadow_blur: 32.0
-        shadow_dy: 10.0
-        shadow_alpha: if t.dark { 0.52 } else { 0.22 }
+        pad: ui.Insets.all(WIDE)
         clip_children: true
+        ..raised(t, .Dialog)
     })
-    let img_st = v.style(ui.Style { corners: .Rounded, radius: 8.0 })
-    scrim(mut v, "lightbox_scrim", if t.dark { 0.72 } else { 0.44 }, .OpenLightbox(.None))
+    let img_st = v.style(ui.Style { corners: .Rounded, radius: RADIUS_CONTROL })
+    scrim(mut v, "lightbox_scrim", t.dim(true), .OpenLightbox(.None))
     v.col("lightbox_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
         v.key(.Escape, ui.Mods {}, .OpenLightbox(.None))
         v.on_click(.OpenLightbox(.None))
         v.describe_click_label("Close image")
-        v.col("lightbox_card", ui.Box { w: .Hug, h: .Hug, gap: 10.0, style: card }) { mut v =>
+        v.col("lightbox_card", ui.Box { w: .Hug, h: .Hug, gap: ROOMY, style: card }) { mut v =>
             v.key(.Escape, ui.Mods {}, .OpenLightbox(.None))
             v.image_styled("img", size, img.id, img_st)
-            v.row("bar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.row("bar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: ROOMY }) { mut v =>
                 let title = if caption.is_empty() { "${img.w}×${img.h}" } else { "$caption · ${img.w}×${img.h}" }
                 let st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
                 v.text("cap", title, st)

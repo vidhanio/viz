@@ -8,7 +8,7 @@ enum Shade { Dark, Light }
 @derive(Eq, Show, std.Json)
 struct Frame { scene: str, surface: viz.scene.Surface, theme: Shade, step: u64, shot: Option<str>, file: str }
 
-struct RunReport { steps: u64 = 0, beats: u64 = 0, frames: Vec<Frame> = [] }
+struct RunReport { steps: u64 = 0, beats: u64 = 0, frames: Vec<Frame> = [], films: Vec<Film> = [] }
 
 const BUDGET: u64 = 2048
 /// How many places the pointer passes on its way to a control.
@@ -20,27 +20,22 @@ fn pulse() -> viz.daemon.Pulse needs { viz.daemon.Simulation } fails { viz.scene
     viz.daemon.Simulation.beat() catch { e => fail viz.scene.Error { message: "simulation: $e" } }
 }
 
+/// Lets everyone go on until the next frame, and draws that. Returns whether anything still goes on.
+priv fn beat(now: i64, dt_ns: u64) -> bool needs { viz.scene.Seat, viz.daemon.Simulation } fails { viz.scene.Error } {
+    let errands = viz.scene.Seat.drain_errands()
+    let p = pulse()?
+    if !p.updates.is_empty() { viz.scene.Seat.hear([viz.client.News.Changed(update.clone()) for update in p.updates]) }
+    viz.scene.Seat.frame(now, dt_ns) || errands || !p.updates.is_empty() || p.activity is .Active
+}
+
 priv fn settle(now: i64) -> u64 needs { viz.scene.Seat, viz.daemon.Simulation } fails { viz.scene.Error } {
-    let last = "none"
-    for i in 0..BUDGET {
-        let errands = viz.scene.Seat.drain_errands()
-        let p = pulse()?
-        if !p.updates.is_empty() {
-            last = "${p.updates[p.updates.len() - 1]}"
-            viz.scene.Seat.hear([viz.client.News.Changed(update.clone()) for update in p.updates])
-        }
-        let frame = viz.scene.Seat.frame(now, 16_666_667)
-        if !errands && !frame && p.updates.is_empty() && !(p.activity is .Active) { return i + 1 }
-        if i + 1 == BUDGET {
-            fail viz.scene.Error { message: "after $BUDGET beats: errands=$errands activity=${p.activity} frame=$frame last update=$last" }
-        }
-    }
-    fail viz.scene.Error { message: "empty settling budget" }
+    for i in 0..BUDGET { if !beat(now, FRAME_NS)? { return i + 1 } }
+    fail viz.scene.Error { message: "it never came to rest in $BUDGET frames" }
 }
 
 priv fn enabled(step: viz.scene.Step) -> bool needs { viz.scene.Seat } {
     match step {
-        .Click { only, .. } | .Key { only, .. } | .Type { only, .. } | .Paste { only, .. } | .PasteImage { only, .. }
+        .Click { only, .. } | .Hover { only, .. } | .Press { only, .. } | .Move { only, .. } | .Release { only, .. } | .Film { only, .. } | .Key { only, .. } | .Type { only, .. } | .Paste { only, .. } | .PasteImage { only, .. }
         | .Wheel { only, .. } | .Resize { only, .. } | .See { only, .. } | .Hide { only, .. } => only.is_none() || only == .Some(viz.scene.Seat.surface())
         _ => true
     }
@@ -69,31 +64,14 @@ priv fn pause(now: i64, ms: u64) needs { viz.scene.Seat, std.sys.Clock } {
     }
 }
 
-/// Moves the pointer to what `step` is about, over everything on the way, within `pace_ms`.
-priv fn glide(step: viz.scene.Step, mut pointer: (f32, f32), now: i64, pace_ms: u64)
-    needs { viz.scene.Seat, std.sys.Clock } fails { viz.scene.Error }
-{
-    let spot = match step {
-        .Click { name, scope, nth, .. } => target(name, scope, nth)?
-        .Wheel { at: .Some(name), .. } => target(name, .None, .None)?
-        _ => return
-    }
-    let (from, to) = (pointer, middle(spot))
-    for i in 1..=GLIDE {
-        let part = i.to_f32() / GLIDE.to_f32()
-        // It sets off and arrives slowly.
-        let eased = part * part * (3.0 - 2.0 * part)
-        viz.scene.Seat.feed(.Move { x: from.0 + (to.0 - from.0) * eased, y: from.1 + (to.1 - from.1) * eased })?
-        let _ = viz.scene.Seat.frame(now, 16_666_667)
-        pause(now, pace_ms * i / GLIDE - pace_ms * (i - 1) / GLIDE)
-    }
-    pointer = to
-}
-
 /// What a picture after `step` is called, if there is anything new to see then.
 priv fn deed(step: viz.scene.Step) -> Option<str> {
     match step {
         .Click { .. } => .Some("click")
+        .Hover { .. } => .Some("hover")
+        .Press { .. } => .Some("press")
+        .Move { .. } => .Some("move")
+        .Release { .. } => .Some("release")
         .Key { .. } => .Some("key")
         .Type { .. } => .Some("type")
         .Paste { .. } => .Some("paste")
@@ -104,7 +82,7 @@ priv fn deed(step: viz.scene.Step) -> Option<str> {
         .Wait { .. } => .Some("wait")
         .Resume { .. } => .Some("resume")
         .Online { .. } => .Some("online")
-        .See { .. } | .Hide { .. } | .ExpectError { .. } | .Shot { .. } => .None
+        .See { .. } | .Hide { .. } | .ExpectError { .. } | .Shot { .. } | .Film { .. } => .None
     }
 }
 
@@ -115,16 +93,44 @@ priv fn picture(dir: str, name: str) -> str needs { viz.scene.Seat, std.sys.Fs }
     file
 }
 
-priv fn perform(scene: viz.scene.Scene, step: viz.scene.Step, shot_dir: Option<str>, mut now: i64)
-    needs { viz.scene.Seat, viz.daemon.Simulation, std.sys.Fs } fails { viz.scene.Error }
+/// Someone at a client: what their clock says, where their pointer is, and how long it travels to what they are after.
+@derive(std.Copy)
+struct Hand { now: i64, x: f32 = 0.0, y: f32 = 0.0, pace_ms: u64 = 0 }
+
+/// The pointer goes to `x` and `y`, over everything on the way. The hand that moves it sets off and arrives slowly.
+priv fn Hand.glide(mut h: Hand, x: f32, y: f32) needs { viz.scene.Seat, std.sys.Clock } fails { viz.scene.Error } {
+    let from = h
+    for i in 1..=GLIDE {
+        let part = i.to_f32() / GLIDE.to_f32()
+        let eased = part * part * (3.0 - 2.0 * part)
+        h.x = from.x + (x - from.x) * eased
+        h.y = from.y + (y - from.y) * eased
+        viz.scene.Seat.feed(.Move { x: h.x, y: h.y })?
+        let _ = viz.scene.Seat.frame(h.now, FRAME_NS)
+        pause(h.now, h.pace_ms * i / GLIDE - h.pace_ms * (i - 1) / GLIDE)
+    }
+}
+
+/// Goes to a control that can be clicked.
+priv fn Hand.reach(mut h: Hand, name: str, scope: Option<str>, nth: Option<u64>) needs { viz.scene.Seat, std.sys.Clock } fails { viz.scene.Error } {
+    let spot = target(name, scope, nth)?
+    if !spot.clickable { fail viz.scene.Error { message: "'$name' is not clickable" } }
+    let (x, y) = middle(spot)
+    h.glide(x, y)?
+}
+
+priv fn perform(scene: viz.scene.Scene, step: viz.scene.Step, shot_dir: Option<str>, mut hand: Hand)
+    needs { viz.scene.Seat, viz.daemon.Simulation, std.sys.Fs, std.sys.Clock } fails { viz.scene.Error }
 {
     match step {
-        .Click { name, scope, nth, .. } => {
-            let spot = target(name, scope, nth)?
-            if !spot.clickable { fail viz.scene.Error { message: "'$name' is not clickable" } }
-            let (x, y) = middle(spot)
-            viz.scene.Seat.feed(.Click { x, y })?
+        .Click { name, scope, nth, times, .. } => {
+            hand.reach(name, scope, nth)?
+            for _ in 0..times { for input in [viz.scene.Input.Press, .Release] { viz.scene.Seat.feed(input)? } }
         }
+        .Hover { name, scope, nth, .. } => hand.reach(name, scope, nth)?
+        .Press { name, scope, nth, .. } => { hand.reach(name, scope, nth)?; viz.scene.Seat.feed(.Press)? }
+        .Move { dx, dy, .. } => hand.glide(hand.x + dx, hand.y + dy)?
+        .Release { .. } => viz.scene.Seat.feed(.Release)?
         .Key { key, mods, .. } => viz.scene.Seat.feed(.Key { key: key.clone(), mods: mods.clone() })?
         .Type { text, .. } => viz.scene.Seat.feed(.Text { text: text.clone() })?
         .Paste { text, .. } => viz.scene.Seat.feed(.Paste { text: text.clone() })?
@@ -133,15 +139,18 @@ priv fn perform(scene: viz.scene.Scene, step: viz.scene.Step, shot_dir: Option<s
             viz.scene.Seat.feed(.PasteImage { blob })?
         }
         .Wheel { dy, at, .. } => {
-            let (x, y) = if at is .Some(name) { middle(target(name, .None, .None)?) } else { (0.0f32, 0.0f32) }
-            viz.scene.Seat.feed(.Wheel { x, y, dy })?
+            if at is .Some(name) {
+                let (x, y) = middle(target(name, .None, .None)?)
+                hand.glide(x, y)?
+            }
+            viz.scene.Seat.feed(.Wheel { x: hand.x, y: hand.y, dy })?
         }
         .Resize { w, h, .. } => viz.scene.Seat.resize(w, h)
         .Theme { dark, mono } => viz.scene.Seat.set_theme(dark, mono)
         .Wait { ms } => {
-            if ms > std.u64.MAX / 1_000_000 || now > std.i64.MAX - ms.to_i64() { fail viz.scene.Error { message: "wait exceeds clock range" } }
+            if ms > std.u64.MAX / 1_000_000 || hand.now > std.i64.MAX - ms.to_i64() { fail viz.scene.Error { message: "wait exceeds clock range" } }
             viz.daemon.Simulation.advance_time(ms * 1_000_000)
-            now += ms.to_i64()
+            hand.now += ms.to_i64()
         }
         .Resume { thread } => viz.daemon.Simulation.resume_agent(thread.map({ move id => viz.types.ThreadId.new(id) }))
         .Online { machine, online } => viz.daemon.Simulation.set_online(machine_name(machine)?, online)
@@ -153,6 +162,8 @@ priv fn perform(scene: viz.scene.Scene, step: viz.scene.Step, shot_dir: Option<s
             if name.is_empty() || name.contains("/") { fail viz.scene.Error { message: "invalid shot name '$name'" } }
             let _ = picture(dir, name)?
         }
+        // It is about the step after it.
+        .Film { .. } => {}
     }
 }
 
@@ -161,21 +172,22 @@ priv fn perform(scene: viz.scene.Scene, step: viz.scene.Step, shot_dir: Option<s
 fn run_scene(scene: viz.scene.Scene, shot_dir: Option<str>, shade: Shade = .Dark, pace_ms: Option<u64> = .None) -> RunReport
     needs { viz.scene.Seat, viz.daemon.Simulation, viz.client.Daemon, std.sys.Fs, std.sys.Clock } fails { viz.scene.Error }
 {
-    let now = scene.file.now_ms
+    let hand = Hand { now: scene.file.now_ms, pace_ms: pace_ms ?? 0 }
+    let filming: Option<(str, u64)> = .None
     let surface = viz.scene.Seat.surface()
-    let report = RunReport { beats: settle(now)? }
+    let report = RunReport { beats: settle(hand.now)? }
     verify(.None)?
     let theme = shade
-    let pointer = (0.0f32, 0.0f32)
     let numbered = 0u64
     let steps = scene.file.steps
     for i in 0..steps.len() {
         let step = steps[i]
         if !enabled(step) { continue }
         try {
-            if pace_ms is .Some(pace) { glide(step, mut pointer, now, pace)? }
-            perform(scene, step, shot_dir, mut now)?
-            report.beats += settle(now)?
+            perform(scene, step, shot_dir, mut hand)?
+            if filming.take() is .Some((name, ms)) && shot_dir is .Some(dir) { report.films.push(film(scene.name, dir, name, ms, hand.now)?) }
+            if step is .Film { name, ms, .. } { filming = .Some((name.clone(), ms)) }
+            report.beats += settle(hand.now)?
             let expected: Option<str> = if step is .ExpectError { text } { .Some(text.clone()) } else { .None }
             verify(expected)?
             if step is .Theme { dark, .. } { theme = if dark { .Dark } else { .Light } }
@@ -188,7 +200,7 @@ fn run_scene(scene: viz.scene.Scene, shot_dir: Option<str>, shade: Shade = .Dark
                     let file = picture(dir, "${if numbered < 10 { "00" } else if numbered < 100 { "0" } else { "" }}$numbered-$what")?
                     report.frames.push(Frame { scene: scene.name.clone(), surface, theme, step: i + 1, shot: .None, file })
                 }
-                pause(now, pace)
+                pause(hand.now, pace)
             }
         } catch {
             viz.scene.Error { message } => fail viz.scene.Error { message: "${scene.name} step ${i + 1} $step: $message\n${viz.scene.Seat.text()}" }

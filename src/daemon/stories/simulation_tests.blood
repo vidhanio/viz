@@ -26,8 +26,8 @@ test "a lasting subscription covers requests, pauses, edits and answers without 
             ] })
             Simulation.set_scenarios(routes)?
             let at = std.sys.Clock.now()
-            let id = sh("new t")?
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let id = sh("thread new t")?
+            let thread = tid(id)?
             assert Simulation.beat()?.updates.any({ u => u is .Thread { thread: row } && row.id == thread })
             assert sh("send $id edit")? == ""
             let first = collect_until(.Paused)?
@@ -47,24 +47,24 @@ test "a lasting subscription covers requests, pauses, edits and answers without 
             let last = collect_until(.Idle)?
             assert last.any({ u => u is .In { event: .Turn { .. }, .. } })
             assert statuses(id)? == "completed"
-            assert sh("diff $id")?.contains("+exact")
+            assert sh("git diff $id")?.contains("+exact")
             assert sh("show $id")?.contains("Finished")
             assert std.sys.Clock.now() == at
         }
     }
 }
 
-test "a follow-up waits for a paused agent, and doesn't keep the world busy" (seed: u64) {
+test "a queued message waits for a paused agent, and doesn't keep the world busy" (seed: u64) {
     provide { Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
             let routes = Map.new<str, acp.Scenario>()
             routes.insert("edit", acp.Scenario { steps: [.Chunk { text: "Starting" }, .Pause, .Chunk { text: "Finished" }, .Finish] })
             Simulation.set_scenarios(routes)?
-            let id = sh("new t")?
+            let id = sh("thread new t")?
             assert sh("send $id edit")? == ""
             let _ = collect_until(.Paused)?
-            assert sh("send $id 'and then this'")? == ""
+            assert sh("send --queue $id 'and then this'")? == ""
             let _ = collect_until(.Paused)?
             assert statuses(id)? == "running"
             Simulation.resume_agent(.None)
@@ -79,8 +79,8 @@ test "only explicit time fires a reminder, even while host files are in scope" (
     provide { Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
-            let id = sh("new t")?
-            assert sh("remind --thread $id 5m stretch")? == ""
+            let id = sh("thread new t")?
+            assert sh("timer add --thread $id 5m stretch")? == ""
             let at = std.sys.Clock.now()
             provide { std.sys.Host } {
                 let place = std.r#test.TempDir.with_prefix("viz-stage")?
@@ -103,7 +103,7 @@ test "a silent neighbour rejoins the subscription once" (seed: u64) {
         let there = settings()?
         let machine = viz.types.MachineName.new("studio")
         provide { Links.InMemory(machine, there, seed) } {
-            provide { sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.forge.Forge.Memory, viz.blobs.Blobs.Memory } {
+            provide { std.sys.Random.Live, sql.sqlite.Memory, std.sys.MemFs, viz.git.Git.Memory, viz.blobs.Blobs.Memory } {
                 let here = settings_from("machines = [\"studio\"]\n$CONFIG")?
                 provide { InMemory(here, seed) } {
                     let at = std.sys.Clock.now()

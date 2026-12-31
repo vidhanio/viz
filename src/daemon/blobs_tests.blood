@@ -1,0 +1,22 @@
+namespace viz.daemon
+
+test "an attachment goes a month after it last arrived, once nobody mentions it" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.with_prefix("viz-blobs")?
+        defer place.close()?
+        provide { viz.blobs.Blobs.Disk(place.path()) } {
+            let digests: Vec<viz.blobs.Digest> = []
+            for text in ["wanted", "again", "unused", "new"] {
+                let digest = keep(viz.blobs.Blob { bytes: std.bytes.of_str(text), mime: "" })?.digest.clone()
+                if text != "new" { let _ = shell_out("touch -d '40 days ago' \"$1\"", [viz.blobs.Blobs.path(digest)]) }
+                digests.push(digest)
+            }
+            let _ = keep(viz.blobs.Blob { bytes: std.bytes.of_str("again"), mime: "" })?
+            assert old_blobs()?.len() == 2
+            let mentioned: Set<viz.blobs.Digest> = Set.new()
+            let _ = mentioned.insert(digests[0].clone())
+            assert let_go(old_blobs()?, mentioned)? == 1
+            for i in 0..4 { assert kept(digests[i])? is .Some(_) == (i != 2) }
+        }
+    }
+}

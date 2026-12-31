@@ -1,241 +1,193 @@
-/// Which threads a client lists beside the conversation, and which it leaves to the pane of the thread they work for.
+/// What a client lists beside the conversation: bots, then projects with their threads. Every client draws the same rows.
 namespace viz.session.client
 
-/// Parts of the list, in the order they are shown.
+/// What a row is.
 @derive(Copy, Eq, Show)
-pub enum Section { NeedsYou, Working, Recent }
-
-priv const SECTIONS: [Section; 3] = [.NeedsYou, .Working, .Recent]
-
-pub fn Section.label(s: Section) -> str {
-    match s { .NeedsYou => "Needs you", .Working => "Working", .Recent => "Recent" }
+pub enum RowKind {
+    Bot
+    /// The heading of a project, which opens its lead. `folded` if its threads aren't listed.
+    Project { pub index: u64, pub folded: bool }
+    Thread
+    /// Threads of the project above that aren't listed. Choosing it lists them.
+    More { pub count: u64 }
+    /// Ends a project that lists all its threads. Choosing it leaves the latest.
+    Less
+    /// The heading of threads that belong to no project.
+    Loose
+    /// A machine that can't be reached, so what happens there isn't known.
+    Offline { pub machine: viz.types.MachineName }
 }
 
-/// One listed thread. `depth` counts the threads above it in the same section that it works for.
+@derive(Copy, Eq, Show)
 pub struct Row {
-    pub index: u64
-    pub depth: u64 = 0
-    pub sign: viz.session.ThreadSign
-    /// Where it works, unless its title tells enough.
-    pub place: Option<str> = .None
-}
-
-pub struct Group { pub section: Section, pub rows: Vec<Row> }
-
-pub struct Sidebar {
-    /// Sections that have a thread.
-    pub groups: Vec<Group> = []
-    /// How many threads it leaves out.
-    pub hidden: u64 = 0
-}
-
-/// The threads to list in a client opened in `dir`. One that was started by another is listed only while it works or asks.
-/// Looking for something finds every thread, and keeps the order.
-pub fn sidebar(model: viz.session.Model, dir: str, query: str = "") -> Sidebar {
-    let nodes = viz.session.outline(model.threads)
-    let wanted = std.text.trim(query)
-    let fits = Set.new<u64>()
-    if !wanted.is_empty() {
-        let titles = [thread.title.clone() for thread in model.threads]
-        let hints = [model.about(thread) for thread in model.threads]
-        for i in fuzzy_order(titles, hints, wanted) { fits.insert(i) }
-    }
-    let signs = [viz.session.thread_sign(model, thread) for thread in model.threads]
-    let sections: Vec<Option<Section>> = []
-    for i in 0..model.threads.len() {
-        let section: Section = match signs[i] { .Waiting => .NeedsYou, .Running => .Working, .Offline | .Failed | .Idle => .Recent }
-        let listed = if wanted.is_empty() { section != .Recent || model.threads[i].parent is .None } else { fits.contains(i) }
-        sections.push(if listed { .Some(section) } else { .None })
-    }
-    let out = Sidebar {}
-    let shown = 0u64
-    for section in SECTIONS {
-        let rows: Vec<Row> = []
-        // Row threads above the current one, with their depth in the whole tree.
-        let above: Vec<u64> = []
-        for node in nodes {
-            while above.len() > 0 && above[above.len() - 1] >= node.depth { above.truncate(above.len() - 1) }
-            if sections[node.index] != .Some(section) { continue }
-            let thread = model.threads[node.index]
-            let place = if is_elsewhere(thread, dir) { Option.Some(model.about(thread)) } else { Option.None<str> }
-            rows.push(Row { index: node.index, depth: above.len(), sign: signs[node.index], place })
-            above.push(node.depth)
-        }
-        shown += rows.len()
-        if !rows.is_empty() { out.groups.push(Group { section, rows }) }
-    }
-    if wanted.is_empty() { out.hidden = std.u64.saturating_sub(model.threads.len(), shown) }
-    out
-}
-
-/// Whether a thread works on another project or machine, in a worktree, or on a pull request.
-priv fn is_elsewhere(t: viz.protocol.Thread, dir: str) -> bool {
-    let here = dir == t.repo || dir.starts_with("${t.repo}/")
-    let linked = t.cwd != t.repo && !t.cwd.starts_with("${t.repo}/")
-    !here || linked || t.machine is .Some || t.pr is .Some
-}
-
-/// Somebody who works for the open thread.
-pub struct Subagent {
-    pub title: str
-    pub sign: viz.session.ThreadSign
-    /// `sign` in words.
-    pub state: str
-    /// The thread it is. A session that a harness runs by itself has none, and lives in its parent's transcript.
+    pub kind: RowKind
+    /// The thread it opens. For `More` and `Less`, the lead of the project.
     pub thread: Option<viz.types.ThreadId> = .None
-    /// The harness's own session id for a subagent that isn't a thread.
-    pub work_id: Option<str> = .None
-}
-
-/// Who works for the open thread, whatever they are doing: its threads, first those that ask, and then the sessions of its latest turn.
-pub fn subagents(model: viz.session.Model) -> Vec<Subagent> {
-    let .Some(parent) = model.active else { return [] }
-    let asking: Vec<Subagent> = []
-    let rest: Vec<Subagent> = []
-    for node in viz.session.outline(model.threads) {
-        let thread = model.threads[node.index]
-        if thread.parent != .Some(parent) { continue }
-        let sign = viz.session.thread_sign(model, thread)
-        let one = Subagent {
-            title: thread.title.clone(), sign, state: state_of(sign, thread.status),
-            thread: .Some(thread.id),
-        }
-        if sign is .Waiting { asking.push(one) } else { rest.push(one) }
-    }
-    asking.append_move(move rest)
-    let seen_subagents: Vec<str> = []
-    if !model.turns.is_empty() {
-        let latest = model.turns[model.turns.len() - 1]
-        for entry in latest.entries {
-            let .Subagent { id, title, status, .. } = entry else { continue }
-            seen_subagents.push(id.as_str())
-            let (sign, state): (viz.session.ThreadSign, str) = match status {
-                .Completed => (.Idle, "Done")
-                .Failed => (.Failed, "Failed")
-                .Cancelled => (.Idle, "Stopped")
-                .Paused => (.Idle, "Paused")
-                // Nothing more comes of a turn that is over, unless the harness still lists it as running.
-                .Pending | .InProgress | .Other(_) => if latest.turn.ending is .None || subagent_running(model, id) { (.Running, "Working") } else { (.Idle, "Stopped") }
-            }
-            asking.push(Subagent { title: title.clone() ?? "Subagent", sign, state, work_id: .Some(id.as_str().clone()) })
-        }
-    }
-    if !(model.current() is .Some(i) && model.lost_sight(model.threads[i])) && model.background is .Some(all) {
-        for one in all {
-            if !(one.kind is .Subagent) || seen_subagents.contains(one.id) { continue }
-            asking.push(Subagent { title: one.title.clone(), sign: .Running, state: "Working", work_id: .Some(one.id.clone()) })
-        }
-    }
-    asking
-}
-
-priv fn state_of(sign: viz.session.ThreadSign, status: Option<viz.protocol.Status>) -> str {
-    match sign {
-        .Offline => "Offline"
-        .Waiting => "Needs you"
-        .Running => "Working"
-        .Failed => if status == .Some(.Interrupted) { "Interrupted" } else { "Failed" }
-        .Idle => match status { .None => "New", .Some(.Cancelled) => "Stopped", .Some(_) => "Done" }
-    }
-}
-
-/// The agents that still matter, in one line: `1 needs you · 2 working`. `None` when all of them are done.
-pub fn subagents_label(agents: [Subagent]) -> Option<str> {
-    let parts: Vec<str> = []
-    let waiting = 0u64
-    let running = 0u64
-    let failed = 0u64
-    for one in agents {
-        match one.sign { .Waiting => waiting += 1, .Running => running += 1, .Failed => failed += 1, .Offline | .Idle => {} }
-    }
-    if waiting > 0 { parts.push("$waiting ${if waiting == 1 { "needs" } else { "need" }} you") }
-    if running > 0 { parts.push("$running working") }
-    if parts.is_empty() { return .None }
-    if failed > 0 { parts.push("$failed failed") }
-    .Some(std.text.join(parts, " · "))
-}
-
-/// What both Session panes show. A plan without checkboxes stays until its author drops it.
-pub struct SessionFacts {
-    pub title: str = "New thread"
+    /// Where that is in `Model.threads`.
+    pub index: Option<u64> = .None
+    /// How deep it is under a bot, or under the heading of its project.
+    pub depth: u64 = 0
     pub sign: viz.session.ThreadSign = .Idle
-    pub state: str = "Ready"
-    pub harness: Option<viz.types.HarnessName> = .None
-    /// The machine `dir` is on, if not this one.
-    pub machine: Option<viz.types.MachineName> = .None
-    pub dir: str
-    pub branch: Option<viz.types.BranchName> = .None
-    pub pr: Option<viz.forge.PullRequest> = .None
-    pub tokens: Option<str> = .None
-    pub percent: u64 = 0
-    pub cost: Option<str> = .None
-    pub plans: Vec<viz.transcript.Plan> = []
-    pub agents: Vec<Subagent> = []
-    pub background: Vec<BackgroundRow> = []
-    pub scheduled: Vec<ScheduledRow> = []
-    pub more: Vec<(str, str)> = []
 }
 
-pub struct SessionView {
-    /// What a new thread will run with, and where.
-    pub harness: Option<viz.types.HarnessName> = .None
-    pub machine: Option<viz.types.MachineName> = .None
-    pub chat: bool = false
-    pub more: bool = false
-    pub offline: bool = false
+/// How much of a project is listed.
+@derive(Copy, Eq, Show)
+priv enum Extent { Heading, Latest, All }
+
+@derive(Copy, Eq)
+priv struct Fold { lead: viz.types.ThreadId, extent: Extent }
+
+/// What the owner folded and opened, by the lead of the project. A project that isn't in it folds by itself once it is quiet.
+@derive(Eq)
+pub struct Folds { priv chosen: Vec<Fold> = [] }
+
+pub fn Folds.new() -> Folds { Folds {} }
+
+priv fn Folds.of(f: Folds, lead: viz.types.ThreadId) -> Option<Extent> { f.chosen.find({ one => one.lead == lead }).map({ move one => one.extent }) }
+
+priv fn Folds.set(mut f: Folds, lead: viz.types.ThreadId, extent: Extent) {
+    f.chosen.retain { one => one.lead != lead }
+    f.chosen.push(Fold { lead, extent })
+}
+
+/// What the owner chose on a row, other than to open its thread: a heading folds or opens, and the last row lists more or less.
+pub fn Folds.choose(mut f: Folds, row: Row) {
+    let .Some(lead) = row.thread else { return }
+    match row.kind {
+        .Project { folded, .. } => f.set(lead, if folded { .Latest } else { .Heading })
+        .More { .. } => f.set(lead, .All)
+        .Less => f.set(lead, .Latest)
+        _ => {}
+    }
+}
+
+/// How the owner wants the list.
+pub struct SidebarView {
+    /// Lists what fits this, and nothing else.
+    pub query: str = ""
+    pub folds: Folds = Folds {}
     pub now: viz.types.Moment = viz.types.Moment { ms: 0 }
 }
 
-/// The branch in a directory, as far as some thread that works there tells.
-priv fn known_branch(model: viz.session.Model, dir: str, machine: Option<viz.types.MachineName>) -> Option<viz.types.BranchName> {
-    for thread in model.threads { if thread.cwd == dir && thread.machine == machine && thread.branch is .Some(branch) { return .Some(branch.clone()) } }
-    .None
+/// How many threads a project lists that nothing happens in.
+priv const RECENT_THREADS: u64 = 5
+
+/// How long after its last use a project folds to its heading.
+priv const QUIET_MS: i64 = 3 * 24 * 60 * 60 * 1000
+
+/// Whether anyone has to know of a thread that another one started: while it is busy, and for a moment after.
+priv fn matters(model: viz.session.Model, i: u64, now: viz.types.Moment) -> bool {
+    let thread = model.threads[i]
+    match viz.session.thread_sign(model, thread) {
+        .Waiting | .Running => true
+        .Offline => false
+        .Failed | .Idle => model.active == .Some(thread.id) || thread.status is .Some && now.ms - thread.updated_at.ms < RECENT_MS
+    }
 }
 
-/// `dir` is where a new thread will work, which matters only while none is open.
-pub fn session_facts(model: viz.session.Model, dir: str, view: SessionView = SessionView {}) -> SessionFacts {
-    let .Some(i) = model.current() else {
-        return SessionFacts {
-            sign: if view.offline { .Offline } else { .Idle }, state: if view.offline { "Offline" } else { "Ready" },
-            harness: view.harness.clone(), machine: view.machine.clone(), dir: dir.clone(), branch: known_branch(model, dir, view.machine),
+/// The rows, from top to bottom. Machines that are offline end it.
+pub fn sidebar(model: viz.session.Model, view: SidebarView = SidebarView {}) -> Vec<Row> {
+    let wanted = std.text.trim(view.query)
+    let fits = Set.new<u64>()
+    if !wanted.is_empty() {
+        for i in fuzzy_order([t.title.clone() for t in model.threads], [model.about(t) for t in model.threads], wanted) { fits.insert(i) }
+    }
+    // Latest used first, each thread after the one that started it.
+    let nodes = viz.session.outline(model.threads)
+    let out: Vec<Row> = []
+    let seen = Set.new<u64>()
+    for at in 0..nodes.len() {
+        let node = nodes[at]
+        if !(model.threads[node.index].kind is .Bot { .. }) { continue }
+        let below = list_below(model, nodes, at, view.now, wanted, fits)
+        if wanted.is_empty() || fits.contains(node.index) || !below.is_empty() {
+            out.push(row_of(model, node.index, .Bot, 0))
+            for (i, depth) in below { seen.insert(i); out.push(row_of(model, i, .Thread, depth)) }
         }
+        seen.insert(node.index)
     }
-    let thread = model.threads[i]
-    let sign = if view.offline { viz.session.ThreadSign.Offline } else { viz.session.thread_sign(model, thread) }
-    let state = if model.is_stopping() && sign is .Running { "Stopping" } else { state_of(sign, thread.status) }
-    let facts = SessionFacts {
-        title: thread.title.clone(), sign, state, harness: .Some(thread.harness.clone()), machine: thread.machine.clone(),
-        dir: thread.cwd.clone(), branch: thread.branch.clone(), pr: thread.pr.clone(),
-    }
-    let summary = model.summary()
-    if summary.usage is .Some(u) && context_percent(u) is .Some(percent) {
-        facts.percent = std.num.min(100u64, percent)
-        facts.tokens = .Some("${viz.session.count(u.used)} / ${viz.session.count(u.size)}")
-    }
-    if thread.costs.own is .Some(cost) { facts.cost = .Some(viz.session.cost_text(cost)) }
-    if !view.chat {
-        for one in summary.plans {
-            if one.plan is .Items(steps) && steps.all({ step => step.status is .Completed | .Cancelled }) { continue }
-            facts.plans.push(one.plan.clone())
+    let order = [i for i in 0..model.projects.len()]
+    let used = [last_used_at(model, i) for i in 0..model.projects.len()]
+    order.sort_by { a, b => if used[a] == used[b] { a.cmp(b) } else { used[b].cmp(used[a]) } }
+    for p in order {
+        let project = model.projects[p]
+        let chosen = view.folds.of(project.lead)
+        // Opening a thread or asking for an answer shows a thread in a project that folded by itself, not in one that the owner folded.
+        let shut = chosen == .Some(.Heading) && wanted.is_empty()
+        let folded = shut || chosen is .None && view.now.ms - used[p] > QUIET_MS && wanted.is_empty()
+        let rows: Vec<Row> = []
+        let hidden = 0u64
+        let idle = 0u64
+        let sign: viz.session.ThreadSign = .Idle
+        for at in 0..nodes.len() {
+            let node = nodes[at]
+            let thread = model.threads[node.index]
+            if seen.contains(node.index) || thread.project != .Some(project.id) || thread.id.machine != project.machine { continue }
+            seen.insert(node.index)
+            sign = sign.or(viz.session.thread_sign(model, thread))
+            let below = list_below(model, nodes, at, view.now, wanted, fits)
+            if thread.kind is .Lead {
+                for (i, depth) in below { seen.insert(i); rows.push(row_of(model, i, .Thread, depth)) }
+                continue
+            }
+            let started = thread.parent is .Some
+            let busy = matters(model, node.index, view.now)
+            let shown = if !wanted.is_empty() { fits.contains(node.index) || !below.is_empty() }
+                else if busy || model.active == .Some(thread.id) { true }
+                // One that another thread started is that one's to tell of.
+                else if started { false }
+                else if folded || idle >= RECENT_THREADS && chosen != .Some(.All) { hidden += 1; false }
+                else { idle += 1; true }
+            if shown { rows.push(row_of(model, node.index, .Thread, 1)) }
+            for (i, depth) in below { seen.insert(i); rows.push(row_of(model, i, .Thread, depth + 1)) }
         }
+        let lead = model.index(project.lead)
+        if !wanted.is_empty() && rows.is_empty() && !(lead is .Some(i) && fits.contains(i)) { continue }
+        out.push(Row {
+            kind: .Project { index: p, folded: shut || folded && hidden > 0 }, thread: .Some(project.lead), index: lead,
+            // The heading speaks for the threads that it hides.
+            sign: if shut { sign } else if lead is .Some(i) { viz.session.thread_sign(model, model.threads[i]) } else { .Idle },
+        })
+        if shut { continue }
+        out.append_move(move rows)
+        if folded || !wanted.is_empty() { continue }
+        if hidden > 0 { out.push(Row { kind: .More { count: hidden }, thread: .Some(project.lead), depth: 1 }) }
+        else if idle > RECENT_THREADS { out.push(Row { kind: .Less, thread: .Some(project.lead), depth: 1 }) }
     }
-    facts.agents = subagents(model)
-    if view.chat { facts.agents.retain { one => one.thread is .Some } }
-    for one in mut facts.agents {
-        if view.offline || one.thread is .None && sign is .Offline { one.sign = .Offline; one.state = "Offline" }
-        else if one.thread is .None && one.sign is .Running && !(one.work_id is .Some(id) && model.background is .Some(all) && all.any({ work => work.kind is .Subagent && work.id == id })) {
-            if sign is .Waiting { one.sign = .Waiting; one.state = "Waiting" }
-            else if !(sign is .Running) { one.sign = .Idle; one.state = "Stopped" }
-        }
+    let loose: Vec<Row> = []
+    for node in nodes {
+        if seen.contains(node.index) { continue }
+        let started = model.threads[node.index].parent is .Some
+        if if !wanted.is_empty() { fits.contains(node.index) } else { !started || matters(model, node.index, view.now) } { loose.push(row_of(model, node.index, .Thread, 1)) }
     }
-    facts.background = if view.chat { [] } else { background_rows(model, view.now) }
-    facts.scheduled = scheduled_rows(model, view.now)
-    if view.more {
-        facts.more.push(("Thread", "#${thread.id}"))
-        facts.more.push(("Turns", "${model.turn_count()}"))
-        if !view.chat { facts.more.push(("Tools", "${model.tool_count()}")) }
-        if !thread.costs.tree.is_empty() { facts.more.push(("Tree cost", viz.session.tree_cost(thread.costs))) }
-        if summary.cached is .Some(percent) { facts.more.push(("Cached", "$percent%")) }
+    if !loose.is_empty() { out.push(Row { kind: .Loose }); out.append_move(move loose) }
+    if wanted.is_empty() { for machine in model.silent { out.push(Row { kind: .Offline { machine }, sign: .Offline }) } }
+    out
+}
+
+priv fn row_of(model: viz.session.Model, i: u64, kind: RowKind, depth: u64) -> Row {
+    Row { kind, thread: .Some(model.threads[i].id), index: .Some(i), depth, sign: viz.session.thread_sign(model, model.threads[i]) }
+}
+
+/// Threads that `nodes[at]` started and that matter now, or fit what is looked for, with how deep they are under it.
+priv fn list_below(model: viz.session.Model, nodes: [viz.session.Node], at: u64, now: viz.types.Moment, wanted: str, fits: Set<u64>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    // Listed threads above the one that is looked at, by their depth in the whole tree.
+    let above: Vec<u64> = []
+    for node in nodes[at + 1..] {
+        if node.depth <= nodes[at].depth { break }
+        while !above.is_empty() && above[above.len() - 1] >= node.depth { above.truncate(above.len() - 1) }
+        if !(if wanted.is_empty() { matters(model, node.index, now) } else { fits.contains(node.index) }) { continue }
+        above.push(node.depth)
+        out.push((node.index, above.len()))
     }
-    facts
+    out
+}
+
+/// When something last happened in a project.
+priv fn last_used_at(model: viz.session.Model, p: u64) -> i64 {
+    let project = model.projects[p]
+    let last = 0i64
+    for t in model.threads { if t.project == .Some(project.id) && t.id.machine == project.machine { last = std.num.max(last, t.updated_at.ms) } }
+    last
 }

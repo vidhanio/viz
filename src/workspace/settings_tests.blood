@@ -18,13 +18,13 @@ priv fn carry_config() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fa
 
 test "changing a thread's settings keeps its seat's own settings, refuses unsupported picks, and carries effort only where offered" {
     let env = std.sys.EnvMap.from([])?
-    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed } {
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Random.Live, sql.sqlite.Memory, std.sys.Clock.Fixed } {
         viz.store.migrate()?
         let config = carry_config()?
-        let w = Workspace.new(config, time.TimeZone.utc(), [])
+        let w = Workspace.new(config, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
         let alpha = viz.types.HarnessName.new("alpha")
         let beta = viz.types.HarnessName.new("beta")
-        let id = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/repo", cwd: "/repo", harness: alpha.clone() }, viz.types.Moment { ms: 0 })?
+        let id = viz.store.create_thread(viz.store.NewThread { title: "t", cwd: "/repo", harness: alpha.clone() }, viz.types.Moment { ms: 0 })?
         let full: Vec<viz.settings.Setting> = [
             carry_setting("model", "large", ["small", "large"]),
             carry_setting("effort", "low", ["low", "high"]),

@@ -1,0 +1,32 @@
+namespace viz.command
+
+/// Measure the text that reaches the terminal, including wide characters. Keep each row on one line.
+fn table(move header: Vec<str>, move rows: Vec<Vec<str>>) -> Vec<str> {
+    let widths = [name.str_width() for name in header]
+    for row in mut rows {
+        for i in 0..row.len() {
+            let cell = terminal.sanitize(row[i]).replace("\n", " ").replace("\t", " ")
+            row[i] = if cell.is_empty() { "-" } else { cell }
+            widths[i] = std.num.max(widths[i], row[i].str_width())
+        }
+    }
+    let out = [aligned(header, widths)]
+    for row in rows { out.push(aligned(row, widths)) }
+    out
+}
+
+priv fn aligned(row: [str], widths: [u64]) -> str {
+    let line = ""
+    for i in 0..row.len() {
+        line.push(row[i])
+        if i + 1 < row.len() { line.push(" ".repeat(widths[i] - row[i].str_width() + 2)) }
+    }
+    line
+}
+
+/// One fact a line, with the values under each other.
+fn facts(rows: [(str, str)]) -> Vec<str> {
+    let width = 0u64
+    for row in rows { width = std.num.max(width, row.0.str_width()) }
+    [aligned([name.clone(), terminal.sanitize(value)], [width, 0]) for (name, value) in rows]
+}

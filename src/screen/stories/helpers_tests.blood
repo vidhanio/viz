@@ -9,13 +9,27 @@ fn say(mut s: Screen, text: str) needs { Tty, viz.client.Daemon } {
 
 fn write(mut s: Screen, text: str) needs { Tty, viz.client.Daemon } { for i in 0..text.len { act(mut s, text.byte(i).to_u32()) } }
 
-/// Presses a key on a terminal that shows `s`, as the host takes it. The frame is of a copy, as drawing notes where things
+/// Presses a key on a terminal that shows `s`, as the host takes it, and shows what the daemon answers. The frame is of a copy, as drawing notes where things
 /// are, and a story may go on in a terminal of another size.
 fn act(mut s: Screen, code: u32, mods: u8 = 0) needs { Tty, viz.client.Daemon } {
     let app = tui.TestApp.new<Msg>(140, 40)
     let seen = s.clone()
     let _ = app.draw() { v => draw(mut seen, mut v) }
     let _ = step_event(mut app.rt, mut s, .Key { code, mods, kind: terminal.KEY_PRESS }, app.now_ns)
+    run_out(mut s)
+}
+
+/// The next key arrives before the daemon gets a chance to answer.
+fn early(mut s: Screen, code: u32, mods: u8 = 0) needs { Tty, viz.client.Daemon } {
+    let app = tui.TestApp.new<Msg>(140, 40)
+    let _ = app.draw() { v => draw(mut s, mut v) }
+    let _ = step_event(mut app.rt, mut s, .Key { code, mods, kind: terminal.KEY_PRESS }, app.now_ns)
+}
+
+/// Does what came of a message or a call, and shows what the daemon answers.
+fn play(mut s: Screen, next: Effect) needs { Tty, viz.client.Daemon } {
+    let _ = dispatch(mut s, next)
+    run_out(mut s)
 }
 
 /// Clicks the first place on such a terminal that says `words`.
@@ -28,6 +42,7 @@ fn click_at(mut s: Screen, words: str) needs { Tty, viz.client.Daemon, std.test.
     for kind in [terminal.MOUSE_PRESS, terminal.MOUSE_RELEASE] {
         let _ = step_event(mut app.rt, mut s, .Mouse { kind, button: 0, col: col.to_u32(), row: row.to_u32(), mods: 0 }, app.now_ns)
     }
+    run_out(mut s)
 }
 
 /// Lets simulated time go by.
@@ -36,7 +51,7 @@ fn pass_minutes(minutes: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.
 /// Sends what takes its time, as the host does beside the screen, and shows what came of it.
 fn run_out(mut s: Screen) needs { Tty, viz.client.Daemon } {
     while !s.errands.is_empty() {
-        for errand in std.mem.take(mut s.errands) {
+        for errand in s.take_errands() {
             let action = s.receive(run_errand(errand))
             let _ = dispatch(mut s, action)
             let _ = catch_up(mut s)
@@ -56,13 +71,13 @@ fn watch(mut s: Screen) needs { Tty, viz.client.Daemon } {
     run_out(mut s)
 }
 
-/// A repository at `/repo`, and a config with one harness.
-fn one_repo() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
-    one_repo_of(false)?
+/// A project at `/repo`, and a config with one harness.
+fn one_project() -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+    one_project_of(false)?
 }
 
-/// The same repository, with a harness of either ACP version.
-fn one_repo_of(v1: bool) -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
+/// The same project, with a harness of either ACP version.
+fn one_project_of(v1: bool) -> viz.config.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, viz.config.Error } {
     std.sys.Fs.make_dir_all("/repo/.git")?
     let command = if v1 { r#"["mock", "--v1"]"# } else { r#"["mock"]"# }
     std.sys.write_text("/config.toml", "detect_harnesses = false\ndefault_harness = \"mock\"\n[harnesses.mock]\nname = \"Mock Code\"\ncommand = $command\n")?
@@ -90,14 +105,14 @@ fn frame(mut s: Screen, width: u16 = 140, height: u16 = 40) -> str {
     app.text()
 }
 
-fn lead(mut s: Screen, code: u32) needs { Tty, viz.client.Daemon } {
-    act(mut s, 'x', terminal.MOD_CTRL)
-    act(mut s, code)
+fn choose_command(mut s: Screen, query: str) needs { Tty, viz.client.Daemon } {
+    act(mut s, 'p', terminal.MOD_CTRL)
+    say(mut s, query)
 }
 
 test "keys and clicks reach the screen the way the terminal's own do" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
@@ -105,7 +120,9 @@ test "keys and clicks reach the screen the way the terminal's own do" {
             watch(mut s)
             assert s.model.active is .Some
             // What is clickable on the frame gets the click, and keys it has no use for go to the prompt.
-            click_at(mut s, "+ New")
+            click_at(mut s, "+ New thread")
+            assert s.model.active is .None
+            click_at(mut s, "+ Bot")
             assert s.bots.form is .Some
 
             // Ctrl+C clears the prompt before it quits.

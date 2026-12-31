@@ -11,7 +11,7 @@ priv fn run_out_pictures(mut s: Screen) needs { Tty, viz.client.Daemon } {
 
 test "screen offers files after an @, and keeps the one picked whole" (seed: u64) {
     provide { viz.daemon.Memory, Tty.Memory(" and more", []), std.sys.SystemStdio } {
-        let config = one_repo_of(seed % 2 == 0)?
+        let config = one_project_of(seed % 2 == 0)?
         std.sys.Fs.make_dir_all("/repo/src/screen")?
         for path in ["README.md", "src/main.blood", "src/screen/editor.blood"] { std.sys.write_text("/repo/$path", "")? }
         provide { viz.daemon.InMemory(config, seed) } {
@@ -42,33 +42,31 @@ test "screen offers files after an @, and keeps the one picked whole" (seed: u64
             assert s.editor.text() == "look at all of " && s.editor.pills.is_empty()
             act(mut s, 'z', terminal.MOD_CTRL)
 
-            // It is still one after a visit to another tab and to an editor, and when the prompt is taken back.
-            act(mut s, 'x', terminal.MOD_CTRL)
-            act(mut s, 'e')
+            // It is still one after a visit to another thread and to an editor.
+            choose_command(mut s, "editor")
             write_outside(mut s)
             assert s.editor.text() == "look at all of @src/screen/editor.blood and more" && s.editor.pills.len() == 1
             act(mut s, terminal.KEY_ENTER)
             watch(mut s)
             assert_shows(mut s, ["look at all of @src/screen/editor.blood and more", "[link src/screen/editor.blood file:///repo/src/screen/editor.blood]"])
-            act(mut s, 'x', terminal.MOD_CTRL)
-            act(mut s, 'u')
-            watch(mut s)
-            assert s.model.turns.is_empty() && s.editor.pills.len() == 1
+            act(mut s, terminal.KEY_UP)
+            assert s.editor.pills.len() == 1
             act(mut s, 'n', terminal.MOD_CTRL)
             assert s.editor.is_empty()
             act(mut s, terminal.KEY_TAB)
             assert s.editor.pills.len() == 1
 
-            // The next thread's files are those of the repository it was given.
+            // The next thread's files are those of the project it was given.
             std.sys.Fs.make_dir_all("/second/.git")?
             std.sys.write_text("/second/only-there", "")?
-            assert viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "/second", title: "second" } })? is .Created { .. }
+            assert viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { at: .Directory { path: "/second" }, title: "second" } })? is .Created { .. }
+            watch(mut s)
             act(mut s, 'n', terminal.MOD_CTRL)
             write(mut s, "@")
             assert_shows(mut s, ["README.md"])
             assert_hides(mut s, ["only-there"])
             s.editor.clear()
-            say(mut s, "/repo")
+            say(mut s, "/project list")
             say(mut s, "/second")
             write(mut s, "@")
             assert_shows(mut s, ["only-there"])
@@ -92,7 +90,7 @@ test "screen offers files after an @, and keeps the one picked whole" (seed: u64
 test "screen pastes a picture into the prompt, and shows it in the conversation" (seed: u64) {
     let red = viz.daemon.picture(32, [200, 30, 30, 255])?
     provide { viz.daemon.Memory, Tty.Memory("", red), std.sys.SystemStdio } {
-        let config = one_repo_of(seed % 2 == 0)?
+        let config = one_project_of(seed % 2 == 0)?
         provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
@@ -168,7 +166,7 @@ test "screen pastes a picture into the prompt, and shows it in the conversation"
 test "screen asks a terminal that can for its clipboard, and the desktop when that says no" {
     let blue = viz.daemon.picture(16, [30, 30, 200, 255])?
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
@@ -223,7 +221,7 @@ priv fn hears(mut s: Screen, answer: str) needs { Tty, viz.client.Daemon, std.te
 
 test "screen pastes only what it asked for, and not too much, and keeps pictures as pills without graphics" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
@@ -251,7 +249,7 @@ test "screen pastes only what it asked for, and not too much, and keeps pictures
 test "screen renders assistant markdown images inline with Kitty graphics and falls back to captions without it" {
     let shot = viz.daemon.picture(32, [40, 140, 220, 255])?
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         std.sys.Fs.write("/repo/preview.png", shot)?
         provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?

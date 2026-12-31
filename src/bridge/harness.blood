@@ -23,6 +23,7 @@
 /// | `session/options`, `close`,     | options are opt-in in v1; close is opt-in in v1, always there in v2        |
 /// | `delete`                        |                                                                            |
 /// | a tool or terminal that may be  | nothing; only a whole turn can be cancelled                                |
+/// | a prompt during a turn steers   | `_session/steering`, from harnesses that say they have it, or nothing     |
 /// | cancelled by itself says so     |                                                                            |
 /// | subagent updates                | v1 says that the client takes them; v2 always does                         |
 ///
@@ -82,6 +83,8 @@ pub struct Capabilities {
     pub states: bool = false
     /// Asks it what options it has without opening a session, by `session/options`.
     pub options: bool = false
+    /// Takes a message for a turn that is running. Always in v2.
+    pub steers: bool = false
     /// Closes a session cleanly. Always in v2, and only when it says so in v1.
     pub close: bool = false
     /// Deletes a session by `session/delete`.
@@ -100,6 +103,8 @@ pub enum Said {
     News(viz.transcript.News)
     /// This tool is done and may have written files. Once, as long as it isn't started again.
     Wrote(acp.ToolCallId)
+    /// Whether the message `key` became part of the running turn. If not, the harness forgot it.
+    Steered { key: viz.types.QueuedId, taken: bool }
     /// What it does changed. `Idle` ends the turn: the rest from something older isn't told while a prompt waits.
     State(State)
 }
@@ -149,6 +154,13 @@ pub fn Harness.prompt_blocks(mut h: Harness, blocks: Vec<acp.ContentBlock>, open
     said?
 }
 
+/// Adds a message to the turn that is running. `Steered` says whether that worked, and the turn doesn't end before that. Nothing is sent
+/// if nothing runs, or if the harness can't do this.
+pub fn Harness.steer(mut h: Harness, key: viz.types.QueuedId, blocks: Vec<acp.ContentBlock>) -> bool {
+    if !h.capabilities().steers { return false }
+    h.on({ mut c => c.steer(key, blocks.clone()) }, { mut c => c.steer(key, blocks) })
+}
+
 /// Sends `session/close` when the session is open and the harness offers to close one. Returns whether it was sent.
 pub fn Harness.close(mut h: Harness) -> bool { h.on({ mut c => c.close() }, { mut c => c.close() }) }
 
@@ -188,7 +200,7 @@ pub fn Harness.work(h: Harness) -> Option<Vec<Work>> { match h.conn { .V2(c) => 
 
 /// Asks it to stop the turn, and returns what that means already. It still ends with `State.Idle`.
 pub fn Harness.cancel(mut h: Harness) -> Vec<Said> fails { acp.Error } {
-    let said: Result<Vec<Said>, acp.Error> = h.on({ mut c => try { c.cancel()?; [] } }, { mut c => try c.cancel() })
+    let said: Result<Vec<Said>, acp.Error> = h.on({ mut c => try c.cancel() }, { mut c => try c.cancel() })
     said?
 }
 
@@ -230,6 +242,15 @@ pub fn Harness.pending_title(h: Harness) -> Option<str> { match h.conn { .V2(c) 
 pub fn Harness.receive(mut h: Harness, line: [u8]) -> Vec<Said> fails { acp.Error } {
     let said: Result<Vec<Said>, acp.Error> = h.on({ mut c => try c.receive(line) }, { mut c => try c.receive(line) })
     said?
+}
+
+/// A message for the running turn that the harness has yet to answer.
+struct Steer { request: jsonrpc.Id, key: viz.types.QueuedId }
+
+/// Takes out the one that `request` sent.
+fn take_steer(mut all: Vec<Steer>, request: jsonrpc.Id) -> Option<viz.types.QueuedId> {
+    let at = all.find_index({ one => one.request == request })?
+    all.try_remove(at).map({ move one => one.key })
 }
 
 /// Moves on to `next`, which is only worth telling if it is another state.

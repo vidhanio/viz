@@ -11,7 +11,7 @@
         }
       }
     ],
-    "harnesses": [{ "id": "codex", "name": "Codex", "brand": "codex" }],
+    "harnesses": [{ "id": "codex", "name": "Codex", "icon": "openai" }],
     "machines": [{ "name": "studio", "repos": [{ "path": "/projects/prism", "files": { "README.md": "# Prism\n" } }] }],
     "threads": [{ "dir": "/projects/prism", "machine": "studio", "title": "Refresh snapshots", "prompts": ["check snapshots"] }],
     "scenarios": {
@@ -59,8 +59,7 @@
   "steps": [
     { "do": "see", "text": "Refresh snapshots" },
     { "do": "key", "key": "n", "mods": ["ctrl"], "only": "desktop" },
-    { "do": "key", "key": "x", "mods": ["ctrl"], "only": "tui" },
-    { "do": "key", "key": "n", "only": "tui" },
+    { "do": "key", "key": "n", "mods": ["ctrl"], "only": "tui" },
     { "do": "online", "machine": "studio", "online": false },
     { "do": "type", "text": "Fix resize flicker and check keyboard navigation." },
     { "do": "key", "key": "Enter" },
@@ -84,8 +83,7 @@
     { "do": "see", "text": "Retained the last frame texture" },
     { "do": "shot", "name": "06-done" },
     { "do": "click", "name": "Toggle Git review", "only": "desktop" },
-    { "do": "key", "key": "x", "mods": ["ctrl"], "only": "tui" },
-    { "do": "key", "key": "g", "only": "tui" },
+    { "do": "key", "key": "g", "mods": ["ctrl"], "only": "tui" },
     { "do": "see", "text": "src/chart.blood" },
     { "do": "shot", "name": "07-diff" },
     { "do": "resize", "w": 760, "h": 720, "only": "desktop" },

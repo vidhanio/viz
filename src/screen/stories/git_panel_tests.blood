@@ -7,32 +7,30 @@ priv fn listed_in(s: Screen) -> Vec<str> {
 
 test "screen looks at changes from every side in the Git panel, and sends the lines it quotes" (seed: u64) {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         std.sys.write_text("/repo/old", "one\ntwo\n")?
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
         provide { viz.daemon.InMemory(config, seed) } {
             let s = begin("/repo")?
             watch(mut s)
-            lead(mut s, 'g')
+            act(mut s, 'g', terminal.MOD_CTRL)
             assert s.toast == .Some(.Bad("Open a thread first"))
             for prompt in ["hello", "run git switch fix-login", "run echo a > made", "run git commit Make it", "run echo one > old"] {
                 say(mut s, prompt)
                 watch(mut s)
             }
+            // The session shows the last branch the panel saw.
+            act(mut s, 'g', terminal.MOD_CTRL)
+            act(mut s, 'g', terminal.MOD_CTRL)
             assert_shows(mut s, ["Session", "Mock Code", "/repo", "⎇ fix-login"])
             // They are at the top of the pane, under the title, and nothing is left at its foot.
             let rows = std.text.lines(frame(mut s, 140, 40))
-            assert rows[2].contains("hello") && rows[3].contains("Mock Code") && rows[4].contains("/repo") && rows[5].contains("⎇ fix-login")
-            assert !rows[39].contains("/repo")
-            let at = s.model.current() ?? fail std.NotFound {}
-            s.model.threads[at].pr = .Some(viz.forge.PullRequest { number: 42, title: "Make it", url: "https://example.org/42", state: .Open, checks: .Passing })
-            let badged = std.text.lines(frame(mut s, 140, 40))
-            assert badged[5].contains("⎇ fix-login") && badged[5].contains("#42 ✓")
-            s.model.threads[at].pr = .None
+            assert rows[0].contains("hello") && rows[2].contains("Mock Code") && rows[3].contains("/repo") && rows[4].contains("⎇ fix-login")
+            assert !rows[rows.len() - 1].contains("/repo")
 
             // Others may work in this folder too, so it begins with what this thread saw change.
-            lead(mut s, 'g')
-            assert_shows(mut s, ["fix-login → main", "↑1", "Commit 1 file", "A made", "M old", "+ a", "Uncommitted"])
+            act(mut s, 'g', terminal.MOD_CTRL)
+            assert_shows(mut s, ["fix-login → main", "↑1", "1 uncommitted file · 1 commit ahead of main", "A made", "M old", "+ a", "Uncommitted"])
             assert_hides(mut s, ["Session"])
             assert listed_in(s) == ["A made", "M old"]
             act(mut s, terminal.KEY_TAB)
@@ -66,14 +64,6 @@ test "screen looks at changes from every side in the Git panel, and sends the li
             act(mut s, terminal.KEY_LEFT)
             assert s.panel.review.source == .Some(.Branch) && listed_in(s).len() == 3
 
-            // Its keys are listed only while it has them.
-            act(mut s, 'x', terminal.MOD_CTRL)
-            assert_shows(mut s, ["Quote the line", "Full width and back"])
-            act(mut s, terminal.KEY_ESCAPE)
-            assert s.panel.focused
-            act(mut s, terminal.KEY_ESCAPE)
-            act(mut s, 'x', terminal.MOD_CTRL)
-            assert_hides(mut s, ["Quote the line"])
             act(mut s, terminal.KEY_ESCAPE)
             assert !s.panel.focused
             say(mut s, "why?")
@@ -85,163 +75,28 @@ test "screen looks at changes from every side in the Git panel, and sends the li
             say(mut s, "run git commit Shorten it")
             watch(mut s)
             assert listed_in(s) == ["A made", "M old", "* Shorten it", "* Make it"]
-            assert_shows(mut s, ["↑2", "Merge 2 commits into main"])
+            assert_shows(mut s, ["↑2", "2 commits ahead of main"])
             say(mut s, "run git push")
             watch(mut s)
             say(mut s, "run rm made")
             watch(mut s)
             assert listed_in(s) == ["M old", "* Shorten it", "* Make it"]
-            act(mut s, 'x', terminal.MOD_CTRL)
-            act(mut s, 'u')
-            watch(mut s)
-            assert listed_in(s).len() == 4
 
             // Back to the session, and then closed.
             act(mut s, 'r', terminal.MOD_CTRL)
             assert_shows(mut s, ["Session"])
             assert_hides(mut s, ["fix-login → main"])
-            lead(mut s, 'g')
+            act(mut s, 'g', terminal.MOD_CTRL)
             assert s.side == .Git && s.panel.focused
-            lead(mut s, 'g')
+            act(mut s, 'g', terminal.MOD_CTRL)
             assert_hides(mut s, ["fix-login → main"])
-        }
-    }
-}
-
-test "screen commits what is ticked with a message its owner saw, pushes and pulls, and shows what a hook says" (seed: u64) {
-    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo_of(seed % 2 == 1)?
-        std.sys.write_text("/repo/old", "zero\n")?
-        let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
-        let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
-        std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
-        provide { viz.daemon.InMemory(config, seed) } {
-            let s = begin("/repo")?
-            watch(mut s)
-            for prompt in ["run echo a > made", "run echo one > old"] { say(mut s, prompt); watch(mut s) }
-            write(mut s, "half a thought")
-            lead(mut s, 'g')
-            watch(mut s)
-            assert_shows(mut s, ["✓ A made", "✓ M old", "Commit 2 files"])
-
-            // Every file is in the commit until it is unticked, and none is no commit.
-            act(mut s, ' ')
-            assert_shows(mut s, ["  A made", "✓ M old", "Commit 1 file"])
-            act(mut s, terminal.KEY_DOWN)
-            act(mut s, ' ')
-            assert_shows(mut s, ["Tick a file to commit it"])
-            act(mut s, 'c')
-            assert s.toast == .Some(.Bad("Tick a file with space first")) && s.popup is .None
-            act(mut s, ' ')
-
-            // Leaving the message keeps it, and what was in the box before.
-            act(mut s, 'c')
-            assert_shows(mut s, ["What does the commit do?", "Enter commits 1 file"])
-            // Whatever the panel showed, now it is every file that could go along.
-            assert s.panel.review.source == .Some(.Uncommitted)
-            write(mut s, "Shorten")
-            // Opening the list of threads leaves it too.
-            let _ = dispatch(mut s, s.receive(.Everyone))
-            act(mut s, terminal.KEY_ESCAPE)
-            assert s.popup is .None && s.editor.text() == "half a thought" && s.panel.focused
-            act(mut s, 'g')
-            assert s.editor.text() == "Shorten"
-
-            // The harness writes one over it, which can be taken back. Nothing is committed before Enter, and the thread hears nothing.
-            let turns = s.model.turns.len()
-            act(mut s, 'd', terminal.MOD_CTRL)
-            assert_shows(mut s, ["Writing a message…"])
-            watch(mut s)
-            assert s.editor.text() == "Change old" && s.doing is .None
-            assert_shows(mut s, ["Change old", "✓ M old"])
-            act(mut s, 'z', terminal.MOD_CTRL)
-            assert s.editor.text() == "Shorten"
-            // It doesn't take the place of what the owner wrote while they waited.
-            act(mut s, 'd', terminal.MOD_CTRL)
-            write(mut s, " it")
-            watch(mut s)
-            assert s.editor.text() == "Shorten it" && s.toast is .Some(.Bad(kept)) && kept.starts_with("Your own message was kept")
-            act(mut s, terminal.KEY_ESCAPE)
-            act(mut s, 'd')
-            watch(mut s)
-            write(mut s, " a bit")
-            assert s.editor.text() == "Change old a bit"
-
-            // A hook says why not, in full, until something else is looked at. The message waits.
-            std.sys.Fs.make_dir_all("/repo/.git/hooks")?
-            std.sys.write_text("/repo/.git/hooks/pre-commit", "old:1: too short\nrun the formatter\n")?
-            act(mut s, terminal.KEY_ENTER)
-            assert s.editor.text() == "half a thought"
-            assert_shows(mut s, ["Committing…"])
-            act(mut s, 'p')
-            assert s.toast == .Some(.Bad("Wait. Committing…"))
-            watch(mut s)
-            assert_shows(mut s, ["That didn't work", "old:1: too short", "run the formatter", "Commit 1 file"])
-            act(mut s, terminal.KEY_ESCAPE)
-            assert_hides(mut s, ["run the formatter"])
-            assert s.panel.focused
-            std.sys.Fs.remove("/repo/.git/hooks/pre-commit")?
-
-            act(mut s, 'c')
-            assert s.editor.text() == "Change old a bit"
-            act(mut s, terminal.KEY_ENTER)
-            watch(mut s)
-            assert s.toast is .Some(.Good(said)) && said.ends_with(": Change old a bit") && s.messages.is_empty()
-            assert repo.checkout_now()?.commits[0].summary == "Change old a bit" && std.sys.Fs.exists("/repo/made")?
-            assert s.model.turns.len() == turns && turns == 2
-            assert_hides(mut s, ["commit message only"])
-            // The next one begins with everything that is left.
-            assert_shows(mut s, ["  A made", "Tick a file"])
-            act(mut s, terminal.KEY_UP)
-            act(mut s, ' ')
-            act(mut s, 'g')
-            say(mut s, "Make it")
-            watch(mut s)
-            assert_shows(mut s, ["Push the branch for the first time"])
-            act(mut s, 'g')
-            assert_shows(mut s, ["Pushing…"])
-            watch(mut s)
-            assert s.toast == .Some(.Good("Pushed"))
-            assert_shows(mut s, ["Nothing to commit, push or merge"])
-            act(mut s, 'p')
-            assert s.toast == .Some(.Bad("Nothing to push"))
-
-            // Opening the panel again asks the remote, once a minute, and `p` then pulls.
-            repo.push_elsewhere("theirs", "hi\n", viz.types.Moment { ms: 1 })?
-            pass_minutes(2)
-            lead(mut s, 'g')
-            lead(mut s, 'g')
-            watch(mut s)
-            assert_shows(mut s, ["↓1", "Pull 1 commit"])
-            act(mut s, 'p')
-            watch(mut s)
-            assert s.toast == .Some(.Good("Pulled")) && std.sys.Fs.read_text("/repo/theirs")? == "hi\n"
-
-            // What changed behind its back shows on the first key after a while, and until then nothing is done to it.
-            std.sys.write_text("/repo/old", "behind\n")?
-            act(mut s, 'c')
-            assert s.toast == .Some(.Bad("Nothing to commit"))
-            s.now = viz.types.Moment { ms: s.panel.review.looked_at.ms + 6000 }
-            act(mut s, terminal.KEY_DOWN)
-            let _ = catch_up(mut s)
-            assert_shows(mut s, ["Commit 1 file"])
-            act(mut s, 'c')
-            std.sys.write_text("/repo/old", "and again\n")?
-            say(mut s, "Not this")
-            watch(mut s)
-            assert_shows(mut s, ["the branch or its files changed since you looked"])
-            act(mut s, 'c')
-            assert s.editor.text() == "Not this"
-            act(mut s, terminal.KEY_ENTER)
-            watch(mut s)
-            assert repo.checkout_now()?.uncommitted.is_empty()
         }
     }
 }
 
 test "screen starts the first prompt in a new worktree with a copy of unfinished work" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         std.sys.write_text("/repo/old", "one\n")?
         let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
         let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
@@ -254,16 +109,16 @@ test "screen starts the first prompt in a new worktree with a copy of unfinished
             assert_shows(mut s, ["Here", "New worktree"])
             say(mut s, "Here")
             write(mut s, "Fix login retry")
-            lead(mut s, 'v')
+            choose_command(mut s, "worktree")
             say(mut s, "New worktree")
-            assert_shows(mut s, ["Current checkout", "main"])
+            assert_shows(mut s, ["Current commit", "main"])
             say(mut s, "main")
             assert_shows(mut s, ["Start clean", "Copy uncommitted work"])
             say(mut s, "copy")
             assert_shows(mut s, ["Fix login retry", "Mock Code · new worktree from main · copy uncommitted work"])
             act(mut s, terminal.KEY_ENTER)
             watch(mut s)
-            lead(mut s, 'g')
+            act(mut s, 'g', terminal.MOD_CTRL)
             assert_shows(mut s, ["echo: Fix login retry", "fix-login-retry → main"])
             assert s.panel.review.source == .Some(.Branch) && listed_in(s) == ["A loose", "M old"]
             act(mut s, terminal.KEY_ESCAPE)
@@ -278,12 +133,12 @@ test "screen starts the first prompt in a new worktree with a copy of unfinished
 
 test "screen puts the Git panel beside the conversation, in its place, or across everything, and the mouse works in it" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
+        let config = one_project()?
         std.sys.write_text("/repo/old", "one\n")?
         let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
         provide { viz.daemon.InMemory(config, 1) } {
             // A thread in a worktree of its own begins with the whole branch.
-            let wish = viz.protocol.Wish { from: "/repo", title: "apart", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/apart")) }) }
+            let wish = viz.protocol.Wish { at: .Directory { path: "/repo" }, title: "apart", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/apart")) }) }
             let .Created { thread } = viz.client.Daemon.ask(.Create { wish })? else { fail std.NotFound {} }
             let s = begin("/repo")?
             watch(mut s)
@@ -292,7 +147,7 @@ test "screen puts the Git panel beside the conversation, in its place, or across
             say(mut s, "just talk")
             watch(mut s)
             assert s.model.active == .Some(thread)
-            lead(mut s, 'g')
+            act(mut s, 'g', terminal.MOD_CTRL)
             assert s.panel.review.source == .Some(.Branch)
             let wide = frame(mut s, 100, 30)
             assert wide.contains("echo: just talk") && wide.contains("fix/apart → main") && s.panel.area.width == 44
@@ -308,16 +163,15 @@ test "screen puts the Git panel beside the conversation, in its place, or across
             let pasted: [u8] = "clip"
             let _ = dispatch(mut s, s.key(.Paste { span: std.bytes.Span { off: 0, len: 4 } }, pasted))
             act(mut s, 'x', terminal.MOD_CTRL)
-            assert s.panel.focused && s.editor.text() == "draft" && Tty.paste() == .Some("clip") && s.armed == .Some(.Lead)
-            act(mut s, terminal.KEY_ESCAPE)
+            assert s.panel.focused && s.editor.text() == "draft" && Tty.paste() == .Some("clip")
             s.editor.clear()
             assert frame(mut s, 40, 14).contains("fix/apart → main")
             for height in 8..14 { let _ = frame(mut s, 30, height.to_u16()) }
-            act(mut s, 'f')
+            act(mut s, 'f', terminal.MOD_ALT)
             let full = frame(mut s, 140, 40)
-            assert !full.contains("echo: just talk") && !full.contains("Agents") && full.contains("+ hello there") && full.contains("Ask anything…")
-            act(mut s, 'f')
-            assert_shows(mut s, ["echo: just talk", "+ hello there", "Agents"])
+            assert !full.contains("echo: just talk") && !full.contains("+ New thread") && full.contains("+ hello there") && full.contains("Ask anything…")
+            act(mut s, 'f', terminal.MOD_ALT)
+            assert_shows(mut s, ["echo: just talk", "+ hello there", "+ New thread"])
 
             // Dragging over a line copies it, and Tab quotes what a drag marked.
             let (row, col) = (s.panel.pane.y.to_u32(), s.panel.pane.x.to_u32() + s.panel.timeline.lines[0].lead.to_u32())
@@ -332,165 +186,93 @@ test "screen puts the Git panel beside the conversation, in its place, or across
             let (x, y) = (s.prompt_pane.x.to_u32(), s.prompt_pane.y.to_u32())
             let _ = dispatch(mut s, s.key(.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: x, row: y, mods: 0 }, []))
             assert !s.panel.focused
-            let _ = dispatch(mut s, s.receive(.Look(.Uncommitted)))
+            play(mut s, s.receive(.Look(.Uncommitted)))
             assert s.panel.focused && listed_in(s) == ["A made"]
-            let _ = dispatch(mut s, s.receive(.List(0)))
+            play(mut s, s.receive(.List(0)))
             assert s.panel.review.cursor == 0
 
             // Another thread is looked at from its own side, and one outside Git says so.
             act(mut s, 'n', terminal.MOD_CTRL)
             assert !s.in_panel()
             std.sys.Fs.make_dir_all("/plain")?
-            let .Created { thread: other } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { from: "/plain", title: "plain" } })? else { fail std.NotFound {} }
+            let .Created { thread: other } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { at: .Directory { path: "/plain" }, title: "plain" } })? else { fail std.NotFound {} }
             watch(mut s)
-            let _ = dispatch(mut s, s.receive(.Pick(other)))
+            play(mut s, s.receive(.Pick(other)))
             assert_shows(mut s, ["that is not in a Git repository"])
             assert !s.panel.focused
         }
     }
 }
 
-test "screen lands via m, handles conflicts by prompting the agent, clears worktrees, and opens & displays pull requests" {
+test "screen removes a worktree with x, asks before files are lost, and offers it when its last thread is deleted" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
-        std.sys.write_text("/repo/.git/origin", "git@github.com:ava/viz.git")?
+        let config = one_project()?
         std.sys.write_text("/repo/shared", "base\n")?
-        let repo = viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}
-        let _ = repo.commit("Begin", viz.types.Moment { ms: 0 })?
+        let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
         provide { viz.daemon.InMemory(config, 1) } {
-            // 1. Linked worktree: draft & open PR via `r`, see PR + checks in top line and sidebar, then squash land via `m` and clear via `g`.
-            let wish1 = viz.protocol.Wish { from: "/repo", title: "Login fix", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/login")) }) }
-            let .Created { thread: t1 } = viz.client.Daemon.ask(.Create { wish: wish1 })? else { fail std.NotFound {} }
-            let .Shown { thread: t1_info, .. } = viz.client.Daemon.ask(.To { thread: t1, ask: .Show {} })? else { fail std.NotFound {} }
-            let wt1 = t1_info.cwd.clone()
             let s = begin("/repo")?
             watch(mut s)
-            say(mut s, "run echo fixed > login")
+            let apart = open_apart(mut s, "fix/login")?
+            say(mut s, "run echo half > made")
             watch(mut s)
-            say(mut s, "run git commit Fix login")
-            watch(mut s)
-            lead(mut s, 'g')
-            assert_shows(mut s, ["fix/login → main", "Merge 1 commit into main"])
+            act(mut s, 'g', terminal.MOD_CTRL)
+            assert_shows(mut s, ["fix/login → main", "alt+x Remove worktree"])
 
-            // Press `r` to draft a PR, edit title, submit via Enter.
-            act(mut s, 'r')
-            assert_shows(mut s, ["Drafting pull request…"])
+            // One file would be lost, so nothing happens until its owner says so.
+            early(mut s, 'x', terminal.MOD_ALT)
+            assert_shows(mut s, ["Removing worktree…"])
+            early(mut s, 'x', terminal.MOD_ALT)
+            assert s.toast == .Some(.Bad("Wait. Removing worktree…"))
             watch(mut s)
-            assert s.editor.text().contains("Update login")
-            assert_shows(mut s, ["Enter opens pull request"])
-            // Another draft doesn't take the place of what the owner writes meanwhile.
-            act(mut s, 'd', terminal.MOD_CTRL)
-            write(mut s, "!")
-            watch(mut s)
-            assert s.editor.text().ends_with("!") && s.toast is .Some(.Bad(kept)) && kept.starts_with("Your own draft was kept")
+            assert_shows(mut s, ["Keep the worktree", "Delete 1 file and the worktree", "made"])
             act(mut s, terminal.KEY_ENTER)
             watch(mut s)
-            assert s.toast == .Some(.Good("Opened pull request #1"))
-            assert_shows(mut s, ["#1 · open"])
-            // Update checks to passing, then failing -> both panel top line and sidebar reflect it.
-            let branch1 = viz.types.BranchName.new("fix/login")
-            viz.forge.set_checks("/repo", branch1, .Passing)?
-            pass_minutes(1)
-            s.panel.review.stale = true
-            let _ = catch_up(mut s)
+            assert s.popup is .None && std.sys.Fs.exists("$apart/made")?
+            choose_command(mut s, "remove-worktree")
             watch(mut s)
-            assert_shows(mut s, ["#1 · open · ✓", "#1 ✓"])
-            viz.forge.set_checks("/repo", branch1, .Failing)?
-            pass_minutes(1)
-            s.panel.review.stale = true
-            let _ = catch_up(mut s)
-            watch(mut s)
-            assert_shows(mut s, ["#1 · open · ×", "#1 ×"])
-
-            // Land via `m` (default squash), then clear via `g` ("Remove worktree and branch").
-            act(mut s, 'm')
-            watch(mut s)
-            assert s.toast is .Some(.Good(msg)) && msg.starts_with("Merged (")
-            assert std.sys.Fs.read_text("/repo/login")? == "fixed\n"
-            assert_shows(mut s, ["Remove worktree and branch"])
-            act(mut s, 'g')
-            watch(mut s)
-            assert s.toast == .Some(.Good("Removed worktree and branch"))
-            assert !std.sys.Fs.exists(wt1)?
-
-            // 2. Conflict via `m` lists conflicting files and pressing Enter asks the agent to merge main and resolve them.
-            let wish2 = viz.protocol.Wish { from: "/repo", title: "Conflict branch", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/conflict")) }) }
-            let .Created { thread: t2 } = viz.client.Daemon.ask(.Create { wish: wish2 })? else { fail std.NotFound {} }
-            watch(mut s)
-            let _ = dispatch(mut s, s.receive(.Pick(t2)))
-            watch(mut s)
-            say(mut s, "run echo ours > shared")
-            watch(mut s)
-            say(mut s, "run git commit Branch edit")
-            watch(mut s)
-            std.sys.write_text("/repo/shared", "theirs\n")?
-            let _ = repo.commit("Main edit", viz.types.Moment { ms: 2 })?
-            write(mut s, "unfinished question")
-            lead(mut s, 'g')
-            act(mut s, 'm')
-            watch(mut s)
-            // This tab was already showing the branch when main moved.
-            assert s.toast == .Some(.Bad("the branch or its files changed since you looked"))
-            act(mut s, 'm')
-            watch(mut s)
-            assert_shows(mut s, ["Merge conflicts with main", "shared", "Ask agent to resolve conflicts"])
-            assert std.sys.Fs.read_text("/repo/shared")? == "theirs\n"
+            act(mut s, terminal.KEY_DOWN)
             act(mut s, terminal.KEY_ENTER)
             watch(mut s)
-            assert s.editor.text() == "unfinished question"
-            assert_shows(mut s, ["echo: Merge main into this branch", "merge conflicts in: shared."])
-            for _ in 0.."unfinished question".len { act(mut s, terminal.KEY_BACKSPACE) }
+            assert s.toast == .Some(.Good("Removed the worktree and branch fix/login")) && !std.sys.Fs.exists(apart)?
 
-            // 3. `/delete` on the last thread in a linked worktree offers to remove the worktree, refusing when unmerged and succeeding when merged.
-            say(mut s, "/delete")
+            // The thread goes on in the project, where there is nothing to remove.
+            assert s.panel.review.checkout is .Some(checkout) && checkout.root == "/repo"
+            assert_hides(mut s, ["alt+x Remove worktree"])
+            act(mut s, terminal.KEY_ESCAPE)
+            say(mut s, "run echo there > here")
+            watch(mut s)
+            assert std.sys.Fs.exists("/repo/here")?
+
+            // Deleting the only thread in a worktree offers to take that along. Keeping its files keeps the thread too.
+            let last = open_apart(mut s, "fix/last")?
+            let thread = s.model.active ?? fail std.NotFound {}
+            say(mut s, "run echo half > made")
+            watch(mut s)
+            say(mut s, "/thread delete")
             assert_shows(mut s, ["Delete & remove worktree", "Delete thread only"])
             act(mut s, terminal.KEY_ENTER)
             watch(mut s)
-            // Unmerged -> refused safely, thread stays!
-            assert s.toast == .Some(.Bad("This branch still has commits that aren't in its base"))
-            assert s.model.index(t2) is .Some(_)
-
-            lead(mut s, 'g')
-            act(mut s, 'x', terminal.MOD_SHIFT)
-            watch(mut s)
-            assert_shows(mut s, ["Force remove worktree", "fix/conflict", "unmerged", "Ignored files", "Threads moving"])
+            assert_shows(mut s, ["Delete 1 file and the worktree"])
             act(mut s, terminal.KEY_ESCAPE)
-            assert s.panel.review.checkout is .Some(c) && std.sys.Fs.exists(c.root)?
-            act(mut s, 'X')
-            act(mut s, terminal.KEY_UP)
+            assert s.model.index(thread) is .Some(_) && std.sys.Fs.exists(last)?
+            say(mut s, "run rm made")
+            watch(mut s)
+            say(mut s, "/thread delete")
             act(mut s, terminal.KEY_ENTER)
             watch(mut s)
-            assert s.model.index(t2) is .Some(_) && s.toast == .Some(.Good("Removed worktree and branch"))
-
-            // Create a clean merged worktree and delete thread + worktree via `/delete`.
-            let wish3 = viz.protocol.Wish { from: "/repo", title: "Clean wt", worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.new("fix/clean")) }) }
-            let .Created { thread: t3 } = viz.client.Daemon.ask(.Create { wish: wish3.clone() })? else { fail std.NotFound {} }
-            let .Shown { thread: t3_info, .. } = viz.client.Daemon.ask(.To { thread: t3, ask: .Show {} })? else { fail std.NotFound {} }
-            let wt3 = t3_info.cwd.clone()
-            watch(mut s)
-            let _ = dispatch(mut s, s.receive(.Pick(t3)))
-            watch(mut s)
-            lead(mut s, 'g')
-            act(mut s, 'p')
-            act(mut s, terminal.KEY_ESCAPE)
-            say(mut s, "/delete")
-            act(mut s, terminal.KEY_ENTER)
-            assert s.toast is .Some(.Bad(why)) && why.starts_with("Wait.")
-            watch(mut s)
-            lead(mut s, 'g')
-            act(mut s, 'x')
-            watch(mut s)
-            assert !std.sys.Fs.exists(wt3)? && s.model.index(t3) is .Some(_)
-
-            let .Created { thread: last } = viz.client.Daemon.ask(.Create { wish: wish3 })? else { fail std.NotFound {} }
-            watch(mut s)
-            let _ = dispatch(mut s, s.receive(.Pick(last)))
-            watch(mut s)
-            say(mut s, "/delete")
-            assert_shows(mut s, ["Delete & remove worktree"])
-            act(mut s, terminal.KEY_ENTER)
-            watch(mut s)
-            assert !std.sys.Fs.exists(wt3)? && s.model.index(last) is .None
+            assert s.model.index(thread) is .None
+            assert !std.sys.Fs.exists(last)?
         }
     }
+}
+
+/// Opens a new thread in a worktree of its own on `branch`, and returns its folder.
+priv fn open_apart(mut s: Screen, branch: str) -> str needs { Tty, viz.client.Daemon } fails { viz.client.Error, viz.types.BadName, std.NotFound } {
+    let wish = viz.protocol.Wish { at: .Directory { path: "/repo" }, title: branch.clone(), worktree: .Some(viz.git.NewWorktree { branch: .Some(viz.types.BranchName.parse(branch)?) }) }
+    let .Created { thread } = viz.client.Daemon.ask(.Create { wish })? else { fail std.NotFound {} }
+    watch(mut s)
+    play(mut s, s.receive(.Pick(thread)))
+    watch(mut s)
+    let at = s.model.index(thread) ?? fail std.NotFound {}
+    s.model.threads[at].cwd.clone()
 }

@@ -25,10 +25,6 @@ let
     "vt"
     "xml"
   ];
-  rev = builtins.hashString "sha256" ("vendor:" + builtins.concatStringsSep "," names);
-in
-{
-  inherit names rev;
   stageCmd =
     blood-src: dst:
     let
@@ -42,4 +38,9 @@ in
       find "${dst}" -name package.blood -exec sed -i 's|"pkg/|"vendor/|g' {} +
       rm -f "${dst}/ui/app/guide_tests.blood"
     '';
+in
+{
+  inherit names stageCmd;
+  # Changes with anything the staging does, so that a tree staged another way is staged again.
+  rev = builtins.hashString "sha256" (stageCmd "src" "vendor");
 }

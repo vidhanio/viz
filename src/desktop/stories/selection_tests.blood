@@ -1,0 +1,58 @@
+namespace viz.desktop
+
+priv fn Stage.copied_text(mut s: Stage) -> str {
+    s.key(.Char { ch: 'c' }, ui.Mods { ctrl: true })
+    s.app.clipboard_write.take() ?? ""
+}
+
+test "two clicks pick a word and three pick the paragraph" {
+    let s = brief_reply()
+    let r = s.rect(reply_id(s))
+    provide { ui.WindowHost } {
+        s.press_at(r.x + 10.0, r.y + 8.0)
+        s.press_at(r.x + 10.0, r.y + 8.0)
+        assert s.app.words is .Some(w) && w.text == "First"
+        s.press_at(r.x + 10.0, r.y + 8.0)
+        assert s.app.words is .Some(w) && w.clicks == 3
+        assert s.copied_text() == "First paragraph."
+    }
+}
+
+test "Shift click extends the selection from its start" {
+    let s = brief_reply()
+    let r = s.rect(reply_id(s))
+    s.input(.Down { x: r.x, y: r.y + 8.0 })
+    s.input(.Move { x: r.x + 60.0, y: r.y + 8.0 })
+    s.input(.Up { x: r.x + 60.0, y: r.y + 8.0 })
+    provide { ui.WindowHost } { s.press_at(r.x + r.w - 1.0, r.y + r.h - 8.0, 2u32) }
+    assert s.copied_text() == "First paragraph.\n\nSecond paragraph."
+}
+
+priv fn select_reply(text: str) -> Stage {
+    let app = talking_app()
+    app.model.turns = [fixture_turn(1, "What changed?", [.Text { text: text.clone() }])]
+    let s = Stage.of(app)
+    let _ = s.settle()
+    let r = s.rect(reply_id(s))
+    let (x, y) = (r.x + r.w - 1.0, r.y + r.h - ROOMY)
+    s.input(.Down { x: r.x + 1.0, y: r.y + 5.0 })
+    s.input(.Move { x, y })
+    s.input(.Up { x, y })
+    s
+}
+
+test "copying a list and a code block keeps markers, indentation and blank lines" {
+    let s = select_reply("- first\n- second\n\n```ts\nconst a = 1\n\n  return a\n```")
+    assert s.copied_text() == "• first\n• second\n\nconst a = 1\n\n  return a"
+}
+
+test "selection follows the same letters when the window narrows" {
+    let text = "Start ${std.text.repeat("the important words ", 14)}finish"
+    let s = select_reply(text)
+    assert s.copied_text() == text
+    let before = s.rect(reply_id(s))
+    s.app.viewport.w = 820.0
+    s.input(.Resize { width: 820.0, height: 920.0 })
+    assert s.rect(reply_id(s)).h > before.h
+    assert s.copied_text() == text
+}

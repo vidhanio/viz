@@ -18,7 +18,7 @@ pub enum Point {
 }
 
 /// Where a branch goes, and the commit it left from.
-struct Joined { name: viz.types.BranchName, tip: viz.types.CommitId, fork: viz.types.CommitId, local: bool }
+struct Joined { name: viz.types.BranchName, tip: viz.types.CommitId, fork: viz.types.CommitId }
 
 /// The branches that one may go into: what `gh` and others remember for it, or else the main one, by the names it has.
 fn goals(told: Option<str>) -> Vec<str> { if told is .Some(name) { [name.clone()] } else { ["main", "master"] } }
@@ -53,50 +53,42 @@ fn Index.now(w: Index) -> Tree needs { std.sys.Env, std.sys.Fs, std.sys.Process 
 fn Index.checkout(w: Index) -> Checkout needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let branch = branch_of(w.top)?
     let head = commit_at(w.top, "HEAD")?
-    let tree = w.now()?
-    let last = w.files_of(head)?
-    let changed = w.diff(["--name-only", "-z", last.id.clone(), tree.id.clone(), "--"])?
     let dirs = std.text.lines(run_git(w.top, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])?.stdout)
+    let linked = dirs.len() == 2 && dirs[0] != dirs[1]
     let joined = w.joins()?
-    let into: Option<Destination> = if joined is .Some(j) {
-        .Some(Destination { name: j.name.clone(), tip: j.tip.clone(), holder: if j.local { worktree_of_branch(w.top, j.name)? } else { .None } })
-    } else { .None }
-    let base: Option<Base> = if joined is .Some(j) {
+    let base: Option<Base> = if joined is .Some(j) && head is .Some(tip) {
         let drift = drift_from(w.top, "${j.tip}")?
-        let merged = drift.ahead == 0 || (branch is .Some(b) && head is .Some(h) && recorded(w.top, b, j.tip)? == .Some(h.clone()))
-        let noop = !merged && head is .Some(h) && merge_tree_is_noop(w.top, j.tip, h, j.fork)?
-        .Some(Base { name: j.name.clone(), drift, merged, noop, local: j.local })
+        .Some(Base { name: j.name.clone(), drift, merged: drift.ahead == 0 || adds_nothing(w.top, j, tip)? })
     } else { .None }
     Checkout {
-        root: w.top.clone()
-        ignored: if dirs.len() == 2 && dirs[0] != dirs[1] {
-            [p.clone() for p in std.text.split(run_git(w.top, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?.stdout, "\0") if !p.is_empty()]
-        } else { [] }
-        linked: dirs.len() == 2 && dirs[0] != dirs[1]
-        base
+        root: w.top.clone(), linked, base
         upstream: if branch is .Some(name) { upstream_of(w.top, name)? } else { .None }
-        remote: if branch is .Some(name) { remote_of(w.top, name)? is .Some(_) } else { false }
-        uncommitted: [path.clone() for path in std.text.split(changed, "\0") if !path.is_empty()]
-        staged: !w.staged(last)?.is_empty()
+        uncommitted: paths_in(w.diff(["--name-only", "-z", w.files_of(head)?.id, w.now()?.id, "--"])?)
         commits: if head is .Some(_) { log(w.top, if joined is .Some(j) { .Some(j.fork) } else { .None })? } else { [] }
-        seen: Seen { into, branch, head, tree }
+        branch, head
     }
+}
+
+fn paths_in(text: str) -> Vec<str> { [path.clone() for path in std.text.split(text, "\0") if !path.is_empty()] }
+
+/// Whether merging `tip` would leave the base as it is, as after a squash merge. Nothing is written but objects.
+priv fn adds_nothing(dir: str, base: Joined, tip: viz.types.CommitId) -> bool needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let merged = std.sys.Process.run_status(command(dir, ["merge-tree", "--write-tree", "--merge-base=${base.fork}", "--no-messages", "${base.tip}", "$tip"]))?
+    if !is_exit_zero(merged.status) { return false }
+    std.text.trim(merged.stdout) == std.text.trim(run_git(dir, ["rev-parse", "--verify", "${base.tip}^{tree}"])?.stdout)
 }
 
 /// What the branch goes into, if that is there and has something in common with it.
 fn Index.joins(w: Index) -> Option<Joined> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
     let .Some(branch) = branch_of(w.top)? else { return .None }
-    let head = commit_at(w.top, "HEAD")? ?? return .None
+    if commit_at(w.top, "HEAD")? is .None { return .None }
     for said in goals(asks(w.top, ["config", "--get", "branch.$branch.gh-merge-base"])?) {
         let name = viz.types.BranchName.parse(said) catch { viz.types.BadName {} => continue }
         if name == branch { return .None }
-        for (place, local) in [("refs/heads", true), ("refs/remotes/origin", false)] {
+        for place in ["refs/heads", "refs/remotes/origin"] {
             let .Some(tip) = commit_at(w.top, "$place/$name")? else { continue }
             let .Some(fork) = asks(w.top, ["merge-base", "HEAD", "$tip"])? else { continue }
-            let common = commit_id(fork)?
-            let prior = recorded(w.top, branch, tip)?
-            let start = if prior is .Some(id) && is_ancestor(w.top, common, id)? && is_ancestor(w.top, id, head)? { id.clone() } else { common }
-            return .Some(Joined { name, tip, fork: start, local })
+            return .Some(Joined { name, tip, fork: commit_id(fork)? })
         }
     }
     .None
@@ -123,12 +115,6 @@ fn followed_by(dir: str, branch: viz.types.BranchName) -> Option<str> needs { st
     let .Some(said) = asks(dir, ["for-each-ref", "--format=$format", "refs/heads/$branch"])? else { return .None }
     let parts = std.text.split(std.text.lines(said)[0], "\0")
     if parts.len() == 3 && !parts[0].is_empty() && parts[1] != "." && parts[2] == "refs/heads/$branch" { .Some(parts[0].clone()) } else { .None }
-}
-
-/// Where the branch is pushed: the remote it follows, or else `origin`. `None` if that is no remote, as nothing goes anywhere else then.
-fn remote_of(dir: str, branch: viz.types.BranchName) -> Option<Remote> needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
-    if asks(dir, ["config", "--get", "branch.$branch.remote"])? is .Some(name) && name != "." { return (try Remote.parse(name)).ok() }
-    if asks(dir, ["config", "--get", "remote.origin.url"])? is .Some(_) { .Some(Remote.new("origin")) } else { .None }
 }
 
 /// How far the last commit is from `tip`.

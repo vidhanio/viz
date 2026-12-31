@@ -10,9 +10,20 @@ Blood, with no accounts and no central hub.
   request as plain values, without I/O.
 - **Clients** (`src/screen` in the terminal, `src/desktop` as a native Blood desktop app, `src/command` in a shell) only ask it. What any client shares is in `src/session`.
 - **Agents** all speak ACP. Only `src/bridge` knows how they differ.
-- **Other machines** run their own daemon, reached over `ssh`. A thread belongs to the machine it runs on.
+- **Other machines** run their own daemon, reached over `ssh`. A thread belongs to the machine it runs on. Disconnected machines appear offline and their threads stay hidden until they reconnect.
 - **Stage** (`src/stage`) plays the scenes in `scenes/` in the real clients, against a daemon in memory. `src/scene` is their format, and what a client offers it.
 - `pkg/` holds libraries that know nothing of viz.
+
+## Client controls
+
+- Enter and `viz send` steer a running agent. Alt+Enter and `viz send --queue` queue a separate turn.
+- Use `@` to attach a file or Ctrl+V to paste text or an image. In the shell, repeat `--attach PATH` for multiple files.
+- Esc leaves a question for later. Alt+Q returns to the question, as does Tab on desktop. Ctrl+D declines.
+- In the terminal, Alt+B moves to projects, Alt+T to conversation actions and Alt+R to thread details. Use ↑ ↓ and Enter.
+- Ctrl+G opens Git. In the terminal, type to filter files. Alt+S switches diff layouts, Alt+A toggles the full diff,
+  Alt+X removes the worktree and Alt+F toggles full width.
+- Drag to select text and press Ctrl+C to copy. Shift-click extends a selection if the client receives the click.
+  On desktop, right-click a message or sidebar row for actions on the message, thread, bot or lead.
 
 ## Dev loop
 

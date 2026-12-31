@@ -24,7 +24,7 @@
         }
       }
     ],
-    "harnesses": [{ "id": "codex", "name": "Codex", "brand": "codex" }],
+    "harnesses": [{ "id": "codex", "name": "Codex", "icon": "openai" }],
     "scenarios": {
       "Keep the last frame while the window is resized.": {
         "steps": [
@@ -65,8 +65,7 @@
     { "do": "key", "key": "Enter" },
     { "do": "see", "text": "removed the old stylesheet" },
     { "do": "click", "name": "Toggle Git review", "only": "desktop" },
-    { "do": "key", "key": "x", "mods": ["ctrl"], "only": "tui" },
-    { "do": "key", "key": "g", "only": "tui" },
+    { "do": "key", "key": "g", "mods": ["ctrl"], "only": "tui" },
     { "do": "see", "text": "resize.blood" },
     { "do": "see", "text": "Thread" },
     { "do": "shot", "name": "01-thread" },
@@ -79,7 +78,7 @@
     { "do": "see", "text": "Measure frame retention" },
     { "do": "shot", "name": "03-branch" },
     { "do": "wheel", "dy": 200.0, "at": "A notes.md +1", "only": "desktop" },
-    { "do": "click", "name": "5b9846c6 Measure frame retention", "only": "desktop" },
+    { "do": "click", "name": "985b2a90 Measure frame retention", "only": "desktop" },
     { "do": "key", "key": "Enter", "only": "tui" },
     { "do": "see", "text": "blank_frames" },
     { "do": "shot", "name": "04-commit" },
@@ -101,19 +100,8 @@
     { "do": "theme", "dark": false },
     { "do": "shot", "name": "07-light" },
     { "do": "theme", "dark": true },
-    { "do": "click", "name": "Leave notes.md out of the commit", "only": "desktop" },
-    { "do": "click", "name": "Commit 4 files", "only": "desktop" },
-    { "do": "key", "key": "c", "only": "tui" },
-    { "do": "see", "text": "What does the commit do?", "only": "tui" },
-    { "do": "click", "name": "Commit message…", "only": "desktop" },
-    { "do": "type", "text": "Keep the last frame" },
-    { "do": "shot", "name": "08-message" },
-    { "do": "click", "name": "Commit", "nth": 0, "only": "desktop" },
-    { "do": "key", "key": "Enter", "only": "tui" },
-    { "do": "see", "text": "Files (1)", "only": "desktop" },
-    { "do": "see", "text": "Nothing changed", "only": "tui" },
     { "do": "resize", "w": 760, "h": 720, "only": "desktop" },
     { "do": "resize", "w": 80, "h": 24, "only": "tui" },
-    { "do": "shot", "name": "09-committed" }
+    { "do": "shot", "name": "08-narrow" }
   ]
 }

@@ -4,9 +4,6 @@ namespace viz.types
 
 const VERSION: str = "0.2.0"
 
-@derive(Copy, Eq, Hash, Id)
-pub struct ThreadId { priv raw: i64 }
-
 @derive(Copy, Eq, Hash, Ord, Id)
 pub struct TurnId { priv raw: i64 }
 
@@ -18,6 +15,10 @@ pub struct TimerId { priv raw: i64 }
 pub struct QuestionId { priv raw: i64 }
 
 pub fn QuestionId.next(id: QuestionId) -> QuestionId { QuestionId { raw: id.raw + 1 } }
+
+/// A message that waits for its thread.
+@derive(Copy, Eq, Hash, Id)
+pub struct QueuedId { priv raw: i64 }
 
 /// Something a bot asked a service to do, unique while the daemon runs.
 @derive(Copy, Eq, Hash, Id)
@@ -33,14 +34,6 @@ pub struct HarnessName { priv text: str }
 
 @derive(Eq, Hash, Name)
 pub struct PresetName { priv text: str }
-
-/// Another computer with a viz, by the name the owner's `ssh` knows it under.
-@derive(Eq, Hash, Name)
-pub struct MachineName { priv text: str }
-
-/// What a machine calls its request to start a thread on another, so that asking again never starts a second one.
-@derive(Eq, Hash, Name)
-pub struct StartKey { priv text: str }
 
 @derive(Eq, Hash, Name)
 @Name(like: "branch", what: "a branch name")
@@ -62,5 +55,5 @@ impl sql.ToVal for Moment { fn to_val(v: Self) -> sql.Val fails { sql.Error } { 
 impl sql.Param for Moment { fn write_sql(x: Self, mut b: sql.QueryBuilder) { b.push_to_val(x) } }
 impl sql.FromVal for Moment { fn from_val(v: sql.Val) -> Self fails { sql.Error } { Moment { ms: v.as_i64() ?? { fail sql.Error.Decode } } } }
 
-/// How many messages bots have passed between themselves since a person last spoke.
+/// How many messages threads have passed between themselves since something else came up.
 pub type Hops = u64 where self <= 20

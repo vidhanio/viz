@@ -37,9 +37,9 @@ test "markdown code blocks emit a language header carrying the raw code for copy
     assert lines[0].copy == .Some("let x = 1")
 }
 
-test "ctrl+k opens the command palette and panel / filter, s split, and a full toggle state" {
+test "ctrl+p opens the command palette and panel / filter, s split, and a full toggle state" {
     let s = Screen { dir: "/repo" }
-    let _ = s.key(.Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
+    let _ = s.key(.Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, [])
     assert s.popup is .Some(Popup { menu: .Commands, .. })
     s.dismiss()
 
@@ -51,15 +51,15 @@ test "ctrl+k opens the command palette and panel / filter, s split, and a full t
     assert s.panel.review.filter == "ch"
     let _ = s.panel_key(terminal.KEY_ENTER, 0, .None)
     assert !s.panel.filtering && s.panel.review.filter == "ch"
-    let _ = s.panel_key('s', 0, .None)
+    let _ = s.panel_key('s', terminal.MOD_ALT, .None)
     assert s.panel.review.split_diff
-    let _ = s.panel_key('a', 0, .None)
+    let _ = s.panel_key('a', terminal.MOD_ALT, .None)
     assert s.panel.diff_full
     let _ = s.panel_key(terminal.KEY_ESCAPE, 0, .None)
     assert s.panel.review.filter.is_empty()
 }
 
-test "new thread empty state shows the cat and full repo path without a viz wordmark" {
+test "new thread empty state shows the cat and full project path without a viz wordmark" {
     let s = Screen { dir: "/projects/atlas" }
     let app = tui.TestApp.new<Msg>(100, 28)
     let _ = app.draw() { mut v => draw(mut s, mut v) }

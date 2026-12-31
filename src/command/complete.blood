@@ -18,7 +18,7 @@ pub struct PresetInfo {
     pub preset: viz.config.Preset
 }
 
-/// Open questions and turns of one thread, used to complete `answer`, `undo`, `diff`, and `show`.
+/// Open questions and turns of one thread, used to complete `answer`, `diff`, and `show`.
 @derive(Eq, Show)
 pub struct ThreadDetail {
     pub questions: Vec<viz.protocol.Question> = []
@@ -36,14 +36,12 @@ pub struct Snapshot {
     pub default_harness: Option<viz.types.HarnessName> = .None
     pub machines: Vec<viz.types.MachineName> = []
     pub presets: Vec<PresetInfo> = []
-    pub bots: Vec<viz.types.BotName> = []
     /// Settings keyed by harness id, or `""` for fallback. When empty for a harness, `known_settings` derives them from `threads` and `presets`.
     pub settings: Map<str, Vec<viz.settings.Setting>> = Map.new()
-    pub repos: Vec<viz.protocol.Repo> = []
-    pub remote_repos: Map<viz.types.MachineName, Vec<viz.protocol.Repo>> = Map.new()
+    pub projects: Vec<viz.protocol.Project> = []
+    pub secrets: Vec<str> = []
     pub branches: Vec<viz.types.BranchName> = []
-    pub timers: Vec<viz.protocol.Scheduled> = []
-    pub uncommitted: Map<viz.types.ThreadId, Vec<str>> = Map.new()
+    pub timers: Vec<viz.protocol.Timer> = []
     pub commits: Map<viz.types.ThreadId, Vec<viz.git.CommitInfo>> = Map.new()
     /// Filesystem entries (`/` suffix marks directories).
     pub files: Vec<str> = []
@@ -59,12 +57,12 @@ pub service Source {
     fn settings(harness: Option<viz.types.HarnessName>, on: Option<viz.types.MachineName>, thread: Option<viz.types.ThreadId>) -> Vec<viz.settings.Setting>
     fn presets() -> Vec<PresetInfo>
     fn machines() -> Vec<viz.types.MachineName>
-    fn repos(on: Option<viz.types.MachineName>) -> Vec<viz.protocol.Repo>
+    fn projects() -> Vec<viz.protocol.Project>
     fn branches(on: Option<viz.types.MachineName>, dir: Option<str>) -> Vec<viz.types.BranchName>
-    fn timers() -> Vec<viz.protocol.Scheduled>
-    fn uncommitted(thread: viz.types.ThreadId) -> Vec<str>
+    fn timers() -> Vec<viz.protocol.Timer>
     fn commits(thread: viz.types.ThreadId) -> Vec<viz.git.CommitInfo>
-    fn bots() -> Vec<viz.types.BotName>
+    /// What the config calls its secrets.
+    fn secrets() -> Vec<str>
     fn paths(prefix: str, dirs_only: bool) -> Vec<str>
 }
 
@@ -91,17 +89,11 @@ pub layer Source.Memory(data: Snapshot): Source {
     }
     fn presets() -> Vec<PresetInfo> { data.presets.clone() }
     fn machines() -> Vec<viz.types.MachineName> { data.machines.clone() }
-    fn repos(on: Option<viz.types.MachineName>) -> Vec<viz.protocol.Repo> {
-        match on {
-            .Some(machine) => data.remote_repos.get_cloned(machine) ?? []
-            .None => data.repos.clone()
-        }
-    }
+    fn projects() -> Vec<viz.protocol.Project> { data.projects.clone() }
     fn branches(_on: Option<viz.types.MachineName>, _dir: Option<str>) -> Vec<viz.types.BranchName> { data.branches.clone() }
-    fn timers() -> Vec<viz.protocol.Scheduled> { data.timers.clone() }
-    fn uncommitted(thread: viz.types.ThreadId) -> Vec<str> { data.uncommitted.get_cloned(thread) ?? [] }
+    fn timers() -> Vec<viz.protocol.Timer> { data.timers.clone() }
     fn commits(thread: viz.types.ThreadId) -> Vec<viz.git.CommitInfo> { data.commits.get_cloned(thread) ?? [] }
-    fn bots() -> Vec<viz.types.BotName> { data.bots.clone() }
+    fn secrets() -> Vec<str> { data.secrets.clone() }
     fn paths(prefix: str, dirs_only: bool) -> Vec<str> {
         [p.clone() for p in data.files if p.starts_with(prefix) && (!dirs_only || p.ends_with("/"))]
     }
@@ -114,14 +106,14 @@ pub layer Source.Live(dir: str, config: Option<viz.config.File>, has_daemon: boo
 {
     fn threads() -> Vec<viz.protocol.Thread> {
         if !has_daemon { return [] }
-        match try viz.client.Daemon.ask(.Threads) {
+        match try viz.client.Daemon.ask(.Threads {}) {
             .Ok(.Threads { threads, .. }) => threads
             _ => []
         }
     }
     fn archived() -> Vec<viz.protocol.Thread> {
         if !has_daemon { return [] }
-        match try viz.client.Daemon.ask(.Archived) {
+        match try viz.client.Daemon.ask(.Archived {}) {
             .Ok(.Threads { threads, .. }) => threads
             _ => []
         }
@@ -135,7 +127,7 @@ pub layer Source.Live(dir: str, config: Option<viz.config.File>, has_daemon: boo
     }
     fn harnesses(on: Option<viz.types.MachineName>) -> (Vec<viz.protocol.Harness>, Option<viz.types.HarnessName>) {
         if has_daemon {
-            if (try viz.client.Daemon.ask(.Harnesses { on: on.clone() })) is .Ok(.Harnesses { harnesses, preferred, .. }) {
+            if (try viz.client.Daemon.ask(.Harnesses { on: on })) is .Ok(.Harnesses { harnesses, preferred, .. }) {
                 return (harnesses, preferred)
             }
         }
@@ -149,7 +141,7 @@ pub layer Source.Live(dir: str, config: Option<viz.config.File>, has_daemon: boo
     }
     fn settings(harness: Option<viz.types.HarnessName>, on: Option<viz.types.MachineName>, thread: Option<viz.types.ThreadId>) -> Vec<viz.settings.Setting> {
         let listed: Vec<viz.protocol.Thread> = if has_daemon {
-            match try viz.client.Daemon.ask(.Threads) {
+            match try viz.client.Daemon.ask(.Threads {}) {
                 .Ok(.Threads { threads, .. }) => threads
                 _ => []
             }
@@ -165,48 +157,35 @@ pub layer Source.Live(dir: str, config: Option<viz.config.File>, has_daemon: boo
         if config is .Some(cfg) { return [viz.types.MachineName.new(m) for m in cfg.machines] }
         []
     }
-    fn repos(on: Option<viz.types.MachineName>) -> Vec<viz.protocol.Repo> {
+    fn projects() -> Vec<viz.protocol.Project> {
         if !has_daemon { return [] }
-        match try viz.client.Daemon.ask(.Repos { on: on.clone() }) {
-            .Ok(.Repos { repos }) => repos
+        match try viz.client.Daemon.ask(.Threads {}) {
+            .Ok(.Threads { projects, .. }) => projects
             _ => []
         }
     }
     fn branches(on: Option<viz.types.MachineName>, target_dir: Option<str>) -> Vec<viz.types.BranchName> {
         if !has_daemon { return [] }
-        match try viz.client.Daemon.ask(.Branches { from: dir.clone(), on: on.clone(), dir: target_dir.clone() }) {
+        match try viz.client.Daemon.ask(.Branches { at: Here { dir: dir.clone(), thread: .None }.site(on, target_dir), on }) {
             .Ok(.Branches { names }) => names
             _ => []
         }
     }
-    fn timers() -> Vec<viz.protocol.Scheduled> {
+    fn timers() -> Vec<viz.protocol.Timer> {
         if !has_daemon { return [] }
-        match try viz.client.Daemon.ask(.Timers) {
+        match try viz.client.Daemon.ask(.Timers {}) {
             .Ok(.Timers { timers, .. }) => timers
-            _ => []
-        }
-    }
-    fn uncommitted(thread: viz.types.ThreadId) -> Vec<str> {
-        if !has_daemon { return [] }
-        match try viz.client.Daemon.ask(.To { thread, ask: .Checkout { fetch: false } }) {
-            .Ok(.Checkout { checkout }) => checkout.uncommitted
             _ => []
         }
     }
     fn commits(thread: viz.types.ThreadId) -> Vec<viz.git.CommitInfo> {
         if !has_daemon { return [] }
-        match try viz.client.Daemon.ask(.To { thread, ask: .Checkout { fetch: false } }) {
+        match try viz.client.Daemon.ask(.To { thread, ask: .Checkout }) {
             .Ok(.Checkout { checkout }) => checkout.commits
             _ => []
         }
     }
-    fn bots() -> Vec<viz.types.BotName> {
-        if !has_daemon { return [] }
-        match try viz.client.Daemon.ask(.Bots) {
-            .Ok(.Bots { bots }) => [b.name.clone() for b in bots]
-            _ => []
-        }
-    }
+    fn secrets() -> Vec<str> { if config is .Some(cfg) { [name.clone() for name in cfg.secrets.keys_view()] } else { [] } }
     fn paths(prefix: str, dirs_only: bool) -> Vec<str> { list_local_paths(dir, prefix, dirs_only) }
 }
 
@@ -244,7 +223,7 @@ priv fn catalogue_key(on: Option<viz.types.MachineName>) -> str {
 
 priv fn ask_catalogue(has_daemon: bool, on: Option<viz.types.MachineName>) -> Option<viz.protocol.Catalogue> needs { viz.client.Daemon } {
     if !has_daemon { return .None }
-    match try viz.client.Daemon.ask(.Catalogue { on: on.clone() }) {
+    match try viz.client.Daemon.ask(.Catalogue { on: on }) {
         .Ok(.Catalogue { catalogue }) => .Some(catalogue)
         _ => .None
     }
@@ -258,13 +237,13 @@ pub fn known_settings(
     threads: [viz.protocol.Thread],
     presets: [PresetInfo],
 ) -> Vec<viz.settings.Setting> {
-    let target_machine = on.clone()
+    let target_machine = on
     let target_harness = harness.clone()
     if thread is .Some(id) {
         for found in threads {
             if found.id == id {
                 if target_harness is .None { target_harness = .Some(found.harness.clone()) }
-                if target_machine is .None { target_machine = found.machine.clone() }
+                if target_machine is .None { target_machine = found.id.machine }
                 break
             }
         }
@@ -279,7 +258,7 @@ pub fn known_settings(
         }
     }
     for t in threads {
-        if t.machine != target_machine { continue }
+        if t.id.machine != target_machine { continue }
         if target_harness is .Some(want) && t.harness != want { continue }
         for shown in t.settings.all { record_choice(mut out, shown.key, shown.value, shown.name) }
     }
@@ -349,7 +328,7 @@ priv fn config_presets(cfg: viz.config.File) -> Vec<PresetInfo> {
 pub fn complete_live(words: [str], cursor: Option<u64>, dir: str, data: Option<str>, config_path: Option<str>) -> str
     needs { http.Tls, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix }
 {
-    let spec = cli.with_version(cli.describe<Typed>("viz"), viz.types.VERSION)
+    let spec = cli.with_version(cli.describe<Cli>("viz"), viz.types.VERSION)
     let at = cursor ?? if words.is_empty() { 0 } else { words.len() - 1 }
     let cfg = read_config_quiet(data, config_path)
     let socket = match data {
@@ -962,7 +941,7 @@ priv fn scan_line(tree: SpecTree, words: [str], cursor: u64) -> ScanContext {
 
     let pending_opt = pending.map({ move pair => pair.0 })
 
-    // Pass 2: tokens strictly after `cursor` supply context (e.g. `viz set --model <TAB> 12` or `viz archive <TAB> --undo`).
+    // Pass 2: tokens strictly after `cursor` supply context (e.g. `viz thread set --model <TAB> 12` or `viz thread archive <TAB> --undo`).
     if !unknown_cmd && tree.cmds[cmd].children.is_empty() {
         let post_dd = after_dd
         let post_pending: Option<(OptRef, u64)> = .None
@@ -1073,12 +1052,11 @@ priv fn complete_dynamic(tree: SpecTree, ctx: ScanContext, tag: str, prefix: str
     if tag == "thread:waiting" { return complete_threads(Source.threads(), .Waiting, prefix) }
     if tag == "thread:running" { return complete_threads(Source.threads(), .Running, prefix) }
     if tag == "thread:idle" { return complete_threads(Source.threads(), .Idle, prefix) }
-    if tag == "thread:movable" { return complete_threads(Source.threads(), .Movable, prefix) }
     if tag == "thread:archive" {
         return if ctx.flags.contains("undo") {
             complete_threads(Source.archived(), .All, prefix)
         } else {
-            complete_threads(Source.threads(), .All, prefix)
+            complete_threads(Source.threads(), .Work, prefix)
         }
     }
     if tag == "question" { return complete_questions(ctx, prefix) }
@@ -1092,18 +1070,28 @@ priv fn complete_dynamic(tree: SpecTree, ctx: ScanContext, tag: str, prefix: str
     if tag == "option" { return complete_option_kv(tree, ctx, prefix) }
     if tag == "preset" { return complete_presets(prefix) }
     if tag == "machine" { return complete_machines(prefix) }
-    if tag == "repo" { return complete_repos(ctx_target_machine(tree, ctx), prefix) }
-    if tag == "dir" { return complete_dir_or_repo(ctx, prefix) }
+    if tag == "to" { return complete_threads(Source.threads(), .All, prefix) }
+    if tag == "project" { return complete_projects(prefix) }
+    if tag == "dir" { return complete_folders(ctx_opt_machine(ctx, "on"), prefix) }
+    if tag == "dir:there" { return complete_folders(ctx_target_machine(tree, ctx), prefix) }
+    if tag == "secret" { return [Candidate { value: name.clone(), description: "secret" } for name in Source.secrets() if name.starts_with(prefix)] }
     if tag == "branch" { return complete_branches(ctx, prefix) }
     if tag == "timer" { return complete_timers(ctx, prefix) }
-    if tag == "whose" { return complete_whose(ctx, prefix) }
-    if tag == "uncommitted" { return complete_uncommitted(tree, ctx, prefix) }
-    if tag == "bot" { return complete_bots(prefix) }
+    if tag == "bot" { return complete_threads(Source.threads(), .Stays, prefix) }
     []
 }
 
 @derive(Copy, Eq)
-priv enum ThreadFilter { All, Waiting, Running, Idle, Movable }
+priv enum ThreadFilter {
+    All
+    Waiting
+    Running
+    /// Neither a bot nor a lead, as those stay.
+    Work
+    /// The same, unless it runs.
+    Idle
+    Stays
+}
 
 priv fn complete_threads(threads: [viz.protocol.Thread], filter: ThreadFilter, prefix: str) -> Vec<Candidate> {
     let ordered = sort_latest_first(threads)
@@ -1113,11 +1101,12 @@ priv fn complete_threads(threads: [viz.protocol.Thread], filter: ThreadFilter, p
             .All => true
             .Waiting => t.waiting
             .Running => t.status == .Some(.Running)
-            .Idle => t.status != .Some(.Running)
-            .Movable => t.status != .Some(.Running) && t.bot is .None
+            .Work => !t.stays()
+            .Idle => t.status != .Some(.Running) && !t.stays()
+            .Stays => t.stays()
         }
         if !keep { continue }
-        let id = "${t.id}"
+        let id = thread_label(t, threads)
         if !id.starts_with(prefix) { continue }
         out.push(Candidate { value: id, description: thread_description(t) })
     }
@@ -1139,8 +1128,11 @@ priv fn thread_description(t: viz.protocol.Thread) -> str {
         else if t.waiting { "waiting" }
         else if t.status is .Some(s) { "$s" }
         else { "new" }
-    let place = if t.machine is .Some(m) { ", @$m" } else { "" }
-    "${t.title} ($status$place)"
+    match t.kind {
+        .Thread => "${t.title} ($status)"
+        .Bot { .. } => "bot ($status)"
+        .Lead => "lead ($status)"
+    }
 }
 
 priv fn complete_questions(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
@@ -1288,31 +1280,22 @@ priv fn complete_machines(prefix: str) -> Vec<Candidate> needs { Source } {
     [Candidate { value: "$m", description: "machine" } for m in Source.machines() if "$m".starts_with(prefix)]
 }
 
-priv fn complete_repos(on: Option<viz.types.MachineName>, prefix: str) -> Vec<Candidate> needs { Source } {
+priv fn complete_projects(prefix: str) -> Vec<Candidate> needs { Source } {
+    let all = Source.projects()
     let out: Vec<Candidate> = []
-    for r in Source.repos(on) {
-        if !r.path.starts_with(prefix) { continue }
-        let desc = if r.origin is .Some(o) { o.name() } else { "repository" }
-        out.push(Candidate { value: r.path.clone(), description: desc })
+    for p in all {
+        let name = if (try project_called(all, p.name)) is .Ok(found) && found == p { p.name.clone() } else if p.machine is .Some(m) { "$m:${p.name}" } else { p.path.clone() }
+        if name.starts_with(prefix) { out.push(Candidate { value: name, description: p.path.clone() }) }
     }
     out
 }
 
-priv fn complete_dir_or_repo(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
-    if ctx_opt_machine(ctx, "on") is .Some(machine) {
-        return complete_repos(.Some(machine), prefix)
-    }
-    let out: Vec<Candidate> = []
-    let seen: Vec<str> = []
-    for p in Source.paths(prefix, true) {
-        seen.push(p.clone())
-        out.push(Candidate { value: p.clone(), description: "directory" })
-    }
-    for r in Source.repos(.None) {
-        if !r.path.starts_with(prefix) || seen.contains(r.path) || seen.contains("${r.path}/") { continue }
-        seen.push(r.path.clone())
-        let desc = if r.origin is .Some(o) { o.name() } else { "repository" }
-        out.push(Candidate { value: r.path.clone(), description: desc })
+/// Folders on this machine, and those of projects on whichever machine is meant.
+priv fn complete_folders(on: Option<viz.types.MachineName>, prefix: str) -> Vec<Candidate> needs { Source } {
+    let out: Vec<Candidate> = if on is .None { [Candidate { value: p.clone(), description: "directory" } for p in Source.paths(prefix, true)] } else { [] }
+    for p in Source.projects() {
+        if p.machine != on || !p.path.starts_with(prefix) || out.any({ c => c.value == p.path || c.value == "${p.path}/" }) { continue }
+        out.push(Candidate { value: p.path.clone(), description: p.name.clone() })
     }
     out
 }
@@ -1326,34 +1309,14 @@ priv fn complete_branches(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs
 priv fn complete_timers(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
     let want_machine = ctx_opt_machine(ctx, "on")
     let out: Vec<Candidate> = []
-    for s in Source.timers() {
-        if s.machine != want_machine { continue }
-        let id = "${s.timer.id}"
+    for t in Source.timers() {
+        if t.thread.machine != want_machine { continue }
+        let id = "${t.id}"
         if !id.starts_with(prefix) { continue }
-        let who = if s.thread is .Some(tid) { "#$tid · " } else { "" }
-        let what = if s.timer.repeat is .Some(rep) { rep.name.clone() } else { first_line(s.timer.prompt) }
-        out.push(Candidate { value: id, description: "$who$what" })
+        let what = if t.repeat is .Some(rep) { rep.name.clone() } else { first_line(t.prompt) }
+        out.push(Candidate { value: id, description: "#${t.thread} · $what" })
     }
     out
-}
-
-priv fn complete_whose(ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
-    let on = ctx_opt_machine(ctx, "on")
-    let has_harness = ctx_last_opt(ctx, "harness") is .Some
-    if on is .Some { return complete_harnesses(ctx, prefix) }
-    if has_harness { return complete_threads(Source.threads(), .All, prefix) }
-    let out = complete_threads(Source.threads(), .All, prefix)
-    out.append_move(complete_harnesses(ctx, prefix))
-    out
-}
-
-priv fn complete_uncommitted(tree: SpecTree, ctx: ScanContext, prefix: str) -> Vec<Candidate> needs { Source } {
-    let .Some(tid) = context_thread_id(tree, ctx) else { return [] }
-    [Candidate { value: f.clone(), description: "uncommitted" } for f in Source.uncommitted(tid) if f.starts_with(prefix)]
-}
-
-priv fn complete_bots(prefix: str) -> Vec<Candidate> needs { Source } {
-    [Candidate { value: "$b", description: "bot" } for b in Source.bots() if "$b".starts_with(prefix)]
 }
 
 // ============================================================================
@@ -1375,7 +1338,7 @@ priv fn ctx_opt_harness(ctx: ScanContext) -> Option<viz.types.HarnessName> {
     (try viz.types.HarnessName.parse(raw)).ok()
 }
 
-/// Destination machine for `@repo`: `--on` if set, else a positional `@machine` argument (as in `move <thread> <to>`).
+/// Machine that a folder is on: `--on` if set, else a positional `@machine` argument (as in `move <thread> <to>`).
 priv fn ctx_target_machine(tree: SpecTree, ctx: ScanContext) -> Option<viz.types.MachineName> {
     if ctx_opt_machine(ctx, "on") is .Some(m) { return .Some(m) }
     let positionals = tree.cmds[ctx.cmd].positionals
@@ -1388,7 +1351,7 @@ priv fn ctx_target_machine(tree: SpecTree, ctx: ScanContext) -> Option<viz.types
     .None
 }
 
-priv fn first_thread_id(ctx: ScanContext) -> Option<viz.types.ThreadId> {
+priv fn first_thread_id(ctx: ScanContext) -> Option<viz.types.ThreadId> needs { Source } {
     if ctx.pos_before.is_empty() { return .None }
     parse_thread_id(ctx.pos_before[0])
 }
@@ -1400,7 +1363,7 @@ priv fn second_question_id(ctx: ScanContext) -> Option<viz.types.QuestionId> {
 }
 
 /// Finds a thread id from `--thread`, or from any positional slot typed as `@thread*` before or after the cursor.
-priv fn context_thread_id(tree: SpecTree, ctx: ScanContext) -> Option<viz.types.ThreadId> {
+priv fn context_thread_id(tree: SpecTree, ctx: ScanContext) -> Option<viz.types.ThreadId> needs { Source } {
     if ctx_last_opt(ctx, "thread") is .Some(raw) {
         if parse_thread_id(raw) is .Some(id) { return .Some(id) }
     }
@@ -1408,7 +1371,7 @@ priv fn context_thread_id(tree: SpecTree, ctx: ScanContext) -> Option<viz.types.
     let all_pos = all_positionals(ctx)
     for i in 0..positionals.len() {
         let is_thread_slot = match positionals[i].hint {
-            .Dynamic(tag) => tag == "thread" || tag.starts_with("thread:") || tag == "whose"
+            .Dynamic(tag) => tag == "thread" || tag.starts_with("thread:")
             _ => false
         }
         if is_thread_slot && i < all_pos.len() {
@@ -1425,10 +1388,10 @@ priv fn all_positionals(ctx: ScanContext) -> Vec<str> {
     out
 }
 
-priv fn parse_thread_id(raw: str) -> Option<viz.types.ThreadId> {
-    if raw.is_empty() || !std.text.is_ascii_digit(raw.byte(0)) { return .None }
-    let n = std.num.parse_i64(raw) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-    .Some(viz.types.ThreadId.new(n))
+priv fn parse_thread_id(raw: str) -> Option<viz.types.ThreadId> needs { Source } {
+    if raw.is_empty() { return .None }
+    if (try viz.types.ThreadId.parse(raw)) is .Ok(id) { return .Some(id) }
+    try called(Source.threads(), raw)
 }
 
 priv fn first_line(text: str) -> str {
@@ -1489,7 +1452,7 @@ priv fn resolve_search_dir(cwd: str, dir_prefix: str) -> str needs { std.sys.Env
 // ============================================================================
 
 /// Returns the completion adapter script for `shell`.
-pub fn shell_script(shell: Shell) -> str {
+pub fn shell_script(shell: viz.session.client.Shell) -> str {
     match shell {
         .Bash => BASH_SCRIPT.clone()
         .Zsh => ZSH_SCRIPT.clone()

@@ -50,6 +50,8 @@ pub struct Initialized {
     pub capabilities: AgentCapabilities
     pub auth_methods: Vec<acp.AuthMethod>
     pub info: Option<acp.Implementation>
+    /// Takes messages for a turn that is running. ACP v1 has no word for it, but agents agree on one.
+    pub steering: bool = false
 }
 
 @derive(Copy, Eq, Show, std.Json)

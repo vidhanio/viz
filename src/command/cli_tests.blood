@@ -1,0 +1,69 @@
+namespace viz.command
+
+/// A daemon that only knows these threads.
+priv layer Listing(threads: Vec<viz.protocol.Thread>): viz.client.Daemon {
+    fn ask(_request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.client.Error } { .Threads { threads: threads.clone() } }
+    fn put_blob(_blob: viz.blobs.Blob) -> viz.blobs.BlobMeta fails { viz.client.Error } { fail .Down }
+    fn get_blob(_digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> fails { viz.client.Error } { fail .Down }
+    fn listen(_on: |viz.client.News| -> bool) fails { viz.client.Error } { fail .Down }
+    fn listen_until(_until: u64, _on: |viz.client.News| -> bool) fails { viz.client.Error } { fail .Down }
+}
+
+priv fn named(id: str, title: str, kind: viz.protocol.Kind) -> viz.protocol.Thread fails { std.Malformed } {
+    viz.protocol.Thread {
+        id: viz.types.ThreadId.parse(id) catch { _ => fail std.Malformed { at: 0 } }, kind: kind.clone(), title: title.clone(), cwd: "/", harness: viz.types.HarnessName.new("mock"), updated_at: viz.types.Moment { ms: 0 },
+    }
+}
+
+test "commands build the requests they stand for" {
+    let thread = viz.types.ThreadId.new(7)
+    let me = viz.connector.Sender { thread: viz.types.ThreadId.new(3) }
+    let here = Here { dir: "/project", thread: .Some(me.thread) }
+    let place = viz.connector.Place.parse("discord:10/20")?
+    let cases: Vec<(Vec<str>, viz.protocol.Request)> = [
+        (["list"], .Threads {}),
+        (["thread", "new", "--worktree", "Login"], .Create { wish: viz.protocol.Wish {
+            at: .Directory { path: "/project" }, parent: .Some(me.thread), title: "Login", worktree: .Some(viz.git.NewWorktree {}),
+        } }),
+        (["thread", "archive", "--undo", "7"], .To { thread, ask: .Archive { archived: false } }),
+        (["thread", "move", "7", "laptop"], .To { thread, ask: .Move { to: viz.types.MachineName.new("laptop") } }),
+        (["queue", "edit", "7"], .To { thread, ask: .TakeBack {} }),
+        (["queue", "edit", "7", "2"], .To { thread, ask: .TakeBack { message: .Some(viz.types.QueuedId.new(2)) } }),
+        (["queue", "send-now", "7"], .To { thread, ask: .SendNow {} }),
+        // Whoever writes signs. A turn that runs hears it, unless it is to wait.
+        (["send", "7", "go"], .To { thread, ask: .Send { prompt: "go", from: .Some(me.clone()) } }),
+        (["send", "--queue", "7", "go"], .To { thread, ask: .Send { prompt: "go", queue: true, from: .Some(me.clone()) } }),
+        (["send", "discord:10/20", "hi"], .To { thread: me.thread, ask: .Act { action: .Send { to: place, text: "hi" } } }),
+        (["react", "discord:10/20", "👍"], .To { thread: me.thread, ask: .Act { action: .React { to: place, emoji: "👍" } } }),
+        (["git", "diff", "--turn", "3", "7"], .To { thread, ask: .Look { view: .Turn { turn: viz.types.TurnId.new(3) } } }),
+        (["project", "add", "../other"], .Open { dir: "/other" }),
+        (["bot", "pause", "--resume", "7"], .To { thread, ask: .Pause { paused: false } }),
+        (["timer", "add", "10m", "Check"], .To { thread: me.thread, ask: .Remind { when: "10m", prompt: "Check" } }),
+        (["timer", "add", "--thread", "7", "--repeat", "daily", "0 9 * * *", "Check"], .To { thread, ask: .Remind { when: "0 9 * * *", repeat: .Some("daily"), prompt: "Check" } }),
+    ]
+    for (args, request) in cases { assert cli.parse<Cli>(args)?.request(here)? == .Some(request.clone()) }
+    let malformed: Vec<Vec<str>> = [["wait", "--timeout", "soon", "7"], ["send", "discord:here", "go"]]
+    for args in malformed { assert (try cli.parse<Cli>(args)) is .Err(_) }
+    let contrary: Vec<Vec<str>> = [["git", "diff", "7", "--branch", "--turn", "1"], ["send", "--queue", "discord:10", "go"]]
+    for args in contrary { assert (try cli.parse<Cli>(args)?.request(here)) is .Err(_) }
+    // Only an agent has somewhere to say it from.
+    assert (try cli.parse<Cli>(["send", "discord:10", "hi"])?.request(Here { dir: "/", thread: .None })) is .Err(_)
+}
+
+test "bots and leads are meant by their names, whatever the case, and those here before those elsewhere" {
+    let threads: Vec<viz.protocol.Thread> = [
+        named("1", "Atlas", .Lead)?, named("laptop:2", "Atlas", .Lead)?, named("3", "ava", .Bot { name: viz.types.BotName.new("ava") })?,
+        named("laptop:4", "ben", .Bot { name: viz.types.BotName.new("ben") })?, named("laptop:5", "Prism", .Lead)?, named("desk:6", "Prism", .Lead)?, named("7", "nobody", .Thread)?,
+    ]
+    provide { Listing(threads) } {
+        for (name, id) in [("atlas", "1"), ("laptop:Atlas", "laptop:2"), ("ava", "3"), ("ben", "laptop:4"), ("desk:prism", "desk:6"), ("7", "7"), ("laptop:5", "laptop:5")] {
+            assert parse(["show", name.clone()])?.action is .Show { thread, .. } && "$thread" == id
+        }
+        // A title is no name, and neither is one that two have.
+        for name in ["nobody", "Prism", "desk:ava"] {
+            let meant: Option<Cli> = try parse(["show", name.clone()])
+            assert meant is .None
+        }
+        assert parse(["send", "ava", "Atlas"])?.action is .Send { to: .Thread(thread), prompt, .. } && "$thread" == "3" && prompt == "Atlas"
+    }
+}

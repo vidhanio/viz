@@ -2,27 +2,26 @@ namespace viz.desktop
 
 priv fn marks_thread(id: i64, title: str, harness: str) -> viz.protocol.Thread {
     viz.protocol.Thread {
-        id: viz.types.ThreadId.new(id), title: title.clone(), repo: "/repo", cwd: "/repo",
+        id: viz.types.ThreadId.new(id), title: title.clone(), cwd: "/repo",
         harness: viz.types.HarnessName.new(harness), settings: viz.protocol.Tuned { all: [] },
-        parent: .None, bot: .None, archived: false, updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Running),
+        parent: .None, archived: false, updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Running),
     }
 }
 
-test "harness marks show in the selector, picker, Session pane and sidebar, and an unknown one is a letter" {
+test "harness marks show in the selector, picker and sidebar, and an unknown one is a letter" {
     let app = App.new("/repo", viz.theme.Palette.standard())
     let claude = viz.types.HarnessName.new("claude")
     let custom = viz.types.HarnessName.new("custom")
     app.seed_catalogue(.Catalogue { catalogue: viz.protocol.Catalogue {
         preferred: .Some(claude.clone()),
         offers: [
-            viz.protocol.Offer { harness: viz.protocol.Harness { id: claude.clone(), name: "Claude Code", brand: .Some("claude") }, settings: .Some([]) },
-            viz.protocol.Offer { harness: viz.protocol.Harness { id: custom.clone(), name: "Custom", brand: .None }, settings: .Some([]) },
+            viz.protocol.Offer { harness: viz.protocol.Harness { id: claude.clone(), name: "Claude Code", icon: .Some("claude") }, settings: .Some([]) },
+            viz.protocol.Offer { harness: viz.protocol.Harness { id: custom.clone(), name: "Custom", icon: .None }, settings: .Some([]) },
         ],
     } })
-    app.model.replace_threads([marks_thread(1, "Main", "claude"), marks_thread(2, "Other", "custom")], [])
+    app.model.replace_threads([marks_thread(1, "Main", "claude"), marks_thread(2, "Other", "custom")], [], [])
     app.model.created(viz.types.ThreadId.new(1))
     let sink = ui.Cmds.new<Msg>()
-    update(mut app, .SetInspector(.Session), mut sink)
 
     let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
     let sh = ui.FakeShell {}
@@ -36,9 +35,6 @@ test "harness marks show in the selector, picker, Session pane and sidebar, and 
     let row = scene.rect_of(list.child("thr-1").child("top").child("hmark")) ?? fail std.NotFound {}
     let other = scene.rect_of(list.child("thr-2").child("top").child("hmark")) ?? fail std.NotFound {}
     assert row.w == 12.0 && other.w == 12.0
-    let pane = root.child("workspace").child("inspector").child("sess_root").child("overview").child("state").child("hr").child("mark")
-    let pane_rect = scene.rect_of(pane) ?? fail std.NotFound {}
-    assert pane_rect.w == 14.0
 
     update(mut app, .OpenMenu(.Models), mut sink)
     let picker = ui.Scene.open<Msg>(1024u64, 1440.0, 920.0)
@@ -49,6 +45,6 @@ test "harness marks show in the selector, picker, Session pane and sidebar, and 
     let first = picker.rect_of(rows.child("pi-0").child("lead").child("mark")) ?? fail std.NotFound {}
     let second = picker.rect_of(rows.child("pi-1").child("lead").child("mark")) ?? fail std.NotFound {}
     assert first.w == 16.0 && second.w == 16.0
-    assert wanted_marks(app).any({ key => key.brand == .Claude && key.px == 16u32 && key.dark == app.theme.dark })
-    assert !wanted_marks(app).any({ key => key.px == 12u32 && key.brand == .Codex })
+    assert wanted_marks(app).any({ key => key.icon == .Claude && key.px == 16u32 && key.dark == app.theme.dark })
+    assert !wanted_marks(app).any({ key => key.px == 12u32 && key.icon == .OpenAI })
 }

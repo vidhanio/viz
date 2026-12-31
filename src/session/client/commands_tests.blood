@@ -6,15 +6,29 @@ priv fn spoken(id: i64, entries: Vec<viz.transcript.Entry>) -> viz.protocol.Past
 }
 
 test "copying a reply takes all that was written in the turn, and nothing else" {
-    let turn = spoken(1, [.Thought { text: "hm" }, .Text { text: "# Done\n" }, .Text { text: "  " }, .Question { question: "Go?" }, .Said { text: "Bye" }])
-    assert turn.reply_text() == .Some("# Done\n\nBye") && turn.reply_text(true) == .Some("Bye")
+    let turn = spoken(1, [.Thought { text: "hm" }, .Text { text: "# Done\n" }, .Text { text: "  " }, .Question { question: "Go?" }])
+    assert turn.reply_text() == .Some("# Done")
     assert spoken(2, [.Thought { text: "hm" }]).reply_text() is .None
     let model = viz.session.Model { turns: [turn, spoken(2, [.Text { text: "Notes" }]), spoken(3, [])] }
-    assert last_reply(model, false) == .Some("Notes") && last_reply(model, true) == .Some("Bye")
-    assert last_reply(viz.session.Model {}, false) is .None
-    assert viz.protocol.Written.plain(" hi\n").copy_text() == "hi"
+    assert last_reply(model) == .Some("Notes")
+    assert last_reply(viz.session.Model {}) is .None
+    assert viz.prompt.Written.plain(" hi\n").copy_text() == "hi"
 }
 
 test "a block of code is called by its language, or just code" {
     assert code_block_label("rust") == "rust" && code_block_label("") == "code"
+}
+
+priv fn offered(model: viz.session.Model) -> Vec<str> { [item.title.clone() for item in palette(model)] }
+
+test "what is offered fits what is open, and the rest says why not" {
+    let model = two_threads()
+    model.active = .Some(at(1))
+    assert offered(model).contains("/thread delete") && offered(model).contains("/bot new") && !offered(model).contains("/bot wipe")
+    model.threads[0].kind = .Lead
+    assert offered(model).contains("/thread rename") && offered(model).contains("/bot wipe") && !offered(model).contains("/thread delete")
+    assert misfit(.BotDelete, model) == .Some("Open a bot first") && misfit(.Disconnect, model) is .Some
+    model.threads[0].kind = .Bot { name: viz.types.BotName.new("ava") }
+    assert offered(model).contains("/bot delete") && !offered(model).contains("/thread rename") && !offered(model).contains("/bot disconnect")
+    assert misfit(.Archive, model) == .Some("Only an ordinary thread can do that")
 }

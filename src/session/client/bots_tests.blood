@@ -1,84 +1,19 @@
 namespace viz.session.client
 
-priv fn nova() -> viz.protocol.Bot {
-    viz.protocol.Bot { name: viz.types.BotName.new("nova"), harness: viz.types.HarnessName.new("codex"), workspace: "/bots/nova" }
-}
+test "a connection form says what is wrong, and keeps what it doesn't show" {
+    assert BotFields { name: "two words" }.request() is .Err(_)
+    assert BotFields { name: " ava ", about: "I track releases." }.request() == .Ok(.CreateBot { name: viz.types.BotName.new("ava"), about: "I track releases." })
 
-priv fn on_discord(token: viz.protocol.BotToken) -> viz.protocol.Bot {
-    viz.protocol.Bot {
-        discord: .Some(viz.protocol.BotDiscord { token: token.clone(), users: [discord.UserId.new(7)], channels: [discord.ChannelId.new(8), discord.ChannelId.new(9)], api: .Some("http://api") })
-        ..nova()
-    }
-}
+    let thread = thread_at(at(1), .None)
+    assert DiscordFields { users: "7" }.request(thread) is .Err(_) && DiscordFields { secret: "ava", users: "seven" }.request(thread) is .Err(_)
+    thread.connections = [viz.protocol.Connection { secret: .Some("ava"), reach: .Discord { reach: viz.connector.discord.Reach { users: [discord.UserId.from_str("7")?], api: .Some("https://here.test") } } }]
+    let form = DiscordFields.of(thread)
+    assert form == DiscordFields { secret: "ava", users: "7" }
+    form.channels = "70, 71"
+    let .Ok(.To { ask: .Connect { secret, reach: .Discord { reach } }, .. }) = form.request(thread) else { fail std.NotFound {} }
+    assert secret == .Some("ava") && reach.channels.len() == 2 && reach.users.len() == 1 && reach.api == .Some("https://here.test")
 
-test "how a bot is doing starts with what its thread does" {
-    let thread = viz.protocol.Thread {
-        id: viz.types.ThreadId.new(4), title: "nova", repo: "/", cwd: "/", harness: viz.types.HarnessName.new("codex"), settings: viz.protocol.Tuned { all: [] },
-        parent: .None, bot: .None, archived: false, updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Running),
-    }
-    let model = viz.session.Model { threads: [thread.clone()] }
-    let bot = viz.protocol.Bot { thread: .Some(thread.id), problem: .Some("Token expired"), ..nova() }
-    assert bot_state(model, bot, true) == .Offline && bot_state(model, bot, false) == .Working
-    model.waiting = [thread.id]
-    assert bot_state(model, bot, false) == .NeedsYou && bot_status_label(.NeedsYou) == "Needs you"
-    model.waiting = []
-    model.threads[0].status = .Some(.Completed)
-    bot.enabled = false
-    assert bot_state(model, bot, false) == .Problem
-    bot.problem = .None
-    assert bot_state(model, bot, false) == .Paused
-    assert bot_state(model, nova(), false) == .Ready
-    let linked = on_discord(.Env { name: "NOVA" })
-    assert bot_state(model, linked, false) == .Connecting
-    linked.discord_connected = true
-    assert bot_state(model, linked, false) == .Connected
-}
-
-priv fn sent(token: str) -> Option<viz.protocol.BotToken> {
-    let .Ok(spec) = bot_spec_from_form(BotFields { name: "nova", token: token.clone(), users: "7" }) else { return .None }
-    if spec.discord is .Some(d) { .Some(d.token.clone()) } else { .None }
-}
-
-test "a token is a variable, a file or itself, whichever client it was typed in" {
-    assert sent("env:NOVA") == .Some(.Env { name: "NOVA" })
-    assert sent(" file:/run/token ") == .Some(.File { path: "/run/token" })
-    assert sent("sesame") == .Some(.Inline { value: "sesame" })
-    assert token_text(on_discord(.Env { name: "NOVA" })) == "env:NOVA" && token_text(on_discord(.File { path: "/t" })) == "file:/t"
-    assert token_text(on_discord(.Inline { value: "" })).is_empty() && token_text(nova()).is_empty()
-}
-
-test "a stored token stays until another is typed, and Discord goes with everyone on it" {
-    let bot = on_discord(.Inline { value: "" })
-    let fields = BotFields { original: .Some(bot.clone()), name: "ignored", users: users_text(bot), channels: channels_text(bot) }
-    assert fields.users == "7" && fields.channels == "8, 9" && keeps_token(fields.original, "")
-    let .Ok(kept) = bot_spec_from_form(fields) else { assert false; return }
-    assert kept.keep_token && kept.name == bot.name && kept.discord is .Some(d) && d.api == .Some("http://api") && d.channels.len() == 2
-    fields.token = "other"
-    let .Ok(typed) = bot_spec_from_form(fields) else { assert false; return }
-    assert !typed.keep_token && typed.discord is .Some(d) && d.token == .Inline { value: "other" }
-    let .Ok(gone) = bot_spec_from_form(BotFields { original: .Some(bot.clone()) }) else { assert false; return }
-    assert gone.discord is .None && !gone.keep_token
-}
-
-priv fn wrong(f: BotFields) -> str { if bot_spec_from_form(f) is .Err(why) { why.clone() } else { "" } }
-
-test "a form says what is wrong with it" {
-    assert wrong(BotFields { name: "no way" }) == "Give it a name of letters, digits, - and _"
-    assert wrong(BotFields { name: "nova", users: "7" }) == "Discord needs a token"
-    assert wrong(BotFields { name: "nova", token: "x" }) == "Discord needs the ID of someone the bot answers"
-    assert wrong(BotFields { name: "nova", token: "x", users: "me" }) == "me is no Discord user ID"
-    assert wrong(BotFields { name: "nova", token: "x", users: "7", channels: "there" }) == "there is no Discord channel ID"
-    assert wrong(BotFields { name: "nova", schedules: [ScheduleFields { name: "daily", cron: "often" }] }) == "Check when daily runs: often"
-    assert wrong(BotFields { name: "nova", schedules: [ScheduleFields { cron: "0 9 * * *" }] }) == "Give every schedule a name"
-}
-
-test "a form becomes what the daemon is sent" {
-    let form = BotFields {
-        name: " nova ", harness: "codex", workspace: " /w ", enabled: false, instructions: .Some("tea")
-        schedules: [ScheduleFields { name: " daily ", cron: " 0 9 * * * ", prompt: "Tidy up" }]
-    }
-    let .Ok(spec) = bot_spec_from_form(form) else { assert false; return }
-    assert spec.name == viz.types.BotName.new("nova") && spec.harness == .Some(viz.types.HarnessName.new("codex")) && spec.workspace == .Some("/w")
-    assert !spec.enabled && spec.instructions == .Some("tea") && spec.discord is .None
-    assert spec.schedules.len() == 1 && spec.schedules[0].name == "daily" && spec.schedules[0].prompt == "Tidy up"
+    assert reached(thread, thread.connections[0]) == .Connecting
+    thread.paused = true
+    assert reached(thread, thread.connections[0]) == .Paused
 }

@@ -12,77 +12,83 @@
       }
     ],
     "harnesses": [
-      { "id": "codex", "name": "Codex", "brand": "codex" },
-      { "id": "claude", "name": "Claude Code", "brand": "claude" },
-      { "id": "opencode", "name": "OpenCode", "brand": "opencode" },
-      { "id": "agy", "name": "Antigravity", "brand": "agy" }
+      { "id": "codex", "name": "Codex", "icon": "openai", "usage": ["codex"] },
+      { "id": "claude", "name": "Claude Code", "icon": "claude", "usage": ["claude"] },
+      { "id": "claude-deepseek", "name": "Claude Code (DeepSeek)", "icon": "deepseek", "usage": ["opencode-go"] },
+      { "id": "agy", "name": "Antigravity", "icon": "antigravity", "usage": ["antigravity"] }
     ],
     "quotas": [
       {
         "provider": "claude",
-        "five_hour": { "used_percent": 32, "resets_at": 1798466640000 },
-        "weekly": { "used_percent": 61, "resets_at": 1798650000000 },
+        "windows": [
+          { "id": "five_hour", "label": "5h", "used_percent": 32, "resets_at": 1798466640000, "seconds": 18000 },
+          { "id": "seven_day", "label": "7d", "used_percent": 61, "resets_at": 1798650000000, "seconds": 604800 }
+        ],
         "updated_at": 1798459080000
       },
       {
         "provider": "codex",
-        "five_hour": { "used_percent": 74, "resets_at": 1798466640000 },
-        "weekly": { "used_percent": 46, "resets_at": 1798650000000 },
+        "windows": [
+          { "id": "primary_window", "label": "5h", "used_percent": 74, "resets_at": 1798466640000, "seconds": 18000 },
+          { "id": "secondary_window", "label": "7d", "used_percent": 46, "resets_at": 1798650000000, "seconds": 604800 }
+        ],
         "updated_at": 1798459080000
       },
       {
-        "provider": "opencode",
-        "five_hour": { "used_percent": 16, "resets_at": 1798466640000 },
-        "weekly": { "used_percent": 29, "resets_at": 1798650000000 },
-        "monthly": { "used_percent": 64, "resets_at": 1798761600000 },
+        "provider": "opencode-go",
+        "windows": [
+          { "id": "rolling", "label": "5h", "used_percent": 16, "resets_at": 1798466640000, "seconds": 18000 },
+          { "id": "weekly", "label": "7d", "used_percent": 29, "resets_at": 1798650000000, "seconds": 604800 },
+          { "id": "monthly", "label": "mo", "used_percent": 64, "resets_at": 1798761600000 }
+        ],
         "updated_at": 1798459080000
       },
       {
-        "provider": "agy",
-        "group": "Gemini Models",
-        "five_hour": { "used_percent": 83, "resets_at": 1798466640000 },
-        "weekly": { "used_percent": 67, "resets_at": 1798650000000 },
-        "updated_at": 1798459080000
-      },
-      {
-        "provider": "agy",
-        "group": "Claude and GPT Models",
-        "five_hour": { "used_percent": 21, "resets_at": 1798466640000 },
-        "weekly": { "used_percent": 37, "resets_at": 1798650000000 },
+        "provider": "antigravity",
+        "windows": [
+          { "id": "gemini-5h", "label": "Gemini 5h", "used_percent": 83, "resets_at": 1798466640000, "seconds": 18000 },
+          { "id": "gemini-weekly", "label": "Gemini 7d", "used_percent": 67, "resets_at": 1798650000000, "seconds": 604800 },
+          { "id": "3p-5h", "label": "Claude/GPT 5h", "used_percent": 21, "resets_at": 1798466640000, "seconds": 18000 },
+          { "id": "3p-weekly", "label": "Claude/GPT 7d", "used_percent": 37, "resets_at": 1798650000000, "seconds": 604800 }
+        ],
         "updated_at": 1798459080000
       }
     ],
     "bots": [
       {
         "name": "nova",
-        "instructions": "# Nova\nI track releases.\nAtlas ships on Fridays.",
-        "schedules": [{ "name": "briefing", "cron": "0 9 * * 1-5", "prompt": "Summarize overnight changes" }]
+        "about": "I track releases.\nAtlas ships on Fridays.",
+        "timers": [{ "when": "0 9 * * 1-5", "repeat": "briefing", "prompt": "Summarize overnight changes" }]
       },
       {
         "name": "keeper",
-        "enabled": false,
-        "instructions": "# Keeper\nI maintain the archive.\nRetain snapshots for 30 days.",
-        "schedules": [{ "name": "briefing", "cron": "0 9 * * 1-5", "prompt": "Summarize overnight changes" }]
+        "paused": true,
+        "about": "I maintain the archive.\nRetain snapshots for 30 days.",
+        "timers": [{ "when": "0 9 * * 1-5", "repeat": "briefing", "prompt": "Summarize overnight changes" }]
       }
     ],
-    "threads": [{ "dir": "/projects/atlas", "title": "Smooth chart updates", "prompts": ["hello"] }]
+    "threads": [{ "dir": "/projects/atlas", "title": "Smooth chart updates", "harness": "claude-deepseek", "prompts": ["hello"] }]
   },
   "steps": [
     { "do": "see", "text": "nova" },
+    { "do": "see", "text": "OpenCode Go" },
+    { "do": "see", "text": "64%" },
+    { "do": "hide", "text": "32%" },
     { "do": "shot", "name": "01-limits" },
-    { "do": "click", "name": "nova Ready", "only": "desktop" },
-    { "do": "click", "name": "nova", "only": "tui" },
-    { "do": "see", "text": "I track releases." },
+    { "do": "click", "name": "nova" },
+    { "do": "see", "text": "74%" },
+    { "do": "hide", "text": "OpenCode Go" },
     { "do": "shot", "name": "02-bot" },
-    { "do": "click", "name": "Edit bot", "only": "desktop" },
-    { "do": "click", "name": "Edit", "only": "tui" },
-    { "do": "see", "text": "AGENTS.md" },
-    { "do": "shot", "name": "03-edit" },
+    { "do": "type", "text": "What ships this week?" },
+    { "do": "key", "key": "Enter" },
+    { "do": "see", "text": "echo: What ships this week?" },
+    { "do": "type", "text": "/bot " },
+    { "do": "see", "text": "/bot wipe" },
+    { "do": "shot", "name": "03-commands" },
+    { "do": "key", "key": "Escape" },
     { "do": "theme", "dark": false },
     { "do": "shot", "name": "04-light" },
     { "do": "theme", "dark": true },
-    { "do": "click", "name": "Cancel", "only": "desktop" },
-    { "do": "key", "key": "Escape", "only": "tui" },
     { "do": "resize", "w": 760, "h": 720, "only": "desktop" },
     { "do": "resize", "w": 80, "h": 24, "only": "tui" },
     { "do": "shot", "name": "05-narrow" }

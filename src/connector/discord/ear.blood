@@ -4,7 +4,7 @@ priv const SEEN_CAPACITY: u64 = 256
 
 /// What a bot makes of the things Discord tells it.
 pub struct Ear {
-    priv name: viz.types.BotName
+    priv thread: viz.types.ThreadId
     priv config: Config
     /// Known once it has logged in.
     priv me: Option<discord.UserId> = .None
@@ -13,8 +13,8 @@ pub struct Ear {
     priv names: Map<discord.ChannelId, Option<str>> = Map.new()
 }
 
-pub fn Ear.new(name: viz.types.BotName, config: Config) -> Ear {
-    Ear { name: name.clone(), config: config.clone(), seen: Seen.new(), attention: Attention.new() }
+pub fn Ear.new(thread: viz.types.ThreadId, config: Config) -> Ear {
+    Ear { thread, config: config.clone(), seen: Seen.new(), attention: Attention.new() }
 }
 
 /// What the desk should be told of `event`, if anything. Discord may say the same thing twice.
@@ -29,7 +29,7 @@ pub fn Ear.hear(mut e: Ear, event: discord.Event, crew: Crew) -> Option<viz.conn
             let place = channel_name(message, mut e.names)
             let post = post_of(message, why, e.config.users, bots, place)
             let unaddressed = message.mentions.is_empty() && message.reply_to is .None
-            return .Some(.Message { bot: e.name.clone(), text: message.readable(), post, unaddressed })
+            return .Some(.Message { thread: e.thread, text: message.readable(), source: .Discord { post }, unaddressed })
         }
         _ => {}
     }

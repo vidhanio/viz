@@ -27,6 +27,12 @@ struct V2Conn {
     /// What viz was told of that. It isn't told when something older than its prompt ends.
     told: State = .Idle { cancelled: false }
     background: Option<Vec<acp.Open<acp.BackgroundWork>>> = .None
+    /// Messages for the work that goes on, which it has yet to answer.
+    steers: Vec<Steer> = []
+    /// Messages of the user that were added since the first of those was sent.
+    joined: Vec<acp.MessageId> = []
+    /// The work came to rest before it answered them all. It takes up those it didn't get to, so that needn't be the end.
+    held: Option<Held> = .None
     turn: Option<Turn> = .None
     /// What it said in each message of the turn so far, and in each thought: those have ids of their own.
     messages: Map<acp.MessageId, str> = Map.new()
@@ -60,6 +66,9 @@ struct Turn {
     held: Option<acp.SessionState> = .None
 }
 
+/// How the work ended, and which messages had `joined` it by then.
+priv struct Held { end: acp.SessionState, joined: Vec<acp.MessageId> }
+
 /// A message of the user, and how the work ended that it was added to, if it has. A rest before it was added says nothing of it.
 priv struct Added { message: acp.MessageId, end: Option<acp.SessionState> = .None }
 
@@ -75,7 +84,7 @@ fn V2Conn.capabilities(c: V2Conn) -> Capabilities {
     let .Some(able) = agent.capabilities.session else { return Capabilities {} }
     Capabilities {
         images: able.prompt is .Some(takes) && takes.image is .Some(_), instructions: able.system_prompt is .Some(_)
-        titles: able.title is .Some(_), states: true, options: able.options is .Some(_), close: true, delete: able.delete is .Some(_)
+        titles: able.title is .Some(_), states: true, steers: true, options: able.options is .Some(_), close: true, delete: able.delete is .Some(_)
     }
 }
 
@@ -90,8 +99,39 @@ fn V2Conn.prompt(mut c: V2Conn, blocks: Vec<acp.ContentBlock>) -> Vec<Said> fail
     []
 }
 
-fn V2Conn.cancel(mut c: V2Conn) fails { acp.Error } {
+/// The harness adds it to the work where that has room for it: between two tools, say.
+fn V2Conn.steer(mut c: V2Conn, key: viz.types.QueuedId, blocks: Vec<acp.ContentBlock>) -> bool {
+    let .Some(session) = c.session else { return false }
+    if !c.active || c.held is .Some(_) { return false }
+    let .Ok(request) = try c.client.prompt(session, blocks) else { return false }
+    if c.steers.is_empty() { c.joined.clear() }
+    c.steers.push(Steer { request, key })
+    true
+}
+
+/// It answered: the message is part of the conversation, as `message`, or never will be.
+priv fn V2Conn.steered(mut c: V2Conn, key: viz.types.QueuedId, message: Option<acp.MessageId>) -> Vec<Said> fails { acp.Error } {
+    let said: Vec<Said> = [.Steered { key, taken: message is .Some(_) }]
+    // One that was added after the work came to rest is more work.
+    if message is .Some(added) && c.held is .Some(rest) && !rest.joined.contains(added) { c.held = .None }
+    if c.steers.is_empty() && c.held.take() is .Some(rest) { said.append_move(c.rested(rest.end)?) }
+    said
+}
+
+/// What it says of messages for work that was stopped or gave up doesn't matter any more.
+priv fn V2Conn.drop_steers(mut c: V2Conn) {
+    for one in std.mem.take(mut c.steers) { c.favours.push(one.request.clone()) }
+    c.held = .None
+}
+
+/// Returns what that means already.
+fn V2Conn.cancel(mut c: V2Conn) -> Vec<Said> fails { acp.Error } {
+    if c.held is .Some(_) {
+        c.drop_steers()
+        return c.rested(.Idle { reason: .Some(.Cancelled), error: .None })?
+    }
     if (c.turn is .Some(_) || c.active) && c.session is .Some(session) { c.client.cancel(session)? }
+    []
 }
 
 fn V2Conn.set(mut c: V2Conn, step: viz.settings.Step) fails { acp.Error } {
@@ -214,6 +254,7 @@ priv fn V2Conn.answered(mut c: V2Conn, request: jsonrpc.Id, answer: acp.v2.Answe
         }
         .Closed => { c.closing = false; c.session = .None; [] }
         .Inserted(message) => {
+            if take_steer(mut c.steers, request) is .Some(key) { return c.steered(key, .Some(message.clone()))? }
             let .Some(turn) = c.turn.take() else { return [] }
             if turn.request != request { c.turn = .Some(turn); return [] }
             turn.inserted = .Some(message.clone())
@@ -275,6 +316,7 @@ priv fn V2Conn.initial_options(c: V2Conn) -> Vec<acp.v2.InitialOption> {
 /// Makes up for a refusal, if anything can.
 priv fn V2Conn.refused(mut c: V2Conn, e: acp.Error) -> Vec<Said> fails { acp.Error } {
     if e is .Refused { request, method, code, .. } {
+        if take_steer(mut c.steers, request) is .Some(key) { return c.steered(key, .None)? }
         // It may still open the session it has no options to tell of, or say that it is lost.
         if method == "session/options" && c.origin.session() is .Some(old) { c.resume(old)?; return [] }
         if method == "session/options" && code == jsonrpc.ERR_METHOD_NOT_FOUND && c.origin is .Inspect { session: .None } { c.start()?; return [] }
@@ -393,6 +435,7 @@ priv fn V2Conn.child(mut c: V2Conn, session: acp.SessionId, update: acp.v2.Sessi
 }
 
 priv fn V2Conn.added(mut c: V2Conn, message: acp.MessageId) {
+    if !c.steers.is_empty() && !c.joined.contains(message) { c.joined.push(message.clone()) }
     let .Some(turn) = c.turn.take() else { return }
     if turn.inserted is .Some(own) { if own == message { turn.mine = true } }
     else if !turn.added.any({ one => one.message == message }) { turn.added.push(Added { message: message.clone() }) }
@@ -436,7 +479,14 @@ priv fn V2Conn.moved(mut c: V2Conn, state: acp.SessionState) -> Vec<Said> fails 
     }
     // `Resumed` tells it.
     if c.resuming is .Some(_) { return [] }
-    if state is .Idle { .. } { return if rested { [] } else { c.rested(state)? } }
+    if state is .Idle { reason, .. } {
+        if rested { return [] }
+        if reason is .Some(.Cancelled) | .Some(.Error) { c.drop_steers() }
+        if c.steers.is_empty() { return c.rested(state)? }
+        c.held = .Some(Held { end: state.clone(), joined: c.joined.clone() })
+        return []
+    }
+    if c.active { c.held = .None }
     if c.active && !worked && c.turn is .Some(turn) { c.turn = .Some(Turn { mine: true, held: .None, ..turn.clone() }) }
     c.told.become(c.now)
 }

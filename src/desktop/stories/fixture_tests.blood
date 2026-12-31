@@ -3,8 +3,8 @@ namespace viz.desktop
 
 priv fn fixture_thread(id: i64, title: str) -> viz.protocol.Thread {
     viz.protocol.Thread {
-        id: viz.types.ThreadId.new(id), title: title.clone(), repo: "/repo", cwd: "/repo", harness: viz.types.HarnessName.new("mock"),
-        settings: viz.protocol.Tuned { all: [] }, parent: .None, bot: .None, archived: false, updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Completed),
+        id: viz.types.ThreadId.new(id), title: title.clone(), cwd: "/repo", harness: viz.types.HarnessName.new("mock"),
+        settings: viz.protocol.Tuned { all: [] }, parent: .None, archived: false, updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Completed),
     }
 }
 
@@ -26,9 +26,8 @@ fn fixture_change() -> viz.change.Change {
 fn talking_app() -> App {
     let app = App.new("/repo", viz.theme.Palette.standard())
     app.initial = false
-    app.model.replace_threads([fixture_thread(41, "Smooth chart updates"), fixture_thread(44, "Tighten focus rings")], [])
+    app.model.replace_threads([fixture_thread(41, "Smooth chart updates"), fixture_thread(44, "Tighten focus rings")], [], [])
     app.model.active = .Some(viz.types.ThreadId.new(41))
-    app.model.tabs = [viz.types.ThreadId.new(41)]
     app.model.turns = [
         fixture_turn(1, "Can you trace why the bars flash?", [.Text { text: "The resize handler drops the previous frame. I'll check the paint path." }]),
         fixture_turn(2, "Keep the last frame and compare the results.", [
@@ -56,7 +55,7 @@ fn choosing_app() -> App {
     app.see_catalogue(.None, viz.protocol.Catalogue {
         preferred: .Some(mock.clone())
         offers: [viz.protocol.Offer {
-            harness: viz.protocol.Harness { id: mock, name: "Mock" }
+            harness: viz.protocol.Harness { id: mock, name: "Mock", usage: ["claude"] }
             settings: .Some([fixture_setting(viz.settings.MODEL, "large", ["large", "mini"]), fixture_setting(viz.settings.EFFORT, "High", ["High", "Medium", "Low"])])
         }]
     })
@@ -80,11 +79,11 @@ fn reviewing_app() -> App {
     let head = viz.types.CommitId.new("694ce9baca9a450d236da319bdbac1809b8751d0")
     app.inspector = .Git
     app.review = viz.session.client.Review {
-        source: .Some(.Branch), fetched: true, shown: .Change(fixture_change()),
+        source: .Some(.Branch), shown: .Change(fixture_change()),
         checkout: .Some(viz.git.Checkout {
-            linked: false, root: "/repo", upstream: .Some(viz.git.Drift { ahead: 1 }), remote: true, uncommitted: ["src/chart.blood"], staged: false,
-            base: .Some(viz.git.Base { name: viz.types.BranchName.new("main"), drift: viz.git.Drift { ahead: 1 }, local: true, merged: false, noop: false }),
-            seen: viz.git.Seen { branch: .Some(viz.types.BranchName.new("fix/chart")), head: .Some(head.clone()), tree: viz.git.Tree.new("4b825dc642cb6eb9a060e54bf8d69288fbee4904") },
+            linked: false, root: "/repo", upstream: .Some(viz.git.Drift { ahead: 1 }), uncommitted: ["src/chart.blood"],
+            base: .Some(viz.git.Base { name: viz.types.BranchName.new("main"), drift: viz.git.Drift { ahead: 1 }, merged: false }),
+            branch: .Some(viz.types.BranchName.new("fix/chart")), head: .Some(head.clone())
             commits: [viz.git.CommitInfo { id: head, summary: "Measure frame retention", at: viz.types.Moment { ms: 0 } }],
         }),
     }
@@ -99,16 +98,16 @@ fn crowded_app() -> App {
     let studio = viz.types.MachineName.new("studio")
     let nova = viz.types.BotName.new("nova")
     let away = fixture_thread(45, "Refresh snapshots")
-    away.machine = .Some(studio.clone())
+    away.id.machine = .Some(studio)
     let child = fixture_thread(46, "Check the keyboard")
     child.parent = .Some(viz.types.ThreadId.new(41))
     child.status = .Some(.Running)
     let failed = fixture_thread(47, "Index the archive")
     failed.status = .Some(.Failed)
     let bot = fixture_thread(48, "nova")
-    bot.bot = .Some(nova.clone())
+    bot.kind = .Bot { name: nova }
     app.model.threads.append_move([away, child, failed, bot])
-    app.model.silent = [studio.clone()]
+    app.model.silent = [studio]
     app.machines = [studio]
     let kinds: Vec<viz.tool.Act> = [
         .Write { path: "notes.md" }, .Search { words: "clear" }, .Find { pattern: "*.blood" }, .List { place: "src" },
@@ -126,14 +125,44 @@ fn crowded_app() -> App {
     ])
     app.model.turns.push(fixture_turn(3, "And the rest?", entries))
     app.model.background = .Some([viz.protocol.Background { kind: .Terminal, id: "preview", title: "just preview", started_at: at, can_stop: true }])
-    app.model.timers = [viz.protocol.Scheduled {
-        timer: viz.protocol.Timer { id: viz.types.TimerId.new(1), thread: viz.types.ThreadId.new(41), due_at: viz.types.Moment { ms: 60_000 }, repeat: .None, prompt: "Check CI" }, thread: .Some(viz.types.ThreadId.new(41)),
-    }]
-    app.model.quotas = [viz.usage.Quota { provider: .Claude, five_hour: .Some(viz.usage.Window { used_percent: 32, resets_at: .Some(viz.types.Moment { ms: 60_000 }) }), updated_at: at }]
+    app.model.timers = [viz.protocol.Timer { id: viz.types.TimerId.new(1), thread: viz.types.ThreadId.new(41), due_at: viz.types.Moment { ms: 60_000 }, repeat: .None, prompt: "Check CI" }]
+    app.model.quotas = [viz.usage.Quota { provider: "claude", windows: [viz.usage.Window { id: "session", label: "5h", used_percent: 32, resets_at: .Some(viz.types.Moment { ms: 60_000 }) }], updated_at: at }]
     app.model.questions = [
         viz.protocol.Question { id: viz.types.QuestionId.new(1), text: "Publish this preview?", kind: .Choice { choices: [acp.Choice { id: acp.ChoiceId.new("once"), name: "Allow once", kind: .AllowOnce }] } },
         viz.protocol.Question { id: viz.types.QuestionId.new(2), text: "Sign in", kind: .Url { url: "https://example.org/login", elicitation_id: acp.ElicitationId.new("login") } },
     ]
-    app.asking = viz.session.client.sync_asking(.None, app.model)
+    app.asking = viz.session.client.sync_asking(.None, app.model, false)
     app
+}
+
+fn Stage.input(mut s: Stage, ev: ui.Input) {
+    s.scene.input_with(mut s.app, ev, draw, on_motion)
+    let _ = s.settle()
+}
+
+fn Stage.key(mut s: Stage, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { s.input(.Key { key, mods }) }
+
+/// Text a host gives to whatever has the keyboard.
+fn Stage.say(mut s: Stage, text: str) { s.input(.Commit { text: text.clone() }) }
+
+fn Stage.write(mut s: Stage, text: str) { for ch in text.chars() { s.key(.Char { ch }) } }
+
+test "messages in a turn open the other thread and a failed delivery says why" {
+    let app = talking_app()
+    let peer = viz.types.ThreadId { number: 41, machine: .Some(viz.types.MachineName.new("studio")) }
+    let sender = viz.connector.Sender { thread: peer, name: "Ada" }
+    let place = viz.connector.Place.Discord { at: viz.connector.discord.Spot { channel: discord.ChannelId.new(7) } }
+    app.model.turns = [fixture_turn(3, "Check the release", [
+        .Steer { said: viz.prompt.Written.plain("Is it ready?"), source: .Some(.Thread { sender, waits: false }) },
+        .Told { to: peer, name: "Ada", text: "It is ready" },
+        .Act { call: viz.types.CallId.new(1), action: .Send { to: place, text: "Released" }, outcome: .Some(viz.connector.failed("No permission")) },
+    ])]
+    let s = Stage.of(app)
+    let _ = s.settle()
+    let seen = text_in(s.scene)
+    assert seen.contains("Is it ready?") && seen.contains("To Ada") && seen.contains("No permission")
+    let messages = find_controls(s.scene, "Open thread studio:41")
+    assert messages.len() == 2
+    s.input(.Activate { id: messages[1].id })
+    assert s.app.model.active == .Some(peer)
 }

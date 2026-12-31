@@ -31,7 +31,7 @@ priv fn named(key: str, value: str, name: str) -> Setting { Setting { choices: [
 test "only what is offered before and after and has another name now is a change" {
     let were = shown([named("model", "a", "Opus"), named("effort", "high", "High"), named("fast", "on", "On"), named("mode", "x", "Build")], [])
     let now = [named("model", "b", "Sonnet"), named("fast", "on", "Yes"), named("mode", "y", "Build"), named("tone", "dry", "Dry")]
-    assert swaps(were, now) == [Swap { key: "model", name: "model", was: "Opus", now: "Sonnet" }]
+    assert swaps(were, now) == [Swap { key: "model", was: "Opus", now: "Sonnet" }]
     assert swaps([], now).is_empty() && swaps(were, []).is_empty()
 }
 

@@ -1,6 +1,6 @@
 namespace viz.git
 
-/// How every file Git tracks, or would add, was at one moment. Clients send these back, and Git would take other text for an option.
+/// How every file Git tracks, or would add, was at one moment. Git would take other text for an option.
 @derive(Eq, Hash, viz.types.Name)
 @viz.types.Name(like: "object", what: "the hash of a Git tree")
 pub struct Tree { priv id: str }
@@ -27,30 +27,6 @@ pub enum View {
     Uncommitted
     /// What one commit did.
     Commit { commit: viz.types.CommitId }
-}
-
-/// How to merge a branch into its base.
-@derive(Copy, Eq, Show, std.Json)
-@std.Json(rename_all: "snake_case")
-pub enum LandMode {
-    Squash
-    Merge
-}
-
-/// What came of trying to merge a branch into its base.
-@derive(Eq, Show, std.Json)
-@std.Json(tag: "is", rename_all: "snake_case")
-pub enum LandOutcome {
-    Landed { commit: viz.types.CommitId }
-    Conflicts { files: Vec<str> }
-}
-
-/// What an undo or a redo did to files.
-@derive(Eq, Show, std.Json)
-pub struct Restored {
-    pub files: Vec<viz.change.File>
-    /// Turns without snapshots, whose files stay as they are.
-    pub unknown: u64 = 0
 }
 
 /// `data` holds the branch's commits and two more above them: what was staged, and then every file as it was. Only the branch's

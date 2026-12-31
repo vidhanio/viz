@@ -66,17 +66,17 @@ priv fn draw(mut tape: std.Tape) -> Vec<viz.scene.Step> needs { viz.scene.Seat }
 }
 
 priv fn walk(scene: viz.scene.Scene, mut steps: Vec<viz.scene.Step>, ui_seed: u64, generate: bool)
-    needs { viz.scene.Seat, viz.daemon.Simulation, viz.client.Daemon, std.sys.Fs } fails { viz.scene.Error }
+    needs { viz.scene.Seat, viz.daemon.Simulation, viz.client.Daemon, std.sys.Fs, std.sys.Clock } fails { viz.scene.Error }
 {
     let tape = std.tape.fresh(ui_seed)
-    let now = scene.file.now_ms
-    let _ = settle(now)?
+    let hand = Hand { now: scene.file.now_ms }
+    let _ = settle(hand.now)?
     verify(.None)?
     let i = 0u64
     while i < steps.len() || generate && i < 15 {
         if i == steps.len() { steps.append_move(draw(mut tape)) }
-        perform(scene, steps[i], .None, mut now)?
-        let _ = settle(now)?
+        perform(scene, steps[i], .None, mut hand)?
+        let _ = settle(hand.now)?
         // A randomly chosen command can be refused. verify always audits the frame and shadow first.
         verify(viz.scene.Seat.error_toast())?
         i += 1

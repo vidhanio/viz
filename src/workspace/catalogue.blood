@@ -37,17 +37,17 @@ fn Catalogue.new(config: viz.config.Config) -> Catalogue {
     let preferred = config.default_harness.clone()
     for (id, h) in config.harnesses.entries() {
         if preferred == .Some(id.clone()) {
-            offers.push(viz.protocol.Offer { harness: viz.protocol.Harness { id: id.clone(), name: h.name.clone() ?? "$id", brand: h.brand.clone() } })
+            offers.push(viz.protocol.Offer { harness: viz.protocol.Harness { id: id.clone(), name: h.name.clone() ?? "$id", icon: h.icon.clone(), usage: h.usage.clone() } })
         }
     }
     for (id, h) in config.harnesses.entries() {
         if preferred != .Some(id.clone()) && !h.detected {
-            offers.push(viz.protocol.Offer { harness: viz.protocol.Harness { id: id.clone(), name: h.name.clone() ?? "$id", brand: h.brand.clone() } })
+            offers.push(viz.protocol.Offer { harness: viz.protocol.Harness { id: id.clone(), name: h.name.clone() ?? "$id", icon: h.icon.clone(), usage: h.usage.clone() } })
         }
     }
     for (id, h) in config.harnesses.entries() {
         if preferred != .Some(id.clone()) && h.detected {
-            offers.push(viz.protocol.Offer { harness: viz.protocol.Harness { id: id.clone(), name: h.name.clone() ?? "$id", brand: h.brand.clone() } })
+            offers.push(viz.protocol.Offer { harness: viz.protocol.Harness { id: id.clone(), name: h.name.clone() ?? "$id", icon: h.icon.clone(), usage: h.usage.clone() } })
         }
     }
     let schedule = [Inspection {} for _ in offers]
@@ -59,7 +59,7 @@ fn Workspace.reset_catalogue(mut w: Workspace, config: viz.config.Config, change
     next.generation = w.catalogue.generation + 1
     next.snapshot.revision = w.catalogue.snapshot.revision
     // Keep machines from the running daemon, as `machines` only takes effect on restart.
-    next.snapshot.machines = w.machines.clone()
+    next.snapshot.machines = w.machines()
     for offer in mut next.snapshot.offers {
         if changed.any({ id => id == offer.harness.id }) { continue }
         for old in w.catalogue.snapshot.offers {

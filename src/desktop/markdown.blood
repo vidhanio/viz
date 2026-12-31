@@ -3,14 +3,12 @@
 namespace viz.desktop
 
 /// Renders Markdown `text` as clean desktop blocks with syntax-highlighted code cards, inline Mermaid diagrams, and images.
-fn draw_markdown(mut v: ui.View<Msg>, key: str, text: str, images: ImageStore, t: Theme, width: f32, glide: bool = false, lit: Lit = Lit {}, expanded: [str] = []) {
-    // The colours stay the same for as long as the window is open. The icons come after it.
+fn draw_markdown(mut v: ui.View<Msg>, advances: Advances, key: str, text: str, images: ImageStore, t: Theme, width: f32, glide: bool = false, lit: Lit = Lit {}, expanded: [str] = []) {
     let raw_hash = 0u64
     for k in expanded { if k.starts_with("mermaid-src-") { raw_hash = std.Hash.hash((raw_hash, std.Hash.hash(k))) } }
-    let .Some(memo) = v.begin_memo(key, std.Hash.hash((std.Hash.hash(text), images.stamp(), t.icons.stamp(), ((width.to_u64(), glide, raw_hash), (std.Hash.hash(lit.query), lit.here))))) else { return }
+    let .Some(memo) = v.begin_memo(key, std.Hash.hash((std.Hash.hash(text), images.stamp(), t.stamp(), ((width.to_u64(), glide, raw_hash), (std.Hash.hash(lit.query), lit.here))))) else { return }
     let blocks = viz.session.content.parse_markdown(text)
-    let advances = measure_advances(mut v)
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: found_style(mut v, lit.here, glide, t) }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: ROOMY, style: found_style(mut v, lit.here, glide, t) }) { mut v =>
         for i in 0..blocks.len() {
             draw_block(mut v, i, blocks[i], images, t, advances, width, false, lit, expanded)
         }
@@ -20,15 +18,15 @@ fn draw_markdown(mut v: ui.View<Msg>, key: str, text: str, images: ImageStore, t
 
 /// The message the find bar is at lies on a wash of its own, since not every block can light up words.
 priv fn found_style(mut v: ui.View<Msg>, here: bool, glide: bool, t: Theme) -> ui.StyleId {
-    v.style(ui.Style { bg: if here { .Some(ui.Color.mix_srgb(t.surface, t.warn, 0.08)) } else { .None }, corners: .Rounded, radius: 6.0, ..glide_motion(glide) })
+    v.style(ui.Style { bg: if here { .Some(t.match_block()) } else { .None }, corners: .Rounded, radius: RADIUS_CONTROL, ..glide_motion(glide) })
 }
 
 priv fn draw_block(mut v: ui.View<Msg>, ix: u64, block: viz.session.content.Block, images: ImageStore, t: Theme, advances: Advances, width: f32, bubble: bool = false, lit: Lit = Lit {}, expanded: [str] = []) {
     match block {
         .Heading { level, runs } => {
             let st = v.style(ui.Style { font: font_heading(level), color: .Some(t.text_strong) })
-            v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 4.0, bottom: 2.0 } }) { mut v =>
-                v.text_box("h", plain_runs(runs), .Fill, .Hug, st)
+            v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: TIGHT, bottom: HAIR } }) { mut v =>
+                if is_plain(runs) { v.text_box("h", plain_runs(runs), .Fill, .Hug, st) } else { draw_prose(mut v, "h", runs, advances, width, t.text_strong, t, bubble, lit) }
             }
         }
         .Paragraph { runs } => {
@@ -51,12 +49,12 @@ priv fn draw_block(mut v: ui.View<Msg>, ix: u64, block: viz.session.content.Bloc
             let card = v.style(ui.Style {
                 bg: .Some(t.surface.with_alpha(0.55))
                 corners: .Rounded
-                radius: 8.0
-                pad: ui.Insets.xy(12.0, 8.0)
+                radius: RADIUS_CONTROL
+                pad: ui.Insets.xy(ROOMY, GAP)
             })
-            v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
-                v.col("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: bar }) { mut v => v.decorative() }
-                v.col("lines", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: ROOMY, style: card }) { mut v =>
+                v.col("bar", ui.Box { w: .Fixed { pt: STROKE }, h: .Fill, style: bar }) { mut v => v.decorative() }
+                v.col("lines", ui.Box { w: .Fill, h: .Hug, gap: TIGHT }) { mut v =>
                     for li in 0..lines.len() {
                         draw_prose(mut v, "q-$li", lines[li], advances, width - 37.0, t.text_muted, t, bubble, lit)
                     }
@@ -66,22 +64,22 @@ priv fn draw_block(mut v: ui.View<Msg>, ix: u64, block: viz.session.content.Bloc
         .ListItem { depth, marker, checked, runs } => {
             let indent = std.num.min(depth, 4u64).to_f32() * 16.0
             let mark_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.accent) })
-            v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: indent + 4.0 } }) { mut v =>
+            v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: GAP, pad: ui.Insets { left: indent + 4.0 } }) { mut v =>
                 if checked is .Some(done) {
-                    v.row("m", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: PROSE_LINE }, align: .Center }) { mut v =>
+                    v.row("m", ui.Box { w: .Fixed { pt: ICON_SIZE }, h: .Fixed { pt: PROSE_LINE }, align: .Center }) { mut v =>
                         lucide_icon(mut v, "ic", if done { .Check } else { .Circle }, if done { .Ok } else { .Faint }, t)
                     }
                 } else {
-                    v.text_box("m", std.text.trim(marker), .Fixed { pt: 14.0 }, .Fixed { pt: PROSE_LINE }, mark_st)
+                    v.text_box("m", std.text.trim(marker), .Fixed { pt: ICON_SIZE }, .Fixed { pt: PROSE_LINE }, mark_st)
                 }
                 v.col("body", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                     draw_prose(mut v, "r", runs, advances, width - indent - 26.0, t.text, t, bubble, lit)
                 }
             }
         }
-        .Table { headers, rows } => draw_table(mut v, ix, headers, rows, t)
+        .Table { headers, rows } => draw_table(mut v, ix, headers, rows, t, advances, width, lit)
         .Rule => {
-            v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, TIGHT) }) { mut v =>
                 hairline_h(mut v, "rule", t)
             }
         }
@@ -95,12 +93,12 @@ fn draw_code_block(mut v: ui.View<Msg>, ix: u64, lang: str, text: str, t: Theme)
         border_w: 1.0
         border: .Some(t.border)
         corners: .Rounded
-        radius: 9.0
+        radius: RADIUS_CARD
         clip_children: true
     })
     let head = v.style(ui.Style {
         bg: .Some(t.surface)
-        pad: ui.Insets.xy(12.0, 5.0)
+        pad: ui.Insets.xy(ROOMY, TIGHT)
     })
     let lang_label = viz.session.client.code_block_label(lang)
     v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, style: card }) { mut v =>
@@ -116,9 +114,9 @@ fn draw_code_block(mut v: ui.View<Msg>, ix: u64, lang: str, text: str, t: Theme)
 
 /// Renders syntax-highlighted code lines inside an already-framed code or Mermaid source card.
 fn draw_code_lines(mut v: ui.View<Msg>, lang: str, text: str, t: Theme) {
-    let body_pad = ui.Insets.xy(12.0, 10.0)
+    let body_pad = ui.Insets.xy(ROOMY, ROOMY)
     let lines = viz.session.content.highlight_code(lang, text)
-    v.col("code", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: body_pad }) { mut v =>
+    v.col("code", ui.Box { w: .Fill, h: .Hug, gap: HAIR, pad: body_pad }) { mut v =>
         if lines.is_empty() {
             let empty_st = v.style(ui.Style { font: font_mono(), color: .Some(t.text_faint) })
             v.text("empty", " ", empty_st)
@@ -145,7 +143,7 @@ fn draw_code_lines(mut v: ui.View<Msg>, lang: str, text: str, t: Theme) {
     }
 }
 
-priv fn draw_table(mut v: ui.View<Msg>, ix: u64, headers: Vec<Vec<viz.session.content.Run>>, rows: Vec<Vec<Vec<viz.session.content.Run>>>, t: Theme) {
+priv fn draw_table(mut v: ui.View<Msg>, ix: u64, headers: Vec<Vec<viz.session.content.Run>>, rows: Vec<Vec<Vec<viz.session.content.Run>>>, t: Theme, advances: Advances, width: f32, lit: Lit) {
     let cols = std.num.max(1u64, headers.len())
     let tracks = [ui.GridTrack.fr(1.0) for _ in 0..cols]
     let card = v.style(ui.Style {
@@ -153,11 +151,11 @@ priv fn draw_table(mut v: ui.View<Msg>, ix: u64, headers: Vec<Vec<viz.session.co
         border_w: 1.0
         border: .Some(t.border)
         corners: .Rounded
-        radius: 8.0
+        radius: RADIUS_CONTROL
         clip_children: true
     })
-    let head_st = v.style(ui.Style { bg: .Some(t.surface_raised), pad: ui.Insets.xy(10.0, 6.0) })
-    let cell_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0) })
+    let head_st = v.style(ui.Style { bg: .Some(t.surface_raised), pad: ui.Insets.xy(ROOMY, SNUG) })
+    let cell_st = v.style(ui.Style { pad: ui.Insets.xy(ROOMY, SNUG) })
     let th_txt = v.style(ui.Style { font: font_ui_semibold(), color: .Some(t.text_strong) })
     let td_txt = v.style(ui.Style { font: font_ui(), color: .Some(t.text) })
     v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, style: card }) { mut v =>
@@ -172,16 +170,20 @@ priv fn draw_table(mut v: ui.View<Msg>, ix: u64, headers: Vec<Vec<viz.session.co
             let row = rows[ri]
             v.grid("r-$ri", ui.Box { w: .Fill, h: .Hug, style: cell_st }, tracks) { mut v =>
                 for ci in 0..cols {
-                    let txt = if ci < row.len() { plain_runs(row[ci]) } else { "" }
-                    v.text_box("c-$ci", txt, .Fill, .Hug, td_txt)
+                    if ci < row.len() && !is_plain(row[ci]) {
+                        draw_prose(mut v, "c-$ci", row[ci], advances, (width - 2.0 * ROOMY) / cols.to_f32(), t.text, t, false, lit)
+                        continue
+                    }
+                    v.text_box("c-$ci", if ci < row.len() { plain_runs(row[ci]) } else { "" }, .Fill, .Hug, td_txt)
                 }
             }
         }
     }
 }
 
-/// Renders inline runs cleanly: plain/single-style paragraphs wrap natively as one `text_box`,
-/// while mixed inline code/link runs stay readable and preserve safe clickable/copyable links.
+/// Whether `runs` are all words of one kind, which the host breaks into lines itself.
+priv fn is_plain(runs: [viz.session.content.Run]) -> bool { !runs.any({ r => r.code || r.link is .Some || r.strike }) }
+
 priv fn plain_runs(runs: [viz.session.content.Run]) -> str {
     let out = ""
     for r in runs { out.push(r.text) }

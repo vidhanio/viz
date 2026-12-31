@@ -1,6 +1,6 @@
 namespace viz.desktop
 
-priv fn all_brands() -> Vec<Brand> { [.Claude, .Codex, .OpenCode, .Pi, .Omp, .Dsh, .Agy] }
+priv fn all_icons() -> Vec<HarnessIcon> { [.Claude, .OpenAI, .OpenCode, .Pi, .OhMyPi, .DeepSeek, .Antigravity] }
 
 priv fn alpha_at(img: DecodedImage, x: u64, y: u64) -> u8 {
     img.pixels[(y * img.w.to_u64() + x) * 4u64 + 3u64]
@@ -21,19 +21,19 @@ priv fn has_colour(img: DecodedImage, colour: (u8, u8, u8)) -> bool {
 }
 
 test "every mark is square, fills most of its box and is centred within a pixel" {
-    provide { BrandAssets } {
-        let ids = ["claude", "codex", "opencode", "pi", "omp", "dsh", "agy"]
-        let brands = all_brands()
-        assert brands.len() == ids.len()
-        for i in 0..brands.len() { assert Brand.parse(ids[i]) == .Some(brands[i]) }
-        assert Brand.parse("viz") == .Some(.Viz)
+    provide { HarnessIconAssets } {
+        let ids = ["claude", "openai", "opencode", "pi", "oh-my-pi", "deepseek", "antigravity"]
+        let icons = all_icons()
+        assert icons.len() == ids.len()
+        for i in 0..icons.len() { assert HarnessIcon.parse(ids[i]) == .Some(icons[i]) }
+        assert HarnessIcon.parse("viz") == .Some(.Viz)
         for dark in [false, true] {
-            let cat = render_brand(.Viz, 64u32, dark) ?? fail std.NotFound {}
+            let cat = render_icon(.Viz, 64u32, dark) ?? fail std.NotFound {}
             assert cat.w == 64u32 && cat.h == 64u32 && cat.pixels.len() == 64u64 * 64u64 * 4u64
         }
-        for brand in brands {
+        for icon in icons {
             for dark in [false, true] {
-                let img = render_brand(brand, 256u32, dark) ?? fail std.NotFound {}
+                let img = render_icon(icon, 256u32, dark) ?? fail std.NotFound {}
                 assert img.w == 256u32 && img.h == 256u32 && img.pixels.len() == 256u64 * 256u64 * 4u64
                 let min_x = 256u64
                 let min_y = 256u64
@@ -65,23 +65,23 @@ test "every mark is square, fills most of its box and is centred within a pixel"
 }
 
 test "marks keep their official colours, light and dark variants, and drop to the exact device pixels" {
-    provide { BrandAssets } {
-        for brand in all_brands() {
-            let img = render_brand(brand, 17u32, true) ?? fail std.NotFound {}
+    provide { HarnessIconAssets } {
+        for icon in all_icons() {
+            let img = render_icon(icon, 17u32, true) ?? fail std.NotFound {}
             assert img.w == 17u32 && img.h == 17u32 && img.pixels.len() == 17u64 * 17u64 * 4u64
             assert alpha_at(img, 0u64, 0u64) == 0u8 && alpha_at(img, 16u64, 16u64) == 0u8
             let lit = false
             for i in 0..17u64 * 17u64 { if alpha_at(img, i % 17u64, i / 17u64) > 0u8 { lit = true } }
             assert lit
         }
-        assert has_colour(render_brand(.Codex, 64u32, false) ?? fail std.NotFound {}, (0u8, 0u8, 0u8))
-        assert has_colour(render_brand(.Codex, 64u32, true) ?? fail std.NotFound {}, (255u8, 255u8, 255u8))
-        assert has_colour(render_brand(.Dsh, 64u32, true) ?? fail std.NotFound {}, (0x4du8, 0x6bu8, 0xfeu8))
-        assert has_colour(render_brand(.Claude, 64u32, true) ?? fail std.NotFound {}, (0xd9u8, 0x77u8, 0x57u8))
-        let dark = render_brand(.OpenCode, 100u32, true) ?? fail std.NotFound {}
+        assert has_colour(render_icon(.OpenAI, 64u32, false) ?? fail std.NotFound {}, (0u8, 0u8, 0u8))
+        assert has_colour(render_icon(.OpenAI, 64u32, true) ?? fail std.NotFound {}, (255u8, 255u8, 255u8))
+        assert has_colour(render_icon(.DeepSeek, 64u32, true) ?? fail std.NotFound {}, (0x4du8, 0x6bu8, 0xfeu8))
+        assert has_colour(render_icon(.Claude, 64u32, true) ?? fail std.NotFound {}, (0xd9u8, 0x77u8, 0x57u8))
+        let dark = render_icon(.OpenCode, 100u32, true) ?? fail std.NotFound {}
         assert alpha_at(dark, 50u64, 32u64) == 0u8
         assert rgb_at(dark, 50u64, 60u64) == (0x4bu8, 0x4bu8, 0x4bu8)
-        let light = render_brand(.OpenCode, 100u32, false) ?? fail std.NotFound {}
+        let light = render_icon(.OpenCode, 100u32, false) ?? fail std.NotFound {}
         assert alpha_at(light, 50u64, 32u64) == 0u8
         assert rgb_at(light, 50u64, 60u64) == (0xd2u8, 0xd2u8, 0xd2u8)
         assert mark_px(16.0, 2.0) == 32u32 && mark_px(14.0, 1.5) == 21u32 && mark_px(0.1, 1.0) == 1u32
@@ -89,13 +89,13 @@ test "marks keep their official colours, light and dark variants, and drop to th
 }
 
 test "a harness with no mark gets a letter" {
-    assert Brand.parse("gemini") is .None && Brand.parse("nope") is .None
+    assert HarnessIcon.parse("gemini") is .None && HarnessIcon.parse("nope") is .None
     assert letter_of("mock") == "M" && letter_of("9lives") == "9" && letter_of("cloud") == "C" && letter_of("!!!") == "?"
 }
 
 test "the mark cache keeps what is wanted and retires the rest" {
-    let key = MarkKey { brand: .Claude, px: 16u32, dark: true }
-    let other = MarkKey { brand: .Codex, px: 16u32, dark: true }
+    let key = MarkKey { icon: .Claude, px: 16u32, dark: true }
+    let other = MarkKey { icon: .OpenAI, px: 16u32, dark: true }
     let cache = MarkCache {}
     assert cache.sync_wanted([key]) == [key]
     let blank = DecodedImage { w: 1u32, h: 1u32, pixels: [] }

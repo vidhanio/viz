@@ -47,7 +47,7 @@ test "an effort shows at once and holds until the daemon answers for it" {
     let app = with_efforts(["low", "high"], "low")
     let thread = viz.types.ThreadId.new(1)
     app.preferred = .Some(viz.types.HarnessName.new("mock"))
-    app.model.replace_threads([agent_thread(1, .None, .Completed)], [])
+    app.model.replace_threads([agent_thread(1, .None, .Completed)], [], [])
     app.model.created(thread)
     app.open_models()
     app.set_effort("high")
@@ -62,11 +62,9 @@ test "/effort opens the models at the effort, and /effort high sets it" {
     let app = with_efforts(["low", "high"], "low")
     let sink = ui.Cmds.new<Msg>()
     app.editor.set_text("/effort high")
-    update(mut app, .Send { hurry: false }, mut sink)
+    update(mut app, .Send { queue: false }, mut sink)
     assert app.effort_label() == .Some("high") && app.picker is .None
     update(mut app, .RunCommand(.Effort), mut sink)
     assert app.picker is .Some(p) && p.menu is .Models && p.on_effort
-    // Enter then has nothing to say about the model.
-    update(mut app, .PickerSubmit, mut sink)
-    assert app.picker is .None && app.model_label() == "Big 5"
+
 }

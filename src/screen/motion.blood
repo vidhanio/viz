@@ -29,15 +29,15 @@ fn Motion.locate(mut m: Motion, rt: tui.Runtime<Msg>) {
 priv const SECOND_NS: u64 = 1_000_000_000
 
 /// The clock keeps the time of the turn when it was drawn, then only counts monotonic time.
-fn Motion.paint(mut m: Motion, mut g: terminal.Grid, now: u64, color: tui.Color) {
-    let still = g.glyphs is .Ascii
-    let frame = if still { "*" } else { viz.session.client.spinner(now) }
+fn Motion.paint(mut m: Motion, mut g: terminal.Grid, now: u64, color: ui.tokens.PackedColor) {
+    let ascii = g.glyphs is .Ascii
+    let frame = if ascii { "*" } else { viz.session.client.spinner(now) }
     for cell in m.marks {
         let style = terminal.cell_style(g, cell.col, cell.row)
-        terminal.put_grapheme(mut g, cell.col, cell.row, frame, terminal.Style { fg: color.to_term(), ..style })
+        terminal.put_grapheme(mut g, cell.col, cell.row, frame, terminal.Style { fg: tui.to_term_style(color, ui.tokens.PackedColor.default(), 0).fg, ..style })
     }
     let step = viz.session.client.SPIN_NS
-    m.next = if still || m.marks.is_empty() { 0 } else { now - now % step + step }
+    m.next = if ascii || m.marks.is_empty() { 0 } else { now - now % step + step }
     if m.clock is .Some(clock) {
         let passed = std.u64.saturating_sub(now, clock.since)
         if passed >= SECOND_NS {
@@ -51,6 +51,6 @@ fn Motion.paint(mut m: Motion, mut g: terminal.Grid, now: u64, color: tui.Color)
             }
             m.clock = .Some(ClockRow { elapsed, since: now - passed % SECOND_NS, ..clock })
         }
-        if still || m.next == 0 { m.next = now - passed % SECOND_NS + SECOND_NS }
+        if ascii || m.next == 0 { m.next = now - passed % SECOND_NS + SECOND_NS }
     }
 }

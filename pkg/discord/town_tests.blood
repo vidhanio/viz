@@ -62,7 +62,7 @@ priv fn secret(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.Malf
 /// Ben listens in a task of his own, so `events` is all that is shared with him.
 priv fn asks_the_real_one(dir: str)
     needs {
-        std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.test.Asserts,
+        std.Log, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks, std.test.Asserts,
     }
     fails { Error, InvalidEmoji, InvalidId, TooLong, std.Malformed, std.sys.IoError }
 {
@@ -105,7 +105,7 @@ priv fn asks_the_real_one(dir: str)
 }
 
 test "the real Discord keeps the promises a town makes" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, tls.Disabled } {
         let dir = std.sys.Env.var_strict("DISCORD_TEST_DIR")?
         // There is no way to skip a test. `tools/gate --deep` says when it couldn't ask.
         if dir is .Some(given) { asks_the_real_one(given)? }

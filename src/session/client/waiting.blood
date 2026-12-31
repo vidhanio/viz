@@ -1,0 +1,16 @@
+/// What waits for the open thread, as every client shows it.
+namespace viz.session.client
+
+/// Where a waiting message came from, or what will become of one the owner wrote.
+pub fn waiting_label(one: viz.protocol.Queued) -> str {
+    if one.source is .Some(source) { source.label() } else if one.steers { "Steering" } else { "Queued" }
+}
+
+/// The start of what a waiting message says, on one line.
+pub fn waiting_preview(one: viz.protocol.Queued) -> str {
+    let words = std.text.join(std.text.split_whitespace(one.said.copy_text()), " ")
+    if words.is_empty() { "Attachment" } else { truncate_utf8(words, 160) }
+}
+
+/// Whether some of it is the owner's own, so it can go back in the box.
+pub fn can_take_back(model: viz.session.Model) -> bool { model.queue.any({ one => one.source is .None }) }

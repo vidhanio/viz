@@ -1,0 +1,82 @@
+/// Projects and their leads. A project is the root of a Git repository, and has a lead from when viz first meets it.
+namespace viz.workspace
+
+/// What another thread runs on unless someone says otherwise.
+fn Workspace.any_harness(w: Workspace, wanted: Option<viz.types.HarnessName> = .None) -> std.Result<viz.types.HarnessName, viz.protocol.Reply> {
+    if wanted is .Some(name) { return if w.harnesses.contains(name) { .Ok(name.clone()) } else { .Err(w.no_harness(name)) } }
+    if w.default_harness is .Some(name) { return .Ok(name.clone()) }
+    if w.harnesses.is_empty() { return .Err(refused("no harness is set up. Add one under harnesses in the config")) }
+    .Ok(w.harnesses.keys_view()[0].clone())
+}
+
+/// The project whose root is `root`, which is made known if it wasn't. `None` for the folder of a bot, or while there is no harness for a lead.
+fn Workspace.project_of(mut w: Workspace, root: str, now: viz.types.Moment, harness: Option<viz.types.HarnessName> = .None) -> Option<viz.protocol.Project>
+    needs { sql.Db } fails { sql.Error }
+{
+    if viz.store.project_at(root)? is .Some(known) { return .Some(known) }
+    if viz.store.is_home(root)? { return .None }
+    let chosen = if harness is .Some(name) { name.clone() } else { w.any_harness().ok() ?? return .None }
+    let id = viz.store.create_project(root, w.default_harness.clone() ?? chosen, now)?
+    let .Some(project) = viz.store.project(id)? else { return .None }
+    w.updates.push(.Project { project: project.clone() })
+    w.thread_changed(project.lead)?
+    .Some(project)
+}
+
+fn Workspace.open(mut w: Workspace, dir: str, now: viz.types.Moment) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    let found = viz.git.Git.root(dir) catch { e => return refused("$dir: ${e.message()}") }
+    let .Some(root) = found else { return .Opened { project: .None } }
+    .Opened { project: w.project_of(root, now)? }
+}
+
+priv fn no_project(id: viz.types.ProjectId) -> viz.protocol.Reply { refused("there is no project $id") }
+
+/// The project is like this now, and so is its lead, which goes by its name.
+priv fn Workspace.project_changed(mut w: Workspace, id: viz.types.ProjectId) needs { sql.Db } fails { sql.Error } {
+    let .Some(project) = viz.store.project(id)? else { return }
+    w.updates.push(.Project { project: project.clone() })
+    w.thread_changed(project.lead)?
+}
+
+fn Workspace.rename_project(mut w: Workspace, id: viz.types.ProjectId, name: str) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let title = std.text.trim(name).clone()
+    if title.is_empty() { return refused("a project needs a name") }
+    if viz.store.project(id)? is .None { return no_project(id) }
+    viz.store.rename_project(id, title)?
+    w.project_changed(id)?
+    .Done
+}
+
+fn Workspace.move_project(mut w: Workspace, id: viz.types.ProjectId, path: str) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    let .Some(project) = viz.store.project(id)? else { return no_project(id) }
+    let found = viz.git.Git.root(path) catch { e => return refused("$path: ${e.message()}") }
+    let .Some(root) = found else { return refused("$path isn't in a Git repository") }
+    if root == project.path { return .Done }
+    if viz.store.project_at(root)? is .Some(other) { return refused("${other.name} is there already. Remove that first with `viz project remove`") }
+    for live in w.live {
+        if viz.store.thread(live.thread)? is .Some(busy) && busy.project == .Some(id) { return refused("thread ${busy.id} is at work in ${project.name}. Wait for it, or stop it") }
+    }
+    // Its worktrees still look for it where it was.
+    viz.git.Git.repair(root) catch { e => return refused("$root: ${e.message()}") }
+    for thread in viz.store.move_project(id, root)? {
+        w.forget(thread)
+        w.thread_changed(thread)?
+        w.updates.push(.In { thread, event: .Folder })
+    }
+    w.project_changed(id)?
+    .Done
+}
+
+fn Workspace.remove_project(mut w: Workspace, id: viz.types.ProjectId) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let .Some(project) = viz.store.project(id)? else { return no_project(id) }
+    let left = viz.store.threads_in(id)?
+    if left > 0 { return refused("${project.name} still has $left ${if left == 1 { "thread" } else { "threads" }}, archived ones included. Delete those first") }
+    if w.find(project.lead) is .Some { return refused("its lead is at work. Stop that first") }
+    viz.store.remove_project(id)?
+    w.forget(project.lead)
+    w.timers_changed()
+    w.rewiring = true
+    w.updates.push(.Deleted { thread: project.lead })
+    w.updates.push(.ProjectRemoved { project: id })
+    .Done
+}

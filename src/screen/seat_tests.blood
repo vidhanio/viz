@@ -4,10 +4,10 @@ priv layer Bare: viz.client.Daemon {
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.client.Error } {
         match request {
             .Catalogue { .. } => .Catalogue { catalogue: viz.protocol.Catalogue {} }
-            .Threads => .Threads { threads: [], silent: [] }
+            .Threads { .. } => .Threads { threads: [], silent: [] }
             .Usage => .Usage { quotas: [] }
-            .Timers => .Timers { timers: [], silent: [] }
-            .Bots => .Bots { bots: [] }
+            .Timers { .. } => .Timers { timers: [], silent: [] }
+            .Open { .. } => .Opened { project: .None }
             _ => .Refused { why: "bare stub" }
         }
     }

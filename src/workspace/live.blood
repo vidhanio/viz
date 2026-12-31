@@ -5,10 +5,14 @@ namespace viz.workspace
 struct Live {
     thread: viz.types.ThreadId
     harness: viz.types.HarnessName
-    bot: Option<viz.types.BotName>
     source: Option<viz.connector.Source>
     turn: viz.types.TurnId
-    lane: Lane
+    /// Told to stop, and not over yet.
+    stopping: bool = false
+    /// Waiting messages that its harness was given, to tell the turn.
+    given: Vec<viz.types.QueuedId> = []
+    /// Its harness can't tell a turn anything.
+    deaf: bool = false
     transcript: viz.transcript.Transcript
     /// The entry still being streamed, not stored yet.
     unsaved: Option<u64>
@@ -28,27 +32,74 @@ struct Live {
 
 struct Asked { rpc: jsonrpc.Id, question: viz.protocol.Question }
 
-/// Says something more to a working agent. It is one prompt with what waits already, and refused if that would attach too much.
-fn Workspace.add(mut w: Workspace, i: u64, prompt: viz.protocol.Written, hurry: bool, now: viz.types.Moment) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
-    let lane = w.live[i].lane.clone()
-    lane.add(prompt)
-    if lane.followup is .Some(said) && too_much(said)? is .Some(why) { return refused("$why, with what waits already") }
-    viz.store.save_followup(w.live[i].thread, lane.followup, now)?
-    w.live[i].lane = lane
-    w.updates.push(.In { thread: w.live[i].thread, event: .Followup { prompt: w.live[i].lane.followup.clone() } })
-    if hurry || w.live[i].lane.settle_due(now) { w.hurry(i) }
-    .Done
+/// Keeps a message for a thread that is in a turn, which hears it on its way if it `steers`.
+fn Workspace.add(mut w: Workspace, i: u64, said: viz.prompt.Written, source: Option<viz.connector.Source>, steers: bool, now: viz.types.Moment)
+    needs { sql.Db } fails { sql.Error }
+{
+    viz.store.enqueue(w.live[i].thread, said, source, now, steers)?
+    if steers { w.steer(i)? }
+    w.queue_changed(w.live[i].thread)?
 }
 
-/// Cuts the turn off for what is waiting, if anything is.
-fn Workspace.hurry(mut w: Workspace, i: u64) {
-    if w.live[i].lane.followup is .Some || w.live[i].lane.discord { w.live[i].cancel() }
+/// Gives the harness what the turn is to hear and it doesn't have yet.
+fn Workspace.steer(mut w: Workspace, i: u64) needs { sql.Db } fails { sql.Error } {
+    if w.live[i].deaf || w.live[i].stopping { return }
+    for one in viz.store.queue(w.live[i].thread)? {
+        if !one.steers || w.live[i].given.contains(one.id) { continue }
+        w.live[i].given.push(one.id)
+        w.live[i].commands.push(.Steer { id: one.id, said: introduced(one.said, one.source) })
+    }
+}
+
+/// The harness told the turn a message, or couldn't. Then that has a turn of its own after this one.
+fn Workspace.steered(mut w: Workspace, i: u64, id: viz.types.QueuedId, taken: bool) needs { sql.Db } fails { sql.Error } {
+    let thread = w.live[i].thread
+    if !taken { w.live[i].deaf = true }
+    else if viz.store.queue(thread)?.find({ one => one.id == id }) is .Some(one) {
+        w.save_streamed(i)?
+        let place = w.live[i].transcript.note(.Steer { said: one.said.clone(), source: one.source.clone() })
+        viz.store.save_steer(w.live[i].turn, place, w.live[i].transcript.entries()[place], id)?
+        w.live[i].touched.push(place)
+        if one.source is .Some(source) { w.turn_to(i, source) }
+    }
+    w.queue_changed(thread)?
+}
+
+/// As its agent should hear it. What is attached stays with its words, which come last.
+fn introduced(said: viz.prompt.Written, source: Option<viz.connector.Source>) -> viz.prompt.Written {
+    let .Some(from) = source else { return said.clone() }
+    let text = from.introduce(said.text)
+    if said.anchors.is_empty() { return viz.prompt.Written.plain(text) }
+    let offset = text.len() - said.text.len()
+    viz.prompt.Written { text, anchors: [a.after(offset) for a in said.anchors] }
+}
+
+/// What waits for the thread, as clients see it: nothing steers a turn that hears nothing.
+fn Workspace.queue_of(w: Workspace, thread: viz.types.ThreadId) -> Vec<viz.protocol.Queued> needs { sql.Db } fails { sql.Error } {
+    let hears = w.find(thread) is .Some(i) && !w.live[i].deaf
+    [viz.protocol.Queued { steers: one.steers && hears, ..one.clone() } for one in viz.store.queue(thread)?]
+}
+
+fn Workspace.queue_changed(mut w: Workspace, thread: viz.types.ThreadId) needs { sql.Db } fails { sql.Error } {
+    w.updates.push(.In { thread, event: .Queue { queue: w.queue_of(thread)? } })
+}
+
+/// Has the running turn hear a waiting message now, or makes way for it if that won't do.
+fn Workspace.send_now(mut w: Workspace, thread: viz.types.ThreadId, message: Option<viz.types.QueuedId>) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let .Some(one) = viz.store.queue(thread)?.find({ one => message is .None || message == .Some(one.id) }) else { return refused("nothing is waiting") }
+    viz.store.steer_with(one.id)?
+    // A thread without a turn is about to begin one with it.
+    if w.find(thread) is .Some(i) {
+        if one.steers || w.live[i].deaf { w.live[i].cancel() } else { w.steer(i)? }
+    }
+    w.queue_changed(thread)?
+    .Done
 }
 
 /// Tells the turn to stop, as often as the owner says so. A harness that heard it before loses nothing by hearing it again, and
 /// one that didn't would otherwise go on for good.
 priv fn Live.cancel(mut live: Live) {
-    let _ = live.lane.stop()
+    live.stopping = true
     if !live.commands.any({ command => command is .Cancel }) { live.commands.push(.Cancel) }
 }
 
@@ -58,47 +109,53 @@ pub struct Standing {
     pub turn: viz.types.TurnId
     /// It was told to stop.
     pub told: bool
-    pub prompt_waits: bool
     pub tool_runs: bool
 }
 
 /// How the thread's turn stands, for the log. `None` if it has no turn.
 pub fn Workspace.standing(w: Workspace, thread: viz.types.ThreadId) -> Option<Standing> {
     let live = w.live[w.find(thread) ?? return .None]
-    .Some(Standing { turn: live.turn, told: live.lane.stopping, prompt_waits: live.lane.followup is .Some || live.lane.discord, tool_runs: !live.transcript.at_rest() })
+    .Some(Standing { turn: live.turn, told: live.stopping, tool_runs: !live.transcript.at_rest() })
 }
 
-fn Workspace.take_back(mut w: Workspace, i: u64, now: viz.types.Moment) -> Option<viz.protocol.Written> needs { sql.Db } fails { sql.Error } {
-    if w.live[i].lane.followup is .None { return .None }
-    viz.store.save_followup(w.live[i].thread, .None, now)?
-    w.updates.push(.In { thread: w.live[i].thread, event: .Followup { prompt: .None } })
-    w.live[i].lane.take_back()
+/// Takes back what the owner wrote that is waiting: one `message`, or all. The harness may still tell the turn what it was given, so that is
+/// only taken back from a turn that is stopping.
+fn Workspace.take_back(mut w: Workspace, thread: viz.types.ThreadId, message: Option<viz.types.QueuedId> = .None) -> Option<viz.prompt.Written> needs { sql.Db } fails { sql.Error } {
+    let given: Vec<viz.types.QueuedId> = if w.find(thread) is .Some(i) && !w.live[i].stopping && !w.live[i].deaf { w.live[i].given.clone() } else { [] }
+    let back: Option<viz.prompt.Written> = .None
+    for one in viz.store.queue(thread)? {
+        if one.source is .Some || given.contains(one.id) || message is .Some(only) && only != one.id { continue }
+        viz.store.unqueue(one.id)?
+        back = .Some(viz.prompt.joined(back, one.said))
+    }
+    if back is .Some { w.queue_changed(thread)? }
+    back
 }
 
-fn Workspace.stop(mut w: Workspace, i: u64, now: viz.types.Moment) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+fn Workspace.stop(mut w: Workspace, i: u64) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
     w.live[i].cancel()
     if !w.live[i].questions.is_empty() { w.updates.push(.In { thread: w.live[i].thread, event: .Questions { questions: [] } }) }
-    if w.take_back(i, now)? is .Some(prompt) { .Unsent { prompt: prompt.clone() } } else { .Done }
+    if w.take_back(w.live[i].thread)? is .Some(prompt) { .Unsent { prompt: prompt.clone() } } else { .Done }
 }
 
 /// Stores every word heard so far. Nothing else is lost when viz closes.
 pub fn Workspace.save_all(mut w: Workspace) needs { sql.Db } fails { sql.Error } { for i in 0..w.live.len() { w.save_streamed(i)? } }
 
-/// Returns `(place, text)` for `.Text` and `.Said` entries of live `turn` that contain Markdown images.
+/// What the agent wrote in `turn` that has Markdown images in it, and at which place.
 pub fn Workspace.image_candidates(w: Workspace, turn: viz.types.TurnId) -> Vec<(u64, str)> {
     let .Some(i) = w.find_turn(turn) else { return [] }
     let out: Vec<(u64, str)> = []
     let entries = w.live[i].transcript.entries()
     for place in 0..entries.len() {
         match entries[place] {
-            .Text { text } | .Said { text } if text.contains("![") => out.push((place, text.clone()))
+            .Text { text } if text.contains("![") => out.push((place, text.clone()))
             _ => {}
         }
     }
     out
 }
 
-/// Replaces `.Text`/`.Said` entry texts after daemon-side image ingestion, persists them to SQLite first,
+/// Replaces what the agent wrote after daemon-side image ingestion, persists them to SQLite first,
 /// and only then mutates live transcript state and marks them for full `.Entry` broadcast.
 pub fn Workspace.rewrite_entries(mut w: Workspace, turn: viz.types.TurnId, updates: [(u64, str)]) needs { sql.Db } fails { sql.Error } {
     let .Some(i) = w.find_turn(turn) else { return }
@@ -107,7 +164,6 @@ pub fn Workspace.rewrite_entries(mut w: Workspace, turn: viz.types.TurnId, updat
         if place >= entries.len() { continue }
         let next: Option<viz.transcript.Entry> = match entries[place] {
             .Text { text: old } if old != text => .Some(.Text { text: text.clone() })
-            .Said { text: old } if old != text => .Some(.Said { text: text.clone() })
             _ => .None
         }
         let .Some(entry) = next else { continue }
@@ -119,11 +175,6 @@ pub fn Workspace.rewrite_entries(mut w: Workspace, turn: viz.types.TurnId, updat
     }
 }
 
-/// Configured remote machines that are currently reachable.
-pub fn Workspace.connected_machines(w: Workspace) -> Vec<viz.types.MachineName> {
-    [m.clone() for m in w.machines if !w.silent.contains(m)]
-}
-
 fn Workspace.save_streamed(mut w: Workspace, i: u64) needs { sql.Db } fails { sql.Error } {
     if w.live[i].unsaved is .Some(place) {
         viz.store.save_entry(w.live[i].turn, place, w.live[i].transcript.entries()[place])?
@@ -131,7 +182,7 @@ fn Workspace.save_streamed(mut w: Workspace, i: u64) needs { sql.Db } fails { sq
     }
 }
 
-/// Stores something the bot did through viz, or that viz has to say, among the things its turn said.
+/// Stores something the agent did through viz, or that viz has to say, among the things its turn said.
 fn Workspace.note(mut w: Workspace, i: u64, place: u64) needs { sql.Db } fails { sql.Error } {
     w.save_streamed(i)?
     viz.store.save_entry(w.live[i].turn, place, w.live[i].transcript.entries()[place])?
@@ -146,7 +197,7 @@ fn Workspace.mention(mut w: Workspace, i: u64, event: viz.transcript.SystemEvent
 
 /// What waits to be answered. A turn that was told to stop has no more use for that.
 fn Live.open_questions(live: Live) -> Vec<viz.protocol.Question> {
-    if live.lane.stopping { return [] }
+    if live.stopping { return [] }
     [asked.question.clone() for asked in live.questions]
 }
 
@@ -155,7 +206,7 @@ fn Workspace.ask(mut w: Workspace, i: u64, rpc: jsonrpc.Id, text: str, move kind
     w.live[i].next_question = id.next()
     w.live[i].questions.push(Asked { rpc: rpc.clone(), question: viz.protocol.Question { id, text: text.clone(), kind } })
     w.updates.push(.In { thread: w.live[i].thread, event: .Questions { questions: w.live[i].open_questions() } })
-    w.tell_person(w.live[i].bot.clone(), w.live[i].source.clone(), "I need an answer from you in viz: $text")
+    w.tell_person(w.live[i].thread, w.live[i].source.clone(), "I need an answer from you in viz: $text")
 }
 
 /// Keeps a question and its answer with what the turn said.

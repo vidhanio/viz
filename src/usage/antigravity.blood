@@ -1,0 +1,26 @@
+namespace viz.usage
+
+priv fn antigravity() -> Preset {
+    Preset { id: "antigravity", name: "Antigravity", icon: "antigravity", glyph: "△", request: .Command { usual: "agy", args: ["usage", "--json"] }, parse: agy_windows }
+}
+
+priv fn agy_windows(answer: std.json.Value) -> Vec<Window> {
+    let out: Vec<Window> = []
+    let command = answer.get_view("command") ?? return []
+    let data = command.get_view("data") ?? return []
+    for group in list_at(data, "groups") {
+        let name = (text_at(group, "name") ?? "").replace(" Models", "").replace(" and GPT models", "/GPT")
+        for v in list_at(group, "buckets") {
+            if v.get_view("disabled") is .Some(flag) && flag.as_bool() == .Some(true) { continue }
+            let left = number(v, "remaining_fraction") ?? continue
+            let used_percent = percent_of((1.0 - left) * 100.0) ?? continue
+            let span = text_at(v, "window") ?? text_at(v, "name") ?? "quota"
+            let id = text_at(v, "id") ?? "$name-$span"
+            let seconds: Option<u64> = match span { "5h" => .Some(SESSION), "weekly" => .Some(WEEK), _ => .None }
+            let short = match span { "weekly" => "7d", "monthly" => "mo", _ => span.clone() }
+            let label = if name.is_empty() { short.clone() } else { "$name $short" }
+            out.push(Window { id, label, seconds, used_percent, resets_at: moment_of(first(v, ["reset_time"])) })
+        }
+    }
+    out
+}

@@ -77,40 +77,31 @@ priv fn missing_icons(app: App) -> u64 {
 
 test "no view asks for an icon that isn't among the textures" {
     let app = crowded_app()
-    let keys = icon_keys()
-    for i in 0..keys.len() { app.theme.icons.ready.push((keys[i], ui.ImageId { raw: i.to_u32() + 1u32 })) }
-    app.theme.icons.scale = 1.0
+    app.theme.icons = IconSet.stand_in()
     assert missing_icons(app) == 0
     app.say(.Bad("no"))
     app.copied = .Some("t1-e0")
     app.composer_focused = true
     app.editor.set_text("x")
     app.find = .Some(Find { query: "the" })
-    app.model.tabs = [one.id for one in app.model.threads]
-    for popup in [Popup.Context, .Actions, .Git, .Compose, .History] {
+    for popup in [Popup.Actions, .Compose, .History] {
         app.popup = popup
         assert missing_icons(app) == 0
     }
     app.popup = .Closed
-    app.bot_modal = true
-    for tab in [InspectorTab.Session, .Git, .Bot] {
+    app.bot_action(.New)
+    for tab in [InspectorTab.Git, .Terminal] {
         for full in [false, true] {
             for details in [false, true] {
                 app.inspector = tab
                 app.inspector_full = full
-                app.details = details
+                app.output = details
                 assert missing_icons(app) == 0
             }
         }
     }
-    app.bot_modal = false
+    app.bot_action(.Close)
     app.inspector = .Git
-    let .Some(c) = app.review.checkout else { fail std.NotFound {} }
-    app.commit_drawer = .Some(CommitDrawer { seen: c.seen.clone() })
-    assert missing_icons(app) == 0
-    app.commit_drawer = .None
-    app.pr_drawer = .Some(PrDrawer { seen: c.seen.clone() })
-    assert missing_icons(app) == 0
     for menu in [viz.session.client.Menu.Commands, .Threads, .Models, .Machines] {
         app.picker = .Some(PickerState { menu: menu.clone() })
         assert missing_icons(app) == 0

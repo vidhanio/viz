@@ -1,0 +1,260 @@
+/// How what the daemon says looks in a shell, for people and agents alike.
+namespace viz.command
+
+/// A reply as what a shell prints, `safe` for a terminal. Only a patch is as Git has it, or it wouldn't apply.
+pub fn lines(reply: viz.protocol.Reply, waiting: bool = false) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
+    if reply is .Diff { change } { patch_lines(change) } else { [safe(line) for line in raw_lines(reply, waiting)?] }
+}
+
+/// What is only done prints nothing.
+priv fn raw_lines(reply: viz.protocol.Reply, waiting: bool = false) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError, Refused } {
+    match reply {
+        .Threads { threads, projects, silent } => {
+            let out = table(["Thread", "Kind", "Status", "Harness", "Parent", "Project", "Title"],
+                [thread_row(t, projects, t.id.machine is .Some(machine) && silent.contains(machine)) for t in threads])
+            for machine in silent { out.push("# $machine is offline.") }
+            out
+        }
+        .Opened { project } => {
+            let p = project ?? fail no("That folder is in no Git repository.")
+            [p.name.clone()]
+        }
+        .Created { thread } => ["$thread"]
+        .Settings { harness, settings } => {
+            if settings.is_empty() { fail no("Run $harness once to load settings.") }
+            table(["Setting", "Value", "Choices"], [[s.key.clone(), s.current.clone(), std.text.join([c.value.clone() for c in s.choices], " ")] for s in settings])
+        }
+        .Hits { hits, silent } => {
+            let out = table(["Thread", "Turn", "Time", "Title", "Match"],
+                [["${hit.thread}", "${hit.turn}", local_time(hit.started_at)?, hit.title.clone(), hit.snippet.clone()] for hit in hits])
+            for machine in silent { out.push("# Could not search $machine.") }
+            out
+        }
+        .Timers { timers, silent } => {
+            let rows: Vec<Vec<str>> = []
+            for t in timers { rows.push(["${t.id}", "${t.thread}", local_time(t.due_at)?, if t.repeat is .Some(repeat) { "${repeat.name} (${repeat.cron})" } else { "" }, t.prompt.clone()]) }
+            let out = table(["Timer", "Thread", "Due", "Repeats", "Prompt"], move rows)
+            for machine in silent { out.push("# Could not list timers on $machine.") }
+            out
+        }
+        .Unsent { prompt } => [prompt.text.clone()]
+        .Shown { thread, turns, questions, queue, has_more, .. } => {
+            let out: Vec<str> = if has_more && !turns.is_empty() { ["Older turns: viz show --before ${turns[0].turn.id} ${thread.id}\n"] } else { [] }
+            let model = viz.session.Model { turns: turns.clone() }
+            for i in 0..turns.len() { out.push(turn_text(model, i)) }
+            for question in questions { out.push(question_text(thread.id, question)) }
+            for one in queue { out.push("*${viz.session.client.waiting_label(one)}:* ${safe(one.said.text)}") }
+            if !waiting {
+                let costs = cost_line(thread.costs)
+                if !costs.is_empty() { out.push(costs) }
+            }
+            out
+        }
+        .Checkout { checkout } => checkout_lines(checkout)?
+        .WorktreeRemoved { cleared } => [cleared.message()]
+        .WouldLose { files } => fail no("${viz.git.Error.WouldLose { files: files.clone() }.message()}. Use --force to delete them")
+        .Usage { quotas } => {
+            let lines: Vec<str> = []
+            for q in quotas {
+                let tied = if q.harnesses.is_empty() { "none" } else { std.text.join(q.harnesses, ", ") }
+                lines.push("${q.label()}  harnesses: $tied")
+                if q.problem is .Some(why) { lines.push("  Unavailable: ${safe(why)}") }
+                for w in q.windows {
+                    let reset = if w.resets_at is .Some(at) { "  resets ${local_time(at)?}" } else { "" }
+                    lines.push("  ${safe(w.label)}  ${w.used_percent}% used$reset  updated ${local_time(q.updated_at)?}")
+                }
+            }
+            if lines.is_empty() { lines.push("No usage types enabled") }
+            lines
+        }
+        .Catalogue { .. } | .Harnesses { .. } | .Files { .. } | .Branches { .. } => []
+        .Refused { why } => fail no(why)
+        .Diff { .. } | .Done | .Calling { .. } => []
+    }
+}
+
+/// Where a bot or a lead can be reached, and whether that works.
+fn connection_text(t: viz.protocol.Thread, c: viz.protocol.Connection) -> str {
+    let state = if c.secret is .None { "no secret" } else if t.paused { "paused" } else if c.problem is .Some(why) { why.clone() } else if c.connected { "connected" } else { "connecting" }
+    "${c.reach.connector()}: $state"
+}
+
+priv fn bot_row(t: viz.protocol.Thread) -> Vec<str> {
+    [t.title.clone(), if t.kind is .Lead { "lead" } else { "bot" }, "${t.id}", status_text(t, false), std.text.join([connection_text(t, c) for c in t.connections], ", ")]
+}
+
+priv fn status_text(t: viz.protocol.Thread, lost: bool) -> str {
+    if lost { "offline" } else if t.waiting { "asking" } else if t.paused { "paused" } else if t.status is .Some(status) { "$status" } else { "new" }
+}
+
+/// A thread in the list. If its machine was `lost`, nobody knows how it is doing.
+priv fn thread_row(t: viz.protocol.Thread, projects: [viz.protocol.Project], lost: bool) -> Vec<str> {
+    let kind = match t.kind { .Thread => "thread", .Bot { .. } => "bot", .Lead => "lead" }
+    let at = projects.find_index({ p => t.project == .Some(p.id) && p.machine == t.id.machine })
+    let project = if at is .Some(i) { projects[i].name.clone() } else { "" }
+    ["${t.id}", kind, status_text(t, lost), "${t.harness}", if t.parent is .Some(id) { "$id" } else { "" }, project, t.title.clone()]
+}
+
+priv fn cost_line(costs: viz.protocol.Costs) -> str {
+    let parts: Vec<str> = []
+    if costs.own is .Some(cost) { parts.push("Cost: ${viz.session.cost_text(cost)}") }
+    if viz.session.tree_cost(costs) is .Some(cost) { parts.push("Tree cost: $cost") }
+    std.text.join(parts, " · ")
+}
+
+/// The patch, after a line for each file that is too big or too binary to be in it. Tools that read patches skip those.
+priv fn patch_lines(change: viz.change.Change) -> Vec<str> {
+    let shown = if change.patch.is_empty() { [] } else { viz.change.worth_showing(change.files) }
+    let out = ["# ${safe(viz.change.describe([file.clone()])).replace("\n", " ")}, not shown" for file in change.files if !shown.contains(file.path)]
+    // Printing ends it with a newline again.
+    if change.patch.ends_with("\n") { out.push(change.patch[..change.patch.len() - 1].clone()) }
+    out
+}
+
+priv fn apart(d: viz.git.Drift) -> str { "${d.ahead} ahead, ${d.behind} behind" }
+
+priv fn checkout_lines(c: viz.git.Checkout) -> Vec<str> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let rows: Vec<(str, str)> = [("Folder", c.root.clone()), ("Branch", c.here())]
+    if c.base is .Some(base) { rows.push(("Base", "${base.name}, ${apart(base.drift)}")) }
+    if c.upstream is .Some(drift) { rows.push(("Pushed", apart(drift))) }
+    rows.push(("Status", c.summary()))
+    let out = facts(rows)
+    for path in c.uncommitted { out.push("  $path") }
+    if !c.commits.is_empty() {
+        out.push("")
+        out.append_move(table(["Commit", "Time", "Summary"], [["${one.id}", local_time(one.at)?, one.summary.clone()] for one in c.commits]))
+    }
+    out
+}
+
+/// What someone checking on a thread wants: how its last turn is doing, what it said last, and what it asks.
+fn brief_lines(reply: viz.protocol.Reply) -> Vec<str> needs { std.sys.Clock } fails { Refused } {
+    match reply {
+        .Refused { why } => fail no(why)
+        .Shown { thread, turns, questions, .. } => {
+            let raw: Vec<str> = if turns.is_empty() { ["No turns yet."] } else { [brief(turns[turns.len() - 1], viz.types.Moment { ms: std.sys.Clock.wall().ns / 1_000_000 })] }
+            for question in questions { raw.push(question_text(thread.id, question)) }
+            [safe(line) for line in raw]
+        }
+        _ => []
+    }
+}
+
+/// A turn as how it is doing, then its last words.
+fn brief(past: viz.protocol.PastTurn, now: viz.types.Moment) -> str {
+    let gist = Gist.of([past.clone()], [], now)
+    let why = if gist.error is .Some(error) { ": $error" } else { "" }
+    let now_doing = if gist.doing.is_empty() { "" } else { " · ${gist.doing}" }
+    let head = "*${past.turn.status()}$why · ${viz.session.elapsed_text(gist.took_ms)} · ${viz.session.client.counted(gist.tools, "tool")}$now_doing*"
+    if gist.words.is_empty() { head } else { "$head\n\n${gist.words}" }
+}
+
+/// `model.turns[n]`, for people.
+fn turn_text(model: viz.session.Model, n: u64) -> str {
+    let past = model.turns[n]
+    let parts: Vec<str> = if past.turn.source is .Some(.Harness) && past.turn.prompt.is_empty() { ["*turn ${past.turn.id}*"] }
+        else { ["> ${past.turn.prompt.replace("\n", "\n> ")}", "*turn ${past.turn.id}*"] }
+    if past.turn.source is .Some(source) { parts.push("*${source_text(source)}*") }
+    for place in 0..past.entries.len() {
+        let entry = past.entries[place]
+        if entry.is_blank() { continue }
+        parts.push(match entry {
+            .Usage { .. } | .Took { .. } => continue
+            .Compacted { .. } | .System { .. } => if viz.session.client.system_row(model, n, place) is .Some(row) { "- ${row.text}" } else { continue }
+            .Text { text } => text.clone()
+            .Steer { said, source } => "> ${safe(said.text).replace("\n", "\n> ")}${if source is .Some(from) { "\n> *${source_text(from)}*" } else { "" }}"
+            .Thought { text } => {
+                let shown = ["*${std.text.trim(line)}*" for line in std.text.lines(text) if !std.text.trim(line).is_empty()]
+                if shown.is_empty() { continue }
+                std.text.join(shown, "\n")
+            }
+            .Tool { act, status, changes, .. } => {
+                let files = viz.change.files_of(changes)
+                let title = viz.transcript.short_title(act)
+                if act.only_changed(files) is .Some { "- $title${viz.change.count_lines(files)} (${status.as_str()})" }
+                else if files.is_empty() { "- $title (${status.as_str()})" }
+                else { "- $title (${status.as_str()}, ${viz.change.describe(files)})" }
+            }
+            .Subagent { title, status, messages, truncated, .. } => {
+                let said = std.text.join([one.text.clone() for one in messages], "\n")
+                let head = "- Subagent: ${title ?? "Subagent"} (${status.as_str()})"
+                if std.text.trim(said).is_empty() { head } else { "$head\n\n  > ${if truncated { "…" } else { "" }}${std.text.trim(said).replace("\n", "\n  > ")}" }
+            }
+            .Changed { change } => "- ${viz.change.describe(change.files)}"
+            .Plan { plan: .Markdown { content, path }, .. } => if path is .Some(file) { "*plan in $file*\n\n$content" } else { "*plan*\n\n$content" }
+            .Plan { plan: .Items(steps), .. } => std.text.join(["- ${step.content} (${step.status.as_str()})" for step in steps], "\n")
+            .Act { action, outcome, .. } => act_text(action, outcome)
+            .Told { to, name, text } => "→ $name ($to): $text"
+            .Question { .. } => if viz.session.client.answered_question(entry) is .Some(q) { "- ${viz.session.client.question_summary(q)}" } else { continue }
+        })
+    }
+    match past.turn.ending {
+        .Some(viz.protocol.Ending { how: .Completed, .. }) => {}
+        .Some(viz.protocol.Ending { how, .. }) if how is .Failed { .. } => if how.owner_error() is .Some(error) { parts.push("**Failed:** $error") }
+        _ => parts.push("*${past.turn.status()}*")
+    }
+    for row in viz.session.client.after_rows(past) { parts.push("- ${row.text}") }
+    "${std.text.join(parts, "\n\n")}\n"
+}
+
+/// Where a prompt came from, with a link to it if there is one.
+fn source_text(source: viz.connector.Source) -> str {
+    if source is .Discord { post } { "from ${source.label()} · ${post.link}" } else { "from ${source.label()}" }
+}
+
+/// What it did outside viz, and how that went.
+priv fn act_text(action: viz.connector.Action, outcome: Option<viz.connector.Outcome>) -> str {
+    let what = match action {
+        .Send { to, text, attach } => "→ $to: ${viz.connector.caption(text, attach)}"
+        .React { to, emoji } => "→ $to: $emoji"
+        .Read { from, last } => "← $from: last $last messages"
+    }
+    match outcome {
+        .None => "$what (sending)"
+        .Some(done) if !done.ok => "$what (failed: ${done.text})"
+        .Some(done) => if done.link is .Some(link) { "$what · $link" } else { what }
+    }
+}
+
+/// A question, and what to run to answer it.
+fn question_text(thread: viz.types.ThreadId, question: viz.protocol.Question) -> str {
+    let lines: Vec<str> = ["? ${question.id}: ${question.text}"]
+    let answer = "viz answer $thread ${question.id}"
+    match question.kind {
+        .Choice { choices } => {
+            for choice in choices { lines.push("  ${choice.id.as_str()}: ${choice.name}") }
+            let first = if choices.is_empty() { "…" } else { choices[0].id.as_str() }
+            lines.push("  $answer ${quoted(first)}")
+        }
+        .Form { schema } => { lines.push("  $schema"); lines.push("  $answer ${quoted(filled(schema))}") }
+        .Url { url, .. } => { lines.push("  $url"); lines.push("  Go there, then: $answer 'done'") }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// `text` as one word of a shell's command line.
+priv fn quoted(text: str) -> str { "'${text.replace("'", r#"'\''"#)}'" }
+
+/// An answer that fits the form, to show how one is written: what it starts with, and something for what it must have.
+priv fn filled(schema: str) -> str {
+    let .Some(form) = viz.session.Form.parse(schema) else { return "{…}" }
+    let demanding = form.fields.any({ f => f.required })
+    for field in mut form.fields {
+        if demanding && !field.required { continue }
+        match field.kind {
+            .One | .Many => if field.chosen.is_empty() { field.chosen.push(0) }
+            .Text => if field.text.is_empty() { field.text = "…" }
+            .Number { .. } => if field.text.is_empty() { field.text = "1" }
+        }
+    }
+    form.at = form.fields.len()
+    match try form.next() {
+        .Ok(.Some(json)) => json.clone()
+        _ => "{…}"
+    }
+}
+
+fn local_time(at: viz.types.Moment) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let local = std.time.local(std.time.Timestamp { ns: at.ms * 1_000_000 })?
+    "${std.time.format_date(local.date)} ${std.time.format_time(local.time)}"
+}

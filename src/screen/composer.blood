@@ -54,31 +54,44 @@ fn Screen.recall(mut s: Screen, older: bool) {
 }
 
 /// Puts `prompt` back in the box to be changed, before anything written since.
-fn Screen.bring_back(mut s: Screen, prompt: viz.protocol.Written) {
+fn Screen.bring_back(mut s: Screen, prompt: viz.prompt.Written) {
     let draft = if s.popup is .Some(open) { open.draft.written() } else { s.editor.written() }
-    let all = viz.session.client.brought_back(prompt, draft)
+    let all = viz.prompt.brought_back(prompt, draft)
     if s.popup.take() is .Some(open) { s.popup = .Some(Popup { menu: open.menu, draft: viz.session.edit.Editor.of(all) }) } else { s.editor.load(all) }
     s.recalled = .None
 }
 
-/// How many rows of what is waiting to show.
-priv const WAITING: u64 = 3
+/// Sends `said` to `thread`. The box is free for the next one right away.
+fn Screen.say(mut s: Screen, thread: viz.types.ThreadId, said: viz.prompt.Written, queue: bool) {
+    let _ = s.latest()
+    s.errands.push(.Ask { request: .To { thread, ask: .Send { prompt: said.text.clone(), queue, anchors: said.anchors.clone() } }, after: .ClearComposer })
+}
 
-/// The rows that show what waits for the running turn.
-fn Screen.waiting(s: Screen, width: u64) -> Vec<str> {
-    let .Some(viz.protocol.Written { text: prompt, .. }) = s.model.followup else { return [] }
-    let all = [r for r in wrap(prompt, 0, width, s.width_method).rows if r.start < r.end]
-    let rows = [prompt[r.start..r.end].clone() for r in all[0..std.num.min(all.len(), WAITING)]]
-    if all.len() > WAITING { rows[WAITING - 1] = ui.tokens.fit("${rows[WAITING - 1]} …", width, .Right) }
+/// `thread` didn't get `prompt`, so whoever wrote it gets it back where they wrote it.
+fn Screen.unsend(mut s: Screen, thread: viz.types.ThreadId, prompt: viz.prompt.Written) {
+    if s.model.active == .Some(thread) { s.bring_back(prompt) } else { s.model.keep_draft(.Some(thread), prompt) }
+}
+
+/// The thread that `prompt` was to start couldn't be made.
+fn Screen.unsend_start(mut s: Screen, prompt: viz.prompt.Written) {
+    if s.model.active is .None { s.bring_back(prompt) } else { s.model.keep_draft(.None, prompt) }
+}
+
+/// One row for each message that waits, with where it is from or what will become of it.
+fn Screen.waiting(s: Screen) -> Vec<(str, str)> {
+    let all = [(viz.session.client.waiting_label(one), viz.session.client.waiting_preview(one)) for one in s.model.queue]
+    if all.len() <= WAITING { return all }
+    let rows = all.slice(0, WAITING - 1)
+    rows.push(("", "${all.len() - rows.len()} more"))
     rows
 }
 
-/// Draws what waits for the running turn, just above the box it can come back to.
-fn waiting_box(mut v: tui.View<Msg>, rows: [str], gutter: u64) {
-    for i in 0..rows.len() {
+/// Draws what waits just above the box it can come back to.
+fn waiting_box(mut v: tui.View<Msg>, rows: [(str, str)], gutter: u64) {
+    for (from, words) in rows {
         v.row(width: .Fill, height: cells(1), padding: tui.Insets.x(gutter.to_u8())) { v =>
-            v.text(if i == 0 { "Next  " } else { "      " }, foreground: ink(v, .Warn))
-            label(mut v, rows[i], .Quiet)
+            if !from.is_empty() { v.text("$from  ", foreground: ink(v, .Warn)) }
+            label(mut v, words, .Quiet)
         }
     }
 }

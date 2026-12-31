@@ -1,0 +1,33 @@
+/// Messages from one thread to another, on any machine.
+namespace viz.workspace
+
+/// What a thread here wrote to another, to be kept with its turn once that has it.
+@derive(Eq, Show)
+struct Letter { from: viz.types.ThreadId, to: viz.types.ThreadId, name: str, text: str }
+
+/// Fills in who writes `ask`, if a thread of this machine does. `None` if the owner does.
+fn Workspace.sign(w: Workspace, to: viz.types.ThreadId, ask: viz.protocol.Ask) -> std.Result<(viz.protocol.Ask, Option<Letter>), str> needs { sql.Db } fails { sql.Error } {
+    let .Send { prompt, queue, anchors, from: .Some(sender) } = ask else { return .Ok((ask.clone(), .None)) }
+    // Another machine signed for its own.
+    if sender.thread.machine is .Some { return .Ok((ask.clone(), .None)) }
+    if sender.thread == to { return .Err("that is this thread. Its owner reads what you write here") }
+    let .Some(author) = viz.store.thread(sender.thread)? else { return .Err("there is no thread ${sender.thread}") }
+    let earlier: u64 = if w.find(author.id) is .Some(i) && w.live[i].source is .Some(.Thread { sender: before, .. }) { before.hops } else { 0 }
+    let .Some(hops) = viz.types.Hops.check(earlier + 1) else { return .Err("you have been writing to each other for a while. Wait for your owner") }
+    let signed = viz.connector.Sender { thread: author.id, name: author.title.clone(), hops }
+    let letter = Letter { from: author.id, to, name: w.title_of(to)? ?? "Thread $to", text: prompt.clone() }
+    .Ok((.Send { prompt: prompt.clone(), queue, anchors: anchors.clone(), from: .Some(signed) }, .Some(letter)))
+}
+
+/// Keeps what a thread wrote with the turn it did that in.
+fn Workspace.keep_letter(mut w: Workspace, letter: Letter) needs { sql.Db } fails { sql.Error } {
+    let .Some(i) = w.find(letter.from) else { return }
+    let place = w.live[i].transcript.note(.Told { to: letter.to, name: letter.name.clone(), text: letter.text.clone() })
+    w.note(i, place)?
+}
+
+/// Where a message to `to` came from. `None` if its owner wrote it.
+fn source_of(to: viz.protocol.Thread, from: Option<viz.connector.Sender>) -> Option<viz.connector.Source> {
+    let .Some(sender) = from else { return .None }
+    .Some(.Thread { sender: sender.clone(), waits: to.parent == .Some(sender.thread) })
+}

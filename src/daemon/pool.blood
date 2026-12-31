@@ -4,8 +4,6 @@ namespace viz.daemon
 priv const HANDSHAKE_NS: u64 = 30_000_000_000
 /// How long a background catalogue probe may take before giving up.
 priv const PROBE_NS: u64 = 15_000_000_000
-/// How long a harness may take to answer a prompt that is about no thread.
-priv const ERRAND_NS: u64 = 120_000_000_000
 /// How long a closing session may take to say that it closed.
 priv const CLOSE_NS: u64 = 200_000_000
 
@@ -19,7 +17,7 @@ service Pool {
     fn keep(move kept: Kept<viz.run.Process>)
     fn visit(visit: viz.workspace.Visit) -> viz.workspace.Opened fails { viz.workspace.NotOpened }
     /// Reads shelved sessions without blocking, under the shelf lock. Dead sessions with no steps left move to `gone`.
-    fn listen(turns: Vec<(viz.types.ThreadId, viz.types.HarnessName)>, blocked: Vec<viz.types.ThreadId>, only: Option<viz.types.ThreadId>) -> viz.workspace.Hearsay
+    fn listen(turns: Vec<(viz.types.ThreadId, viz.types.HarnessName)>, only: Option<viz.types.ThreadId>) -> viz.workspace.Hearsay
     /// Tells a shelved session to stop one background item, if it is on the shelf.
     fn stop_work(order: viz.workspace.StopOrder) -> bool
     /// Moves the sessions of a thread to `gone` without blocking. Call `drain` outside the desk lock to end them.
@@ -67,7 +65,6 @@ layer OpenPool: Pool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, st
     }
     fn keep(move kept: Kept<viz.run.Process>) { keep_on(shelf, move kept) }
     fn visit(visit: viz.workspace.Visit) -> viz.workspace.Opened fails { viz.workspace.NotOpened } {
-        if visit.prompt is .Some { return ask_aside(shelf, visit)? }
         if visit.place.thread is .None && visit.place.origin is .Inspect { session: .None } {
             return probe_aside(shelf, visit)?
         }
@@ -82,9 +79,9 @@ layer OpenPool: Pool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, st
         if only_looked(place, session) { end_on(shelf, Kept { place, session, link, since }) } else { keep_on(shelf, Kept { place, session, link, since }) }
         outcome?
     }
-    fn listen(turns: Vec<(viz.types.ThreadId, viz.types.HarnessName)>, blocked: Vec<viz.types.ThreadId>, only: Option<viz.types.ThreadId>) -> viz.workspace.Hearsay {
+    fn listen(turns: Vec<(viz.types.ThreadId, viz.types.HarnessName)>, only: Option<viz.types.ThreadId>) -> viz.workspace.Hearsay {
         let now = std.sys.Clock.now()
-        shelf.with_mutex { mut s => listen_on(mut s, turns, blocked, now, only) }
+        shelf.with_mutex { mut s => listen_on(mut s, turns, now, only) }
     }
     fn stop_work(order: viz.workspace.StopOrder) -> bool {
         let now = std.sys.Clock.now()
@@ -133,25 +130,6 @@ priv fn probe_aside(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>
     outcome?
 }
 
-/// Asks a harness something that is about no folder. It works in an empty one that is gone afterwards, so it finds nothing of the
-/// owner's, nor of viz's.
-priv fn ask_aside(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, visit: viz.workspace.Visit) -> viz.workspace.Opened needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { viz.workspace.NotOpened } {
-    let scratch = std.r#test.TempDir.new_in(visit.place.cwd, "errand") catch { std.sys.IoError { kind, path } => fail viz.workspace.NotOpened { why: "$path: ${kind.message()}" } }
-    defer std.r#test.TempDir.close_quiet(move scratch)
-    let inside = viz.workspace.Visit { place: viz.run.Place { cwd: std.r#test.TempDir.path(scratch).clone(), ..visit.place.clone() }, ..visit.clone() }
-    let Kept { place, session, link, since } = open_on(shelf, inside.place)?
-    let outcome = try {
-        let ready = prepare(mut session, inside.picks, std.sys.Clock.now() + HANDSHAKE_NS, { mut s => link.exchange(mut s) })?
-        let said = hear_out(mut session, inside, std.sys.Clock.now() + ERRAND_NS) { mut s =>
-            if std.tasks.scope_cancelled() { s.hung_up() }
-            link.exchange(mut s)
-        }?
-        viz.workspace.Opened { said, ..ready }
-    }
-    end_on(shelf, Kept { place, session, link, since })
-    outcome?
-}
-
 priv fn open_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, place: viz.run.Place) -> Kept<viz.run.Process> needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Process } fails { viz.workspace.NotOpened } {
     let (idle, version): (Option<Kept<viz.run.Process>>, acp.ProtocolVersion) = shelf.with_mutex { mut s =>
         let taken = s.take(place)
@@ -170,11 +148,10 @@ priv fn open_on(shelf: std.sync.Shared<std.sync.Mutex<Shelf<viz.run.Process>>>, 
 priv fn listen_on(
     mut s: Shelf<viz.run.Process>,
     turns: [(viz.types.ThreadId, viz.types.HarnessName)],
-    blocked: [viz.types.ThreadId],
     now: u64,
     only: Option<viz.types.ThreadId>,
 ) -> viz.workspace.Hearsay needs { std.sys.Process } {
-    s.listen(turns, blocked, now, only, { move _cwd, mut link, mut session => link.exchange(mut session, 0) })
+    s.listen(turns, now, only, { move _cwd, mut link, mut session => link.exchange(mut session, 0) })
 }
 
 priv fn stop_work_on(mut s: Shelf<viz.run.Process>, order: viz.workspace.StopOrder, now: u64) -> bool needs { std.sys.Process } {
@@ -210,7 +187,7 @@ priv fn begin_session(place: viz.run.Place, version: acp.ProtocolVersion) -> Kep
 /// Logs what happened to the process that serves `place`. One that was only asked what it offers has no thread.
 priv fn log_harness(what: str, place: viz.run.Place) needs { std.Log } {
     let harness = "${place.harness}"
-    if place.thread is .Some(id) { viz.journal.write(.Info, .Harness, what, [log.OwnedField.int(viz.journal.THREAD, viz.types.Id.number(id)), log.OwnedField.str("harness", harness)]) }
+    if place.thread is .Some(id) { viz.journal.write(.Info, .Harness, what, [log.OwnedField.int(viz.journal.THREAD, id.number), log.OwnedField.str("harness", harness)]) }
     else { viz.journal.write(.Info, .Harness, what, [log.OwnedField.str("harness", harness)]) }
 }
 
@@ -222,40 +199,4 @@ fn prepare(mut session: viz.run.Session, picks: [viz.settings.Pick], until: u64,
     session.tune(picks)
     if session.get_ready(until, { mut s => exchange(mut s) }) is .Some(why) { fail viz.workspace.NotOpened { why } }
     viz.workspace.Opened { session: session.id(), settings: session.settings() }
-}
-
-/// Gives a session that is ready the prompt of `visit`, if it has one. Returns the last thing the harness says to it by `until`.
-@inline
-fn hear_out(mut session: viz.run.Session, visit: viz.workspace.Visit, until: u64, exchange: |mut viz.run.Session| -> ()) -> str
-    needs { std.sys.Clock } fails { viz.workspace.NotOpened }
-{
-    let .Some(prompt) = visit.prompt else { return "" }
-    let heard = viz.transcript.Transcript {}
-    session.run(
-        viz.run.Spec { place: visit.place.clone(), picks: visit.picks.clone(), prompt: viz.protocol.Written.plain(prompt), first: true },
-    )
-    loop {
-        if session.is_ready() { session.prompt([.Text { text: prompt.clone() }]) }
-        exchange(mut session)
-        for step in session.take_steps() { if step is .Heard(news) { brush_off(mut session, news); let _ = heard.apply(news) } }
-        let now = std.sys.Clock.now()
-        match session.take_end(now) {
-            .Some(.Completed) => break
-            .Some(end) if end is .Failed { .. } => fail viz.workspace.NotOpened { why: end.owner_error() ?? "" }
-            .Some(_) => fail viz.workspace.NotOpened { why: "the harness stopped" }
-            .None => if now >= until { fail viz.workspace.NotOpened { why: "the harness took too long" } }
-        }
-    }
-    let said = ""
-    for entry in heard.entries() { if entry is .Text { text } { said = text.clone() } }
-    said
-}
-
-/// Declines whatever is asked by a harness that nobody watches.
-priv fn brush_off(mut session: viz.run.Session, news: viz.transcript.News) needs { std.sys.Clock } {
-    match news {
-        .Permission { id, .. } => session.order(.Choose { id: id.clone(), choice: .None }, std.sys.Clock.now())
-        .Form { id, .. } | .Url { id, .. } => session.order(.Submit { id: id.clone(), answer: .Decline }, std.sys.Clock.now())
-        _ => {}
-    }
 }

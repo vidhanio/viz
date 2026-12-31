@@ -18,7 +18,7 @@ priv fn await_notification(events: std.sync.Channel<str>, mut seen: Vec<str>, ne
 }
 
 test "a new-style daemon signals READY, WATCHDOG, SIGHUP reload, and STOPPING" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, http.TlsNone } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, http.TlsNone, tls.Disabled } {
         let watched = std.sys.Signals.open([.Term, .Hup])?
         defer { let _ = try std.sys.Signals.close(move watched) }
         let place = std.r#test.TempDir.with_prefix("viz-systemd")?
@@ -27,7 +27,7 @@ test "a new-style daemon signals READY, WATCHDOG, SIGHUP reload, and STOPPING" {
         let cfg_path = "$dir/config.toml"
         std.sys.write_text(cfg_path, "detect_harnesses = false\n[harnesses.alpha]\ncommand = [\"/bin/sh\"]\n")?
         let config = viz.config.load(cfg_path, "/")?
-        let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone(), config: cfg_path.clone() }
+        let places = Places { me: viz.types.MachineName.new("here"), socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone(), config: cfg_path.clone() }
         let environment = std.sys.Env.snapshot()
         let events = std.sync.Channel.unbounded<str>()
         defer std.sync.Channel.release(move events)
@@ -100,7 +100,7 @@ test "the workspace flock rejects a second daemon in both manual and socket-acti
 }
 
 test "a socket-activated daemon serves on its passed listener and preserves the socket node on exit" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, http.TlsNone, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, http.TlsNone, tls.Disabled, std.os.Libc } {
         let watched = std.sys.Signals.open([.Term, .Hup])?
         defer { let _ = try std.sys.Signals.close(move watched) }
         let place = std.r#test.TempDir.with_prefix("viz-sockact")?
@@ -110,7 +110,7 @@ test "a socket-activated daemon serves on its passed listener and preserves the 
         let cfg_path = "$dir/config.toml"
         std.sys.write_text(cfg_path, "detect_harnesses = false\n[harnesses.alpha]\ncommand = [\"/bin/sh\"]\n")?
         let config = viz.config.load(cfg_path, "/")?
-        let places = Places { socket: sock_path.clone(), data: dir.clone(), room: dir.clone(), config: cfg_path }
+        let places = Places { me: viz.types.MachineName.new("here"), socket: sock_path.clone(), data: dir.clone(), room: dir.clone(), config: cfg_path }
 
         let environment = std.sys.Env.snapshot()
         let events = std.sync.Channel.unbounded<str>()

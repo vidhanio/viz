@@ -1,12 +1,6 @@
 /// Changes to files, shown where they happened, built over `viz.session.content.parse_change`.
 namespace viz.screen
 
-/// Lines of one change shown before the rest is only counted. Details show them all.
-priv const PATCH_ROWS: u64 = 40
-
-/// The fewest digits a line number has room for, so that most files line up with each other.
-priv const DIGITS: u64 = 3
-
 /// Layout choices for `Timeline.review_change`.
 @derive(Copy, Eq)
 struct DiffOptions { full: bool = false, split: bool = false }
@@ -116,7 +110,7 @@ fn Timeline.change(mut t: Timeline, change: viz.change.Change, details: bool, na
             t.patch_row(place, digits, sign, ink, move if i < code.len() { code[i].clone() } else { Line { text: terminal.sanitize(row.text) } })
         }
     }
-    if drawn > limit { t.write("$INDENT… ${drawn - limit} more lines  ·  /details", .Kept) }
+    if drawn > limit { t.write("$INDENT… ${drawn - limit} more lines  ·  ctrl+o", .Kept) }
     for one in parsed { if one.rows.is_empty() && named != .Some(one.file.path.clone()) { t.file_head(one.file) } }
 }
 

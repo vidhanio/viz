@@ -1,0 +1,216 @@
+/// Other machines. Each runs its own threads and says what becomes of them; this one only passes on what is asked, and remembers what it last heard.
+namespace viz.workspace
+
+/// What is known of another machine, as it is called here.
+struct Mirror {
+    machine: viz.types.MachineName
+    /// It can't be heard now.
+    silent: bool = true
+    /// Outside its archive.
+    threads: Vec<viz.protocol.Thread> = []
+    projects: Vec<viz.protocol.Project> = []
+}
+
+/// Something to ask another machine.
+@derive(Eq, Show)
+pub struct Errand { pub machine: viz.types.MachineName, pub request: viz.protocol.Request, purpose: Purpose }
+
+@derive(Eq, Show)
+enum Purpose {
+    /// Someone here wants to know. `told` is what a thread here says with it.
+    Relay { told: Option<Letter> = .None }
+    Stopping(StopTree)
+    Gather(Hunt)
+    /// A thread of ours is to go there. `last` was its latest turn when it was packed.
+    Transfer { thread: viz.types.ThreadId, last: Option<viz.types.TurnId> }
+}
+
+fn Workspace.mirror(w: Workspace, machine: viz.types.MachineName) -> Option<u64> { w.mirrors.find_index({ one => one.machine == machine }) }
+
+pub fn Workspace.hears(w: Workspace, machine: viz.types.MachineName) -> bool { w.mirror(machine) is .Some(i) && !w.mirrors[i].silent }
+
+fn Workspace.silent(w: Workspace) -> Vec<viz.types.MachineName> { [one.machine for one in w.mirrors if one.silent] }
+
+/// Other machines that can be asked now.
+pub fn Workspace.connected_machines(w: Workspace) -> Vec<viz.types.MachineName> { [one.machine for one in w.mirrors if !one.silent] }
+
+fn Workspace.way_to(w: Workspace, machine: viz.types.MachineName) -> viz.away.Way { viz.away.Way { speaker: w.me, listener: machine } }
+
+fn Workspace.way_from(w: Workspace, machine: viz.types.MachineName) -> viz.away.Way { viz.away.Way { speaker: machine, listener: w.me } }
+
+/// Asks `machine`, if there is such a one.
+fn Workspace.errand(w: Workspace, machine: viz.types.MachineName, move request: viz.protocol.Request, move purpose: Purpose) -> Step {
+    if w.mirror(machine) is .None { return .Answered(refused(no_machine(machine))) }
+    .Ask(Errand { machine, request, purpose })
+}
+
+fn no_machine(machine: viz.types.MachineName) -> str { "$machine isn't under machines in the config" }
+
+/// Passes on what is asked of a thread of another machine.
+fn Workspace.relay(w: Workspace, machine: viz.types.MachineName, thread: viz.types.ThreadId, ask: viz.protocol.Ask, told: Option<Letter>) -> Step {
+    if ask is .Move { to, .. } { return .Answered(refused(if to == machine { "it runs on $to already" } else { "it runs on $machine, so move it from there" })) }
+    w.errand(machine, .To { thread: thread.there(), ask: w.way_to(machine).ask(ask) }, .Relay { told: told.clone() })
+}
+
+/// The folder there that is meant, in a way that `machine` understands.
+fn site_on(machine: viz.types.MachineName, site: viz.protocol.Site) -> std.Result<viz.protocol.Site, str> needs { viz.git.Git } {
+    match site {
+        .Directory { path } => if std.path.is_abs(path) { .Ok(site.clone()) } else { .Err("$path: say the whole path, as it is on $machine") }
+        .Clone { .. } => .Ok(site.clone())
+        .CloneOf { path } => {
+            let found = viz.git.Git.origin(path) catch { e => return .Err("$path: ${e.message()}") }
+            let .Some(origin) = found else { return .Err("$path wasn't cloned from anywhere, so say which folder on $machine with --dir") }
+            .Ok(.Clone { origin })
+        }
+    }
+}
+
+/// The folder here that is meant.
+fn directory(site: viz.protocol.Site) -> std.Result<str, str> needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    match site {
+        .Directory { path } | .CloneOf { path } => if std.path.is_abs(path) { .Ok(path.clone()) } else { .Err("$path: say the whole path") }
+        .Clone { origin } => {
+            for project in viz.store.projects()? { if (try viz.git.Git.origin(project.path)) is .Ok(.Some(known)) && known == origin { return .Ok(project.path.clone()) } }
+            .Err("no project there is a clone of ${origin.name()}, so say which folder with --dir")
+        }
+    }
+}
+
+/// Has `machine` start a thread.
+fn Workspace.send_away(w: Workspace, machine: viz.types.MachineName, wish: viz.protocol.Wish) -> Step needs { viz.git.Git } {
+    let site = match site_on(machine, wish.at) { .Ok(site) => site, .Err(why) => return .Answered(refused(why)) }
+    let sent = w.way_to(machine).wish(wish, site)
+    // A preset or a `harness/model` pick belongs to the other machine. Otherwise what is the default here goes for that too.
+    let pair = wish.harness is .None && wish.picks.any({ p => p.key == viz.settings.MODEL && p.value.contains("/") })
+    if wish.preset is .None && !pair { match w.harness_for(wish) { .Ok(name) => sent.harness = .Some(name), .Err(why) => return .Answered(refused(why)) } }
+    w.errand(machine, .Create { wish: sent }, .Relay {})
+}
+
+/// Another machine answered, or didn't.
+pub fn Workspace.hear_back(mut w: Workspace, errand: Errand, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> Step
+    needs { sql.Db } fails { sql.Error }
+{
+    let machine = errand.machine
+    let way = w.way_from(machine)
+    match errand.purpose {
+        .Gather(hunt) => hunt.clone().heard(machine, if outcome is .Ok(reply) { .Some(way.reply(reply)) } else { .None })
+        .Transfer { thread, last } => .Answered(w.sent_off(thread, last, machine, outcome)?)
+        .Stopping(tree) => {
+            let rest = tree.clone()
+            if errand.request is .To { thread, .. } {
+                rest.collect(viz.types.ThreadId { machine: .Some(machine), number: thread.number }, match outcome { .Ok(reply) => way.reply(reply), .Err(silence) => refused(silence.message(machine)) })
+            }
+            rest.next()
+        }
+        .Relay { told } => match outcome {
+            .Ok(reply) => {
+                if told is .Some(letter) && !(reply is .Refused { .. }) { w.keep_letter(letter)? }
+                .Answered(way.reply(reply))
+            }
+            .Err(silence) => .Answered(refused(silence.message(machine)))
+        }
+    }
+}
+
+/// Something changed on `machine`.
+pub fn Workspace.overheard(mut w: Workspace, machine: viz.types.MachineName, news: viz.protocol.Update, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+    let .Some(i) = w.mirror(machine) else { return }
+    let .Some(update) = w.way_from(machine).update(news) else { return }
+    match update {
+        .Thread { thread } => {
+            let at = w.mirrors[i].threads.find_index({ one => one.id == thread.id })
+            let before: Option<viz.protocol.Thread> = if at is .Some(n) { .Some(w.mirrors[i].threads[n].clone()) } else { .None }
+            if at is .Some(n) { let _ = w.mirrors[i].threads.try_remove(n) }
+            if !thread.archived { w.mirrors[i].threads.push(thread.clone()) }
+            w.follow_child(before, thread, now)?
+        }
+        .Deleted { thread } => w.mirrors[i].threads.retain { one => one.id != thread }
+        .Project { project } => {
+            w.mirrors[i].projects.retain { one => one.id != project.id }
+            w.mirrors[i].projects.push(project.clone())
+        }
+        .ProjectRemoved { project, .. } => w.mirrors[i].projects.retain { one => one.id != project }
+        .In { thread, event: .Questions { questions } } => if w.mirrors[i].threads.find_index({ one => one.id == thread }) is .Some(n) {
+            let before = w.mirrors[i].threads[n].clone()
+            w.mirrors[i].threads[n].waiting = !questions.is_empty()
+            w.follow_child(.Some(before), w.mirrors[i].threads[n].clone(), now)?
+        }
+        _ => {}
+    }
+    w.updates.push(update)
+}
+
+/// `machine` can be heard again after a silence, and has these outside its archive.
+pub fn Workspace.reunited(mut w: Workspace, machine: viz.types.MachineName, threads: Vec<viz.protocol.Thread>, projects: Vec<viz.protocol.Project>, now: viz.types.Moment)
+    needs { sql.Db } fails { sql.Error }
+{
+    let .Some(i) = w.mirror(machine) else { return }
+    let way = w.way_from(machine)
+    let before = std.mem.take(mut w.mirrors[i].threads)
+    w.mirrors[i].threads = [way.thread(one) for one in threads]
+    w.mirrors[i].projects = [way.project(one) for one in projects]
+    w.mirrors[i].silent = false
+    // What ended before the two ever met is no news.
+    if viz.store.heard_from(machine)? is .None { viz.store.note_heard(machine, latest_end(w.mirrors[i].threads))? }
+    // In the order in which they ended, as only the last of that is remembered.
+    let all = w.mirrors[i].threads.clone()
+    all.sort_by_key { one => if one.ended_at is .Some(at) { at.ms } else { 0 } }
+    for thread in all { w.follow_child(before.find({ one => one.id == thread.id }), thread, now)? }
+    w.updates.push(.Machine { machine, silent: false })
+}
+
+priv fn latest_end(threads: [viz.protocol.Thread]) -> viz.types.Moment {
+    let latest = viz.types.Moment { ms: 0 }
+    for one in threads { if one.ended_at is .Some(at) && at.ms > latest.ms { latest = at } }
+    latest
+}
+
+/// `machine` can't be heard now. What it has stays listed as it was.
+pub fn Workspace.lost(mut w: Workspace, machine: viz.types.MachineName) {
+    let .Some(i) = w.mirror(machine) else { return }
+    if w.mirrors[i].silent { return }
+    w.mirrors[i].silent = true
+    w.updates.push(.Machine { machine, silent: true })
+}
+
+/// A thread of another machine is like this now. Tells a bot or a lead here that started it, if it is done or has a question, and shows what
+/// it cost.
+priv fn Workspace.follow_child(mut w: Workspace, before: Option<viz.protocol.Thread>, child: viz.protocol.Thread, now: viz.types.Moment) needs { sql.Db } fails { sql.Error } {
+    let .Some(parent) = child.parent else { return }
+    let .Some(machine) = child.id.machine else { return }
+    if parent.machine is .Some { return }
+    let .Some(found) = viz.store.thread(parent)? else { return }
+    if found.stays() && !found.paused {
+        let seen = viz.store.heard_from(machine)?
+        let source = viz.connector.Source.Child { thread: child.id }
+        let ended = child.is_done() && child.ended_at is .Some(at) && !(seen is .Some(last) && at.ms <= last.ms)
+        if ended && child.status is .Some(status) { w.deliver(parent, "$status", .Some(source.clone()), now)? }
+        if child.waiting && !(before is .Some(old) && old.waiting) { w.deliver(parent, viz.store.QUESTION, .Some(source), now)? }
+    }
+    // A restart of either machine must not bring this up again.
+    if child.is_done() && child.ended_at is .Some(at) { viz.store.note_heard(machine, at)? }
+    if !(before is .Some(old) && old.costs == child.costs) { w.thread_changed(parent)? }
+}
+
+/// Adds what was spent on other machines to the threads here that asked for it.
+fn Workspace.add_far_costs(w: Workspace, mut threads: Vec<viz.protocol.Thread>) needs { sql.Db } fails { sql.Error } {
+    for one in w.mirrors {
+        for child in one.threads {
+            if child.costs.tree.is_empty() { continue }
+            let next = child.parent
+            let seen: Vec<viz.types.ThreadId> = []
+            while next is .Some(id) && id.machine is .None && !seen.contains(id) {
+                seen.push(id)
+                if threads.find_index({ t => t.id == id }) is .Some(i) { for cost in child.costs.tree { threads[i].costs.add(cost) } }
+                next = viz.store.parent_of(id)?
+            }
+        }
+    }
+}
+
+/// What a thread is called, here or elsewhere.
+fn Workspace.title_of(w: Workspace, id: viz.types.ThreadId) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(machine) = id.machine else { return viz.store.thread(id)?.map({ move t => t.title }) }
+    let i = w.mirror(machine) ?? return .None
+    w.mirrors[i].threads.find({ t => t.id == id }).map({ move t => t.title })
+}

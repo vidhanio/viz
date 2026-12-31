@@ -35,6 +35,8 @@ pub enum Answer {
     Closed
     Deleted
     Prompted(Prompted)
+    /// Whether the message became part of the running turn. If not, the agent forgot it.
+    Steered(bool)
     Authenticated
     LoggedOut
     AuthStatus(acp.AuthStatus)
@@ -43,7 +45,7 @@ pub enum Answer {
 /// A request the agent has yet to answer.
 @derive(Eq)
 priv enum Sent {
-    Initialize, New, Load, Resume, List, Options, SetConfigOption, SetMode, SetTitle, Close, Delete, Prompt(acp.SessionId)
+    Initialize, New, Load, Resume, List, Options, SetConfigOption, SetMode, SetTitle, Close, Delete, Prompt(acp.SessionId), Steer
     Authenticate, Logout, AuthStatus
 }
 
@@ -61,6 +63,7 @@ priv fn Sent.method(sent: Sent) -> str {
         .Close => "session/close"
         .Delete => "session/delete"
         .Prompt(_) => "session/prompt"
+        .Steer => "_session/steering"
         .Authenticate => "authenticate"
         .Logout => "logout"
         .AuthStatus => "auth/status"
@@ -112,11 +115,21 @@ pub fn Client.delete_session(mut c: Client, session: acp.SessionId) -> jsonrpc.I
 
 /// Starts a turn, which lasts until the answer. A session has one at a time.
 pub fn Client.prompt(mut c: Client, session: acp.SessionId, blocks: Vec<acp.ContentBlock>) -> jsonrpc.Id fails { acp.Error } {
-    let .Some(agent) = c.agent else { fail .Busy }
     if c.rpc.awaits({ sent => sent == .Prompt(session.clone()) }) { fail .Busy }
+    c.takes(blocks)?
+    c.ask(acp.Prompt { session_id: session.clone(), prompt: blocks.clone() }, .Prompt(session.clone()))?
+}
+
+/// Adds a message to the session's running turn, which goes on with it. Only for an agent whose `steering` says so.
+pub fn Client.steer(mut c: Client, session: acp.SessionId, blocks: Vec<acp.ContentBlock>) -> jsonrpc.Id fails { acp.Error } {
+    c.takes(blocks)?
+    c.ask(acp.Steer { session_id: session.clone(), prompt: blocks.clone() }, .Steer)?
+}
+
+priv fn Client.takes(c: Client, blocks: [acp.ContentBlock]) fails { acp.Error } {
+    let .Some(agent) = c.agent else { fail .Busy }
     let takes = agent.capabilities.prompt_capabilities
     acp.Takes { images: takes.image, audio: takes.audio, context: takes.embedded_context }.check(blocks)?
-    c.ask(acp.Prompt { session_id: session.clone(), prompt: blocks.clone() }, .Prompt(session.clone()))?
 }
 
 /// Asks the agent to stop the session's turn, which still ends with an answer. The protocol wants every open question of the
@@ -200,6 +213,7 @@ priv fn Client.settle(mut c: Client, sent: Sent, result: str) -> Answer fails { 
         .Close => .Closed
         .Delete => .Deleted
         .Prompt(_) => .Prompted(acp.read<Prompted>(result)?)
+        .Steer => { let outcome = acp.read<acp.SteerResult>(result)?.outcome; .Steered(outcome == "injected" || outcome == "startedNewTurn") }
         .Authenticate => .Authenticated
         .Logout => .LoggedOut
         .AuthStatus => .AuthStatus(acp.read<acp.AuthStatus>(result)?)

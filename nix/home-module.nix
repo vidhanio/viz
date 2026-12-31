@@ -39,16 +39,22 @@ in
       default = { };
       example = lib.literalExpression ''
         {
-          default_harness = "dsh";
-          harnesses.dsh = {
-            name = "DeepSeek Harness";
-            command = [ "dsh" "--profile" "acp" ];
-            idle_timeout = "1h";
+          default_harness = "claude-deepseek";
+          secrets.opencode = "/run/secrets/opencode";
+          usage.opencode-go.token = "opencode";
+          harnesses.claude-deepseek = {
+            name = "Claude Code (DeepSeek)";
+            command = [ "claude-agent-acp" ];
+            icon = "deepseek";
+            usage = [ "opencode-go" ];
+            env.ANTHROPIC_API_KEY.secret = "opencode";
           };
         }
       '';
       description = ''
-        TOML settings for viz. Use file or environment references for secrets.
+        TOML settings for viz. Give each secret a name and a file path.
+        Declare each subscription under usage. Set enabled to false to pause checks.
+        Choose an icon and list subscriptions in display order for each harness.
       '';
     };
     theme = lib.mkOption {
@@ -77,7 +83,7 @@ in
     server.enable = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Start viz serve at login as a systemd user service.";
+      description = "Start the viz daemon at login as a systemd user service.";
     };
   };
 
@@ -113,7 +119,7 @@ in
       Service = {
         Type = "notify-reload";
         NotifyAccess = "main";
-        ExecStart = "${lib.getExe cfg.package} serve";
+        ExecStart = "${lib.getExe cfg.package} daemon run";
         Environment = lib.mapAttrsToList (key: value: "${key}=${value}") env;
         WatchdogSec = "60s";
         TimeoutStartSec = "90s";

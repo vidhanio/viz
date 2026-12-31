@@ -24,10 +24,10 @@ test "a hash has only small hex digits, and nothing Git is given looks like an o
 }
 
 test "ids and names are read from JSON and the command line, and bad values refused" {
-    assert std.json.encode(ThreadId.new(7)) == "7" && std.json.decode<ThreadId>("7")? == ThreadId.new(7)
+    assert std.json.encode(TurnId.new(7)) == "7" && std.json.decode<TurnId>("7")? == TurnId.new(7)
     let ava = BotName.parse("ava")?
     assert std.json.encode(ava) == "\"ava\"" && std.json.decode<BotName>("\"ava\"")? == ava
-    assert (try std.json.decode<BotName>("\"../up\"")) is .Err && (try std.json.decode<ThreadId>("\"7\"")) is .Err
+    assert (try std.json.decode<BotName>("\"../up\"")) is .Err && (try std.json.decode<TurnId>("\"7\"")) is .Err
     assert cli.Value.read<TurnId>(["3"])? == TurnId.new(3) && cli.Value.read<BotName>(["ava"])? == ava
     assert (try cli.Value.read<TurnId>(["three"])) is .Err && (try cli.Value.read<BotName>(["../x"])) is .Err
 }

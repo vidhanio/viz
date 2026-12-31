@@ -10,16 +10,16 @@ Package {
         Batch {
             name: "values"
             include: [
-                "src/blobs/blobs.blood", "src/connector/connector.blood", "src/connector/post.blood", "src/forge/pull_request.blood",
-                "src/git/checkout.blood", "src/git/requests.blood", "src/usage/quota.blood", "src/timer", "src/tool",
+                "src/blobs/blobs.blood", "src/connector/connector.blood", "src/connector/discord.blood",
+                "src/git/checkout.blood", "src/git/requests.blood", "src/prompt", "src/secrets", "src/usage/quota.blood", "src/timer", "src/tool",
             ]
             exclude: ["src/*_tests.blood"]
         },
         Batch { name: "transcript", include: ["src/transcript"], exclude: ["src/*_tests.blood"] },
         Batch { name: "protocol", include: ["src/protocol"], exclude: ["src/*_tests.blood"] },
-        Batch { name: "services", include: ["src/away", "src/blobs", "src/bridge", "src/forge", "src/journal", "src/session", "src/theme"], exclude: ["src/session/driver", "src/*_tests.blood"] },
+        Batch { name: "services", include: ["src/away", "src/blobs", "src/bridge", "src/host", "src/journal", "src/session", "src/theme"], exclude: ["src/session/driver", "src/*_tests.blood"] },
         Batch { name: "git", include: ["src/git"], exclude: ["src/*_tests.blood"] },
-        Batch { name: "config", include: ["src/config", "src/connector/discord/config.blood"], exclude: ["src/*_tests.blood"] },
+        Batch { name: "config", include: ["src/config"], exclude: ["src/*_tests.blood"] },
         Batch { name: "storage", include: ["src/store", "src/usage"], exclude: ["src/*_tests.blood"] },
         Batch { name: "runtime", include: ["src/client", "src/connector", "src/herdr", "src/run"], exclude: ["src/*_tests.blood"] },
         Batch { name: "driver", include: ["src/session/driver"], exclude: ["src/*_tests.blood"] },
@@ -40,9 +40,11 @@ Package {
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] },
         Dep { name: "schedule", caps: [.Clock] },
         Dep { name: "sql", source: .Blood, caps: [.Clock] },
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
         Dep { name: "time", source: .Blood, caps: [.Fs] },
         Dep { name: "toml", source: .Blood },
+        Dep { name: "tls", caps: [.Fs] },
+        Dep { name: "color" },
         Dep { name: "tui", caps: [.Env], allow_ffi: true },
         Dep { name: "terminal", caps: [.Env], allow_ffi: true },
         Dep { name: "ui.doc" },
@@ -62,9 +64,9 @@ Package {
         Dep { name: "syntax", source: .Blood },
     ]
     ffi: Ffi {
-        symbols: ["viz_brand_len", "viz_brand_copy", "viz_icon_len", "viz_icon_copy"]
+        symbols: ["viz_harness_icon_len", "viz_harness_icon_copy", "viz_icon_len", "viz_icon_copy"]
         common: Link {
-            c_sources: ["src/desktop/brands_embed.c", "src/desktop/icons_embed.c"]
+            c_sources: ["src/desktop/harness_icons_embed.c", "src/desktop/icons_embed.c"]
             c_flags: ["-std=c23"]
         }
     }

@@ -95,30 +95,13 @@ priv fn Scripted.take(mut a: Scripted, bytes: std.bytes.Bytes) {
             .Run { command } => a.wanted = .Some(.Run { command: command.clone() })
             .Leave { command } => { a.left = .Some(command.clone()); a.over_at = .None }
             .Kill => a.left = .None
-            .Improvise { prompt } => a.script.reply(improvised(prompt))
+            .Improvise { prompt } => a.script.reply("echo: $prompt")
             .Nothing => {}
         }
         at = end + 1
     }
     a.unread.consume(at)
     a.say()
-}
-
-/// What a scripted agent says to a prompt that isn't in its script. It repeats it, but writes `Change PATH` for a commit, of the first file
-/// in the patch, and in a fence as many models do.
-priv fn improvised(prompt: str) -> str {
-    let pr = prompt.ends_with("Reply with the pull request title and description only.")
-    if !pr && !prompt.ends_with("Reply with the commit message only.") { return "echo: $prompt" }
-    let mark = "diff --git a/"
-    let path = "nothing"
-    for line in std.text.split(prompt, "\n") {
-        if !line.starts_with(mark) { continue }
-        let paths = line[mark.len()..].clone()
-        path = paths[..std.text.find(paths, " b/") ?? paths.len()].clone()
-        break
-    }
-    if pr { return "```\nUpdate $path\n\nChanges in $path.\n```" }
-    "```\nChange $path\n```"
 }
 
 /// Puts what the agent has to say on the wire.

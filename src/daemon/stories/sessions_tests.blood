@@ -1,34 +1,63 @@
 namespace viz.daemon
 
-test "a busy thread keeps a prompt until its tool is done, or cuts itself off for it" (seed: u64) {
+test "a working agent hears what is said to it, and what is queued waits for its turn to end" (seed: u64) {
     provide { viz.daemon.Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
-            let id = sh("new t")?
+            let id = sh("thread new t")?
             assert sh("send $id 'hello there'")? == "" && sh("wait $id")?.contains("echo: hello there")
-            assert sh("send $id wait-cancel")? == ""
-            assert sh("send $id 'me too'")? == "" && sh("send $id 'and me'")? == ""
-            settle()
-            assert sh("show $id")?.contains("*waiting:* me too\n\nand me")
-            assert sh("unsend $id")? == "me too\n\nand me"
-            assert sh("unsend $id")? == "viz: nothing is waiting"
-            assert sh("send --now $id after")? == ""
-            settle()
-            assert statuses(id)? == "completed cancelled completed"
-            let _ = sh("send $id 'work echo hi > made'")?
-            let _ = sh("send $id 'then this'")?
+            assert sh("send $id wait-cancel")? == "" && sh("send $id 'me too'")? == "" && sh("send $id 'and me'")? == ""
             settle()
             let shown = sh("show $id")?
-            assert statuses(id)? == "completed cancelled completed cancelled completed"
-            assert shown.contains("- Run a command (completed, made  +1 −0)") && shown.contains("echo: then this")
+            assert statuses(id)? == "completed running" && !shown.contains("Steering")
+            assert shown.contains("> me too") && shown.contains("heard: me too") && shown.contains("> and me") && shown.contains("heard: and me")
+
+            assert sh("send --queue $id later")? == "" && sh("send --queue $id 'last of all'")? == ""
+            settle()
+            assert sh("queue list $id")?.contains("Queued") && sh("show $id")?.contains("*Queued:* later")
+            assert sh("queue edit $id")? == "later\n\nlast of all"
+            assert sh("queue edit $id")? == "viz: nothing is waiting that you can take back"
+            // It can hear one of them after all, whichever that is.
+            let _ = sh("send --queue $id later")?
+            let _ = sh("send --queue $id 'this first'")?
+            let rows = table_rows(sh("queue list $id")?)
+            let message = std.text.split_whitespace(rows[rows.len() - 1])[0]
+            assert sh("queue send-now $id $message")? == ""
+            settle()
+            assert sh("show $id")?.contains("heard: this first") && sh("queue edit $id")? == "later"
+            assert sh("queue send-now $id")? == "viz: nothing is waiting"
+
+            let _ = sh("send --queue $id 'then this'")?
+            let _ = sh("send $id enough")?
+            settle()
+            assert statuses(id)? == "completed completed completed" && sh("show $id")?.contains("echo: then this")
+
             let _ = sh("send $id wait-cancel")?
-            let _ = sh("send $id never")?
+            let _ = sh("send --queue $id never")?
             assert sh("stop $id")? == "never"
             settle()
             assert !sh("show $id")?.contains("echo: never")
             // The harness resumes its session and replays it, which nobody needs to see again.
             assert !sh("show $id")?.contains("replayed history")
-            assert sh("threads")?.contains("$id\tcancelled\tmock\tt")
+            assert has_thread(sh("list")?, "$id thread cancelled mock", "t")
+        }
+    }
+}
+
+test "an agent that can't be told anything gets it after its turn, or at once if that is stopped for it" {
+    provide { viz.daemon.Memory } {
+        let config = settings_from(CONFIG.replace(r#"["mock"]"#, r#"["mock", "--v1", "--aloof"]"#))?
+        provide { InMemory(config, 0) } {
+            let id = sh("thread new t")?
+            let _ = sh("send $id wait-cancel")?
+            let _ = sh("send $id 'go left'")?
+            settle()
+            assert statuses(id)? == "running" && sh("show $id")?.contains("*Queued:* go left")
+            assert sh("queue edit $id")? == "go left"
+            let _ = sh("send $id 'go right'")?
+            assert sh("queue send-now $id")? == ""
+            settle()
+            assert statuses(id)? == "cancelled completed" && sh("show $id")?.contains("echo: go right")
         }
     }
 }
@@ -37,12 +66,12 @@ test "a thread works as it was set, and takes its words to another harness" (see
     provide { viz.daemon.Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
-            let id = sh("new models")?
+            let id = sh("thread new models")?
             let _ = sh("send $id 'good morning'")?
             settle()
-            assert sh("settings $id")?.contains("model\tsmall\tsmall large")
-            assert sh("set $id --effort high --model larg")? == ""
-            assert sh("set $id --model huge")?.starts_with("viz: ")
+            assert table_rows(sh("thread set $id")?).any({ row => row.starts_with("model small small large") })
+            assert sh("thread set $id --effort high --model larg")? == ""
+            assert sh("thread set $id --model huge")?.starts_with("viz: ")
             let _ = sh("send $id options")?
             settle()
             assert sh("show $id")?.contains("model=large effort=high mode=build")
@@ -50,7 +79,7 @@ test "a thread works as it was set, and takes its words to another harness" (see
             settle()
             let _ = sh("send $id 'run echo hi > made'")?
             settle()
-            assert sh("set $id --harness spare")? == ""
+            assert sh("thread set $id --harness spare")? == ""
             let _ = sh("send $id 'what did I say?'")?
             settle()
             let shown = sh("show $id")?
@@ -65,7 +94,7 @@ test "a permission is granted without asking" (seed: u64) {
     provide { viz.daemon.Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
-            let id = sh("new t")?
+            let id = sh("thread new t")?
             let _ = sh("send $id choose")?
             assert sh("wait $id")?.contains("selected") && statuses(id)? == "completed"
         }
@@ -76,10 +105,10 @@ test "a thread whose harness lost the session carries on with what was said" (se
     provide { viz.daemon.Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
-            let id = sh("new t")?
+            let id = sh("thread new t")?
             let _ = sh("send $id 'good morning'")?
             settle()
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let thread = tid(id)?
             viz.store.save_session(thread, viz.types.HarnessName.new("mock"), acp.SessionId.new("cleaned up"), viz.store.turns(thread, .None, 1)?[0].id)?
             for prompt in ["again", "options"] { let _ = sh("send $id $prompt")?; settle() }
             assert statuses(id)? == "completed completed completed"
@@ -89,10 +118,10 @@ test "a thread whose harness lost the session carries on with what was said" (se
 
             // The same goes for one that was only found lost when its owner chose another model.
             viz.store.save_session(thread, viz.types.HarnessName.new("mock"), acp.SessionId.new("cleaned up"), viz.store.turns(thread, .None, 1)?[0].id)?
-            assert sh("set $id --model large")? == ""
+            assert sh("thread set $id --model large")? == ""
             for prompt in ["again", "options"] { let _ = sh("send $id $prompt")?; settle() }
             let after = sh("show $id")?
-            assert after.split("- Session lost · ").len() == 3 && after.contains("- Model Small → Large\n\n- Session lost · ")
+            assert after.split("- Session lost · ").len() == 3 && after.contains("- Changed from Small · Low to Large · Low\n\n- Session lost · ")
         }
     }
 }
@@ -102,49 +131,37 @@ priv fn remarks(id: str) -> Vec<str> needs { viz.client.Daemon, std.sys.Clock, s
     [line.clone() for line in std.text.lines(sh("show $id")?) if line.starts_with("- ")]
 }
 
-test "a thread says what it runs on when that changed, once a turn does, and whether what was undone can come back" (seed: u64) {
+test "a thread says what it runs on when that changed, once a turn does" (seed: u64) {
     provide { viz.daemon.Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
-            let id = sh("new t")?
+            let id = sh("thread new t")?
             let _ = sh("send $id hello")?
             settle()
             assert remarks(id)?.is_empty()
             // Whatever was tried in between is nobody's business.
-            for model in ["large", "small", "large"] { assert sh("set $id --model $model")? == "" }
-            assert sh("set $id --effort high")? == "" && remarks(id)?.is_empty()
+            for model in ["large", "small", "large"] { assert sh("thread set $id --model $model")? == "" }
+            assert sh("thread set $id --effort high")? == "" && remarks(id)?.is_empty()
             for prompt in ["one", "two"] { let _ = sh("send $id $prompt")?; settle() }
-            assert remarks(id)? == ["- Model Small → Large · Effort Low → High"]
+            assert remarks(id)? == ["- Changed from Small · Low to Large · High"]
 
             // It changed its mode itself, in the middle of a turn.
             let _ = sh("send $id replan")?
             settle()
-            let all: Vec<str> = ["- Model Small → Large · Effort Low → High", "- Mode Build → Plan"]
+            let all: Vec<str> = ["- Changed from Small · Low to Large · High", "- Mode changed from Build to Plan"]
             assert remarks(id)? == all
 
-            assert sh("set $id --harness spare")? == ""
+            assert sh("thread set $id --harness spare")? == ""
             let _ = sh("send $id crash")?
             settle()
-            all.push("- Handed over from mock to spare · Large → Small")
+            all.push("- Handed off from mock · Large · High · Plan to spare · Small · Low · Build")
             assert remarks(id)? == all && sh("show $id")?.contains("**Failed:**")
             // Nobody answered that, so there is nothing to tell the one that was there all along.
-            assert sh("set $id --harness mock")? == ""
+            assert sh("thread set $id --harness mock")? == ""
             let _ = sh("send $id 'what did I miss?'")?
             settle()
-            all.push("- Handed over from spare to mock · Small → Large")
+            all.push("- Handed off from spare · Small · Low · Build to mock · Large · High · Plan")
             assert remarks(id)? == all && !sh("show $id --brief")?.contains("earlier_conversation")
-
-            // What was undone is no more what the thread last ran on.
-            let _ = sh("undo $id")?
-            let _ = sh("undo $id")?
-            assert remarks(id)? == [all[0].clone(), all[1].clone(), "- 2 turns undone · Redo"]
-            let _ = sh("redo $id")?
-            assert remarks(id)? == [all[0].clone(), all[1].clone(), all[2].clone(), "- 1 turn undone · Redo"]
-            let _ = sh("undo $id")?
-            let _ = sh("send $id 'and now?'")?
-            settle()
-            // The harness starts afresh, in the mode it starts in.
-            assert remarks(id)? == [all[0].clone(), all[1].clone(), "- Mode Plan → Build"]
         }
     }
 }
@@ -154,30 +171,30 @@ test "a cold harness answers settings live and creates tuned threads in one step
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
             // Cold daemon with zero prior turns: settings come live from ACP session/new, never from a cache.
-            let offered = sh("settings mock")?
-            assert offered.contains("model\tsmall\tsmall large") && offered.contains("effort\tlow\tlow high")
+            let offered = inspect_settings("mock")?
+            assert offered.contains("model small small large") && offered.contains("effort low low high")
             // The v1 spare harness is asked by session/options too, without opening a session.
-            let spare = sh("settings spare")?
-            assert spare.contains("model\tsmall\tsmall large") && spare.contains("mode\tbuild\tbuild plan")
-            // Invalid pick on `viz new` is refused before creating any thread.
-            assert sh("new --model huge bad")?.starts_with("viz: ")
-            assert sh("threads")?.contains("bad") == false
+            let spare = inspect_settings("spare")?
+            assert spare.contains("model small small large") && spare.contains("mode build build plan")
+            // Invalid pick on `viz thread new` is refused before creating any thread.
+            assert sh("thread new --model huge bad")?.starts_with("viz: ")
+            assert sh("list")?.contains("bad") == false
             // Valid picks tune a live warm session in one command, with zero dummy turn.
-            let id = sh("new --model larg --effort high ready")?
-            assert sh("threads")?.contains("$id\tnew\tmock\tready")
-            assert sh("settings $id")?.contains("model\tlarge\tsmall large")
+            let id = sh("thread new --model larg --effort high ready")?
+            assert has_thread(sh("list")?, "$id thread new mock", "ready")
+            assert table_rows(sh("thread set $id")?).any({ row => row.starts_with("model large small large") })
             let _ = sh("send $id options")?
             settle()
             assert sh("show $id")?.contains("model=large effort=high mode=build")
             // Live tuning on an idle warm session takes effect immediately on the next turn.
-            assert sh("set $id --effort low --mode plan")? == ""
+            assert sh("thread set $id --effort low --mode plan")? == ""
             let _ = sh("send $id options")?
             settle()
             assert sh("show $id")?.contains("model=large effort=low mode=plan")
             let _ = sh("send $id brief")?
             settle()
             let told = sh("show $id --brief")?
-            assert told.contains("You are an agent in viz thread $id.") && told.contains("Reply directly here") && told.contains("`viz run")
+            assert told.contains("You are an agent in viz, in thread $id.") && told.contains("`viz run")
         }
     }
 }
@@ -186,12 +203,12 @@ test "threads never share a session, whoever else asks their harness something" 
     provide { viz.daemon.Memory } {
         let config = settings(seed)?
         provide { InMemory(config, seed) } {
-            let first = sh("new --effort high first")?
+            let first = sh("thread new --effort high first")?
             let _ = sh("send $first options")?
             settle()
             // The script keeps its effort for as long as a session lives, so whoever got the first one's would show it.
-            assert sh("settings mock")?.contains("effort\tlow\tlow high")
-            let second = sh("new --model large second")?
+            assert inspect_settings("mock")?.contains("effort low low high")
+            let second = sh("thread new --model large second")?
             for id in [first.clone(), second.clone()] { let _ = sh("send $id options")?; settle() }
             assert sh("show $first")?.contains("model=small effort=high") && sh("show $second")?.contains("model=large effort=low")
         }
@@ -203,7 +220,7 @@ test "a shell can follow plans, call an agent's command and answer for a page, w
         let config = settings(seed)?
         let id = ""
         provide { InMemory(config, seed) } {
-            id = sh("new t")?
+            id = sh("thread new t")?
             assert callable(id)? == ""
             let _ = sh("send $id plans")?
             let shown = sh("wait $id")?
@@ -237,8 +254,8 @@ test "a shell can follow plans, call an agent's command and answer for a page, w
 }
 
 /// What a thread's harness can be called to do.
-priv fn callable(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.Malformed, std.Overflow } {
-    match viz.client.Daemon.ask(.To { thread: viz.types.ThreadId.new(std.num.parse_i64(id)?), ask: .Show {} })? {
+priv fn callable(id: str) -> str needs { viz.client.Daemon } fails { viz.client.Error, std.Malformed } {
+    match viz.client.Daemon.ask(.To { thread: tid(id)?, ask: .Show {} })? {
         .Shown { commands, .. } => std.text.join([c.name.clone() for c in commands], " ")
         _ => "not a thread"
     }
@@ -252,7 +269,7 @@ test "a harness title names only a thread whose title nobody chose, in either ve
             provide { InMemory(config, 1) } {
                 // The TUI's prompt snippet is only a first guess.
                 let thread = match viz.client.Daemon.ask(.Create {
-                    wish: viz.protocol.Wish { from: "/repo", title: "first prompt", title_locked: false },
+                    wish: viz.protocol.Wish { at: .Directory { path: "/repo" }, title: "first prompt", title_locked: false },
                 })? {
                     .Created { thread } => thread,
                     _ => fail std.NotFound {}
@@ -262,15 +279,15 @@ test "a harness title names only a thread whose title nobody chose, in either ve
                 assert (viz.store.thread(thread)? ?? fail std.NotFound {}).title == "Tidying up"
 
                 // An explicit name stays.
-                let explicit = sh("new 'Explicit title'")?
+                let explicit = sh("thread new 'Explicit title'")?
                 let _ = sh("send $explicit title")?
                 settle()
-                let explicit_id = viz.types.ThreadId.new(std.num.parse_i64(explicit)?)
+                let explicit_id = tid(explicit)?
                 assert (viz.store.thread(explicit_id)? ?? fail std.NotFound {}).title == "Explicit title"
 
                 // Renaming a running thread locks it, and a later title doesn't replace it.
-                let live = sh("new Before")?
-                let live_id = viz.types.ThreadId.new(std.num.parse_i64(live)?)
+                let live = sh("thread new Before")?
+                let live_id = tid(live)?
                 let _ = sh("send $live wait-cancel")?
                 assert viz.client.Daemon.ask(.To { thread: live_id, ask: .Rename { title: "Manual" } })? == .Done
                 let _ = sh("stop $live")?
@@ -289,8 +306,8 @@ test "a notice reaches clients and is no part of the thread, in either version" 
             viz.store.wipe_for_tests()?
             let config = settings_from(if v1 { CONFIG.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#) } else { CONFIG.clone() })?
             provide { InMemory(config, 1) } {
-                let id = sh("new t")?
-                let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+                let id = sh("thread new t")?
+                let thread = tid(id)?
                 let _ = sh("send $id notice")?
                 let seen: Vec<viz.protocol.Update> = []
                 let _ = try viz.client.Daemon.listen() { news =>
@@ -323,15 +340,15 @@ effort = "high"
 mode = "plan"
 "#)?
         provide { InMemory(config, 0) } {
-            assert sh("new --as missing oops")? == "viz: unknown preset missing; choose flash"
-            let one = sh("new --as flash fast")?
-            let two = sh("new --as flash --harness mock --model small --mode build other")?
-            assert sh("threads")?.contains("$one\tnew\tspare\tfast")
-            assert sh("threads")?.contains("$two\tnew\tmock\tother")
+            assert sh("thread new --as missing oops")? == "viz: unknown preset missing; choose flash"
+            let one = sh("thread new --as flash fast")?
+            let two = sh("thread new --as flash --harness mock --model small --mode build other")?
+            assert has_thread(sh("list")?, "$one thread new spare", "fast")
+            assert has_thread(sh("list")?, "$two thread new mock", "other")
             let _ = sh("send $one options")?
             let _ = sh("send $two options")?
             let first = sh("wait $one $two --any")?
-            assert first.contains("model=") && first.contains("thread $one:") != first.contains("thread $two:")
+            assert first.contains("model=") && first.contains("Thread $one ·") != first.contains("Thread $two ·")
             let all = sh("wait $one $two --brief")?
             assert all.contains("model=large effort=high mode=plan") && all.contains("model=small effort=high mode=build")
         }
@@ -384,40 +401,40 @@ command = ["beta", "--model-efforts"]
 command = ["gamma", "--model-efforts"]
 "#)?
         provide { InMemory(config, seed) } {
-            let id = sh("new --model large --effort high t")?
+            let id = sh("thread new --model large --effort high t")?
             let _ = sh("send $id options")?;
             settle()
             assert sh("show $id")?.contains("model=large effort=high")
 
             // The new model offers only low effort, so high falls to its default instead of being kept or refused.
-            assert sh("set $id --model small")? == ""
+            assert sh("thread set $id --model small")? == ""
             let _ = sh("send $id options")?;
             settle()
             assert sh("show $id")?.contains("model=small effort=low")
 
             // An explicit effort the target does not offer is an error.
-            let refused = sh("set $id --model small --effort high")?
+            let refused = sh("thread set $id --model small --effort high")?
             assert refused.starts_with("viz: ") && refused.contains("effort")
 
-            assert sh("set $id --model large --effort high")? == ""
+            assert sh("thread set $id --model large --effort high")? == ""
             // Moving to another harness with a model that offers high keeps the thread's effort.
-            assert sh("set $id --harness beta --model large")? == ""
+            assert sh("thread set $id --harness beta --model large")? == ""
             let _ = sh("send $id options")?;
             settle()
             assert sh("show $id")?.contains("model=large effort=high")
             // Moving to one whose model offers only low drops it to the default.
-            assert sh("set $id --harness alpha --model small")? == ""
+            assert sh("thread set $id --harness alpha --model small")? == ""
             let _ = sh("send $id options")?;
             settle()
             assert sh("show $id")?.contains("model=small effort=low")
 
             // While a turn runs, a new model loses an effort it doesn't offer as soon as the catalogue knows the model.
-            let tid = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let tid = tid(id)?
             let alpha = viz.types.HarnessName.new("alpha")
             let gamma = viz.types.HarnessName.new("gamma")
-            assert sh("set $id --model large --effort high")? == ""
+            assert sh("thread set $id --model large --effort high")? == ""
             let _ = sh("send $id wait-cancel")?
-            assert sh("set $id --model small")? == ""
+            assert sh("thread set $id --model small")? == ""
             let running = viz.store.seat(tid, alpha)? ?? fail std.NotFound {}
             assert running.picks.contains(viz.settings.Pick { key: viz.settings.MODEL.clone(), value: "small" })
             assert !running.picks.any({ pick => pick.key == viz.settings.EFFORT })
@@ -425,7 +442,7 @@ command = ["gamma", "--model-efforts"]
             settle()
             // Changing only the harness while running keeps the destination seat's own (here empty) settings.
             let _ = sh("send $id wait-cancel")?
-            assert sh("set $id --harness gamma")? == ""
+            assert sh("thread set $id --harness gamma")? == ""
             let seat = viz.store.seat(tid, gamma)? ?? fail std.NotFound {}
             assert seat.settings.is_empty() && seat.picks.is_empty()
             let _ = sh("stop $id")?
@@ -438,16 +455,16 @@ test "a harness reporting background results after a switch still receives the i
     provide { viz.daemon.Memory } {
         let config = settings(0)?
         provide { InMemory(config, 1) } {
-            let id = sh("new handoff")?
+            let id = sh("thread new handoff")?
             let _ = sh("send $id 'background sleep 5; echo ready'")?
             let _ = sh("wait $id")?
-            let _ = sh("set $id --harness spare")?
+            let _ = sh("thread set $id --harness spare")?
             let _ = sh("send $id intervening")?
             settle()
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let thread = tid(id)?
             let all = viz.store.turns(thread, .None, 4)?
             assert all.len() == 3 && all[2].source == .Some(.Harness)
-            let _ = sh("set $id --harness mock")?
+            let _ = sh("thread set $id --harness mock")?
             let _ = sh("send $id continue")?
             settle()
             let reply = sh("show $id --brief")?
@@ -455,4 +472,9 @@ test "a harness reporting background results after a switch still receives the i
             assert !reply.contains("It printed: ready")
         }
     }
+}
+
+priv fn inspect_settings(name: str) -> str needs { viz.client.Daemon } fails { viz.client.Error } {
+    let .Settings { settings, .. } = viz.client.Daemon.ask(.Settings { harness: .Some(viz.types.HarnessName.new(name)) })? else { return "" }
+    std.text.join(["${s.key} ${s.current} ${std.text.join([c.value.clone() for c in s.choices], " ")}" for s in settings], "\n")
 }

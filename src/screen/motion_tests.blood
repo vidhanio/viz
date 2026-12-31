@@ -3,12 +3,12 @@ namespace viz.screen
 test "a screen tick touches only visible running marks and the clock" {
     let id = viz.types.ThreadId.new(1)
     let thread = viz.protocol.Thread {
-        id, title: "Job", repo: "/", cwd: "/", harness: viz.types.HarnessName.new("mock"),
-        settings: viz.protocol.Tuned { all: [] }, parent: .None, bot: .None, archived: false,
+        id, title: "Job", cwd: "/", harness: viz.types.HarnessName.new("mock"),
+        settings: viz.protocol.Tuned { all: [] }, parent: .None, archived: false,
         updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Running),
     }
     let turn = viz.protocol.Turn { id: viz.types.TurnId.new(1), prompt: "Keep ⠋", source: .None, started_at: viz.types.Moment { ms: 0 }, ending: .None }
-    let s = Screen { dir: "/", details: true }
+    let s = Screen { dir: "/", output: true }
     s.model.threads = [thread]
     s.model.created(id)
     s.model.turns = [viz.protocol.PastTurn { turn, entries: [
@@ -22,9 +22,9 @@ test "a screen tick touches only visible running marks and the clock" {
     let app = tui.TestApp.new<Msg>(150, 40)
     present_frame(mut app.rt, mut s, 0)
     let step = viz.session.client.SPIN_NS
-    // Agents thread, timeline plan head + in-progress step + tool + subagent + working line,
-    // plus Session state + plan in-progress step + subagent = 9 marks.
-    assert s.motion.next == step && s.motion.marks.len() == 9
+    // Sidebar thread, heading, timeline plan head + in-progress step + tool + subagent + working line,
+    // plus Session state + plan in-progress step + subagent = 10 marks.
+    assert s.motion.next == step && s.motion.marks.len() == 10
     assert app.contains("⠋ Job") && app.contains("⠋ Plan  1 of 2 done") && app.contains("  ⠋ Verify the fix")
     assert app.contains("⠋ Read") && app.contains("⠋ Scout") && app.contains("⠋ Working · 0s") && app.contains("⠋ Verify the fix")
     let first = app.text()
@@ -38,7 +38,7 @@ test "a screen tick touches only visible running marks and the clock" {
 
     app.resize(80, 24)
     present_frame(mut app.rt, mut s, step)
-    // Tab + timeline plan head + plan step + tool + subagent + working line = 6 marks.
+    // Heading + timeline plan head + plan step + tool + subagent + working line = 6 marks.
     assert s.motion.marks.len() == 6 && app.contains("⠙ Read") && app.contains("⠙ Verify the fix")
 
     // Waiting, offline, or finished never wake, even with an unfinished plan step still marked in progress.
@@ -56,11 +56,11 @@ test "a screen tick touches only visible running marks and the clock" {
     assert s.motion.next == 0 && s.motion.marks.is_empty() && app.rt.keys.wait_deadline(s.motion.next) == 0
     assert app.contains("• Verify the fix")
 
-    // A running child off-screen never wakes either (narrow layout hides both sidebars, and scrolled Agents hides it on wide).
+    // A running child off-screen never wakes either (narrow layout hides both sidebars, and the scrolled sidebar hides it on wide).
     let child_id = viz.types.ThreadId.new(2)
     let child = viz.protocol.Thread {
-        id: child_id, title: "Busy kid", repo: "/", cwd: "/", harness: viz.types.HarnessName.new("mock"),
-        settings: viz.protocol.Tuned { all: [] }, parent: .Some(id), bot: .None, archived: false,
+        id: child_id, title: "Busy kid", cwd: "/", harness: viz.types.HarnessName.new("mock"),
+        settings: viz.protocol.Tuned { all: [] }, parent: .Some(id), archived: false,
         updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Running),
     }
     s.model.threads.push(child)
@@ -68,11 +68,11 @@ test "a screen tick touches only visible running marks and the clock" {
     present_frame(mut app.rt, mut s, step)
     assert s.motion.next == 0 && s.motion.marks.is_empty() && app.rt.keys.wait_deadline(s.motion.next) == 0 && app.contains("1 working")
 
-    // On a wide terminal too, once Session is closed and Agents scrolls past the running child, nothing wakes.
+    // On a wide terminal too, once Session is closed and the sidebar scrolls past the running child, nothing wakes.
     for n in 3i64..30i64 {
         s.model.threads.push(viz.protocol.Thread {
-            id: viz.types.ThreadId.new(n), title: "Done $n", repo: "/", cwd: "/", harness: viz.types.HarnessName.new("mock"),
-            settings: viz.protocol.Tuned { all: [] }, parent: .None, bot: .None, archived: false,
+            id: viz.types.ThreadId.new(n), title: "Done $n", cwd: "/", harness: viz.types.HarnessName.new("mock"),
+            settings: viz.protocol.Tuned { all: [] }, parent: .None, archived: false,
             updated_at: viz.types.Moment { ms: 0 }, status: .Some(.Completed),
         })
     }

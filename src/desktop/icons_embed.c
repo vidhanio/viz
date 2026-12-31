@@ -51,9 +51,6 @@ static const uint8_t icon_circle[] = {
 static const uint8_t icon_git_branch[] = {
 #embed "../../assets/icons/git-branch.svg"
 };
-static const uint8_t icon_git_pull_request[] = {
-#embed "../../assets/icons/git-pull-request.svg"
-};
 static const uint8_t icon_git_commit_horizontal[] = {
 #embed "../../assets/icons/git-commit-horizontal.svg"
 };
@@ -158,7 +155,6 @@ static const VizIconAsset VIZ_ICON_ASSETS[] = {
     { icon_check, sizeof(icon_check) },
     { icon_circle, sizeof(icon_circle) },
     { icon_git_branch, sizeof(icon_git_branch) },
-    { icon_git_pull_request, sizeof(icon_git_pull_request) },
     { icon_git_commit_horizontal, sizeof(icon_git_commit_horizontal) },
     { icon_search, sizeof(icon_search) },
     { icon_ellipsis, sizeof(icon_ellipsis) },

@@ -1,11 +1,11 @@
 namespace viz.workspace
 
 test "a harness that comes back missed only turns that somebody answered" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         viz.store.migrate()?
         let at = viz.types.Moment { ms: 1 }
-        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/r", cwd: "/r", harness: viz.types.HarnessName.new("h") }, at)?
-        let noted: viz.transcript.Entry = .System { event: .Harness { from: viz.types.HarnessName.new("h"), to: viz.types.HarnessName.new("kiwi") } }
+        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", cwd: "/r", harness: viz.types.HarnessName.new("h") }, at)?
+        let noted: viz.transcript.Entry = .System { event: .Mode { from: "h", to: "kiwi" } }
         let turns: Vec<viz.types.TurnId> = []
         let said: Vec<Vec<viz.transcript.Entry>> = [[noted.clone(), .Text { text: "hi" }], [noted], []]
         for entries in said {
@@ -21,18 +21,18 @@ test "a harness that comes back missed only turns that somebody answered" {
 }
 
 test "speaking unprompted does not skip another harness's answer or repeat the session's own words" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, sql.sqlite.Memory } {
         viz.store.migrate()?
         let at = viz.types.Moment { ms: 1 }
         let a = viz.types.HarnessName.new("alpha")
-        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/r", cwd: "/r", harness: a.clone() }, at)?
+        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", cwd: "/r", harness: a.clone() }, at)?
         let first = viz.store.start_turn(thread, "start", .None, at)?
         viz.store.end_turn(first, .Completed, at)?
         let other = viz.store.start_turn(thread, "ask beta", .None, at)?
         viz.store.save_entry(other, 0, .Text { text: "beta answered" })?
         viz.store.end_turn(other, .Completed, at)?
         let aside = viz.store.start_turn(thread, "", .Some(.Harness), at)?
-        viz.store.save_ran(aside, viz.protocol.Ran { harness: a.clone(), settings: [] })?
+        viz.store.save_ran(aside, viz.settings.Ran { harness: a.clone(), settings: [] })?
         viz.store.save_entry(aside, 0, .Text { text: "alpha finished" })?
         viz.store.end_turn(aside, .Completed, at)?
         let next = viz.store.start_turn(thread, "continue", .None, at)?

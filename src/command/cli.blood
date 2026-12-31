@@ -1,551 +1,104 @@
-/// What can be typed after `viz`.
 namespace viz.command
 
-/// Keep coding agents running, and talk to them.
+/// Run coding agents and manage their conversations.
 @derive(cli.Command)
 @cli.Command(after_help: """
-Work with other agents:
-  viz run "Fix the login test"    start a thread here, and wait for its answer
-  viz send 7 "Now add a test"     give it more to do, then: viz wait 7 --brief
-  viz answer 7 1 '...'            answer what it asks, as wait shows
-  viz diff 7                      print what it changed
-`-` in place of a prompt reads it from stdin.
+  viz run "Fix the login test"
+  viz send 7 "Add a regression test"
+  viz wait 7 --brief
+  viz git diff 7
+
+A thread goes by its number, and a bot or project by its name. Use - to read a prompt from standard input.
+Run and wait exit with 0 on success, 3 for a question, 4 on failure or cancellation, and 124 on timeout.
 """)
-pub struct Typed {
-    @cli.Command(help: "Print results as JSON, and errors as JSON on stderr")
-    pub json: bool
-    pub command: Cli
+pub struct Cli { pub action: viz.session.client.Action }
+
+/// Reads a command line. This asks for the threads only if it calls one by its name.
+pub fn parse(words: Vec<str>) -> Cli needs { viz.client.Daemon } fails { cli.Usage, viz.client.Error, Refused } {
+    let matched = matches(words)?
+    let threads = if matched.hits.any({ hit => name_in_hit(matched, hit) is .Some }) { everything()?.0 } else { [] }
+    decode(move matched, threads)?
 }
 
-@derive(cli.Command)
-pub enum Cli {
-    @cli.Command(help: "Start a thread in the current directory, and print its id. Run with VIZ_THREAD set, as in an agent's shell, it is that thread's child; without, nobody's")
-    New {
-        setup: Setup
-        @cli.Command(positional: true, complete: "none", help: "What to call it")
-        title: str
-    }
-    @cli.Command(help: "Start a thread. Bots get its id and wake on questions and results. Other callers wait for the answer. Exits 0 when it completed, 3 when it asks something, 4 when it failed or was cancelled, and 124 while it still works")
-    Run {
-        setup: Setup
-        @cli.Command(help: "Only start it, and print its id")
-        detach: bool
-        @cli.Command(value_name: "SPAN", complete: "none", help: "Give up waiting after this long, as 90s or 10m. Inside an agent it is 100s if not given")
-        timeout: Option<viz.timer.Span>
-        @cli.Command(positional: true, complete: "none", help: "What to ask, or - to read it from stdin")
-        prompt: str
-    }
-    @cli.Command(help: "Give a thread a prompt. A working agent gets it after the tool it is running, with whatever else waits")
-    Send {
-        @cli.Command(value_name: "PATH", complete: "files", help: "Attach a file, up to 20 MiB. Can be given more than once")
-        attach: Vec<str>
-        @cli.Command(help: "Cut off what it is doing instead of waiting")
-        now: bool
-        @cli.Command(positional: true, complete: "@thread", help: "The thread's id")
-        thread: viz.types.ThreadId
-        @cli.Command(positional: true, complete: "none", help: "What to ask, or - to read it from stdin")
-        prompt: str
-    }
-    @cli.Command(help: "Wait for each thread to finish its turn or ask a question, then print those turns. Exits 0 when they completed, 3 when one asks something, 4 when one failed or was cancelled, and 124 while one still works")
-    Wait {
-        @cli.Command(help: "Print only its last words, and how much it did")
-        brief: bool
-        @cli.Command(help: "Return as soon as one thread finishes or asks a question")
-        any: bool
-        @cli.Command(value_name: "SPAN", complete: "none", help: "Give up after this long, as 90s or 10m. Inside an agent it is 100s if not given")
-        timeout: Option<viz.timer.Span>
-        @cli.Command(positional: true, value_name: "ID", complete: "@thread", help: "One or more thread ids")
-        threads: Vec<viz.types.ThreadId>
-    }
-    @cli.Command(help: "Answer a thread's question. No answer declines it")
-    Answer {
-        @cli.Command(positional: true, complete: "@thread:waiting", help: "The thread's id")
-        thread: viz.types.ThreadId
-        @cli.Command(positional: true, complete: "@question", help: "The question's number")
-        question: viz.types.QuestionId
-        @cli.Command(positional: true, complete: "@answer", help: "The id of a choice, or a JSON object for a form, as wait shows")
-        answer: Option<str>
-    }
-    @cli.Command(help: "Print a thread")
-    Show {
-        @cli.Command(help: "Print only its last turn's last words, and how much it did so far")
-        brief: bool
-        @cli.Command(value_name: "TURN", complete: "@turn", help: "Only turns older than this turn id")
-        before: Option<viz.types.TurnId>
-        @cli.Command(positional: true, complete: "@thread", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Stop a thread's running turn, and print what was waiting for it. viz wait returns when the turn is over")
-    Stop {
-        @cli.Command(help: "Stop its descendants too")
-        tree: bool
-        @cli.Command(positional: true, complete: "@thread:running", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Print what changed in a thread's folder since the thread began, as a patch")
-    Diff {
-        @cli.Command(help: "What isn't committed yet, new files included")
-        uncommitted: bool
-        @cli.Command(help: "Everything since the branch left the one it goes into")
-        branch: bool
-        @cli.Command(value_name: "ID", complete: "@commit", help: "Only what this commit did. viz checkout lists some")
-        commit: Option<viz.types.CommitId>
-        @cli.Command(value_name: "TURN", complete: "@turn", help: "Only what this turn did. viz show has the numbers")
-        turn: Option<viz.types.TurnId>
-        @cli.Command(positional: true, complete: "@thread", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "List threads, the latest active first, tab-separated: id, status, harness (name@machine elsewhere), title, parent or -, settings and any costs. Status is new, running, completed, failed, cancelled, interrupted or offline; with --json also asking")
-    Threads
-    @cli.Command(help: "List available harnesses: id, name and whether it is the default")
-    Harnesses {
-        @cli.Command(value_name: "MACHINE", complete: "@machine", help: "List harnesses on another machine from the config")
-        on: Option<viz.types.MachineName>
-    }
-    @cli.Command(help: "List models by harness, id, name and default")
-    Models {
-        @cli.Command(value_name: "MACHINE", complete: "@machine", help: "List models on another machine")
-        on: Option<viz.types.MachineName>
-    }
-    @cli.Command(help: "List known repositories and their origins")
-    Repos {
-        @cli.Command(value_name: "MACHINE", complete: "@machine", help: "List repositories on another machine")
-        on: Option<viz.types.MachineName>
-    }
-    @cli.Command(help: "Move a thread and its work to another machine")
-    Move {
-        @cli.Command(value_name: "PATH", complete: "@repo", help: "Use this absolute path on the destination")
-        dir: Option<str>
-        @cli.Command(positional: true, complete: "@thread:movable", help: "The thread to move")
-        thread: viz.types.ThreadId
-        @cli.Command(positional: true, value_name: "MACHINE", complete: "@machine", help: "The destination machine")
-        to: viz.types.MachineName
-    }
-    @cli.Command(help: "List local branches to start a worktree from")
-    Branches {
-        @cli.Command(value_name: "PATH", complete: "@dir", help: "List branches in PATH instead of here. With --on, the whole path over there")
-        dir: Option<str>
-        @cli.Command(value_name: "MACHINE", complete: "@machine", help: "List branches in another machine's checkout")
-        on: Option<viz.types.MachineName>
-    }
-    @cli.Command(help: "Print reported subscription usage and reset times")
-    Usage
-    @cli.Command(help: "List the files whose paths fit a query, best first. Ignored files aren't among them")
-    Files {
-        @cli.Command(value_name: "MACHINE", complete: "@machine", help: "Look on MACHINE, in its checkout of the same repository")
-        on: Option<viz.types.MachineName>
-        @cli.Command(value_name: "PATH", complete: "@dir", help: "Look in PATH instead of here. With --on, it is a path over there")
-        dir: Option<str>
-        @cli.Command(value_name: "ID", complete: "@thread", help: "Look where this thread works, on whichever machine that is")
-        thread: Option<viz.types.ThreadId>
-        @cli.Command(positional: true, complete: "none", help: "Some letters of the path, in order")
-        query: Option<str>
-    }
-    @cli.Command(help: "Take back what is waiting for a working agent, and print it")
-    Unsend {
-        @cli.Command(positional: true, complete: "@thread:running", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Cut off what an agent is doing for what is waiting")
-    Hurry {
-        @cli.Command(positional: true, complete: "@thread:running", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Take back a thread's last turn, and what it did to files")
-    Undo {
-        @cli.Command(value_name: "TURN", complete: "@turn", help: "Take back this turn and all after it. viz show has the numbers")
-        from: Option<viz.types.TurnId>
-        @cli.Command(positional: true, complete: "@thread:idle", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Take back an undo, unless there was a turn since")
-    Redo {
-        @cli.Command(positional: true, complete: "@thread:idle", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Print how a thread's folder stands in Git: its branch, what that goes into, the next step and the commits")
-    Checkout {
-        @cli.Command(help: "Ask the remote what is new first, once a minute at most")
-        fetch: bool
-        @cli.Command(positional: true, complete: "@thread", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Commit files in a thread's folder whole, and print the commit. What you staged yourself stays staged. Refused while an agent works there")
-    Commit {
-        @cli.Command(short: "m", value_name: "TEXT", complete: "none", help: "What it does. viz draft-commit suggests something")
-        message: str
-        @cli.Command(help: "Every file that isn't as in the last commit, new ones too")
-        all: bool
-        @cli.Command(value_name: "WORD", complete: "none", help: "Refuse if the folder changed since viz checkout printed this")
-        seen: Option<viz.git.Seen>
-        @cli.Command(positional: true, complete: "@thread:idle", help: "The thread's id")
-        thread: viz.types.ThreadId
-        @cli.Command(positional: true, complete: "@uncommitted", help: "The files, as viz diff names them")
-        files: Vec<str>
-    }
-    @cli.Command(help: "Have a thread's harness write a message for such a commit, and print it. The thread doesn't hear of it")
-    DraftCommit {
-        @cli.Command(help: "Every file that isn't as in the last commit, new ones too")
-        all: bool
-        @cli.Command(value_name: "WORD", complete: "none", help: "Refuse if the folder changed since viz checkout printed this")
-        seen: Option<viz.git.Seen>
-        @cli.Command(positional: true, complete: "@thread:idle", help: "The thread's id")
-        thread: viz.types.ThreadId
-        @cli.Command(positional: true, complete: "@uncommitted", help: "The files, as viz diff names them")
-        files: Vec<str>
-    }
-    @cli.Command(help: "Push the branch in a thread's folder. Never by force")
-    Push {
-        @cli.Command(value_name: "WORD", complete: "none", help: "Refuse if the folder changed since viz checkout printed this")
-        seen: Option<viz.git.Seen>
-        @cli.Command(positional: true, complete: "@thread:idle", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Bring the branch in a thread's folder up to what others pushed, if nothing is in the way")
-    Pull {
-        @cli.Command(value_name: "WORD", complete: "none", help: "Refuse if the folder changed since viz checkout printed this")
-        seen: Option<viz.git.Seen>
-        @cli.Command(positional: true, complete: "@thread:idle", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Merge a thread's branch into its base. Squashes to one commit by default")
-    Land {
-        @cli.Command(help: "Keep the branch's commits instead of squashing them into one")
-        keep_commits: bool
-        @cli.Command(short: "m", value_name: "MESSAGE", complete: "none", help: "Commit message for the merge")
-        message: Option<str>
-        @cli.Command(value_name: "WORD", complete: "none", help: "Refuse if the folder changed since viz checkout printed this")
-        seen: Option<viz.git.Seen>
-        @cli.Command(positional: true, complete: "@thread:idle", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Remove a thread's linked worktree and its merged branch")
-    Clear {
-        @cli.Command(help: "Discard edits, ignored files and unmerged commits, relocating all threads")
-        force: bool
-        @cli.Command(value_name: "WORD", complete: "none", help: "Refuse if the folder changed since viz checkout printed this")
-        seen: Option<viz.git.Seen>
-        @cli.Command(positional: true, complete: "@thread:idle", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Open a GitHub pull request for a thread's branch")
-    Pr {
-        @cli.Command(value_name: "TITLE", complete: "none", help: "The pull request's title. Drafted by the thread's harness if omitted")
-        title: Option<str>
-        @cli.Command(value_name: "BODY", complete: "none", help: "The pull request's description")
-        body: Option<str>
-        @cli.Command(help: "Open the pull request as a draft")
-        draft: bool
-        @cli.Command(value_name: "WORD", complete: "none", help: "Refuse if the folder changed since viz checkout printed this")
-        seen: Option<viz.git.Seen>
-        @cli.Command(positional: true, complete: "@thread:idle", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Have a thread's harness draft a pull request title and description")
-    DraftPr {
-        @cli.Command(value_name: "WORD", complete: "none", help: "Refuse if the folder changed since viz checkout printed this")
-        seen: Option<viz.git.Seen>
-        @cli.Command(positional: true, complete: "@thread:idle", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Change what a thread works with, from its next turn on. Another harness is told what was said so far")
-    Set {
-        @cli.Command(value_name: "NAME", complete: "@harness", help: "The harness to move to")
-        harness: Option<viz.types.HarnessName>
-        @cli.Command(value_name: "TEXT", complete: "@model", help: "Its name, harness/model, or enough of it. See viz models")
-        model: Option<str>
-        @cli.Command(value_name: "TEXT", complete: "@effort", help: "How hard to think")
-        effort: Option<str>
-        @cli.Command(value_name: "TEXT", complete: "@mode", help: "The mode to work in")
-        mode: Option<str>
-        @cli.Command(value_name: "KEY=VALUE", complete: "@option", help: "Anything else viz settings lists")
-        option: Option<str>
-        @cli.Command(positional: true, complete: "@thread", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "List what a thread, or a harness, lets you choose: setting, current value and choices")
-    Settings {
-        @cli.Command(value_name: "NAME", complete: "@harness", help: "The harness, instead of the thread's or the default")
-        harness: Option<viz.types.HarnessName>
-        @cli.Command(value_name: "MACHINE", complete: "@machine", help: "What another machine from the config offers new threads")
-        on: Option<viz.types.MachineName>
-        @cli.Command(positional: true, complete: "@whose", help: "A thread's id, or a harness")
-        of: Option<Whose>
-    }
-    @cli.Command(help: "Give a thread a new title")
-    Rename {
-        @cli.Command(positional: true, complete: "@thread", help: "The thread's id")
-        thread: viz.types.ThreadId
-        @cli.Command(positional: true, complete: "none", help: "Its new title")
-        title: str
-    }
-    @cli.Command(help: "Hide threads from the list, or bring them back with --undo")
-    Archive {
-        @cli.Command(help: "Bring archived threads back")
-        undo: bool
-        @cli.Command(positional: true, value_name: "ID", complete: "@thread:archive", help: "One or more thread ids")
-        threads: Vec<viz.types.ThreadId>
-    }
-    @cli.Command(help: "Permanently delete a thread")
-    Delete {
-        @cli.Command(positional: true, complete: "@thread:idle", help: "The thread's id")
-        thread: viz.types.ThreadId
-    }
-    @cli.Command(help: "Print what the daemon wrote down about itself, or about one thread: what started, stopped and went wrong")
-    Logs {
-        @cli.Command(value_name: "COUNT", complete: "none", help: "How many lines, 50 if not given")
-        last: Option<u64>
-        @cli.Command(positional: true, complete: "@thread", help: "Only what is about this thread")
-        thread: Option<viz.types.ThreadId>
-    }
-    @cli.Command(help: "Give a thread a prompt later")
-    Remind {
-        @cli.Command(value_name: "ID", complete: "@thread", help: "The thread, instead of the one this runs in")
-        thread: Option<viz.types.ThreadId>
-        @cli.Command(positional: true, complete: "none", help: "1h30m, or 2027-01-05 09:00")
-        when: str
-        @cli.Command(positional: true, complete: "none", help: "What to ask it then")
-        prompt: str
-    }
-    @cli.Command(help: "List planned prompts: id, thread, time, name and prompt")
-    Timers
-    @cli.Command(help: "Cancel a planned prompt")
-    Forget {
-        @cli.Command(value_name: "MACHINE", complete: "@machine", help: "Cancel a timer on another machine")
-        on: Option<viz.types.MachineName>
-        @cli.Command(positional: true, complete: "@timer", help: "The timer's id")
-        timer: viz.types.TimerId
-    }
-    @cli.Command(help: "Find old turns by their words: thread, time, title and text")
-    Search {
-        @cli.Command(positional: true, allow_hyphen_values: true, complete: "none", help: "Words to look for")
-        words: Vec<str>
-    }
-    @cli.Command(help: "For bots: write to your owner, who sees nothing else you write")
-    Say {
-        @cli.Command(positional: true, complete: "none", help: "What to say, as Markdown")
-        text: str
-    }
-    @cli.Command(help: "For bots: write to another bot")
-    Message {
-        @cli.Command(positional: true, complete: "@bot", help: "The bot's name")
-        bot: viz.types.BotName
-        @cli.Command(positional: true, complete: "none", help: "What to say")
-        text: str
-    }
-    @cli.Command(help: "For bots: read, post and react on Discord")
-    Discord { action: viz.connector.discord.Action }
-    @cli.Command(help: "List persistent bots: name, state, harness, workspace, Discord status, schedules and thread id")
-    Bots
-    @cli.Command(help: "Create, inspect, edit or delete persistent bots (their AGENTS.md and working files live in their workspace)")
-    Bot { action: BotAction }
-    @cli.Command(help: "Print every change as it happens, as JSON. Its shape is the daemon's own, and may change")
-    Watch
-    @cli.Command(help: "Open the terminal workspace")
-    Tui
-    @cli.Command(help: "Open the native desktop workspace")
-    Desktop {
-        @cli.Command(value_name: "ID", complete: "@thread", help: "Open this thread initially")
-        thread: Option<viz.types.ThreadId>
-    }
-    @cli.Command(help: "Serve clients until told to stop. VIZ_STATE holds the database, socket and worktrees; VIZ_CONFIG names config.toml")
-    Serve
-    @cli.Command(help: "Print shell completion setup for bash, zsh, fish or nushell")
-    Completions {
-        @cli.Command(positional: true, help: "The shell: bash, zsh, fish or nushell")
-        shell: Shell
-    }
-    @cli.Command(hidden: true, help: "Print completion candidates for a shell")
-    Complete {
-        @cli.Command(value_name: "INDEX", complete: "none", help: "Zero-based word index of the cursor")
-        cursor: Option<u64>
-        @cli.Command(positional: true, allow_hyphen_values: true, trailing_var_arg: true, complete: "none", help: "Words typed after viz")
-        words: Vec<str>
-    }
-    @cli.Command(hidden: true, help: "Say where this computer's viz is, to one that came by ssh")
-    Greet
+/// Reads a command line, where bots and leads among `threads` can be called by their names.
+pub fn parse_among(words: Vec<str>, threads: [viz.protocol.Thread]) -> Cli fails { cli.Usage, Refused } { decode(matches(words)?, threads)? }
+
+priv fn matches(words: Vec<str>) -> cli.Matches fails { cli.Usage } { cli.matches(cli.with_version(cli.describe<Cli>("viz"), viz.types.VERSION), words)? }
+
+/// The name of a bot or lead, if that is what was typed where a thread is meant.
+priv fn name_in_hit(matched: cli.Matches, hit: cli.Hit) -> Option<str> {
+    if !["thread", "threads", "to"].any({ field => field == matched.spec.field(hit.arg) }) { return .None }
+    let .Some(raw) = hit.text else { return .None }
+    if (try viz.types.ThreadId.parse(raw)) is .Ok(_) || (try viz.connector.Place.parse(raw)) is .Ok(_) { .None } else { .Some(raw.clone()) }
 }
 
-/// Subcommands of `viz bot`.
-@derive(cli.Command)
-pub enum BotAction {
-    @cli.Command(help: "Reconnect a bot to Discord and reload its token")
-    Reconnect {
-        @cli.Command(positional: true, complete: "@bot", help: "The bot's name")
-        name: viz.types.BotName
+priv fn decode(move matched: cli.Matches, threads: [viz.protocol.Thread]) -> Cli fails { cli.Usage, Refused } {
+    for i in 0..matched.hits.len() {
+        if name_in_hit(matched, matched.hits[i]) is .Some(name) { matched.hits[i].text = .Some("${called(threads, name)?}") }
     }
-    @cli.Command(help: "Create a persistent bot with its workspace (Git and AGENTS.md), thread and optional schedules/Discord")
-    New {
-        @cli.Command(value_name: "NAME", complete: "@harness", help: "Harness to run the bot on (defaults to default_harness)")
-        harness: Option<viz.types.HarnessName>
-        @cli.Command(value_name: "DIR", complete: "@dir", help: "Persistent workspace directory (defaults to VIZ_STATE/bots/<name>)")
-        workspace: Option<str>
-        @cli.Command(value_name: "TEXT", complete: "none", help: "Description to include in the starter AGENTS.md")
-        description: Option<str>
-        @cli.Command(help: "Create the bot paused (no Discord connection or scheduled timers yet)")
-        disabled: bool
-        @cli.Command(long: "discord-token-env", value_name: "VAR", complete: "none", help: "Environment variable holding the Discord bot token")
-        discord_token_env: Option<str>
-        @cli.Command(long: "discord-token-file", value_name: "PATH", complete: "files", help: "File holding the Discord bot token")
-        discord_token_file: Option<str>
-        @cli.Command(long: "discord-token", value_name: "TOKEN", complete: "none", help: "Inline Discord bot token stored in daemon state")
-        discord_token: Option<str>
-        @cli.Command(long: "discord-user", value_name: "ID", complete: "none", help: "Allowed Discord user id (repeat for multiple)")
-        discord_user: Vec<str>
-        @cli.Command(long: "discord-channel", value_name: "ID", complete: "none", help: "Allowed Discord channel id (repeat for multiple)")
-        discord_channel: Vec<str>
-        @cli.Command(long: "discord-gateway", value_name: "URL", complete: "none", help: "Override Discord gateway URL")
-        discord_gateway: Option<str>
-        @cli.Command(long: "discord-api", value_name: "URL", complete: "none", help: "Override Discord REST API URL")
-        discord_api: Option<str>
-        @cli.Command(value_name: "NAME=CRON=PROMPT", complete: "none", help: "Add a repeating schedule (repeat for multiple)")
-        schedule: Vec<str>
-        @cli.Command(positional: true, complete: "none", help: "The bot's name")
-        name: viz.types.BotName
-    }
-    @cli.Command(help: "Show a bot's configuration and its live AGENTS.md")
-    Show {
-        @cli.Command(positional: true, complete: "@bot", help: "The bot's name")
-        name: viz.types.BotName
-    }
-    @cli.Command(help: "Edit a persistent bot live without restarting the daemon")
-    Edit {
-        @cli.Command(value_name: "NAME", complete: "@harness", help: "Change the bot's harness")
-        harness: Option<viz.types.HarnessName>
-        @cli.Command(value_name: "DIR", complete: "@dir", help: "Change the bot's workspace directory")
-        workspace: Option<str>
-        @cli.Command(value_name: "TEXT", complete: "none", help: "Replace AGENTS.md contents")
-        instructions: Option<str>
-        @cli.Command(help: "Enable the bot")
-        enabled: bool
-        @cli.Command(help: "Pause the bot (stops Discord connector and schedules)")
-        disabled: bool
-        @cli.Command(long: "discord-token-env", value_name: "VAR", complete: "none", help: "Environment variable holding the Discord bot token")
-        discord_token_env: Option<str>
-        @cli.Command(long: "discord-token-file", value_name: "PATH", complete: "files", help: "File holding the Discord bot token")
-        discord_token_file: Option<str>
-        @cli.Command(long: "discord-token", value_name: "TOKEN", complete: "none", help: "Inline Discord bot token stored in daemon state")
-        discord_token: Option<str>
-        @cli.Command(long: "discord-user", value_name: "ID", complete: "none", help: "Replace allowed Discord user ids")
-        discord_user: Vec<str>
-        @cli.Command(long: "discord-channel", value_name: "ID", complete: "none", help: "Replace allowed Discord channel ids")
-        discord_channel: Vec<str>
-        @cli.Command(long: "discord-gateway", value_name: "URL", complete: "none", help: "Override Discord gateway URL")
-        discord_gateway: Option<str>
-        @cli.Command(long: "discord-api", value_name: "URL", complete: "none", help: "Override Discord REST API URL")
-        discord_api: Option<str>
-        @cli.Command(long: "clear-discord", help: "Disconnect and remove Discord settings")
-        clear_discord: bool
-        @cli.Command(value_name: "NAME=CRON=PROMPT", complete: "none", help: "Replace repeating schedules (repeat for multiple)")
-        schedule: Vec<str>
-        @cli.Command(long: "clear-schedules", help: "Remove all repeating schedules")
-        clear_schedules: bool
-        @cli.Command(positional: true, complete: "@bot", help: "The bot's name")
-        name: viz.types.BotName
-    }
-    @cli.Command(help: "Delete a bot from state (keeps its thread archived unless --delete-thread is passed)")
-    Delete {
-        @cli.Command(long: "delete-thread", help: "Also delete the bot's conversation thread")
-        delete_thread: bool
-        @cli.Command(positional: true, complete: "@bot", help: "The bot's name")
-        name: viz.types.BotName
+    cli.Command.decode(matched, cli.ROOT_CMD)?
+}
+
+/// All threads and projects in reach.
+fn everything() -> (Vec<viz.protocol.Thread>, Vec<viz.protocol.Project>) needs { viz.client.Daemon } fails { viz.client.Error, Refused } {
+    match viz.client.Daemon.ask(.Threads {})? {
+        .Threads { threads, projects, .. } => (threads, projects)
+        .Refused { why } => fail no(why)
+        _ => fail no("Could not list threads.")
     }
 }
 
-/// What a new thread is made with, beside its title.
-@derive(cli.Command)
-pub struct Setup {
-    @cli.Command(long: "as", value_name: "PRESET", complete: "@preset", help: "Start with this preset on the machine that runs the thread")
-    pub preset: Option<viz.types.PresetName>
-    @cli.Command(value_name: "NAME", complete: "@harness", help: "The harness to use, instead of the default")
-    pub harness: Option<viz.types.HarnessName>
-    @cli.Command(value_name: "TEXT", complete: "@model", help: "Its name, harness/model, or enough of it. See viz models")
-    pub model: Option<str>
-    @cli.Command(value_name: "TEXT", complete: "@effort", help: "How hard to think")
-    pub effort: Option<str>
-    @cli.Command(value_name: "TEXT", complete: "@mode", help: "The mode to work in")
-    pub mode: Option<str>
-    @cli.Command(help: "Start a new worktree with a branch named after the title")
-    pub worktree: bool
-    @cli.Command(value_name: "BRANCH", complete: "@branch", help: "Start the new branch from BRANCH instead of HEAD")
-    pub base: Option<viz.types.BranchName>
-    @cli.Command(help: "Copy uncommitted work from that machine's checkout to the new worktree")
-    pub copy_uncommitted: bool
-    @cli.Command(value_name: "BRANCH", complete: "@branch", help: "Work in a new worktree on BRANCH")
-    pub branch: Option<viz.types.BranchName>
-    @cli.Command(value_name: "MACHINE", complete: "@machine", help: "Work on another machine from the config, in its checkout of this repository")
-    pub on: Option<viz.types.MachineName>
-    @cli.Command(value_name: "PATH", complete: "@dir", help: "Work in PATH instead of here. With --on, the whole path over there")
-    pub dir: Option<str>
+/// What `text` names, and the machine it says that is on, as in `laptop:Atlas`.
+priv fn name_in(text: str) -> (Option<viz.types.MachineName>, str) {
+    let parts = std.text.splitn(text, ":", 2)
+    if parts.len() == 2 && (try viz.types.MachineName.parse(parts[0])) is .Ok(machine) { return (.Some(machine), parts[1].clone()) }
+    (.None, text.clone())
+}
+
+/// The only one of those found. One on this machine goes before others.
+priv fn only<T: std.Clone>(found: Vec<(Option<viz.types.MachineName>, T)>, name: str, what: str) -> T fails { Refused } {
+    if found.is_empty() { fail no("There is no $what called $name.") }
+    let here = [one.1.clone() for one in found if one.0 is .None]
+    if here.len() == 1 { return here[0].clone() }
+    if found.len() == 1 { return found[0].1.clone() }
+    fail no("More than one is called $name. ${if here.is_empty() { "Say which machine, as in ${if found[0].0 is .Some(m) { "$m" } else { "laptop" }}:$name." } else { "Use its number." }}")
+}
+
+/// The bot or lead that goes by this name.
+fn called(threads: [viz.protocol.Thread], text: str) -> viz.types.ThreadId fails { Refused } {
+    let (machine, name) = name_in(text)
+    let found: Vec<(Option<viz.types.MachineName>, viz.types.ThreadId)> = []
+    for t in threads {
+        if t.stays() && std.text.lower(t.title) == std.text.lower(name) && (machine is .None || t.id.machine == machine) { found.push((t.id.machine, t.id)) }
+    }
+    only(found, text, "bot or project")?
+}
+
+/// The project with this name or in this folder.
+fn project_called(projects: [viz.protocol.Project], text: str) -> viz.protocol.Project fails { Refused } {
+    let (machine, name) = name_in(text)
+    let found: Vec<(Option<viz.types.MachineName>, viz.protocol.Project)> = []
+    for p in projects {
+        if (std.text.lower(p.name) == std.text.lower(name) || p.path == name) && (machine is .None || p.machine == machine) { found.push((p.machine, p.clone())) }
+    }
+    only(found, text, "project")?
+}
+
+/// What someone would type for this thread: a name only if that means it.
+fn thread_label(t: viz.protocol.Thread, threads: [viz.protocol.Thread]) -> str {
+    if t.stays() && (try called(threads, t.title)) is .Ok(id) && id == t.id { t.title.clone() } else { "${t.id}" }
 }
 
 /// What is wanted of a new thread called `title`, typed in `here`.
-pub fn Setup.wish(s: Setup, here: Here, title: str) -> viz.protocol.Wish fails { Refused } {
+fn wish(s: viz.session.client.Setup, here: Here, title: str) -> viz.protocol.Wish fails { Refused } {
     viz.protocol.Wish {
-        on: s.on.clone(), from: here.dir.clone(), dir: s.dir.clone(), harness: s.harness.clone(), title: title.clone(),
+        on: s.on, at: here.site(s.on, s.dir), harness: s.harness.clone(), title: title.clone(),
         worktree: if s.worktree || s.branch is .Some {
             .Some(viz.git.NewWorktree { branch: s.branch.clone(), base: s.base.clone(), copy_uncommitted: s.copy_uncommitted })
         } else if s.base is .Some || s.copy_uncommitted {
-            fail Refused { why: "--base and --copy-uncommitted need --worktree or --branch" }
+            fail Refused { why: "Use --base or --copy-uncommitted with --worktree or --branch." }
         } else { .None },
         parent: here.thread, preset: s.preset.clone(), picks: viz.settings.picks(s.model, s.effort, s.mode),
-    }
-}
-
-/// A shell that viz can print a completion script for.
-@derive(Copy, Eq, Show, cli.Value)
-pub enum Shell { Bash, Zsh, Fish, Nushell }
-
-/// Whose settings to list. A harness can't be called a number.
-pub enum Whose { Thread(viz.types.ThreadId), Harness(viz.types.HarnessName) }
-
-impl cli.Value for Whose {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        if texts.len() == 1 && !texts[0].is_empty() && std.text.is_ascii_digit(texts[0].byte(0)) { return .Thread(cli.Value.read(move texts)?) }
-        .Harness(cli.Value.read(move texts)?)
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-impl cli.Value for viz.git.Seen {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        if texts.len() != 1 { fail cli.ValueError { text: std.text.join(texts, " "), expected: "one word" } }
-        viz.git.Seen.parse(texts[0]) ?? fail cli.ValueError { text: texts[0].clone(), expected: "what viz checkout prints as seen" }
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-impl cli.Value for viz.timer.Span {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        if texts.len() != 1 { fail cli.ValueError { text: std.text.join(texts, " "), expected: "one span of time" } }
-        viz.timer.Span.parse(texts[0]) catch { _ => fail cli.ValueError { text: texts[0].clone(), expected: "a span of time like 90s or 1h30m" } }
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// The thread whose folder has to be looked at before the daemon can be asked for this. What is there then is what is meant.
-pub fn Cli.looks_at(c: Cli) -> Option<viz.types.ThreadId> {
-    match c {
-        .Commit { seen, all, thread, .. } | .DraftCommit { seen, all, thread, .. } if seen is .None || all => .Some(thread)
-        .Push { seen: .None, thread } | .Pull { seen: .None, thread } => .Some(thread)
-        _ => .None
-    }
-}
-
-/// The same, now that its folder was found to be like `checkout`.
-pub fn Cli.knowing(c: Cli, checkout: viz.git.Checkout) -> Cli {
-    let now = checkout.seen.clone()
-    match c {
-        .Commit { message, all, seen, thread, files } => .Commit {
-            message: message.clone(), all, seen: .Some(seen.clone() ?? now), thread, files: if all { checkout.uncommitted.clone() } else { files.clone() },
-        }
-        .DraftCommit { all, seen, thread, files } => .DraftCommit { all, seen: .Some(seen.clone() ?? now), thread, files: if all { checkout.uncommitted.clone() } else { files.clone() } }
-        .Push { seen, thread } => .Push { seen: .Some(seen.clone() ?? now), thread }
-        .Pull { seen, thread } => .Pull { seen: .Some(seen.clone() ?? now), thread }
-        _ => c.clone()
     }
 }
 
@@ -556,88 +109,81 @@ pub struct Here {
     pub thread: Option<viz.types.ThreadId>
 }
 
-/// What a command asks of the daemon, once it knows what it `looks_at`. `None` for those that do more than ask once.
-pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { Refused } {
-    .Some(match c {
-        .Threads => .Threads
-        .Models { on } => .Catalogue { on: on.clone() }
-        .Harnesses { on } => .Harnesses { on: on.clone() }
-        .Branches { on, dir } => .Branches { from: here.dir.clone(), on: on.clone(), dir: dir.clone() }
-        .Usage => .Usage
-        .New { setup, title } => .Create { wish: setup.wish(here, title)? }
-        .Settings { harness, on, of } => match of {
-            .Some(.Thread(_)) if on is .Some => fail Refused { why: "a thread knows its machine, so leave out --on" }
-            .Some(.Thread(thread)) => .To { thread, ask: .Settings { harness: harness.clone() } }
-            .Some(.Harness(_)) if harness is .Some => fail Refused { why: "name one harness, not two" }
-            .Some(.Harness(name)) => .Settings { on: on.clone(), harness: .Some(name.clone()) }
-            .None => .Settings { on: on.clone(), harness: harness.clone() }
-        }
-        .Timers => .Timers
-        .Forget { timer, on } => .Forget { timer, on: on.clone() }
-        .Repos { on } => .Repos { on: on.clone() }
-        .Move { dir, thread, to } => .To { thread, ask: .Move { to: to.clone(), dir: dir.clone() } }
-        .Search { words } => .Search { query: std.text.join(words, " ") }
-        .Show { thread, before, .. } => .To { thread, ask: .Show { before } }
-        .Rename { thread, title } => .To { thread, ask: .Rename { title: title.clone() } }
-        .Archive { undo, threads } if threads.len() == 1 => .To { thread: threads[0], ask: .Archive { archived: !undo } }
-        .Delete { thread } => .To { thread, ask: .Delete }
-        // Its files have to be uploaded first.
-        .Send { attach, .. } if !attach.is_empty() => return .None
-        .Files { on, dir, thread, query } => match thread {
-            .Some(_) if dir is .Some || on is .Some => fail Refused { why: "a thread knows where it works, so leave out --on and --dir" }
-            .Some(id) => .To { thread: id, ask: .Files { query: query.clone() ?? "" } }
-            .None => .Files { from: here.dir.clone(), on: on.clone(), dir: dir.clone(), query: query.clone() ?? "" }
-        }
-        .Send { now, thread, prompt, .. } => .To { thread, ask: .Send { prompt: prompt.clone(), hurry: now } }
-        .Unsend { thread } => .To { thread, ask: .Unsend }
-        .Hurry { thread } => .To { thread, ask: .Hurry }
-        .Stop { thread, tree } => .To { thread, ask: .Stop { tree } }
-        .Undo { thread, from } => .To { thread, ask: .Undo { from } }
-        .Redo { thread } => .To { thread, ask: .Redo }
-        .Diff { uncommitted, branch, commit, turn, thread } => .To { thread, ask: .Look { view: view(uncommitted, branch, commit, turn)? } }
-        .Checkout { fetch, thread } => .To { thread, ask: .Checkout { fetch } }
-        .Commit { message, all, seen, thread, files } => .To { thread, ask: .Commit { seen: looked(seen)?, paths: named(files, all)?, message: message.clone() } }
-        .DraftCommit { all, seen, thread, files } => .To { thread, ask: .DraftMessage { seen: looked(seen)?, paths: named(files, all)? } }
-        .Push { seen, thread } => .To { thread, ask: .Push { seen: looked(seen)? } }
-        .Pull { seen, thread } => .To { thread, ask: .Pull { seen: looked(seen)? } }
-        .Land { keep_commits, message, seen, thread } => .To { thread, ask: .Land {
-            seen: seen.clone(), mode: if keep_commits { .Merge } else { .Squash }, message: message.clone(),
-        } }
-        .Clear { force, seen, thread } => .To { thread, ask: .Clear { seen: seen.clone(), force } }
-        .Pr { title, body, draft, seen, thread } => .To { thread, ask: .Propose {
-            seen: seen.clone(), title: title.clone() ?? "", body: body.clone() ?? "", draft,
-        } }
-        .DraftPr { seen, thread } => .To { thread, ask: .DraftPr { seen: seen.clone() } }
-        .Answer { thread, question, answer } => .To { thread, ask: .Answer { question, answer: answer.clone() } }
-        .Set { harness, model, effort, mode, option, thread } => {
-            let chosen = viz.settings.picks(model, effort, mode)
-            if option is .Some(text) {
-                let parts = std.text.splitn(text, "=", 2)
-                if parts.len() != 2 { fail Refused { why: "write --option as key=value" } }
-                chosen.push(viz.settings.Pick { key: parts[0].clone(), value: parts[1].clone() })
-            }
-            .To { thread, ask: .Set { harness: harness.clone(), picks: chosen } }
-        }
-        .Remind { thread, when, prompt } => .To {
-            thread: thread ?? here.thread ?? fail Refused { why: "say which thread with --thread" }, ask: .Remind { when: when.clone(), prompt: prompt.clone() },
-        }
-        .Say { text } => .To { thread: here.bot()?, ask: .Say { text: text.clone() } }
-        .Message { bot, text } => .To { thread: here.bot()?, ask: .Message { bot: bot.clone(), text: text.clone() } }
-        .Discord { action } => .To { thread: here.bot()?, ask: .Discord { action: action.clone() } }
-        .Bots => .Bots
-        .Bot { action: .Show { name } } => .Bot { name: name.clone() }
-        .Bot { action: .Reconnect { name } } => .ReconnectBot { name: name.clone() }
-        .Bot { action: .Delete { name, delete_thread } } => .DeleteBot { name: name.clone(), delete_thread }
-        .Bot { .. } | .Tui | .Desktop { .. } | .Serve | .Greet | .Logs { .. } | .Run { .. } | .Wait { .. } | .Watch | .Archive { .. } | .Completions { .. } | .Complete { .. } => return .None
-    })
+/// The folder that is meant by `dir`, on this machine or `on` another. Without it, that is this folder, or the other machine's clone of it.
+fn Here.site(h: Here, on: Option<viz.types.MachineName>, dir: Option<str>) -> viz.protocol.Site { viz.protocol.Site.of(h.dir, on, dir) }
+
+/// The thread whose agent asks, to say who it is from. `None` for the owner.
+fn Here.sender(h: Here) -> Option<viz.connector.Sender> { h.thread.map { move thread => viz.connector.Sender { thread } } }
+
+/// Something that only a bot or a lead does, for itself.
+priv fn Here.act(h: Here, move action: viz.connector.Action) -> viz.protocol.Request fails { Refused } {
+    .To { thread: h.thread ?? fail no("Only a bot or a lead can do this, in its own shell."), ask: .Act { action } }
 }
 
-priv fn Here.bot(h: Here) -> viz.types.ThreadId fails { Refused } { h.thread ?? fail Refused { why: "only bots can do this" } }
-priv fn looked(seen: Option<viz.git.Seen>) -> viz.git.Seen fails { Refused } { seen.clone() ?? fail Refused { why: "that is not in a Git repository" } }
-
-priv fn named(files: Vec<str>, all: bool) -> Vec<str> fails { Refused } {
-    if files.is_empty() { fail Refused { why: if all { "there is nothing to commit" } else { "name the files to commit, or say --all" } } }
-    files.clone()
+/// What a command asks of the daemon. `None` for those that do more than ask once.
+pub fn Cli.request(c: Cli, here: Here) -> Option<viz.protocol.Request> fails { Refused } {
+    .Some(match c.action {
+        .List => .Threads {}
+        .Usage => .Usage
+        .Thread { action } => match action {
+            .New { setup, title } => .Create { wish: wish(setup, here, title)? }
+            .RemoveWorktree { force, thread } => .To { thread, ask: .RemoveWorktree { force } }
+            .Move { dir, thread, machine } => .To { thread, ask: .Move { to: machine, dir: dir.clone() } }
+            .Rename { thread, title } => .To { thread, ask: .Rename { title: title.clone() } }
+            .Archive { undo, threads } if threads.len() == 1 => .To { thread: threads[0], ask: .Archive { archived: !undo } }
+            .Archive { .. } => return .None
+            .Delete { thread } => .To { thread, ask: .Delete }
+            .Set { harness, model, effort, mode, option, thread } => {
+                let chosen = viz.settings.picks(model, effort, mode)
+                if option is .Some(text) {
+                    let parts = std.text.splitn(text, "=", 2)
+                    if parts.len() != 2 { fail no("Use --option key=value.") }
+                    chosen.push(viz.settings.Pick { key: parts[0].clone(), value: parts[1].clone() })
+                }
+                if chosen.is_empty() && harness is .None { .To { thread, ask: .Settings {} } }
+                else { .To { thread, ask: .Set { harness: harness.clone(), picks: chosen } } }
+            }
+        }
+        .Queue { action } => match action {
+            .List { .. } => return .None
+            .Edit { thread, message } => .To { thread, ask: .TakeBack { message } }
+            .SendNow { thread, message } => .To { thread, ask: .SendNow { message } }
+        }
+        .Timer { action } => match action {
+            .List => .Timers {}
+            .Delete { timer, on } => .Forget { timer, on }
+            .Add { repeat, thread, when, prompt } => .To {
+                thread: thread ?? here.thread ?? fail no("Specify a thread with --thread."), ask: .Remind { when: when.clone(), repeat: repeat.clone(), prompt: prompt.clone() },
+            }
+        }
+        .Project { action: .Add { dir } } => .Open { dir: std.path.normalize(std.path.join(here.dir, dir ?? ".")) }
+        .Search { words } => .Search { query: std.text.join(words, " ") }
+        .Show { thread, before, .. } => .To { thread, ask: .Show { before } }
+        .Send { attach, queue, to: .Place(to), prompt } => {
+            if queue { fail no("Only a thread has a queue.") }
+            here.act(.Send { to, text: prompt.clone(), attach: [viz.connector.Attachment { name: path.clone() } for path in attach] })?
+        }
+        .Send { attach, .. } if !attach.is_empty() => return .None
+        .Send { queue, to: .Thread(thread), prompt, .. } => .To { thread, ask: .Send { prompt: prompt.clone(), queue, from: here.sender() } }
+        .Read { last, from } => here.act(.Read { from, last: last ?? 20 })?
+        .React { to, emoji } => here.act(.React { to, emoji: emoji.clone() })?
+        .Stop { thread, tree } => .To { thread, ask: .Stop { tree } }
+        .Git { action } => match action {
+            .Diff { uncommitted, branch, commit, turn, thread } => .To { thread, ask: .Look { view: view(uncommitted, branch, commit, turn)? } }
+            .Status { thread } => .To { thread, ask: .Checkout }
+        }
+        .Answer { thread, question, answer } => .To { thread, ask: .Answer { question, answer: answer.clone() } }
+        .Bot { action } => match action {
+            .New { harness, about, name } => .CreateBot { name: name.clone(), about: about.clone() ?? "", harness: harness.clone() }
+            .Pause { resume, thread } => .To { thread, ask: .Pause { paused: !resume } }
+            .Wipe { thread } => .To { thread, ask: .Wipe }
+            .Disconnect { thread, connector } => .To { thread, ask: .Disconnect { connector: connector.clone() } }
+            .Reconnect { thread, connector } => .To { thread, ask: .Reconnect { connector: connector.clone() } }
+            .Delete { thread } => .To { thread, ask: .Delete }
+            .List | .Connect { .. } => return .None
+        }
+        .Project { .. } | .Tui | .Desktop { .. } | .Daemon { .. } | .Greet | .Run { .. } | .Wait { .. } | .Completions { .. } | .Complete { .. } => return .None
+    })
 }
 
 priv fn view(uncommitted: bool, branch: bool, commit: Option<viz.types.CommitId>, turn: Option<viz.types.TurnId>) -> viz.git.View fails { Refused } {
@@ -646,6 +192,6 @@ priv fn view(uncommitted: bool, branch: bool, commit: Option<viz.types.CommitId>
     if branch { asked.push(.Branch) }
     if commit is .Some(id) { asked.push(.Commit { commit: id.clone() }) }
     if turn is .Some(id) { asked.push(.Turn { turn: id }) }
-    if asked.len() > 1 { fail Refused { why: "choose one of --uncommitted, --branch, --commit and --turn" } }
+    if asked.len() > 1 { fail Refused { why: "Choose one of --uncommitted, --branch, --commit or --turn." } }
     if asked.is_empty() { .Thread } else { asked[0].clone() }
 }

@@ -19,11 +19,11 @@ fn Stage.frame(mut s: Stage) {
     let sh = ui.FakeShell {}
     s.scene.input_with(mut s.app, .Tick { now_ns: s.now }, draw, on_motion)
     let _ = s.scene.step_with(s.app, mut sh, ui.OutlineText {}, draw)
+    let _ = after_frame(mut s.app, mut s.scene)
 }
 
 fn on_motion(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     update(mut app, move msg, mut cmds)
-    app.errands.clear()
     cmds
 }
 
@@ -98,19 +98,19 @@ test "the sidebar and the inspector slide open and closed, with the conversation
     let s = Stage.of(talking_app())
     let _ = s.settle()
     s.send(.ToggleSidebar)
-    assert glides(s.watch({ s => s.rect(in_workspace("center")).x }), 264.0, 8.0)
+    assert glides(s.watch({ s => s.rect(in_workspace("center")).x }), 264.0, 0.0)
     assert s.scene.rect_of(in_workspace("sidebar")) is .None
     s.send(.ToggleSidebar)
-    assert glides(s.watch({ s => s.rect(in_workspace("center")).x }), 8.0, 264.0)
+    assert glides(s.watch({ s => s.rect(in_workspace("center")).x }), 0.0, 264.0)
     let wide = s.rect(in_workspace("center")).w
-    s.send(.SetInspector(.Session))
+    s.send(.SetInspector(.Git))
     let narrow = s.app.center_width()
     assert glides(s.watch({ s => s.rect(in_workspace("center")).w }), wide, narrow)
     assert s.rect(in_workspace("inspector")).w == s.app.panes().inspector
     // Closing, it shows what it had until it is gone.
     s.send(.SetInspector(.Closed))
     s.frame()
-    assert s.scene.rect_of(in_workspace("inspector").child("sess_root")) is .Some
+    assert s.scene.rect_of(in_workspace("inspector").child("git_root")) is .Some
     assert glides(s.watch({ s => s.rect(in_workspace("center")).w }), narrow, wide)
     assert s.scene.rect_of(in_workspace("inspector")) is .None
 }
@@ -138,37 +138,43 @@ test "one line glides between the sources of the review, and one pill between th
     assert s.scene.rect_of(rows.child("thr-41").child("pill")) is .None
 }
 
-test "popovers, pickers, dialogs, toasts and the dock fade in from just below, and out again" {
+test "popovers, pickers, dialogs, toasts and the dock slide in from just below, and fade out again" {
     let s = Stage.of(talking_app())
     let _ = s.settle()
     let cases: Vec<(str, f32, Msg, Msg)> = [
         ("popup", 4.0, .Popup(.Actions), .Popup(.Closed)),
         ("picker_backdrop", 4.0, .OpenMenu(.Models), .DismissPicker),
-        ("picker_backdrop", 8.0, .OpenPalette, .DismissPicker),
+        ("picker_backdrop", 8.0, .RunCommand(.Palette), .DismissPicker),
         ("bot_dialog", 8.0, .BotAction(.New), .BotAction(.Close)),
     ]
     for (name, dy, open, close) in cases {
         let id = in_root(name)
         s.send(open.clone())
         s.frame()
-        assert s.alpha(id) < 0.6 && s.rect(id).y > dy * 0.4 && s.rect(id).y <= dy
-        assert glides(s.watch({ s => s.alpha(in_root(name)) }), 0.0, 1.0)
-        assert s.rect(id).y == 0.0
+        // What lies over the window never shows it through.
+        let first = s.rect(id).y
+        let seen = s.watch({ s => s.rect(in_root(name)).y })
+        assert s.alpha(id) == 1.0 && glides(seen, first, s.rect(id).y)
         s.send(close.clone())
         assert glides(s.watch({ s => s.alpha(in_root(name)) }), 1.0, 0.0)
         assert s.scene.rect_of(id) is .None
     }
     s.app.say(.Good("Copied"))
+    let toast = in_root("toast_layer").child("toast-${s.app.toasts.queue.items()[0].id}")
     s.send(.Noop)
-    assert glides(s.watch({ s => s.alpha(in_root("toast_layer")) }), 0.0, 1.0)
+    s.frame()
+    let first = s.rect(toast).y
+    assert s.alpha(toast) == 1.0
+    let seen = s.watch({ s => s.rect(toast).y })
+    assert glides(seen, first, s.rect(toast).y) && s.rect(toast).y < first
     s.send(.DismissToast(s.app.toasts.queue.items()[0].id))
-    assert glides(s.watch({ s => s.alpha(in_root("toast_layer")) }), 1.0, 0.0)
+    assert glides(s.watch({ s => s.alpha(toast) }), 1.0, 0.0)
 }
 
 test "Escape closes a dialog on its very first frame" {
     let s = Stage.of(talking_app())
     let _ = s.settle()
-    s.send(.OpenPalette)
+    s.send(.RunCommand(.Palette))
     s.frame()
     s.scene.input_with(mut s.app, .Key { key: .Escape, mods: ui.Mods {} }, draw, on_motion)
     assert s.app.picker is .None
@@ -178,12 +184,12 @@ test "Escape closes a dialog on its very first frame" {
 test "folding a tool lets what is below it glide up while its output fades, and streaming moves nothing late" {
     let s = Stage.of(talking_app())
     let _ = s.settle()
-    let turn = conversation_id(s.app).child("page").child("conv_col").child("turn-2")
+    let turn = turns_id(s.app).child("turn-2")
     let next = turn.child("t2-e3")
     let before = s.rect(next).y - s.rect(turn).y
     s.send(.ToggleExpand("t2-e2"))
     let places = s.watch({ s =>
-        let turn = conversation_id(s.app).child("page").child("conv_col").child("turn-2")
+        let turn = turns_id(s.app).child("turn-2")
         s.rect(turn.child("t2-e3")).y - s.rect(turn).y
     })
     let after = s.rect(next).y - s.rect(turn).y
@@ -209,4 +215,38 @@ test "a button takes on its hover wash over a few frames" {
     let frames = s.settle()
     assert frames >= 3 && frames < LONG
     assert !s.scene.wants_frame()
+}
+
+test "the first frame of the add menu already lines up with its button" {
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    let r = s.rect(Anchor.Plus.id())
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    s.input(.Down { x, y })
+    s.scene.input_with(mut s.app, .Up { x, y }, draw, on_motion)
+    s.frame()
+    let menu = s.rect(in_root("popup").child("position").child("menu"))
+    assert menu.w > 0.0 && std.f32.abs(menu.x - r.x) < 1.0
+}
+
+test "searching scrolls through the intervening lines" {
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    s.click_at(header_id().child("cmd"))
+    s.key(.Down)
+    s.key(.Down)
+    s.key(.Enter)
+    assert s.app.find is .Some
+    s.scene.input_with(mut s.app, .Commit { text: "bars flash" }, draw, on_motion)
+    let before = s.scene.scroll_of(conversation_id(s.app))
+    assert before > 0.0
+    assert s.app.find_hits().len() == 1
+    let values: Vec<f32> = []
+    for _ in 0..LONG {
+        s.frame()
+        values.push(s.scene.scroll_of(conversation_id(s.app)))
+        if !s.scene.wants_frame() { break }
+    }
+    assert values.len() >= 4
+    assert glides(values, before, 0.0)
 }

@@ -8,7 +8,7 @@ pub fn wipe_for_tests() needs { sql.Db } fails { sql.Error } {
     migrate()?
     let tables = sql"""
         SELECT name FROM sqlite_master
-        WHERE type = 'table' AND name NOT LIKE '%_fts_%' AND name NOT IN ('schema_migrations', 'sqlite_sequence')
+        WHERE type = 'table' AND name NOT LIKE 'search_%' AND name NOT IN ('schema_migrations', 'sqlite_sequence')
     """.query_as<Table>()?
     sql.Db.exec_script("PRAGMA foreign_keys = OFF;")?
     for table in tables { sql.Db.exec_script("DELETE FROM ${table.name};")? }
@@ -18,5 +18,5 @@ pub fn wipe_for_tests() needs { sql.Db } fails { sql.Error } {
 pub fn start_turn(thread: viz.types.ThreadId, prompt: str, source: Option<viz.connector.Source>, now: viz.types.Moment)
     -> viz.types.TurnId needs { sql.Db } fails { sql.Error, Busy }
 {
-    Prompt.new(viz.protocol.Written.plain(prompt), source).start(thread, now)?
+    Prompt.new(viz.prompt.Written.plain(prompt), source).start(thread, now)?
 }

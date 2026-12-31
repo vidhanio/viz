@@ -1,0 +1,436 @@
+/// The command tree. The CLI and shell completions read these descriptions through cli.Command.
+/// Bound gives each client the same paths and descriptions for actions available in the palette.
+namespace viz.session.client
+
+@derive(cli.Command, Bound)
+pub enum Action {
+    /// Start a thread with a prompt and wait for the result.
+    Run {
+        setup: Setup
+        @cli.Command(help: "Print the thread number and return immediately")
+        detach: bool
+        @cli.Command(value_name: "SPAN", complete: "none", help: "Stop waiting after a duration such as 90s or 10m")
+        timeout: Option<viz.timer.Span>
+        @cli.Command(positional: true, complete: "none", help: "Prompt text or - for standard input")
+        prompt: str
+    }
+    /// Write to a thread, a bot, a project's lead, or a place outside viz.
+    Send {
+        @cli.Command(value_name: "PATH", complete: "files", help: "Attach a file up to 20 MiB. Repeat for more files")
+        attach: Vec<str>
+        @cli.Command(help: "Send the prompt after the running turn finishes")
+        queue: bool
+        @cli.Command(positional: true, complete: "@to", help: "Thread number, name of a bot or project, or a place such as discord:CHANNEL/MESSAGE")
+        to: Target
+        @cli.Command(positional: true, complete: "none", help: "Prompt text or - for standard input")
+        prompt: str
+    }
+    /// Read the latest messages at a place outside viz.
+    Read {
+        @cli.Command(value_name: "COUNT", complete: "none", help: "Number of messages. Defaults to 20")
+        last: Option<u64>
+        @cli.Command(positional: true, complete: "none", help: "A place such as discord:CHANNEL")
+        from: viz.connector.Place
+    }
+    /// React to a message outside viz.
+    React {
+        @cli.Command(positional: true, complete: "none", help: "A message such as discord:CHANNEL/MESSAGE")
+        to: viz.connector.Place
+        @cli.Command(positional: true, complete: "none", help: "Emoji to react with")
+        emoji: str
+    }
+    /// Wait for threads to finish or ask a question.
+    Wait {
+        @cli.Command(help: "Show only the latest reply and turn summary")
+        brief: bool
+        @cli.Command(help: "Return when the first thread finishes or asks a question")
+        any: bool
+        @cli.Command(value_name: "SPAN", complete: "none", help: "Stop waiting after a duration such as 90s or 10m")
+        timeout: Option<viz.timer.Span>
+        @cli.Command(positional: true, value_name: "THREAD", complete: "@thread", help: "Thread numbers, or names of bots or projects")
+        threads: Vec<viz.types.ThreadId>
+    }
+    /// Read a conversation.
+    Show {
+        @cli.Command(help: "Show only the latest reply and turn summary")
+        brief: bool
+        @cli.Command(value_name: "TURN", complete: "@turn", help: "Show turns before this turn number")
+        before: Option<viz.types.TurnId>
+        @cli.Command(positional: true, complete: "@thread", help: "Thread number, or name of a bot or project")
+        thread: viz.types.ThreadId
+    }
+    /// Stop the current turn.
+    @Bound(command: "Stop")
+    Stop {
+        @cli.Command(help: "Stop child threads too")
+        tree: bool
+        @cli.Command(positional: true, complete: "@thread:running", help: "Thread number, or name of a bot or project")
+        thread: viz.types.ThreadId
+    }
+    /// Answer a question or omit the answer to decline.
+    Answer {
+        @cli.Command(positional: true, complete: "@thread:waiting", help: "Thread number, or name of a bot or project")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, complete: "@question", help: "Question number")
+        question: viz.types.QuestionId
+        @cli.Command(positional: true, complete: "@answer", help: "Choice ID or form response shown by viz wait")
+        answer: Option<str>
+    }
+    /// Search conversations.
+    @Bound(command: "Search", ctrl: "f")
+    Search {
+        @cli.Command(positional: true, allow_hyphen_values: true, complete: "none", help: "Words to find")
+        words: Vec<str>
+    }
+    /// List threads by recent activity.
+    @Bound(command: "Switch")
+    List
+    /// Show subscription usage and reset times.
+    Usage
+    /// Create and manage threads.
+    Thread { action: Thread }
+    /// Inspect or change a queued prompt.
+    Queue { action: Queue }
+    /// See what changed in a thread's folder.
+    Git { action: Git }
+    /// Manage projects.
+    Project { action: Project }
+    /// Manage bots and project leads.
+    Bot { action: Bot }
+    /// Schedule prompts.
+    Timer { action: Timer }
+    /// Run the daemon or read logs.
+    Daemon { action: Daemon }
+    /// Open the terminal client.
+    Tui
+    /// Open the desktop client.
+    Desktop {
+        @cli.Command(value_name: "THREAD", complete: "@thread", help: "Thread number, or name of a bot or project")
+        thread: Option<viz.types.ThreadId>
+    }
+    /// Print the completion script for a shell.
+    Completions {
+        @cli.Command(positional: true, help: "Shell name")
+        shell: Shell
+    }
+    /// Complete a command line.
+    @cli.Command(hidden: true)
+    Complete {
+        @cli.Command(value_name: "INDEX", complete: "none", help: "Zero-based word index of the cursor")
+        cursor: Option<u64>
+        @cli.Command(positional: true, allow_hyphen_values: true, trailing_var_arg: true, complete: "none", help: "Words to find")
+        words: Vec<str>
+    }
+    /// Locate the daemon over SSH.
+    @cli.Command(hidden: true)
+    Greet
+}
+
+@derive(cli.Command, Bound)
+pub enum Thread {
+    /// Start an empty thread.
+    @Bound(command: "New", ctrl: "n")
+    New {
+        setup: Setup
+        @cli.Command(positional: true, complete: "none", help: "Thread title")
+        title: str
+    }
+    /// Change the thread title.
+    @Bound(command: "Rename")
+    Rename {
+        @cli.Command(positional: true, complete: "@thread", help: "Thread number, or name of a bot or project")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, complete: "none", help: "Thread title")
+        title: str
+    }
+    /// Hide threads from the list.
+    @Bound(command: "Archive")
+    Archive {
+        @cli.Command(help: "Bring archived threads back")
+        undo: bool
+        @cli.Command(positional: true, value_name: "THREAD", complete: "@thread:archive", help: "Thread numbers")
+        threads: Vec<viz.types.ThreadId>
+    }
+    /// Delete a thread permanently.
+    @Bound(command: "Delete")
+    Delete {
+        @cli.Command(positional: true, complete: "@thread:idle", help: "Thread number")
+        thread: viz.types.ThreadId
+    }
+    /// Choose a model or change thread settings.
+    @Bound(command: "Model")
+    Set {
+        @cli.Command(value_name: "NAME", complete: "@harness", help: "Harness name")
+        harness: Option<viz.types.HarnessName>
+        @cli.Command(value_name: "TEXT", complete: "@model", help: "Model name or harness/model")
+        model: Option<str>
+        @cli.Command(value_name: "TEXT", complete: "@effort", help: "Reasoning effort")
+        effort: Option<str>
+        @cli.Command(value_name: "TEXT", complete: "@mode", help: "Agent mode")
+        mode: Option<str>
+        @cli.Command(value_name: "KEY=VALUE", complete: "@option", help: "A harness setting in key=value form")
+        option: Option<str>
+        @cli.Command(positional: true, complete: "@thread", help: "Thread number, or name of a bot or project")
+        thread: viz.types.ThreadId
+    }
+    /// Remove the thread's worktree.
+    @Bound(command: "RemoveWorktree")
+    RemoveWorktree {
+        @cli.Command(help: "Also delete files that aren't committed")
+        force: bool
+        @cli.Command(positional: true, complete: "@thread:idle", help: "Thread number")
+        thread: viz.types.ThreadId
+    }
+    /// Move a thread to another machine.
+    @Bound(command: "Move")
+    Move {
+        @cli.Command(value_name: "PATH", complete: "@dir:there", help: "Working folder. Use an absolute path on another machine")
+        dir: Option<str>
+        @cli.Command(positional: true, complete: "@thread:idle", help: "Thread number")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, complete: "@machine", help: "Destination machine")
+        machine: viz.types.MachineName
+    }
+}
+
+@derive(Copy, cli.Command, Bound)
+pub enum Queue {
+    /// List queued messages.
+    List {
+        @cli.Command(positional: true, complete: "@thread", help: "Thread number, or name of a bot or project")
+        thread: viz.types.ThreadId
+    }
+    /// Take back a queued message for editing.
+    @Bound(command: "TakeBack")
+    Edit {
+        @cli.Command(positional: true, complete: "@thread:running", help: "Thread number, or name of a bot or project")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, complete: "none", help: "Message number from viz queue list. All of yours by default")
+        message: Option<viz.types.QueuedId>
+    }
+    /// Send a queued message to the running turn.
+    @Bound(command: "SendNow")
+    SendNow {
+        @cli.Command(positional: true, complete: "@thread:running", help: "Thread number, or name of a bot or project")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, complete: "none", help: "Message number from viz queue list. The first one by default")
+        message: Option<viz.types.QueuedId>
+    }
+}
+
+@derive(cli.Command, Bound)
+pub enum Git {
+    /// Show the branch, changes and recent commits.
+    @Bound(command: "Git", ctrl: "g")
+    Status {
+        @cli.Command(positional: true, complete: "@thread", help: "Thread number, or name of a bot or project")
+        thread: viz.types.ThreadId
+    }
+    /// Print a patch for the thread.
+    Diff {
+        @cli.Command(help: "Show uncommitted changes including new files")
+        uncommitted: bool
+        @cli.Command(help: "Show changes since the branch split from the base")
+        branch: bool
+        @cli.Command(value_name: "ID", complete: "@commit", help: "Show changes from one commit")
+        commit: Option<viz.types.CommitId>
+        @cli.Command(value_name: "TURN", complete: "@turn", help: "Show changes from one turn")
+        turn: Option<viz.types.TurnId>
+        @cli.Command(positional: true, complete: "@thread", help: "Thread number, or name of a bot or project")
+        thread: viz.types.ThreadId
+    }
+}
+
+@derive(cli.Command, Bound)
+pub enum Project {
+    /// List projects.
+    @Bound(command: "Project")
+    List
+    /// Add the project that contains a folder.
+    Add {
+        @cli.Command(positional: true, complete: "dirs", help: "Folder. Defaults to this one")
+        dir: Option<str>
+    }
+    /// Change the name of a project.
+    Rename {
+        @cli.Command(positional: true, complete: "@project", help: "Project name or folder")
+        project: str
+        @cli.Command(positional: true, complete: "none", help: "New name")
+        name: str
+    }
+    /// Update the path of a relocated project.
+    Move {
+        @cli.Command(positional: true, complete: "@project", help: "Project name or folder")
+        project: str
+        @cli.Command(positional: true, complete: "dirs", help: "New project folder. Use an absolute path on another machine")
+        dir: str
+    }
+    /// Remove a project and its lead. Keep the folder.
+    Remove {
+        @cli.Command(positional: true, complete: "@project", help: "Project name or folder")
+        project: str
+    }
+}
+
+@derive(cli.Command, Bound)
+pub enum Bot {
+    /// List bots and leads.
+    List
+    /// Create a bot with a folder of its own.
+    @Bound(command: "BotNew")
+    New {
+        @cli.Command(value_name: "NAME", complete: "@harness", help: "Harness name")
+        harness: Option<viz.types.HarnessName>
+        @cli.Command(value_name: "TEXT", complete: "none", help: "Who the bot is. This starts its AGENTS.md")
+        about: Option<str>
+        @cli.Command(positional: true, complete: "none", help: "Bot name")
+        name: viz.types.BotName
+    }
+    /// Pause or resume a bot or lead.
+    @Bound(command: "Pause")
+    Pause {
+        @cli.Command(help: "Resume the bot or lead")
+        resume: bool
+        @cli.Command(positional: true, value_name: "BOT", complete: "@bot", help: "Name of a bot or project")
+        thread: viz.types.ThreadId
+    }
+    /// Start a fresh session. Keep the conversation.
+    @Bound(command: "Wipe")
+    Wipe {
+        @cli.Command(positional: true, value_name: "BOT", complete: "@bot", help: "Name of a bot or project")
+        thread: viz.types.ThreadId
+    }
+    /// Connect a bot or lead to an outside service.
+    @Bound(command: "Connect")
+    Connect { action: Connect }
+    /// End a connection.
+    @Bound(command: "Disconnect")
+    Disconnect {
+        @cli.Command(positional: true, value_name: "BOT", complete: "@bot", help: "Name of a bot or project")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, complete: "discord", help: "Such as discord")
+        connector: str
+    }
+    /// Reconnect a bot or lead.
+    @Bound(command: "Reconnect")
+    Reconnect {
+        @cli.Command(positional: true, value_name: "BOT", complete: "@bot", help: "Name of a bot or project")
+        thread: viz.types.ThreadId
+        @cli.Command(positional: true, complete: "discord", help: "Such as discord")
+        connector: str
+    }
+    /// Delete a bot and archive the conversation.
+    @Bound(command: "BotDelete")
+    Delete {
+        @cli.Command(positional: true, value_name: "BOT", complete: "@bot", help: "Bot name")
+        thread: viz.types.ThreadId
+    }
+}
+
+/// How to be reached, one for each connector.
+@derive(cli.Command)
+pub enum Connect {
+    /// Connect a bot or lead to Discord.
+    Discord {
+        @cli.Command(value_name: "NAME", complete: "@secret", help: "Name of the Discord token in [secrets]")
+        secret: Option<str>
+        @cli.Command(value_name: "ID", complete: "none", help: "Someone to listen to besides you. Repeat for more")
+        user: Vec<discord.UserId>
+        @cli.Command(value_name: "ID", complete: "none", help: "A channel to listen in. Repeat for more")
+        channel: Vec<discord.ChannelId>
+        @cli.Command(positional: true, value_name: "BOT", complete: "@bot", help: "Name of a bot or project")
+        thread: viz.types.ThreadId
+    }
+}
+
+/// Where something can be sent.
+@derive(Copy, Eq)
+pub enum Target { Thread(viz.types.ThreadId), Place(viz.connector.Place) }
+
+impl cli.Value for Target {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text: str = cli.Value.read(move texts)?
+        if (try viz.connector.Place.parse(text)) is .Ok(place) { return .Place(place) }
+        if (try viz.types.ThreadId.parse(text)) is .Ok(thread) { return .Thread(thread) }
+        fail cli.ValueError { text, expected: "a thread, or a place such as discord:CHANNEL" }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+@derive(cli.Command)
+pub enum Timer {
+    /// Schedule a prompt for a thread.
+    Add {
+        @cli.Command(value_name: "NAME", complete: "none", help: "Repeat under this name. WHEN is then a cron line, such as '0 9 * * 1-5'")
+        repeat: Option<str>
+        @cli.Command(value_name: "THREAD", complete: "@thread", help: "Thread number, or name of a bot or project")
+        thread: Option<viz.types.ThreadId>
+        @cli.Command(positional: true, complete: "none", help: "Delay or local time, such as 1h30m or 2027-01-05 09:00")
+        when: str
+        @cli.Command(positional: true, complete: "none", help: "Prompt text or - for standard input")
+        prompt: str
+    }
+    /// List scheduled prompts.
+    List
+    /// Cancel a timer.
+    Delete {
+        @cli.Command(value_name: "MACHINE", complete: "@machine", help: "Machine name")
+        on: Option<viz.types.MachineName>
+        @cli.Command(positional: true, complete: "@timer", help: "Timer number")
+        timer: viz.types.TimerId
+    }
+}
+
+@derive(Copy, cli.Command)
+pub enum Daemon {
+    /// Run the daemon.
+    Run
+    /// Read the daemon log.
+    Logs {
+        @cli.Command(value_name: "COUNT", complete: "none", help: "Number of recent lines. Defaults to 50")
+        last: Option<u64>
+        @cli.Command(positional: true, complete: "@thread", help: "Thread number, or name of a bot or project")
+        thread: Option<viz.types.ThreadId>
+    }
+}
+
+/// What a new thread is made with, beside its title.
+@derive(cli.Command)
+pub struct Setup {
+    @cli.Command(long: "as", value_name: "PRESET", complete: "@preset", help: "Settings preset")
+    pub preset: Option<viz.types.PresetName>
+    @cli.Command(value_name: "NAME", complete: "@harness", help: "Harness name")
+    pub harness: Option<viz.types.HarnessName>
+    @cli.Command(value_name: "TEXT", complete: "@model", help: "Model name or harness/model")
+    pub model: Option<str>
+    @cli.Command(value_name: "TEXT", complete: "@effort", help: "Reasoning effort")
+    pub effort: Option<str>
+    @cli.Command(value_name: "TEXT", complete: "@mode", help: "Agent mode")
+    pub mode: Option<str>
+    @cli.Command(help: "Create a worktree on a new branch")
+    pub worktree: bool
+    @cli.Command(value_name: "BRANCH", complete: "@branch", help: "Base branch for the new worktree")
+    pub base: Option<viz.types.BranchName>
+    @cli.Command(help: "Copy uncommitted changes into the new worktree")
+    pub copy_uncommitted: bool
+    @cli.Command(value_name: "BRANCH", complete: "@branch", help: "Branch for a new worktree")
+    pub branch: Option<viz.types.BranchName>
+    @cli.Command(value_name: "MACHINE", complete: "@machine", help: "Machine name")
+    pub on: Option<viz.types.MachineName>
+    @cli.Command(value_name: "PATH", complete: "@dir", help: "Working folder. Use an absolute path on another machine")
+    pub dir: Option<str>
+}
+
+/// A shell that viz can print a completion script for.
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Shell { Bash, Zsh, Fish, Nushell }
+
+impl cli.Value for viz.timer.Span {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        if texts.len() != 1 { fail cli.ValueError { text: std.text.join(texts, " "), expected: "one span of time" } }
+        viz.timer.Span.parse(texts[0]) catch { _ => fail cli.ValueError { text: texts[0].clone(), expected: "a span of time like 90s or 1h30m" } }
+    }
+    fn choices() -> Vec<str> { [] }
+}

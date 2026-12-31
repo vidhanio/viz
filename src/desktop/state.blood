@@ -4,28 +4,16 @@ namespace viz.desktop
 
 /// Active modal picker / command palette state.
 struct PickerState {
+    /// Tells it from one opened before.
+    serial: u64 = 0
     menu: viz.session.client.Menu
     query: str = ""
     cursor: u64 = 0
     /// The first row in sight, and how far the wheel has turned towards the next.
     top: u64 = 0
-    turned: f32 = 0.0
+    wheel: Wheel = Wheel {}
     /// It was opened for the effort, so Enter leaves the model as it is.
     on_effort: bool = false
-}
-
-/// Inline commit composer drawer inside the Git inspector.
-struct CommitDrawer {
-    seen: viz.git.Seen
-    message: str = ""
-}
-
-/// Inline pull-request composer drawer inside the Git inspector (separate title & body).
-struct PrDrawer {
-    seen: viz.git.Seen
-    draft: bool = false
-    title: str = ""
-    body: str = ""
 }
 
 /// Complete desktop state for one `viz` window.
@@ -33,13 +21,9 @@ pub struct App {
     pub dir: str
     pub theme: Theme
     pub model: viz.session.Model = viz.session.Model {}
-    bot_name: Option<viz.types.BotName> = .None
     bot_form: Option<BotForm> = .None
-    bot_modal: bool = false
-    bot_deleting: bool = false
     bot_busy: bool = false
-    bot_seq: u64 = 0
-    pub bots: Vec<viz.protocol.Bot> = []
+    folds: viz.session.client.Folds = viz.session.client.Folds.new()
     pub editor: viz.session.edit.Editor = viz.session.edit.Editor.empty()
     pub review: viz.session.client.Review = viz.session.client.Review {}
     pub asking: Option<viz.session.client.Asking> = .None
@@ -49,9 +33,9 @@ pub struct App {
     /// Default harness and remote machines discovered from the daemon catalogue.
     pub preferred: Option<viz.types.HarnessName> = .None
     pub machines: Vec<viz.types.MachineName> = []
-    /// Target machine, repository, worktree, and settings for the next new thread.
+    /// Target machine, folder, worktree, and settings for the next new thread.
     pub machine: Option<viz.types.MachineName> = .None
-    pub repo: Option<str> = .None
+    pub folder: Option<str> = .None
     pub worktree: Option<viz.git.NewWorktree> = .None
     /// What to do once this request is answered.
     pub wanted: Option<(viz.session.client.Wanted, viz.protocol.Request)> = .None
@@ -69,11 +53,28 @@ pub struct App {
     unfolding: bool = false
     pub inspector_full: bool = false
     pub diff_full: bool = false
-    pub details: bool = false
+    /// Shows what tools put out in full.
+    pub output: bool = false
+    /// Shows thoughts in full.
+    pub thinking: bool = false
     pub expanded: Vec<str> = []
+    /// Whether the card with details is open, once its reader said so.
+    details_wanted: Option<bool> = .None
     popup: Popup = .Closed
+    /// The row the keys are on in the popup's menu.
+    menu_at: Option<u64> = .None
+    /// The keyboard was in the terminal before something lay over the window.
+    left_terminal: bool = false
+    pickers: u64 = 0
+    /// What was right-clicked, while its menu is open.
+    context: Option<Context> = .None
     tail: Tail = Tail {}
-    anchors: Vec<(ui.Id, ui.Rect)> = []
+    /// What is picked in the conversation.
+    page_rect: ui.Rect = ui.Rect.zero()
+    words: Option<Words> = .None
+    /// The thread that the sidebar is to scroll to.
+    revealing: Option<viz.types.ThreadId> = .None
+    anchors: Vec<(Anchor, ui.Rect)> = []
     pub picker: Option<PickerState> = .None
     pub lightbox: Option<(viz.blobs.Digest, str)> = .None
     pub images: ImageStore = ImageStore {}
@@ -82,15 +83,16 @@ pub struct App {
     pub scale: f32 = 1.0
     pub finding: Option<viz.session.client.Finding> = .None
     pub ac_cursor: u64 = 0
+    /// The commands that fit the prompt aren't wanted.
+    no_commands: bool = false
     pub naming: Option<viz.protocol.Request> = .None
-    pub commit_drawer: Option<CommitDrawer> = .None
-    pub pr_drawer: Option<PrDrawer> = .None
     pub recalled: Option<viz.session.client.Recalled> = .None
     pub ime_preedit: str = ""
     pub composer_focused: bool = true
     /// The first line of the prompt in sight, and whether the wheel took it away from the caret.
     prompt_top: u64 = 0
     prompt_free: bool = false
+    prompt_wheel: Wheel = Wheel {}
     /// How far into its lines the caret wants to be while it goes up and down.
     prompt_goal: Option<f32> = .None
     pressing: Option<Press> = .None
@@ -100,14 +102,14 @@ pub struct App {
     window_focused: bool = true
 
     /// Prompts sent since the window opened, the latest last.
-    prompts: Vec<viz.protocol.Written> = []
+    prompts: Vec<viz.prompt.Written> = []
     lookup: Lookup = Lookup {}
     find: Option<Find> = .None
     /// The effort the daemon was asked for and hasn't confirmed.
     effort_wish: Option<str> = .None
 
     /// Stale-reply guards & in-flight request tracking.
-    pub creating_draft: Option<viz.protocol.Written> = .None
+    pub creating_draft: Option<viz.prompt.Written> = .None
     pub show_seq: u64 = 0
     pub checkout_seq: u64 = 0
     pub diff_seq: u64 = 0
@@ -118,10 +120,6 @@ pub struct App {
     copy_generation: u64 = 0
     pub clipboard_write: Option<str> = .None
     pub want_paste: bool = false
-    pub drafted_over: str = ""
-    pub pr_drafted_over: str = ""
-    pub messages: Map<viz.types.ThreadId, str> = Map.new()
-    pub pr_drafts: Map<viz.types.ThreadId, str> = Map.new()
 
     pub now: viz.types.Moment = viz.types.Moment { ms: 0 }
     pub offline: bool = false
@@ -156,11 +154,16 @@ fn App.see_catalogue(mut s: App, on: Option<viz.types.MachineName>, catalogue: v
     }
 }
 
-/// Whether the active thread is a bot chat thread (and details aren't expanded).
-fn App.chatting(s: App) -> bool { s.model.bot() is .Some && !s.details }
+fn App.stays(s: App) -> bool { s.model.current() is .Some(i) && s.model.threads[i].stays() }
 
-/// Whether `key` (a tool call id or thinking id) is expanded in the conversation view.
-fn App.is_expanded(s: App, key: str) -> bool { s.details || s.expanded.contains(key) }
+/// Whether an entry shows in full, where its kind does or doesn't by itself. A click makes it the other way.
+fn App.unfolds(s: App, key: str, all: bool) -> bool { all != s.expanded.contains(key) }
+
+/// Everything goes back to how its kind is shown.
+fn App.refold(mut s: App) {
+    s.expanded.clear()
+    s.unfolding = true
+}
 
 /// Whether the window is narrow enough that the right inspector should take full workspace width.
 fn App.is_narrow(s: App) -> bool { s.viewport.w < 1040.0 }
@@ -175,7 +178,7 @@ fn picker_field_id() -> ui.Id {
     ui.key("root").child("picker_backdrop").child("picker_card").child("pq_wrap").child("pq")
 }
 
-/// Window title reflecting the active thread or workspace directory.
+/// The window goes by its thread or folder.
 fn App.window_title(s: App) -> str {
     if s.model.current() is .Some(i) {
         let t = s.model.threads[i]
@@ -188,16 +191,8 @@ fn App.window_title(s: App) -> str {
 
 /// Queues an asynchronous daemon request on the errand channel.
 fn App.enqueue(mut s: App, request: viz.protocol.Request, after: viz.session.client.After = .Nothing, seq: u64 = 0) {
+    s.model.asked(request)
     s.errands.push(.Ask { request: request.clone(), after, seq })
-}
-
-/// Persists any open Git commit/PR drawer text back into per-thread maps before closing.
-fn App.save_git_drawers(mut s: App) {
-    let .Some(thread) = s.model.active else { return }
-    if s.commit_drawer is .Some(d) { s.messages.insert(thread, d.message.clone()) }
-    if s.pr_drawer is .Some(d) {
-        s.pr_drafts.insert(thread, viz.session.client.pr_text(d.title, d.body))
-    }
 }
 
 /// Switches to `next`, saving the current draft in `model` and restoring the target's draft.
@@ -206,12 +201,7 @@ fn App.switch_to(mut s: App, next: Option<viz.types.ThreadId>) {
     s.picker = .None
     s.lightbox = .None
     if s.model.active == next { return }
-    if s.inspector is .Bot { s.inspector = .Closed }
-    s.bot_name = .None
     s.bot_form = .None
-    s.save_git_drawers()
-    s.commit_drawer = .None
-    s.pr_drawer = .None
     let draft = s.model.select(next, s.editor.written())
     s.editor = viz.session.edit.Editor.of(draft)
     s.wanted = .None
@@ -223,6 +213,7 @@ fn App.switch_to(mut s: App, next: Option<viz.types.ThreadId>) {
     s.unsure = .None
     s.toasts.leave_thread()
     s.find = .None
+    s.words = .None
     s.effort_wish = .None
     s.pressing = .None
     s.prompt_free = false
@@ -244,17 +235,17 @@ fn App.sync_wanted_images(mut s: App) {
 
 /// Builds the daemon file-lookup request for an `@query` mention in the composer.
 fn App.files_like(s: App, query: str) -> viz.protocol.Request {
-    viz.session.client.files_request(s.model, s.dir, s.repo, s.machine, query)
+    viz.session.client.files_request(s.model, s.dir, s.folder, s.machine, query)
 }
 
 /// Settings as they stand for the open thread or new-thread draft, from the cached catalogue.
 fn App.active_settings(s: App) -> Vec<viz.settings.Setting> {
-    viz.session.client.active_settings(s.model, s.machine, s.preferred, s.dir, s.repo, s.fresh)
+    viz.session.client.active_settings(s.model, s.machine, s.preferred, s.dir, s.folder, s.fresh)
 }
 
 /// Active setting value label for `key` (e.g. `"effort"`, `"mode"`).
 fn App.setting_label(s: App, key: str) -> Option<str> {
-    for one in viz.session.client.thread_settings(s.model, s.machine, s.preferred, s.dir, s.repo, s.fresh) { if one.key == key { return .Some(one.name.clone()) } }
+    for one in viz.session.client.thread_settings(s.model, s.machine, s.preferred, s.dir, s.folder, s.fresh) { if one.key == key { return .Some(one.name.clone()) } }
     .None
 }
 

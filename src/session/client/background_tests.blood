@@ -34,7 +34,8 @@ test "background_rows hides unreported, empty, subagents and offline threads, an
     assert background_warning(model) == .Some("This ends the session and stops 1 background task.")
 
     // Offline machine hides stale background work.
-    model.threads[0].machine = .Some(viz.types.MachineName.new("laptop"))
+    model.threads[0].id.machine = .Some(viz.types.MachineName.new("laptop"))
+    model.active = .Some(model.threads[0].id)
     model.silent = [viz.types.MachineName.new("laptop")]
     assert background_rows(model, now).is_empty() && !has_background(model) && !subagent_running(model, acp.SessionId.new("s1")) && background_warning(model) is .None
 }

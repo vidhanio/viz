@@ -12,3 +12,14 @@ test "Theme derives dark mode and distinct semantic surfaces from standard Base1
     assert font_body().size_pt == 14.0
     assert font_mono().face == ui.FACE_MONO
 }
+
+test "the conversation and its overlays follow the palette in both modes" {
+    for palette in [viz.theme.Palette.standard(), viz.theme.Palette.light()] {
+        let t = Theme.from_palette(palette)
+        assert t.surface == slot(palette, 0x00)
+        assert t.sidebar == t.surface && t.canvas == t.surface
+        assert t.border == slot(palette, 0x07).with_alpha(if t.dark { 0.10 } else { 0.13 })
+        assert t.bubble(false) == ui.Color.mix_srgb(slot(palette, 0x01), slot(palette, 0x02), if t.dark { 0.42 } else { 0.55 })
+        assert t.floating.a == 1.0 && t.surface_raised.a == 1.0
+    }
+}

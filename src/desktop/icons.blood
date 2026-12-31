@@ -12,7 +12,7 @@ pub extern service IconAssets {
 @derive(Copy, Eq, Show, std.Variants, std.EnumTag)
 enum Lucide {
     PanelLeft, Plus, X, RefreshCw, Maximize2, Minimize2, ChevronDown, ChevronRight, ArrowUp, ArrowDown, ArrowLeft,
-    ArrowRightLeft, Square, Check, Circle, GitBranch, GitPullRequest, GitCommitHorizontal, Search, Ellipsis, Globe,
+    ArrowRightLeft, Square, Check, Circle, GitBranch, GitCommitHorizontal, Search, Ellipsis, Globe,
     File, Folder, Paperclip, Copy, Sparkles, Terminal, Undo2, Redo2, Pencil, Pause, Archive, Trash2, Server, Cpu, Bot,
     Info, SlidersHorizontal, Image, ListChecks, TriangleAlert, ExternalLink, Clock, LoaderCircle
 }
@@ -63,6 +63,13 @@ fn IconSet.find(set: IconSet, key: IconKey) -> Option<ui.ImageId> {
     .None
 }
 
+/// Every icon as if it were uploaded, where there is no window to upload it to.
+fn IconSet.stand_in() -> IconSet {
+    let set = IconSet { scale: 1.0 }
+    for key in icon_keys() { set.ready.push((key, ui.ImageId { raw: set.ready.len().to_u32() + 1 })) }
+    set
+}
+
 /// Another number whenever a drawing with icons in it may come out different.
 fn IconSet.stamp(set: IconSet) -> u64 { std.Hash.hash((set.scale.to_bits(), set.ready.len())) }
 
@@ -81,11 +88,11 @@ priv fn regular_inks() -> Vec<(Lucide, Vec<Ink>)> {
         (.Maximize2, [.Muted]), (.Minimize2, [.Strong, .Faint, .Warn, .Danger]), (.ChevronDown, [.Muted, .Faint]),
         (.ChevronRight, [.Muted, .Faint]), (.ArrowUp, [.Muted]), (.ArrowDown, [.Muted]), (.ArrowLeft, [.Muted]),
         (.ArrowRightLeft, [.Muted, .Faint]), (.Square, [.Muted, .Faint]), (.Check, [.Muted, .Faint, .Accent, .Ok]),
-        (.Circle, [.Faint, .Accent]), (.GitBranch, [.Muted, .Strong, .Accent]), (.GitPullRequest, [.Muted]),
+        (.Circle, [.Faint, .Accent]), (.GitBranch, [.Muted, .Strong, .Accent]),
         (.GitCommitHorizontal, [.Muted, .Faint, .Accent]), (.Search, [.Muted, .Faint]), (.Ellipsis, [.Muted, .Strong]),
-        (.Globe, [.Faint]), (.File, [.Muted, .Faint]), (.Folder, [.Muted, .Faint]), (.Paperclip, [.Muted]), (.Copy, [.Muted]),
+        (.Globe, [.Muted, .Faint]), (.File, [.Muted, .Faint]), (.Folder, [.Muted, .Faint]), (.Paperclip, [.Muted]), (.Copy, [.Muted]),
         (.Sparkles, [.Muted, .Thought]), (.Terminal, [.Muted, .Strong, .Faint, .Warn]), (.Undo2, [.Muted, .Faint]), (.Redo2, [.Muted]),
-        (.Pencil, [.Muted, .Faint]), (.Pause, [.Faint]), (.Archive, [.Muted]), (.Trash2, [.Muted, .Danger]),
+        (.Pencil, [.Muted, .Faint]), (.Pause, [.Muted, .Faint]), (.Archive, [.Muted]), (.Trash2, [.Muted, .Danger]),
         (.Server, [.Muted, .Faint]), (.Cpu, [.Warn]), (.Bot, [.Muted, .Strong, .Faint, .Warn, .Link]), (.Info, [.Muted, .Strong]),
         (.SlidersHorizontal, [.Muted, .Strong, .Faint]), (.Image, [.Link]), (.ListChecks, [.Faint]),
         (.TriangleAlert, [.Warn, .Danger]), (.ExternalLink, [.Link, .Danger]), (.Clock, [.Muted, .Faint]), (.LoaderCircle, [.Muted]),
@@ -157,8 +164,8 @@ priv fn button_icon<Msg>(mut v: ui.View<Msg>, icon: Lucide, ink: Ink, t: Theme) 
 fn lucide_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, active: bool, t: Theme, move msg: Msg) {
     let rest = if active { t.surface_raised } else { ui.Color.clear() }
     let wash = pressable(mut v, key, rest, t.hover)
-    let st = v.style(ui.Style { pressed_bg: .Some(t.selected), corners: .Rounded, radius: 6.0, ..wash })
-    v.row(key, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+    let st = v.style(ui.Style { pressed_bg: .Some(t.selected), corners: .Rounded, radius: RADIUS_CONTROL, ..wash })
+    v.row(key, ui.Box { w: .Fixed { pt: CONTROL }, h: .Fixed { pt: CONTROL }, align: .Center, justify: .Center, style: st }) { mut v =>
         button_icon(mut v, icon, if active { .Strong } else { .Muted }, t)
     }
     v.on_click(move msg)
@@ -168,9 +175,9 @@ fn lucide_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, active: bool, t:
 fn lucide_ghost_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label: str, active: bool, t: Theme, move msg: Msg, hover: Hover = .Fades) {
     let rest = if active { t.surface_raised } else { ui.Color.clear() }
     let wash = wash_of(mut v, key, rest, t.hover, hover)
-    let st = v.style(ui.Style { pressed_bg: .Some(t.selected), corners: .Rounded, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), ..wash })
+    let st = v.style(ui.Style { pressed_bg: .Some(t.selected), corners: .Rounded, radius: RADIUS_CONTROL, pad: ui.Insets.xy(GAP, 0.0), ..wash })
     let txt_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(if active { t.text_strong } else { t.text_muted }) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, gap: TIGHT, align: .Center, style: st }) { mut v =>
         button_icon(mut v, icon, if active { .Strong } else { .Muted }, t)
         v.text("lbl", label, txt_st)
     }
@@ -185,12 +192,12 @@ fn lucide_secondary_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label:
         border_w: 1.0
         border: .Some(t.border)
         corners: .Rounded
-        radius: 7.0
-        pad: ui.Insets.xy(9.0, 0.0)
+        radius: RADIUS_CONTROL
+        pad: ui.Insets.xy(GAP, 0.0)
         ..wash
     })
     let txt_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.text) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, gap: TIGHT, align: .Center, style: st }) { mut v =>
         button_icon(mut v, icon, .Muted, t)
         v.text("lbl", label, txt_st)
     }
@@ -199,18 +206,18 @@ fn lucide_secondary_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label:
 
 /// Destructive button with an icon before its label.
 fn lucide_danger_btn<Msg>(mut v: ui.View<Msg>, key: str, icon: Lucide, label: str, t: Theme, move msg: Msg) {
-    let wash = pressable(mut v, key, ui.Color.mix_srgb(t.surface, t.danger, 0.16), ui.Color.mix_srgb(t.surface, t.danger, 0.25))
+    let wash = pressable(mut v, key, t.danger_rest(), t.danger_hover())
     let st = v.style(ui.Style {
-        pressed_bg: .Some(ui.Color.mix_srgb(t.surface, t.danger, 0.34))
+        pressed_bg: .Some(t.danger_pressed())
         border_w: 1.0
-        border: .Some(ui.Color.mix_srgb(t.border, t.danger, 0.45))
+        border: .Some(t.danger_edge())
         corners: .Rounded
-        radius: 7.0
-        pad: ui.Insets.xy(9.0, 0.0)
+        radius: RADIUS_CONTROL
+        pad: ui.Insets.xy(GAP, 0.0)
         ..wash
     })
     let txt_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.danger) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, gap: TIGHT, align: .Center, style: st }) { mut v =>
         button_icon(mut v, icon, .Danger, t)
         v.text("lbl", label, txt_st)
     }

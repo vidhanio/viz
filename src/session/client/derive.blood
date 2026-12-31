@@ -1,5 +1,4 @@
-/// Compile-time `@derive(Bound)` metaprogram for the shared client command catalogue.
-/// Statically verifies every command has a hint and no two shortcuts collide.
+/// Share a command variant's path and documentation with the clients at compile time.
 namespace viz.session.client
 
 @budget(max_steps: 500000)
@@ -9,36 +8,28 @@ pub fn derive_bound(s: std.meta.Schema) -> std.meta.DerivePlan {
 
 priv fn bound(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let bind = std.meta.declared_use(s, "viz.session.client.Bind")?
-    let key_of = std.meta.declared_use(s, "viz.session.client.key_of")?
+    let command = std.meta.declared_use(s, "viz.session.client.Command")?
     let b = std.meta.builder(s)
     let all: Vec<std.meta.Expr> = []
-    // Reserved by frontends before command dispatch.
-    let taken: Vec<str> = ["ctrl x", "ctrl c", "ctrl p"]
+    let parent = std.meta.def_info(s, s.target).name
+    let group = if parent == "Action" { "" } else { std.text.lower(parent) }
     for v in s.variants() {
-        if !v.fields.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "a command takes no fields" } }
-        let hint = std.meta.attr_str(v.attrs, "hint", "")?
-        if hint.is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "a command needs `@Bound(hint: ..)`" } }
-        let keys: Vec<std.meta.Expr> = []
-        for way in ["after", "ctrl"] {
-            let key = std.meta.attr_str(v.attrs, way, "")?
-            if key.len() > 1 { fail std.meta.Refused { field: v.name.clone(), reason: "`$way` is one letter" } }
-            if !key.is_empty() {
-                if taken.contains("$way $key") { fail std.meta.Refused { field: v.name.clone(), reason: "`$way: $key` is taken" } }
-                taken.push("$way $key")
-            }
-            let text = std.meta.str_lit(mut b, key)
-            keys.push(quote { $key_of($text) })
-        }
-        let name = std.meta.str_lit(mut b, std.text.lower(v.name))
+        let action = std.meta.attr_str(v.attrs, "command", "")?
+        if action.is_empty() { continue }
+        let key = std.meta.attr_str(v.attrs, "ctrl", "")?
+        if key.len() > 1 { fail std.meta.Refused { field: v.name.clone(), reason: "Use one letter for a Ctrl shortcut." } }
+        if std.text.trim(v.doc).is_empty() { fail std.meta.Refused { field: v.name.clone(), reason: "Describe the command." } }
+        let name = cli.internal.kebab_name(v.name)
+        let path = if group.is_empty() { name.clone() } else { "$group $name" }
         let fields: Vec<std.meta.FieldInit> = [
-            std.meta.FieldInit { name: "name", value: quote { $name.clone() } },
-            std.meta.FieldInit { name: "hint", value: std.meta.str_lit(mut b, hint) },
-            std.meta.FieldInit { name: "command", value: std.meta.enum_unit(mut b, s.target, v.name) },
-            std.meta.FieldInit { name: "after", value: keys[0] },
-            std.meta.FieldInit { name: "ctrl", value: keys[1] },
+            std.meta.FieldInit { name: "name", value: std.meta.str_lit(mut b, path) },
+            std.meta.FieldInit { name: "group", value: std.meta.str_lit(mut b, group) },
+            std.meta.FieldInit { name: "hint", value: std.meta.str_lit(mut b, std.text.trim(v.doc)) },
+            std.meta.FieldInit { name: "command", value: std.meta.enum_unit(mut b, command, action) },
+            std.meta.FieldInit { name: "ctrl", value: std.meta.uint_lit(mut b, if key.is_empty() { 0 } else { key.byte(0).to_u64() }) },
         ]
         all.push(std.meta.quote_record(mut b, bind, fields))
     }
     let body = quote { [..$all] }
-    std.meta.emit_one(b, "binds", .Default, body)
+    std.meta.emit_one(b, "bindings", .Default, body)
 }

@@ -11,9 +11,9 @@ pub fn look(dir: str, thread: viz.types.ThreadId, turns: [viz.types.TurnId], vie
             (start, Git.files(watch, .Now)?)
         }
         .Turn { turn } => {
-            let .Some(start) = Git.kept(watch, .Turn(turn), .Start)? else { return .None }
+            let .Some(start) = Git.kept(watch, turn, .Start)? else { return .None }
             // An end is only kept once something changed.
-            let end = Git.kept(watch, .Turn(turn), .End)? ?? start.clone()
+            let end = Git.kept(watch, turn, .End)? ?? start.clone()
             (start, end)
         }
         .Branch => (Git.files(watch, .Fork)?, Git.files(watch, .Now)?)
@@ -25,6 +25,6 @@ pub fn look(dir: str, thread: viz.types.ThreadId, turns: [viz.types.TurnId], vie
 
 /// How the files were when the first of `turns` that has a snapshot began.
 priv fn first_start(watch: Watch, turns: [viz.types.TurnId]) -> Option<Tree> needs { Git } fails { Error } {
-    for turn in turns { if Git.kept(watch, .Turn(turn), .Start)? is .Some(start) { return .Some(start) } }
+    for turn in turns { if Git.kept(watch, turn, .Start)? is .Some(start) { return .Some(start) } }
     .None
 }

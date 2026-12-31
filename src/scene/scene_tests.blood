@@ -1,6 +1,6 @@
 namespace viz.scene
 
-priv const CANONICAL: [str; 8] = ["conversation", "empty", "git-review", "limits-and-bots", "pickers", "questions", "session", "working"]
+priv const CANONICAL: [str; 9] = ["conversation", "empty", "git-review", "limits-and-bots", "pickers", "questions", "session", "steering", "working"]
 
 priv fn refusal(text: str) -> str needs { std.sys.Fs } {
     try { let _ = parse("test", ".", text)?; "" } catch { Error { message } => message }

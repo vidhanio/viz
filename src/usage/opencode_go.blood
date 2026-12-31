@@ -1,0 +1,21 @@
+namespace viz.usage
+
+priv fn opencode_go() -> Preset {
+    Preset {
+        id: "opencode-go", name: "OpenCode Go", icon: "opencode", glyph: "◩",
+        request: .Token { url: "https://opencode.ai/zen/go/v1/usage" }, parse: go_windows,
+    }
+}
+
+priv fn go_windows(answer: std.json.Value) -> Vec<Window> {
+    let usage = answer.get_view("usage") ?? return []
+    let out: Vec<Window> = []
+    let spans: Vec<(str, str, Option<u64>)> = [("rolling", "5h", .Some(SESSION)), ("weekly", "7d", .Some(WEEK)), ("monthly", "mo", .None)]
+    for (id, label, seconds) in spans {
+        let v = usage.get_view(id) ?? continue
+        let used = number(v, "percent") ?? continue
+        let used_percent = percent_of(used) ?? continue
+        out.push(Window { id: id.clone(), label: label.clone(), used_percent, seconds, resets_at: moment_of(first(v, ["resetsAt"])) })
+    }
+    out
+}

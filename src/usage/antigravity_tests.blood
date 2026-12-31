@@ -1,0 +1,8 @@
+namespace viz.usage
+
+test "Antigravity keeps each active bucket and ignores the epoch reset" {
+    let windows = agy_windows(std.json.Value.parse(r#"{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"1970-01-01T00:00:00Z"},{"window":"5h","remaining_fraction":1,"disabled":true}]},{"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":0}]}]}}}"#)?)
+    assert windows.len() == 2 && windows[0].label == "Gemini 7d" && windows[0].id == "gemini-weekly"
+    assert windows[0].used_percent == 25 && windows[0].resets_at is .None
+    assert windows[1].label == "Claude/GPT 5h" && windows[1].used_percent == 100
+}

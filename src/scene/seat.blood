@@ -3,6 +3,10 @@
 /// drives every surface through the exact same step runner, invariants, and fuzzer.
 namespace viz.scene
 
+/// A place in a client, as its `Spot`s have it.
+@derive(Copy)
+pub struct Point { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum Surface { Desktop, Tui }
@@ -13,9 +17,10 @@ pub enum Mod { Cmd, Shift, Opt, Ctrl }
 
 @derive(Eq)
 pub enum Input {
-    Click { x: f32, y: f32 }
     Move { x: f32, y: f32 }
-    Drag { from_x: f32, from_y: f32, to_x: f32, to_y: f32 }
+    /// The button goes down, or up, where the pointer was moved to.
+    Press
+    Release
     Wheel { x: f32, y: f32, dy: f32 }
     Key { key: str, mods: Vec<Mod> = [] }
     Text { text: str }
@@ -43,6 +48,7 @@ pub service Seat {
     fn feed(input: Input) fails { Error }
     fn hear(news: [viz.client.News])
     fn drain_errands() -> bool
+    /// Draws what there is `dt_ns` after the frame before, and says whether another is due.
     fn frame(now_ms: i64, dt_ns: u64) -> bool
     fn find(name: str, scope: Option<str>, nth: Option<u64>) -> Vec<Spot>
     fn offers() -> Vec<Spot>
@@ -53,5 +59,6 @@ pub service Seat {
     fn resize(w: u32, h: u32)
     fn set_theme(dark: bool, mono: bool)
     fn text() -> str
+    /// Writes a PNG of the latest frame.
     fn capture(path: str) fails { Error }
 }

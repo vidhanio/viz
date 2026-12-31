@@ -39,7 +39,7 @@ pub struct Turn {
     pub id: viz.types.TurnId
     pub prompt: str
     /// What is attached to it.
-    pub anchors: Vec<Anchor> = []
+    pub anchors: Vec<viz.prompt.Anchor> = []
     /// Where the prompt came from, unless it was typed in viz.
     pub source: Option<viz.connector.Source>
     pub started_at: viz.types.Moment
@@ -47,12 +47,8 @@ pub struct Turn {
     pub ending: Option<Ending>
 }
 
-/// What a turn ran on, and what that was set to.
-@derive(Eq, Show, std.Json)
-pub struct Ran { pub harness: viz.types.HarnessName, pub settings: Vec<viz.settings.Shown> }
-
 /// What was asked.
-pub fn Turn.asked(t: Turn) -> Written { Written { text: t.prompt.clone(), anchors: t.anchors.clone() } }
+pub fn Turn.asked(t: Turn) -> viz.prompt.Written { viz.prompt.Written { text: t.prompt.clone(), anchors: t.anchors.clone() } }
 
 pub fn Turn.status(t: Turn) -> Status { if t.ending is .Some(ending) { ending.how.status() } else { .Running } }
 

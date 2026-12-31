@@ -8,6 +8,8 @@ pub enum Command {
     Cancel
     Choose { id: jsonrpc.Id, choice: Option<acp.ChoiceId> }
     Submit { id: jsonrpc.Id, answer: acp.ElicitationAnswer }
+    /// Says this to the running turn.
+    Steer { id: viz.types.QueuedId, said: viz.prompt.Written }
     SetTitle { title: str }
     /// Of what goes on beside the conversation, stop just this.
     StopWork { kind: viz.tool.WorkKind, id: str }
@@ -30,7 +32,7 @@ pub struct Spec {
     pub place: Place
     /// What to set the harness to first.
     pub picks: Vec<viz.settings.Pick> = []
-    pub prompt: viz.protocol.Written
+    pub prompt: viz.prompt.Written
     /// What was said while the harness wasn't there, to be told above the prompt.
     pub missed: str = ""
     /// The same for a harness that no longer has the session: everything that was said.
@@ -48,6 +50,8 @@ pub enum Step {
     Settled(Vec<viz.settings.Setting>)
     /// The owner can call the harness to do these now, and nothing else.
     Commands(Vec<acp.AvailableCommand>)
+    /// Whether the turn took what it was told on its way.
+    Steered { id: viz.types.QueuedId, taken: bool }
     /// This tool is done and may have written files.
     Wrote(acp.ToolCallId)
     /// What goes on beside the conversation now. `None` if the harness doesn't say.

@@ -39,7 +39,7 @@ priv fn channel_of(body: str) -> Channel fails { Error } {
 }
 
 pub layer Client.Live(token: std.Redacted<str>, base: str): Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.Log }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.Log }
 {
     fn create_message(channel: ChannelId, content: Content, reply_to: Option<MessageId>, files: Vec<Upload>) -> MessageId fails { Error } {
         answer<Created>(perform(base, token, create_message(channel, content, reply_to, files))?)?.id

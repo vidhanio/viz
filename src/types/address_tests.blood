@@ -1,0 +1,16 @@
+namespace viz.types
+
+test "a thread is called by its number, with its machine if that is another one" {
+    let laptop = MachineName.new("laptop")
+    let far = ThreadId { machine: .Some(laptop), number: 12 }
+    assert "$far" == "laptop:12" && "${ThreadId.new(7)}" == "7"
+    assert ThreadId.parse("laptop:12")? == far && ThreadId.parse("7")? == ThreadId.new(7)
+    for bad in ["", "x", "laptop:", ":3", "a b:3", "-4"] { assert (try ThreadId.parse(bad)) is .Err(_) }
+    assert std.json.decode<ThreadId>(std.json.encode(far))? == far
+
+    // Over there it is `12`, and what it calls ours has our name on it.
+    let desk = MachineName.new("desk")
+    assert far.there() == ThreadId.new(12) && ThreadId.new(12).heard_from(laptop, desk) == far
+    assert ThreadId { machine: .Some(desk), number: 7 }.heard_from(laptop, desk) == ThreadId.new(7)
+    assert MachineName.from_host("desk.local\n") == desk && "${MachineName.from_host("...")}" == "here"
+}

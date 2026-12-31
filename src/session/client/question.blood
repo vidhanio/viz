@@ -23,6 +23,10 @@ pub struct Asking {
     pub form: viz.session.Form
     pub answers: Answers
     pub editor: viz.session.edit.Editor
+    /// It doesn't have the keys: its owner was writing when it came up, or went back to that.
+    pub aside: bool = false
+    /// Its answer is on its way. Another Enter doesn't answer what comes next.
+    sent: bool = false
 }
 
 /// Builds an `Asking` for `q` on `thread`, or `None` if the question has no structured form
@@ -49,13 +53,14 @@ priv fn Asking.open(thread: viz.types.ThreadId, q: viz.protocol.Question) -> Opt
     }
 }
 
-/// Synchronizes `current` with the active thread's pending questions in `model`.
-pub fn sync_asking(current: Option<Asking>, model: viz.session.Model) -> Option<Asking> {
+/// Synchronizes `current` with the active thread's pending questions in `model`. A new one stays aside while its owner is `writing`, so
+/// that no key meant for the prompt answers it.
+pub fn sync_asking(current: Option<Asking>, model: viz.session.Model, writing: bool) -> Option<Asking> {
     let .Some(thread) = model.active else { return .None }
     if model.questions.is_empty() { return .None }
     let q = model.questions[0]
     if current is .Some(open) && open.thread == thread && open.question == q.id { return .Some(open.clone()) }
-    Asking.open(thread, q)
+    Asking.open(thread, q).map({ move open => Asking { aside: writing, ..open } })
 }
 
 priv fn editor_for(form: viz.session.Form) -> viz.session.edit.Editor {
@@ -91,8 +96,37 @@ pub fn Asking.link(a: Asking) -> Option<str> {
     if a.answers == .Url && !a.form.fields.is_empty() { .Some(a.form.fields[0].hint.clone()) } else { .None }
 }
 
+/// What a person does to the open question, by key or by click.
+@derive(Copy, Eq, Show)
+pub enum AnswerStep { Submit, Decline, Prev, Next, Up, Down, Toggle, Pick(u64) }
+
+/// Does `step`. Returns what to tell the daemon once the question is over.
+pub fn Asking.take(mut a: Asking, step: AnswerStep) -> Option<viz.protocol.Request> fails { viz.session.Missing } {
+    if a.sent { return .None }
+    let told = a.step(step)?
+    a.sent = told is .Some
+    told
+}
+
+/// The daemon has heard the answer, or couldn't. If the question is still open it can be answered again.
+pub fn heard_answer(move open: Option<Asking>) -> Option<Asking> { open.map({ move one => Asking { sent: false, ..one } }) }
+
+priv fn Asking.step(mut a: Asking, step: AnswerStep) -> Option<viz.protocol.Request> fails { viz.session.Missing } {
+    let count = a.form.fields.len()
+    match step {
+        .Submit => return a.accept()?
+        .Decline => return .Some(a.decline())
+        .Pick(at) => return a.pick(at)?
+        .Prev | .Next if count > 0 => a.go((a.form.at + if step == .Prev { count - 1 } else { 1 }) % count)
+        .Up | .Down => a.form.move_cursor(step == .Up)
+        .Toggle if a.form.at < count && a.form.fields[a.form.at].kind is .Many => a.form.toggle()
+        .Prev | .Next | .Toggle => {}
+    }
+    .None
+}
+
 /// Validates and advances the active field. Returns `Some(request)` when the entire question is answered.
-pub fn Asking.accept(mut a: Asking) -> Option<viz.protocol.Request> fails { viz.session.Missing } {
+priv fn Asking.accept(mut a: Asking) -> Option<viz.protocol.Request> fails { viz.session.Missing } {
     let done = a.form.next() catch { missing => { a.editor = editor_for(a.form); fail missing } }
     a.editor = editor_for(a.form)
     let .Some(json) = done else { return .None }
@@ -105,12 +139,12 @@ pub fn Asking.accept(mut a: Asking) -> Option<viz.protocol.Request> fails { viz.
 }
 
 /// Declines the active question immediately.
-pub fn Asking.decline(a: Asking) -> viz.protocol.Request {
+priv fn Asking.decline(a: Asking) -> viz.protocol.Request {
     .To { thread: a.thread, ask: .Answer { question: a.question, answer: .None } }
 }
 
 /// Selects pick `at` in the active field. Single-choice picks submit immediately; multi-choice toggles.
-pub fn Asking.pick(mut a: Asking, at: u64) -> Option<viz.protocol.Request> fails { viz.session.Missing } {
+priv fn Asking.pick(mut a: Asking, at: u64) -> Option<viz.protocol.Request> fails { viz.session.Missing } {
     if a.form.at >= a.form.fields.len() || at >= a.form.fields[a.form.at].picks.len() { return .None }
     a.form.cursor = at
     if a.form.fields[a.form.at].kind is .One { return a.accept()? }

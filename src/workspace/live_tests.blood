@@ -2,13 +2,13 @@ namespace viz.workspace
 
 test "a question stays in the turn with its answer in words, or as declined" {
     let env = std.sys.EnvMap.from([])?
-    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), sql.sqlite.Memory, std.sys.Clock.Fixed, viz.git.Git.Memory } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Random.Live, sql.sqlite.Memory, std.sys.Clock.Fixed, viz.git.Git.Memory } {
         viz.store.migrate()?
         std.sys.write_text("/cfg.toml", "detect_harnesses = false\n[harnesses.alpha]\ncommand = [\"alpha\"]\n")?
-        let w = Workspace.new(viz.config.load("/cfg.toml", "/")?, time.TimeZone.utc(), [])
+        let w = Workspace.new(viz.config.load("/cfg.toml", "/")?, viz.types.MachineName.new("here"), time.TimeZone.utc(), "/state")
         let at = viz.types.Moment { ms: 1 }
-        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", repo: "/repo", cwd: "/repo", harness: viz.types.HarnessName.new("alpha") }, at)?
-        assert w.start(thread, viz.store.Prompt.new(viz.protocol.Written.plain("hello"), .None), at)? == .Done
+        let thread = viz.store.create_thread(viz.store.NewThread { title: "t", cwd: "/repo", harness: viz.types.HarnessName.new("alpha") }, at)?
+        assert w.start(thread, viz.store.Prompt.new(viz.prompt.Written.plain("hello"), .None), at)? == .Done
         let turn = w.take_starts()[0].turn
         let i = w.find(thread) ?? fail std.NotFound {}
         let choices: Vec<acp.Choice> = [acp.Choice { id: acp.ChoiceId.new("t"), name: "Teal" }, acp.Choice { id: acp.ChoiceId.new("r"), name: "Red" }]

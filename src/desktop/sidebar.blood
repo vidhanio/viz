@@ -1,4 +1,4 @@
-/// Left sidebar: thread filter, the sections every client shares, and subscription usage.
+/// Bots and projects with their threads.
 namespace viz.desktop
 
 /// `open` of the way there. What is in it keeps its full width, and the pane slides over that.
@@ -7,10 +7,10 @@ fn draw_sidebar(mut v: ui.View<Msg>, s: App, open: f32) {
     let inside = ui.Sizing.Fixed { pt: s.sidebar_width() }
     let bg = v.style(ui.Style { bg: .Some(t.sidebar), clip_children: true })
     v.col("sidebar", ui.Box { w: .Fixed { pt: s.sidebar_width() * open }, h: .Fill, style: bg }) { mut v =>
-        // Top brand + quiet borderless New thread action.
-        v.row("sb_head", ui.Box { w: inside, h: .Fixed { pt: 48.0 }, align: .Center, justify: .SpaceBetween, style: bar_style(mut v), pad: ui.Insets { left: 18.0, right: SB_INSET } }) { mut v =>
-            v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
-                brand_mark(mut v, "mark", s, .Viz, 26.0)
+        // Top icon + quiet borderless New thread action.
+        v.row("sb_head", ui.Box { w: inside, h: .Fixed { pt: BAR }, align: .Center, justify: .SpaceBetween, style: bar_style(mut v), pad: ui.Insets { left: WIDE, right: SB_INSET } }) { mut v =>
+            v.row("icon", ui.Box { w: .Hug, h: .Hug, gap: SNUG, align: .Center }) { mut v =>
+                icon_mark(mut v, "mark", s, .Viz, 26.0)
                 let title = v.style(ui.Style { font: font_title(), color: .Some(t.text_strong) })
                 v.text("name", "viz", title)
                 if s.offline { badge(mut v, "off", "offline", t.danger, t.surface_raised) }
@@ -18,102 +18,103 @@ fn draw_sidebar(mut v: ui.View<Msg>, s: App, open: f32) {
             lucide_ghost_btn(mut v, "new_btn", .Plus, "New", false, t, .NewThread)
         }
         // Quiet borderless thread filter input.
-        v.col("sb_search", ui.Box { w: inside, h: .Hug, pad: ui.Insets { left: SB_INSET, top: 0.0, right: SB_INSET, bottom: 6.0 } }) { mut v =>
+        v.col("sb_search", ui.Box { w: inside, h: .Hug, pad: ui.Insets { left: SB_INSET, top: 0.0, right: SB_INSET, bottom: SNUG } }) { mut v =>
             let f_st = v.style(ui.Style {
                 font: font_ui()
                 bg: .Some(ui.Color.clear())
                 hover_bg: .Some(ui.Color.clear())
                 pressed_bg: .Some(ui.Color.clear())
                 color: .Some(if s.sidebar_filter.is_empty() { t.text_muted } else { t.text_strong })
-                pad: ui.Insets.xy(0.0, 4.0)
+                pad: ui.Insets.xy(0.0, TIGHT)
                 text_trim: ui.TextTrim.Cap
             })
-            v.row("search_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.row("search_wrap", ui.Box { w: .Fill, h: .Fixed { pt: CONTROL }, gap: SNUG, align: .Center, pad: ui.Insets.xy(GAP, 0.0) }) { mut v =>
                 lucide_icon(mut v, "ic", .Search, .Faint, t)
-                v.field("filter", "Filter threads…", s.sidebar_filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: f_st }, |move q| Msg.SidebarFilter(move q))
+                v.field("filter", "Filter threads…", s.sidebar_filter, ui.FieldSpec { w: .Fill, h: .Fixed { pt: CONTROL }, style: f_st }, |move q| Msg.SidebarFilter(move q))
             }
         }
-        let list = viz.session.client.sidebar(s.model, s.repo ?? s.dir, s.sidebar_filter)
-        v.scroll("sb_list", ui.Box { w: inside, h: .Fill, gap: 3.0, pad: ui.Insets { left: SB_INSET, right: SB_INSET, bottom: SB_INSET } }) { mut v =>
-            if list.groups.is_empty() {
-                let empty_st = v.style(ui.Style { font: font_meta(), color: .Some(meta_ink(t)) })
-                v.col("empty", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(8.0, 20.0) }) { mut v =>
+        let list = viz.session.client.sidebar(s.model, viz.session.client.SidebarView { query: s.sidebar_filter.clone(), folds: s.folds.clone(), now: s.now })
+        v.scroll("sb_list", ui.Box { w: inside, h: .Fill, gap: HAIR, pad: ui.Insets { left: SB_INSET, right: SB_INSET, bottom: SB_INSET } }) { mut v =>
+            if list.is_empty() {
+                let empty_st = v.style(ui.Style { font: font_meta(), color: .Some(t.text_muted) })
+                v.col("empty", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(GAP, VAST) }) { mut v =>
                     v.text("lbl", if s.sidebar_filter.is_empty() { "No threads yet" } else { "No matching threads" }, empty_st)
                 }
             }
-            for i in 0..list.groups.len() {
-                let group = list.groups[i]
-                if !group.rows.any({ row => s.model.threads[row.index].bot is .None }) { continue }
-                let ink = if group.section is .NeedsYou { t.accent } else { meta_ink(t) }
-                let head = v.style(ui.Style { font: font_meta_medium(), color: .Some(ink) })
-                let pad = ui.Insets { left: SB_INSET, top: if i == 0 { 4.0 } else { 14.0 }, bottom: 4.0 }
-                v.row("head-${group.section.label()}", ui.Box { w: .Fill, h: .Hug, pad }) { mut v => v.text("lbl", group.section.label(), head) }
-                for row in group.rows { if s.model.threads[row.index].bot is .None { draw_thread_row(mut v, s, row) } }
-            }
-            if list.hidden > 0 {
-                v.col("more_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 10.0 } }) { mut v =>
-                    lucide_ghost_btn(mut v, "more", .Search, "${list.hidden} more", false, t, .OpenMenu(.Threads))
+            for row in list {
+                let .Some(id) = row.thread else {
+                    match row.kind {
+                        .Loose => draw_group_heading(mut v, "loose", "Other threads", t)
+                        .Offline { machine } => draw_group_heading(mut v, "offline-$machine", "$machine is offline", t)
+                        _ => {}
+                    }
+                    continue
                 }
-            }
-            draw_bots(mut v, s)
-            // Subscription usage shares the thread scroller so short viewports can still reach every provider.
-            if !s.model.quotas.is_empty() {
-                draw_limits(mut v, s)
+                match row.kind {
+                    .More { count } => draw_older(mut v, row, id, "$count older", t)
+                    .Less => draw_older(mut v, row, id, "Show less", t)
+                    .Project { folded, .. } => draw_thread_row(mut v, s, row, id, folded)
+                    _ => draw_thread_row(mut v, s, row, id, false)
+                }
             }
         }
     }
 }
 
-priv const SB_INSET: f32 = 8.0
-priv const ROW_RADIUS: f32 = 6.0
-priv const ROW_H: f32 = 28.0
-priv const ROW_INDENT: f32 = 16.0
-priv const ROW_MAX_DEPTH: u64 = 4
-priv const ROW_GAP: f32 = 8.0
-priv const SIGN_W: f32 = 12.0
+priv fn draw_older(mut v: ui.View<Msg>, row: viz.session.client.Row, id: viz.types.ThreadId, label: str, t: Theme) {
+    v.row("older-$id", ui.Box { pad: ui.Insets { left: ROW_INDENT } }) { mut v =>
+        btn_ghost(mut v, "more", label, false, t, .FoldProject(row))
+    }
+}
 
-priv fn draw_thread_row(mut v: ui.View<Msg>, s: App, row: viz.session.client.Row) {
+priv fn draw_thread_row(mut v: ui.View<Msg>, s: App, row: viz.session.client.Row, id: viz.types.ThreadId, folded: bool) {
     let t = s.theme
-    let thread = s.model.threads[row.index]
-    let selected = s.model.active == .Some(thread.id)
+    let label = match row.kind {
+        .Project { index, .. } => s.model.projects[index].name.clone()
+        _ => if row.index is .Some(i) { s.model.threads[i].title.clone() } else { return }
+    }
+    let title = if id.machine is .Some(machine) && !(row.kind is .Thread) { "$machine · $label" } else { label.clone() }
+    let selected = s.model.active == .Some(id)
     let indent = std.num.min(row.depth, ROW_MAX_DEPTH).to_f32() * ROW_INDENT
-    let key = "thr-${thread.id}"
+    let key = "thr-$id"
     let style = sidebar_row_style(mut v, key, selected, t)
-    let ink = if selected { t.text_strong } else if row.sign is .Offline { t.text_faint } else if row.sign is .Waiting { t.text } else { t.text_muted }
+    let ink = t.sidebar_ink(row, selected)
     let title_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(ink) })
     let inner = s.sidebar_width() - 4.0 * SB_INSET - indent
-    let hover = v.hover_within(v.scope_id().child(key))
-    let sign = row.sign is .Running | .Waiting | .Failed
-    let tail = if hover { 28.0f32 } else { SIZE_SIDEBAR }
-    let room = inner - tail - ROW_GAP - (if sign { SIGN_W + ROW_GAP } else { 0.0 })
-    let title = fit_label(mut v, thread.title, font_ui_medium(), room - 1.0)
-    v.stack(key, ui.Box { h: .Fixed { pt: ROW_H }, style }) { mut v =>
+    let sign = !(row.sign is .Idle)
+    let room = inner - SIZE_SIDEBAR - ROW_GAP - (if sign { SIGN_W + ROW_GAP } else { 0.0 }) - (if row.kind is .Project { .. } { CONTROL + ROW_GAP } else { 0.0 })
+    v.stack(key, ui.Box { h: .Fixed { pt: CONTROL }, style }) { mut v =>
         if selected { selection_pill(mut v, t) }
         v.row("top", ui.Box { h: .Fill, gap: ROW_GAP, align: .Center, pad: ui.Insets { left: SB_INSET + indent, right: SB_INSET } }) { mut v =>
+            if row.kind is .Project { .. } {
+                lucide_btn(mut v, "fold", if folded { .ChevronRight } else { .ChevronDown }, false, t, .FoldProject(row))
+                v.describe_click_label(if folded { "Expand $title" } else { "Fold $title" })
+            }
             if sign { thread_mark(mut v, row.sign, t) }
-            v.text_box("title", title, .Fill, .Hug, title_st)
-            if hover {
-                lucide_btn(mut v, "open", .Info, false, t, .ThreadInfo(thread.id))
-                v.describe_click_label("Inspect ${thread.title}")
-            } else {
-                harness_mark(mut v, "hmark", s, thread.harness.clone(), SIZE_SIDEBAR)
+            v.text_box("title", fit_label(mut v, title, font_ui_medium(), room), .Fill, .Hug, title_st)
+            if row.index is .Some(i) {
+                let thread = s.model.threads[i]
+                if thread.paused { lucide_icon(mut v, "paused", .Pause, .Faint, t) }
+                else if row.kind is .Bot { lucide_icon(mut v, "bot", .Bot, .Faint, t) }
+                else { harness_mark(mut v, "hmark", s, thread.harness.clone(), SIZE_SIDEBAR) }
             }
         }
     }
-    v.on_click(.SelectThread(thread.id))
-    v.describe_click_label(thread.title)
+    v.on_click(.SelectThread(id))
+    v.describe_click_label(title)
+    pointer_input(mut v, s, .None, .Some(.Thread(id)))
 }
 
 /// A row of the sidebar, which glides to its place when the list changes order. The one that is open has the pill for a fill.
 fn sidebar_row_style(mut v: ui.View<Msg>, key: str, selected: bool, t: Theme) -> ui.StyleId {
     let clear = ui.Color.clear()
     let wash = pressable(mut v, key, clear, if selected { clear } else { t.hover })
-    v.style(ui.Style { pressed_bg: .Some(if selected { clear } else { t.hover }), corners: .Rounded, radius: ROW_RADIUS, ..wash })
+    v.style(ui.Style { pressed_bg: .Some(if selected { clear } else { t.hover }), corners: .Rounded, radius: RADIUS_CONTROL, ..wash })
 }
 
 /// Marks the open thread or bot, and glides from the row that had it to the one that has it now.
 fn selection_pill(mut v: ui.View<Msg>, t: Theme) {
-    let style = v.style(ui.Style { bg: .Some(t.selected), corners: .Rounded, radius: ROW_RADIUS, transition: .Curve(SPRING_POPOVER) })
+    let style = v.style(ui.Style { bg: .Some(t.selected), corners: .Rounded, radius: RADIUS_CONTROL, transition: .Curve(SPRING_POPOVER) })
     v.rect("pill", ui.Box { w: .Fill, h: .Fill, style })
     v.shared("sidebar-active")
     v.decorative()
@@ -129,54 +130,5 @@ fn thread_mark(mut v: ui.View<Msg>, sign: viz.session.ThreadSign, t: Theme) {
             .Offline => status_dot(mut v, "dot", t.text_faint.with_alpha(0.4), 5.0)
             .Idle => {}
         }
-    }
-}
-
-/// Metadata stays faint in dark schemes and lifts to muted in light schemes for contrast.
-priv fn meta_ink(t: Theme) -> ui.Color { if t.dark { t.text_faint } else { t.text_muted } }
-
-priv fn draw_limits(mut v: ui.View<Msg>, s: App) {
-    let t = s.theme
-    let width = s.sidebar_width() - 32.0
-    let tight = width < 186.0
-    let meta = v.style(ui.Style { font: font_meta(), color: .Some(meta_ink(t)) })
-    let reset_st = v.style(ui.Style { font: font_meta(), color: .Some(meta_ink(t)), text_align: .Some(.Right) })
-    let label = v.style(ui.Style { font: font_meta_medium(), color: .Some(t.text) })
-    v.col("limits", ui.Box { gap: 12.0, pad: ui.Insets { left: 8.0, top: 18.0, right: 8.0, bottom: 8.0 } }) { mut v =>
-        hairline_h(mut v, "sep", t)
-        section_label(mut v, "hdr", "Limits", t)
-        for q in s.model.quotas {
-            let meters = q.meters()
-            if meters.is_empty() { continue }
-            let brand: Brand = match q.provider { .Claude => .Claude, .Codex => .Codex, .Opencode => .OpenCode, .Agy => .Agy }
-            let name = q.label()
-            v.col("q-$name", ui.Box { gap: 4.0 }) { mut v =>
-                v.row("name", ui.Box { gap: 7.0, align: .Center }) { mut v =>
-                    brand_mark(mut v, "brand", s, brand, 14.0)
-                    v.text_box("p", name, .Fill, .Hug, label)
-                }
-                for (window, w) in meters {
-                    let c = limit_color(w.used_percent, t)
-                    let pct = v.style(ui.Style { font: font_meta_medium(), color: .Some(c), text_align: .Some(.Right) })
-                    let reset = w.reset_text(s.now)
-                    let stack = tight || v.measure_text(reset, font_meta()) > 54.0
-                    v.row("m-$window", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        v.text_box("w", window, .Fixed { pt: 20.0 }, .Hug, meta)
-                        meter(mut v, "bar", w.used_percent.to_f32(), c, t)
-                        v.text_box("pct", "${w.used_percent}%", .Fixed { pt: 40.0 }, .Hug, pct)
-                        if !stack && !reset.is_empty() { v.text_box("reset", reset, .Fixed { pt: 54.0 }, .Hug, reset_st) }
-                    }
-                    if stack && !reset.is_empty() { v.text_box("reset-$window", "Resets in $reset", .Fill, .Hug, reset_st) }
-                }
-            }
-        }
-    }
-}
-
-priv fn limit_color(used: viz.usage.Percent, t: Theme) -> ui.Color {
-    match viz.session.client.limit_tone(used) {
-        .Danger => t.danger
-        .Warn => t.warn
-        .Normal => t.accent
     }
 }

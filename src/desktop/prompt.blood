@@ -1,14 +1,6 @@
 /// The text of the prompt: its runs, the lines they flow into, and where in it the pointer is.
 namespace viz.desktop
 
-/// The most lines of a prompt in sight.
-const EDITOR_LINES: u64 = 9
-priv const EDITOR_LEFT: f32 = 8.0
-priv const EDITOR_TOP: f32 = 6.0
-/// How often the caret goes out or comes back, and after how many of those it stays, since nobody seems to be writing.
-const CARET_BEAT_MS: i64 = 530
-const CARET_BEATS: u64 = 24
-
 /// What a run of the prompt is.
 @derive(Copy, Eq, Show)
 enum Part { Written, Mention, Command, Picked, Composing, Caret }
@@ -53,7 +45,7 @@ fn App.drag_prompt(mut s: App, at: u64) {
 }
 
 /// The command a prompt starts with, and the files it names, whether attached or only typed.
-fn tokens(text: str, pills: [viz.protocol.Anchor]) -> Vec<(u64, u64, Part)> {
+fn tokens(text: str, pills: [viz.prompt.Anchor]) -> Vec<(u64, u64, Part)> {
     let out: Vec<(u64, u64, Part)> = [(p.start, p.end, Part.Mention) for p in pills]
     let at = 0u64
     while at < text.len() {
@@ -189,12 +181,12 @@ priv fn draw_editor_line(mut v: ui.View<Msg>, ix: u64, line: [Piece], bits: [Bit
                 .Caret => { draw_caret(mut v, "caret", s); continue }
                 .Written => (t.text_strong, ui.Color.clear())
                 .Mention => (t.accent, t.accent_soft)
-                .Command => (t.thought, ui.Color.mix_srgb(t.surface_raised, t.thought, 0.16))
-                .Picked => (t.text_strong, ui.Color.mix_srgb(t.surface_raised, t.accent, 0.36))
+                .Command => (t.thought, t.command_bg())
+                .Picked => (t.text_strong, t.picked_bg())
                 .Composing => (t.accent, ui.Color.clear())
             }
             // A text paints no ground of its own.
-            let under = v.style(ui.Style { bg: .Some(ground), corners: .Rounded, radius: 3.0 })
+            let under = v.style(ui.Style { bg: .Some(ground), corners: .Rounded, radius: RADIUS_CHIP })
             v.row_ix(i, ui.Box { w: .Hug, h: .Hug, style: under }) { mut v =>
                 v.text("t", line[i].text, v.style(ui.Style { font: font_body(), color: .Some(ink) }))
             }
@@ -205,7 +197,7 @@ priv fn draw_editor_line(mut v: ui.View<Msg>, ix: u64, line: [Piece], bits: [Bit
 priv fn draw_caret(mut v: ui.View<Msg>, key: str, s: App) {
     let lit = v.spring("caret_lit", if s.caret_lit { 1.0 } else { 0.0 }, motion.Token { enter: SPRING_FAST, exit: SPRING_FAST })
     let ink = v.style(ui.Style { bg: .Some(s.theme.text.with_alpha(lit)), corners: .Sharp })
-    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: ink })
+    v.rect(key, ui.Box { w: .Fixed { pt: RULE }, h: .Fixed { pt: LABEL_HEIGHT }, style: ink })
 }
 
 /// The prompt, scrolled so that the caret shows.
@@ -216,7 +208,7 @@ fn draw_editor_surface(mut v: ui.View<Msg>, s: App, menu_below: bool, width: f32
     let most = if menu_below && v.height() < 820.0 { 3u64 } else { EDITOR_LINES }
     let top = p.top(s, most, advances)
     let end = std.num.min(p.lines.len(), top + most)
-    v.row("editor_box", ui.Box { min_h: 45.0, pad: ui.Insets { left: EDITOR_LEFT, top: EDITOR_TOP, right: 2.0 } }) { mut v =>
+    v.row("editor_box", ui.Box { min_h: 45.0, pad: ui.Insets { left: EDITOR_LEFT, top: EDITOR_TOP, right: HAIR } }) { mut v =>
         v.col("text", ui.Box {}) { mut v =>
             if s.editor.is_empty() && s.ime_preedit.is_empty() {
                 let hint = if s.model.active is .None || s.model.turns.is_empty() { "Ask anything, / for commands, @ for files…" } else { "Follow up, / for commands, @ for files…" }
@@ -230,12 +222,7 @@ fn draw_editor_surface(mut v: ui.View<Msg>, s: App, menu_below: bool, width: f32
             }
         }
         if p.lines.len() > most {
-            let room = PROSE_LINE * most.to_f32()
-            let all = p.lines.len().to_f32()
-            let ink = v.style(ui.Style { bg: .Some(t.text_faint.with_alpha(0.45)), corners: .Capsule })
-            v.col("track", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: room }, align: .End, pad: ui.Insets { top: room * top.to_f32() / all } }) { mut v =>
-                v.rect("thumb", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: room * most.to_f32() / all }, style: ink })
-            }
+            scrollbar(mut v, "track", PROSE_LINE * most.to_f32(), top, most, p.lines.len(), t, { line => Msg.PromptScroll(line) })
         }
     }
     v.on_input(|move ev| -> ui.Reply<Msg> {
@@ -259,7 +246,7 @@ priv fn is_global(key: ui.KeyIn, mods: ui.Mods) -> bool {
     let accel = mods.ctrl || mods.cmd
     match key {
         .Tab => accel || mods.shift
-        .Char { ch } if accel => ch >= '1' && ch <= '9' || ch == 'k' || ch == 'p' || ch == 'n' || ch == 'b' || ch == 'g' || ch == 'r' || ch == 't' || ch == 'w' || ch == 'q' || ch == 'f'
+        .Char { ch } if accel => ch >= '1' && ch <= '9' || viz.session.client.shortcut(ch) is .Some
         _ => false
     }
 }

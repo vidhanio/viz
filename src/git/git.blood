@@ -25,14 +25,10 @@ pub struct Setup { pub command: Vec<str>, pub limit: viz.timer.Span }
 pub enum Error {
     OutsideRepository, BranchCheckedOut, WorktreeExists,
     NoCommit { id: viz.types.CommitId },
-    /// Putting files back would lose an edit.
-    Edited { path: str },
-    /// The branch or the files aren't as they were seen.
-    Moved,
-    /// There is nothing in that file to commit.
-    Unchanged { path: str },
-    /// It can't be done as things stand.
-    NotNow { why: Reason },
+    /// It is the project's own checkout, and no worktree beside it.
+    NotLinked,
+    /// Removing the worktree would lose these files.
+    WouldLose { files: Vec<str> },
     Git { stderr: str }, InvalidOutput { what: str }, Io { path: str, why: str },
 }
 
@@ -47,16 +43,21 @@ pub fn Error.message(e: Error) -> str {
         .BranchCheckedOut => "that branch is already checked out"
         .WorktreeExists => "that branch already has a worktree"
         .NoCommit { id } => "there is no commit $id here"
-        .Edited { path } => "$path was edited since, and that edit would be lost"
-        .Moved => "the branch or its files changed since you looked"
-        .Unchanged { path } => "there is nothing to commit in $path"
-        .NotNow { why } => why.message()
+        .NotLinked => "this is the project's own folder. Only a worktree can be removed"
+        .WouldLose { files } => "this would delete files that aren't committed: ${first_few(files)}"
         .Git { stderr } => stderr.clone()
         .InvalidOutput { what } => "$what printed something unexpected"
         .Io { path, why } => "$path: $why"
     }
 }
 
+/// The first few of `files`.
+priv fn first_few(files: Vec<str>) -> str {
+    let shown = std.text.join(files[..std.num.min(files.len(), LOSSES_SHOWN)].to_vec(), ", ")
+    if files.len() > LOSSES_SHOWN { "$shown and ${files.len() - LOSSES_SHOWN} more" } else { shown }
+}
+
+priv const LOSSES_SHOWN: u64 = 5
 priv const SLUG_MAX: u64 = 40
 priv const HASH_CHARS: u64 = 12
 priv const REPO_FALLBACK: str = "repo"
@@ -133,8 +134,8 @@ fn NewWorktree.choose(new: NewWorktree, title: str, local: Vec<Branch>) -> (viz.
 
 /// Makes the worktree, or leaves nothing behind. Others may be at it at the same time, so its folder and its branch are each claimed
 /// in one step that only one of them can take, and only what was claimed here is ever removed.
-fn add_worktree(state_dir: str, dir: str, new: NewWorktree, title: str, setup: Option<Setup>) -> Worktree
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
+fn add_worktree(state_dir: str, dir: str, new: NewWorktree, title: str) -> Worktree
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError }
 {
     let root = main_root(dir)? ?? fail Error.OutsideRepository
     let local = branches(dir)?
@@ -147,11 +148,11 @@ fn add_worktree(state_dir: str, dir: str, new: NewWorktree, title: str, setup: O
         let path = worktree_path(state_dir, root, branch)
         let begun = Worktree { path: path.clone(), root: root.clone() }
         if claim_folder(path)? {
-            if exists { finish(begun, branch, base, edits, setup)?; return begun }
+            if exists { finish(begun, branch, base, edits)?; return begun }
             let made: Option<std.sys.Output> = try run_git(root, ["branch", "--", "$branch", "$from"])
             if made is .Some(_) {
                 let whole = Worktree { new_branch: .Some(branch.clone()), ..begun }
-                finish(whole, branch, base, edits, setup)?
+                finish(whole, branch, base, edits)?
                 return whole
             }
             std.sys.Fs.remove_tree(path)?
@@ -171,14 +172,13 @@ fn claim_folder(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError 
 }
 
 /// Fills a worktree whose folder and branch are there, or drops it.
-priv fn finish(w: Worktree, branch: viz.types.BranchName, base: Option<viz.types.BranchName>, edits: Option<CopyPlan>, setup: Option<Setup>)
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error }
+priv fn finish(w: Worktree, branch: viz.types.BranchName, base: Option<viz.types.BranchName>, edits: Option<CopyPlan>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error }
 {
     try {
         let _ = run_git(w.root, ["worktree", "add", "--quiet", "--", w.path.clone(), "$branch"])?
         if base is .Some(name) { let _ = run_git(w.path, ["config", "--local", "branch.$branch.gh-merge-base", "$name"])? }
         if edits is .Some(copy) { copy.apply(w.path)? }
-        if setup is .Some(wanted) { set_up(w.path, wanted)? }
     } catch {
         std.sys.IoError { kind, path } => abandon(w, unreadable(kind, path))?
         e => abandon(w, e)?
@@ -192,6 +192,17 @@ fn abandon(w: Worktree, why: Error) needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     fail Error.Git { stderr: "${why.message()}. The worktree at ${w.path} is only half made, and couldn't be taken away" }
 }
 
+/// The worktrees of a repository that was moved are told where it is now.
+fn repair(root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let listed = run_git(root, ["worktree", "list", "--porcelain"])?.stdout.clone()
+    // Those elsewhere are asked by where they are, as they point at where the repository was.
+    let args: Vec<str> = ["worktree", "repair", "--"]
+    for line in listed.lines() {
+        if line.starts_with("worktree ") && std.sys.Fs.exists(line[9..])? { args.push(line[9..].clone()) }
+    }
+    let _ = run_git(root, args)?
+}
+
 /// Takes away a worktree that nobody worked in, with the branch that was made for it.
 fn drop_worktree(w: Worktree) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     // Git doesn't know of one that it never got to.
@@ -203,7 +214,7 @@ fn drop_worktree(w: Worktree) needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 fn set_up(path: str, setup: Setup) needs { std.sys.Clock, std.sys.Process } fails { Error } {
     let cmd = std.sys.argv_command(setup.command)
     cmd.cwd = path.clone()
-    let ran = watched(cmd, setup.limit.ns() / 1_000_000, { _pid => .None }) catch {
+    let ran = watched(cmd, setup.limit.ns() / 1_000_000) catch {
         std.sys.IoError { kind, .. } => fail Error.Git { stderr: "worktree_setup: ${kind.message()}" }
     }
     let what = match ran {
@@ -213,6 +224,55 @@ fn set_up(path: str, setup: Setup) needs { std.sys.Clock, std.sys.Process } fail
         .Stopped { why } => "didn't finish: $why"
     }
     fail Error.Git { stderr: "worktree_setup $what" }
+}
+
+/// How often to see whether a command is done.
+priv const READ_SLICE_NS: u64 = 50_000_000
+/// How much of what it prints is kept. The end tells what went wrong.
+priv const PRINTED_MAX: u64 = 64 * 1024
+/// How long it gets to stop.
+priv const STOP_MS: u64 = 3000
+
+/// How a command ended.
+priv enum Ran {
+    /// By itself. `printed` is the end of what it and all it started had to say.
+    Over { exit: std.sys.Exit, printed: str }
+    /// It was made to.
+    Stopped { why: str }
+}
+
+/// Runs someone's command, which may print and take as much as it likes. It is stopped after `limit_ms` or once viz closes, with all it
+/// started.
+priv fn watched(cmd: std.sys.Command, limit_ms: u64) -> Ran needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + limit_ms * 1_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
+    child.close_stdin()
+    let pid = "${child.pid()}"
+    let printed = std.bytes.Bytes.new()
+    let why: Option<str> = .None
+    let status: Option<std.sys.Exit> = .None
+    while why is .None && status is .None {
+        // It may leave something running that still holds the pipe, so its end alone doesn't tell.
+        let got: Option<u64> = try child.read_stdout_within(mut printed, READ_SLICE_NS)
+        if printed.len() > 2 * PRINTED_MAX { printed.consume(printed.len() - PRINTED_MAX) }
+        if got is .Some(0) { status = (try child.wait_within(READ_SLICE_NS)).ok() ?? .None }
+        else if got is .None { status = (try child.try_wait()).ok() ?? .None }
+        if std.tasks.scope_cancelled() { why = .Some("viz closed before it was done") }
+        else if std.sys.Clock.now() > until { why = .Some("it took too long, and was stopped") }
+    }
+    let .Some(exit) = status else {
+        let stopped = (try end_group(pid)) is .Ok(_) && (try child.wait_within(STOP_MS * 1_000_000)) is .Ok(.Some(_))
+        std.sys.IoChild.abort(move child)
+        let reason = why ?? "it was stopped"
+        return .Stopped { why: if stopped { reason } else { "$reason. It had to be killed" } }
+    }
+    std.sys.IoChild.abort(move child)
+    .Over { exit, printed: std.text.from_utf8_lossy(printed.view_of()) }
+}
+
+/// Asks a process and all it started to stop.
+priv fn end_group(pid: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["kill", "-TERM", "--", "-$pid"]))?
 }
 
 priv fn parse_branches(raw: str) -> Vec<Branch> fails { Error } {

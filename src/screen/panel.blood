@@ -1,5 +1,5 @@
 /// The Git panel: how the open thread's folder stands, what changed there from wherever one wants to look, and one file of it at a
-/// time. What it does about that is in `commit.blood`. It keeps rows of its own, so its lines are selected, copied and quoted without touching the conversation.
+/// time. It keeps rows of its own, so its lines are selected, copied and quoted without touching the conversation.
 namespace viz.screen
 
 /// What is beside the conversation.
@@ -20,6 +20,8 @@ struct Panel {
     diff_full: bool = false
     /// Whether typing filters the file tree.
     filtering: bool = false
+    /// A folder can have the keys while its last file stays on display.
+    directory: Option<str> = .None
     /// What it shows, as any client would.
     review: viz.session.client.Review = viz.session.client.Review {}
     /// Whether the arrows go from line to line in that file.
@@ -33,11 +35,6 @@ struct Panel {
     area: Pane = Pane {}
     pane: Pane = Pane {}
 }
-
-/// Columns it takes beside the conversation, and how many the screen needs for both.
-priv const SLIMMEST: u64 = 44
-priv const WIDEST: u64 = 90
-priv const BESIDE: u64 = 100
 
 /// What it shows may be older than this when a key is pressed.
 priv const OLD_MS: i64 = 5000
@@ -53,22 +50,20 @@ fn Screen.git_width(s: Screen, width: u64) -> Option<u64> {
 /// Whether keys go to the panel.
 fn Screen.in_panel(s: Screen) -> bool { s.shows_git() && s.panel.focused && s.popup is .None }
 
-/// Opens the panel, goes to it if it is open, or closes it if the keys are there already.
+/// Opens the panel and goes to it, or closes it.
 fn Screen.toggle_git(mut s: Screen) -> Effect {
     if s.model.active is .None { s.toast = .Some(.Bad("Open a thread first")); return .Draw }
-    if s.side is .Git && s.panel.focused { s.side = .Auto; s.panel.focused = false; return .Draw }
-    let open = s.side is .Git
+    if s.side is .Git { s.side = .Auto; s.panel.focused = false; return .Draw }
     s.side = .Git
     s.panel.focused = true
-    if !open { s.panel.review.fetched = false }
-    if open { .Draw } else { s.look_again() }
+    s.look_again()
 }
 
 /// Asks for everything the panel shows. What it is about comes back first, and then what changed.
 fn Screen.look_again(mut s: Screen) -> Effect {
     s.panel.review.stale = false
     let .Some(thread) = s.model.active else { return .Draw }
-    if s.side is .Git { .Ask(.To { thread, ask: .Checkout {} }) } else { .Draw }
+    if s.side is .Git { .Ask(.To { thread, ask: .Checkout }) } else { .Draw }
 }
 
 /// Asks for what changed.
@@ -81,7 +76,7 @@ priv fn Screen.look(mut s: Screen) -> Effect {
 fn Screen.saw_checkout(mut s: Screen, thread: viz.types.ThreadId, checkout: viz.git.Checkout) -> Effect {
     if s.model.active != .Some(thread) { return .Draw }
     let on = s.panel.review.current()
-    if s.panel.review.apply_checkout(checkout, s.now) { s.errands.push(.Ask { request: .To { thread, ask: .Checkout { fetch: true } } }) }
+    s.panel.review.apply_checkout(checkout, s.now)
     if on is .Some && s.panel.review.current() != on { s.panel.go_to(s.panel.review.cursor) }
     s.look()
 }
@@ -89,16 +84,18 @@ fn Screen.saw_checkout(mut s: Screen, thread: viz.types.ThreadId, checkout: viz.
 fn Screen.saw_change(mut s: Screen, thread: viz.types.ThreadId, view: viz.git.View, change: viz.change.Change) {
     if s.model.active != .Some(thread) || s.panel.review.view(viz.session.client.last_turn(s.model)) != .Some(view.clone()) { return }
     if !s.panel.review.apply_change(change) { s.panel.go_to(s.panel.review.cursor) }
+    if !s.panel.review.filter.is_empty() { s.panel.follow_filter() }
 }
 
 /// It couldn't look, because of `why`.
 fn Screen.saw_nothing(mut s: Screen, thread: viz.types.ThreadId, ask: viz.protocol.Ask, why: str) {
     if s.model.active != .Some(thread) { return }
-    if ask is .Checkout { .. } { s.panel.review.checkout = .None }
+    if ask is .Checkout { s.panel.review.checkout = .None }
     s.panel.review.shown = .Trouble(why.clone())
 }
 
 priv fn Panel.go_to(mut p: Panel, row: u64) {
+    p.directory = .None
     p.review.cursor = row
     p.inside = false
     p.diff_full = false
@@ -116,13 +113,6 @@ fn Screen.pick_source(mut s: Screen, source: viz.session.client.ReviewSource) ->
     s.look()
 }
 
-/// Turns to everything that isn't committed, and stays on the same file.
-fn Screen.show_uncommitted(mut s: Screen) -> Effect {
-    s.panel.review.source = .Some(.Uncommitted)
-    s.panel.review.commit = .None
-    s.look()
-}
-
 /// The source `step` places on. From a commit it is the one that lists it.
 priv fn Screen.next_source(mut s: Screen, step: u64) -> Effect {
     let now = s.panel.review.source ?? .Branch
@@ -133,12 +123,13 @@ priv fn Screen.next_source(mut s: Screen, step: u64) -> Effect {
 /// A click on a row of the list.
 fn Screen.pick_row(mut s: Screen, row: u64) -> Effect {
     s.panel.focused = true
-    if s.panel.review.cursor != row { s.panel.go_to(row) }
+    if s.panel.directory is .Some || s.panel.review.cursor != row { s.panel.go_to(row) }
     if s.panel.review.current() is .Some(.Commit(_)) { s.enter() } else { .Draw }
 }
 
 /// Goes into a file, or back out of it. A commit is shown by itself.
 priv fn Screen.enter(mut s: Screen) -> Effect {
+    if s.panel.directory is .Some(path) { return s.receive(.ToggleDir(path.clone())) }
     match s.panel.review.current() {
         .Some(.File(_)) => s.panel.inside = !s.panel.inside && s.panel.at is .Some
         .Some(.Commit(one)) => {
@@ -155,17 +146,6 @@ priv fn Screen.enter(mut s: Screen) -> Effect {
 /// Takes a key while the panel has them. `selected` is what the mouse had selected in it.
 fn Screen.panel_key(mut s: Screen, code: u32, mods: u8, selected: Option<ui.doc.Selection>) -> Effect {
     if s.now.ms - s.panel.review.looked_at.ms > OLD_MS { s.panel.review.stale = true }
-    let paging = code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN
-    if !paging && std.mem.take(mut s.panel.review.trouble) != "" {
-        s.panel.top = 0
-        if code == terminal.KEY_ESCAPE { return .Draw }
-    }
-    if s.panel.review.conflicts.clone() is .Some(c) {
-        if code == terminal.KEY_ENTER || ((mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 && (letter_of(code) == 'a' || letter_of(code) == 'g')) {
-            return s.ask_resolve_conflicts(c)
-        }
-        if code == terminal.KEY_ESCAPE { s.panel.review.conflicts = .None; s.panel.top = 0; return .Draw }
-    }
     if s.panel.filtering {
         if code == terminal.KEY_ESCAPE {
             s.panel.filtering = false
@@ -180,28 +160,22 @@ fn Screen.panel_key(mut s: Screen, code: u32, mods: u8, selected: Option<ui.doc.
             if !s.panel.review.filter.is_empty() {
                 let cut = s.panel.review.filter.floor_char_boundary(s.panel.review.filter.len() - 1)
                 s.panel.review.filter = s.panel.review.filter[..cut].clone()
+                s.panel.follow_filter()
             }
             return .Draw
         }
-        if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 && code >= 32 && code < 0x110000 && code != 127 {
-            s.panel.review.filter.push(std.text.from_scalar(code))
-            return .Draw
-        }
-        return .Ignore
     }
     if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
         let way: Way = if code == terminal.KEY_UP { .Up } else { .Down }
         if s.panel.inside { s.panel.move_line(way); return .Draw }
-        let last = std.u64.saturating_sub(s.panel.review.list().len(), 1)
-        let row = if way == .Up { std.u64.saturating_sub(s.panel.review.cursor, 1) } else { std.num.min(s.panel.review.cursor + 1, last) }
-        if row != s.panel.review.cursor { s.panel.go_to(row) }
+        s.panel.step_nav(way)
         return .Draw
     }
     if code == terminal.KEY_ENTER { return s.enter() }
     if code == terminal.KEY_LEFT { return s.next_source(viz.session.client.REVIEW_SOURCES.len() - 1) }
     if code == terminal.KEY_RIGHT { return s.next_source(1) }
     if code == terminal.KEY_TAB {
-        if (mods & terminal.MOD_SHIFT) != 0 { return s.run_command(.Harder, "") }
+        if (mods & terminal.MOD_SHIFT) != 0 { return s.run_command(viz.session.client.SHIFT_TAB, "") }
         s.quote(s.panel.quoted(selected))
         return .Draw
     }
@@ -213,23 +187,44 @@ fn Screen.panel_key(mut s: Screen, code: u32, mods: u8, selected: Option<ui.doc.
     }
     if code == terminal.KEY_PAGE_UP { s.panel.scroll(.Up, s.panel.pane.height); return .Draw }
     if code == terminal.KEY_PAGE_DOWN { s.panel.scroll(.Down, s.panel.pane.height); return .Draw }
-    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return .Ignore }
-    let shifted = (mods & terminal.MOD_SHIFT) != 0 || (code >= 'A' && code <= 'Z')
+    if (mods & terminal.MOD_CTRL) != 0 { return .Ignore }
+    // Whatever is typed looks for a file.
+    if (mods & terminal.MOD_ALT) == 0 {
+        if code < 32 || code >= 0x110000 || code == 127 { return .Ignore }
+        s.panel.narrow(if code == '/' && !s.panel.filtering { "" } else { std.text.from_scalar(code) })
+        return .Draw
+    }
     match letter_of(code) {
-        ' ' => s.toggle_tick()
-        '/' => { s.panel.filtering = true; .Draw }
+        'u' => {
+            for i in s.panel.top..s.panel.timeline.lines.len() {
+                if s.panel.timeline.lines[i].diff_fold is .Some(id) {
+                    s.panel.review.toggle_fold(id)
+                    if i >= s.panel.top + s.panel.pane.height { s.panel.top = i }
+                    break
+                }
+            }
+            .Draw
+        }
         's' => { s.panel.review.split_diff = !s.panel.review.split_diff; .Draw }
         'a' => { s.panel.diff_full = !s.panel.diff_full; .Draw }
-        'c' => s.write_message()
-        'd' => s.draft_message()
-        'p' => s.push_or_pull()
-        'm' => s.land(if shifted { .Merge } else { .Squash })
-        'x' => s.clear_worktree(shifted)
-        'r' => s.open_pr(shifted)
-        'g' => s.next_step()
+        'x' => s.set_out(.RemoveWorktree {})
         'f' => { s.panel.full = !s.panel.full; .Draw }
         _ => .Ignore
     }
+}
+
+/// Adds `text` to what the files are filtered by. Only its first line can be part of a name.
+fn Panel.narrow(mut p: Panel, text: str) {
+    p.filtering = true
+    let lines = terminal.sanitize(text).lines()
+    if !lines.is_empty() { p.review.filter.push(lines[0]) }
+    p.follow_filter()
+}
+
+priv fn Panel.follow_filter(mut p: Panel) {
+    p.directory = .None
+    p.inside = false
+    if p.review.filtered_files().get_cloned(0) is .Some(index) && index != p.review.cursor { p.go_to(index) }
 }
 
 /// Drawing keeps it from going past the end.
@@ -268,12 +263,7 @@ fn Panel.point_at(mut p: Panel, row: u64) {
 /// Writes what the list is on as rows of `width` cells.
 priv fn Screen.measure_panel(mut s: Screen, width: u64) {
     let t = Timeline { width, gutter: 0 }
-    if !s.panel.review.trouble.is_empty() { t.write(s.panel.review.trouble, .Bad) }
-    else if s.panel.review.conflicts is .Some(c) {
-        for file in c.files { t.write("  $file", .Bad) }
-        t.write("Press enter or a to ask the agent to merge ${c.base} and resolve these conflicts.", .Aside)
-    }
-    else { match s.panel.review.current() {
+    match s.panel.review.current() {
         .Some(.File(file)) => if s.panel.review.shown is .Change(change) {
             let one = change.only(file.path)
             if one.patch.is_empty() { t.write(if file.binary { "Not text" } else if file.added + file.removed == 0 { "No lines changed" } else { "Too long to show" }, .Aside) }
@@ -291,7 +281,7 @@ priv fn Screen.measure_panel(mut s: Screen, width: u64) {
             .Trouble(why) => t.write(why, .Aside)
             .Nothing => {}
         }
-    } }
+    }
     if s.panel.timeline.marked is .Some(marked) {
         t.marked = .Some(marked)
         if t.selected() != s.panel.timeline.selected() { t.marked = .None; s.held = .None }
@@ -303,9 +293,6 @@ priv fn Screen.measure_panel(mut s: Screen, width: u64) {
         if s.panel.timeline.lines.find_index({ line => line.ink is .Added | .Removed }) is .Some(row) { s.panel.point_at(row) } else { s.panel.inside = false }
     }
 }
-
-/// Minimum diff width in cells for side-by-side Split mode in the TUI Git panel.
-priv const SPLIT_COLS: u64 = 80
 
 /// One navigable row in the TUI Git panel list (either a collapsible directory, a file, or a commit).
 priv enum NavRow {
@@ -324,10 +311,32 @@ priv fn nav_rows(r: viz.session.client.Review) -> Vec<NavRow> {
             out.push(.Dir(row.clone()))
         }
     }
+    if !r.filter.is_empty() { return out }
     for i in 0..items.len() {
         if items[i] is .Commit(c) { out.push(.Commit { index: i, commit: c.clone() }) }
     }
     out
+}
+
+/// The arrows and the highlight follow the same rows, even with a folder closed.
+priv fn Panel.on_row(p: Panel, row: NavRow) -> bool {
+    match row {
+        .Dir(dir) => p.directory == .Some(dir.path.clone())
+        .File { index, .. } | .Commit { index, .. } => p.directory is .None && p.review.cursor == index
+    }
+}
+
+priv fn Panel.step_nav(mut p: Panel, way: Way) {
+    let rows = [row.clone() for row in nav_rows(p.review) if p.review.filter.is_empty() || !(row is .Dir(_))]
+    let at = rows.find_index({ row => p.on_row(row) })
+    let i = if at is .Some(here) {
+        if way == .Up { std.u64.saturating_sub(here, 1) } else { here + 1 }
+    } else { 0u64 }
+    if i >= rows.len() || at == .Some(i) { return }
+    match rows[i] {
+        .Dir(dir) => p.directory = .Some(dir.path.clone())
+        .File { index, .. } | .Commit { index, .. } => p.go_to(index)
+    }
 }
 
 /// Draws the panel in `width` columns and `height` rows, from column `x` and row `y` of the screen.
@@ -337,25 +346,24 @@ fn git_panel(mut s: Screen, mut v: tui.View<Msg>, x: u64, y: u64, width: u64, he
     s.panel.area = Pane { x, y, width, height }
     let nav = nav_rows(s.panel.review)
     let filter_bar = if s.panel.filtering || !s.panel.review.filter.is_empty() { 1u64 } else { 0u64 }
-    // The branch, the sources, the file's name and the next step always have a row. Rules, and what else can be done, come when
-    // there are enough.
-    let roomy = height >= 16
+    // The branch, the sources, the file's name and how it all stands always have a row. Rules come when there are enough.
+    let roomy = height >= PANEL_RULES
     let gap = if roomy { 1u64 } else { 0u64 }
     let has_sources = height >= 2
-    let has_next = height >= 4
+    let has_foot = height >= 4
     let has_heading = height >= 3
-    let fixed = 1 + (if has_sources { 1u64 } else { 0u64 }) + (if has_heading { 1u64 } else { 0u64 }) + (if has_next { 1u64 } else { 0u64 }) + 3 * gap + filter_bar
+    let fixed = 1 + (if has_sources { 1u64 } else { 0u64 }) + (if has_heading { 1u64 } else { 0u64 }) + (if has_foot { 1u64 } else { 0u64 }) + 2 * gap + filter_bar
     let free = std.u64.saturating_sub(height, fixed)
     let n = if free == 0 { 0u64 } else { std.num.min(std.num.max(nav.len(), 1u64), std.num.max(1u64, free / 3)) }
     let shown_nav = std.num.min(nav.len(), n)
     let nav_rows_used = if free > 0 && nav.is_empty() && !s.panel.review.filter.is_empty() { 1u64 } else { shown_nav }
     let rows = std.u64.saturating_sub(free, nav_rows_used)
     s.panel.top = std.num.min(s.panel.top, std.u64.saturating_sub(s.panel.timeline.lines.len(), rows))
-    let selected_nav = nav.find_index({ row => match row { .File { index, .. } | .Commit { index, .. } => index == s.panel.review.cursor, .Dir(_) => false } }) ?? 0
-    v.col(width: cells(width), height: cells(height), padding: tui.Insets.x(1), background: v.theme.raised, clip: true) { v =>
+    let selected_nav = nav.find_index({ row => s.panel.on_row(row) }) ?? 0
+    v.col(width: cells(width), height: cells(height), padding: tui.Insets { left: if y == 0 { 0 } else { 1 }, right: 1 }, border: hairline(y == 0), border_color: v.theme.border, background: v.theme.base, clip: true) { v =>
         route(s.panel, mut v, room)
         if has_sources { sources(s.panel, mut v) }
-        if roomy { v.divider(foreground: v.theme.selected) }
+        if roomy { v.divider(foreground: v.theme.border) }
         if filter_bar > 0 && height >= fixed {
             v.row(width: .Fill, height: cells(1), background: v.theme.base) { v =>
                 v.text("/ ", foreground: ink(v, if s.panel.filtering { .Accent } else { .Faint }), bold: s.panel.filtering)
@@ -368,29 +376,17 @@ fn git_panel(mut s: Screen, mut v: tui.View<Msg>, x: u64, y: u64, width: u64, he
             let start = window(selected_nav, nav.len(), shown_nav)
             for i in start..start + shown_nav { draw_nav_row(s, mut v, nav[i], room) }
         }
-        if roomy { v.divider(foreground: v.theme.selected) }
+        if roomy { v.divider(foreground: v.theme.border) }
         if has_heading { file_heading(s.panel, mut v, room) }
         let end = std.num.min(s.panel.top + rows, s.panel.timeline.lines.len())
         s.panel.pane = Pane { x: x + 1, y: y + 2 + 2 * gap + filter_bar + nav_rows_used + 1, width: room, height: end - s.panel.top, top: s.panel.top }
         if rows > 0 { v.col(width: .Fill, height: cells(rows), background: v.theme.base, clip: true) { v => file_rows(s, mut v, s.panel.top, end) } }
-        let menu: Option<viz.session.client.Menu> = if s.popup is .Some(open) { .Some(open.menu.clone()) } else { .None }
-        if has_next {
-            v.row_keyed("next", width: .Fill, height: cells(1), background: v.theme.selected, hover_background: v.theme.overlay) { v =>
-                let next = s.panel.review.next_label(s.doing, menu)
-                v.text(" ", foreground: ink(v, .Accent))
-                label(mut v, next, if s.doing is .Some { .Warn } else { .Accent }, true)
-                if !next.is_empty() && s.doing is .None && menu is .None && width >= 40 { v.text("g ", foreground: ink(v, .Faint)) }
-            }
-            v.on_click(.Next)
-        }
-        if roomy { actions(s, mut v) }
+        if has_foot { foot(s, mut v) }
     }
 }
 
 /// What the list is on, and how much of it changed, plus Split toggle when wide.
 priv fn file_heading(p: Panel, mut v: tui.View<Msg>, room: u64) {
-    if !p.review.trouble.is_empty() { label(mut v, "That didn't work", .Danger, true); return }
-    if p.review.conflicts is .Some(c) { label(mut v, "Merge conflicts with ${c.base}", .Danger, true); return }
     let .Some(.File(file)) = p.review.current() else { blank(mut v); return }
     let counts = Line {}
     counts.add_counts(viz.session.client.DiffCounts { files: 1, added: file.added, removed: file.removed })
@@ -408,18 +404,16 @@ priv fn file_heading(p: Panel, mut v: tui.View<Msg>, room: u64) {
     }
 }
 
-/// Everything else that can be done about the folder, dim where there is no reason to.
-priv fn actions(s: Screen, mut v: tui.View<Msg>) {
-    v.row(width: .Fill, height: cells(1), gap: 1) { v =>
-        let .Some(checkout) = s.panel.review.checkout else { blank(mut v); return }
-        for one in s.panel.review.actions(checkout) {
-            let key: u32 = match one.act { .Commit => 'c', .Push | .Pull => 'p', .Land => 'm', .PullRequest => 'r', .Clear => continue }
-            let name = one.act.label()
-            v.row_keyed("do-$name", height: cells(1), padding: tui.Insets.x(1), hover_background: v.theme.selected) { v =>
-                v.text("${viz.session.client.letter(key)} ", foreground: ink(v, if one.enabled { .Accent } else { .Faint }), bold: one.enabled)
-                v.text(name, foreground: ink(v, if one.enabled { .Text } else { .Faint }))
+/// How the checkout stands, and the one thing to do about it here.
+priv fn foot(s: Screen, mut v: tui.View<Msg>) {
+    v.row(width: .Fill, height: cells(1), background: v.theme.selected) { v =>
+        label(mut v, " ${s.panel.review.standing(s.doing)}", if s.doing is .Some { .Warn } else { .Quiet })
+        if s.doing is .None && s.panel.review.checkout is .Some(checkout) && checkout.linked {
+            v.row_keyed("remove-worktree", height: cells(1), padding: tui.Insets.x(1), hover_background: v.theme.overlay) { v =>
+                v.text("alt+x ", foreground: ink(v, .Accent), bold: true)
+                v.text("Remove worktree", foreground: ink(v, .Text))
             }
-            v.on_click(.Git(key))
+            v.on_click(.Git('x'))
         }
     }
 }
@@ -428,20 +422,9 @@ priv fn route(p: Panel, mut v: tui.View<Msg>, room: u64) {
     v.row(width: .Fill, height: cells(1)) { v =>
         let .Some(checkout) = p.review.checkout else { label(mut v, "Git", .Text, true); return }
         let arrows = checkout.drift().arrows()
-        let pr_text = if checkout.pr is .Some(pr) { "  ${pr.line()}" } else { "" }
-        let tail_w = (if arrows.is_empty() { 0u64 } else { arrows.str_width() + 1 }) + pr_text.str_width()
-        let route_room = std.num.max(8u64, std.u64.saturating_sub(room, tail_w))
+        let route_room = std.num.max(8u64, std.u64.saturating_sub(room, if arrows.is_empty() { 0u64 } else { arrows.str_width() + 1 }))
         label(mut v, ui.tokens.fit_with(checkout.route(), route_room, .Right, v.width_method), .Text, true)
         if !arrows.is_empty() { v.text(" $arrows", foreground: ink(v, .Accent)) }
-        if checkout.pr is .Some(pr) {
-            let meaning: ui.tokens.Ink = match pr.checks {
-                .Passing => .Ok
-                .Failing => .Danger
-                .Pending => .Warn
-                .NoChecks => match pr.state { .Merged => .Ok, .Closed => .Faint, _ => .Link }
-            }
-            v.text(pr_text, foreground: ink(v, meaning))
-        }
     }
 }
 
@@ -455,7 +438,7 @@ priv fn sources(p: Panel, mut v: tui.View<Msg>) {
         for source in viz.session.client.REVIEW_SOURCES {
             let on = p.review.source == .Some(source)
             let name = source.label()
-            v.row_keyed("source-$name", height: cells(1), padding: tui.Insets.x(1), background: if on { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
+            v.row_keyed("source-$name", height: cells(1), padding: tui.Insets.x(1), background: row_ground(v, on), hover_background: v.theme.selected) { v =>
                 v.text(name, foreground: ink(v, if !on { .Faint } else if p.focused { .Accent } else { .Text }), bold: on, underline: on)
             }
             v.on_click(.Look(source))
@@ -470,7 +453,7 @@ priv fn draw_nav_row(s: Screen, mut v: tui.View<Msg>, row: NavRow, width: u64) {
             let counts = Line {}
             if dir.collapsed { counts.add_counts(viz.session.client.DiffCounts { files: 1, added: dir.added, removed: dir.deleted }) }
             let lead = "$indent${if dir.collapsed { "▸ " } else { "▾ " }}"
-            v.row_keyed("dir-${dir.path}", width: .Fill, height: cells(1), background: v.theme.raised, hover_background: v.theme.selected) { v =>
+            v.row_keyed("dir-${dir.path}", width: .Fill, height: cells(1), background: row_ground(v, s.panel.focused && s.panel.on_row(row)), hover_background: v.theme.selected) { v =>
                 v.text(lead, foreground: ink(v, .Faint))
                 label(mut v, ui.tokens.fit(terminal.sanitize(dir.name), std.u64.saturating_sub(width, lead.str_width() + counts.text.str_width()), .Right), .Quiet)
                 line_text(mut v, counts, .Faint)
@@ -478,27 +461,25 @@ priv fn draw_nav_row(s: Screen, mut v: tui.View<Msg>, row: NavRow, width: u64) {
             v.on_click(.ToggleDir(dir.path.clone()))
         }
         .File { index: i, file, node } => {
-            let on = i == s.panel.review.cursor
+            let on = s.panel.on_row(row)
             let lit = on && s.panel.focused && !s.panel.inside
             let indent = " ".repeat(std.num.min(node.depth, 6u64) * 2)
-            v.row_keyed("listed-$i", width: .Fill, height: cells(1), background: if lit { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
+            v.row_keyed("listed-$i", width: .Fill, height: cells(1), background: row_ground(v, lit), hover_background: v.theme.selected) { v =>
                 let meaning: ui.tokens.Ink = if on { .Text } else { .Quiet }
                 let counts = Line {}
                 if file.binary { counts.add("  binary") } else { counts.add_counts(viz.session.client.DiffCounts { files: 1, added: file.added, removed: file.removed }) }
-                let ticks = s.panel.review.checkout is .Some(checkout) && !checkout.uncommitted.is_empty()
                 if !indent.is_empty() { v.text(indent, foreground: ink(v, .Faint)) }
-                if ticks { v.text(if s.panel.review.ticked(file.path) == .Some(true) { "✓ " } else { "  " }, foreground: ink(v, .Accent)) }
                 v.text("${file.fate.letter()} ", foreground: ink(v, fate_ink(file.fate)), bold: true)
-                let used = indent.len() + 2 + (if ticks { 2u64 } else { 0u64 }) + counts.text.str_width()
+                let used = indent.len() + 2 + counts.text.str_width()
                 label(mut v, ui.tokens.fit(terminal.sanitize(node.name), std.u64.saturating_sub(width, used), .Left), meaning, on)
                 line_text(mut v, counts, .Faint)
             }
             v.on_click(.List(i))
         }
         .Commit { index: i, commit } => {
-            let on = i == s.panel.review.cursor
+            let on = s.panel.on_row(row)
             let lit = on && s.panel.focused && !s.panel.inside
-            v.row_keyed("listed-$i", width: .Fill, height: cells(1), background: if lit { v.theme.selected } else { v.theme.raised }, hover_background: v.theme.selected) { v =>
+            v.row_keyed("listed-$i", width: .Fill, height: cells(1), background: row_ground(v, lit), hover_background: v.theme.selected) { v =>
                 let meaning: ui.tokens.Ink = if on { .Text } else { .Quiet }
                 v.text("${commit.id.short()} ", foreground: ink(v, .Link))
                 label(mut v, commit.summary, meaning, on)

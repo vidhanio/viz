@@ -1,0 +1,58 @@
+/// What is attached, from its arrival until nobody mentions it any more.
+namespace viz.daemon
+
+/// How long something stays that nobody mentions. It may be in a draft somewhere, or was fetched from another machine to be looked at.
+priv const FORGET_AFTER_NS: i64 = 30 * 86_400_000_000_000
+
+/// How often to look for what can go.
+priv const SWEEP_EVERY_NS: u64 = 86_400_000_000_000
+
+/// Puts `blob` where prompts can attach it.
+fn keep(blob: viz.blobs.Blob) -> viz.blobs.BlobMeta needs { viz.blobs.Blobs } fails { std.sys.IoError } {
+    let meta = blob.meta()
+    viz.blobs.Blobs.put(meta.digest, blob.bytes)?
+    meta
+}
+
+/// What is kept here as `digest`.
+fn kept(digest: viz.blobs.Digest) -> Option<viz.blobs.Blob> needs { viz.blobs.Blobs } fails { std.sys.IoError } {
+    viz.blobs.Blobs.get(digest)?.map({ move bytes => { let mime = viz.blobs.mime_of(bytes, ""); viz.blobs.Blob { bytes, mime } } })
+}
+
+/// What one of `machines` keeps as `digest`. It is kept here too, so that it is fetched once.
+fn fetch(digest: viz.blobs.Digest, machines: Vec<viz.types.MachineName>) -> Option<viz.blobs.Blob> needs { Links, viz.blobs.Blobs } fails { std.sys.IoError } {
+    for machine in machines {
+        let .Ok(.Some(blob)) = try Links.get_blob(machine, digest) else { continue }
+        if blob.bytes.len() > viz.blobs.MAX_BYTES || viz.blobs.Digest.of(blob.bytes) != digest { continue }
+        viz.blobs.Blobs.put(digest, blob.bytes)?
+        return kept(digest)?
+    }
+    .None
+}
+
+/// Lets go of what nobody mentions any more, now and every day until the daemon closes.
+priv fn sweep_blobs(closing: std.sync.WaitFlag) needs { Desk, viz.blobs.Blobs, std.Log, std.sys.Clock } {
+    loop {
+        try {
+            let old = old_blobs()?
+            let gone = if old.is_empty() { 0 } else { let_go(old, Desk.mentioned_blobs()?)? }
+            if gone > 0 { viz.journal.write(.Info, .Daemon, "removed attachments nobody mentions", [log.OwnedField.uint("files", gone)]) }
+        } catch {
+            std.sys.IoError { kind, path } => viz.journal.write(.Warn, .Daemon, "couldn't look for unused attachments", [log.OwnedField.str("why", "$path: ${kind.message()}")])
+            e => viz.journal.write(.Warn, .Daemon, "couldn't look for unused attachments", [log.OwnedField.str("why", "$e")])
+        }
+        if closing.wait_timeout(SWEEP_EVERY_NS) { return }
+    }
+}
+
+/// What arrived so long ago that it can go, unless somebody mentions it.
+fn old_blobs() -> Vec<viz.blobs.Digest> needs { viz.blobs.Blobs, std.sys.Clock } fails { std.sys.IoError } {
+    viz.blobs.Blobs.older_than(std.time.Timestamp { ns: std.sys.Clock.wall().ns - FORGET_AFTER_NS })?
+}
+
+/// Lets go of all of `old` that isn't among `mentioned`, and says how many that were.
+fn let_go(old: Vec<viz.blobs.Digest>, mentioned: Set<viz.blobs.Digest>) -> u64 needs { viz.blobs.Blobs } fails { std.sys.IoError } {
+    let unused = [digest.clone() for digest in old if !mentioned.contains(digest)]
+    for digest in unused { viz.blobs.Blobs.remove(digest)? }
+    unused.len()
+}

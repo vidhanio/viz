@@ -28,17 +28,12 @@ test "the table knows each harness, its mark and how to find it" {
     let ids = ["claude", "codex", "opencode", "omp", "pi", "dsh", "agy", "gemini", "cursor", "amp", "goose", "copilot", "qwen", "kimi"]
     assert all.len() == ids.len()
     for id in ids {
-        assert all.any({ k => k.id == id && k.brand == id && !k.name.is_empty() && !k.command.is_empty() })
+        assert all.any({ k => k.id == id && !k.name.is_empty() && !k.command.is_empty() })
         assert is_known_id(id)
     }
     assert !is_known_id("mock")
     let opencode = all.find({ k => k.id == "opencode" }) ?? fail std.NotFound {}
     assert opencode.command == ["opencode", "acp"] && opencode.alternative == .Some(["opencode2", "acp"])
-    assert brand_for("work", ["/opt/bin/claude-agent-acp"]) == .Some("claude")
-    assert brand_for("work", ["/opt/bin/opencode2", "acp"]) == .Some("opencode")
-    assert brand_for("claude", ["sh"]) == .Some("claude")
-    assert brand_for("codex", ["/opt/bin/claude-agent-acp"]) == .Some("claude")
-    assert brand_for("mine", ["sh"]) is .None
 }
 
 test "only known programs that can run are detected, in table order" {
@@ -55,7 +50,7 @@ test "only known programs that can run are detected, in table order" {
             let found = detect()
             assert found.len() == 2 && found[0].id == "claude" && found[1].id == "opencode"
             assert found[0].command == ["claude-agent-acp"] && found[1].command == ["opencode2", "acp"]
-            assert found[0].brand == "claude" && found[0].name == "Claude Code"
+            assert found[0].icon == .Some("claude") && found[0].name == "Claude Code"
         }
     }
 }
@@ -73,9 +68,9 @@ test "config entries win over detection, a sole detected harness can be the defa
         let config = known_load(dir, both, "")?
         assert config.harnesses.len() == 2 && config.default_harness is .None
         let claude = config.harnesses.get_view(viz.types.HarnessName.new("claude")) ?? fail std.NotFound {}
-        assert claude.detected && claude.brand == .Some("claude") && claude.name == .Some("Claude Code") && claude.command == ["claude-agent-acp"]
+        assert claude.detected && claude.usage.is_empty() && claude.icon == .Some("claude") && claude.name == .Some("Claude Code") && claude.command == ["claude-agent-acp"]
         let codex = config.harnesses.get_view(viz.types.HarnessName.new("codex")) ?? fail std.NotFound {}
-        assert codex.detected && codex.brand == .Some("codex")
+        assert codex.detected && codex.icon == .Some("openai")
         // A configured harness is the default, even when detection adds more.
         let with_mock = known_load(dir, both, "[harnesses.mock]\ncommand = [\"mock\"]\n")?
         assert with_mock.harnesses.len() == 3 && with_mock.default_harness == .Some(viz.types.HarnessName.new("mock"))
@@ -87,16 +82,16 @@ test "config entries win over detection, a sole detected harness can be the defa
         assert sole.harnesses.len() == 1 && sole.default_harness == .Some(viz.types.HarnessName.new("claude"))
         let worker = known_load(dir, "$dir/only", "[harnesses.work]\ncommand = [\"claude-agent-acp\"]\n")?
         let work = worker.harnesses.get_view(viz.types.HarnessName.new("work")) ?? fail std.NotFound {}
-        assert work.brand == .Some("claude") && work.detected == false
-        // A configured entry with the same id or brand replaces detection.
+        assert work.icon is .None && work.usage.is_empty() && work.detected == false
+        // A configured entry with the same id replaces detection.
         let same_id = known_load(dir, both, "[harnesses.claude]\ncommand = [\"sh\"]\n")?
         let same_claude = same_id.harnesses.get_view(viz.types.HarnessName.new("claude")) ?? fail std.NotFound {}
-        assert same_id.harnesses.len() == 2 && same_claude.command == ["sh"]
+        assert same_id.harnesses.len() == 2 && same_claude.command == ["sh"] && same_claude.icon is .None
         assert !(same_id.harnesses.get_view(viz.types.HarnessName.new("claude")) ?? fail std.NotFound {}).detected
-        let same_brand = known_load(dir, both, "[harnesses.mine]\ncommand = [\"/bin/claude-agent-acp\"]\n")?
-        assert same_brand.harnesses.len() == 2 && !same_brand.harnesses.contains(viz.types.HarnessName.new("claude"))
-        let mine = same_brand.harnesses.get_view(viz.types.HarnessName.new("mine")) ?? fail std.NotFound {}
-        assert mine.brand == .Some("claude")
+        let same_icon = known_load(dir, both, "[harnesses.mine]\nicon = \"claude\"\ncommand = [\"/bin/claude-agent-acp\"]\n")?
+        assert same_icon.harnesses.len() == 3 && same_icon.harnesses.contains(viz.types.HarnessName.new("claude"))
+        let mine = same_icon.harnesses.get_view(viz.types.HarnessName.new("mine")) ?? fail std.NotFound {}
+        assert mine.icon == .Some("claude")
         // Turning detection off leaves only what the config says, and known ids then have to exist there.
         let off = known_load(dir, both, "detect_harnesses = false\n")?
         assert off.harnesses.is_empty() && off.default_harness is .None

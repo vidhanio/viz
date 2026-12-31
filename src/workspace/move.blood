@@ -1,177 +1,107 @@
-/// Moves threads to other machines. A thread leaves with everything it has, and stands here for itself once it arrived. What it
-/// left with is written down first, so that a lost answer or a crash neither loses it nor makes two of it.
+/// Moves threads to other machines. All of it is sent over, and the one here goes to the archive once the other machine has it. If anything goes
+/// wrong before that, it is still here as it was.
 ///
 /// Packing a branch reads every file that changed, and laying one out may ask a remote and set a worktree up. Whoever drives the
-/// workspace does both without holding anything up: packing is a deed in the thread's folder, and laying out makes a worktree.
+/// workspace does both without holding anything up.
 namespace viz.workspace
 
-/// Where a thread goes once its branch is packed.
-struct Leave { to: viz.types.MachineName, site: viz.protocol.Site, key: viz.types.StartKey }
+/// The branch of a thread that is about to leave.
+pub struct Packing { pub watch: viz.git.Watch, thread: viz.types.ThreadId, to: viz.types.MachineName, site: viz.protocol.Site }
 
-priv fn transfer(thread: viz.types.ThreadId, machine: viz.types.MachineName, move parcel: viz.protocol.Parcel, first: bool) -> Errand {
-    let purpose = Purpose.Transfer { thread, key: parcel.key.clone(), first }
-    Errand { machine: machine.clone(), request: .ReceiveMove { parcel }, purpose }
-}
-
-/// Why nothing may be done to the thread for now, if it is on its way to another machine. Without that machine nobody can tell
-/// whether it arrived, and two of it are worse than one that waits.
-fn Workspace.on_its_way(w: Workspace, thread: viz.types.ThreadId) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    let .Some(machine) = viz.store.leaving_for(thread)? else { return .None }
-    .Some(if w.machines.contains(machine) { "it is on its way to $machine" } else {
-        "it may have arrived on $machine, which isn't under machines in the config any more. Put that back to find out, or delete the thread here"
-    })
+/// The branch is packed, or can't be.
+pub fn Workspace.packed(w: Workspace, packing: Packing, outcome: std.Result<viz.git.Bundle, viz.git.Error>) -> Step needs { sql.Db } fails { sql.Error } {
+    match outcome {
+        .Ok(bundle) => w.depart(packing.thread, packing.to, packing.site, .Some(bundle.clone()))?
+        .Err(e) => .Answered(refused(e.message()))
+    }
 }
 
 /// The thread if it can leave now, or why not.
-priv fn Workspace.may_leave(w: Workspace, id: viz.types.ThreadId) -> std.Result<viz.protocol.Thread, str> needs { sql.Db, viz.git.Git } fails { sql.Error } {
+priv fn Workspace.may_leave(w: Workspace, id: viz.types.ThreadId) -> std.Result<viz.protocol.Thread, str> needs { sql.Db } fails { sql.Error } {
     if w.find(id) is .Some { return .Err("stop the thread before moving it, or wait until it is done") }
     let .Some(thread) = viz.store.thread(id)? else { return .Err("there is no thread $id") }
-    if thread.bot is .Some { return .Err("a bot stays where it is configured") }
-    if w.on_its_way(id)? is .Some(why) { return .Err(why) }
-    if w.deed_in(thread) is .Some(why) { return .Err(why) }
+    match thread.kind {
+        .Bot { .. } => return .Err("a bot stays with its folder")
+        .Lead => return .Err("a lead stays with its project. The other machine has one of its own")
+        .Thread => {}
+    }
+    if w.goes_away(thread.cwd) is .Some(why) { return .Err(why) }
     if viz.store.waiting(id)? is .Some { return .Err("a message still waits for the thread. Let it answer that first") }
     .Ok(thread)
 }
 
 /// Has a thread of this machine carry on `to` another. Its folder here stays as it is.
-fn Workspace.send_off(mut w: Workspace, id: viz.types.ThreadId, to: viz.types.MachineName, dir: Option<str>, key: viz.types.StartKey) -> Step
-    needs { sql.Db, viz.git.Git } fails { sql.Error }
-{
-    // Whoever asks again after a lost answer wants to know how that went.
-    if w.machines.contains(to) && viz.store.retry_moves(to)?.contains(id) && viz.store.pending(id, to)? is .Some(parcel) {
-        return .Ask(transfer(id, to, parcel.clone(), false))
-    }
+fn Workspace.send_off(w: Workspace, id: viz.types.ThreadId, to: viz.types.MachineName, dir: Option<str>) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
     let thread = match w.may_leave(id)? { .Ok(thread) => thread, .Err(why) => return .Answered(refused(why)) }
-    if !w.machines.contains(to) { return .Answered(refused("$to isn't under machines in the config")) }
-    let site = match site_on(to, thread.cwd, dir) { .Ok(site) => site, .Err(why) => return .Answered(refused(why)) }
-    let leave = Leave { to: to.clone(), site, key: key.clone() }
-    let place = try viz.git.Git.follow(thread.cwd, id)
-    if place is .Ok(.None) | .Err(.OutsideRepository) { return w.depart(id, leave, .None)? }
-    let (watch, seen) = try {
-        let watch = place? ?? fail viz.git.Error.OutsideRepository
-        (watch, viz.git.Git.checkout(watch)?.seen)
-    } catch { e => return .Answered(refused(e.message())) }
-    w.begin_chore(Chore { watch, seen, deed: .Pack, thread: id, dir: thread.cwd.clone(), repo: thread.repo.clone(), leave: .Some(leave) })?
+    if w.mirror(to) is .None { return .Answered(refused(no_machine(to))) }
+    let site = match site_on(to, viz.protocol.Site.of(thread.cwd, .Some(to), dir)) { .Ok(site) => site, .Err(why) => return .Answered(refused(why)) }
+    match try viz.git.Git.follow(thread.cwd, id) {
+        .Ok(.Some(watch)) => .Pack(Packing { watch, thread: id, to, site })
+        .Ok(.None) | .Err(.OutsideRepository) => w.depart(id, to, site, .None)?
+        .Err(e) => .Answered(refused(e.message()))
+    }
 }
 
 /// Its branch is packed, or it has none. A message may have come meanwhile, and that comes first.
-fn Workspace.depart(w: Workspace, id: viz.types.ThreadId, leave: Leave, bundle: Option<viz.git.Bundle>) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
+priv fn Workspace.depart(w: Workspace, id: viz.types.ThreadId, to: viz.types.MachineName, site: viz.protocol.Site, bundle: Option<viz.git.Bundle>) -> Step needs { sql.Db } fails { sql.Error } {
     let thread = match w.may_leave(id)? { .Ok(thread) => thread, .Err(why) => return .Answered(refused(why)) }
-    let turns: Vec<viz.protocol.PastTurn> = []
-    for turn in viz.store.turns(id, .None, std.i64.MAX.to_u64())? {
-        turns.push(viz.protocol.PastTurn { turn: turn.clone(), entries: viz.store.entries(turn.id)? })
-    }
-    if !turns.is_empty() { turns[turns.len() - 1].entries.push(.System { event: .Moved { to: leave.to.clone() } }) }
+    let turns = [viz.protocol.PastTurn { turn: turn.clone(), entries: viz.store.entries(turn.id)? } for turn in viz.store.turns(id, .None, std.i64.MAX.to_u64())?]
+    let last: Option<viz.types.TurnId> = if turns.is_empty() { .None } else { .Some(turns[turns.len() - 1].turn.id) }
+    if !turns.is_empty() { turns[turns.len() - 1].entries.push(.System { event: .MovedFrom { thread: id } }) }
     let parcel = viz.protocol.Parcel {
-        key: leave.key.clone(), was: thread.started_as.clone(), site: leave.site.clone(), title: thread.title.clone(), title_locked: viz.store.locked(id)?,
-        harness: thread.harness.clone(), picks: seat_in(id, thread.harness)?.picks, turns, ran: viz.store.last_ran(id)?, bundle: bundle.clone(),
+        parent: thread.parent, site: site.clone(), title: thread.title.clone(), title_locked: viz.store.locked(id)?, harness: thread.harness.clone(),
+        picks: seat_in(id, thread.harness)?.picks, turns, ran: viz.store.last_ran(id)?, bundle: bundle.clone(),
         reminders: [timer.clone() for timer in viz.store.timers()? if timer.thread == id],
     }
-    let errand = transfer(id, leave.to, parcel.clone(), true)
-    let size = std.json.encode(errand.request).len()
+    let request = viz.protocol.Request.Adopt { parcel: w.way_to(to).parcel(parcel) }
+    let size = std.json.encode(request).len()
     if size > viz.protocol.LONGEST {
         return .Answered(refused("its conversation, commits and edits come to ${size >> 20} MiB, and at most ${viz.protocol.LONGEST >> 20} can move. Push its branch, or ignore what needn't go"))
     }
-    viz.store.prepare_move(id, leave.to, parcel)?
-    .Ask(errand)
-}
-
-/// Takes in a thread of another machine. Where its branch goes is written down before anything is made there, so that after a crash
-/// it can be taken away again.
-fn Workspace.take_in(mut w: Workspace, p: viz.protocol.Parcel, now: viz.types.Moment) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
-    if viz.store.thread_started_as(p.key)? is .Some(thread) { return .Answered(.Created { thread }) }
-    // It came again while its worktree is made. What will come of that can't be told yet.
-    if w.building.contains(p.key) { return .Unknown }
-    if w.harnesses.get_view(p.harness) is .None { return .Answered(refused("no harness is called ${p.harness}")) }
-    if p.turns.any({ past => !past.turn.asked().is_sound() }) { return .Answered(refused("what was attached to its prompts isn't where they say")) }
-    let dir = match directory(p.site)? { .Ok(path) => path, .Err(why) => return .Answered(refused(why)) }
-    let .Some(bundle) = p.bundle else {
-        let at = viz.git.here(dir) catch { e => return .Answered(refused("$dir: ${e.message()}")) }
-        return .Answered(w.move_in(p, at, now)?.reply?)
-    }
-    let awaited = viz.store.awaited(p.key)?
-    let at = viz.git.Git.place(dir, bundle, awaited) catch { e => return .Answered(refused("$dir: ${e.message()}")) }
-    viz.store.expect_arrival(p.key, at)?
-    w.building.push(p.key.clone())
-    .MakeWorktree(Plot { dir, key: .Some(p.key.clone()), tenant: .Moved { parcel: p.clone(), at } })
-}
-
-/// Has the thread live in `at`.
-fn Workspace.move_in(mut w: Workspace, p: viz.protocol.Parcel, at: viz.git.Worktree, now: viz.types.Moment) -> Housed needs { sql.Db, viz.git.Git } fails { sql.Error } {
-    let came_back = viz.store.left_as(p.was)?
-    if came_back is .Some(old) && viz.store.thread(old)? is .Some(stood) && stood.machine is .None { let _ = viz.git.Git.forget(stood.cwd, old) }
-    let thread = viz.store.import_thread(p, at, came_back, now)?
-    w.timers_changed()
-    if came_back is .Some {
-        w.callable.retain { one => one.thread != thread }
-        w.forget(thread)
-        w.updates.push(.In { thread, event: .Rewound })
-    }
-    Housed { reply: try w.settle_in(thread, at), lives: true }
-}
-
-priv fn Workspace.settle_in(mut w: Workspace, thread: viz.types.ThreadId, at: viz.git.Worktree) -> viz.protocol.Reply needs { sql.Db, viz.git.Git } fails { sql.Error } {
-    if (try viz.git.Git.origin(at.root)) is .Ok(origin) {
-        for sibling in viz.store.note_origin(at.root, origin)? { if sibling != thread { w.thread_changed(sibling)? } }
-    }
-    w.note_branch(at.path)?
-    w.thread_changed(thread)?
-    .Created { thread }
-}
-
-/// Takes away what was laid out for threads that never moved in, as viz ended first. They are still where they came from.
-fn mend_arrivals() needs { sql.Db, std.Log, viz.git.Git } fails { sql.Error } {
-    for (key, at) in viz.store.arrivals()? {
-        // Somebody may have switched to another branch there since.
-        let held: Option<viz.types.BranchName> = viz.git.Git.branch(at.path) ?? .None
-        let gone = try viz.git.Git.drop_worktree(if held is .Some && held == at.new_branch { at.clone() } else { viz.git.Worktree { new_branch: .None, ..at.clone() } })
-        let fields: Vec<log.OwnedField> = [log.OwnedField.str("path", at.path)]
-        if gone is .Err(e) { fields.push(log.OwnedField.str("why", e.message())) }
-        viz.journal.write(.Warn, .Machine, if gone is .Ok(_) { "took away what was half laid out for a thread" } else { "couldn't take away what was half laid out for a thread" }, fields)
-        if gone is .Ok(_) { viz.store.end_arrival(key)? }
-    }
-}
-
-/// `thread` runs on `machine` now, as `far`. Nothing it did is kept here, and the snapshots go first: while the move is written down
-/// all of this can be done again.
-fn Workspace.arrived(mut w: Workspace, thread: viz.types.ThreadId, machine: viz.types.MachineName, key: viz.types.StartKey, far: viz.types.ThreadId)
-    needs { sql.Db, viz.git.Git } fails { sql.Error }
-{
-    if viz.store.thread(thread)? is .Some(found) { let _ = viz.git.Git.forget(found.cwd, thread) }
-    viz.store.moved(thread, machine, key, far)?
-    w.callable.retain { one => one.thread != thread }
-    w.timers_changed()
-    w.forget(thread)
-    // Its turns have other numbers over there.
-    w.updates.push(.In { thread, event: .Rewound })
-    w.thread_changed(thread)?
+    w.errand(to, request, .Transfer { thread: id, last })
 }
 
 /// `machine` answered to a thread that was sent there, or didn't.
-fn Workspace.sent_off(mut w: Workspace, thread: viz.types.ThreadId, key: viz.types.StartKey, first: bool, machine: viz.types.MachineName,
-    outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error }
+fn Workspace.sent_off(mut w: Workspace, thread: viz.types.ThreadId, last: Option<viz.types.TurnId>, machine: viz.types.MachineName, outcome: std.Result<viz.protocol.Reply, viz.away.Silence>) -> viz.protocol.Reply
+    needs { sql.Db } fails { sql.Error }
 {
-    // News of it can come before the answer.
-    if viz.store.moving_to(machine, key)? is .None { return .Answered(.Done) }
-    match outcome {
-        .Ok(.Created { thread: far }) => {
-            w.arrived(thread, machine, key, far)?
-            .Answered(.Done)
-        }
-        // A machine that has it never refuses it.
-        .Ok(.Refused { why }) => {
-            viz.store.abandon_move(key)?
-            // Whoever asked may have stopped waiting.
-            if !first { w.updates.push(.In { thread, event: .Notice { severity: .Warning, title: "It couldn't move to $machine", description: .Some(why.clone()) } }) }
-            .Answered(refused(why))
-        }
-        .Err(.Unheard { why }) if first => {
-            viz.store.abandon_move(key)?
-            .Answered(refused(why))
-        }
-        _ => {
-            viz.store.retry_move(key)?
-            .Unknown
-        }
+    let there = match outcome {
+        .Ok(.Created { thread: far }) => viz.types.ThreadId { machine: .Some(machine), number: far.number }
+        .Ok(reply) => return reply.clone()
+        .Err(.Unheard { why }) => return refused(why)
+        .Err(.Lost) => return refused("$machine didn't answer, but may have the thread. Look there before you try again. This one is as it was")
     }
+    let turns = viz.store.turns(thread, .None, 1)?
+    let went_on = w.find(thread) is .Some || !turns.is_empty() && last != .Some(turns[0].id) || viz.store.waiting(thread)? is .Some
+    if went_on { return refused("it is on $machine now as $there, but went on here meanwhile. So there are two of it, and this one stays") }
+    let _ = viz.store.add_after(thread, .MovedTo { thread: there })?
+    for timer in viz.store.timers()? { if timer.thread == thread { let _ = viz.store.delete_timer(timer.id)? } }
+    viz.store.archive_thread(thread, true)?
+    w.forget(thread)
+    w.timers_changed()
+    w.updates.push(.In { thread, event: .Replaced })
+    w.thread_changed(thread)?
+    .Created { thread: there }
+}
+
+/// Takes in a thread of another machine.
+fn Workspace.take_in(mut w: Workspace, p: viz.protocol.Parcel, now: viz.types.Moment) -> Step needs { sql.Db, viz.git.Git } fails { sql.Error } {
+    if w.harnesses.get_view(p.harness) is .None { return .Answered(w.no_harness(p.harness)) }
+    if p.turns.any({ past => !past.turn.asked().is_sound() }) { return .Answered(refused("what was attached to its prompts isn't where they say")) }
+    let dir = match directory(p.site)? { .Ok(path) => path, .Err(why) => return .Answered(refused(why)) }
+    let .Some(bundle) = p.bundle else {
+        let root = viz.git.Git.root(dir) catch { e => return .Answered(refused("$dir: ${e.message()}")) }
+        return .Answered(w.move_in(p, dir, root, now)?)
+    }
+    let at = viz.git.Git.place(dir, bundle) catch { e => return .Answered(refused("$dir: ${e.message()}")) }
+    .MakeWorktree(Plot { dir, use: .Moved { parcel: p.clone(), at } })
+}
+
+/// Has the thread live in `cwd`.
+fn Workspace.move_in(mut w: Workspace, p: viz.protocol.Parcel, cwd: str, root: Option<str>, now: viz.types.Moment) -> viz.protocol.Reply needs { sql.Db } fails { sql.Error } {
+    let project: Option<viz.types.ProjectId> = if root is .Some(path) { w.project_of(path, now, .Some(p.harness.clone()))?.map({ move one => one.id }) } else { .None }
+    let thread = viz.store.import_thread(p, project, cwd, now)?
+    w.timers_changed()
+    w.thread_changed(thread)?
+    .Created { thread }
 }

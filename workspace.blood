@@ -9,6 +9,6 @@ Workspace {
         "vendor/verify", "vendor/vt", "vendor/xml",
     ]
     grants: [
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
     ]
 }

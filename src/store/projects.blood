@@ -1,0 +1,69 @@
+namespace viz.store
+
+@derive(sql.Row)
+priv struct ProjectRow { id: viz.types.ProjectId, name: str, path: str, lead: viz.types.ThreadId }
+
+priv fn select_projects(rest: sql.Query) -> sql.Query {
+    sql"SELECT p.id, p.name, p.path, t.id AS lead FROM projects p JOIN threads t ON t.project = p.id AND t.kind = 'lead' ${rest}"
+}
+
+priv fn ProjectRow.read(row: ProjectRow) -> viz.protocol.Project {
+    viz.protocol.Project { id: row.id, name: row.name.clone(), path: row.path.clone(), lead: row.lead }
+}
+
+/// Every project here, by name.
+pub fn projects() -> Vec<viz.protocol.Project> needs { sql.Db } fails { sql.Error } {
+    [row.read() for row in select_projects(sql"ORDER BY p.name COLLATE NOCASE, p.id").query_as<ProjectRow>()?]
+}
+
+pub fn project(id: viz.types.ProjectId) -> Option<viz.protocol.Project> needs { sql.Db } fails { sql.Error } {
+    select_projects(sql"WHERE p.id = $id").query_opt<ProjectRow>()?.map({ move row => row.read() })
+}
+
+pub fn project_at(path: str) -> Option<viz.protocol.Project> needs { sql.Db } fails { sql.Error } {
+    select_projects(sql"WHERE p.path = $path").query_opt<ProjectRow>()?.map({ move row => row.read() })
+}
+
+/// Notes the project at `path`, with a lead on `harness`. Unless its owner says otherwise, it is called what its folder is.
+pub fn create_project(path: str, harness: viz.types.HarnessName, now: viz.types.Moment) -> viz.types.ProjectId needs { sql.Db } fails { sql.Error } {
+    let name = std.path.file_name(path) ?? path.clone()
+    sql.tx_write { tx =>
+        let id = tx.scalar<viz.types.ProjectId>(sql"INSERT INTO projects (name, path) VALUES ($name, $path) RETURNING id")?
+        let _ = tx.exec(sql"INSERT INTO threads (kind, project, title, cwd, harness, updated_at) VALUES ('lead', $id, '', $path, $harness, $now)")?
+        id
+    }?
+}
+
+pub fn rename_project(id: viz.types.ProjectId, name: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE projects SET name = $name WHERE id = $id".exec()?
+}
+
+/// The project is at `path` now, and so are the threads that worked in it, which are returned. Those in worktrees stay there.
+pub fn move_project(id: viz.types.ProjectId, path: str) -> Vec<viz.types.ThreadId> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        let old = tx.scalar<str>(sql"SELECT path FROM projects WHERE id = $id")?
+        let rows = tx.query_as<Numbered>(sql"""
+            UPDATE threads SET cwd = $path || substr(cwd, length($old) + 1)
+            WHERE project = $id AND (cwd = $old OR substr(cwd, 1, length($old) + 1) = $old || '/') RETURNING id
+        """)?
+        let _ = tx.exec(sql"UPDATE projects SET path = $path WHERE id = $id")?
+        let moved = [row.id for row in rows]
+        for thread in moved { let _ = tx.exec(sql"UPDATE sessions SET session = NULL, seen = NULL WHERE thread = $thread")? }
+        moved
+    }?
+}
+
+/// How many threads a project has besides its lead.
+pub fn threads_in(id: viz.types.ProjectId) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM threads WHERE project = $id AND kind = 'thread'".scalar<i64>()?.to_u64()
+}
+
+pub fn remove_project(id: viz.types.ProjectId) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        for lead in tx.query_as<Numbered>(sql"SELECT id FROM threads WHERE project = $id")? { forget_words(tx, lead.id)? }
+        let _ = tx.exec(sql"DELETE FROM projects WHERE id = $id")?
+    }?
+}
+
+@derive(Copy, sql.Row)
+struct Numbered { id: viz.types.ThreadId }

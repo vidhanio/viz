@@ -8,7 +8,7 @@ priv const HISTORY_ROWS: u64 = 8
 /// What is looked for among them, and the row that is chosen.
 struct Lookup { query: str = "", cursor: u64 = 0 }
 
-fn App.remember(mut s: App, said: viz.protocol.Written) {
+fn App.remember(mut s: App, said: viz.prompt.Written) {
     if std.text.trim(said.text).is_empty() { return }
     s.prompts.retain { one => one.text != said.text }
     s.prompts.push(said.clone())
@@ -16,7 +16,7 @@ fn App.remember(mut s: App, said: viz.protocol.Written) {
 }
 
 /// Earlier prompts, the latest last. Those of the open thread are the latest.
-fn App.history(s: App) -> Vec<viz.protocol.Written> {
+fn App.history(s: App) -> Vec<viz.prompt.Written> {
     let here = [past.turn.asked() for past in s.model.turns if past.turn.source is .None]
     let out = [one.clone() for one in s.prompts if !here.any({ said => said.text == one.text })]
     out.append_move(move here)
@@ -40,11 +40,11 @@ fn App.recall(mut s: App, older: bool) {
     s.finding = .None
 }
 
-priv fn one_line(said: viz.protocol.Written) -> str { std.text.join(std.text.split_whitespace(said.text), " ") }
+priv fn one_line(said: viz.prompt.Written) -> str { std.text.join(std.text.split_whitespace(said.text), " ") }
 
 /// Those that fit what is looked for, the latest or the best first, each only once.
-fn App.history_hits(s: App) -> Vec<viz.protocol.Written> {
-    let all: Vec<viz.protocol.Written> = []
+fn App.history_hits(s: App) -> Vec<viz.prompt.Written> {
+    let all: Vec<viz.prompt.Written> = []
     let prompts = s.history()
     let i = prompts.len()
     while i > 0 {
@@ -79,26 +79,26 @@ fn draw_history(mut v: ui.View<Msg>, s: App, width: f32) {
     let shown = std.num.min(hits.len(), HISTORY_ROWS)
     let cursor = std.num.min(s.lookup.cursor, std.u64.saturating_sub(hits.len(), 1))
     let start = std.u64.saturating_sub(cursor + 1, shown)
-    v.col("history", ui.Box { w: .Fixed { pt: width }, gap: 2.0, style: floating_card(mut v, t) }) { mut v =>
-        v.row("search", ui.Box { h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+    v.col("history", ui.Box { w: .Fixed { pt: width }, gap: HAIR, style: floating_card(mut v, t) }) { mut v =>
+        v.row("search", ui.Box { h: .Fixed { pt: HISTORY_ROW }, gap: SNUG, align: .Center, pad: ui.Insets.xy(GAP, 0.0) }) { mut v =>
             lucide_icon(mut v, "ic", .Search, .Muted, t)
-            v.field("q", "Search earlier prompts…", s.lookup.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: bare_field(mut v, s.lookup.query, t) }, |move q| Msg.HistoryQuery(move q))
+            v.field("q", "Search earlier prompts…", s.lookup.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: CONTROL }, style: bare_field(mut v, s.lookup.query, t) }, |move q| Msg.HistoryQuery(move q))
             v.on_key(.Up, ui.Mods {}, .HistoryMove(true))
             v.on_key(.Down, ui.Mods {}, .HistoryMove(false))
             v.on_key(.Enter, ui.Mods {}, .HistoryChoose(cursor))
         }
         hairline_h(mut v, "line", t)
         if hits.is_empty() {
-            v.row("none", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.row("none", ui.Box { h: .Fixed { pt: HISTORY_EMPTY }, align: .Center, justify: .Center }) { mut v =>
                 v.text("lbl", if s.lookup.query.is_empty() { "No earlier prompts" } else { "No matches" }, v.style(ui.Style { font: font_ui(), color: .Some(t.text_faint) }))
             }
         }
         for i in start..start + shown {
             let rest = if i == cursor { t.floating_selected } else { ui.Color.clear() }
             let wash = pressable(mut v, "h-$i", rest, t.floating_selected)
-            let style = v.style(ui.Style { corners: .Rounded, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), ..wash })
+            let style = v.style(ui.Style { corners: .Rounded, radius: RADIUS_CONTROL, pad: ui.Insets.xy(GAP, 0.0), ..wash })
             let words = one_line(hits[i])
-            v.row("h-$i", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, style }) { mut v =>
+            v.row("h-$i", ui.Box { h: .Fixed { pt: HISTORY_ROW }, align: .Center, style }) { mut v =>
                 fuzzy_text(mut v, "t", fit_label(mut v, words, font_ui(), width - 40.0), s.lookup.query, font_ui(), if i == cursor { t.text_strong } else { t.text }, t)
             }
             v.on_click(.HistoryChoose(i))

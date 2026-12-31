@@ -11,7 +11,7 @@
         }
       }
     ],
-    "harnesses": [{ "id": "codex", "name": "Codex", "brand": "codex" }],
+    "harnesses": [{ "id": "codex", "name": "Codex", "icon": "openai" }],
     "scenarios": {
       "Publish a preview for the design team.": {
         "steps": [
@@ -118,16 +118,16 @@
     { "do": "key", "key": "Enter" },
     { "do": "see", "text": "Publish it where?" },
     { "do": "click", "name": "Decline", "only": "desktop" },
-    { "do": "key", "key": "Escape", "only": "tui" },
+    { "do": "key", "key": "d", "mods": ["ctrl"], "only": "tui" },
     { "do": "see", "text": "Name the preview" },
     { "do": "resize", "w": 760, "h": 720, "only": "desktop" },
     { "do": "resize", "w": 80, "h": 24, "only": "tui" },
     { "do": "shot", "name": "07-narrow" },
     { "do": "click", "name": "Decline", "only": "desktop" },
-    { "do": "key", "key": "Escape", "only": "tui" },
+    { "do": "key", "key": "d", "mods": ["ctrl"], "only": "tui" },
     { "do": "see", "text": "https://example.org/atlas/login" },
     { "do": "click", "name": "2. Decline", "only": "desktop" },
-    { "do": "key", "key": "Escape", "only": "tui" },
+    { "do": "key", "key": "d", "mods": ["ctrl"], "only": "tui" },
     { "do": "see", "text": "I left it as it was." }
   ]
 }

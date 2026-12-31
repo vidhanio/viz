@@ -31,7 +31,7 @@ priv fn does_something(mut e: viz.session.edit.Editor, mut t: std.Tape) -> bool 
     match t.pick(8) {
         0 => {
             let (from, to) = viz.session.edit.ends(e.picked)
-            let target: viz.protocol.Target = if t.bool() { .File { path: "src/a.txt" } } else { .Blob { digest: viz.blobs.Digest.of(["1", "2"][t.pick(2)]), mime: "image/png" } }
+            let target: viz.prompt.Target = if t.bool() { .File { path: "src/a.txt" } } else { .Blob { digest: viz.blobs.Digest.of(["1", "2"][t.pick(2)]), mime: "image/png" } }
             e.attach(from, to, target)
             true
         }
@@ -50,7 +50,7 @@ test "whatever is pressed, no letter and nothing attached is ever cut in two" (s
 
 test "all of it can be taken back and repeated, with what was attached" (seed: u64) {
     verify.property(name: "editor_history", seed: seed, trials: 200) { mut t =>
-        let start = viz.protocol.Written.plain("see")
+        let start = viz.prompt.Written.plain("see")
         start.attach(.File { path: "a.txt" })
         let e = viz.session.edit.Editor.of(start)
         for _ in 0..t.uint_span(1, 25) { let _ = does_something(mut e, mut t) }
@@ -77,7 +77,7 @@ test "what someone makes of a prompt elsewhere keeps what is attached, as long a
 }
 
 test "the same thing attached again and again is still all there after a visit elsewhere" {
-    let said = viz.protocol.Written.plain("see")
+    let said = viz.prompt.Written.plain("see")
     for _ in 0..4 { said.attach(.File { path: "a.txt" }) }
     let e = viz.session.edit.Editor.of(said)
     e.rewrite("Do ${said.text}!")

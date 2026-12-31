@@ -13,59 +13,9 @@ impl std.Show for Error {
     }
 }
 
-/// Where a secret lives. Parsing records the source; loading reads it.
-@derive(Eq, Show)
-pub enum Secret {
-    File(str)
-    Env(str)
-}
-
-@derive(std.Json)
+@derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
-priv struct SecretFields {
-    @std.Json(omit_empty) file: Option<str> = .None
-    @std.Json(omit_empty) env: Option<str> = .None
-}
-
-impl std.Json for Secret {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        match x {
-            .File(file) => {
-                std.json.put(mut out, mut at, "{\"file\":")
-                std.json.put_str(mut out, mut at, file)
-                std.json.put(mut out, mut at, "}")
-            }
-            .Env(name) => {
-                std.json.put(mut out, mut at, "{\"env\":")
-                std.json.put_str(mut out, mut at, name)
-                std.json.put(mut out, mut at, "}")
-            }
-        }
-    }
-
-    fn from_json(bytes: [u8], mut at: u64) -> Secret fails { std.json.Bad } {
-        std.Json.from_json_at(bytes, mut at, 0)?
-    }
-
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Secret fails { std.json.Bad } {
-        let fields: SecretFields = std.Json.from_json_at(bytes, mut at, depth) catch {
-            std.json.Bad { at: offset, field, expected, found } => {
-                let expected = if field is .None { "{ file = \"..\" } or { env = \"..\" }" } else { expected.clone() }
-                fail std.json.Bad { at: offset, field, expected, found }
-            }
-        }
-        match (move fields.file, move fields.env) {
-            (.Some(file), .None) => .File(file)
-            (.None, .Some(name)) => .Env(name)
-            (.Some(_), .Some(_)) => fail std.json.Bad { at: 0, field: .None, expected: "only one of file or env", found: .Other }
-            (.None, .None) => fail std.json.Bad { at: 0, field: .None, expected: "{ file = \"..\" } or { env = \"..\" }", found: .Other }
-        }
-    }
-
-    fn absent() -> Secret fails { std.json.Bad } {
-        fail std.json.Bad { at: 0, field: .None, expected: "Secret", found: .Missing }
-    }
-}
+pub struct Secret { pub secret: str }
 
 /// A harness before its secrets are read.
 @derive(Eq, Show, std.Json)
@@ -76,6 +26,8 @@ pub struct HarnessSpec {
     pub name: Option<str> = .None
     /// Instead of the one for all harnesses.
     pub idle_timeout: Option<viz.timer.Span> = .None
+    pub icon: Option<str> = .None
+    pub usage: Vec<str> = []
     pub env: Map<str, Secret> = Map.new<str, Secret>()
 }
 
@@ -97,6 +49,14 @@ pub struct Preset {
     pub options: Map<str, str> = Map.new<str, str>()
 }
 
+/// What goes for every bot on Discord.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Discord {
+    /// The owner's user id. Every bot listens to them.
+    pub owner: Option<str> = .None
+}
+
 /// What `parse` returns: the config with secrets still unread.
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
@@ -106,7 +66,9 @@ pub struct File {
     pub default_harness: Option<str> = .None
     /// How long a session nobody uses stays open, for harnesses that don't say.
     pub idle_timeout: viz.timer.Span = viz.timer.Span.minutes(15)
-    pub usage: bool = true
+    pub secrets: Map<str, str> = Map.new()
+    pub discord: Discord = Discord {}
+    pub usage: Map<str, viz.usage.Settings> = Map.new()
     /// Whether to look for known harnesses on `PATH`.
     pub detect_harnesses: bool = true
     pub machines: Vec<str> = []
@@ -123,8 +85,8 @@ pub struct Harness {
     /// How long a session nobody uses stays open.
     pub idle_timeout: viz.timer.Span
     pub env: Map<str, std.Redacted<str>>
-    /// The mark it carries, if viz knows it or its command.
-    pub brand: Option<str> = .None
+    pub usage: Vec<str> = []
+    pub icon: Option<str> = .None
     /// Whether viz found it on `PATH` rather than in the config.
     pub detected: bool = false
 }
@@ -145,8 +107,11 @@ pub struct Config {
     pub default_harness: Option<viz.types.HarnessName>
     pub presets: Map<viz.types.PresetName, Preset> = Map.new<viz.types.PresetName, Preset>()
     pub harnesses: Map<viz.types.HarnessName, Harness>
-    /// Whether to ask the providers of these harnesses how much of the owner's subscriptions is used.
-    pub usage: bool = true
+    /// The files that secrets are in, by the names that the rest goes by.
+    pub secrets: Map<str, str> = Map.new()
+    pub owner: viz.connector.Owner = viz.connector.Owner {}
+    /// Enabled subscriptions and their resolved folder, secret path or program.
+    pub usage: Map<str, str> = Map.new()
     /// The owner's Base16 palette, when config.toml has a `[theme]` table.
     pub theme: Option<viz.theme.Palette> = .None
 }

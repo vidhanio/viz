@@ -2,46 +2,49 @@
 namespace viz.desktop
 
 fn welcome_mark(s: App) -> MarkKey {
-    MarkKey { brand: .Viz, px: mark_px(80.0, s.scale), dark: s.theme.dark }
+    MarkKey { icon: .Viz, px: mark_px(WELCOME_SIZE, s.scale), dark: s.theme.dark }
 }
 
-priv fn draw_draft_brand(mut v: ui.View<Msg>, s: App) {
+priv fn draw_draft_icon(mut v: ui.View<Msg>, s: App) {
     let height = v.height()
     let top = std.num.max(12.0f32, std.num.min((height - 44.0) * 0.254, height - 490.0))
     let pad = ui.Insets { top, bottom: 32.0 }
     v.col("welcome", ui.Box { align: .Center, pad }) { mut v =>
         if s.marks.find(welcome_mark(s)) is .Some(id) {
-            v.image_styled("viz", ui.Size { w: 80.0, h: 80.0 }, id, ui.StyleId.none())
+            v.image_styled("viz", ui.Size { w: WELCOME_SIZE, h: WELCOME_SIZE }, id, ui.StyleId.none())
             v.describe_image("viz")
         } else {
-            v.rect("viz", ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 80.0 } })
+            v.rect("viz", ui.Box { w: .Fixed { pt: WELCOME_SIZE }, h: .Fixed { pt: WELCOME_SIZE } })
         }
     }
 }
 
 priv fn draw_draft_location(mut v: ui.View<Msg>, s: App, width: f32) {
     let t = s.theme
-    let dir = s.repo ?? s.dir
-    let project = std.path.file_name(dir) ?? dir.clone()
+    let dir = s.folder ?? s.dir
+    let project = if s.model.projects.find({ p => p.path == dir && p.machine == s.machine }) is .Some(p) { p.name.clone() }
+        else { std.path.file_name(dir) ?? dir.clone() }
     let machine = if s.machine is .Some(m) { "$m" } else { "Local" }
     let checkout = match s.worktree {
         .None => "Current checkout"
         .Some(w) => if w.base is .Some(b) { "From $b" } else { "New worktree" }
     }
-    let pad = ui.Insets.xy(6.0, 0.0)
-    v.row("location", ui.Box { max_w: width, h: .Fixed { pt: 36.0 }, gap: 2.0, align: .Center, pad }) { mut v =>
-        let room = (width - 16.0) / 3.0
-        prompt_selector(mut v, "project", project, "", .Repo, s, room, .Some(.Folder))
+    let pad = ui.Insets.xy(SNUG, 0.0)
+    v.row("location", ui.Box { max_w: width, h: .Fixed { pt: FIELD_HEIGHT }, gap: HAIR, align: .Center, pad }) { mut v =>
+        let available = width - 2.0 * (SNUG + HAIR)
+        let room = available / 3.0
+        let project_w = SELECTOR_CHROME + v.measure_text(project, font_ui_medium())
+        let machine_w = SELECTOR_CHROME + v.measure_text(machine, font_ui_medium())
+        let remaining = available - std.num.min(room, project_w) - std.num.min(room, machine_w)
+        prompt_selector(mut v, "project", project, "", .Project, s, room, .Some(.Folder))
         prompt_selector(mut v, "mach", machine, "", .Machine, s, room, .Some(.Server))
-        prompt_selector(mut v, "wt", checkout, "", .Worktree, s, room, .Some(.GitBranch))
+        prompt_selector(mut v, "wt", checkout, "", .Worktree, s, remaining, .Some(.GitBranch))
         if width >= 560.0 {
-            // Three icon selectors take 49 points of padding and glyphs each.
-            let free = width - 168.0 - v.measure_text(project, font_ui_medium())
-                - v.measure_text(machine, font_ui_medium()) - v.measure_text(checkout, font_ui_medium())
+            let free = remaining - SELECTOR_CHROME - v.measure_text(checkout, font_ui_medium()) - GAP
             if free >= 96.0 {
                 let path = v.style(ui.Style { font: font_ui(), color: .Some(t.text_faint), text_align: .Some(.Right) })
                 let shown = prompt_label(mut v, dir, free, font_ui(), .Left)
-                v.text_box("path", shown, .Fill, .Fixed { pt: 18.0 }, path)
+                v.text_box("path", shown, .Fill, .Fixed { pt: LABEL_HEIGHT }, path)
             }
         }
     }

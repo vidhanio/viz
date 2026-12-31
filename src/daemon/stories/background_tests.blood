@@ -11,8 +11,8 @@ test "a harness speaking between turns opens its own turn, never filed under a l
             viz.store.wipe_for_tests()?
             let config = settings_from(if v1 { CONFIG.replace(r#"["mock"]"#, r#"["mock", "--v1"]"#) } else { CONFIG.clone() })?
             provide { InMemory(config, 1) } {
-                let id = sh("new bg")?
-                let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+                let id = sh("thread new bg")?
+                let thread = tid(id)?
                 let _ = sh("send $id 'background sleep 1; echo ready'")?
                 // Wait until Turn 1 ends and, in v2, the daemon has listened to the shelved harness.
                 let turn1_done = false
@@ -51,12 +51,12 @@ test "a harness speaking between turns opens its own turn, never filed under a l
     }
 }
 
-test "a new turn sent while the shelved harness speaks unprompted keeps them apart" {
+test "what is said while the shelved harness speaks unprompted reaches it there, once" {
     provide { viz.daemon.Memory } {
         let config = settings(0)?
         provide { InMemory(config, 1) } {
-            let id = sh("new race")?
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let id = sh("thread new race")?
+            let thread = tid(id)?
             let _ = sh("send $id 'background sleep 0; echo ready'")?
             // Stop listening when Turn 1 ends, before the shelved harness is polled again.
             let turn1_done = false
@@ -65,17 +65,16 @@ test "a new turn sent while the shelved harness speaks unprompted keeps them apa
                 true
             }
             assert turn1_done
-            // The owner sends before the listener runs: the daemon hears the harness first, so its unprompted
-            // work opens its own turn and the owner's prompt gets its own turn after it.
+            // The owner sends before the listener runs: the daemon hears the harness first, whose unprompted work opens its own
+            // turn. That hears the owner too.
             let _ = sh("send $id 'afterwards'")?
             settle()
-            let .Shown { turns, background, .. } = shown_of(thread)? else { fail std.NotFound {} }
-            assert turns.len() == 3
-            assert turns[1].turn.source == .Some(.Harness) && turns[1].turn.status() == .Completed
-            assert turns[1].entries.any({ e => e is .Text { text } && text.contains("It printed: ready") })
-            assert turns[2].turn.source is .None && turns[2].turn.status() == .Completed
-            assert turns[2].entries.any({ e => e is .Text { text } && text.contains("echo: afterwards") })
-            assert !turns[2].entries.any({ e => e is .Text { text } && text.contains("ready") })
+            let .Shown { turns, queue, background, .. } = shown_of(thread)? else { fail std.NotFound {} }
+            assert statuses(id)? == "completed completed" && queue.is_empty()
+            assert turns[1].turn.source == .Some(.Harness)
+            let told = turns[1].entries.find_index({ e => e is .Steer { said, .. } && said.text == "afterwards" }) ?? fail std.NotFound {}
+            assert turns[1].entries[..told].any({ e => e is .Text { text } && text.contains("It printed: ready") })
+            assert turns[1].entries[told..].any({ e => e is .Text { text } && text.contains("afterwards") })
             assert background == .Some([])
         }
     }
@@ -86,8 +85,8 @@ test "stopping a background terminal between turns, detached subagents updating 
         let config = settings(0)?
         provide { InMemory(config, seed) } {
             // 1. Stop a running background terminal between turns via Ask.StopWork: no ghost turn is opened.
-            let id = sh("new stop-bg")?
-            let thread = viz.types.ThreadId.new(std.num.parse_i64(id)?)
+            let id = sh("thread new stop-bg")?
+            let thread = tid(id)?
             let _ = sh("send $id 'background sleep 60'")?
             settle()
             let .Shown { background, turns, .. } = shown_of(thread)? else { fail std.NotFound {} }
@@ -100,8 +99,8 @@ test "stopping a background terminal between turns, detached subagents updating 
             assert cleared == .Some([]) && after_stop.len() == 1
 
             // 2. Detached subagent stays listed in background after Turn 1 ends, then updates Turn 1 in place when it finishes.
-            let sid = sh("new detach-bg")?
-            let sub_thread = viz.types.ThreadId.new(std.num.parse_i64(sid)?)
+            let sid = sh("thread new detach-bg")?
+            let sub_thread = tid(sid)?
             let _ = sh("send $sid 'detach sleep 1; echo found'")?
             let saw_sub_bg = false
             let _ = try viz.client.Daemon.listen() { _news =>
@@ -120,8 +119,8 @@ test "stopping a background terminal between turns, detached subagents updating 
             assert sub_turns[0].entries.any({ e => e is .Subagent { status: .Completed, messages, .. } && messages.any({ m => m.text.contains("It printed: found") }) })
 
             // 3. Harness dying between turns clears background cleanly without opening a failed turn, and the next prompt starts fresh.
-            let did = sh("new die-bg")?
-            let die_thread = viz.types.ThreadId.new(std.num.parse_i64(did)?)
+            let did = sh("thread new die-bg")?
+            let die_thread = tid(did)?
             let _ = sh("send $did 'background sleep 1; kill $$PPID'")?
             settle()
             let .Shown { background: dead_bg, turns: dead_turns, .. } = shown_of(die_thread)? else { fail std.NotFound {} }
@@ -254,7 +253,7 @@ priv fn wake_kept_apart(thread: viz.types.ThreadId) -> bool needs { viz.client.D
 }
 
 test "the real daemon listens to shelved v2 harnesses, stops background work, reaps dead ones and shuts down cleanly" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, http.TlsNone, systemd.Notify.None } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Log.Null, http.TlsNone, tls.Disabled, systemd.Notify.None } {
         let watched = std.sys.Signals.open([.Term])?
         defer { let _ = try std.sys.Signals.close(move watched) }
         let environment = std.sys.Env.snapshot()
@@ -262,9 +261,9 @@ test "the real daemon listens to shelved v2 harnesses, stops background work, re
         defer std.r#test.TempDir.close_quiet(move place)
         let dir = std.r#test.TempDir.path(place).clone()
         std.sys.write_text("$dir/agent", V2_BG_AGENT)?
-        std.sys.write_text("$dir/config.toml", "detect_harnesses = false\nusage = false\ndefault_harness = \"sh\"\n[harnesses.sh]\ncommand = [\"/bin/sh\", \"$dir/agent\"]\n")?
+        std.sys.write_text("$dir/config.toml", "detect_harnesses = false\ndefault_harness = \"sh\"\n[harnesses.sh]\ncommand = [\"/bin/sh\", \"$dir/agent\"]\n")?
         let config = viz.config.load("$dir/config.toml", "/")?
-        let places = Places { socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone() }
+        let places = Places { me: viz.types.MachineName.new("here"), socket: "$dir/viz.sock", data: dir.clone(), room: dir.clone() }
         provide { std.sys.Env.Fixed(move environment), log.File(viz.journal.file(dir)), sql.sqlite.Open("$dir/viz.db", .{}), viz.client.Ssh.Program } {
             viz.store.migrate()?
             claim(places.socket)?

@@ -1,22 +1,6 @@
-/// Threads that belong to another machine. That machine's viz runs them, keeps the conversation and decides what they are called;
-/// this one lists them among its own. These are the rules for what may be asked of such a thread, and for what an answer, or
-/// silence, means.
-///
-/// Whatever that machine has to hear is written down before it is said, so that neither a lost connection nor a crash here can
-/// make viz forget it.
+/// What one machine says to another. Each calls threads by numbers of its own, so whatever crosses over is renamed on the way: what the
+/// `speaker` calls `12`, the `listener` calls `laptop:12`.
 namespace viz.away
-
-/// How far a thread on another machine has come. `far` is its number there.
-@derive(Eq, Hash, Show)
-pub enum Standing {
-    /// The order is on its way for the first time.
-    Asking { order: viz.protocol.Order }
-    /// The order may have been heard, so it is given again until someone knows.
-    Asked { order: viz.protocol.Order }
-    There { far: viz.types.ThreadId }
-    /// It was stopped here, and hasn't heard of it yet.
-    Stopping { far: viz.types.ThreadId, tree: bool }
-}
 
 /// Why another machine didn't answer.
 @derive(Eq, Show)
@@ -32,55 +16,109 @@ impl viz.fault.Broken for Silence {
     fn lost(_call: str) -> Self { .Lost }
 }
 
-/// What that machine has to be told again until it answers.
-pub fn Standing.owes(s: Standing) -> Option<viz.protocol.Request> {
-    match s {
-        .Asked { order } => .Some(.Host { order: order.clone() })
-        .Stopping { far, tree } => .Some(.To { thread: far, ask: .Stop { tree } })
-        .Asking { .. } | .There { .. } => .None
+/// What to tell whoever asked.
+pub fn Silence.message(s: Silence, machine: viz.types.MachineName) -> str {
+    match s { .Unheard { why } => why.clone(), .Lost => "$machine didn't answer. If this was to change something, look whether it did" }
+}
+
+/// Who says something to whom.
+@derive(Copy)
+pub struct Way { pub speaker: viz.types.MachineName, pub listener: viz.types.MachineName }
+
+priv fn Way.id(w: Way, id: viz.types.ThreadId) -> viz.types.ThreadId { id.heard_from(w.speaker, w.listener) }
+
+priv fn Way.maybe(w: Way, id: Option<viz.types.ThreadId>) -> Option<viz.types.ThreadId> { if id is .Some(one) { .Some(w.id(one)) } else { .None } }
+
+priv fn Way.source(w: Way, source: Option<viz.connector.Source>) -> Option<viz.connector.Source> {
+    match source {
+        .Some(.Thread { sender, waits }) => .Some(.Thread { sender: viz.connector.Sender { thread: w.id(sender.thread), ..sender.clone() }, waits })
+        .Some(.Child { thread }) => .Some(.Child { thread: w.id(thread) })
+        _ => source.clone()
     }
 }
 
-/// `ask` as that machine should hear it, and where the thread stands from before it is said. `None` if it can't be said yet.
-pub fn Standing.ask(s: Standing, ask: viz.protocol.Ask) -> Option<(viz.protocol.Request, Standing)> {
-    match s {
-        .Asking { .. } | .Asked { .. } => .None
-        // A stop that arrives late would cut these off too.
-        .Stopping { .. } if ask is .Send { .. } | .Hurry => .None
-        .There { far } | .Stopping { far, .. } => {
-            let next = if ask is .Stop { tree } { Standing.Stopping { far, tree: tree || s is .Stopping { tree: true, .. } } } else { s.clone() }
-            .Some((.To { thread: far, ask: ask.clone() }, next))
+priv fn Way.entry(w: Way, entry: viz.transcript.Entry) -> viz.transcript.Entry {
+    match entry {
+        .Steer { said, source } => .Steer { said: said.clone(), source: w.source(source) }
+        .Told { to, name, text } => .Told { to: w.id(to), name: name.clone(), text: text.clone() }
+        .System { event: .MovedTo { thread } } => .System { event: .MovedTo { thread: w.id(thread) } }
+        .System { event: .MovedFrom { thread } } => .System { event: .MovedFrom { thread: w.id(thread) } }
+        _ => entry.clone()
+    }
+}
+
+priv fn Way.turn(w: Way, turn: viz.protocol.Turn) -> viz.protocol.Turn { viz.protocol.Turn { source: w.source(turn.source), ..turn.clone() } }
+
+priv fn Way.queue(w: Way, queue: [viz.protocol.Queued]) -> Vec<viz.protocol.Queued> { [viz.protocol.Queued { source: w.source(one.source), ..one.clone() } for one in queue] }
+
+pub fn Way.past(w: Way, past: viz.protocol.PastTurn) -> viz.protocol.PastTurn {
+    viz.protocol.PastTurn { turn: w.turn(past.turn), entries: [w.entry(entry) for entry in past.entries] }
+}
+
+pub fn Way.thread(w: Way, thread: viz.protocol.Thread) -> viz.protocol.Thread {
+    viz.protocol.Thread { id: w.id(thread.id), parent: w.maybe(thread.parent), ..thread.clone() }
+}
+
+pub fn Way.project(w: Way, project: viz.protocol.Project) -> viz.protocol.Project {
+    viz.protocol.Project { machine: .Some(w.speaker), lead: w.id(project.lead), ..project.clone() }
+}
+
+pub fn Way.timer(w: Way, timer: viz.protocol.Timer) -> viz.protocol.Timer { viz.protocol.Timer { thread: w.id(timer.thread), ..timer.clone() } }
+
+pub fn Way.hit(w: Way, hit: viz.protocol.Hit) -> viz.protocol.Hit { viz.protocol.Hit { thread: w.id(hit.thread), ..hit.clone() } }
+
+/// Something asked of one of the listener's threads.
+pub fn Way.ask(w: Way, ask: viz.protocol.Ask) -> viz.protocol.Ask {
+    match ask {
+        .Send { prompt, queue, anchors, from: .Some(sender) } => .Send {
+            prompt: prompt.clone(), queue, anchors: anchors.clone(), from: .Some(viz.connector.Sender { thread: w.id(sender.thread), ..sender.clone() }),
         }
+        _ => ask.clone()
     }
 }
 
-/// Where it stands after that machine answered `request` with `reply`. `None` if the thread is no more.
-pub fn Standing.answered(s: Standing, request: viz.protocol.Request, reply: viz.protocol.Reply) -> Option<Standing> {
-    match (s, request) {
-        (.Asking { .. } | .Asked { .. }, .Host { .. }) => if reply is .Created { thread } { .Some(.There { far: thread }) } else { .None }
-        (.Stopping { far, tree }, .To { ask: .Stop { tree: stopped }, .. }) if !tree || stopped => .Some(.There { far })
-        (_, .To { ask: .Delete, .. }) if reply is .Done => .None
-        _ => .Some(s.clone())
+pub fn Way.wish(w: Way, wish: viz.protocol.Wish, at: viz.protocol.Site) -> viz.protocol.Wish {
+    viz.protocol.Wish { on: .None, at: at.clone(), parent: w.maybe(wish.parent), ..wish.clone() }
+}
+
+/// A whole thread, on its way.
+pub fn Way.parcel(w: Way, parcel: viz.protocol.Parcel) -> viz.protocol.Parcel {
+    viz.protocol.Parcel { parent: w.maybe(parcel.parent), turns: [w.past(turn) for turn in parcel.turns], ..parcel.clone() }
+}
+
+pub fn Way.reply(w: Way, reply: viz.protocol.Reply) -> viz.protocol.Reply {
+    match reply {
+        .Created { thread } => .Created { thread: w.id(thread) }
+        .Threads { threads, projects, .. } => .Threads { threads: [w.thread(one) for one in threads], projects: [w.project(one) for one in projects] }
+        .Timers { timers, .. } => .Timers { timers: [w.timer(one) for one in timers] }
+        .Hits { hits, .. } => .Hits { hits: [w.hit(one) for one in hits] }
+        .Shown { thread, turns, questions, queue, commands, background, has_more, turn_count, tool_count } => .Shown {
+            thread: w.thread(thread), turns: [w.past(turn) for turn in turns], questions: questions.clone(), queue: w.queue(queue),
+            commands: commands.clone(), background: background.clone(), has_more, turn_count, tool_count,
+        }
+        _ => reply.clone()
     }
 }
 
-/// Where it stands after `request` got no answer. `None` if the thread never came to be.
-pub fn Standing.unanswered(s: Standing, request: viz.protocol.Request, silence: Silence) -> Option<Standing> {
-    match (s, request) {
-        (.Asking { order }, .Host { .. }) => if silence == .Lost { .Some(.Asked { order: order.clone() }) } else { .None }
-        _ => .Some(s.clone())
+/// News of the speaker's own. `None` for what it only passes on, or is of no use to others.
+pub fn Way.update(w: Way, update: viz.protocol.Update) -> Option<viz.protocol.Update> {
+    match update {
+        .Thread { thread } if thread.id.machine is .None => .Some(.Thread { thread: w.thread(thread) })
+        .Deleted { thread } if thread.machine is .None => .Some(.Deleted { thread: w.id(thread) })
+        .Project { project } if project.machine is .None => .Some(.Project { project: w.project(project) })
+        .ProjectRemoved { project, machine: .None } => .Some(.ProjectRemoved { project, machine: .Some(w.speaker) })
+        .In { thread, event } if thread.machine is .None => .Some(.In { thread: w.id(thread), event: w.event(event) })
+        .CatalogueChanged { on: .None, revision } => .Some(.CatalogueChanged { on: .Some(w.speaker), revision })
+        .TimersChanged => .Some(.TimersChanged)
+        _ => .None
     }
 }
 
-/// Whether a thread there that `key` started is the one this order asks for. Such news can come before the answer, or instead.
-pub fn Standing.awaits(s: Standing, key: viz.types.StartKey) -> bool {
-    match s { .Asking { order } | .Asked { order } => order.key == key, .There { .. } | .Stopping { .. } => false }
-}
-
-/// Where it stands after viz here was restarted, perhaps while it waited for an answer.
-pub fn Standing.after_restart(s: Standing) -> Standing {
-    match s {
-        .Asking { order } => .Asked { order: order.clone() }
-        .Asked { .. } | .There { .. } | .Stopping { .. } => s.clone()
+priv fn Way.event(w: Way, event: viz.protocol.Event) -> viz.protocol.Event {
+    match event {
+        .Turn { turn } => .Turn { turn: w.turn(turn) }
+        .Entry { turn, place, entry } => .Entry { turn, place, entry: w.entry(entry) }
+        .Queue { queue } => .Queue { queue: w.queue(queue) }
+        _ => event.clone()
     }
 }

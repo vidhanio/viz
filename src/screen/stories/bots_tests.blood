@@ -1,115 +1,126 @@
 namespace viz.screen
 
-priv fn clear_field(mut s: Screen) needs { Tty, viz.client.Daemon } { act(mut s, 'u', terminal.MOD_CTRL) }
-
-test "screen makes a bot, edits who it is, pauses it and deletes it, all without leaving" (seed: u64) {
+test "make a bot, pause it, start afresh and retire it with its history" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
-        provide { viz.daemon.InMemory(config, seed) } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
             let s = begin("/repo")?
             watch(mut s)
-            write(mut s, "half a thought")
-            // The list has a way to make one before there are any.
-            assert_shows(mut s, ["Bots", "+ New"])
-            let _ = dispatch(mut s, s.receive(.Bot(.New)))
-            assert_shows(mut s, ["New bot", "Letters, digits", "Description", "Discord token", "ctrl+s"])
-
-            // It says what is wrong and keeps what was typed.
-            write(mut s, "no spaces")
+            write(mut s, "draft")
+            choose_command(mut s, "bot new")
+            assert_shows(mut s, ["New bot", "Name", "Who is it?"])
             act(mut s, 's', terminal.MOD_CTRL)
-            assert_shows(mut s, ["Give it a name", "no spaces"])
-            clear_field(mut s)
+            assert_shows(mut s, ["Use a bot name"])
             write(mut s, "ava")
-            for _ in 0..7 { act(mut s, terminal.KEY_TAB) }
-            assert s.bots.form is .Some(form) && form.entries[form.at].field == .Schedules
-            write(mut s, "daily = 0 9 * * * = Say hello\\nand how")
             act(mut s, terminal.KEY_TAB)
-            write(mut s, "# Ava")
-            act(mut s, terminal.KEY_ENTER)
-            let _ = dispatch(mut s, s.key(.Paste { span: std.bytes.Span { off: 0, len: 10 } }, "She helps."))
-            assert_shows(mut s, ["# Ava", "She helps."])
-            act(mut s, 's', terminal.MOD_CTRL)
+            write(mut s, "A gardener.")
+            click_at(mut s, "Save")
             watch(mut s)
-            assert s.bots.form is .None && s.toast == .Some(.Good("Created ava"))
-            let .Bot { bot, instructions, .. } = viz.client.Daemon.ask(.Bot { name: viz.types.BotName.new("ava") })? else { fail std.NotFound {} }
-            assert instructions.contains("# Ava\nShe helps.")
-            assert bot.schedules[0].prompt == "Say hello\nand how" && bot.enabled
-
-            // Its thread is open, with who it is beside it, and what was being written waits where it was.
-            assert s.model.active == bot.thread && s.local_bot() is .Some(_)
-            assert_shows(mut s, ["AGENTS.md", "She helps.", "daily", "0 9 * * *", "Enabled", "‖ Pause"])
-            assert !s.editor.text().contains("ava")
-            let .Some(thread) = bot.thread else { fail std.NotFound {} }
-            let _ = dispatch(mut s, s.receive(news_for_screen(.Changed(.In { thread, event: .DiscordWaiting { messages: ["Discord DM · Vee: check again"] } }))))
-            assert_shows(mut s, ["Queued", "check again"])
-            let _ = dispatch(mut s, s.receive(news_for_screen(.Changed(.In { thread, event: .DiscordWaiting { messages: [] } }))))
-            assert_hides(mut s, ["check again"])
-
-            // What it writes about itself meanwhile shows, and isn't undone by a form that left it alone.
-            std.sys.write_text("${bot.workspace}/AGENTS.md", "Likes tea.")?
-            say(mut s, "/edit-bot")
-            assert_shows(mut s, ["Edit ava", "Likes tea."])
-            std.sys.write_text("${bot.workspace}/AGENTS.md", "Likes coffee.")?
-            act(mut s, terminal.KEY_TAB)
-            act(mut s, ' ')
-            assert_shows(mut s, ["[ ] Paused"])
-            // Esc asks before it drops that.
+            let ava = s.model.threads[s.model.current() ?? fail std.NotFound {}].clone()
+            assert ava.kind is .Bot { .. } && ava.title == "ava" && s.editor.is_empty()
+            assert std.sys.Fs.read_text("${ava.cwd}/AGENTS.md")?.contains("A gardener.")
+            say(mut s, "hello")
+            watch(mut s)
+            assert_shows(mut s, ["echo: hello"])
+            choose_command(mut s, "copy")
+            assert Tty.paste() == .Some("echo: hello")
+            say(mut s, "/bot pause")
+            watch(mut s)
+            assert_shows(mut s, ["Paused"])
+            say(mut s, "/bot pause")
+            watch(mut s)
+            assert_hides(mut s, ["Paused"])
+            say(mut s, "/bot wipe")
+            assert_shows(mut s, ["Wipe ava?"])
             act(mut s, terminal.KEY_ESCAPE)
-            assert_shows(mut s, ["Not saved. Esc again leaves it"])
-            act(mut s, 's', terminal.MOD_CTRL)
-            watch(mut s)
-            assert s.toast == .Some(.Good("Saved ava")) && std.sys.Fs.read_text("${bot.workspace}/AGENTS.md")? == "Likes coffee."
-            assert_shows(mut s, ["Paused", "› Resume", "Likes coffee."])
-            say(mut s, "/pause-bot")
-            watch(mut s)
-            assert s.bots.all[0].enabled && s.bots.all[0].schedules.len() == 1
-            assert_shows(mut s, ["‖ Pause"])
-
-            // Deleting asks first.
-            say(mut s, "/delete-bot")
-            assert_shows(mut s, ["Delete ava?", "its files stay"])
-            act(mut s, terminal.KEY_ESCAPE)
-            assert s.bots.all.len() == 1 && s.bots.doomed is .None
-            say(mut s, "/delete-bot")
+            assert_hides(mut s, ["Started afresh"])
+            say(mut s, "/bot wipe")
             act(mut s, 'y')
             watch(mut s)
-            assert s.bots.all.is_empty() && s.bots.page is .None && std.sys.Fs.exists("${bot.workspace}/AGENTS.md")?
+            assert_shows(mut s, ["echo: hello", "Started afresh"])
+            say(mut s, "/bot delete")
+            assert_shows(mut s, ["Delete ava?", "archived thread"])
+            click_at(mut s, "Cancel")
+            assert s.model.active == .Some(ava.id)
+            say(mut s, "/bot delete")
+            act(mut s, 'y')
+            watch(mut s)
+            assert s.model.index(ava.id) is .None && s.editor.text() == "draft"
+            let .Threads { threads, .. } = viz.client.Daemon.ask(.Archived {})? else { fail std.NotFound {} }
+            assert threads.any({ one => one.id == ava.id && one.kind is .Thread })
         }
     }
 }
 
-test "screen keeps a stored token without showing it, and passes on what the daemon refuses" {
+test "connect a bot to Discord and follow both sides of an exchange in the timeline" {
     provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
-        let config = one_repo()?
-        provide { viz.daemon.InMemory(config, 1) } {
-            let name = viz.types.BotName.new("nova")
-            let token = viz.protocol.BotToken.Inline { value: "sesame" }
-            assert viz.client.Daemon.ask(.CreateBot { spec: viz.protocol.BotSpec { name: name.clone(), enabled: false, discord: .Some(viz.protocol.BotDiscord { token, users: [discord.UserId.new(7)] }) } })? is .Bot { .. }
+        let config = one_project()?
+        config.secrets.insert("garden", "/key")
+        std.sys.write_text("/key", "ava-token")?
+        let town = discord.Scene.new(discord.GuildId.new(7))
+        let ana = discord.UserId.new(1)
+        let garden = discord.ChannelId.new(10)
+        town.add_person(ana, "Ana")
+        town.add_bot(discord.UserId.new(8), "ava", "ava-token")
+        town.add_channel(garden, "garden")
+        town.add_channel(discord.ChannelId.new(11), "private")
+        provide { discord.Town.Memory(town), viz.daemon.InMemory(config, 1) } {
+            let _ = viz.client.Daemon.ask(.CreateBot { name: viz.types.BotName.new("ava") })?
             let s = begin("/repo")?
             watch(mut s)
-            assert_shows(mut s, ["Bots", "nova", "Paused"])
-            let _ = dispatch(mut s, s.receive(.Bot(.Edit(name))))
-            assert_shows(mut s, ["Edit nova", "Stored. Type to replace it"])
-            let .Some(form) = s.bots.form else { assert false; return }
-            let .Ok(spec) = form.spec() else { assert false; return }
-            assert spec.keep_token && spec.discord is .Some(d) && d.users == [discord.UserId.new(7)]
-            // One that is typed is hidden, but not where one is found.
-            let _ = dispatch(mut s, s.receive(.Bot(.Field(3))))
-            write(mut s, "abc123")
-            assert_hides(mut s, ["abc123"])
-            clear_field(mut s)
-            write(mut s, "env:NOVA")
-            assert_shows(mut s, ["env:NOVA"])
+            click_at(mut s, "ava")
+            say(mut s, "/bot connect")
+            assert_shows(mut s, ["Connect to Discord", "Secret name", "User IDs", "Channel IDs"])
+            say(mut s, "garden")
+            say(mut s, "1")
+            write(mut s, "10")
             act(mut s, 's', terminal.MOD_CTRL)
             watch(mut s)
-            assert s.bots.all[0].discord is .Some(d) && d.token == .Env { name: "NOVA" }
+            assert_shows(mut s, ["Connections", "Discord", "Connected"])
+            say(mut s, "/bot connect")
+            assert_shows(mut s, ["garden", "10"])
+            assert_hides(mut s, ["ava-token"])
+            act(mut s, terminal.KEY_ESCAPE)
+            say(mut s, "/bot reconnect")
+            watch(mut s)
+            let _ = discord.Town.say(ana, garden, "<@8> hello", .None)?
+            watch(mut s)
+            assert_shows(mut s, ["Ana · #garden", "hello", "Nobody was answered"])
+            say(mut s, "run viz send discord:10 'hi Ana'")
+            watch(mut s)
+            assert_shows(mut s, ["To #garden", "hi Ana"])
+            assert discord.Town.take_deeds().any({ deed => deed is .Posted { text: "hi Ana", .. } })
+            assert s.timeline.lines.any({ line => line.text.contains("Ana ·") && !line.links.is_empty() })
+            assert s.timeline.lines.any({ line => line.text.contains("To #garden") && !line.links.is_empty() })
+            say(mut s, "run viz send discord:11 hello")
+            watch(mut s)
+            let _ = frame(mut s)
+            assert s.timeline.lines.any({ line => line.ink is .Bad && line.text.contains("not on your allowlist") })
+            say(mut s, "/bot disconnect")
+            watch(mut s)
+            assert_hides(mut s, ["Connections"])
+        }
+    }
+}
 
-            // A name that is taken is said in the form.
-            let _ = dispatch(mut s, s.receive(.Bot(.New)))
-            write(mut s, "nova")
-            act(mut s, 's', terminal.MOD_CTRL)
-            assert s.bots.form is .Some(open) && !open.trouble.is_empty()
-            for (w, h) in [(80u16, 24u16), (40, 12), (28, 8)] { let _ = frame(mut s, w, h) }
+test "a message between threads opens either end of the exchange" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let .Created { thread: ava } = viz.client.Daemon.ask(.CreateBot { name: viz.types.BotName.new("ava") })? else { fail std.NotFound {} }
+            let s = begin("/repo")?
+            watch(mut s)
+            act(mut s, 'n', terminal.MOD_CTRL)
+            say(mut s, "hello")
+            watch(mut s)
+            let writer = s.model.active
+            say(mut s, "run viz send ava 'good day'")
+            watch(mut s)
+            click_at(mut s, "To ava")
+            assert s.model.active == .Some(ava)
+            assert_shows(mut s, ["good day"])
+            click_at(mut s, "↗ hello")
+            assert s.model.active == writer
         }
     }
 }

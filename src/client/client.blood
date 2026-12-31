@@ -126,20 +126,19 @@ priv fn Pace.patience(p: Pace) -> http.ClientTimeout {
 priv fn pace(request: viz.protocol.Request) -> Pace {
     match request {
         .To { ask, .. } => match ask {
-            .Commit { .. } | .Push { .. } | .Pull { .. } | .Land { .. } | .Clear { .. } | .Propose { .. } | .DraftPr { .. } | .DraftMessage { .. }
-                | .Move { .. } => .Slow
-            .Undo { .. } | .Redo | .Set { .. } | .Settings { .. } => .Moving
-            .Checkout { fetch } => if fetch { .Moving } else { .Default }
+            .RemoveWorktree { .. } | .Move { .. } => .Slow
+            .Set { .. } | .Settings { .. } => .Moving
             .Stop { tree } => if tree { .Moving } else { .Default }
-            .Show | .Send { .. } | .Files { .. } | .Hurry | .Unsend | .StopWork { .. } | .Look { .. } | .Answer { .. } | .Rename { .. } | .Archive { .. } | .Delete
-                | .Remind { .. } | .Say { .. } | .Message { .. } | .Discord { .. } => .Default
+            .Show { .. } | .Send { .. } | .SendNow { .. } | .TakeBack { .. } | .StopWork { .. } | .Look { .. } | .Checkout | .Files { .. } | .Answer { .. }
+                | .Rename { .. } | .Archive { .. } | .Delete | .Wipe | .Pause { .. } | .Connect { .. } | .Disconnect { .. } | .Reconnect { .. } | .Remind { .. }
+                | .Act { .. } => .Default
         }
         // A new worktree is set up by a command of the owner's.
-        .Create { .. } | .Host { .. } | .ReceiveMove { .. } => .Slow
-        .Catalogue { on } => if on is .Some { .Moving } else { .Default }
-        .Branches { .. } | .BranchesHere { .. } | .Files { .. } | .FilesHere { .. } | .Harnesses { .. } | .Settings { .. } | .Search { .. } | .Repos { .. } | .Timers => .Moving
-        .Forget { on, .. } => if on is .Some { .Moving } else { .Default }
-        .Threads | .Archived | .TimersHere | .SearchHere { .. } | .Usage | .Bots | .Bot { .. } | .CreateBot { .. } | .UpdateBot { .. } | .ReconnectBot { .. } | .DeleteBot { .. } => .Default
+        .Create { .. } | .Adopt { .. } => .Slow
+        .Catalogue { on } | .RenameProject { on, .. } | .RemoveProject { on, .. } | .Harnesses { on } | .Forget { on, .. } => if on is .Some { .Moving } else { .Default }
+        .Threads { everywhere } | .Archived { everywhere } | .Timers { everywhere } | .Search { everywhere, .. } => if everywhere { .Moving } else { .Default }
+        .Branches { .. } | .Files { .. } | .Settings { .. } | .MoveProject { .. } | .CreateBot { .. } => .Moving
+        .Open { .. } | .Usage => .Default
     }
 }
 
@@ -180,11 +179,10 @@ fn get_over(move way: std.os.Fd, digest: viz.blobs.Digest, local_only: bool = fa
     if stream.status() == FOREIGN { fail Error.Foreign }
     if stream.status() == NOT_FOUND { return .None }
     let mime = stream.header("content-type") ?? ""
-    let name = named(stream.header(NAME))
     let bytes = stream.read_all_bytes() catch { _ => fail Error.Lost }
     if !stream.is_ok() { fail Error.Confused { why: std.text.from_utf8_lossy(bytes) } }
     if viz.blobs.Digest.of(bytes) != digest { fail Error.Confused { why: "that is another blob" } }
-    .Some(viz.blobs.Blob { bytes, mime, name })
+    .Some(viz.blobs.Blob { bytes, mime })
 }
 
 /// A name from its header. `None` if it had none.

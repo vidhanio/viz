@@ -6,9 +6,10 @@ priv fn quiet_scene() -> viz.scene.Scene needs { std.sys.Fs } fails { viz.scene.
 }
 
 priv fn only_thread() -> viz.types.ThreadId needs { viz.client.Daemon, std.test.Asserts } fails { viz.client.Error, std.NotFound } {
-    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads)? else { fail std.NotFound {} }
-    assert threads.len() == 1
-    threads[0].id
+    let .Threads { threads, .. } = viz.client.Daemon.ask(.Threads {})? else { fail std.NotFound {} }
+    let plain = [one.id for one in threads if one.kind is .Thread]
+    assert plain.len() == 1
+    plain[0]
 }
 
 /// Says something long after there was anything to hear, and waits until that is heard of.

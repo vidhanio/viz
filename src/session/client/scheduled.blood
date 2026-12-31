@@ -12,9 +12,8 @@ pub struct ScheduledRow {
     pub due: str
     /// What it says, on one line.
     pub prompt: str
-    /// False for a repeating timer from a bot's config, which is cancelled there.
-    pub can_cancel: bool
-    pub machine: Option<viz.types.MachineName>
+    /// What it is called, if it repeats.
+    pub name: Option<str> = .None
 }
 
 /// The open thread's timers, soonest first. Empty when it has none or no thread is open.
@@ -22,14 +21,9 @@ pub fn scheduled_rows(model: viz.session.Model, now: viz.types.Moment) -> Vec<Sc
     let .Some(active) = model.active else { return [] }
     let out: Vec<ScheduledRow> = []
     for one in model.timers {
-        if one.thread != .Some(active) { continue }
-        if one.machine is .Some(machine) && model.silent.contains(machine) { continue }
+        if one.thread != active || active.machine is .Some(machine) && model.silent.contains(machine) { continue }
         out.push(ScheduledRow {
-            timer: one.timer.id,
-            due: due_text(one.timer.due_at, now),
-            prompt: one_line(one.timer.prompt),
-            can_cancel: one.timer.repeat is .None,
-            machine: one.machine.clone(),
+            timer: one.id, due: due_text(one.due_at, now), prompt: one_line(one.prompt), name: if one.repeat is .Some(repeat) { .Some(repeat.name.clone()) } else { .None },
         })
     }
     out
@@ -54,7 +48,5 @@ pub fn one_line(text: str) -> str {
     truncate_utf8(clean, MOST_PROMPT_BYTES)
 }
 
-/// The request that cancels `timer`, on whichever machine it lives.
-pub fn cancel_request(timer: viz.types.TimerId, machine: Option<viz.types.MachineName>) -> viz.protocol.Request {
-    .Forget { timer, on: machine.clone() }
-}
+/// The request that cancels a timer of `thread`.
+pub fn cancel_request(timer: viz.types.TimerId, thread: viz.types.ThreadId) -> viz.protocol.Request { .Forget { timer, on: thread.machine } }

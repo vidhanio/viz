@@ -1,0 +1,339 @@
+namespace viz.screen
+
+test "the terminal takes the next draft while creating a thread and sending prompts" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            write(mut s, "first")
+            early(mut s, terminal.KEY_ENTER)
+            early(mut s, 'a')
+            assert s.model.active is .None && s.editor.text() == "a"
+            assert_shows(mut s, ["a"])
+            watch(mut s)
+            assert_shows(mut s, ["echo: first"])
+            assert s.editor.text() == "a"
+            early(mut s, terminal.KEY_ENTER)
+            early(mut s, 'b')
+            let .Shown { turns, .. } = viz.client.Daemon.ask(.To { thread: s.model.active ?? fail std.NotFound {}, ask: .Show {} })? else { fail std.NotFound {} }
+            assert turns.len() == 1
+            watch(mut s)
+            assert_shows(mut s, ["echo: a"])
+            assert s.editor.text() == "b"
+        }
+    }
+}
+
+test "delete waits for confirmation from the palette and from a slash command" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "keep me")
+            watch(mut s)
+            let id = s.model.active
+            choose_command(mut s, "thread delete")
+            assert_shows(mut s, ["Delete keep me?", "Cancel"])
+            act(mut s, terminal.KEY_ESCAPE)
+            watch(mut s)
+            assert s.model.active == id
+            say(mut s, "/thread delete")
+            click_at(mut s, "Cancel")
+            watch(mut s)
+            assert s.model.active == id
+        }
+    }
+}
+
+test "a question cannot take a draft or approve itself and owns the keys until Escape" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            write(mut s, "unfinished")
+            let thread = s.model.active ?? fail std.NotFound {}
+            let _ = viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "visit" } })?
+            watch(mut s)
+            say(mut s, "1")
+            watch(mut s)
+            assert s.model.questions.len() == 1 && s.editor.text() == "unfinished1"
+            click_at(mut s, "alt+q")
+            assert_shows(mut s, ["I went there, go on"])
+            assert Tty.copy("pasted")
+            let keys: Vec<u32> = ['p', 'n', 'g', 'v', 'x']
+            for key in keys { act(mut s, key, terminal.MOD_CTRL) }
+            assert s.popup is .None && s.model.active == .Some(thread) && s.editor.text() == "unfinished1"
+            act(mut s, terminal.KEY_ESCAPE)
+            watch(mut s)
+            assert s.model.questions.len() == 1 && s.editor.text() == "unfinished1"
+            act(mut s, 'q', terminal.MOD_ALT)
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert s.model.questions.is_empty() && s.editor.text() == "unfinished1"
+        }
+    }
+}
+
+test "Ctrl G closes Git even when the prompt has the keys" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            act(mut s, 'g', terminal.MOD_CTRL)
+            act(mut s, terminal.KEY_ESCAPE)
+            act(mut s, 'g', terminal.MOD_CTRL)
+            assert !s.shows_git()
+        }
+    }
+}
+
+test "letters and pasted text filter the Git files without touching the draft" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "run echo hi > made")
+            watch(mut s)
+            write(mut s, "draft")
+            act(mut s, 'g', terminal.MOD_CTRL)
+            write(mut s, "ma")
+            assert Tty.copy("de")
+            act(mut s, 'v', terminal.MOD_CTRL)
+            assert_shows(mut s, ["/ made"])
+            assert s.editor.text() == "draft"
+            act(mut s, terminal.KEY_ESCAPE)
+            act(mut s, '/')
+            let app = tui.TestApp.new<Msg>(140, 40)
+            for ev in app.feed_bytes(std.bytes.of_str("\x1b[200~pasted\x1b[201~")) {
+                let _ = step_event(mut app.rt, mut s, ev, app.now_ns)
+            }
+            assert_shows(mut s, ["/ pasted", "No matching files"])
+        }
+    }
+}
+
+test "the wheel stays over its pane and Shift Tab reverses the menu" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "flood 1 90")
+            watch(mut s)
+            choose_command(mut s, "output")
+            act(mut s, 'p', terminal.MOD_CTRL)
+            let app = tui.TestApp.new<Msg>(140, 40)
+            let _ = app.draw() { v => draw(mut s, mut v) }
+            let _ = step_event(mut app.rt, mut s, .Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 60, row: 5, mods: 0 }, app.now_ns)
+            assert s.cursor == 0 && !s.reel.is_following_tail()
+            act(mut s, terminal.KEY_TAB, terminal.MOD_SHIFT)
+            assert s.cursor + 1 == s.items().len()
+        }
+    }
+}
+
+test "Escape dismisses an empty file menu before a matching file is typed" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        std.sys.write_text("/repo/notes", "")?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            write(mut s, "@noz")
+            assert s.items().is_empty()
+            act(mut s, terminal.KEY_ESCAPE)
+            act(mut s, terminal.KEY_BACKSPACE)
+            assert s.editor.text() == "@no" && s.items().is_empty()
+        }
+    }
+}
+
+test "the keyboard opens one thought and one tool and copies a code block" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let .Created { thread } = viz.client.Daemon.ask(.Create { wish: viz.protocol.Wish { at: .Directory { path: "/repo" }, title: "notes" } })? else { fail std.NotFound {} }
+            let turn = viz.store.start_turn(thread, "inspect", .None, viz.types.Moment { ms: 1000 })?
+            viz.store.save_entry(turn, 0, .Thought { text: "First\nMore thinking" })?
+            viz.store.save_entry(turn, 1, .Tool { id: acp.ToolCallId.new("t"), act: .Other { title: "Check" }, status: .Completed, output: .Some("Tool result") })?
+            viz.store.save_entry(turn, 2, .Text { text: "~~~blood\nretry(3)\n~~~" })?
+            viz.store.end_turn(turn, .Completed, viz.types.Moment { ms: 5000 })?
+            let s = begin("/repo")?
+            watch(mut s)
+            assert_hides(mut s, ["More thinking", "Tool result"])
+            click_at(mut s, "copy")
+            assert_shows(mut s, ["Copied"])
+            assert Tty.paste() == .Some("retry(3)")
+            assert Tty.copy("other")
+            act(mut s, 't', terminal.MOD_ALT)
+            act(mut s, terminal.KEY_ENTER)
+            assert_shows(mut s, ["More thinking"])
+            assert_hides(mut s, ["Tool result"])
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_ENTER)
+            assert_shows(mut s, ["Tool result"])
+            act(mut s, terminal.KEY_DOWN)
+            act(mut s, terminal.KEY_ENTER)
+            assert Tty.paste() == .Some("retry(3)")
+        }
+    }
+}
+
+test "the keyboard can stop background work and cancel a timer from the session pane" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "background sleep 60")
+            watch(mut s)
+            let thread = s.model.active ?? fail std.NotFound {}
+            let _ = viz.client.Daemon.ask(.To { thread, ask: .Remind { when: "2h", prompt: "Later" } })?
+            watch(mut s)
+            assert_shows(mut s, ["Background", "Later"])
+            act(mut s, 'r', terminal.MOD_ALT)
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_hides(mut s, ["Background"])
+            assert_shows(mut s, ["Later"])
+            act(mut s, 'r', terminal.MOD_ALT)
+            act(mut s, terminal.KEY_ENTER)
+            watch(mut s)
+            assert_hides(mut s, ["Later"])
+        }
+    }
+}
+
+test "the keyboard folds projects, reveals older threads and opens a lead from the sidebar" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            for n in 1..8 {
+                let wish = viz.protocol.Wish { title: "Topic $n", at: .Directory { path: "/repo" } }
+                let _ = viz.client.Daemon.ask(.Create { wish })?
+            }
+            watch(mut s)
+            assert_shows(mut s, ["2 older"])
+            act(mut s, 'b', terminal.MOD_ALT)
+            act(mut s, terminal.KEY_LEFT)
+            assert_hides(mut s, ["2 older", "Topic"])
+            act(mut s, terminal.KEY_RIGHT)
+            for _ in 0..6 { act(mut s, terminal.KEY_DOWN) }
+            act(mut s, terminal.KEY_ENTER)
+            assert_shows(mut s, ["Show less"])
+            act(mut s, terminal.KEY_ENTER)
+            assert_shows(mut s, ["2 older"])
+            act(mut s, terminal.KEY_HOME)
+            act(mut s, terminal.KEY_ENTER)
+            assert s.model.active == .Some(s.model.projects[0].lead)
+        }
+    }
+}
+
+test "Git arrows follow visible folders and filtering selects a matching file" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.write_text("/repo/src/apple", "before\n")?
+        std.sys.write_text("/repo/src/pear", "before\n")?
+        let _ = (viz.git.MemRepo.around("/repo")? ?? fail std.NotFound {}).commit("Begin", viz.types.Moment { ms: 0 })?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            std.sys.write_text("/repo/src/apple", "red\n")?
+            std.sys.write_text("/repo/src/pear", "green\n")?
+            act(mut s, 'g', terminal.MOD_CTRL)
+            for _ in 0..4 { if s.panel.review.source == .Some(.Uncommitted) { break }; act(mut s, terminal.KEY_RIGHT) }
+            assert_shows(mut s, ["M apple", "M pear", "+ red"])
+            act(mut s, terminal.KEY_UP)
+            act(mut s, terminal.KEY_ENTER)
+            assert_hides(mut s, ["M apple", "M pear"])
+            act(mut s, terminal.KEY_ENTER)
+            assert_shows(mut s, ["M apple", "M pear"])
+            write(mut s, "pear")
+            act(mut s, terminal.KEY_UP)
+            assert_shows(mut s, ["M pear", "+ green"])
+            assert_hides(mut s, ["M apple", "+ red"])
+        }
+    }
+}
+
+test "a question taken up by a click gets the keys back from Git" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            write(mut s, "unfinished")
+            act(mut s, 'g', terminal.MOD_CTRL)
+            let thread = s.model.active ?? fail std.NotFound {}
+            let _ = viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "ask" } })?
+            watch(mut s)
+            click_at(mut s, "alt+q")
+            say(mut s, "teal")
+            watch(mut s)
+            assert s.model.questions.is_empty() && s.editor.text() == "unfinished"
+            assert_shows(mut s, ["Which colour? → teal"])
+        }
+    }
+}
+
+test "Ctrl C in a choice card leaves the hidden selection and the terminal alone" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            write(mut s, "private draft")
+            act(mut s, 'a', terminal.MOD_CTRL)
+            let thread = s.model.active ?? fail std.NotFound {}
+            let _ = viz.client.Daemon.ask(.To { thread, ask: .Send { prompt: "visit" } })?
+            watch(mut s)
+            act(mut s, 'q', terminal.MOD_ALT)
+            assert Tty.copy("kept")
+            let app = tui.TestApp.new<Msg>(140, 40)
+            let _ = app.draw() { v => draw(mut s, mut v) }
+            let key = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+            assert !(step_event(mut app.rt, mut s, key, app.now_ns) is .Quit)
+            assert Tty.paste() == .Some("kept")
+            assert s.editor.text() == "private draft"
+        }
+    }
+}
+
+test "the keyboard reveals hidden lines in a Git patch" {
+    provide { viz.daemon.Memory, Tty.Memory("", []), std.sys.SystemStdio } {
+        let config = one_project()?
+        provide { viz.daemon.InMemory(config, 1) } {
+            let s = begin("/repo")?
+            watch(mut s)
+            say(mut s, "hello")
+            watch(mut s)
+            act(mut s, 'g', terminal.MOD_CTRL)
+            // The memory daemon gives only three lines of context. Supply a patch with more.
+            let patch = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,8 +1,8 @@\n hidden\n two\n three\n four\n five\n six\n seven\n-old\n+new\n"
+            s.panel.review.shown = .Change(viz.change.Change { files: [viz.change.File { path: "file", added: 1, removed: 1 }], patch })
+            assert_shows(mut s, ["Show 4 unmodified lines"])
+            act(mut s, 'u', terminal.MOD_ALT)
+            assert_shows(mut s, ["hidden"])
+            assert_hides(mut s, ["Show 4 unmodified lines"])
+        }
+    }
+}

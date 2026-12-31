@@ -3,14 +3,14 @@ namespace viz.run
 /// The prompt as a harness takes it, in the order it was written: words, pictures, and links to files it can read. What stands
 /// for an attachment in the text makes way for the attachment. One that takes no `images` gets a link to the file of each: an agent
 /// may have a tool to look at it, or can at least say that it can't.
-fn Spec.blocks(spec: Spec, images: bool) -> Vec<acp.ContentBlock> needs { viz.blobs.Blobs } fails { std.sys.IoError } {
-    let text = spec.prompt.text
+fn blocks_of(said: viz.prompt.Written, cwd: str, images: bool) -> Vec<acp.ContentBlock> needs { viz.blobs.Blobs } fails { std.sys.IoError } {
+    let text = said.text
     let blocks: Vec<acp.ContentBlock> = []
     let from: u64 = 0
-    for a in spec.prompt.anchors {
+    for a in said.anchors {
         say(mut blocks, text[from..a.start].clone())
         blocks.push(match a.target {
-            .File { path } => .ResourceLink { uri: file_uri(std.path.join(spec.place.cwd, path)), name: path.clone(), mime_type: std.mime.from_path(path) }
+            .File { path } => .ResourceLink { uri: file_uri(std.path.join(cwd, path)), name: path.clone(), mime_type: std.mime.from_path(path) }
             .Blob { digest, mime, name } => {
                 let path = viz.blobs.Blobs.path(digest)
                 let uri = file_uri(path)

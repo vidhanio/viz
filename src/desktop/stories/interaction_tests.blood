@@ -1,0 +1,170 @@
+namespace viz.desktop
+
+fn Stage.click_at(mut s: Stage, id: ui.Id, along: f32 = 0.5) {
+    let r = s.rect(id)
+    assert r.w > 0.0 && r.h > 0.0
+    let (x, y) = (r.x + r.w * along, r.y + r.h * 0.5)
+    s.input(.Down { x, y })
+    s.input(.Up { x, y })
+}
+
+fn Stage.command(mut s: Stage, name: str) {
+    s.key(.Char { ch: 'p' }, ui.Mods { ctrl: true })
+    s.say(name)
+    s.key(.Enter)
+}
+
+fn Stage.right_click(mut s: Stage, id: ui.Id) needs { ui.WindowHost } {
+    let r = s.rect(id)
+    assert r.w > 0.0 && r.h > 0.0
+    s.press_at(r.x + r.w * 0.5, r.y + r.h * 0.5, 1u32 << ui.engine.BUTTON_SHIFT)
+    let _ = s.settle()
+}
+
+fn Stage.press_at(mut s: Stage, x: f32, y: f32, mods: u32 = 0) needs { ui.WindowHost } {
+    let sh = ui.Window.headless(.Dark)
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let ev = ui.engine.HostEvent { kind, mods, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: s.now }
+        assert sh.route_event_with(ev, mut s.scene, mut s.app, draw, on_motion)
+        s.frame()
+    }
+}
+
+test "Enter chooses the highlighted model even when the effort control has the arrows" {
+    let app = choosing_app()
+    app.picker = .None
+    let s = Stage.of(app)
+    let _ = s.settle()
+    s.command("effort")
+    assert s.app.picker is .Some(p) && p.on_effort
+    s.key(.Down)
+    s.key(.Enter)
+    assert s.app.errands.any({ one => one is .Ask { request: .To { ask: .Set { picks, .. }, .. }, .. } && picks.any({ p => p.value == "mini" }) })
+}
+
+test "clicking between effort marks changes the effort on the first frame" {
+    let s = Stage.of(choosing_app())
+    let _ = s.settle()
+    let slider = in_root("picker_backdrop").child("picker_card").child("effort").child("slider")
+    s.click_at(slider, 0.26)
+    assert s.app.effort_label() == .Some("Low")
+    let r = s.rect(slider)
+    let (x, y) = (r.x + r.w * 0.60, r.y + r.h * 0.5)
+    s.scene.input_with(mut s.app, .Down { x, y }, draw, on_motion)
+    s.scene.input_with(mut s.app, .Up { x, y }, draw, on_motion)
+    s.frame()
+    let thumb = s.rect(slider.child("visual").child("hand").child("thumb"))
+    assert std.f32.abs(thumb.x + thumb.w * 0.5 - r.x - r.w * 0.5) < 1.0
+    assert s.app.effort_label() == .Some("Medium")
+}
+
+test "review shows only a matching file, or no diff at all" {
+    let app = reviewing_app()
+    let change = fixture_change()
+    change.patch = std.text.replace(change.patch, "canvas.clear", "review_only")
+    for i in 1u64..8 { change.files.push(viz.change.File { path: "other$i", added: 1 }) }
+    app.review.shown = .Change(change)
+    let s = Stage.of(app)
+    let _ = s.settle()
+    let body = in_workspace("inspector").child("git_root").child("git_body")
+    assert text_in(s.scene).contains("review_only")
+    s.click_at(body.child("nav").child("search").child("filter"))
+    s.say("other2")
+    assert s.app.review.cursor == 2
+    assert !text_in(s.scene).contains("review_only")
+    s.say("z")
+    assert s.scene.rect_of(body.child("diff_card")) is .None
+}
+
+test "expanding a long diff stops at a commit boundary" {
+    let app = reviewing_app()
+    let change = fixture_change()
+    change.patch = "diff --git a/src/chart.blood b/src/chart.blood\n--- a/src/chart.blood\n+++ b/src/chart.blood\n@@ -0,0 +1,280 @@\n${std.text.repeat("+new\n", 280)}"
+    app.review.shown = .Change(change)
+    let s = Stage.of(app)
+    let _ = s.settle()
+    let body = in_workspace("inspector").child("git_root").child("git_body")
+    s.click_at(body.child("diff_card").child("limit").child("show_all"))
+    assert s.app.diff_full
+    s.click_at(body.child("nav").child("files").child("row-1"))
+    assert s.app.review.commit is .Some && !s.app.diff_full
+}
+
+test "a narrow inspector keeps navigation and offers no redundant expansion" {
+    let s = Stage.of(talking_app())
+    s.app.viewport.w = 920.0
+    s.input(.Resize { width: 920.0, height: 920.0 })
+    s.click_at(header_id().child("git"))
+    assert s.app.inspector is .Git
+    assert !find_controls(s.scene, "Toggle sidebar").is_empty()
+    assert find_controls(s.scene, "Expand inspector").is_empty()
+}
+
+test "resizing the sidebar leaves the inspector's wanted width alone" {
+    let s = Stage.of(reviewing_app())
+    s.app.viewport.w = 1080.0
+    s.input(.Resize { width: 1080.0, height: 920.0 })
+    let r = s.rect(in_workspace("sb_split"))
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    s.input(.Down { x, y })
+    s.input(.Move { x: x - 40.0, y })
+    s.input(.Up { x: x - 40.0, y })
+    assert s.app.widths.sidebar < 256.0 && s.app.widths.inspector == 440.0
+}
+
+test "opening a filtered thread clears the filter and keeps that row visible" {
+    let app = talking_app()
+    for i in 50i64..120i64 { app.model.threads.push(fixture_thread(i, "Thread $i")) }
+    let s = Stage.of(app)
+    let _ = s.settle()
+    let sidebar = in_workspace("sidebar")
+    let list = sidebar.child("sb_list")
+    let row = list.child("thr-119")
+    s.click_at(sidebar.child("sb_search").child("search_wrap").child("filter"))
+    s.say("119")
+    s.click_at(row)
+    assert s.app.sidebar_filter.is_empty() && s.app.model.active == .Some(viz.types.ThreadId.new(119))
+    let r = s.rect(row)
+    assert s.scene.scroll_of(list) > 0.0
+    assert r.h > 0.0 && r.y >= s.rect(list).y && r.y + r.h <= s.rect(list).y + s.rect(list).h
+}
+
+test "right-click runs a thread command on the row under the pointer" {
+    let s = Stage.of(talking_app())
+    let _ = s.settle()
+    provide { ui.WindowHost } { s.right_click(in_workspace("sidebar").child("sb_list").child("thr-44")) }
+    assert s.app.menu_rows().any({ row => row.label == "Rename…" })
+    s.key(.Down)
+    s.key(.Enter)
+    assert s.app.model.active == .Some(viz.types.ThreadId.new(44))
+}
+
+fn brief_reply() -> Stage {
+    let app = talking_app()
+    app.model.turns = [fixture_turn(1, "What changed?", [.Text { text: "First paragraph.\n\nSecond paragraph." }])]
+    let s = Stage.of(app)
+    let _ = s.settle()
+    s
+}
+
+fn reply_id(s: Stage) -> ui.Id { turns_id(s.app).child("turn-1").child("t1-e0") }
+
+test "right-click copies just the message" {
+    let s = brief_reply()
+    provide { ui.WindowHost } { s.right_click(reply_id(s)) }
+    assert s.app.menu_rows().any({ row => row.label == "Copy message" })
+    s.key(.Down)
+    s.key(.Enter)
+    assert s.app.clipboard_write == .Some("First paragraph.\n\nSecond paragraph.")
+}
+
+test "dragging across paragraphs and copying preserves the paragraph break" {
+    let s = brief_reply()
+    let r = s.rect(reply_id(s))
+    assert r.h > 0.0
+    s.input(.Down { x: r.x + 1.0, y: r.y + 5.0 })
+    s.input(.Move { x: r.x + r.w - 1.0, y: r.y + r.h - 5.0 })
+    s.input(.Up { x: r.x + r.w - 1.0, y: r.y + r.h - 5.0 })
+    s.key(.Char { ch: 'c' }, ui.Mods { ctrl: true })
+    assert s.app.clipboard_write == .Some("First paragraph.\n\nSecond paragraph.")
+}

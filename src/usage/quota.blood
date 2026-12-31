@@ -5,85 +5,42 @@ pub type Percent = u64 where self <= 100
 
 impl std.Show for Percent { fn show(x: Self, mut s: str) { s.push_u64(x) } }
 
-/// One reported window.
-@derive(Copy, Eq, Show, std.Json, viz.wire.Shape)
+@derive(Eq, Show, std.Json, viz.wire.Shape)
 pub struct Window {
+    pub id: str
+    pub label: str
     pub used_percent: Percent
-    /// When it starts over, if the provider said.
     @std.Json(omit_empty)
     pub resets_at: Option<viz.types.Moment> = .None
+    @std.Json(omit_empty)
+    pub seconds: Option<u64> = .None
 }
 
-/// Who sells subscriptions whose limits viz can ask about.
-@derive(Copy, Eq, Show, std.Json, viz.wire.Shape)
-@std.Json(rename_all: "snake_case")
-pub enum Provider { Claude, Codex, Opencode, Agy }
-
-/// What people call it, which is also what its own program is called.
-pub fn Provider.as_str(p: Provider) -> str {
-    match p {
-        .Claude => "claude"
-        .Codex => "codex"
-        .Opencode => "opencode"
-        .Agy => "agy"
-    }
-}
-
-/// Human-facing name of the subscription shown in UI and CLI.
-pub fn Provider.display_name(p: Provider) -> str {
-    match p {
-        .Claude => "Claude"
-        .Codex => "Codex"
-        .Opencode => "OpenCode Go"
-        .Agy => "Antigravity"
-    }
-}
-
-/// What one provider last said of the owner's subscription, or of one group of models in it if each has limits of its own.
 @derive(Eq, Show, std.Json, viz.wire.Shape)
 pub struct Quota {
-    pub provider: Provider
-    /// The provider's own name for the group: `Gemini Models`.
+    pub provider: str
+    pub windows: Vec<Window> = []
+    pub harnesses: Vec<str> = []
     @std.Json(omit_empty)
-    pub group: Option<str> = .None
-    @std.Json(omit_empty)
-    pub five_hour: Option<Window> = .None
-    @std.Json(omit_empty)
-    pub weekly: Option<Window> = .None
-    @std.Json(omit_empty)
-    pub monthly: Option<Window> = .None
-    /// When it said so. It may have been silent since.
-    pub updated_at: viz.types.Moment
+    pub problem: Option<str> = .None
+    pub updated_at: viz.types.Moment = viz.types.Moment { ms: 0 }
 }
 
-/// The most bytes of a group's name in a label.
-priv const GROUP_MAX: u64 = 20
-
-/// Human-facing subscription label: `Claude`, `Codex`, `OpenCode Go`, `Antigravity · Gemini`, `Antigravity · Claude/GPT`.
 pub fn Quota.label(q: Quota) -> str {
-    let base = q.provider.display_name()
-    if q.provider is .Opencode { return base }
-    let short = ""
-    let gap = ""
-    for word in std.text.split_whitespace(q.group ?? "") {
-        match std.text.lower(word) {
-            "models" | "model" => {}
-            "and" => if !short.is_empty() { gap = "/" }
-            _ => { short.push("$gap$word"); gap = " " }
-        }
-    }
-    if short.is_empty() { return base }
-    if short.len() > GROUP_MAX { short = "${short[..short.floor_char_boundary(GROUP_MAX - 3)]}…" }
-    "$base · $short"
+    if preset(q.provider) is .Some(p) { p.name.clone() } else { q.provider.clone() }
 }
 
-/// Only windows the provider reported, in display order.
-pub fn Quota.meters(q: Quota) -> Vec<(str, Window)> {
-    let out: Vec<(str, Window)> = []
-    if q.five_hour is .Some(w) { out.push(("5h", w)) }
-    if q.weekly is .Some(w) { out.push(("7d", w)) }
-    if q.monthly is .Some(w) { out.push(("mo", w)) }
-    out
+@derive(Copy, Eq, Show)
+pub enum Pace { Ahead, On, Under }
+
+pub fn Window.pace(w: Window, now: viz.types.Moment) -> Option<Pace> {
+    let seconds = w.seconds?
+    if seconds == 0 { return .None }
+    let left = w.resets_at?.ms - now.ms
+    let length_ms = seconds.to_f64() * 1000.0
+    let elapsed = std.f64.max(0.0, std.f64.min(100.0, 100.0 * (length_ms - left.to_f64()) / length_ms))
+    let gap = w.used_percent.to_f64() - elapsed
+    .Some(if gap > 5.0 { .Ahead } else if gap < -5.0 { .Under } else { .On })
 }
 
 /// Time until a reported reset. Never infer a fresh allowance from the clock.

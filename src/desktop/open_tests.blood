@@ -35,11 +35,9 @@ layer Small: viz.client.Daemon {
     fn ask(request: viz.protocol.Request) -> viz.protocol.Reply fails { viz.client.Error } {
         match request {
             .Catalogue { .. } => .Catalogue { catalogue: viz.protocol.Catalogue { preferred: .Some(viz.types.HarnessName.new("mock")) } }
-            .Threads => .Threads { threads: [agent_thread(i, .None, .Completed) for i in 1..=3i64], silent: [] }
-            .Timers => .Timers { silent: [], timers: [viz.protocol.Scheduled {
-                timer: viz.protocol.Timer { id: viz.types.TimerId.new(1), thread: known_thread(), due_at: viz.types.Moment { ms: 9 }, repeat: .None, prompt: "look" }
-                thread: .Some(known_thread())
-            }] }
+            .Open { .. } => .Opened { project: .None }
+            .Threads { .. } => .Threads { threads: [agent_thread(i, .None, .Completed) for i in 1..=3i64], silent: [] }
+            .Timers { .. } => .Timers { silent: [], timers: [viz.protocol.Timer { id: viz.types.TimerId.new(1), thread: known_thread(), due_at: viz.types.Moment { ms: 9 }, repeat: .None, prompt: "look" }] }
             _ => fail .Down
         }
     }
@@ -50,18 +48,20 @@ layer Small: viz.client.Daemon {
 }
 
 test "the window starts with what the daemon has, in the thread it was asked for, and errands bring back messages" {
-    provide { Small, std.sys.Clock.Fixed } {
+    provide { Small, viz.host.Host.Memory([]), std.sys.Clock.Fixed } {
         let app = boot("/repo", viz.theme.Palette.standard(), .None, .Some(known_thread()))?
         assert app.preferred == .Some(viz.types.HarnessName.new("mock"))
         assert app.model.threads.len() == 3 && app.model.active == .Some(known_thread())
         // What can't be told yet is left out, without a word.
         assert app.model.timers.len() == 1 && app.model.quotas.is_empty() && app.toasts.is_empty()
-        assert app.errands.any({ one => one is .Ask { request: .Bots, .. } })
         assert app.errands.any({ one => one is .Ask { request: .To { thread, ask: .Show { .. } }, .. } && thread == known_thread() })
 
-        assert run_errand(.Ask { request: .Timers, seq: 4 }) is .Answered { request: .Timers, seq: 4, reply: .Ok(.Timers { .. }), .. }
+        assert run_errand(.Ask { request: .Timers {}, seq: 4 }) is .Answered { request: .Timers { .. }, seq: 4, reply: .Ok(.Timers { .. }), .. }
         assert run_errand(.Ask { request: .Usage }) is .Answered { reply: .Err(.Down), .. }
         let digest = viz.blobs.Digest.of("gone")
         assert run_errand(.FetchImage { digest: digest.clone() }) is .ImageDecoded { digest: found, .. } && found == digest
+        // Without a browser, a link can still be pasted into one.
+        assert run_errand(.OpenLink("https://viz.dev")) is .CopyText(url) && url == "https://viz.dev"
+        assert run_errand(.ReadPicture) is .PastePicture(.None)
     }
 }
