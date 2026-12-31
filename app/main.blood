@@ -18,11 +18,6 @@ priv fn path(location: Location) -> str needs { std.sys.Env } {
     std.path.join(std.path.join(home, fallback), suffix)
 }
 
-priv fn parse_caller() -> Option<viz.cli.PositiveId> needs { std.sys.Env } fails { cli.ValueError } {
-    let .Some(raw) = std.sys.Env.var_non_empty("VIZ_THREAD") else { return .None }
-    .Some(viz.cli.PositiveId.parse(raw)?)
-}
-
 priv fn resolve_cwd() -> Option<str> needs { std.sys.Fs } {
     match (try std.sys.Fs.resolve(".")) {
         .Ok(resolved) => if resolved.is_empty() { .None } else { .Some(resolved) }
@@ -30,40 +25,50 @@ priv fn resolve_cwd() -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host } {
-        let caller = match (try parse_caller()) {
-            .Ok(id) => id
-            .Err(err) => {
-                let reason = if err.detail.is_empty() { err.expected } else { err.detail }
-                std.sys.Stdio.eprintln("invalid VIZ_THREAD '${err.text}': expected $reason")
-                return 2
+priv fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let caller = viz.cli.CallerEnv.from_raw(std.sys.Env.var_non_empty("VIZ_THREAD"))
+    let args = std.os.args()
+    let cwd = resolve_cwd()
+    match viz.cli.parse_env(args, caller, cwd) {
+        .Serve => {
+            let state = path(.State)
+            let config = path(.Config)
+            let ran: Option<()> = try viz.runtime.serve(state, config)
+            if ran.is_none() {
+                std.sys.Stdio.eprintln("server failed, check harness in $config and store format or socket in $state. For incompatible data use a matching build or a fresh VIZ_STATE")
+                return 1
             }
+            0
         }
-        let args = std.os.args()
-        let cwd = resolve_cwd()
-        match viz.cli.parse(args, caller, cwd) {
-            .Serve => {
-                let state = path(.State)
-                let config = path(.Config)
-                let ran: Option<()> = try viz.runtime.serve(state, config)
-                if ran.is_none() {
-                    std.sys.Stdio.eprintln("server failed, check harness in $config and store format or socket in $state. For incompatible data use a matching build or a fresh VIZ_STATE")
-                    return 1
+        .Run(command) => viz.cli.run_action(command, std.path.join(path(.State), "viz.sock"))?
+        .Git(git_cmd) => run_git_command(git_cmd)?
+        .Worktree(wt_cmd) => run_worktree_command(move wt_cmd)?
+        .RunWorktree(wt_run) => {
+            let state = path(.State)
+            run_in_worktree(move wt_run, state, std.path.join(state, "viz.sock"))?
+        }
+        .Output { code, stdout, stderr } => {
+            if !stdout.is_empty() { std.sys.Stdio.write_out(stdout)? }
+            viz.cli.write_stderr(stderr)
+            code
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_main()?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind != .BrokenPipe {
+                    if path.is_empty() {
+                        std.sys.Stdio.eprintln("I/O error: $kind")
+                    } else {
+                        std.sys.Stdio.eprintln("I/O error ($kind): $path")
+                    }
                 }
-                0
-            }
-            .Run(command) => viz.cli.run_action(command, std.path.join(path(.State), "viz.sock"))?
-            .Git(git_cmd) => run_git_command(git_cmd)?
-            .Worktree(wt_cmd) => run_worktree_command(move wt_cmd)?
-            .RunWorktree(wt_run) => {
-                let state = path(.State)
-                run_in_worktree(move wt_run, state, std.path.join(state, "viz.sock"))?
-            }
-            .Output { code, stdout, stderr } => {
-                if !stdout.is_empty() { std.sys.Stdio.write_out(stdout)? }
-                viz.cli.write_stderr(stderr)
-                code
+                1
             }
         }
     }

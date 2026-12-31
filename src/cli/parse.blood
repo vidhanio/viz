@@ -350,20 +350,63 @@ priv fn parse_show(
     ShowArgs { thread, mode, limit, json }
 }
 
-priv fn resolve_thread_target(move thread: Option<TargetRef>, caller: Option<PositiveId>) -> Option<TargetRef> {
-    match move thread {
-        .Some(t) => .Some(t)
-        .None => caller.map { move c => TargetRef.Id(c.value) }
+/// Raw or pre-parsed `VIZ_THREAD` caller context supplied to the CLI parser.
+@derive(Eq)
+pub enum CallerEnv {
+    Absent
+    Valid(PositiveId)
+    Invalid { text: str, reason: str }
+}
+
+pub fn CallerEnv.from_raw(raw: Option<str>) -> CallerEnv {
+    let .Some(text) = raw else { return .Absent }
+    if text.is_empty() { return .Absent }
+    match (try PositiveId.parse(text)) {
+        .Ok(id) => .Valid(id)
+        .Err(err) => {
+            let reason = if err.detail.is_empty() { err.expected } else { err.detail }
+            .Invalid { text: err.text, reason }
+        }
     }
 }
 
-priv fn apply_caller_parent(project: Option<TargetRef>, move parent: Option<TargetRef>, root: bool, caller: Option<PositiveId>) -> Option<TargetRef> {
-    if parent.is_none() && project.is_none() && !root {
-        if caller is .Some(caller_id) {
-            return .Some(.Id(caller_id.value))
+priv enum CallerResolve {
+    Resolved(Option<TargetRef>)
+    Invalid(Parsed)
+}
+
+priv fn invalid_caller_output(text: str, reason: str) -> Parsed {
+    Parsed.Output { code: 2, stdout: "", stderr: "invalid VIZ_THREAD '$text': expected $reason\n" }
+}
+
+priv fn resolve_thread_target(move thread: Option<TargetRef>, caller: CallerEnv) -> CallerResolve {
+    match move thread {
+        .Some(t) => .Resolved(.Some(t))
+        .None => match caller {
+            .Valid(id) => .Resolved(.Some(TargetRef.Id(id.value)))
+            .Absent => .Resolved(.None)
+            .Invalid { text, reason } => .Invalid(invalid_caller_output(text, reason))
         }
     }
-    parent
+}
+
+priv fn apply_caller_parent(project: Option<TargetRef>, move parent: Option<TargetRef>, root: bool, caller: CallerEnv) -> CallerResolve {
+    if parent.is_none() && project.is_none() && !root {
+        return match caller {
+            .Valid(caller_id) => .Resolved(.Some(.Id(caller_id.value)))
+            .Absent => .Resolved(.None)
+            .Invalid { text, reason } => .Invalid(invalid_caller_output(text, reason))
+        }
+    }
+    .Resolved(parent)
+}
+
+priv fn is_blank_or_nul(text: str) -> bool {
+    text.trim().is_empty() || text.contains("\0")
+}
+
+priv fn is_abs_dir(dir: DirArg) -> bool {
+    std.path.is_abs_in(.Posix, dir.value)
 }
 
 priv fn resolve_local_dir(move dir: Option<DirArg>, cwd: Option<str>) -> DirArg {
@@ -378,6 +421,15 @@ priv fn resolve_local_dir(move dir: Option<DirArg>, cwd: Option<str>) -> DirArg 
 
 /// Parse and validate command-line arguments without performing I/O.
 pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str> = .None) -> Parsed {
+    let env: CallerEnv = match caller {
+        .Some(id) => .Valid(id)
+        .None => .Absent
+    }
+    parse_env(args, env, cwd)
+}
+
+/// Parse and validate command-line arguments with deferred `VIZ_THREAD` caller validation.
+pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .None) -> Parsed {
     let s = spec()
     let matched = match (try cli.matches(s, args)) {
         .Ok(m) => m
@@ -400,8 +452,17 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
             if attach.len() > viz.client.MAX_ATTACHMENTS {
                 return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_ATTACHMENTS} --attach flags are allowed")
             }
+            if prompt.trim().is_empty() {
+                return refuse_cmd(matched.spec, active_cmd, "PROMPT must be non-empty")
+            }
+            if title is .Some(t) && is_blank_or_nul(t) {
+                return refuse_cmd(matched.spec, active_cmd, "--title must be non-empty")
+            }
             let source = resolve_prompt(move prompt)
-            let effective_parent = apply_caller_parent(project.clone(), move parent, root, caller)
+            let effective_parent = match apply_caller_parent(project.clone(), move parent, root, caller) {
+                .Resolved(p) => p
+                .Invalid(out) => return out
+            }
             let selection = SelectionArgs { harness, model, effort, preset }
             let run_args = RunArgs { prompt: source, project, title, parent: effective_parent, selection, attachments: attach, force_agent: command, root, detach, json }
             if worktree {
@@ -417,6 +478,9 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
         .Send { queue, attach, command, detach, thread, prompt } => {
             if attach.len() > viz.client.MAX_ATTACHMENTS {
                 return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_ATTACHMENTS} --attach flags are allowed")
+            }
+            if prompt.trim().is_empty() {
+                return refuse_cmd(matched.spec, active_cmd, "PROMPT must be non-empty")
             }
             let source = resolve_prompt(move prompt)
             .Run(.Send { thread, prompt: source, attachments: attach, queue, force_agent: command, detach })
@@ -455,12 +519,19 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
         }
         .Stop { tree, thread } => .Run(.Stop { thread, tree })
         .Show { before, after, at, turn, limit, json, thread } => {
-            let .Some(resolved_thread) = resolve_thread_target(move thread, caller) else {
+            let resolved_opt = match resolve_thread_target(move thread, caller) {
+                .Resolved(t) => t
+                .Invalid(out) => return out
+            }
+            let .Some(resolved_thread) = resolved_opt else {
                 return refuse_cmd(matched.spec, active_cmd, "missing THREAD (or set VIZ_THREAD)")
             }
             .Run(.Show(parse_show(move resolved_thread, move before, move after, move at, move turn, move limit, json)))
         }
         .Search { thread, project, before, limit, json, term } => {
+            if term.is_empty() {
+                return refuse_cmd(matched.spec, active_cmd, "TERM must be non-empty")
+            }
             let scope: SearchScope = if thread is .Some(key) {
                 .Thread(key)
             } else if project is .Some(key) {
@@ -487,6 +558,9 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
         .Project { action } => {
             match move action {
                 .Create { dir, json, name } => {
+                    if is_blank_or_nul(name) {
+                        return refuse_cmd(matched.spec, active_cmd, "NAME must be non-empty")
+                    }
                     let resolved_dir: DirArg = match dir {
                         .Some(d) => d
                         .None => match cwd {
@@ -497,7 +571,22 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
                             .None => return refuse_cmd(matched.spec, active_cmd, "missing --dir PATH (current directory is unavailable)")
                         }
                     }
+                    if !is_abs_dir(resolved_dir) {
+                        return refuse_cmd(matched.spec, active_cmd, "--dir PATH must be an absolute directory path")
+                    }
                     .Run(.Project(.Create { dir: .Some(resolved_dir), json, name }))
+                }
+                .Rename { project, name } => {
+                    if is_blank_or_nul(name) {
+                        return refuse_cmd(matched.spec, active_cmd, "NAME must be non-empty")
+                    }
+                    .Run(.Project(.Rename { project, name }))
+                }
+                .Move { dir, project } => {
+                    if !is_abs_dir(dir) {
+                        return refuse_cmd(matched.spec, active_cmd, "--dir PATH must be an absolute directory path")
+                    }
+                    .Run(.Project(.Move { dir, project }))
                 }
                 other => .Run(.Project(move other))
             }
@@ -507,15 +596,37 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
                 .Move { dir: .None, inherit: false, .. } => {
                     refuse_cmd(matched.spec, active_cmd, "expected either --dir PATH or --inherit")
                 }
+                .Move { dir: .Some(d), inherit: false, thread } => {
+                    if !is_abs_dir(d) {
+                        return refuse_cmd(matched.spec, active_cmd, "--dir PATH must be an absolute directory path")
+                    }
+                    .Run(.Thread(.Move { dir: .Some(d), inherit: false, thread }))
+                }
                 .Set { harness: .None, model: .None, effort: .None, preset: .None, .. } => {
                     refuse_cmd(matched.spec, active_cmd, "expected at least one of --harness, --model, --effort, or --as")
                 }
                 .Create { project, parent, root, harness, model, effort, preset, json, title } => {
-                    let effective_parent = apply_caller_parent(project.clone(), move parent, root, caller)
+                    if title is .Some(t) && is_blank_or_nul(t) {
+                        return refuse_cmd(matched.spec, active_cmd, "TITLE must be non-empty")
+                    }
+                    let effective_parent = match apply_caller_parent(project.clone(), move parent, root, caller) {
+                        .Resolved(p) => p
+                        .Invalid(out) => return out
+                    }
                     .Run(.Thread(.Create { project, parent: effective_parent, root, harness, model, effort, preset, json, title }))
                 }
+                .Rename { thread, title } => {
+                    if is_blank_or_nul(title) {
+                        return refuse_cmd(matched.spec, active_cmd, "TITLE must be non-empty")
+                    }
+                    .Run(.Thread(.Rename { thread, title }))
+                }
                 .Show { json, thread } => {
-                    let .Some(resolved_thread) = resolve_thread_target(move thread, caller) else {
+                    let resolved_opt = match resolve_thread_target(move thread, caller) {
+                        .Resolved(t) => t
+                        .Invalid(out) => return out
+                    }
+                    let .Some(resolved_thread) = resolved_opt else {
                         return refuse_cmd(matched.spec, active_cmd, "missing THREAD (or set VIZ_THREAD)")
                     }
                     .Run(.Thread(.Show { json, thread: .Some(resolved_thread) }))
@@ -562,8 +673,11 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
         .Bot { action } => {
             match move action {
                 .Create { cwd: bot_cwd, instructions, project, json, title } => {
-                    if title.trim().is_empty() {
+                    if is_blank_or_nul(title) {
                         return refuse_cmd(matched.spec, active_cmd, "TITLE must be non-empty")
+                    }
+                    if bot_cwd is .Some(d) && !is_abs_dir(d) {
+                        return refuse_cmd(matched.spec, active_cmd, "--cwd DIR must be an absolute directory path")
                     }
                     let instr = instructions ?? ""
                     if instr.len() > viz.client.MAX_INSTRUCTIONS {
@@ -585,7 +699,11 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
                     if targets.len() > viz.client.MAX_WATCH_TARGETS {
                         return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_WATCH_TARGETS} target threads are allowed")
                     }
-                    let .Some(resolved_from) = resolve_thread_target(move from, caller) else {
+                    let resolved_opt = match resolve_thread_target(move from, caller) {
+                        .Resolved(t) => t
+                        .Invalid(out) => return out
+                    }
+                    let .Some(resolved_from) = resolved_opt else {
                         return refuse_cmd(matched.spec, active_cmd, "missing --from THREAD (or set VIZ_THREAD)")
                     }
                     let mode: WaitMode = if any { .Any } else { .All }
@@ -610,7 +728,11 @@ pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str
             if text.len() > viz.client.MAX_MESSAGE_BODY {
                 return refuse_cmd(matched.spec, active_cmd, "TEXT exceeds maximum message length")
             }
-            let .Some(resolved_from) = resolve_thread_target(move from, caller) else {
+            let resolved_opt = match resolve_thread_target(move from, caller) {
+                .Resolved(t) => t
+                .Invalid(out) => return out
+            }
+            let .Some(resolved_from) = resolved_opt else {
                 return refuse_cmd(matched.spec, active_cmd, "missing --from THREAD (or set VIZ_THREAD)")
             }
             .Run(.Message(MessageArgs { from: resolved_from, to, text, json }))

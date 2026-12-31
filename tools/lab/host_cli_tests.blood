@@ -2,6 +2,7 @@ namespace lab
 
 priv layer CliProcHost = {
     std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+    std.sys.Clock.Live,
 }
 
 priv struct CliProcEnv {
@@ -31,13 +32,33 @@ priv fn cli_proc_make_env(root: str) -> CliProcEnv needs { std.sys.Env, std.sys.
     CliProcEnv { viz_bin, root: root.clone(), xdg_state, xdg_config, env }
 }
 
-priv fn cli_proc_run(cfg: CliProcEnv, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn cli_proc_run(cfg: CliProcEnv, args: [str], extra_env: [(str, str)] = []) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(cfg.viz_bin)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cfg.root.clone()
+    let env = cfg.env.clone()
+    for (k, v) in extra_env { env.push("$k=$v") }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = std.time.seconds(5).ns.to_u64()
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn cli_proc_run_bytes_stdin(cfg: CliProcEnv, args: [str], stdin_bytes: [u8]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(cfg.viz_bin)
     for a in args { cmd.args.push(a.clone()) }
     cmd.cwd = cfg.root.clone()
     cmd.env = .Some(cfg.env.clone())
     cmd.timeout_ns = std.time.seconds(5).ns.to_u64()
-    std.sys.Process.run_status(cmd)?
+    let ready = {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        })?
+        errdefer child.abort()
+        child.write_all(stdin_bytes)?
+        child.close_stdin()
+        child
+    }
+    ready.close()?
 }
 
 priv fn cli_proc_assert_unavailable(cfg: CliProcEnv, args: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
@@ -101,7 +122,247 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         cli_proc_assert_unavailable(cfg, ["run", "--stdin"])?
         cli_proc_assert_unavailable(cfg, ["send", "1", "--stdin"])?
 
+        // [P1-14] Offline exit 2 validation before touching daemon or state dir.
+        cli_proc_assert_unavailable(cfg, ["search", ""])?
+        cli_proc_assert_unavailable(cfg, ["run", ""])?
+        cli_proc_assert_unavailable(cfg, ["send", "1", ""])?
+        cli_proc_assert_unavailable(cfg, ["project", "create", "   ", "--dir", "/tmp"])?
+        cli_proc_assert_unavailable(cfg, ["project", "create", "demo", "--dir", "relative/dir"])?
+        cli_proc_assert_unavailable(cfg, ["thread", "move", "1", "--dir", "relative/dir"])?
+        cli_proc_assert_unavailable(cfg, ["bot", "create", "Ops", "--cwd", "relative/dir"])?
+
+        // [P1-11] Invalid VIZ_THREAD does not break non-caller commands and fails exit 2 when consulted.
+        let bad_env: Vec<(str, str)> = [("VIZ_THREAD", "invalid")]
+        let help_bad = cli_proc_run(cfg, ["--help"], bad_env.view_of())?
+        assert(!help_bad.timed_out && help_bad.status == .Code { code: 0 } && help_bad.stderr.is_empty())
+        let comp_bad = cli_proc_run(cfg, ["completions", "bash"], bad_env.view_of())?
+        assert(!comp_bad.timed_out && comp_bad.status == .Code { code: 0 } && comp_bad.stderr.is_empty())
+        let caller_cmds: Vec<Vec<str>> = [
+            ["show"],
+            ["thread", "show"],
+            ["run", "hi"],
+            ["thread", "create"],
+            ["watch", "1"],
+            ["message", "1", "hi"],
+        ]
+        for caller_cmd in caller_cmds {
+            let out = cli_proc_run(cfg, caller_cmd.view_of(), bad_env.view_of())?
+            assert(!out.timed_out && out.status == .Code { code: 2 })
+            assert(out.stdout.is_empty() && out.stderr.contains("invalid VIZ_THREAD"))
+        }
+
+        // [P0-21] Broken pipe exits cleanly without aborting with an unhandled IoError.
+        let sh = std.sys.which("sh", .BinaryOnly) ?? "/bin/sh"
+        let rc_file = std.path.join(cfg.root, "pipe_rc")
+        let pipe_cmd = std.sys.command(sh)
+        pipe_cmd.args.push("-c")
+        pipe_cmd.args.push("trap '' PIPE; (\"$1\" completions bash; echo $? > \"$2\") | head -n 1 >/dev/null")
+        pipe_cmd.args.push("_")
+        pipe_cmd.args.push(cfg.viz_bin.clone())
+        pipe_cmd.args.push(rc_file.clone())
+        pipe_cmd.cwd = cfg.root.clone()
+        pipe_cmd.env = .Some(cfg.env.clone())
+        pipe_cmd.timeout_ns = std.time.seconds(5).ns.to_u64()
+        let pipe_out = std.sys.Process.run_status(pipe_cmd)?
+        assert(!pipe_out.timed_out && pipe_out.status == .Code { code: 0 })
+        assert(!pipe_out.stderr.contains("IoError"))
+        let pipe_rc = std.sys.Fs.read_text(rc_file)?.trim()
+        assert(pipe_rc == "0" || pipe_rc == "1")
+
         assert(!std.sys.Fs.exists(cfg.xdg_state)?)
         assert(!std.sys.Fs.exists(cfg.xdg_config)?)
+    }
+}
+
+priv fn cli_proc_wait_sock(sock: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
+    loop {
+        if std.sys.Fs.exists(sock)? { return }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, sock) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+@tag("process")
+test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, --command /stop, --queue, non-UTF-8 stdin, wait deleted" {
+    provide { CliProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let viz_bin = std.sys.Fs.resolve("target/bin/viz")?
+        let agent_bin = std.sys.Fs.resolve("target/bin/scripted-agent")?
+        assert(std.sys.Fs.exists(viz_bin)?)
+        assert(std.sys.Fs.exists(agent_bin)?)
+
+        let path_var = std.sys.Env.var("PATH") ?? ""
+        let viz_state = std.path.join(root, "s")
+        let viz_config = std.path.join(root, "c.toml")
+        let sock = std.path.join(viz_state, "viz.sock")
+        let cfg = CliProcEnv {
+            viz_bin,
+            root: root.clone(),
+            xdg_state: viz_state.clone(),
+            xdg_config: root.clone(),
+            env: [
+                "HOME=$root",
+                "PATH=$path_var",
+                "XDG_STATE_HOME=$viz_state",
+                "XDG_CONFIG_HOME=$root",
+                "VIZ_STATE=$viz_state",
+                "VIZ_CONFIG=$viz_config",
+            ],
+        }
+        let enc_agent = std.json.encode(agent_bin)
+        let cfg_text = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
+        std.sys.Fs.write(viz_config, std.bytes.of_str(cfg_text))?
+
+        let srv_cmd = std.sys.command(cfg.viz_bin)
+        srv_cmd.args.push("server")
+        srv_cmd.args.push("run")
+        srv_cmd.cwd = cfg.root.clone()
+        srv_cmd.env = .Some(cfg.env.clone())
+        srv_cmd.timeout_ns = 0
+        let srv = std.sys.spawn_io(srv_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        defer {
+            let pid = srv.pid().to_u64()
+            let _ = try std.sys.Process.kill(pid, std.sys.Signal.Term.number())
+            let _ = try srv.wait_within(std.time.seconds(5).ns.to_u64())
+            srv.abort()
+        }
+        cli_proc_wait_sock(sock)?
+
+        // [P1-9] Invalid --harness/--as/--model/--effort must not leak threads or blobs!
+        let sample_file = std.path.join(cfg.root, "note.txt")
+        std.sys.Fs.write(sample_file, std.bytes.of_str("hello attachment"))?
+        let bad_cases: Vec<Vec<str>> = [
+            ["thread", "create", "--harness", "nope"],
+            ["thread", "create", "--as", "nope"],
+            ["thread", "create", "--model", "bad-model"],
+            ["thread", "create", "--effort", "bad-effort"],
+            ["run", "should not leak", "--attach", sample_file.clone(), "--harness", "nope"],
+            ["run", "should not leak", "--attach", sample_file.clone(), "--as", "nope"],
+            ["run", "should not leak", "--attach", sample_file.clone(), "--project", "missing-proj"],
+        ]
+        for bad_args in bad_cases {
+            let out = cli_proc_run(cfg, bad_args.view_of())?
+            assert(!out.timed_out && out.status == .Code { code: 3 })
+        }
+        let list_after_bad = cli_proc_run(cfg, ["list", "--json"])?
+        assert(!list_after_bad.timed_out && list_after_bad.status == .Code { code: 0 })
+        let lc = std.json.Cursor.new(list_after_bad.stdout)
+        let thread_count: u64 = 0
+        while lc.next_elem()? is .Some(_) { thread_count += 1 }
+        assert(thread_count == 0)
+
+        let gc_out = cli_proc_run(cfg, ["blob", "gc", "--retention", "0s", "--json"])?
+        assert(!gc_out.timed_out && gc_out.status == .Code { code: 0 })
+        let gc_cur = std.json.Cursor.new(gc_out.stdout)
+        assert(gc_cur.field("removed")?.as_u64()? == 0)
+        assert(gc_cur.field("retained")?.as_u64()? == 0)
+
+        // [P1-14] Non-UTF-8 stdin reports clean error instead of generic refusal.
+        let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8]
+        let utf8_out = cli_proc_run_bytes_stdin(cfg, ["run", "-"], bad_utf8.view_of())?
+        assert(!utf8_out.timed_out && utf8_out.status == .Code { code: 2 })
+        assert(utf8_out.stdout.is_empty())
+        assert(utf8_out.stderr.contains("invalid UTF-8 in prompt on stdin"))
+
+        // [P0-20] viz send THREAD "/stop" --command sends /stop to the agent instead of local viz stop!
+        let base_create = cli_proc_run(cfg, ["thread", "create", "Base", "--json"])?
+        assert(!base_create.timed_out && base_create.status == .Code { code: 0 })
+        let base_tid = std.json.Cursor.new(base_create.stdout).field("thread")?.as_u64()?
+        let cmd_out = cli_proc_run(cfg, ["send", "$base_tid", "/stop", "--command"])?
+        assert(!cmd_out.timed_out && cmd_out.status == .Code { code: 0 })
+        assert(cmd_out.stdout == "started /stop\n")
+
+        // [P0-19] viz send --queue never prints "steered".
+        let hold_out = cli_proc_run(cfg, ["send", "$base_tid", "hold", "--detach"])?
+        assert(!hold_out.timed_out && hold_out.status == .Code { code: 0 })
+        let q_out = cli_proc_run(cfg, ["send", "$base_tid", "follow up", "--queue"])?
+        assert(!q_out.timed_out && q_out.status == .Code { code: 0 })
+        assert(!q_out.stdout.contains("steered"))
+        assert(q_out.stdout.starts_with("queued"))
+        let stop_out = cli_proc_run(cfg, ["stop", "$base_tid"])?
+        assert(!stop_out.timed_out && stop_out.status == .Code { code: 0 })
+        let _ = cli_proc_run(cfg, ["queue", "take", "$base_tid"])?
+
+        // [P1-8] Confirmed delete --json emits valid JSON for both thread and project.
+        let proj_dir = std.path.join(cfg.root, "proj")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let p_create = cli_proc_run(cfg, ["project", "create", "Demo", "--dir", proj_dir, "--json"])?
+        assert(!p_create.timed_out && p_create.status == .Code { code: 0 })
+        let pid = std.json.Cursor.new(p_create.stdout).field("project")?.as_u64()?
+
+        let t_create = cli_proc_run(cfg, ["thread", "create", "Temp", "--project", "$pid", "--json"])?
+        assert(!t_create.timed_out && t_create.status == .Code { code: 0 })
+        let tid = std.json.Cursor.new(t_create.stdout).field("thread")?.as_u64()?
+
+        let t_prev = cli_proc_run(cfg, ["thread", "delete", "$tid", "--json"])?
+        assert(!t_prev.timed_out && t_prev.status == .Code { code: 0 })
+        let t_key = std.json.Cursor.new(t_prev.stdout).field("confirm")?.as_str()?
+        let t_del = cli_proc_run(cfg, ["thread", "delete", "$tid", "--confirm", t_key, "--json"])?
+        assert(!t_del.timed_out && t_del.status == .Code { code: 0 })
+        let t_del_cur = std.json.Cursor.new(t_del.stdout)
+        assert(t_del_cur.field("deleted")?.as_bool()?)
+        assert(t_del_cur.field("project")?.as_u64()? == pid)
+        assert(t_del_cur.field("thread")?.as_u64()? == tid)
+
+        let p_prev = cli_proc_run(cfg, ["project", "delete", "$pid", "--json"])?
+        assert(!p_prev.timed_out && p_prev.status == .Code { code: 0 })
+        let p_key = std.json.Cursor.new(p_prev.stdout).field("confirm")?.as_str()?
+        let p_del = cli_proc_run(cfg, ["project", "delete", "$pid", "--confirm", p_key, "--json"])?
+        assert(!p_del.timed_out && p_del.status == .Code { code: 0 })
+        let p_del_cur = std.json.Cursor.new(p_del.stdout)
+        assert(p_del_cur.field("deleted")?.as_bool()?)
+        assert(p_del_cur.field("project")?.as_u64()? == pid)
+        assert(p_del_cur.field("thread")?.as_u64()? == 0)
+
+        // [P1-12] viz wait reports deleted thread mid-wait with non-zero exit instead of idle/exit 0.
+        // Watch [busy_tid, victim_tid] with --all so wait stays blocked while victim_tid is deleted cleanly.
+        let busy_create = cli_proc_run(cfg, ["thread", "create", "WaitBusy", "--json"])?
+        assert(!busy_create.timed_out && busy_create.status == .Code { code: 0 })
+        let busy_tid = std.json.Cursor.new(busy_create.stdout).field("thread")?.as_u64()?
+        let victim_create = cli_proc_run(cfg, ["thread", "create", "WaitVictim", "--json"])?
+        assert(!victim_create.timed_out && victim_create.status == .Code { code: 0 })
+        let victim_tid = std.json.Cursor.new(victim_create.stdout).field("thread")?.as_u64()?
+        let whold = cli_proc_run(cfg, ["send", "$busy_tid", "hold", "--detach"])?
+        assert(!whold.timed_out && whold.status == .Code { code: 0 })
+
+        let wait_cmd = std.sys.command(cfg.viz_bin)
+        wait_cmd.args.push("wait")
+        wait_cmd.args.push("$busy_tid")
+        wait_cmd.args.push("$victim_tid")
+        wait_cmd.args.push("--all")
+        wait_cmd.args.push("--json")
+        wait_cmd.args.push("--timeout")
+        wait_cmd.args.push("5s")
+        wait_cmd.cwd = cfg.root.clone()
+        wait_cmd.env = .Some(cfg.env.clone())
+        wait_cmd.timeout_ns = std.time.seconds(6).ns.to_u64()
+        let wait_child = {
+            let child = std.sys.spawn_io(wait_cmd, std.sys.SpawnOptions {
+                stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+            })?
+            errdefer child.abort()
+            // Confirm viz wait is actively blocked before deleting victim_tid.
+            assert(child.wait_within(std.time.millis(150).ns.to_u64())?.is_none())
+
+            // Delete victim_tid while viz wait is actively waiting for busy_tid + victim_tid.
+            let w_prev = cli_proc_run(cfg, ["thread", "delete", "$victim_tid", "--json"])?
+            assert(!w_prev.timed_out && w_prev.status == .Code { code: 0 })
+            let w_key = std.json.Cursor.new(w_prev.stdout).field("confirm")?.as_str()?
+            let w_del = cli_proc_run(cfg, ["thread", "delete", "$victim_tid", "--confirm", w_key, "--json"])?
+            assert(!w_del.timed_out && w_del.status == .Code { code: 0 })
+            child
+        }
+        let wait_out = wait_child.close()?
+        let _ = cli_proc_run(cfg, ["stop", "$busy_tid"])?
+        assert(!wait_out.timed_out)
+        assert(wait_out.status == .Code { code: 1 })
+        let wcur = std.json.Cursor.new(wait_out.stdout)
+        assert(wcur.field("threads")?.index(1)?.field("status")?.as_str()? == "deleted")
+        assert(wait_out.stderr.contains("deleted"))
     }
 }

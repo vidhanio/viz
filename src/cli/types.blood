@@ -82,7 +82,7 @@ pub enum TargetRef {
 }
 
 pub fn TargetRef.parse(text: str) -> TargetRef fails { cli.ValueError } {
-    if text.trim().is_empty() {
+    if text.trim().is_empty() || text.contains("\0") {
         fail cli.ValueError { text: text.clone(), expected: "a positive ID or non-empty name", detail: "" }
     }
     let parsed: Option<u64> = try {
@@ -141,8 +141,11 @@ impl cli.Value for ConfirmKey {
 pub struct DirArg { pub value: str }
 
 pub fn DirArg.parse(text: str) -> DirArg fails { cli.ValueError } {
-    if text.is_empty() {
-        fail cli.ValueError { text: "", expected: "a non-empty directory path", detail: "" }
+    if text.trim().is_empty() {
+        fail cli.ValueError { text: text.clone(), expected: "a non-empty directory path", detail: "" }
+    }
+    if text.contains("\0") {
+        fail cli.ValueError { text: text.clone(), expected: "a non-empty directory path", detail: "path must not contain NUL bytes" }
     }
     DirArg { value: text.clone() }
 }
@@ -179,11 +182,14 @@ impl cli.Value for AgentNameArg {
 pub struct FieldArg { pub key: str, pub value: str }
 
 pub fn FieldArg.parse(text: str) -> FieldArg fails { cli.ValueError } {
+    if text.contains("\0") {
+        fail cli.ValueError { text: text.clone(), expected: "KEY=VALUE", detail: "field must not contain NUL bytes" }
+    }
     let pos = text.find("=") catch {
         NotFound {} => fail cli.ValueError { text: text.clone(), expected: "KEY=VALUE", detail: "expected '=' separating key and value" }
     }
     let key = text[0..pos].trim()
-    if key.is_empty() || key.contains("\0") {
+    if key.is_empty() {
         fail cli.ValueError { text: text.clone(), expected: "KEY=VALUE", detail: "field key must be non-empty" }
     }
     let value = text[(pos + 1)..text.len()].clone()

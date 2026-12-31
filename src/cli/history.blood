@@ -142,57 +142,93 @@ priv fn follow_state(c: viz.client.Client, project_id: u64, thread_id: u64, turn
     .None
 }
 
+priv fn match_started_turn(c: viz.client.Client, session_id: u64, sequence: u64) -> Option<u64> {
+    for item in c.snapshot().turns {
+        if item.id.session.value == session_id && item.id.sequence == sequence {
+            return .Some(item.revision.value)
+        }
+    }
+    .None
+}
+
+priv fn format_follow_queue_result(c: viz.client.Client, session_id: u64, sequence: u64, mode: SubmitMode) -> str {
+    for item in c.snapshot().queue {
+        if item.operation.session.value == session_id && item.operation.sequence == sequence {
+            if item.state == .Steering && mode != .Queue {
+                return "steered #${item.id.value}\n"
+            } else if !item.note.is_empty() {
+                return "queued #${item.id.value} (${item.note})\n"
+            } else {
+                return "queued #${item.id.value}\n"
+            }
+        }
+    }
+    match mode {
+        .Steer => "steered\n"
+        .Queue => "queued\n"
+    }
+}
+
 fn follow_sent(project_id: u64, thread_id: u64, turn: u64, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.connection.Failure, std.sys.IoError } {
     let t = viz.client.destination(project_id, thread_id)
     let offset: u64 = 0
     loop {
+        let maybe_state: Option<TurnState> = match follow_state(c, project_id, thread_id, turn) {
+            .Some(live) => .Some(live)
+            .None => {
+                if c.snapshot().revision.value >= turn {
+                    link.read(mut c, viz.client.page(t, .Turn, turn, 3))?
+                    let page = c.reading()
+                    if page.entries.len() != 3 { fail .Lost }
+                    let .State(status) = page.entries[2].kind else { fail .Lost }
+                    let exit_code: Option<u8> = match status {
+                        .Accepted | .Running | .Stopping => .None
+                        .Completed => .Some(0)
+                        .Cancelled => .Some(5)
+                        .Interrupted => .Some(6)
+                    }
+                    .Some(TurnState {
+                        label: status.as_str(),
+                        exit_code,
+                        output: page.entries[1].text.clone(),
+                        diagnostic: page.entries[2].text.clone(),
+                    })
+                } else {
+                    .None
+                }
+            }
+        }
+        if maybe_state is .Some(state) {
+            if !json && state.output.len() > offset {
+                std.sys.Stdio.write_out(state.output[offset..state.output.len()])?
+                offset = state.output.len()
+            }
+            if state.exit_code.is_none() {
+                if check_pending_question_exit(c, project_id, thread_id, turn, state.output, json)? {
+                    return 3
+                }
+            }
+            if state.exit_code is .Some(code) {
+                if json {
+                    let encoded = std.json.encode(RunResult { project: project_id, thread: thread_id, turn, status: state.label, output: state.output, diagnostic: state.diagnostic.clone() })
+                    std.sys.Stdio.write_out("$encoded\n")?
+                } else if code == 0 {
+                    std.sys.Stdio.write_out("\n")?
+                }
+                if code == 5 {
+                    std.sys.Stdio.eprintln("turn cancelled")
+                } else if code == 6 {
+                    std.sys.Stdio.eprintln("turn interrupted: ${state.diagnostic}")
+                }
+                return code
+            }
+        } else if check_pending_question_exit(c, project_id, thread_id, turn, "", json)? {
+            return 3
+        }
         if link.refresh(mut c)? == .Idle {
             std.sys.Clock.sleep(std.time.millis(10))
             continue
         }
-        let state = match follow_state(c, project_id, thread_id, turn) {
-            .Some(live) => live
-            .None => {
-                link.read(mut c, viz.client.page(t, .Turn, turn, 3))?
-                let page = c.reading()
-                if page.entries.len() != 3 { fail .Lost }
-                let .State(status) = page.entries[2].kind else { fail .Lost }
-                let exit_code: Option<u8> = match status {
-                    .Accepted | .Running | .Stopping => .None
-                    .Completed => .Some(0)
-                    .Cancelled => .Some(5)
-                    .Interrupted => .Some(6)
-                }
-                TurnState {
-                    label: status.as_str(),
-                    exit_code,
-                    output: page.entries[1].text.clone(),
-                    diagnostic: page.entries[2].text.clone(),
-                }
-            }
-        }
-        if !json && state.output.len() > offset {
-            std.sys.Stdio.write_out(state.output[offset..state.output.len()])?
-            offset = state.output.len()
-        }
-        if state.exit_code.is_none() {
-            if check_pending_question_exit(c, project_id, thread_id, turn, state.output, json)? {
-                return 3
-            }
-        }
-        let .Some(code) = state.exit_code else { continue }
-        if json {
-            let encoded = std.json.encode(RunResult { project: project_id, thread: thread_id, turn, status: state.label, output: state.output, diagnostic: state.diagnostic.clone() })
-            std.sys.Stdio.write_out("$encoded\n")?
-        } else if code == 0 {
-            std.sys.Stdio.write_out("\n")?
-        }
-        if code == 5 {
-            std.sys.Stdio.eprintln("turn cancelled")
-        } else if code == 6 {
-            std.sys.Stdio.eprintln("turn interrupted: ${state.diagnostic}")
-        }
-        return code
     }
 }
 
@@ -219,28 +255,11 @@ fn follow(key: str, prompt: str, attachments: [AttachPathArg], options: FollowOp
     }
     link.perform(mut c, cmd)?
     if options.detach { return 0 }
-    let .Accepted(turn) = c.outcome(cmd.id) else { fail .Lost }
+    let .Accepted(_) = c.outcome(cmd.id) else { fail .Lost }
     let _ = link.refresh(mut c)?
-    let started_turn = for item in c.snapshot().turns {
-        if item.id == cmd.id { break true }
-    } else {
-        false
+    if match_started_turn(c, cmd.id.session.value, cmd.id.sequence) is .Some(turn_rev) {
+        return follow_sent(t.project.value, t.thread.value, turn_rev, false, mut link, mut c)?
     }
-    if started_turn {
-        return follow_sent(t.project.value, t.thread.value, turn.value, false, mut link, mut c)?
-    }
-    for item in c.snapshot().queue {
-        if item.operation == cmd.id {
-            if item.state == .Steering {
-                std.sys.Stdio.write_out("steered #${item.id.value}\n")?
-            } else if !item.note.is_empty() {
-                std.sys.Stdio.write_out("queued #${item.id.value} (${item.note})\n")?
-            } else {
-                std.sys.Stdio.write_out("queued #${item.id.value}\n")?
-            }
-            return 0
-        }
-    }
-    std.sys.Stdio.write_out("steered\n")?
+    std.sys.Stdio.write_out(format_follow_queue_result(c, cmd.id.session.value, cmd.id.sequence, options.mode))?
     0
 }

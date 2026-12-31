@@ -358,19 +358,17 @@ enum SlashAction {
     Handled(u8)
 }
 
-fn resolve_cli_slash(
-    project_id: u64,
-    thread_id: u64,
-    raw: str,
-    force_agent: bool,
-    mut link: viz.connection.Connection,
-    mut c: viz.client.Client,
-) -> SlashAction needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
-    let target = viz.client.destination(project_id, thread_id)
+@derive(Eq)
+priv enum SlashDecision {
+    SendText(str)
+    Unknown(str)
+    LocalViz { name: str, args: str }
+}
+
+priv fn decide_cli_slash(raw: str, agent_cmds: [viz.client.AgentCommand], force_agent: bool) -> SlashDecision {
     let viz_cmds = viz_slash_commands()
-    let agent_cmds = c.agent_commands_for(target)
     let pref: viz.client.SlashPreference = if force_agent { .ForceAgent } else { .Auto }
-    match viz.client.resolve_slash_input(raw, viz_cmds.view_of(), agent_cmds.view_of(), pref) {
+    match viz.client.resolve_slash_input(raw, viz_cmds.view_of(), agent_cmds, pref) {
         .LiteralText(text) => .SendText(text)
         .AgentCommand { name, args } => {
             let text = if args.is_empty() { "/$name" } else { "/$name $args" }
@@ -381,10 +379,35 @@ fn resolve_cli_slash(
                 let text = if args.is_empty() { "/$name" } else { "/$name $args" }
                 return .SendText(text)
             }
+            .Unknown(name)
+        }
+        .VizCommand { name, args } => {
+            if force_agent {
+                let text = if args.is_empty() { "/$name" } else { "/$name $args" }
+                return .SendText(text)
+            }
+            .LocalViz { name, args }
+        }
+    }
+}
+
+fn resolve_cli_slash(
+    project_id: u64,
+    thread_id: u64,
+    raw: str,
+    force_agent: bool,
+    mut link: viz.connection.Connection,
+    mut c: viz.client.Client,
+) -> SlashAction needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let target = viz.client.destination(project_id, thread_id)
+    let agent_cmds = c.agent_commands_for(target)
+    match decide_cli_slash(raw, agent_cmds.view_of(), force_agent) {
+        .SendText(text) => .SendText(text)
+        .Unknown(name) => {
             std.sys.Stdio.eprintln("unknown slash command '/$name' (prefix with '//' to send a literal slash or pass --command)")
             .Handled(2)
         }
-        .VizCommand { name, args } => {
+        .LocalViz { name, args } => {
             let thread_ref = TargetRef.Id(thread_id)
             match name {
                 "help" => std.sys.Stdio.write_out(help_text(.Short))?

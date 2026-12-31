@@ -66,6 +66,45 @@ priv fn format_named_list(items: Vec<str>, default_item: Option<str>) -> str {
     std.text.join(parts, ", ")
 }
 
+fn validate_selection(
+    c: viz.client.Client,
+    args: SelectionArgs,
+) fails { NotFound, viz.connection.Failure } {
+    if args.is_empty() { return }
+    let sel = c.resolve_selection(
+        opt_arg_val(args.preset),
+        opt_arg_val(args.harness),
+        opt_arg_val(args.model),
+        opt_arg_val(args.effort),
+    )?
+    let agents = c.snapshot().agents
+    let sel_harness: Option<str> = if sel.harness is .Some(h) { .Some(h.value.clone()) } else { .None }
+    let default_harness: Option<str> = if agents.default_harness is .Some(h) { .Some(h.value.clone()) } else { .None }
+    let lookup_harness: Option<str> = if sel_harness.is_some() { sel_harness.clone() } else { default_harness }
+    let found_harness = false
+    let matched_models: Vec<str> = []
+    let matched_efforts: Vec<str> = []
+    if lookup_harness is .Some(name) {
+        for h in agents.harnesses {
+            if h.name.value == name {
+                found_harness = true
+                for m in h.models { matched_models.push(m.value.clone()) }
+                for e in h.efforts { matched_efforts.push(e.value.clone()) }
+                break
+            }
+        }
+    }
+    if sel_harness.is_some() && !found_harness {
+        fail .Denied(.Invalid)
+    }
+    if sel.model is .Some(m) && found_harness && !matched_models.is_empty() && !matched_models.contains(m.value) {
+        fail .Denied(.Invalid)
+    }
+    if sel.effort is .Some(e) && found_harness && !matched_efforts.is_empty() && !matched_efforts.contains(e.value) {
+        fail .Denied(.Invalid)
+    }
+}
+
 fn apply_selection(
     project_id: u64,
     thread_id: u64,
@@ -74,6 +113,7 @@ fn apply_selection(
     mut c: viz.client.Client,
 ) needs { std.sys.Net } fails { NotFound, viz.connection.Failure } {
     if args.is_empty() { return }
+    validate_selection(c, args)?
     let sel = c.resolve_selection(
         opt_arg_val(args.preset),
         opt_arg_val(args.harness),

@@ -40,6 +40,17 @@ priv struct CreatedRef {
     priv thread: u64
 }
 
+@derive(Copy, std.Json)
+priv struct DeletedRef {
+    priv deleted: bool
+    priv project: u64
+    priv thread: u64
+}
+
+priv fn format_deleted_json(project_id: u64, thread_id: u64) -> str {
+    std.json.encode(DeletedRef { deleted: true, project: project_id, thread: thread_id })
+}
+
 priv fn project_lead_id(c: viz.client.Client, project_id: u64) -> u64 {
     for t in c.snapshot().catalog.threads {
         if t.target.project.value == project_id && t.kind == .Lead {
@@ -228,15 +239,24 @@ priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, as_project: b
     if token.value != c.review_key(t) { fail .Refused }
     let cmd = c.remove(t)
     link.perform(mut c, cmd)?
+    if json {
+        std.sys.Stdio.write_out("${format_deleted_json(t.project.value, t.thread.value)}\n")?
+    }
 }
 
-priv fn create_thread_target(
+@derive(Eq)
+priv struct PlannedThread {
+    priv project_id: u64
+    priv parent_thread: Option<u64>
+    priv title: str
+}
+
+priv fn plan_thread_target(
+    c: viz.client.Client,
     project: Option<TargetRef>,
     title: Option<str>,
     parent: Option<TargetRef>,
-    mut link: viz.connection.Connection,
-    mut c: viz.client.Client,
-) -> (u64, u64) needs { std.sys.Net } fails { NotFound, viz.connection.Failure } {
+) -> PlannedThread fails { NotFound, viz.connection.Failure } {
     let (parent_project, parent_thread): (Option<u64>, Option<u64>) = if parent is .Some(parent_ref) {
         let pt = c.locate(parent_ref.as_key())?
         (.Some(pt.project.value), .Some(pt.thread.value))
@@ -250,17 +270,28 @@ priv fn create_thread_target(
     } else {
         1
     }
+    if parent_project is .Some(pp) && pp != project_id {
+        fail .Denied(.Invalid)
+    }
     let resolved_title = match title {
         .Some(text) => {
-            if text.is_empty() { fail .Refused }
-            text
+            if text.trim().is_empty() { fail .Refused }
+            text.clone()
         }
         .None => ""
     }
-    let cmd = if parent_thread is .Some(pt) {
-        c.start(viz.client.destination(project_id, 0), resolved_title, .Some(viz.client.destination(project_id, pt).thread))
+    PlannedThread { project_id, parent_thread, title: resolved_title }
+}
+
+priv fn commit_thread_target(
+    planned: PlannedThread,
+    mut link: viz.connection.Connection,
+    mut c: viz.client.Client,
+) -> (u64, u64) needs { std.sys.Net } fails { viz.connection.Failure } {
+    let cmd = if planned.parent_thread is .Some(pt) {
+        c.start(viz.client.destination(planned.project_id, 0), planned.title, .Some(viz.client.destination(planned.project_id, pt).thread))
     } else {
-        c.start(viz.client.destination(project_id, 0), resolved_title, .None)
+        c.start(viz.client.destination(planned.project_id, 0), planned.title, .None)
     }
     link.perform(mut c, cmd)?
     let _ = link.refresh(mut c)?
@@ -298,8 +329,10 @@ fn run_command(args: RunArgs, mut link: viz.connection.Connection, mut c: viz.cl
             }
         }
     }
+    let planned = plan_thread_target(c, args.project, args.title, args.parent)?
+    validate_selection(c, args.selection)?
     let batch = ingest_attachments(args.attachments.view_of(), mut link)?
-    let (project_id, thread_id) = create_thread_target(args.project, args.title, args.parent, mut link, mut c)?
+    let (project_id, thread_id) = commit_thread_target(planned, mut link, mut c)?
     let created = viz.client.destination(project_id, thread_id)
     if args.cwd is .Some(dir) {
         let move_cmd = c.relocate(created, dir.value)
@@ -375,8 +408,11 @@ fn thread_command(action: ThreadAction, mut link: viz.connection.Connection, mut
             }
         }
         .Create { project, parent, harness, model, effort, preset, json, title, .. } => {
-            let (project_id, thread_id) = create_thread_target(project, title, parent, mut link, mut c)?
-            apply_selection(project_id, thread_id, SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }, mut link, mut c)?
+            let planned = plan_thread_target(c, project, title, parent)?
+            let sel_args = SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }
+            validate_selection(c, sel_args)?
+            let (project_id, thread_id) = commit_thread_target(planned, mut link, mut c)?
+            apply_selection(project_id, thread_id, sel_args, mut link, mut c)?
             if json {
                 let items = thread_records(c, project_id, thread_id)
                 if items.is_empty() { fail .Lost }

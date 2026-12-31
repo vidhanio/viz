@@ -864,3 +864,182 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
     assert_usage_error(["run", "missing flag", "--branch", "feat/x"])
     assert_usage_error(["run", "bad branch", "--worktree", "--branch", "bad..branch"])
 }
+
+test "P0-19: follow helpers never emit steered for --queue and match turns by operation" {
+    let client = viz.client.local(viz.client.session(7))
+    assert(match_started_turn(client, 7, 1).is_none())
+    assert(format_follow_queue_result(client, 7, 1, .Queue) == "queued\n")
+    assert(!format_follow_queue_result(client, 7, 1, .Queue).contains("steered"))
+    assert(format_follow_queue_result(client, 7, 1, .Steer) == "steered\n")
+}
+
+test "P0-20: resolve_cli_slash honors --command for colliding viz slash commands like /stop" {
+    assert(decide_cli_slash("/stop", [], true) == .SendText("/stop"))
+    assert(decide_cli_slash("/stop tree", [], true) == .SendText("/stop tree"))
+    assert(decide_cli_slash("/help", [], true) == .SendText("/help"))
+    assert(decide_cli_slash("/stop", [], false) == .LocalViz { name: "stop", args: "" })
+    assert(decide_cli_slash("/stop tree", [], false) == .LocalViz { name: "stop", args: "tree" })
+    assert(decide_cli_slash("//stop", [], false) == .SendText("/stop"))
+    assert(decide_cli_slash("/unknown-cmd", [], false) == .Unknown("unknown-cmd"))
+    assert(decide_cli_slash("/unknown-cmd arg", [], true) == .SendText("/unknown-cmd arg"))
+}
+
+test "P1-8: confirmed delete --json emits valid structured JSON for project and thread" {
+    let proj_json = format_deleted_json(3, 0)
+    let pc = std.json.Cursor.new(proj_json)
+    assert(pc.field("deleted")?.as_bool()?)
+    assert(pc.field("project")?.as_u64()? == 3)
+    assert(pc.field("thread")?.as_u64()? == 0)
+
+    let thread_json = format_deleted_json(3, 6)
+    let tc = std.json.Cursor.new(thread_json)
+    assert(tc.field("deleted")?.as_bool()?)
+    assert(tc.field("project")?.as_u64()? == 3)
+    assert(tc.field("thread")?.as_u64()? == 6)
+
+    assert(parse(["project", "delete", "3", "--confirm", "tok", "--json"]) is .Run(.Project(.Delete {
+        project: .Id(3), confirm: .Some(ConfirmKey { value: "tok" }), json: true,
+    })))
+    assert(parse(["thread", "delete", "6", "--confirm", "tok", "--json"]) is .Run(.Thread(.Delete {
+        thread: .Id(6), confirm: .Some(ConfirmKey { value: "tok" }), json: true,
+    })))
+}
+
+test "P1-9: plan_thread_target and validate_selection reject invalid targets and selections before mutation" {
+    let client = viz.client.local(viz.client.session(9))
+
+    // Default project succeeds with empty optional title.
+    let planned = plan_thread_target(client, .None, .None, .None)?
+    assert(planned == PlannedThread { project_id: 1, parent_thread: .None, title: "" })
+
+    // Unknown --project or --parent fails NotFound before any mutation.
+    let bad_proj: Option<PlannedThread> = try plan_thread_target(client, .Some(.Name("missing-proj")), .None, .None)
+    assert(bad_proj.is_none())
+    let bad_parent: Option<PlannedThread> = try plan_thread_target(client, .None, .None, .Some(.Id(99)))
+    assert(bad_parent.is_none())
+    let bad_title: Option<PlannedThread> = try plan_thread_target(client, .None, .Some("   "), .None)
+    assert(bad_title.is_none())
+
+    // Empty selection is allowed; unknown preset or unknown harness fails before any mutation.
+    validate_selection(client, SelectionArgs {})?
+    let bad_preset: Option<()> = try validate_selection(client, SelectionArgs { preset: .Some(AgentNameArg { value: "missing-preset" }) })
+    assert(bad_preset.is_none())
+    let bad_harness: Option<()> = try validate_selection(client, SelectionArgs { harness: .Some(AgentNameArg { value: "missing-harness" }) })
+    assert(bad_harness.is_none())
+}
+
+test "P1-11: invalid VIZ_THREAD does not break non-caller commands and fails exit 2 only when consulted" {
+    let bad = CallerEnv.from_raw(.Some("invalid"))
+    assert(bad is .Invalid { text: "invalid", .. })
+    assert(CallerEnv.from_raw(.None) == .Absent)
+    assert(CallerEnv.from_raw(.Some("")) == .Absent)
+    assert(CallerEnv.from_raw(.Some("42")) == .Valid(PositiveId { value: 42 }))
+
+    // Commands that do not consult caller thread context succeed even with invalid VIZ_THREAD.
+    let .Output { code: hc, stdout: ho, stderr: he } = parse_env(["--help"], bad) else { assert(false); return }
+    assert(hc == 0 && he.is_empty() && ho.contains("Usage:"))
+
+    let .Output { code: cc, stdout: co, stderr: ce } = parse_env(["completions", "bash"], bad) else { assert(false); return }
+    assert(cc == 0 && ce.is_empty() && co.contains("viz"))
+
+    assert(parse_env(["server", "run"], bad) is .Serve)
+    assert(parse_env(["git", "status"], bad, .Some("/work/repo")) is .Git(.Status { .. }))
+    assert(parse_env(["worktree", "preview", "/tmp/wt"], bad) is .Worktree(.Preview { .. }))
+    assert(parse_env(["list"], bad) is .Run(.List(_)))
+    assert(parse_env(["show", "6"], bad) is .Run(.Show(ShowArgs { thread: .Id(6), .. })))
+    assert(parse_env(["thread", "show", "6"], bad) is .Run(.Thread(.Show { thread: .Some(.Id(6)), .. })))
+    assert(parse_env(["run", "hi", "--root"], bad) is .Run(.Run(RunArgs { parent: .None, root: true, .. })))
+    assert(parse_env(["run", "hi", "--project", "Atlas"], bad) is .Run(.Run(RunArgs { parent: .None, .. })))
+    assert(parse_env(["run", "hi", "--parent", "7"], bad) is .Run(.Run(RunArgs { parent: .Some(.Id(7)), .. })))
+    assert(parse_env(["thread", "create", "--root"], bad) is .Run(.Thread(.Create { parent: .None, root: true, .. })))
+    assert(parse_env(["watch", "3", "--from", "2"], bad) is .Run(.Watch(.Add { from: .Id(2), .. })))
+    assert(parse_env(["message", "2", "hi", "--from", "1"], bad) is .Run(.Message(MessageArgs { from: .Id(1), .. })))
+
+    // Commands that actually consult caller thread context fail cleanly with exit 2.
+    let caller_cmds: Vec<Vec<str>> = [
+        ["show"],
+        ["thread", "show"],
+        ["run", "hi"],
+        ["run", "hi", "--worktree"],
+        ["thread", "create"],
+        ["watch", "3"],
+        ["message", "2", "hi"],
+    ]
+    for cmd in caller_cmds {
+        let .Output { code, stdout, stderr } = parse_env(cmd, bad) else { assert(false); return }
+        assert(code == 2)
+        assert(stdout.is_empty())
+        assert(stderr.contains("invalid VIZ_THREAD 'invalid'"))
+    }
+}
+
+test "P1-12: viz wait detects deleted threads instead of reporting idle" {
+    let client = viz.client.local(viz.client.session(11))
+    let deleted = wait_state_for(client, 1, 42)
+    assert(deleted.status == "deleted")
+    assert(deleted.ready)
+    assert(deleted.diagnostic == "thread was deleted")
+    assert(wait_has_deleted([deleted.clone()]))
+
+    let running = WaitThreadJson { project: 1, thread: 2, title: "T2", status: "running", ready: false, output: "", diagnostic: "" }
+    let done = WaitThreadJson { project: 1, thread: 3, title: "T3", status: "completed", ready: true, output: "ok", diagnostic: "" }
+    assert(!wait_has_deleted([running.clone(), done.clone()]))
+    assert(wait_has_deleted([running.clone(), deleted.clone()]))
+    assert(!wait_satisfied(.All, [running.clone(), done.clone()]))
+    assert(wait_satisfied(.Any, [running.clone(), done.clone()]))
+}
+
+test "P1-14: offline exit 2 validation for empty query/prompt, blank names, NUL bytes, relative dirs, and non-UTF-8 stdin" {
+    // Empty search query.
+    assert_usage_error(["search", ""])
+
+    // Empty / whitespace-only prompts and blank --title.
+    assert_usage_error(["run", ""])
+    assert_usage_error(["run", "   "])
+    assert_usage_error(["run", "hello", "--title", ""])
+    assert_usage_error(["run", "hello", "--title", "   "])
+    assert_usage_error(["send", "1", ""])
+    assert_usage_error(["send", "1", "   "])
+
+    // Blank project and thread names.
+    assert_usage_error(["project", "create", "", "--dir", "/tmp"])
+    assert_usage_error(["project", "create", "   ", "--dir", "/tmp"])
+    assert_usage_error(["project", "rename", "1", ""])
+    assert_usage_error(["project", "rename", "1", "   "])
+    assert_usage_error(["thread", "create", ""])
+    assert_usage_error(["thread", "create", "   "])
+    assert_usage_error(["thread", "rename", "1", ""])
+    assert_usage_error(["thread", "rename", "1", "   "])
+
+    // NUL bytes in FieldArg, DirArg, and TargetRef.
+    assert((try FieldArg.parse("k=v\0bad")).is_err())
+    assert((try FieldArg.parse("k\0bad=v")).is_err())
+    assert(FieldArg.parse("k=v")? == FieldArg { key: "k", value: "v" })
+    assert((try DirArg.parse("/tmp/\0bad")).is_err())
+    assert((try DirArg.parse("   ")).is_err())
+    assert((try TargetRef.parse("bad\0name")).is_err())
+    assert_usage_error(["answer", "1", "1", "--field", "k=v\0bad"])
+    assert_usage_error(["project", "create", "ok", "--dir", "/tmp/\0bad"])
+
+    // Relative DirArg rejected where schema specifies absolute directory.
+    assert_usage_error(["project", "create", "demo", "--dir", "relative/dir"])
+    assert_usage_error(["project", "create", "demo", "--dir", "."])
+    assert_usage_error(["project", "create", "demo"], .None, .Some("relative/cwd"))
+    assert_usage_error(["project", "move", "1", "--dir", "relative/dir"])
+    assert_usage_error(["thread", "move", "1", "--dir", "relative/dir"])
+    assert_usage_error(["bot", "create", "Ops", "--cwd", "relative/dir"])
+
+    // Relative paths remain valid for local git and worktree commands.
+    assert(parse(["git", "status", "--dir", "."]) is .Git(.Status { dir: DirArg { value: "." }, json: false }))
+    assert(parse(["worktree", "create", "../wt-rel", "--branch", "feat/rel"], .None, .Some("/work/repo")) is .Worktree(.Create {
+        path: DirArg { value: "../wt-rel" }, ..
+    }))
+
+    // Stdin UTF-8 and empty prompt decoding.
+    let ok_bytes: Vec<u8> = ['h', 'e', 'l', 'l', 'o']
+    assert(decode_stdin_prompt(ok_bytes.view_of())? == "hello")
+    let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8]
+    assert((try decode_stdin_prompt(bad_utf8.view_of())) == .Err(StdinPromptError.InvalidUtf8 { at: 0 }))
+    let blank_bytes: Vec<u8> = [' ', '\n', '\t']
+    assert((try decode_stdin_prompt(blank_bytes.view_of())) == .Err(StdinPromptError.Empty))
+}

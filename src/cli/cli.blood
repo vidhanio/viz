@@ -1,12 +1,33 @@
 namespace viz.cli
 
-priv fn read_prompt(prompt: PromptSource) -> str needs { std.sys.Stdio } fails { viz.connection.Failure, std.sys.IoError } {
+@derive(Copy, Eq)
+priv enum StdinPromptError {
+    InvalidUtf8 { at: u64 }
+    Empty
+}
+
+priv fn decode_stdin_prompt(raw: [u8]) -> str fails { StdinPromptError } {
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { at } => fail StdinPromptError.InvalidUtf8 { at }
+    }
+    if text.trim().is_empty() { fail StdinPromptError.Empty }
+    text
+}
+
+priv fn read_prompt(prompt: PromptSource) -> str needs { std.sys.Stdio } fails { Exit, std.sys.IoError } {
     match prompt {
         .Stdin => {
-            let value: Option<str> = try std.sys.Stdio.read_all_bytes(viz.client.MAX_PROMPT_BYTES)?.to_str()
-            let .Some(read) = value else { fail .Refused }
-            if read.is_empty() { fail .Refused }
-            read
+            let raw = std.sys.Stdio.read_all_bytes(viz.client.MAX_PROMPT_BYTES)?
+            decode_stdin_prompt(raw.view_of()) catch {
+                StdinPromptError.InvalidUtf8 { at } => {
+                    std.sys.Stdio.eprintln("invalid UTF-8 in prompt on stdin at byte $at")
+                    fail Exit { code: 2 }
+                }
+                StdinPromptError.Empty => {
+                    std.sys.Stdio.eprintln("prompt on stdin must be non-empty")
+                    fail Exit { code: 2 }
+                }
+            }
         }
         .Text(value) => value.clone()
     }

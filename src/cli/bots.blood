@@ -233,14 +233,28 @@ fn message_command(
 
 priv fn wait_state_for(c: viz.client.Client, project_id: u64, thread_id: u64) -> WaitThreadJson {
     let snap = c.snapshot()
+    let exists = false
     let title = "$thread_id"
     for conv in snap.catalog.threads {
         if conv.target.project.value == project_id && conv.target.thread.value == thread_id {
             title = conv.title.clone()
+            exists = true
             break
         }
     }
+    if !exists {
+        return WaitThreadJson {
+            project: project_id,
+            thread: thread_id,
+            title,
+            status: "deleted",
+            ready: true,
+            output: "",
+            diagnostic: "thread was deleted",
+        }
+    }
     for q in snap.questions {
+        if q.status != .Pending { continue }
         if q.target.project.value == project_id && q.target.thread.value == thread_id {
             let prompt = match q.kind {
                 .Permission { title: qtitle, .. } => qtitle.clone()
@@ -294,6 +308,13 @@ priv fn wait_state_for(c: viz.client.Client, project_id: u64, thread_id: u64) ->
         output: latest_output,
         diagnostic: latest_diag,
     }
+}
+
+priv fn wait_has_deleted(states: [WaitThreadJson]) -> bool {
+    for s in states {
+        if s.status == "deleted" { return true }
+    }
+    false
 }
 
 priv fn wait_satisfied(mode: WaitMode, states: [WaitThreadJson]) -> bool {
@@ -373,9 +394,15 @@ fn wait_command(
         for (pid, tid) in resolved {
             states.push(wait_state_for(c, pid, tid))
         }
-        if wait_satisfied(args.mode, states.view_of()) {
+        let has_deleted = wait_has_deleted(states.view_of())
+        if has_deleted || wait_satisfied(args.mode, states.view_of()) {
+            for s in states {
+                if s.status == "deleted" {
+                    std.sys.Stdio.eprintln("watched thread ${s.thread} was deleted")
+                }
+            }
             write_wait_output(args.mode, args.brief, args.json, false, move states)?
-            return 0
+            return if has_deleted { 1 } else { 0 }
         }
         if deadline is .Some(end_ns) {
             let now = std.sys.Clock.now()
