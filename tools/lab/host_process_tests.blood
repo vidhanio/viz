@@ -620,7 +620,9 @@ priv fn proc_exercise_acp(ctx: ProcCtx, version: u64) needs { std.sys.Env, std.s
         let dirs2 = proc_read_lines(ctx.root, "directories")?
         assert(dirs2[dirs2.len() - 1] == old_dir)
         before = proc_cli(ctx, ["show", "Child"])?
-        for invalid in ["relative", source.clone(), std.path.join(ctx.root, "missing")] {
+        let _ = proc_cli_expect(ctx, ["project", "move", "Atlas", "--dir", "relative"], 2)?
+        proc_assert_json_eq(proc_cli(ctx, ["project", "show", "3", "--json"])?, project_json)?
+        for invalid in [source.clone(), std.path.join(ctx.root, "missing")] {
             let _ = proc_cli_expect(ctx, ["project", "move", "Atlas", "--dir", invalid.clone()], 3)?
             proc_assert_json_eq(proc_cli(ctx, ["project", "show", "3", "--json"])?, project_json)?
         }
