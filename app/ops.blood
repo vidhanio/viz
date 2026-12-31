@@ -20,12 +20,13 @@ priv struct ServerValidateJson {
     priv default_harness: Option<str>
     priv harnesses: Vec<str>
     priv presets: Vec<str>
+    priv discord_connectors: Vec<str>
+    priv machines: Vec<str>
     priv warm_idle_ttl_ms: u64
     priv warm_max_idle: u64
     priv warm_max_background: u64
 }
 
-priv const OPS_VALIDATE_REDACT_MAX_BYTES: u64 = 65_536u64
 priv const STDIO_PROXY_MAX_FRAME: u64 = 20_971_520u64 + 1_048_576u64
 
 priv fn ops_reload_kind_str(kind: viz.runtime.ReloadErrorKind) -> str {
@@ -37,76 +38,10 @@ priv fn ops_reload_kind_str(kind: viz.runtime.ReloadErrorKind) -> str {
     }
 }
 
-priv fn ops_is_secret_key(key: str) -> bool {
-    if viz.runtime.RedactionFilter.is_forbidden_key(key) { return true }
-    let lower = std.text.ascii_lower_str(key.trim())
-    lower.contains("_key") || lower.contains("-key") || lower.contains("auth") || lower.contains("bearer")
-}
-
-priv fn ops_is_redactable_secret(value: str, explicit: bool) -> bool {
-    if value.is_empty() { return false }
-    let lower = std.text.ascii_lower_str(value.trim())
-    if lower == "0" || lower == "1" || lower == "true" || lower == "false" { return false }
-    if !explicit && value.len() < 8u64 { return false }
-    true
-}
-
-priv fn ops_strip_quotes(raw: str) -> str {
-    let trimmed = raw.trim()
-    if trimmed.len() >= 2u64 {
-        let first = trimmed.byte(0u64)
-        let last = trimmed.byte(trimmed.len() - 1u64)
-        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
-            return trimmed[1u64..(trimmed.len() - 1u64)].clone()
-        }
-    }
-    trimmed
-}
-
-priv fn ops_extract_value(raw: str) -> str {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() { return "" }
-    let first = trimmed.byte(0u64)
-    if first == '"' || first == '\'' {
-        let i: u64 = 1u64
-        let esc = false
-        while i < trimmed.len() {
-            let b = trimmed.byte(i)
-            if first == '"' && esc {
-                esc = false
-            } else if first == '"' && b == '\\' {
-                esc = true
-            } else if b == first {
-                return trimmed[1u64..i].clone()
-            }
-            i += 1u64
-        }
-        return trimmed[1u64..trimmed.len()].trim()
-    }
-    match (try trimmed.find("#")) {
-        .Ok(pos) => trimmed[0u64..pos].trim()
-        .Err(_) => trimmed
-    }
-}
-
-priv fn ops_register_config_secrets(mut filter: viz.runtime.RedactionFilter, config_path: str) needs { std.sys.Env, std.sys.Fs } {
+priv fn ops_register_env_secrets(mut filter: viz.runtime.RedactionFilter) needs { std.sys.Env } {
     for (k, v) in std.sys.Env.vars() {
-        if ops_is_secret_key(k) && ops_is_redactable_secret(v, false) {
+        if viz.runtime.SecretScrubber.is_secret_key(k) && v.len() >= 8u64 {
             filter.register_secret(v)
-        }
-    }
-    let raw_opt: Option<str> = try std.sys.Fs.read_text(config_path)
-    let .Some(raw) = raw_opt else { return }
-    if raw.len() > OPS_VALIDATE_REDACT_MAX_BYTES { return }
-    for line in raw.lines() {
-        let trimmed = line.trim()
-        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
-        let .Ok(eq_pos) = try trimmed.find("=") else { continue }
-        let key = ops_strip_quotes(trimmed[0u64..eq_pos].clone())
-        if !ops_is_secret_key(key) { continue }
-        let val = ops_extract_value(trimmed[(eq_pos + 1u64)..trimmed.len()].clone())
-        if ops_is_redactable_secret(val, true) {
-            filter.register_secret(val)
         }
     }
 }
@@ -191,7 +126,7 @@ fn run_server_validate(args: viz.cli.ServerValidateArgs, json: bool, default_con
         .Ok(r) => r
         .Err(err) => {
             let filter = viz.runtime.RedactionFilter.new()
-            ops_register_config_secrets(mut filter, config_path)
+            ops_register_env_secrets(mut filter)
             let kind = ops_reload_kind_str(err.kind)
             let source = filter.scrub_text(err.source)
             let detail = filter.scrub_text(err.detail)
@@ -201,6 +136,14 @@ fn run_server_validate(args: viz.cli.ServerValidateArgs, json: bool, default_con
     }
     let agents = reloader.agents()
     let warm = reloader.warm_limits()
+    let discord_connectors: Vec<str> = []
+    for d in reloader.discord() {
+        discord_connectors.push(d.name.clone())
+    }
+    let machines: Vec<str> = []
+    for m in reloader.machines() {
+        machines.push(m.name.clone())
+    }
     let default_harness: Option<str> = match agents.default_harness {
         .Some(h) => .Some(h.value.clone())
         .None => .None
@@ -220,6 +163,8 @@ fn run_server_validate(args: viz.cli.ServerValidateArgs, json: bool, default_con
             default_harness,
             harnesses,
             presets,
+            discord_connectors,
+            machines,
             warm_idle_ttl_ms: warm.idle_ttl_ns / 1_000_000u64,
             warm_max_idle: warm.max_idle,
             warm_max_background: warm.max_background,
@@ -227,7 +172,7 @@ fn run_server_validate(args: viz.cli.ServerValidateArgs, json: bool, default_con
         return 0
     }
     let dh_label = default_harness ?? "(none)"
-    std.sys.Stdio.write_out("valid: $config_path (default_harness=$dh_label, harnesses=${harnesses.len()}, presets=${presets.len()})\n")?
+    std.sys.Stdio.write_out("valid: $config_path (default_harness=$dh_label, harnesses=${harnesses.len()}, presets=${presets.len()}, discord=${discord_connectors.len()}, machines=${machines.len()})\n")?
     0
 }
 
