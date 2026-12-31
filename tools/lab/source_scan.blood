@@ -1,0 +1,412 @@
+namespace lab
+
+// Blood comment/char/raw/block-string lexer and manifest/lockfile parser helpers
+// used by boundaries_tests.blood to enforce workspace boundaries and pure-core invariants.
+
+priv fn b_bytes_to_str(bytes: Vec<u8>) -> str fails { std.Malformed } {
+    str.from_utf8(bytes)?
+}
+
+priv fn b_is_ident(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn b_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn b_slice(bytes: [u8], start: u64, end: u64) -> str fails { std.Malformed } {
+    let out: Vec<u8> = []
+    for i in start..end { out.push(bytes[i]) }
+    b_bytes_to_str(out)?
+}
+
+priv fn b_skip_ws(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() && b_is_ws(bytes[i]) { i += 1 }
+    i
+}
+
+priv fn b_match_word_at(bytes: [u8], at: u64, word: str) -> bool {
+    let wb: [u8] = word
+    if at + wb.len() > bytes.len() { return false }
+    if at > 0 && b_is_ident(bytes[at - 1]) { return false }
+    for j in 0u64..wb.len() {
+        if bytes[at + j] != wb[j] { return false }
+    }
+    if at + wb.len() < bytes.len() && b_is_ident(bytes[at + wb.len()]) { return false }
+    true
+}
+
+/// Skips a Blood string or character literal starting at `start`:
+/// - Single-quoted char literal: `'x'`, `'"'`, `'\''`, `'\u{...}'`
+/// - Block string literal: `"""..."""`
+/// - Raw string literal: `r"..."`, `r#"..."#`, `r##"..."##`, ...
+/// - Standard string literal: `"..."`
+/// Returns `.Some(end_index)` (index immediately after the closing delimiter), or `.None` if `start`
+/// does not begin a string/char literal.
+priv fn b_skip_literal(bytes: [u8], start: u64) -> Option<u64> {
+    let n = bytes.len()
+    if start >= n { return .None }
+    let b = bytes[start]
+
+    // 1. Single-quoted char literal: '...'
+    if b == 39u8 {
+        let j = start + 1u64
+        while j < n {
+            let c = bytes[j]
+            if c == 92u8 {
+                j += 2u64
+                continue
+            }
+            if c == 39u8 { return .Some(j + 1u64) }
+            if c == 10u8 { return .None }
+            j += 1u64
+        }
+        return .Some(n)
+    }
+
+    // 2. Raw string literal: r"..." or r#+"..."#+
+    if b == 114u8 && (start == 0u64 || !b_is_ident(bytes[start - 1u64])) {
+        let hashes: u64 = 0u64
+        let j = start + 1u64
+        while j < n && bytes[j] == 35u8 {
+            hashes += 1u64
+            j += 1u64
+        }
+        if j < n && bytes[j] == 34u8 {
+            j += 1u64
+            while j < n {
+                if bytes[j] == 34u8 {
+                    let k = j + 1u64
+                    let matched: u64 = 0u64
+                    while matched < hashes && k + matched < n && bytes[k + matched] == 35u8 {
+                        matched += 1u64
+                    }
+                    if matched == hashes {
+                        return .Some(k + hashes)
+                    }
+                }
+                j += 1u64
+            }
+            return .Some(n)
+        }
+    }
+
+    // 3. Block string literal: """..."""
+    if b == 34u8 && start + 2u64 < n && bytes[start + 1u64] == 34u8 && bytes[start + 2u64] == 34u8 {
+        let j = start + 3u64
+        while j < n {
+            let c = bytes[j]
+            if c == 92u8 && j + 1u64 < n {
+                j += 2u64
+                continue
+            }
+            if c == 34u8 && j + 2u64 < n && bytes[j + 1u64] == 34u8 && bytes[j + 2u64] == 34u8 {
+                return .Some(j + 3u64)
+            }
+            j += 1u64
+        }
+        return .Some(n)
+    }
+
+    // 4. Standard string literal: "..."
+    if b == 34u8 {
+        let j = start + 1u64
+        while j < n {
+            let c = bytes[j]
+            if c == 92u8 && j + 1u64 < n {
+                j += 2u64
+                continue
+            }
+            if c == 34u8 { return .Some(j + 1u64) }
+            j += 1u64
+        }
+        return .Some(n)
+    }
+
+    .None
+}
+
+priv fn b_strip_line_comments(src: str) -> str fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let bytes: [u8] = src
+    let i: u64 = 0
+    while i < bytes.len() {
+        if b_skip_literal(bytes, i) is .Some(end) {
+            for k in i..end { out.push(bytes[k]) }
+            i = end
+            continue
+        }
+        if bytes[i] == 47u8 && i + 1 < bytes.len() && bytes[i + 1] == 47u8 {
+            while i < bytes.len() && bytes[i] != 10u8 { i += 1 }
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    b_bytes_to_str(out)?
+}
+
+priv fn b_find_field_value(src: str, field: str) -> Option<u64> {
+    let bytes: [u8] = src
+    let fb: [u8] = field
+    let i: u64 = 0
+    let in_str = false
+    let esc = false
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_str {
+            if esc { esc = false } else if b == 92u8 { esc = true } else if b == 34u8 { in_str = false }
+            i += 1
+            continue
+        }
+        if b == 34u8 {
+            in_str = true
+            i += 1
+            continue
+        }
+        if b_match_word_at(bytes, i, field) {
+            let k = b_skip_ws(bytes, i + fb.len())
+            if k < bytes.len() && bytes[k] == 58u8 {
+                return .Some(b_skip_ws(bytes, k + 1))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn b_read_quoted_at(bytes: [u8], at: u64) -> Option<(str, u64)> fails { std.Malformed } {
+    if at >= bytes.len() || bytes[at] != 34u8 { return .None }
+    let i = at + 1
+    let out: Vec<u8> = []
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 92u8 && i + 1 < bytes.len() {
+            out.push(bytes[i + 1])
+            i += 2
+        } else if b == 34u8 {
+            let s = b_bytes_to_str(out)?
+            return .Some((s, i + 1))
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn b_find_delimited_end(bytes: [u8], at: u64, open: u8, close: u8) -> Option<u64> {
+    if at >= bytes.len() || bytes[at] != open { return .None }
+    let depth: u64 = 0
+    let i = at
+    let in_str = false
+    let esc = false
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_str {
+            if esc { esc = false } else if b == 92u8 { esc = true } else if b == 34u8 { in_str = false }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == open {
+            depth += 1
+        } else if b == close {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn b_extract_bracket_block(src: str, at: u64) -> Option<str> fails { std.Malformed } {
+    let bytes: [u8] = src
+    let .Some(end) = b_find_delimited_end(bytes, at, 91u8, 93u8) else { return .None }
+    .Some(b_slice(bytes, at + 1, end)?)
+}
+
+priv fn b_extract_quoted_strings(src: str) -> Vec<str> fails { std.Malformed } {
+    let bytes: [u8] = src
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 34u8 {
+            if b_read_quoted_at(bytes, i)? is .Some((s, next)) {
+                out.push(move s)
+                i = next
+            } else {
+                break
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn b_strip_dep_blocks(src: str) -> str fails { std.Malformed } {
+    let bytes: [u8] = src
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if b_match_word_at(bytes, i, "Dep") {
+            let k = b_skip_ws(bytes, i + 3)
+            if b_find_delimited_end(bytes, k, 123u8, 125u8) is .Some(end) {
+                i = end + 1
+                continue
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    b_bytes_to_str(out)?
+}
+
+priv fn b_extract_dep_names(src: str, field: str) -> Vec<str> fails { std.Malformed } {
+    let .Some(pos) = b_find_field_value(src, field) else { return [] }
+    let .Some(block) = b_extract_bracket_block(src, pos)? else { return [] }
+    let bytes: [u8] = block
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if b_match_word_at(bytes, i, "name") {
+            let k = b_skip_ws(bytes, i + 4)
+            if k < bytes.len() && bytes[k] == 58u8 {
+                let q = b_skip_ws(bytes, k + 1)
+                if b_read_quoted_at(bytes, q)? is .Some((name, next)) {
+                    out.push(move name)
+                    i = next
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn b_str_field(src: str, field: str) -> Option<str> fails { std.Malformed } {
+    let .Some(pos) = b_find_field_value(src, field) else { return .None }
+    let bytes: [u8] = src
+    match b_read_quoted_at(bytes, pos)? {
+        .Some((s, _)) => .Some(move s),
+        .None => .None,
+    }
+}
+
+priv fn b_has_empty_brackets(src: str, field: str) -> bool fails { std.Malformed } {
+    let .Some(pos) = b_find_field_value(src, field) else { return false }
+    let .Some(inner) = b_extract_bracket_block(src, pos)? else { return false }
+    inner.trim().is_empty()
+}
+
+priv fn b_has_bool_true(src: str, field: str) -> bool {
+    let .Some(pos) = b_find_field_value(src, field) else { return false }
+    let bytes: [u8] = src
+    b_match_word_at(bytes, pos, "true")
+}
+
+priv fn b_contains_str(list: Vec<str>, item: str) -> bool {
+    for x in list {
+        if x == item { return true }
+    }
+    false
+}
+
+priv fn b_sets_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        if !b_contains_str(b, x) { return false }
+    }
+    true
+}
+
+priv fn b_walk_files(dir: str, filename: str, suffix: str, mut acc: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return }
+    for entry in std.sys.Fs.list(dir)? {
+        let child = if dir == "." { entry.name.clone() } else { "${dir}/${entry.name}" }
+        match entry.kind {
+            .Dir => b_walk_files(child, filename, suffix, mut acc)?,
+            .File => {
+                if !filename.is_empty() && entry.name == filename {
+                    acc.push(move child)
+                } else if !suffix.is_empty() && entry.name.ends_with(suffix) {
+                    acc.push(move child)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn b_has_forbidden_pure_token(src: str) -> Option<str> fails { std.Malformed } {
+    let clean = b_strip_line_comments(src)?
+    let bytes: [u8] = clean
+    let i: u64 = 0
+    while i < bytes.len() {
+        if b_skip_literal(bytes, i) is .Some(end) {
+            i = end
+            continue
+        }
+        let b = bytes[i]
+        for kw in ["ffi", "allow_ffi", "allow_callbacks"] {
+            if b_match_word_at(bytes, i, kw) {
+                let k = b_skip_ws(bytes, i + kw.len())
+                if k < bytes.len() && bytes[k] == 58u8 { return .Some(kw.clone()) }
+            }
+        }
+        if b_match_word_at(bytes, i, "test_caps") {
+            let k = b_skip_ws(bytes, i + 9)
+            if k < bytes.len() && bytes[k] == 58u8 {
+                let q = b_skip_ws(bytes, k + 1)
+                if b_extract_bracket_block(clean, q)? is .Some(inner) {
+                    if !inner.trim().is_empty() { return .Some("test_caps") }
+                }
+            }
+        }
+        if b_match_word_at(bytes, i, "std") {
+            let k = b_skip_ws(bytes, i + 3)
+            if k < bytes.len() && bytes[k] == 46u8 {
+                let q = b_skip_ws(bytes, k + 1)
+                for seg in ["sys", "os", "tasks", "perf", "Unsafe", "rt"] {
+                    if b_match_word_at(bytes, q, seg) {
+                        return .Some("std.${seg}")
+                    }
+                }
+            }
+        }
+        if b_match_word_at(bytes, i, "extern") { return .Some("extern") }
+        if b == 64u8 {
+            let q = b_skip_ws(bytes, i + 1)
+            for attr in ["export", "c_fn", "ptr"] {
+                if b_match_word_at(bytes, q, attr) { return .Some("@${attr}") }
+            }
+        }
+        if b_match_word_at(bytes, i, "dbg") {
+            let k = b_skip_ws(bytes, i + 3)
+            if k < bytes.len() && bytes[k] == 40u8 { return .Some("dbg(") }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn b_split_locked_deps(lock_text: str) -> Vec<str> fails { std.Malformed } {
+    let clean = b_strip_line_comments(lock_text)?
+    let bytes: [u8] = clean
+    let blocks: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if b_match_word_at(bytes, i, "LockedDep") {
+            let k = b_skip_ws(bytes, i + 9)
+            if b_find_delimited_end(bytes, k, 123u8, 125u8) is .Some(end) {
+                blocks.push(b_slice(bytes, k + 1, end)?)
+                i = end + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    blocks
+}

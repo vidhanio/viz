@@ -1,0 +1,146 @@
+namespace lab
+
+// Real-process tests for questions, deferral, background tasks, tool cancellation,
+// provenance tracking across session switches, and slash command resolution.
+
+priv fn proc_wait_cancellable_tool(cfg: ProcEnv, thread: str, tool_id: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
+    loop {
+        let snap = proc_cli(cfg, ["tasks", thread.clone(), "--json"])?
+        let tc = std.json.Cursor.new(snap).field("tasks")?
+        while tc.next_elem()? is .Some(el) {
+            if el.field("id")?.as_str()? == tool_id && el.field("cancellable")?.as_bool()? {
+                return
+            }
+        }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "cancellable tool $tool_id") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn proc_wait_bg_notice(cfg: ProcEnv, thread: str, title: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
+    loop {
+        let snap = proc_cli(cfg, ["tasks", thread.clone(), "--json"])?
+        let nc = std.json.Cursor.new(snap).field("notices")?
+        while nc.next_elem()? is .Some(el) {
+            if el.field("title")?.as_str()? == title && el.field("background")?.as_bool()? {
+                return
+            }
+        }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "background notice $title") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+@tag("process")
+test "questions, deferral, background tasks, cancellation, provenance, and slash resolution" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vb-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+        let bash = proc_bash()?
+
+        let bg_agent = std.path.join(cfg.root, "bg-agent")
+        proc_write_exec(bg_agent, "#!$bash\nexec \"${cfg.agent_bin}\" --bg\n")?
+        let enc_bg = std.json.encode(bg_agent)
+        proc_write_text(
+            cfg.config,
+            "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_bg\nacp_version = 2\nmodels = [\"m1\", \"m2\"]\ndefault_model = \"m1\"\n",
+        )?
+
+        let s1 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            let t1 = proc_cli(cfg, ["thread", "create", "BgWork", "--model", "m1"])?.trim()
+
+            // Start running tool + notice + commands; cancel tool independently via viz tasks --cancel.
+            let holder_done = {
+                let holder = proc_follow(cfg, t1, "bg-work", "working")?
+                errdefer proc_abort_stream(move holder)
+                proc_wait_cancellable_tool(cfg, t1, "tool-bg")?
+
+                let snap = proc_cli(cfg, ["tasks", t1.clone(), "--json"])?
+                let sc = std.json.Cursor.new(snap)
+                let has_warn = false
+                let nc = sc.field("notices")?
+                while nc.next_elem()? is .Some(el) {
+                    if el.field("severity")?.as_str()? == "warning" && el.field("title")?.as_str()? == "cache warming" {
+                        has_warn = true
+                    }
+                }
+                assert(has_warn)
+                let has_review = false
+                let cc = sc.field("commands")?
+                while cc.next_elem()? is .Some(el) {
+                    if el.field("name")?.as_str()? == "review" { has_review = true }
+                }
+                assert(has_review)
+
+                let _ = proc_cli(cfg, ["tasks", t1.clone(), "--cancel", "tool-bg"])?
+                holder
+            }
+            proc_wait_stream_code(move holder_done, 0)?
+
+            proc_show_contains(cfg, t1, "working tool-cancelled\n[completed]")?
+            let after_cancel = proc_cli(cfg, ["tasks", t1.clone(), "--json"])?
+            let cancelled_ok = false
+            let ac_tasks = std.json.Cursor.new(after_cancel).field("tasks")?
+            while ac_tasks.next_elem()? is .Some(el) {
+                if el.field("id")?.as_str()? == "tool-bg" && el.field("status")?.as_str()? == "cancelled" && !el.field("cancellable")?.as_bool()? {
+                    cancelled_ok = true
+                }
+            }
+            assert(cancelled_ok)
+
+            // Emit unsolicited background output on m1, then switch model to m2:
+            // original-session notice stays attributed to m1/s1 and MUST NOT bleed into next prompt.
+            assert(proc_cli(cfg, ["send", t1.clone(), "emit-after"])? == "done-m1\n")
+            proc_wait_bg_notice(cfg, t1, "unsolicited-from-m1")?
+
+            let _ = proc_cli(cfg, ["thread", "set", t1.clone(), "--model", "m2"])?
+            assert(proc_cli(cfg, ["send", t1.clone(), "after-switch"])? == "echo:after-switch\n")
+            let after_switch = proc_cli(cfg, ["tasks", t1.clone(), "--json"])?
+            let as_cur = std.json.Cursor.new(after_switch)
+            let provenance_ok = false
+            let as_nc = as_cur.field("notices")?
+            while as_nc.next_elem()? is .Some(el) {
+                if el.field("title")?.as_str()? == "unsolicited-from-m1" {
+                    assert(el.field("harness")?.as_str()? == "alpha")
+                    assert(el.field("model")?.as_str()? == "m1")
+                    assert(el.field("session_gen")?.as_u64()? == 1)
+                    provenance_ok = true
+                }
+            }
+            assert(provenance_ok)
+            // Stale availableCommands cleared on session switch.
+            assert(proc_json_count(as_cur.field("commands")?)? == 0)
+
+            // URL question accepted with --accept completes cleanly; second URL question left pending across restart.
+            let url_res = proc_cli_raw(cfg, ["send", t1.clone(), "ask-url"])?
+            assert(!url_res.timed_out && url_res.status == .Code { code: 3 } && url_res.stderr.contains("--accept"))
+            let qs1 = proc_cli(cfg, ["questions", t1.clone(), "--json"])?
+            let qid_accept = "${std.json.Cursor.new(qs1).index(0)?.field("id")?.as_u64()?}"
+            let _ = proc_cli(cfg, ["answer", t1.clone(), qid_accept, "--accept"])?
+            proc_show_contains(cfg, t1, "asking accept\n[completed]")?
+
+            let url_res2 = proc_cli_raw(cfg, ["send", t1.clone(), "ask-url"])?
+            assert(!url_res2.timed_out && url_res2.status == .Code { code: 3 })
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["questions", t1.clone(), "--json"])?))? == 1)
+            server
+        }
+        proc_shutdown_server(move s1, cfg, "")?
+
+        // Restart server: orphaned pending question with lost ACP child is cleanly marked cancelled.
+        let s2 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["questions", "--json"])?))? == 0)
+            assert(proc_json_val(proc_cli(cfg, ["questions", "--next", "--json"])?)? == .Null)
+            server
+        }
+        proc_shutdown_server(move s2, cfg, "")?
+    }
+}

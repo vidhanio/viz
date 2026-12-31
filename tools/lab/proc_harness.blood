@@ -1,0 +1,324 @@
+namespace lab
+
+// Shared real-process test harness for @tag("process") suites in tools/lab.
+// Uses short state/config paths ("p", "c.toml") so Unix sun_path stays well under
+// the 108-byte limit even under nested nix develop TMPDIR paths.
+
+priv layer ProcHost = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+    std.sys.Clock.Live, std.sys.Random.Live,
+}
+
+priv struct ProcEnv {
+    priv viz_bin: str
+    priv agent_bin: str
+    priv root: str
+    priv state: str
+    priv config: str
+    priv sock: str
+    priv xdg_state: str
+    priv xdg_config: str
+    priv env: Vec<str>
+}
+
+priv linear struct ProcServer {
+    priv child: std.sys.IoChild
+}
+
+priv linear struct ProcStream {
+    priv child: std.sys.IoChild
+}
+
+priv fn proc_bash() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(b) = std.sys.which("bash", .BinaryOnly) else {
+        fail std.sys.io(.NotFound, "bash")
+    }
+    b
+}
+
+priv fn proc_write_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn proc_write_exec(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+priv fn proc_read_lines(root: str, rel: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = std.path.join(root, rel)
+    if !std.sys.Fs.exists(path)? { return [] }
+    let text = std.sys.Fs.read_text(path)?
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { out.push(move trimmed) }
+    }
+    out
+}
+
+priv fn proc_read_pids(root: str, rel: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out: Vec<u64> = []
+    for line in proc_read_lines(root, rel)? {
+        out.push(std.num.parse_u64(line)?)
+    }
+    out
+}
+
+priv fn proc_read_launches(root: str) -> Vec<(str, u64)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out: Vec<(str, u64)> = []
+    for line in proc_read_lines(root, "launches")? {
+        let parts = line.split(" ")
+        assert(parts.len() == 2)
+        out.push((parts[0].clone(), std.num.parse_u64(parts[1])?))
+    }
+    out
+}
+
+priv fn proc_alive(pid: u64) -> bool needs { std.sys.Process } {
+    (try std.sys.Process.kill(pid, 0)).is_ok()
+}
+
+priv fn proc_make_env(root: str, extra_env: [(str, str)] = []) -> ProcEnv needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let viz_bin = std.sys.Fs.resolve("target/bin/viz")?
+    let agent_bin = std.sys.Fs.resolve("target/bin/scripted-agent")?
+    assert(std.sys.Fs.exists(viz_bin)?)
+    assert(std.sys.Fs.exists(agent_bin)?)
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let state = std.path.join(root, "p")
+    let config = std.path.join(root, "c.toml")
+    let sock = std.path.join(state, "viz.sock")
+    let xdg_state = std.path.join(root, "xs")
+    let xdg_config = std.path.join(root, "xc")
+    let env: Vec<str> = [
+        "HOME=$root",
+        "PATH=$path_var",
+        "VIZ_STATE=$state",
+        "VIZ_CONFIG=$config",
+        "XDG_STATE_HOME=$xdg_state",
+        "XDG_CONFIG_HOME=$xdg_config",
+    ]
+    for (k, v) in extra_env { env.push("$k=$v") }
+    ProcEnv { viz_bin, agent_bin, root: root.clone(), state, config, sock, xdg_state, xdg_config, env }
+}
+
+priv fn proc_build_cmd(cfg: ProcEnv, args: [str], cwd: str = "", extra_env: [(str, str)] = []) -> std.sys.Command {
+    let cmd = std.sys.command(cfg.viz_bin)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = if cwd.is_empty() { cfg.root.clone() } else { cwd.clone() }
+    let env = cfg.env.clone()
+    for (k, v) in extra_env { env.push("$k=$v") }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = std.time.seconds(15).ns.to_u64()
+    cmd
+}
+
+priv fn proc_cli_raw(cfg: ProcEnv, args: [str], cwd: str = "", extra_env: [(str, str)] = []) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(proc_build_cmd(cfg, args, cwd, extra_env))?
+}
+
+priv fn proc_cli_bytes_stdin(cfg: ProcEnv, args: [str], stdin_bytes: [u8], extra_env: [(str, str)] = []) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = proc_build_cmd(cfg, args, "", extra_env)
+    let ready = {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        })?
+        errdefer child.abort()
+        child.write_all(stdin_bytes)?
+        child.close_stdin()
+        child
+    }
+    ready.close()?
+}
+
+priv fn proc_cli_expect(cfg: ProcEnv, args: [str], status: u8 = 0, cwd: str = "", extra_env: [(str, str)] = []) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = proc_cli_raw(cfg, args, cwd, extra_env)?
+    assert(!out.timed_out)
+    assert(out.status == .Code { code: status })
+    if status != 0 {
+        assert(out.stdout.is_empty())
+        assert(!out.stderr.is_empty())
+    } else {
+        assert(out.stderr.is_empty())
+    }
+    out.stdout
+}
+
+priv fn proc_cli(cfg: ProcEnv, args: [str], cwd: str = "") -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    proc_cli_expect(cfg, args, 0, cwd)?
+}
+
+priv fn proc_cli_stdin(cfg: ProcEnv, args: [str], stdin_text: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = proc_cli_bytes_stdin(cfg, args, std.bytes.of_str(stdin_text).view_of())?
+    assert(!out.timed_out)
+    assert(out.status == .Code { code: 0 })
+    assert(out.stderr.is_empty())
+    out.stdout
+}
+
+priv fn proc_wait_sock(sock: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
+    while !std.sys.Fs.exists(sock)? {
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, sock) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn proc_wait_dead(pid: u64) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(10).ns.to_u64()
+    while proc_alive(pid) {
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "worker pid $pid") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn proc_show_contains(cfg: ProcEnv, thread: str, needle: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
+    loop {
+        let shown = proc_cli(cfg, ["show", thread.clone()])?
+        if shown.contains(needle) { return }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "show $thread contains $needle") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn proc_start_server(cfg: ProcEnv) -> ProcServer needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = proc_build_cmd(cfg, ["server", "run"])
+    cmd.timeout_ns = 0
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    errdefer child.abort()
+    proc_wait_sock(cfg.sock)?
+    ProcServer { child }
+}
+
+priv fn proc_abort_server(move server: ProcServer) needs { std.sys.Process } {
+    let ProcServer { child } = move server
+    child.abort()
+}
+
+priv fn proc_shutdown_server(move server: ProcServer, cfg: ProcEnv, pid_file: str = "children") needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let ProcServer { child } = move server
+    let pid = child.pid().to_u64()
+    let sent = {
+        errdefer child.abort()
+        std.sys.Process.kill(pid, std.sys.Signal.Term.number()) catch {
+            std.os.Errno { .. } => fail std.sys.io(.Other { code: 0 }, "server kill")
+        }
+        child
+    }
+    let waited = sent.wait_within(std.time.seconds(15).ns.to_u64()) catch {
+        _ => {
+            sent.abort()
+            fail std.sys.io(.TimedOut, "server shutdown")
+        }
+    }
+    let .Some(exit) = waited else {
+        sent.abort()
+        fail std.sys.io(.TimedOut, "server shutdown")
+    }
+    let _ = sent.wait()?
+    assert(exit == .Code { code: 0 })
+    if pid_file == "launches" {
+        for (_, cpid) in proc_read_launches(cfg.root)? {
+            assert(!proc_alive(cpid))
+        }
+    } else if !pid_file.is_empty() {
+        for cpid in proc_read_pids(cfg.root, pid_file)? {
+            assert(!proc_alive(cpid))
+        }
+    }
+    assert(!std.sys.Fs.exists(cfg.sock)?)
+}
+
+priv fn proc_follow(cfg: ProcEnv, thread: str, prompt: str = "hold", expected_prefix: str = "started") -> ProcStream needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let cmd = proc_build_cmd(cfg, ["send", thread.clone(), prompt.clone()])
+    cmd.timeout_ns = 0
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    })?
+    errdefer child.abort()
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + std.time.seconds(10).ns.to_u64()
+    while buf.len() < expected_prefix.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "streaming output from $thread") }
+        let n = child.read_stdout_within(mut buf, deadline - now)?
+        if n == 0 { fail std.sys.io(.Other { code: 0 }, "unexpected EOF waiting for $expected_prefix") }
+    }
+    let got = buf.to_str()?
+    assert(got == expected_prefix)
+    assert(child.try_wait()? is .None)
+    ProcStream { child }
+}
+
+priv fn proc_abort_stream(move stream: ProcStream) needs { std.sys.Process } {
+    let ProcStream { child } = move stream
+    child.abort()
+}
+
+priv fn proc_wait_stream_output(move stream: ProcStream) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let ProcStream { child } = move stream
+    let waited = child.wait_within(std.time.seconds(10).ns.to_u64()) catch {
+        _ => {
+            child.abort()
+            fail std.sys.io(.TimedOut, "stream exit")
+        }
+    }
+    if waited.is_none() {
+        child.abort()
+        fail std.sys.io(.TimedOut, "stream exit")
+    }
+    child.close()?
+}
+
+priv fn proc_wait_stream_code(move stream: ProcStream, expected: u8) needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = proc_wait_stream_output(move stream)?
+    assert(out.status == .Code { code: expected })
+}
+
+priv fn proc_json_val(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(text)?
+}
+
+priv fn proc_json_count(arr_cur: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let cur = arr_cur
+    let n: u64 = 0
+    while cur.next_elem()? is .Some(_) { n += 1 }
+    n
+}
+
+priv fn proc_json_strs(arr_cur: std.json.Cursor, field: str = "") -> Vec<str> fails { std.json.Bad } {
+    let cur = arr_cur
+    let out: Vec<str> = []
+    while cur.next_elem()? is .Some(el) {
+        if field.is_empty() {
+            out.push(el.as_str()?)
+        } else {
+            out.push(el.field(field)?.as_str()?)
+        }
+    }
+    out
+}
+
+priv fn proc_json_u64s(arr_cur: std.json.Cursor, field: str) -> Vec<u64> fails { std.json.Bad } {
+    let cur = arr_cur
+    let out: Vec<u64> = []
+    while cur.next_elem()? is .Some(el) {
+        out.push(el.field(field)?.as_u64()?)
+    }
+    out
+}
+
+priv fn proc_assert_json_eq(actual: str, expected: str) fails { std.json.Bad } {
+    assert(proc_json_val(actual)? == proc_json_val(expected)?)
+}
+
+priv fn proc_confirm_delete(cfg: ProcEnv, kind: str, key: str, status: u8 = 0) needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let preview = proc_cli(cfg, [kind.clone(), "delete", key.clone(), "--json"])?
+    let token = std.json.Cursor.new(preview).field("confirm")?.as_str()?
+    let _ = proc_cli_expect(cfg, [kind.clone(), "delete", key.clone(), "--confirm", token], status)?
+}

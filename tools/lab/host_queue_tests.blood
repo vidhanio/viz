@@ -1,0 +1,153 @@
+namespace lab
+
+// Real-process tests for steering, queueing, promote, takeback, and tree-stop.
+
+priv fn proc_wait_queue_len(cfg: ProcEnv, thread: str, expected: u64) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
+    while proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", thread.clone(), "--json"])?))? != expected {
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "queue len $expected on $thread") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+@tag("process")
+test "steering, queueing, promote, takeback, and tree-stop" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vq-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+        let bash = proc_bash()?
+
+        let steer_agent = std.path.join(cfg.root, "steer-agent")
+        let plain_agent = std.path.join(cfg.root, "plain-agent")
+        proc_write_exec(steer_agent, "#!$bash\nexec \"${cfg.agent_bin}\" --steer\n")?
+        proc_write_exec(plain_agent, "#!$bash\nexec \"${cfg.agent_bin}\"\n")?
+        let enc_steer = std.json.encode(steer_agent)
+        let enc_plain = std.json.encode(plain_agent)
+        proc_write_text(
+            cfg.config,
+            "default_harness = \"steerable\"\n\n[harnesses.steerable]\nprogram = $enc_steer\nacp_version = 1\n\n[harnesses.plain]\nprogram = $enc_plain\nacp_version = 1\n",
+        )?
+
+        let parent = ""
+        let child = ""
+        let s1 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            // 1. Steerable thread: queue two identical follow-ups, steer active turn, finish -> auto-dispatch both.
+            let t_steer = proc_cli(cfg, ["thread", "create", "Steer", "--harness", "steerable"])?.trim()
+            let holder_done = {
+                let holder = proc_follow(cfg, t_steer)?
+                errdefer proc_abort_stream(move holder)
+                let q1_out = proc_cli(cfg, ["send", t_steer.clone(), "Write docs", "--queue"])?
+                assert(q1_out.starts_with("queued #"))
+                let q2_out = proc_cli(cfg, ["send", t_steer.clone(), "Write docs", "--queue"])?
+                assert(q2_out.starts_with("queued #"))
+                let items = proc_cli(cfg, ["queue", "list", t_steer.clone(), "--json"])?
+                let ic = std.json.Cursor.new(items)
+                assert(proc_json_count(ic)? == 2)
+                assert(ic.index(0)?.field("id")?.as_u64()? != ic.index(1)?.field("id")?.as_u64()?)
+                assert(proc_json_strs(ic, "prompt")? == ["Write docs", "Write docs"])
+
+                // Steer active turn while both queued prompts wait.
+                let steer_out = proc_cli(cfg, ["send", t_steer.clone(), "Keep public API"])?
+                assert(steer_out.starts_with("steered"))
+                proc_show_contains(cfg, t_steer, "[steered: Keep public API]")?
+                proc_wait_queue_len(cfg, t_steer, 2)?
+
+                // Send "finish" steer to complete held turn -> queued follow-ups auto-dispatch in order.
+                let _ = proc_cli(cfg, ["send", t_steer.clone(), "finish"])?
+                holder
+            }
+            proc_wait_stream_code(move holder_done, 0)?
+            proc_show_contains(cfg, t_steer, "[steered: finish]\n[completed]\n> Write docs\nstarted Write docs\n[completed]\n> Write docs\nstarted Write docs\n[completed]")?
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", t_steer.clone(), "--json"])?))? == 0)
+
+            // 2. Non-steering fallback + promote + takeback + stale promote refusal.
+            let t_plain = proc_cli(cfg, ["thread", "create", "Plain", "--harness", "plain"])?.trim()
+            let plain_done = {
+                let plain_holder = proc_follow(cfg, t_plain)?
+                errdefer proc_abort_stream(move plain_holder)
+                let _ = proc_cli(cfg, ["send", t_plain.clone(), "first", "--queue", "--detach"])?
+                let _ = proc_cli(cfg, ["send", t_plain.clone(), "second", "--queue", "--detach"])?
+                let fb_out = proc_cli(cfg, ["send", t_plain.clone(), "third"])?
+                assert(fb_out.contains("steering unavailable; queued to run next"))
+                let plain_q = proc_cli(cfg, ["queue", "list", t_plain.clone(), "--json"])?
+                let pq = std.json.Cursor.new(plain_q)
+                assert(proc_json_strs(pq, "prompt")? == ["first", "second", "third"])
+                assert(pq.index(2)?.field("note")?.as_str()? == "steering unavailable; queued to run next")
+                let qid_1 = "${pq.index(1)?.field("id")?.as_u64()?}"
+                let qid_2 = "${pq.index(2)?.field("id")?.as_u64()?}"
+
+                // Promote second to front without cancelling active turn.
+                let promoted = proc_cli(cfg, ["queue", "promote", t_plain.clone(), qid_1, "--json"])?
+                assert(proc_json_strs(std.json.Cursor.new(promoted).field("queue")?, "prompt")? == ["second", "first", "third"])
+                assert(plain_holder.child.try_wait()? is .None)
+
+                // Take back third, then stale promote of third MUST fail cleanly (exit 3).
+                let taken_one = proc_cli(cfg, ["queue", "take", t_plain.clone(), qid_2.clone(), "--json"])?
+                assert(proc_json_strs(std.json.Cursor.new(taken_one), "prompt")? == ["third"])
+                let _ = proc_cli_expect(cfg, ["queue", "promote", t_plain.clone(), qid_2.clone()], 3)?
+                let after_stale = proc_cli(cfg, ["queue", "list", t_plain.clone(), "--json"])?
+                assert(proc_json_strs(std.json.Cursor.new(after_stale), "prompt")? == ["second", "first"])
+
+                // Stop plain thread -> halts dispatch; take back all remaining prompts in order.
+                let _ = proc_cli(cfg, ["stop", t_plain.clone()])?
+                plain_holder
+            }
+            proc_wait_stream_code(move plain_done, 5)?
+            let taken_rest = proc_cli(cfg, ["queue", "take", t_plain.clone(), "--json"])?
+            assert(proc_json_strs(std.json.Cursor.new(taken_rest), "prompt")? == ["second", "first"])
+
+            // 3. Tree stop across parent + child + restart recovery of halted prompts.
+            parent = proc_cli(cfg, ["thread", "create", "TreeParent", "--harness", "plain"])?.trim()
+            child = proc_cli(cfg, ["thread", "create", "TreeChild", "--parent", parent.clone(), "--harness", "plain"])?.trim()
+            let (p_done, c_done) = {
+                let p_hold = proc_follow(cfg, parent)?
+                errdefer proc_abort_stream(move p_hold)
+                let c_hold = proc_follow(cfg, child)?
+                errdefer proc_abort_stream(move c_hold)
+                let _ = proc_cli(cfg, ["send", parent.clone(), "parent-queued", "--queue", "--detach"])?
+                let _ = proc_cli(cfg, ["send", child.clone(), "child-queued-1", "--queue", "--detach"])?
+                let _ = proc_cli(cfg, ["send", child.clone(), "child-queued-2", "--queue", "--detach"])?
+                let _ = proc_cli(cfg, ["stop", parent.clone(), "--tree"])?
+                (p_hold, c_hold)
+            }
+            let c_ready = {
+                errdefer proc_abort_stream(move c_done)
+                proc_wait_stream_code(move p_done, 5)?
+                c_done
+            }
+            proc_wait_stream_code(move c_ready, 5)?
+
+            let grouped_human = proc_cli(cfg, ["queue", "list"])?
+            assert(grouped_human.contains("thread $parent (TreeParent) [halted]"))
+            assert(grouped_human.contains("thread $child (TreeChild) [halted]"))
+            assert(grouped_human.contains("parent-queued") && grouped_human.contains("child-queued-1"))
+            server
+        }
+        proc_shutdown_server(move s1, cfg, "")?
+
+        // Restart server: verify halted prompts survive restart and automatic dispatch stays halted.
+        let s2 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            let restarted_q = proc_cli(cfg, ["queue", "list", "--json"])?
+            let rq = std.json.Cursor.new(restarted_q)
+            assert(proc_json_count(rq)? == 3)
+            let rq_iter = rq
+            while rq_iter.next_elem()? is .Some(el) {
+                assert(el.field("state")?.as_str()? == "halted" && el.field("halted")?.as_bool()?)
+            }
+            let p_rec = proc_cli(cfg, ["queue", "take", parent.clone(), "--json"])?
+            assert(proc_json_strs(std.json.Cursor.new(p_rec), "prompt")? == ["parent-queued"])
+            let c_rec = proc_cli(cfg, ["queue", "take", child.clone(), "--json"])?
+            assert(proc_json_strs(std.json.Cursor.new(c_rec), "prompt")? == ["child-queued-1", "child-queued-2"])
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", "--json"])?))? == 0)
+            server
+        }
+        proc_shutdown_server(move s2, cfg, "")?
+    }
+}

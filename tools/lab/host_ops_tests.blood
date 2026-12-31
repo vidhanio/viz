@@ -6,185 +6,21 @@ namespace lab
 // - Live config reload (valid reload applies; invalid TOML fails `viz server validate` with redacted diagnostics
 //   while the running server preserves its working config and keeps serving prompts)
 // - Offline `viz --help` and `viz completions bash|zsh|fish` without a running server
-// Every private helper uses the `hops_` prefix to avoid collisions in namespace `lab`.
 
-priv layer HopsHost = {
-    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
-    std.sys.Clock.Live, std.sys.Random.Live,
-}
-
-priv struct HopsEnv {
-    priv viz_bin: str
-    priv agent_bin: str
-    priv root: str
-    priv state: str
-    priv config: str
-    priv sock: str
-    priv xdg_state: str
-    priv xdg_config: str
-    priv env: Vec<str>
-}
-
-priv linear struct HopsServer {
-    priv child: std.sys.IoChild
-}
-
-priv fn hops_bash() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(b) = std.sys.which("bash", .BinaryOnly) else {
-        fail std.sys.io(.NotFound, "bash")
-    }
-    b
-}
-
-priv fn hops_write_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write(path, std.bytes.of_str(content))?
-}
-
-priv fn hops_write_exec(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write(path, std.bytes.of_str(content))?
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.set_file_mode(fd, 0o700)?
-}
-
-priv fn hops_make_env(root: str) -> HopsEnv needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let viz_bin = std.sys.Fs.resolve("target/bin/viz")?
-    let agent_bin = std.sys.Fs.resolve("target/bin/scripted-agent")?
-    assert(std.sys.Fs.exists(viz_bin)?)
-    assert(std.sys.Fs.exists(agent_bin)?)
-    let path_var = std.sys.Env.var("PATH") ?? ""
-    // Keep state dir short ('p') so Unix socket sun_path stays well under 108 bytes.
-    let state = std.path.join(root, "p")
-    let config = std.path.join(root, "c.toml")
-    let sock = std.path.join(state, "viz.sock")
-    let xdg_state = std.path.join(root, "xs")
-    let xdg_config = std.path.join(root, "xc")
-    let env: Vec<str> = [
-        "HOME=$root",
-        "PATH=$path_var",
-        "VIZ_STATE=$state",
-        "VIZ_CONFIG=$config",
-        "XDG_STATE_HOME=$xdg_state",
-        "XDG_CONFIG_HOME=$xdg_config",
-    ]
-    HopsEnv { viz_bin, agent_bin, root: root.clone(), state, config, sock, xdg_state, xdg_config, env }
-}
-
-priv fn hops_viz_raw(cfg: HopsEnv, args: [str], extra_env: [(str, str)] = []) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(cfg.viz_bin)
-    for a in args { cmd.args.push(a.clone()) }
-    cmd.cwd = cfg.root.clone()
-    let env = cfg.env.clone()
-    for (k, v) in extra_env { env.push("$k=$v") }
-    cmd.env = .Some(move env)
-    cmd.timeout_ns = std.time.seconds(10).ns.to_u64()
-    std.sys.Process.run_status(cmd)?
-}
-
-priv fn hops_viz(cfg: HopsEnv, args: [str], expected_code: u8 = 0) -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    let out = hops_viz_raw(cfg, args)?
-    assert(!out.timed_out)
-    assert(out.status == .Code { code: expected_code })
-    if expected_code == 0 {
-        assert(out.stderr.is_empty())
-    } else {
-        assert(out.stdout.is_empty())
-        assert(!out.stderr.is_empty())
-    }
-    out.stdout
-}
-
-priv fn hops_alive(pid: u64) -> bool needs { std.sys.Process } {
-    (try std.sys.Process.kill(pid, 0)).is_ok()
-}
-
-priv fn hops_read_pids(root: str, rel: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let path = std.path.join(root, rel)
-    if !std.sys.Fs.exists(path)? { return [] }
-    let text = std.sys.Fs.read_text(path)?
-    let out: Vec<u64> = []
-    for line in text.lines() {
-        let trimmed = line.trim()
-        if !trimmed.is_empty() {
-            out.push(std.num.parse_u64(trimmed)?)
-        }
-    }
-    out
-}
-
-priv fn hops_wait_sock(sock: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(10).ns.to_u64()
-    while !std.sys.Fs.exists(sock)? {
-        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, sock) }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
-}
-
-priv fn hops_start_server(cfg: HopsEnv) -> HopsServer needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let cmd = std.sys.command(cfg.viz_bin)
-    cmd.args.push("server")
-    cmd.args.push("run")
-    cmd.cwd = cfg.root.clone()
-    cmd.env = .Some(cfg.env.clone())
-    cmd.timeout_ns = 0
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
-    })?
-    errdefer child.abort()
-    hops_wait_sock(cfg.sock)?
-    HopsServer { child }
-}
-
-priv fn hops_abort_server(move srv: HopsServer) needs { std.sys.Process } {
-    let HopsServer { child } = move srv
-    child.abort()
-}
-
-priv fn hops_shutdown_server(move srv: HopsServer, cfg: HopsEnv) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let HopsServer { child } = move srv
-    let pid = child.pid().to_u64()
-    let _ = try std.sys.Process.kill(pid, std.sys.Signal.Term.number())
-    let waited = child.wait_within(std.time.seconds(5).ns.to_u64()) catch {
-        _ => {
-            child.abort()
-            fail std.sys.io(.TimedOut, "server shutdown")
-        }
-    }
-    let .Some(exit) = waited else {
-        child.abort()
-        fail std.sys.io(.TimedOut, "server shutdown")
-    }
-    let _ = child.wait()?
-    assert(exit == .Code { code: 0 })
-    assert(!std.sys.Fs.exists(cfg.sock)?)
-    for cpid in hops_read_pids(cfg.root, "children")? {
-        assert(!hops_alive(cpid))
-    }
-}
-
-priv fn hops_events_in_json(raw_json: str) -> Vec<str> fails { std.json.Bad } {
-    let cur = std.json.Cursor.new(raw_json)
-    let out: Vec<str> = []
-    while cur.next_elem()? is .Some(el) {
-        out.push(el.field("event")?.as_str()?)
-    }
-    out
-}
-
-priv fn hops_wait_server_log_event(cfg: HopsEnv, expected_event: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+priv fn hops_wait_server_log_event(cfg: ProcEnv, expected_event: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
     let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
     loop {
-        let raw = hops_viz(cfg, ["server", "logs", "--json"])?
-        if hops_events_in_json(raw)?.contains(expected_event) { return }
+        let raw = proc_cli(cfg, ["server", "logs", "--json"])?
+        if proc_json_strs(std.json.Cursor.new(raw), "event")?.contains(expected_event) { return }
         if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "server log event $expected_event") }
         std.sys.Clock.sleep(std.time.millis(50))
     }
 }
 
-priv fn hops_wait_models_contains(cfg: HopsEnv, needle: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn hops_wait_models_contains(cfg: ProcEnv, needle: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
     loop {
-        let raw = hops_viz(cfg, ["models", "--json"])?
+        let raw = proc_cli(cfg, ["models", "--json"])?
         if raw.contains(needle) { return }
         if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "models contains $needle") }
         std.sys.Clock.sleep(std.time.millis(50))
@@ -193,60 +29,60 @@ priv fn hops_wait_models_contains(cfg: HopsEnv, needle: str) needs { std.sys.Pro
 
 @tag("process")
 test "Phase 2k: clean SIGTERM shutdown and offline privacy-preserving diagnostic logs" {
-    provide { HopsHost } {
+    provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vo-")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg = hops_make_env(dir.path())?
+        let cfg = proc_make_env(dir.path())?
 
-        let bash = hops_bash()?
+        let bash = proc_bash()?
         let harness = std.path.join(cfg.root, "agent")
-        hops_write_exec(
+        proc_write_exec(
             harness,
             "#!$bash\necho $$$$ >> \"$$HOME/children\"\nexec \"${cfg.agent_bin}\"\n",
         )?
         let enc_harness = std.json.encode(harness)
         let config_secret = "sk-ops-env-secret-773311"
         let cfg_text = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n\n[harnesses.alpha.env]\nOPENAI_API_KEY = \"$config_secret\"\n"
-        hops_write_text(cfg.config, cfg_text)?
+        proc_write_text(cfg.config, cfg_text)?
 
         let prompt_secret = "TOPSECRET_PROMPT_PHRASE_X9Z7"
         let expected_answer = "started $prompt_secret"
 
         let srv = {
-            let server = hops_start_server(cfg)?
-            errdefer hops_abort_server(move server)
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
 
-            let created = hops_viz(cfg, ["thread", "create", "OpsCheck", "--json"])?
+            let created = proc_cli(cfg, ["thread", "create", "OpsCheck", "--json"])?
             assert(std.json.Cursor.new(created).field("thread")?.as_u64()? == 1u64)
 
-            let reply = hops_viz(cfg, ["send", "1", prompt_secret.clone()])?
+            let reply = proc_cli(cfg, ["send", "1", prompt_secret.clone()])?
             assert(reply == "$expected_answer\n")
 
-            let child_pids = hops_read_pids(cfg.root, "children")?
+            let child_pids = proc_read_pids(cfg.root, "children")?
             assert(child_pids.len() == 1u64)
-            assert(hops_alive(child_pids[0]))
+            assert(proc_alive(child_pids[0]))
             server
         }
         // Stop cleanly via SIGTERM: verifies exit 0, socket removed, and zero leaked child processes.
-        hops_shutdown_server(move srv, cfg)?
+        proc_shutdown_server(move srv, cfg)?
 
         // Server is now DOWN: inspect diagnostic logs offline via `viz server logs`.
-        let server_logs_human = hops_viz(cfg, ["server", "logs"])?
+        let server_logs_human = proc_cli(cfg, ["server", "logs"])?
         assert(server_logs_human.contains("server_started"))
         assert(server_logs_human.contains("server_stopping"))
 
-        let server_logs_json = hops_viz(cfg, ["server", "logs", "--json"])?
-        let srv_events = hops_events_in_json(server_logs_json)?
+        let server_logs_json = proc_cli(cfg, ["server", "logs", "--json"])?
+        let srv_events = proc_json_strs(std.json.Cursor.new(server_logs_json), "event")?
         assert(srv_events.contains("server_started"))
         assert(srv_events.contains("server_stopping"))
 
-        let thread_logs_human = hops_viz(cfg, ["server", "logs", "1"])?
+        let thread_logs_human = proc_cli(cfg, ["server", "logs", "1"])?
         assert(thread_logs_human.contains("#1 "))
         assert(thread_logs_human.contains("turn_started"))
         assert(thread_logs_human.contains("turn_finished"))
 
-        let thread_logs_json = hops_viz(cfg, ["server", "logs", "1", "--json"])?
-        let thr_events = hops_events_in_json(thread_logs_json)?
+        let thread_logs_json = proc_cli(cfg, ["server", "logs", "1", "--json"])?
+        let thr_events = proc_json_strs(std.json.Cursor.new(thread_logs_json), "event")?
         assert(thr_events.contains("turn_started"))
         assert(thr_events.contains("turn_finished"))
         let tcur = std.json.Cursor.new(thread_logs_json)
@@ -258,11 +94,8 @@ test "Phase 2k: clean SIGTERM shutdown and offline privacy-preserving diagnostic
         assert(tcount >= 2u64)
 
         // `--limit 1` bounds returned records to the single latest entry.
-        let bounded_json = hops_viz(cfg, ["server", "logs", "1", "--limit", "1", "--json"])?
-        let bcur = std.json.Cursor.new(bounded_json)
-        let bcount: u64 = 0u64
-        while bcur.next_elem()? is .Some(_) { bcount += 1u64 }
-        assert(bcount == 1u64)
+        let bounded_json = proc_cli(cfg, ["server", "logs", "1", "--limit", "1", "--json"])?
+        assert(proc_json_count(std.json.Cursor.new(bounded_json))? == 1u64)
 
         // Privacy invariant: prompt text, assistant answer, and secret string are COMPLETELY ABSENT
         // from both CLI output and raw on-disk JSONL files!
@@ -278,45 +111,45 @@ test "Phase 2k: clean SIGTERM shutdown and offline privacy-preserving diagnostic
 
 @tag("process")
 test "Phase 2k: live config reload, offline server validate with redaction, and preserved working config" {
-    provide { HopsHost } {
+    provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vo-")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg = hops_make_env(dir.path())?
+        let cfg = proc_make_env(dir.path())?
 
         let enc_agent = std.json.encode(cfg.agent_bin)
         let initial_cfg = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
-        hops_write_text(cfg.config, initial_cfg)?
+        proc_write_text(cfg.config, initial_cfg)?
 
         // Validate offline BEFORE starting the server (default VIZ_CONFIG and explicit --config).
-        let val_human = hops_viz(cfg, ["server", "validate"])?
+        let val_human = proc_cli(cfg, ["server", "validate"])?
         assert(val_human.contains("valid:") && val_human.contains("default_harness=alpha"))
 
-        let val_json = hops_viz(cfg, ["server", "validate", "--config", cfg.config.clone(), "--json"])?
+        let val_json = proc_cli(cfg, ["server", "validate", "--config", cfg.config.clone(), "--json"])?
         let vc = std.json.Cursor.new(val_json)
         assert(vc.field("valid")?.as_bool()?)
         assert(vc.field("default_harness")?.as_str()? == "alpha")
 
         let srv = {
-            let server = hops_start_server(cfg)?
-            errdefer hops_abort_server(move server)
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
 
-            let t1 = hops_viz(cfg, ["thread", "create", "ReloadThread", "--json"])?
+            let t1 = proc_cli(cfg, ["thread", "create", "ReloadThread", "--json"])?
             assert(std.json.Cursor.new(t1).field("thread")?.as_u64()? == 1u64)
-            assert(hops_viz(cfg, ["send", "1", "before reload"])? == "started before reload\n")
+            assert(proc_cli(cfg, ["send", "1", "before reload"])? == "started before reload\n")
 
-            let models_before = hops_viz(cfg, ["models", "--json"])?
+            let models_before = proc_cli(cfg, ["models", "--json"])?
             assert(models_before.contains("m1") && !models_before.contains("m2"))
 
             // 1. Valid live reload: add model "m2" and preset "fast" -> verify reload applies live!
             let updated_cfg = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nmodels = [\"m1\", \"m2\"]\nefforts = [\"low\", \"high\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n\n[presets.fast]\nharness = \"alpha\"\nmodel = \"m2\"\neffort = \"low\"\n"
-            hops_write_text(cfg.config, updated_cfg)?
+            proc_write_text(cfg.config, updated_cfg)?
             hops_wait_models_contains(cfg, "m2")?
             hops_wait_server_log_event(cfg, "config_reloaded")?
 
-            let models_after = hops_viz(cfg, ["models", "--json"])?
+            let models_after = proc_cli(cfg, ["models", "--json"])?
             assert(models_after.contains("m2") && models_after.contains("fast"))
 
-            let val_updated = hops_viz(cfg, ["server", "validate", "--json"])?
+            let val_updated = proc_cli(cfg, ["server", "validate", "--json"])?
             assert(std.json.Cursor.new(val_updated).field("valid")?.as_bool()?)
             assert(val_updated.contains("fast"))
 
@@ -324,15 +157,15 @@ test "Phase 2k: live config reload, offline server validate with redaction, and 
             //    while the running server preserves its last valid config and keeps serving prompts!
             let broken_secret = "sk-broken-toml-secret-884422"
             let broken_cfg = "api_key = \"$broken_secret\"\n[harnesses.alpha\nprogram = $enc_agent\nmodels = [\"broken\"\n"
-            hops_write_text(cfg.config, broken_cfg)?
+            proc_write_text(cfg.config, broken_cfg)?
 
-            let bad_val = hops_viz_raw(cfg, ["server", "validate"])?
+            let bad_val = proc_cli_raw(cfg, ["server", "validate"])?
             assert(!bad_val.timed_out && bad_val.status == .Code { code: 1 })
             assert(bad_val.stdout.is_empty())
             assert(bad_val.stderr.contains("invalid config") && bad_val.stderr.contains("invalid_toml"))
             assert(!bad_val.stderr.contains(broken_secret))
 
-            let bad_val_json = hops_viz_raw(cfg, ["server", "validate", "--json"])?
+            let bad_val_json = proc_cli_raw(cfg, ["server", "validate", "--json"])?
             assert(!bad_val_json.timed_out && bad_val_json.status == .Code { code: 1 })
             assert(bad_val_json.stdout.is_empty())
             assert(!bad_val_json.stderr.is_empty() && !bad_val_json.stderr.contains(broken_secret))
@@ -341,39 +174,39 @@ test "Phase 2k: live config reload, offline server validate with redaction, and 
             hops_wait_server_log_event(cfg, "config_reload_failed")?
 
             // Preserved working config remains active and prompts continue serving cleanly!
-            let models_preserved = hops_viz(cfg, ["models", "--json"])?
+            let models_preserved = proc_cli(cfg, ["models", "--json"])?
             assert(models_preserved.contains("m2") && models_preserved.contains("fast"))
-            assert(hops_viz(cfg, ["send", "1", "after bad reload"])? == "started after bad reload\n")
+            assert(proc_cli(cfg, ["send", "1", "after bad reload"])? == "started after bad reload\n")
 
             // Missing config path fails offline validation cleanly with exit 1.
-            let missing_val = hops_viz_raw(cfg, ["server", "validate", "--config", std.path.join(cfg.root, "missing.toml")])?
+            let missing_val = proc_cli_raw(cfg, ["server", "validate", "--config", std.path.join(cfg.root, "missing.toml")])?
             assert(!missing_val.timed_out && missing_val.status == .Code { code: 1 })
             assert(missing_val.stdout.is_empty() && missing_val.stderr.contains("read_failed"))
 
             server
         }
-        hops_shutdown_server(move srv, cfg)?
+        proc_shutdown_server(move srv, cfg)?
     }
 }
 
 @tag("process")
 test "Phase 2k: offline help and shell completions work with no server and no state side effects" {
-    provide { HopsHost } {
+    provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vo-")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg = hops_make_env(dir.path())?
+        let cfg = proc_make_env(dir.path())?
 
-        let help = hops_viz(cfg, ["--help"])?
+        let help = proc_cli(cfg, ["--help"])?
         assert(help.contains("Usage: viz"))
         assert(help.contains("server"))
         assert(help.contains("viz server logs"))
         assert(help.contains("viz server validate"))
 
-        let srv_help = hops_viz(cfg, ["server", "--help"])?
+        let srv_help = proc_cli(cfg, ["server", "--help"])?
         assert(srv_help.contains("run") && srv_help.contains("logs") && srv_help.contains("validate"))
 
         for shell in ["bash", "zsh", "fish"] {
-            let comp = hops_viz(cfg, ["completions", shell.clone()])?
+            let comp = proc_cli(cfg, ["completions", shell.clone()])?
             assert(!comp.is_empty())
             assert(comp.contains("viz"))
             assert(comp.contains("server"))
