@@ -3,7 +3,7 @@ namespace lab
 priv fn atlas(name: str, move steps: Vec<Step>) -> Trace {
     Trace {
         name: name.clone(), seed: 42, start: 9, machine: 1, alice: 11, bob: 22,
-        project: 7, thread: 1, steps,
+        project: 1, thread: 1, steps,
     }
 }
 

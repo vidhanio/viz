@@ -27,6 +27,7 @@ pub struct Operation {
 @derive(Eq)
 pub enum Intent {
     Create
+    Edit(Edit)
     Send(str)
     Stop(Operation)
 }
@@ -46,6 +47,10 @@ pub enum Refusal {
     UnknownThread
     OperationConflict
     NotRunning
+    Invalid
+    Busy
+    Archived
+    HasChildren
 }
 
 @derive(Copy, Eq)
@@ -77,6 +82,7 @@ pub struct Turn {
 
 @derive(Eq)
 pub struct Snapshot {
+    pub catalog: Catalog = Catalog {}
     pub machine: Machine
     pub revision: u64 = 0
     pub targets: Vec<Target> = []
@@ -85,6 +91,7 @@ pub struct Snapshot {
 
 @derive(Eq)
 pub struct Update {
+    pub catalog: Option<Catalog> = .None
     pub machine: Machine
     pub revision: u64
     pub target: Target

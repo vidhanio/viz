@@ -24,7 +24,7 @@ pub fn Client.new(session: u64, machine: viz.contract.Machine) -> Client {
     Client { session, view: viz.contract.Snapshot { machine } }
 }
 
-priv fn Client.issue(mut c: Client, target: viz.contract.Target, move intent: viz.contract.Intent) -> viz.contract.Command {
+fn Client.issue(mut c: Client, target: viz.contract.Target, move intent: viz.contract.Intent) -> viz.contract.Command {
     c.sequence += 1
     let id = viz.contract.Operation { session: c.session, sequence: c.sequence }
     let command = viz.contract.Command { id, machine: c.view.machine, target, intent }
@@ -113,7 +113,7 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
         }
         c.view.turns.push(turn.clone())
     } else {
-        c.view.targets.push(change.target)
+        if change.catalog is .Some(catalog) { c.view.replace_catalog(catalog) } else { c.resync = true }
     }
 }
 

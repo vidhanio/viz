@@ -1,0 +1,57 @@
+namespace viz.contract
+
+// The project number is also its permanent lead number. Thread zero addresses
+// the project itself. Parent zero denotes a root, empty cwd inherits the project.
+@derive(Eq)
+pub struct Workspace {
+    pub id: Project
+    pub name: str
+    pub cwd: str
+}
+
+@derive(Eq)
+pub struct Conversation {
+    pub target: Target
+    pub title: str
+    pub parent: u64 = 0
+    pub cwd: str = ""
+    pub archived: bool = false
+}
+
+@derive(Eq)
+pub struct Catalog {
+    pub projects: Vec<Workspace> = []
+    pub threads: Vec<Conversation> = []
+}
+
+pub fn Catalog.directory(c: Catalog, target: Target) -> str {
+    for t in c.threads {
+        if t.target == target && !t.cwd.is_empty() { return t.cwd.clone() }
+    }
+    for p in c.projects {
+        if p.id == target.project { return p.cwd.clone() }
+    }
+    ""
+}
+
+pub fn Target.includes(scope: Target, t: Target) -> bool {
+    scope.project == t.project && (scope.thread.value == 0 || scope == t)
+}
+
+@derive(Eq)
+pub enum Edit {
+    NewProject(str, str)
+    Start(str, u64)
+    Rename(str)
+    Move(str)
+    Archive
+    Restore
+    Delete(u64)
+}
+
+pub fn Snapshot.replace_catalog(mut s: Snapshot, catalog: Catalog) {
+    s.catalog = catalog.clone()
+    s.targets.clear()
+    for t in catalog.threads { s.targets.push(t.target) }
+    s.turns = s.turns.filter { turn => s.targets.contains(turn.target) }
+}

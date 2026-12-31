@@ -2,6 +2,8 @@ namespace viz.server
 
 pub struct State {
     // Includes receipt-only writes and work completions invisible to observers.
+    priv projects: Set<u64> = Set.new()
+    priv threads: Set<u64> = Set.new()
     priv version: u64 = 0
     priv receipts: Map<viz.contract.Operation, viz.contract.Reply> = Map.new()
     priv snapshot: viz.contract.Snapshot
@@ -9,8 +11,11 @@ pub struct State {
     priv attempted: Set<viz.contract.Operation> = Set.new()
 }
 
-pub fn State.new(machine: viz.contract.Machine) -> State {
-    State { snapshot: viz.contract.Snapshot { machine } }
+pub fn State.new(machine: viz.contract.Machine, cwd: str = ".") -> State {
+    let s = State { snapshot: viz.contract.Snapshot { machine } }
+    let _ = s.projects.insert(1)
+    s.snapshot.catalog.projects.push(viz.contract.Workspace { id: viz.contract.Project { value: 1 }, name: "local", cwd: cwd.clone() })
+    s
 }
 
 pub fn State.snapshot(s: State) -> viz.contract.Snapshot {
@@ -47,27 +52,29 @@ pub struct Committed {
     pub update: Option<viz.contract.Update>
 }
 
-priv fn validate(s: viz.contract.Snapshot, command: viz.contract.Command) fails { viz.contract.Refusal } {
+priv fn validate(state: State, command: viz.contract.Command, valid: bool) -> Option<viz.contract.Catalog> fails { viz.contract.Refusal } {
+    let s = state.snapshot
     if command.machine != s.machine {
         fail .WrongMachine
     }
     match command.intent {
-        .Create => {
-            if s.targets.contains(command.target) { fail .AlreadyCreated }
-        }
+        .Create => return .Some(state.edit(command.target, .Start("Thread ${command.target.thread.value}", 0), valid)?)
+        .Edit(edit) => return .Some(state.edit(command.target, edit, valid)?)
         .Stop(id) => {
             for turn in s.turns {
-                if turn.id == id && turn.target == command.target && turn.status == .Running { return }
+                if turn.id == id && turn.target == command.target && turn.status == .Running { return .None }
             }
             fail .NotRunning
         }
         .Send(_) => {
+            for t in s.catalog.threads { if t.target == command.target && t.archived { fail .Archived } }
             if !s.targets.contains(command.target) { fail .UnknownThread }
         }
     }
+    .None
 }
 
-pub fn State.decide(s: State, command: viz.contract.Command, now: u64) -> Plan {
+pub fn State.decide(s: State, command: viz.contract.Command, now: u64, directory_ok: bool = true) -> Plan {
     let version = s.read_version()
     if s.receipts.lookup(command.id) is .Some(original) {
         if original.command == command {
@@ -76,14 +83,15 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: u64) -> Plan {
         let reply = viz.contract.Reply { command: command.clone(), result: .Refused(.OperationConflict) }
         return Plan { version, record: false, reply }
     }
-    let valid = try validate(s.snapshot, command)
-    if valid is .Err(reason) {
-        let reply = viz.contract.Reply { command: command.clone(), result: .Refused(reason) }
-        return Plan { version, record: true, reply }
-    }
+    let catalog = try { validate(s, command, directory_ok)? } catch {
+        reason => {
+            let reply = viz.contract.Reply { command: command.clone(), result: .Refused(reason) }
+            return Plan { version, record: true, reply }
+        }
+        }
     let revision = s.snapshot.revision + 1
     let turn: Option<viz.contract.Turn> = match command.intent {
-        .Create => .None
+        .Create | .Edit(_) => .None
         .Stop(id) => {
             let found: Option<viz.contract.Turn> = .None
             for item in s.snapshot.turns {
@@ -97,7 +105,7 @@ pub fn State.decide(s: State, command: viz.contract.Command, now: u64) -> Plan {
         }
         .Send(prompt) => .Some(viz.contract.Turn { target: command.target, id: command.id, prompt: prompt.clone(), revision, accepted_at: now })
     }
-    let update = viz.contract.Update { machine: command.machine, target: command.target, revision, turn }
+    let update = viz.contract.Update { machine: command.machine, target: command.target, revision, turn, catalog }
     let reply = viz.contract.Reply { command: command.clone(), result: .Accepted(revision) }
     Plan { version, record: true, reply, update: .Some(update) }
 }
@@ -120,8 +128,10 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 s.pending.insert(turn.id, plan.reply.command.clone())
                 s.snapshot.turns.push(turn.clone())
             }
-        } else {
-            s.snapshot.targets.push(change.target)
+        } else if change.catalog is .Some(catalog) {
+            s.snapshot.replace_catalog(catalog)
+            let _ = s.projects.insert(change.target.project.value)
+            let _ = s.threads.insert(change.target.thread.value)
         }
     }
     .Some(Committed { reply: plan.reply, update: plan.update })
