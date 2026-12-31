@@ -1,15 +1,5 @@
 namespace viz.runtime
 
-priv struct RecoveredWakeupItem {
-    priv key: viz.server.WakeupKey
-    priv summary: str
-}
-
-priv struct RecoveredWakeupBatch {
-    priv subscriber: viz.contract.Target
-    priv items: Vec<RecoveredWakeupItem>
-}
-
 priv struct PendingWakeupDraft {
     priv key: viz.server.WakeupKey
     priv watch_id: Option<viz.contract.SubscriptionId>
@@ -21,7 +11,6 @@ priv struct Store {
     priv instance: viz.contract.StoreId
     priv state: viz.server.State
     priv timers: TimerBook
-    priv recovered_wakeups: Vec<RecoveredWakeupBatch> = []
 }
 
 priv fn migrations() -> Vec<sql.Migration> {
@@ -90,7 +79,6 @@ priv enum Write {
     CancelAllPendingQuestions
     FireTimer(viz.server.FireTimerEffect)
     DeliverWakeup(viz.server.DeliverWakeupEffect)
-    DeliverRecoveredWakeup(CommandPersist, Vec<viz.server.WakeupKey>)
 }
 
 @derive(sql.Row)
@@ -677,7 +665,7 @@ priv fn persist(mut tx: sql.Tx, write: Write, pending_wakeups: [PendingWakeupDra
     let token = "${instance.value}"
     let next_version = version + 1
     let changed = match write {
-        .Record(rec) | .DeliverRecoveredWakeup(rec, _) => match rec.reply.result {
+        .Record(rec) => match rec.reply.result {
             .Accepted(rev) => {
                 let r = rev.value
                 let nq = rec.next_queue
@@ -718,10 +706,6 @@ priv fn persist(mut tx: sql.Tx, write: Write, pending_wakeups: [PendingWakeupDra
     match write {
         .Record(rec) => {
             persist_record_body(mut tx, rec)?
-        }
-        .DeliverRecoveredWakeup(rec, keys) => {
-            persist_record_body(mut tx, rec)?
-            mark_wakeups_delivered_tx(mut tx, keys.view_of())?
         }
         .Delivery(target, id, stage, body, binding, next_queue, halts_target, cancels_questions, updated_watches) => {
             let session = "${id.session.value}"
@@ -1147,31 +1131,6 @@ priv fn tick_store_timers(mut s: Store, now: viz.contract.Timestamp, mut zones: 
     run_res?
 }
 
-priv fn format_recovered_wakeup_prompt(items: [RecoveredWakeupItem]) -> str {
-    if items.len == 1 {
-        return "[Wakeup] ${items[0].summary}"
-    }
-    let out = "[Wakeups (${items.len})]\n"
-    for item in items {
-        out.push("- ${item.summary}\n")
-    }
-    out.trim()
-}
-
-priv fn subscriber_idle_for_wakeup(s: view viz.contract.Snapshot, pending_count: u64, subscriber: viz.contract.Target) -> bool {
-    if pending_count >= viz.contract.LIVE_TURNS { return false }
-    for t in s.turns {
-        if t.target == subscriber && (t.status is .Accepted | .Running | .Stopping) { return false }
-    }
-    for q in s.queue {
-        if q.target == subscriber && q.state == .Waiting { return false }
-    }
-    for qu in s.questions {
-        if qu.target == subscriber && qu.status == .Pending { return false }
-    }
-    true
-}
-
 priv fn drain_store_wakeups(mut s: Store, now: viz.contract.Timestamp) -> u64 needs { sql.Db } fails { Error } {
     let delivered: u64 = 0
     loop {
@@ -1188,63 +1147,5 @@ priv fn drain_store_wakeups(mut s: Store, now: viz.contract.Timestamp) -> u64 ne
         if !s.state.commit_delivery(move plan) { fail .Stale }
         delivered += 1
     }
-    if s.recovered_wakeups.is_empty() { return delivered }
-    let batches = std.mem.replace(mut s.recovered_wakeups, [])
-    let remaining: Vec<RecoveredWakeupBatch> = []
-    for batch in batches {
-        let sub = batch.subscriber
-        let (exists, paused, archived, halted) = {
-            let snap = s.state.snapshot_view()
-            for conv in snap.catalog.threads {
-                if conv.target == sub { break (true, conv.paused, conv.archived, conv.halted) }
-            } else {
-                (false, false, false, false)
-            }
-        }
-        if paused {
-            remaining.push(batch.clone())
-            continue
-        }
-        let keys: Vec<viz.server.WakeupKey> = []
-        for item in batch.items { keys.push(item.key) }
-        if !exists || archived || halted {
-            sql.tx_write(|mut tx: sql.Tx| {
-                mark_wakeups_delivered_tx(mut tx, keys.view_of())?
-            }) catch {
-                _ => fail .Storage
-            }
-            delivered += 1
-            continue
-        }
-        let prompt = format_recovered_wakeup_prompt(batch.items.view_of())
-        let (machine, next_rev, idle) = {
-            let snap = s.state.snapshot_view()
-            (snap.machine, snap.revision.next().value, subscriber_idle_for_wakeup(snap, s.state.pending_count(), sub))
-        }
-        let intent: viz.contract.Intent = if idle { .Send(prompt) } else { .Queue(prompt) }
-        let cmd = viz.contract.Command {
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: next_rev },
-            machine,
-            target: sub,
-            intent,
-        }
-        let plan = s.state.decide(cmd, now, true, .None, .Available)
-        if !(plan.reply().result is .Accepted(_)) {
-            remaining.push(batch.clone())
-            continue
-        }
-        let rec = build_command_persist(plan)
-        let changed = try {
-            write_store(s, .DeliverRecoveredWakeup(rec, keys), plan.version(), .None)?
-        } catch {
-            Error.Interrupted => fail .Interrupted
-            Error.Stale => fail .Stale
-            _ => fail .Storage
-        }
-        if !changed { fail .Stale }
-        if s.state.commit(move plan).is_none() { fail .Stale }
-        delivered += 1
-    }
-    s.recovered_wakeups = move remaining
     delivered
 }

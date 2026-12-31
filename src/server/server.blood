@@ -1032,3 +1032,14 @@ pub fn Plan.updated_watches(p: Plan) -> Option<Vec<viz.contract.WatchInfo>> {
     let .Some(change) = p.update else { return .None }
     change.watches.clone()
 }
+
+/// Restores a durable pending wakeup item hydrated from SQLite into the live subscription book.
+pub fn State.restore_pending_wakeup(
+    mut s: State,
+    key: WakeupKey,
+    watch_id: Option<viz.contract.SubscriptionId>,
+    summary: str,
+    at: viz.contract.Timestamp,
+) {
+    let _ = s.subscriptions.restore_pending_item(key, watch_id, summary, at)
+}

@@ -684,6 +684,17 @@ pub fn SubscriptionBook.cancel_watch(mut b: SubscriptionBook, id: viz.contract.S
     if b.watches.remove(id).is_none() { fail .UnknownSubscription }
 }
 
+/// Restores a persisted pending wakeup item during startup hydration.
+pub fn SubscriptionBook.restore_pending_item(
+    mut b: SubscriptionBook,
+    key: WakeupKey,
+    watch_id: Option<viz.contract.SubscriptionId>,
+    summary: str,
+    at: viz.contract.Timestamp,
+) -> bool {
+    try_enqueue_wakeup(mut b, key, watch_id, summary, at)
+}
+
 priv fn try_enqueue_wakeup(
     mut b: SubscriptionBook,
     key: WakeupKey,

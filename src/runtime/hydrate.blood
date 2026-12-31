@@ -819,7 +819,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         let _ = delivered_set.insert(key)
     }
 
-    let recovered_wakeups: Vec<RecoveredWakeupBatch> = []
+    let pending_drafts: Vec<PendingWakeupDraft> = []
     for row in (sql"SELECT id, subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind, watch_id, summary, created_at FROM pending_wakeups ORDER BY id ASC".query_as<PendingWakeupRow>()?) {
         let subscriber = viz.contract.Target {
             project: viz.contract.Project { value: row.subscriber_project },
@@ -836,24 +836,13 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
             trigger: wakeup_trigger_from_str(row.trigger_kind)?,
         }
         if delivered_set.contains(key) { continue }
-        let item = RecoveredWakeupItem {
+        let watch_id = row.watch_id.map { move w => viz.contract.SubscriptionId { value: w } }
+        pending_drafts.push(PendingWakeupDraft {
             key,
+            watch_id,
             summary: row.summary.clone(),
-        }
-        let merged = for batch in mut recovered_wakeups {
-            if batch.subscriber == subscriber {
-                batch.items.push(item.clone())
-                break true
-            }
-        } else {
-            false
-        }
-        if !merged {
-            recovered_wakeups.push(RecoveredWakeupBatch {
-                subscriber,
-                items: [move item],
-            })
-        }
+            created_at: row.created_at,
+        })
     }
 
     let entry_counts: Vec<(viz.contract.Target, u64)> = []
@@ -895,5 +884,13 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         delivered_wakeups,
         entry_counts,
     )
-    Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state, timers: timer_book, recovered_wakeups }
+    for d in pending_drafts {
+        state.restore_pending_wakeup(
+            d.key,
+            d.watch_id,
+            d.summary,
+            viz.contract.Timestamp { value: d.created_at },
+        )
+    }
+    Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state, timers: timer_book }
 }
