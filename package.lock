@@ -86,6 +86,16 @@ Lock {
       path: "pkg/jsonrpc"
     }
     LockedDep {
+      name: "log"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:1c14b6fd39f6af9fd9d6832941223986b6d08e2efcdc57af213548b08b47c1ee"
+      path: "pkg/log"
+      caps: [.Clock, .Env, .Fs, .Stdio]
+    }
+    LockedDep {
       name: "ratelimit"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
