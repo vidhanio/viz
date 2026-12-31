@@ -1,0 +1,215 @@
+namespace viz.server
+
+/// Errors produced when parsing currencies, constructing cost amounts, or aggregating totals.
+@derive(Copy, Eq, Show)
+pub enum CostError {
+    InvalidCurrency
+    NegativeAmount
+    Overflow
+}
+
+/// Validated uppercase 3-letter ASCII ISO-4217 currency code (e.g. "USD", "EUR").
+@derive(Eq, Hash, Ord)
+pub struct Currency {
+    priv value: str
+}
+
+impl std.Show for Currency {
+    fn show(c: Currency, mut s: str) {
+        s.push(c.value)
+    }
+}
+
+pub fn Currency.parse(raw: str) -> Currency fails { CostError } {
+    let trimmed = raw.trim()
+    if trimmed.len() != 3 { fail .InvalidCurrency }
+    for i: u64 in 0..3 {
+        if !std.text.is_ascii_alpha(trimmed.byte(i)) { fail .InvalidCurrency }
+    }
+    Currency { value: std.text.ascii_upper_str(trimmed) }
+}
+
+pub fn Currency.as_str(c: Currency) -> str {
+    c.value.clone()
+}
+
+pub fn Currency.view_str(c: Currency) -> view str from { c } {
+    c.value
+}
+
+/// Non-negative exact monetary amount denominated in a single currency.
+@derive(Eq)
+pub struct CostAmount {
+    pub currency: Currency
+    pub amount: decimal.Decimal
+}
+
+pub fn CostAmount.new(currency: Currency, amount: decimal.Decimal) -> CostAmount fails { CostError } {
+    if amount.is_negative() { fail .NegativeAmount }
+    CostAmount { currency: currency.clone(), amount }
+}
+
+/// A thread's usage report at a specific server revision.
+/// Missing cost is represented strictly as `.None`, never as `0.00`.
+@derive(Eq)
+pub struct UsageReport {
+    pub revision: viz.contract.Revision
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cost: Option<CostAmount>
+}
+
+/// Exact sum of reported costs for one currency across a thread subtree.
+/// Reports with `cost: .None` carry no currency, so they are counted on
+/// `TreeCostSummary.missing_cost_threads` rather than guessed into a currency.
+@derive(Eq)
+pub struct CurrencyTotal {
+    pub currency: Currency
+    pub total: decimal.Decimal
+    pub counted_threads: u64
+    pub missing_cost_threads: u64 = 0
+}
+
+/// Aggregated token and per-currency cost totals for a thread subtree.
+/// `totals` is always sorted deterministically by `Currency`.
+@derive(Eq)
+pub struct TreeCostSummary {
+    pub totals: Vec<CurrencyTotal> = []
+    pub missing_cost_threads: u64 = 0
+    pub total_input_tokens: u64 = 0
+    pub total_output_tokens: u64 = 0
+}
+
+/// Pure ledger holding each thread's latest `UsageReport`.
+/// Updating a thread with a newer or equal revision replaces its previous report
+/// so each thread is counted at most once; stale older revisions are ignored.
+pub struct CostLedger {
+    priv reports: Map<viz.contract.Target, UsageReport>
+}
+
+pub fn CostLedger.new() -> CostLedger {
+    CostLedger { reports: Map.new<viz.contract.Target, UsageReport>() }
+}
+
+pub fn CostLedger.len(l: CostLedger) -> u64 {
+    l.reports.len()
+}
+
+pub fn CostLedger.is_empty(l: CostLedger) -> bool {
+    l.reports.len() == 0
+}
+
+pub fn CostLedger.get_view(l: CostLedger, target: viz.contract.Target) -> Option<view UsageReport> from { l } {
+    l.reports.get_view(target)
+}
+
+/// Records or replaces `target`'s latest usage report.
+/// Returns `true` if applied, or `false` if ignored as a stale older revision.
+pub fn CostLedger.record(mut l: CostLedger, target: viz.contract.Target, move report: UsageReport) -> bool fails { CostError } {
+    if report.cost is .Some(cost) {
+        if cost.amount.is_negative() { fail .NegativeAmount }
+    }
+    if l.reports.get_view(target) is .Some(prev) {
+        if report.revision.value < prev.revision.value { return false }
+    }
+    l.reports.insert(target, move report)
+    true
+}
+
+/// Removes a deleted thread's report from the ledger.
+/// Returns `true` if an entry existed and was removed.
+pub fn CostLedger.remove_thread(mut l: CostLedger, target: viz.contract.Target) -> bool {
+    l.reports.remove(target).is_some()
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { CostError } {
+    if a > std.u64.MAX - b { fail .Overflow }
+    a + b
+}
+
+priv fn collect_subtree(catalog: viz.contract.Catalog, root: viz.contract.Target) -> Vec<viz.contract.Target> {
+    let result: Vec<viz.contract.Target> = []
+    let visited = Set.new<viz.contract.Target>()
+    if root.thread.value == 0 {
+        for conv in catalog.threads {
+            if conv.target.project == root.project && visited.insert(conv.target) {
+                result.push(conv.target)
+            }
+        }
+        return result
+    }
+    let queue: Vec<viz.contract.Target> = [root]
+    let _ = visited.insert(root)
+    let idx: u64 = 0
+    while idx < queue.len() {
+        let current = queue[idx]
+        idx += 1
+        result.push(current)
+        for conv in catalog.threads {
+            if conv.target.project == root.project && conv.parent == .Some(current.thread) {
+                if visited.insert(conv.target) {
+                    queue.push(conv.target)
+                }
+            }
+        }
+    }
+    result
+}
+
+@derive(Copy)
+priv struct CurrencyAcc {
+    priv total: decimal.Decimal
+    priv counted_threads: u64
+}
+
+/// Sums the latest usage report for every thread in `root`'s subtree.
+/// Walks `Conversation.parent` safely with cycle protection, keeps currencies
+/// strictly separate using exact `decimal.Decimal.checked_add`, skips missing
+/// costs while counting them in `missing_cost_threads`, and sorts `totals` by currency.
+pub fn CostLedger.tree_totals(l: CostLedger, catalog: viz.contract.Catalog, root: viz.contract.Target) -> TreeCostSummary fails { CostError } {
+    let targets = collect_subtree(catalog, root)
+    let by_currency = Map.new<Currency, CurrencyAcc>()
+    let missing_cost_threads: u64 = 0
+    let total_input_tokens: u64 = 0
+    let total_output_tokens: u64 = 0
+
+    for target in targets {
+        let .Some(report) = l.reports.get_view(target) else { continue }
+        total_input_tokens = checked_add_u64(total_input_tokens, report.input_tokens)?
+        total_output_tokens = checked_add_u64(total_output_tokens, report.output_tokens)?
+        match report.cost {
+            .None => {
+                missing_cost_threads += 1
+            }
+            .Some(cost) => {
+                if cost.amount.is_negative() { fail .NegativeAmount }
+                let cur = cost.currency.clone()
+                if by_currency.get_view(cur) is .Some(acc) {
+                    let sum = decimal.Decimal.checked_add(acc.total, cost.amount) catch { std.Overflow {} => fail .Overflow }
+                    let counted = checked_add_u64(acc.counted_threads, 1)?
+                    by_currency.insert(move cur, CurrencyAcc { total: sum, counted_threads: counted })
+                } else {
+                    by_currency.insert(move cur, CurrencyAcc { total: cost.amount, counted_threads: 1 })
+                }
+            }
+        }
+    }
+
+    let totals: Vec<CurrencyTotal> = []
+    by_currency.for_each { currency, acc =>
+        totals.push(CurrencyTotal {
+            currency: currency.clone()
+            total: acc.total
+            counted_threads: acc.counted_threads
+            missing_cost_threads: 0
+        })
+    }
+    totals.sort_by { a, b => a.currency.cmp(b.currency) }
+
+    TreeCostSummary {
+        totals
+        missing_cost_threads
+        total_input_tokens
+        total_output_tokens
+    }
+}
