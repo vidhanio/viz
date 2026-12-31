@@ -75,11 +75,11 @@ pub fn Runtime.attempted(r: Runtime, id: viz.contract.Operation) -> bool {
     r.store.state.attempted(id)
 }
 
-priv fn Runtime.delivery(mut r: Runtime, id: viz.contract.Operation, stage: DeliveryStage, body: str, move plan: viz.server.DeliveryPlan) needs { sql.Db } fails { Error } {
+priv fn Runtime.delivery(mut r: Runtime, target: viz.contract.Target, id: viz.contract.Operation, stage: DeliveryStage, body: str, binding: Option<Binding>, move plan: viz.server.DeliveryPlan) needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     r.stopped = true
     let changed = try {
-        write_store(r.store, .Delivery(id, stage, body.clone()), plan.version(), .None)?
+        write_store(r.store, .Delivery(target, id, stage, body.clone(), binding.clone()), plan.version(), .None)?
     } catch {
         Error.Interrupted => fail .Interrupted
         Error.Stale => fail .Stale
@@ -93,13 +93,13 @@ priv fn Runtime.delivery(mut r: Runtime, id: viz.contract.Operation, stage: Deli
 pub fn Runtime.attempt(mut r: Runtime, id: viz.contract.Operation) -> viz.contract.Command needs { sql.Db } fails { Error } {
     let .Ok(plan) = try r.store.state.plan_attempt(id) else { fail .Unavailable }
     let .Some(work) = plan.command() else { fail .Unavailable }
-    r.delivery(id, .Attempted, "", move plan)?
+    r.delivery(work.target, id, .Attempted, "", .None, move plan)?
     work
 }
 
 pub fn Runtime.finish(mut r: Runtime, done: viz.server.Finished) needs { sql.Db } fails { Error } {
     let .Ok(plan) = try r.store.state.plan_finish(done) else { fail .Unavailable }
-    r.delivery(done.id, .Completed, "", move plan)?
+    r.delivery(done.target, done.id, .Completed, "", .None, move plan)?
 }
 
 // Pump a single peer without waiting for input or buffering output.
@@ -151,19 +151,19 @@ pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> 
 }
 
 pub fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress) needs { sql.Db } fails { Error } {
-    r.record_progress(owner, change, "")?
+    r.record_progress(owner, change, .None)?
 }
 
-fn Runtime.record_progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, binding: str) needs { sql.Db } fails { Error } {
+fn Runtime.record_progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, binding: Option<Binding>) needs { sql.Db } fails { Error } {
     let .Ok(plan) = try r.store.state.plan_advance(owner, change) else { fail .Unavailable }
     let (stage, body) = match change {
-        .Started => (DeliveryStage.Started, binding.clone())
+        .Started => (DeliveryStage.Started, "")
         .Chunk(text) => (DeliveryStage.Chunk, text.clone())
         .Completed => (DeliveryStage.Done, "")
         .Cancelled => (DeliveryStage.Cancelled, "")
         .Interrupted(reason) => (DeliveryStage.Interrupted, reason.clone())
     }
-    r.delivery(owner.id, stage, body, move plan)?
+    r.delivery(owner.target, owner.id, stage, body, binding, move plan)?
 }
 
 priv fn valid_directory(cmd: viz.contract.Command) -> bool needs { std.sys.Fs } {

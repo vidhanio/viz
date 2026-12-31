@@ -104,26 +104,30 @@ test "in-memory store persists deliveries, history, and private session bindings
 
         let owner = viz.server.Finished { machine, target, id: send.id }
         let attempt_plan = store.state.plan_attempt(send.id)?
-        assert(write_store(store, .Delivery(send.id, .Attempted, ""), attempt_plan.version(), .None)?)
+        assert(write_store(store, .Delivery(target, send.id, .Attempted, "", .None), attempt_plan.version(), .None)?)
         assert(store.state.commit_delivery(move attempt_plan))
 
         let secret_session = "secret-session-token"
-        let binding = std.json.encode(Binding {
+        let binding = Binding {
             program: "/bin/agent",
             cwd: "/work",
             version: 1,
             session: acp.SessionId { value: secret_session.clone() },
-        })
+        }
         let start_plan = store.state.plan_advance(owner, .Started)?
-        assert(write_store(store, .Delivery(send.id, .Started, binding), start_plan.version(), .None)?)
+        assert(write_store(store, .Delivery(target, send.id, .Started, "", .Some(binding)), start_plan.version(), .None)?)
         assert(store.state.commit_delivery(move start_plan))
 
+        // Private session binding lives only in `sessions`, never in `deliveries.body`.
+        assert(sql"SELECT body FROM deliveries WHERE stage='started'".scalar<str>()? == "")
+        assert(sql"SELECT session_id FROM sessions WHERE project_id='1' AND thread_id='3' AND program='/bin/agent'".scalar<str>()? == secret_session)
+
         let chunk_plan = store.state.plan_advance(owner, .Chunk("world"))?
-        assert(write_store(store, .Delivery(send.id, .Chunk, "world"), chunk_plan.version(), .None)?)
+        assert(write_store(store, .Delivery(target, send.id, .Chunk, "world", .None), chunk_plan.version(), .None)?)
         assert(store.state.commit_delivery(move chunk_plan))
 
         let done_plan = store.state.plan_advance(owner, .Completed)?
-        assert(write_store(store, .Delivery(send.id, .Done, ""), done_plan.version(), .None)?)
+        assert(write_store(store, .Delivery(target, send.id, .Done, "", .None), done_plan.version(), .None)?)
         assert(store.state.commit_delivery(move done_plan))
 
         let loaded = previous(target, "/bin/agent", "/work")?
@@ -131,6 +135,7 @@ test "in-memory store persists deliveries, history, and private session bindings
         let .Some(saved) = loaded else { fail sql.Error.Decode }
         assert(saved.session.value == secret_session)
         assert(previous(target, "/bin/other", "/work")?.is_none())
+        assert(previous(target, "/bin/agent", "/other")?.is_none())
 
         let page = read_history(store.state.snapshot_view(), viz.contract.Query { scope: target, limit: 10 })?
         assert(page.entries.len() == 3)
@@ -148,6 +153,176 @@ test "in-memory store persists deliveries, history, and private session bindings
         assert(restored.state.version() == store.state.version())
         assert(restored.state.snapshot_view() == store.state.snapshot_view())
         assert(restored.state.pending_count() == 0)
+    }
+}
+
+test "ReceiptIntent round-trips exhaustively and rejects unknown strings" {
+    let intents: Vec<ReceiptIntent> = [.Create, .Send, .Stop, .NewProject, .Start, .Rename, .Move, .Archive, .Restore, .Delete]
+    for intent in intents {
+        assert(ReceiptIntent.from_str(ReceiptIntent.as_str(intent))? == intent)
+    }
+    assert((try ReceiptIntent.from_str("bogus")) is .Err(.Decode))
+}
+
+priv fn send_test_cmd(mut store: Store, machine: viz.contract.Machine, seq: u64, proj: u64, thread: u64, intent: viz.contract.Intent) -> viz.contract.Reply needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
+    let cmd = viz.contract.Command {
+        machine,
+        target: viz.contract.Target { project: viz.contract.Project { value: proj }, thread: viz.contract.Thread { value: thread } },
+        id: viz.contract.Operation { session: 1, sequence: seq },
+        intent: intent.clone(),
+    }
+    let plan = prepare(store, cmd, seq)?
+    submit(mut store, move plan, .None)?
+}
+
+priv fn find_test_entries(store: Store, scope: viz.contract.Target, term: str) -> Vec<viz.contract.Entry> needs { sql.Db } fails { sql.Error } {
+    read_history(store.state.snapshot_view(), viz.contract.Query { scope, term: term.clone(), limit: 10 })?.entries
+}
+
+test "relational STRICT tables track projects, threads, receipts, and sessions without JSON" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.contract.Machine { value: 4 }
+        let store = open_store(false, machine, "/root")?
+        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 3)
+        assert(sql"SELECT name FROM projects WHERE id='1' AND deleted=0".scalar<str>()? == "local")
+
+        let p_reply = send_test_cmd(mut store, machine, 1, 0, 0, .Edit(.NewProject("Atlas", "/atlas")))?
+        assert(p_reply.result is .Accepted(_))
+        assert(sql"SELECT name FROM projects WHERE id='2' AND cwd='/atlas' AND deleted=0".scalar<str>()? == "Atlas")
+        assert(sql"SELECT intent FROM receipts WHERE sequence='1'".scalar<str>()? == "new-project")
+        assert(sql"SELECT name FROM receipts WHERE sequence='1'".scalar<str>()? == "Atlas")
+        assert(sql"SELECT cwd FROM receipts WHERE sequence='1'".scalar<str>()? == "/atlas")
+
+        assert(send_test_cmd(mut store, machine, 2, 2, 0, .Edit(.Rename("Helios")))?.result is .Accepted(_))
+        assert(sql"SELECT name FROM projects WHERE id='2' AND deleted=0".scalar<str>()? == "Helios")
+
+        let parent_reply = send_test_cmd(mut store, machine, 3, 2, 0, .Edit(.Start("Parent", 0)))?
+        assert(parent_reply.result is .Accepted(_))
+        assert(sql"SELECT title FROM threads WHERE id='1' AND project_id='2' AND parent_id IS NULL AND cwd IS NULL AND archived=0 AND deleted=0".scalar<str>()? == "Parent")
+
+        let child_reply = send_test_cmd(mut store, machine, 4, 2, 0, .Edit(.Start("Child", 1)))?
+        assert(child_reply.result is .Accepted(_))
+        assert(sql"SELECT parent_id FROM threads WHERE id='2' AND project_id='2' AND deleted=0".scalar<str>()? == "1")
+
+        assert(send_test_cmd(mut store, machine, 5, 2, 2, .Edit(.Move("/sub")))?.result is .Accepted(_))
+        assert(sql"SELECT cwd FROM threads WHERE id='2'".scalar<str>()? == "/sub")
+
+        assert(send_test_cmd(mut store, machine, 6, 2, 2, .Edit(.Move("")))?.result is .Accepted(_))
+        assert(sql"SELECT COUNT(*) FROM threads WHERE id='2' AND cwd IS NULL".scalar<u64>()? == 1)
+
+        assert(send_test_cmd(mut store, machine, 7, 2, 2, .Edit(.Rename("Renamed")))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 8, 2, 2, .Edit(.Archive))?.result is .Accepted(_))
+        assert(sql"SELECT archived FROM threads WHERE id='2'".scalar<u64>()? == 1)
+        assert(send_test_cmd(mut store, machine, 9, 2, 2, .Edit(.Restore))?.result is .Accepted(_))
+        assert(sql"SELECT archived FROM threads WHERE id='2'".scalar<u64>()? == 0)
+
+        let child_target = viz.contract.Target { project: viz.contract.Project { value: 2 }, thread: viz.contract.Thread { value: 2 } }
+        let send = viz.contract.Command {
+            machine, target: child_target,
+            id: viz.contract.Operation { session: 1, sequence: 10 },
+            intent: .Send("keep track"),
+        }
+        let sp = prepare(store, send, 10)?
+        assert(submit(mut store, move sp, .None)?.result is .Accepted(_))
+        let owner = viz.server.Finished { machine, target: child_target, id: send.id }
+        let ap = store.state.plan_attempt(send.id)?
+        assert(write_store(store, .Delivery(child_target, send.id, .Attempted, "", .None), ap.version(), .None)?)
+        assert(store.state.commit_delivery(move ap))
+        let bp = store.state.plan_advance(owner, .Started)?
+        let b = Binding { program: "/bin/a", cwd: "/atlas", version: 2, session: acp.SessionId { value: "sid-1" } }
+        assert(write_store(store, .Delivery(child_target, send.id, .Started, "", .Some(b)), bp.version(), .None)?)
+        assert(store.state.commit_delivery(move bp))
+        let cp = store.state.plan_advance(owner, .Completed)?
+        assert(write_store(store, .Delivery(child_target, send.id, .Done, "", .None), cp.version(), .None)?)
+        assert(store.state.commit_delivery(move cp))
+        assert(previous(child_target, "/bin/a", "/atlas")?.is_some())
+
+        // Reopen verifies receipts replay AND materialized projects/threads rows agree.
+        let reopened = open_store(true, machine, "")?
+        assert(reopened.state.snapshot_view() == store.state.snapshot_view())
+
+        let rev = store.state.snapshot_view().revision
+        assert(send_test_cmd(mut store, machine, 11, 2, 2, .Edit(.Delete(rev)))?.result is .Accepted(_))
+        assert(sql"SELECT deleted FROM threads WHERE id='2'".scalar<u64>()? == 1)
+        assert(sql"SELECT COUNT(*) FROM sessions WHERE project_id='2' AND thread_id='2'".scalar<u64>()? == 0)
+
+        let rev2 = store.state.snapshot_view().revision
+        assert(send_test_cmd(mut store, machine, 12, 2, 0, .Edit(.Delete(rev2)))?.result is .Accepted(_))
+        assert(sql"SELECT deleted FROM projects WHERE id='2'".scalar<u64>()? == 1)
+        assert(sql"SELECT deleted FROM threads WHERE id='1'".scalar<u64>()? == 1)
+
+        // Materialized catalog still matches after deletes on reopen.
+        let after_delete = open_store(true, machine, "")?
+        assert(after_delete.state.snapshot_view() == store.state.snapshot_view())
+    }
+}
+
+test "FTS5 search handles phrases, chunks, status updates, punctuation, special syntax, and deletes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.contract.Machine { value: 5 }
+        let store = open_store(false, machine, "/work")?
+        let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+        let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+        let all = viz.contract.Target { project: viz.contract.Project { value: 0 }, thread: viz.contract.Thread { value: 0 } }
+
+        let c1 = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: 1, sequence: 1 }, intent: .Create }
+        let p1 = prepare(store, c1, 1)?
+        assert(submit(mut store, move p1, .None)?.result is .Accepted(_))
+        let c2 = viz.contract.Command { machine, target: t2, id: viz.contract.Operation { session: 1, sequence: 2 }, intent: .Create }
+        let p2 = prepare(store, c2, 2)?
+        assert(submit(mut store, move p2, .None)?.result is .Accepted(_))
+
+        let s1 = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: 1, sequence: 3 }, intent: .Send("alpha foo-bar %_ \"quotes\" foo*bar café") }
+        let sp1 = prepare(store, s1, 3)?
+        assert(submit(mut store, move sp1, .None)?.result is .Accepted(_))
+        let o1 = viz.server.Finished { machine, target: t1, id: s1.id }
+        let a1 = store.state.plan_attempt(s1.id)?
+        assert(write_store(store, .Delivery(t1, s1.id, .Attempted, "", .None), a1.version(), .None)?)
+        assert(store.state.commit_delivery(move a1))
+        let st1 = store.state.plan_advance(o1, .Started)?
+        assert(write_store(store, .Delivery(t1, s1.id, .Started, "", .None), st1.version(), .None)?)
+        assert(store.state.commit_delivery(move st1))
+        let ch1 = store.state.plan_advance(o1, .Chunk("stream "))?
+        assert(write_store(store, .Delivery(t1, s1.id, .Chunk, "stream ", .None), ch1.version(), .None)?)
+        assert(store.state.commit_delivery(move ch1))
+        let ch2 = store.state.plan_advance(o1, .Chunk("banana %_"))?
+        assert(write_store(store, .Delivery(t1, s1.id, .Chunk, "banana %_", .None), ch2.version(), .None)?)
+        assert(store.state.commit_delivery(move ch2))
+        let int1 = store.state.plan_advance(o1, .Interrupted("signal 9 boom"))?
+        assert(write_store(store, .Delivery(t1, s1.id, .Interrupted, "signal 9 boom", .None), int1.version(), .None)?)
+        assert(store.state.commit_delivery(move int1))
+
+        let s2 = viz.contract.Command { machine, target: t2, id: viz.contract.Operation { session: 1, sequence: 4 }, intent: .Send("other banana memo") }
+        let sp2 = prepare(store, s2, 4)?
+        assert(submit(mut store, move sp2, .None)?.result is .Accepted(_))
+
+        assert(find_test_entries(store, all, "alpha")?.len() == 1)
+        assert(find_test_entries(store, all, "foo-bar")?.len() == 1)
+        assert(find_test_entries(store, all, "foo*bar")?.len() == 1)
+        assert(find_test_entries(store, all, "\"quotes\"")?.len() == 1)
+        assert(find_test_entries(store, all, "café")?.len() == 1)
+        assert(find_test_entries(store, all, "stream banana")?.len() == 1)
+        assert(find_test_entries(store, all, "signal 9")?.len() == 1)
+        assert(find_test_entries(store, all, "%_")?.len() == 2)
+        assert(find_test_entries(store, all, "' OR 1=1 --")?.is_empty())
+        assert(find_test_entries(store, all, "OR")?.is_empty())
+        assert(find_test_entries(store, all, "AND")?.is_empty())
+        assert(find_test_entries(store, all, "NOT")?.is_empty())
+        assert(find_test_entries(store, all, "NEAR")?.is_empty())
+        assert(find_test_entries(store, all, "banana")?.len() == 2)
+
+        // Delete t1 and confirm FTS5 removes its entries and stays consistent.
+        let rev = store.state.snapshot_view().revision
+        let del = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: 1, sequence: 5 }, intent: .Edit(.Delete(rev)) }
+        let dp = prepare(store, del, 5)?
+        assert(submit(mut store, move dp, .None)?.result is .Accepted(_))
+        assert(find_test_entries(store, all, "alpha")?.is_empty())
+        assert(find_test_entries(store, all, "signal 9")?.is_empty())
+        assert(find_test_entries(store, all, "boom")?.is_empty())
+        assert(find_test_entries(store, all, "stream")?.is_empty())
+        assert(find_test_entries(store, all, "banana")?.len() == 1)
+        assert(sql"SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH '\"alpha\"*'".scalar<u64>()? == 0)
+        assert(sql"SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH '\"banana\"*'".scalar<u64>()? == 1)
     }
 }
 

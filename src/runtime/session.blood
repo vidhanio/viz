@@ -1,8 +1,7 @@
 namespace viz.runtime
 
-// Private metadata committed with the started delivery. Never copy it into
-// the transcript index, snapshots or diagnostics. Old empty bodies are valid.
-@derive(std.Json)
+// Private session binding persisted in the relational `sessions` table.
+// Never copy it into the transcript index, deliveries.body, snapshots or diagnostics.
 priv struct Binding {
     priv program: str
     priv cwd: str
@@ -11,17 +10,42 @@ priv struct Binding {
 }
 
 @derive(sql.Row)
-priv struct Started { priv body: str }
+priv struct SessionRow {
+    priv program: str
+    priv cwd: str
+    priv acp_version: u64
+    priv session_id: str
+}
+
+fn save_session(mut tx: sql.Tx, target: viz.contract.Target, binding: Binding, ordinal: u64) needs { sql.Db } fails { sql.Error } {
+    let project = "${target.project.value}"
+    let thread = "${target.thread.value}"
+    let program = binding.program
+    let cwd = binding.cwd
+    let acp_version = binding.version
+    let session_id = binding.session.value
+    let _ = tx.exec(sql"""
+INSERT INTO sessions(project_id, thread_id, program, cwd, acp_version, session_id, updated_ordinal)
+VALUES($project, $thread, $program, $cwd, $acp_version, $session_id, $ordinal)
+ON CONFLICT(project_id, thread_id, program) DO UPDATE SET
+    cwd = excluded.cwd,
+    acp_version = excluded.acp_version,
+    session_id = excluded.session_id,
+    updated_ordinal = excluded.updated_ordinal
+""")?
+}
 
 fn previous(target: viz.contract.Target, program: str, cwd: str) -> Option<Binding> needs { sql.Db } fails { sql.Error } {
     let project = "${target.project.value}"
     let thread = "${target.thread.value}"
-    let started = DeliveryStage.as_str(.Started)
-    let .Some(row) = sql"SELECT d.body AS body FROM deliveries d JOIN receipts r ON d.session=r.session AND d.sequence=r.sequence WHERE d.stage=$started AND r.project=$project AND r.thread=$thread ORDER BY d.ordinal DESC LIMIT 1".query_opt<Started>()? else { return .None }
-    if row.body.is_empty() { return .None }
-    let .Ok(saved) = try std.json.decode<Binding>(row.body) else { fail .Decode }
-    if saved.program != program || saved.cwd != cwd { return .None }
-    .Some(saved)
+    let .Some(row) = sql"SELECT program, cwd, acp_version, session_id FROM sessions WHERE project_id=$project AND thread_id=$thread AND program=$program".query_opt<SessionRow>()? else { return .None }
+    if row.cwd != cwd { return .None }
+    .Some(Binding {
+        program: row.program.clone(),
+        cwd: row.cwd.clone(),
+        version: row.acp_version,
+        session: acp.SessionId { value: row.session_id.clone() },
+    })
 }
 
 fn protocol_number(version: acp.Version) -> u64 {

@@ -5,17 +5,73 @@ priv struct Store {
     priv state: viz.server.State
 }
 
+@derive(sql.Row)
+priv struct ProjectRow {
+    priv id: str
+    priv name: str
+    priv cwd: str
+}
+
+@derive(sql.Row)
+priv struct ThreadRow {
+    priv id: str
+    priv project_id: str
+    priv title: str
+    priv parent_id: Option<str>
+    priv cwd: Option<str>
+    priv archived: u64
+}
+
+priv fn verify_catalog(catalog: view viz.contract.Catalog) needs { sql.Db } fails { sql.Error } {
+    let projects = sql"SELECT id, name, cwd FROM projects WHERE deleted=0".query_as<ProjectRow>()?
+    if projects.len() != catalog.projects.len() { fail .Decode }
+    for row in projects {
+        let id = viz.contract.Project { value: unsigned(row.id)? }
+        let matched = for p in catalog.projects {
+            if p.id == id && p.name == row.name && p.cwd == row.cwd { break true }
+        } else { false }
+        if !matched { fail .Decode }
+    }
+    let threads = sql"SELECT id, project_id, title, parent_id, cwd, archived FROM threads WHERE deleted=0".query_as<ThreadRow>()?
+    if threads.len() != catalog.threads.len() { fail .Decode }
+    for row in threads {
+        let target = viz.contract.Target {
+            project: viz.contract.Project { value: unsigned(row.project_id)? },
+            thread: viz.contract.Thread { value: unsigned(row.id)? },
+        }
+        let parent: u64 = match row.parent_id {
+            .Some(text) => unsigned(text)?
+            .None => 0
+        }
+        let cwd = row.cwd ?? ""
+        let archived = row.archived == 1
+        let matched = for t in catalog.threads {
+            if t.target == target && t.title == row.title && t.parent == parent && t.cwd == cwd && t.archived == archived { break true }
+        } else { false }
+        if !matched { fail .Decode }
+    }
+    let orphans = sql"SELECT COUNT(*) FROM threads t JOIN projects p ON t.project_id = p.id WHERE t.deleted=0 AND p.deleted=1".scalar<u64>()?
+    if orphans != 0 { fail .Decode }
+}
+
+priv fn migrations() -> Vec<sql.Migration> {
+    [sql.Migration { version: 1, name: "viz_relational_v3", up: SCHEMA }]
+}
+
 priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     if existed {
-        let .Some(head) = sql"SELECT machine, instance, version, cwd FROM head WHERE singleton=1 AND format=2".query_opt<Head>()? else { fail .Decode }
-        let state = viz.server.State.new(machine, head.cwd)
+        // Check head format and machine BEFORE calling sql.migrate so we never
+        // mutate an existing unversioned, incompatible, or foreign database.
+        let .Some(head) = sql"SELECT machine, instance, version, cwd FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".query_opt<Head>()? else { fail .Decode }
         if unsigned(head.machine)? != machine.value { fail .Usage }
+        let _ = sql.migrate(migrations().view_of())?
+        let state = viz.server.State.new(machine, head.cwd)
         if sql"SELECT COUNT(*) FROM receipts".scalar<u64>()? > MAX_RECEIPTS { fail .Decode }
         if sql"SELECT COUNT(*) FROM deliveries".scalar<u64>()? > MAX_RECEIPTS * (viz.contract.MAX_OUTPUT + 3) { fail .Decode }
-        let events = sql"SELECT * FROM deliveries ORDER BY ordinal".query_as<Delivery>()?
+        let events = sql"SELECT ordinal, session, sequence, stage, body FROM deliveries ORDER BY ordinal".query_as<Delivery>()?
         let i: u64 = 0
-        for row in (sql"SELECT * FROM receipts ORDER BY ordinal".query_as<Receipt>()?) {
+        for row in (sql"SELECT ordinal, session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, accepted_at, revision, refusal, directory_ok FROM receipts ORDER BY ordinal".query_as<Receipt>()?) {
             while i < events.len() && events[i].ordinal < row.ordinal {
                 Delivery.restore(events[i], mut state)?
                 i += 1
@@ -27,22 +83,24 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str) -> St
             i += 1
         }
         if state.version() != head.version { fail .Decode }
+        verify_catalog(state.snapshot_view().catalog)?
         return Store { instance: unsigned(head.instance)?, state }
     }
     if cwd.len() > 1024 { fail .Usage }
     let state = viz.server.State.new(machine, cwd)
-    sql.exec_script(SCHEMA)?
+    let _ = sql.migrate(migrations().view_of())?
     let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail .Internal }
     let instance = std.bytes.load_u64_be(bytes, 0)
     let owner = "${machine.value}"
     let token = "$instance"
-    let _ = sql"INSERT INTO head VALUES(1,2,$cwd,$owner,$token,0)".exec()?
+    let _ = sql"INSERT INTO head(singleton, format, cwd, machine, instance, version) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0)".exec()?
+    let _ = sql"INSERT INTO projects(id, name, cwd, deleted) VALUES('1', 'local', $cwd, 0)".exec()?
     Store { instance, state }
 }
 
 priv enum Write {
     Record(viz.contract.Reply, u64, bool)
-    Delivery(viz.contract.Operation, DeliveryStage, str)
+    Delivery(viz.contract.Target, viz.contract.Operation, DeliveryStage, str, Option<Binding>)
 }
 
 priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault: Fault) -> bool needs { sql.Db } fails { sql.Error, Error } {
@@ -59,22 +117,50 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
             let machine = "${cmd.machine.value}"
             let project = "${cmd.target.project.value}"
             let thread = "${cmd.target.thread.value}"
+            let prompt: Option<str> = .None
+            let name: Option<str> = .None
+            let cwd: Option<str> = .None
+            let parent_id: Option<str> = .None
+            let delete_revision: Option<u64> = .None
             let stop_session: Option<str> = .None
             let stop_sequence: Option<str> = .None
-            let edit: Option<str> = .None
-            let prompt: Option<str> = match cmd.intent {
-                .Edit(change) => {
-                    edit = .Some(std.json.encode(save_edit(change)))
-                    .None
+            let intent_kind: ReceiptIntent = match cmd.intent {
+                .Create => .Create
+                .Send(text) => {
+                    prompt = .Some(text.clone())
+                    .Send
                 }
-                .Send(text) => .Some(text.clone())
-                .Create => .None
                 .Stop(id) => {
                     stop_session = .Some("${id.session}")
                     stop_sequence = .Some("${id.sequence}")
-                    .None
+                    .Stop
+                }
+                .Edit(.NewProject(proj_name, path)) => {
+                    name = .Some(proj_name.clone())
+                    cwd = .Some(path.clone())
+                    .NewProject
+                }
+                .Edit(.Start(title, parent)) => {
+                    name = .Some(title.clone())
+                    if parent != 0 { parent_id = .Some("$parent") }
+                    .Start
+                }
+                .Edit(.Rename(new_name)) => {
+                    name = .Some(new_name.clone())
+                    .Rename
+                }
+                .Edit(.Move(path)) => {
+                    if !path.is_empty() { cwd = .Some(path.clone()) }
+                    .Move
+                }
+                .Edit(.Archive) => .Archive
+                .Edit(.Restore) => .Restore
+                .Edit(.Delete(rev)) => {
+                    delete_revision = .Some(rev)
+                    .Delete
                 }
             }
+            let intent_name = ReceiptIntent.as_str(intent_kind)
             let stamp = "$now"
             let rev: Option<u64> = .None
             let reason: Option<str> = .None
@@ -84,15 +170,19 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
                 }
                 .Refused(r) => reason = .Some(refusal_name(r))
             }
-            let _ = tx.exec(sql"INSERT INTO receipts VALUES($ordinal,$session,$sequence,$machine,$project,$thread,$prompt,$stamp,$rev,$reason,$stop_session,$stop_sequence,$edit,$directory_ok)")?
-            if reply.result is .Accepted(revision) { index_command(mut tx, cmd, revision)? }
+            let _ = tx.exec(sql"INSERT INTO receipts(ordinal, session, sequence, machine, project, thread, intent, prompt, name, cwd, parent_id, delete_revision, stop_session, stop_sequence, accepted_at, revision, refusal, directory_ok) VALUES($ordinal,$session,$sequence,$machine,$project,$thread,$intent_name,$prompt,$name,$cwd,$parent_id,$delete_revision,$stop_session,$stop_sequence,$stamp,$rev,$reason,$directory_ok)")?
+            if reply.result is .Accepted(revision) { index_command(mut tx, cmd, reply.allocated, revision)? }
         }
-        .Delivery(id, stage, body) => {
+        .Delivery(target, id, stage, body, binding) => {
             let session = "${id.session}"
             let sequence = "${id.sequence}"
             let stage_name = DeliveryStage.as_str(stage)
-            let _ = tx.exec(sql"INSERT INTO deliveries VALUES($ordinal,$session,$sequence,$stage_name,$body)")?
-            index_progress(mut tx, id, stage, if stage == .Started { "" } else { body.clone() })?
+            let stored_body = if stage == .Started { "" } else { body.clone() }
+            let _ = tx.exec(sql"INSERT INTO deliveries(ordinal, session, sequence, stage, body) VALUES($ordinal,$session,$sequence,$stage_name,$stored_body)")?
+            if stage == .Started && binding is .Some(b) {
+                save_session(mut tx, target, b, ordinal)?
+            }
+            index_progress(mut tx, id, stage, stored_body)?
         }
     }
     if fault == .BeforeCommit { fail .Interrupted }

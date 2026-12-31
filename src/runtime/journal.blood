@@ -3,32 +3,136 @@ namespace viz.runtime
 // One receipt row per intent, including refusals. The accepted rows in
 // revision order are the transcript. A send also owns its delivery state.
 // Decimal TEXT preserves the full unsigned range of caller-supplied IDs.
+priv const SCHEMA_FORMAT: u64 = 3
 priv const MAX_RECEIPTS: u64 = 4096
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
-    singleton INTEGER PRIMARY KEY, format INTEGER NOT NULL, cwd TEXT NOT NULL, machine TEXT NOT NULL, instance TEXT NOT NULL, version INTEGER NOT NULL
-);
+    singleton INTEGER PRIMARY KEY,
+    format INTEGER NOT NULL,
+    cwd TEXT NOT NULL,
+    machine TEXT NOT NULL,
+    instance TEXT NOT NULL,
+    version INTEGER NOT NULL
+) STRICT;
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL CHECK (name <> ''),
+    cwd TEXT NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
+) STRICT;
+CREATE TABLE threads (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    title TEXT NOT NULL CHECK (title <> ''),
+    parent_id TEXT,
+    cwd TEXT,
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
+) STRICT;
+CREATE INDEX threads_by_project ON threads(project_id);
+CREATE INDEX threads_by_parent ON threads(parent_id);
+CREATE TABLE sessions (
+    project_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    program TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    acp_version INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    updated_ordinal INTEGER NOT NULL,
+    PRIMARY KEY (project_id, thread_id, program)
+) STRICT;
 CREATE TABLE receipts (
-    ordinal INTEGER PRIMARY KEY, session TEXT NOT NULL, sequence TEXT NOT NULL,
-    machine TEXT NOT NULL, project TEXT NOT NULL, thread TEXT NOT NULL,
-    prompt TEXT, accepted_at TEXT NOT NULL, revision INTEGER, refusal TEXT,
-    stop_session TEXT, stop_sequence TEXT, edit TEXT, directory_ok INTEGER NOT NULL, UNIQUE(session,sequence)
-);
-CREATE TABLE entries (
-    cursor INTEGER PRIMARY KEY, project TEXT NOT NULL, thread TEXT NOT NULL,
-    turn INTEGER NOT NULL, entry INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
-    session TEXT NOT NULL, sequence TEXT NOT NULL, UNIQUE(thread, entry)
-);
-CREATE INDEX by_operation ON entries(session,sequence);
-CREATE INDEX by_thread ON entries(thread,cursor);
-CREATE INDEX by_turn ON entries(turn);
-CREATE INDEX by_project ON entries(project,cursor);
+    ordinal INTEGER PRIMARY KEY,
+    session TEXT NOT NULL,
+    sequence TEXT NOT NULL,
+    machine TEXT NOT NULL,
+    project TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    intent TEXT NOT NULL CHECK (intent IN ('create','send','stop','new-project','start','rename','move','archive','restore','delete')),
+    prompt TEXT,
+    name TEXT,
+    cwd TEXT,
+    parent_id TEXT,
+    delete_revision INTEGER,
+    stop_session TEXT,
+    stop_sequence TEXT,
+    accepted_at TEXT NOT NULL,
+    revision INTEGER,
+    refusal TEXT,
+    directory_ok INTEGER NOT NULL CHECK (directory_ok IN (0, 1)),
+    UNIQUE(session, sequence)
+) STRICT;
 CREATE TABLE deliveries (
-    ordinal INTEGER PRIMARY KEY, session TEXT NOT NULL, sequence TEXT NOT NULL,
-    stage TEXT NOT NULL, body TEXT NOT NULL
-);
+    ordinal INTEGER PRIMARY KEY,
+    session TEXT NOT NULL,
+    sequence TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    body TEXT NOT NULL
+) STRICT;
+CREATE TABLE entries (
+    cursor INTEGER PRIMARY KEY,
+    project TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    turn INTEGER NOT NULL,
+    entry INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    session TEXT NOT NULL,
+    sequence TEXT NOT NULL,
+    UNIQUE(thread, entry)
+) STRICT;
+CREATE INDEX by_operation ON entries(session, sequence);
+CREATE INDEX by_thread ON entries(thread, cursor);
+CREATE INDEX by_turn ON entries(turn);
+CREATE INDEX by_project ON entries(project, cursor);
+CREATE VIRTUAL TABLE entries_fts USING fts5(body, content='entries', content_rowid='cursor');
 """
+
+@derive(Copy, Eq)
+priv enum ReceiptIntent {
+    Create
+    Send
+    Stop
+    NewProject
+    Start
+    Rename
+    Move
+    Archive
+    Restore
+    Delete
+}
+
+fn ReceiptIntent.as_str(i: ReceiptIntent) -> str {
+    match i {
+        .Create => "create"
+        .Send => "send"
+        .Stop => "stop"
+        .NewProject => "new-project"
+        .Start => "start"
+        .Rename => "rename"
+        .Move => "move"
+        .Archive => "archive"
+        .Restore => "restore"
+        .Delete => "delete"
+    }
+}
+
+fn ReceiptIntent.from_str(text: str) -> ReceiptIntent fails { sql.Error } {
+    match text {
+        "create" => .Create
+        "send" => .Send
+        "stop" => .Stop
+        "new-project" => .NewProject
+        "start" => .Start
+        "rename" => .Rename
+        "move" => .Move
+        "archive" => .Archive
+        "restore" => .Restore
+        "delete" => .Delete
+        _ => fail .Decode
+    }
+}
 
 @derive(Copy, Eq)
 priv enum DeliveryStage {
@@ -138,19 +242,23 @@ priv struct Head {
 
 @derive(sql.Row)
 priv struct Receipt {
+    priv ordinal: u64
     priv session: str
     priv sequence: str
     priv machine: str
     priv project: str
     priv thread: str
+    priv intent: str
     priv prompt: Option<str>
+    priv name: Option<str>
+    priv cwd: Option<str>
+    priv parent_id: Option<str>
+    priv delete_revision: Option<u64>
+    priv stop_session: Option<str>
+    priv stop_sequence: Option<str>
     priv accepted_at: str
     priv revision: Option<u64>
     priv refusal: Option<str>
-    priv ordinal: u64
-    priv stop_session: Option<str>
-    priv stop_sequence: Option<str>
-    priv edit: Option<str>
     priv directory_ok: u64
 }
 
@@ -182,13 +290,48 @@ fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.Error 
         thread: viz.contract.Thread { value: unsigned(row.thread)? },
     }
     if row.ordinal != state.version() + 1 { fail .Decode }
-    let intent: viz.contract.Intent = if row.edit is .Some(text) {
-        let .Ok(saved) = try std.json.decode<SavedEdit>(text) else { fail .Decode }
-        .Edit(saved.restore())
-    } else if row.stop_session is .Some(session) {
-        let .Some(sequence) = row.stop_sequence else { fail .Decode }
-        .Stop(viz.contract.Operation { session: unsigned(session)?, sequence: unsigned(sequence)? })
-    } else if row.prompt is .Some(text) { .Send(text.clone()) } else { .Create }
+    let intent: viz.contract.Intent = match ReceiptIntent.from_str(row.intent)? {
+        .Create => .Create
+        .Send => {
+            let .Some(text) = row.prompt else { fail .Decode }
+            .Send(text.clone())
+        }
+        .Stop => {
+            let .Some(session) = row.stop_session else { fail .Decode }
+            let .Some(sequence) = row.stop_sequence else { fail .Decode }
+            .Stop(viz.contract.Operation { session: unsigned(session)?, sequence: unsigned(sequence)? })
+        }
+        .NewProject => {
+            let .Some(name) = row.name else { fail .Decode }
+            let .Some(path) = row.cwd else { fail .Decode }
+            .Edit(.NewProject(name.clone(), path.clone()))
+        }
+        .Start => {
+            let .Some(title) = row.name else { fail .Decode }
+            let parent: u64 = match row.parent_id {
+                .Some(text) => unsigned(text)?
+                .None => 0
+            }
+            .Edit(.Start(title.clone(), parent))
+        }
+        .Rename => {
+            let .Some(name) = row.name else { fail .Decode }
+            .Edit(.Rename(name.clone()))
+        }
+        .Move => {
+            let path = match row.cwd {
+                .Some(p) => p.clone()
+                .None => ""
+            }
+            .Edit(.Move(path))
+        }
+        .Archive => .Edit(.Archive)
+        .Restore => .Edit(.Restore)
+        .Delete => {
+            let .Some(rev) = row.delete_revision else { fail .Decode }
+            .Edit(.Delete(rev))
+        }
+    }
     let machine = viz.contract.Machine { value: unsigned(row.machine)? }
     let cmd = viz.contract.Command { id, machine, target, intent }
     let plan = state.decide(cmd, unsigned(row.accepted_at)?, row.directory_ok == 1)
@@ -234,40 +377,4 @@ fn Delivery.restore(row: Delivery, mut state: viz.server.State) fails { sql.Erro
         .Interrupted => .Interrupted(row.body.clone())
     }
     if (try state.advance(owner, change)).is_err() { fail .Decode }
-}
-
-// Storage representation independent of the socket codec.
-@derive(std.Json)
-priv enum SavedEdit {
-    NewProject(str, str)
-    Start(str, u64)
-    Rename(str)
-    Move(str)
-    Archive
-    Restore
-    Delete(u64)
-}
-
-priv fn save_edit(edit: viz.contract.Edit) -> SavedEdit {
-    match edit {
-        .NewProject(name, path) => .NewProject(name.clone(), path.clone())
-        .Start(title, parent) => .Start(title.clone(), parent)
-        .Rename(name) => .Rename(name.clone())
-        .Move(path) => .Move(path.clone())
-        .Archive => .Archive
-        .Restore => .Restore
-        .Delete(revision) => .Delete(revision)
-    }
-}
-
-fn SavedEdit.restore(edit: SavedEdit) -> viz.contract.Edit {
-    match edit {
-        .NewProject(name, path) => .NewProject(name.clone(), path.clone())
-        .Start(title, parent) => .Start(title.clone(), parent)
-        .Rename(name) => .Rename(name.clone())
-        .Move(path) => .Move(path.clone())
-        .Archive => .Archive
-        .Restore => .Restore
-        .Delete(revision) => .Delete(revision)
-    }
 }

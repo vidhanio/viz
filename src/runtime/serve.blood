@@ -107,7 +107,7 @@ priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, now: u64) needs 
             let .Some(job) = active else { fail .Unavailable }
             if change is .Started {
                 let .Some(binding) = workers[index].binding else { fail .Unavailable }
-                r.record_progress(job, change, std.json.encode(binding))?
+                r.record_progress(job, change, .Some(binding.clone()))?
             } else { r.progress(job, change)? }
             if change is .Completed | .Cancelled { workers[index].active = .None }
         }

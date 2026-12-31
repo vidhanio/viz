@@ -1,8 +1,99 @@
 namespace viz.runtime
 
+@derive(sql.Row)
+priv struct EntryBody {
+    priv cursor: u64
+    priv body: str
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// Build a safe FTS5 query from ASCII alphanumeric tokens in `term`.
+// Each token is double-quoted with a trailing `*` prefix operator so reserved
+// keywords (OR/AND/NOT/NEAR), punctuation, and accented Unicode prefixes work
+// without syntax errors. The caller always pairs this with instr() for exact
+// case-insensitive substring matching.
+priv fn fts_query(term: str) -> Option<str> {
+    let out = ""
+    let i: u64 = 0
+    let len = term.len()
+    while i < len {
+        while i < len && !is_ascii_alnum(term.byte(i)) { i += 1 }
+        let start = i
+        while i < len && is_ascii_alnum(term.byte(i)) { i += 1 }
+        if i > start {
+            if !out.is_empty() { out.push(" ") }
+            out.push("\"")
+            out.push(term[start..i].clone())
+            out.push("\"*")
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn sync_catalog(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<viz.contract.Target>) needs { sql.Db } fails { sql.Error } {
+    let resolved = allocated ?? cmd.target
+    let project = "${resolved.project.value}"
+    let thread = "${resolved.thread.value}"
+    match cmd.intent {
+        .Create => {
+            let title = "Thread $thread"
+            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, archived, deleted) VALUES($thread, $project, $title, NULL, NULL, 0, 0)")?
+        }
+        .Edit(.NewProject(name, cwd)) => {
+            let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd, deleted) VALUES($project, $name, $cwd, 0)")?
+        }
+        .Edit(.Start(title, parent)) => {
+            let resolved_title = if title.is_empty() { "Thread $thread" } else { title.clone() }
+            let parent_id: Option<str> = if parent == 0 { .None } else { .Some("$parent") }
+            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, archived, deleted) VALUES($thread, $project, $resolved_title, $parent_id, NULL, 0, 0)")?
+        }
+        .Edit(.Rename(name)) => {
+            let n = if resolved.thread.value == 0 {
+                tx.exec(sql"UPDATE projects SET name=$name WHERE id=$project AND deleted=0")?
+            } else {
+                tx.exec(sql"UPDATE threads SET title=$name WHERE id=$thread AND project_id=$project AND deleted=0")?
+            }
+            if n != 1 { fail .Decode }
+        }
+        .Edit(.Move(cwd)) => {
+            let n = if resolved.thread.value == 0 {
+                tx.exec(sql"UPDATE projects SET cwd=$cwd WHERE id=$project AND deleted=0")?
+            } else {
+                let new_cwd: Option<str> = if cwd.is_empty() { .None } else { .Some(cwd.clone()) }
+                tx.exec(sql"UPDATE threads SET cwd=$new_cwd WHERE id=$thread AND project_id=$project AND deleted=0")?
+            }
+            if n != 1 { fail .Decode }
+        }
+        .Edit(.Archive) => {
+            let n = tx.exec(sql"UPDATE threads SET archived=1 WHERE id=$thread AND project_id=$project AND deleted=0")?
+            if n != 1 { fail .Decode }
+        }
+        .Edit(.Restore) => {
+            let n = tx.exec(sql"UPDATE threads SET archived=0 WHERE id=$thread AND project_id=$project AND deleted=0")?
+            if n != 1 { fail .Decode }
+        }
+        .Edit(.Delete(_)) => {
+            if resolved.thread.value == 0 {
+                let n = tx.exec(sql"UPDATE projects SET deleted=1 WHERE id=$project AND deleted=0")?
+                if n != 1 { fail .Decode }
+                let _ = tx.exec(sql"UPDATE threads SET deleted=1 WHERE project_id=$project AND deleted=0")?
+            } else {
+                let n = tx.exec(sql"UPDATE threads SET deleted=1 WHERE id=$thread AND project_id=$project AND deleted=0")?
+                if n != 1 { fail .Decode }
+            }
+        }
+        _ => {}
+    }
+}
+
 // The append-only receipt journal remains authoritative on retry. Its query
-// index has three stable slots per turn, including during partial delivery.
-fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, revision: u64) needs { sql.Db } fails { sql.Error } {
+// index has three stable slots per turn, including during partial delivery,
+// and keeps `entries_fts` synced atomically inside the same transaction.
+fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, allocated: Option<viz.contract.Target>, revision: u64) needs { sql.Db } fails { sql.Error } {
+    sync_catalog(mut tx, cmd, allocated)?
     let session = "${cmd.id.session}"
     let sequence = "${cmd.id.sequence}"
     let project = "${cmd.target.project.value}"
@@ -10,16 +101,23 @@ fn index_command(mut tx: sql.Tx, cmd: viz.contract.Command, revision: u64) needs
     match cmd.intent {
         .Send(text) => {
             let pos = revision * 3
+            let p1 = pos + 1
+            let p2 = pos + 2
             let prompt_k = EntryKind.as_str(.Prompt)
             let assistant_k = EntryKind.as_str(.Assistant)
             let accepted_k = EntryKind.as_str(.Accepted)
             let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$project,$thread,$revision,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence FROM entries WHERE thread=$thread")?
             let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,project,thread,turn,entry+1,$assistant_k,'',session,sequence FROM entries WHERE cursor=$pos")?
             let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,project,thread,turn,entry+2,$accepted_k,'',session,sequence FROM entries WHERE cursor=$pos")?
+            let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
+            let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($p1, '')")?
+            let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($p2, '')")?
         }
         .Stop(id) => set_entry_kind(mut tx, id, .Stopping, "")?
         .Edit(.Delete(_)) => {
+            let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
             let _ = tx.exec(sql"DELETE FROM entries WHERE project=$project AND ($thread='0' OR thread=$thread)")?
+            let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$project AND ($thread='0' OR thread_id=$thread)")?
         }
         _ => {}
     }
@@ -31,8 +129,13 @@ priv fn set_entry_kind(mut tx: sql.Tx, id: viz.contract.Operation, kind: EntryKi
     let stage = EntryKind.as_str(kind)
     let prompt_k = EntryKind.as_str(.Prompt)
     let assistant_k = EntryKind.as_str(.Assistant)
-    let n = tx.exec(sql"UPDATE entries SET kind=$stage,body=$body WHERE session=$session AND sequence=$sequence AND kind NOT IN ($prompt_k,$assistant_k)")?
+    let .Some(old) = tx.query_opt<EntryBody>(sql"SELECT cursor, body FROM entries WHERE session=$session AND sequence=$sequence AND kind NOT IN ($prompt_k,$assistant_k)")? else { fail .Decode }
+    let cursor = old.cursor
+    let old_body = old.body
+    let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) VALUES('delete', $cursor, $old_body)")?
+    let n = tx.exec(sql"UPDATE entries SET kind=$stage, body=$body WHERE cursor=$cursor")?
     if n != 1 { fail .Decode }
+    let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $body)")?
 }
 
 fn index_progress(mut tx: sql.Tx, id: viz.contract.Operation, stage: DeliveryStage, body: str) needs { sql.Db } fails { sql.Error } {
@@ -42,8 +145,14 @@ fn index_progress(mut tx: sql.Tx, id: viz.contract.Operation, stage: DeliverySta
             let session = "${id.session}"
             let sequence = "${id.sequence}"
             let assistant_k = EntryKind.as_str(.Assistant)
-            let n = tx.exec(sql"UPDATE entries SET body=body||$body WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")?
+            let .Some(old) = tx.query_opt<EntryBody>(sql"SELECT cursor, body FROM entries WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")? else { fail .Decode }
+            let cursor = old.cursor
+            let old_body = old.body
+            let new_body = "${old.body}$body"
+            let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) VALUES('delete', $cursor, $old_body)")?
+            let n = tx.exec(sql"UPDATE entries SET body=$new_body WHERE cursor=$cursor")?
             if n != 1 { fail .Decode }
+            let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $new_body)")?
         }
         _ => {
             let .Some(kind) = DeliveryStage.entry_kind(stage) else { return }
@@ -86,19 +195,27 @@ fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract
     let term = q.term
     let page = viz.contract.Page { revision: s.revision }
     let hits = if !term.is_empty() {
-        if thread != "0" {
-            sql"SELECT * FROM entries WHERE thread=$thread AND cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+        if fts_query(term) is .Some(fts) {
+            if thread != "0" {
+                sql"SELECT e.project, e.thread, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN entries_fts f ON e.cursor = f.rowid WHERE f.entries_fts MATCH $fts AND e.thread=$thread AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+            } else if project != "0" {
+                sql"SELECT e.project, e.thread, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN entries_fts f ON e.cursor = f.rowid WHERE f.entries_fts MATCH $fts AND e.project=$project AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+            } else {
+                sql"SELECT e.project, e.thread, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN entries_fts f ON e.cursor = f.rowid WHERE f.entries_fts MATCH $fts AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+            }
+        } else if thread != "0" {
+            sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE thread=$thread AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
         } else if project != "0" {
-            sql"SELECT * FROM entries WHERE project=$project AND cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+            sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE project=$project AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
         } else {
-            sql"SELECT * FROM entries WHERE cursor<$end AND instr(lower(body),lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+            sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
         }
     } else {
         match q.direction {
-            .Before => sql"SELECT * FROM entries WHERE thread=$thread AND entry<$end ORDER BY entry DESC LIMIT $n".query_as<Hit>()?
-            .After => sql"SELECT * FROM entries WHERE thread=$thread AND entry>$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
-            .At => sql"SELECT * FROM entries WHERE thread=$thread AND entry>=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
-            .Turn => sql"SELECT * FROM entries WHERE thread=$thread AND turn=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+            .Before => sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE thread=$thread AND entry<$end ORDER BY entry DESC LIMIT $n".query_as<Hit>()?
+            .After => sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE thread=$thread AND entry>$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+            .At => sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE thread=$thread AND entry>=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+            .Turn => sql"SELECT project, thread, turn, entry, cursor, kind, body FROM entries WHERE thread=$thread AND turn=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
         }
     }
     for i in 0..hits.len() {
