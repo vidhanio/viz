@@ -1,0 +1,845 @@
+namespace viz.server
+
+priv fn sub_target(project: u64, thread: u64) -> viz.contract.Target {
+    viz.contract.Target {
+        project: viz.contract.Project { value: project }
+        thread: viz.contract.Thread { value: thread }
+    }
+}
+
+priv fn sub_rev(v: u64) -> viz.contract.Revision {
+    viz.contract.Revision { value: v }
+}
+
+priv fn sub_ts(v: u64) -> viz.contract.Timestamp {
+    viz.contract.Timestamp { value: v }
+}
+
+priv fn sub_pos(v: u64) -> viz.contract.EntryPos {
+    viz.contract.EntryPos { value: v }
+}
+
+priv fn sub_policy(
+    target: viz.contract.Target,
+    kind: ThreadKind,
+    parent: Option<viz.contract.Thread> = .None,
+    cwd: str = "",
+    instructions: str = "",
+) -> ThreadPolicy {
+    ThreadPolicy { target, kind, parent, cwd: cwd.clone(), instructions: instructions.clone() }
+}
+
+test "keep-project-identities" {
+    let book = SubscriptionBook.new()
+    let p1 = viz.contract.Project { value: 1 }
+    let p2 = viz.contract.Project { value: 2 }
+
+    let lead_p1 = sub_target(1, 1)
+    let bot_docs = sub_target(1, 2)
+    let bot_ci = sub_target(1, 3)
+    let extra_lead_p1 = sub_target(1, 4)
+    let lead_p2 = sub_target(2, 10)
+
+    // Register one permanent lead per project and distinct bots with their own folders/instructions.
+    book.register_thread(sub_policy(lead_p1, .Lead, .None, "/work/alpha", "Own alpha roadmap"))?
+    book.register_thread(sub_policy(lead_p2, .Lead, .None, "/work/beta", "Own beta deployments"))?
+    book.register_thread(sub_policy(bot_docs, .Bot, .None, "/work/alpha/docs", "Maintain API docs"))?
+    book.register_thread(sub_policy(bot_ci, .Bot, .None, "/work/alpha/ci", "Triage build failures"))?
+
+    assert(book.project_lead(p1) == .Some(lead_p1))
+    assert(book.project_lead(p2) == .Some(lead_p2))
+
+    // Verify distinct working folders and instructions per lead and bot.
+    let .Some(v_l1) = book.thread_view(lead_p1) else { assert false; return }
+    assert(v_l1.kind == .Lead && v_l1.cwd == "/work/alpha" && v_l1.instructions == "Own alpha roadmap")
+    let .Some(v_l2) = book.thread_view(lead_p2) else { assert false; return }
+    assert(v_l2.kind == .Lead && v_l2.cwd == "/work/beta" && v_l2.instructions == "Own beta deployments")
+    let .Some(v_b1) = book.thread_view(bot_docs) else { assert false; return }
+    assert(v_b1.kind == .Bot && v_b1.cwd == "/work/alpha/docs" && v_b1.instructions == "Maintain API docs")
+    let .Some(v_b2) = book.thread_view(bot_ci) else { assert false; return }
+    assert(v_b2.kind == .Bot && v_b2.cwd == "/work/alpha/ci" && v_b2.instructions == "Triage build failures")
+
+    // Refuse a second lead in the same project (both fresh registration and promotion).
+    assert((try book.register_thread(sub_policy(extra_lead_p1, .Lead, .None, "/work/alpha/dup", "Rogue"))) == .Err(.DuplicateLead))
+    assert((try book.set_kind(bot_docs, .Lead)) == .Err(.DuplicateLead))
+    assert(book.project_lead(p1) == .Some(lead_p1))
+
+    // Refuse removing or demoting a project's permanent lead.
+    assert((try book.remove_thread(lead_p1)) == .Err(.LeadProtected))
+    assert((try book.set_kind(lead_p1, .Bot)) == .Err(.LeadProtected))
+    assert((try book.set_kind(lead_p1, .Thread)) == .Err(.LeadProtected))
+    assert((try book.register_thread(sub_policy(lead_p1, .Thread, .None, "/work/alpha", "Demoted"))) == .Err(.LeadProtected))
+
+    // Updating a lead's identity fields succeeds without altering its Lead protection.
+    book.update_identity(lead_p1, "/work/alpha-v2", "Own alpha v2")?
+    let .Some(v_l1_updated) = book.thread_view(lead_p1) else { assert false; return }
+    assert(v_l1_updated.kind == .Lead && v_l1_updated.cwd == "/work/alpha-v2" && v_l1_updated.instructions == "Own alpha v2")
+
+    // Non-lead bots can be removed cleanly without affecting leads.
+    book.remove_thread(bot_ci)?
+    assert(book.thread_view(bot_ci).is_none())
+    assert(book.project_lead(p1) == .Some(lead_p1))
+
+    // Restart recovery preserves leads, bots, cwds, instructions, and protection invariants.
+    let restarted = hydrate_subscriptions(book.export())?
+    assert(restarted.project_lead(p1) == .Some(lead_p1))
+    assert(restarted.project_lead(p2) == .Some(lead_p2))
+    let .Some(rv_docs) = restarted.thread_view(bot_docs) else { assert false; return }
+    assert(rv_docs.cwd == "/work/alpha/docs" && rv_docs.instructions == "Maintain API docs")
+    assert((try restarted.register_thread(sub_policy(extra_lead_p1, .Lead))) == .Err(.DuplicateLead))
+    assert((try restarted.remove_thread(lead_p1)) == .Err(.LeadProtected))
+}
+
+test "wake-the-right-parent" {
+    let book = SubscriptionBook.new()
+    let parent_a = sub_target(1, 1)
+    let parent_b = sub_target(1, 2)
+    let child_a1 = sub_target(1, 3)
+    let child_a2 = sub_target(1, 4)
+    let child_b1 = sub_target(1, 5)
+    let watcher_all = sub_target(1, 6)
+    let watcher_any = sub_target(1, 7)
+
+    book.register_thread(sub_policy(parent_a, .Lead, .None, "/work/p", "Lead A"))?
+    book.register_thread(sub_policy(parent_b, .Bot, .None, "/work/p/b", "Bot B"))?
+    book.register_thread(sub_policy(child_a1, .Thread, .Some(parent_a.thread)))?
+    book.register_thread(sub_policy(child_a2, .Thread, .Some(parent_a.thread)))?
+    book.register_thread(sub_policy(child_b1, .Thread, .Some(parent_b.thread)))?
+    book.register_thread(sub_policy(watcher_all, .Thread))?
+    book.register_thread(sub_policy(watcher_any, .Thread))?
+
+    // Register explicit watches alongside automatic parent subscriptions.
+    assert((try book.add_watch(watcher_all, .All, [])) == .Err(.EmptyTargets))
+    let w_all = book.add_watch(watcher_all, .All, [child_a1, child_b1])?
+    let w_any = book.add_watch(watcher_any, .Any, [child_a1, child_b1])?
+
+    // Child A1 asks a question and Child A2 completes -> coalesced into ONE pending wakeup for Parent A ONLY.
+    assert(book.record_child_event(child_a1, sub_rev(10), .Question, "Need approval", sub_ts(100))? == 2)
+    assert(book.record_child_event(child_a2, sub_rev(11), .Completed, "Tests green", sub_ts(105))? == 1)
+
+    // Repeat delivery of Child A1's Question at the same revision before drain MUST NOT duplicate.
+    assert(book.record_child_event(child_a1, sub_rev(10), .Question, "Need approval", sub_ts(106))? == 0)
+
+    // Parent B was NOT woken; watcher_any fired on first target and disarmed; watcher_all still waiting on child_b1.
+    assert(!book.has_pending(parent_b))
+    assert(!book.has_pending(watcher_all))
+    let .Some(wa_view) = book.watch_view(w_all) else { assert false; return }
+    assert(wa_view.active && wa_view.observed.len() == 1 && wa_view.observed.contains(child_a1))
+    let .Some(wany_view) = book.watch_view(w_any) else { assert false; return }
+    assert(!wany_view.active)
+
+    // Drain wakeups: Parent A gets 1 coalesced batch with 2 items; watcher_any gets 1 item.
+    let drained_1 = book.drain_wakeups()
+    assert(drained_1.len() == 2)
+    assert(drained_1[0].subscriber == parent_a)
+    assert(drained_1[0].items.len() == 2)
+    assert(drained_1[0].items[0].key == WakeupKey { subscriber: parent_a, source: child_a1, revision: sub_rev(10), trigger: .Question })
+    assert(drained_1[0].items[1].key == WakeupKey { subscriber: parent_a, source: child_a2, revision: sub_rev(11), trigger: .Completed })
+    assert(drained_1[1].subscriber == watcher_any)
+    assert(drained_1[1].items.len() == 1)
+    assert(drained_1[1].items[0].watch_id == .Some(w_any))
+
+    // Repeat delivery AFTER drain and AFTER simulated restart MUST NEVER double-wake.
+    let restarted = hydrate_subscriptions(book.export())?
+    assert(restarted.record_child_event(child_a1, sub_rev(10), .Question, "Duplicate", sub_ts(110))? == 0)
+    assert(restarted.record_child_event(child_a2, sub_rev(11), .Completed, "Duplicate", sub_ts(111))? == 0)
+    assert(restarted.drain_wakeups().is_empty())
+
+    // Child B1 completes -> wakes ONLY Parent B and completes watcher_all (watcher_any stays disarmed).
+    assert(restarted.record_child_event(child_b1, sub_rev(12), .Completed, "Deployed", sub_ts(120))? == 2)
+    assert(!restarted.has_pending(parent_a))
+    assert(!restarted.has_pending(watcher_any))
+    let drained_2 = restarted.drain_wakeups()
+    assert(drained_2.len() == 2)
+    assert(drained_2[0].subscriber == parent_b && drained_2[0].items[0].key.source == child_b1)
+    assert(drained_2[1].subscriber == watcher_all && drained_2[1].items[0].watch_id == .Some(w_all))
+    let .Some(wa_done) = restarted.watch_view(w_all) else { assert false; return }
+    assert(!wa_done.active && wa_done.observed.len() == 2)
+
+    // Exchange attributed inter-thread messages and validate errors & deduplication.
+    assert((try restarted.send_attributed_message(parent_a, parent_b, sub_rev(20), "   ", sub_ts(130))) == .Err(.EmptyMessage))
+    assert((try restarted.send_attributed_message(sub_target(1, 99), parent_b, sub_rev(20), "hi", sub_ts(130))) == .Err(.UnknownThread))
+    let sent = restarted.send_attributed_message(parent_a, parent_b, sub_rev(20), "Please verify metrics", sub_ts(135))?
+    assert(sent.from == parent_a && sent.to == parent_b && sent.body == "Please verify metrics" && sent.at == sub_ts(135) && sent.woke_receiver)
+    let drained_msg = restarted.drain_wakeups()
+    assert(drained_msg.len() == 1 && drained_msg[0].subscriber == parent_b)
+    assert(drained_msg[0].items[0].key == WakeupKey { subscriber: parent_b, source: parent_a, revision: sub_rev(20), trigger: .DirectMessage })
+
+    // Re-delivering the exact same attributed message revision never double-wakes.
+    let resent = restarted.send_attributed_message(parent_a, parent_b, sub_rev(20), "Please verify metrics", sub_ts(136))?
+    assert(!resent.woke_receiver)
+    assert(restarted.drain_wakeups().is_empty())
+    assert(restarted.messages_for(parent_b).len() == 1)
+
+    // Failed, Cancelled, and Interrupted child transitions also wake only the responsible parent.
+    assert(restarted.record_child_event(child_a1, sub_rev(21), .Failed, "Build failed", sub_ts(140))? == 1)
+    assert(restarted.record_child_event(child_a2, sub_rev(22), .Cancelled, "Stopped", sub_ts(141))? == 1)
+    assert(restarted.record_child_event(child_a1, sub_rev(23), .Interrupted, "Disconnected", sub_ts(142))? == 1)
+    assert(restarted.drain_wakeups_for(parent_b).is_none())
+    let .Some(pa_batch) = restarted.drain_wakeups_for(parent_a) else { assert false; return }
+    assert(pa_batch.items.len() == 3)
+
+    // Cancelling a watch disarms and removes it; cancelling an unknown ID fails UnknownSubscription.
+    let temp_watch = restarted.add_watch(watcher_all, .Any, [child_a1])?
+    restarted.cancel_watch(temp_watch)?
+    assert((try restarted.cancel_watch(temp_watch)) == .Err(.UnknownSubscription))
+}
+
+test "stay-paused-across-restart" {
+    let book = SubscriptionBook.new()
+    let lead = sub_target(1, 1)
+    let bot = sub_target(1, 2)
+    let bot_child = sub_target(1, 3)
+
+    book.register_thread(sub_policy(lead, .Lead, .None, "/work/p", "Lead"))?
+    book.register_thread(sub_policy(bot, .Bot, .None, "/work/p/bot", "Ops bot"))?
+    book.register_thread(sub_policy(bot_child, .Thread, .Some(bot.thread)))?
+
+    // Cannot resume a running bot; pausing twice fails InvalidPauseState.
+    assert((try book.resume(bot)) == .Err(.InvalidPauseState))
+    book.pause(bot)?
+    assert((try book.pause(bot)) == .Err(.InvalidPauseState))
+    assert(book.is_paused(bot))
+
+    // Simulate full daemon restart via export / hydrate_subscriptions.
+    let restarted = hydrate_subscriptions(book.export())?
+    assert(restarted.is_paused(bot))
+
+    // Timers, child completions, direct messages, and connector activity MUST NOT wake paused bot.
+    assert(!restarted.notify_timer(bot, sub_rev(1), "Hourly check", sub_ts(200))?)
+    assert(restarted.record_child_event(bot_child, sub_rev(2), .Completed, "Subtask done", sub_ts(201))? == 0)
+    let msg = restarted.send_attributed_message(lead, bot, sub_rev(3), "Status?", sub_ts(202))?
+    assert(!msg.woke_receiver)
+    assert(restarted.messages_for(bot).len() == 1)
+    assert(!restarted.notify_connector(bot, bot, sub_rev(4), "Discord mention", sub_ts(203))?)
+    assert(restarted.drain_wakeups().is_empty())
+
+    // Resume bot: previously suppressed events do not leak, while future work wakes normally.
+    restarted.resume(bot)?
+    assert(!restarted.is_paused(bot))
+    assert((try restarted.resume(bot)) == .Err(.InvalidPauseState))
+    assert(restarted.drain_wakeups().is_empty())
+
+    assert(restarted.notify_timer(bot, sub_rev(5), "Next hourly check", sub_ts(300))?)
+    assert(restarted.record_child_event(bot_child, sub_rev(6), .Completed, "Fresh subtask", sub_ts(301))? == 1)
+    let msg2 = restarted.send_attributed_message(lead, bot, sub_rev(7), "Go ahead", sub_ts(302))?
+    assert(msg2.woke_receiver)
+    assert(restarted.notify_connector(bot, bot, sub_rev(8), "Discord reply", sub_ts(303))?)
+
+    let woke = restarted.drain_wakeups()
+    assert(woke.len() == 1)
+    assert(woke[0].subscriber == bot)
+    assert(woke[0].items.len() == 4)
+}
+
+test "wipe-bot-context" {
+    let book = SubscriptionBook.new()
+    let lead = sub_target(1, 1)
+    let bot = sub_target(1, 2)
+
+    book.register_thread(sub_policy(lead, .Lead, .None, "/work/p", "Lead"))?
+    book.register_thread(sub_policy(bot, .Bot, .None, "/work/p/bot", "Research bot"))?
+
+    // Transcript entries accumulated before wipe.
+    let history: Vec<(viz.contract.EntryPos, str)> = [
+        (sub_pos(1), "alpha migration notes")
+        (sub_pos(2), "benchmark baseline 42ms")
+        (sub_pos(3), "old scratch summary")
+    ]
+
+    for (pos, _) in history {
+        assert(book.is_in_active_context(bot, pos)?)
+    }
+
+    // Wipe context at entry position 4 -> fresh active context starts at 4.
+    let gen1 = book.wipe_context(bot, sub_pos(4))?
+    assert(gen1 == WipeGeneration { value: 1 })
+    let .Some(p1) = book.thread_view(bot) else { assert false; return }
+    assert(p1.wipe_gen == WipeGeneration { value: 1 } && p1.context_since == sub_pos(4))
+
+    history.push((sub_pos(4), "fresh turn prompt"))
+    history.push((sub_pos(5), "fresh turn answer"))
+
+    // Active context includes only entries >= context_since (4 and 5).
+    let active_entries: Vec<str> = []
+    for (pos, text) in history {
+        if book.is_in_active_context(bot, pos)? { active_entries.push(text.clone()) }
+    }
+    assert(active_entries.len() == 2)
+    assert(active_entries[0] == "fresh turn prompt" && active_entries[1] == "fresh turn answer")
+
+    // Full history search still finds pre-wipe entries without bringing them into active context.
+    let search_hits: Vec<(viz.contract.EntryPos, str)> = []
+    for (pos, text) in history {
+        if text.contains("alpha") { search_hits.push((pos, text.clone())) }
+    }
+    assert(search_hits.len() == 1 && search_hits[0].0 == sub_pos(1))
+    assert(!book.is_in_active_context(bot, search_hits[0].0)?)
+
+    // Stale smaller EntryPos still advances wipe_gen monotonically without regressing context_since.
+    let gen2 = book.wipe_context(bot, sub_pos(2))?
+    assert(gen2 == WipeGeneration { value: 2 })
+    let .Some(p2) = book.thread_view(bot) else { assert false; return }
+    assert(p2.wipe_gen == WipeGeneration { value: 2 } && p2.context_since == sub_pos(4))
+
+    // Restart preserves wipe_gen and context_since boundary.
+    let restarted = hydrate_subscriptions(book.export())?
+    let .Some(pr) = restarted.thread_view(bot) else { assert false; return }
+    assert(pr.wipe_gen == WipeGeneration { value: 2 } && pr.context_since == sub_pos(4))
+    assert(!restarted.is_in_active_context(bot, sub_pos(3))?)
+    assert(restarted.is_in_active_context(bot, sub_pos(4))?)
+}
+
+// --- Formal state-machine model, conformance proof, and mutant checks ---
+
+priv const SUB_M_P0: viz.contract.Target = viz.contract.Target {
+    project: viz.contract.Project { value: 1 }
+    thread: viz.contract.Thread { value: 1 }
+}
+
+priv const SUB_M_P1: viz.contract.Target = viz.contract.Target {
+    project: viz.contract.Project { value: 1 }
+    thread: viz.contract.Thread { value: 2 }
+}
+
+priv const SUB_M_C0: viz.contract.Target = viz.contract.Target {
+    project: viz.contract.Project { value: 1 }
+    thread: viz.contract.Thread { value: 3 }
+}
+
+priv const SUB_M_C1: viz.contract.Target = viz.contract.Target {
+    project: viz.contract.Project { value: 1 }
+    thread: viz.contract.Thread { value: 4 }
+}
+
+priv const SUB_M_WALL: viz.contract.Target = viz.contract.Target {
+    project: viz.contract.Project { value: 1 }
+    thread: viz.contract.Thread { value: 5 }
+}
+
+priv const SUB_M_WANY: viz.contract.Target = viz.contract.Target {
+    project: viz.contract.Project { value: 1 }
+    thread: viz.contract.Thread { value: 6 }
+}
+
+priv const SUB_M_EXTRA_LEAD: viz.contract.Target = viz.contract.Target {
+    project: viz.contract.Project { value: 1 }
+    thread: viz.contract.Thread { value: 99 }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum SubDeliveryState { Idle, Pending, Delivered }
+
+@derive(Copy, Eq, Hash)
+priv enum SubModelAct {
+    TryDuplicateLead
+    TryRemoveLead
+    PauseP1
+    ResumeP1
+    Restart
+    ChildC0Complete
+    ChildC1Complete
+    TimerP1
+    Drain
+    WipeP1
+}
+
+@derive(Copy, Eq, Hash)
+priv enum SubLastEvent {
+    None
+    DupLeadRefused
+    LeadProtected
+    RestartedPaused
+    DedupIgnored
+    WatchAllFired
+    WatchAnyFired
+    Wiped
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SubRefState {
+    priv lead_count: u8 = 1
+    priv p1_paused: bool = false
+    priv p1_wipe_gen: u8 = 0
+    priv p1_context_since: u8 = 0
+    priv c0_to_p0: SubDeliveryState = .Idle
+    priv c1_to_p1: SubDeliveryState = .Idle
+    priv timer_to_p1: SubDeliveryState = .Idle
+    priv watch_all_obs: u8 = 0
+    priv watch_all_active: bool = true
+    priv watch_all_state: SubDeliveryState = .Idle
+    priv watch_any_active: bool = true
+    priv watch_any_state: SubDeliveryState = .Idle
+    priv wrong_parent_wakes: u8 = 0
+    priv p1_woke_while_paused: bool = false
+    priv max_key_wakes: u8 = 0
+    priv wipe_monotonic_ok: bool = true
+    priv last: SubLastEvent = .None
+}
+
+priv fn sub_ref_step(s: SubRefState, a: SubModelAct) -> SubRefState {
+    let next = s
+    next.last = .None
+    match a {
+        .TryDuplicateLead => { next.last = .DupLeadRefused }
+        .TryRemoveLead => { next.last = .LeadProtected }
+        .PauseP1 => { next.p1_paused = true }
+        .ResumeP1 => { next.p1_paused = false }
+        .Restart => {
+            if s.p1_paused { next.last = .RestartedPaused }
+        }
+        .ChildC0Complete => {
+            let dedup = false
+            if s.c0_to_p0 == .Idle {
+                next.c0_to_p0 = .Pending
+            } else {
+                dedup = true
+            }
+            let all_fired = false
+            if s.watch_all_active {
+                next.watch_all_obs = s.watch_all_obs | 1u8
+                if next.watch_all_obs == 3u8 {
+                    next.watch_all_active = false
+                    next.watch_all_state = .Pending
+                    all_fired = true
+                }
+            }
+            let any_fired = false
+            if s.watch_any_active {
+                next.watch_any_active = false
+                next.watch_any_state = .Pending
+                any_fired = true
+            }
+            if all_fired { next.last = .WatchAllFired }
+            else if any_fired { next.last = .WatchAnyFired }
+            else if dedup { next.last = .DedupIgnored }
+        }
+        .ChildC1Complete => {
+            let dedup = false
+            if !s.p1_paused {
+                if s.c1_to_p1 == .Idle {
+                    next.c1_to_p1 = .Pending
+                } else {
+                    dedup = true
+                }
+            }
+            let all_fired = false
+            if s.watch_all_active {
+                next.watch_all_obs = s.watch_all_obs | 2u8
+                if next.watch_all_obs == 3u8 {
+                    next.watch_all_active = false
+                    next.watch_all_state = .Pending
+                    all_fired = true
+                }
+            }
+            let any_fired = false
+            if s.watch_any_active {
+                next.watch_any_active = false
+                next.watch_any_state = .Pending
+                any_fired = true
+            }
+            if all_fired { next.last = .WatchAllFired }
+            else if any_fired { next.last = .WatchAnyFired }
+            else if dedup { next.last = .DedupIgnored }
+        }
+        .TimerP1 => {
+            if !s.p1_paused {
+                if s.timer_to_p1 == .Idle {
+                    next.timer_to_p1 = .Pending
+                } else {
+                    next.last = .DedupIgnored
+                }
+            }
+        }
+        .Drain => {
+            if s.c0_to_p0 == .Pending {
+                next.c0_to_p0 = .Delivered
+                next.max_key_wakes = 1
+            }
+            if !s.p1_paused {
+                if s.c1_to_p1 == .Pending {
+                    next.c1_to_p1 = .Delivered
+                    next.max_key_wakes = 1
+                }
+                if s.timer_to_p1 == .Pending {
+                    next.timer_to_p1 = .Delivered
+                    next.max_key_wakes = 1
+                }
+            }
+            if s.watch_all_state == .Pending {
+                next.watch_all_state = .Delivered
+                next.max_key_wakes = 1
+            }
+            if s.watch_any_state == .Pending {
+                next.watch_any_state = .Delivered
+                next.max_key_wakes = 1
+            }
+        }
+        .WipeP1 => {
+            let proposed: u8 = if s.p1_wipe_gen == 0 { 3u8 } else { 1u8 }
+            next.p1_wipe_gen = s.p1_wipe_gen + 1
+            if proposed > s.p1_context_since { next.p1_context_since = proposed }
+            next.last = .Wiped
+        }
+    }
+    next
+}
+
+@derive(Copy)
+priv struct SubModel {}
+
+impl verify.Named<SubModelAct> for SubModel {
+    fn action_name(_m: Self, a: SubModelAct) -> str {
+        match a {
+            .TryDuplicateLead => "try_dup_lead"
+            .TryRemoveLead => "try_remove_lead"
+            .PauseP1 => "pause_p1"
+            .ResumeP1 => "resume_p1"
+            .Restart => "restart"
+            .ChildC0Complete => "c0_complete"
+            .ChildC1Complete => "c1_complete"
+            .TimerP1 => "timer_p1"
+            .Drain => "drain"
+            .WipeP1 => "wipe_p1"
+        }
+    }
+}
+
+impl verify.Model<SubRefState, SubModelAct> for SubModel {
+    fn init(_m: Self, mut out: Vec<SubRefState>) {
+        out.push(SubRefState {})
+    }
+
+    fn actions(_m: Self, s: SubRefState, mut out: Vec<SubModelAct>) {
+        out.push(.TryDuplicateLead)
+        out.push(.TryRemoveLead)
+        if s.p1_paused { out.push(.ResumeP1) } else { out.push(.PauseP1) }
+        out.push(.Restart)
+        out.push(.ChildC0Complete)
+        out.push(.ChildC1Complete)
+        out.push(.TimerP1)
+        out.push(.Drain)
+        if s.p1_wipe_gen < 2 { out.push(.WipeP1) }
+    }
+
+    fn step(_m: Self, s: SubRefState, a: SubModelAct) -> Option<SubRefState> {
+        .Some(sub_ref_step(s, a))
+    }
+
+    fn check(_m: Self, s: SubRefState, mut broken: Vec<verify.FailureId>) {
+        if s.lead_count != 1 {
+            broken.push(verify.FailureId.invariant("subscriptions", .Custom("one-lead-per-project")))
+        }
+        if s.p1_woke_while_paused {
+            broken.push(verify.FailureId.invariant("subscriptions", .Custom("paused-received-wakeup")))
+        }
+        if s.max_key_wakes > 1 {
+            broken.push(verify.FailureId.invariant("subscriptions", .Custom("wakeup-key-double-woke")))
+        }
+        if s.wrong_parent_wakes > 0 {
+            broken.push(verify.FailureId.invariant("subscriptions", .Custom("wrong-parent-woken")))
+        }
+        if s.watch_all_state != .Idle && s.watch_all_obs != 3u8 {
+            broken.push(verify.FailureId.invariant("subscriptions", .Custom("watch-all-premature")))
+        }
+        if !s.watch_all_active && s.watch_all_obs != 3u8 {
+            broken.push(verify.FailureId.invariant("subscriptions", .Custom("watch-all-disarmed-early")))
+        }
+        if s.watch_any_state != .Idle && s.watch_any_active {
+            broken.push(verify.FailureId.invariant("subscriptions", .Custom("watch-any-stayed-active")))
+        }
+        if !s.wipe_monotonic_ok {
+            broken.push(verify.FailureId.invariant("subscriptions", .Custom("wipe-non-monotonic")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SubMutant {
+    None
+    WakePaused
+    DoubleWake
+}
+
+priv struct SubSut {
+    priv book: SubscriptionBook
+    priv w_all_id: SubscriptionId
+    priv w_any_id: SubscriptionId
+    priv key_wakes: Map<WakeupKey, u8>
+    priv wrong_parent_wakes: u8 = 0
+    priv p1_woke_while_paused: bool = false
+    priv max_key_wakes: u8 = 0
+    priv wipe_monotonic_ok: bool = true
+    priv last: SubLastEvent = .None
+    priv mutant: SubMutant = .None
+}
+
+priv fn sub_build_sut_book() -> (SubscriptionBook, SubscriptionId, SubscriptionId) {
+    let book = SubscriptionBook.new()
+    let _ = try book.register_thread(sub_policy(SUB_M_P0, .Lead, .None, "/p", "Lead"))
+    let _ = try book.register_thread(sub_policy(SUB_M_P1, .Bot, .None, "/p/bot", "Bot"))
+    let _ = try book.register_thread(sub_policy(SUB_M_C0, .Thread, .Some(SUB_M_P0.thread)))
+    let _ = try book.register_thread(sub_policy(SUB_M_C1, .Thread, .Some(SUB_M_P1.thread)))
+    let _ = try book.register_thread(sub_policy(SUB_M_WALL, .Thread))
+    let _ = try book.register_thread(sub_policy(SUB_M_WANY, .Thread))
+    let w_all = book.add_watch(SUB_M_WALL, .All, [SUB_M_C0, SUB_M_C1]) ?? SubscriptionId { value: 1 }
+    let w_any = book.add_watch(SUB_M_WANY, .Any, [SUB_M_C0, SUB_M_C1]) ?? SubscriptionId { value: 2 }
+    (book, w_all, w_any)
+}
+
+priv fn SubSut.new(mutant: SubMutant = .None) -> SubSut {
+    let (book, w_all_id, w_any_id) = sub_build_sut_book()
+    SubSut {
+        book
+        w_all_id
+        w_any_id
+        key_wakes: Map.new<WakeupKey, u8>()
+        mutant
+    }
+}
+
+priv fn sub_delivery_state(b: SubscriptionBook, key: WakeupKey) -> SubDeliveryState {
+    if b.has_delivered(key) { return .Delivered }
+    if b.pending_view(key.subscriber) is .Some(pw) {
+        for item in pw.items {
+            if item.key == key { return .Pending }
+        }
+    }
+    .Idle
+}
+
+priv fn sub_watch_delivery_state(b: SubscriptionBook, subscriber: viz.contract.Target, wid: SubscriptionId) -> SubDeliveryState {
+    if b.pending_view(subscriber) is .Some(pw) {
+        for item in pw.items {
+            if item.watch_id == .Some(wid) { return .Pending }
+        }
+    }
+    let k0 = WakeupKey { subscriber, source: SUB_M_C0, revision: sub_rev(1), trigger: .Completed }
+    let k1 = WakeupKey { subscriber, source: SUB_M_C1, revision: sub_rev(1), trigger: .Completed }
+    if b.has_delivered(k0) || b.has_delivered(k1) { return .Delivered }
+    .Idle
+}
+
+impl verify.Sut<SubRefState, SubModelAct> for SubSut {
+    fn reset(mut sut: Self) {
+        let (book, w_all_id, w_any_id) = sub_build_sut_book()
+        sut.book = book
+        sut.w_all_id = w_all_id
+        sut.w_any_id = w_any_id
+        sut.key_wakes = Map.new<WakeupKey, u8>()
+        sut.wrong_parent_wakes = 0
+        sut.p1_woke_while_paused = false
+        sut.max_key_wakes = 0
+        sut.wipe_monotonic_ok = true
+        sut.last = .None
+    }
+
+    fn apply(mut sut: Self, a: SubModelAct) fails { verify.Refused } {
+        sut.last = .None
+        match a {
+            .TryDuplicateLead => {
+                if (try sut.book.register_thread(sub_policy(SUB_M_EXTRA_LEAD, .Lead))) == .Err(.DuplicateLead) {
+                    sut.last = .DupLeadRefused
+                }
+            }
+            .TryRemoveLead => {
+                if (try sut.book.remove_thread(SUB_M_P0)) == .Err(.LeadProtected) {
+                    sut.last = .LeadProtected
+                }
+            }
+            .PauseP1 => {
+                let _ = try sut.book.pause(SUB_M_P1)
+            }
+            .ResumeP1 => {
+                let _ = try sut.book.resume(SUB_M_P1)
+            }
+            .Restart => {
+                let paused_before = sut.book.is_paused(SUB_M_P1)
+                let snap = sut.book.export()
+                match try hydrate_subscriptions(snap) {
+                    .Ok(rebuilt) => {
+                        sut.book = rebuilt
+                        if paused_before { sut.last = .RestartedPaused }
+                    }
+                    .Err(_) => { fail verify.Refused {} }
+                }
+            }
+            .ChildC0Complete => {
+                let k_p0 = WakeupKey { subscriber: SUB_M_P0, source: SUB_M_C0, revision: sub_rev(1), trigger: .Completed }
+                // Mutant: forgets delivered key so repeat delivery double-wakes.
+                if sut.mutant == .DoubleWake && sut.book.has_delivered(k_p0) {
+                    let _ = sut.book.delivered.remove(k_p0)
+                }
+                let already = sub_delivery_state(sut.book, k_p0) != .Idle
+                let all_before = match sut.book.watch_view(sut.w_all_id) { .Some(w) => w.active, .None => false }
+                let any_before = match sut.book.watch_view(sut.w_any_id) { .Some(w) => w.active, .None => false }
+                let _ = try sut.book.record_child_event(SUB_M_C0, sub_rev(1), .Completed, "c0 done", sub_ts(10))
+                let all_after = match sut.book.watch_view(sut.w_all_id) { .Some(w) => w.active, .None => false }
+                let any_after = match sut.book.watch_view(sut.w_any_id) { .Some(w) => w.active, .None => false }
+                if all_before && !all_after { sut.last = .WatchAllFired }
+                else if any_before && !any_after { sut.last = .WatchAnyFired }
+                else if already { sut.last = .DedupIgnored }
+            }
+            .ChildC1Complete => {
+                let k_p1 = WakeupKey { subscriber: SUB_M_P1, source: SUB_M_C1, revision: sub_rev(1), trigger: .Completed }
+                let paused_now = sut.book.is_paused(SUB_M_P1)
+                let already = !paused_now && sub_delivery_state(sut.book, k_p1) != .Idle
+                let all_before = match sut.book.watch_view(sut.w_all_id) { .Some(w) => w.active, .None => false }
+                let any_before = match sut.book.watch_view(sut.w_any_id) { .Some(w) => w.active, .None => false }
+                let _ = try sut.book.record_child_event(SUB_M_C1, sub_rev(1), .Completed, "c1 done", sub_ts(20))
+                let all_after = match sut.book.watch_view(sut.w_all_id) { .Some(w) => w.active, .None => false }
+                let any_after = match sut.book.watch_view(sut.w_any_id) { .Some(w) => w.active, .None => false }
+                if all_before && !all_after { sut.last = .WatchAllFired }
+                else if any_before && !any_after { sut.last = .WatchAnyFired }
+                else if already { sut.last = .DedupIgnored }
+            }
+            .TimerP1 => {
+                let k_t = WakeupKey { subscriber: SUB_M_P1, source: SUB_M_P1, revision: sub_rev(2), trigger: .Timer }
+                let paused_now = sut.book.is_paused(SUB_M_P1)
+                let already = !paused_now && sub_delivery_state(sut.book, k_t) != .Idle
+                let _ = try sut.book.notify_timer(SUB_M_P1, sub_rev(2), "tick", sub_ts(30))
+                if already { sut.last = .DedupIgnored }
+            }
+            .Drain => {
+                let p1_paused_now = sut.book.is_paused(SUB_M_P1)
+                // Mutant: ignores pause state when draining pending wakeup for P1.
+                if sut.mutant == .WakePaused && p1_paused_now && sut.book.has_pending(SUB_M_P1) {
+                    let _ = try sut.book.resume(SUB_M_P1)
+                    let leaked = sut.book.drain_wakeups()
+                    let _ = try sut.book.pause(SUB_M_P1)
+                    for pw in leaked {
+                        if pw.subscriber == SUB_M_P1 { sut.p1_woke_while_paused = true }
+                        for item in pw.items {
+                            let c: u8 = (sut.key_wakes.get_cloned(item.key) ?? 0u8) + 1u8
+                            sut.key_wakes.insert(item.key, c)
+                            if c > sut.max_key_wakes { sut.max_key_wakes = c }
+                        }
+                    }
+                    return
+                }
+                let drained = sut.book.drain_wakeups()
+                for pw in drained {
+                    if pw.subscriber == SUB_M_P1 && p1_paused_now {
+                        sut.p1_woke_while_paused = true
+                    }
+                    for item in pw.items {
+                        if item.key.subscriber == SUB_M_P0 && item.key.source == SUB_M_C1 {
+                            sut.wrong_parent_wakes += 1
+                        }
+                        if item.key.subscriber == SUB_M_P1 && item.key.source == SUB_M_C0 {
+                            sut.wrong_parent_wakes += 1
+                        }
+                        let c: u8 = (sut.key_wakes.get_cloned(item.key) ?? 0u8) + 1u8
+                        sut.key_wakes.insert(item.key, c)
+                        if c > sut.max_key_wakes { sut.max_key_wakes = c }
+                    }
+                }
+            }
+            .WipeP1 => {
+                let (gen_before, since_before) = match sut.book.thread_view(SUB_M_P1) {
+                    .Some(p) => (p.wipe_gen.value, p.context_since.value)
+                    .None => (0u64, 0u64)
+                }
+                let proposed: u64 = if gen_before == 0 { 3u64 } else { 1u64 }
+                let _ = try sut.book.wipe_context(SUB_M_P1, sub_pos(proposed))
+                if sut.book.thread_view(SUB_M_P1) is .Some(p_after) {
+                    if p_after.wipe_gen.value <= gen_before || p_after.context_since.value < since_before {
+                        sut.wipe_monotonic_ok = false
+                    }
+                }
+                sut.last = .Wiped
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> SubRefState {
+        let lead_count: u8 = 0
+        for t in [SUB_M_P0, SUB_M_P1, SUB_M_C0, SUB_M_C1, SUB_M_WALL, SUB_M_WANY, SUB_M_EXTRA_LEAD] {
+            if sut.book.thread_view(t) is .Some(p) {
+                if p.kind == .Lead { lead_count += 1 }
+            }
+        }
+        let (p1_paused, p1_wipe_gen, p1_context_since) = match sut.book.thread_view(SUB_M_P1) {
+            .Some(p) => (p.paused, p.wipe_gen.value.to_u8(), p.context_since.value.to_u8())
+            .None => (false, 0u8, 0u8)
+        }
+        let (watch_all_obs, watch_all_active) = match sut.book.watch_view(sut.w_all_id) {
+            .Some(w) => {
+                let mask: u8 = 0
+                if w.observed.contains(SUB_M_C0) { mask = mask | 1u8 }
+                if w.observed.contains(SUB_M_C1) { mask = mask | 2u8 }
+                (mask, w.active)
+            }
+            .None => (0u8, false)
+        }
+        let watch_any_active = match sut.book.watch_view(sut.w_any_id) {
+            .Some(w) => w.active
+            .None => false
+        }
+        let k_c0 = WakeupKey { subscriber: SUB_M_P0, source: SUB_M_C0, revision: sub_rev(1), trigger: .Completed }
+        let k_c1 = WakeupKey { subscriber: SUB_M_P1, source: SUB_M_C1, revision: sub_rev(1), trigger: .Completed }
+        let k_tm = WakeupKey { subscriber: SUB_M_P1, source: SUB_M_P1, revision: sub_rev(2), trigger: .Timer }
+
+        SubRefState {
+            lead_count
+            p1_paused
+            p1_wipe_gen
+            p1_context_since
+            c0_to_p0: sub_delivery_state(sut.book, k_c0)
+            c1_to_p1: sub_delivery_state(sut.book, k_c1)
+            timer_to_p1: sub_delivery_state(sut.book, k_tm)
+            watch_all_obs
+            watch_all_active
+            watch_all_state: sub_watch_delivery_state(sut.book, SUB_M_WALL, sut.w_all_id)
+            watch_any_active
+            watch_any_state: sub_watch_delivery_state(sut.book, SUB_M_WANY, sut.w_any_id)
+            wrong_parent_wakes: sut.wrong_parent_wakes
+            p1_woke_while_paused: sut.p1_woke_while_paused
+            max_key_wakes: sut.max_key_wakes
+            wipe_monotonic_ok: sut.wipe_monotonic_ok
+            last: sut.last
+        }
+    }
+}
+
+test "subscriptions and wakeups conform to formal state-machine model" {
+    let sp = verify.spec<SubModel, SubRefState, SubModelAct>(SubModel {})
+    let space = sp.explore(.{ name: "subscriptions_model", deadlock: false })
+    let sut = SubSut.new()
+    sp.conform(space, mut sut, .{ name: "subscriptions_model" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "dup_lead_refused")
+    rt.expect(.Sometimes, "lead_protected")
+    rt.expect(.Sometimes, "restarted_while_paused")
+    rt.expect(.Sometimes, "dedup_ignored")
+    rt.expect(.Sometimes, "watch_all_fired")
+    rt.expect(.Sometimes, "watch_any_fired")
+    rt.expect(.Sometimes, "bot_wiped_monotonically")
+    rt.expect(.Sometimes, "p1_woke_after_resume")
+    for i in 0..space.states_len() {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        let _ = rt.sometimes("dup_lead_refused", st.last == .DupLeadRefused)
+        let _ = rt.sometimes("lead_protected", st.last == .LeadProtected)
+        let _ = rt.sometimes("restarted_while_paused", st.last == .RestartedPaused && st.p1_paused)
+        let _ = rt.sometimes("dedup_ignored", st.last == .DedupIgnored)
+        let _ = rt.sometimes("watch_all_fired", st.last == .WatchAllFired && st.watch_all_obs == 3u8)
+        let _ = rt.sometimes("watch_any_fired", st.last == .WatchAnyFired && !st.watch_any_active)
+        let _ = rt.sometimes("bot_wiped_monotonically", st.p1_wipe_gen == 2 && st.p1_context_since == 3)
+        let _ = rt.sometimes("p1_woke_after_resume", !st.p1_paused && st.c1_to_p1 == .Delivered && st.timer_to_p1 == .Delivered)
+    }
+    rt.assert_all()
+}
+
+test "conformance check catches paused-wakeup and double-wakeup mutants" {
+    let sp = verify.spec<SubModel, SubRefState, SubModelAct>(SubModel {})
+    let space = sp.explore(.{ name: "subscriptions_mutants", deadlock: false })
+
+    let mutant_paused = SubSut.new(.WakePaused)
+    let proof_paused = sp.try_conform(space, mut mutant_paused, .{ name: "mutant_wake_paused" })
+    verify.breaks("wake_paused_mutant", proof_paused, kind: .Some(.ConformDrift)).assert_caught()
+
+    let mutant_double = SubSut.new(.DoubleWake)
+    let proof_double = sp.try_conform(space, mut mutant_double, .{ name: "mutant_double_wake" })
+    verify.breaks("double_wake_mutant", proof_double, kind: .Some(.ConformDrift)).assert_caught()
+}
