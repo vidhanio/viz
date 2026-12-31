@@ -1,0 +1,124 @@
+namespace viz.runtime
+
+priv fn owner(machine: viz.contract.Machine, turn: viz.contract.Turn) -> viz.server.Finished {
+    viz.server.Finished { machine, target: turn.target, id: turn.id }
+}
+
+priv fn Runtime.recover(mut r: Runtime) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let s = r.snapshot()
+    for turn in s.turns {
+        if r.attempted(turn.id) && (try r.work(turn.id)).is_ok() {
+            r.progress(owner(s.machine, turn), .Interrupted("server restarted, delivery outcome unknown"))?
+        }
+    }
+}
+
+priv fn Runtime.dispatch(mut r: Runtime, mut workers: Vec<Worker>, program: str, now: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } fails { Error } {
+    let snapshot = r.snapshot()
+    for target in snapshot.targets {
+        let .Some(id) = r.store.state.next_work(target) else { continue }
+        let work = r.attempt(id)?
+        let .Send(prompt) = work.intent else { fail .Unavailable }
+        let job = viz.server.Finished { machine: work.machine, target, id }
+        let index = workers.len_linear()
+        for i in 0..workers.len_linear() {
+            if workers[i].target == target { index = i }
+        }
+        if index == workers.len_linear() {
+            let .Ok(worker) = try Worker.launch(target, program) else {
+                r.progress(job, .Interrupted("agent launch failed"))?
+                continue
+            }
+            workers.push_linear(move worker)
+        }
+        if (try Worker.begin(mut workers[index], job, prompt, now)).is_err() {
+            r.progress(job, .Interrupted("cannot begin prompt"))?
+            let .Ok(failed) = try workers.swap_remove(index) else { fail .Unavailable }
+            Worker.close(move failed)
+        }
+    }
+}
+
+priv fn Runtime.drive(mut r: Runtime, mut workers: Vec<Worker>, cwd: str, now: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process } fails { Error } {
+    let snapshot = r.snapshot()
+    let count = workers.len_linear()
+    for n in 0..count {
+        // Visit each original slot in reverse, including when one is retired.
+        let index = count - 1 - n
+        let active = workers[index].active
+        let turn: Option<viz.contract.Turn> = .None
+        if active is .Some(job) {
+            for item in snapshot.turns {
+                if item.id == job.id { turn = .Some(item.clone()) }
+            }
+        }
+        let failure = ""
+        let event = try {
+            Worker.poll(mut workers[index], cwd, turn, now)?
+        } catch {
+            std.sys.IoError { .. } => {
+                failure = "agent pipe failed"
+                .None
+            }
+            e => {
+                failure = "ACP ${std.text.show(e)}"
+                .None
+            }
+        }
+        if !failure.is_empty() {
+            let .Ok(dead) = try workers.swap_remove(index) else { fail .Unavailable }
+            defer Worker.close(move dead)
+            if active is .Some(job) {
+                let message = Worker.diagnostic(mut dead, failure)
+                let end = message.floor_char_boundary(std.num.min(message.len(), viz.contract.MAX_DIAGNOSTIC))
+                r.progress(job, .Interrupted(message[0..end].clone()))?
+            }
+        } else if event is .Some(change) {
+            let .Some(job) = active else { fail .Unavailable }
+            r.progress(job, change)?
+            if change is .Completed | .Cancelled { workers[index].active = .None }
+        }
+    }
+}
+
+pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    let value: Option<str> = try std.sys.Fs.read_text(config)
+    let .Some(text) = value else { fail .Unavailable }
+    let .Ok(settings) = try toml.parse(text) else { fail .Unavailable }
+    let .Some(program) = settings.get_str("harness") else { fail .Unavailable }
+    if program.is_empty() { fail .Unavailable }
+    let cwd = std.sys.Fs.resolve(".")?
+    let watch = std.sys.Signals.open([.Term, .Int])?
+    defer std.sys.Signals.close(move watch)?
+    if !std.sys.Fs.exists(state)? {
+        std.sys.Fs.make_dir_all(std.path.parent(state) ?? ".")?
+        std.sys.Fs.create_dir_mode(state, 0o700)?
+    }
+    let r = Runtime.start("$state/viz.db", "$state/viz.sock", viz.contract.Machine { value: 1 })?
+    defer Runtime.close(move r)?
+    r.listener.polling()?
+    r.recover()?
+    let workers = Vec.new_linear<Worker>()
+    defer close_workers(move workers)
+    while std.sys.Signals.try_recv(watch)?.is_none() {
+        let admitted = try {
+            let _ = r.accept()?
+            true
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } | viz.transport.Error.Busy => false
+            _ => fail .Unavailable
+        }
+        for id in r.listener.connections() {
+            let _handled: Option<bool> = try r.step(id, std.sys.Clock.wall().ns.to_u64())
+            if r.stopped { fail .Storage }
+        }
+        let now = std.sys.Clock.now()
+        r.drive(mut workers, cwd, now)?
+        r.dispatch(mut workers, program, now)?
+        if !admitted { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+priv fn close_workers(move workers: Vec<Worker>) needs { std.sys.Process } {
+    std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
+}

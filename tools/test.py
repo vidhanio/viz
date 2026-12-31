@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-ALL = ["app", "src", "tools/lab"]
+ALL = ["app", "pkg", "src", "tools/lab"]
 PURE = {"src/client", "src/server", "src/contract"}
 
 

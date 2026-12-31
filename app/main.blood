@@ -1,7 +1,36 @@
 namespace viz
 
+@derive(Copy)
+priv enum Location { State, Config }
+
+priv fn path(location: Location) -> str needs { std.sys.Env } {
+    let (key, xdg, fallback, suffix) = match location {
+        .State => ("VIZ_STATE", "XDG_STATE_HOME", ".local/state", "viz")
+        .Config => ("VIZ_CONFIG", "XDG_CONFIG_HOME", ".config", "viz/config.toml")
+    }
+    if std.sys.Env.var(key) is .Some(value) {
+        if !value.is_empty() { return value.clone() }
+    }
+    if std.sys.Env.var(xdg) is .Some(base) {
+        if !base.is_empty() { return "$base/$suffix" }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    "$home/$fallback/$suffix"
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
-        viz.cli.run(std.os.args())?
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let state = path(.State)
+        if args == ["server", "run"] {
+            let config = path(.Config)
+            let ran: Option<()> = try viz.runtime.serve(state, config)
+            if ran.is_none() {
+                std.sys.Stdio.eprintln("server failed, check harness in $config and store or socket in $state")
+                return 1
+            }
+            return 0
+        }
+        viz.cli.run(args, "$state/viz.sock")?
     }
 }

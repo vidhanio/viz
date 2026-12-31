@@ -10,8 +10,8 @@ priv fn put_id(mut b: std.bytes.Bytes, id: viz.contract.Operation) {
     b.push_u64_be(id.sequence)
 }
 
-priv fn put_prompt(mut b: std.bytes.Bytes, text: str) fails { Error } {
-    if text.len() > MAX_PROMPT { fail .Limit }
+priv fn put_text(mut b: std.bytes.Bytes, text: str, limit: u64 = MAX_PROMPT) fails { Error } {
+    if text.len() > limit { fail .Limit }
     b.push_u64_be(text.len())
     b.push_str(text)
 }
@@ -22,17 +22,33 @@ priv fn put_command(mut b: std.bytes.Bytes, cmd: viz.contract.Command) fails { E
     put_target(mut b, cmd.target)
     match cmd.intent {
         .Create => b.push_byte(0)
+        .Stop(id) => {
+            b.push_byte(2)
+            put_id(mut b, id)
+        }
         .Send(text) => {
             b.push_byte(1)
-            put_prompt(mut b, text)?
+            put_text(mut b, text)?
         }
     }
 }
 
 priv fn put_turn(mut b: std.bytes.Bytes, t: viz.contract.Turn) fails { Error } {
+    put_target(mut b, t.target)
+    b.push_u64_be(t.revision)
+    b.push_byte(match t.status {
+        .Accepted => 0
+        .Running => 1
+        .Stopping => 2
+        .Completed => 3
+        .Cancelled => 4
+        .Interrupted => 5
+    })
+    put_text(mut b, t.output, viz.contract.MAX_OUTPUT)?
+    put_text(mut b, t.diagnostic, viz.contract.MAX_DIAGNOSTIC)?
     put_id(mut b, t.id)
     b.push_u64_be(t.accepted_at)
-    put_prompt(mut b, t.prompt)?
+    put_text(mut b, t.prompt)?
 }
 
 priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
@@ -74,6 +90,7 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
                         .AlreadyCreated => 2
                         .UnknownThread => 3
                         .OperationConflict => 4
+                        .NotRunning => 5
                     })
                 }
             }
@@ -82,7 +99,10 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
                 b.push_byte(11)
                 b.push_u64_be(s.machine.value)
                 b.push_u64_be(s.revision)
-                if s.target is .Some(target) { put_target(mut b, target) }
+                if s.targets.len() > MAX_THREADS { fail .Limit }
+                b.push_u64_be(s.targets.len())
+                for dest in s.targets { put_target(mut b, dest) }
+                b.push_u64_be(s.turns.len())
                 for turn in s.turns { put_turn(mut b, turn)? }
             }
             .Event(e) => {
@@ -90,7 +110,10 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
                 b.push_u64_be(e.machine.value)
                 b.push_u64_be(e.revision)
                 put_target(mut b, e.target)
-                if e.turn is .Some(turn) { put_turn(mut b, turn)? }
+                if e.turn is .Some(turn) {
+                    b.push_byte(1)
+                    put_turn(mut b, turn)?
+                } else { b.push_byte(0) }
             }
         }
     }
@@ -121,9 +144,9 @@ priv fn operation(mut r: std.bytes.Reader) -> viz.contract.Operation fails { Err
     viz.contract.Operation { session, sequence: number(mut r)? }
 }
 
-priv fn prompt(mut r: std.bytes.Reader) -> str fails { Error } {
+priv fn read_text(mut r: std.bytes.Reader, limit: u64 = MAX_PROMPT) -> str fails { Error } {
     let n = number(mut r)?
-    if n > MAX_PROMPT { fail .Limit }
+    if n > limit { fail .Limit }
     let .Some(bytes) = r.take(n) else { fail .Malformed }
     let .Ok(s) = try std.text.from_utf8_slice(bytes) else { fail .Malformed }
     s
@@ -135,16 +158,30 @@ priv fn command(mut r: std.bytes.Reader) -> viz.contract.Command fails { Error }
     let dest = target(mut r)?
     let intent: viz.contract.Intent = match tag(mut r)? {
         0 => .Create
-        1 => .Send(prompt(mut r)?)
+        2 => .Stop(operation(mut r)?)
+        1 => .Send(read_text(mut r)?)
         _ => fail .Malformed
     }
     viz.contract.Command { id, machine, target: dest, intent }
 }
 
-priv fn turn(mut r: std.bytes.Reader, revision: u64) -> viz.contract.Turn fails { Error } {
+priv fn turn(mut r: std.bytes.Reader) -> viz.contract.Turn fails { Error } {
+    let dest = target(mut r)?
+    let revision = number(mut r)?
+    let status: viz.contract.Status = match tag(mut r)? {
+        0 => .Accepted
+        1 => .Running
+        2 => .Stopping
+        3 => .Completed
+        4 => .Cancelled
+        5 => .Interrupted
+        _ => fail .Malformed
+    }
+    let output = read_text(mut r, viz.contract.MAX_OUTPUT)?
+    let diagnostic = read_text(mut r, viz.contract.MAX_DIAGNOSTIC)?
     let id = operation(mut r)?
     let accepted_at = number(mut r)?
-    viz.contract.Turn { id, accepted_at, revision, prompt: prompt(mut r)? }
+    viz.contract.Turn { target: dest, status, output, diagnostic, id, accepted_at, revision, prompt: read_text(mut r)? }
 }
 
 priv fn decode(bytes: [u8]) -> Message fails { Error } {
@@ -170,6 +207,7 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
                 2 => .Refused(.AlreadyCreated)
                 3 => .Refused(.UnknownThread)
                 4 => .Refused(.OperationConflict)
+                5 => .Refused(.NotRunning)
                 _ => fail .Malformed
             }
             .Answer(.Reply(viz.contract.Reply { command: cmd, result }))
@@ -177,20 +215,25 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
         11 => {
             let machine = viz.contract.Machine { value: number(mut r)? }
             let revision = number(mut r)?
-            if revision > MAX_TURNS + 1 { fail .Limit }
             let s = viz.contract.Snapshot { machine, revision }
-            if revision > 0 {
-                s.target = .Some(target(mut r)?)
-                for i in 1..revision { s.turns.push(turn(mut r, i + 1)?) }
-            }
+            let threads = number(mut r)?
+            if threads > MAX_THREADS { fail .Limit }
+            for _ in 0..threads { s.targets.push(target(mut r)?) }
+            let count = number(mut r)?
+            if count > MAX_TURNS { fail .Limit }
+            for _ in 0..count { s.turns.push(turn(mut r)?) }
             .Answer(.Snapshot(s))
         }
         12 => {
             let machine = viz.contract.Machine { value: number(mut r)? }
             let revision = number(mut r)?
-            if revision == 0 || revision > MAX_TURNS + 1 { fail .Malformed }
+            if revision == 0 { fail .Malformed }
             let dest = target(mut r)?
-            let item: Option<viz.contract.Turn> = if revision == 1 { .None } else { .Some(turn(mut r, revision)?) }
+            let item: Option<viz.contract.Turn> = match tag(mut r)? {
+                0 => .None
+                1 => .Some(turn(mut r)?)
+                _ => fail .Malformed
+            }
             .Answer(.Event(viz.contract.Update { machine, revision, target: dest, turn: item }))
         }
         _ => fail .Malformed

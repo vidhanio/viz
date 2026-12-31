@@ -93,11 +93,7 @@ pub fn Client.needs_snapshot(c: Client) -> bool {
 
 pub fn Client.observe(mut c: Client, snapshot: viz.contract.Snapshot) {
     if !c.connected || snapshot.machine != c.view.machine || snapshot.revision < c.view.revision { return }
-    if snapshot.target is .Some(target) {
-        for turn in snapshot.turns {
-            c.confirm(target, turn)
-        }
-    }
+    for turn in snapshot.turns { c.confirm(turn.target, turn) }
     c.view = snapshot.clone()
     c.resync = false
 }
@@ -107,10 +103,17 @@ pub fn Client.update(mut c: Client, change: viz.contract.Update) {
     c.latest = std.num.max(c.latest, change.revision)
     if change.revision != c.view.revision + 1 { return }
     c.view.revision = change.revision
-    c.view.target = .Some(change.target)
     if change.turn is .Some(turn) {
         c.confirm(change.target, turn)
+        for item in mut c.view.turns {
+            if item.id == turn.id {
+                item = turn.clone()
+                return
+            }
+        }
         c.view.turns.push(turn.clone())
+    } else {
+        c.view.targets.push(change.target)
     }
 }
 
@@ -125,4 +128,22 @@ pub fn Client.attach(mut c: Client, machine: viz.contract.Machine, instance: u64
     c.instance = .Some(instance)
     c.reconnect()
     true
+}
+
+pub fn local(session: u64) -> Client {
+    Client.new(session, viz.contract.Machine { value: 1 })
+}
+
+pub fn thread(number: u64) -> viz.contract.Target {
+    viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: number } }
+}
+
+pub fn Client.stop(mut c: Client, target: viz.contract.Target) -> viz.contract.Command fails { NotFound } {
+    for turn in c.view.turns {
+        if turn.target == target && turn.status == .Running {
+            let id = turn.id
+            return c.issue(target, .Stop(id))
+        }
+    }
+    fail NotFound {}
 }

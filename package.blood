@@ -3,7 +3,7 @@ Package {
     version: "0.2.0"
     src: "app"
     entry: "viz.main"
-    caps: [.Env, .Stdio, .Clock, .Fs, .Random]
+    caps: [.Env, .Stdio, .Clock, .Fs, .Random, .Net, .Process]
     deps: [
         Dep { name: "viz.runtime", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "viz.cli" }

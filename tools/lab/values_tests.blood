@@ -40,3 +40,31 @@ test "retry-after-lost-reply with only client and server values" {
     assert(a.snapshot().turns.len() == 2)
     assert(a.snapshot() == b.snapshot())
 }
+
+test "stop names the observed generation and a retired stream cannot add output" {
+    let a = viz.client.local(9)
+    let target = viz.client.thread(1)
+    let machine = a.snapshot().machine
+    let s = viz.server.State.new(machine)
+    let create = s.decide(a.create(target), 1)
+    assert(s.commit(move create).is_some())
+    let send = a.send(target, "go")
+    let plan = s.decide(send, 2)
+    assert(s.commit(move plan).is_some())
+    assert(s.snapshot().turns[0].status == .Accepted)
+    let owner = viz.server.Finished { machine, target, id: send.id }
+    assert((try s.advance(owner, .Started)).is_err())
+    let _ = s.attempt(send.id)?
+    s.advance(owner, .Started)?
+    a.observe(s.snapshot())
+    let stop = a.stop(target)?
+    let proposal = s.decide(stop, 3)
+    let .Some(commit) = s.commit(move proposal) else { fail NotFound {} }
+    let .Some(event) = commit.update else { fail NotFound {} }
+    a.update(event)
+    assert(a.snapshot() == s.snapshot())
+    s.advance(owner, .Cancelled)?
+    assert((try s.advance(owner, .Chunk("late"))).is_err())
+    assert(s.decide(stop, 4).reply() == commit.reply)
+    assert(s.pending_count() == 0)
+}

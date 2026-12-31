@@ -1,0 +1,226 @@
+namespace acp
+
+pub const MAX_FRAME: u64 = 65536
+pub const MAX_INPUT: u64 = 8192
+
+@derive(Copy, Eq, Show)
+pub enum Error { Busy, Limit, Malformed, Mismatch, Refused, Transport, Cancelled, Unsupported }
+
+@derive(Copy, Eq)
+pub enum Version { V1, V2 }
+
+@derive(Eq)
+pub struct SessionId { pub value: str }
+
+@derive(Copy, Eq)
+pub struct RequestId { pub value: i64 }
+
+@derive(Copy, Eq)
+pub struct Capabilities { pub version: Version, pub resume: bool }
+
+@derive(Eq)
+pub enum Stop { Complete, Cancelled, Other(str) }
+
+@derive(Eq)
+pub enum Question { Permission, Form, Extension(str) }
+
+@derive(Eq)
+pub enum Event {
+    Ready(Capabilities)
+    Opened(SessionId)
+    Inserted(str)
+    Text(str)
+    Ended(Stop)
+    Asked(jsonrpc.Id, Question, str)
+    Unknown(str, str)
+}
+
+pub struct Call { pub id: RequestId, pub frame: str }
+
+priv enum Phase {
+    Fresh
+    Negotiating(Version)
+    Ready
+    Opening(Option<SessionId>)
+    Idle
+    Working
+    Inserted
+    Closed
+}
+
+pub struct Client {
+    priv phase: Phase = .Fresh
+    priv serial: i64 = 0
+    priv capabilities: Capabilities = Capabilities { version: .V1, resume: false }
+    priv session: str = ""
+    priv cancelling: bool = false
+}
+
+priv fn Client.request(mut c: Client, method: str, params: str, move phase: Phase) -> str fails { Error } {
+    if c.serial >= 9007199254740991 { fail .Limit }
+    let id = jsonrpc.Id.int(c.serial + 1)
+    let .Ok(req) = try jsonrpc.Request.with_params_raw(move id, method.clone(), params.clone()) else { fail .Malformed }
+    let .Ok(frame) = try jsonrpc.encode_request(req) else { fail .Malformed }
+    if frame.len() > MAX_FRAME { fail .Limit }
+    c.serial += 1
+    c.phase = move phase
+    frame
+}
+
+pub fn Client.initialize(mut c: Client, version: Version) -> str fails { Error } {
+    if !(c.phase is .Fresh) { fail .Busy }
+    let params = match version {
+        .V1 => "{\"protocolVersion\":1,\"clientCapabilities\":{}}"
+        .V2 => "{\"protocolVersion\":2,\"info\":{\"name\":\"acp\",\"version\":\"0.1\"},\"capabilities\":{}}"
+    }
+    c.request("initialize", params, .Negotiating(version))?
+}
+
+pub fn Client.open(mut c: Client, cwd: str, resume: Option<SessionId> = .None) -> str fails { Error } {
+    if !(c.phase is .Ready) { fail .Busy }
+    if cwd.len() > 4096 || !cwd.starts_with("/") { fail .Malformed }
+    let path = std.json.encode(cwd)
+    if resume is .Some(session) {
+        if !c.capabilities.resume { fail .Unsupported }
+        if session.value.is_empty() || session.value.len() > 512 { fail .Limit }
+        let id = std.json.encode(session.value)
+        let method = if c.capabilities.version == .V1 { "session/load" } else { "session/resume" }
+        return c.request(method, "{\"cwd\":$path,\"mcpServers\":[],\"sessionId\":$id}", .Opening(resume.clone()))?
+    }
+    c.request("session/new", "{\"cwd\":$path,\"mcpServers\":[]}", .Opening(.None))?
+}
+
+pub fn Client.prompt(mut c: Client, text: str) -> Call fails { Error } {
+    if !(c.phase is .Idle) { fail .Busy }
+    if text.is_empty() || text.len() > MAX_INPUT { fail .Limit }
+    let id = std.json.encode(c.session)
+    let body = std.json.encode(text)
+    let frame = c.request("session/prompt", "{\"sessionId\":$id,\"prompt\":[{\"type\":\"text\",\"text\":$body}]}", .Working)?
+    c.cancelling = false
+    Call { id: RequestId { value: c.serial }, frame }
+}
+
+pub fn Client.cancel(mut c: Client, request: RequestId) -> str fails { Error } {
+    if request.value != c.serial || !(c.phase is .Working | .Inserted) { fail .Mismatch }
+    if c.cancelling { fail .Busy }
+    let id = std.json.encode(c.session)
+    let .Ok(note) = try jsonrpc.Notification.with_params_raw("session/cancel", "{\"sessionId\":$id}") else { fail .Malformed }
+    let .Ok(frame) = try jsonrpc.encode_notification(note) else { fail .Malformed }
+    c.cancelling = true
+    frame
+}
+
+pub fn decline(id: jsonrpc.Id) -> str fails { Error } {
+    let .Ok(frame) = try jsonrpc.encode_response(jsonrpc.Response.err(id.clone(), jsonrpc.RpcError.method_not_found())) else { fail .Malformed }
+    if frame.len() > MAX_FRAME { fail .Limit }
+    frame
+}
+
+pub fn Client.disconnect(mut c: Client) -> Error {
+    c.phase = .Closed
+    .Transport
+}
+
+priv fn Client.end(mut c: Client, reason: str) -> Event {
+    c.phase = .Idle
+    .Ended(match reason {
+        "end_turn" => .Complete
+        "cancelled" => .Cancelled
+        other => .Other(other.clone())
+    })
+}
+
+priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Error, std.json.Bad } {
+    match c.phase {
+        .Negotiating(offered) => {
+            let caps: Capabilities = match value.field("protocolVersion")?.as_u64()? {
+                1 => {
+                    let resume = false
+                    if value.opt_field("agentCapabilities")? is .Some(agent) {
+                        resume = agent.bool_or("loadSession", false)?
+                    }
+                    Capabilities { version: .V1, resume }
+                }
+                2 => {
+                    if offered != .V2 || value.field("capabilities")?.opt_field("session")?.is_none() { fail .Unsupported }
+                    Capabilities { version: .V2, resume: true }
+                }
+                _ => fail .Unsupported
+            }
+            c.capabilities = caps
+            c.phase = .Ready
+            .Ready(caps)
+        }
+        .Opening(old) => {
+            let session = if old is .Some(saved) { saved.clone() } else { SessionId { value: value.field("sessionId")?.as_str()? } }
+            if session.value.is_empty() || session.value.len() > 512 { fail .Malformed }
+            c.session = session.value.clone()
+            c.phase = .Idle
+            .Opened(session)
+        }
+        .Working => {
+            if c.capabilities.version == .V1 { return c.end(value.field("stopReason")?.as_str()?) }
+            let message = value.field("messageId")?.as_str()?
+            c.phase = .Inserted
+            .Inserted(message)
+        }
+        _ => fail .Mismatch
+    }
+}
+
+priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.Bad } {
+    let params = std.json.Cursor.new(raw)
+    if params.field("sessionId")?.as_str()? != c.session || !(c.phase is .Working | .Inserted) { fail .Mismatch }
+    let update = params.field("update")?
+    let kind = update.field("sessionUpdate")?.as_str()?
+    if kind == "agent_message_chunk" {
+        let block = update.field("content")?
+        if block.field("type")?.as_str()? == "text" { return .Text(block.field("text")?.as_str()?) }
+    }
+    if kind == "state_update" && c.phase is .Inserted && update.field("state")?.as_str()? == "idle" {
+        if update.opt_field("error")?.is_some() { fail .Refused }
+        return c.end(update.str_or("stopReason", "end_turn")?)
+    }
+    .Unknown(kind, raw.clone())
+}
+
+priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Error, std.json.Bad } {
+    match msg {
+        .Response { response } => {
+            if response.id.as_i64() != .Some(c.serial) || !(c.phase is .Negotiating(_) | .Opening(_) | .Working) { fail .Mismatch }
+            let .Result { raw } = response.outcome else {
+                c.phase = .Closed
+                if response.error() is .Some(err) {
+                    if err.code == -32800 { fail .Cancelled }
+                }
+                fail .Refused
+            }
+            c.result(std.json.Cursor.new(raw))?
+        }
+        .Notification { notification } => {
+            let raw = notification.params.clone() ?? "{}"
+            if notification.method == "session/update" { return c.update(raw)? }
+            .Unknown(notification.method.clone(), raw)
+        }
+        .Request { request } => {
+            let kind: Question = match request.method {
+                "session/request_permission" => .Permission
+                "elicitation/create" => .Form
+                other => .Extension(other.clone())
+            }
+            .Asked(request.id.clone(), kind, request.params.clone() ?? "{}")
+        }
+    }
+}
+
+pub fn Client.receive(mut c: Client, frame: str) -> Event fails { Error } {
+    if c.phase is .Closed { fail .Transport }
+    if frame.len() > MAX_FRAME { fail .Limit }
+    let .Ok(msg) = try jsonrpc.parse_message(frame) else { fail .Malformed }
+    try { c.dispatch(msg)? } catch {
+        std.json.Bad { .. } => fail .Malformed
+        _ => ?
+    }
+}
+
+pub fn Client.new() -> Client { Client {} }

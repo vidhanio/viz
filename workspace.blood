@@ -4,6 +4,7 @@ Workspace {
     ]
     members: [
         ".",
+        "pkg/acp",
         "src/contract",
         "src/server",
         "src/client",

@@ -9,6 +9,7 @@ Package {
         Dep { name: "viz.transport" }
     ]
     deps: [
+        Dep { name: "acp" }
         Dep { name: "viz.server" }
         Dep { name: "viz.client" }
         Dep { name: "viz.contract" }

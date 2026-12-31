@@ -22,7 +22,6 @@ unavailable() {
 unavailable
 unavailable tui
 unavailable desktop
-unavailable server run
 unavailable unknown
 unavailable --unknown
 test ! -e "$XDG_STATE_HOME"

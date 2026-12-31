@@ -2,8 +2,8 @@
 
 viz is a persistent workspace for coding agents. The [rebuild plan](plan.md) starts with a headless
 server, client library and CLI. The [stories](stories.md) describe the workflows they will support.
-Today only help works. Bare `viz`, `viz server run` and other unavailable commands print a diagnostic
-to stderr and exit 2. There is no running server or interactive interface in this build.
+The local CLI creates threads, streams answers and inspects durable history.
+Bare `viz`, `viz tui` and `viz desktop` remain unavailable.
 
 ## Develop
 
@@ -15,6 +15,7 @@ just check
 just test
 just test tools/lab/main_tests.blood
 just test tools/lab/local_tests.blood
+just test pkg/acp
 just test src/server
 just test changed
 just build
@@ -62,6 +63,7 @@ because failures include the full trace.
 | Path | Blood package | Role |
 | --- | --- | --- |
 | `app/` | `viz` | Entry point and host layers |
+| `pkg/acp/` | `acp` | [Standalone protocol client and scripted agent](pkg/acp/README.md) |
 | `src/contract/` | `viz.contract` | Shared values |
 | `src/server/` | `viz.server` | Pure server decisions |
 | `src/client/` | `viz.client` | Pure client view and requests |
@@ -75,63 +77,90 @@ The server and client share only the contract. Lab can use both sides. Productio
 depend on Lab. The package manifests and [boundary check](tools/check-boundaries.py) enforce the
 [allowed dependencies](plan.md#package-boundaries).
 
-## Local transport checkpoint
+## Try the CLI in isolation
 
-Run `just test tools/lab/local_tests.blood` for the Unix socket and SQLite cases. Compare
-[the pure story](tools/lab/values_tests.blood) and [the scripted link](tools/lab/main_tests.blood).
-The host tests provide live Blood services in a private temporary directory. They drive the two
-ends in explicit order. There is no background service or agent process in this step.
+Run `just build` in the development shell. This example uses a private directory,
+the local executable and the scripted harness. Run the block in Bash.
 
-`Connection.open` sends the handshake. After `Runtime.accept`, each `Runtime.step` handles
-at most one request for that peer, returning false on incomplete input. `Connection.receive`
-delivers the result to the caller's `Client`. Use `submit` for an issued command or a retry,
-`subscribe` for a snapshot and `next` for one more update. Close failed streams. The client
-retains unresolved operations across disconnects. A different machine or store requires a
-fresh client. The caller supplies fresh session IDs and the runtime caller supplies acceptance time.
+```bash
+(
+  set -eu
+  scratch=$(mktemp -d)
+  export VIZ_STATE="$scratch/state" VIZ_CONFIG="$scratch/config.toml"
+  printf 'harness = "%s/target/bin/scripted-agent"\n' "$PWD" > "$VIZ_CONFIG"
+  target/bin/viz server run &
+  server=$!
+  trap 'kill "$server" 2>/dev/null || true; wait "$server" || true; rm -rf "$scratch"' EXIT
+  until test -S "$VIZ_STATE/viz.sock"; do kill -0 "$server"; sleep 0.01; done
+  target/bin/viz create 1
+  target/bin/viz send 1 "hello"
+  target/bin/viz send 1 hold --detach
+  until target/bin/viz history 1 | grep -Fq '[running]'; do sleep 0.01; done
+  target/bin/viz stop 1
+  target/bin/viz send 1 "again"
+  target/bin/viz history 1
+)
+```
 
-### Wire version 1
+`viz server run` reads one TOML string, `harness`, naming an ACP v1 executable.
+Use an absolute path or a program on PATH. For arguments use a wrapper executable.
+The server starts one child per thread on first use, in the server working directory,
+and keeps its session for later prompts. All threads use that same configured command.
+The scripted agent echoes ordinary prompts and waits for cancellation on `hold`.
+Use only trusted harnesses with synthetic data. History contains prompts, output
+and bounded stderr diagnostics. Recognized credential markers suppress stderr,
+but arbitrary sensitive text cannot be reliably detected.
 
-A frame is a big-endian u32 body length, a one-byte message tag and the fields below.
-The length includes the tag. Numbers are big-endian u64. Text is a byte count followed by
-UTF-8. Intent and decision use one-byte tags. Unknown tags, invalid UTF-8, trailing bytes,
-truncation and out-of-order messages fail the stream. The [codec](src/transport/codec.blood)
-is private to transport.
+State defaults to `$XDG_STATE_HOME/viz` or `~/.local/state/viz`. Configuration
+defaults to `$XDG_CONFIG_HOME/viz/config.toml` or `~/.config/viz/config.toml`.
+`VIZ_STATE` and `VIZ_CONFIG` override those paths. Keep both overrides set for
+development. The server owns `viz.db` and `viz.sock` in its state directory.
+SIGINT and SIGTERM close the socket and reap children. Startup refuses an occupied
+socket path, including a stale socket after an unclean exit. Use fresh private
+state for this checkpoint. There is no migration or reset.
 
-| Fields | Executable reason |
+| Command | Observable result |
 | --- | --- |
-| Length and tag | [Socket tests](src/transport/socket_tests.blood) split and combine frames. [Codec tests](src/transport/codec_tests.blood) reject bad tags and truncated fields. |
-| Hello version, welcome machine and durable store ID | [Local tests](tools/lab/local_tests.blood) refuse incompatible versions, accept restarts and reject a replacement with the same machine number. |
-| Submit and reply carry session, sequence, machine, project, thread, create or send and prompt on send | The codec varies each ID and distinguishes create from empty send. The lost reply, conflicting payload and stale delivery cases require matching the complete intent. |
-| Reply adds accepted revision or refusal reason | The retry resolves revision 2. [Store tests](src/runtime/store_tests.blood) preserve an earlier refusal after creation. The codec exercises all four reasons. |
-| Snapshot and event carry machine, revision and target when present. Turns carry session, sequence, acceptance time and prompt | Lag recovery compares complete histories. Crash tests distinguish original and retry timestamps. Revision zero is empty, revision one creates the target and each further revision adds one turn. This lets a snapshot omit a separate count and per-turn revisions. |
-| Subscribe, Next, Idle, Incompatible, Busy and Limit carry no payload | The lag, handshake, stream capacity and full transcript cases exercise these outcomes. |
+| `viz create N` | Create a positive numbered thread in the single local project and print N. |
+| `viz send N TEXT` | Print new answer bytes as they arrive, then a newline on completion. Ctrl-C leaves the work running. |
+| `viz send N TEXT --detach` | Exit silently after durable acceptance. Further sends wait in acceptance order within the thread. |
+| `viz stop N` | Request cancellation of the observed running turn. Return after acceptance. A completion can win the race. |
+| `viz history N` | Print the persisted prompts, output, statuses and interruption diagnostics at a fresh snapshot. |
 
-Each listener admits eight streams. A stream has one request outstanding, one partial input
-frame (at most 70,000 body bytes) and one subscription cursor. Subscribe replaces the cursor
-at the snapshot revision. Next returns Idle, one ordered event or a replacement snapshot when
-more than four revisions behind. Commits between snapshot and Next remain in the transcript.
-Server writes are nonblocking. A failed or partial write retires that peer. No per-peer event
-queue grows while a reader is absent.
+Diagnostics go to stderr. Exit codes are 0 for success, 1 for server or local
+failure, 2 for usage or unavailable commands, 3 for refusal or capacity, 4 for
+connection loss, 5 for a cancelled send and 6 for an interrupted send. After a
+lost reply, inspect history. Each new CLI submission is a fresh intent.
 
-This single-thread story admits 1,024 UTF-8 bytes per prompt, 64 turns and 256 receipts
-including refusals. Overload is explicit. Existing receipts remain available at capacity.
-These bounds keep a complete snapshot within one frame until paging is introduced.
+## Local transport and durability
 
-### Durability
+Compare the [pure story](tools/lab/values_tests.blood), [scripted link](tools/lab/main_tests.blood),
+[Unix socket and SQLite tests](tools/lab/local_tests.blood) and [process checks](tools/process-tests.py).
+The latter run under `just test-cli` and `just gate` and use the same [ACP double](pkg/acp/README.md)
+as the pure SDK tests.
 
-The runtime acquires the database's sibling file lock before opening SQLite or binding a socket.
-Bind refuses existing paths. Shutdown checks file identity before unlinking in the private directory.
-The lock sentinel remains available for reuse until directory cleanup.
+The [private v2 codec](src/transport/codec.blood) uses a big-endian u32 body
+length, one-byte tags, big-endian u64 numbers and length-prefixed UTF-8. Hello
+negotiates the version. Welcome identifies the machine and durable store.
+Submit and reply carry the complete intent and operation ID. Stop also names
+the send being stopped. Snapshots contain counted targets and turns, with
+acceptance time, revision, status, output and diagnostics. Subscribe establishes
+a snapshot cursor. Next returns Idle, a reconstructible ordered event or a
+replacement snapshot for progress changes or lag over four revisions. Only the
+client library reconciles replies, snapshots and events.
 
-The [store](src/runtime/store.blood) opens SQLite in WAL mode with FULL synchronization for
-each write. A transaction checks the store ID and read version, advances the version, and writes
-the receipt including the full command, decision, revision, acceptance time and delivery state.
-Accepted rows are the history. Startup reconstructs and verifies the projection in receipt order.
-Refusals and delivery changes advance the internal version independently of the visible revision.
-A stale proposal is decided again. Only committed changes reach subscribers.
+The server admits eight peers and eight threads. Each peer has one outstanding
+request and one partial input frame. Failed nonblocking writes retire only that
+peer. The store admits 64 turns and 256 receipts including refusals. Prompts and
+answers each allow 1,024 UTF-8 bytes per turn, diagnostics 384 bytes. Excess output
+interrupts the turn. These temporary limits keep snapshots within 170,000 bytes.
 
-The crash cases inject a rollback after SQL writes, interrupt after commit before projection,
-or interrupt after projection before replying. Each discards the runtime and reopens the file.
-Delivery moves from pending to attempted before external work, then to completed on matching
-completion. An attempted item surviving restart needs external reconciliation. Retrying a send
-never claims work again. ACP execution is still pending.
+The [store](src/runtime/store.blood) takes a sibling lock before opening SQLite
+or binding a socket. Transactions check store identity and version and commit
+receipts or delivery records with FULL synchronization. Recovery replays both
+in commit order through the same server decisions. A send receipt establishes
+pending work. A separate durable claim precedes external I/O. Running means the
+prompt was written to the child. Subsequent chunks and terminal outcomes advance
+the visible revision. A restart interrupts unresolved attempts with an explicit
+unknown outcome and never resends them. Unclaimed work remains eligible. A new
+child starts a fresh session. Full session restoration and discovery follow in 2b.

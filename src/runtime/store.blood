@@ -13,7 +13,11 @@ CREATE TABLE IF NOT EXISTS receipts (
     ordinal INTEGER PRIMARY KEY, session TEXT NOT NULL, sequence TEXT NOT NULL,
     machine TEXT NOT NULL, project TEXT NOT NULL, thread TEXT NOT NULL,
     prompt TEXT, accepted_at TEXT NOT NULL, revision INTEGER, refusal TEXT,
-    delivery TEXT, UNIQUE(session,sequence)
+    stop_session TEXT, stop_sequence TEXT, UNIQUE(session,sequence)
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+    ordinal INTEGER PRIMARY KEY, session TEXT NOT NULL, sequence TEXT NOT NULL,
+    stage TEXT NOT NULL, body TEXT NOT NULL
 );
 """
 
@@ -35,7 +39,9 @@ priv struct Receipt {
     priv accepted_at: str
     priv revision: Option<u64>
     priv refusal: Option<str>
-    priv delivery: Option<str>
+    priv ordinal: u64
+    priv stop_session: Option<str>
+    priv stop_sequence: Option<str>
 }
 
 priv fn unsigned(text: str) -> u64 fails { sql.Error } {
@@ -49,6 +55,7 @@ priv fn refusal_name(reason: viz.contract.Refusal) -> str {
         .WrongMachine => "wrong-machine"
         .UnknownThread => "unknown-thread"
         .AlreadyCreated => "already-created"
+        .NotRunning => "not-running"
         .OperationConflict => "conflict"
     }
 }
@@ -59,7 +66,11 @@ priv fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.E
         project: viz.contract.Project { value: unsigned(row.project)? },
         thread: viz.contract.Thread { value: unsigned(row.thread)? },
     }
-    let intent: viz.contract.Intent = if row.prompt is .Some(text) { .Send(text.clone()) } else { .Create }
+    if row.ordinal != state.version() + 1 { fail .Decode }
+    let intent: viz.contract.Intent = if row.stop_session is .Some(session) {
+        let .Some(sequence) = row.stop_sequence else { fail .Decode }
+        .Stop(viz.contract.Operation { session: unsigned(session)?, sequence: unsigned(sequence)? })
+    } else if row.prompt is .Some(text) { .Send(text.clone()) } else { .Create }
     let machine = viz.contract.Machine { value: unsigned(row.machine)? }
     let cmd = viz.contract.Command { id, machine, target, intent }
     let plan = state.decide(cmd, unsigned(row.accepted_at)?)
@@ -72,14 +83,39 @@ priv fn Receipt.restore(row: Receipt, mut state: viz.server.State) fails { sql.E
             if row.refusal != .Some(refusal_name(reason)) || row.revision.is_some() { fail .Decode }
         }
     }
-    if row.delivery.is_some() != (try state.work(id)).is_ok() { fail .Decode }
-    if row.delivery is .Some(stage) {
-        if stage == "pending" { return }
-        let .Ok(_) = try state.attempt(id) else { fail .Decode }
-        if stage == "attempted" { return }
-        if stage != "completed" { fail .Decode }
-        state.finish(viz.server.Finished { machine, target, id })
+}
+
+@derive(sql.Row)
+priv struct Delivery {
+    priv ordinal: u64
+    priv session: str
+    priv sequence: str
+    priv stage: str
+    priv body: str
+}
+
+priv fn Delivery.restore(row: Delivery, mut state: viz.server.State) fails { sql.Error } {
+    if row.ordinal != state.version() + 1 { fail .Decode }
+    let id = viz.contract.Operation { session: unsigned(row.session)?, sequence: unsigned(row.sequence)? }
+    let .Ok(cmd) = try state.work(id) else { fail .Decode }
+    let owner = viz.server.Finished { machine: cmd.machine, target: cmd.target, id }
+    let change: viz.server.Progress = match row.stage {
+        "attempted" => {
+            let .Ok(_) = try state.attempt(id) else { fail .Decode }
+            return
+        }
+        "completed" => {
+            state.finish(owner)
+            return
+        }
+        "started" => .Started
+        "chunk" => .Chunk(row.body.clone())
+        "done" => .Completed
+        "cancelled" => .Cancelled
+        "interrupted" => .Interrupted(row.body.clone())
+        _ => fail .Decode
     }
+    if (try state.advance(owner, change)).is_err() { fail .Decode }
 }
 
 priv struct Store {
@@ -97,8 +133,19 @@ priv fn open_store(path: str, machine: viz.contract.Machine) -> Store needs { st
         if existing is .Some(head) {
             if unsigned(head.machine)? != machine.value { fail .Usage }
             if sql"SELECT COUNT(*) FROM receipts".scalar<u64>()? > MAX_RECEIPTS { fail .Decode }
+            if sql"SELECT COUNT(*) FROM deliveries".scalar<u64>()? > viz.transport.MAX_TURNS * (viz.contract.MAX_OUTPUT + 3) { fail .Decode }
+            let events = sql"SELECT * FROM deliveries ORDER BY ordinal".query_as<Delivery>()?
+            let i: u64 = 0
             for row in (sql"SELECT * FROM receipts ORDER BY ordinal".query_as<Receipt>()?) {
+                while i < events.len() && events[i].ordinal < row.ordinal {
+                    events[i].restore(mut state)?
+                    i += 1
+                }
                 row.restore(mut state)?
+            }
+            while i < events.len() {
+                events[i].restore(mut state)?
+                i += 1
             }
             if state.version() != head.version { fail .Decode }
             return Store { path: path.clone(), instance: unsigned(head.instance)?, state }
@@ -114,13 +161,14 @@ priv fn open_store(path: str, machine: viz.contract.Machine) -> Store needs { st
 
 priv enum Write {
     Record(viz.contract.Reply, u64)
-    Delivery(viz.contract.Operation, str)
+    Delivery(viz.contract.Operation, str, str)
 }
 
 priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault: Fault) -> bool needs { sql.Db } fails { sql.Error, Error } {
     let token = "$instance"
     let changed = tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
     if changed == 0 { return false }
+    let ordinal = version + 1
     match write {
         .Record(reply, now) => {
             let cmd = reply.command
@@ -129,29 +177,32 @@ priv fn persist(mut tx: sql.Tx, write: Write, version: u64, instance: u64, fault
             let machine = "${cmd.machine.value}"
             let project = "${cmd.target.project.value}"
             let thread = "${cmd.target.thread.value}"
+            let stop_session: Option<str> = .None
+            let stop_sequence: Option<str> = .None
             let prompt: Option<str> = match cmd.intent {
                 .Send(text) => .Some(text.clone())
                 .Create => .None
+                .Stop(id) => {
+                    stop_session = .Some("${id.session}")
+                    stop_sequence = .Some("${id.sequence}")
+                    .None
+                }
             }
             let stamp = "$now"
             let rev: Option<u64> = .None
             let reason: Option<str> = .None
-            let delivery: Option<str> = .None
             match reply.result {
                 .Accepted(n) => {
                     rev = .Some(n)
-                    if prompt.is_some() { delivery = .Some("pending") }
                 }
                 .Refused(r) => reason = .Some(refusal_name(r))
             }
-            let _ = tx.exec(sql"INSERT INTO receipts VALUES(NULL,$session,$sequence,$machine,$project,$thread,$prompt,$stamp,$rev,$reason,$delivery)")?
+            let _ = tx.exec(sql"INSERT INTO receipts VALUES($ordinal,$session,$sequence,$machine,$project,$thread,$prompt,$stamp,$rev,$reason,$stop_session,$stop_sequence)")?
         }
-        .Delivery(id, stage) => {
+        .Delivery(id, stage, body) => {
             let session = "${id.session}"
             let sequence = "${id.sequence}"
-            if tx.exec(sql"UPDATE receipts SET delivery=$stage WHERE session=$session AND sequence=$sequence")? != 1 {
-                fail .Decode
-            }
+            let _ = tx.exec(sql"INSERT INTO deliveries VALUES($ordinal,$session,$sequence,$stage,$body)")?
         }
     }
     if fault == .BeforeCommit { fail .Interrupted }
@@ -176,8 +227,13 @@ priv fn prepare(s: Store, cmd: viz.contract.Command, now: u64) -> Proposal fails
     let plan = s.state.decide(cmd, now)
     if plan.records() {
         if s.state.receipt_count() >= MAX_RECEIPTS { fail .Limit }
-        if plan.reply().result is .Accepted(revision) {
-            if revision > viz.transport.MAX_TURNS + 1 { fail .Limit }
+        if plan.reply().result is .Accepted(_) {
+            let snapshot = s.state.snapshot()
+            match cmd.intent {
+                .Create => if snapshot.targets.len() >= viz.transport.MAX_THREADS { fail .Limit }
+                .Send(_) => if snapshot.turns.len() >= viz.transport.MAX_TURNS { fail .Limit }
+                .Stop(_) => {}
+            }
         }
     }
     Proposal { plan, now }

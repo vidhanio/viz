@@ -53,12 +53,11 @@ test "a stale create must be decided again against the durable winner" {
         let stale = prepare(store, cmd, 9)?
         assert(stale.plan.reply().result == .Accepted(1))
         cmd.id.session = 8
-        cmd.target.thread.value = 3
         let winner = prepare(store, cmd, 10)?
         assert(submit(mut store, move winner, .None)?.result == .Accepted(1))
         assert(submit(mut store, move stale, .None)?.result == .Refused(.AlreadyCreated))
         let restored = open_store(path, machine)?
-        assert(restored.state.snapshot().target == .Some(cmd.target))
+        assert(restored.state.snapshot().targets.contains(cmd.target))
         assert(restored.state.version() == 2)
         assert(restored.state.snapshot().revision == 1)
     }

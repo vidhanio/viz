@@ -149,17 +149,33 @@ pub fn Listener.write(mut l: Listener, id: u64, res: Response) needs { std.sys.N
     fail .Closed
 }
 
-// One credit per Next, one cursor per peer. Revision one creates the
-// thread and each subsequent revision appends exactly one turn.
+// Append events can be reconstructed by acceptance revision. A progress
+// change or a later creation requires the current replacement projection.
 pub fn Listener.next(l: Listener, id: u64, s: viz.contract.Snapshot) -> Response fails { Error } {
     for p in l.peers {
         if p.id != id { continue }
         let .Some(cursor) = p.cursor else { fail .OutOfOrder }
         if cursor == s.revision { return .Idle }
         if cursor > s.revision || s.revision - cursor > MAX_LAG { return .Snapshot(s.clone()) }
-        let .Some(dest) = s.target else { fail .Malformed }
-        let item: Option<viz.contract.Turn> = if cursor == 0 { .None } else { s.turns.get_cloned(cursor - 1) }
-        return .Event(viz.contract.Update { machine: s.machine, revision: cursor + 1, target: dest, turn: item })
+        if cursor == 0 && !s.targets.is_empty() {
+            return .Event(viz.contract.Update { machine: s.machine, revision: 1, target: s.targets[0], turn: .None })
+        }
+        for turn in s.turns {
+            if turn.revision == cursor + 1 && turn.status == .Accepted {
+                return .Event(viz.contract.Update { machine: s.machine, revision: turn.revision, target: turn.target, turn: .Some(turn.clone()) })
+            }
+        }
+        return .Snapshot(s.clone())
     }
     fail .Closed
+}
+
+pub fn Listener.polling(l: Listener) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(l.fd, true)?
+}
+
+pub fn Listener.connections(l: Listener) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for peer in l.peers { ids.push(peer.id) }
+    ids
 }

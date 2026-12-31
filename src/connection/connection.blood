@@ -82,3 +82,32 @@ pub fn Connection.receive(mut link: Connection, mut client: viz.client.Client) -
         }
     }
 }
+
+@derive(Copy, Show)
+pub enum Failure { Lost, Capacity, Refused }
+
+pub fn Connection.exchange(mut link: Connection, mut client: viz.client.Client) -> Delivery needs { std.sys.Net } fails { Failure } {
+    try { link.receive(mut client)? } catch {
+        viz.transport.Error.Limit | viz.transport.Error.Busy => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
+pub fn Connection.perform(mut link: Connection, mut client: viz.client.Client, cmd: viz.contract.Command) needs { std.sys.Net } fails { Failure } {
+    try { link.submit(cmd)? } catch {
+        viz.transport.Error.Limit => fail .Capacity
+        _ => fail .Lost
+    }
+    let _ = link.exchange(mut client)?
+    match client.outcome(cmd.id) {
+        .Accepted(_) => {}
+        .Refused(_) => fail .Refused
+        .Unknown => fail .Lost
+    }
+}
+
+pub fn Connection.refresh(mut link: Connection, mut client: viz.client.Client) -> Delivery needs { std.sys.Net } fails { Failure } {
+    let sent: Option<()> = if client.needs_snapshot() { try link.subscribe() } else { try link.next() }
+    if sent.is_none() { fail .Lost }
+    link.exchange(mut client)?
+}

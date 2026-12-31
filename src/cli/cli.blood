@@ -1,34 +1,145 @@
 namespace viz.cli
 
-priv const HELP: str = "viz — a persistent workspace for coding agents\n\nUsage: viz --help\n\nOnly help is available in this headless build.\n"
+priv const HELP: str = """
+viz — a persistent workspace for coding agents
+
+Usage: viz --help
+       viz server run
+       viz create THREAD
+       viz send THREAD PROMPT [--detach]
+       viz stop THREAD
+       viz history THREAD
+
+THREAD is a positive decimal number. Send follows the answer by default.
+Leave with Ctrl-C to detach. Stop requests cancellation of a running turn.
+"""
 
 priv enum Command {
     Help
     Unavailable(str)
+    Create(u64)
+    Send(u64, str, bool)
+    Stop(u64)
+    History(u64)
 }
 
 priv fn parse(args: Vec<str>) -> Command {
-    if args.is_empty() {
-        return .Unavailable("viz")
-    }
-    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        return .Help
-    }
-    if args[0] == "server" && args.len() > 1 {
-        return .Unavailable("viz server ${args[1]}")
+    if args.is_empty() { return .Unavailable("viz") }
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { return .Help }
+    if args.len() >= 2 {
+        let value: Option<u64> = try std.num.parse_u64(args[1])
+        if value is .Some(n) {
+            if n > 0 && args.len() == 2 {
+                if args[0] == "create" { return .Create(n) }
+                if args[0] == "stop" { return .Stop(n) }
+                if args[0] == "history" { return .History(n) }
+            }
+            if n > 0 && args[0] == "send" && (args.len() == 3 || (args.len() == 4 && args[3] == "--detach")) {
+                if !args[2].is_empty() { return .Send(n, args[2].clone(), args.len() == 4) }
+            }
+        }
     }
     .Unavailable("viz ${args[0]}")
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    match parse(args) {
-        .Help => {
-            std.sys.Stdio.write_out(HELP)?
-            0
+priv fn execute(command: Command, mut link: viz.connection.Connection, mut client: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.connection.Failure, std.sys.IoError } {
+    let _ = link.exchange(mut client)?
+    match command {
+        .Create(n) => {
+            let cmd = client.create(viz.client.thread(n))
+            link.perform(mut client, cmd)?
+            std.sys.Stdio.write_out("$n\n")?
         }
-        .Unavailable(command) => {
-            std.sys.Stdio.eprintln("$command is unavailable in this build")
-            2
+        .Stop(n) => {
+            let _ = link.refresh(mut client)?
+            let .Ok(cmd) = try client.stop(viz.client.thread(n)) else { fail .Refused }
+            link.perform(mut client, cmd)?
         }
+        .History(n) => {
+            let _ = link.refresh(mut client)?
+            let target = viz.client.thread(n)
+            if !client.snapshot().targets.contains(target) { fail .Refused }
+            for turn in client.snapshot().turns {
+                if turn.target != target { continue }
+                let status = match turn.status {
+                    .Accepted => "accepted"
+                    .Running => "running"
+                    .Stopping => "stopping"
+                    .Completed => "completed"
+                    .Cancelled => "cancelled"
+                    .Interrupted => "interrupted"
+                }
+                std.sys.Stdio.write_out("> ${turn.prompt}\n${turn.output}\n[$status]\n")?
+                if !turn.diagnostic.is_empty() { std.sys.Stdio.write_out("${turn.diagnostic}\n")? }
+            }
+        }
+        .Send(n, prompt, detach) => {
+            let cmd = client.send(viz.client.thread(n), prompt)
+            link.perform(mut client, cmd)?
+            if detach { return 0 }
+            let offset: u64 = 0
+            loop {
+                let delivery = link.refresh(mut client)?
+                if delivery == .Idle {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    continue
+                }
+                for turn in client.snapshot().turns {
+                    if turn.id != cmd.id { continue }
+                    if turn.output.len() > offset {
+                        std.sys.Stdio.write_out(turn.output[offset..turn.output.len()])?
+                        offset = turn.output.len()
+                    }
+                    match turn.status {
+                        .Accepted | .Running | .Stopping => {}
+                        .Completed => {
+                            std.sys.Stdio.write_out("\n")?
+                            return 0
+                        }
+                        .Cancelled => {
+                            std.sys.Stdio.eprintln("turn cancelled")
+                            return 5
+                        }
+                        .Interrupted => {
+                            std.sys.Stdio.eprintln("turn interrupted: ${turn.diagnostic}")
+                            return 6
+                        }
+                    }
+                }
+            }
+        }
+        .Help | .Unavailable(_) => return 2
+    }
+    0
+}
+
+pub fn run(args: Vec<str>, socket: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let command = parse(args)
+    if command is .Help {
+        std.sys.Stdio.write_out(HELP)?
+        return 0
+    }
+    if command is .Unavailable(name) {
+        std.sys.Stdio.eprintln("$name is unavailable in this build")
+        return 2
+    }
+    let .Ok(seed) = try std.sys.Random.bytes(8) else { return 1 }
+    let client = viz.client.local(std.bytes.load_u64_be(seed, 0))
+    let connection: Option<viz.connection.Connection> = try viz.connection.Connection.open(socket)
+    let .Some(link) = move connection else {
+        std.sys.Stdio.eprintln("cannot connect to viz server")
+        return 4
+    }
+    defer viz.connection.Connection.close(move link, mut client)
+    try { execute(command, mut link, mut client)? } catch {
+        viz.connection.Failure.Lost => {
+            std.sys.Stdio.eprintln("connection lost, check history before resubmitting")
+            4
+        }
+        viz.connection.Failure.Capacity | viz.connection.Failure.Refused => {
+            std.sys.Stdio.eprintln("request refused, check thread, turn and limits")
+            3
+        }
+        _ => ?
     }
 }

@@ -1,0 +1,157 @@
+namespace viz.runtime
+
+// One child per thread. No task or descriptor belongs to the submitting peer.
+priv linear struct Worker {
+    priv target: viz.contract.Target
+    priv child: std.sys.IoChild
+    priv protocol: acp.Client
+    priv active: Option<viz.server.Finished> = .None
+    priv request: Option<acp.RequestId> = .None
+    priv stopping: bool = false
+    priv ready: bool = false
+    priv input: std.bytes.Bytes
+    priv output: Vec<u8> = []
+    priv offset: u64 = 0
+    priv stderr: str = ""
+    priv deadline: u64 = 0
+}
+
+fn Worker.launch(target: viz.contract.Target, program: str) -> Worker needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.command(program), std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    })?
+    Worker { target, child, protocol: acp.Client.new(), input: std.bytes.Bytes.new() }
+}
+
+fn Worker.close(move w: Worker) needs { std.sys.Process } {
+    let Worker { child, .. } = move w
+    child.abort()
+}
+
+fn Worker.queue(mut w: Worker, frame: str) fails { acp.Error } {
+    if w.offset != w.output.len() { fail .Busy }
+    w.output = std.bytes.of_str("$frame\n")
+    w.offset = 0
+}
+
+fn Worker.flush(mut w: Worker) fails { std.sys.IoError } {
+    if w.offset == w.output.len() { return }
+    let count = w.child.write_some(w.output.view_of()[w.offset..w.output.len()]) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        _ => ?
+    }
+    w.offset += count
+}
+
+fn Worker.drain_errors(mut w: Worker) fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let n = w.child.read_stderr_within(mut bytes, 0) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return
+        _ => ?
+    }
+    if n == 0 { return }
+    let line = bytes.to_str() ?? "[invalid utf8]"
+    w.stderr.push(line)
+    if w.stderr.len() > 256 { w.stderr = w.stderr[0..w.stderr.floor_char_boundary(256)].clone() }
+}
+
+fn Worker.diagnostic(mut w: Worker, reason: str) -> str {
+    if (try w.drain_errors()).is_err() && w.stderr.is_empty() { w.stderr = "[unavailable]" }
+    let status = w.child.wait_within(5000000) ?? .None
+    let exit = match status {
+        .Some(.Signal { number }) => "signal $number"
+        .Some(.Code { code }) => "exit $code"
+        _ => "terminated"
+    }
+    let lower = std.text.ascii_lower_str(w.stderr)
+    for key in ["secret", "token", "password", "bearer", "authorization", "api_key", "api-key", "sk-"] {
+        if lower.contains(key) { return "$reason ($exit) stderr [redacted]" }
+    }
+    "$reason ($exit) stderr ${std.json.encode(w.stderr.trim())}"
+}
+
+fn Worker.line(mut w: Worker) -> Option<str> fails { std.sys.IoError, acp.Error } {
+    let end = std.bytes.find_byte_opt(w.input.view_of(), 10)
+    if end.is_none() {
+        let count = w.child.read_stdout_within(mut w.input, 0) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None
+            _ => ?
+        }
+        if count == 0 { fail acp.Error.Transport }
+        end = std.bytes.find_byte_opt(w.input.view_of(), 10)
+    }
+    let .Some(n) = end else {
+        if w.input.len() > acp.MAX_FRAME { fail acp.Error.Limit }
+        return .None
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(w.input.view_of()[0..n]) else { fail acp.Error.Malformed }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(w.input.view_of()[n + 1..w.input.len()])
+    w.input = move rest
+    .Some(text)
+}
+
+fn Worker.prompt(mut w: Worker, text: str) fails { acp.Error } {
+    let call = w.protocol.prompt(text)?
+    w.request = .Some(call.id)
+    w.queue(call.frame)?
+}
+
+fn Worker.begin(mut w: Worker, owner: viz.server.Finished, prompt: str, now: u64) fails { acp.Error } {
+    w.active = .Some(owner)
+    w.request = .None
+    w.stopping = false
+    w.deadline = now + 10000000000
+    if w.ready {
+        w.prompt(prompt)?
+    } else {
+        let frame = w.protocol.initialize(.V1)?
+        w.queue(frame)?
+    }
+}
+
+fn Worker.poll(mut w: Worker, cwd: str, turn: Option<viz.contract.Turn>, now: u64) -> Option<viz.server.Progress> fails { acp.Error, std.sys.IoError } {
+    // Reading one pipe can buffer bytes from its sibling. Consume already
+    // framed stdout before asking the process service for more input.
+    if std.bytes.find_byte_opt(w.input.view_of(), 10).is_none() { w.drain_errors()? }
+    w.flush()?
+    if turn is .Some(t) {
+        if t.status == .Stopping && !w.stopping && w.offset == w.output.len() {
+            let .Some(id) = w.request else { fail acp.Error.Mismatch }
+            let frame = w.protocol.cancel(id)?
+            w.queue(frame)?
+            w.stopping = true
+            w.deadline = now + 5000000000
+            w.flush()?
+        }
+        if (w.stopping || t.status == .Accepted) && now > w.deadline { fail acp.Error.Transport }
+        if t.status == .Accepted && w.request.is_some() && w.offset == w.output.len() {
+            return .Some(.Started)
+        }
+    }
+    let .Some(line) = w.line()? else { return .None }
+    match w.protocol.receive(line)? {
+        .Ready(_) => {
+            let frame = w.protocol.open(cwd)?
+            w.queue(frame)?
+        }
+        .Opened(_) => {
+            let .Some(t) = turn else { fail acp.Error.Mismatch }
+            w.ready = true
+            w.prompt(t.prompt)?
+        }
+        .Text(text) => {
+            let .Some(t) = turn else { fail acp.Error.Mismatch }
+            if text.len() + t.output.len() > viz.contract.MAX_OUTPUT { fail acp.Error.Limit }
+            if !text.is_empty() { return .Some(.Chunk(text.clone())) }
+        }
+        .Ended(reason) => match reason {
+            .Complete => return .Some(.Completed)
+            .Cancelled => return .Some(.Cancelled)
+            .Other(_) => fail acp.Error.Unsupported
+        }
+        .Asked(id, _, _) => w.queue(acp.decline(id)?)?
+        .Inserted(_) | .Unknown(_, _) => {}
+    }
+    .None
+}

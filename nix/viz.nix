@@ -18,6 +18,7 @@ buildBloodPackage {
       ../package.lock
       ../workspace.blood
       ../app
+      ../pkg
       ../src
       ../tools/lab
     ];
@@ -29,6 +30,7 @@ buildBloodPackage {
 
   extraTestFlags = [
     "app"
+    "pkg"
     "src"
     "tools/lab"
   ];

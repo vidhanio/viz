@@ -37,10 +37,10 @@ test "operation, owner, target, intent and result survive retries and refusals" 
 test "maximum snapshot fits and larger prompts and histories are refused" {
     let machine = viz.contract.Machine { value: 4 }
     let dest = viz.contract.Target { project: viz.contract.Project { value: 5 }, thread: viz.contract.Thread { value: 6 } }
-    let s = viz.contract.Snapshot { machine, target: .Some(dest), revision: MAX_TURNS + 1 }
+    let s = viz.contract.Snapshot { machine, targets: [dest], revision: MAX_TURNS + 1 }
     for i in 0..MAX_TURNS {
         let id = viz.contract.Operation { session: i, sequence: 8 }
-        s.turns.push(viz.contract.Turn { id, revision: i + 2, accepted_at: i + 9, prompt: std.text.repeat("x", MAX_PROMPT) })
+        s.turns.push(viz.contract.Turn { target: dest, output: std.text.repeat("o", 1024), diagnostic: std.text.repeat("d", 384), id, revision: i + 2, accepted_at: i + 9, prompt: std.text.repeat("x", MAX_PROMPT) })
     }
     round_trip(.Answer(.Snapshot(s.clone())))?
     let extra = s.turns[0].clone()
@@ -50,6 +50,7 @@ test "maximum snapshot fits and larger prompts and histories are refused" {
     assert((try encode(.Ask(.Submit(cmd)))) is .Err(.Limit))
     let invalid = std.bytes.Bytes.new()
     invalid.push_byte(11)
+    invalid.push_u64_be(1)
     invalid.push_u64_be(1)
     invalid.push_u64_be(std.u64.MAX)
     assert((try decode(invalid.view_of())) is .Err(.Limit))

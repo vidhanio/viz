@@ -1,0 +1,5 @@
+Package {
+    name: "acp"
+    caps: []
+    deps: [Dep { name: "jsonrpc", source: .Blood }]
+}

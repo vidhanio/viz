@@ -15,6 +15,7 @@ priv enum Status {
     AlreadyCreated
     UnknownThread
     OperationConflict
+    NotRunning
 }
 
 // Commands and replies have separate zero-based slots in issue/commit order.
@@ -76,6 +77,7 @@ priv fn status(result: viz.client.Outcome) -> Status {
             .WrongMachine => .WrongMachine
             .AlreadyCreated => .AlreadyCreated
             .UnknownThread => .UnknownThread
+            .NotRunning => .NotRunning
             .OperationConflict => .OperationConflict
         }
     }

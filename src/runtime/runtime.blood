@@ -49,11 +49,11 @@ pub fn Runtime.attempted(r: Runtime, id: viz.contract.Operation) -> bool {
     r.store.state.attempted(id)
 }
 
-priv fn Runtime.delivery(mut r: Runtime, id: viz.contract.Operation, stage: str, move next: viz.server.State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn Runtime.delivery(mut r: Runtime, id: viz.contract.Operation, stage: str, body: str, move next: viz.server.State) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if r.stopped { fail .Interrupted }
     r.stopped = true
     let changed = try {
-        write_store(r.store, .Delivery(id, stage.clone()), r.store.state.version(), .None)?
+        write_store(r.store, .Delivery(id, stage.clone(), body.clone()), r.store.state.version(), .None)?
     } catch {
         Error.Interrupted => fail .Interrupted
         Error.Stale => fail .Stale
@@ -67,7 +67,7 @@ priv fn Runtime.delivery(mut r: Runtime, id: viz.contract.Operation, stage: str,
 pub fn Runtime.attempt(mut r: Runtime, id: viz.contract.Operation) -> viz.contract.Command needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let next = r.store.state.clone()
     let .Ok(work) = try next.attempt(id) else { fail .Unavailable }
-    r.delivery(id, "attempted", move next)?
+    r.delivery(id, "attempted", "", move next)?
     work
 }
 
@@ -75,7 +75,7 @@ pub fn Runtime.finish(mut r: Runtime, done: viz.server.Finished) needs { std.sys
     let next = r.store.state.clone()
     next.finish(done)
     if next.version() == r.store.state.version() { fail .Unavailable }
-    r.delivery(done.id, "completed", move next)?
+    r.delivery(done.id, "completed", "", move next)?
 }
 
 // Pump a single peer without waiting for input or buffering output.
@@ -114,4 +114,17 @@ pub fn Runtime.step(mut r: Runtime, id: u64, now: u64, fault: Fault = .None) -> 
     }
     r.listener.write(id, response)?
     true
+}
+
+fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let next = r.store.state.clone()
+    if (try next.advance(owner, change)).is_err() { fail .Unavailable }
+    let (stage, body) = match change {
+        .Started => ("started", "")
+        .Chunk(text) => ("chunk", text.clone())
+        .Completed => ("done", "")
+        .Cancelled => ("cancelled", "")
+        .Interrupted(reason) => ("interrupted", reason.clone())
+    }
+    r.delivery(owner.id, stage, body, move next)?
 }

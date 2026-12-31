@@ -1,5 +1,8 @@
 namespace viz.contract
 
+pub const MAX_OUTPUT: u64 = 1024
+pub const MAX_DIAGNOSTIC: u64 = 384
+
 @derive(Copy, Eq)
 pub struct Machine { pub value: u64 }
 
@@ -25,6 +28,7 @@ pub struct Operation {
 pub enum Intent {
     Create
     Send(str)
+    Stop(Operation)
 }
 
 @derive(Eq)
@@ -41,6 +45,7 @@ pub enum Refusal {
     AlreadyCreated
     UnknownThread
     OperationConflict
+    NotRunning
 }
 
 @derive(Copy, Eq)
@@ -55,8 +60,15 @@ pub struct Reply {
     pub result: Decision
 }
 
+@derive(Copy, Eq, Show)
+pub enum Status { Accepted, Running, Stopping, Completed, Cancelled, Interrupted }
+
 @derive(Eq)
 pub struct Turn {
+    pub target: Target
+    pub status: Status = .Accepted
+    pub output: str = ""
+    pub diagnostic: str = ""
     pub id: Operation
     pub prompt: str
     pub revision: u64
@@ -67,7 +79,7 @@ pub struct Turn {
 pub struct Snapshot {
     pub machine: Machine
     pub revision: u64 = 0
-    pub target: Option<Target> = .None
+    pub targets: Vec<Target> = []
     pub turns: Vec<Turn> = []
 }
 

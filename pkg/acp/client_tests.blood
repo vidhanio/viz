@@ -1,0 +1,77 @@
+namespace acp
+
+test "a held prompt streams until its own cancellation" {
+    let c = Client.new()
+    let agent = Script.new()
+    assert(c.receive(agent.reply(c.initialize(.V1)?)?[0])? is .Ready(_))
+    assert(c.receive(agent.reply(c.open("/")?)?[0])? is .Opened(_))
+    let prompt = c.prompt("hold")?
+    assert(c.receive(agent.reply(prompt.frame)?[0])? == .Text("started"))
+    assert(c.receive(agent.reply(c.cancel(prompt.id)?)?[0])? == .Ended(.Cancelled))
+}
+
+test "v2 insertion is not completion and stale cancellation cannot target a later turn" {
+    let c = Client.new()
+    let a = Script.new()
+    assert(c.receive(a.reply(c.initialize(.V2)?)?[0])? == .Ready(Capabilities { version: .V2, resume: true }))
+    let session = SessionId { value: "s" }
+    assert(c.receive(a.reply(c.open("/", .Some(session.clone()))?)?[0])? == .Opened(session))
+    let call = c.prompt("hello")?
+    let frames = a.reply(call.frame)?
+    assert(c.receive(frames[0])? is .Inserted(_))
+    assert((try c.prompt("busy")) is .Err(.Busy))
+    assert(c.receive(frames[1])? == .Text("started"))
+    assert(c.receive(frames[2])? == .Text(" hello"))
+    assert(c.receive(frames[3])? == .Ended(.Complete))
+    assert((try c.prompt(std.text.repeat("x", MAX_INPUT + 1))) is .Err(.Limit))
+    let _ = c.prompt("hold")?
+    assert((try c.cancel(call.id)) is .Err(.Mismatch))
+    assert((try c.receive(frames[0])) is .Err(.Mismatch))
+}
+
+test "malformed, excessive, refused and disconnected frames expose no payload in errors" {
+    let c = Client.new()
+    let _ = c.initialize(.V2)?
+    assert((try c.receive("bad")) is .Err(.Malformed))
+    assert((try c.receive(std.text.repeat("x", MAX_FRAME + 1))) is .Err(.Limit))
+    let err = jsonrpc.RpcError.invalid_params("secret")
+    let frame = jsonrpc.encode_response(jsonrpc.Response.err(jsonrpc.Id.int(1), move err))?
+    assert((try c.receive(frame)) is .Err(.Refused))
+    assert(c.disconnect() == .Transport)
+    assert((try c.receive(frame)) is .Err(.Transport))
+}
+
+test "v2 caller negotiates v1, preserves future updates and refuses foreign sessions" {
+    let c = Client.new()
+    let a = Script.new()
+    let init = c.initialize(.V2)?
+    let v1 = init.replace("Version\":2", "Version\":1")
+    assert(c.receive(a.reply(v1)?[0])? == .Ready(Capabilities { version: .V1, resume: true }))
+    assert(c.receive(a.reply(c.open("/")?)?[0])? is .Opened(_))
+    let call = c.prompt("hold")?
+    let frame = a.reply(call.frame)?[0].clone()
+    let foreign = frame.replace("\"s\"", "\"different\"")
+    assert((try c.receive(foreign)) is .Err(.Mismatch))
+    let future = frame.replace("agent_message_chunk", "future")
+    assert(c.receive(future)? is .Unknown("future", _))
+    assert(c.receive(frame)? == .Text("started"))
+    let _ = c.cancel(call.id)?
+    assert((try c.cancel(call.id)) is .Err(.Busy))
+}
+
+test "permission and form requests are distinct and can be declined without approval" {
+    let c = Client.new()
+    let id = jsonrpc.Id.str("agent")
+    for method in ["session/request_permission", "elicitation/create", "_extension"] {
+        let frame = jsonrpc.encode_request(jsonrpc.Request.new(id.clone(), method.clone()))?
+        let .Asked(key, kind, _) = c.receive(frame)? else { fail NotFound {} }
+        assert(key == id)
+        match kind {
+            .Permission => assert(method == "session/request_permission")
+            .Form => assert(method == "elicitation/create")
+            .Extension(name) => assert(name == method)
+        }
+        let .Response { response } = jsonrpc.parse_message(decline(key)?)? else { fail NotFound {} }
+        assert(response.id == key && response.is_err())
+    }
+}

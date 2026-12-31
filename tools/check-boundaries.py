@@ -6,23 +6,24 @@ import re
 import subprocess
 
 ALLOWED = {
+    "acp": {"jsonrpc"},
     "viz.contract": set(),
     "viz.server": {"viz.contract"},
     "viz.client": {"viz.contract"},
     "viz.transport": {"viz.contract"},
-    "viz.runtime": {"viz.server", "viz.contract", "viz.transport"},
+    "viz.runtime": {"acp", "toml", "viz.server", "viz.contract", "viz.transport"},
     "viz.connection": {"viz.client", "viz.contract", "viz.transport"},
     "viz.cli": {"viz.client", "viz.connection"},
     "viz": {"viz.runtime", "viz.cli"},
 }
 ALLOWED["lab"] = set(ALLOWED) - {"viz"}
 ALLOWED["verify"] = set()
-SQL = {"sql": set(), "sql.sqlite": {"sql", "bsqlite"}, "bsqlite": set()}
+PINNED = {"jsonrpc": set(), "toml": set(), "sql": set(), "sql.sqlite": {"sql", "bsqlite"}, "bsqlite": set()}
 ALLOWED["viz.runtime"].update({"sql", "sql.sqlite"})
-PURE = {"viz.contract", "viz.client", "viz.server"}
+PURE = {"acp", "viz.contract", "viz.client", "viz.server"}
 
 paths = {name: Path("src", name.removeprefix("viz.")) for name in ALLOWED}
-paths.update(viz=Path("."), lab=Path("tools/lab"), verify=Path("vendor/verify"))
+paths.update(acp=Path("pkg/acp"), viz=Path("."), lab=Path("tools/lab"), verify=Path("vendor/verify"))
 
 # Require explicit membership so a new package cannot silently skip review.
 workspace = re.sub(r"//[^\n]*", "", Path("workspace.blood").read_text())
@@ -30,7 +31,7 @@ members = set(re.findall(r'"([^"]+)"', re.search(r"members\s*:\s*\[([^]]*)", wor
 if members != set(map(str, paths.values())):
     raise SystemExit("workspace.blood members disagree with the package policy")
 
-for root in map(Path, ("app", "src", "tools")):
+for root in map(Path, ("app", "pkg", "src", "tools")):
     for manifest in root.rglob("package.blood"):
         if manifest.parent not in paths.values():
             raise SystemExit(f"{manifest}: unexpected package")
@@ -51,6 +52,8 @@ for name, path in paths.items():
     # access. Check the package field separately from nested Dep fields.
     manifest = re.sub(r"//[^\n]*", "", (path / "package.blood").read_text())
     package_fields = re.sub(r"Dep\s*\{[^{}]*\}", "", manifest)
+    if name == "acp" and re.search(r"\bsrc\s*:", package_fields):
+        raise SystemExit("acp sources must be local to pkg/acp")
     explicit = re.search(r"\bcaps\s*:\s*\[\s*\]", package_fields)
     if not explicit or info.get("caps") != [] or info["allow_ffi"]:
         raise SystemExit(f"{name}: expected caps: [] and no FFI")
@@ -69,11 +72,13 @@ for name, path in paths.items():
         if blocked:
             raise SystemExit(f"{file}: host access or FFI forbidden: {blocked[0]}")
 
-# Only the runtime may import the pinned SQLite adapter and SQL interface.
-for name, deps in SQL.items():
+# Check external packages as well as workspace edges.
+for name, deps in PINNED.items():
     info = json.loads(subprocess.check_output(["blood", "--json", "pkg", "info", name]))
     source = info["source"]
+    if name in {"jsonrpc", "toml"} and info["caps"]:
+        raise SystemExit(f"{name}: expected pure dependency")
     if (source.get("url") != "https://github.com/anomalyco/blood.git"
             or source.get("commit") != "635fdfc3b31d20361847ba01d5da6d3fd8193937"
             or set(info["deps"]) != deps or info["allow_ffi"]):
-        raise SystemExit(f"{name}: unexpected SQL dependency")
+        raise SystemExit(f"{name}: unexpected pinned dependency")
