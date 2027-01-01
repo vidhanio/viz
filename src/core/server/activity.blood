@@ -63,7 +63,7 @@ pub fn State.clear_commands(mut s: State, target: viz.core.Target) {
 }
 
 /// Clears live activity state for a deleted project or thread scope.
-fn State.clear_activity_for_scope(mut s: State, scope: viz.core.Target) {
+fn State.clear_activity_for_scope(mut s: State, scope: viz.core.Scope) {
     s.snapshot.tasks = s.snapshot.tasks.filter { t => !scope.includes(t.target) }
     s.snapshot.notices = s.snapshot.notices.filter { n => !scope.includes(n.target) }
     s.snapshot.commands = s.snapshot.commands.filter { c => !scope.includes(c.target) }

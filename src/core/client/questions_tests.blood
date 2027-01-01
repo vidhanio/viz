@@ -75,13 +75,13 @@ test "Client.answer enforces AnswerTracker across concurrent questions and delay
     assert(c.answer(t, qb, .Decline).is_none())
 
     // Confirm A -> A clears, B stays pending and suppressed!
-    c.receive(viz.core.Reply { command: cmd_a, result: .Accepted(viz.core.Revision { value: 1 }) })
+    c.receive(viz.core.Reply { id: cmd_a.id, command_hash: cmd_a.hash(), result: .Accepted(viz.core.Revision { value: 1 }) })
     assert(!c.answer_tracker.is_pending(t, qa))
     assert(c.answer_tracker.is_pending(t, qb))
     assert(c.answer(t, qb, .Decline).is_none())
 
     // Confirm B -> B clears cleanly and a subsequent answer can be issued.
-    c.receive(viz.core.Reply { command: cmd_b, result: .Accepted(viz.core.Revision { value: 2 }) })
+    c.receive(viz.core.Reply { id: cmd_b.id, command_hash: cmd_b.hash(), result: .Accepted(viz.core.Revision { value: 2 }) })
     assert(!c.answer_tracker.is_pending(t, qb))
     assert(c.answer(t, qb, .Decline).is_some())
 }
@@ -284,7 +284,7 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
     assert((try c.retry(ans1.id)).is_err())
     assert(c.answer_tracker.is_pending(t2, q2))
     // Late reply for ans1 still resolves outcome without re-triggering tracker.
-    c.receive(viz.core.Reply { command: ans1, result: .Accepted(viz.core.Revision { value: 2 }) })
+    c.receive(viz.core.Reply { id: ans1.id, command_hash: ans1.hash(), result: .Accepted(viz.core.Revision { value: 2 }) })
     assert(!c.answer_tracker.is_pending(t1, q1))
 
     // Incremental catalog delta deleting t2 must prune t2's answer attempt too.
@@ -336,11 +336,11 @@ test "Client.disconnect resets pending answer attempts so reconnect can retry sa
     assert(c.answer(t, q, .Decline).is_none())
 
     // A stale Reply for the pre-disconnect command must not clear the new in-flight attempt.
-    c.receive(viz.core.Reply { command: first_cmd, result: .Refused(.Invalid) })
+    c.receive(viz.core.Reply { id: first_cmd.id, command_hash: first_cmd.hash(), result: .Refused(.Invalid) })
     assert(c.answer_tracker.is_pending(t, q))
     assert(c.answer(t, q, .Decline).is_none())
 
     // Confirming the new attempt clears pending state cleanly.
-    c.receive(viz.core.Reply { command: second_cmd, result: .Accepted(viz.core.Revision { value: 2 }) })
+    c.receive(viz.core.Reply { id: second_cmd.id, command_hash: second_cmd.hash(), result: .Accepted(viz.core.Revision { value: 2 }) })
     assert(!c.answer_tracker.is_pending(t, q))
 }

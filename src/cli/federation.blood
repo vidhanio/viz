@@ -135,7 +135,7 @@ priv enum ProbeStep {
 
 priv enum PeerSearchStatus {
     Skipped
-    Matched
+    Matched(viz.core.Page)
     NoProject
     AmbiguousProject(str)
     Refused(str)
@@ -171,15 +171,14 @@ priv fn fed_probe_query(
     s_args: SearchArgs,
 ) -> ProbeResultTag needs { std.sys.Net, std.sys.Clock } {
     let limit: u64 = if s_args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_LIMIT }
-    let scope: viz.core.HistoryScope = match s_args.scope {
+    let scope: viz.core.Scope = match s_args.scope {
         .All => .All
         .Project(ref_key) => {
             let pname = ref_key.as_key()
             let matches = fed_count_named_projects(tmp, pname)
             if matches == 0u64 { return .Online(.NoProject) }
             if matches > 1u64 { return .Online(.AmbiguousProject(pname)) }
-            let .Ok(found) = try tmp.locate(pname, true) else { return .Online(.NoProject) }
-            let .Some(pid) = found.project else { return .Online(.NoProject) }
+            let .Ok(pid) = try tmp.locate_project(pname) else { return .Online(.NoProject) }
             .Project(pid)
         }
         .Thread(ref_key) => {
@@ -192,7 +191,7 @@ priv fn fed_probe_query(
         .Err(_) => return .Online(.Refused("invalid search query (check term length and limits)")),
     }
     match (try link.read(mut tmp, q)) {
-        .Ok(_) => .Online(.Matched)
+        .Ok(page) => .Online(.Matched(move page))
         .Err(.Lost | .TimedOut) => {
             let diag = link.recent_stderr()
             .Partitioned(if diag.is_empty() { "search read failed" } else { diag })
@@ -326,9 +325,9 @@ priv fn fed_probe_peers(
                     continue
                 }
                 match search {
-                    .Matched => {
+                    .Matched(page) => {
                         matched_search_project = true
-                        pages.push(m, client.reading_owned())
+                        pages.push(m, page.clone())
                     }
                     .AmbiguousProject(pname) => {
                         if search_error.is_none() {

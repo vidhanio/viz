@@ -137,7 +137,7 @@ test "same-numbered threads on Machine 1 and Machine 2 stay strictly isolated" {
     assert(c2_new.machine == FED_M2 && c2_new.intent == .StartThread { project: .Some(viz.core.Project { value: 1 }), title: "Remote Child", parent: .None })
 
     // Reply for M2 resolves only M2's operation, never M1's.
-    assert(fc.receive(viz.core.Reply { command: c2.clone(), result: .Accepted(viz.core.Revision { value: 2 }) }))
+    assert(fc.receive(FED_M2, viz.core.Reply { id: c2.id, command_hash: c2.hash(), result: .Accepted(viz.core.Revision { value: 2 }) }))
     assert(fc.outcome(FED_M2, c2.id) == .Accepted(viz.core.Revision { value: 2 }))
     assert(fc.outcome(FED_M1, c1.id) == .Unknown)
 

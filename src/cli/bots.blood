@@ -176,7 +176,7 @@ fn bot_command(
     match action {
         .Create { dir, instructions, discord, project, title } => {
             let project_opt: Option<viz.core.Project> = match project {
-                .Some(proj_ref) => c.locate(proj_ref.as_key(), true)?.project
+                .Some(proj_ref) => .Some(c.locate_project(proj_ref.as_key())?)
                 .None => .None
             }
             let bot_dir = match dir {
@@ -191,8 +191,9 @@ fn bot_command(
                 if discord is .Some(d) { .Some(viz.core.DiscordProfile { value: d.value.clone() }) } else { .None },
             )
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
+            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
+            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            let .Some(.Thread(created)) = resolved.allocated else { fail .Lost }
             write_thread_output(c, created.project_u64(), created.thread.value, if json { .Json } else { .PlainId })?
         }
         .Set { instructions, discord, no_discord, thread } => {
@@ -216,28 +217,28 @@ fn bot_command(
                 c.update_bot(t.thread, instructions, patch)
             }
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+            refresh_after_perform(mut link, mut c, cmd.id)?
             write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
         }
         .Pause { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.pause(t.thread)
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+            refresh_after_perform(mut link, mut c, cmd.id)?
             write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
         }
         .Resume { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.resume(t.thread)
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+            refresh_after_perform(mut link, mut c, cmd.id)?
             write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
         }
         .Wipe { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.wipe(t.thread)
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+            refresh_after_perform(mut link, mut c, cmd.id)?
             write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
         }
     }
@@ -258,19 +259,16 @@ fn watch_command(
                 resolved_targets.push(c.locate(key.as_key())?.thread)
             }
             let wire_mode: viz.core.WatchMode = if any { .Any } else { .All }
-            let before_max: u64 = 0
-            for w in c.watches() {
-                if w.id.value > before_max { before_max = w.id.value }
-            }
             let cmd = c.add_watch(subscriber.thread, wire_mode, resolved_targets)
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
+            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            let .Some(.Watch(watch_id)) = resolved.allocated else { fail .Lost }
             let all_watches = collect_watches(c)
-            let created: Option<WatchJson> = .None
-            for w in all_watches {
-                if w.id > before_max && w.subscriber_project == subscriber.project_u64() && w.subscriber_thread == subscriber.thread.value {
-                    created = .Some(w.clone())
-                }
+            let created: Option<WatchJson> = for w in all_watches {
+                if w.id == watch_id.value { break .Some(w.clone()) }
+            } else {
+                .None
             }
             if created is .Some(found) {
                 if json {
@@ -289,7 +287,7 @@ fn watch_command(
         .Cancel { id } => {
             let cmd = c.cancel_watch(viz.core.SubscriptionId { value: id.value })
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+            refresh_after_perform(mut link, mut c, cmd.id)?
             if json {
                 let remaining = collect_watches(c)
                 std.sys.Stdio.write_out("${std.json.encode(remaining)}\n")?
@@ -310,7 +308,7 @@ fn message_command(
     let to_target = c.locate(to.as_key())?
     let cmd = c.relay_message(from_target.thread, to_target.thread, text)
     link.perform(mut c, cmd)?
-    refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+    refresh_after_perform(mut link, mut c, cmd.id)?
     if json {
         let payload = MessageJson {
             from_project: from_target.project_u64(),
@@ -488,6 +486,34 @@ fn write_wait_output(
     }
 }
 
+priv fn fetch_turn_output_within(
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+    thread_id: u64,
+    rev: u64,
+    deadline: Option<u64>,
+) -> Option<Option<str>> needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure } {
+    let query = viz.core.client.page(viz.core.Thread { value: thread_id }, .Turn, rev, viz.core.PAGE_SIZE)
+    match deadline {
+        .Some(end_ns) => {
+            let now = std.sys.Clock.now()
+            if now >= end_ns { return .None }
+            match (try link.read_within(mut c, query, end_ns - now)) {
+                .Ok(page) => .Some(find_assistant_entry_text(page))
+                .Err(.TimedOut) => {
+                    if std.sys.Clock.now() >= end_ns { return .None }
+                    fail .TimedOut
+                }
+                .Err(err) => fail err
+            }
+        }
+        .None => {
+            let page = link.read(mut c, query)?
+            .Some(find_assistant_entry_text(page))
+        }
+    }
+}
+
 fn wait_command(
     targets: Vec<TargetRef>,
     mode: WaitMode,
@@ -517,31 +543,13 @@ fn wait_command(
             if !brief {
                 for i in 0u64..metas.len() {
                     if metas[i].output_truncated && metas[i].latest_rev > 0u64 {
-                        let query = viz.core.client.page(viz.core.Thread { value: states[i].thread }, .Turn, metas[i].latest_rev, 3)
-                        match deadline {
-                            .Some(end_ns) => {
-                                let now = std.sys.Clock.now()
-                                if now >= end_ns {
-                                    write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
-                                    return EXIT_TIMEOUT
-                                }
-                                match (try link.read_within(mut c, query, end_ns - now)) {
-                                    .Ok(()) => {}
-                                    .Err(.TimedOut) => {
-                                        if std.sys.Clock.now() >= end_ns {
-                                            write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
-                                            return EXIT_TIMEOUT
-                                        }
-                                        fail .TimedOut
-                                    }
-                                    .Err(err) => fail err
-                                }
+                        match fetch_turn_output_within(mut link, mut c, states[i].thread, metas[i].latest_rev, deadline)? {
+                            .None => {
+                                write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
+                                return EXIT_TIMEOUT
                             }
-                            .None => link.read(mut c, query)?
-                        }
-                        let page = c.reading()
-                        if page.entries.len() == 3 && page.entries[1].kind == .Assistant {
-                            states[i].output = page.entries[1].text.clone()
+                            .Some(.Some(full_text)) => states[i].output = full_text
+                            .Some(.None) => {}
                         }
                     }
                 }

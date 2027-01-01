@@ -96,13 +96,6 @@ priv struct QuestionChoiceRow {
 }
 
 @derive(sql.Row)
-priv struct QuestionFieldRow {
-    priv question_id: u64
-    priv field_key: str
-    priv field_value: str
-}
-
-@derive(sql.Row)
 struct OwnerAttachmentRow {
     owner_id: u64
     position: u64
@@ -118,11 +111,11 @@ priv struct TimerRow {
     priv project_id: Option<u64>
     priv thread_id: u64
     priv kind: str
-    priv name: str
-    priv cron: str
-    priv tz: str
+    priv name: Option<str>
+    priv cron: Option<str>
+    priv tz: Option<str>
     priv prompt: str
-    priv due_at: u64
+    priv due_at: Option<u64>
     priv next_due: u64
     priv last_fired: Option<u64>
 }
@@ -191,8 +184,13 @@ priv struct ReceiptRow {
     priv command_hash: Vec<u8>
     priv revision: Option<u64>
     priv refusal: Option<str>
+    priv allocated_kind: Option<str>
     priv allocated_project: Option<u64>
-    priv allocated_thread: Option<u64>
+    priv allocated_id: Option<u64>
+    priv disposition_kind: Option<str>
+    priv disposition_session: Option<str>
+    priv disposition_sequence: Option<str>
+    priv disposition_queue_id: Option<u64>
 }
 
 @derive(sql.Row)
@@ -245,25 +243,6 @@ priv fn refusal_from_str(text: str) -> viz.core.Refusal fails { sql.Error } {
     }
 }
 
-priv fn decode_answer_value(kind: str, option: Option<str>, move fields: Vec<(str, str)>) -> viz.core.AnswerValue fails { sql.Error } {
-    match kind {
-        "allow" => {
-            let .Some(opt) = option else { fail .Decode }
-            .AllowOption(opt.clone())
-        }
-        "form" => .FormSubmit(fields)
-        "accept-url" => .AcceptUrl
-        "decline" => .Decline
-        _ => fail .Decode
-    }
-}
-
-priv struct HydratedAttachments {
-    priv turns: Map<u64, Vec<viz.core.AttachmentSlot>>
-    priv queue: Map<u64, Vec<viz.core.AttachmentSlot>>
-    priv receipt_items: Map<u64, Vec<viz.core.AttachmentSlot>>
-}
-
 fn push_owner_attachment(
     mut map: Map<u64, Vec<viz.core.AttachmentSlot>>,
     row: OwnerAttachmentRow,
@@ -283,20 +262,165 @@ fn push_owner_attachment(
     map.insert(row.owner_id, move list)
 }
 
-priv fn batch_load_hydrated_attachments() -> HydratedAttachments needs { sql.Db } fails { sql.Error } {
+priv fn load_turn_attachments_for(revisions: [u64]) -> Map<u64, Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
     let turns = Map.new<u64, Vec<viz.core.AttachmentSlot>>()
-    let queue = Map.new<u64, Vec<viz.core.AttachmentSlot>>()
-    let receipt_items = Map.new<u64, Vec<viz.core.AttachmentSlot>>()
-    for row in (sql"SELECT r.turn_revision AS owner_id, r.position, b.digest, b.size, b.mime, b.filename FROM turn_attachments r JOIN blobs b ON r.digest = b.digest ORDER BY r.turn_revision ASC, r.ord ASC".query_as<OwnerAttachmentRow>()?) {
-        push_owner_attachment(mut turns, row)?
+    if revisions.is_empty() { return turns }
+    let off: u64 = 0
+    while off < revisions.len {
+        let end = std.num.min(off + SQL_IN_CHUNK, revisions.len)
+        let chunk = revisions[off..end]
+        let in_revs = sql.list(chunk)
+        for row in (sql"SELECT r.turn_revision AS owner_id, r.position, b.digest, b.size, b.mime, b.filename FROM turn_attachments r JOIN blobs b ON r.digest = b.digest WHERE r.turn_revision IN $in_revs ORDER BY r.turn_revision ASC, r.ord ASC".query_as<OwnerAttachmentRow>()?) {
+            push_owner_attachment(mut turns, row)?
+        }
+        off = end
     }
+    turns
+}
+
+priv fn load_queue_attachments() -> Map<u64, Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
+    let queue = Map.new<u64, Vec<viz.core.AttachmentSlot>>()
     for row in (sql"SELECT r.queue_id AS owner_id, r.position, b.digest, b.size, b.mime, b.filename FROM queue_attachments r JOIN blobs b ON r.digest = b.digest ORDER BY r.queue_id ASC, r.ord ASC".query_as<OwnerAttachmentRow>()?) {
         push_owner_attachment(mut queue, row)?
     }
-    for row in (sql"SELECT r.receipt_item_id AS owner_id, r.position, b.digest, b.size, b.mime, b.filename FROM receipt_item_attachments r JOIN blobs b ON r.digest = b.digest ORDER BY r.receipt_item_id ASC, r.ord ASC".query_as<OwnerAttachmentRow>()?) {
-        push_owner_attachment(mut receipt_items, row)?
+    queue
+}
+
+priv fn decode_allocated_resource(
+    kind: Option<str>,
+    proj: Option<u64>,
+    id: Option<u64>,
+) -> Option<viz.core.AllocatedResource> fails { sql.Error } {
+    match kind {
+        .None => {
+            if proj.is_some() || id.is_some() { fail .Decode }
+            .None
+        }
+        .Some("project") => {
+            let .Some(pid) = id else { fail .Decode }
+            if proj.is_some() { fail .Decode }
+            .Some(.Project(viz.core.Project { value: pid }))
+        }
+        .Some("thread") => {
+            let .Some(tid) = id else { fail .Decode }
+            .Some(.Thread(target_from_cols(proj, tid)))
+        }
+        .Some("timer") => {
+            let .Some(tid) = id else { fail .Decode }
+            if proj.is_some() { fail .Decode }
+            .Some(.Timer(viz.core.TimerId { value: tid }))
+        }
+        .Some("watch") => {
+            let .Some(wid) = id else { fail .Decode }
+            if proj.is_some() { fail .Decode }
+            .Some(.Watch(viz.core.SubscriptionId { value: wid }))
+        }
+        _ => fail .Decode
     }
-    HydratedAttachments { turns, queue, receipt_items }
+}
+
+priv fn decode_disposition(
+    kind: Option<str>,
+    sess: Option<str>,
+    seq: Option<str>,
+    qid: Option<u64>,
+) -> Option<viz.core.SubmissionDisposition> fails { sql.Error } {
+    match kind {
+        .None => {
+            if sess.is_some() || seq.is_some() || qid.is_some() { fail .Decode }
+            .None
+        }
+        .Some("started") => {
+            let .Some(s) = sess else { fail .Decode }
+            let .Some(q) = seq else { fail .Decode }
+            if qid.is_some() { fail .Decode }
+            .Some(.Started(viz.core.Operation {
+                session: viz.core.SessionId { value: unsigned(s)? },
+                sequence: unsigned(q)?,
+            }))
+        }
+        .Some("queued") => {
+            let .Some(id) = qid else { fail .Decode }
+            if sess.is_some() || seq.is_some() { fail .Decode }
+            .Some(.Queued(viz.core.QueueId { value: id }))
+        }
+        .Some("steering") => {
+            let .Some(id) = qid else { fail .Decode }
+            if sess.is_some() || seq.is_some() { fail .Decode }
+            .Some(.Steering(viz.core.QueueId { value: id }))
+        }
+        _ => fail .Decode
+    }
+}
+
+/// On-demand SQLite lookup for a single persisted receipt and its items/attachments.
+fn load_receipt(op: viz.core.Operation) -> Option<viz.core.server.StoredReceipt> needs { sql.Db } fails { sql.Error } {
+    let session = "${op.session.value}"
+    let sequence = "${op.sequence}"
+    let .Some(row) = sql"SELECT session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id FROM receipts WHERE session=$session AND sequence=$sequence".query_opt<ReceiptRow>()? else {
+        return .None
+    }
+    let .Some(command_hash) = viz.core.CommandHash.from_bytes(row.command_hash.view_of()) else { fail .Decode }
+    let allocated = decode_allocated_resource(row.allocated_kind, row.allocated_project, row.allocated_id)?
+    let disposition = decode_disposition(row.disposition_kind, row.disposition_session, row.disposition_sequence, row.disposition_queue_id)?
+    let result: viz.core.Decision = match (row.revision, row.refusal) {
+        (.Some(rev), .None) => .Accepted(viz.core.Revision { value: rev })
+        (.None, .Some(reason)) => .Refused(refusal_from_str(reason)?)
+        _ => fail .Decode
+    }
+    let item_rows = sql"SELECT id, session, sequence, kind, group_ord, target_project, target_thread, queue_id, prompt FROM receipt_items WHERE session=$session AND sequence=$sequence ORDER BY kind ASC, group_ord ASC, item_ord ASC".query_as<ReceiptItemRow>()?
+    let atts_by_item = Map.new<u64, Vec<viz.core.AttachmentSlot>>()
+    if !item_rows.is_empty() {
+        let item_ids: Vec<u64> = Vec.with_capacity(item_rows.len())
+        for r in item_rows { item_ids.push(r.id) }
+        let off: u64 = 0
+        while off < item_ids.len() {
+            let end = std.num.min(off + SQL_IN_CHUNK, item_ids.len())
+            let chunk = item_ids.slice(off, end)
+            let in_ids = sql.list(chunk.view_of())
+            for att_row in (sql"SELECT r.receipt_item_id AS owner_id, r.position, b.digest, b.size, b.mime, b.filename FROM receipt_item_attachments r JOIN blobs b ON r.digest = b.digest WHERE r.receipt_item_id IN $in_ids ORDER BY r.receipt_item_id ASC, r.ord ASC".query_as<OwnerAttachmentRow>()?) {
+                push_owner_attachment(mut atts_by_item, att_row)?
+            }
+            off = end
+        }
+    }
+    let taken: Vec<viz.core.TakenBackItem> = []
+    let halted: Vec<viz.core.HaltedGroup> = []
+    for ir in item_rows {
+        let item = viz.core.TakenBackItem {
+            id: viz.core.QueueId { value: ir.queue_id },
+            prompt: ir.prompt.clone(),
+            attachments: atts_by_item.remove(ir.id) ?? [],
+        }
+        match ir.kind {
+            "taken" => taken.push(move item)
+            "halted" => {
+                let tgt = target_from_cols(ir.target_project, ir.target_thread)
+                let added = for g in mut halted {
+                    if g.target == tgt {
+                        g.items.push(item.clone())
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !added {
+                    halted.push(viz.core.HaltedGroup { target: tgt, items: [move item] })
+                }
+            }
+            _ => fail .Decode
+        }
+    }
+    .Some(viz.core.server.StoredReceipt {
+        id: op,
+        command_hash,
+        sync_seq: viz.core.SyncSeq { value: 0 },
+        allocated,
+        disposition,
+        taken,
+        halted,
+        result,
+    })
 }
 
 priv fn target_from_cols(project_id: Option<u64>, thread_id: u64) -> viz.core.Target {
@@ -397,8 +521,6 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
         }
     }
 
-    let atts = batch_load_hydrated_attachments()?
-
     let pending_rows = sql"SELECT tu.revision, t.project_id, tu.thread_id, tu.session, tu.sequence, tu.status, tu.prompt, COALESCE(e.body, '') AS output, tu.diagnostic, tu.accepted_at, tu.pending, tu.attempted FROM turns tu JOIN threads t ON t.id = tu.thread_id LEFT JOIN entries e ON e.session = tu.session AND e.sequence = tu.sequence AND e.kind = 'assistant' WHERE tu.pending=1 ORDER BY tu.revision ASC".query_as<TurnRow>()?
     let remaining: u64 = if pending_rows.len() < viz.core.LIVE_TURNS {
         viz.core.LIVE_TURNS - pending_rows.len()
@@ -410,6 +532,12 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
     } else {
         []
     }
+    let selected_revs: Vec<u64> = Vec.with_capacity(pending_rows.len() + recent.len())
+    for r in pending_rows { selected_revs.push(r.revision) }
+    for r in recent { selected_revs.push(r.revision) }
+    let turn_atts = load_turn_attachments_for(selected_revs.view_of())?
+    let queue_atts = load_queue_attachments()?
+
     let turns: Vec<viz.core.Turn> = []
     let pending: Vec<(viz.core.Operation, viz.core.Command)> = []
     let attempted: Vec<viz.core.Operation> = []
@@ -424,11 +552,11 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
             pending_rows[i].revision < recent[j - 1].revision
         }
         if take_pending {
-            push_turn(pending_rows[i], machine, mut atts.turns, mut turns, mut pending, mut attempted)?
+            push_turn(pending_rows[i], machine, mut turn_atts, mut turns, mut pending, mut attempted)?
             i += 1
         } else {
             j -= 1
-            push_turn(recent[j], machine, mut atts.turns, mut turns, mut pending, mut attempted)?
+            push_turn(recent[j], machine, mut turn_atts, mut turns, mut pending, mut attempted)?
         }
     }
 
@@ -444,7 +572,8 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
                 sequence: unsigned(row.sequence)?,
             },
             prompt: row.prompt.clone(),
-            attachments: atts.queue.remove(row.id) ?? [],
+            prompt_bytes: row.prompt.len(),
+            attachments: queue_atts.remove(row.id) ?? [],
             mode: queue_intent_from_str(row.mode)?,
             state,
             note: row.note.clone(),
@@ -453,20 +582,14 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
     }
 
     let choices_by_q = Map.new<u64, Vec<viz.core.PermissionChoice>>()
-    for c in (sql"SELECT question_id, choice_id, label FROM question_choices ORDER BY question_id ASC, position ASC".query_as<QuestionChoiceRow>()?) {
+    for c in (sql"SELECT qc.question_id, qc.choice_id, qc.label FROM question_choices qc JOIN questions q ON q.id = qc.question_id WHERE q.status = 'pending' ORDER BY qc.question_id ASC, qc.position ASC".query_as<QuestionChoiceRow>()?) {
         let list = choices_by_q.remove(c.question_id) ?? []
         list.push(viz.core.PermissionChoice { id: c.choice_id.clone(), label: c.label.clone() })
         choices_by_q.insert(c.question_id, move list)
     }
-    let fields_by_q = Map.new<u64, Vec<(str, str)>>()
-    for f in (sql"SELECT question_id, field_key, field_value FROM question_answer_fields ORDER BY question_id ASC, position ASC".query_as<QuestionFieldRow>()?) {
-        let list = fields_by_q.remove(f.question_id) ?? []
-        list.push((f.field_key.clone(), f.field_value.clone()))
-        fields_by_q.insert(f.question_id, move list)
-    }
 
     let questions: Vec<viz.core.PendingQuestion> = []
-    for row in (sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.status, q.answer_kind, q.answer_option, q.answered_session, q.answered_sequence, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id ORDER BY q.id ASC".query_as<QuestionRow>()?) {
+    for row in (sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.status, q.answer_kind, q.answer_option, q.answered_session, q.answered_sequence, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' ORDER BY q.id ASC".query_as<QuestionRow>()?) {
         let qid = row.id
         let kind: viz.core.QuestionKind = match row.kind {
             "permission" => .Permission { title: row.prompt.clone(), options: choices_by_q.remove(qid) ?? [] }
@@ -475,25 +598,13 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
             _ => fail .Decode
         }
         let status = question_status_from_str(row.status)?
-        let answer: Option<viz.core.AnswerValue> = match row.answer_kind {
-            .Some(ak) => .Some(decode_answer_value(ak, row.answer_option, fields_by_q.remove(qid) ?? [])?)
-            .None => .None
-        }
-        let answered_by: Option<viz.core.Operation> = match (row.answered_session, row.answered_sequence) {
-            (.Some(s), .Some(q)) => .Some(viz.core.Operation {
-                session: viz.core.SessionId { value: unsigned(s)? },
-                sequence: unsigned(q)?,
-            })
-            (.None, .None) => .None
-            _ => fail .Decode
-        }
         questions.push(viz.core.PendingQuestion {
             id: viz.core.QuestionId { value: qid },
             target: target_from_cols(row.project_id, row.thread_id),
             kind,
             status,
-            answer,
-            answered_by,
+            answer: .None,
+            answered_by: .None,
             created_at: viz.core.Timestamp { value: row.created_at },
         })
     }
@@ -501,11 +612,21 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
     let timers: Vec<viz.core.TimerInfo> = []
     for row in (sql"SELECT tm.id, t.project_id, tm.thread_id, tm.kind, tm.name, tm.cron, tm.tz, tm.prompt, tm.due_at, tm.next_due, tm.last_fired FROM timers tm JOIN threads t ON t.id = tm.thread_id ORDER BY tm.next_due ASC, tm.id ASC".query_as<TimerRow>()?) {
         let kind: viz.core.TimerKind = match row.kind {
-            "once" => .Once { due_at: viz.core.Timestamp { value: row.due_at } }
-            "repeating" => .Repeating {
-                name: viz.core.ScheduleName { value: row.name.clone() },
-                cron: row.cron.clone(),
-                tz: row.tz.clone(),
+            "once" => {
+                let .Some(due_at) = row.due_at else { fail .Decode }
+                if row.name.is_some() || row.cron.is_some() || row.tz.is_some() { fail .Decode }
+                .Once { due_at: viz.core.Timestamp { value: due_at } }
+            }
+            "repeating" => {
+                let .Some(name) = row.name else { fail .Decode }
+                let .Some(cron) = row.cron else { fail .Decode }
+                let .Some(tz) = row.tz else { fail .Decode }
+                if row.due_at.is_some() { fail .Decode }
+                .Repeating {
+                    name: viz.core.ScheduleName { value: name.clone() },
+                    cron: cron.clone(),
+                    tz: tz.clone(),
+                }
             }
             _ => fail .Decode
         }
@@ -514,6 +635,7 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
             target: target_from_cols(row.project_id, row.thread_id),
             kind,
             prompt: row.prompt.clone(),
+            prompt_bytes: row.prompt.len(),
             next_due: viz.core.Timestamp { value: row.next_due },
             last_fired: row.last_fired.map { move v => viz.core.Timestamp { value: v } },
         })
@@ -596,67 +718,6 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
         ))
     }
 
-    let taken_by_op = Map.new<viz.core.Operation, Vec<viz.core.TakenBackItem>>()
-    let halted_by_op = Map.new<viz.core.Operation, Vec<viz.core.HaltedGroup>>()
-    for row in (sql"SELECT id, session, sequence, kind, group_ord, target_project, target_thread, queue_id, prompt FROM receipt_items ORDER BY session ASC, sequence ASC, kind ASC, group_ord ASC, item_ord ASC".query_as<ReceiptItemRow>()?) {
-        let op = viz.core.Operation {
-            session: viz.core.SessionId { value: unsigned(row.session)? },
-            sequence: unsigned(row.sequence)?,
-        }
-        let item = viz.core.TakenBackItem {
-            id: viz.core.QueueId { value: row.queue_id },
-            prompt: row.prompt.clone(),
-            attachments: atts.receipt_items.remove(row.id) ?? [],
-        }
-        match row.kind {
-            "taken" => {
-                let list = taken_by_op.remove(op) ?? []
-                list.push(move item)
-                taken_by_op.insert(op, move list)
-            }
-            "halted" => {
-                let tgt = target_from_cols(row.target_project, row.target_thread)
-                let groups = halted_by_op.remove(op) ?? []
-                let added = for g in mut groups {
-                    if g.target == tgt {
-                        g.items.push(item.clone())
-                        break true
-                    }
-                } else {
-                    false
-                }
-                if !added {
-                    groups.push(viz.core.HaltedGroup { target: tgt, items: [move item] })
-                }
-                halted_by_op.insert(op, move groups)
-            }
-            _ => fail .Decode
-        }
-    }
-
-    let receipts: Vec<viz.core.server.StoredReceipt> = []
-    for row in (sql"SELECT session, sequence, command_hash, revision, refusal, allocated_project, allocated_thread FROM receipts".query_as<ReceiptRow>()?) {
-        let .Some(command_hash) = viz.core.CommandHash.from_bytes(row.command_hash.view_of()) else { fail .Decode }
-        let id = viz.core.Operation {
-            session: viz.core.SessionId { value: unsigned(row.session)? },
-            sequence: unsigned(row.sequence)?,
-        }
-        let allocated: Option<viz.core.Target> = match (row.allocated_project, row.allocated_thread) {
-            (.Some(ap), .Some(at)) => .Some(target_from_cols(.Some(ap), at))
-            (.None, .Some(at)) => .Some(target_from_cols(.None, at))
-            (.None, .None) => .None
-            _ => fail .Decode
-        }
-        let result: viz.core.Decision = match (row.revision, row.refusal) {
-            (.Some(rev), .None) => .Accepted(viz.core.Revision { value: rev })
-            (.None, .Some(reason)) => .Refused(refusal_from_str(reason)?)
-            _ => fail .Decode
-        }
-        let taken = taken_by_op.remove(id) ?? []
-        let halted = halted_by_op.remove(id) ?? []
-        receipts.push(viz.core.server.StoredReceipt { id, command_hash, allocated, taken, halted, result })
-    }
-
     let state = viz.core.server.State.hydrate(viz.core.server.PersistedState {
         machine,
         version: head.version,
@@ -667,7 +728,7 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
         turns: move turns,
         pending: move pending,
         attempted,
-        receipts,
+        receipts: [],
         agents: agents.clone(),
         next_queue: head.next_queue,
         queue: move queue,
@@ -681,5 +742,6 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
         pending_wakeups,
         usage_reports: move usage_reports,
     })
+    state.set_external_receipt_store(true)
     Store { instance: viz.core.StoreId { value: unsigned(head.instance)? }, server_cwd: head.cwd.clone(), state, timers: timer_book }
 }

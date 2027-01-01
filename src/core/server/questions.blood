@@ -208,6 +208,6 @@ pub fn QuestionBook.cancel_all_pending(mut b: QuestionBook) -> u64 {
 }
 
 /// Drops all tracked questions belonging to a deleted project or thread scope.
-pub fn QuestionBook.delete_scope(mut b: QuestionBook, scope: viz.core.Target) {
+pub fn QuestionBook.delete_scope(mut b: QuestionBook, scope: viz.core.Scope) {
     b.questions = b.questions.filter { q => !scope.includes(q.target) }
 }

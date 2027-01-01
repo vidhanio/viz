@@ -4,20 +4,20 @@ namespace viz.runtime
 priv struct EntryBodyRow {
     priv cursor: u64
     priv body: str
-    priv indexed: u64
 }
 
-fn delete_scope_tx(mut tx: sql.Tx, scope: viz.core.Target) needs { sql.Db } fails { sql.Error } {
-    let tid = scope.thread.value
-    if tid != 0 {
-        let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE thread_id=$tid AND indexed=1")?
-        let n = tx.exec(sql"DELETE FROM threads WHERE id=$tid")?
-        if n != 1 { fail .Decode }
-    } else {
-        let .Some(pid) = scope.project_u64() else { fail .Decode }
-        let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', e.cursor, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE t.project_id=$pid AND e.indexed=1")?
-        let n = tx.exec(sql"DELETE FROM projects WHERE id=$pid")?
-        if n != 1 { fail .Decode }
+fn delete_scope_tx(mut tx: sql.Tx, target: viz.core.CatalogTarget) needs { sql.Db } fails { sql.Error } {
+    match target {
+        .Thread(t) => {
+            let tid = t.value
+            let n = tx.exec(sql"DELETE FROM threads WHERE id=$tid")?
+            if n != 1 { fail .Decode }
+        }
+        .Project(p) => {
+            let pid = p.value
+            let n = tx.exec(sql"DELETE FROM projects WHERE id=$pid")?
+            if n != 1 { fail .Decode }
+        }
     }
     // Prune watches whose targets became empty, and settle WatchMode.All watches whose remaining targets are all observed.
     let _ = tx.exec(sql"DELETE FROM watches WHERE NOT EXISTS (SELECT 1 FROM watch_targets WHERE watch_id=watches.id)")?
@@ -30,18 +30,16 @@ fn index_new_turn(mut tx: sql.Tx, turn: view viz.core.Turn) needs { sql.Db } fai
     let sequence = "${turn.id.sequence}"
     let tid = turn.target.thread.value
     let text = turn.prompt
-    let pos = rev * 3
     let prompt_k = EntryKind.as_str(.Prompt)
     let assistant_k = EntryKind.as_str(.Assistant)
     let accepted_k = EntryKind.as_str(.Accepted)
-    let prompt_indexed: u64 = if text.is_empty() { 0 } else { 1 }
-    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$tid,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence,$prompt_indexed FROM entries WHERE thread_id=$tid")?
-    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,thread_id,turn,entry+1,$assistant_k,'',session,sequence,0 FROM entries WHERE cursor=$pos")?
-    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,thread_id,turn,entry+2,$accepted_k,'',session,sequence,0 FROM entries WHERE cursor=$pos")?
-    if !text.is_empty() {
-        let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
-    }
-    insert_entry_attachments(mut tx, pos, turn.attachments.view_of())?
+    let next_entry = tx.scalar<u64>(sql"SELECT COALESCE(MAX(entry), 0) + 1 FROM entries WHERE thread_id=$tid")?
+    let prompt_cursor = tx.scalar<u64>(sql"INSERT INTO entries(thread_id, turn, entry, kind, body, session, sequence) VALUES($tid, $rev, $next_entry, $prompt_k, $text, $session, $sequence) RETURNING cursor")?
+    let e2 = next_entry + 1
+    let e3 = next_entry + 2
+    let _ = tx.exec(sql"INSERT INTO entries(thread_id, turn, entry, kind, body, session, sequence) VALUES($tid, $rev, $e2, $assistant_k, '', $session, $sequence)")?
+    let _ = tx.exec(sql"INSERT INTO entries(thread_id, turn, entry, kind, body, session, sequence) VALUES($tid, $rev, $e3, $accepted_k, '', $session, $sequence)")?
+    insert_entry_attachments(mut tx, prompt_cursor, turn.attachments.view_of())?
 }
 
 fn index_relayed_message(mut tx: sql.Tx, op: viz.core.Operation, msg: view viz.core.server.RelayedMessage) needs { sql.Db } fails { sql.Error } {
@@ -50,43 +48,21 @@ fn index_relayed_message(mut tx: sql.Tx, op: viz.core.Operation, msg: view viz.c
     let sequence = "${op.sequence}"
     let tid = msg.to.thread.value
     let text = "[from thread ${msg.from.thread.value}] ${msg.body}"
-    let pos = rev * 3
     let prompt_k = EntryKind.as_str(.Prompt)
-    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$tid,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence,1 FROM entries WHERE thread_id=$tid")?
-    let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
-}
-
-fn finalize_assistant_fts(mut tx: sql.Tx, session: str, sequence: str) needs { sql.Db } fails { sql.Error } {
-    let assistant_k = EntryKind.as_str(.Assistant)
-    let .Some(row) = tx.query_opt<EntryBodyRow>(sql"SELECT cursor, body, indexed FROM entries WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")? else { fail .Decode }
-    if row.indexed == 0 && !row.body.is_empty() {
-        let cursor = row.cursor
-        let body = row.body
-        let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $body)")?
-        let n = tx.exec(sql"UPDATE entries SET indexed=1 WHERE cursor=$cursor")?
-        if n != 1 { fail .Decode }
-    }
+    let next_entry = tx.scalar<u64>(sql"SELECT COALESCE(MAX(entry), 0) + 1 FROM entries WHERE thread_id=$tid")?
+    let _ = tx.exec(sql"INSERT INTO entries(thread_id, turn, entry, kind, body, session, sequence) VALUES($tid, $rev, $next_entry, $prompt_k, $text, $session, $sequence)")?
 }
 
 fn set_state_entry(mut tx: sql.Tx, session: str, sequence: str, kind: EntryKind, body: str) needs { sql.Db } fails { sql.Error } {
     let stage = EntryKind.as_str(kind)
     let prompt_k = EntryKind.as_str(.Prompt)
     let assistant_k = EntryKind.as_str(.Assistant)
-    let .Some(old) = tx.query_opt<EntryBodyRow>(sql"SELECT cursor, body, indexed FROM entries WHERE session=$session AND sequence=$sequence AND kind NOT IN ($prompt_k,$assistant_k)")? else { fail .Decode }
+    let .Some(old) = tx.query_opt<EntryBodyRow>(sql"SELECT cursor, body FROM entries WHERE session=$session AND sequence=$sequence AND kind NOT IN ($prompt_k,$assistant_k)")? else { fail .Decode }
     let cursor = old.cursor
-    if old.indexed == 1 {
-        let old_body = old.body
-        let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) VALUES('delete', $cursor, $old_body)")?
-    }
-    let next_indexed: u64 = if body.is_empty() { 0 } else { 1 }
-    let n = tx.exec(sql"UPDATE entries SET kind=$stage, body=$body, indexed=$next_indexed WHERE cursor=$cursor")?
+    let n = tx.exec(sql"UPDATE entries SET kind=$stage, body=$body WHERE cursor=$cursor")?
     if n != 1 { fail .Decode }
-    if next_indexed == 1 {
-        let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $body)")?
-    }
 }
 
-// Updates transcript entries for turn progress without touching entries_fts on streaming chunks.
 fn index_progress(mut tx: sql.Tx, id: viz.core.Operation, change: view viz.core.server.Progress, resolved_status: viz.core.Status) needs { sql.Db } fails { sql.Error } {
     let session = "${id.session.value}"
     let sequence = "${id.sequence}"
@@ -101,18 +77,9 @@ fn index_progress(mut tx: sql.Tx, id: viz.core.Operation, change: view viz.core.
             let n = tx.exec(sql"UPDATE entries SET body = body || $text WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")?
             if n != 1 { fail .Decode }
         }
-        .Completed => {
-            finalize_assistant_fts(mut tx, session, sequence)?
-            set_state_entry(mut tx, session, sequence, .Done, "")?
-        }
-        .Cancelled => {
-            finalize_assistant_fts(mut tx, session, sequence)?
-            set_state_entry(mut tx, session, sequence, .Cancelled, "")?
-        }
-        .Interrupted(reason) => {
-            finalize_assistant_fts(mut tx, session, sequence)?
-            set_state_entry(mut tx, session, sequence, .Interrupted, reason)?
-        }
+        .Completed => set_state_entry(mut tx, session, sequence, .Done, "")?
+        .Cancelled => set_state_entry(mut tx, session, sequence, .Cancelled, "")?
+        .Interrupted(reason) => set_state_entry(mut tx, session, sequence, .Interrupted, reason)?
     }
 }
 
@@ -125,52 +92,6 @@ struct Hit {
     cursor: u64
     kind: str
     body: str
-}
-
-priv fn is_ascii_fts_token(b: u8) -> bool {
-    std.text.is_ascii_alnum(b)
-}
-
-priv fn is_ascii_fts_sep(b: u8) -> bool {
-    b < 128u8 && !std.text.is_ascii_alnum(b)
-}
-
-// Extracts a sound FTS5 `unicode61` pre-filter (`"tok1"* "tok2"*`) guaranteed to be a superset
-// of ASCII-case-insensitive substring matches (`instr(lower(body), lower(term)) > 0`).
-// Only ASCII alphanumeric runs immediately preceded by an ASCII non-alphanumeric separator inside
-// `term` are emitted: `unicode61` always treats every ASCII non-alnum byte as a separator and folds
-// ASCII case identically to SQLite `lower()`, so emitted prefix tokens never cause false negatives,
-// FTS5 syntax errors, or operator injection. Infix-capable single tokens (`"foo"` in `"barfoo"`,
-// `"C++"` in `"abc++"`), pure symbols/emoji (`"✅"`, `"%_"`), and non-ASCII terms (`"café"`,
-// `"日本語"`) return `.None` and run exact substring matching directly against indexed entries.
-priv fn build_fts_query(term: str) -> Option<str> {
-    let tokens: Vec<str> = []
-    let seen = Set.new<str>()
-    let n = term.len()
-    let i: u64 = 0
-    while i < n {
-        if i > 0 && is_ascii_fts_sep(term.byte(i - 1)) && is_ascii_fts_token(term.byte(i)) {
-            let start = i
-            i += 1
-            while i < n && is_ascii_fts_token(term.byte(i)) {
-                i += 1
-            }
-            let tok = term[start..i].clone()
-            let key = std.text.ascii_lower_str(tok)
-            if seen.insert(move key) {
-                tokens.push(move tok)
-            }
-        } else {
-            i += 1
-        }
-    }
-    if tokens.is_empty() { return .None }
-    let out = ""
-    for idx in 0..tokens.len() {
-        if idx > 0 { out.push(" ") }
-        out.push("\"${tokens[idx]}\"*")
-    }
-    .Some(out)
 }
 
 fn batch_load_entry_attachments(hits: [Hit]) -> Map<u64, Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
@@ -230,7 +151,7 @@ fn read_turn_assistant_text(op: viz.core.Operation) -> Option<str> needs { sql.D
     let session = "${op.session.value}"
     let sequence = "${op.sequence}"
     let assistant_k = EntryKind.as_str(.Assistant)
-    let .Some(row) = sql"SELECT cursor, body, indexed FROM entries WHERE session=$session AND sequence=$sequence AND kind=$assistant_k".query_opt<EntryBodyRow>()? else {
+    let .Some(row) = sql"SELECT cursor, body FROM entries WHERE session=$session AND sequence=$sequence AND kind=$assistant_k".query_opt<EntryBodyRow>()? else {
         return .None
     }
     .Some(row.body)
@@ -247,14 +168,7 @@ fn read_history(s: viz.core.Snapshot, q: viz.core.Query) -> viz.core.Page needs 
     let (hits, reverse) = match q.kind {
         .Search { term, before } => {
             let end: u64 = if before.value == 0 { std.i64.MAX.to_u64() } else { before.value }
-            let rows = match build_fts_query(term) {
-                .Some(fts_q) => {
-                    sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid JOIN threads t ON t.id = e.thread_id WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-                }
-                .None => {
-                    sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.indexed=1 AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-                }
-            }
+            let rows = sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
             (rows, false)
         }
         .Page { direction, cursor } => {

@@ -38,7 +38,7 @@ priv fn lead_title_for(name: str) -> str {
     "$name lead"
 }
 
-priv fn State.check_not_busy(s: State, scope: viz.core.Target) fails { viz.core.Refusal } {
+priv fn State.check_not_busy(s: State, scope: viz.core.Scope) fails { viz.core.Refusal } {
     for turn in s.snapshot.turns {
         if scope.includes(turn.target) && s.pending.contains(turn.id) { fail .Busy }
     }
@@ -53,7 +53,7 @@ fn decide_new_project(
     cwd: str,
     revision: viz.core.Revision,
     valid: bool,
-) -> (viz.core.Target, PlanEffect) fails { viz.core.Refusal } {
+) -> (viz.core.Project, PlanEffect) fails { viz.core.Refusal } {
     if s.next_project >= MAX_SERVER_ID || s.next_thread >= MAX_SERVER_ID { fail .Capacity }
     check_name(name)?
     check_path(cwd, valid)?
@@ -66,7 +66,7 @@ fn decide_new_project(
     }
     let project = viz.core.Workspace { id, name: name.clone(), cwd: cwd.clone() }
     (
-        viz.core.Target.project_scope(id),
+        id,
         .NewProject {
             revision,
             project,
@@ -162,7 +162,7 @@ fn decide_move_project(
     valid: bool,
 ) -> PlanEffect fails { viz.core.Refusal } {
     if !s.snapshot.catalog.has_project(project) { fail .Invalid }
-    s.check_not_busy(viz.core.Target.project_scope(project))?
+    s.check_not_busy(.Project(project))?
     check_path(cwd, valid)?
     .MoveProject { revision, project, cwd: cwd.clone() }
 }
@@ -176,7 +176,7 @@ fn decide_move_thread(
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
-    s.check_not_busy(target)?
+    s.check_not_busy(.Thread(target.thread))?
     if cwd is .Some(dir) {
         check_path(dir, valid)?
     }
@@ -191,7 +191,7 @@ fn decide_set_archived(
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     if archived {
-        s.check_not_busy(target)?
+        s.check_not_busy(.Thread(target.thread))?
     }
     for t in s.snapshot.catalog.threads {
         if t.target == target && t.archived == archived { fail .Invalid }
@@ -205,25 +205,24 @@ fn decide_delete(
     seen: viz.core.Revision,
     revision: viz.core.Revision,
 ) -> PlanEffect fails { viz.core.Refusal } {
-    let scope = match target {
+    let scope = target.to_scope()
+    match target {
         .Project(pid) => {
             if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
-            viz.core.Target.project_scope(pid)
         }
         .Thread(tid) => {
-            let .Some(t) = s.snapshot.catalog.resolve_thread(tid) else { fail .UnknownThread }
-            t
+            if s.snapshot.catalog.resolve_thread(tid).is_none() { fail .UnknownThread }
         }
     }
     s.check_not_busy(scope)?
     if seen != s.snapshot.revision { fail .Invalid }
     if target is .Thread(tid) {
         for t in s.snapshot.catalog.threads {
-            if t.target == scope && t.kind == .Lead { fail .Invalid }
+            if t.target.thread == tid && t.kind == .Lead { fail .Invalid }
             if t.parent == .Some(tid) { fail .HasChildren }
         }
     }
-    .Delete { revision, scope }
+    .Delete { revision, target }
 }
 
 fn decide_set_instructions(
@@ -289,7 +288,7 @@ fn decide_wipe(
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
-    s.check_not_busy(target)?
+    s.check_not_busy(.Thread(target.thread))?
     let .Some(proposed) = next_entry_pos else { fail .Invalid }
     let (wipe_gen, context_since) = for t in s.snapshot.catalog.threads {
         if t.target == target {

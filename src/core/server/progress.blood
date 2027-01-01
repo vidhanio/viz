@@ -240,6 +240,7 @@ fn State.plan_synthetic_dispatch(
         target,
         operation: op,
         prompt: prompt.clone(),
+        prompt_bytes: prompt.len(),
         mode: .Queue,
         state: .Waiting,
         note: "",
@@ -277,8 +278,9 @@ priv fn State.commit_synthetic_dispatch(
     }
     let queue_delta: Option<viz.core.Delta> = .None
     if next_queue is .Some(q) {
-        s.snapshot.replace_thread_queue(target, q.view_of())
-        queue_delta = .Some(.QueueSet { revision, target, items: move q })
+        let bounded = s.bound_queue_items(move q)
+        s.snapshot.replace_thread_queue(target, bounded.view_of())
+        queue_delta = .Some(.QueueSet { revision, target, items: move bounded })
     }
     (new_turn_delta, queue_delta)
 }
@@ -390,11 +392,13 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                         turn_delta = .Some(.TurnStatus { revision: rev, id: owner.id, status: turn.status })
                     }
                     .Chunk(text) => {
-                        let piece = turn.append_preview(text)
+                        let offset = turn.output_bytes
+                        turn.append_preview(text)
                         turn_delta = .Some(.TurnChunk {
                             revision: rev,
                             id: owner.id,
-                            text: piece,
+                            offset,
+                            text: move text,
                             output_bytes: turn.output_bytes,
                             output_truncated: turn.output_truncated,
                         })
@@ -420,8 +424,9 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             }
             let queue_delta: Option<viz.core.Delta> = .None
             if next_queue is .Some(q) {
-                s.snapshot.replace_thread_queue(owner.target, q.view_of())
-                queue_delta = .Some(.QueueSet { revision: rev, target: owner.target, items: move q })
+                let bounded = s.bound_queue_items(move q)
+                s.snapshot.replace_thread_queue(owner.target, bounded.view_of())
+                queue_delta = .Some(.QueueSet { revision: rev, target: owner.target, items: move bounded })
             }
             if halts {
                 for conv in mut s.snapshot.catalog.threads {
@@ -451,8 +456,10 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             }
             let emitted_rev = false
             if catalog_changed {
-                s.push_delta(.Catalog { revision: rev, catalog: s.snapshot.catalog.clone() })
-                emitted_rev = true
+                if s.find_thread_cloned(owner.target) is .Some(thread) {
+                    s.push_delta(.ThreadUpsert { revision: rev, thread })
+                    emitted_rev = true
+                }
             }
             if turn_delta is .Some(d) {
                 s.push_delta(move d)
@@ -475,7 +482,8 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             }
             s.version += 1
         }
-        .DispatchQueued(target, _, turn, evicted, thread_queue) => {
+        .DispatchQueued(target, qid, turn, evicted, thread_queue) => {
+            s.forget_queue_prompt(qid)
             let work_cmd = viz.core.Command {
                 id: turn.id,
                 machine: s.snapshot.machine,
@@ -486,18 +494,21 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             let live_turn = move turn
             live_turn.bound_preview()
             s.snapshot.turns.push(live_turn.clone())
-            s.snapshot.replace_thread_queue(target, thread_queue.view_of())
+            let bounded_q = s.bound_queue_items(move thread_queue)
+            s.snapshot.replace_thread_queue(target, bounded_q.view_of())
             s.snapshot.revision = live_turn.revision
             let rev = live_turn.revision
             s.push_delta(.TurnUpsert { revision: rev, turn: move live_turn, evicted })
-            s.push_delta(.QueueSet { revision: rev, target, items: move thread_queue })
+            s.push_delta(.QueueSet { revision: rev, target, items: move bounded_q })
             s.version += 1
         }
-        .ResolveSteering(target, _, _, thread_queue) => {
-            s.snapshot.replace_thread_queue(target, thread_queue.view_of())
+        .ResolveSteering(target, qid, outcome, thread_queue) => {
+            if outcome == .Confirmed { s.forget_queue_prompt(qid) }
+            let bounded_q = s.bound_queue_items(move thread_queue)
+            s.snapshot.replace_thread_queue(target, bounded_q.view_of())
             let rev = s.snapshot.revision.next()
             s.snapshot.revision = rev
-            s.push_delta(.QueueSet { revision: rev, target, items: move thread_queue })
+            s.push_delta(.QueueSet { revision: rev, target, items: move bounded_q })
             s.version += 1
         }
         .AskQuestion(q, next_id, updated_watches) => {
@@ -532,10 +543,13 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
         .FireTimer(act) => {
             let timer_delta: viz.core.Delta = match act.next_entry {
                 .Some(updated) => {
-                    s.snapshot.upsert_timer(updated.clone())
-                    .TimerUpsert { revision: act.revision, timer: move updated }
+                    let live_timer = updated.clone()
+                    live_timer.bound_preview()
+                    s.snapshot.upsert_timer(live_timer.clone())
+                    .TimerUpsert { revision: act.revision, timer: move live_timer }
                 }
                 .None => {
+                    s.forget_timer_prompt(act.timer_id)
                     s.snapshot.remove_timer(act.timer_id)
                     .TimerRemove { revision: act.revision, id: act.timer_id }
                 }

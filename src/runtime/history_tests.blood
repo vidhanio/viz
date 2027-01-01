@@ -89,7 +89,7 @@ priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.
         intent: .StartThread { title: "FtsDiff" },
     }
     let start_reply = submit(mut store, prepare(store, start, viz.core.Timestamp { value: base_seq })?)?
-    let .Some(t1) = start_reply.allocated else { fail .Storage }
+    let .Some(.Thread(t1)) = start_reply.allocated else { fail .Storage }
     let seq = base_seq + 1
     for doc in c.docs {
         let send = viz.core.Command {
@@ -146,10 +146,10 @@ priv fn fts_eval_oracle(c: FtsSearchCase) -> Result<Vec<str>, str> {
     .Ok(out)
 }
 
-test "FTS5 search matches pure-Blood substring oracle across random UTF-8, symbols, emoji, and FTS5 keywords" {
+test "SQLite v5 substring search matches pure-Blood substring oracle across random UTF-8, symbols, emoji, and SQL/FTS keywords" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         verify.compare<FtsSearchCase, Result<Vec<str>, str>>(
-            .{ name: "fts5_search_oracle", trials: 120u64, seed: 0x52B0_F755u64 },
+            .{ name: "sqlite_v5_substring_oracle", trials: 120u64, seed: 0x52B0_F755u64 },
             { mut t => gen_fts_case(mut t) },
             { c =>
                 let res: Result<Vec<str>, str> = try {
@@ -164,7 +164,7 @@ test "FTS5 search matches pure-Blood substring oracle across random UTF-8, symbo
     }
 }
 
-test "FTS5 search handles infix, emoji, symbols, quotes, FTS5 operators, and Unicode without false negatives" {
+test "SQLite v5 substring search handles infix, emoji, symbols, quotes, operators, and Unicode without false negatives" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 78 }
         let store = open_store(false, machine, "/work")?
@@ -198,15 +198,8 @@ test "FTS5 search handles infix, emoji, symbols, quotes, FTS5 operators, and Uni
             seq += 1
         }
 
-        // Verify FTS5 pre-filter activates on separator-preceded ASCII tokens and stays safe on everything else.
-        assert(build_fts_query("foo::bar") == .Some("\"bar\"*"))
-        assert(build_fts_query("a-b") == .Some("\"b\"*"))
-        assert(build_fts_query("\"quoted\"") == .Some("\"quoted\"*"))
-        assert(build_fts_query("C++").is_none())
-        assert(build_fts_query("foo").is_none())
-        assert(build_fts_query("✅").is_none())
-        assert(build_fts_query("🚀").is_none())
-        assert(build_fts_query("日本語").is_none())
+        // Verify entries_fts virtual table no longer exists in schema v5.
+        assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE name='entries_fts'".scalar<u64>()? == 0)
 
         assert(find_test_entries(store, .All, "c++")?.len() == 1)
         assert(find_test_entries(store, .All, "C++")?.len() == 1)

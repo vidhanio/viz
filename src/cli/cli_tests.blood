@@ -882,29 +882,30 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
     assert_usage_error(["run", "bad branch", "--worktree", "--branch", "bad..branch"])
 }
 
-test "P0-19: follow helpers never emit steered for --queue and match turns by operation" {
+test "P0-19: disposition formatters reflect server-typed Queued vs Steering dispositions" {
     let client = viz.core.client.Client.new(viz.core.SessionId { value: 7 }, viz.core.Machine { value: 1 })
-    assert(match_started_turn(client, 7, 1).is_none())
-    assert(format_follow_queue_result(client, 7, 1, .Queue) == "queued\n")
-    assert(!format_follow_queue_result(client, 7, 1, .Queue).contains("steered"))
-    assert(format_follow_queue_result(client, 7, 1, .Steer) == "steered\n")
+    assert(format_disposition_text(client, .Queued(viz.core.QueueId { value: 5 })) == "queued #5\n")
+    assert(!format_disposition_text(client, .Queued(viz.core.QueueId { value: 5 })).contains("steered"))
+    assert(format_disposition_text(client, .Steering(viz.core.QueueId { value: 6 })) == "steered #6\n")
 }
 
 test "Wave 1B: mutating command JSON formatters emit valid single-line JSON for send, answer, and stop" {
     let client = viz.core.client.Client.new(viz.core.SessionId { value: 7 }, viz.core.Machine { value: 1 })
 
     // send queued / steered / detached JSON
-    let queued_json = format_follow_queue_json(client, .Some(1), 2, 7, 1, .Queue)
+    let queued_json = format_disposition_json(client, .Some(1), 2, .Queued(viz.core.QueueId { value: 11 }))
     assert(!queued_json.contains("\n"))
     let qc = std.json.Cursor.new(queued_json)
     assert(qc.field("project")?.as_u64()? == 1)
     assert(qc.field("thread")?.as_u64()? == 2)
     assert(qc.field("status")?.as_str()? == "queued")
+    assert(qc.field("queue_id")?.as_u64()? == 11)
 
-    let steered_json = format_follow_queue_json(client, .None, 2, 7, 1, .Steer)
+    let steered_json = format_disposition_json(client, .None, 2, .Steering(viz.core.QueueId { value: 12 }))
     let sc = std.json.Cursor.new(steered_json)
     assert(sc.field("project")?.decode<Option<u64>>()?.is_none())
     assert(sc.field("status")?.as_str()? == "steered")
+    assert(sc.field("queue_id")?.as_u64()? == 12)
 
     let det_json = format_send_detached_json(.Some(1), 3, .Queue)
     let dc = std.json.Cursor.new(det_json)

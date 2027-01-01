@@ -48,7 +48,7 @@ test "client usage_view and tree_usage aggregate subtrees, separate currencies, 
     c.observe(viz.core.Snapshot { machine, revision: viz.core.Revision { value: 1 }, catalog, usage })
 
     // Subtree scoped to root.
-    let sub = c.tree_usage(root)
+    let sub = c.tree_usage(.Thread(root.thread))
     assert(sub.threads.len() == 4)
     assert(sub.input_tokens == 350)
     assert(sub.output_tokens == 155)
@@ -62,7 +62,7 @@ test "client usage_view and tree_usage aggregate subtrees, separate currencies, 
     assert(sub.currencies[1].counted_threads == 2)
 
     // Project scoped to project 1 includes outsider but not other_proj.
-    let proj = c.tree_usage(destination(.Some(1), 0))
+    let proj = c.tree_usage(.Project(viz.core.Project { value: 1 }))
     assert(proj.threads.len() == 5)
     assert(proj.currencies[0].total == "1.50")
     assert(proj.currencies[1].total == "9.30")

@@ -98,13 +98,6 @@ pub struct FederatedProject {
     pub workspace: viz.core.Workspace
 }
 
-pub fn FederatedProject.key(p: FederatedProject) -> RemoteKey {
-    RemoteKey {
-        machine: p.machine
-        target: viz.core.Target.project_scope(p.workspace.id)
-    }
-}
-
 /// Machine-tagged visible turn entry.
 @derive(Eq)
 pub struct FederatedTurn { pub machine: viz.core.Machine, pub turn: viz.core.Turn }
@@ -333,8 +326,7 @@ pub fn FederatedClient.apply_events(
 }
 
 /// Applies a live command reply strictly to its matching online peer.
-pub fn FederatedClient.receive(mut f: FederatedClient, reply: viz.core.Reply) -> bool {
-    let machine = reply.command.machine
+pub fn FederatedClient.receive(mut f: FederatedClient, machine: viz.core.Machine, reply: viz.core.Reply) -> bool {
     let .Some(peer) = f.peers.get_view(machine) else { return false }
     if !(peer.status is .Online) { return false }
     let _ = f.peers.modify(machine) { mut entry => entry.client.receive(reply) }

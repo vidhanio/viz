@@ -23,11 +23,10 @@ priv struct TimerCancelJson {
     priv timers: Vec<TimerJson>
 }
 
-priv fn collect_timers(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64, filter: bool) -> Vec<TimerJson> {
-    let scope: viz.core.TimerScope = if filter {
-        .Thread(viz.core.client.destination(project_id, thread_id))
-    } else {
-        .All
+priv fn collect_timers(c: viz.core.client.Client, thread_id: Option<u64>) -> Vec<TimerJson> {
+    let scope: viz.core.Scope = match thread_id {
+        .Some(tid) => .Thread(viz.core.Thread { value: tid })
+        .None => .All
     }
     let raw = c.timers(scope)
     let out: Vec<TimerJson> = []
@@ -115,17 +114,14 @@ fn timer_command(
             }
             let cmd = c.add_timer_once(t.thread, viz.core.Timestamp { value: due_ns }, prompt)
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            let timers = collect_timers(c, t.project_u64(), t.thread.value, true)
-            let created: Option<TimerJson> = .None
-            for item in timers {
-                if item.kind == "once" && item.next_due_ns == due_ns && item.prompt == prompt {
-                    let take = match created {
-                        .Some(prev) => item.id > prev.id
-                        .None => true
-                    }
-                    if take { created = .Some(item.clone()) }
-                }
+            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
+            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            let .Some(.Timer(timer_id)) = resolved.allocated else { fail .Lost }
+            let timers = collect_timers(c, .Some(t.thread.value))
+            let created: Option<TimerJson> = for item in timers {
+                if item.id == timer_id.value { break .Some(item.clone()) }
+            } else {
+                .None
             }
             if created is .Some(found) {
                 write_single_timer(found, json)?
@@ -143,13 +139,14 @@ fn timer_command(
                 prompt: prompt.clone(),
             })
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            let timers = collect_timers(c, t.project_u64(), t.thread.value, true)
-            let updated: Option<TimerJson> = .None
-            for item in timers {
-                if item.kind == "repeating" && item.name == .Some(name.value.clone()) {
-                    updated = .Some(item.clone())
-                }
+            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
+            refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+            let .Some(.Timer(timer_id)) = resolved.allocated else { fail .Lost }
+            let timers = collect_timers(c, .Some(t.thread.value))
+            let updated: Option<TimerJson> = for item in timers {
+                if item.id == timer_id.value { break .Some(item.clone()) }
+            } else {
+                .None
             }
             if updated is .Some(found) {
                 write_single_timer(found, json)?
@@ -161,9 +158,9 @@ fn timer_command(
             let items = match thread {
                 .Some(key) => {
                     let t = c.locate(key.as_key())?
-                    collect_timers(c, t.project_u64(), t.thread.value, true)
+                    collect_timers(c, .Some(t.thread.value))
                 }
-                .None => collect_timers(c, .None, 0, false)
+                .None => collect_timers(c, .None)
             }
             write_timers_list(items.view_of(), json)?
         }
@@ -175,9 +172,9 @@ fn timer_command(
                 _ => fail .Refused
             }
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+            refresh_after_perform(mut link, mut c, cmd.id)?
             if json {
-                let remaining = collect_timers(c, t.project_u64(), t.thread.value, true)
+                let remaining = collect_timers(c, .Some(t.thread.value))
                 let body = std.json.encode(TimerCancelJson {
                     project: t.project_u64(),
                     thread: t.thread.value,

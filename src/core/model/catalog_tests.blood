@@ -101,16 +101,16 @@ test "Catalog.subtree traverses project, nested subtree, and cyclic parents safe
     }
 
     // Cycle t1 -> t2 -> t3 -> t1 terminates cleanly and excludes sibling + other project.
-    let sub = catalog.subtree(t1)
+    let sub = catalog.subtree(.Thread(t1.thread))
     assert(sub == [t1, t2, t3])
 
     // Projectless subtree traversal works identically.
-    assert(catalog.subtree(lone) == [lone, lone_child])
+    assert(catalog.subtree(.Thread(lone.thread)) == [lone, lone_child])
 
-    // Project scope (thread 0) returns all threads in project 1 only.
-    let proj = catalog.subtree(Target.project_scope(p1))
+    // Project scope returns all threads in project 1 only.
+    let proj = catalog.subtree(.Project(p1))
     assert(proj == [t1, t2, t3, t4])
 
-    // Unscoped root (project: .None, thread: 0) returns empty.
-    assert(catalog.subtree(Target.all()).is_empty())
+    // All scope returns every thread in the catalog.
+    assert(catalog.subtree(.All).len() == 7)
 }

@@ -247,7 +247,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
 
                 // Replaying original SendAttached receipt after restart returns identical Reply idempotently.
                 let replayed = rt_blob_submit(mut store, send_cmd, rt_blob_ts(203))?
-                assert(replayed == send_reply)
+                assert(same_durable_reply(replayed, send_reply))
             }
         }
     }
@@ -460,7 +460,7 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
                 let store = open_store(lock.existed, machine, "")?
                 let blobs = BlobStore.new(blob_dir, limits)
                 let replayed = rt_blob_submit(mut store, take_cmd, rt_blob_ts(99))?
-                assert(replayed == take_reply)
+                assert(same_durable_reply(replayed, take_reply))
                 assert(replayed.taken[0].attachments[0].blob == b_pro)
                 assert(store.state.snapshot_view().turns.any({ t => t.prompt == "q3" && t.attachments.len() == 1 && t.attachments[0].blob == b_dsp }))
                 let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(store, blobs, 0u64, rt_blob_ts(100))? else {

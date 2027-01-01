@@ -32,6 +32,7 @@ priv fn open_store(existed: bool, machine: viz.core.Machine, cwd: str, agents: v
         return hydrate_store(head, machine, agents)?
     }
     let state = viz.core.server.State.new(machine, cwd)
+    state.set_external_receipt_store(true)
     state.set_agent_catalog(agents)
     let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail .Internal }
     let instance = viz.core.StoreId { value: std.bytes.load_u64_be(bytes, 0) }
@@ -285,10 +286,12 @@ priv fn sync_thread_queue_rows(
         let note = item.note
         let prompt = item.prompt
         if existing.contains(id) {
-            let _ = tx.exec(sql"UPDATE queue SET prompt=$prompt, mode=$mode, state=$state, note=$note, position=$pos WHERE id=$id")?
             if edited == .Some(item.id) {
+                let _ = tx.exec(sql"UPDATE queue SET prompt=$prompt, mode=$mode, state=$state, note=$note, position=$pos WHERE id=$id")?
                 let _ = tx.exec(sql"DELETE FROM queue_attachments WHERE queue_id=$id")?
                 insert_queue_attachments(mut tx, id, item.attachments.view_of())?
+            } else {
+                let _ = tx.exec(sql"UPDATE queue SET mode=$mode, state=$state, note=$note, position=$pos WHERE id=$id")?
             }
         } else {
             let session = "${item.operation.session.value}"
@@ -372,9 +375,9 @@ priv fn persist_question_answer(
 priv fn insert_timer_row(mut tx: sql.Tx, timer: view viz.core.TimerInfo) needs { sql.Db } fails { sql.Error } {
     let id = timer.id.value
     let tid = timer.target.thread.value
-    let (kind, name, cron, tz, due_at): (str, str, str, str, u64) = match timer.kind {
-        .Once { due_at } => ("once", "", "", "", due_at.value)
-        .Repeating { name, cron, tz } => ("repeating", name.value.clone(), cron.clone(), tz.clone(), 0u64)
+    let (kind, name, cron, tz, due_at): (str, Option<str>, Option<str>, Option<str>, Option<u64>) = match timer.kind {
+        .Once { due_at } => ("once", .None, .None, .None, .Some(due_at.value))
+        .Repeating { name, cron, tz } => ("repeating", .Some(name.value.clone()), .Some(cron.clone()), .Some(tz.clone()), .None)
     }
     let prompt = timer.prompt
     let next_due = timer.next_due.value
@@ -472,20 +475,28 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
     let token = "${s.instance.value}"
     let version = plan.version()
     let reply = plan.reply_view()
-    let cmd = reply.command
-    let session = "${cmd.id.session.value}"
-    let sequence = "${cmd.id.sequence}"
+    let session = "${reply.id.session.value}"
+    let sequence = "${reply.id.sequence}"
     let hash_bytes = plan.command_hash().to_vec()
     let effect_opt = plan.effect_view()
     let (rev_opt, refusal_opt): (Option<u64>, Option<str>) = match reply.result {
         .Accepted(n) => (.Some(n.value), .None)
         .Refused(r) => (.None, .Some(refusal_name(r)))
     }
-    let (alloc_p, alloc_t): (Option<u64>, Option<u64>) = match reply.allocated {
-        .Some(t) => (t.project_u64(), .Some(t.thread.value))
-        .None => (.None, .None)
+    let (alloc_kind, alloc_p, alloc_id): (Option<str>, Option<u64>, Option<u64>) = match reply.allocated {
+        .Some(.Project(p)) => (.Some("project"), .None, .Some(p.value))
+        .Some(.Thread(t)) => (.Some("thread"), t.project_u64(), .Some(t.thread.value))
+        .Some(.Timer(tid)) => (.Some("timer"), .None, .Some(tid.value))
+        .Some(.Watch(wid)) => (.Some("watch"), .None, .Some(wid.value))
+        .None => (.None, .None, .None)
     }
-    let taken_target = if effect_opt is .Some(.TakeBack { target, .. }) { target } else { viz.core.Target.all() }
+    let (disp_kind, disp_sess, disp_seq, disp_qid): (Option<str>, Option<str>, Option<str>, Option<u64>) = match reply.disposition {
+        .Some(.Started(op)) => (.Some("started"), .Some("${op.session.value}"), .Some("${op.sequence}"), .None)
+        .Some(.Queued(qid)) => (.Some("queued"), .None, .None, .Some(qid.value))
+        .Some(.Steering(qid)) => (.Some("steering"), .None, .None, .Some(qid.value))
+        .None => (.None, .None, .None, .None)
+    }
+    let taken_target: Option<viz.core.Target> = if effect_opt is .Some(.TakeBack { target, .. }) { .Some(target) } else { .None }
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         let changed = match effect_opt {
             .Some(.NewProject { revision, next_project, next_thread, .. }) => {
@@ -515,11 +526,13 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
             .None => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
         }
         if changed == 0 { return false }
-        let _ = tx.exec(sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_project, allocated_thread) VALUES($session,$sequence,$hash_bytes,$rev_opt,$refusal_opt,$alloc_p,$alloc_t)")?
+        let _ = tx.exec(sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES($session,$sequence,$hash_bytes,$rev_opt,$refusal_opt,$alloc_kind,$alloc_p,$alloc_id,$disp_kind,$disp_sess,$disp_seq,$disp_qid)")?
         for item_ord in 0u64..reply.taken.len() {
             let item = reply.taken[item_ord]
-            let tp = taken_target.project_u64()
-            let tt = taken_target.thread.value
+            let (tp, tt): (Option<u64>, u64) = match taken_target {
+                .Some(t) => (t.project_u64(), t.thread.value)
+                .None => (.None, 0u64)
+            }
             let qid = item.id.value
             let prompt = item.prompt
             let row_id = tx.scalar<u64>(sql"INSERT INTO receipt_items(session, sequence, kind, group_ord, item_ord, target_project, target_thread, queue_id, prompt) VALUES($session,$sequence,'taken',0,$item_ord,$tp,$tt,$qid,$prompt) RETURNING id")?
@@ -579,8 +592,8 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
                     let n = tx.exec(sql"UPDATE threads SET archived=$flag WHERE id=$tid")?
                     if n != 1 { fail .Decode }
                 }
-                .Delete { scope, .. } => {
-                    delete_scope_tx(mut tx, scope)?
+                .Delete { target, .. } => {
+                    delete_scope_tx(mut tx, target)?
                 }
                 .Select { target, selection, .. } => {
                     let tid = target.thread.value
@@ -640,7 +653,6 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
                         let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending' AND thread_id IN (SELECT thread_id FROM turns WHERE session=$stop_s AND sequence=$stop_q)")?
                         let n = tx.exec(sql"UPDATE turns SET status='cancelled', pending=0 WHERE session=$stop_s AND sequence=$stop_q")?
                         if n != 1 { fail .Decode }
-                        finalize_assistant_fts(mut tx, stop_s, stop_q)?
                         set_state_entry(mut tx, stop_s, stop_q, .Cancelled, "")?
                     }
                     for target in halted_targets {
@@ -655,7 +667,7 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
                     insert_pending_wakeups(mut tx, planned_wakeups.view_of())?
                 }
                 .AnswerQuestion { question, status, value, .. } => {
-                    persist_question_answer(mut tx, cmd.id, question, status, value)?
+                    persist_question_answer(mut tx, reply.id, question, status, value)?
                 }
                 .CancelTask { .. } => {}
                 .UpsertTimer { timer, replaced, .. } => {
@@ -718,7 +730,7 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
                     let _ = tx.exec(sql"DELETE FROM watches WHERE id=$wid")?
                 }
                 .RelayMessage { message, planned_wakeups } => {
-                    index_relayed_message(mut tx, cmd.id, message)?
+                    index_relayed_message(mut tx, reply.id, message)?
                     insert_pending_wakeups(mut tx, planned_wakeups.view_of())?
                 }
             }
@@ -877,6 +889,8 @@ priv fn persist_delivery_plan(
 }
 
 priv struct Proposal {
+    priv command: viz.core.Command
+    priv command_hash: Option<viz.core.CommandHash> = .None
     priv plan: viz.core.server.Plan
     priv now: viz.core.Timestamp
     priv directory_ok: bool
@@ -895,13 +909,11 @@ priv fn compute_wipe_next_entry_pos(cmd: viz.core.Command) -> Option<u64> needs 
     }
 }
 
-priv fn current_queue_bytes(items: [viz.core.QueueItem], skip_id: Option<viz.core.QueueId> = .None) -> u64 {
-    let total: u64 = 0u64
-    for item in items {
-        if skip_id == .Some(item.id) { continue }
-        total = total.saturating_add(item.prompt.len())
+priv fn lookup_existing_receipt(s: Store, id: viz.core.Operation) -> Option<viz.core.server.StoredReceipt> needs { sql.Db } fails { sql.Error } {
+    if id.session.value == 0 || id.sequence == 0 || s.state.receipt_cached(id) {
+        return .None
     }
-    total
+    load_receipt(id)?
 }
 
 priv fn prepare_with_blobs(
@@ -912,23 +924,24 @@ priv fn prepare_with_blobs(
     repeating_next_due: Option<viz.core.Timestamp>,
     blobs: viz.core.server.BlobCheck,
     next_entry_pos: Option<u64> = .None,
+    existing_receipt: Option<viz.core.server.StoredReceipt> = .None,
+    command_hash: Option<viz.core.CommandHash> = .None,
 ) -> Proposal fails { viz.runtime.wire.Error } {
-    let plan = s.state.decide(cmd, now, viz.core.server.DecideContext { directory_ok, repeating_next_due, blobs, next_entry_pos })
+    let plan = s.state.decide(cmd, now, viz.core.server.DecideContext {
+        directory_ok,
+        repeating_next_due,
+        blobs,
+        next_entry_pos,
+        existing_receipt: existing_receipt.clone(),
+        command_hash,
+    })
     if plan.reply_view().result == .Refused(.Capacity) { fail .Limit }
     if plan.records() {
         if !plan.reply_view().taken.is_empty() || !plan.reply_view().halted.is_empty() {
             viz.runtime.wire.check_reply_fits(plan.reply())?
         }
-        if plan.effect_view() is .Some(eff) {
-            let queued_bytes: u64 = match eff {
-                .Enqueue { item, .. } => current_queue_bytes(s.state.snapshot_view().queue.view_of()).saturating_add(item.prompt.len())
-                .EditQueue { id, prompt, .. } => current_queue_bytes(s.state.snapshot_view().queue.view_of(), .Some(id)).saturating_add(prompt.len())
-                _ => 0u64
-            }
-            if queued_bytes > viz.runtime.wire.MAX_FRAME / 2u64 { fail .Limit }
-        }
     }
-    Proposal { plan, now, directory_ok, repeating_next_due, blobs }
+    Proposal { command: cmd.clone(), command_hash, plan, now, directory_ok, repeating_next_due, blobs }
 }
 
 priv struct SubmitEffects {
@@ -943,7 +956,7 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
     loop {
         let version = proposal.plan.version()
         if proposal.plan.records() {
-            let deleted_scope: Option<viz.core.Target> = .None
+            let deleted_scope: Option<viz.core.Scope> = .None
             let added_timer: Option<viz.core.TimerInfo> = .None
             let removed_timer: Option<viz.core.TimerId> = .None
             let answered: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = .None
@@ -951,7 +964,7 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
             let wiped_target: Option<viz.core.Target> = .None
             if proposal.plan.effect_view() is .Some(eff) {
                 match eff {
-                    .Delete { scope, .. } => deleted_scope = .Some(scope)
+                    .Delete { target, .. } => deleted_scope = .Some(target.to_scope())
                     .UpsertTimer { timer, replaced, .. } => {
                         added_timer = .Some(timer.clone())
                         removed_timer = replaced
@@ -985,9 +998,10 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
         // The exclusive writer owns the current committed projection.
         // A database mismatch with no intervening local commit is fatal.
         if version == s.state.version() { fail .Stale }
-        let retry_cmd = proposal.plan.reply_view().command.clone()
+        let retry_cmd = proposal.command.clone()
         let next_entry_pos = compute_wipe_next_entry_pos(retry_cmd)?
-        proposal = prepare_with_blobs(s, retry_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, proposal.blobs, next_entry_pos)?
+        let existing_receipt = lookup_existing_receipt(s, retry_cmd.id)?
+        proposal = prepare_with_blobs(s, retry_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, proposal.blobs, next_entry_pos, existing_receipt, proposal.command_hash)?
     }
 }
 

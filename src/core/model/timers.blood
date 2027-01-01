@@ -34,14 +34,21 @@ pub struct TimerInfo {
     pub target: Target
     pub kind: TimerKind
     pub prompt: str
+    pub prompt_bytes: u64 = 0
+    pub prompt_truncated: bool = false
     pub next_due: Timestamp
     pub last_fired: Option<Timestamp> = .None
 }
 
-/// Filter scope for querying timers on a client.
-@derive(Copy, Eq, bind.Pack)
-pub enum TimerScope {
-    All
-    Project(Project)
-    Thread(Target)
+/// Projects any full `t.prompt` into a wire-safe bounded preview capped at `MAX_LIVE_TURN_PREVIEW`.
+pub fn TimerInfo.bound_preview(mut t: TimerInfo) {
+    let full_len = std.num.max(t.prompt_bytes, t.prompt.len())
+    t.prompt_bytes = full_len
+    if t.prompt.len() > MAX_LIVE_TURN_PREVIEW {
+        let cut = t.prompt.floor_char_boundary(MAX_LIVE_TURN_PREVIEW)
+        t.prompt = t.prompt[0..cut].clone()
+        t.prompt_truncated = true
+    } else if full_len > t.prompt.len() {
+        t.prompt_truncated = true
+    }
 }

@@ -8,7 +8,7 @@ pub fn page(thread: viz.core.Thread, direction: viz.core.Direction, cursor: u64,
     }
 }
 
-pub fn search(scope: viz.core.HistoryScope, term: str, before: u64 = 0, limit: u64 = 24) -> viz.core.Query fails { NotFound } {
+pub fn search(scope: viz.core.Scope, term: str, before: u64 = 0, limit: u64 = 24) -> viz.core.Query fails { NotFound } {
     if term.is_empty() { fail NotFound {} }
     viz.core.Query {
         scope,
@@ -17,12 +17,9 @@ pub fn search(scope: viz.core.HistoryScope, term: str, before: u64 = 0, limit: u
     }
 }
 
-// Reading position is local to one client. A live snapshot never advances it.
-pub fn Client.reading(c: Client) -> view viz.core.Page from { c } {
-    c.page
-}
-
-pub fn Client.observe_page(mut c: Client, q: viz.core.Query, page: viz.core.Page) -> bool {
+/// Validates a received `Page` against client revision/monotonicity and query invariants
+/// without retaining a singleton `Page` slot on `Client`.
+pub fn Client.validate_page(mut c: Client, q: viz.core.Query, page: view viz.core.Page) -> bool {
     if !c.connected || page.revision < c.view.revision || page.revision < c.latest || page.entries.len() > q.limit { return false }
     let previous: u64 = 0
     for e in page.entries {
@@ -47,15 +44,17 @@ pub fn Client.observe_page(mut c: Client, q: viz.core.Query, page: viz.core.Page
         }
     }
     c.latest = page.revision
-    c.page = page.clone()
     true
 }
 
-fn Client.refresh_reading(mut c: Client) {
-    if c.page.revision > c.view.revision { return }
-    c.page.entries = c.page.entries.filter { e => c.view.catalog.has_thread(e.target) }
-    for e in mut c.page.entries {
-        for turn in c.view.turns {
+/// Reconciles a caller-owned `Page` against a newer `Snapshot`: drops entries belonging
+/// to deleted threads, updates live (non-terminal) turn previews/statuses without
+/// truncating longer authoritative history bodies, and refreshes project/thread titles.
+pub fn patch_page(mut page: viz.core.Page, snap: view viz.core.Snapshot) {
+    if page.revision > snap.revision { return }
+    page.entries = page.entries.filter { e => snap.catalog.has_thread(e.target) }
+    for e in mut page.entries {
+        for turn in snap.turns {
             if turn.revision != e.turn || turn.target != e.target { continue }
             match e.kind {
                 .Prompt => {}
@@ -76,11 +75,11 @@ fn Client.refresh_reading(mut c: Client) {
             }
         }
         if e.target.project is .Some(pid) {
-            for p in c.view.catalog.projects {
+            for p in snap.catalog.projects {
                 if p.id == pid { e.project_name = p.name.clone() }
             }
         }
-        for t in c.view.catalog.threads {
+        for t in snap.catalog.threads {
             if t.target == e.target { e.title = t.title.clone() }
         }
     }

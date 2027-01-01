@@ -222,7 +222,7 @@ pub fn TimerBook.cancel(mut b: TimerBook, id: viz.core.TimerId) -> bool {
     remove_entry_internal(mut b, id)
 }
 
-pub fn TimerBook.cancel_scope(mut b: TimerBook, scope: viz.core.Target) {
+pub fn TimerBook.cancel_scope(mut b: TimerBook, scope: viz.core.Scope) {
     let to_remove: Vec<viz.core.TimerId> = []
     for id in b.entries.keys_view() {
         if b.entries.get_view(id) is .Some(entry) {

@@ -7,16 +7,30 @@ pub enum Outcome {
     Refused(viz.core.Refusal)
 }
 
+@derive(Eq)
+pub struct StreamedChunk {
+    pub offset: u64
+    pub text: str
+}
+
+@derive(Eq)
+pub struct ResolvedOutcome {
+    pub outcome: Outcome
+    pub sync_seq: viz.core.SyncSeq = viz.core.SyncSeq { value: 0 }
+    pub allocated: Option<viz.core.AllocatedResource> = .None
+    pub disposition: Option<viz.core.SubmissionDisposition> = .None
+    pub taken: Vec<viz.core.TakenBackItem> = []
+    pub halted: Vec<viz.core.HaltedGroup> = []
+}
+
 pub struct Client {
-    priv page: viz.core.Page = viz.core.Page { revision: viz.core.Revision { value: 0 } }
     priv session: viz.core.SessionId
     priv instance: Option<viz.core.StoreId> = .None
     priv sequence: u64 = 0
     priv outstanding: Map<viz.core.Operation, viz.core.Command> = Map.new()
-    priv resolved: Map<viz.core.Operation, Outcome> = Map.new()
-    priv allocated_targets: Map<viz.core.Operation, viz.core.Target> = Map.new()
-    priv taken_items: Map<viz.core.Operation, Vec<viz.core.TakenBackItem>> = Map.new()
-    priv halted_groups: Map<viz.core.Operation, Vec<viz.core.HaltedGroup>> = Map.new()
+    priv resolved: Map<viz.core.Operation, ResolvedOutcome> = Map.new()
+    priv streamed_chunks: std.VecDeque<(viz.core.Operation, StreamedChunk)> = std.VecDeque.new()
+    priv streamed_chunk_bytes: u64 = 0
     priv answer_tracker: AnswerTracker = AnswerTracker.new()
     priv next_attempt: u64 = 1
     priv answer_attempts: Map<viz.core.Operation, (viz.core.Target, viz.core.QuestionId, AttemptId)> = Map.new()
@@ -50,6 +64,8 @@ pub fn Client.send(mut c: Client, thread: viz.core.Thread, prompt: str) -> viz.c
 pub fn Client.disconnect(mut c: Client) {
     c.connected = false
     c.resync = true
+    c.streamed_chunks.clear()
+    c.streamed_chunk_bytes = 0
     for id in c.answer_attempts.keys_view() {
         let _ = c.outstanding.remove(id)
     }
@@ -65,50 +81,128 @@ pub fn Client.retry(c: Client, id: viz.core.Operation) -> viz.core.Command fails
     c.outstanding.get(id)?
 }
 
-pub fn Client.outcome(c: Client, id: viz.core.Operation) -> Outcome {
-    c.resolved.lookup(id) ?? .Unknown
+pub fn Client.take_outcome(mut c: Client, id: viz.core.Operation) -> Option<ResolvedOutcome> {
+    c.resolved.remove(id)
 }
 
-pub fn Client.allocated(c: Client, id: viz.core.Operation) -> Option<viz.core.Target> {
-    c.allocated_targets.lookup(id)
+pub fn Client.resolved_count(c: Client) -> u64 {
+    c.resolved.len()
+}
+
+pub fn Client.outcome(c: Client, id: viz.core.Operation) -> Outcome {
+    match c.resolved.get_view(id) {
+        .Some(rec) => rec.outcome
+        .None => .Unknown
+    }
+}
+
+pub fn Client.sync_seq_of(c: Client, id: viz.core.Operation) -> Option<viz.core.SyncSeq> {
+    match c.resolved.get_view(id) {
+        .Some(rec) => .Some(rec.sync_seq)
+        .None => .None
+    }
+}
+
+pub fn Client.allocated(c: Client, id: viz.core.Operation) -> Option<viz.core.AllocatedResource> {
+    match c.resolved.get_view(id) {
+        .Some(rec) => rec.allocated
+        .None => .None
+    }
+}
+
+pub fn Client.disposition(c: Client, id: viz.core.Operation) -> Option<viz.core.SubmissionDisposition> {
+    match c.resolved.get_view(id) {
+        .Some(rec) => rec.disposition
+        .None => .None
+    }
 }
 
 pub fn Client.taken_by(c: Client, id: viz.core.Operation) -> Vec<viz.core.TakenBackItem> {
-    c.taken_items.get_cloned(id) ?? []
+    match c.resolved.get_view(id) {
+        .Some(rec) => rec.taken.clone()
+        .None => []
+    }
 }
 
 pub fn Client.halted_by(c: Client, id: viz.core.Operation) -> Vec<viz.core.HaltedGroup> {
-    c.halted_groups.get_cloned(id) ?? []
+    match c.resolved.get_view(id) {
+        .Some(rec) => rec.halted.clone()
+        .None => []
+    }
 }
 
-priv fn Client.resolve(mut c: Client, id: viz.core.Operation, outcome: Outcome) {
+pub fn Client.take_streamed_chunks(mut c: Client, id: viz.core.Operation) -> Vec<StreamedChunk> {
+    let out: Vec<StreamedChunk> = []
+    let kept = std.VecDeque.new<(viz.core.Operation, StreamedChunk)>()
+    while c.streamed_chunks.pop_front() is .Some((op, chunk)) {
+        if op == id {
+            c.streamed_chunk_bytes = c.streamed_chunk_bytes.saturating_sub(chunk.text.len())
+            out.push(move chunk)
+        } else {
+            kept.push_back((op, move chunk))
+        }
+    }
+    c.streamed_chunks = move kept
+    out
+}
+
+pub fn Client.drain_streamed_chunks(mut c: Client) -> Vec<(viz.core.Operation, StreamedChunk)> {
+    let out: Vec<(viz.core.Operation, StreamedChunk)> = Vec.with_capacity(c.streamed_chunks.len())
+    while c.streamed_chunks.pop_front() is .Some(entry) {
+        out.push(move entry)
+    }
+    c.streamed_chunk_bytes = 0
+    out
+}
+
+priv fn Client.push_streamed_chunk(mut c: Client, id: viz.core.Operation, offset: u64, text: str) {
+    let len = text.len()
+    if len == 0 { return }
+    if len > viz.core.MAX_DELTA_RING_BYTES {
+        c.streamed_chunks.clear()
+        c.streamed_chunk_bytes = 0
+        return
+    }
+    while !c.streamed_chunks.is_empty() && c.streamed_chunk_bytes + len > viz.core.MAX_DELTA_RING_BYTES {
+        if c.streamed_chunks.pop_front() is .Some((_, old)) {
+            c.streamed_chunk_bytes = c.streamed_chunk_bytes.saturating_sub(old.text.len())
+        } else {
+            break
+        }
+    }
+    c.streamed_chunk_bytes += len
+    c.streamed_chunks.push_back((id, StreamedChunk { offset, text: text.clone() }))
+}
+
+priv fn Client.resolve(mut c: Client, id: viz.core.Operation, move resolved: ResolvedOutcome) {
     let _ = c.outstanding.remove(id)
     if c.answer_attempts.remove(id) is .Some((target, qid, attempt)) {
         let _ = c.answer_tracker.confirm(target, qid, attempt)
     }
-    c.resolved.insert(id, outcome)
+    c.resolved.insert(id, move resolved)
 }
 
 pub fn Client.receive(mut c: Client, reply: viz.core.Reply) {
     if !c.connected { return }
-    let id = reply.command.id
+    let id = reply.id
     let .Some(original) = c.outstanding.lookup(id) else { return }
-    if original != reply.command { return }
+    if original.hash() != reply.command_hash { return }
     match reply.result {
         .Accepted(revision) => {
             c.latest = std.num.max(c.latest, revision)
-            if reply.allocated is .Some(t) {
-                c.allocated_targets.insert(id, t)
-            }
-            if !reply.taken.is_empty() {
-                c.taken_items.insert(id, reply.taken.clone())
-            }
-            if !reply.halted.is_empty() {
-                c.halted_groups.insert(id, reply.halted.clone())
-            }
-            c.resolve(id, .Accepted(revision))
+            c.resolve(id, ResolvedOutcome {
+                outcome: .Accepted(revision),
+                sync_seq: reply.sync_seq,
+                allocated: reply.allocated,
+                disposition: reply.disposition,
+                taken: reply.taken.clone(),
+                halted: reply.halted.clone(),
+            })
         }
-        .Refused(reason) => c.resolve(id, .Refused(reason))
+        .Refused(reason) => c.resolve(id, ResolvedOutcome {
+            outcome: .Refused(reason),
+            sync_seq: reply.sync_seq,
+        })
     }
 }
 
@@ -128,7 +222,11 @@ priv fn Client.confirm(mut c: Client, target: viz.core.Target, turn: viz.core.Tu
         _ => false
     }
     if matched {
-        c.resolve(turn.id, .Accepted(turn.revision))
+        c.resolve(turn.id, ResolvedOutcome {
+            outcome: .Accepted(turn.revision),
+            sync_seq: c.view.sync_seq,
+            disposition: .Some(.Started(turn.id)),
+        })
     }
 }
 
@@ -136,15 +234,20 @@ priv fn Client.confirm_queued(mut c: Client, item: viz.core.QueueItem, revision:
     let .Some(command) = c.outstanding.lookup(item.operation) else { return }
     let matched = match command.intent {
         .Send { thread, prompt: p, attachments: atts } => {
-            thread == item.target.thread && p == item.prompt && atts == item.attachments
+            thread == item.target.thread && !item.prompt_truncated && p == item.prompt && atts == item.attachments
         }
         .Queue { thread, prompt: p, attachments: atts } => {
-            thread == item.target.thread && p == item.prompt && atts == item.attachments
+            thread == item.target.thread && !item.prompt_truncated && p == item.prompt && atts == item.attachments
         }
         _ => false
     }
     if matched {
-        c.resolve(item.operation, .Accepted(revision))
+        let disp: viz.core.SubmissionDisposition = if item.state == .Steering { .Steering(item.id) } else { .Queued(item.id) }
+        c.resolve(item.operation, ResolvedOutcome {
+            outcome: .Accepted(revision),
+            sync_seq: c.view.sync_seq,
+            disposition: .Some(disp),
+        })
     }
 }
 
@@ -154,10 +257,6 @@ pub fn Client.snapshot(c: Client) -> view viz.core.Snapshot from { c } {
 
 pub fn Client.snapshot_owned(c: Client) -> viz.core.Snapshot {
     c.view.clone()
-}
-
-pub fn Client.reading_owned(c: Client) -> viz.core.Page {
-    c.page.clone()
 }
 
 pub fn Client.store_id(c: Client) -> Option<viz.core.StoreId> {
@@ -171,12 +270,13 @@ pub fn Client.needs_snapshot(c: Client) -> bool {
 pub fn Client.observe(mut c: Client, snapshot: viz.core.Snapshot) {
     if !c.connected || snapshot.machine != c.view.machine || snapshot.revision < c.view.revision { return }
     if !c.resync && snapshot.revision == c.view.revision && snapshot.sync_seq < c.view.sync_seq { return }
+    c.streamed_chunks.clear()
+    c.streamed_chunk_bytes = 0
     for turn in snapshot.turns { c.confirm(turn.target, turn) }
     for item in snapshot.queue { c.confirm_queued(item, snapshot.revision) }
     c.view = snapshot.clone()
     c.latest = std.num.max(c.latest, snapshot.revision)
     c.reconcile_answers_full()
-    c.refresh_reading()
     c.resync = false
 }
 
@@ -192,7 +292,10 @@ priv fn Client.apply_delta(mut c: Client, delta: viz.core.Delta) {
             c.advance_revision(revision)
             c.view.replace_catalog(catalog)
             c.reconcile_answers_for_catalog()
-            c.refresh_reading()
+        }
+        .ThreadUpsert { revision, thread } => {
+            c.advance_revision(revision)
+            c.view.upsert_thread(thread.clone())
         }
         .TurnUpsert { revision, turn, evicted } => {
             c.advance_revision(revision)
@@ -205,43 +308,46 @@ priv fn Client.apply_delta(mut c: Client, delta: viz.core.Delta) {
                     break
                 }
             }
-            if replaced {
-                c.refresh_reading()
-            } else {
+            if !replaced {
                 if evicted is .Some(id) { c.view.turns = c.view.turns.filter { t => t.id != id } }
                 c.view.turns.push(turn.clone())
             }
         }
-        .TurnChunk { revision, id, text, output_bytes, output_truncated } => {
+        .TurnChunk { revision, id, offset, text, output_bytes, output_truncated } => {
             c.advance_revision(revision)
-            let matched = for item in mut c.view.turns {
+            for item in mut c.view.turns {
                 if item.id == id {
-                    if !text.is_empty() && item.output.len() + text.len() <= viz.core.MAX_LIVE_TURN_PREVIEW {
-                        item.output.push(text)
+                    if !item.output_truncated && offset == item.output.len() && !text.is_empty() {
+                        let remaining = if item.output.len() < viz.core.MAX_LIVE_TURN_PREVIEW {
+                            viz.core.MAX_LIVE_TURN_PREVIEW - item.output.len()
+                        } else {
+                            0u64
+                        }
+                        if text.len() <= remaining {
+                            item.output.push(text)
+                        } else if remaining > 0 {
+                            let cut = text.floor_char_boundary(remaining)
+                            if cut > 0 { item.output.push(text[0..cut]) }
+                        }
                     }
                     item.output_bytes = output_bytes
                     item.output_truncated = output_truncated
-                    break true
+                    break
                 }
-            } else {
-                false
             }
-            if matched { c.refresh_reading() }
+            c.push_streamed_chunk(id, offset, text)
         }
         .TurnStatus { revision, id, status, diagnostic } => {
             c.advance_revision(revision)
-            let matched = for item in mut c.view.turns {
+            for item in mut c.view.turns {
                 if item.id == id {
                     item.status = status
                     if status == .Interrupted {
                         item.diagnostic = diagnostic.clone()
                     }
-                    break true
+                    break
                 }
-            } else {
-                false
             }
-            if matched { c.refresh_reading() }
         }
         .QueueSet { revision, target, items } => {
             c.advance_revision(revision)

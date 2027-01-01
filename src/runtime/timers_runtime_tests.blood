@@ -73,7 +73,8 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(store.state.snapshot_view().timers.len() == 2)
 
                 let replayed = rt_submit(mut store, add_once_cmd, t0, mut zones)?
-                assert(add_once_reply == .Some(replayed))
+                let .Some(orig_once) = add_once_reply else { assert(false); return }
+                assert(same_durable_reply(replayed, orig_once))
                 assert(store.state.snapshot_view().timers.len() == 2)
 
                 // Tick at 10:15Z -> one-shot fires once and starts a turn on idle thread t1.

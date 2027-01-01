@@ -122,7 +122,7 @@ fn apply_selection(
     )?
     let cmd = c.select(viz.core.Thread { value: thread_id }, sel)
     link.perform(mut c, cmd)?
-    refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+    refresh_after_perform(mut link, mut c, cmd.id)?
 }
 
 fn models_command(harness: Option<AgentNameArg>, json: bool, mut c: viz.core.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {

@@ -54,13 +54,13 @@ pub fn State.record_usage(mut s: State, target: viz.core.Target, move report: Us
 }
 
 /// Returns an untruncated on-demand usage report (optionally scoped to a project or thread subtree).
-pub fn State.usage_report(s: State, scope: Option<viz.core.Target> = .None) -> viz.core.UsageSnapshot {
+pub fn State.usage_report(s: State, scope: viz.core.Scope = .All) -> viz.core.UsageSnapshot {
     viz.core.UsageSnapshot {
         threads: s.costs.to_report_views(s.snapshot.catalog, scope),
     }
 }
 
-/// Computes exact token and per-currency cost totals for `root`'s subtree.
-pub fn State.tree_costs(s: State, root: viz.core.Target) -> TreeCostSummary fails { CostError } {
-    s.costs.tree_totals(s.snapshot.catalog, root)?
+/// Computes exact token and per-currency cost totals for `scope`'s subtree.
+pub fn State.tree_costs(s: State, scope: viz.core.Scope) -> TreeCostSummary fails { CostError } {
+    s.costs.tree_totals(s.snapshot.catalog, scope)?
 }

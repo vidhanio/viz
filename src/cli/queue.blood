@@ -254,7 +254,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.wire.Pee
             let qid = id.map { move p => viz.core.QueueId { value: p.value } }
             let cmd = c.promote(t.thread, qid)
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+            refresh_after_perform(mut link, mut c, cmd.id)?
             if json {
                 let entries = queue_entries(c, t.project_u64(), t.thread.value, true)
                 let body = std.json.encode(PromoteJson { project: t.project_u64(), thread: t.thread.value, queue: entries })
@@ -267,7 +267,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.wire.Pee
             let batch = ingest_attachments(attach.view_of(), mut link)?
             let cmd = c.edit_queue_batch(t.thread, viz.core.QueueId { value: id.value }, prompt, batch)
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+            refresh_after_perform(mut link, mut c, cmd.id)?
             if json {
                 let entries = queue_entries(c, t.project_u64(), t.thread.value, true)
                 let body = std.json.encode(PromoteJson { project: t.project_u64(), thread: t.thread.value, queue: entries })

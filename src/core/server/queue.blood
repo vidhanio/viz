@@ -21,10 +21,10 @@ priv fn is_editable_state(state: viz.core.DeliveryState) -> bool {
     state is .Waiting | .Halted
 }
 
-priv fn to_taken_item(item: view viz.core.QueueItem) -> viz.core.TakenBackItem {
+priv fn to_taken_item(s: State, item: view viz.core.QueueItem) -> viz.core.TakenBackItem {
     viz.core.TakenBackItem {
         id: item.id,
-        prompt: item.prompt.clone(),
+        prompt: s.full_queue_prompt(item),
         attachments: item.attachments.clone(),
     }
 }
@@ -103,20 +103,20 @@ priv fn place_at_front(items: [viz.core.QueueItem], move promoted: viz.core.Queu
     out
 }
 
-priv fn collect_halted_groups(items: [viz.core.QueueItem], targets: Set<viz.core.Target>) -> Vec<viz.core.HaltedGroup> {
+priv fn collect_halted_groups(s: State, items: [viz.core.QueueItem], targets: Set<viz.core.Target>) -> Vec<viz.core.HaltedGroup> {
     let groups: Vec<viz.core.HaltedGroup> = []
     for item in items {
         if !targets.contains(item.target) || item.state != .Halted { continue }
         let found = for g in mut groups {
             if g.target == item.target {
-                g.items.push(to_taken_item(item))
+                g.items.push(to_taken_item(s, item))
                 break true
             }
         } else {
             false
         }
         if !found {
-            groups.push(viz.core.HaltedGroup { target: item.target, items: [to_taken_item(item)] })
+            groups.push(viz.core.HaltedGroup { target: item.target, items: [to_taken_item(s, item)] })
         }
     }
     groups
@@ -193,6 +193,7 @@ priv fn enqueue_effect(
         target,
         operation: op,
         prompt: prompt.clone(),
+        prompt_bytes: prompt.len(),
         attachments: attachments.clone(),
         mode,
         state,
@@ -283,7 +284,7 @@ fn decide_take_back(
                     if !is_editable_state(item.state) { fail .NotRunning }
                     matched = true
                     removed.push(qid)
-                    taken.push(to_taken_item(item))
+                    taken.push(to_taken_item(s, item))
                     break
                 }
             }
@@ -293,7 +294,7 @@ fn decide_take_back(
             for item in s.snapshot.queue {
                 if item.target == target && is_editable_state(item.state) {
                     removed.push(item.id)
-                    taken.push(to_taken_item(item))
+                    taken.push(to_taken_item(s, item))
                 }
             }
             if taken.is_empty() { fail .NotRunning }
@@ -381,7 +382,8 @@ fn decide_promote(
     let .Some(item) = picked else { fail .NotRunning }
 
     if !s.has_active_or_pending_turn(target) && !s.questions.has_pending(target) && !s.has_steering_in_flight(target) {
-        return start_turn_effect(s, target, item.operation, item.prompt, item.attachments, revision, item.accepted_at, .Some(chosen_id))?
+        let full_prompt = s.full_queue_prompt(item)
+        return start_turn_effect(s, target, item.operation, full_prompt, item.attachments, revision, item.accepted_at, .Some(chosen_id))?
     }
 
     let clear_halted = s.thread_halted(target)
@@ -391,7 +393,7 @@ fn decide_promote(
         steered.state = .Steering
         steered.note = ""
         let thread_queue = place_at_front(others.view_of(), move steered, true)
-        return .PromoteQueue { revision, target, thread_queue, clear_halted }
+        return .PromoteQueue { revision, target, promoted_id: chosen_id, promoted_steering: true, thread_queue, clear_halted }
     }
 
     let promoted = item.clone()
@@ -404,7 +406,7 @@ fn decide_promote(
         NOTE_PROMOTED_NEXT
     }
     let thread_queue = place_at_front(others.view_of(), move promoted, false)
-    .PromoteQueue { revision, target, thread_queue, clear_halted }
+    .PromoteQueue { revision, target, promoted_id: chosen_id, promoted_steering: false, thread_queue, clear_halted }
 }
 
 priv fn preview_cancelled_effects(
@@ -485,7 +487,7 @@ fn decide_stop(
     }
     let affected = Set.new<viz.core.Target>()
     let _ = affected.insert(target)
-    let halted = collect_halted_groups(thread_queue.view_of(), affected)
+    let halted = collect_halted_groups(s, thread_queue.view_of(), affected)
     let updated_queues: Vec<(viz.core.Target, Vec<viz.core.QueueItem>)> = if queue_changed {
         [(target, move thread_queue)]
     } else {
@@ -514,7 +516,7 @@ fn decide_stop_tree(
     now: viz.core.Timestamp,
 ) -> (PlanEffect, Vec<viz.core.HaltedGroup>) fails { viz.core.Refusal } {
     let .Some(root) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
-    let subtree_list = s.snapshot.catalog.subtree(root)
+    let subtree_list = s.snapshot.catalog.subtree(.Thread(root.thread))
     let subtree = Set.new<viz.core.Target>()
     for target in subtree_list {
         let _ = subtree.insert(target)
@@ -561,7 +563,7 @@ fn decide_stop_tree(
             updated_queues.push((target, move tq))
         }
     }
-    let halted = collect_halted_groups(halted_all.view_of(), subtree)
+    let halted = collect_halted_groups(s, halted_all.view_of(), subtree)
     let (updated_watches, planned_wakeups) = preview_cancelled_effects(s, cancelled_targets.view_of(), revision, now)
     (
         .StopTurns {
@@ -577,11 +579,15 @@ fn decide_stop_tree(
     )
 }
 
-/// Returns the first in-flight steering item on `target`, if any.
+/// Returns the first in-flight steering item on `target` (with its full authoritative prompt), if any.
 pub fn State.next_steering_work(s: State, target: viz.core.Target) -> Option<viz.core.QueueItem> {
     for item in s.snapshot.queue {
         if item.target == target && item.state == .Steering {
-            return .Some(item.clone())
+            let full = item.clone()
+            full.prompt = s.full_queue_prompt(item)
+            full.prompt_bytes = full.prompt.len()
+            full.prompt_truncated = false
+            return .Some(full)
         }
     }
     .None
@@ -620,12 +626,13 @@ pub fn State.plan_dispatch_queued(s: State, target: viz.core.Target, id: viz.cor
         }
     }
     let .Some(item) = picked else { fail NotFound {} }
+    let full_prompt = s.full_queue_prompt(item)
     let revision = s.snapshot.revision.next()
     let turn = viz.core.Turn {
         target,
         id: item.operation,
-        prompt: item.prompt.clone(),
-        prompt_bytes: item.prompt.len(),
+        prompt: full_prompt.clone(),
+        prompt_bytes: full_prompt.len(),
         attachments: item.attachments.clone(),
         revision,
         accepted_at: item.accepted_at,

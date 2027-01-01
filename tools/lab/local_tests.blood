@@ -14,6 +14,11 @@ priv fn pump(mut server: viz.runtime.Runtime, mut peer: Local, mut client: viz.c
     peer.link.receive(mut client)?
 }
 
+priv fn pump_page(mut server: viz.runtime.Runtime, mut peer: Local, mut client: viz.core.client.Client, now: u64 = 9) -> viz.core.Page needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, viz.runtime.Error, viz.runtime.wire.Error, viz.runtime.wire.PeerError } {
+    if !server.step(peer.id, viz.core.Timestamp { value: now })? { fail viz.runtime.wire.Error.OutOfOrder }
+    peer.link.receive_page(mut client)?
+}
+
 priv fn connect(mut server: viz.runtime.Runtime, socket: str, mut client: viz.core.client.Client) -> Local needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, viz.runtime.Error, viz.runtime.wire.Error, viz.runtime.wire.PeerError, viz.runtime.wire.Replaced } {
     let link = viz.runtime.wire.PeerLink.open_unix(socket)?
     errdefer viz.runtime.wire.PeerLink.close(move link, mut client)
@@ -254,9 +259,9 @@ test "SQLite rollback, committed before publication and published before reply" 
                 let accepted: u64 = if fault == .BeforeCommit { 14 } else { 9 }
                 assert(fresh.snapshot().turns[0].accepted_at == viz.core.Timestamp { value: accepted })
                 b.link.query(viz.core.client.page(target.thread, .Before, 0, 8))?
-                assert(pump(mut server, mut b, mut fresh)? == .Page)
-                assert(fresh.reading().entries.len() == 3)
-                assert(fresh.reading().entries[0].text == "Go")
+                let page = pump_page(mut server, mut b, mut fresh)?
+                assert(page.entries.len() == 3)
+                assert(page.entries[0].text == "Go")
                 assert(server.pending_count() == 1)
                 assert(server.attempt(cmd.id)? == cmd)
             }
@@ -613,34 +618,35 @@ test "find-an-old-turn beyond live projection during a stream over Unix and SQLi
                 server.progress(job, .Started)?
                 if i == 69 {
                     peer.link.query(viz.core.client.page(t.thread, .Before, 0, 9))?
-                    assert(pump(mut server, mut peer, mut a)? == .Page)
-                    let anchor = a.reading().entries[0].entry.value
+                    let page1 = pump_page(mut server, mut peer, mut a)?
+                    let anchor = page1.entries[0].entry.value
                     assert(anchor == 202)
                     server.progress(job, .Chunk("stream"))?
                     peer.link.subscribe()?
                     assert(pump(mut server, mut peer, mut a)? == .Snapshot)
-                    assert(a.reading().entries[0].entry.value == anchor)
-                    assert(a.reading().entries[7].text == "stream")
+                    viz.core.client.patch_page(mut page1, a.snapshot())
+                    assert(page1.entries[0].entry.value == anchor)
+                    assert(page1.entries[7].text == "stream")
                     peer.link.query(viz.core.client.page(t.thread, .Before, anchor, 5))?
-                    assert(pump(mut server, mut peer, mut a)? == .Page)
-                    for j in 0..5 { assert(a.reading().entries[j].entry.value == 197 + j) }
+                    let page2 = pump_page(mut server, mut peer, mut a)?
+                    for j in 0..5 { assert(page2.entries[j].entry.value == 197 + j) }
                     server.progress(job, .Chunk("ing"))?
                     peer.link.query(viz.core.client.page(t.thread, .After, 201, 9))?
-                    assert(pump(mut server, mut peer, mut a)? == .Page)
-                    for j in 0..9 { assert(a.reading().entries[j].entry.value == anchor + j) }
-                    assert(a.reading().entries[7].text == "streaming")
+                    let page3 = pump_page(mut server, mut peer, mut a)?
+                    for j in 0..9 { assert(page3.entries[j].entry.value == anchor + j) }
+                    assert(page3.entries[7].text == "streaming")
                 }
                 server.progress(job, .Completed)?
             }
             assert(server.snapshot().turns.len() == viz.core.LIVE_TURNS)
             peer.link.query(viz.core.client.search(.Thread(t.thread), "MESSAGE 0")?)?
-            assert(pump(mut server, mut peer, mut a)? == .Page)
-            let hit = a.reading().entries[0].clone()
+            let search_page = pump_page(mut server, mut peer, mut a)?
+            let hit = search_page.entries[0].clone()
             assert(hit.entry.value == 1)
             peer.link.query(viz.core.client.page(t.thread, .At, hit.entry.value, 3))?
-            assert(pump(mut server, mut peer, mut a)? == .Page)
-            assert(a.reading().entries[0] == hit)
-            assert(a.reading().entries[2].kind == .State(.Completed))
+            let at_page = pump_page(mut server, mut peer, mut a)?
+            assert(at_page.entries[0] == hit)
+            assert(at_page.entries[2].kind == .State(.Completed))
         }
     }
 }
@@ -658,7 +664,7 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
         let target = viz.core.client.destination(.Some(1), 2)
         let p1 = viz.core.Project { value: 1 }
         let search = viz.core.client.search(.All, "match")?
-        let deletion = {
+        let (deletion, old) = {
             let lock = viz.runtime.StoreLock.acquire(path)?
             defer viz.runtime.StoreLock.release(move lock)
             provide { sql.sqlite.Open(path, .{}) } {
@@ -689,8 +695,8 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
                 assert(pump(mut server, mut b, mut bob)? == .Event)
                 assert(alice.snapshot() == bob.snapshot())
                 b.link.query(search)?
-                assert(pump(mut server, mut b, mut bob)? == .Page)
-                assert(bob.reading().entries.len() == 1)
+                let initial_page = pump_page(mut server, mut b, mut bob)?
+                assert(initial_page.entries.len() == 1)
                 let cmd = alice.remove(.Project(p1))
                 a.link.submit(cmd)?
                 let failed = provide { FailAfterCommit } {
@@ -703,10 +709,9 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
                     }
                 }
                 assert(failed)
-                cmd
+                (cmd, initial_page)
             }
         }
-        let old = bob.reading().to_owned()
         let lock = viz.runtime.StoreLock.acquire(path)?
         defer viz.runtime.StoreLock.release(move lock)
         provide { sql.sqlite.Open(path, .{}) } {
@@ -724,11 +729,12 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
             b.link.subscribe()?
             assert(pump(mut server, mut b, mut bob)? == .Snapshot)
             assert(alice.snapshot() == bob.snapshot())
-            assert(!bob.observe_page(search, old))
-            assert(bob.reading().entries.is_empty())
+            assert(!bob.validate_page(search, old))
+            viz.core.client.patch_page(mut old, bob.snapshot())
+            assert(old.entries.is_empty())
             b.link.query(search)?
-            assert(pump(mut server, mut b, mut bob)? == .Page)
-            assert(bob.reading().entries.is_empty())
+            let after_page = pump_page(mut server, mut b, mut bob)?
+            assert(after_page.entries.is_empty())
         }
     }
 }
@@ -794,22 +800,94 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC retur
             b.link.next()?
             assert(pump(mut server, mut b, mut bob)? == .Idle)
 
-            // On-demand Request.Usage(.None) over real Unix socket returns all 70 threads untruncated!
+            // On-demand Request.Usage(.All) over real Unix socket returns all 70 threads untruncated!
             let raw_stream = viz.runtime.wire.Stream.connect(socket)?
             defer viz.runtime.wire.Stream.close(move raw_stream)
             let u_peer = server.accept()?
             raw_stream.send(.Hello(viz.runtime.wire.VERSION))?
             assert(server.step(u_peer, viz.core.Timestamp { value: 1000 })?)
             assert(raw_stream.receive()? is .Welcome(_, _))
-            raw_stream.send(.Usage(.None))?
+            raw_stream.send(.Usage(.All))?
             assert(server.step(u_peer, viz.core.Timestamp { value: 1001 })?)
             let .Usage(full_usage) = raw_stream.receive()? else { assert(false); return }
             assert(full_usage.threads.len() == 70)
             let t70 = local_target(70)
-            raw_stream.send(.Usage(.Some(t70)))?
+            raw_stream.send(.Usage(.Thread(t70.thread)))?
             assert(server.step(u_peer, viz.core.Timestamp { value: 1002 })?)
             let .Usage(scoped_usage) = raw_stream.receive()? else { assert(false); return }
             assert(scoped_usage.threads.len() == 1 && scoped_usage.threads[0].target == t70)
+        }
+    }
+}
+
+@tag("host")
+test "Wave S6: live subscriber streams 64 KiB past 32 KiB preview cap over Unix socket before turn completion" {
+    provide { LocalHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("store")?
+        let socket = dir.join("local")?
+        let machine = viz.core.Machine { value: 62 }
+        let t1 = local_target(1)
+        let alice = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, machine)
+        let bob = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, machine)
+        let lock = viz.runtime.StoreLock.acquire(path)?
+        defer viz.runtime.StoreLock.release(move lock)
+        provide { sql.sqlite.Open(path, .{}) } {
+            let server = viz.runtime.Runtime.open(lock, socket, machine)?
+            defer viz.runtime.Runtime.close(move server)?
+            let a = connect(mut server, socket, mut alice)?
+            defer detach(move a, mut alice)
+            let b = connect(mut server, socket, mut bob)?
+            defer detach(move b, mut bob)
+
+            let create = alice.create()
+            a.link.submit(create)?
+            assert(pump(mut server, mut a, mut alice)? == .Reply)
+            b.link.subscribe()?
+            assert(pump(mut server, mut b, mut bob)? == .Snapshot)
+
+            let send = alice.send(t1.thread, "stream-64k")
+            a.link.submit(send)?
+            assert(pump(mut server, mut a, mut alice)? == .Reply)
+            let owner = viz.core.server.Finished { machine, target: t1, id: send.id }
+            let _ = server.attempt(send.id)?
+            server.progress(owner, .Started)?
+            b.link.next()?
+            assert(pump(mut server, mut b, mut bob)? == .Event)
+
+            // Stream 4 x 16 KiB = 64 KiB chunks while turn is STILL .Running!
+            let live_buf = ""
+            for i in 0u64..4u64 {
+                let chunk = std.text.repeat("${i}", 16_384)
+                server.progress(owner, .Chunk(chunk.clone()))?
+                b.link.next()?
+                assert(pump(mut server, mut b, mut bob)? == .Event)
+                let got = bob.take_streamed_chunks(send.id)
+                assert(got.len() == 1 && got[0].offset == i * 16_384 && got[0].text == chunk)
+                live_buf.push(got[0].text)
+                assert(bob.snapshot().turns[0].status == .Running)
+                assert(bob.snapshot().turns[0].output.len() <= viz.core.MAX_LIVE_TURN_PREVIEW)
+            }
+            assert(live_buf.len() == 65_536)
+            assert(bob.snapshot().turns[0].output_truncated)
+            assert(bob.snapshot().turns[0].output_bytes == 65_536)
+
+            // Finish turn and verify decoupled PeerLink.read returns full 64 KiB Page directly!
+            server.progress(owner, .Completed)?
+            b.link.next()?
+            assert(pump(mut server, mut b, mut bob)? == .Event)
+            let q = viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 }
+            b.link.query(q)?
+            let page = pump_page(mut server, mut b, mut bob)?
+            let saw_full = false
+            for e in page.entries {
+                if e.kind == .Assistant {
+                    assert(e.text == live_buf)
+                    saw_full = true
+                }
+            }
+            assert(saw_full)
         }
     }
 }

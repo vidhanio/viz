@@ -46,15 +46,10 @@ pub fn Client.cancel_named_timer(
     c.issue(.CancelNamedTimer { thread, name: viz.core.ScheduleName { value: name.clone() } })
 }
 
-pub fn Client.timers(c: Client, scope: viz.core.TimerScope = .All) -> Vec<viz.core.TimerInfo> {
+pub fn Client.timers(c: Client, scope: viz.core.Scope = .All) -> Vec<viz.core.TimerInfo> {
     let out: Vec<viz.core.TimerInfo> = []
     for t in c.view.timers {
-        let include = match scope {
-            .All => true
-            .Project(p) => t.target.project == .Some(p)
-            .Thread(target) => t.target == target
-        }
-        if include {
+        if scope.includes(t.target) {
             out.push(t.clone())
         }
     }

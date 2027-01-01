@@ -69,8 +69,9 @@ test "every key request and response variant round-trips" {
     round_trip(.Ask(.Hello(VERSION)))?
     round_trip(.Ask(.Subscribe))?
     round_trip(.Ask(.Next))?
-    round_trip(.Ask(.Usage(.None)))?
-    round_trip(.Ask(.Usage(.Some(dest))))?
+    round_trip(.Ask(.Usage(.All)))?
+    round_trip(.Ask(.Usage(.Thread(t8))))?
+    round_trip(.Ask(.Usage(.Project(p7))))?
     round_trip(.Ask(.Read(viz.core.Query { scope: .Thread(t8), kind: .Page { direction: .Before }, limit: 10 })))?
     round_trip(.Ask(.Read(viz.core.Query { scope: .Project(p7), kind: .Search { term: "hi" }, limit: 24 })))?
     round_trip(.Answer(.Welcome(machine, viz.core.StoreId { value: 42 })))?
@@ -135,7 +136,14 @@ test "every key request and response variant round-trips" {
     }
 
     let cmd = viz.core.Command { machine, id, intent: .Send { thread: t8, prompt: "Go" } }
-    round_trip(.Answer(.Reply(viz.core.Reply { allocated: .Some(dest), command: cmd, result: .Accepted(viz.core.Revision { value: 3 }) })))?
+    round_trip(.Answer(.Reply(viz.core.Reply {
+        id: cmd.id,
+        command_hash: cmd.hash(),
+        sync_seq: viz.core.SyncSeq { value: 5 },
+        allocated: .Some(.Thread(dest)),
+        disposition: .Some(.Started(cmd.id)),
+        result: .Accepted(viz.core.Revision { value: 3 }),
+    })))?
     round_trip(.Ask(.PutBlob { bytes: [1u8, 2u8, 3u8, 4u8], filename: "a.txt", mime: .Some("text/plain") }))?
     round_trip(.Ask(.GetBlob(digest.clone())))?
     round_trip(.Answer(.BlobStored(blob_ref.clone())))?

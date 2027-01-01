@@ -88,29 +88,32 @@ priv fn prevalidate_run_args(move args: RunArgs) -> RunArgs needs { std.sys.Stdi
     move args
 }
 
-/// Loops `link.refresh` after `link.perform` until the server's delta batch is
-/// drained (`!link.has_more_deltas()` or `.Idle`) at or past `target_rev`, so split
-/// >64-delta batches at the same revision never leave stale CLI views.
+/// Loops `link.refresh` until the client's `sync_seq` catches up to `target_sync`
+/// (from `Reply.sync_seq`), with no arbitrary batch-count limit.
+fn refresh_to_sync(
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+    target_sync: viz.core.SyncSeq,
+) needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure } {
+    while c.snapshot().sync_seq < target_sync {
+        let delivery = link.refresh(mut c)?
+        if delivery == .Idle {
+            if c.snapshot().sync_seq < target_sync { fail .Lost }
+            return
+        }
+        if delivery == .Snapshot {
+            return
+        }
+    }
+}
+
 fn refresh_after_perform(
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
-    outcome: viz.core.client.Outcome,
+    id: viz.core.Operation,
 ) needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure } {
-    let target_rev: u64 = match outcome {
-        .Accepted(rev) => rev.value
-        _ => 0u64
-    }
-    for _ in 0u64..128u64 {
-        let delivery = link.refresh(mut c)?
-        if delivery == .Idle { return }
-        if delivery == .Snapshot {
-            if target_rev == 0u64 || c.snapshot().revision.value >= target_rev { return }
-            continue
-        }
-        if delivery == .Event && !link.has_more_deltas() {
-            if target_rev == 0u64 || c.snapshot().revision.value >= target_rev { return }
-        }
-    }
+    let target_sync = c.sync_seq_of(id) ?? viz.core.SyncSeq { value: 0 }
+    refresh_to_sync(mut link, mut c, target_sync)?
 }
 
 priv fn wait_deadline_remaining(deadline: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
@@ -465,8 +468,13 @@ fn AllocatedWorktreeRun.finish_admitted(
             }
             return EXIT_OK
         }
-        let .Accepted(turn) = client.outcome(cmd.id) else { fail viz.runtime.wire.Failure.Lost }
-        follow_sent(project_id, thread_id, turn.value, json, mut link, mut client)?
+        let .Some(resolved) = client.take_outcome(cmd.id) else { fail viz.runtime.wire.Failure.Lost }
+        let .Accepted(turn) = resolved.outcome else { fail viz.runtime.wire.Failure.Lost }
+        let started_op = match resolved.disposition {
+            .Some(.Started(op)) => op
+            _ => cmd.id
+        }
+        follow_sent(project_id, thread_id, started_op, turn.value, json, mut link, mut client)?
     } catch {
         NotFound {} => {
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")

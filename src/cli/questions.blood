@@ -358,7 +358,7 @@ fn tasks_command(thread: Option<TargetRef>, cancel: Option<str>, json: bool, mut
         let t = c.locate(thread_ref.as_key())?
         let cmd = c.cancel_task(t.thread, task_id)
         link.perform(mut c, cmd)?
-        refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+        refresh_after_perform(mut link, mut c, cmd.id)?
         if json {
             let out = collect_tasks_output(c, t.project_u64(), t.thread.value, true)
             std.sys.Stdio.write_out("${std.json.encode(out)}\n")?

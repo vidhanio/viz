@@ -90,7 +90,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                     intent: .CreateBot { project: .Some(viz.core.Project { value: 1 }), title: "Ops Bot", cwd: "/work/atlas/ops", instructions: "Monitor alerts" },
                 }, t0, mut zones)?
                 assert(bot_reply.result is .Accepted(_))
-                assert(bot_reply.allocated == .Some(bot_target))
+                assert(bot_reply.allocated == .Some(.Thread(bot_target)))
                 assert(sql"SELECT kind FROM threads WHERE id=2".scalar<str>()? == "bot")
                 assert(sql"SELECT instructions FROM threads WHERE id=2".scalar<str>()? == "Monitor alerts")
                 assert(sql"SELECT cwd FROM threads WHERE id=2".scalar<str>()? == "/work/atlas/ops")
@@ -102,7 +102,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                     intent: .StartThread { project: .Some(viz.core.Project { value: 1 }), title: "Ops Child", parent: .Some(bot_target.thread) },
                 }, t0, mut zones)?
                 assert(child_reply.result is .Accepted(_))
-                assert(child_reply.allocated == .Some(child_target))
+                assert(child_reply.allocated == .Some(.Thread(child_target)))
 
                 // Schedule timer due at t_due1 on the bot, then pause the bot.
                 assert(sub_rt_submit(mut store, viz.core.Command {
@@ -225,7 +225,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                 sub_rt_complete_turn(mut store, machine, bot, send1.id, "legacy baseline 42ms", t0)?
                 assert(previous(bot, "/bin/agent", "/work")?.is_some())
                 // Simulate an extra entry (e.g. notice/tool/extra prompt) beyond the old hardcoded +3 guess.
-                let _ = sql"INSERT INTO entries(cursor, thread_id, turn, entry, kind, body, session, sequence, indexed) VALUES(100, 1, 2, 4, 'prompt', 'extra pre-wipe prompt', '14', '99', 0)".exec()?
+                let _ = sql"INSERT INTO entries(cursor, thread_id, turn, entry, kind, body, session, sequence) VALUES(100, 1, 2, 4, 'prompt', 'extra pre-wipe prompt', '14', '99')".exec()?
 
                 // Wipe context -> increments wipe_gen, advances context_since to MAX(entry)+1 == 5, deletes saved ACP session.
                 assert(sub_rt_submit(mut store, viz.core.Command {

@@ -26,12 +26,6 @@ priv fn hstd_remap_cmd(cmd: viz.core.Command, machine: viz.core.Machine) -> viz.
     out
 }
 
-priv fn hstd_remap_reply(reply: viz.core.Reply, machine: viz.core.Machine) -> viz.core.Reply {
-    let out = reply.clone()
-    out.command.machine = machine
-    out
-}
-
 priv fn hstd_remap_snapshot(snap: viz.core.Snapshot, machine: viz.core.Machine) -> viz.core.Snapshot {
     let out = snap.clone()
     out.machine = machine
@@ -100,7 +94,7 @@ priv fn hstd_unix_submit(
 ) -> viz.core.Reply needs { std.sys.Net } fails { std.sys.IoError, viz.runtime.wire.Error } {
     link.send(.Submit(cmd.clone()))?
     let .Reply(reply) = link.receive()? else { fail .OutOfOrder }
-    assert(fed.receive(reply))
+    assert(fed.receive(cmd.machine, reply))
     reply
 }
 
@@ -113,8 +107,9 @@ priv fn hstd_stdio_submit(
 ) -> viz.core.Reply needs { std.sys.Clock } fails { viz.runtime.wire.SshError } {
     link.send_request(.Submit(hstd_remap_cmd(cmd, wire_machine)))?
     let .Reply(wire_reply) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
-    let reply = hstd_remap_reply(wire_reply, peer_machine)
-    assert(fed.receive(reply))
+    let reply = wire_reply.clone()
+    reply.command_hash = cmd.hash()
+    assert(fed.receive(peer_machine, reply))
     reply
 }
 
@@ -220,7 +215,7 @@ test "Phase 2i: viz server stdio proxy over PeerLink against live daemon" {
             let create_cmd = client.start(.None, "Stdio Thread")
             link.perform(mut client, create_cmd)?
             let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1u64 } }
-            assert(client.allocated(create_cmd.id) == .Some(t1))
+            assert(client.allocated(create_cmd.id) == .Some(.Thread(t1)))
 
             let prompt_text = "hello over stdio proxy"
             let expected_reply = "started $prompt_text"
@@ -233,10 +228,10 @@ test "Phase 2i: viz server stdio proxy over PeerLink against live daemon" {
 
             // 5. Read history over stdio frames.
             let hist_q = viz.core.client.page(t1.thread, .Before, 0u64, 24u64)
-            link.read(mut client, hist_q)?
+            let hist_page = link.read(mut client, hist_q)?
             let saw_prompt = false
             let saw_assistant = false
-            for entry in client.reading().entries {
+            for entry in hist_page.entries {
                 if entry.kind == .Prompt && entry.text == prompt_text { saw_prompt = true }
                 if entry.kind == .Assistant && entry.text == expected_reply { saw_assistant = true }
             }
@@ -297,7 +292,7 @@ priv fn hstd_run_federation_scenario(
         // Create and run Thread 1 on Machine 1 (Unix).
         let c1 = fed.route_create(m1, .None, "Local Thread One")?
         let r1 = hstd_unix_submit(mut link1, mut fed, c1)?
-        assert(r1.allocated == .Some(t1))
+        assert(r1.allocated == .Some(.Thread(t1)))
         let s1_cmd = fed.route_send(k1, "fedtoken local-alpha")?
         let r1_send = hstd_unix_submit(mut link1, mut fed, s1_cmd)?
         assert(r1_send.result is .Accepted(_))
@@ -306,7 +301,7 @@ priv fn hstd_run_federation_scenario(
         // Create and run Thread 1 on Machine 2 (stdio).
         let c2 = fed.route_create(m2, .None, "Remote Thread One")?
         let r2 = hstd_stdio_submit(mut link2, mut fed, m2, w_m2, c2)?
-        assert(r2.allocated == .Some(t1))
+        assert(r2.allocated == .Some(.Thread(t1)))
         let s2_cmd = fed.route_send(k2, "fedtoken remote-beta")?
         let r2_send = hstd_stdio_submit(mut link2, mut fed, m2, w_m2, s2_cmd)?
         assert(r2_send.result is .Accepted(_))

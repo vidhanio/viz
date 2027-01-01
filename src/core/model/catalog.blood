@@ -1,7 +1,7 @@
 namespace viz.core
 
-// The project number is also its permanent lead number. Thread zero addresses
-// the project itself. None parent denotes a root, empty cwd inherits the project.
+// Optional workspace root with a permanent lead thread.
+// None parent denotes a root thread; empty cwd inherits the project or default_cwd.
 @derive(Eq, bind.Pack)
 pub struct Workspace {
     pub id: Project
@@ -75,48 +75,60 @@ pub fn Conversation.inherits_directory(conv: Conversation) -> bool {
     conv.cwd.is_empty()
 }
 
-pub fn Target.includes(scope: Target, t: Target) -> bool {
-    if scope.thread.value != 0 {
-        return scope == t
-    }
-    match scope.project {
-        .None => true
-        .Some(p) => t.project == .Some(p)
+/// Cycle-safe BFS returning all thread targets in `scope`.
+/// - `.All`: every thread in `c`.
+/// - `.Project(p)`: every thread belonging to project `p`.
+/// - `.Thread(tid)`: `tid` and all descendant threads in the same project.
+pub fn Catalog.subtree(c: Catalog, scope: Scope) -> Vec<Target> {
+    let result: Vec<Target> = []
+    let visited = Set.new<Target>()
+    match scope {
+        .All => {
+            for conv in c.threads {
+                if visited.insert(conv.target) {
+                    result.push(conv.target)
+                }
+            }
+            result
+        }
+        .Project(pid) => {
+            for conv in c.threads {
+                if conv.target.project == .Some(pid) && visited.insert(conv.target) {
+                    result.push(conv.target)
+                }
+            }
+            result
+        }
+        .Thread(tid) => {
+            let .Some(root) = c.resolve_thread(tid) else { return result }
+            let queue: Vec<Target> = [root]
+            let _ = visited.insert(root)
+            let idx: u64 = 0
+            while idx < queue.len() {
+                let current = queue[idx]
+                idx += 1
+                result.push(current)
+                for conv in c.threads {
+                    if conv.parent == .Some(current.thread) && conv.target.project == current.project {
+                        if visited.insert(conv.target) {
+                            queue.push(conv.target)
+                        }
+                    }
+                }
+            }
+            result
+        }
     }
 }
 
-/// Cycle-safe BFS returning all thread targets in `root`'s subtree.
-/// When `root.thread.value == 0` and `root.project` is `.Some(p)`, returns every thread
-/// belonging to `p`. When both `root.project` is `.None` and `root.thread.value == 0`,
-/// returns empty.
-pub fn Catalog.subtree(c: Catalog, root: Target) -> Vec<Target> {
-    let result: Vec<Target> = []
-    let visited = Set.new<Target>()
-    if root.thread.value == 0 {
-        let .Some(pid) = root.project else { return result }
-        for conv in c.threads {
-            if conv.target.project == .Some(pid) && visited.insert(conv.target) {
-                result.push(conv.target)
-            }
-        }
-        return result
-    }
-    let queue: Vec<Target> = [root]
-    let _ = visited.insert(root)
-    let idx: u64 = 0
-    while idx < queue.len() {
-        let current = queue[idx]
-        idx += 1
-        result.push(current)
-        for conv in c.threads {
-            if conv.parent == .Some(current.thread) && conv.target.project == current.project {
-                if visited.insert(conv.target) {
-                    queue.push(conv.target)
-                }
-            }
+pub fn Snapshot.upsert_thread(mut s: Snapshot, move thread: Conversation) {
+    for existing in mut s.catalog.threads {
+        if existing.target == thread.target {
+            existing = move thread
+            return
         }
     }
-    result
+    s.catalog.threads.push(move thread)
 }
 
 /// Prunes watches against `c`: drops watches whose subscriber or all targets

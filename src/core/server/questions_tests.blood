@@ -114,7 +114,7 @@ test "race-two-answers" {
     let s = State.new(machine, "/work")
     let create = viz.core.Command { id: q_op(9, 1), machine, intent: .StartThread { title: "Seven" } }
     let .Some(created) = s.commit(s.decide(create, q_ts(1))) else { assert false; return }
-    let .Some(target) = created.reply.allocated else { assert false; return }
+    let .Some(.Thread(target)) = created.reply.allocated else { assert false; return }
     let qid = q_ask(mut s, target, perm_kind("Write file"), q_ts(100))?
 
     let op_client_a = q_op(1, 1)
@@ -855,16 +855,16 @@ priv fn arch_apply(mut st: State, m: viz.core.Machine, seq: u64, move intent: vi
         intent,
     }
     let plan = st.decide(cmd, viz.core.Timestamp { value: seq })
-    let .Some(done) = st.commit(move plan) else { return viz.core.Reply { command: cmd, result: .Refused(.Invalid) } }
+    let .Some(done) = st.commit(move plan) else { return viz.core.Reply { id: cmd.id, command_hash: cmd.hash(), result: .Refused(.Invalid) } }
     done.reply
 }
 
 test "archived threads refuse mutating commands and questions, while Restore/Delete and FormSubmit validation work" {
     let m = viz.core.Machine { value: 11 }
     let s = State.new(m, "/work")
-    let .Some(t1) = arch_apply(mut s, m, 1, .StartThread { title: "Regular" }).allocated else { assert false; return }
-    let .Some(bot) = arch_apply(mut s, m, 2, .CreateBot { title: "Bot", cwd: "", instructions: "hi" }).allocated else { assert false; return }
-    let .Some(other) = arch_apply(mut s, m, 3, .StartThread { title: "Other" }).allocated else { assert false; return }
+    let .Some(.Thread(t1)) = arch_apply(mut s, m, 1, .StartThread { title: "Regular" }).allocated else { assert false; return }
+    let .Some(.Thread(bot)) = arch_apply(mut s, m, 2, .CreateBot { title: "Bot", cwd: "", instructions: "hi" }).allocated else { assert false; return }
+    let .Some(.Thread(other)) = arch_apply(mut s, m, 3, .StartThread { title: "Other" }).allocated else { assert false; return }
 
     // FormSubmit rejects empty, whitespace-only, or NUL-containing keys before archiving.
     let qplan = s.plan_ask_question(t1, .Form { message: "config", schema_summary: "k=v" }, viz.core.Timestamp { value: 4 })?

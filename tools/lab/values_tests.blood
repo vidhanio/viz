@@ -1387,3 +1387,173 @@ test "Wave S2A: bounded prompt preview, byte-bounded delta ring, unchanged catal
     assert(sync_client_via_deltas(s, mut lagging))
     assert(lagging.snapshot() == s.snapshot())
 }
+
+test "Wave S6: unbounded >32 KiB TurnChunk streaming, Delta.ThreadUpsert, take_outcome, and decoupled patch_page" {
+    let machine = viz.core.Machine { value: 6 }
+    let s = viz.core.server.State.new(machine, "/work")
+    let actor = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, machine)
+    let sub = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, machine)
+    sub.observe(s.snapshot())
+
+    // Create thread -> Reply carries AllocatedResource.Thread and sync_seq.
+    let create_cmd = actor.start(.None, "StreamThread")
+    let create_plan = s.decide(create_cmd, viz.core.Timestamp { value: 1 })
+    let .Some(create_committed) = s.commit(move create_plan) else { assert(false); return }
+    let create_reply = create_committed.reply
+    assert(create_reply.allocated == .Some(.Thread(viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } })))
+    assert(create_reply.sync_seq.value > 0)
+    actor.receive(create_reply)
+    assert(actor.resolved_count() == 1)
+    let .Some(create_out) = actor.take_outcome(create_cmd.id) else { assert(false); return }
+    assert(create_out.allocated == .Some(.Thread(viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } })))
+    assert(actor.resolved_count() == 0)
+    assert(actor.take_outcome(create_cmd.id).is_none())
+    assert(!sync_client_via_deltas(s, mut sub))
+    assert(sub.snapshot() == s.snapshot())
+
+    // Single-thread property updates emit Delta.ThreadUpsert (NOT Delta.Catalog).
+    let t1 = viz.core.Thread { value: 1 }
+    let t1_target = viz.core.Target { project: .None, thread: t1 }
+    let before_rename = sub.snapshot().sync_seq
+    let ren_cmd = actor.rename(.Thread(t1), "RenamedLive")
+    let ren_plan = s.decide(ren_cmd, viz.core.Timestamp { value: 2 })
+    let .Some(ren_committed) = s.commit(move ren_plan) else { assert(false); return }
+    actor.receive(ren_committed.reply)
+    let _ = actor.take_outcome(ren_cmd.id)
+    let .Some((to_seq, deltas)) = s.deltas_since(before_rename) else { assert(false); return }
+    assert(deltas.len() == 1 && deltas[0] is .ThreadUpsert { .. })
+    sub.apply_events(before_rename, to_seq, deltas.view_of())
+    assert(!sub.needs_snapshot())
+    assert(sub.snapshot() == s.snapshot())
+
+    // MoveThread, Pause, Resume also emit Delta.ThreadUpsert.
+    let single_cmds: Vec<viz.core.Command> = [
+        actor.move_thread(t1, .Some("/tmp/stream")),
+        actor.pause(t1),
+        actor.resume(t1),
+    ]
+    let ts: u64 = 3
+    for cmd in single_cmds {
+        let seq_before = sub.snapshot().sync_seq
+        let p = s.decide(cmd, viz.core.Timestamp { value: ts })
+        let .Some(committed) = s.commit(move p) else { assert(false); return }
+        actor.receive(committed.reply)
+        let _ = actor.take_outcome(cmd.id)
+        let .Some((next_seq, batch)) = s.deltas_since(seq_before) else { assert(false); return }
+        assert(batch.len() == 1 && batch[0] is .ThreadUpsert { .. })
+        sub.apply_events(seq_before, next_seq, batch.view_of())
+        assert(!sub.needs_snapshot())
+        assert(sub.snapshot() == s.snapshot())
+        ts += 1
+    }
+
+    // Start a turn and stream >80 KiB in multiple chunks across the 32 KiB boundary WHILE STILL RUNNING!
+    let send_cmd = actor.send(t1, "stream big")
+    let send_plan = s.decide(send_cmd, viz.core.Timestamp { value: 10 })
+    let .Some(send_committed) = s.commit(move send_plan) else { assert(false); return }
+    let send_reply = send_committed.reply
+    assert(send_reply.disposition == .Some(.Started(send_cmd.id)))
+    actor.receive(send_reply)
+    let _ = actor.take_outcome(send_cmd.id)
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    let owner = viz.core.server.Finished { machine, target: t1_target, id: send_cmd.id }
+    let ap = s.plan_attempt(send_cmd.id)?
+    assert(s.commit_delivery(move ap))
+    let sp = s.plan_advance(owner, .Started)?
+    assert(s.commit_delivery(move sp))
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    let c1 = std.text.repeat("a", 30_000)
+    let c2 = "🚀"
+    let c3 = std.text.repeat("b", 25_000)
+    let c4 = std.text.repeat("c", 25_000)
+    let expected_chunks: Vec<(u64, str)> = [
+        (0u64, c1.clone()),
+        (30_000u64, c2.clone()),
+        (30_004u64, c3.clone()),
+        (55_004u64, c4.clone()),
+    ]
+    let streamed = ""
+    let next_expected_offset: u64 = 0
+    for (want_off, piece) in expected_chunks {
+        let seq_before = sub.snapshot().sync_seq
+        let cp = s.plan_advance(owner, .Chunk(piece.clone()))?
+        assert(s.commit_delivery(move cp))
+        let .Some((next_seq, batch)) = s.deltas_since(seq_before) else { assert(false); return }
+        assert(batch.len() == 1)
+        let .TurnChunk { offset, text, .. } = batch[0].clone() else { assert(false); return }
+        assert(offset == want_off && text == piece)
+        sub.apply_events(seq_before, next_seq, batch.view_of())
+        assert(!sub.needs_snapshot())
+        assert(sub.snapshot() == s.snapshot())
+        // Subscriber receives FULL live chunk BEFORE turn completion!
+        let got = sub.take_streamed_chunks(send_cmd.id)
+        assert(got.len() == 1 && got[0].offset == next_expected_offset && got[0].text == piece)
+        streamed.push(got[0].text)
+        next_expected_offset += got[0].text.len()
+        // Snapshot.turns[0].output stays strictly bounded at <= 32 KiB!
+        assert(sub.snapshot().turns[0].output.len() <= viz.core.MAX_LIVE_TURN_PREVIEW)
+        assert(sub.snapshot().turns[0].status == .Running)
+    }
+    assert(streamed.len() == 80_004)
+    assert(streamed == "$c1$c2$c3$c4")
+    assert(sub.snapshot().turns[0].output_truncated)
+    assert(sub.snapshot().turns[0].output_bytes == 80_004)
+    assert(sub.snapshot().turns[0].output.len() == viz.core.MAX_LIVE_TURN_PREVIEW)
+
+    // Decoupled patch_page updates a Page from Snapshot and removes deleted threads cleanly.
+    let page = viz.core.Page {
+        revision: s.snapshot_view().revision,
+        entries: [
+            viz.core.Entry {
+                target: t1_target,
+                project_name: "",
+                title: "RenamedLive",
+                turn: s.snapshot_view().turns[0].revision,
+                entry: viz.core.EntryPos { value: 1 },
+                cursor: viz.core.Cursor { value: 1 },
+                kind: .Prompt,
+                text: "stream big",
+            },
+            viz.core.Entry {
+                target: t1_target,
+                project_name: "",
+                title: "RenamedLive",
+                turn: s.snapshot_view().turns[0].revision,
+                entry: viz.core.EntryPos { value: 2 },
+                cursor: viz.core.Cursor { value: 2 },
+                kind: .Assistant,
+                text: "",
+            },
+            viz.core.Entry {
+                target: t1_target,
+                project_name: "",
+                title: "RenamedLive",
+                turn: s.snapshot_view().turns[0].revision,
+                entry: viz.core.EntryPos { value: 3 },
+                cursor: viz.core.Cursor { value: 3 },
+                kind: .State(.Accepted),
+                text: "",
+            },
+        ],
+    }
+    viz.core.client.patch_page(mut page, sub.snapshot())
+    assert(page.entries[1].text.len() == viz.core.MAX_LIVE_TURN_PREVIEW)
+    assert(page.entries[2].kind == .State(.Running))
+
+    // Complete turn, then delete thread -> patch_page drops deleted thread entries cleanly.
+    let dp = s.plan_advance(owner, .Completed)?
+    assert(s.commit_delivery(move dp))
+    actor.observe(s.snapshot())
+    let del_cmd = actor.remove(.Thread(t1))
+    let del_plan = s.decide(del_cmd, viz.core.Timestamp { value: 20 })
+    let .Some(del_committed) = s.commit(move del_plan) else { assert(false); return }
+    actor.receive(del_committed.reply)
+    let _ = actor.take_outcome(del_cmd.id)
+    assert(!sync_client_via_deltas(s, mut sub))
+    viz.core.client.patch_page(mut page, sub.snapshot())
+    assert(page.entries.is_empty())
+    assert(actor.resolved_count() == 0)
+    assert(sub.drain_streamed_chunks().is_empty())
+}

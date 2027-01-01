@@ -37,8 +37,8 @@ test "client issues timer commands and projects snapshot and incremental timer u
     assert(c.timers(.All).len() == 2)
     assert(c.timers(.Project(viz.core.Project { value: 1 })).len() == 1)
     assert(c.timers(.Project(viz.core.Project { value: 2 })).len() == 1)
-    assert(c.timers(.Thread(t1)) == [entry1.clone()])
-    assert(c.timers(.Thread(t2)) == [entry2.clone()])
+    assert(c.timers(.Thread(t1.thread)) == [entry1.clone()])
+    assert(c.timers(.Thread(t2.thread)) == [entry2.clone()])
 
     // Keyed timer delta removes timer 1 cleanly without triggering resync.
     c.apply_events(

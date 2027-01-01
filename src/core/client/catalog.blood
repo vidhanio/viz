@@ -74,36 +74,39 @@ pub fn Client.remove(mut c: Client, target: viz.core.CatalogTarget) -> viz.core.
     c.issue(.Delete { target, seen: c.view.revision })
 }
 
-// Resolve once against an observed catalog, then address the stable identity.
+// Resolve once against an observed catalog, then address the stable thread identity.
 // Include archived conversations in the ambiguity check.
-pub fn Client.locate(c: Client, key: str, project: bool = false) -> viz.core.Target fails { NotFound } {
+pub fn Client.locate(c: Client, key: str) -> viz.core.Target fails { NotFound } {
     let found: Option<viz.core.Target> = .None
-    if project {
-        for p in c.view.catalog.projects {
-            if key == "${p.id.value}" || key == p.name {
-                if found.is_some() { fail NotFound {} }
-                found = .Some(viz.core.Target.project_scope(p.id))
-            }
-        }
-    } else {
-        for t in c.view.catalog.threads {
-            if key == "${t.target.thread.value}" || key == t.title {
-                if found.is_some() { fail NotFound {} }
-                found = .Some(t.target)
-            }
+    for t in c.view.catalog.threads {
+        if key == "${t.target.thread.value}" || key == t.title {
+            if found.is_some() { fail NotFound {} }
+            found = .Some(t.target)
         }
     }
     let .Some(target) = found else { fail NotFound {} }
     target
 }
 
-pub fn Client.review_key(c: Client, target: viz.core.Target) -> str {
-    let instance: u64 = if c.instance is .Some(id) { id.value } else { 0 }
-    let proj_part = match target.project {
-        .Some(p) => "${p.value}"
-        .None => "none"
+// Resolve a project by numeric ID or exact name against an observed catalog.
+pub fn Client.locate_project(c: Client, key: str) -> viz.core.Project fails { NotFound } {
+    let found: Option<viz.core.Project> = .None
+    for p in c.view.catalog.projects {
+        if key == "${p.id.value}" || key == p.name {
+            if found.is_some() { fail NotFound {} }
+            found = .Some(p.id)
+        }
     }
-    "$instance-${c.view.revision.value}-$proj_part-${target.thread.value}"
+    let .Some(pid) = found else { fail NotFound {} }
+    pid
+}
+
+pub fn Client.review_key(c: Client, target: viz.core.CatalogTarget) -> str {
+    let instance: u64 = if c.instance is .Some(id) { id.value } else { 0 }
+    match target {
+        .Project(pid) => "$instance-${c.view.revision.value}-p${pid.value}"
+        .Thread(tid) => "$instance-${c.view.revision.value}-t${tid.value}"
+    }
 }
 
 fn catalog_lead_id(catalog: view viz.core.Catalog, project_id: u64) -> Option<u64> {

@@ -32,11 +32,26 @@ pub struct QueueItem {
     pub target: Target
     pub operation: Operation
     pub prompt: str
+    pub prompt_bytes: u64 = 0
+    pub prompt_truncated: bool = false
     pub attachments: Vec<AttachmentSlot> = []
     pub mode: QueueIntent
     pub state: DeliveryState = .Waiting
     pub note: str = ""
     pub accepted_at: Timestamp
+}
+
+/// Projects any full `q.prompt` into a wire-safe bounded preview capped at `MAX_LIVE_TURN_PREVIEW`.
+pub fn QueueItem.bound_preview(mut q: QueueItem) {
+    let full_len = std.num.max(q.prompt_bytes, q.prompt.len())
+    q.prompt_bytes = full_len
+    if q.prompt.len() > MAX_LIVE_TURN_PREVIEW {
+        let cut = q.prompt.floor_char_boundary(MAX_LIVE_TURN_PREVIEW)
+        q.prompt = q.prompt[0..cut].clone()
+        q.prompt_truncated = true
+    } else if full_len > q.prompt.len() {
+        q.prompt_truncated = true
+    }
 }
 
 @derive(Eq, bind.Pack)

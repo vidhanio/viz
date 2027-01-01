@@ -296,7 +296,7 @@ test "cross-a-deadline" {
     // cancel_scope cleans up all timers on t2 cleanly (and prunes fired keys).
     let extra = viz.core.TimerId { value: 5u64 }
     restarted.apply_upsert(t_once_info(5u64, t2, utc_ts("2026-11-10T00:00:00Z")?, "Thread cleanup"))?
-    restarted.cancel_scope(t2)
+    restarted.cancel_scope(.Thread(t2.thread))
     assert !restarted.cancel(extra)
     assert restarted.entries.is_empty()
     assert restarted.fired.is_empty()
@@ -401,7 +401,7 @@ test "deterministic simulation guarantees globally unique OccurrenceKeys across 
             prev_next_due.insert(id, nd)
         } else if action == 4u64 {
             // Cancel by scope occasionally.
-            book.cancel_scope(t)
+            book.cancel_scope(.Thread(t.thread))
         } else if action == 5u64 && step % 15u64 == 0u64 {
             // Simulate daemon restart via hydrate_timers.
             let saved = t_snapshot_entries(book)

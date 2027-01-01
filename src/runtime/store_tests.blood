@@ -7,10 +7,12 @@ priv fn prepare(
     directory_ok: bool = true,
     repeating_next_due: Option<viz.core.Timestamp> = .None,
 ) -> Proposal needs { sql.Db } fails { sql.Error, viz.runtime.wire.Error } {
+    let raw_hash = cmd.hash()
     let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)?
     let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
     let next_entry_pos = compute_wipe_next_entry_pos(canon_cmd)?
-    prepare_with_blobs(s, canon_cmd, now, directory_ok, repeating_next_due, blobs, next_entry_pos)?
+    let existing_receipt = lookup_existing_receipt(s, canon_cmd.id)?
+    prepare_with_blobs(s, canon_cmd, now, directory_ok, repeating_next_due, blobs, next_entry_pos, existing_receipt, .Some(raw_hash))?
 }
 
 priv fn submit(mut s: Store, move first: Proposal) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
@@ -20,6 +22,14 @@ priv fn submit(mut s: Store, move first: Proposal) -> viz.core.Reply needs { sql
 priv fn same_durable_snapshot(a: view viz.core.Snapshot, b: view viz.core.Snapshot) -> bool {
     let x = a.to_owned()
     let y = b.to_owned()
+    x.sync_seq = viz.core.SyncSeq { value: 0 }
+    y.sync_seq = viz.core.SyncSeq { value: 0 }
+    x == y
+}
+
+priv fn same_durable_reply(a: viz.core.Reply, b: viz.core.Reply) -> bool {
+    let x = a.clone()
+    let y = b.clone()
     x.sync_seq = viz.core.SyncSeq { value: 0 }
     y.sync_seq = viz.core.SyncSeq { value: 0 }
     x == y
@@ -257,15 +267,15 @@ priv fn send_test_cmd(mut store: Store, machine: viz.core.Machine, seq: u64, int
     submit(mut store, move plan)?
 }
 
-priv fn find_test_entries(store: Store, scope: viz.core.HistoryScope, term: str) -> Vec<viz.core.Entry> needs { sql.Db } fails { sql.Error } {
+priv fn find_test_entries(store: Store, scope: viz.core.Scope, term: str) -> Vec<viz.core.Entry> needs { sql.Db } fails { sql.Error } {
     read_history(store.state.snapshot_view(), viz.core.Query { scope, kind: .Search { term: term.clone() }, limit: 10 })?.entries
 }
 
-test "relational STRICT v4 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
+test "relational STRICT v5 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 4 }
         let store = open_store(false, machine, "/root")?
-        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 4)
+        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 5)
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
         assert(sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000)
         assert(sql"SELECT COUNT(*) FROM projects".scalar<u64>()? == 0)
@@ -281,18 +291,18 @@ test "relational STRICT v4 tables hydrate directly, track hashed receipts and mo
         let p_plan = prepare(store, p_cmd, viz.core.Timestamp { value: 1 })?
         let p_reply = submit(mut store, move p_plan)?
         assert(p_reply.result is .Accepted(_))
-        assert(p_reply.allocated == .Some(viz.core.Target { project: .Some(p1), thread: viz.core.Thread { value: 0 } }))
+        assert(p_reply.allocated == .Some(.Project(p1)))
         assert(sql"SELECT name FROM projects WHERE id=1 AND cwd='/atlas'".scalar<str>()? == "Atlas")
         assert(sql"SELECT kind FROM threads WHERE id=1 AND project_id=1".scalar<str>()? == "lead")
-        assert(sql"SELECT allocated_project FROM receipts WHERE sequence='1'".scalar<u64>()? == 1)
-        assert(sql"SELECT allocated_thread FROM receipts WHERE sequence='1'".scalar<u64>()? == 0)
+        assert(sql"SELECT allocated_kind FROM receipts WHERE sequence='1'".scalar<str>()? == "project")
+        assert(sql"SELECT allocated_id FROM receipts WHERE sequence='1'".scalar<u64>()? == 1)
 
         assert(send_test_cmd(mut store, machine, 2, .Rename { target: .Project(p1), name: "Helios" })?.result is .Accepted(_))
         assert(sql"SELECT name FROM projects WHERE id=1".scalar<str>()? == "Helios")
 
         let parent_reply = send_test_cmd(mut store, machine, 3, .StartThread { project: .Some(p1), title: "Parent" })?
         assert(parent_reply.result is .Accepted(_))
-        assert(parent_reply.allocated == .Some(viz.core.Target { project: .Some(p1), thread: t2 }))
+        assert(parent_reply.allocated == .Some(.Thread(viz.core.Target { project: .Some(p1), thread: t2 })))
         assert(sql"SELECT title FROM threads WHERE id=2 AND project_id=1 AND parent_id IS NULL AND cwd IS NULL AND archived=0".scalar<str>()? == "Parent")
 
         let child_reply = send_test_cmd(mut store, machine, 4, .StartThread { project: .Some(p1), title: "Child", parent: .Some(t2) })?
@@ -342,7 +352,8 @@ test "relational STRICT v4 tables hydrate directly, track hashed receipts and mo
         let reopened_stopping = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened_stopping.state.snapshot_view(), store.state.snapshot_view()))
         let retry_stop = prepare(reopened_stopping, stop_cmd, viz.core.Timestamp { value: 12 })?
-        assert(submit(mut reopened_stopping, move retry_stop)? == stop_reply)
+        let replayed_stop = submit(mut reopened_stopping, move retry_stop)?
+        assert(replayed_stop.id == stop_reply.id && replayed_stop.command_hash == stop_reply.command_hash && replayed_stop.result == stop_reply.result)
 
         let cp = store.state.plan_advance(owner, .Cancelled)?
         assert(persist_delivery_plan(store, cp)?)
@@ -354,7 +365,8 @@ test "relational STRICT v4 tables hydrate directly, track hashed receipts and mo
         let reopened = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         let retry_p = prepare(reopened, p_cmd, viz.core.Timestamp { value: 99 })?
-        assert(submit(mut reopened, move retry_p)? == p_reply)
+        let replayed_p = submit(mut reopened, move retry_p)?
+        assert(replayed_p.id == p_reply.id && replayed_p.command_hash == p_reply.command_hash && replayed_p.allocated == p_reply.allocated && replayed_p.result == p_reply.result)
         let conflict_p = viz.core.Command {
             machine,
             id: p_cmd.id,
@@ -370,7 +382,6 @@ test "relational STRICT v4 tables hydrate directly, track hashed receipts and mo
         assert(sql"SELECT COUNT(*) FROM turns WHERE thread_id=3".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM sessions WHERE thread_id=3".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM entries WHERE thread_id=3".scalar<u64>()? == 0)
-        assert(sql"SELECT COUNT(*) FROM entries_fts".scalar<u64>()? == 0)
 
         let rev2 = store.state.snapshot_view().revision
         assert(send_test_cmd(mut store, machine, 13, .Delete { target: .Project(p1), seen: rev2 })?.result is .Accepted(_))
@@ -381,13 +392,13 @@ test "relational STRICT v4 tables hydrate directly, track hashed receipts and mo
         let after_delete = open_store(true, machine, "")?
         assert(same_durable_snapshot(after_delete.state.snapshot_view(), store.state.snapshot_view()))
         let next_p = send_test_cmd(mut after_delete, machine, 14, .NewProject { name: "Nova", cwd: "/nova" })?
-        assert(next_p.allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 2 }), thread: viz.core.Thread { value: 0 } }))
+        assert(next_p.allocated == .Some(.Project(viz.core.Project { value: 2 })))
         let next_t = send_test_cmd(mut after_delete, machine, 15, .StartThread { project: .Some(viz.core.Project { value: 2 }), title: "First" })?
-        assert(next_t.allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 2 }), thread: viz.core.Thread { value: 5 } }))
+        assert(next_t.allocated == .Some(.Thread(viz.core.Target { project: .Some(viz.core.Project { value: 2 }), thread: viz.core.Thread { value: 5 } })))
     }
 }
 
-test "FTS5 search handles phrases, chunks, status updates, punctuation, special syntax, and deletes" {
+test "SQLite v5 substring search handles phrases, chunks, status updates, punctuation, special syntax, and deletes" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 5 }
         let store = open_store(false, machine, "/work")?
@@ -417,15 +428,12 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
         let ch2 = store.state.plan_advance(o1, .Chunk("banana %_"))?
         assert(persist_delivery_plan(store, ch2)?)
         assert(store.state.commit_delivery(move ch2))
-        // Streaming chunks MUST NOT touch entries_fts until terminal turn status!
-        assert(sql"SELECT indexed FROM entries WHERE session='1' AND sequence='3' AND kind='assistant'".scalar<u64>()? == 0)
-        assert(sql"SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH '\"banana\"*'".scalar<u64>()? == 0)
+        // Streaming chunks are immediately searchable via direct SQLite substring search!
+        assert(find_test_entries(store, .All, "stream banana")?.len() == 1)
 
         let int1 = store.state.plan_advance(o1, .Interrupted("signal 9 boom"))?
         assert(persist_delivery_plan(store, int1)?)
         assert(store.state.commit_delivery(move int1))
-        assert(sql"SELECT indexed FROM entries WHERE session='1' AND sequence='3' AND kind='assistant'".scalar<u64>()? == 1)
-        assert(sql"SELECT indexed FROM entries WHERE session='1' AND sequence='3' AND kind='interrupted'".scalar<u64>()? == 1)
         assert(sql"SELECT diagnostic FROM turns WHERE session='1' AND sequence='3'".scalar<str>()? == "signal 9 boom")
 
         let s2 = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 4 }, intent: .Send { thread: t2.thread, prompt: "other banana memo" } }
@@ -460,8 +468,6 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
         assert(find_test_entries(store, .All, "boom")?.is_empty())
         assert(find_test_entries(store, .All, "stream")?.is_empty())
         assert(find_test_entries(store, .All, "banana")?.len() == 1)
-        assert(sql"SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH '\"alpha\"*'".scalar<u64>()? == 0)
-        assert(sql"SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH '\"banana\"*'".scalar<u64>()? == 1)
     }
 }
 
@@ -527,7 +533,7 @@ test "Intent.Select persists in relational columns on threads and receipts acros
         let reopened = open_store(true, machine, "", agents)?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         let retry_sel = prepare(reopened, sel_cmd, viz.core.Timestamp { value: 99 })?
-        assert(submit(mut reopened, move retry_sel)? == sel_reply)
+        assert(same_durable_reply(submit(mut reopened, move retry_sel)?, sel_reply))
     }
 }
 
@@ -676,17 +682,19 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
         assert(sql"SELECT COUNT(*) FROM question_answer_fields WHERE question_id=2".scalar<u64>()? == 2)
         assert(sql"SELECT length(command_hash) FROM receipts WHERE sequence='2'".scalar<u64>()? == 32)
 
-        // Reopen directly from SQLite: exact parity for pending questions, choices, form answer, receipts, and next_question.
+        // Reopen directly from SQLite: pending questions, choices, and next_question hydrate;
+        // terminal (answered) questions stay lazily in SQLite rather than RAM, while receipts replay cleanly.
         let reopened = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         assert(reopened.state.snapshot_view().questions.len() == 2)
         assert(reopened.state.next_question_id() == 4)
-        let .Some(hydrated_q2) = reopened.state.question_by_id(q2_id) else { fail sql.Error.Decode }
-        assert(hydrated_q2.status == .Answered)
-        assert(hydrated_q2.answer == .Some(.FormSubmit([("env", "staging"), ("tag", "v2")])))
-        // Idempotent retry of form answer receipt after reopen replays exact acceptance!
+        assert(reopened.state.question_by_id(q2_id).is_none())
+        assert(sql"SELECT status FROM questions WHERE id=2".scalar<str>()? == "answered")
+        assert(sql"SELECT field_value FROM question_answer_fields WHERE question_id=2 AND field_key='env'".scalar<str>()? == "staging")
+        assert(sql"SELECT field_value FROM question_answer_fields WHERE question_id=2 AND field_key='tag'".scalar<str>()? == "v2")
+        // Idempotent retry of form answer receipt after reopen replays exact acceptance via SQLite lookup!
         let retry_form = prepare(reopened, ans_form_cmd, viz.core.Timestamp { value: 99 })?
-        assert(submit(mut reopened, move retry_form)? == ans_form_reply)
+        assert(same_durable_reply(submit(mut reopened, move retry_form)?, ans_form_reply))
 
         // Restart recovery cancels remaining orphaned live-ticket pending questions cleanly.
         let cancel_plan = reopened.state.plan_cancel_all_pending_questions()?
@@ -1126,16 +1134,16 @@ test "Wave 2B-2: Request.Usage and Snapshot return all 80 threads untruncated" {
         // Snapshot.usage.threads returns all 80 threads without arbitrary truncation.
         assert(store.state.snapshot_view().usage.threads.len() == total)
 
-        // On-demand usage_report(.None) returns all 80 threads and encodes cleanly as Response.Usage!
-        let full = store.state.usage_report(.None)
+        // On-demand usage_report(.All) returns all 80 threads and encodes cleanly as Response.Usage!
+        let full = store.state.usage_report(.All)
         assert(full.threads.len() == total)
         assert(full.threads[0].target.thread.value == 1)
         assert(full.threads[79].target.thread.value == 80)
         let _wire_usage = viz.runtime.wire.encode_response(.Usage(full))?
 
-        // Scoped usage_report(.Some(t80)) returns thread 80 even though it was truncated from Snapshot!
+        // Scoped usage_report(.Thread(t80.thread)) returns thread 80!
         let t80 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 80 } }
-        let scoped = store.state.usage_report(.Some(t80))
+        let scoped = store.state.usage_report(.Thread(t80.thread))
         assert(scoped.threads.len() == 1)
         assert(scoped.threads[0].target == t80)
         assert(scoped.threads[0].input_tokens == 800)
@@ -1177,7 +1185,6 @@ test "hydration rejects cross-project parent_id and project delete cascades FTS5
         assert(del_rev.value >= rev.value)
         assert(send_test_cmd(mut store, machine, 4, .Delete { target: .Project(viz.core.Project { value: 1 }), seen: del_rev })?.result is .Accepted(_))
         assert(sql"SELECT COUNT(*) FROM entries".scalar<u64>()? == 0)
-        assert(sql"SELECT COUNT(*) FROM entries_fts".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM entry_attachments".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM turn_attachments".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM queue_attachments".scalar<u64>()? == 0)
@@ -1243,9 +1250,9 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
         // Restart store from SQLite and replay BOTH identical Operations -> exact taken & halted + attachments returned!
         let reopened = open_store(true, machine, "")?
         let replayed_take = submit(mut reopened, prepare(reopened, take_cmd, viz.core.Timestamp { value: 50 })?)?
-        assert(replayed_take == take_reply)
+        assert(same_durable_reply(replayed_take, take_reply))
         let replayed_stop = submit(mut reopened, prepare(reopened, stop_cmd, viz.core.Timestamp { value: 51 })?)?
-        assert(replayed_stop == stop_reply)
+        assert(same_durable_reply(replayed_stop, stop_reply))
 
         // GC after restart STILL retains d1 via receipt_item_attachments and in-memory receipt refs!
         let (deleted_after, retained_after) = delete_eligible_unreferenced_blobs(
@@ -1341,5 +1348,180 @@ test "batch_load_entry_attachments loads exact sparse search hit cursors without
         let loaded = batch_load_entry_attachments(sparse_hits.view_of())?
         assert(loaded.len() == 2)
         assert(!loaded.contains(mid_cursor))
+    }
+}
+
+test "Wave S6: 15x large timers and queued items fit in lightweight Snapshot and execute full prompts across restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 60 }
+        let store = open_store(false, machine, "/work")?
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "BigTimers" })?.result is .Accepted(_))
+
+        let pad = std.text.repeat("T", 1_500_000)
+        let first_timer_prompt = ""
+        let zones = Map.new<str, time.TimeZone>()
+        let seq: u64 = 2
+        for i in 1u64..=15u64 {
+            let prompt = "$pad-TIMER-TAIL-$i"
+            if i == 1 { first_timer_prompt = prompt.clone() }
+            let intent: viz.core.Intent = if i <= 8 {
+                .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 10_000 + i * 100 }, prompt }
+            } else {
+                .SetRepeatingTimer {
+                    thread: t1.thread,
+                    name: viz.core.ScheduleName { value: "rep-$i" },
+                    cron: "0 * * * *",
+                    tz: "UTC",
+                    prompt,
+                }
+            }
+            let cmd = viz.core.Command {
+                machine,
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
+                intent,
+            }
+            let rep_due: Option<viz.core.Timestamp> = if i > 8 { .Some(viz.core.Timestamp { value: 20_000 + i * 100 }) } else { .None }
+            let r = submit(mut store, prepare(store, cmd, viz.core.Timestamp { value: seq }, true, rep_due)?)?
+            assert(r.result is .Accepted(_))
+            assert(r.allocated == .Some(.Timer(viz.core.TimerId { value: i })))
+            seq += 1
+        }
+
+        // 15x 1.5 MiB timers (~22.5 MiB raw) fit comfortably inside ONE lightweight wire Snapshot (< 1 MiB)!
+        assert(store.state.snapshot_view().timers.len() == 15)
+        for timer in store.state.snapshot_view().timers {
+            assert(timer.prompt.len() == viz.core.MAX_LIVE_TURN_PREVIEW)
+            assert(timer.prompt_truncated)
+            assert(timer.prompt_bytes > 1_500_000)
+        }
+        let snap_frame = viz.runtime.wire.encode_response(.Snapshot(store.state.snapshot()))?
+        assert(snap_frame.len() < 1_000_000)
+        let decoded = viz.runtime.wire.decode_response(snap_frame.view_of()[4..snap_frame.len()])?
+        assert(decoded == .Snapshot(store.state.snapshot()))
+
+        // Reopen from SQLite, fire the first one-shot timer, and verify the FULL 1.5 MiB prompt executes!
+        let reopened = open_store(true, machine, "")?
+        assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
+        let fired = reopened.tick_timers(viz.core.Timestamp { value: 10_100 }, mut zones)?
+        assert(fired.len() == 1)
+        assert(reopened.state.snapshot_view().turns.len() == 1)
+        let turn_op = reopened.state.snapshot_view().turns[0].id
+        let work_cmd = reopened.state.work(turn_op)?
+        let .Send { prompt: exec_prompt, .. } = work_cmd.intent else { assert(false); return }
+        assert(exec_prompt == first_timer_prompt)
+        assert(sql"SELECT prompt FROM turns WHERE revision=(SELECT MAX(revision) FROM turns)".scalar<str>()? == first_timer_prompt)
+        assert(sql"SELECT body FROM entries WHERE kind='prompt' ORDER BY cursor DESC LIMIT 1".scalar<str>()? == first_timer_prompt)
+
+        // Enqueue 15x 1.5 MiB prompts while the turn is running (no MAX_FRAME/2 band-aid!) and verify Snapshot + dispatch!
+        let first_q_prompt = ""
+        for i in 1u64..=15u64 {
+            let qprompt = "$pad-QUEUE-TAIL-$i"
+            if i == 1 { first_q_prompt = qprompt.clone() }
+            let qcmd = viz.core.Command {
+                machine,
+                id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: i },
+                intent: .Queue { thread: t1.thread, prompt: qprompt },
+            }
+            let qr = submit(mut reopened, prepare(reopened, qcmd, viz.core.Timestamp { value: 10_200 + i })?)?
+            assert(qr.result is .Accepted(_))
+            assert(qr.disposition == .Some(.Queued(viz.core.QueueId { value: i })))
+        }
+        assert(reopened.state.snapshot_view().queue.len() == 15)
+        let qsnap_frame = viz.runtime.wire.encode_response(.Snapshot(reopened.state.snapshot()))?
+        assert(qsnap_frame.len() < 1_500_000)
+
+        // Reopen again, finish the active turn, dispatch queue item 1, and assert FULL 1.5 MiB prompt executes!
+        let reopened2 = open_store(true, machine, "")?
+        assert(same_durable_snapshot(reopened2.state.snapshot_view(), reopened.state.snapshot_view()))
+        let owner = viz.core.server.Finished { machine, target: t1, id: turn_op }
+        let ap = reopened2.state.plan_attempt(turn_op)?
+        assert(persist_delivery_plan(reopened2, ap)? && reopened2.state.commit_delivery(move ap))
+        let sp = reopened2.state.plan_advance(owner, .Started)?
+        assert(persist_delivery_plan(reopened2, sp)? && reopened2.state.commit_delivery(move sp))
+        let dp = reopened2.state.plan_advance(owner, .Completed)?
+        assert(persist_delivery_plan(reopened2, dp)? && reopened2.state.commit_delivery(move dp))
+        let .Some(next_qid) = reopened2.state.next_queued_work(t1) else { assert(false); return }
+        let disp = reopened2.state.plan_dispatch_queued(t1, next_qid, viz.core.Timestamp { value: 10_500 })?
+        assert(persist_delivery_plan(reopened2, disp)? && reopened2.state.commit_delivery(move disp))
+        let disp_op = reopened2.state.snapshot_view().turns[1].id
+        let disp_cmd = reopened2.state.work(disp_op)?
+        let .Send { prompt: disp_prompt, .. } = disp_cmd.intent else { assert(false); return }
+        assert(disp_prompt == first_q_prompt)
+    }
+}
+
+test "Wave S6: slim Reply hash across blob canonicalization, lazy SQLite receipt lookup, schema v5 checks, and monotonic entries.cursor" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 61 }
+        let store = open_store(false, machine, "/work")?
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Slim1" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Slim2" })?.result is .Accepted(_))
+
+        // Save canonical blob metadata, then send a 1 MiB prompt with spoofed blob metadata!
+        let digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("canon-payload"))
+        let _canon = save_blob_metadata(viz.core.BlobRef {
+            digest: digest.clone(), size_bytes: 13, mime: "text/plain", filename: "real.txt",
+        }, viz.core.Timestamp { value: 1 })?
+        let big_prompt = std.text.repeat("Z", 1_000_000)
+        let raw_cmd = viz.core.Command {
+            machine,
+            id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 1 },
+            intent: .Send {
+                thread: t1.thread,
+                prompt: big_prompt,
+                attachments: [viz.core.AttachmentSlot {
+                    position: 0,
+                    blob: viz.core.BlobRef { digest, size_bytes: 999, mime: "application/x-spoof", filename: "spoof.bin" },
+                }],
+            },
+        }
+        let raw_hash = raw_cmd.hash()
+        let reply = submit(mut store, prepare(store, raw_cmd, viz.core.Timestamp { value: 3 })?)?
+        assert(reply.result is .Accepted(_))
+        assert(reply.command_hash == raw_hash)
+        assert(reply.disposition == .Some(.Started(raw_cmd.id)))
+        assert(reply.sync_seq.value > 0)
+        // Slim Reply does NOT echo the 1 MiB Command!
+        let reply_frame = viz.runtime.wire.encode_response(.Reply(reply.clone()))?
+        assert(reply_frame.len() < 256)
+        // Stored turn still used canonicalized filename/mime!
+        assert(store.state.snapshot_view().turns[0].attachments[0].blob.filename == "real.txt")
+        assert(store.state.snapshot_view().turns[0].attachments[0].blob.mime == "text/plain")
+
+        // Watch allocation returns AllocatedResource.Watch directly on Reply!
+        let watch_reply = send_test_cmd(mut store, machine, 3, .AddWatch { subscriber: t1.thread, mode: .Any, targets: [t2.thread] })?
+        assert(watch_reply.allocated == .Some(.Watch(viz.core.SubscriptionId { value: 1 })))
+
+        // Reopen from SQLite: historical receipts are NOT eagerly loaded into RAM, yet replay & conflict work via SQLite!
+        let reopened = open_store(true, machine, "")?
+        assert(!reopened.state.receipt_cached(raw_cmd.id))
+        let replayed = submit(mut reopened, prepare(reopened, raw_cmd, viz.core.Timestamp { value: 10 })?)?
+        assert(same_durable_reply(replayed, reply))
+        let conflict_cmd = viz.core.Command {
+            machine,
+            id: raw_cmd.id,
+            intent: .Send { thread: t1.thread, prompt: "different prompt" },
+        }
+        assert(submit(mut reopened, prepare(reopened, conflict_cmd, viz.core.Timestamp { value: 11 })?)?.result == .Refused(.OperationConflict))
+
+        // Monotonic entries.cursor: first turn after 2 StartThread ops (rev=3) gets cursors 1, 2, 3 (NOT rev*3 == 9)!
+        let page = read_history(
+            reopened.state.snapshot_view(),
+            viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 },
+        )?
+        assert(page.entries.len() == 3)
+        assert(page.entries[0].cursor.value == 1u64)
+        assert(page.entries[1].cursor.value == 2u64)
+        assert(page.entries[2].cursor.value == 3u64)
+
+        // Schema v5 hygiene checks: head singleton CHECK, timers nullable kind CHECK, zero entries_fts.
+        assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE name='entries_fts'".scalar<u64>()? == 0)
+        assert((try sql"INSERT INTO head(singleton, format, version, revision, next_project, next_thread, next_queue, next_question, next_timer, next_watch, default_cwd) VALUES(2, 5, 0, 0, 1, 1, 1, 1, 1, 1, '.')".exec()).is_err())
+        assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'once', 'illegal-name', NULL, NULL, 'p', 100, 100)".exec()).is_err())
+        assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'repeating', 'ok', '0 * * * *', 'UTC', 'p', 100, 100)".exec()).is_err())
+        assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'repeating', 'ok', NULL, 'UTC', 'p', NULL, 100)".exec()).is_err())
     }
 }

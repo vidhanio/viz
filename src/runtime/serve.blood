@@ -758,6 +758,7 @@ priv fn Runtime.drive(
                 .Some(.Chunk(text)) => {
                     coalesced_chunk.push(text)
                     did_work = true
+                    if coalesced_chunk.len() >= 65_536u64 { break }
                 }
                 .Some(other) => {
                     final_event = .Some(other)

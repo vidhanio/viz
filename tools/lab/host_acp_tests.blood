@@ -150,9 +150,9 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         let _ = proc_cli(cfg, ["stop", "1"])?
         proc_show_contains(cfg, "1", "started again\n[completed]\n> hold\nstarted\n[cancelled]")?
 
-        // 12 KB prompt & 12 KB streaming reply prove the old 1 KB wall is gone.
-        let big_bytes = std.bytes.Bytes.with_capacity(12 * 1024)
-        for _ in 0u64..(12 * 1024) { big_bytes.push_byte(66u8) }
+        // 48 KiB prompt & 48 KiB live streaming reply prove live CLI streaming past the 32 KiB Snapshot preview cap!
+        let big_bytes = std.bytes.Bytes.with_capacity(48 * 1024)
+        for _ in 0u64..(48 * 1024) { big_bytes.push_byte(66u8) }
         let big = big_bytes.to_str()?
         let big_reply = proc_cli_stdin(cfg, ["send", "1", "-"], big)?
         assert(big_reply == "started $big\n")

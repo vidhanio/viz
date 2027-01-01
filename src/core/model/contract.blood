@@ -47,21 +47,28 @@ pub struct Timestamp { pub value: u64 }
 @derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct Target {
     pub project: Option<Project> = .None
-    pub thread: Thread = Thread { value: 0 }
-}
-
-pub fn Target.project_scope(id: Project) -> Target {
-    Target { project: .Some(id), thread: Thread { value: 0 } }
-}
-
-pub fn Target.all() -> Target {
-    Target { project: .None, thread: Thread { value: 0 } }
+    pub thread: Thread
 }
 
 pub fn Target.project_u64(t: Target) -> Option<u64> {
     match t.project {
         .Some(p) => .Some(p.value)
         .None => .None
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
+pub enum Scope {
+    All
+    Project(Project)
+    Thread(Thread)
+}
+
+pub fn Scope.includes(scope: Scope, t: Target) -> bool {
+    match scope {
+        .All => true
+        .Project(p) => t.project == .Some(p)
+        .Thread(th) => t.thread == th
     }
 }
 
@@ -74,6 +81,23 @@ pub struct Operation {
 @derive(Copy, Eq, Ord, Hash)
 pub struct CommandHash {
     pub bytes: [u8; 32]
+}
+
+impl bind.Pack for CommandHash {
+    fn pack(x: CommandHash, mut out: buf<u8>) {
+        for i in 0u64..32u64 {
+            out.push(x.bytes[i])
+        }
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> CommandHash fails { std.Malformed } {
+        bind.charge(mut r, 32u64)?
+        let out: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            out[i] = bind.byte(bytes, mut r)?
+        }
+        CommandHash { bytes: out }
+    }
 }
 
 pub fn CommandHash.to_vec(h: CommandHash) -> Vec<u8> {
@@ -97,6 +121,13 @@ pub fn CommandHash.from_bytes(raw: [u8]) -> Option<CommandHash> {
 pub enum CatalogTarget {
     Project(Project)
     Thread(Thread)
+}
+
+pub fn CatalogTarget.to_scope(t: CatalogTarget) -> Scope {
+    match t {
+        .Project(p) => .Project(p)
+        .Thread(th) => .Thread(th)
+    }
 }
 
 @derive(Eq, bind.Pack)
@@ -144,7 +175,7 @@ pub struct Command {
 pub fn Command.hash(cmd: Command) -> CommandHash {
     let b = std.bytes.Bytes.new()
     b.with_vec { mut v => bind.Pack.pack(cmd, mut v.items) }
-    CommandHash { bytes: std.crypto.sha256(b.view_of()) }
+    CommandHash { bytes: std.hash.blake3(b.view_of()) }
 }
 
 @derive(Copy, Eq, Show, bind.Pack)
@@ -167,12 +198,30 @@ pub enum Decision {
     Refused(Refusal)
 }
 
+@derive(Copy, Eq, bind.Pack)
+pub enum SubmissionDisposition {
+    Started(Operation)
+    Queued(QueueId)
+    Steering(QueueId)
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum AllocatedResource {
+    Project(Project)
+    Thread(Target)
+    Timer(TimerId)
+    Watch(SubscriptionId)
+}
+
 @derive(Eq, bind.Pack)
 pub struct Reply {
-    pub allocated: Option<Target> = .None
+    pub id: Operation
+    pub command_hash: CommandHash
+    pub sync_seq: SyncSeq = SyncSeq { value: 0 }
+    pub allocated: Option<AllocatedResource> = .None
+    pub disposition: Option<SubmissionDisposition> = .None
     pub taken: Vec<TakenBackItem> = []
     pub halted: Vec<HaltedGroup> = []
-    pub command: Command
     pub result: Decision
 }
 
@@ -220,12 +269,11 @@ pub fn bound_turn_preview_str(text: str) -> (str, u64, bool) {
 }
 
 /// Appends a streaming text chunk into `t.output` bounded at `MAX_LIVE_TURN_PREVIEW`
-/// on a valid UTF-8 boundary, tracking the full untruncated `output_bytes` and returning
-/// the exact bounded preview slice appended for wire `Delta.TurnChunk`.
-pub fn Turn.append_preview(mut t: Turn, chunk: str) -> str {
-    if chunk.is_empty() { return "" }
+/// on a valid UTF-8 boundary, tracking the full untruncated `output_bytes`.
+pub fn Turn.append_preview(mut t: Turn, chunk: str) {
+    if chunk.is_empty() { return }
     t.output_bytes += chunk.len()
-    if t.output_truncated { return "" }
+    if t.output_truncated { return }
     let remaining = if t.output.len() < MAX_LIVE_TURN_PREVIEW {
         MAX_LIVE_TURN_PREVIEW - t.output.len()
     } else {
@@ -233,15 +281,13 @@ pub fn Turn.append_preview(mut t: Turn, chunk: str) -> str {
     }
     if chunk.len() <= remaining {
         t.output.push(chunk)
-        return chunk.clone()
+        return
     }
     t.output_truncated = true
-    if remaining == 0 { return "" }
+    if remaining == 0 { return }
     let cut = chunk.floor_char_boundary(remaining)
-    if cut == 0 { return "" }
-    let piece = chunk[0..cut].clone()
-    t.output.push(piece)
-    piece
+    if cut == 0 { return }
+    t.output.push(chunk[0..cut])
 }
 
 /// Projects any full `t.prompt` and `t.output` (e.g. from commands or SQLite)
@@ -380,8 +426,9 @@ pub fn Snapshot.remove_watch(mut s: Snapshot, id: SubscriptionId) {
 pub enum Delta {
     Revision(Revision)
     Catalog { revision: Revision, catalog: Catalog }
+    ThreadUpsert { revision: Revision, thread: Conversation }
     TurnUpsert { revision: Revision, turn: Turn, evicted: Option<Operation> = .None }
-    TurnChunk { revision: Revision, id: Operation, text: str, output_bytes: u64, output_truncated: bool }
+    TurnChunk { revision: Revision, id: Operation, offset: u64, text: str, output_bytes: u64, output_truncated: bool }
     TurnStatus { revision: Revision, id: Operation, status: Status, diagnostic: str = "" }
     QueueSet { revision: Revision, target: Target, items: Vec<QueueItem> }
     Questions { revision: Revision, questions: Vec<PendingQuestion> }
@@ -396,121 +443,9 @@ pub enum Delta {
     Usage(UsageSnapshot)
 }
 
-priv fn est_attachments_bytes(atts: [AttachmentSlot]) -> u64 {
-    let total: u64 = 0
-    for slot in atts {
-        total = total.saturating_add(96u64).saturating_add(slot.blob.mime.len()).saturating_add(slot.blob.filename.len())
-    }
-    total
-}
-
-priv fn est_selection_bytes(sel: AgentSelection) -> u64 {
-    let total: u64 = 24
-    if sel.harness is .Some(h) { total = total.saturating_add(h.value.len()) }
-    if sel.model is .Some(m) { total = total.saturating_add(m.value.len()) }
-    if sel.effort is .Some(e) { total = total.saturating_add(e.value.len()) }
-    total
-}
-
-/// Fast pure memory-size estimate (in bytes) used to bound the server's delta ring.
-pub fn Delta.estimated_bytes(d: Delta) -> u64 {
-    match d {
-        .Revision(_) => 32u64
-        .Catalog { catalog, .. } => {
-            let total: u64 = 64u64.saturating_add(catalog.default_cwd.len())
-            for p in catalog.projects {
-                total = total.saturating_add(64u64).saturating_add(p.name.len()).saturating_add(p.cwd.len())
-            }
-            for t in catalog.threads {
-                total = total.saturating_add(160u64)
-                    .saturating_add(t.title.len())
-                    .saturating_add(t.cwd.len())
-                    .saturating_add(t.instructions.len())
-                    .saturating_add(est_selection_bytes(t.next_selection))
-                if t.discord_profile is .Some(dp) { total = total.saturating_add(dp.value.len()) }
-                if t.active_selection is .Some(a) { total = total.saturating_add(est_selection_bytes(a)) }
-            }
-            total
-        }
-        .TurnUpsert { turn, .. } => {
-            160u64
-                .saturating_add(turn.prompt.len())
-                .saturating_add(turn.output.len())
-                .saturating_add(turn.diagnostic.len())
-                .saturating_add(est_attachments_bytes(turn.attachments.view_of()))
-        }
-        .TurnChunk { text, .. } => 96u64.saturating_add(text.len())
-        .TurnStatus { diagnostic, .. } => 96u64.saturating_add(diagnostic.len())
-        .QueueSet { items, .. } => {
-            let total: u64 = 64u64
-            for item in items {
-                total = total.saturating_add(128u64)
-                    .saturating_add(item.prompt.len())
-                    .saturating_add(item.note.len())
-                    .saturating_add(est_attachments_bytes(item.attachments.view_of()))
-            }
-            total
-        }
-        .Questions { questions, .. } => {
-            let total: u64 = 64u64
-            for q in questions {
-                total = total.saturating_add(128u64)
-                match q.kind {
-                    .Permission { title, options } => {
-                        total = total.saturating_add(title.len())
-                        for opt in options {
-                            total = total.saturating_add(48u64).saturating_add(opt.id.len()).saturating_add(opt.label.len())
-                        }
-                    }
-                    .Form { message, schema_summary } => {
-                        total = total.saturating_add(message.len()).saturating_add(schema_summary.len())
-                    }
-                    .Url { message, url } => {
-                        total = total.saturating_add(message.len()).saturating_add(url.len())
-                    }
-                }
-            }
-            total
-        }
-        .TimerUpsert { timer, .. } => {
-            let total: u64 = 128u64.saturating_add(timer.prompt.len())
-            if timer.kind is .Repeating { name, cron, tz } {
-                total = total.saturating_add(name.value.len()).saturating_add(cron.len()).saturating_add(tz.len())
-            }
-            total
-        }
-        .TimerRemove { .. } => 48u64
-        .WatchUpsert { watch, .. } => {
-            96u64.saturating_add(watch.targets.len().saturating_mul(24u64)).saturating_add(watch.observed.len().saturating_mul(24u64))
-        }
-        .WatchRemove { .. } => 48u64
-        .Agents(agents) => {
-            let total: u64 = 64u64
-            for h in agents.harnesses {
-                total = total.saturating_add(128u64).saturating_add(h.name.value.len())
-                for m in h.models { total = total.saturating_add(24u64).saturating_add(m.value.len()) }
-                for e in h.efforts { total = total.saturating_add(24u64).saturating_add(e.value.len()) }
-            }
-            for p in agents.presets {
-                total = total.saturating_add(64u64).saturating_add(p.name.value.len()).saturating_add(est_selection_bytes(p.selection))
-            }
-            total
-        }
-        .Task(task) => {
-            160u64.saturating_add(task.id.value.len()).saturating_add(task.title.len()).saturating_add(task.harness.len())
-        }
-        .Notice(notice) => {
-            128u64.saturating_add(notice.title.len()).saturating_add(notice.harness.len())
-        }
-        .Commands { commands, .. } => {
-            let total: u64 = 64u64
-            for cmd in commands {
-                total = total.saturating_add(96u64).saturating_add(cmd.name.len()).saturating_add(cmd.description.len()).saturating_add(cmd.harness.len())
-            }
-            total
-        }
-        .Usage(usage) => {
-            64u64.saturating_add(usage.threads.len().saturating_mul(96u64))
-        }
-    }
+/// Exact packed wire byte size of a `Delta` used to bound the server's delta ring.
+pub fn Delta.packed_bytes(d: Delta) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.with_vec { mut v => bind.Pack.pack(d, mut v.items) }
+    b.len()
 }

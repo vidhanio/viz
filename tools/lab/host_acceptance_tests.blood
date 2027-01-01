@@ -388,9 +388,19 @@ host = "remote.test"
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "questions", "--json"])?))? == 0u64)
                 let r1c = acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?
-                assert(answer_reply_1 == .Some(r1c))
+                let .Some(orig1) = answer_reply_1.clone() else { assert(false); return }
+                let orig1_d = orig1
+                orig1_d.sync_seq = viz.core.SyncSeq { value: 0 }
+                let r1c_d = r1c
+                r1c_d.sync_seq = viz.core.SyncSeq { value: 0 }
+                assert(orig1_d == r1c_d)
                 let r2c = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
-                assert(answer_reply_2 == .Some(r2c))
+                let .Some(orig2) = answer_reply_2.clone() else { assert(false); return }
+                let orig2_d = orig2
+                orig2_d.sync_seq = viz.core.SyncSeq { value: 0 }
+                let r2c_d = r2c
+                r2c_d.sync_seq = viz.core.SyncSeq { value: 0 }
+                assert(orig2_d == r2c_d)
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "questions", "--json"])?))? == 0u64)
 
@@ -736,7 +746,7 @@ allowed_channels = ["300"]
                         ),
                         t0,
                     )?
-                    let .Some(created_bot) = create_reply.allocated else { assert(false); return }
+                    let .Some(.Thread(created_bot)) = create_reply.allocated else { assert(false); return }
                     assert(create_reply.result is .Accepted(_))
                     bot_target = created_bot
 

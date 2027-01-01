@@ -18,10 +18,9 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
         intent: .NewProject { name: "Atlas", cwd: "/atlas" }
     }
     let proj_reply = apply(mut s, new_proj, 1)?
-    let expected_proj = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 0 } }
     assert(proj_reply.result == .Accepted(viz.core.Revision { value: 1 }))
-    assert(proj_reply.allocated == .Some(expected_proj))
-    assert(proj_reply.command == new_proj)
+    assert(proj_reply.allocated == .Some(.Project(viz.core.Project { value: 1 })))
+    assert(proj_reply.id == new_proj.id && proj_reply.command_hash == new_proj.hash())
     assert(s.snapshot().catalog.projects.len() == 1)
     assert(s.snapshot().catalog.projects[0].id.value == 1)
     assert(s.snapshot().catalog.threads.len() == 1)
@@ -41,8 +40,8 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
     let create_reply = apply(mut s, create_cmd, 3)?
     let expected_t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
     assert(create_reply.result == .Accepted(viz.core.Revision { value: 2 }))
-    assert(create_reply.allocated == .Some(expected_t1))
-    assert(create_reply.command == create_cmd)
+    assert(create_reply.allocated == .Some(.Thread(expected_t1)))
+    assert(create_reply.id == create_cmd.id && create_reply.command_hash == create_cmd.hash())
     assert(s.snapshot().catalog.threads[1].title == "Thread 2")
 
     let retry_create = s.decide(create_cmd, viz.core.Timestamp { value: 4 })
@@ -58,8 +57,8 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
     let start_reply = apply(mut s, start_cmd, 5)?
     let expected_t2 = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 3 } }
     assert(start_reply.result == .Accepted(viz.core.Revision { value: 3 }))
-    assert(start_reply.allocated == .Some(expected_t2))
-    assert(start_reply.command == start_cmd)
+    assert(start_reply.allocated == .Some(.Thread(expected_t2)))
+    assert(start_reply.id == start_cmd.id && start_reply.command_hash == start_cmd.hash())
     assert(s.snapshot().catalog.threads[2].title == "Thread 3")
 }
 
@@ -116,13 +115,13 @@ test "server-only IDs never reuse deleted IDs, replay deterministically, and enf
         first_replies.push(apply(mut first, log[i].clone(), i + 1)?)
     }
 
-    assert(first_replies[0].allocated == .Some(viz.core.Target.project_scope(viz.core.Project { value: 1 })))
-    assert(first_replies[1].allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 2 } }))
+    assert(first_replies[0].allocated == .Some(.Project(viz.core.Project { value: 1 })))
+    assert(first_replies[1].allocated == .Some(.Thread(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 2 } })))
     assert(first_replies[2].allocated == .None)
-    assert(first_replies[3].allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 3 } }))
-    assert(first_replies[4].allocated == .Some(viz.core.Target.project_scope(viz.core.Project { value: 2 })))
+    assert(first_replies[3].allocated == .Some(.Thread(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 3 } })))
+    assert(first_replies[4].allocated == .Some(.Project(viz.core.Project { value: 2 })))
     assert(first_replies[5].allocated == .None)
-    assert(first_replies[6].allocated == .Some(viz.core.Target.project_scope(viz.core.Project { value: 3 })))
+    assert(first_replies[6].allocated == .Some(.Project(viz.core.Project { value: 3 })))
 
     // Deterministic replay produces identical replies and snapshots.
     let second = State.new(machine, "/root")

@@ -203,14 +203,13 @@ pub fn CostLedger.to_views(l: CostLedger) -> Vec<viz.core.ThreadUsageView> {
 pub fn CostLedger.to_report_views(
     l: CostLedger,
     catalog: view viz.core.Catalog,
-    scope: Option<viz.core.Target>,
+    scope: viz.core.Scope,
 ) -> Vec<viz.core.ThreadUsageView> {
     let allowed: Option<Set<viz.core.Target>> = match scope {
-        .None => .None
-        .Some(root) if root.project.is_none() && root.thread.value == 0 => .None
-        .Some(root) => {
+        .All => .None
+        _ => {
             let set = Set.new<viz.core.Target>()
-            for t in catalog.subtree(root) {
+            for t in catalog.subtree(scope) {
                 let _ = set.insert(t)
             }
             .Some(set)
@@ -236,12 +235,12 @@ priv struct CurrencyAcc {
     priv counted_threads: u64
 }
 
-/// Sums the latest usage report for every thread in `root`'s subtree.
+/// Sums the latest usage report for every thread in `scope`'s subtree.
 /// Walks `Conversation.parent` safely with cycle protection, keeps currencies
 /// strictly separate using exact `decimal.Decimal.checked_add`, skips missing
 /// costs while counting them in `missing_cost_threads`, and sorts `totals` by currency.
-pub fn CostLedger.tree_totals(l: CostLedger, catalog: viz.core.Catalog, root: viz.core.Target) -> TreeCostSummary fails { CostError } {
-    let targets = catalog.subtree(root)
+pub fn CostLedger.tree_totals(l: CostLedger, catalog: viz.core.Catalog, scope: viz.core.Scope) -> TreeCostSummary fails { CostError } {
+    let targets = catalog.subtree(scope)
     let by_currency = Map.new<Currency, CurrencyAcc>()
     let missing_cost_threads: u64 = 0
     let total_input_tokens: u64 = 0

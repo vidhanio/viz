@@ -1,7 +1,7 @@
 namespace viz.runtime.wire
 
 @derive(Copy, Eq, Show)
-pub enum Delivery { Connected, Reply, Snapshot, Event, Idle, Page }
+pub enum Delivery { Connected, Reply, Snapshot, Event, Idle }
 
 @derive(Copy, Show)
 pub enum Replaced { Store }
@@ -229,7 +229,7 @@ fn ProtocolState.apply_response(
         }
         .Reply(reply) => {
             let .Submit(op, hash) = expected else { fail .OutOfOrder }
-            if reply.command.id != op || reply.command.hash() != hash { fail .OutOfOrder }
+            if reply.id != op || reply.command_hash != hash { fail .OutOfOrder }
             client.receive(reply)
             .Reply
         }
@@ -245,17 +245,12 @@ fn ProtocolState.apply_response(
             client.apply_events(from_seq, to_seq, deltas.view_of())
             .Event
         }
-        .Page(page) => {
-            let .Read(q) = expected else { fail .OutOfOrder }
-            if !client.observe_page(q, page) { fail .OutOfOrder }
-            .Page
-        }
         .Idle => {
             if !(expected is .Next) { fail .OutOfOrder }
             p.last_batch_full = false
             .Idle
         }
-        .Usage(_) | .Connectors(_) | .DiscordSent { .. } | .DiscordMessages(_) | .DiscordReacted | .DiscordError(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
+        .Page(_) | .Usage(_) | .Connectors(_) | .DiscordSent { .. } | .DiscordMessages(_) | .DiscordReacted | .DiscordError(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
     }
 }
 
@@ -615,13 +610,37 @@ pub fn PeerLink.refresh_within(
     link.exchange_with_timeout(mut client, .Some(deadline - now))?
 }
 
+pub fn PeerLink.receive_page(
+    mut link: PeerLink,
+    mut client: viz.core.client.Client,
+    timeout_override_ns: Option<u64> = .None,
+) -> viz.core.Page needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+    errdefer {
+        link.proto.reset()
+        client.disconnect()
+    }
+    let expected = link.proto.take_waiting() catch { err => fail peer_from_transport(err) }
+    let response = link.transport.recv(timeout_override_ns)?
+    let .Read(q) = expected else { fail peer_from_transport(.OutOfOrder) }
+    match move response {
+        .Incompatible => fail .Incompatible
+        .Busy => fail .Busy
+        .Limit => fail .Limit
+        .Page(page) => {
+            if !client.validate_page(q, page) { fail peer_from_transport(.OutOfOrder) }
+            move page
+        }
+        _ => fail peer_from_transport(.OutOfOrder)
+    }
+}
+
 pub fn PeerLink.read(
     mut link: PeerLink,
     mut client: viz.core.client.Client,
     q: viz.core.Query,
-) needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+) -> viz.core.Page needs { std.sys.Net, std.sys.Clock } fails { Failure } {
     link.request(.Read(q.clone())) catch { err => fail map_peer_failure(err) }
-    let _ = link.exchange(mut client)?
+    link.receive_page(mut client, .None) catch { err => fail map_peer_failure(err) }
 }
 
 pub fn PeerLink.read_within(
@@ -629,18 +648,18 @@ pub fn PeerLink.read_within(
     mut client: viz.core.client.Client,
     q: viz.core.Query,
     timeout_ns: u64,
-) needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+) -> viz.core.Page needs { std.sys.Net, std.sys.Clock } fails { Failure } {
     let start = std.sys.Clock.now()
     let deadline = std.u64.saturating_add(start, timeout_ns)
     link.request(.Read(q.clone()), .Some(timeout_ns)) catch { err => fail map_peer_failure(err) }
     let now = std.sys.Clock.now()
     if now >= deadline { fail .TimedOut }
-    let _ = link.exchange_with_timeout(mut client, .Some(deadline - now))?
+    link.receive_page(mut client, .Some(deadline - now)) catch { err => fail map_peer_failure(err) }
 }
 
 pub fn PeerLink.usage(
     mut link: PeerLink,
-    scope: Option<viz.core.Target> = .None,
+    scope: viz.core.Scope = .All,
 ) -> viz.core.UsageSnapshot needs { std.sys.Net, std.sys.Clock } fails { Failure } {
     try {
         link.request(.Usage(scope))?

@@ -12,7 +12,7 @@ fn decide_add_timer_once(
     due_at: viz.core.Timestamp,
     prompt: str,
     revision: viz.core.Revision,
-) -> PlanEffect fails { viz.core.Refusal } {
+) -> (viz.core.TimerId, PlanEffect) fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
     check_timer_prompt(prompt)?
@@ -23,15 +23,19 @@ fn decide_add_timer_once(
         target,
         kind: .Once { due_at },
         prompt: prompt.clone(),
+        prompt_bytes: prompt.len(),
         next_due: due_at,
         last_fired: .None,
     }
-    .UpsertTimer {
-        revision,
-        timer,
-        replaced: .None,
-        next_timer: s.next_timer + 1,
-    }
+    (
+        id,
+        .UpsertTimer {
+            revision,
+            timer,
+            replaced: .None,
+            next_timer: s.next_timer + 1,
+        },
+    )
 }
 
 struct RepeatingTimerInput {
@@ -47,7 +51,7 @@ fn decide_set_repeating_timer(
     spec: RepeatingTimerInput,
     next_due: Option<viz.core.Timestamp>,
     revision: viz.core.Revision,
-) -> PlanEffect fails { viz.core.Refusal } {
+) -> (viz.core.TimerId, PlanEffect) fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
     if !viz.core.is_valid_schedule_name(spec.name.value) { fail .Invalid }
@@ -77,15 +81,19 @@ fn decide_set_repeating_timer(
             tz: spec.tz.clone(),
         },
         prompt: spec.prompt.clone(),
+        prompt_bytes: spec.prompt.len(),
         next_due: due,
         last_fired: .None,
     }
-    .UpsertTimer {
-        revision,
-        timer,
-        replaced,
-        next_timer: s.next_timer + 1,
-    }
+    (
+        id,
+        .UpsertTimer {
+            revision,
+            timer,
+            replaced,
+            next_timer: s.next_timer + 1,
+        },
+    )
 }
 
 fn decide_cancel_timer(
@@ -157,8 +165,9 @@ pub fn State.plan_fire_timer(
     }
 
     let revision = s.snapshot.revision.next()
+    let full_prompt = s.full_timer_prompt(existing)
     let dispatch = if enqueue {
-        s.plan_synthetic_dispatch(existing.target, existing.prompt, revision, now)?
+        s.plan_synthetic_dispatch(existing.target, full_prompt, revision, now)?
     } else {
         SyntheticDispatch { next_queue_id: s.next_queue }
     }

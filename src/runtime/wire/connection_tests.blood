@@ -94,7 +94,8 @@ test "ProtocolState correlates Submit replies strictly by operation id and comma
     let expected = ExpectedReply.from_request(.Submit(cmd.clone()))
     assert(try {
         let _ = proto.apply_response(expected, .Reply(viz.core.Reply {
-            command: other_op
+            id: other_op.id
+            command_hash: other_op.hash()
             result: .Accepted(viz.core.Revision { value: 1 })
         }), mut client)?
         false
@@ -105,7 +106,8 @@ test "ProtocolState correlates Submit replies strictly by operation id and comma
     let expected2 = ExpectedReply.from_request(.Submit(cmd.clone()))
     assert(try {
         let _ = proto.apply_response(expected2, .Reply(viz.core.Reply {
-            command: tampered_hash
+            id: tampered_hash.id
+            command_hash: tampered_hash.hash()
             result: .Accepted(viz.core.Revision { value: 1 })
         }), mut client)?
         false
@@ -115,7 +117,8 @@ test "ProtocolState correlates Submit replies strictly by operation id and comma
     })
     let expected3 = ExpectedReply.from_request(.Submit(cmd.clone()))
     assert(proto.apply_response(expected3, .Reply(viz.core.Reply {
-        command: cmd
+        id: cmd.id
+        command_hash: cmd.hash()
         result: .Accepted(viz.core.Revision { value: 1 })
     }), mut client)? == .Reply)
 }
