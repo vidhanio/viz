@@ -363,12 +363,6 @@ priv fn pack_body_into(mut b: std.bytes.Bytes, msg: Message) {
     b.with_vec { mut v => bind.Pack.pack(msg, mut v.items) }
 }
 
-priv fn pack_body(msg: Message) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.new()
-    pack_body_into(mut b, msg)
-    b
-}
-
 priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
     validate(msg)?
     let b = std.bytes.Bytes.new()

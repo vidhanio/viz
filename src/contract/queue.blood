@@ -18,14 +18,13 @@ pub fn QueueIntent.as_str(m: QueueIntent) -> str {
 }
 
 @derive(Copy, Eq, Show, bind.Pack)
-pub enum DeliveryState { Waiting, Steering, Confirmed, Missed, Uncertain, Halted }
+pub enum DeliveryState { Waiting, Steering, Confirmed, Uncertain, Halted }
 
 pub fn DeliveryState.as_str(s: DeliveryState) -> str {
     match s {
         .Waiting => "waiting"
         .Steering => "steering"
         .Confirmed => "confirmed"
-        .Missed => "missed"
         .Uncertain => "uncertain"
         .Halted => "halted"
     }

@@ -75,23 +75,6 @@ pub struct PendingWakeup {
     pub created_at: viz.contract.Timestamp
 }
 
-/// Converts a coalesced `PendingWakeup` batch into contract `WakeupNotice` entries.
-pub fn PendingWakeup.to_notices(pw: PendingWakeup) -> Vec<viz.contract.WakeupNotice> {
-    let out: Vec<viz.contract.WakeupNotice> = []
-    for item in pw.items {
-        out.push(viz.contract.WakeupNotice {
-            subscriber: item.key.subscriber,
-            source: item.key.source,
-            revision: item.key.revision,
-            trigger: item.key.trigger,
-            watch_id: item.watch_id,
-            summary: item.summary.clone(),
-            at: item.at,
-        })
-    }
-    out
-}
-
 priv fn catalog_thread(catalog: viz.contract.Catalog, target: viz.contract.Target) -> Option<view viz.contract.Conversation> from { catalog } {
     for i in 0..catalog.threads.len() {
         if catalog.threads[i].target == target {
@@ -150,6 +133,28 @@ pub fn SubscriptionBook.new() -> SubscriptionBook {
     }
 }
 
+priv fn watch_from_info(info: viz.contract.WatchInfo) -> Watch {
+    let targets = Set.new<viz.contract.Target>()
+    for t in info.targets { let _ = targets.insert(t) }
+    let observed = Set.new<viz.contract.Target>()
+    for o in info.observed { let _ = observed.insert(o) }
+    Watch {
+        id: info.id,
+        subscriber: info.subscriber,
+        mode: info.mode,
+        targets,
+        observed,
+        active: info.active,
+    }
+}
+
+priv fn SubscriptionBook.replace_watches(mut b: SubscriptionBook, infos: [viz.contract.WatchInfo]) {
+    b.watches = std.OrderedMap.new<viz.contract.SubscriptionId, Watch>()
+    for info in infos {
+        b.watches.insert(info.id, watch_from_info(info))
+    }
+}
+
 pub fn SubscriptionBook.hydrate(
     catalog: viz.contract.Catalog,
     watches: [viz.contract.WatchInfo],
@@ -161,28 +166,15 @@ pub fn SubscriptionBook.hydrate(
     for key in delivered {
         let _ = book.delivered.insert(key)
     }
-    let max_watch_id: u64 = 0
+    let non_zero: Vec<viz.contract.WatchInfo> = []
     for w in watches {
-        if w.id.value == 0 || !catalog.has_thread(w.subscriber) || w.targets.is_empty() { continue }
-        let valid_targets = Set.new<viz.contract.Target>()
-        for t in w.targets {
-            if catalog.has_thread(t) { let _ = valid_targets.insert(t) }
-        }
-        if valid_targets.is_empty() { continue }
-        let observed = Set.new<viz.contract.Target>()
-        for o in w.observed {
-            if valid_targets.contains(o) { let _ = observed.insert(o) }
-        }
-        let active = if w.active && w.mode == .All && observed.len() == valid_targets.len() { false } else { w.active }
+        if w.id.value != 0 { non_zero.push(w.clone()) }
+    }
+    let pruned = catalog.prune_watches(non_zero.view_of())
+    let max_watch_id: u64 = 0
+    for w in pruned {
         if w.id.value > max_watch_id { max_watch_id = w.id.value }
-        book.watches.insert(w.id, Watch {
-            id: w.id,
-            subscriber: w.subscriber,
-            mode: w.mode,
-            targets: valid_targets,
-            observed,
-            active,
-        })
+        book.watches.insert(w.id, watch_from_info(w))
     }
     let min_watch = max_watch_id + 1
     book.next_watch_id = if next_watch_id > min_watch { next_watch_id } else { min_watch }
@@ -359,18 +351,7 @@ pub fn SubscriptionBook.add_watch(
 
 /// Inserts a pre-allocated watch subscription (used by two-phase State commit).
 fn SubscriptionBook.insert_planned_watch(mut b: SubscriptionBook, info: viz.contract.WatchInfo, next_watch_id: u64) {
-    let targets = Set.new<viz.contract.Target>()
-    for t in info.targets { let _ = targets.insert(t) }
-    let observed = Set.new<viz.contract.Target>()
-    for o in info.observed { let _ = observed.insert(o) }
-    b.watches.insert(info.id, Watch {
-        id: info.id,
-        subscriber: info.subscriber,
-        mode: info.mode,
-        targets,
-        observed,
-        active: info.active,
-    })
+    b.watches.insert(info.id, watch_from_info(info))
     b.next_watch_id = std.num.max(b.next_watch_id, next_watch_id)
 }
 
@@ -379,11 +360,11 @@ pub fn SubscriptionBook.cancel_watch(mut b: SubscriptionBook, id: viz.contract.S
     b.watches.remove(id).is_some()
 }
 
-/// Removes watches and pending wakeups affected by deleting a thread or entire project scope.
-pub fn SubscriptionBook.remove_scope(mut b: SubscriptionBook, scope: viz.contract.Target) {
+/// Prunes watches and pending wakeups against the surviving `catalog` after a delete.
+pub fn SubscriptionBook.retain_catalog(mut b: SubscriptionBook, catalog: viz.contract.Catalog) {
     let drop_subs: Vec<viz.contract.Target> = []
     for sub in b.pending.keys() {
-        if scope.includes(sub) { drop_subs.push(sub) }
+        if !catalog.has_thread(sub) { drop_subs.push(sub) }
     }
     for sub in drop_subs {
         if b.pending.remove(sub) is .Some(pw) {
@@ -392,25 +373,8 @@ pub fn SubscriptionBook.remove_scope(mut b: SubscriptionBook, scope: viz.contrac
             }
         }
     }
-    let watch_ids = b.watches.keys()
-    for wid in watch_ids {
-        let .Some(w) = b.watches.remove(wid) else { continue }
-        if scope.includes(w.subscriber) { continue }
-        let drop_targets: Vec<viz.contract.Target> = []
-        for t in w.targets.items_view() {
-            if scope.includes(t) { drop_targets.push(t) }
-        }
-        for t in drop_targets {
-            let _ = w.targets.remove(t)
-            let _ = w.observed.remove(t)
-        }
-        if !w.targets.is_empty() {
-            if w.active && w.mode == .All && w.observed.len() == w.targets.len() {
-                w.active = false
-            }
-            b.watches.insert(wid, move w)
-        }
-    }
+    let pruned = catalog.prune_watches(b.watch_infos().view_of())
+    b.replace_watches(pruned.view_of())
 }
 
 priv fn SubscriptionBook.insert_pending_item(
@@ -458,7 +422,25 @@ pub fn SubscriptionBook.enqueue_wakeup(
     b.insert_pending_item(key, watch_id, summary, at)
 }
 
-/// Records an actionable child/thread event, routing to the child's parent and evaluating watches.
+/// Applies pre-planned watch updates and wakeup items during two-phase commit.
+fn SubscriptionBook.apply_planned(
+    mut b: SubscriptionBook,
+    updated_watches: Option<Vec<viz.contract.WatchInfo>>,
+    planned_wakeups: [WakeupItem],
+) -> u64 {
+    if updated_watches is .Some(ws) {
+        b.replace_watches(ws.view_of())
+    }
+    let enqueued: u64 = 0
+    for item in planned_wakeups {
+        if b.insert_pending_item(item.key, item.watch_id, item.summary, item.at) {
+            enqueued += 1
+        }
+    }
+    enqueued
+}
+
+/// Records an actionable child/thread event by planning and applying watch/wakeup transitions.
 pub fn SubscriptionBook.record_child_event(
     mut b: SubscriptionBook,
     catalog: viz.contract.Catalog,
@@ -468,46 +450,8 @@ pub fn SubscriptionBook.record_child_event(
     summary: str,
     at: viz.contract.Timestamp,
 ) -> u64 {
-    if !catalog.has_thread(source) { return 0 }
-    if !trigger.is_child_event() {
-        let key = WakeupKey { subscriber: source, source, revision, trigger }
-        return if b.enqueue_wakeup(catalog, key, .None, summary, at) { 1 } else { 0 }
-    }
-    let enqueued: u64 = 0
-    if catalog_parent(catalog, source) is .Some(parent_target) {
-        let key = WakeupKey { subscriber: parent_target, source, revision, trigger }
-        if b.enqueue_wakeup(catalog, key, .None, summary, at) { enqueued += 1 }
-    }
-    let fired: Vec<(viz.contract.SubscriptionId, viz.contract.Target)> = []
-    let watch_ids = b.watches.keys()
-    watch_ids.sort()
-    for wid in watch_ids {
-        let .Some(w) = b.watches.remove(wid) else { continue }
-        let subscriber = w.subscriber
-        let should_fire = false
-        if w.active && w.targets.contains(source) {
-            let _ = w.observed.insert(source)
-            match w.mode {
-                .Any => {
-                    w.active = false
-                    should_fire = true
-                }
-                .All => {
-                    if w.observed.len() == w.targets.len() {
-                        w.active = false
-                        should_fire = true
-                    }
-                }
-            }
-        }
-        b.watches.insert(wid, move w)
-        if should_fire { fired.push((wid, subscriber)) }
-    }
-    for (wid, subscriber) in fired {
-        let key = WakeupKey { subscriber, source, revision, trigger }
-        if b.enqueue_wakeup(catalog, key, .Some(wid), summary, at) { enqueued += 1 }
-    }
-    enqueued
+    let (updated_watches, planned) = b.plan_child_event(catalog, source, revision, trigger, summary, at)
+    b.apply_planned(updated_watches, planned.view_of())
 }
 
 /// Peeks the next due coalesced pending wakeup for any non-paused subscriber without mutating `b`.

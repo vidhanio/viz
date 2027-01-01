@@ -12,10 +12,6 @@ pub fn is_valid_blob_digest(raw: str) -> bool {
     (try viz.contract.BlobDigest.parse(raw)).is_ok()
 }
 
-pub fn attachment_slot(position: u64, blob: viz.contract.BlobRef) -> viz.contract.AttachmentSlot {
-    viz.contract.AttachmentSlot { position, blob: blob.clone() }
-}
-
 /// Ordered collection of uploaded attachments ready to submit with a prompt.
 @derive(Eq)
 pub struct AttachmentBatch {

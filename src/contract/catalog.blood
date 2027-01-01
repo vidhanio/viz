@@ -86,6 +86,29 @@ pub fn Catalog.subtree(c: Catalog, root: Target) -> Vec<Target> {
     result
 }
 
+/// Prunes watches against `c`: drops watches whose subscriber or all targets
+/// were deleted, removes deleted targets/observations, and settles `.All` watches
+/// whose remaining targets have all been observed.
+pub fn Catalog.prune_watches(c: Catalog, watches: [WatchInfo]) -> Vec<WatchInfo> {
+    let out: Vec<WatchInfo> = []
+    for w in watches {
+        if !c.has_thread(w.subscriber) { continue }
+        let targets = w.targets.filter { t => c.has_thread(t) }
+        if targets.is_empty() { continue }
+        let observed = w.observed.filter { t => c.has_thread(t) }
+        let active = if w.active && w.mode == .All && observed.len() == targets.len() { false } else { w.active }
+        out.push(WatchInfo {
+            id: w.id,
+            subscriber: w.subscriber,
+            mode: w.mode,
+            targets,
+            observed,
+            active,
+        })
+    }
+    out
+}
+
 pub fn Snapshot.replace_catalog(mut s: Snapshot, catalog: Catalog) {
     s.catalog = catalog.clone()
     s.turns = s.turns.filter { turn => s.catalog.has_thread(turn.target) }
@@ -97,21 +120,5 @@ pub fn Snapshot.replace_catalog(mut s: Snapshot, catalog: Catalog) {
     s.commands = s.commands.filter { cmd => s.catalog.has_thread(cmd.target) }
     s.timers = s.timers.filter { timer => s.catalog.has_thread(timer.target) }
     s.usage.threads = s.usage.threads.filter { entry => s.catalog.has_thread(entry.target) }
-    let next_watches: Vec<WatchInfo> = []
-    for w in s.watches {
-        if !s.catalog.has_thread(w.subscriber) { continue }
-        let targets = w.targets.filter { t => s.catalog.has_thread(t) }
-        if targets.is_empty() { continue }
-        let observed = w.observed.filter { t => s.catalog.has_thread(t) }
-        let active = if w.active && w.mode == .All && observed.len() == targets.len() { false } else { w.active }
-        next_watches.push(WatchInfo {
-            id: w.id,
-            subscriber: w.subscriber,
-            mode: w.mode,
-            targets,
-            observed,
-            active,
-        })
-    }
-    s.watches = next_watches
+    s.watches = s.catalog.prune_watches(s.watches.view_of())
 }

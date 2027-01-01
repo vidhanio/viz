@@ -63,7 +63,6 @@ pub linear struct Listener {
     priv identity: std.sys.FileId
     priv peers: Vec<Peer>
     priv serial: u64 = 0
-    priv max_outbound: u64 = MAX_PEER_OUTBOUND
 }
 
 priv linear struct Peer {
@@ -74,10 +73,6 @@ priv linear struct Peer {
     priv output_offset: u64 = 0
     priv ready: bool = false
     priv cursor: Option<viz.contract.SyncSeq> = .None
-}
-
-fn Listener.set_max_outbound(mut l: Listener, limit: u64) {
-    l.max_outbound = limit
 }
 
 pub fn Listener.bind(path: str) -> Listener needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
@@ -166,14 +161,6 @@ pub fn Listener.flush(mut l: Listener, id: PeerId) -> bool needs { std.sys.Net }
     fail .Closed
 }
 
-pub fn Listener.pending_outbound(l: Listener, id: PeerId) -> u64 {
-    for p in l.peers {
-        if p.id != id { continue }
-        return if p.output.len() > p.output_offset { p.output.len() - p.output_offset } else { 0u64 }
-    }
-    0
-}
-
 pub fn Listener.read(mut l: Listener, id: PeerId) -> Option<Request> needs { std.sys.Net } fails { std.sys.IoError, Error } {
     for i in 0..l.peers.len_linear() {
         if l.peers[i].id != id { continue }
@@ -199,7 +186,7 @@ pub fn Listener.write(mut l: Listener, id: PeerId, res: Response) needs { std.sy
             l.peers[i].output.consume(off)
             l.peers[i].output_offset = 0
         }
-        if l.peers[i].output.len() + frame.len() > l.max_outbound { fail .Limit }
+        if l.peers[i].output.len() + frame.len() > MAX_PEER_OUTBOUND { fail .Limit }
         l.peers[i].output.push_bytes(frame.view_of())
         match res {
             .Welcome(_, _) => l.peers[i].ready = true

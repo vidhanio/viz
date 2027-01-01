@@ -188,48 +188,10 @@ pub fn State.plan_fire_timer(
     sort_timers(mut next_timers)
 
     let revision = s.snapshot.revision.next()
-    let writable = (try s.check_thread_writable(existing.target)).is_ok()
-    let paused = s.thread_paused(existing.target)
-    let halted = s.thread_halted(existing.target)
-    let new_turn: Option<viz.contract.Turn> = .None
-    let evicted: Option<viz.contract.Operation> = .None
-    let next_queue: Option<Vec<viz.contract.QueueItem>> = .None
-    let next_queue_id = s.next_queue
-    let clears_halted = false
-
-    if enqueue && writable && !paused && !halted {
-        let op = viz.contract.Operation {
-            session: viz.contract.SessionId { value: 0 },
-            sequence: revision.value,
-        }
-        if !s.has_active_or_pending_turn(existing.target) && !s.has_waiting_queue(existing.target) && !s.questions.has_pending(existing.target) && s.pending_count() < viz.contract.LIVE_TURNS {
-            new_turn = .Some(viz.contract.Turn {
-                target: existing.target,
-                id: op,
-                prompt: existing.prompt.clone(),
-                revision,
-                accepted_at: now,
-            })
-            evicted = oldest_evictable_turn(s)
-            clears_halted = s.thread_halted(existing.target)
-        } else {
-            if s.snapshot.queue.len() >= viz.contract.MAX_QUEUE || s.next_queue == std.u64.MAX {
-                fail NotFound {}
-            }
-            let q = s.snapshot.queue.clone()
-            q.push(viz.contract.QueueItem {
-                id: viz.contract.QueueId { value: s.next_queue },
-                target: existing.target,
-                operation: op,
-                prompt: existing.prompt.clone(),
-                mode: .Queue,
-                state: .Waiting,
-                note: "",
-                accepted_at: now,
-            })
-            next_queue = .Some(q)
-            next_queue_id = s.next_queue + 1
-        }
+    let dispatch = if enqueue {
+        s.plan_synthetic_dispatch(existing.target, existing.prompt, revision, now, true)?
+    } else {
+        SyntheticDispatch { next_queue_id: s.next_queue }
     }
 
     DeliveryPlan {
@@ -242,11 +204,10 @@ pub fn State.plan_fire_timer(
             record_firing: enqueue,
             next_entry: next_entry.clone(),
             next_timers,
-            new_turn,
-            evicted,
-            next_queue,
-            next_queue_id,
-            clears_halted,
+            new_turn: dispatch.new_turn,
+            evicted: dispatch.evicted,
+            next_queue: dispatch.next_queue,
+            next_queue_id: dispatch.next_queue_id,
         }),
     }
 }

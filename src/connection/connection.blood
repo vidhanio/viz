@@ -136,11 +136,6 @@ pub fn Connection.close(move link: Connection, mut client: viz.client.Client) ne
     client.disconnect()
 }
 
-pub fn Connection.close_stream(move link: Connection) needs { std.sys.Net } {
-    let Connection { stream, .. } = move link
-    stream.close()
-}
-
 priv fn Connection.request(mut link: Connection, move req: viz.transport.Request) needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
     link.proto.expect_ready()?
     link.stream.send(req.clone())?
@@ -159,7 +154,7 @@ pub fn Connection.next(mut link: Connection) needs { std.sys.Net } fails { std.s
     link.request(.Next)?
 }
 
-pub fn Connection.receive_response(mut link: Connection) -> viz.transport.Response needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+priv fn Connection.receive_response(mut link: Connection) -> viz.transport.Response needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
     errdefer link.proto.reset()
     let req = link.proto.peek_waiting()?
     let response = link.stream.receive()?

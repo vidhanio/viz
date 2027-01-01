@@ -29,25 +29,6 @@ pub fn Client.queued_items(c: Client, target: Option<viz.contract.Target> = .Non
     out
 }
 
-pub fn Client.halted_prompts(c: Client, target: Option<viz.contract.Target> = .None) -> Vec<viz.contract.QueueItem> {
-    let out: Vec<viz.contract.QueueItem> = []
-    for item in c.view.queue {
-        if item.state != .Halted { continue }
-        if target is .Some(t) && item.target != t { continue }
-        out.push(item.clone())
-    }
-    out
-}
-
-pub fn Client.recovered_prompts(c: Client, target: Option<viz.contract.Target> = .None) -> Vec<viz.contract.RecoveredPrompt> {
-    let out: Vec<viz.contract.RecoveredPrompt> = []
-    for item in c.view.recovered {
-        if target is .Some(t) && item.target != t { continue }
-        out.push(item.clone())
-    }
-    out
-}
-
 pub fn Client.recovered_by(c: Client, operation: viz.contract.Operation) -> Vec<viz.contract.RecoveredPrompt> {
     let out: Vec<viz.contract.RecoveredPrompt> = []
     for item in c.view.recovered {

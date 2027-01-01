@@ -92,14 +92,18 @@ test "external completion order is independent of acceptance order" {
     assert(s.commit(s.decide(viz.contract.Command { id: op_s2, machine, target: t2, intent: .Send { prompt: "Second" } }, viz.contract.Timestamp { value: 9 })).is_some())
 
     assert(s.pending_count() == 2)
-    let _ = s.attempt(op_s1)?
-    let _ = s.attempt(op_s2)?
+    let p1 = s.plan_attempt(op_s1)?
+    assert(s.commit_delivery(move p1))
+    let p2 = s.plan_attempt(op_s2)?
+    assert(s.commit_delivery(move p2))
     // Finish turn 2 before turn 1 (and repeat idempotently), then finish turn 1.
-    s.finish(viz.server.Finished { machine, target: t2, id: op_s2 })
+    let f2 = s.plan_finish(viz.server.Finished { machine, target: t2, id: op_s2 })?
+    assert(s.commit_delivery(move f2))
     assert(s.pending_count() == 1)
-    s.finish(viz.server.Finished { machine, target: t2, id: op_s2 })
+    assert((try s.plan_finish(viz.server.Finished { machine, target: t2, id: op_s2 })).is_err())
     assert(s.pending_count() == 1)
-    s.finish(viz.server.Finished { machine, target: t1, id: op_s1 })
+    let f1 = s.plan_finish(viz.server.Finished { machine, target: t1, id: op_s1 })?
+    assert(s.commit_delivery(move f1))
     assert(s.pending_count() == 0)
     assert(s.snapshot_view().turns.len() == 2)
 }

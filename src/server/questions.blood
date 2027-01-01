@@ -6,33 +6,13 @@ pub enum QuestionError {
     UnknownQuestion
     AlreadyResolved
     InvalidChoice
-    OperationConflict
-    PlainTextCannotApprove
 }
 
-/// Deterministic decision returned when a question answer is accepted (or replayed).
-@derive(Eq)
-pub enum AnswerDecision {
-    Accepted {
-        id: viz.contract.QuestionId
-        target: viz.contract.Target
-        status: viz.contract.QuestionStatus
-        value: viz.contract.AnswerValue
-    }
-}
-
-priv struct AnswerReceipt {
-    priv target: viz.contract.Target
-    priv id: viz.contract.QuestionId
-    priv value: viz.contract.AnswerValue
-    priv decision: AnswerDecision
-}
-
-/// Pure server-side book tracking pending and resolved questions with idempotent receipts.
+/// Pure server-side book tracking pending and resolved questions.
+/// Operation idempotency and conflict detection are owned centrally by `State.receipts`.
 pub struct QuestionBook {
     priv next_id: u64 = 1
     priv questions: Vec<viz.contract.PendingQuestion> = []
-    priv receipts: Map<viz.contract.Operation, AnswerReceipt> = Map.new<viz.contract.Operation, AnswerReceipt>()
 }
 
 /// Creates an empty `QuestionBook`.
@@ -45,36 +25,12 @@ pub fn QuestionBook.hydrate(next_id: u64, move questions: Vec<viz.contract.Pendi
         if q.id.value < std.u64.MAX {
             b.next_id = std.num.max(b.next_id, q.id.value + 1)
         }
-        if q.answered_by is .Some(op) && q.answer is .Some(val) {
-            let decision = AnswerDecision.Accepted {
-                id: q.id,
-                target: q.target,
-                status: q.status,
-                value: val.clone(),
-            }
-            b.receipts.insert(op, AnswerReceipt {
-                target: q.target,
-                id: q.id,
-                value: val.clone(),
-                decision,
-            })
-        }
     }
     b
 }
 
 /// Returns the next monotonic question ID that will be assigned.
 pub fn QuestionBook.next_id(b: QuestionBook) -> u64 { b.next_id }
-
-/// Ordinary prompt text can never grant permission or satisfy a pending question.
-pub fn reject_plain_text_approval() fails { QuestionError } {
-    fail .PlainTextCannotApprove
-}
-
-/// Formats a runnable CLI command a waiting script can invoke to answer `q`.
-pub fn format_answer_command(q: viz.contract.PendingQuestion) -> str {
-    viz.contract.format_answer_command(q)
-}
 
 /// Records a new pending question for `target` and assigns a monotonic `QuestionId`.
 pub fn QuestionBook.ask(
@@ -176,18 +132,10 @@ priv fn validate_answer(kind: viz.contract.QuestionKind, value: viz.contract.Ans
 /// Purely validates answering `id` without mutating `b`.
 pub fn QuestionBook.validate_answer_plan(
     b: QuestionBook,
-    op: viz.contract.Operation,
     target: viz.contract.Target,
     id: viz.contract.QuestionId,
     value: viz.contract.AnswerValue,
 ) -> viz.contract.QuestionStatus fails { QuestionError } {
-    if b.receipts.get_view(op) is .Some(rec) {
-        if rec.target == target && rec.id == id && rec.value == value {
-            let AnswerDecision.Accepted { status, .. } = rec.decision
-            return status
-        }
-        fail .OperationConflict
-    }
     for q in b.questions {
         if q.id != id { continue }
         if q.target != target { fail .UnknownQuestion }
@@ -197,19 +145,14 @@ pub fn QuestionBook.validate_answer_plan(
     fail .UnknownQuestion
 }
 
-/// Resolves a pending question with idempotent operation-receipt deduplication.
+/// Resolves a pending question and records the answering operation ID.
 pub fn QuestionBook.answer(
     mut b: QuestionBook,
     op: viz.contract.Operation,
     target: viz.contract.Target,
     id: viz.contract.QuestionId,
     value: viz.contract.AnswerValue,
-) -> AnswerDecision fails { QuestionError } {
-    if b.receipts.get_view(op) is .Some(rec) {
-        if rec.target == target && rec.id == id && rec.value == value { return rec.decision.clone() }
-        fail .OperationConflict
-    }
-
+) -> viz.contract.QuestionStatus fails { QuestionError } {
     for q in mut b.questions {
         if q.id != id { continue }
         if q.target != target { fail .UnknownQuestion }
@@ -218,9 +161,7 @@ pub fn QuestionBook.answer(
         q.status = next_status
         q.answer = .Some(value.clone())
         q.answered_by = .Some(op)
-        let decision = AnswerDecision.Accepted { id, target, status: next_status, value: value.clone() }
-        b.receipts.insert(op, AnswerReceipt { target, id, value: value.clone(), decision: decision.clone() })
-        return decision
+        return next_status
     }
     fail .UnknownQuestion
 }

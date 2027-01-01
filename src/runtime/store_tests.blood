@@ -190,7 +190,7 @@ test "EntryKind, Status, QueueIntent, DeliveryState, and Refusal round-trip exha
     }
     assert((try queue_intent_from_str("bogus")) is .Err(.Decode))
 
-    let states: Vec<viz.contract.DeliveryState> = [.Waiting, .Steering, .Confirmed, .Missed, .Uncertain, .Halted]
+    let states: Vec<viz.contract.DeliveryState> = [.Waiting, .Steering, .Confirmed, .Uncertain, .Halted]
     for st in states {
         assert(delivery_state_from_str(st.as_str())? == st)
     }

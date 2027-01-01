@@ -110,6 +110,14 @@ test "shutdown leaves a replacement socket at the same path alone" {
     }
 }
 
+priv fn test_pending_outbound(l: Listener, id: PeerId) -> u64 {
+    for p in l.peers {
+        if p.id != id { continue }
+        return if p.output.len() > p.output_offset { p.output.len() - p.output_offset } else { 0u64 }
+    }
+    0
+}
+
 @tag("host")
 test "P0-5: Listener.write buffers large frames and drains across ticks via send_from without WouldBlock" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
@@ -136,7 +144,7 @@ test "P0-5: Listener.write buffers large frames and drains across ticks via send
 
         // Listener.write must succeed without failing WouldBlock and buffer the remainder.
         listener.write(peer_id, big_res)?
-        assert(listener.pending_outbound(peer_id) > 0)
+        assert(test_pending_outbound(listener, peer_id) > 0)
 
         // Drain via alternating nonblocking client reads and listener.read/flush ticks.
         let recv_buf = std.bytes.Bytes.new()
@@ -148,7 +156,7 @@ test "P0-5: Listener.write buffers large frames and drains across ticks via send
                 break
             }
         }
-        assert(listener.pending_outbound(peer_id) == 0)
+        assert(test_pending_outbound(listener, peer_id) == 0)
         assert(got == .Some(.Answer(big_res)))
     }
 }
@@ -161,26 +169,32 @@ test "P0-5: Listener.write rejects slow reader exceeding bounded outbound cap wi
         let path = dir.join("cap")?
         let listener = Listener.bind(path)?
         defer Listener.close(move listener)?
-        listener.set_max_outbound(1024 * 1024)
 
         let client_fd = std.sys.Unix.connect(path)?
         defer std.sys.Net.close_quiet(move client_fd)
         let peer_id = listener.accept()?
 
-        // Unread client + 1.5 MiB response exceeds 1 MiB outbound cap -> fails Error.Limit cleanly.
-        let payload = Vec.filled(1536 * 1024, 0x33u8)
+        // Queue 2 MiB frames to an unread peer until MAX_PEER_OUTBOUND is exceeded -> Error.Limit.
+        let payload = Vec.filled(2 * 1024 * 1024, 0x33u8)
         let info = viz.contract.BlobRef {
             digest: viz.contract.BlobDigest.from_bytes(payload)
             size_bytes: payload.len()
             mime: "application/octet-stream"
             filename: "overflow.bin"
         }
-        let limited = try {
-            listener.write(peer_id, .BlobData { info, bytes: payload })?
-            false
-        } catch {
-            Error.Limit => true
-            _ => ?
+        let limited = false
+        for _ in 0u64..16 {
+            let hit = try {
+                listener.write(peer_id, .BlobData { info: info.clone(), bytes: payload.clone() })?
+                false
+            } catch {
+                Error.Limit => true
+                _ => ?
+            }
+            if hit {
+                limited = true
+                break
+            }
         }
         assert(limited)
     }

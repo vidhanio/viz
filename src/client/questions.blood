@@ -44,22 +44,8 @@ pub fn AnswerTracker.is_pending(t: AnswerTracker, target: viz.contract.Target, i
     t.in_flight.contains(QuestionKey { target, id })
 }
 
-/// Returns the active in-flight `AttemptId` for `(target, id)`, if any.
-pub fn AnswerTracker.active_attempt(t: AnswerTracker, target: viz.contract.Target, id: viz.contract.QuestionId) -> Option<AttemptId> {
-    t.in_flight.get_cloned(QuestionKey { target, id })
-}
-
 /// Returns the total number of in-flight answer submissions across all threads.
 pub fn AnswerTracker.pending_count(t: AnswerTracker) -> u64 { t.in_flight.len() }
-
-/// Drops all in-flight entries belonging to `target`.
-pub fn AnswerTracker.clear_thread(mut t: AnswerTracker, target: viz.contract.Target) {
-    let keys: Vec<QuestionKey> = []
-    for k in t.in_flight.keys_view() {
-        if k.target == target { keys.push(k) }
-    }
-    for k in keys { let _ = t.in_flight.remove(k) }
-}
 
 /// Retains only in-flight entries whose `(target, id)` is present in `pending`.
 pub fn AnswerTracker.retain_pending(mut t: AnswerTracker, pending: Set<QuestionKey>) {
@@ -117,19 +103,6 @@ pub fn Client.answer_accept(mut c: Client, project_id: u64, thread_id: u64, qid:
 
 pub fn Client.answer_decline(mut c: Client, project_id: u64, thread_id: u64, qid: u64) -> Option<viz.contract.Command> {
     c.answer(destination(project_id, thread_id), question_id(qid), .Decline)
-}
-
-/// Abandons an in-flight answer attempt (e.g. after a local transport failure) so a fresh
-/// attempt can be issued while any delayed confirmation for `op` stays ignored.
-pub fn Client.abandon_answer(mut c: Client, op: viz.contract.Operation) -> bool {
-    let .Some((target, id, attempt)) = c.answer_attempts.remove(op) else { return false }
-    let _ = c.outstanding.remove(op)
-    c.answer_tracker.abandon(target, id, attempt)
-}
-
-/// Returns whether `(target, id)` currently has an in-flight answer submission on this client.
-pub fn Client.is_answer_pending(c: Client, target: viz.contract.Target, id: viz.contract.QuestionId) -> bool {
-    c.answer_tracker.is_pending(target, id)
 }
 
 fn Client.reconcile_answers_full(mut c: Client) {

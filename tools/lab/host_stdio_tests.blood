@@ -87,42 +87,44 @@ priv fn hstd_wait_stdio_turn(
 }
 
 priv fn hstd_unix_handshake_subscribe(
-    mut link: viz.connection.Connection,
+    mut link: viz.transport.Stream,
 ) -> (viz.contract.Machine, viz.contract.StoreId, viz.contract.Snapshot) needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
-    let .Welcome(machine, store_id) = link.receive_response()? else { fail .OutOfOrder }
-    link.subscribe()?
-    let .Snapshot(snap) = link.receive_response()? else { fail .OutOfOrder }
+    link.send(.Hello(viz.transport.VERSION))?
+    let .Welcome(machine, store_id) = link.receive()? else { fail .OutOfOrder }
+    link.send(.Subscribe)?
+    let .Snapshot(snap) = link.receive()? else { fail .OutOfOrder }
     (machine, store_id, snap)
 }
 
 priv fn hstd_stdio_handshake_subscribe(
-    mut link: viz.connection.SshConnection,
+    mut link: viz.transport.SshStream,
 ) -> (viz.contract.Machine, viz.contract.StoreId, viz.contract.Snapshot) needs { std.sys.Clock } fails { viz.transport.SshError } {
+    link.send_request(.Hello(viz.transport.VERSION))?
     let .Welcome(machine, store_id) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
-    link.subscribe()?
+    link.send_request(.Subscribe)?
     let .Snapshot(snap) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
     (machine, store_id, snap)
 }
 
 priv fn hstd_unix_submit(
-    mut link: viz.connection.Connection,
+    mut link: viz.transport.Stream,
     mut fed: viz.client.FederatedClient,
     cmd: viz.contract.Command,
 ) -> viz.contract.Reply needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
-    link.submit(cmd)?
-    let .Reply(reply) = link.receive_response()? else { fail .OutOfOrder }
+    link.send(.Submit(cmd.clone()))?
+    let .Reply(reply) = link.receive()? else { fail .OutOfOrder }
     assert(fed.receive(reply))
     reply
 }
 
 priv fn hstd_stdio_submit(
-    mut link: viz.connection.SshConnection,
+    mut link: viz.transport.SshStream,
     mut fed: viz.client.FederatedClient,
     peer_machine: viz.contract.Machine,
     wire_machine: viz.contract.Machine,
     cmd: viz.contract.Command,
 ) -> viz.contract.Reply needs { std.sys.Clock } fails { viz.transport.SshError } {
-    link.submit(hstd_remap_cmd(cmd, wire_machine))?
+    link.send_request(.Submit(hstd_remap_cmd(cmd, wire_machine)))?
     let .Reply(wire_reply) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
     let reply = hstd_remap_reply(wire_reply, peer_machine)
     assert(fed.receive(reply))
@@ -143,15 +145,15 @@ priv fn hstd_fed_has_completed(
 }
 
 priv fn hstd_unix_wait_fed_turn(
-    mut link: viz.connection.Connection,
+    mut link: viz.transport.Stream,
     mut fed: viz.client.FederatedClient,
     key: viz.client.RemoteKey,
     expected_output: str,
 ) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, viz.transport.Error } {
     let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
     loop {
-        link.next()?
-        match link.receive_response()? {
+        link.send(.Next)?
+        match link.receive()? {
             .Snapshot(snap) => { let _ = fed.observe(snap) }
             .Events { from_seq, to_seq, deltas } => { let _ = fed.apply_events(key.machine, from_seq, to_seq, deltas.view_of()) }
             .Idle => {}
@@ -164,14 +166,14 @@ priv fn hstd_unix_wait_fed_turn(
 }
 
 priv fn hstd_stdio_wait_fed_turn(
-    mut link: viz.connection.SshConnection,
+    mut link: viz.transport.SshStream,
     mut fed: viz.client.FederatedClient,
     key: viz.client.RemoteKey,
     expected_output: str,
 ) needs { std.sys.Clock } fails { viz.transport.SshError, std.sys.IoError } {
     let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
     loop {
-        link.next()?
+        link.send_request(.Next)?
         match link.receive_response()? {
             .Snapshot(snap) => { let _ = fed.observe(hstd_remap_snapshot(snap, key.machine)) }
             .Events { from_seq, to_seq, deltas } => { let _ = fed.apply_events(key.machine, from_seq, to_seq, deltas.view_of()) }
@@ -185,19 +187,19 @@ priv fn hstd_stdio_wait_fed_turn(
 }
 
 priv fn hstd_unix_read(
-    mut link: viz.connection.Connection,
+    mut link: viz.transport.Stream,
     q: viz.contract.Query,
 ) -> viz.contract.Page needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
-    link.query(q)?
-    let .Page(page) = link.receive_response()? else { fail .OutOfOrder }
+    link.send(.Read(q.clone()))?
+    let .Page(page) = link.receive()? else { fail .OutOfOrder }
     page
 }
 
 priv fn hstd_stdio_read(
-    mut link: viz.connection.SshConnection,
+    mut link: viz.transport.SshStream,
     q: viz.contract.Query,
 ) -> viz.contract.Page needs { std.sys.Clock } fails { viz.transport.SshError } {
-    link.query(q)?
+    link.send_request(.Read(q.clone()))?
     let .Page(page) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
     page
 }
@@ -288,8 +290,8 @@ priv fn hstd_run_federation_scenario(
     assert(fed.register_machine(m1, viz.client.MachineName.parse("local-box")?, true, viz.client.session(801u64)))
     assert(fed.register_machine(m2, viz.client.MachineName.parse("remote-box")?, false, viz.client.session(802u64)))
 
-    let link1 = viz.connection.Connection.open(cfg1.sock)?
-    defer viz.connection.Connection.close_stream(move link1)
+    let link1 = viz.transport.Stream.connect(cfg1.sock)?
+    defer viz.transport.Stream.close(move link1)
 
     let (w_m1, store1, snap1) = hstd_unix_handshake_subscribe(mut link1)?
     assert(w_m1 == m1)
@@ -299,8 +301,8 @@ priv fn hstd_run_federation_scenario(
     let store2 = viz.contract.StoreId { value: 0u64 }
     let m2_rev_before_partition = viz.contract.Revision { value: 0u64 }
     {
-        let link2 = viz.connection.SshConnection.open_command(hstd_stdio_cmd(cfg2))?
-        defer viz.connection.SshConnection.close_stream(move link2)
+        let link2 = viz.transport.SshStream.open_command(hstd_stdio_cmd(cfg2))?
+        defer viz.transport.SshStream.close(move link2)
 
         let (w_m2, s2, snap2) = hstd_stdio_handshake_subscribe(mut link2)?
         store2 = s2
@@ -394,8 +396,8 @@ priv fn hstd_run_federation_scenario(
 
     // Phase 3: Reconnect a fresh `viz server stdio` link to Machine 2 and verify authoritative catch-up.
     {
-        let link2_re = viz.connection.SshConnection.open_command(hstd_stdio_cmd(cfg2))?
-        defer viz.connection.SshConnection.close_stream(move link2_re)
+        let link2_re = viz.transport.SshStream.open_command(hstd_stdio_cmd(cfg2))?
+        defer viz.transport.SshStream.close(move link2_re)
 
         let (w_m2_re, store2_re, snap2_re) = hstd_stdio_handshake_subscribe(mut link2_re)?
         assert(store2_re == store2)

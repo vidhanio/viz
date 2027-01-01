@@ -18,7 +18,7 @@ pub enum SteeringOutcome {
 }
 
 priv fn is_recoverable_state(state: viz.contract.DeliveryState) -> bool {
-    state is .Waiting | .Halted | .Missed | .Uncertain
+    state is .Waiting | .Halted | .Uncertain
 }
 
 priv fn State.has_running_turn(s: State, target: viz.contract.Target) -> bool {
@@ -613,13 +613,6 @@ pub fn State.plan_dispatch_queued(s: State, target: viz.contract.Target, id: viz
     }
 }
 
-pub fn State.dispatch_queued(mut s: State, target: viz.contract.Target, id: viz.contract.QueueId, now: viz.contract.Timestamp) -> viz.contract.Turn fails { NotFound } {
-    let plan = s.plan_dispatch_queued(target, id, now)?
-    let .Some((_, turn)) = plan.dispatched_turn() else { fail NotFound {} }
-    let _ = s.commit_delivery(move plan)
-    turn
-}
-
 pub fn State.plan_resolve_steering(s: State, target: viz.contract.Target, id: viz.contract.QueueId, outcome: SteeringOutcome, note: str = "") -> DeliveryPlan fails { NotFound } {
     if note.len() > viz.contract.MAX_QUEUE_NOTE { fail NotFound {} }
     let found: Option<viz.contract.QueueItem> = .None
@@ -655,11 +648,6 @@ pub fn State.plan_resolve_steering(s: State, target: viz.contract.Target, id: vi
         version: read_version(s),
         action: .ResolveSteering(target, id, outcome, next_queue),
     }
-}
-
-pub fn State.resolve_steering(mut s: State, target: viz.contract.Target, id: viz.contract.QueueId, outcome: SteeringOutcome, note: str = "") fails { NotFound } {
-    let plan = s.plan_resolve_steering(target, id, outcome, note)?
-    let _ = s.commit_delivery(move plan)
 }
 
 pub fn State.next_queue_id(s: State) -> u64 {

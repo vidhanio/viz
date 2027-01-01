@@ -91,7 +91,6 @@ pub struct CurrencyTotal {
     pub currency: Currency
     pub total: decimal.Decimal
     pub counted_threads: u64
-    pub missing_cost_threads: u64 = 0
 }
 
 /// Aggregated token and per-currency cost totals for a thread subtree.
@@ -285,7 +284,6 @@ pub fn CostLedger.tree_totals(l: CostLedger, catalog: viz.contract.Catalog, root
             currency: currency.clone()
             total: acc.total
             counted_threads: acc.counted_threads
-            missing_cost_threads: 0
         })
     }
     totals.sort_by { a, b => a.currency.cmp(b.currency) }

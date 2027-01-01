@@ -78,17 +78,30 @@ priv fn thread_of(state: State, target: viz.contract.Target) -> viz.contract.Con
     fail NotFound {}
 }
 
+priv fn h_attempt(mut s: State, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
+    let plan = s.plan_attempt(id)?
+    let .Some(cmd) = plan.command() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    cmd
+}
+
+priv fn h_advance(mut s: State, owner: Finished, change: Progress) fails { NotFound } {
+    let plan = s.plan_advance(owner, change)?
+    let _ = s.commit_delivery(move plan)
+}
+
 test "discover-available-agents fences late probes by generation" {
     let state = setup_harness_state()
     let v0 = state.version()
     let r0 = state.snapshot_view().revision
+    let seq0 = state.sync_seq()
     let rt = verify.ReachTracker.new()
     rt.expect(.Sometimes, "newer_accepted")
     rt.expect(.Sometimes, "stale_ignored")
     rt.expect(.Sometimes, "equal_accepted")
     rt.expect(.Sometimes, "inserted_new")
 
-    // Newer generation updates existing harness.
+    // Newer generation updates existing harness without bumping durable version/revision.
     let gen3 = viz.contract.HarnessSpec {
         name: viz.contract.HarnessName { value: "alpha" }
         acp_version: .Some(2)
@@ -97,11 +110,12 @@ test "discover-available-agents fences late probes by generation" {
         available: true
         generation: viz.contract.ProbeGen { value: 3 }
     }
-    let applied_new = state.apply_discovery(gen3)
+    let applied_new = state.sync_discovery(gen3)
     assert(applied_new)
     let _ = rt.sometimes("newer_accepted", applied_new)
-    assert(state.version() == v0 + 1)
-    assert(state.snapshot_view().revision == r0.next())
+    assert(state.version() == v0)
+    assert(state.snapshot_view().revision == r0)
+    assert(state.sync_seq() == seq0.next())
 
     // Late probe with lower generation is ignored and mutates nothing.
     let late = viz.contract.HarnessSpec {
@@ -111,11 +125,12 @@ test "discover-available-agents fences late probes by generation" {
         available: false
         generation: viz.contract.ProbeGen { value: 2 }
     }
-    let applied_late = state.apply_discovery(late)
+    let applied_late = state.sync_discovery(late)
     assert(!applied_late)
     let _ = rt.sometimes("stale_ignored", !applied_late)
-    assert(state.version() == v0 + 1)
-    assert(state.snapshot_view().revision == r0.next())
+    assert(state.version() == v0)
+    assert(state.snapshot_view().revision == r0)
+    assert(state.sync_seq() == seq0.next())
     assert(state.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "alpha" }) == .Some(gen3))
 
     // Equal generation refreshes in place.
@@ -127,10 +142,11 @@ test "discover-available-agents fences late probes by generation" {
         available: true
         generation: viz.contract.ProbeGen { value: 3 }
     }
-    let applied_eq = state.apply_discovery(gen3b)
+    let applied_eq = state.sync_discovery(gen3b)
     assert(applied_eq)
     let _ = rt.sometimes("equal_accepted", applied_eq)
-    assert(state.version() == v0 + 2)
+    assert(state.version() == v0)
+    assert(state.sync_seq() == seq0.next().next())
     assert(state.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "alpha" }) == .Some(gen3b))
 
     // New harness is inserted cleanly.
@@ -139,7 +155,7 @@ test "discover-available-agents fences late probes by generation" {
         acp_version: .None
         generation: viz.contract.ProbeGen { value: 1 }
     }
-    let applied_ins = state.apply_discovery(gamma)
+    let applied_ins = state.sync_discovery(gamma)
     assert(applied_ins)
     let _ = rt.sometimes("inserted_new", applied_ins)
     assert(state.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "gamma" }) == .Some(gamma))
@@ -150,25 +166,25 @@ test "discover-available-agents fences late probes by generation" {
         acp_version: .Some(2)
         generation: viz.contract.ProbeGen { value: 2 }
     }
-    assert(state.apply_discovery(gamma_probed))
+    assert(state.sync_discovery(gamma_probed))
     assert(state.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "gamma" }) == .Some(gamma_probed.clone()))
     let gamma_stale = viz.contract.HarnessSpec {
         name: viz.contract.HarnessName { value: "gamma" }
         acp_version: .Some(1)
         generation: viz.contract.ProbeGen { value: 1 }
     }
-    assert(!state.apply_discovery(gamma_stale))
+    assert(!state.sync_discovery(gamma_stale))
     assert(state.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "gamma" }) == .Some(gamma_probed))
 
     // Generation cap ignores inserts past MAX_HARNESSES.
     for i in 0..viz.contract.MAX_HARNESSES {
-        let _ = state.apply_discovery(viz.contract.HarnessSpec {
+        let _ = state.sync_discovery(viz.contract.HarnessSpec {
             name: viz.contract.HarnessName { value: "extra-$i" }
             generation: viz.contract.ProbeGen { value: 1 }
         })
     }
     assert(state.snapshot_view().agents.harnesses.len() == viz.contract.MAX_HARNESSES)
-    assert(!state.apply_discovery(viz.contract.HarnessSpec {
+    assert(!state.sync_discovery(viz.contract.HarnessSpec {
         name: viz.contract.HarnessName { value: "overflow" }
         generation: viz.contract.ProbeGen { value: 99 }
     }))
@@ -230,9 +246,9 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     }
     let ps1 = state.decide(send1, viz.contract.Timestamp { value: 4 })
     assert(state.commit(move ps1).is_some())
-    let _ = state.attempt(send1.id)?
+    let _ = h_attempt(mut state, send1.id)?
     let owner1 = Finished { machine: MODEL_MACHINE, target: MODEL_TARGET, id: send1.id }
-    state.advance(owner1, .Started)?
+    h_advance(mut state, owner1, .Started)?
 
     let running = thread_of(state, MODEL_TARGET)?
     let expected_active = viz.contract.AgentSelection {
@@ -256,7 +272,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     let _ = rt.sometimes("effort_preserved", mid.next_selection.effort == .Some(viz.contract.EffortLevel { value: "high" }))
 
     // Finish turn -> active_selection clears.
-    state.advance(owner1, .Completed)?
+    h_advance(mut state, owner1, .Completed)?
     assert(thread_of(state, MODEL_TARGET)?.active_selection.is_none())
 
     // Switch to effort "max" on alpha (valid on alpha, unsupported on beta).
@@ -286,9 +302,9 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     }
     let ps2 = state.decide(send2, viz.contract.Timestamp { value: 8 })
     assert(state.commit(move ps2).is_some())
-    let _ = state.attempt(send2.id)?
+    let _ = h_attempt(mut state, send2.id)?
     let owner2 = Finished { machine: MODEL_MACHINE, target: MODEL_TARGET, id: send2.id }
-    state.advance(owner2, .Started)?
+    h_advance(mut state, owner2, .Started)?
     assert(thread_of(state, MODEL_TARGET)?.active_selection == .Some(viz.contract.AgentSelection {
         harness: .Some(viz.contract.HarnessName { value: "beta" })
         model: .Some(viz.contract.ModelName { value: "b1" })

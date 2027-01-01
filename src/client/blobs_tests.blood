@@ -31,7 +31,10 @@ test "client attachment helpers build ordered SendAttached/QueueAttached and con
     assert(batch.len() == 2)
 
     let send_cmd = c.send_batch(t, "with img", batch)
-    let expected_slots: Vec<viz.contract.AttachmentSlot> = [attachment_slot(0, blob), attachment_slot(3, blob)]
+    let expected_slots: Vec<viz.contract.AttachmentSlot> = [
+        viz.contract.AttachmentSlot { position: 0, blob: blob.clone() },
+        viz.contract.AttachmentSlot { position: 3, blob: blob.clone() },
+    ]
     assert(send_cmd.intent == .Send { prompt: "with img", attachments: expected_slots.clone() })
 
     let queue_cmd = c.queue_batch(t, "queued img", batch)

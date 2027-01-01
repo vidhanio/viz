@@ -22,6 +22,18 @@ priv fn setup_send() -> (State, viz.contract.Command, Finished) {
     (state, send, owner)
 }
 
+priv fn d_attempt(mut s: State, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
+    let plan = s.plan_attempt(id)?
+    let .Some(cmd) = plan.command() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    cmd
+}
+
+priv fn d_advance(mut s: State, owner: Finished, change: Progress) fails { NotFound } {
+    let plan = s.plan_advance(owner, change)?
+    let _ = s.commit_delivery(move plan)
+}
+
 test "snapshot_view matches snapshot without cloning" {
     let (state, send, owner) = setup_send()
     assert(state.snapshot_view() == state.snapshot())
@@ -79,8 +91,8 @@ test "plan_attempt, plan_advance and plan_finish commit on matching version" {
 
     // Terminal advance path also clears pending and bumps version once.
     let (s2, send2, owner2) = setup_send()
-    let _ = s2.attempt(send2.id)?
-    s2.advance(owner2, .Started)?
+    let _ = d_attempt(mut s2, send2.id)?
+    d_advance(mut s2, owner2, .Started)?
     let v_before = s2.version()
     let r_before = s2.snapshot_view().revision
     let done = s2.plan_advance(owner2, .Completed)?
@@ -92,7 +104,7 @@ test "plan_attempt, plan_advance and plan_finish commit on matching version" {
 
     // Interrupted accepts diagnostic up to MAX_DIAGNOSTIC from Accepted state.
     let (s3, send3, owner3) = setup_send()
-    let _ = s3.attempt(send3.id)?
+    let _ = d_attempt(mut s3, send3.id)?
     let diag = std.text.repeat("d", viz.contract.MAX_DIAGNOSTIC)
     let intr = s3.plan_advance(owner3, .Interrupted(diag.clone()))?
     assert(s3.commit_delivery(move intr))
@@ -186,7 +198,7 @@ test "invalid delivery transitions fail cleanly during planning" {
 
     // Missing turn in snapshot.turns fails cleanly during planning without mutating state.
     let (s2, send2, owner2) = setup_send()
-    let _ = s2.attempt(send2.id)?
+    let _ = d_attempt(mut s2, send2.id)?
     s2.snapshot.turns.clear()
     let v_missing = s2.version()
     let r_missing = s2.snapshot_view().revision

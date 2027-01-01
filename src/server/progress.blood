@@ -20,7 +20,6 @@ pub struct FireTimerAction {
     priv evicted: Option<viz.contract.Operation>
     pub next_queue: Option<Vec<viz.contract.QueueItem>>
     pub next_queue_id: u64
-    pub clears_halted: bool
 }
 
 pub struct DeliverWakeupAction {
@@ -31,18 +30,16 @@ pub struct DeliverWakeupAction {
     priv evicted: Option<viz.contract.Operation>
     pub next_queue: Option<Vec<viz.contract.QueueItem>>
     pub next_queue_id: u64
-    pub clears_halted: bool
 }
 
 pub enum DeliveryAction {
     Attempt(viz.contract.Operation, viz.contract.Command)
     Finish(Finished)
-    Advance(Finished, Progress, Option<Vec<viz.contract.QueueItem>>, bool, bool, viz.contract.Timestamp, Option<Vec<viz.contract.WatchInfo>>)
+    Advance(Finished, Progress, Option<Vec<viz.contract.QueueItem>>, bool, bool, Option<Vec<viz.contract.WatchInfo>>)
     DispatchQueued(viz.contract.Target, viz.contract.QueueId, viz.contract.Turn, Option<viz.contract.Operation>, Vec<viz.contract.QueueItem>)
     ResolveSteering(viz.contract.Target, viz.contract.QueueId, SteeringOutcome, Vec<viz.contract.QueueItem>)
     AskQuestion(viz.contract.PendingQuestion, u64, Option<Vec<viz.contract.WatchInfo>>)
     WithdrawQuestion(viz.contract.Target, viz.contract.QuestionId)
-    CancelThreadQuestions(viz.contract.Target)
     CancelAllPendingQuestions
     FireTimer(FireTimerAction)
     DeliverWakeup(DeliverWakeupAction)
@@ -181,9 +178,99 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.
     }
     DeliveryPlan {
         version: read_version(s),
-        action: .Advance(owner, change.clone(), next_queue, halts, cancels_q, now, updated_watches),
+        action: .Advance(owner, change.clone(), next_queue, halts, cancels_q, updated_watches),
         planned_wakeups,
     }
+}
+
+struct SyntheticDispatch {
+    new_turn: Option<viz.contract.Turn> = .None
+    evicted: Option<viz.contract.Operation> = .None
+    next_queue: Option<Vec<viz.contract.QueueItem>> = .None
+    next_queue_id: u64
+}
+
+/// Plans starting a turn or queueing a synthetic prompt (timer firing or reactive wakeup)
+/// on `target` when it is writable, unpaused, and unhalted.
+fn State.plan_synthetic_dispatch(
+    s: State,
+    target: viz.contract.Target,
+    prompt: str,
+    revision: viz.contract.Revision,
+    now: viz.contract.Timestamp,
+    fail_on_queue_full: bool = false,
+) -> SyntheticDispatch fails { NotFound } {
+    let writable = (try s.check_thread_writable(target)).is_ok()
+    if !writable || s.thread_paused(target) || s.thread_halted(target) {
+        return SyntheticDispatch { next_queue_id: s.next_queue }
+    }
+    let op = viz.contract.Operation {
+        session: viz.contract.SessionId { value: 0 },
+        sequence: revision.value,
+    }
+    if !s.has_active_or_pending_turn(target) && !s.has_waiting_queue(target) && !s.questions.has_pending(target) && s.pending_count() < viz.contract.LIVE_TURNS {
+        return SyntheticDispatch {
+            new_turn: .Some(viz.contract.Turn {
+                target,
+                id: op,
+                prompt: prompt.clone(),
+                revision,
+                accepted_at: now,
+            }),
+            evicted: oldest_evictable_turn(s),
+            next_queue_id: s.next_queue,
+        }
+    }
+    if s.snapshot.queue.len() >= viz.contract.MAX_QUEUE || s.next_queue == std.u64.MAX {
+        if fail_on_queue_full { fail NotFound {} }
+        return SyntheticDispatch { next_queue_id: s.next_queue }
+    }
+    let q = s.snapshot.queue.clone()
+    q.push(viz.contract.QueueItem {
+        id: viz.contract.QueueId { value: s.next_queue },
+        target,
+        operation: op,
+        prompt: prompt.clone(),
+        mode: .Queue,
+        state: .Waiting,
+        note: "",
+        accepted_at: now,
+    })
+    SyntheticDispatch {
+        next_queue: .Some(q),
+        next_queue_id: s.next_queue + 1,
+    }
+}
+
+priv fn State.commit_synthetic_dispatch(
+    mut s: State,
+    revision: viz.contract.Revision,
+    move new_turn: Option<viz.contract.Turn>,
+    evicted: Option<viz.contract.Operation>,
+    move next_queue: Option<Vec<viz.contract.QueueItem>>,
+    next_queue_id: u64,
+) -> (Option<viz.contract.Delta>, bool) {
+    s.next_queue = std.num.max(s.next_queue, next_queue_id)
+    let new_turn_delta: Option<viz.contract.Delta> = .None
+    if new_turn is .Some(turn) {
+        let work_cmd = viz.contract.Command {
+            id: turn.id,
+            machine: s.snapshot.machine,
+            target: turn.target,
+            intent: .Send { prompt: turn.prompt.clone() },
+        }
+        s.pending.insert(turn.id, work_cmd)
+        if evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
+        s.bump_entries(turn.target, 3)
+        s.snapshot.turns.push(turn.clone())
+        new_turn_delta = .Some(.TurnUpsert { revision, turn, evicted })
+    }
+    let queue_changed = false
+    if next_queue is .Some(q) {
+        s.snapshot.queue = q
+        queue_changed = true
+    }
+    (new_turn_delta, queue_changed)
 }
 
 priv fn format_wakeup_prompt(pw: PendingWakeup) -> str {
@@ -206,46 +293,7 @@ pub fn State.plan_deliver_wakeup(s: State, now: viz.contract.Timestamp) -> Deliv
     for item in pw.items { keys.push(item.key) }
     let prompt = format_wakeup_prompt(pw)
     let revision = s.snapshot.revision.next()
-    let writable = (try s.check_thread_writable(subscriber)).is_ok()
-    let paused = s.thread_paused(subscriber)
-    let halted = s.thread_halted(subscriber)
-    let new_turn: Option<viz.contract.Turn> = .None
-    let evicted: Option<viz.contract.Operation> = .None
-    let next_queue: Option<Vec<viz.contract.QueueItem>> = .None
-    let next_queue_id = s.next_queue
-    let clears_halted = false
-
-    if writable && !paused && !halted {
-        let op = viz.contract.Operation {
-            session: viz.contract.SessionId { value: 0 },
-            sequence: revision.value,
-        }
-        if !s.has_active_or_pending_turn(subscriber) && !s.has_waiting_queue(subscriber) && !s.questions.has_pending(subscriber) && s.pending_count() < viz.contract.LIVE_TURNS {
-            new_turn = .Some(viz.contract.Turn {
-                target: subscriber,
-                id: op,
-                prompt,
-                revision,
-                accepted_at: now,
-            })
-            evicted = oldest_evictable_turn(s)
-            clears_halted = s.thread_halted(subscriber)
-        } else if s.snapshot.queue.len() < viz.contract.MAX_QUEUE && s.next_queue < std.u64.MAX {
-            let q = s.snapshot.queue.clone()
-            q.push(viz.contract.QueueItem {
-                id: viz.contract.QueueId { value: s.next_queue },
-                target: subscriber,
-                operation: op,
-                prompt,
-                mode: .Queue,
-                state: .Waiting,
-                note: "",
-                accepted_at: now,
-            })
-            next_queue = .Some(q)
-            next_queue_id = s.next_queue + 1
-        }
-    }
+    let dispatch = s.plan_synthetic_dispatch(subscriber, prompt, revision, now, false)?
 
     DeliveryPlan {
         version: read_version(s),
@@ -253,11 +301,10 @@ pub fn State.plan_deliver_wakeup(s: State, now: viz.contract.Timestamp) -> Deliv
             subscriber,
             revision,
             keys,
-            new_turn,
-            evicted,
-            next_queue,
-            next_queue_id,
-            clears_halted,
+            new_turn: dispatch.new_turn,
+            evicted: dispatch.evicted,
+            next_queue: dispatch.next_queue,
+            next_queue_id: dispatch.next_queue_id,
         }),
     }
 }
@@ -265,7 +312,7 @@ pub fn State.plan_deliver_wakeup(s: State, now: viz.contract.Timestamp) -> Deliv
 // A stale delivery plan mutates nothing. Re-read the current state and plan again.
 pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
     if read_version(s) != plan.version { return false }
-    let DeliveryPlan { action, .. } = move plan
+    let DeliveryPlan { action, planned_wakeups, .. } = move plan
     match move action {
         .Attempt(id, _) => {
             let _ = s.attempted.insert(id)
@@ -275,11 +322,10 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             let _ = s.pending.remove(done.id)
             s.version += 1
         }
-        .Advance(owner, change, next_queue, halts, cancels_q, now, _) => {
+        .Advance(owner, change, next_queue, halts, cancels_q, updated_watches) => {
             let started = false
             let catalog_changed = false
-            let wakeup = terminal_wakeup_info(owner.target, change)
-            let terminal = wakeup.is_some()
+            let terminal = terminal_wakeup_info(owner.target, change).is_some()
             let rev = s.snapshot.revision.next()
             let turn_delta: Option<viz.contract.Delta> = .None
             for turn in mut s.snapshot.turns {
@@ -344,13 +390,11 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             if terminal {
                 if s.set_active_selection(owner.target, false) { catalog_changed = true }
                 let _ = s.pending.remove(owner.id)
-                if wakeup is .Some((trig, summary)) {
-                    let _ = s.subscriptions.record_child_event(s.snapshot.catalog, owner.target, rev, trig, summary, now)
-                    let next_w = s.subscriptions.watch_infos()
-                    if next_w != s.snapshot.watches {
-                        s.snapshot.watches = next_w
-                        watches_changed = true
-                    }
+                let _ = s.subscriptions.apply_planned(updated_watches, planned_wakeups.view_of())
+                let next_w = s.subscriptions.watch_infos()
+                if next_w != s.snapshot.watches {
+                    s.snapshot.watches = next_w
+                    watches_changed = true
                 }
             }
             let emitted_rev = false
@@ -406,14 +450,11 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.push_delta(.Queue { revision: s.snapshot.revision, queue: s.snapshot.queue.clone(), recovered: .None })
             s.version += 1
         }
-        .AskQuestion(q, next_id, _) => {
-            let q_target = q.target
-            let q_id = q.id
-            let q_at = q.created_at
+        .AskQuestion(q, next_id, updated_watches) => {
             s.questions.insert_planned(move q, next_id)
             s.snapshot.questions = s.questions.all_pending()
             s.snapshot.revision = s.snapshot.revision.next()
-            let _ = s.subscriptions.record_child_event(s.snapshot.catalog, q_target, s.snapshot.revision, .Question, "Thread ${q_target.thread.value} asked question #${q_id.value}", q_at)
+            let _ = s.subscriptions.apply_planned(updated_watches, planned_wakeups.view_of())
             let next_w = s.subscriptions.watch_infos()
             let watches_changed = next_w != s.snapshot.watches
             s.snapshot.watches = next_w
@@ -430,13 +471,6 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.push_delta(.Questions { revision: s.snapshot.revision, questions: s.snapshot.questions.clone() })
             s.version += 1
         }
-        .CancelThreadQuestions(target) => {
-            let _ = s.questions.cancel_thread(target)
-            s.snapshot.questions = s.questions.all_pending()
-            s.snapshot.revision = s.snapshot.revision.next()
-            s.push_delta(.Questions { revision: s.snapshot.revision, questions: s.snapshot.questions.clone() })
-            s.version += 1
-        }
         .CancelAllPendingQuestions => {
             let _ = s.questions.cancel_all_pending()
             s.snapshot.questions = s.questions.all_pending()
@@ -447,42 +481,14 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
         .FireTimer(act) => {
             s.snapshot.timers = act.next_timers
             s.snapshot.revision = act.revision
-            s.next_queue = std.num.max(s.next_queue, act.next_queue_id)
-            let catalog_changed = false
-            if act.clears_halted {
-                for conv in mut s.snapshot.catalog.threads {
-                    if conv.target == act.target {
-                        if conv.halted {
-                            conv.halted = false
-                            catalog_changed = true
-                        }
-                        break
-                    }
-                }
-            }
-            let new_turn_delta: Option<viz.contract.Delta> = .None
-            if act.new_turn is .Some(turn) {
-                let work_cmd = viz.contract.Command {
-                    id: turn.id,
-                    machine: s.snapshot.machine,
-                    target: turn.target,
-                    intent: .Send { prompt: turn.prompt.clone() },
-                }
-                s.pending.insert(turn.id, work_cmd)
-                if act.evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
-                s.bump_entries(turn.target, 3)
-                s.snapshot.turns.push(turn.clone())
-                new_turn_delta = .Some(.TurnUpsert { revision: act.revision, turn, evicted: act.evicted })
-            }
-            let queue_changed = false
-            if act.next_queue is .Some(q) {
-                s.snapshot.queue = q
-                queue_changed = true
-            }
+            let (new_turn_delta, queue_changed) = s.commit_synthetic_dispatch(
+                act.revision,
+                move act.new_turn,
+                act.evicted,
+                move act.next_queue,
+                act.next_queue_id,
+            )
             s.push_delta(.Timers { revision: act.revision, timers: s.snapshot.timers.clone() })
-            if catalog_changed {
-                s.push_delta(.Catalog { revision: act.revision, catalog: s.snapshot.catalog.clone() })
-            }
             if new_turn_delta is .Some(d) {
                 s.push_delta(move d)
             }
@@ -494,43 +500,14 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
         .DeliverWakeup(act) => {
             let _ = s.subscriptions.drain_wakeups_for(s.snapshot.catalog, act.subscriber)
             s.snapshot.revision = act.revision
-            s.next_queue = std.num.max(s.next_queue, act.next_queue_id)
-            let catalog_changed = false
-            if act.clears_halted {
-                for conv in mut s.snapshot.catalog.threads {
-                    if conv.target == act.subscriber {
-                        if conv.halted {
-                            conv.halted = false
-                            catalog_changed = true
-                        }
-                        break
-                    }
-                }
-            }
-            let new_turn_delta: Option<viz.contract.Delta> = .None
-            if act.new_turn is .Some(turn) {
-                let work_cmd = viz.contract.Command {
-                    id: turn.id,
-                    machine: s.snapshot.machine,
-                    target: turn.target,
-                    intent: .Send { prompt: turn.prompt.clone() },
-                }
-                s.pending.insert(turn.id, work_cmd)
-                if act.evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
-                s.bump_entries(turn.target, 3)
-                s.snapshot.turns.push(turn.clone())
-                new_turn_delta = .Some(.TurnUpsert { revision: act.revision, turn, evicted: act.evicted })
-            }
-            let queue_changed = false
-            if act.next_queue is .Some(q) {
-                s.snapshot.queue = q
-                queue_changed = true
-            }
+            let (new_turn_delta, queue_changed) = s.commit_synthetic_dispatch(
+                act.revision,
+                move act.new_turn,
+                act.evicted,
+                move act.next_queue,
+                act.next_queue_id,
+            )
             let emitted_rev = false
-            if catalog_changed {
-                s.push_delta(.Catalog { revision: act.revision, catalog: s.snapshot.catalog.clone() })
-                emitted_rev = true
-            }
             if new_turn_delta is .Some(d) {
                 s.push_delta(move d)
                 emitted_rev = true
@@ -546,12 +523,6 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
         }
     }
     true
-}
-
-// A send can be claimed only once. Its operation ID is also its generation.
-pub fn State.advance(mut s: State, owner: Finished, change: Progress) fails { NotFound } {
-    let plan = s.plan_advance(owner, change)?
-    let _ = s.commit_delivery(move plan)
 }
 
 pub fn State.next_work(s: State, target: viz.contract.Target) -> Option<viz.contract.Operation> {

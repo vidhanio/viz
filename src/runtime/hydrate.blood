@@ -671,32 +671,32 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         receipts.push(viz.server.StoredReceipt { id, command_hash, allocated, result })
     }
 
-    let state = viz.server.State.hydrate(
+    let state = viz.server.State.hydrate(viz.server.PersistedState {
         machine,
-        head.version,
-        viz.contract.Revision { value: head.revision },
-        move catalog,
-        head.next_project,
-        head.next_thread,
-        move turns,
-        move pending,
+        version: head.version,
+        revision: viz.contract.Revision { value: head.revision },
+        catalog: move catalog,
+        next_project: head.next_project,
+        next_thread: head.next_thread,
+        turns: move turns,
+        pending: move pending,
         attempted,
         receipts,
-        agents.clone(),
-        head.next_queue,
-        move queue,
-        move recovered,
+        agents: agents.clone(),
+        next_queue: head.next_queue,
+        queue: move queue,
+        recovered: move recovered,
         started_queue,
-        head.next_question,
-        move questions,
-        head.next_timer,
-        move timers,
-        head.next_watch,
+        next_question: head.next_question,
+        questions: move questions,
+        next_timer: head.next_timer,
+        timers: move timers,
+        next_watch: head.next_watch,
         watches,
         delivered_wakeups,
         pending_wakeups,
         entry_counts,
-        move usage_reports,
-    )
+        usage_reports: move usage_reports,
+    })
     Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state, timers: timer_book }
 }

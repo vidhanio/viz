@@ -1,5 +1,13 @@
 namespace viz.transport
 
+priv fn pack_body(msg: Message) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(MAGIC)
+    b.push_byte(VERSION.value.to_u8())
+    b.with_vec { mut v => bind.Pack.pack(msg, mut v.items) }
+    b
+}
+
 priv fn round_trip(msg: Message) needs { std.r#test.Asserts } fails { Error } {
     let frame = encode(msg)?
     assert(std.bytes.load_u32_be(frame.view_of(), 0).to_u64() == frame.len() - 4)

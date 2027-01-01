@@ -10,6 +10,25 @@ priv fn sample_blob(tag: str, filename: str, mime: str) -> viz.contract.BlobRef 
     }
 }
 
+priv fn b_attempt(mut s: State, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
+    let plan = s.plan_attempt(id)?
+    let .Some(cmd) = plan.command() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    cmd
+}
+
+priv fn b_advance(mut s: State, owner: Finished, change: Progress) fails { NotFound } {
+    let plan = s.plan_advance(owner, change)?
+    let _ = s.commit_delivery(move plan)
+}
+
+priv fn b_dispatch_queued(mut s: State, target: viz.contract.Target, id: viz.contract.QueueId, now: viz.contract.Timestamp) -> viz.contract.Turn fails { NotFound } {
+    let plan = s.plan_dispatch_queued(target, id, now)?
+    let .Some((_, turn)) = plan.dispatched_turn() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    turn
+}
+
 test "ordered attachments survive send, queue, promote, dispatch, takeback, and referenced_blobs" {
     let machine = viz.contract.Machine { value: 1 }
     let t = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
@@ -41,9 +60,9 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     assert(s.snapshot_view().turns.len() == 1)
     assert(s.snapshot_view().turns[0].attachments == slots1)
 
-    let claimed = s.attempt(op1)?
+    let claimed = b_attempt(mut s, op1)?
     assert(claimed.intent == .Send { prompt: "inspect", attachments: slots1.clone() })
-    s.advance(Finished { machine, target: t, id: op1 }, .Started)?
+    b_advance(mut s, Finished { machine, target: t, id: op1 }, .Started)?
 
     // 2. Queue two attached prompts while running.
     let slots2: Vec<viz.contract.AttachmentSlot> = [
@@ -92,9 +111,9 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     assert(s.snapshot_view().recovered[0].attachments == slots2)
 
     // 5. Complete active turn and dispatch promoted q2 -> new Turn and pending work preserve slots3!
-    s.advance(Finished { machine, target: t, id: op1 }, .Completed)?
+    b_advance(mut s, Finished { machine, target: t, id: op1 }, .Completed)?
     assert(s.next_queued_work(t) == .Some(q2_id))
-    let dispatched = s.dispatch_queued(t, q2_id, viz.contract.Timestamp { value: 7 })?
+    let dispatched = b_dispatch_queued(mut s, t, q2_id, viz.contract.Timestamp { value: 7 })?
     assert(dispatched.attachments == slots3)
     let work2 = s.work(dispatched.id)?
     assert(work2.intent == .Send { prompt: "second-q", attachments: slots3.clone() })
@@ -111,7 +130,7 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 7 },
         machine, target: t,
         intent: .Queue { prompt: "missing", attachments: slots1.clone() },
-    }, viz.contract.Timestamp { value: 8 }, true, .None, .Missing)
+    }, viz.contract.Timestamp { value: 8 }, DecideContext { blobs: .Missing })
     assert(missing_plan.reply().result == .Refused(.Invalid))
 
     let bad_slot = viz.contract.AttachmentSlot {

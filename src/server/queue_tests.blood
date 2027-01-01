@@ -39,13 +39,37 @@ priv fn q_setup(steering: bool) -> (State, viz.contract.Target) fails { NotFound
     (s, t)
 }
 
+priv fn q_attempt(mut s: State, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
+    let plan = s.plan_attempt(id)?
+    let .Some(cmd) = plan.command() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    cmd
+}
+
+priv fn q_advance(mut s: State, owner: Finished, change: Progress) fails { NotFound } {
+    let plan = s.plan_advance(owner, change)?
+    let _ = s.commit_delivery(move plan)
+}
+
+priv fn q_dispatch_queued(mut s: State, target: viz.contract.Target, id: viz.contract.QueueId, now: viz.contract.Timestamp) -> viz.contract.Turn fails { NotFound } {
+    let plan = s.plan_dispatch_queued(target, id, now)?
+    let .Some((_, turn)) = plan.dispatched_turn() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    turn
+}
+
+priv fn q_resolve_steering(mut s: State, target: viz.contract.Target, id: viz.contract.QueueId, outcome: SteeringOutcome, note: str = "") fails { NotFound } {
+    let plan = s.plan_resolve_steering(target, id, outcome, note)?
+    let _ = s.commit_delivery(move plan)
+}
+
 priv fn start_running_turn(mut s: State, t: viz.contract.Target, session: u64, seq: u64, prompt: str) -> Finished fails { NotFound } {
     let c = q_apply(mut s, session, seq, t, .Send { prompt: prompt.clone() }, seq)?
     assert(c.reply.result is .Accepted(_))
     let op = queue_op(session, seq)
-    let _ = s.attempt(op)?
+    let _ = q_attempt(mut s, op)?
     let owner = Finished { machine: Q_MACHINE, target: t, id: op }
-    s.advance(owner, .Started)?
+    q_advance(mut s, owner, .Started)?
     owner
 }
 
@@ -57,10 +81,10 @@ test "start-when-idle" {
     assert(s.snapshot_view().queue.is_empty())
 
     let op1 = queue_op(1, 2)
-    let _ = s.attempt(op1)?
+    let _ = q_attempt(mut s, op1)?
     let owner1 = Finished { machine: Q_MACHINE, target: t, id: op1 }
-    s.advance(owner1, .Started)?
-    s.advance(owner1, .Completed)?
+    q_advance(mut s, owner1, .Started)?
+    q_advance(mut s, owner1, .Completed)?
 
     // Queue on an idle thread with no earlier waiting work starts immediately.
     let queue_res = q_apply(mut s, 1, 3, t, .Queue { prompt: "second" }, 3)?
@@ -90,11 +114,11 @@ test "correct-now-follow-up-later" {
     assert(s.next_queued_work(t).is_none())
 
     // Confirm steering -> retires without replaying; complete turn -> docs dispatch next.
-    s.resolve_steering(t, steer_item.id, .Confirmed)?
-    s.advance(owner, .Completed)?
+    q_resolve_steering(mut s, t, steer_item.id, .Confirmed)?
+    q_advance(mut s, owner, .Completed)?
     assert(s.snapshot_view().queue.len() == 1)
     let .Some(next_id) = s.next_queued_work(t) else { assert(false); return }
-    let docs_turn = s.dispatch_queued(t, next_id, viz.contract.Timestamp { value: 5 })?
+    let docs_turn = q_dispatch_queued(mut s, t, next_id, viz.contract.Timestamp { value: 5 })?
     assert(docs_turn.prompt == "Write docs")
     assert(s.snapshot_view().queue.is_empty())
 
@@ -122,21 +146,21 @@ test "queue-separate-turns" {
     assert(snap.queue[0].id != snap.queue[1].id)
     assert(snap.queue[0].prompt == "repeat me" && snap.queue[1].prompt == "repeat me")
 
-    s.advance(owner, .Completed)?
+    q_advance(mut s, owner, .Completed)?
     let .Some(id1) = s.next_queued_work(t) else { assert(false); return }
     assert(id1 == snap.queue[0].id)
-    let turn1 = s.dispatch_queued(t, id1, viz.contract.Timestamp { value: 5 })?
+    let turn1 = q_dispatch_queued(mut s, t, id1, viz.contract.Timestamp { value: 5 })?
     assert(turn1.id == queue_op(1, 3))
-    let _ = s.attempt(turn1.id)?
+    let _ = q_attempt(mut s, turn1.id)?
     let o1 = Finished { machine: Q_MACHINE, target: t, id: turn1.id }
-    s.advance(o1, .Started)?
+    q_advance(mut s, o1, .Started)?
     // Second queued item still waits while turn1 runs.
     assert(s.next_queued_work(t).is_none())
-    s.advance(o1, .Completed)?
+    q_advance(mut s, o1, .Completed)?
 
     let .Some(id2) = s.next_queued_work(t) else { assert(false); return }
     assert(id2 == snap.queue[1].id)
-    let turn2 = s.dispatch_queued(t, id2, viz.contract.Timestamp { value: 6 })?
+    let turn2 = q_dispatch_queued(mut s, t, id2, viz.contract.Timestamp { value: 6 })?
     assert(turn2.id == queue_op(2, 1))
     assert(s.snapshot_view().queue.is_empty())
     assert(s.snapshot_view().turns.len() == 3)
@@ -148,8 +172,8 @@ test "finish-during-steering" {
     let o1 = start_running_turn(mut s1, t1, 1, 2, "work")?
     assert(q_apply(mut s1, 1, 3, t1, .Send { prompt: "correction" }, 3)?.reply.result is .Accepted(_))
     let .Some(st1) = s1.next_steering_work(t1) else { assert(false); return }
-    s1.resolve_steering(t1, st1.id, .Confirmed)?
-    s1.advance(o1, .Completed)?
+    q_resolve_steering(mut s1, t1, st1.id, .Confirmed)?
+    q_advance(mut s1, o1, .Completed)?
     assert(s1.snapshot_view().queue.is_empty())
     assert(s1.next_queued_work(t1).is_none())
 
@@ -159,8 +183,8 @@ test "finish-during-steering" {
     assert(q_apply(mut s2, 1, 3, t2, .Queue { prompt: "docs" }, 3)?.reply.result is .Accepted(_))
     assert(q_apply(mut s2, 1, 4, t2, .Send { prompt: "urgent fix" }, 4)?.reply.result is .Accepted(_))
     let .Some(st2) = s2.next_steering_work(t2) else { assert(false); return }
-    s2.resolve_steering(t2, st2.id, .Missed)?
-    s2.advance(o2, .Completed)?
+    q_resolve_steering(mut s2, t2, st2.id, .Missed)?
+    q_advance(mut s2, o2, .Completed)?
     assert(s2.snapshot_view().queue.len() == 2)
     assert(s2.snapshot_view().queue[0].prompt == "urgent fix")
     assert(s2.snapshot_view().queue[1].prompt == "docs")
@@ -171,7 +195,7 @@ test "finish-during-steering" {
     let (s3, t3) = q_setup(true)?
     let o3 = start_running_turn(mut s3, t3, 1, 2, "work")?
     assert(q_apply(mut s3, 1, 3, t3, .Send { prompt: "ambiguous" }, 3)?.reply.result is .Accepted(_))
-    s3.advance(o3, .Completed)?
+    q_advance(mut s3, o3, .Completed)?
     assert(s3.snapshot_view().queue.len() == 1)
     assert(s3.snapshot_view().queue[0].state == .Uncertain)
     assert(s3.next_queued_work(t3).is_none())
@@ -215,7 +239,7 @@ test "edit-waiting-prompts" {
     assert(s.snapshot_view().recovered[2].id == q3 && s.snapshot_view().recovered[2].prompt == "third")
 
     // Confirm steering -> qs retires into started_queue -> taking back qs still identifies already started.
-    s.resolve_steering(t, qs, .Confirmed)?
+    q_resolve_steering(mut s, t, qs, .Confirmed)?
     let refused_after = q_apply(mut s, 1, 10, t, .TakeBack(.Some(qs)), 10)?
     assert(refused_after.reply.result == .Refused(.NotRunning))
 }
@@ -306,7 +330,7 @@ test "race-takeback-and-promotion" {
 test "stop-during-a-stream" {
     let (s, t) = q_setup(false)?
     let owner = start_running_turn(mut s, t, 1, 2, "streaming")?
-    s.advance(owner, .Chunk("partial "))?
+    q_advance(mut s, owner, .Chunk("partial "))?
     assert(q_apply(mut s, 1, 3, t, .Queue { prompt: "unsent-1" }, 3)?.reply.result is .Accepted(_))
     assert(q_apply(mut s, 1, 4, t, .Queue { prompt: "unsent-2" }, 4)?.reply.result is .Accepted(_))
 
@@ -320,30 +344,24 @@ test "stop-during-a-stream" {
     assert(s.snapshot_view().queue[1].state == .Halted)
 
     // Race: late output and completion arrive on the stopping turn -> MUST NOT restart dispatch!
-    s.advance(owner, .Chunk("late"))?
-    s.advance(owner, .Completed)?
+    q_advance(mut s, owner, .Chunk("late"))?
+    q_advance(mut s, owner, .Completed)?
     assert(s.next_queued_work(t).is_none())
     assert(s.snapshot_view().queue[0].state == .Halted && s.snapshot_view().queue[1].state == .Halted)
 
     // Simulate restart via State.hydrate -> unsent prompts survive and recover in exact order.
     let snap = s.snapshot()
-    let restarted = State.hydrate(
-        Q_MACHINE,
-        s.version(),
-        snap.revision,
-        snap.catalog,
-        2,
-        1,
-        snap.turns,
-        [],
-        [],
-        [],
-        snap.agents,
-        s.next_queue_id(),
-        snap.queue,
-        snap.recovered,
-        [],
-    )
+    let restarted = State.hydrate(PersistedState {
+        machine: Q_MACHINE,
+        version: s.version(),
+        revision: snap.revision,
+        catalog: snap.catalog,
+        turns: snap.turns,
+        agents: snap.agents,
+        next_queue: s.next_queue_id(),
+        queue: snap.queue,
+        recovered: snap.recovered,
+    })
     assert(restarted.next_queued_work(t).is_none())
     assert(restarted.snapshot_view().catalog.threads[0].halted)
     let rec = q_apply(mut restarted, 2, 1, t, .TakeBack(.None), 10)?
@@ -402,10 +420,10 @@ test "stop-a-tree" {
 
     // Complete/cancel all tree turns -> automatic dispatch stays halted across the tree,
     // while sibling dispatches normally on completion!
-    s.advance(p_owner, .Cancelled)?
-    s.advance(c_owner, .Cancelled)?
-    s.advance(g_owner, .Completed)?
-    s.advance(sib_owner, .Completed)?
+    q_advance(mut s, p_owner, .Cancelled)?
+    q_advance(mut s, c_owner, .Cancelled)?
+    q_advance(mut s, g_owner, .Completed)?
+    q_advance(mut s, sib_owner, .Completed)?
     assert(s.next_queued_work(parent).is_none())
     assert(s.next_queued_work(child).is_none())
     assert(s.next_queued_work(grand).is_none())
@@ -596,8 +614,8 @@ impl verify.Sut<RaceRefState, RaceAct> for QueueRaceSut {
         let t = queue_target(1)
         let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 1), machine: Q_MACHINE, target: t, intent: .StartThread("Main", .None) }, viz.contract.Timestamp { value: 1 }))
         let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 2), machine: Q_MACHINE, target: t, intent: .Send { prompt: "run" } }, viz.contract.Timestamp { value: 2 }))
-        let _ = try s.attempt(queue_op(1, 2))
-        let _ = try s.advance(Finished { machine: Q_MACHINE, target: t, id: queue_op(1, 2) }, .Started)
+        let _ = try q_attempt(mut s, queue_op(1, 2))
+        let _ = try q_advance(mut s, Finished { machine: Q_MACHINE, target: t, id: queue_op(1, 2) }, .Started)
         let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 3), machine: Q_MACHINE, target: t, intent: .Queue { prompt: "item-1" } }, viz.contract.Timestamp { value: 3 }))
         let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 4), machine: Q_MACHINE, target: t, intent: .Queue { prompt: "item-2" } }, viz.contract.Timestamp { value: 4 }))
         sut.q1 = s.snapshot_view().queue[0].id
@@ -728,7 +746,7 @@ test "P0-2: Progress.Started on Stopping turn keeps Stopping with active selecti
     let send_res = q_apply(mut s, 1, 2, t, .Send { prompt: "early-stop" }, 2)?
     assert(send_res.reply.result is .Accepted(_))
     let op = queue_op(1, 2)
-    let _ = s.attempt(op)?
+    let _ = q_attempt(mut s, op)?
     let owner = Finished { machine: Q_MACHINE, target: t, id: op }
 
     let stop_res = q_apply(mut s, 1, 3, t, .Stop(.Some(op)), 3)?

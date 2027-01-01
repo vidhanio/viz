@@ -51,33 +51,41 @@ priv fn sub_state_apply(mut st: State, m: viz.contract.Machine, seq: u64, target
     })
 }
 
+priv fn sub_attempt(mut s: State, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
+    let plan = s.plan_attempt(id)?
+    let .Some(cmd) = plan.command() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    cmd
+}
+
+priv fn sub_advance(mut s: State, owner: Finished, change: Progress) fails { NotFound } {
+    let plan = s.plan_advance(owner, change)?
+    let _ = s.commit_delivery(move plan)
+}
+
 priv fn sub_restart_state(s: State) -> State {
     let snap = s.snapshot()
-    State.hydrate(
-        snap.machine,
-        s.version(),
-        snap.revision,
-        snap.catalog,
-        s.next_project,
-        s.next_thread,
-        snap.turns,
-        [],
-        [],
-        [],
-        snap.agents,
-        s.next_queue,
-        snap.queue,
-        snap.recovered,
-        [],
-        s.questions.next_id(),
-        snap.questions,
-        s.next_timer,
-        snap.timers,
-        s.subscriptions.next_watch_id_value(),
-        snap.watches,
-        s.subscriptions.delivered_keys(),
-        s.subscriptions.pending_items(),
-    )
+    State.hydrate(PersistedState {
+        machine: snap.machine,
+        version: s.version(),
+        revision: snap.revision,
+        catalog: snap.catalog,
+        next_project: s.next_project,
+        next_thread: s.next_thread,
+        turns: snap.turns,
+        agents: snap.agents,
+        next_queue: s.next_queue,
+        queue: snap.queue,
+        recovered: snap.recovered,
+        next_question: s.questions.next_id(),
+        questions: snap.questions,
+        next_timer: s.next_timer,
+        timers: snap.timers,
+        next_watch: s.subscriptions.next_watch_id_value(),
+        watches: snap.watches,
+        delivered_wakeups: s.subscriptions.delivered_keys(),
+        pending_wakeups: s.subscriptions.pending_items(),
+    })
 }
 
 test "keep-project-identities" {
@@ -215,8 +223,8 @@ test "wake-the-right-parent" {
     assert(!restarted.enqueue_wakeup(catalog, dm_key, .None, "Please verify metrics", sub_ts(136)))
     assert(restarted.drain_wakeups(catalog).is_empty())
 
-    // Failed, Cancelled, and Interrupted child transitions also wake only the responsible parent.
-    assert(restarted.record_child_event(catalog, child_a1, sub_rev(21), .Failed, "Build failed", sub_ts(140)) == 1)
+    // Question, Cancelled, and Interrupted child transitions also wake only the responsible parent.
+    assert(restarted.record_child_event(catalog, child_a1, sub_rev(21), .Question, "Needs approval", sub_ts(140)) == 1)
     assert(restarted.record_child_event(catalog, child_a2, sub_rev(22), .Cancelled, "Stopped", sub_ts(141)) == 1)
     assert(restarted.record_child_event(catalog, child_a1, sub_rev(23), .Interrupted, "Disconnected", sub_ts(142)) == 1)
     assert(restarted.drain_wakeups_for(catalog, parent_b).is_none())
@@ -252,10 +260,10 @@ test "stay-paused-across-restart" {
     // Child completes while bot is paused -> no wakeup queued for paused bot.
     assert(sub_state_apply(mut restarted, m, 8, child, .Send { prompt: "check" }).reply.result is .Accepted(_))
     let op = viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 8 }
-    let _ = restarted.attempt(op)?
+    let _ = sub_attempt(mut restarted, op)?
     let owner = Finished { machine: m, target: child, id: op }
-    restarted.advance(owner, .Started)?
-    restarted.advance(owner, .Completed)?
+    sub_advance(mut restarted, owner, .Started)?
+    sub_advance(mut restarted, owner, .Completed)?
     assert(!restarted.has_pending_wakeups())
 
     // Resume bot: previously suppressed events do not leak, while future relay wakes normally.
@@ -274,10 +282,10 @@ test "wipe-bot-context" {
     // Complete 1 turn (3 entries), then wipe -> wipe_gen == 1, context_since == 4.
     assert(sub_state_apply(mut s, m, 2, bot, .Send { prompt: "alpha migration notes" }).reply.result is .Accepted(_))
     let op = viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 2 }
-    let _ = s.attempt(op)?
+    let _ = sub_attempt(mut s, op)?
     let owner = Finished { machine: m, target: bot, id: op }
-    s.advance(owner, .Started)?
-    s.advance(owner, .Completed)?
+    sub_advance(mut s, owner, .Started)?
+    sub_advance(mut s, owner, .Completed)?
 
     assert(sub_state_apply(mut s, m, 3, bot, .Wipe).reply.result is .Accepted(_))
     let c1 = s.snapshot_view().catalog.threads[0].clone()
@@ -656,7 +664,7 @@ impl verify.Sut<SubRefState, SubModelAct> for SubSut {
                 else if already { sut.last = .DedupIgnored }
             }
             .TimerP1 => {
-                let k_t = WakeupKey { subscriber: SUB_M_P1, source: SUB_M_P1, revision: sub_rev(2), trigger: .Timer }
+                let k_t = WakeupKey { subscriber: SUB_M_P1, source: SUB_M_P0, revision: sub_rev(2), trigger: .DirectMessage }
                 let paused_now = sub_sut_p1_paused(sut)
                 let already = !paused_now && sub_delivery_state(sut.book, k_t) != .Idle
                 let _ = sut.book.enqueue_wakeup(sut.catalog, k_t, .None, "tick", sub_ts(30))
@@ -710,7 +718,7 @@ impl verify.Sut<SubRefState, SubModelAct> for SubSut {
         }
         let k_c0 = WakeupKey { subscriber: SUB_M_P0, source: SUB_M_C0, revision: sub_rev(1), trigger: .Completed }
         let k_c1 = WakeupKey { subscriber: SUB_M_P1, source: SUB_M_C1, revision: sub_rev(1), trigger: .Completed }
-        let k_tm = WakeupKey { subscriber: SUB_M_P1, source: SUB_M_P1, revision: sub_rev(2), trigger: .Timer }
+        let k_tm = WakeupKey { subscriber: SUB_M_P1, source: SUB_M_P0, revision: sub_rev(2), trigger: .DirectMessage }
 
         SubRefState {
             p1_paused,
@@ -806,10 +814,10 @@ test "P1-9: watch and relay guards enforce writability, forbid self-watch, scope
     // Observe t_a via a completed turn; watch remains active waiting for t_b.
     assert(sub_state_apply(mut s, m, 14, t_a, .Send { prompt: "work" }).reply.result is .Accepted(_))
     let op_a = viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 14 }
-    let _ = s.attempt(op_a)?
+    let _ = sub_attempt(mut s, op_a)?
     let owner_a = Finished { machine: m, target: t_a, id: op_a }
-    s.advance(owner_a, .Started)?
-    s.advance(owner_a, .Completed)?
+    sub_advance(mut s, owner_a, .Started)?
+    sub_advance(mut s, owner_a, .Completed)?
     assert(s.snapshot_view().watches[0].active)
     assert(s.snapshot_view().watches[0].observed == [t_a])
 

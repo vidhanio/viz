@@ -12,10 +12,6 @@ pub fn timer_scope_all() -> viz.contract.TimerScope {
     .All
 }
 
-pub fn timer_scope_project(id: u64) -> viz.contract.TimerScope {
-    .Project(viz.contract.Project { value: id })
-}
-
 pub fn timer_scope_thread(target: viz.contract.Target) -> viz.contract.TimerScope {
     .Thread(target)
 }

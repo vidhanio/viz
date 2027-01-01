@@ -76,7 +76,7 @@ CREATE TABLE queue (
     sequence TEXT NOT NULL,
     prompt TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('steer','queue')),
-    state TEXT NOT NULL CHECK (state IN ('waiting','steering','confirmed','missed','uncertain','halted')),
+    state TEXT NOT NULL CHECK (state IN ('waiting','steering','confirmed','uncertain','halted')),
     note TEXT NOT NULL,
     accepted_at INTEGER NOT NULL,
     position INTEGER NOT NULL,
@@ -178,7 +178,7 @@ CREATE TABLE pending_wakeups (
     source_project INTEGER NOT NULL,
     source_thread INTEGER NOT NULL,
     revision INTEGER NOT NULL,
-    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('completed','failed','cancelled','interrupted','question','direct-message','timer','connector')),
+    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('completed','cancelled','interrupted','question','direct-message')),
     watch_id INTEGER,
     summary TEXT NOT NULL,
     created_at INTEGER NOT NULL,
@@ -282,7 +282,6 @@ fn delivery_state_from_str(text: str) -> viz.contract.DeliveryState fails { sql.
         "waiting" => .Waiting
         "steering" => .Steering
         "confirmed" => .Confirmed
-        "missed" => .Missed
         "uncertain" => .Uncertain
         "halted" => .Halted
         _ => fail .Decode
@@ -319,13 +318,10 @@ fn watch_mode_from_str(text: str) -> viz.contract.WatchMode fails { sql.Error } 
 fn wakeup_trigger_from_str(text: str) -> viz.contract.WakeupTrigger fails { sql.Error } {
     match text {
         "completed" => .Completed
-        "failed" => .Failed
         "cancelled" => .Cancelled
         "interrupted" => .Interrupted
         "question" => .Question
         "direct-message" => .DirectMessage
-        "timer" => .Timer
-        "connector" => .Connector
         _ => fail .Decode
     }
 }

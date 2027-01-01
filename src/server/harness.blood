@@ -29,19 +29,6 @@ priv fn upsert_harness(mut agents: viz.contract.AgentCatalog, spec: viz.contract
     true
 }
 
-/// Apply an asynchronous harness discovery probe fenced by `ProbeGen`.
-/// Late probes with a strictly lower generation than the current record are
-/// ignored and return `false`. Equal or newer generations update the catalog,
-/// advance `revision` and `version`, and return `true`.
-pub fn State.apply_discovery(mut s: State, spec: viz.contract.HarnessSpec) -> bool {
-    if !upsert_harness(mut s.snapshot.agents, spec) { return false }
-    s.snapshot.revision = s.snapshot.revision.next()
-    s.version += 1
-    s.push_delta(.Agents(s.snapshot.agents.clone()))
-    s.push_delta(.Revision(s.snapshot.revision))
-    true
-}
-
 /// Update ephemeral runtime discovery metadata (such as negotiated ACP version)
 /// fenced by `ProbeGen` without advancing the durable receipt `version` or
 /// transcript `revision`.

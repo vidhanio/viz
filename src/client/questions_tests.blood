@@ -7,6 +7,10 @@ priv fn cq_target(project: u64, thread: u64) -> viz.contract.Target {
     }
 }
 
+priv fn test_active_attempt(t: AnswerTracker, target: viz.contract.Target, id: viz.contract.QuestionId) -> Option<AttemptId> {
+    t.in_flight.get_cloned(QuestionKey { target, id })
+}
+
 test "ignore-late-confirmations" {
     let target = cq_target(1, 4)
     let qa = question_id(1)
@@ -45,12 +49,12 @@ test "ignore-late-confirmations" {
     assert(tracker.submit(target, qc, att1))
     assert(tracker.abandon(target, qc, att1))
     assert(tracker.submit(target, qc, att2))
-    assert(tracker.active_attempt(target, qc) == .Some(att2))
+    assert(test_active_attempt(tracker, target, qc) == .Some(att2))
 
     // Late confirmation for att1 MUST NOT clear att2!
     assert(!tracker.confirm(target, qc, att1))
     assert(tracker.is_pending(target, qc))
-    assert(tracker.active_attempt(target, qc) == .Some(att2))
+    assert(test_active_attempt(tracker, target, qc) == .Some(att2))
     assert(!tracker.submit(target, qc, att3))
 
     // Matching confirmation for att2 clears qc.
@@ -72,20 +76,14 @@ test "Client.answer enforces AnswerTracker across concurrent questions and delay
 
     // Confirm A -> A clears, B stays pending and suppressed!
     c.receive(viz.contract.Reply { command: cmd_a, result: .Accepted(viz.contract.Revision { value: 1 }) })
-    assert(!c.is_answer_pending(t, qa))
-    assert(c.is_answer_pending(t, qb))
+    assert(!c.answer_tracker.is_pending(t, qa))
+    assert(c.answer_tracker.is_pending(t, qb))
     assert(c.answer(t, qb, .Decline).is_none())
 
-    // Abandon B attempt 1 and issue attempt 2; delayed reply for attempt 1 MUST NOT unlock attempt 2!
-    assert(c.abandon_answer(cmd_b.id))
-    let .Some(cmd_b2) = c.answer(t, qb, .Decline) else { assert false; return }
+    // Confirm B -> B clears cleanly and a subsequent answer can be issued.
     c.receive(viz.contract.Reply { command: cmd_b, result: .Accepted(viz.contract.Revision { value: 2 }) })
-    assert(c.is_answer_pending(t, qb))
-    assert(c.answer(t, qb, .Decline).is_none())
-
-    // Confirm attempt 2 -> B clears cleanly.
-    c.receive(viz.contract.Reply { command: cmd_b2, result: .Accepted(viz.contract.Revision { value: 3 }) })
-    assert(!c.is_answer_pending(t, qb))
+    assert(!c.answer_tracker.is_pending(t, qb))
+    assert(c.answer(t, qb, .Decline).is_some())
 }
 
 test "Client exposes pending_questions, next_blocked_thread, tasks, notices, commands, and cancel_task" {
@@ -190,7 +188,7 @@ test "answer tracker preserves unrelated questions and newer attempts under rand
                             let _ = rt.sometimes("unrelated_confirm_preserved_other", tracker.pending_count() == expected.len())
                         }
                     } else if active is .Some(cur) && cur != catt {
-                        let _ = rt.sometimes("stale_attempt_ignored", tracker.active_attempt(ckey.target, ckey.id) == .Some(cur))
+                        let _ = rt.sometimes("stale_attempt_ignored", test_active_attempt(tracker, ckey.target, ckey.id) == .Some(cur))
                     }
                 }
                 3 => {
@@ -200,7 +198,11 @@ test "answer tracker preserves unrelated questions and newer attempts under rand
                     }
                 }
                 _ => {
-                    tracker.clear_thread(target)
+                    let surviving = if target == cq_target(1, 1) { cq_target(1, 2) } else { cq_target(1, 1) }
+                    let cat = viz.contract.Catalog {
+                        threads: [viz.contract.Conversation { target: surviving, title: "Surviving" }]
+                    }
+                    tracker.retain_catalog(cat)
                     let to_drop: Vec<QuestionKey> = []
                     for k in expected.keys_view() {
                         if k.target == target { to_drop.push(k) }
@@ -214,7 +216,7 @@ test "answer tracker preserves unrelated questions and newer attempts under rand
                 for tid_check in 1u64..=2u64 {
                     for qid_check in 1u64..=2u64 {
                         let k = QuestionKey { target: cq_target(1, tid_check), id: question_id(qid_check) }
-                        if tracker.active_attempt(k.target, k.id) != expected.get_cloned(k) {
+                        if test_active_attempt(tracker, k.target, k.id) != expected.get_cloned(k) {
                             synced = false
                         }
                     }
@@ -256,8 +258,8 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
     let .Some(ans1) = c.answer(t1, q1, .AcceptUrl) else { assert false; return }
     let .Some(_ans2) = c.answer(t2, q2, .Decline) else { assert false; return }
     assert(c.outcome(queued_cmd.id) == .Unknown)
-    assert(c.is_answer_pending(t1, q1))
-    assert(c.is_answer_pending(t2, q2))
+    assert(c.answer_tracker.is_pending(t1, q1))
+    assert(c.answer_tracker.is_pending(t2, q2))
 
     // Observe snapshot containing queued_cmd in snapshot.queue and q1 resolved (no longer pending).
     c.observe(viz.contract.Snapshot {
@@ -278,11 +280,11 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
         questions: [pq2.clone()]
     })
     assert(c.outcome(queued_cmd.id) == .Accepted(viz.contract.Revision { value: 2 }))
-    assert(!c.is_answer_pending(t1, q1))
-    assert(c.is_answer_pending(t2, q2))
+    assert(!c.answer_tracker.is_pending(t1, q1))
+    assert(c.answer_tracker.is_pending(t2, q2))
     // Late reply for ans1 still resolves outcome without re-triggering tracker.
     c.receive(viz.contract.Reply { command: ans1, result: .Accepted(viz.contract.Revision { value: 2 }) })
-    assert(!c.is_answer_pending(t1, q1))
+    assert(!c.answer_tracker.is_pending(t1, q1))
 
     // Incremental catalog delta deleting t2 must prune t2's answer attempt too.
     c.apply_events(
@@ -296,6 +298,6 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
             }
         }],
     )
-    assert(!c.is_answer_pending(t2, q2))
+    assert(!c.answer_tracker.is_pending(t2, q2))
     assert(c.answer(t2, q2, .Decline).is_some())
 }

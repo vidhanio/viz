@@ -152,16 +152,22 @@ priv fn Run.apply(mut r: Run, t: Trace, step: Step) fails { Divergence, NotFound
         .Attempt(slot) => {
             expect("lab.pending", true, r.pending.contains(slot))?
             let cmd = r.commands.get(slot)?
-            expect("viz.server.attempt", true, r.state.attempt(cmd.id)? == cmd)?
+            let plan = r.state.plan_attempt(cmd.id)?
+            let .Some(claimed) = plan.command() else { fail NotFound {} }
+            let _ = r.state.commit_delivery(move plan)
+            expect("viz.server.attempt", true, claimed == cmd)?
             r.attempts.push(slot)
         }
         .Finish(slot, machine, thread) => {
             expect("lab.attempts", true, r.attempts.contains(slot))?
             let cmd = r.commands.get(slot)?
             let before = r.state.pending_count()
-            r.state.finish(viz.server.Finished {
+            let done = viz.server.Finished {
                 machine: viz.contract.Machine { value: machine }, target: thread_target(t, thread), id: cmd.id,
-            })
+            }
+            if (try r.state.plan_finish(done)) is .Ok(plan) {
+                let _ = r.state.commit_delivery(move plan)
+            }
             if r.state.pending_count() < before {
                 for i in 0..r.pending.len() {
                     if r.pending[i] == slot {

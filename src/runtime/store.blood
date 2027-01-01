@@ -502,7 +502,7 @@ priv fn persist_delivery_plan(
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         let changed = match action {
             .Attempt(_, _) | .Finish(_) => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
-            .Advance(_, _, _, _, _, _, _) | .ResolveSteering(_, _, _, _) | .WithdrawQuestion(_, _) | .CancelThreadQuestions(_) | .CancelAllPendingQuestions => {
+            .Advance(_, _, _, _, _, _) | .ResolveSteering(_, _, _, _) | .WithdrawQuestion(_, _) | .CancelAllPendingQuestions => {
                 tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND version=$version AND instance=$token")?
             }
             .DispatchQueued(_, _, turn, _, _) => {
@@ -537,7 +537,7 @@ priv fn persist_delivery_plan(
                 let n = tx.exec(sql"UPDATE turns SET pending=0 WHERE session=$session AND sequence=$sequence")?
                 if n != 1 { fail .Decode }
             }
-            .Advance(owner, change, next_queue, halts_target, cancels_q, _, updated_watches) => {
+            .Advance(owner, change, next_queue, halts_target, cancels_q, updated_watches) => {
                 let session = "${owner.id.session.value}"
                 let sequence = "${owner.id.sequence}"
                 let updated = match change {
@@ -591,11 +591,6 @@ priv fn persist_delivery_plan(
                 let tid = target.thread.value
                 let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE id=$id AND project_id=$pid AND thread_id=$tid AND status='pending'")?
             }
-            .CancelThreadQuestions(target) => {
-                let pid = target.project.value
-                let tid = target.thread.value
-                let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE project_id=$pid AND thread_id=$tid AND status='pending'")?
-            }
             .CancelAllPendingQuestions => {
                 let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending'")?
             }
@@ -618,9 +613,6 @@ priv fn persist_delivery_plan(
                         if n != 1 { fail .Decode }
                     }
                 }
-                if act.clears_halted {
-                    apply_halted_changes(mut tx, [(act.target, false)])?
-                }
                 if act.new_turn is .Some(turn) {
                     insert_turn_row(mut tx, turn)?
                     index_new_turn(mut tx, turn)?
@@ -631,9 +623,6 @@ priv fn persist_delivery_plan(
             }
             .DeliverWakeup(act) => {
                 mark_wakeups_delivered_tx(mut tx, act.keys.view_of())?
-                if act.clears_halted {
-                    apply_halted_changes(mut tx, [(act.subscriber, false)])?
-                }
                 if act.new_turn is .Some(turn) {
                     insert_turn_row(mut tx, turn)?
                     index_new_turn(mut tx, turn)?
@@ -665,7 +654,7 @@ priv fn prepare(
     blobs_ok: bool = true,
 ) -> Proposal fails { viz.transport.Error } {
     let blob_check: viz.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
-    let plan = s.state.decide(cmd, now, directory_ok, repeating_next_due, blob_check)
+    let plan = s.state.decide(cmd, now, viz.server.DecideContext { directory_ok, repeating_next_due, blobs: blob_check })
     if plan.reply_view().result == .Refused(.Capacity) { fail .Limit }
     Proposal { plan, now, directory_ok, repeating_next_due, blobs_ok }
 }

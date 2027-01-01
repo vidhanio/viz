@@ -35,8 +35,8 @@ test "client issues timer commands and projects snapshot and incremental timer u
         timers: [entry1.clone(), entry2.clone()],
     })
     assert(c.timers(.All).len() == 2)
-    assert(c.timers(timer_scope_project(1)).len() == 1)
-    assert(c.timers(timer_scope_project(2)).len() == 1)
+    assert(c.timers(.Project(viz.contract.Project { value: 1 })).len() == 1)
+    assert(c.timers(.Project(viz.contract.Project { value: 2 })).len() == 1)
     assert(c.timers(timer_scope_thread(t1)) == [entry1])
     assert(c.timers(timer_scope_thread(t2)) == [entry2.clone()])
 

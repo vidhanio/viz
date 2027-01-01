@@ -28,6 +28,18 @@ priv fn perm_kind(title: str) -> viz.contract.QuestionKind {
     }
 }
 
+priv fn q_ask(mut s: State, target: viz.contract.Target, kind: viz.contract.QuestionKind, now: viz.contract.Timestamp) -> viz.contract.QuestionId fails { NotFound } {
+    let plan = s.plan_ask_question(target, kind, now)?
+    let .Some(q) = plan.asked_question() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    q.id
+}
+
+priv fn q_withdraw(mut s: State, target: viz.contract.Target, id: viz.contract.QuestionId) -> bool {
+    let .Ok(plan) = try s.plan_withdraw_question(target, id) else { return false }
+    s.commit_delivery(move plan)
+}
+
 test "defer-a-question" {
     let t1 = q_target(1, 1)
     let t2 = q_target(1, 2)
@@ -56,17 +68,13 @@ test "defer-a-question" {
     assert(book.next_blocked_thread(.Some(t2)) == .Some(t3))
     assert(book.next_blocked_thread(.Some(t3)) == .Some(t2))
 
-    // Ordinary text can never grant permission, and leaves all deferred questions pending.
-    assert((try reject_plain_text_approval()) == .Err(.PlainTextCannotApprove))
-    assert(book.pending_for(t2).len() == 2)
-
     // Waiting scripts receive runnable CLI answer commands for every question kind.
     let .Some(perm_rec) = book.get_cloned(q_perm) else { assert false; return }
     let .Some(form_rec) = book.get_cloned(q_form) else { assert false; return }
     let .Some(url_rec) = book.get_cloned(q_url) else { assert false; return }
-    assert(format_answer_command(perm_rec) == "viz answer 2 1 --choose <allow-once|allow-always> | --decline")
-    assert(format_answer_command(form_rec) == "viz answer 2 2 --field <key=value>... | --decline")
-    assert(format_answer_command(url_rec) == "viz answer 3 3 --accept | --decline")
+    assert(viz.contract.format_answer_command(perm_rec) == "viz answer 2 1 --choose <allow-once|allow-always> | --decline")
+    assert(viz.contract.format_answer_command(form_rec) == "viz answer 2 2 --field <key=value>... | --decline")
+    assert(viz.contract.format_answer_command(url_rec) == "viz answer 3 3 --accept | --decline")
 
     // Invalid permission choices and mismatched answer kinds are refused cleanly.
     assert((try book.answer(q_op(1, 1), t2, q_perm, .AllowOption("bogus"))) == .Err(.InvalidChoice))
@@ -77,16 +85,16 @@ test "defer-a-question" {
 
     // Return to deferred questions and answer or decline them.
     let d1 = book.answer(q_op(1, 10), t2, q_perm, .AllowOption("allow-once"))?
-    assert(d1 == .Accepted { id: q_perm, target: t2, status: .Answered, value: .AllowOption("allow-once") })
+    assert(d1 == .Answered)
     assert(book.pending_for(t2).len() == 1)
 
     let d2 = book.answer(q_op(1, 11), t2, q_form, .FormSubmit([("env", "staging"), ("tag", "v1")]))?
-    assert(d2 == .Accepted { id: q_form, target: t2, status: .Answered, value: .FormSubmit([("env", "staging"), ("tag", "v1")]) })
+    assert(d2 == .Answered)
     assert(!book.has_pending(t2))
     assert(book.next_blocked_thread(.Some(t1)) == .Some(t3))
 
     let d3 = book.answer(q_op(1, 12), t3, q_url, .Decline)?
-    assert(d3 == .Accepted { id: q_url, target: t3, status: .Declined, value: .Decline })
+    assert(d3 == .Declined)
     assert(book.next_blocked_thread().is_none())
 
     // Withdraw and cancel_thread clear only pending questions and never touch resolved ones.
@@ -102,28 +110,38 @@ test "defer-a-question" {
 }
 
 test "race-two-answers" {
+    let machine = viz.contract.Machine { value: 1 }
     let target = q_target(1, 7)
-    let book = QuestionBook.new()
-    let qid = book.ask(target, perm_kind("Write file"), q_ts(100))
+    let s = State.new(machine, "/work")
+    let create = viz.contract.Command { id: q_op(9, 1), machine, target, intent: .StartThread("Seven", .None) }
+    assert(s.commit(s.decide(create, q_ts(1))).is_some())
+    let qid = q_ask(mut s, target, perm_kind("Write file"), q_ts(100))?
 
     let op_client_a = q_op(1, 1)
     let op_client_b = q_op(2, 1)
 
     // Client A wins the race; client B's concurrent distinct operation is rejected.
-    let win = book.answer(op_client_a, target, qid, .AllowOption("allow-once"))?
-    assert(win == .Accepted { id: qid, target, status: .Answered, value: .AllowOption("allow-once") })
-    assert((try book.answer(op_client_b, target, qid, .Decline)) == .Err(.AlreadyResolved))
+    let cmd_a = viz.contract.Command { id: op_client_a, machine, target, intent: .Answer(qid, .AllowOption("allow-once")) }
+    let cmd_b = viz.contract.Command { id: op_client_b, machine, target, intent: .Answer(qid, .Decline) }
+    let .Some(win) = s.commit(s.decide(cmd_a, q_ts(101))) else { assert false; return }
+    assert(win.reply.result is .Accepted(_))
+    let .Some(lose) = s.commit(s.decide(cmd_b, q_ts(102))) else { assert false; return }
+    assert(lose.reply.result == .Refused(.NotRunning))
 
     // Lost reply + retry: client A retries with the exact same operation and gets identical cached acceptance.
-    let retry = book.answer(op_client_a, target, qid, .AllowOption("allow-once"))?
-    assert(retry == win)
+    let retry_plan = s.decide(cmd_a, q_ts(103))
+    assert(!retry_plan.records())
+    assert(retry_plan.reply() == win.reply)
 
     // Reusing client A's operation ID with a different answer, question, or target fails OperationConflict.
-    assert((try book.answer(op_client_a, target, qid, .Decline)) == .Err(.OperationConflict))
-    assert((try book.answer(op_client_a, target, viz.contract.QuestionId { value: 99 }, .AllowOption("allow-once"))) == .Err(.OperationConflict))
-    assert((try book.answer(op_client_a, q_target(1, 8), qid, .AllowOption("allow-once"))) == .Err(.OperationConflict))
+    let diff_val = viz.contract.Command { id: op_client_a, machine, target, intent: .Answer(qid, .Decline) }
+    let diff_qid = viz.contract.Command { id: op_client_a, machine, target, intent: .Answer(viz.contract.QuestionId { value: 99 }, .AllowOption("allow-once")) }
+    let diff_tgt = viz.contract.Command { id: op_client_a, machine, target: q_target(1, 8), intent: .Answer(qid, .AllowOption("allow-once")) }
+    assert(s.decide(diff_val, q_ts(104)).reply().result == .Refused(.OperationConflict))
+    assert(s.decide(diff_qid, q_ts(105)).reply().result == .Refused(.OperationConflict))
+    assert(s.decide(diff_tgt, q_ts(106)).reply().result == .Refused(.OperationConflict))
 
-    let .Some(final_q) = book.get_cloned(qid) else { assert false; return }
+    let .Some(final_q) = s.question_by_id(qid) else { assert false; return }
     assert(final_q.status == .Answered)
     assert(final_q.answer == .Some(.AllowOption("allow-once")))
     assert(final_q.answered_by == .Some(op_client_a))
@@ -141,7 +159,7 @@ test "State integrates QuestionBook, prevents plain-text approval, and tracks ta
     assert(s.commit(s.decide(c2, q_ts(2))).is_some())
 
     // Ask a question on t2 and verify snapshot projection + next_blocked_thread.
-    let qid = s.ask_question(t2, perm_kind("Run tests"), q_ts(3))?
+    let qid = q_ask(mut s, t2, perm_kind("Run tests"), q_ts(3))?
     assert(s.snapshot_view().questions.len() == 1)
     assert(s.next_blocked_thread() == .Some(t2))
 
@@ -242,9 +260,16 @@ priv enum QObserved {
 }
 
 @derive(Copy, Eq, Hash)
+priv enum QStoredOutcome {
+    Accepted(viz.contract.QuestionStatus)
+    AlreadyResolved
+    InvalidChoice
+}
+
+@derive(Copy, Eq, Hash)
 priv struct QReceiptRef {
     priv choice: ModelChoice
-    priv status: viz.contract.QuestionStatus
+    priv outcome: QStoredOutcome
 }
 
 @derive(Copy, Eq, Hash)
@@ -264,6 +289,14 @@ priv fn q_slot_get(s: QRefState, slot: u8) -> Option<QReceiptRef> {
 
 priv fn q_slot_set(mut s: QRefState, slot: u8, r: QReceiptRef) {
     if slot == 0 { s.r0 = .Some(r) } else { s.r1 = .Some(r) }
+}
+
+priv fn q_stored_to_observed(o: QStoredOutcome) -> QObserved {
+    match o {
+        .Accepted(st) => .Accepted(st)
+        .AlreadyResolved => .AlreadyResolved
+        .InvalidChoice => .InvalidChoice
+    }
 }
 
 priv fn choice_to_value(c: ModelChoice) -> viz.contract.AnswerValue {
@@ -290,7 +323,7 @@ priv fn q_ref_step(s: QRefState, a: QModelAct) -> QRefState {
         .Answer(slot, choice) => {
             if q_slot_get(s, slot) is .Some(prev) {
                 if prev.choice == choice {
-                    next.last = .Some(.Accepted(prev.status))
+                    next.last = .Some(q_stored_to_observed(prev.outcome))
                     next.last_replayed = true
                 } else {
                     next.last = .Some(.OperationConflict)
@@ -298,10 +331,12 @@ priv fn q_ref_step(s: QRefState, a: QModelAct) -> QRefState {
                 return next
             }
             if s.status != .Pending {
+                q_slot_set(mut next, slot, QReceiptRef { choice, outcome: .AlreadyResolved })
                 next.last = .Some(.AlreadyResolved)
                 return next
             }
             if choice == .Bad {
+                q_slot_set(mut next, slot, QReceiptRef { choice, outcome: .InvalidChoice })
                 next.last = .Some(.InvalidChoice)
                 return next
             }
@@ -309,7 +344,7 @@ priv fn q_ref_step(s: QRefState, a: QModelAct) -> QRefState {
             next.status = st
             next.winner = .Some(choice)
             next.accepted_count += 1
-            q_slot_set(mut next, slot, QReceiptRef { choice, status: st })
+            q_slot_set(mut next, slot, QReceiptRef { choice, outcome: .Accepted(st) })
             next.last = .Some(.Accepted(st))
         }
     }
@@ -363,14 +398,16 @@ impl verify.Model<QRefState, QModelAct> for QuestionModel {
         if resolved != (s.accepted_count == 1) || resolved != s.winner.is_some() {
             broken.push(verify.FailureId.invariant("question", .Custom("status-winner-mismatch")))
         }
-        if s.r0.is_some() && s.r1.is_some() {
+        let r0_acc = s.r0 is .Some(QReceiptRef { outcome: .Accepted(_), .. })
+        let r1_acc = s.r1 is .Some(QReceiptRef { outcome: .Accepted(_), .. })
+        if r0_acc && r1_acc {
             broken.push(verify.FailureId.invariant("question", .Custom("two-winning-ops")))
         }
     }
 }
 
 priv struct QuestionSut {
-    priv book: QuestionBook
+    priv state: State
     priv qid: viz.contract.QuestionId
     priv winner: Option<ModelChoice> = .None
     priv accepted_count: u8 = 0
@@ -381,16 +418,32 @@ priv struct QuestionSut {
     priv broken_double_answer: bool = false
 }
 
+priv fn q_sut_fresh_state() -> (State, viz.contract.QuestionId) {
+    let s = State.new(MODEL_MACHINE, "/work")
+    let create = viz.contract.Command {
+        id: q_op(99, 1)
+        machine: MODEL_MACHINE
+        target: MODEL_Q_TARGET
+        intent: .StartThread("One", .None)
+    }
+    let _ = s.commit(s.decide(create, q_ts(1)))
+    let qid = match try q_ask(mut s, MODEL_Q_TARGET, perm_kind("Run tool"), q_ts(2)) {
+        .Ok(id) => id
+        .Err(_) => viz.contract.QuestionId { value: 1 }
+    }
+    (s, qid)
+}
+
 priv fn QuestionSut.new(broken_double_answer: bool = false) -> QuestionSut {
-    let book = QuestionBook.new()
-    let qid = book.ask(MODEL_Q_TARGET, perm_kind("Run tool"), q_ts(1))
-    QuestionSut { book, qid, broken_double_answer }
+    let (state, qid) = q_sut_fresh_state()
+    QuestionSut { state, qid, broken_double_answer }
 }
 
 impl verify.Sut<QRefState, QModelAct> for QuestionSut {
     fn reset(mut sut: Self) {
-        sut.book = QuestionBook.new()
-        sut.qid = sut.book.ask(MODEL_Q_TARGET, perm_kind("Run tool"), q_ts(1))
+        let (state, qid) = q_sut_fresh_state()
+        sut.state = state
+        sut.qid = qid
         sut.winner = .None
         sut.accepted_count = 0
         sut.r0 = .None
@@ -403,43 +456,71 @@ impl verify.Sut<QRefState, QModelAct> for QuestionSut {
         sut.last_replayed = false
         match a {
             .Withdraw => {
-                let did = sut.book.withdraw(MODEL_Q_TARGET, sut.qid)
+                let did = q_withdraw(mut sut.state, MODEL_Q_TARGET, sut.qid)
                 sut.last = .Some(.Withdrawn(did))
             }
             .Answer(slot, choice) => {
                 let op = q_op(slot.to_u64() + 1, 1)
-                let had_receipt = if slot == 0 { sut.r0.is_some() } else { sut.r1.is_some() }
+                let prev_receipt = if slot == 0 { sut.r0 } else { sut.r1 }
                 // Mutant: broken lock lets a second distinct client overwrite an already-answered question.
-                if sut.broken_double_answer && !had_receipt && sut.accepted_count == 1 && choice != .Bad {
-                    for q in mut sut.book.questions {
+                if sut.broken_double_answer && prev_receipt.is_none() && sut.accepted_count == 1 && choice != .Bad {
+                    for q in mut sut.state.questions.questions {
                         if q.id == sut.qid {
                             q.status = .Pending
                         }
                     }
                 }
-                match try sut.book.answer(op, MODEL_Q_TARGET, sut.qid, choice_to_value(choice)) {
-                    .Ok(.Accepted { status, .. }) => {
-                        sut.last = .Some(.Accepted(status))
-                        if had_receipt {
+                let cmd = viz.contract.Command {
+                    id: op
+                    machine: MODEL_MACHINE
+                    target: MODEL_Q_TARGET
+                    intent: .Answer(sut.qid, choice_to_value(choice))
+                }
+                let plan = sut.state.decide(cmd, q_ts(10))
+                let recorded = plan.records()
+                let .Some(done) = sut.state.commit(move plan) else { fail verify.Refused {} }
+                match done.reply.result {
+                    .Accepted(_) => {
+                        let st: viz.contract.QuestionStatus = if choice == .Decline { .Declined } else { .Answered }
+                        sut.last = .Some(.Accepted(st))
+                        if !recorded {
                             sut.last_replayed = true
                         } else {
                             sut.accepted_count += 1
                             sut.winner = .Some(choice)
-                            let rec = QReceiptRef { choice, status }
+                            let rec = QReceiptRef { choice, outcome: .Accepted(st) }
                             if slot == 0 { sut.r0 = .Some(rec) } else { sut.r1 = .Some(rec) }
                         }
                     }
-                    .Err(.AlreadyResolved) => { sut.last = .Some(.AlreadyResolved) }
-                    .Err(.InvalidChoice) => { sut.last = .Some(.InvalidChoice) }
-                    .Err(.OperationConflict) => { sut.last = .Some(.OperationConflict) }
-                    .Err(_) => { fail verify.Refused {} }
+                    .Refused(.NotRunning) => {
+                        sut.last = .Some(.AlreadyResolved)
+                        if !recorded {
+                            sut.last_replayed = true
+                        } else {
+                            let rec = QReceiptRef { choice, outcome: .AlreadyResolved }
+                            if slot == 0 { sut.r0 = .Some(rec) } else { sut.r1 = .Some(rec) }
+                        }
+                    }
+                    .Refused(.Invalid) => {
+                        sut.last = .Some(.InvalidChoice)
+                        if !recorded {
+                            sut.last_replayed = true
+                        } else {
+                            let rec = QReceiptRef { choice, outcome: .InvalidChoice }
+                            if slot == 0 { sut.r0 = .Some(rec) } else { sut.r1 = .Some(rec) }
+                        }
+                    }
+                    .Refused(.OperationConflict) => {
+                        sut.last = .Some(.OperationConflict)
+                    }
+                    .Refused(_) => { fail verify.Refused {} }
                 }
             }
         }
     }
 
     fn observe(sut: Self) -> QRefState {
-        let .Some(q) = sut.book.get_cloned(sut.qid) else {
+        let .Some(q) = sut.state.question_by_id(sut.qid) else {
             return QRefState {}
         }
         QRefState {

@@ -14,7 +14,7 @@ priv fn t_apply(
         target,
         intent,
     }
-    let plan = s.decide(cmd, viz.contract.Timestamp { value: now }, true, repeating_next_due)
+    let plan = s.decide(cmd, viz.contract.Timestamp { value: now }, DecideContext { repeating_next_due })
     let .Some(done) = s.commit(move plan) else { fail NotFound {} }
     done
 }
@@ -165,7 +165,6 @@ test "plan_fire_timer skips delivery on halted thread without clearing halted or
     let .FireTimer(eff) = plan.action_view() else { assert false; return }
     assert(eff.new_turn.is_none())
     assert(eff.next_queue.is_none())
-    assert(!eff.clears_halted)
     assert(s.commit_delivery(move plan))
     assert(s.snapshot_view().timers.is_empty())
     assert(s.snapshot_view().turns.len() == turns_before)
