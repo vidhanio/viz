@@ -294,26 +294,6 @@ pub fn Client.attach(mut c: Client, machine: viz.core.Machine, instance: viz.cor
     true
 }
 
-pub fn session(id: u64) -> viz.core.SessionId {
-    viz.core.SessionId { value: id }
-}
-
-pub fn machine(id: u64) -> viz.core.Machine {
-    viz.core.Machine { value: id }
-}
-
-pub fn for_machine(session: viz.core.SessionId, id: u64) -> Client {
-    Client.new(session, viz.core.Machine { value: id })
-}
-
-pub fn local(session: viz.core.SessionId) -> Client {
-    Client.new(session, viz.core.Machine { value: 1 })
-}
-
-pub fn thread(number: u64) -> viz.core.Target {
-    viz.core.Target { project: .None, thread: viz.core.Thread { value: number } }
-}
-
 pub fn Client.stop(mut c: Client, target: viz.core.Target) -> viz.core.Command fails { NotFound } {
     for turn in c.view.turns {
         if turn.target == target && turn.status == .Running {

@@ -4,7 +4,7 @@ test "client issues timer commands and projects snapshot and incremental timer u
     let m = viz.core.Machine { value: 1 }
     let t1 = destination(.Some(1), 1)
     let t2 = destination(.Some(2), 5)
-    let c = Client.new(session(1), m)
+    let c = Client.new(viz.core.SessionId { value: 1 }, m)
 
     let add_cmd = c.add_timer_once(t1, viz.core.Timestamp { value: 500 }, "Remind me")
     assert(add_cmd.intent == .AddTimerOnce { due_at: viz.core.Timestamp { value: 500 }, prompt: "Remind me" })

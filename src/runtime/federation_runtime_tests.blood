@@ -263,7 +263,7 @@ IdentitiesOnly = "yes"
     assert(parsed[0].ssh.remote_bin == "/usr/local/bin/viz")
     assert(parsed[0].ssh.destination() == "deploy@gpu-01.prod.internal")
     assert(parsed[0].ssh.port == .Some(viz.runtime.wire.SshPort { value: 2200u16 }))
-    let gpu_cmd = parsed[0].ssh_command()?
+    let gpu_cmd = viz.runtime.wire.build_ssh_command(parsed[0].ssh)?
     assert(gpu_cmd.program == "ssh" && gpu_cmd.args.contains("--") && gpu_cmd.args.contains("deploy@gpu-01.prod.internal"))
 
     assert(parsed[1].id == viz.core.Machine { value: 3u64 } && parsed[1].name == "arm_node")

@@ -63,8 +63,8 @@ test "ignore-late-confirmations" {
 }
 
 test "Client.answer enforces AnswerTracker across concurrent questions and delayed replies" {
-    let c = local(session(1))
-    let t = thread(4)
+    let c = Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
+    let t = viz.core.Target { project: .None, thread: viz.core.Thread { value: 4 } }
     let qa = viz.core.QuestionId { value: 1 }
     let qb = viz.core.QuestionId { value: 2 }
 
@@ -87,10 +87,10 @@ test "Client.answer enforces AnswerTracker across concurrent questions and delay
 }
 
 test "Client exposes pending_questions, next_blocked_thread, tasks, notices, commands, and cancel_task" {
-    let c = local(session(2))
-    let t1 = thread(1)
-    let t2 = thread(2)
-    let t3 = thread(3)
+    let c = Client.new(viz.core.SessionId { value: 2 }, viz.core.Machine { value: 1 })
+    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+    let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+    let t3 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 3 } }
     let q1 = viz.core.PendingQuestion {
         id: viz.core.QuestionId { value: 1 }, target: t2,
         kind: .Permission { title: "Run?", options: [viz.core.PermissionChoice { id: "yes", label: "Allow" }] },
@@ -231,11 +231,11 @@ test "answer tracker preserves unrelated questions and newer attempts under rand
 
 test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempts on observe and update" {
     let machine = viz.core.Machine { value: 1 }
-    let t1 = thread(1)
-    let t2 = thread(2)
+    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+    let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
     let q1 = viz.core.QuestionId { value: 1 }
     let q2 = viz.core.QuestionId { value: 2 }
-    let c = local(session(5))
+    let c = Client.new(viz.core.SessionId { value: 5 }, viz.core.Machine { value: 1 })
 
     let initial_cat = viz.core.Catalog {
         projects: [viz.core.Workspace { id: viz.core.Project { value: 1 }, name: "local", cwd: "/work" }]

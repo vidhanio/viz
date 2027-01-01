@@ -204,7 +204,7 @@ test "Phase 2i: viz server stdio proxy over PeerLink against live daemon" {
             errdefer proc_abort_server(move server)
 
             // Spawn `viz server stdio` against the live running daemon (proves zero StoreLock collision).
-            let client = viz.core.client.local(viz.core.client.session(701u64))
+            let client = viz.core.client.Client.new(viz.core.SessionId { value: 701u64 }, viz.core.Machine { value: 1u64 })
             let link = viz.runtime.wire.PeerLink.open_command(proc_stdio_cmd(cfg))?
             defer viz.runtime.wire.PeerLink.close(move link, mut client)
 
@@ -219,7 +219,7 @@ test "Phase 2i: viz server stdio proxy over PeerLink against live daemon" {
             // 3. Submit: create projectless Thread 1 and send a prompt.
             let create_cmd = client.start(viz.core.client.destination(.None, 0u64), "Stdio Thread")
             link.perform(mut client, create_cmd)?
-            let t1 = viz.core.client.thread(1u64)
+            let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1u64 } }
             assert(client.allocated(create_cmd.id) == .Some(t1))
 
             let prompt_text = "hello over stdio proxy"
@@ -268,13 +268,13 @@ priv fn hstd_run_federation_scenario(
     let m1 = viz.core.Machine { value: 1u64 }
     let m2 = viz.core.Machine { value: 2u64 }
     let p1 = viz.core.client.destination(.None, 0u64)
-    let t1 = viz.core.client.thread(1u64)
+    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1u64 } }
     let k1 = viz.core.client.RemoteKey.new(m1, t1)
     let k2 = viz.core.client.RemoteKey.new(m2, t1)
 
     let fed = viz.core.client.FederatedClient.new()
-    assert(fed.register_machine(m1, viz.core.client.MachineName.parse("local-box")?, true, viz.core.client.session(801u64)))
-    assert(fed.register_machine(m2, viz.core.client.MachineName.parse("remote-box")?, false, viz.core.client.session(802u64)))
+    assert(fed.register_machine(m1, viz.core.client.MachineName.parse("local-box")?, true, viz.core.SessionId { value: 801u64 }))
+    assert(fed.register_machine(m2, viz.core.client.MachineName.parse("remote-box")?, false, viz.core.SessionId { value: 802u64 }))
 
     let link1 = viz.runtime.wire.Stream.connect(cfg1.sock)?
     defer viz.runtime.wire.Stream.close(move link1)

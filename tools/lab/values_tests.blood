@@ -77,8 +77,8 @@ test "retry-after-lost-reply with only client and server values" {
 }
 
 test "stop names the observed generation and a retired stream cannot add output" {
-    let a = viz.core.client.local(viz.core.SessionId { value: 9 })
-    let target = viz.core.client.thread(1)
+    let a = viz.core.client.Client.new(viz.core.SessionId { value: 9 }, viz.core.Machine { value: 1 })
+    let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
     let machine = a.snapshot().machine
     let s = viz.core.server.State.new(machine)
     let create = s.decide(a.create(viz.core.Target.all()), viz.core.Timestamp { value: 1 })
@@ -177,9 +177,9 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
     assert(!sync_client_via_deltas(s, mut sub))
 
     // 2. Durable catalog, threads, bots, select, pause/resume/wipe.
-    let t1 = viz.core.client.thread(1)
-    let t2 = viz.core.client.thread(2)
-    let bot = viz.core.client.thread(3)
+    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+    let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+    let bot = viz.core.Target { project: .None, thread: viz.core.Thread { value: 3 } }
     assert(apply_and_verify_delta(mut s, mut sub, actor.start(viz.core.Target.all(), "Root"), 1)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.start(viz.core.Target.all(), "Child", .Some(t1.thread)), 2)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.create_bot(viz.core.client.destination(.None, 0), "Helper", "/work", "Stay concise"), 3)? is .Accepted(_))
@@ -321,7 +321,7 @@ test "Wave 2B-2: delta ring overflow falls back to snapshot and resumes delta st
     let machine = viz.core.Machine { value: 1 }
     let s = viz.core.server.State.new(machine, "/work")
     let sub = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, machine)
-    let t1 = viz.core.client.thread(1)
+    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
     let start_cmd = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
         machine,

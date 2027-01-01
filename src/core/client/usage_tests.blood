@@ -44,7 +44,7 @@ test "client usage_view and tree_usage aggregate subtrees, separate currencies, 
         ]
     }
 
-    let c = local(session(1))
+    let c = Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
     c.observe(viz.core.Snapshot { machine, revision: viz.core.Revision { value: 1 }, catalog, usage })
 
     // Subtree scoped to root.
@@ -91,7 +91,7 @@ test "P1-7: client usage summary saturates u64 token totals without overflow" {
             viz.core.ThreadUsageView { target: t2, revision: viz.core.Revision { value: 2 }, input_tokens: 100, output_tokens: 50 }
         ]
     }
-    let c = local(session(1))
+    let c = Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
     c.observe(viz.core.Snapshot { machine, revision: viz.core.Revision { value: 2 }, catalog, usage })
     let summary = c.usage_view()
     assert(summary.input_tokens == std.u64.MAX)

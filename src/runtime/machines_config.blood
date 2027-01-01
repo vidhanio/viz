@@ -62,16 +62,6 @@ pub struct RemoteMachineConfig {
     pub ssh: viz.runtime.wire.SshTarget
 }
 
-/// Builds the injection-safe `ssh` command for this remote machine configuration.
-pub fn RemoteMachineConfig.ssh_command(c: RemoteMachineConfig) -> std.sys.Command fails { viz.runtime.wire.SshError } {
-    viz.runtime.wire.build_ssh_command(c.ssh)?
-}
-
-/// Returns the display destination (`host` or `user@host`) for this remote machine.
-pub fn RemoteMachineConfig.host_display(c: RemoteMachineConfig) -> str {
-    c.ssh.destination()
-}
-
 priv fn mc_is_ascii_alnum(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }

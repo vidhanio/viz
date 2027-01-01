@@ -461,7 +461,7 @@ host = "primary.example.com"
     assert s_custom.machine == viz.core.Machine { value: 2u64 }
     assert s_custom.machines.len() == 1
     assert s_custom.machines[0].id == viz.core.Machine { value: 1u64 }
-    assert s_custom.machines[0].host_display() == "primary.example.com"
+    assert s_custom.machines[0].ssh.destination() == "primary.example.com"
 
     // Invalid machine_id values (0, negative, string) rejected cleanly.
     assert (try parse_settings_toml("machine_id = 0\nharness = \"/bin/agent\"\n")) is .Err(.InvalidField { section: "root", field: "machine_id", .. })
@@ -523,6 +523,6 @@ user = "ops"
         assert loaded_remotes.len() == 1
         assert loaded_remotes[0].name == "remote"
         assert loaded_remotes[0].id == viz.core.Machine { value: 4u64 }
-        assert loaded_remotes[0].host_display() == "ops@remote.test"
+        assert loaded_remotes[0].ssh.destination() == "ops@remote.test"
     }
 }

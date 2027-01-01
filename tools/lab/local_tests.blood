@@ -540,7 +540,7 @@ test "a full pending queue stays readable and retries still resolve" {
             defer detach(move a, mut alice)
             a.link.submit(create)?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
-            for i in 0..viz.runtime.wire.MAX_TURNS {
+            for i in 0..viz.core.LIVE_TURNS {
                 let t_i = if i == 0 { target } else {
                     let next_t = local_target(i + 1)
                     a.link.submit(alice.create(viz.core.Target.all()))?
@@ -550,7 +550,7 @@ test "a full pending queue stays readable and retries still resolve" {
                 a.link.submit(alice.send(t_i, "message $i"))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
             }
-            let extra_t = local_target(viz.runtime.wire.MAX_TURNS + 1)
+            let extra_t = local_target(viz.core.LIVE_TURNS + 1)
             a.link.submit(alice.create(viz.core.Target.all()))?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
             let overflow = alice.send(extra_t, "one too many")
@@ -579,7 +579,7 @@ test "a full pending queue stays readable and retries still resolve" {
             assert(fresh.outcome(create.id) == .Accepted(viz.core.Revision { value: 1 }))
             b.link.subscribe()?
             assert(pump(mut server, mut b, mut fresh)? == .Snapshot)
-            assert(fresh.snapshot().turns.len() == viz.runtime.wire.MAX_TURNS)
+            assert(fresh.snapshot().turns.len() == viz.core.LIVE_TURNS)
             assert(fresh.snapshot() == server.snapshot())
         }
     }
@@ -598,8 +598,8 @@ test "find-an-old-turn beyond live projection during a stream over Unix and SQLi
         provide { sql.sqlite.Open(path, .{}) } {
             let server = viz.runtime.Runtime.open(lock, socket, machine)?
             defer viz.runtime.Runtime.close(move server)?
-            let t = viz.core.client.thread(1)
-            let a = viz.core.client.local(viz.core.SessionId { value: 5 })
+            let t = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+            let a = viz.core.client.Client.new(viz.core.SessionId { value: 5 }, viz.core.Machine { value: 1 })
             let peer = connect(mut server, socket, mut a)?
             defer detach(move peer, mut a)
             peer.link.submit(a.create(viz.core.Target.all()))?
@@ -653,8 +653,8 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
         let path = dir.join("db")?
         let socket = dir.join("socket")?
         let machine = viz.core.Machine { value: 1 }
-        let alice = viz.core.client.local(viz.core.SessionId { value: 2 })
-        let bob = viz.core.client.local(viz.core.SessionId { value: 3 })
+        let alice = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, viz.core.Machine { value: 1 })
+        let bob = viz.core.client.Client.new(viz.core.SessionId { value: 3 }, viz.core.Machine { value: 1 })
         let target = viz.core.client.destination(.Some(1), 2)
         let scope = viz.core.client.destination(.Some(1), 0)
         let search = viz.core.client.search(viz.core.client.destination(.None, 0), "match")?

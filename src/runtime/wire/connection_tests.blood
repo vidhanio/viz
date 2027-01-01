@@ -1,7 +1,7 @@
 namespace viz.runtime.wire
 
 test "ProtocolState tracks last_batch_full across split >64-delta same-revision batches" {
-    let client = viz.core.client.for_machine(viz.core.client.session(1u64), 1u64)
+    let client = viz.core.client.Client.new(viz.core.SessionId { value: 1u64 }, viz.core.Machine { value: 1u64 })
     let proto = ProtocolState.hello()
     let machine = viz.core.Machine { value: 1u64 }
     let store_id = viz.core.StoreId { value: 42u64 }
@@ -59,7 +59,7 @@ test "ProtocolState tracks last_batch_full across split >64-delta same-revision 
 }
 
 test "ProtocolState.expect_ready refuses unready and in-flight requests" {
-    let client = viz.core.client.for_machine(viz.core.client.session(1u64), 1u64)
+    let client = viz.core.client.Client.new(viz.core.SessionId { value: 1u64 }, viz.core.Machine { value: 1u64 })
     let proto = ProtocolState.hello()
     assert((try proto.expect_ready()) == .Err(.OutOfOrder))
 
@@ -73,7 +73,7 @@ test "ProtocolState.expect_ready refuses unready and in-flight requests" {
 }
 
 test "ProtocolState correlates Submit replies strictly by operation id and command hash" {
-    let client = viz.core.client.for_machine(viz.core.client.session(1u64), 1u64)
+    let client = viz.core.client.Client.new(viz.core.SessionId { value: 1u64 }, viz.core.Machine { value: 1u64 })
     let proto = ProtocolState.hello()
     let machine = viz.core.Machine { value: 1u64 }
     let store_id = viz.core.StoreId { value: 7u64 }

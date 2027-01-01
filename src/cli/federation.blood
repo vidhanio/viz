@@ -214,7 +214,7 @@ priv fn fed_probe_one(
         .Err(.Incompatible) => return .Incompatible("protocol version incompatible")
         .Err(err) => return .Partitioned(std.text.show(err))
     }
-    let tmp = viz.core.client.for_machine(viz.core.client.session(sess_id), target.id)
+    let tmp = viz.core.client.Client.new(viz.core.SessionId { value: sess_id }, viz.core.Machine { value: target.id })
     let tag: ProbeResultTag = {
         defer viz.runtime.wire.PeerLink.close(move link, mut tmp)
 
@@ -305,8 +305,8 @@ priv fn fed_probe_peers(
 
     for idx in 0u64..targets.len {
         let target = targets[idx]
-        let m = viz.core.client.machine(target.id)
-        let sess = viz.core.client.session(base_seed ^ (idx + 1u64))
+        let m = viz.core.Machine { value: target.id }
+        let sess = viz.core.SessionId { value: base_seed ^ (idx + 1u64) }
         let is_local = target.endpoint is .Local { .. }
         if !fed.register_machine(m, target.name, is_local, sess) { continue }
 
@@ -409,7 +409,7 @@ priv fn write_machines_output(
 
 priv fn fed_peer_project_name(fed: viz.core.client.FederatedClient, machine_id: u64, project_id: Option<u64>) -> str {
     let .Some(pid) = project_id else { return "-" }
-    let .Some(snap) = fed.peer_snapshot(viz.core.client.machine(machine_id)) else { return "$pid" }
+    let .Some(snap) = fed.peer_snapshot(viz.core.Machine { value: machine_id }) else { return "$pid" }
     for p in snap.catalog.projects {
         if p.id.value == pid { return p.name.clone() }
     }
@@ -731,7 +731,7 @@ fn run_on_machine(
     }
     for remote in remotes {
         if std.text.ascii_lower_str(remote.name) == lower_target {
-            let ssh_cmd = match (try remote.ssh_command()) {
+            let ssh_cmd = match (try viz.runtime.wire.build_ssh_command(remote.ssh)) {
                 .Ok(c) => c
                 .Err(_) => {
                     std.sys.Stdio.eprintln("invalid SSH configuration for machine '${remote.name}'")
@@ -778,7 +778,7 @@ fn run_federated_command(
             std.sys.Stdio.eprintln("invalid machine name '${remote.name}'")
             return 2
         }
-        let ssh_cmd = match (try remote.ssh_command()) {
+        let ssh_cmd = match (try viz.runtime.wire.build_ssh_command(remote.ssh)) {
             .Ok(c) => c
             .Err(_) => {
                 std.sys.Stdio.eprintln("invalid SSH configuration for machine '${remote.name}'")
@@ -788,7 +788,7 @@ fn run_federated_command(
         targets.push(MachineTarget {
             id: remote.id.value,
             name: r_name,
-            endpoint: .Remote { host: remote.host_display(), ssh_cmd },
+            endpoint: .Remote { host: remote.ssh.destination(), ssh_cmd },
         })
     }
     run_federated(command, targets, json)?

@@ -359,7 +359,7 @@ pub enum MachineEndpoint {
     Remote { host: str, ssh_cmd: std.sys.Command }
 }
 
-/// Configured local or remote machine target passed from `app/` to `run_federated`.
+/// Configured local or remote machine target passed to `run_federated`.
 pub struct MachineTarget {
     pub id: u64
     pub name: viz.core.client.MachineName

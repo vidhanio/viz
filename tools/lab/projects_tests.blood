@@ -10,8 +10,8 @@ priv fn apply_command(mut s: viz.core.server.State, mut b: viz.core.client.Clien
 }
 
 test "move-a-project" {
-    let a = viz.core.client.local(viz.core.SessionId { value: 1 })
-    let b = viz.core.client.local(viz.core.SessionId { value: 2 })
+    let a = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
+    let b = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, viz.core.Machine { value: 1 })
     let s = viz.core.server.State.new(a.snapshot().machine)
     b.observe(s.snapshot())
     let p = viz.core.client.destination(.Some(1), 0)
@@ -30,11 +30,11 @@ test "move-a-project" {
 }
 
 test "restore-a-conversation" {
-    let a = viz.core.client.local(viz.core.SessionId { value: 1 })
-    let b = viz.core.client.local(viz.core.SessionId { value: 2 })
+    let a = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
+    let b = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, viz.core.Machine { value: 1 })
     let s = viz.core.server.State.new(a.snapshot().machine)
     b.observe(s.snapshot())
-    let t = viz.core.client.thread(1)
+    let t = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
     assert(apply_command(mut s, mut b, a.create(viz.core.Target.all()))? == .Accepted(viz.core.Revision { value: 1 }))
     assert(apply_command(mut s, mut b, a.archive(t))? == .Accepted(viz.core.Revision { value: 2 }))
     assert(apply_command(mut s, mut b, a.send(t, "no"))? == .Refused(.Archived))
@@ -44,8 +44,8 @@ test "restore-a-conversation" {
 }
 
 test "delete-with-clear-consequences" {
-    let a = viz.core.client.local(viz.core.SessionId { value: 1 })
-    let b = viz.core.client.local(viz.core.SessionId { value: 2 })
+    let a = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
+    let b = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, viz.core.Machine { value: 1 })
     let s = viz.core.server.State.new(a.snapshot().machine)
     b.observe(s.snapshot())
     let p1 = viz.core.client.destination(.Some(1), 0)
@@ -66,12 +66,12 @@ test "delete-with-clear-consequences" {
 }
 
 test "a duplicate title never picks a prompt destination, even if archived" {
-    let a = viz.core.client.local(viz.core.SessionId { value: 1 })
-    let b = viz.core.client.local(viz.core.SessionId { value: 2 })
+    let a = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
+    let b = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, viz.core.Machine { value: 1 })
     let s = viz.core.server.State.new(a.snapshot().machine)
     b.observe(s.snapshot())
-    let first = viz.core.client.thread(1)
-    let second = viz.core.client.thread(2)
+    let first = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+    let second = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
     assert(apply_command(mut s, mut b, a.start(viz.core.Target.all(), "shared"))? == .Accepted(viz.core.Revision { value: 1 }))
     assert(apply_command(mut s, mut b, a.start(viz.core.Target.all(), "1"))? == .Refused(.Invalid))
     assert(apply_command(mut s, mut b, a.start(viz.core.Target.all(), "shared"))? == .Accepted(viz.core.Revision { value: 2 }))

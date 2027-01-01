@@ -990,7 +990,7 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
 }
 
 test "P0-19: follow helpers never emit steered for --queue and match turns by operation" {
-    let client = viz.core.client.local(viz.core.client.session(7))
+    let client = viz.core.client.Client.new(viz.core.SessionId { value: 7 }, viz.core.Machine { value: 1 })
     assert(match_started_turn(client, 7, 1).is_none())
     assert(format_follow_queue_result(client, 7, 1, .Queue) == "queued\n")
     assert(!format_follow_queue_result(client, 7, 1, .Queue).contains("steered"))
@@ -998,7 +998,7 @@ test "P0-19: follow helpers never emit steered for --queue and match turns by op
 }
 
 test "Wave 1B: mutating command JSON formatters emit valid single-line JSON for send, answer, and stop" {
-    let client = viz.core.client.local(viz.core.client.session(7))
+    let client = viz.core.client.Client.new(viz.core.SessionId { value: 7 }, viz.core.Machine { value: 1 })
 
     // send queued / steered / detached JSON
     let queued_json = format_follow_queue_json(client, .Some(1), 2, 7, 1, .Queue)
@@ -1083,7 +1083,7 @@ test "P1-8: confirmed delete --json emits valid structured JSON for project and 
 }
 
 test "P1-9: plan_thread_target and validate_selection reject invalid targets and selections before mutation" {
-    let client = viz.core.client.local(viz.core.client.session(9))
+    let client = viz.core.client.Client.new(viz.core.SessionId { value: 9 }, viz.core.Machine { value: 1 })
 
     // Default (no --project) plans a clean projectless thread with empty optional title.
     let planned = plan_thread_target(client, .None, .None, .None)?
@@ -1152,7 +1152,7 @@ test "P1-11: invalid VIZ_THREAD does not break non-caller commands and fails exi
 }
 
 test "P1-12: viz wait detects deleted threads instead of reporting idle" {
-    let client = viz.core.client.local(viz.core.client.session(11))
+    let client = viz.core.client.Client.new(viz.core.SessionId { value: 11 }, viz.core.Machine { value: 1 })
     let deleted = wait_state_for(client, .None, 42)
     assert(deleted.status == "deleted")
     assert(deleted.ready)

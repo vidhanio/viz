@@ -9,8 +9,8 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
 
     verify.property(seed: 101, trials: 120) { mut t =>
         let machine = viz.core.Machine { value: 1 }
-        let target = thread(1)
-        let c = Client.new(session(1), machine)
+        let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let c = Client.new(viz.core.SessionId { value: 1 }, machine)
         let cmd = c.send(target, "hello")
         let rev: u64 = 0
         let latest_seen: u64 = 0
@@ -43,7 +43,7 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
                     let cand_rev = viz.core.Revision { value: candidate }
                     let turn = viz.core.Turn {
                         target
-                        id: viz.core.Operation { session: session(2), sequence: candidate }
+                        id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: candidate }
                         prompt: "other"
                         revision: cand_rev
                         accepted_at: viz.core.Timestamp { value: candidate }
@@ -102,10 +102,10 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
 }
 
 test "client records server-assigned target only on accepted matching replies" {
-    let c = local(session(7))
-    let cmd = c.create(thread(0))
+    let c = Client.new(viz.core.SessionId { value: 7 }, viz.core.Machine { value: 1 })
+    let cmd = c.create(viz.core.Target.all())
     assert(c.allocated(cmd.id) == .None)
-    let assigned = thread(12)
+    let assigned = viz.core.Target { project: .None, thread: viz.core.Thread { value: 12 } }
     c.receive(viz.core.Reply { allocated: .Some(assigned), command: cmd.clone(), result: .Accepted(viz.core.Revision { value: 1 }) })
     assert(c.outcome(cmd.id) == .Accepted(viz.core.Revision { value: 1 }))
     assert(c.allocated(cmd.id) == .Some(assigned))

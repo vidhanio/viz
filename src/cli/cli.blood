@@ -212,11 +212,11 @@ priv fn run_on_peer(
     wait_meta: Option<(u64, WaitMode, bool)> = .None,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let .Ok(seed) = try std.sys.Random.bytes(8) else {
-        let dummy = viz.core.client.for_machine(viz.core.client.session(0), machine_id)
+        let dummy = viz.core.client.Client.new(viz.core.SessionId { value: 0 }, viz.core.Machine { value: machine_id })
         viz.runtime.wire.PeerLink.close(move link, mut dummy)
         return 1
     }
-    let client = viz.core.client.for_machine(viz.core.client.session(std.bytes.load_u64_be(seed, 0)), machine_id)
+    let client = viz.core.client.Client.new(viz.core.SessionId { value: std.bytes.load_u64_be(seed, 0) }, viz.core.Machine { value: machine_id })
     defer viz.runtime.wire.PeerLink.close(move link, mut client)
     let deadline: Option<u64> = wait_meta.map { move m => m.0 }
     try { execute(command, json, deadline, mut link, mut client)? } catch {
@@ -298,11 +298,11 @@ fn prepare_worktree_run(
         }
     }
     let .Ok(seed) = try std.sys.Random.bytes(8) else {
-        let dummy = viz.core.client.for_machine(viz.core.client.session(0), machine_id)
+        let dummy = viz.core.client.Client.new(viz.core.SessionId { value: 0 }, viz.core.Machine { value: machine_id })
         viz.runtime.wire.PeerLink.close(move link, mut dummy)
         return .Err(1u8)
     }
-    let client = viz.core.client.for_machine(viz.core.client.session(std.bytes.load_u64_be(seed, 0)), machine_id)
+    let client = viz.core.client.Client.new(viz.core.SessionId { value: std.bytes.load_u64_be(seed, 0) }, viz.core.Machine { value: machine_id })
     let prep_res: Result<(str, PlannedThread, Option<str>, viz.core.client.AttachmentBatch), u8> = try {
         let _ = link.exchange(mut client)?
         let _ = link.refresh(mut client)?
