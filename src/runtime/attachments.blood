@@ -194,34 +194,6 @@ pub fn render_acp_prompt(
         }
     }
 
-    // Pre-account ALL known text, JSON-escaping expansion, trailing file-fallback lines,
-    // initial notice header, and potential per-image fallback text before admitting any image.
-    let approx_frame: u64 = 1024u64
-    if !notices.is_empty() {
-        let header_json = std.json.encode(format_fallback_notice_header(notices.view_of()))
-        approx_frame = approx_frame.saturating_add(header_json.len())
-    }
-    for part in delivery {
-        match part {
-            .Text(s) => approx_frame = approx_frame.saturating_add(std.json.encode(s).len()).saturating_add(32u64)
-            .FileFallback { blob, reason } => {
-                let line = format_file_fallback_line(blob, reason)
-                approx_frame = approx_frame.saturating_add(std.json.encode(line).len()).saturating_add(32u64)
-            }
-            .ImageBlob { blob, .. } => {
-                // Reserve worst-case fallback notice + file-reference line so rejecting later
-                // images never overflows the frame after earlier images were admitted.
-                let fallback_reason = "image exceeds ACP frame limit; sent as file reference"
-                let line = format_file_fallback_line(blob, fallback_reason)
-                let notice = "- ${blob_label(blob)}: $fallback_reason\n"
-                approx_frame = approx_frame
-                    .saturating_add(std.json.encode(line).len())
-                    .saturating_add(std.json.encode(notice).len())
-                    .saturating_add(64u64)
-            }
-        }
-    }
-
     let blocks: Vec<acp.PromptBlock> = []
     let text_buf = ""
     for part in delivery {
@@ -229,34 +201,17 @@ pub fn render_acp_prompt(
             .Text(s) => text_buf.push(s)
             .ImageBlob { blob, info } => {
                 let canonical_mime = canonical_web_image_mime(info.format) ?? "image/png"
-                let encoded_opt: Option<str> = match blob_bytes.get_view(blob.digest) {
+                match blob_bytes.get_view(blob.digest) {
                     .Some(raw) => {
-                        let raw_len = raw.len()
-                        let expected_b64 = if raw_len > acp.MAX_FRAME {
-                            acp.MAX_FRAME.saturating_add(1u64)
-                        } else {
-                            ((raw_len.saturating_add(2u64)) / 3u64).saturating_mul(4u64)
-                        }
-                        if approx_frame.saturating_add(expected_b64).saturating_add(256u64) <= acp.MAX_FRAME {
-                            .Some(std.enc.base64_str(raw.view_of(), .Standard))
-                        } else {
-                            .None
-                        }
-                    }
-                    .None => .None
-                }
-                match encoded_opt {
-                    .Some(data) if approx_frame.saturating_add(data.len()).saturating_add(256u64) <= acp.MAX_FRAME => {
                         if !text_buf.is_empty() {
                             blocks.push(.Text(std.mem.replace(mut text_buf, "")))
                         }
-                        approx_frame = approx_frame.saturating_add(data.len()).saturating_add(128u64)
+                        let data = std.enc.base64_str(raw.view_of(), .Standard)
                         blocks.push(.Image { data, mime_type: canonical_mime })
                     }
-                    _ => {
-                        let reason = "image exceeds ACP frame limit; sent as file reference"
-                        notices.push("${blob_label(blob)}: $reason")
-                        push_fallback_line(mut text_buf, blob, reason)
+                    .None => {
+                        notices.push("${blob_label(blob)}: $BLOB_MISSING_FALLBACK")
+                        push_fallback_line(mut text_buf, blob, BLOB_MISSING_FALLBACK)
                     }
                 }
             }

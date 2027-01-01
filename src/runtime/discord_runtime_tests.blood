@@ -64,7 +64,7 @@ priv fn drt_net_push_frame_all(mut st: DrtLocalNet, frame: str) {
 }
 
 priv layer DrtLocalTransport(net: std.sync.Shared<std.sync.Mutex<DrtLocalNet>>): DiscordTransport {
-    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest, _deadline_ns: u64) fails { DiscordTransportError } {
+    fn submit_rest(connector: str, id: DeliveryId, move req: discord.RestRequest, _deadline_ns: u64) fails { DiscordTransportError } {
         net.with_mutex { mut st =>
             st.submitted_rest += 1u64
             let resp = if st.shared_429_remaining > 0u64 {
@@ -286,7 +286,7 @@ allowed_channels = ["300"]
         defer { let _ = try Runtime.close(move r) }
         let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
         let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
-        defer d.close()
+        defer DiscordDriver.close(move d)
         let now_ns: u64 = 1_000u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(1u64))?
         let infos = d.connector_infos()
@@ -367,7 +367,7 @@ allow_dm = true
         defer { let _ = try Runtime.close(move r) }
         let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
         let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
-        defer d.close()
+        defer DiscordDriver.close(move d)
 
         let bot_target = drt_bind_bot(mut r, "ops", true)?
         let now_ns: u64 = 1_000u64 * DRT_MS
@@ -476,7 +476,7 @@ allowed_channels = ["300"]
         defer { let _ = try Runtime.close(move r) }
         let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
         let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
-        defer d.close()
+        defer DiscordDriver.close(move d)
 
         net_shared.with_mutex { mut st => st.suppress_hello = true }
         let now_ns: u64 = 1_000u64 * DRT_MS
@@ -541,7 +541,7 @@ allowed_channels = ["300"]
         defer { let _ = try Runtime.close(move r) }
         let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
         let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
-        defer d.close()
+        defer DiscordDriver.close(move d)
 
         let now_ns: u64 = 1_000u64 * DRT_MS
         drt_handshake(mut d, mut r, ops, mut now_ns)?

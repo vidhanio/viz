@@ -179,16 +179,16 @@ fn bot_command(
                 .None => .None
             }
             let bot_dir = match dir {
-                .Some(d) => d.value
+                .Some(d) => d.value.clone()
                 .None => ""
             }
-            let cmd = c.create_bot(
-                project_opt,
-                title,
-                bot_dir,
-                instructions ?? "",
-                if discord is .Some(d) { .Some(viz.core.DiscordProfile { value: d.value.clone() }) } else { .None },
-            )
+            let cmd = c.issue(.CreateBot {
+                project: project_opt,
+                title: title.clone(),
+                cwd: bot_dir,
+                instructions: instructions.clone() ?? "",
+                discord_profile: discord.clone().map { move d => d.inner },
+            })
             link.perform(mut c, cmd)?
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
@@ -204,16 +204,16 @@ fn bot_command(
             }
             let binding_unchanged = !no_discord && discord.is_none()
             let cmd = if is_lead && binding_unchanged && instructions is .Some(instr) {
-                c.set_instructions(t.thread, instr)
+                c.issue(.SetInstructions { thread: t.thread, instructions: instr.clone() })
             } else {
                 let patch: viz.core.DiscordBindingPatch = if no_discord {
                     .Clear
                 } else if discord is .Some(profile) {
-                    .Set(viz.core.DiscordProfile { value: profile.value.clone() })
+                    .Set(profile.inner.clone())
                 } else {
                     .Unchanged
                 }
-                c.update_bot(t.thread, instructions, patch)
+                c.issue(.UpdateBot { thread: t.thread, instructions: instructions.clone(), discord_profile: patch })
             }
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
@@ -221,21 +221,21 @@ fn bot_command(
         }
         .Pause { thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.pause(t.thread)
+            let cmd = c.issue(.Pause(t.thread))
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
             write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?
         }
         .Resume { thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.resume(t.thread)
+            let cmd = c.issue(.Resume(t.thread))
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
             write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?
         }
         .Wipe { thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.wipe(t.thread)
+            let cmd = c.issue(.Wipe(t.thread))
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
             write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?
@@ -258,7 +258,7 @@ fn watch_command(
                 resolved_targets.push(c.locate(key.as_key())?.thread)
             }
             let wire_mode: viz.core.WatchMode = if any { .Any } else { .All }
-            let cmd = c.add_watch(subscriber.thread, wire_mode, resolved_targets)
+            let cmd = c.issue(.AddWatch { subscriber: subscriber.thread, mode: wire_mode, targets: resolved_targets })
             link.perform(mut c, cmd)?
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
@@ -284,7 +284,7 @@ fn watch_command(
             write_watches(items.view_of(), json)?
         }
         .Cancel { id } => {
-            let cmd = c.cancel_watch(viz.core.SubscriptionId { value: id.value })
+            let cmd = c.issue(.CancelWatch(viz.core.SubscriptionId { value: id.value }))
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
             if json {
@@ -305,7 +305,7 @@ fn message_command(
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let from_target = c.locate(from.as_key())?
     let to_target = c.locate(to.as_key())?
-    let cmd = c.relay_message(from_target.thread, to_target.thread, text)
+    let cmd = c.issue(.RelayMessage { from: from_target.thread, to: to_target.thread, body: text.clone() })
     link.perform(mut c, cmd)?
     refresh_after_perform(mut link, mut c, cmd.id)?
     if json {

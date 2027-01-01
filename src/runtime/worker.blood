@@ -1,10 +1,7 @@
 namespace viz.runtime
 
-priv fn framer_error(reason: std.json.FramerError) -> acp.Error {
-    match reason {
-        .ValueTooLarge | .MaxDepth => .Limit
-        .Syntax | .Truncated => .Malformed
-    }
+priv fn framer_error(_reason: std.json.FramerError) -> acp.Error {
+    .Malformed
 }
 
 struct FrameQueue {
@@ -13,9 +10,9 @@ struct FrameQueue {
     priv head: u64 = 0
 }
 
-fn FrameQueue.new(max_bytes: u64) -> FrameQueue {
+fn FrameQueue.new() -> FrameQueue {
     FrameQueue {
-        framer: std.json.Framer.with_options(std.json.FramerOptions { max_value_bytes: .Some(max_bytes) }),
+        framer: std.json.Framer.new(),
     }
 }
 
@@ -82,9 +79,8 @@ priv struct PendingNoticeEvent {
     priv background: bool
 }
 
-priv const MAX_WORKER_STDERR_BYTES: u64 = 512
+priv const WORKER_STDERR_TAIL_BYTES: u64 = 512
 priv const WORKER_WRITE_TIMEOUT_NS: u64 = 5_000_000_000u64
-priv const MAX_WORKER_WRITE_BUF: u64 = acp.MAX_FRAME * 2
 
 @derive(Eq)
 struct WorkerRoutingEnv {
@@ -263,7 +259,7 @@ fn Worker.launch(
         cwd: item.cwd.clone(),
         child,
         protocol: acp.Client.new(),
-        frames: FrameQueue.new(acp.MAX_FRAME),
+        frames: FrameQueue.new(),
     }
 }
 
@@ -278,7 +274,7 @@ struct WriteProgress {
     priv deadline: u64 = 0
 }
 
-fn WriteProgress.enqueue(mut p: WriteProgress, frame: str) fails { acp.Error } {
+fn WriteProgress.enqueue(mut p: WriteProgress, frame: str) {
     if p.offset == p.output.len() {
         p.output.clear()
         p.offset = 0
@@ -288,7 +284,6 @@ fn WriteProgress.enqueue(mut p: WriteProgress, frame: str) fails { acp.Error } {
         p.offset = 0
     }
     let bytes = std.bytes.of_str("$frame\n")
-    if p.output.len() + bytes.len() > MAX_WORKER_WRITE_BUF { fail .Busy }
     for b in bytes { p.output.push(b) }
 }
 
@@ -348,13 +343,13 @@ priv fn respond_ticket_into_buffer(
         .Decline => .Decline
     }
     let frame = protocol.respond(ticket, reply)?
-    out.enqueue(frame)?
+    out.enqueue(frame)
     let _removed = active_tickets.swap_remove(idx) catch { NotFound => return true }
     true
 }
 
-fn Worker.queue(mut w: Worker, frame: str) fails { acp.Error } {
-    w.write.enqueue(frame)?
+fn Worker.queue(mut w: Worker, frame: str) {
+    w.write.enqueue(frame)
 }
 
 fn Worker.flush(mut w: Worker, now: u64) fails { std.sys.IoError, acp.Error } {
@@ -382,7 +377,7 @@ fn Worker.drain_errors(mut w: Worker) {
             w.stderr_eof = true
         }
         .Ok(_) => {
-            append_rolling_tail_bytes(mut w.stderr_buf, bytes.view_of(), MAX_WORKER_STDERR_BYTES)
+            append_rolling_tail_bytes(mut w.stderr_buf, bytes.view_of(), WORKER_STDERR_TAIL_BYTES)
         }
         .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => {}
         .Err(_) => {
@@ -426,7 +421,7 @@ fn Worker.line(mut w: Worker) -> Option<str> fails { std.sys.IoError, acp.Error 
 fn Worker.prompt(mut w: Worker, text: str) fails { acp.Error } {
     let call = w.protocol.prompt(text)?
     w.request = .Some(call.id)
-    w.queue(call.frame)?
+    w.queue(call.frame)
 }
 
 fn Worker.execute_config_action(mut w: Worker, move action: ConfigSyncAction) fails { acp.Error } {
@@ -434,12 +429,12 @@ fn Worker.execute_config_action(mut w: Worker, move action: ConfigSyncAction) fa
         .SetModel { config_id, value } => {
             let call = w.protocol.control(.Set(acp.ConfigId { value: move config_id }, .Id(move value)))?
             w.config_req = .Some(call.id)
-            w.queue(call.frame)?
+            w.queue(call.frame)
         }
         .SetEffort { config_id, value } => {
             let call = w.protocol.control(.Set(acp.ConfigId { value: move config_id }, .Id(move value)))?
             w.config_req = .Some(call.id)
-            w.queue(call.frame)?
+            w.queue(call.frame)
         }
         .SendPrompt => {
             w.config_req = .None
@@ -485,7 +480,7 @@ fn Worker.send_wire_prompt(mut w: Worker) fails { acp.Error } {
     let call = w.protocol.prompt_blocks(blocks.view_of())?
     w.wire_blob_bytes.clear()
     w.request = .Some(call.id)
-    w.queue(call.frame)?
+    w.queue(call.frame)
 }
 
 fn Worker.steer(mut w: Worker, queue_id: viz.core.QueueId, text: str, now: u64) fails { acp.Error } {
@@ -493,7 +488,7 @@ fn Worker.steer(mut w: Worker, queue_id: viz.core.QueueId, text: str, now: u64) 
     let call = w.protocol.steer(text)?
     w.steering = .Some((queue_id, call.id))
     w.steer_deadline = now + std.time.seconds(5).ns.to_u64()
-    w.queue(call.frame)?
+    w.queue(call.frame)
 }
 
 fn Worker.take_steer_result(mut w: Worker) -> Option<(viz.core.QueueId, viz.core.server.SteeringOutcome, str)> {
@@ -591,7 +586,7 @@ fn Worker.respond_question(mut w: Worker, id: viz.core.QuestionId, val: viz.core
 
 fn Worker.decline_ticket(mut w: Worker, ticket: acp.Ticket) fails { acp.Error } {
     let frame = w.protocol.respond(ticket, .Decline)?
-    w.queue(frame)?
+    w.queue(frame)
 }
 
 fn Worker.cancel_task(mut w: Worker, task_id: viz.core.TaskId, kind: viz.core.TaskKind) fails { acp.Error } {
@@ -601,7 +596,7 @@ fn Worker.cancel_task(mut w: Worker, task_id: viz.core.TaskId, kind: viz.core.Ta
     }
     let call = w.protocol.control(ctrl)?
     w.cancelling_task = .Some((task_id.clone(), kind, call.id))
-    w.queue(call.frame)?
+    w.queue(call.frame)
 }
 
 priv fn record_change(mut w: Worker, change: acp.Change, background: bool) {
@@ -689,16 +684,12 @@ fn Worker.reopen_fresh(
     w.config_sync.begin_turn(w.model_name.clone(), w.effort_name.clone())
     w.deadline = now + std.time.seconds(10).ns.to_u64()
     let frame = w.protocol.open(w.cwd, .None)?
-    w.queue(frame)?
+    w.queue(frame)
 }
 
 priv fn push_bg_text(mut w: Worker, text: str) {
     if text.is_empty() { return }
     w.pending_bg.push(text)
-    if w.pending_bg.len() > MAX_BG_OUTPUT {
-        let end = w.pending_bg.floor_char_boundary(MAX_BG_OUTPUT)
-        w.pending_bg = w.pending_bg[0..end].clone()
-    }
 }
 
 fn Worker.begin(
@@ -724,7 +715,7 @@ fn Worker.begin(
         w.advance_config_or_prompt()?
     } else {
         let frame = w.protocol.initialize(w.version)?
-        w.queue(frame)?
+        w.queue(frame)
     }
 }
 
@@ -744,7 +735,7 @@ fn Worker.poll(mut w: Worker, turn_status: Option<viz.core.Status>, now: u64) ->
         if w.stopping && !w.cancel_sent && w.write.offset == w.write.output.len() {
             let .Some(id) = w.request else { return .Some(.Cancelled) }
             let frame = w.protocol.cancel(id)?
-            w.queue(frame)?
+            w.queue(frame)
             w.cancel_sent = true
             w.flush(now)?
         }
@@ -810,7 +801,7 @@ fn Worker.poll(mut w: Worker, turn_status: Option<viz.core.Status>, now: u64) ->
             }
             w.opened_fresh = old.is_none()
             let frame = w.protocol.open(w.cwd, old)?
-            w.queue(frame)?
+            w.queue(frame)
         }
         .Opened(session) => {
             w.binding = .Some(Binding {
@@ -857,7 +848,7 @@ fn Worker.poll(mut w: Worker, turn_status: Option<viz.core.Status>, now: u64) ->
         .Asked(q) => {
             if q.question is .Extension(_) {
                 let reply = w.protocol.respond(q.ticket, .Decline)?
-                w.queue(reply)?
+                w.queue(reply)
             } else {
                 w.pending_inquiries.push(q)
             }

@@ -85,7 +85,7 @@ pub enum Action {
         @cli.Command(value_name: "PROJECT", help: "Project ID or unique exact name (omit for projectless thread)")
         project: Option<TargetRef>
         @cli.Command(long: "dir", value_name: "PATH", conflicts: "worktree", help: "Optional absolute working directory for this thread")
-        dir: Option<DirArg>
+        dir: Option<PathArg>
         @cli.Command(value_name: "TITLE", help: "Thread title (defaults to \"Thread <id>\")")
         title: Option<str>
         @cli.Command(value_name: "THREAD", help: "Optional parent thread ID or unique exact title")
@@ -93,13 +93,13 @@ pub enum Action {
         @cli.Command(conflicts: "parent", help: "Create a root thread even when VIZ_THREAD is set")
         root: bool
         @cli.Command(value_name: "NAME", help: "Harness name for this thread")
-        harness: Option<AgentNameArg>
+        harness: Option<NonBlankArg>
         @cli.Command(value_name: "MODEL", help: "Model name for this thread")
-        model: Option<AgentNameArg>
+        model: Option<NonBlankArg>
         @cli.Command(value_name: "EFFORT", help: "Effort level for this thread")
-        effort: Option<AgentNameArg>
+        effort: Option<NonBlankArg>
         @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
-        preset: Option<AgentNameArg>
+        preset: Option<NonBlankArg>
         @cli.Command(help: "Create a fresh linked Git worktree for this thread and run inside it")
         worktree: bool
         @cli.Command(value_name: "NAME", help: "Branch name for --worktree (auto-generated if omitted; requires --worktree)")
@@ -238,7 +238,7 @@ pub enum Action {
     /// List configured harnesses, models, supported efforts, and presets.
     Models {
         @cli.Command(value_name: "NAME", help: "Filter harnesses and presets to one harness")
-        harness: Option<AgentNameArg>
+        harness: Option<NonBlankArg>
     }
     /// Show token totals and per-currency costs.
     Usage {
@@ -356,7 +356,7 @@ pub enum ProjectAction {
     /// Create a project with a lead identity and working directory.
     Create {
         @cli.Command(long: "dir", value_name: "PATH", help: "Existing absolute directory (defaults to current directory)")
-        dir: Option<DirArg>
+        dir: Option<PathArg>
         @cli.Command(positional: true, value_name: "NAME", help: "Project name")
         name: str
     }
@@ -380,7 +380,7 @@ pub enum ProjectAction {
     /// Change a project's working directory.
     Move {
         @cli.Command(long: "dir", value_name: "PATH", help: "Existing absolute directory")
-        dir: DirArg
+        dir: PathArg
         @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
         project: TargetRef
     }
@@ -401,19 +401,19 @@ pub enum ThreadAction {
         @cli.Command(value_name: "PROJECT", help: "Project ID or unique exact name (omit for projectless thread)")
         project: Option<TargetRef>
         @cli.Command(long: "dir", value_name: "PATH", help: "Optional absolute working directory for this thread")
-        dir: Option<DirArg>
+        dir: Option<PathArg>
         @cli.Command(value_name: "THREAD", help: "Optional parent thread ID or unique exact title")
         parent: Option<TargetRef>
         @cli.Command(conflicts: "parent", help: "Create a root thread even when VIZ_THREAD is set")
         root: bool
         @cli.Command(value_name: "NAME", help: "Harness name for this thread")
-        harness: Option<AgentNameArg>
+        harness: Option<NonBlankArg>
         @cli.Command(value_name: "MODEL", help: "Model name for this thread")
-        model: Option<AgentNameArg>
+        model: Option<NonBlankArg>
         @cli.Command(value_name: "EFFORT", help: "Effort level for this thread")
-        effort: Option<AgentNameArg>
+        effort: Option<NonBlankArg>
         @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
-        preset: Option<AgentNameArg>
+        preset: Option<NonBlankArg>
         @cli.Command(positional: true, value_name: "TITLE", help: "Thread title (defaults to \"Thread <id>\")")
         title: Option<str>
     }
@@ -432,7 +432,7 @@ pub enum ThreadAction {
     /// Override a thread's working directory or return to the project or server directory.
     Move {
         @cli.Command(long: "dir", value_name: "PATH", conflicts: "inherit", help: "Existing absolute directory")
-        dir: Option<DirArg>
+        dir: Option<PathArg>
         @cli.Command(conflicts: "dir", help: "Inherit the project or server working directory")
         inherit: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
@@ -441,13 +441,13 @@ pub enum ThreadAction {
     /// Update a thread's next-turn harness, model, or effort.
     Set {
         @cli.Command(value_name: "NAME", help: "Harness name for the next turn")
-        harness: Option<AgentNameArg>
+        harness: Option<NonBlankArg>
         @cli.Command(value_name: "MODEL", help: "Model name for the next turn")
-        model: Option<AgentNameArg>
+        model: Option<NonBlankArg>
         @cli.Command(value_name: "EFFORT", help: "Effort level for the next turn")
-        effort: Option<AgentNameArg>
+        effort: Option<NonBlankArg>
         @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
-        preset: Option<AgentNameArg>
+        preset: Option<NonBlankArg>
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }
@@ -487,7 +487,7 @@ pub enum TimerAction {
     /// Create or atomically replace a named repeating cron schedule on a thread.
     Set {
         @cli.Command(value_name: "EXPR", help: "5-field cron expression (e.g. \"0 9 * * 1-5\")")
-        cron: CronArg
+        cron: NonBlankArg
         @cli.Command(value_name: "TZ", help: "IANA timezone name (defaults to UTC)")
         tz: Option<TzArg>
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
@@ -536,7 +536,7 @@ pub enum BotAction {
     /// Create a persistent bot thread with its own working directory, instructions, and optional Discord profile.
     Create {
         @cli.Command(long: "dir", value_name: "PATH", help: "Optional absolute working directory override for this bot")
-        dir: Option<DirArg>
+        dir: Option<PathArg>
         @cli.Command(value_name: "TEXT", help: "Persistent role instructions for this bot")
         instructions: Option<str>
         @cli.Command(value_name: "PROFILE", help: "Optional configured [connectors.discord.<profile>] slug to bind 1:1")
@@ -604,7 +604,7 @@ pub enum GitAction {
     /// Compute a unified diff for the working tree, index, commit, or branch range.
     Diff {
         @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
-        dir: Option<DirArg>
+        dir: Option<PathArg>
         @cli.Command(conflicts: "unstaged commit base head", help: "Diff staged index changes against HEAD")
         staged: bool
         @cli.Command(conflicts: "staged commit base head", help: "Diff unstaged working tree changes against index")
@@ -623,7 +623,7 @@ pub enum GitAction {
         @cli.Command(value_name: "LINE", help: "Last 1-indexed line number to include")
         end: PositiveId
         @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
-        dir: Option<DirArg>
+        dir: Option<PathArg>
         @cli.Command(positional: true, value_name: "FILE", help: "File path relative to repository root (or inside it)")
         file: PathArg
     }
@@ -637,7 +637,7 @@ pub enum WorktreeAction {
         @cli.Command(value_name: "NAME", help: "New branch name for the linked worktree")
         branch: BranchNameArg
         @cli.Command(value_name: "DIR", help: "Source repository directory (defaults to current directory)")
-        repo: Option<DirArg>
+        repo: Option<PathArg>
         @cli.Command(value_name: "REF", help: "Optional base commit or ref to branch from")
         base: Option<GitRefArg>
         @cli.Command(value_name: "CMD", help: "Optional viz-configured setup command to run in the new worktree")
@@ -645,14 +645,14 @@ pub enum WorktreeAction {
         @cli.Command(value_name: "DURATION", help: "Setup command timeout (e.g. 30s, 2m; defaults to 60s)")
         timeout: Option<DurationArg>
         @cli.Command(positional: true, value_name: "PATH", help: "Destination path for the new linked worktree")
-        path: DirArg
+        path: PathArg
     }
     /// Remove a linked worktree when safe, or forcibly with --force.
     Remove {
         @cli.Command(help: "Force removal even if uncommitted, untracked, or unmerged work exists")
         force: bool
         @cli.Command(positional: true, value_name: "PATH", help: "Linked worktree directory to remove")
-        path: DirArg
+        path: PathArg
     }
 }
 

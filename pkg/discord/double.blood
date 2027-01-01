@@ -87,7 +87,8 @@ pub fn LocalDiscord.add_channel(mut d: LocalDiscord, id: ChannelId, name: str, k
 }
 
 pub fn LocalDiscord.add_direct_channel(mut d: LocalDiscord, id: ChannelId, person: UserId, bot: UserId) {
-    d.channels.insert(id, Channel { id, kind: .Direct, name: .None, guild_id: .None, recipients: [person, bot] })
+    let users = [lookup_user(d, person), lookup_user(d, bot)]
+    d.channels.insert(id, Channel { id, kind: .Direct, name: .None, guild_id: .None, recipients: users.to_vec() })
 }
 
 /// Queues a REST fault to be triggered on the next `execute_rest` call.
@@ -159,9 +160,9 @@ priv fn handle_double_identify(mut d: LocalDiscord, raw_d: str) -> GatewayReply 
     d.active_session_id = .Some(sid.clone())
     d.active_bot = .Some(bot_id)
     let bot_user = lookup_user(d, bot_id)
-    let payload = std.json.encode(WireReady {
+    let payload = std.json.encode(Ready {
         v: 10
-        user: wire_of_user(bot_user)
+        user: bot_user
         session_id: sid
         resume_gateway_url: "wss://gateway-us-east1-b.discord.gg"
     })
@@ -207,7 +208,7 @@ pub fn LocalDiscord.script_message(
     reply_to: Option<MessageId> = .None,
 ) -> MessageId fails { Error } {
     let msg = create_stored_message(mut d, author, channel, content, reply_to, [])?
-    let frame = record_dispatch(mut d, "MESSAGE_CREATE", std.json.encode(wire_of_message(msg)))
+    let frame = record_dispatch(mut d, "MESSAGE_CREATE", std.json.encode(msg))
     d.pending_frames.push(frame)
     msg.id
 }
@@ -219,7 +220,7 @@ pub fn LocalDiscord.run_script(mut d: LocalDiscord, steps: Vec<ScriptStep>) -> V
         match step {
             .Say { author, channel, content, reply_to } => {
                 let msg = create_stored_message(mut d, author, channel, content, reply_to, [])?
-                let frame = record_dispatch(mut d, "MESSAGE_CREATE", std.json.encode(wire_of_message(msg)))
+                let frame = record_dispatch(mut d, "MESSAGE_CREATE", std.json.encode(msg))
                 emitted.push(frame)
             }
             .DuplicateLast => {
@@ -329,12 +330,12 @@ priv fn rest_create_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, bod
         content: msg.content.clone()
         file_count: msg.attachments.len()
     })
-    let frame = record_dispatch(mut d, "MESSAGE_CREATE", std.json.encode(wire_of_message(msg)))
+    let frame = record_dispatch(mut d, "MESSAGE_CREATE", std.json.encode(msg))
     d.pending_frames.push(frame)
     RestResponse {
         status: 200
         headers: default_rl_headers("create-msg-$ch")
-        body: std.json.encode(wire_of_message(msg))
+        body: std.json.encode(msg)
     }
 }
 
@@ -351,15 +352,15 @@ priv fn rest_edit_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, path:
     for i in 0..d.messages.len() {
         if d.messages[i].id == msg_id && d.messages[i].channel_id == ch {
             d.messages[i].content = parsed.content.clone()
-            d.messages[i].edited = true
+            d.messages[i].edited_timestamp = .Some("2026-01-01T00:00:00Z")
             let updated = d.messages[i].clone()
             d.deeds.push(.Edited { by: bot, channel: ch, message_id: msg_id, content: parsed.content })
-            let frame = record_dispatch(mut d, "MESSAGE_UPDATE", std.json.encode(wire_of_message(updated)))
+            let frame = record_dispatch(mut d, "MESSAGE_UPDATE", std.json.encode(updated))
             d.pending_frames.push(frame)
             return RestResponse {
                 status: 200
                 headers: default_rl_headers("edit-msg-$ch")
-                body: std.json.encode(wire_of_message(updated))
+                body: std.json.encode(updated)
             }
         }
     }
@@ -376,16 +377,15 @@ priv fn rest_read_history(d: LocalDiscord, ch: ChannelId, path: str) -> RestResp
     let clamped = std.num.clamp(limit, 1, 100)
     let before = parse_opt_msg_id(try_query_param(query, "before"))
     let after = parse_opt_msg_id(try_query_param(query, "after"))
-    let matched: Vec<WireMessage> = []
+    let matched: Vec<Message> = []
     for m in d.messages {
         if m.channel_id != ch { continue }
         if before is .Some(b) && m.id >= b { continue }
         if after is .Some(a) && m.id <= a { continue }
-        let rest_msg = Message { guild_id: .None, ..m.clone() }
-        matched.push(wire_of_message(rest_msg))
+        matched.push(Message { guild_id: .None, ..m.clone() })
     }
     let skip = std.u64.saturating_sub(matched.len(), clamped)
-    let page: Vec<WireMessage> = [matched[i].clone() for i in skip..matched.len()]
+    let page: Vec<Message> = [matched[i].clone() for i in skip..matched.len()]
     page.reverse()
     RestResponse {
         status: 200
@@ -418,7 +418,7 @@ priv fn rest_reaction(mut d: LocalDiscord, bot: UserId, ch: ChannelId, method: H
                 channel_id: ch
                 message_id: msg_id
                 guild_id
-                emoji: wire_of_emoji(emoji)
+                emoji: emoji.clone()
             })
             let frame = record_dispatch(mut d, ev_type, payload)
             d.pending_frames.push(frame)
@@ -436,21 +436,15 @@ priv fn rest_typing(mut d: LocalDiscord, bot: UserId, ch: ChannelId) -> RestResp
 
 priv fn rest_get_channel(d: LocalDiscord, ch: ChannelId, me: UserId) -> RestResponse {
     let .Some(found) = d.channels.get_cloned(ch) else { return not_found_response(.Some(10003)) }
-    let kind_num: u64 = match found.kind {
-        .GuildText => 0
-        .Direct => 1
-        .Thread => 11
-        .Other(n) => n
-    }
-    let recips: Vec<WireUser> = [wire_of_user(lookup_user(d, uid)) for uid in found.recipients if uid != me]
-    let wire = WireChannel {
+    let recips: Vec<User> = [u.clone() for u in found.recipients if u.id != me]
+    let out = Channel {
         id: found.id
-        kind: kind_num
+        kind: found.kind
         name: found.name
         guild_id: found.guild_id
         recipients: recips
     }
-    RestResponse { status: 200, headers: default_rl_headers("channel-$ch"), body: std.json.encode(wire) }
+    RestResponse { status: 200, headers: default_rl_headers("channel-$ch"), body: std.json.encode(out) }
 }
 
 // --- Internal helpers ---
@@ -528,7 +522,7 @@ priv fn create_stored_message(
         attachments
         reactions: []
         reply_to: referenced
-        edited: false
+        edited_timestamp: .None
     }
     d.messages.push(msg.clone())
     msg
@@ -681,36 +675,4 @@ priv fn parse_opt_msg_id(opt: Option<str>) -> Option<MessageId> {
     let .Some(s) = opt else { return .None }
     let id = MessageId.from_str(s) catch { InvalidId {} => return .None }
     .Some(id)
-}
-
-priv fn wire_of_user(u: User) -> WireUser {
-    WireUser { id: u.id, username: u.username.clone(), global_name: u.global_name.clone(), bot: u.bot }
-}
-
-priv fn wire_of_emoji(e: Emoji) -> WireEmoji {
-    match e {
-        .Unicode(s) => WireEmoji { id: .None, name: .Some(s.clone()) }
-        .Custom { name, id } => WireEmoji { id: .Some(id), name: .Some(name.clone()) }
-    }
-}
-
-priv fn wire_of_message(m: Message) -> WireMessage {
-    let referenced_message: Option<WireReferenced> = if m.reply_to is .Some(r) {
-        .Some(WireReferenced { id: r.id, author: wire_of_user(r.author), content: r.content.clone() })
-    } else {
-        .None
-    }
-    WireMessage {
-        id: m.id
-        channel_id: m.channel_id
-        guild_id: m.guild_id
-        author: wire_of_user(m.author)
-        timestamp: m.timestamp.clone()
-        content: m.content.clone()
-        mentions: [wire_of_user(u) for u in m.mentions]
-        attachments: [WireAttachment { id: a.id, filename: a.filename.clone(), content_type: a.content_type.clone(), size: a.size, url: a.url.clone() } for a in m.attachments]
-        reactions: [WireReaction { count: r.count, me: r.me, emoji: wire_of_emoji(r.emoji) } for r in m.reactions]
-        referenced_message
-        edited_timestamp: if m.edited { .Some("2026-01-01T00:00:00Z") } else { .None }
-    }
 }

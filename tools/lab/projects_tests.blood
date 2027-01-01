@@ -17,16 +17,16 @@ test "move-a-project" {
     let p = viz.core.Project { value: 1 }
     let parent = viz.core.client.destination(.Some(1), 2)
     let child = viz.core.client.destination(.Some(1), 3)
-    assert(apply_command(mut s, mut b, a.new_project("Atlas", "/a"))? == .Accepted(viz.core.Revision { value: 1 }))
-    assert(apply_command(mut s, mut b, a.start(.Some(p), "root"))? == .Accepted(viz.core.Revision { value: 2 }))
-    assert(apply_command(mut s, mut b, a.start(.Some(p), "child", .Some(viz.core.Thread { value: 7 })))? == .Refused(.Invalid))
-    assert(apply_command(mut s, mut b, a.start(.Some(p), "child", .Some(parent.thread)))? == .Accepted(viz.core.Revision { value: 3 }))
-    assert(apply_command(mut s, mut b, a.move_project(p, "relative"))? == .Refused(.Invalid))
-    assert(apply_command(mut s, mut b, a.move_project(p, "/b"))? == .Accepted(viz.core.Revision { value: 4 }))
+    assert(apply_command(mut s, mut b, a.issue(.NewProject { name: "Atlas", cwd: "/a" }))? == .Accepted(viz.core.Revision { value: 1 }))
+    assert(apply_command(mut s, mut b, a.issue(.StartThread { project: .Some(p), title: "root" }))? == .Accepted(viz.core.Revision { value: 2 }))
+    assert(apply_command(mut s, mut b, a.issue(.StartThread { project: .Some(p), title: "child", parent: .Some(viz.core.Thread { value: 7 }) }))? == .Refused(.Invalid))
+    assert(apply_command(mut s, mut b, a.issue(.StartThread { project: .Some(p), title: "child", parent: .Some(parent.thread) }))? == .Accepted(viz.core.Revision { value: 3 }))
+    assert(apply_command(mut s, mut b, a.issue(.MoveProject { project: p, cwd: "relative" }))? == .Refused(.Invalid))
+    assert(apply_command(mut s, mut b, a.issue(.MoveProject { project: p, cwd: "/b" }))? == .Accepted(viz.core.Revision { value: 4 }))
     assert(b.snapshot().catalog.directory(child) == "/b")
     assert(b.snapshot().catalog.threads[2].parent == .Some(parent.thread))
-    assert(apply_command(mut s, mut b, a.send(child.thread, "go"))? == .Accepted(viz.core.Revision { value: 5 }))
-    assert(apply_command(mut s, mut b, a.move_project(p, "/c"))? == .Refused(.Busy))
+    assert(apply_command(mut s, mut b, a.issue(.Send { thread: child.thread, prompt: "go" }))? == .Accepted(viz.core.Revision { value: 5 }))
+    assert(apply_command(mut s, mut b, a.issue(.MoveProject { project: p, cwd: "/c" }))? == .Refused(.Busy))
 }
 
 test "restore-a-conversation" {
@@ -35,11 +35,11 @@ test "restore-a-conversation" {
     let s = viz.core.server.State.new(a.snapshot().machine)
     b.observe(s.snapshot())
     let t = viz.core.Thread { value: 1 }
-    assert(apply_command(mut s, mut b, a.create())? == .Accepted(viz.core.Revision { value: 1 }))
-    assert(apply_command(mut s, mut b, a.archive(t))? == .Accepted(viz.core.Revision { value: 2 }))
-    assert(apply_command(mut s, mut b, a.send(t, "no"))? == .Refused(.Archived))
-    assert(apply_command(mut s, mut b, a.restore(t))? == .Accepted(viz.core.Revision { value: 3 }))
-    assert(apply_command(mut s, mut b, a.send(t, "yes"))? == .Accepted(viz.core.Revision { value: 4 }))
+    assert(apply_command(mut s, mut b, a.issue(.StartThread { title: "" }))? == .Accepted(viz.core.Revision { value: 1 }))
+    assert(apply_command(mut s, mut b, a.issue(.Archive(t)))? == .Accepted(viz.core.Revision { value: 2 }))
+    assert(apply_command(mut s, mut b, a.issue(.Send { thread: t, prompt: "no" }))? == .Refused(.Archived))
+    assert(apply_command(mut s, mut b, a.issue(.Restore(t)))? == .Accepted(viz.core.Revision { value: 3 }))
+    assert(apply_command(mut s, mut b, a.issue(.Send { thread: t, prompt: "yes" }))? == .Accepted(viz.core.Revision { value: 4 }))
     assert(b.snapshot().turns.len() == 1)
 }
 
@@ -50,17 +50,17 @@ test "delete-with-clear-consequences" {
     b.observe(s.snapshot())
     let p1 = viz.core.Project { value: 1 }
     let t = viz.core.Thread { value: 2 }
-    assert(apply_command(mut s, mut b, a.new_project("Core", "/a"))? == .Accepted(viz.core.Revision { value: 1 }))
-    assert(apply_command(mut s, mut b, a.create(.Some(p1)))? == .Accepted(viz.core.Revision { value: 2 }))
+    assert(apply_command(mut s, mut b, a.issue(.NewProject { name: "Core", cwd: "/a" }))? == .Accepted(viz.core.Revision { value: 1 }))
+    assert(apply_command(mut s, mut b, a.issue(.StartThread { project: .Some(p1), title: "" }))? == .Accepted(viz.core.Revision { value: 2 }))
     a.observe(s.snapshot())
     let stale = a.remove(.Thread(t))
-    assert(apply_command(mut s, mut b, a.start(.Some(p1), "child", .Some(t)))? == .Accepted(viz.core.Revision { value: 3 }))
+    assert(apply_command(mut s, mut b, a.issue(.StartThread { project: .Some(p1), title: "child", parent: .Some(t) }))? == .Accepted(viz.core.Revision { value: 3 }))
     assert(apply_command(mut s, mut b, stale)? == .Refused(.Invalid))
     a.observe(s.snapshot())
     assert(apply_command(mut s, mut b, a.remove(.Thread(t)))? == .Refused(.HasChildren))
     assert(apply_command(mut s, mut b, a.remove(.Project(p1)))? == .Accepted(viz.core.Revision { value: 4 }))
     assert(b.snapshot().catalog.threads.is_empty())
-    assert(apply_command(mut s, mut b, a.new_project("again", "/a"))? == .Accepted(viz.core.Revision { value: 5 }))
+    assert(apply_command(mut s, mut b, a.issue(.NewProject { name: "again", cwd: "/a" }))? == .Accepted(viz.core.Revision { value: 5 }))
     assert(b.snapshot().catalog.projects[0].id.value == 2)
 }
 
@@ -71,10 +71,10 @@ test "a duplicate title never picks a prompt destination, even if archived" {
     b.observe(s.snapshot())
     let first = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
     let second = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-    assert(apply_command(mut s, mut b, a.start(.None, "shared"))? == .Accepted(viz.core.Revision { value: 1 }))
-    assert(apply_command(mut s, mut b, a.start(.None, "1"))? == .Refused(.Invalid))
-    assert(apply_command(mut s, mut b, a.start(.None, "shared"))? == .Accepted(viz.core.Revision { value: 2 }))
-    assert(apply_command(mut s, mut b, a.archive(second.thread))? == .Accepted(viz.core.Revision { value: 3 }))
+    assert(apply_command(mut s, mut b, a.issue(.StartThread { title: "shared" }))? == .Accepted(viz.core.Revision { value: 1 }))
+    assert(apply_command(mut s, mut b, a.issue(.StartThread { title: "1" }))? == .Refused(.Invalid))
+    assert(apply_command(mut s, mut b, a.issue(.StartThread { title: "shared" }))? == .Accepted(viz.core.Revision { value: 2 }))
+    assert(apply_command(mut s, mut b, a.issue(.Archive(second.thread)))? == .Accepted(viz.core.Revision { value: 3 }))
     assert((try b.locate("shared")).is_err())
     assert(b.locate("2")? == second)
     assert(b.locate("1")? == first)

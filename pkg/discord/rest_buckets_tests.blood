@@ -165,20 +165,21 @@ test "BucketManager clamps 0/negative retry delays, enforces global/shared bucke
     let ch2 = ChannelId.new(200)
     let r1 = RouteKey.CreateMessage(ch1)
     let r2 = RouteKey.CreateMessage(ch2)
+    let max_retry_ns = MAX_BACKOFF_MS * ratelimit.NS_PER_MS
 
-    // Zero, negative, and excessive retry delays clamp into [MIN_RETRY_DELAY_NS, MAX_RETRY_DELAY_NS].
+    // Zero, negative, and excessive retry delays clamp into [MIN_RETRY_DELAY_NS, MAX_BACKOFF_MS * NS_PER_MS].
     assert(clamp_retry_ms_to_ns(0) == MIN_RETRY_DELAY_NS)
     assert(clamp_retry_ms_to_ns(-500) == MIN_RETRY_DELAY_NS)
     assert(clamp_retry_ms_to_ns(10) == MIN_RETRY_DELAY_NS)
     assert(clamp_retry_ms_to_ns(5_000) == 5_000 * ratelimit.NS_PER_MS)
-    assert(clamp_retry_ms_to_ns(999_999) == MAX_RETRY_DELAY_NS)
+    assert(clamp_retry_ms_to_ns(999_999) == max_retry_ns)
 
     assert(clamp_retry_seconds_to_ms(0.0) == MIN_RETRY_DELAY_MS)
     assert(clamp_retry_seconds_to_ms(-1.5) == MIN_RETRY_DELAY_MS)
     assert(clamp_retry_seconds_to_ms(1.25) == 1250)
-    assert(clamp_retry_seconds_to_ms(999.0) == MAX_RETRY_DELAY_MS)
+    assert(clamp_retry_seconds_to_ms(999.0) == MAX_BACKOFF_MS)
 
-    let mgr = BucketManager.new(BucketConfig {
+    let mgr = BucketManager.new(std.crypto.SipKey.from_bytes([1u8; 16]), BucketConfig {
         global_per_sec: 10
         global_burst: 10
         default_route_per_sec: 2
@@ -188,46 +189,75 @@ test "BucketManager clamps 0/negative retry delays, enforces global/shared bucke
 
     // Per-route default burst of 2 admits 2 requests, then asks to wait without leaking global tokens.
     let t0 = 1_000_000_000u64
-    assert(mgr.acquire(r1, t0) == .Allowed)
-    assert(mgr.acquire(r1, t0) == .Allowed)
-    assert(mgr.acquire(r1, t0) is .Wait { global: false, .. })
+    let p1 = mgr.acquire(r1, t0)?
+    let p2 = match (try mgr.acquire(r1, t0)) {
+        .Ok(p) => move p
+        .Err(e) => { mgr.cancel(move p1); fail e }
+    }
+    match (try mgr.acquire(r1, t0)) {
+        .Ok(p) => { mgr.cancel(move p); mgr.cancel(move p1); mgr.cancel(move p2); assert(false); return }
+        .Err(w) => assert(!w.global)
+    }
     // Unrelated route r2 is still immediately allowed.
-    assert(mgr.acquire(r2, t0) == .Allowed)
+    let p_r2 = match (try mgr.acquire(r2, t0)) {
+        .Ok(p) => move p
+        .Err(e) => { mgr.cancel(move p1); mgr.cancel(move p2); fail e }
+    }
 
     // Shared X-RateLimit-Bucket exhaustion blocks routes on the SAME channel,
     // but does NOT throttle a DIFFERENT channel with the same bucket hash!
     let r1_edit = RouteKey.EditMessage(ch1)
-    mgr.record_response(r1, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(4), reset_after_ms: .Some(1000) }, t0)
-    mgr.record_response(r1_edit, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(0), reset_after_ms: .Some(500) }, t0)
-    mgr.record_response(r2, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(4), reset_after_ms: .Some(1000) }, t0)
+    mgr.complete(move p1, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(4), reset_after_ms: .Some(1000) }, t0)
+    mgr.cancel(move p2)
+    let p_edit = match (try mgr.acquire(r1_edit, t0)) {
+        .Ok(p) => move p
+        .Err(e) => { mgr.cancel(move p_r2); fail e }
+    }
+    mgr.complete(move p_edit, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(0), reset_after_ms: .Some(500) }, t0)
+    mgr.complete(move p_r2, BucketHeaders { bucket: .Some("shared-b1"), limit: .Some(5), remaining: .Some(4), reset_after_ms: .Some(1000) }, t0)
     assert(mgr.is_blocked(r1, t0 + 100 * ratelimit.NS_PER_MS))
-    assert(mgr.acquire(r1, t0 + 100 * ratelimit.NS_PER_MS) == .Wait { wait_ns: 400 * ratelimit.NS_PER_MS, global: false })
+    match (try mgr.acquire(r1, t0 + 100 * ratelimit.NS_PER_MS)) {
+        .Ok(p) => { mgr.cancel(move p); assert(false) }
+        .Err(w) => assert(w == RateLimitWait { wait_ns: 400 * ratelimit.NS_PER_MS, global: false })
+    }
     assert(!mgr.is_blocked(r2, t0 + 100 * ratelimit.NS_PER_MS))
-    assert(mgr.acquire(r2, t0 + 100 * ratelimit.NS_PER_MS) == .Allowed)
+    let p_r2_ok = mgr.acquire(r2, t0 + 100 * ratelimit.NS_PER_MS)?
+    mgr.cancel(move p_r2_ok)
     assert(!mgr.is_blocked(r1, t0 + 500 * ratelimit.NS_PER_MS))
 
     // Shared-scope 429 (X-RateLimit-Scope: shared) backs off this request WITHOUT poisoning
     // the bot's own per-route bucket window or global limiter!
     let t_shared = t0 + 1_000_000_000
-    assert(mgr.record_rate_limit(r1, 5_000, .Shared, 0, t_shared) == .RetryAfter {
+    let ps1 = mgr.acquire(r1, t_shared)?
+    assert(mgr.rate_limited(move ps1, 5_000, .Shared, 0, t_shared) == .RetryAfter {
         wait_ns: 5_000 * ratelimit.NS_PER_MS
         next_attempt: 1
         global: false
     })
     assert(!mgr.is_blocked(r1, t_shared + 1_000_000))
     assert(mgr.global_blocked_until() == 0)
-    assert(mgr.acquire(r1, t_shared + 1_000_000) == .Allowed)
-    assert(mgr.record_rate_limit(r1, 5_000, .Shared, 3, t_shared) == .Exhausted)
+    let ps2 = mgr.acquire(r1, t_shared + 1_000_000)?
+    assert(mgr.rate_limited(move ps2, 5_000, .Shared, 3, t_shared) == .Exhausted)
 
     // Global 429 blocks all routes and stops retrying after max_retries.
     let t1 = t0 + 2_000_000_000
-    assert(mgr.record_rate_limit(r1, 0, .Global, 0, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 1, global: true })
-    assert(mgr.acquire(r2, t1 + 10_000_000) == .Wait { wait_ns: MIN_RETRY_DELAY_NS - 10_000_000, global: true })
-    assert(mgr.record_rate_limit(r1, 0, .Global, 1, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 2, global: true })
-    assert(mgr.record_rate_limit(r1, 0, .Global, 2, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 3, global: true })
-    assert(mgr.record_rate_limit(r1, 0, .Global, 3, t1) == .Exhausted)
+    let pg0 = mgr.acquire(r1, t1)?
+    assert(mgr.rate_limited(move pg0, 0, .Global, 0, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 1, global: true })
+    match (try mgr.acquire(r2, t1 + 10_000_000)) {
+        .Ok(p) => { mgr.cancel(move p); assert(false) }
+        .Err(w) => assert(w == RateLimitWait { wait_ns: MIN_RETRY_DELAY_NS - 10_000_000, global: true })
+    }
+    let t2 = t1 + 1_000_000_000
+    let pg1 = mgr.acquire(r1, t2)?
+    assert(mgr.rate_limited(move pg1, 0, .Global, 1, t2) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 2, global: true })
+    let t3 = t2 + 1_000_000_000
+    let pg2 = mgr.acquire(r1, t3)?
+    assert(mgr.rate_limited(move pg2, 0, .Global, 2, t3) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 3, global: true })
+    let t4 = t3 + 1_000_000_000
+    let pg3 = mgr.acquire(r1, t4)?
+    assert(mgr.rate_limited(move pg3, 0, .Global, 3, t4) == .Exhausted)
 
     // Idle pruning cleans expired windows.
-    let pruned = mgr.prune_idle(t1 + 10_000_000_000)
+    let pruned = mgr.prune_idle(t4 + 10_000_000_000)
     assert(pruned >= 1)
 }

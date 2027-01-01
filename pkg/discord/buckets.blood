@@ -1,21 +1,15 @@
 /// Route-keyed Discord REST rate-limit bucket manager (`caps: []`).
 ///
-/// Uses `ratelimit.Limiter` for the global 50 req/s cap and unmapped default routes,
-/// and true fixed-window `(remaining, reset_at_ns)` tracking in `std.SecureMap` for
-/// Discord's untrusted `X-RateLimit-Bucket` headers with bounded capacity and eviction.
+/// Tracks the global 50 req/s cap via `ratelimit.Limiter` and per-bucket fixed windows,
+/// backoffs, and in-flight counts across just 2 maps (`route_buckets` + `buckets`)
+/// with a `linear struct Permit` enforcing explicit completion or cancellation.
 namespace discord
 
 /// Minimum clamped retry delay in milliseconds (250 ms).
 pub const MIN_RETRY_DELAY_MS: u64 = 250
 
-/// Maximum clamped retry delay in milliseconds (60 s).
-pub const MAX_RETRY_DELAY_MS: u64 = 60_000
-
 /// Minimum clamped retry delay (250 ms) so 0/negative Retry-After values never busy-spin.
 pub const MIN_RETRY_DELAY_NS: u64 = 250_000_000
-
-/// Maximum clamped retry delay (60 s).
-pub const MAX_RETRY_DELAY_NS: u64 = 60_000_000_000
 
 /// Discord's global REST rate limit (50 requests per second).
 pub const GLOBAL_RATE_PER_SEC: u64 = 50
@@ -43,16 +37,25 @@ pub fn RouteKey.channel_id(r: RouteKey) -> ChannelId {
     }
 }
 
-/// True fixed-window state reported by Discord `X-RateLimit-Remaining` + `X-RateLimit-Reset-After`.
-@derive(Copy, Eq)
-priv struct FixedWindowBucket {
-    remaining: u32
-    reset_at_ns: u64
+priv fn route_default_key(r: RouteKey) -> str {
+    let ch = r.channel_id().raw()
+    match r {
+        .CreateMessage(_) => "route:create:$ch"
+        .EditMessage(_) => "route:edit:$ch"
+        .ReadHistory(_) => "route:history:$ch"
+        .Reaction(_) => "route:react:$ch"
+        .TriggerTyping(_) => "route:typing:$ch"
+        .GetChannel(_) => "route:channel:$ch"
+    }
+}
+
+priv fn scoped_bucket_key(bucket: str, channel_id: ChannelId) -> str {
+    "bucket:$bucket:${channel_id.raw()}"
 }
 
 /// Discord REST 429 rate-limit scope parsed from `X-RateLimit-Scope` / `X-RateLimit-Global`.
-/// Per Serenity/Twilight, `.Shared` 429s apply retry backoff to the triggering request only
-/// without poisoning this bot's own bucket window or global limiter.
+/// `.Shared` 429s apply retry backoff to the triggering request only without poisoning
+/// this bot's own bucket window or global limiter.
 @derive(Copy, Eq, Hash, Show)
 pub enum RateLimitScope {
     User
@@ -79,17 +82,23 @@ pub struct BucketConfig {
     pub global_burst: u64 = GLOBAL_RATE_PER_SEC
     pub default_route_per_sec: u64 = 5
     pub default_route_burst: u64 = 5
-    pub max_routes: u64 = 1024
     pub max_retries: u64 = 8
     pub min_retry_ns: u64 = MIN_RETRY_DELAY_NS
-    pub max_retry_ns: u64 = MAX_RETRY_DELAY_NS
+    pub max_retry_ns: u64 = 60_000_000_000
 }
 
-/// Result of attempting to acquire rate-limit capacity for a route at `now_ns`.
+/// Returned when `BucketManager.acquire` must wait before dispatching.
 @derive(Copy, Eq, Show)
-pub enum AcquireDecision {
-    Allowed
-    Wait { wait_ns: u64, global: bool }
+pub struct RateLimitWait {
+    pub wait_ns: u64
+    pub global: bool
+}
+
+/// Linear reservation token proving capacity was acquired for `route`.
+/// Must be consumed via `BucketManager.complete`, `BucketManager.rate_limited`, or `BucketManager.cancel`.
+pub linear struct Permit {
+    pub route: RouteKey
+    priv bucket_key: str
 }
 
 /// Result of recording a 429 rate-limit response at `now_ns`.
@@ -104,7 +113,7 @@ pub enum RetryDecision {
 pub fn clamp_retry_ms_to_ns(
     retry_after_ms: i64,
     min_ns: u64 = MIN_RETRY_DELAY_NS,
-    max_ns: u64 = MAX_RETRY_DELAY_NS,
+    max_ns: u64 = 60_000_000_000,
 ) -> u64 {
     let floor = if min_ns == 0 { 1u64 } else { min_ns }
     let ceiling = std.num.max(floor, max_ns)
@@ -117,7 +126,7 @@ pub fn clamp_retry_ms_to_ns(
 pub fn clamp_retry_seconds_to_ms(
     seconds: f64,
     min_ms: u64 = MIN_RETRY_DELAY_MS,
-    max_ms: u64 = MAX_RETRY_DELAY_MS,
+    max_ms: u64 = MAX_BACKOFF_MS,
 ) -> u64 {
     let floor = if min_ms == 0 { 1u64 } else { min_ms }
     let ceiling = std.num.max(floor, max_ms)
@@ -129,305 +138,6 @@ pub fn clamp_retry_seconds_to_ms(
     std.num.clamp(ms, floor, ceiling)
 }
 
-priv fn scoped_bucket_key(bucket: str, channel_id: ChannelId) -> str {
-    "$bucket:${channel_id.raw()}"
-}
-
-priv fn default_sip_key() -> std.crypto.SipKey {
-    std.crypto.SipKey.from_bytes([
-        0x76u8, 0x69u8, 0x7au8, 0x2du8, 0x64u8, 0x69u8, 0x73u8, 0x63u8,
-        0x6fu8, 0x72u8, 0x64u8, 0x2du8, 0x62u8, 0x75u8, 0x63u8, 0x6bu8,
-    ])
-}
-
-/// Pure, explicit-clock Discord REST rate-limit bucket manager backed by `ratelimit`
-/// (global + unmapped routes) and `std.SecureMap` (fixed-window untrusted bucket hashes).
-pub struct BucketManager {
-    priv config: BucketConfig
-    priv global_limiter: ratelimit.Limiter
-    priv route_limiters: Map<RouteKey, ratelimit.Limiter>
-    priv route_buckets: Map<RouteKey, str>
-    priv shared_buckets: std.SecureMap<str, FixedWindowBucket>
-    priv global_blocked_until_ns: u64 = 0
-    priv saturated_blocked_until_ns: u64 = 0
-    priv route_blocked_until_ns: Map<RouteKey, u64>
-    priv bucket_blocked_until_ns: std.SecureMap<str, u64>
-    priv in_flight_routes: Map<RouteKey, u32>
-    priv in_flight_buckets: std.SecureMap<str, u32>
-}
-
-pub fn BucketManager.with_sip_key(config: BucketConfig, key: std.crypto.SipKey) -> BucketManager {
-    let global_limiter = ratelimit.Limiter.new(
-        ratelimit.Config.per_second(config.global_per_sec, config.global_burst),
-    )
-    BucketManager {
-        config
-        global_limiter
-        route_limiters: Map.new<RouteKey, ratelimit.Limiter>()
-        route_buckets: Map.new<RouteKey, str>()
-        shared_buckets: std.SecureMap.with_key<str, FixedWindowBucket>(key)
-        route_blocked_until_ns: Map.new<RouteKey, u64>()
-        bucket_blocked_until_ns: std.SecureMap.with_key<str, u64>(key)
-        in_flight_routes: Map.new<RouteKey, u32>()
-        in_flight_buckets: std.SecureMap.with_key<str, u32>(key)
-    }
-}
-
-pub fn BucketManager.new(config: BucketConfig = BucketConfig {}) -> BucketManager {
-    BucketManager.with_sip_key(config, default_sip_key())
-}
-
-pub fn BucketManager.config(m: BucketManager) -> BucketConfig { m.config }
-pub fn BucketManager.global_blocked_until(m: BucketManager) -> u64 { m.global_blocked_until_ns }
-pub fn BucketManager.route_bucket_count(m: BucketManager) -> u64 { m.route_buckets.len() }
-pub fn BucketManager.shared_bucket_count(m: BucketManager) -> u64 { m.shared_buckets.len() }
-
-priv fn add_in_flight(mut m: BucketManager, route: RouteKey, key_opt: Option<str>) {
-    let cur = m.in_flight_routes.lookup(route) ?? 0u32
-    m.in_flight_routes.insert(route, cur.saturating_add(1u32))
-    if key_opt is .Some(key) {
-        let owned = key.clone()
-        let bcur = m.in_flight_buckets.get_cloned_str(owned) ?? 0u32
-        m.in_flight_buckets.insert(owned, bcur.saturating_add(1u32))
-    }
-}
-
-priv fn dec_in_flight(mut m: BucketManager, route: RouteKey, key_opt: Option<str>) -> u32 {
-    let cur = m.in_flight_routes.lookup(route) ?? 0u32
-    if cur <= 1u32 {
-        let _ = m.in_flight_routes.remove(route)
-    } else {
-        m.in_flight_routes.insert(route, cur - 1u32)
-    }
-    if key_opt is .Some(key) {
-        let owned = key.clone()
-        let bcur = m.in_flight_buckets.get_cloned_str(owned) ?? 0u32
-        let next = if bcur <= 1u32 {
-            let _ = m.in_flight_buckets.remove(owned)
-            0u32
-        } else {
-            m.in_flight_buckets.insert(owned, bcur - 1u32)
-            bcur - 1u32
-        }
-        return next
-    }
-    if cur <= 1u32 { 0u32 } else { cur - 1u32 }
-}
-
-/// Releases one outstanding in-flight reservation for `route` (e.g. on transport failure or disconnect).
-pub fn BucketManager.release(mut m: BucketManager, route: RouteKey) {
-    let key_opt: Option<str> = match m.route_buckets.get_cloned(route) {
-        .Some(bucket) => .Some(scoped_bucket_key(bucket, route.channel_id()))
-        .None => .None
-    }
-    let _ = dec_in_flight(mut m, route, key_opt)
-}
-
-/// Returns `true` if `route` is currently blocked by an active global or per-bucket backoff window.
-pub fn BucketManager.is_blocked(m: BucketManager, route: RouteKey, now_ns: u64) -> bool {
-    if now_ns < m.global_blocked_until_ns { return true }
-    if m.route_blocked_until_ns.lookup(route) is .Some(until) && now_ns < until { return true }
-    if m.route_buckets.get_view(route) is .Some(bucket) {
-        let key = scoped_bucket_key(bucket.to_owned(), route.channel_id())
-        if m.bucket_blocked_until_ns.get_cloned_str(key) is .Some(until) && now_ns < until {
-            return true
-        }
-        if m.shared_buckets.get_cloned_str(key) is .Some(win) && win.remaining == 0u32 && now_ns < win.reset_at_ns {
-            return true
-        }
-        return false
-    }
-    now_ns < m.saturated_blocked_until_ns
-}
-
-/// Checks global and per-route limits at explicit `now_ns`.
-/// Consumes global + route capacity atomically (cancels global reservation if the route denies)
-/// and tracks outstanding in-flight reservations per route/bucket.
-pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64) -> AcquireDecision {
-    if now_ns < m.global_blocked_until_ns {
-        return .Wait { wait_ns: m.global_blocked_until_ns - now_ns, global: true }
-    }
-    if m.route_blocked_until_ns.lookup(route) is .Some(until) && now_ns < until {
-        return .Wait { wait_ns: until - now_ns, global: false }
-    }
-    let key_opt: Option<str> = match m.route_buckets.get_cloned(route) {
-        .Some(bucket) => .Some(scoped_bucket_key(bucket, route.channel_id()))
-        .None => .None
-    }
-    if key_opt is .Some(key) {
-        if m.bucket_blocked_until_ns.get_cloned_str(key) is .Some(until) && now_ns < until {
-            return .Wait { wait_ns: until - now_ns, global: false }
-        }
-    } else if now_ns < m.saturated_blocked_until_ns {
-        return .Wait { wait_ns: clamp_wait_ns(m.saturated_blocked_until_ns - now_ns, m.config.min_retry_ns, m.config.max_retry_ns), global: false }
-    }
-
-    let gres = match m.global_limiter.reserve(now_ns, 0) {
-        .Reserved(r) => r
-        .Denied { retry_after_ns } => {
-            return .Wait { wait_ns: clamp_wait_ns(retry_after_ns, m.config.min_retry_ns, m.config.max_retry_ns), global: true }
-        }
-        .ExceedsBurst => return .Wait { wait_ns: clamp_retry_ms_to_ns(0, m.config.min_retry_ns, m.config.max_retry_ns), global: true }
-    }
-
-    if key_opt is .Some(key) {
-        if m.shared_buckets.get_cloned_str(key) is .Some(win) {
-            if now_ns >= win.reset_at_ns {
-                let _ = m.shared_buckets.remove(key)
-                add_in_flight(mut m, route, .Some(key.clone()))
-                return .Allowed
-            }
-            if win.remaining > 0u32 {
-                m.shared_buckets.insert(key.clone(), FixedWindowBucket { remaining: win.remaining - 1u32, reset_at_ns: win.reset_at_ns })
-                add_in_flight(mut m, route, .Some(key.clone()))
-                return .Allowed
-            }
-            m.global_limiter.cancel(now_ns, gres)
-            return .Wait {
-                wait_ns: clamp_wait_ns(win.reset_at_ns - now_ns, m.config.min_retry_ns, m.config.max_retry_ns),
-                global: false,
-            }
-        }
-    }
-
-    match check_default_route(mut m, route, now_ns) {
-        .Allowed => {
-            add_in_flight(mut m, route, key_opt)
-            .Allowed
-        }
-        .Denied { retry_after_ns } => {
-            m.global_limiter.cancel(now_ns, gres)
-            .Wait { wait_ns: clamp_wait_ns(retry_after_ns, m.config.min_retry_ns, m.config.max_retry_ns), global: false }
-        }
-        .ExceedsBurst => {
-            m.global_limiter.cancel(now_ns, gres)
-            .Wait { wait_ns: clamp_retry_ms_to_ns(0, m.config.min_retry_ns, m.config.max_retry_ns), global: false }
-        }
-    }
-}
-
-priv fn check_default_route(mut m: BucketManager, route: RouteKey, now_ns: u64) -> ratelimit.Decision {
-    if m.route_limiters.lookup(route) is .Some(lim) {
-        let dec = lim.check(now_ns)
-        m.route_limiters.insert(route, lim)
-        return dec
-    }
-    if m.config.max_routes > 0 && m.route_limiters.len() >= m.config.max_routes {
-        let _ = prune_route_limiters(mut m, now_ns)
-        if m.route_limiters.len() >= m.config.max_routes {
-            return .Denied { retry_after_ns: clamp_retry_ms_to_ns(0, m.config.min_retry_ns, m.config.max_retry_ns) }
-        }
-    }
-    let lim = ratelimit.Limiter.new(
-        ratelimit.Config.per_second(m.config.default_route_per_sec, m.config.default_route_burst),
-    )
-    let dec = lim.check(now_ns)
-    if dec.is_allowed() {
-        m.route_limiters.insert(route, lim)
-    }
-    dec
-}
-
-priv fn prune_route_limiters(mut m: BucketManager, now_ns: u64) -> u64 {
-    let before = m.route_limiters.len()
-    m.route_limiters.retain(|_, lim: ratelimit.Limiter| -> bool { lim.available_tokens(now_ns) < lim.burst() })
-    before - m.route_limiters.len()
-}
-
-priv fn prune_expired_shared_buckets(mut m: BucketManager, now_ns: u64) {
-    m.shared_buckets.retain(|_, win: FixedWindowBucket| -> bool { now_ns < win.reset_at_ns })
-}
-
-priv fn prune_expired_bucket_backoffs(mut m: BucketManager, now_ns: u64) {
-    m.bucket_blocked_until_ns.retain(|_, until: u64| -> bool { now_ns < until })
-}
-
-priv fn prune_expired_route_backoffs(mut m: BucketManager, now_ns: u64) {
-    m.route_blocked_until_ns.retain(|_, until: u64| -> bool { now_ns < until })
-}
-
-priv fn route_mapping_is_active(m: BucketManager, route: RouteKey, bucket: str, now_ns: u64) -> bool {
-    if (m.in_flight_routes.lookup(route) ?? 0u32) > 0u32 { return true }
-    let key = scoped_bucket_key(bucket, route.channel_id())
-    if m.bucket_blocked_until_ns.get_cloned_str(key) is .Some(until) && now_ns < until { return true }
-    if m.shared_buckets.get_cloned_str(key) is .Some(win) && now_ns < win.reset_at_ns { return true }
-    false
-}
-
-priv fn try_insert_route_bucket(mut m: BucketManager, route: RouteKey, bucket: str, now_ns: u64) -> bool {
-    if m.route_buckets.contains(route) {
-        m.route_buckets.insert(route, bucket.clone())
-        return true
-    }
-    if m.config.max_routes > 0 && m.route_buckets.len() >= m.config.max_routes {
-        prune_expired_shared_buckets(mut m, now_ns)
-        prune_expired_bucket_backoffs(mut m, now_ns)
-        let expired: Vec<RouteKey> = []
-        for r in m.route_buckets.keys_view() {
-            if m.route_buckets.get_view(r) is .Some(b) {
-                if !route_mapping_is_active(m, r, b.to_owned(), now_ns) {
-                    expired.push(r)
-                }
-            }
-        }
-        for r in expired {
-            let _ = m.route_buckets.remove(r)
-        }
-        if m.route_buckets.len() >= m.config.max_routes {
-            return false
-        }
-    }
-    m.route_buckets.insert(route, bucket.clone())
-    true
-}
-
-priv fn try_insert_shared_bucket(mut m: BucketManager, key: str, win: FixedWindowBucket, now_ns: u64) -> bool {
-    if m.shared_buckets.contains_str(key) {
-        m.shared_buckets.insert(key.clone(), win)
-        return true
-    }
-    if m.config.max_routes > 0 && m.shared_buckets.len() >= m.config.max_routes {
-        prune_expired_shared_buckets(mut m, now_ns)
-        if m.shared_buckets.len() >= m.config.max_routes {
-            return false
-        }
-    }
-    m.shared_buckets.insert(key.clone(), win)
-    true
-}
-
-priv fn record_bucket_backoff(mut m: BucketManager, key: str, until: u64, now_ns: u64) {
-    if m.bucket_blocked_until_ns.contains_str(key) {
-        let prev = m.bucket_blocked_until_ns.get_cloned_str(key) ?? 0u64
-        m.bucket_blocked_until_ns.insert(key.clone(), std.num.max(prev, until))
-        return
-    }
-    if m.config.max_routes > 0 && m.bucket_blocked_until_ns.len() >= m.config.max_routes {
-        prune_expired_bucket_backoffs(mut m, now_ns)
-        if m.bucket_blocked_until_ns.len() >= m.config.max_routes {
-            // Saturated with active backoffs: conservatively hold unmapped traffic without discarding live windows.
-            m.saturated_blocked_until_ns = std.num.max(m.saturated_blocked_until_ns, until)
-            return
-        }
-    }
-    m.bucket_blocked_until_ns.insert(key.clone(), until)
-}
-
-priv fn record_route_backoff(mut m: BucketManager, route: RouteKey, until: u64, now_ns: u64) {
-    if m.route_blocked_until_ns.lookup(route) is .Some(prev) {
-        m.route_blocked_until_ns.insert(route, std.num.max(prev, until))
-        return
-    }
-    if m.config.max_routes > 0 && m.route_blocked_until_ns.len() >= m.config.max_routes {
-        prune_expired_route_backoffs(mut m, now_ns)
-        if m.route_blocked_until_ns.len() >= m.config.max_routes {
-            m.saturated_blocked_until_ns = std.num.max(m.saturated_blocked_until_ns, until)
-            return
-        }
-    }
-    m.route_blocked_until_ns.insert(route, until)
-}
-
 priv fn clamp_wait_ns(raw_ns: u64, min_ns: u64, max_ns: u64) -> u64 {
     let floor = if min_ns == 0 { 1u64 } else { min_ns }
     let ceiling = std.num.max(floor, max_ns)
@@ -435,22 +145,152 @@ priv fn clamp_wait_ns(raw_ns: u64, min_ns: u64, max_ns: u64) -> u64 {
     std.num.min(raw_ns, ceiling)
 }
 
-/// Updates fixed-window bucket state and proactive exhaustion windows from Discord headers.
-/// Subtracts still-outstanding in-flight reservations so delayed responses never replenish reserved permits.
-pub fn BucketManager.record_response(mut m: BucketManager, route: RouteKey, headers: BucketHeaders, now_ns: u64) {
-    let existing_key: Option<str> = match m.route_buckets.get_cloned(route) {
-        .Some(b) => .Some(scoped_bucket_key(b, route.channel_id()))
-        .None => .None
+/// Unified per-bucket state holding fixed-window remaining/reset, 429 backoff,
+/// in-flight reservations, and default unmapped-route pacing limiter.
+@derive(Eq)
+priv struct BucketState {
+    remaining: Option<u32> = .None
+    reset_at_ns: u64 = 0
+    blocked_until_ns: u64 = 0
+    in_flight: u32 = 0
+    limiter: Option<ratelimit.Limiter> = .None
+}
+
+/// Pure, explicit-clock Discord REST rate-limit bucket manager backed by 2 maps
+/// (`route_buckets` and `buckets`) plus a caller-supplied `SipKey`.
+pub struct BucketManager {
+    priv config: BucketConfig
+    priv global_limiter: ratelimit.Limiter
+    priv global_blocked_until_ns: u64 = 0
+    priv route_buckets: Map<RouteKey, str>
+    priv buckets: std.SecureMap<str, BucketState>
+}
+
+pub fn BucketManager.new(key: std.crypto.SipKey, config: BucketConfig = BucketConfig {}) -> BucketManager {
+    let global_limiter = ratelimit.Limiter.new(
+        ratelimit.Config.per_second(config.global_per_sec, config.global_burst),
+    )
+    BucketManager {
+        config
+        global_limiter
+        route_buckets: Map.new<RouteKey, str>()
+        buckets: std.SecureMap.with_key<str, BucketState>(key)
     }
-    let remaining_in_flight = dec_in_flight(mut m, route, existing_key)
+}
+
+pub fn BucketManager.config(m: BucketManager) -> BucketConfig { m.config }
+pub fn BucketManager.global_blocked_until(m: BucketManager) -> u64 { m.global_blocked_until_ns }
+pub fn BucketManager.route_bucket_count(m: BucketManager) -> u64 { m.route_buckets.len() }
+pub fn BucketManager.bucket_count(m: BucketManager) -> u64 { m.buckets.len() }
+
+priv fn BucketManager.key_for(m: BucketManager, route: RouteKey) -> str {
+    match m.route_buckets.get_view(route) {
+        .Some(bucket) => scoped_bucket_key(bucket.to_owned(), route.channel_id())
+        .None => route_default_key(route)
+    }
+}
+
+priv fn BucketManager.dec_in_flight(mut m: BucketManager, key: str) -> u32 {
+    let .Some(st) = m.buckets.get_cloned_str(key) else { return 0u32 }
+    let next = st.in_flight.saturating_sub(1u32)
+    st.in_flight = next
+    m.buckets.insert(key.clone(), st)
+    next
+}
+
+/// Returns `true` if `route` is currently blocked by an active global or per-bucket backoff window.
+pub fn BucketManager.is_blocked(m: BucketManager, route: RouteKey, now_ns: u64) -> bool {
+    if now_ns < m.global_blocked_until_ns { return true }
+    let key = m.key_for(route)
+    if m.buckets.get_view_str(key) is .Some(st) {
+        if now_ns < st.blocked_until_ns { return true }
+        if st.remaining == .Some(0u32) && now_ns < st.reset_at_ns { return true }
+    }
+    false
+}
+
+/// Checks global and per-route limits at explicit `now_ns`.
+/// Consumes global + route capacity atomically (cancels global reservation if the route denies)
+/// and returns a linear `Permit` that must be consumed on completion, 429, or cancellation.
+pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64) -> Permit fails { RateLimitWait } {
+    if now_ns < m.global_blocked_until_ns {
+        fail RateLimitWait { wait_ns: m.global_blocked_until_ns - now_ns, global: true }
+    }
+    let key = m.key_for(route)
+    let st = m.buckets.get_cloned_str(key) ?? BucketState {}
+    if now_ns < st.blocked_until_ns {
+        fail RateLimitWait { wait_ns: st.blocked_until_ns - now_ns, global: false }
+    }
+    if st.remaining is .Some(rem) {
+        if now_ns >= st.reset_at_ns {
+            st.remaining = .None
+            st.reset_at_ns = 0
+        } else if rem == 0u32 {
+            fail RateLimitWait {
+                wait_ns: clamp_wait_ns(st.reset_at_ns - now_ns, m.config.min_retry_ns, m.config.max_retry_ns),
+                global: false,
+            }
+        }
+    }
+
+    let gres = match m.global_limiter.reserve(now_ns, 0) {
+        .Reserved(r) => r
+        .Denied { retry_after_ns } => {
+            fail RateLimitWait { wait_ns: clamp_wait_ns(retry_after_ns, m.config.min_retry_ns, m.config.max_retry_ns), global: true }
+        }
+        .ExceedsBurst => {
+            fail RateLimitWait { wait_ns: clamp_retry_ms_to_ns(0, m.config.min_retry_ns, m.config.max_retry_ns), global: true }
+        }
+    }
+
+    if st.remaining is .Some(rem) {
+        st.remaining = .Some(rem - 1u32)
+        st.in_flight = st.in_flight.saturating_add(1u32)
+        m.buckets.insert(key.clone(), st)
+        return Permit { route, bucket_key: key }
+    }
+
+    let lim = st.limiter ?? ratelimit.Limiter.new(
+        ratelimit.Config.per_second(m.config.default_route_per_sec, m.config.default_route_burst),
+    )
+    match lim.check(now_ns) {
+        .Allowed => {
+            st.limiter = .Some(lim)
+            st.in_flight = st.in_flight.saturating_add(1u32)
+            m.buckets.insert(key.clone(), st)
+            Permit { route, bucket_key: key }
+        }
+        .Denied { retry_after_ns } => {
+            m.global_limiter.cancel(now_ns, gres)
+            fail RateLimitWait { wait_ns: clamp_wait_ns(retry_after_ns, m.config.min_retry_ns, m.config.max_retry_ns), global: false }
+        }
+        .ExceedsBurst => {
+            m.global_limiter.cancel(now_ns, gres)
+            fail RateLimitWait { wait_ns: clamp_retry_ms_to_ns(0, m.config.min_retry_ns, m.config.max_retry_ns), global: false }
+        }
+    }
+}
+
+/// Cancels an acquired permit without response headers (e.g. transport error, timeout, or shutdown).
+pub fn BucketManager.cancel(mut m: BucketManager, move permit: Permit) {
+    let Permit { bucket_key, .. } = move permit
+    let _ = m.dec_in_flight(bucket_key)
+}
+
+/// Consumes an acquired permit upon receiving a non-429 response and updates fixed-window state
+/// from Discord's `X-RateLimit-*` headers, subtracting still-outstanding in-flight permits.
+pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers: BucketHeaders, now_ns: u64) {
+    let Permit { route, bucket_key } = move permit
+    let remaining_in_flight = m.dec_in_flight(bucket_key)
 
     if headers.bucket is .Some(bucket) && !bucket.is_empty() {
-        let key = scoped_bucket_key(bucket, route.channel_id())
-        let mapped = try_insert_route_bucket(mut m, route, bucket, now_ns)
+        let target_key = scoped_bucket_key(bucket, route.channel_id())
+        m.route_buckets.insert(route, bucket.clone())
         if headers.remaining is .Some(rem) {
+            let st = m.buckets.get_cloned_str(target_key) ?? BucketState {}
             let rem_u32 = std.num.min(rem, std.u32.MAX.to_u64()).to_u32()
-            let bucket_in_flight = std.num.max(remaining_in_flight, m.in_flight_buckets.get_cloned_str(key) ?? 0u32)
-            let effective_rem = rem_u32.saturating_sub(bucket_in_flight)
+            let in_flight = std.num.max(remaining_in_flight, st.in_flight)
+            let effective_rem = rem_u32.saturating_sub(in_flight)
             let wait_ns = if effective_rem == 0u32 {
                 clamp_retry_ms_to_ns(headers.reset_after_ms ?? 0, m.config.min_retry_ns, m.config.max_retry_ns)
             } else {
@@ -461,50 +301,45 @@ pub fn BucketManager.record_response(mut m: BucketManager, route: RouteKey, head
                 }
             }
             let reset_at_ns = now_ns.saturating_add(wait_ns)
-            if mapped {
-                let stored = try_insert_shared_bucket(mut m, key, FixedWindowBucket { remaining: effective_rem, reset_at_ns }, now_ns)
-                if !stored && effective_rem == 0u32 {
-                    m.saturated_blocked_until_ns = std.num.max(m.saturated_blocked_until_ns, reset_at_ns)
-                }
-                if effective_rem == 0u32 {
-                    record_bucket_backoff(mut m, key, reset_at_ns, now_ns)
-                }
-            } else if effective_rem == 0u32 {
-                m.saturated_blocked_until_ns = std.num.max(m.saturated_blocked_until_ns, reset_at_ns)
+            st.remaining = .Some(effective_rem)
+            st.reset_at_ns = reset_at_ns
+            if effective_rem == 0u32 {
+                st.blocked_until_ns = std.num.max(st.blocked_until_ns, reset_at_ns)
             }
+            m.buckets.insert(target_key, st)
         }
     } else if headers.remaining is .Some(0) {
         let wait_ns = clamp_retry_ms_to_ns(headers.reset_after_ms ?? 0, m.config.min_retry_ns, m.config.max_retry_ns)
         let until = now_ns.saturating_add(wait_ns)
-        record_route_backoff(mut m, route, until, now_ns)
+        let st = m.buckets.get_cloned_str(bucket_key) ?? BucketState {}
+        st.blocked_until_ns = std.num.max(st.blocked_until_ns, until)
+        m.buckets.insert(bucket_key, st)
     }
 }
 
-/// Records an HTTP 429 rate-limit response and returns a bounded, non-zero retry decision.
+/// Consumes an acquired permit on an HTTP 429 rate-limit response and returns a retry decision.
 /// On `.Shared` (`X-RateLimit-Scope: shared`), schedules backoff for this request without
-/// poisoning the bot's own bucket window or global limiter.
-pub fn BucketManager.record_rate_limit(
+/// poisoning this bot's own bucket window or global limiter.
+pub fn BucketManager.rate_limited(
     mut m: BucketManager,
-    route: RouteKey,
+    move permit: Permit,
     retry_after_ms: i64,
     scope: RateLimitScope,
     attempt: u64,
     now_ns: u64,
 ) -> RetryDecision {
-    let existing_key: Option<str> = match m.route_buckets.get_cloned(route) {
-        .Some(b) => .Some(scoped_bucket_key(b, route.channel_id()))
-        .None => .None
-    }
-    let _ = dec_in_flight(mut m, route, existing_key)
+    let Permit { route, bucket_key } = move permit
+    let _ = m.dec_in_flight(bucket_key)
 
     let wait_ns = clamp_retry_ms_to_ns(retry_after_ms, m.config.min_retry_ns, m.config.max_retry_ns)
     let until = now_ns.saturating_add(wait_ns)
     match scope {
         .Global => m.global_blocked_until_ns = std.num.max(m.global_blocked_until_ns, until)
-        .User => if existing_key is .Some(key) {
-            record_bucket_backoff(mut m, key, until, now_ns)
-        } else {
-            record_route_backoff(mut m, route, until, now_ns)
+        .User => {
+            let key = m.key_for(route)
+            let st = m.buckets.get_cloned_str(key) ?? BucketState {}
+            st.blocked_until_ns = std.num.max(st.blocked_until_ns, until)
+            m.buckets.insert(key, st)
         }
         .Shared => {}
     }
@@ -512,17 +347,23 @@ pub fn BucketManager.record_rate_limit(
     .RetryAfter { wait_ns, next_attempt: attempt + 1, global: scope == .Global }
 }
 
-/// Prunes idle default route limiters, expired fixed-window buckets, and expired backoff entries at `now_ns`.
+/// Prunes expired bucket entries with no active window, backoff, or in-flight permits at `now_ns`.
 pub fn BucketManager.prune_idle(mut m: BucketManager, now_ns: u64) -> u64 {
-    let removed = prune_route_limiters(mut m, now_ns)
-    let before_shared = m.shared_buckets.len()
-    prune_expired_shared_buckets(mut m, now_ns)
-    let before_routes = m.route_blocked_until_ns.len()
-    prune_expired_route_backoffs(mut m, now_ns)
-    let before_buckets = m.bucket_blocked_until_ns.len()
-    prune_expired_bucket_backoffs(mut m, now_ns)
+    let stale: Vec<str> = []
+    for k in m.buckets.keys_view() {
+        let keep = if m.buckets.get_view_str(k) is .Some(st) {
+            st.in_flight > 0u32
+                || now_ns < st.blocked_until_ns
+                || (st.remaining.is_some() && now_ns < st.reset_at_ns)
+                || (st.limiter is .Some(lim) && lim.available_tokens(now_ns) < lim.burst())
+        } else {
+            false
+        }
+        if !keep { stale.push(k.clone()) }
+    }
+    let removed = 0u64
+    for k in stale {
+        if m.buckets.remove(k).is_some() { removed += 1u64 }
+    }
     removed
-        + (before_shared - m.shared_buckets.len())
-        + (before_routes - m.route_blocked_until_ns.len())
-        + (before_buckets - m.bucket_blocked_until_ns.len())
 }

@@ -41,7 +41,6 @@ pub enum BlobFailure {
     TimedOut
     Lost
     Capacity
-    TooLarge
     NotFound
     DigestMismatch
     InvalidDigest
@@ -52,7 +51,6 @@ pub enum BlobFailure {
 
 fn map_blob_error(err: viz.core.BlobError) -> BlobFailure {
     match err {
-        .TooLarge => .TooLarge
         .NotFound => .NotFound
         .DigestMismatch => .DigestMismatch
         .InvalidDigest => .InvalidDigest

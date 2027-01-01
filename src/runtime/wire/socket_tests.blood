@@ -24,9 +24,9 @@ test "partial reads wait for the body and coalesced frames stay ordered" {
 }
 
 @tag("host")
-test "premature EOF and oversized prefix fail without reading the missing payload" {
+test "premature EOF fails cleanly with Truncated" {
     provide { std.sys.Net.Live, std.sys.Unix.Live } {
-        let samples: Vec<Vec<u8>> = [[0,0], [0,0,0,9,1], [255,255,255,255]]
+        let samples: Vec<Vec<u8>> = [[0,0], [0,0,0,9,1]]
         for bytes in samples {
             let (a,b) = std.sys.Unix.pair()?
             defer std.sys.Net.close_quiet(move b)
@@ -39,17 +39,16 @@ test "premature EOF and oversized prefix fail without reading the missing payloa
                 Error.Closed
             } catch {
                 Error.Truncated => Error.Truncated
-                Error.Limit => Error.Limit
                 _ => ?
             }
-            assert(error == if bytes[0] == 255 { Error.Limit } else { Error.Truncated })
+            assert(error == Error.Truncated)
             assert(input.len() == bytes.len())
         }
     }
 }
 
 @tag("host")
-test "each peer has one subscription slot and excess streams get Busy" {
+test "multiple local peers subscribe concurrently and track independent cursors" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
@@ -59,7 +58,7 @@ test "each peer has one subscription slot and excess streams get Busy" {
         let streams = Vec.new_linear<Stream>()
         defer close_all(move streams)
         let machine = viz.core.Machine { value: 1 }
-        for _ in 0..MAX_STREAMS {
+        for _ in 0u64..8u64 {
             streams.push_linear(Stream.connect(path)?)
             let id = listener.accept()?
             listener.write(id, .Welcome(machine, viz.core.StoreId { value: 2 }))?
@@ -67,22 +66,9 @@ test "each peer has one subscription slot and excess streams get Busy" {
             listener.write(id, .Snapshot(viz.core.Snapshot { machine }))?
             assert(listener.peer_cursor(id)? == .Some(viz.core.SyncSeq { value: 0 }))
         }
-        let overflow = Stream.connect(path)?
-        defer Stream.close(move overflow)
-        // Client sends Hello before server rejects as Busy; server must shut down write cleanly without RST.
-        overflow.send(.Hello(VERSION))?
-        let busy = try {
-            let _ = listener.accept()?
-            false
-        } catch {
-            Error.Busy => true
-            _ => ?
-        }
-        assert(busy)
-        assert(overflow.receive()? == .Busy)
         listener.drop_peer(PeerId { value: 1 })
         streams.push_linear(Stream.connect(path)?)
-        assert(listener.accept()?.value > MAX_STREAMS)
+        assert(listener.accept()?.value > 8u64)
     }
 }
 
@@ -159,45 +145,6 @@ test "P0-5: Listener.write buffers large frames and drains across ticks via send
         }
         assert(test_pending_outbound(listener, peer_id) == 0)
         assert(got == .Some(.Answer(big_res)))
-    }
-}
-
-@tag("host")
-test "P0-5: Listener.write rejects slow reader exceeding bounded outbound cap with Error.Limit" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move dir)?
-        let path = dir.join("cap")?
-        let listener = Listener.bind(path)?
-        defer Listener.close(move listener)?
-
-        let client_fd = std.sys.Unix.connect(path)?
-        defer std.sys.Net.close_quiet(move client_fd)
-        let peer_id = listener.accept()?
-
-        // Queue 2 MiB frames to an unread peer until MAX_PEER_OUTBOUND is exceeded -> Error.Limit.
-        let payload = Vec.filled(2 * 1024 * 1024, 0x33u8)
-        let info = viz.core.BlobRef {
-            digest: viz.core.BlobDigest.from_bytes(payload)
-            size_bytes: payload.len()
-            mime: "application/octet-stream"
-            filename: "overflow.bin"
-        }
-        let limited = false
-        for _ in 0u64..16 {
-            let hit = try {
-                listener.write(peer_id, .BlobData { info: info.clone(), bytes: payload.clone() })?
-                false
-            } catch {
-                Error.Limit => true
-                _ => ?
-            }
-            if hit {
-                limited = true
-                break
-            }
-        }
-        assert(limited)
     }
 }
 

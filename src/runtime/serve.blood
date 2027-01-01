@@ -1,7 +1,5 @@
 namespace viz.runtime
 
-priv const MAX_WORKER_FRAMES_PER_TICK: u64 = 32u64
-
 /// Live server operational state tying together startup-validated configuration,
 /// structured diagnostic logging, and systemd readiness/watchdog notifications.
 pub struct ServerOps {
@@ -402,8 +400,7 @@ priv fn build_wire_prompt(
     from_harness: Option<str>,
     to_harness: str,
 ) -> str needs { sql.Db, std.Log } {
-    let overhead: u64 = 18
-    if prompt.starts_with("/") || prompt.len() + overhead >= acp.MAX_INPUT {
+    if prompt.starts_with("/") {
         return prompt.clone()
     }
     let .Ok((original_goal, recent_turns)) = try load_turn_digests(target, revision, context_since) else {
@@ -411,25 +408,20 @@ priv fn build_wire_prompt(
         return prompt.clone()
     }
     if recent_turns.is_empty() { return prompt.clone() }
-    let max_bytes = std.num.min(4096u64, acp.MAX_INPUT - prompt.len() - overhead)
     let summary = build_handoff(HandoffInput {
         reason,
         from_harness: from_harness.clone(),
         to_harness: to_harness.clone(),
         original_goal,
         recent_turns,
-        max_bytes,
+        max_bytes: 4096u64,
     })
-    let composed = compose_prompt(.Some(summary), prompt)
-    if composed.len() > acp.MAX_INPUT { return prompt.clone() }
-    composed
+    compose_prompt(.Some(summary), prompt)
 }
 
 priv fn build_warm_wire_prompt(warm_out: str, wire_prompt: str) -> str {
     if warm_out.is_empty() || wire_prompt.starts_with("/") { return wire_prompt.clone() }
-    let combined = "## Unsolicited Output\n$warm_out\n\n$wire_prompt"
-    if combined.len() > acp.MAX_INPUT { return wire_prompt.clone() }
-    combined
+    "## Unsolicited Output\n$warm_out\n\n$wire_prompt"
 }
 
 priv fn load_attachment_bytes(blobs: BlobStore, attachments: [viz.core.AttachmentSlot]) -> Map<viz.core.BlobDigest, Vec<u8>> needs { std.sys.Fs } {
@@ -739,8 +731,7 @@ priv fn Runtime.drive(
         let failure = ""
         let coalesced_chunk = ""
         let final_event: Option<viz.core.server.Progress> = .None
-        let frames_drained: u64 = 0u64
-        while frames_drained < MAX_WORKER_FRAMES_PER_TICK {
+        loop {
             let had_buffered = !workers[index].frames.is_empty()
             let polled = try {
                 Worker.poll(mut workers[index], turn_status, now)?
@@ -752,7 +743,6 @@ priv fn Runtime.drive(
                 did_work = true
                 break
             }
-            frames_drained += 1u64
             if had_buffered { did_work = true }
             match polled {
                 .Some(.Chunk(text)) => {
@@ -1172,7 +1162,6 @@ priv fn try_accept_peer(mut r: Runtime, now_ns: u64 = 0u64) -> bool needs { std.
         true
     } catch {
         std.sys.IoError { kind, .. } if is_transient_accept_io(kind) => false
-        viz.runtime.wire.Error.Busy => false
         _ => fail .Unavailable
     }
 }
@@ -1266,7 +1255,7 @@ priv fn serve_loop(
     let workers = Vec.new_linear<Worker>()
     let pool = WarmPool.new(ops.warm_limits())
     let discord = DiscordDriver.new(ops.discord())
-    defer discord.close()
+    defer DiscordDriver.close(move discord)
     let run_exit: ServeExit = try {
         run_serve_loop(mut r, mut workers, mut pool, mut discord, watch, mut ops)?
         .Ok

@@ -72,7 +72,7 @@ test "message chunking respects 2000 code points, UTF-8 boundaries, and code fen
     assert(short.len() == 1)
     assert(short[0] == "hello world")
 
-    // Long fence info-strings (> 64 bytes) are not reopened across splits, preventing chunk amplification.
+    // Long fence info-strings that would not fit on reopen are not reopened across splits.
     let huge_lang = std.text.repeat("x", 1500)
     let huge_fence = "```$huge_lang\n${std.text.repeat("a", 2500)}\n```"
     let huge_chunks = split_message(huge_fence)
@@ -150,6 +150,11 @@ test "file validation enforces limits, safe names, and resolves MIME via std.mim
     })?
     assert(explicit.content_type == "application/json")
 
+    // Legitimate filenames containing `..` (like `v1..v2.diff`) are accepted; only `.`, `..`, path separators, quotes, and control bytes are rejected.
+    let dotted = validate_file(FileUpload { filename: "v1..v2.diff", bytes: std.bytes.of_str("diff") })?
+    assert(dotted.filename == "v1..v2.diff")
+    assert((try validate_file(FileUpload { filename: ".", bytes: [1u8] })) is .Err(.Malformed(_)))
+    assert((try validate_file(FileUpload { filename: "..", bytes: [1u8] })) is .Err(.Malformed(_)))
     assert((try validate_file(FileUpload { filename: "big.bin", bytes: Vec.filled(64, 1u8) }, 32)) is .Err(.Limit(_)))
     assert((try validate_file(FileUpload { filename: "../etc/passwd", bytes: [1u8] })) is .Err(.Malformed(_)))
     assert((try validate_file(FileUpload { filename: "a/b.txt", bytes: [1u8] })) is .Err(.Malformed(_)))

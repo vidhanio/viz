@@ -1,7 +1,5 @@
 namespace viz.core
 
-pub const MAX_QUEUE: u64 = 128
-
 @derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct QueueId { pub value: u64 }
 
@@ -41,12 +39,12 @@ pub struct QueueItem {
     pub accepted_at: Timestamp
 }
 
-/// Projects any full `q.prompt` into a wire-safe bounded preview capped at `MAX_LIVE_TURN_PREVIEW`.
+/// Projects any full `q.prompt` into a snapshot preview sized to `LIVE_PREVIEW_BYTES`.
 pub fn QueueItem.bound_preview(mut q: QueueItem) {
     let full_len = std.num.max(q.prompt_bytes, q.prompt.len())
     q.prompt_bytes = full_len
-    if q.prompt.len() > MAX_LIVE_TURN_PREVIEW {
-        let cut = q.prompt.floor_char_boundary(MAX_LIVE_TURN_PREVIEW)
+    if q.prompt.len() > LIVE_PREVIEW_BYTES {
+        let cut = q.prompt.floor_char_boundary(LIVE_PREVIEW_BYTES)
         q.prompt = q.prompt[0..cut].clone()
         q.prompt_truncated = true
     } else if full_len > q.prompt.len() {

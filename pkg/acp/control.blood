@@ -152,7 +152,6 @@ pub fn Client.control(mut c: Client, operation: Control) -> Call fails { Error }
         _ if c.session.is_empty() => fail .Busy
         .Title(text) => {
             if !c.capabilities.title { fail .Unsupported }
-            if text.len() > MAX_INPUT { fail .Limit }
             c.side_call("session/set_title", TitleParams { session_id: c.session.clone(), title: text.clone() }, .Title)?
         }
         .Mode(mode) => {
@@ -169,7 +168,6 @@ pub fn Client.control(mut c: Client, operation: Control) -> Call fails { Error }
                 }
                 .Id(choice) => {
                     if choice.is_empty() { fail .Malformed }
-                    if choice.len() > MAX_INPUT { fail .Limit }
                     let kind: Option<str> = if modern { .Some("id") } else { .None }
                     let params = SetIdParams { session_id: c.session.clone(), config_id: key.clone(), kind, value: choice.clone() }
                     c.side_call("session/set_config_option", params, .Config)?

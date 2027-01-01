@@ -1,11 +1,7 @@
 namespace acp
 
-pub const MAX_FRAME: u64 = 4_194_304
-pub const MAX_INPUT: u64 = 2_097_152
-pub const MAX_PROMPT_BLOCKS: u64 = 64
-
 @derive(Copy, Eq, Show)
-pub enum Error { Busy, Limit, Malformed, Mismatch, Refused, SessionLost, Transport, Cancelled, Unsupported }
+pub enum Error { Busy, Malformed, Mismatch, Refused, SessionLost, Transport, Cancelled, Unsupported }
 
 @derive(Copy, Eq)
 pub enum Version { V1, V2 }
@@ -181,11 +177,10 @@ fn Client.request<P: std.Json>(mut c: Client, method: str, params: P, move phase
 }
 
 fn Client.encode<P: std.Json>(mut c: Client, method: str, params: P) -> str fails { Error } {
-    if c.serial >= 9007199254740991 { fail .Limit }
+    if c.serial >= 9007199254740991 { fail .Transport }
     let id = jsonrpc.Id.int(c.serial + 1)
     let .Ok(req) = try jsonrpc.Request.with_params<P>(move id, method.clone(), params) else { fail .Malformed }
     let .Ok(frame) = try jsonrpc.encode_request(req) else { fail .Malformed }
-    if frame.len() > MAX_FRAME { fail .Limit }
     c.serial += 1
     frame
 }
@@ -203,7 +198,7 @@ pub fn Client.open(mut c: Client, cwd: str, resume: Option<SessionId> = .None, r
     if !std.path.is_abs_in(.Posix, cwd) { fail .Malformed }
     if resume is .Some(session) {
         if !c.capabilities.resume && !c.capabilities.load { fail .Unsupported }
-        if session.value.is_empty() { fail .Limit }
+        if session.value.is_empty() { fail .Malformed }
         if replay && c.capabilities.version == .V2 {
             let params = ResumeReplayParams { cwd: cwd.clone(), session_id: session.value.clone() }
             return c.request("session/resume", params, .Opening(resume.clone()))?
@@ -222,7 +217,7 @@ pub fn Client.supports_image(c: Client) -> bool {
 
 pub fn Client.prompt(mut c: Client, text: str) -> Call fails { Error } {
     if !(c.phase is .Idle) { fail .Busy }
-    if text.is_empty() || text.len() > MAX_INPUT { fail .Limit }
+    if text.is_empty() { fail .Malformed }
     let params = PromptParams { session_id: c.session.clone(), prompt: [TextBlock { text: text.clone() }] }
     let frame = c.request("session/prompt", params, .Working)?
     c.last_message = .None
@@ -233,26 +228,17 @@ pub fn Client.prompt(mut c: Client, text: str) -> Call fails { Error } {
 
 pub fn Client.prompt_blocks(mut c: Client, blocks: [PromptBlock]) -> Call fails { Error } {
     if !(c.phase is .Idle) { fail .Busy }
-    if blocks.is_empty() || blocks.len > MAX_PROMPT_BLOCKS { fail .Limit }
+    if blocks.is_empty() { fail .Malformed }
     let wire: Vec<WirePromptBlock> = Vec.with_capacity<WirePromptBlock>(blocks.len)
-    let total_text: u64 = 0
-    let total_payload: u64 = 0
     for blk in blocks {
         match blk {
             .Text(text) => {
                 if text.is_empty() { continue }
-                if text.len() > MAX_INPUT || total_text > MAX_INPUT - text.len() { fail .Limit }
-                if text.len() > MAX_FRAME || total_payload > MAX_FRAME - text.len() { fail .Limit }
-                total_text += text.len()
-                total_payload += text.len()
                 wire.push(WirePromptBlock { kind: "text", text: .Some(text.clone()) })
             }
             .Image { data, mime_type } => {
                 if !c.capabilities.image { fail .Unsupported }
                 if data.is_empty() || mime_type.is_empty() { fail .Malformed }
-                let img_len = data.len().saturating_add(mime_type.len())
-                if img_len > MAX_FRAME || total_payload > MAX_FRAME - img_len { fail .Limit }
-                total_payload += img_len
                 wire.push(WirePromptBlock {
                     kind: "image",
                     data: .Some(data.clone()),
@@ -261,7 +247,7 @@ pub fn Client.prompt_blocks(mut c: Client, blocks: [PromptBlock]) -> Call fails 
             }
         }
     }
-    if wire.is_empty() { fail .Limit }
+    if wire.is_empty() { fail .Malformed }
     let params = PromptBlocksParams { session_id: c.session.clone(), prompt: move wire }
     let frame = c.request("session/prompt", params, .Working)?
     c.last_message = .None
@@ -411,15 +397,8 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
     }
 }
 
-priv fn is_session_lost(code: i32, message: str) -> bool {
-    if code == -32002 { return true }
-    if code == -32602 {
-        let lower = std.text.ascii_lower_str(message)
-        if lower.contains("session") && (lower.contains("not found") || lower.contains("unknown") || lower.contains("missing") || lower.contains("lost") || lower.contains("expired") || lower.contains("no such")) {
-            return true
-        }
-    }
-    false
+priv fn is_session_lost(code: i32) -> bool {
+    code == -32002
 }
 
 priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Error, std.json.Bad } {
@@ -463,7 +442,7 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
                         c.phase = .Closed
                         fail .Unsupported
                     }
-                    if opening_saved && is_session_lost(err.code, err.message) {
+                    if opening_saved && is_session_lost(err.code) {
                         c.phase = .Ready
                         fail .SessionLost
                     }
@@ -501,7 +480,6 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
 
 pub fn Client.receive(mut c: Client, frame: str) -> Event fails { Error } {
     if c.phase is .Closed { fail .Transport }
-    if frame.len() > MAX_FRAME { fail .Limit }
     let .Ok(msg) = try jsonrpc.parse_message(frame) else { fail .Malformed }
     try { c.dispatch(msg)? } catch {
         std.json.Bad { .. } => fail .Malformed

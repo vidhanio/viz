@@ -133,13 +133,14 @@ test "server-only IDs never reuse deleted IDs, replay deterministically, and enf
     assert(second.snapshot() == first.snapshot())
 
     // Allocator refuses creation with Capacity once monotonic counters reach i64::MAX.
-    let capped_proj = State.hydrate(PersistedState { machine, next_project: MAX_SERVER_ID, next_thread: 1 })
+    let i64_max = std.i64.MAX.to_u64()
+    let capped_proj = State.hydrate(PersistedState { machine, next_project: i64_max, next_thread: 1 })
     assert(apply(mut capped_proj, viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 1 },
         machine, intent: .NewProject { name: "Cap", cwd: "/cap" },
     }, 1)?.result == .Refused(.Capacity))
 
-    let capped_thread = State.hydrate(PersistedState { machine, next_project: 1, next_thread: MAX_SERVER_ID })
+    let capped_thread = State.hydrate(PersistedState { machine, next_project: 1, next_thread: i64_max })
     assert(apply(mut capped_thread, viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 1 },
         machine, intent: .NewProject { name: "CapLead", cwd: "/cap" },

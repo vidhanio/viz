@@ -40,15 +40,64 @@ pub struct TimerInfo {
     pub last_fired: Option<Timestamp> = .None
 }
 
-/// Projects any full `t.prompt` into a wire-safe bounded preview capped at `MAX_LIVE_TURN_PREVIEW`.
+/// Projects any full `t.prompt` into a snapshot preview sized to `LIVE_PREVIEW_BYTES`.
 pub fn TimerInfo.bound_preview(mut t: TimerInfo) {
     let full_len = std.num.max(t.prompt_bytes, t.prompt.len())
     t.prompt_bytes = full_len
-    if t.prompt.len() > MAX_LIVE_TURN_PREVIEW {
-        let cut = t.prompt.floor_char_boundary(MAX_LIVE_TURN_PREVIEW)
+    if t.prompt.len() > LIVE_PREVIEW_BYTES {
+        let cut = t.prompt.floor_char_boundary(LIVE_PREVIEW_BYTES)
         t.prompt = t.prompt[0..cut].clone()
         t.prompt_truncated = true
     } else if full_len > t.prompt.len() {
         t.prompt_truncated = true
     }
+}
+
+priv const DUR_NS_PER_MS: u64 = 1_000_000u64
+priv const DUR_NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Parses a human-readable duration string (e.g. `500ms`, `30s`, `5m`, `2h`, `1d`, `1h30m`)
+/// into nanoseconds bounded by `std.i64.MAX`. Set `allow_zero: true` to accept `0` / `0s`.
+pub fn parse_duration_ns(raw: str, allow_zero: bool = false) -> u64 fails { std.Malformed } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { fail std.Malformed { at: 0 } }
+    if allow_zero && (trimmed == "0" || trimmed == "0ms" || trimmed == "0s" || trimmed == "0m" || trimmed == "0h" || trimmed == "0d") {
+        return 0u64
+    }
+    let bytes: [u8] = trimmed
+    let i: u64 = 0u64
+    let total: u64 = 0u64
+    let segments: u64 = 0u64
+    let max_ns = std.i64.MAX.to_u64()
+    while i < bytes.len() {
+        let num_start = i
+        while i < bytes.len() && std.text.is_ascii_digit(bytes[i]) { i += 1u64 }
+        if i == num_start || i >= bytes.len() { fail std.Malformed { at: i } }
+        let amount = std.num.parse_u64(trimmed[num_start..i]) catch {
+            std.Malformed { .. } | std.Overflow {} => fail std.Malformed { at: num_start }
+        }
+        let unit_start = i
+        while i < bytes.len() && !std.text.is_ascii_digit(bytes[i]) { i += 1u64 }
+        let mult: u64 = match trimmed[unit_start..i] {
+            "ms" => DUR_NS_PER_MS
+            "s" => DUR_NS_PER_SEC
+            "m" => 60u64 * DUR_NS_PER_SEC
+            "h" => 3600u64 * DUR_NS_PER_SEC
+            "d" => 86400u64 * DUR_NS_PER_SEC
+            _ => fail std.Malformed { at: unit_start }
+        }
+        let part = std.u64.checked_mul(amount, mult) catch {
+            std.Overflow {} => fail std.Malformed { at: num_start }
+        }
+        let next = std.u64.checked_add(total, part) catch {
+            std.Overflow {} => fail std.Malformed { at: num_start }
+        }
+        if next > max_ns { fail std.Malformed { at: num_start } }
+        total = next
+        segments += 1u64
+    }
+    if segments == 0u64 || (!allow_zero && total == 0u64) {
+        fail std.Malformed { at: 0 }
+    }
+    total
 }

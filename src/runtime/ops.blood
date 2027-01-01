@@ -3,16 +3,13 @@ namespace viz.runtime
 // Phase 2k Core: startup-validated configuration loading, structured offline-readable
 // per-thread diagnostic logs built on `log` + `std.Log`, and deterministic graceful shutdown.
 
-priv const OPS_MAX_LOG_READ_BYTES: u64 = 4_194_304u64
-priv const MAX_CONFIG_BYTES: u64 = 1_048_576u64
-
 // ---------------------------------------------------------------------------
 // 1. Startup-Only Validated Configuration Loading
 // ---------------------------------------------------------------------------
 
 /// Classification of a configuration loading/validation failure.
 @derive(Copy, Eq, Show)
-pub enum ConfigLoadErrorKind { TooLarge, ReadFailed, InvalidToml, InvalidConfig }
+pub enum ConfigLoadErrorKind { ReadFailed, InvalidToml, InvalidConfig }
 
 /// Structured diagnostic describing why loading `config.toml` failed.
 @derive(Eq, Show)
@@ -23,28 +20,13 @@ pub struct ConfigLoadError {
 }
 
 priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { ConfigLoadError } {
-    // Follow legitimate config symlinks (e.g. Home Manager ~/.config/viz/config.toml -> /nix/store/...),
-    // while still requiring a regular file and bounding the read size.
-    let raw_bytes = std.sys.Fs.read_regular_bounded(path, MAX_CONFIG_BYTES + 1u64) catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .Invalid {
-                fail ConfigLoadError {
-                    kind: .TooLarge, source: path.clone(), detail: "configuration exceeds 1 MiB limit"
-                }
-            }
-            fail ConfigLoadError {
-                kind: .ReadFailed, source: path.clone(), detail: "unable to read configuration file"
-            }
-        }
-    }
-    if raw_bytes.len() > MAX_CONFIG_BYTES {
-        fail ConfigLoadError {
-            kind: .TooLarge, source: path.clone(), detail: "configuration exceeds 1 MiB limit"
-        }
-    }
-    std.text.from_utf8(std.bytes.Bytes.into_vec(move raw_bytes)) catch {
+    // Follow legitimate config symlinks (e.g. Home Manager ~/.config/viz/config.toml -> /nix/store/...).
+    std.sys.Fs.read_text(path) catch {
         std.Malformed { .. } => fail ConfigLoadError {
             kind: .InvalidToml, source: path.clone(), detail: "configuration file is not valid UTF-8"
+        }
+        std.sys.IoError { .. } => fail ConfigLoadError {
+            kind: .ReadFailed, source: path.clone(), detail: "unable to read configuration file"
         }
     }
 }
@@ -280,79 +262,48 @@ priv fn ops_parse_jsonl_record(line: str, fallback_thread: Option<viz.core.Threa
     LogRecord { timestamp, level, thread_id, component, event, detail }
 }
 
-priv fn ops_read_log_tail_bytes(path: str, max_bytes: u64) -> Option<(Vec<u8>, bool)> needs { std.sys.Fs } fails { LogError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return .None
+priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
+    if limit == 0u64 { return [] }
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => if st.kind != .File { fail .InvalidPath }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return []
+        .Err(_) => fail .Io
+    }
+    let raw_bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return []
         _ => fail .Io
     }
-    let read_res: Result<(Vec<u8>, bool), LogError> = try {
-        let st = std.sys.Fs.stat_fd(fd) catch { _ => fail LogError.Io }
-        if st.kind != .File { fail LogError.InvalidPath }
-        if st.len == 0u64 || max_bytes == 0u64 {
-            ([], false)
-        } else {
-            let truncated_head = st.len > max_bytes
-            let offset = if truncated_head { st.len - max_bytes } else { 0u64 }
-            let want = st.len - offset
-            let buf = std.bytes.Bytes.with_capacity(want)
-            let got: u64 = 0u64
-            while got < want {
-                let n = std.sys.Fs.read_at(fd, offset + got, want - got, mut buf) catch { _ => fail LogError.Io }
-                if n == 0u64 { break }
-                got += n
-            }
-            (std.bytes.Bytes.into_vec(move buf), truncated_head)
-        }
-    }
-    let close_ok = (try std.sys.Fs.close(move fd)).is_ok()
-    let data = read_res?
-    if !close_ok { fail .Io }
-    .Some(data)
-}
-
-priv fn ops_read_log_file_bounded(
-    path: str,
-    fallback_thread: Option<viz.core.Thread>,
-    limit: u64,
-    max_bytes: u64,
-) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
-    if limit == 0u64 { return [] }
-    let .Some((raw_bytes, truncated_head)) = ops_read_log_tail_bytes(path, max_bytes)? else { return [] }
     if raw_bytes.is_empty() { return [] }
 
-    let spans: Vec<(u64, u64)> = []
+    let all: Vec<LogRecord> = []
     let start: u64 = 0u64
     for i in 0..raw_bytes.len() {
         if raw_bytes[i] == '\n' {
-            spans.push((start, i))
+            if start < i {
+                if (try std.text.from_utf8_slice(raw_bytes.view_of()[start..i])) is .Ok(line_str) {
+                    let trimmed = line_str.trim()
+                    if !trimmed.is_empty() {
+                        if (try ops_parse_jsonl_record(trimmed, fallback_thread)) is .Ok(rec) {
+                            all.push(rec)
+                        }
+                    }
+                }
+            }
             start = i + 1u64
         }
     }
     if start < raw_bytes.len() {
-        spans.push((start, raw_bytes.len()))
-    }
-
-    let first_idx: u64 = if truncated_head { 1u64 } else { 0u64 }
-    let all: Vec<LogRecord> = []
-    for i in first_idx..spans.len() {
-        let (a, b) = spans[i]
-        if a >= b { continue }
-        let line_slice = raw_bytes.view_of()[a..b]
-        let .Ok(line_str) = try std.text.from_utf8_slice(line_slice) else {
-            continue
-        }
-        let trimmed = line_str.trim()
-        if trimmed.is_empty() { continue }
-        if (try ops_parse_jsonl_record(trimmed, fallback_thread)) is .Ok(rec) {
-            all.push(rec)
+        if (try std.text.from_utf8_slice(raw_bytes.view_of()[start..raw_bytes.len()])) is .Ok(line_str) {
+            let trimmed = line_str.trim()
+            if !trimmed.is_empty() {
+                if (try ops_parse_jsonl_record(trimmed, fallback_thread)) is .Ok(rec) {
+                    all.push(rec)
+                }
+            }
         }
     }
     if all.len() <= limit { return all }
     all.slice(all.len() - limit, all.len())
-}
-
-priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
-    ops_read_log_file_bounded(path, fallback_thread, limit, OPS_MAX_LOG_READ_BYTES)?
 }
 
 /// Offline reader for `<state_dir>/logs/thread-<N>.jsonl`; works with the server down and

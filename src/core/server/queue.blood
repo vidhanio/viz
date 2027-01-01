@@ -135,14 +135,14 @@ priv fn validate_prompt_and_attachments(
     attachments: [viz.core.AttachmentSlot],
     blobs_ok: bool,
 ) fails { viz.core.Refusal } {
-    if (prompt.trim().is_empty() && attachments.is_empty()) || prompt.len() > viz.core.MAX_PROMPT_BYTES || prompt.contains("\0") {
+    if (prompt.trim().is_empty() && attachments.is_empty()) || prompt.contains("\0") {
         fail .Invalid
     }
     if attachments.is_empty() { return }
     if !blobs_ok { fail .Invalid }
     for slot in attachments {
         if !slot.blob.digest.is_valid() { fail .Invalid }
-        if slot.blob.size_bytes == 0 || slot.blob.size_bytes > viz.core.MAX_BLOB_BYTES { fail .Invalid }
+        if slot.blob.size_bytes == 0 { fail .Invalid }
     }
 }
 
@@ -187,7 +187,7 @@ priv fn enqueue_effect(
     revision: viz.core.Revision,
     now: viz.core.Timestamp,
 ) -> PlanEffect fails { viz.core.Refusal } {
-    if s.snapshot.queue.len() >= viz.core.MAX_QUEUE || s.next_queue == std.u64.MAX { fail .Capacity }
+    if s.next_queue == std.u64.MAX { fail .Capacity }
     let item = viz.core.QueueItem {
         id: viz.core.QueueId { value: s.next_queue },
         target,

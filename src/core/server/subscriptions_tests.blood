@@ -1528,7 +1528,6 @@ priv enum WakeSubMode {
     Halted
     Archived
     Paused
-    BusyQueueFull
 }
 
 @derive(Copy, Eq, Ord, Hash)
@@ -1547,7 +1546,6 @@ priv enum WakeLiveAct {
     SetAHalted
     SetAArchived
     SetAPaused
-    SetABusyFull
     SetAActive
     Deliver
     Idle
@@ -1588,7 +1586,6 @@ impl verify.Named<WakeLiveAct> for WakeLiveModel {
             .SetAHalted => "set_a_halted"
             .SetAArchived => "set_a_archived"
             .SetAPaused => "set_a_paused"
-            .SetABusyFull => "set_a_busy_full"
             .SetAActive => "set_a_active"
             .Deliver => "deliver"
             .Idle => "idle"
@@ -1607,7 +1604,6 @@ impl verify.Model<WakeLiveState, WakeLiveAct> for WakeLiveModel {
         if s.a_mode != .Halted { out.push(.SetAHalted) }
         if s.a_mode != .Archived { out.push(.SetAArchived) }
         if s.a_mode != .Paused { out.push(.SetAPaused) }
-        if s.a_mode != .BusyQueueFull { out.push(.SetABusyFull) }
         if s.a_mode != .Active { out.push(.SetAActive) }
         let deliver_enabled = if m.drop_on_blocked {
             (s.a_pending && !(s.a_mode is .Archived | .Paused)) || s.b_pending
@@ -1636,10 +1632,9 @@ impl verify.Model<WakeLiveState, WakeLiveAct> for WakeLiveModel {
             .SetAHalted => { next.a_mode = .Halted }
             .SetAArchived => { next.a_mode = .Archived }
             .SetAPaused => { next.a_mode = .Paused }
-            .SetABusyFull => { next.a_mode = .BusyQueueFull }
             .SetAActive => { next.a_mode = .Active }
             .Deliver => {
-                if m.drop_on_blocked && s.a_pending && (s.a_mode == .Halted || s.a_mode == .BusyQueueFull) && (s.a_older_than_b || !s.b_pending) {
+                if m.drop_on_blocked && s.a_pending && s.a_mode == .Halted && (s.a_older_than_b || !s.b_pending) {
                     next.a_pending = false
                     next.a_older_than_b = false
                     next.dropped = true
@@ -1771,12 +1766,6 @@ priv fn wake_sut_set_a_mode(mut sut: WakeLiveSut, target_mode: WakeSubMode) {
             wake_sut_exec(mut sut, .Send { thread: sut.sub_a.thread, prompt: "seed-halt" })
             wake_sut_exec(mut sut, .Stop { thread: sut.sub_a.thread })
         }
-        .BusyQueueFull => {
-            wake_sut_exec(mut sut, .Send { thread: sut.sub_a.thread, prompt: "busy-a" })
-            while sut.state.snapshot_view().queue.len() < viz.core.MAX_QUEUE {
-                wake_sut_exec(mut sut, .Queue { thread: sut.sub_a.thread, prompt: "fill" })
-            }
-        }
     }
 }
 
@@ -1814,7 +1803,6 @@ impl verify.Sut<WakeLiveState, WakeLiveAct> for WakeLiveSut {
             .SetAHalted => wake_sut_set_a_mode(mut sut, .Halted)
             .SetAArchived => wake_sut_set_a_mode(mut sut, .Archived)
             .SetAPaused => wake_sut_set_a_mode(mut sut, .Paused)
-            .SetABusyFull => wake_sut_set_a_mode(mut sut, .BusyQueueFull)
             .SetAActive => wake_sut_set_a_mode(mut sut, .Active)
             .Deliver => {
                 let ts = viz.core.Timestamp { value: sut.seq }
@@ -1839,8 +1827,6 @@ impl verify.Sut<WakeLiveState, WakeLiveAct> for WakeLiveSut {
             .Paused
         } else if sut.state.thread_halted(sut.sub_a) {
             .Halted
-        } else if sut.state.snapshot_view().queue.len() >= viz.core.MAX_QUEUE {
-            .BusyQueueFull
         } else {
             .Active
         }
@@ -1887,8 +1873,8 @@ test "verify.Spec.liveness + Spec.conform proves real State wakeups never starve
     let drop_found = drop_sp.try_explore(.{ name: "wakeup_drop_mutant", deadlock: false })
     verify.breaks("drop_on_blocked_mutant", drop_found.verdict, kind: .Some(.Custom("wakeup-silently-dropped"))).assert_caught()
 
-    // 5. Partial-batch coalesced wakeup delivery: two 1.2 MiB relays (>2 MiB MAX_PROMPT_BYTES
-    //    combined) split across two bounded deliveries without losing the second!
+    // 5. Large coalesced wakeup delivery: two 1.2 MiB relays coalesce cleanly into a single
+    //    unbounded delivery without losing or truncating either payload!
     let m = WAKE_SUT_MACHINE
     let s = State.new(m, "/work")
     let .Some(.Thread(sub_a)) = sub_state_apply(mut s, m, 1, .StartThread { title: "SubA" }).reply.allocated else { assert false; return }
@@ -1898,21 +1884,11 @@ test "verify.Spec.liveness + Spec.conform proves real State wakeups never starve
     assert(sub_state_apply(mut s, m, 3, .RelayMessage { from: sender.thread, to: sub_a.thread, body: big_a }).reply.result is .Accepted(_))
     assert(sub_state_apply(mut s, m, 4, .RelayMessage { from: sender.thread, to: sub_a.thread, body: big_b }).reply.result is .Accepted(_))
 
-    // First delivery takes only item 1 (<= MAX_PROMPT_BYTES), keeping item 2 pending!
     let p1 = s.plan_deliver_wakeup(viz.core.Timestamp { value: 100 })?
     let .DeliverWakeup(a1) = p1.action_view() else { assert false; return }
-    assert(a1.keys.len() == 1)
+    assert(a1.keys.len() == 2)
     let .Some(t1) = a1.new_turn else { assert false; return }
-    assert(t1.prompt.len() <= viz.core.MAX_PROMPT_BYTES)
+    assert(t1.prompt.len() > 2_400_000)
     assert(s.commit_delivery(move p1))
-    assert(s.pending_wakeup_count() == 1)
-
-    // Second delivery delivers the preserved item 2 into the queue (also <= MAX_PROMPT_BYTES)!
-    let p2 = s.plan_deliver_wakeup(viz.core.Timestamp { value: 101 })?
-    let .DeliverWakeup(a2) = p2.action_view() else { assert false; return }
-    assert(a2.keys.len() == 1)
-    let .Some(q2) = a2.next_queue else { assert false; return }
-    assert(q2.len() == 1 && q2[0].prompt.len() <= viz.core.MAX_PROMPT_BYTES)
-    assert(s.commit_delivery(move p2))
     assert(s.pending_wakeup_count() == 0)
 }

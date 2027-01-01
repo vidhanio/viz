@@ -44,7 +44,7 @@ pub fn Client.new(session: viz.core.SessionId, machine: viz.core.Machine) -> Cli
     Client { session, view: viz.core.Snapshot { machine } }
 }
 
-fn Client.issue(mut c: Client, move intent: viz.core.Intent) -> viz.core.Command {
+pub fn Client.issue(mut c: Client, move intent: viz.core.Intent) -> viz.core.Command {
     c.sequence += 1
     let id = viz.core.Operation { session: c.session, sequence: c.sequence }
     let command = viz.core.Command { id, machine: c.view.machine, intent }
@@ -52,12 +52,32 @@ fn Client.issue(mut c: Client, move intent: viz.core.Intent) -> viz.core.Command
     command
 }
 
-pub fn Client.create(mut c: Client, project: Option<viz.core.Project> = .None) -> viz.core.Command {
-    c.issue(.StartThread { project, title: "", parent: .None })
+pub fn Client.queued_items(c: Client, target: Option<viz.core.Target> = .None) -> Vec<viz.core.QueueItem> {
+    let out: Vec<viz.core.QueueItem> = []
+    for item in c.view.queue {
+        if target is .Some(t) && item.target != t { continue }
+        out.push(item.clone())
+    }
+    out
 }
 
-pub fn Client.send(mut c: Client, thread: viz.core.Thread, prompt: str) -> viz.core.Command {
-    c.issue(.Send { thread, prompt: prompt.clone() })
+pub fn Client.watches(c: Client, subscriber: Option<viz.core.Target> = .None) -> Vec<viz.core.WatchInfo> {
+    let out: Vec<viz.core.WatchInfo> = []
+    for w in c.view.watches {
+        if subscriber is .Some(sub) && w.subscriber != sub { continue }
+        out.push(w.clone())
+    }
+    out
+}
+
+pub fn Client.timers(c: Client, scope: viz.core.Scope = .All) -> Vec<viz.core.TimerInfo> {
+    let out: Vec<viz.core.TimerInfo> = []
+    for t in c.view.timers {
+        if scope.includes(t.target) {
+            out.push(t.clone())
+        }
+    }
+    out
 }
 
 pub fn Client.disconnect(mut c: Client) {
@@ -252,8 +272,8 @@ priv fn Client.apply_delta(mut c: Client, delta: viz.core.Delta) {
             for item in mut c.view.turns {
                 if item.id == id {
                     if !item.output_truncated && offset == item.output.len() && !text.is_empty() {
-                        let remaining = if item.output.len() < viz.core.MAX_LIVE_TURN_PREVIEW {
-                            viz.core.MAX_LIVE_TURN_PREVIEW - item.output.len()
+                        let remaining = if item.output.len() < viz.core.LIVE_PREVIEW_BYTES {
+                            viz.core.LIVE_PREVIEW_BYTES - item.output.len()
                         } else {
                             0u64
                         }

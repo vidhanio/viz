@@ -20,9 +20,7 @@ priv fn map_io_error(err: std.sys.IoError) -> viz.core.BlobError {
 }
 
 priv fn is_valid_mime_token_char(b: u8) -> bool {
-    (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
+    std.text.is_ascii_alnum(b)
         || b == '-'
         || b == '.'
         || b == '+'
@@ -30,7 +28,7 @@ priv fn is_valid_mime_token_char(b: u8) -> bool {
 }
 
 priv fn validate_blob_filename(filename: str) -> str fails { viz.core.BlobError } {
-    if filename == "." || filename == ".." || filename.contains("..") { fail .Io }
+    if filename == "." || filename == ".." { fail .Io }
     let bytes: [u8] = filename
     for b in bytes {
         if b < 32u8 || b == 127u8 || b == '/' || b == '\\' {
@@ -77,7 +75,7 @@ pub fn BlobStore.blob_path(store: BlobStore, digest: viz.core.BlobDigest) -> str
     std.path.join(dir, digest.value)
 }
 
-/// Store raw bytes under their SHA-256 digest, enforcing size bounds and deduplicating identical blobs.
+/// Store raw bytes under their SHA-256 digest, deduplicating identical blobs.
 pub fn BlobStore.put_bytes(
     store: BlobStore,
     bytes: [u8],
@@ -85,7 +83,6 @@ pub fn BlobStore.put_bytes(
     explicit_mime: Option<str>,
 ) -> viz.core.BlobRef needs { std.sys.Fs } fails { viz.core.BlobError } {
     if bytes.len() == 0 { fail .EmptyInput }
-    if bytes.len() > store.limits.max_blob_bytes { fail .TooLarge }
     let safe_filename = validate_blob_filename(filename)?
     let mime = detect_mime(bytes, safe_filename, explicit_mime)?
 
@@ -105,7 +102,7 @@ pub fn BlobStore.put_bytes(
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(store.root)) catch { _ => fail .Io }
     }
 
-    match try std.sys.Fs.read_regular_bounded_nofollow(path, store.limits.max_blob_bytes) {
+    match try std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) {
         .Ok(existing) => {
             if viz.core.BlobDigest.from_bytes(existing.view_of()) != digest {
                 fail .DigestMismatch
@@ -142,7 +139,7 @@ pub fn BlobStore.get_bytes(
     digest: viz.core.BlobDigest,
 ) -> Vec<u8> needs { std.sys.Fs } fails { viz.core.BlobError } {
     let path = store.blob_path(digest)?
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, store.limits.max_blob_bytes) catch { e => fail map_io_error(e) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail map_io_error(e) }
     let vec = std.bytes.Bytes.into_vec(move bytes)
     if viz.core.BlobDigest.from_bytes(vec) != digest {
         fail .DigestMismatch
@@ -154,8 +151,8 @@ priv fn is_hex_shard_dir(name: str) -> bool {
     if name.len() != 2u64 { return false }
     let b0 = name.byte(0)
     let b1 = name.byte(1)
-    let hex0 = (b0 >= '0' && b0 <= '9') || (b0 >= 'a' && b0 <= 'f')
-    let hex1 = (b1 >= '0' && b1 <= '9') || (b1 >= 'a' && b1 <= 'f')
+    let hex0 = std.text.is_ascii_hexdigit(b0) && !std.text.is_ascii_upper(b0)
+    let hex1 = std.text.is_ascii_hexdigit(b1) && !std.text.is_ascii_upper(b1)
     hex0 && hex1
 }
 

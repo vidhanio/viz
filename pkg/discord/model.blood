@@ -28,8 +28,7 @@ priv fn is_safe_custom_emoji_name(name: str) -> bool {
     if name.is_empty() || name == "." || name == ".." { return false }
     for i in 0..name.len() {
         let b = name.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-        if !ok { return false }
+        if !(std.text.is_ascii_alnum(b) || b == '_') { return false }
     }
     true
 }
@@ -53,11 +52,60 @@ impl std.Show for Emoji {
     }
 }
 
+/// Wire shape for Discord's `{ "id": ..., "name": ... }` emoji object.
+@derive(std.Json)
+struct WireEmoji {
+    id: Option<Snowflake> = .None
+    name: Option<str> = .None
+}
+
+fn wire_of_emoji(e: Emoji) -> WireEmoji {
+    match e {
+        .Unicode(s) => WireEmoji { id: .None, name: .Some(s.clone()) }
+        .Custom { name, id } => WireEmoji { id: .Some(id), name: .Some(name.clone()) }
+    }
+}
+
+fn emoji_of_wire(raw: WireEmoji) -> Option<Emoji> {
+    match raw.id {
+        .Some(id) => {
+            let name = raw.name.clone() ?? ""
+            if !name.is_empty() && !is_safe_custom_emoji_name(name) { return .None }
+            .Some(.Custom { name, id })
+        }
+        .None => match raw.name.clone() {
+            .Some(name) if is_safe_unicode_emoji(name) => .Some(.Unicode(name))
+            _ => .None
+        }
+    }
+}
+
+priv fn skip_json_ws(bytes: [u8], mut at: u64) {
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            at += 1
+        } else {
+            break
+        }
+    }
+}
+
 impl std.Json for Emoji {
-    fn to_json(x: Self, mut out: [u8], mut at: u64) { "$x".to_json(mut out, mut at) }
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        wire_of_emoji(x).to_json(mut out, mut at)
+    }
     fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { Emoji.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        skip_json_ws(bytes, mut at)
         let start = at
+        if at < bytes.len && bytes[at] == '{' {
+            let wire: WireEmoji = std.Json.from_json_at(bytes, mut at, depth)?
+            let .Some(emoji) = emoji_of_wire(wire) else {
+                fail std.json.Bad { at: start, field: .None, expected: "a valid Discord emoji object", found: .Open }
+            }
+            return emoji
+        }
         let text: str = std.Json.from_json_at(bytes, mut at, depth)?
         Emoji.parse(text) catch {
             InvalidEmoji {} => fail std.json.Bad { at: start, field: .None, expected: "an emoji or name:id", found: .Str }
@@ -69,10 +117,10 @@ impl std.Json for Emoji {
 }
 
 /// A Discord user or bot account.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct User {
     pub id: UserId
-    pub username: str
+    pub username: str = ""
     pub global_name: Option<str> = .None
     pub bot: bool = false
 }
@@ -81,47 +129,51 @@ pub struct User {
 pub fn User.display_name(u: User) -> str { u.global_name.clone() ?? u.username.clone() }
 
 /// A file attached to a Discord message.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Attachment {
     pub id: AttachmentId
-    pub filename: str
+    pub filename: str = ""
     pub content_type: Option<str> = .None
     pub size: u64 = 0
     pub url: str = ""
 }
 
 /// An aggregated reaction entry on a Discord message.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Reaction {
     pub emoji: Emoji
-    pub count: u64
+    pub count: u64 = 0
     pub me: bool = false
 }
 
 /// Summary of the message being replied to.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct ReferencedMessage {
     pub id: MessageId
     pub author: User
     pub timestamp: str = ""
-    pub content: str
+    pub content: str = ""
 }
 
 /// A Discord v10 channel or DM message.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Message {
     pub id: MessageId
     pub channel_id: ChannelId
     pub guild_id: Option<GuildId> = .None
     pub author: User
     pub timestamp: str = ""
-    pub content: str
+    pub content: str = ""
     pub mentions: Vec<User> = []
     pub attachments: Vec<Attachment> = []
     pub reactions: Vec<Reaction> = []
+    @std.Json(rename: "referenced_message")
     pub reply_to: Option<ReferencedMessage> = .None
-    pub edited: bool = false
+    pub edited_timestamp: Option<str> = .None
 }
+
+/// Whether `m` has been edited (`edited_timestamp` is present).
+pub fn Message.is_edited(m: Message) -> bool { m.edited_timestamp.is_some() }
 
 /// Whether `m` mentions `user` or directly replies to a message authored by `user`.
 pub fn Message.is_for(m: Message, user: UserId) -> bool {
@@ -136,13 +188,42 @@ pub enum ChannelKind {
     Other(u64)
 }
 
-@derive(Eq, Show)
+impl std.Json for ChannelKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let code: u64 = match x {
+            .GuildText => 0
+            .Direct => 1
+            .Thread => 11
+            .Other(n) => n
+        }
+        code.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { ChannelKind.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let code: u64 = std.Json.from_json_at(bytes, mut at, depth)?
+        match code {
+            0 => .GuildText
+            1 => .Direct
+            10 | 11 | 12 => .Thread
+            other => .Other(other)
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } { .GuildText }
+}
+
+@derive(Eq, Show, std.Json)
 pub struct Channel {
     pub id: ChannelId
-    pub kind: ChannelKind
+    @std.Json(rename: "type")
+    pub kind: ChannelKind = .GuildText
     pub name: Option<str> = .None
     pub guild_id: Option<GuildId> = .None
-    pub recipients: Vec<UserId> = []
+    pub recipients: Vec<User> = []
+}
+
+/// Returns the user IDs of DM channel recipients.
+pub fn Channel.recipient_ids(c: Channel) -> Vec<UserId> {
+    [u.id for u in c.recipients]
 }
 
 /// Gateway v10 intent flags.
@@ -179,11 +260,11 @@ pub fn Intents.bits(i: Intents) -> u64 {
 }
 
 /// Session metadata delivered by Discord's `READY` dispatch.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Ready {
     pub user: User
-    pub session_id: str
-    pub resume_gateway_url: str
+    pub session_id: str = ""
+    pub resume_gateway_url: str = ""
     pub v: u64 = 10
 }
 
@@ -290,160 +371,35 @@ pub enum Error {
     Limit(str)
 }
 
-// --- Package-private Discord v10 JSON wire DTOs ---
-
-@derive(std.Json)
-struct WireUser {
-    id: UserId
-    username: str = ""
-    global_name: Option<str> = .None
-    bot: bool = false
-}
-
-@derive(std.Json)
-struct WireAttachment {
-    id: AttachmentId
-    filename: str = ""
-    content_type: Option<str> = .None
-    size: u64 = 0
-    url: str = ""
-}
-
-@derive(std.Json)
-struct WireEmoji {
-    id: Option<Snowflake> = .None
-    name: Option<str> = .None
-}
-
-@derive(std.Json)
-struct WireReaction {
-    count: u64 = 0
-    me: bool = false
-    emoji: WireEmoji
-}
-
-@derive(std.Json)
-struct WireReferenced {
-    id: MessageId
-    author: WireUser
-    timestamp: str = ""
-    content: str = ""
-}
-
-@derive(std.Json)
-struct WireMessage {
-    id: MessageId
-    channel_id: ChannelId
-    guild_id: Option<GuildId> = .None
-    author: WireUser
-    timestamp: str = ""
-    content: str = ""
-    mentions: Vec<WireUser> = []
-    attachments: Vec<WireAttachment> = []
-    reactions: Vec<WireReaction> = []
-    referenced_message: Option<WireReferenced> = .None
-    edited_timestamp: Option<str> = .None
-}
-
+/// Partial wire payload for Discord's `MESSAGE_UPDATE` event (e.g. URL unfurls omit `author`).
 @derive(std.Json)
 struct WireMessageUpdate {
     id: MessageId
     channel_id: ChannelId
     guild_id: Option<GuildId> = .None
-    author: Option<WireUser> = .None
+    author: Option<User> = .None
     timestamp: str = ""
     content: Option<str> = .None
-    mentions: Vec<WireUser> = []
-    attachments: Vec<WireAttachment> = []
-    reactions: Vec<WireReaction> = []
-    referenced_message: Option<WireReferenced> = .None
+    mentions: Vec<User> = []
+    attachments: Vec<Attachment> = []
+    reactions: Vec<Reaction> = []
+    referenced_message: Option<ReferencedMessage> = .None
     edited_timestamp: Option<str> = .None
 }
 
-@derive(std.Json)
-struct WireChannel {
-    id: ChannelId
-    @std.Json(rename: "type")
-    kind: u64 = 0
-    name: Option<str> = .None
-    guild_id: Option<GuildId> = .None
-    recipients: Vec<WireUser> = []
-}
-
-fn user_of_wire(raw: WireUser) -> User {
-    User { id: raw.id, username: raw.username.clone(), global_name: raw.global_name.clone(), bot: raw.bot }
-}
-
-fn emoji_of_wire(raw: WireEmoji) -> Option<Emoji> {
-    match raw.id {
-        .Some(id) => {
-            let name = raw.name.clone() ?? ""
-            if !name.is_empty() && !is_safe_custom_emoji_name(name) { return .None }
-            .Some(.Custom { name, id })
-        }
-        .None => match raw.name.clone() {
-            .Some(name) if is_safe_unicode_emoji(name) => .Some(.Unicode(name))
-            _ => .None
-        }
-    }
-}
-
-fn message_of_wire_update(raw: WireMessageUpdate) -> Option<Message> {
-    let .Some(author) = raw.author.clone() else { return .None }
-    .Some(message_of_wire(WireMessage {
+fn message_of_wire_update(move raw: WireMessageUpdate) -> Option<Message> {
+    let .Some(author) = move raw.author else { return .None }
+    .Some(Message {
         id: raw.id
         channel_id: raw.channel_id
         guild_id: raw.guild_id
         author
-        timestamp: raw.timestamp.clone()
-        content: raw.content.clone() ?? ""
-        mentions: raw.mentions.clone()
-        attachments: raw.attachments.clone()
-        reactions: raw.reactions.clone()
-        referenced_message: raw.referenced_message.clone()
-        edited_timestamp: raw.edited_timestamp.clone()
-    }))
-}
-
-fn message_of_wire(raw: WireMessage) -> Message {
-    let reply_to: Option<ReferencedMessage> = if raw.referenced_message is .Some(r) {
-        .Some(ReferencedMessage { id: r.id, author: user_of_wire(r.author), content: r.content.clone() })
-    } else {
-        .None
-    }
-    let reactions: Vec<Reaction> = []
-    for rx in raw.reactions {
-        if emoji_of_wire(rx.emoji) is .Some(emoji) {
-            reactions.push(Reaction { emoji, count: rx.count, me: rx.me })
-        }
-    }
-    Message {
-        id: raw.id
-        channel_id: raw.channel_id
-        guild_id: raw.guild_id
-        author: user_of_wire(raw.author)
-        timestamp: raw.timestamp.clone()
-        content: raw.content.clone()
-        mentions: [user_of_wire(u) for u in raw.mentions]
-        attachments: [Attachment { id: a.id, filename: a.filename.clone(), content_type: a.content_type.clone(), size: a.size, url: a.url.clone() } for a in raw.attachments]
-        reactions
-        reply_to
-        edited: raw.edited_timestamp.is_some()
-    }
-}
-
-fn channel_of_wire(raw: WireChannel) -> Channel {
-    let kind: ChannelKind = match raw.kind {
-        0 => .GuildText
-        1 => .Direct
-        10 | 11 | 12 => .Thread
-        other => .Other(other)
-    }
-    Channel {
-        id: raw.id
-        kind
-        name: raw.name.clone()
-        guild_id: raw.guild_id
-        recipients: [u.id for u in raw.recipients]
-    }
+        timestamp: raw.timestamp
+        content: raw.content ?? ""
+        mentions: raw.mentions
+        attachments: raw.attachments
+        reactions: raw.reactions
+        reply_to: raw.referenced_message
+        edited_timestamp: raw.edited_timestamp
+    })
 }

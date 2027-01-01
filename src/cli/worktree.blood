@@ -110,8 +110,7 @@ priv fn sanitize_branch_dir(branch: str) -> str {
     let prev_dash = false
     for i in 0u64..bytes.len() {
         let b = bytes[i]
-        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-        let is_safe = is_alnum || b == '_' || b == '.'
+        let is_safe = std.text.is_ascii_alnum(b) || b == '_' || b == '.'
         if is_safe {
             if b == '.' && out.is_empty() { continue }
             out.push_byte(b)
@@ -149,10 +148,7 @@ fn run_worktree_command(move action: WorktreeAction, json: bool) -> u8 needs { s
                 .Ok(pair) => pair
                 .Err(e) => return report_git_error(e)
             }
-            let branch_name = match (try viz.runtime.BranchName.parse(branch.value)) {
-                .Ok(b) => b
-                .Err(e) => return report_git_error(e)
-            }
+            let branch_name = branch.inner
             let target_path = abs_target_path(path.value)
             let start_point: Option<str> = match move base {
                 .Some(r) => .Some(r.value)
@@ -223,7 +219,7 @@ fn run_worktree_command(move action: WorktreeAction, json: bool) -> u8 needs { s
 /// admission; any post-admission non-zero exit or I/O failure preserves the worktree and
 /// prints its path on stderr.
 fn run_in_worktree(
-    repo: DirArg,
+    repo: PathArg,
     move branch_opt: Option<BranchNameArg>,
     run_args: RunArgs,
     json: bool,
@@ -246,22 +242,21 @@ fn run_in_worktree(
             return report_git_error(e)
         }
     }
-    let branch_str = match move branch_opt {
-        .Some(b) => b.value
+    let branch = match move branch_opt {
+        .Some(b) => b.inner
         .None => {
             let .Ok(seed) = try std.sys.Random.bytes(4) else {
                 PreparedWorktreeRun.abort(move prepared)
                 std.sys.Stdio.eprintln("failed to generate branch name")
                 return 1
             }
-            "viz/wt-${std.enc.hex_str(seed.view_of())}"
-        }
-    }
-    let branch = match (try viz.runtime.BranchName.parse(branch_str)) {
-        .Ok(b) => b
-        .Err(e) => {
-            PreparedWorktreeRun.abort(move prepared)
-            return report_git_error(e)
+            match (try viz.runtime.BranchName.parse("viz/wt-${std.enc.hex_str(seed.view_of())}")) {
+                .Ok(b) => b
+                .Err(e) => {
+                    PreparedWorktreeRun.abort(move prepared)
+                    return report_git_error(e)
+                }
+            }
         }
     }
     let wt_repo_base = std.path.join(std.path.join(state_dir, "worktrees"), repo_hash_dir(repo_root.path))

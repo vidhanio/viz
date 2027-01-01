@@ -20,7 +20,6 @@ test "retrieve-a-saved-image" {
         let fresh_unreferenced_bytes = make_test_png(1u32, 1u32, 10u8, 200u8, 10u8)?
 
         let limits = viz.core.BlobLimits {
-            max_blob_bytes: 4096u64,
             retention_ns: 60u64 * 1_000_000_000u64,
         }
         let store = BlobStore.new("/state/blobs", limits)
@@ -40,11 +39,7 @@ test "retrieve-a-saved-image" {
         let dup = store.put_bytes(png_bytes, "copy.png", .None)?
         assert dup.digest == saved.digest
 
-        // 3. Reject oversized input cleanly with .TooLarge.
-        let huge = Vec.filled<u8>(limits.max_blob_bytes + 1, 7u8)
-        assert (try store.put_bytes(huge, "huge.bin", .None)) == .Err(.TooLarge)
-
-        // 4. Independent blobs coexist cleanly.
+        // 3. Independent blobs coexist cleanly.
         let other = store.put_bytes(old_png_bytes, "old.png", .None)?
         let fresh = store.put_bytes(fresh_unreferenced_bytes, "fresh.png", .None)?
         assert store.get_bytes(other.digest)? == old_png_bytes
@@ -67,7 +62,6 @@ test "blob store persists across real TempDir restart and enforces validation" {
         let png_bytes = make_test_png(3u32, 2u32, 90u8, 180u8, 45u8)?
 
         let limits = viz.core.BlobLimits {
-            max_blob_bytes: 1_048_576u64,
             retention_ns: 30u64 * 1_000_000_000u64,
         }
         let store1 = BlobStore.new(blob_root, limits)

@@ -1,7 +1,7 @@
 namespace viz.runtime
 
 test "FrameQueue reassembles partial chunks and preserves multiple NDJSON lines" {
-    let q = FrameQueue.new(acp.MAX_FRAME)
+    let q = FrameQueue.new()
     assert q.is_empty()
     q.feed("{\"id\":1,")?
     assert q.is_empty()
@@ -16,21 +16,14 @@ test "FrameQueue reassembles partial chunks and preserves multiple NDJSON lines"
     assert q.finish()? is .None
 }
 
-test "FrameQueue enforces max frame size and rejects malformed JSON or non-UTF-8" {
-    let small = FrameQueue.new(10)
-    small.feed("{\"a\":1234}\n")?
-    assert small.pop() == .Some("{\"a\":1234}")
-
-    let over = FrameQueue.new(10)
-    assert (try over.feed("{\"a\":12345}\n")) is .Err(.Limit)
-
-    let bad_json = FrameQueue.new(acp.MAX_FRAME)
+test "FrameQueue rejects malformed JSON or non-UTF-8" {
+    let bad_json = FrameQueue.new()
     assert (try bad_json.feed("{bad}\n")) is .Err(.Malformed)
 
-    let bad_utf8 = FrameQueue.new(acp.MAX_FRAME)
+    let bad_utf8 = FrameQueue.new()
     assert (try bad_utf8.feed(['{', '"', 'k', '"', ':', '"', 0xffu8, '"', '}', '\n'])) is .Err(.Malformed)
 
-    let trunc = FrameQueue.new(acp.MAX_FRAME)
+    let trunc = FrameQueue.new()
     trunc.feed("{\"a\":1")?
     assert (try trunc.finish()) is .Err(.Malformed)
 }
@@ -128,23 +121,23 @@ test "append_rolling_tail_bytes preserves split UTF-8 codepoints and retains las
     let buf: Vec<u8> = []
     let banner = ""
     for _ in 0..600 { banner.push("A") }
-    append_rolling_tail_bytes(mut buf, banner, MAX_WORKER_STDERR_BYTES)
-    assert decode_rolling_stderr(buf.view_of()).len() == MAX_WORKER_STDERR_BYTES
-    append_rolling_tail_bytes(mut buf, "FATAL: crash at end", MAX_WORKER_STDERR_BYTES)
+    append_rolling_tail_bytes(mut buf, banner, WORKER_STDERR_TAIL_BYTES)
+    assert decode_rolling_stderr(buf.view_of()).len() == WORKER_STDERR_TAIL_BYTES
+    append_rolling_tail_bytes(mut buf, "FATAL: crash at end", WORKER_STDERR_TAIL_BYTES)
     let out2 = decode_rolling_stderr(buf.view_of())
-    assert out2.len() == MAX_WORKER_STDERR_BYTES
+    assert out2.len() == WORKER_STDERR_TAIL_BYTES
     assert out2.ends_with("FATAL: crash at end")
 
     // Split 4-byte UTF-8 emoji 🔥 (F0 9F 94 A5) across two chunks must decode cleanly, NOT "[invalid utf8]".
     let split_buf: Vec<u8> = []
-    append_rolling_tail_bytes(mut split_buf, [0x68u8, 0x69u8, 0x20u8, 0xF0u8, 0x9Fu8], MAX_WORKER_STDERR_BYTES)
-    append_rolling_tail_bytes(mut split_buf, [0x94u8, 0xA5u8, 0x21u8], MAX_WORKER_STDERR_BYTES)
+    append_rolling_tail_bytes(mut split_buf, [0x68u8, 0x69u8, 0x20u8, 0xF0u8, 0x9Fu8], WORKER_STDERR_TAIL_BYTES)
+    append_rolling_tail_bytes(mut split_buf, [0x94u8, 0xA5u8, 0x21u8], WORKER_STDERR_TAIL_BYTES)
     assert decode_rolling_stderr(split_buf.view_of()) == "hi 🔥!"
 }
 
 test "WriteProgress enforces write-stall timeout, resets deadline on progress, and appends without Busy deadlock" {
     let wp = WriteProgress {}
-    wp.enqueue("{\"id\":1}")?
+    wp.enqueue("{\"id\":1}")
     assert wp.offset < wp.output.len()
     let t0: u64 = 1_000_000_000u64
 
@@ -161,7 +154,7 @@ test "WriteProgress enforces write-stall timeout, resets deadline on progress, a
     assert wp.deadline == t1 + WORKER_WRITE_TIMEOUT_NS
 
     // Appending a second frame while first is partially flushed succeeds without Busy deadlock.
-    wp.enqueue("{\"id\":2}")?
+    wp.enqueue("{\"id\":2}")
     assert wp.offset == 0u64
     assert wp.offset < wp.output.len()
 

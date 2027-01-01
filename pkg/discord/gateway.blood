@@ -4,9 +4,6 @@ namespace discord
 /// Discord v10 Gateway WebSocket URL.
 pub const GATEWAY_URL: str = "wss://gateway.discord.gg/?v=10&encoding=json"
 
-/// Maximum accepted inbound Gateway JSON frame size (4 MiB).
-pub const MAX_GATEWAY_FRAME_BYTES: u64 = 4 * 1024 * 1024
-
 /// Base reconnect backoff delay (1 second).
 pub const MIN_BACKOFF_MS: u64 = 1_000
 
@@ -15,9 +12,6 @@ pub const MAX_BACKOFF_MS: u64 = 60_000
 
 /// Minimum clamped Gateway heartbeat interval (1 second).
 pub const MIN_HEARTBEAT_INTERVAL_MS: u64 = 1_000
-
-/// Maximum clamped Gateway heartbeat interval (5 minutes).
-pub const MAX_HEARTBEAT_INTERVAL_MS: u64 = 300_000
 
 /// Current lifecycle phase of a `GatewaySession`.
 @derive(Copy, Eq, Hash, Show)
@@ -75,8 +69,7 @@ priv fn is_discord_gateway_host(host: str) -> bool {
     let mid = lower[prefix_len..lower.len() - suffix_len]
     for i in 0..mid.len() {
         let b = mid.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
-        if !ok { return false }
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-') { return false }
     }
     true
 }
@@ -155,9 +148,6 @@ pub fn GatewaySession.receive(
     now_ns: u64,
     rand_u64: u64,
 ) -> Option<GatewayEvent> fails { Error } {
-    if frame.len() > MAX_GATEWAY_FRAME_BYTES {
-        fail .Limit("gateway frame exceeds $MAX_GATEWAY_FRAME_BYTES bytes")
-    }
     if s.phase is .Stopped { return .None }
     let f = std.json.decode<GatewayFrame>(frame) catch {
         std.json.Bad { .. } => fail .Malformed("invalid gateway JSON frame")
@@ -258,7 +248,7 @@ priv fn handle_hello(mut s: GatewaySession, raw_d: str, now_ns: u64, rand_u64: u
     if hello.heartbeat_interval == 0 {
         fail .Malformed("gateway heartbeat_interval must be positive")
     }
-    let clamped_ms = std.num.clamp(hello.heartbeat_interval, MIN_HEARTBEAT_INTERVAL_MS, MAX_HEARTBEAT_INTERVAL_MS)
+    let clamped_ms = std.num.max(hello.heartbeat_interval, MIN_HEARTBEAT_INTERVAL_MS)
     let interval_ns = clamped_ms.saturating_mul(ratelimit.NS_PER_MS)
     let permille = rand_u64 % 1000
     let jitter_ns = (interval_ns / 1000).saturating_mul(permille)
@@ -305,7 +295,7 @@ priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<Gatewa
         if s.phase != .Connected {
             fail .Malformed("unexpected READY outside connected handshake")
         }
-        let data = std.json.decode<WireReady>(f.d) catch {
+        let data = std.json.decode<Ready>(f.d) catch {
             std.json.Bad { .. } => fail .Malformed("invalid READY payload")
         }
         if data.session_id.is_empty() { fail .Malformed("READY missing session_id") }
@@ -320,7 +310,7 @@ priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<Gatewa
         s.phase = .Ready
         s.reconnect_attempts = 0
         return .Some(.Ready(Ready {
-            user: user_of_wire(data.user)
+            user: data.user
             session_id: data.session_id
             resume_gateway_url: validated_resume ?? ""
             v: data.v
@@ -350,16 +340,16 @@ priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<Gatewa
     }
     match kind {
         "MESSAGE_CREATE" => {
-            let wire = std.json.decode<WireMessage>(f.d) catch {
+            let msg = std.json.decode<Message>(f.d) catch {
                 std.json.Bad { .. } => fail .Malformed("invalid MESSAGE_CREATE payload")
             }
-            .Some(.MessageCreate(message_of_wire(wire)))
+            .Some(.MessageCreate(msg))
         }
         "MESSAGE_UPDATE" => {
             let wire = std.json.decode<WireMessageUpdate>(f.d) catch {
                 std.json.Bad { .. } => fail .Malformed("invalid MESSAGE_UPDATE payload")
             }
-            match message_of_wire_update(wire) {
+            match message_of_wire_update(move wire) {
                 .Some(msg) => .Some(.MessageUpdate(msg))
                 .None => .None
             }
@@ -380,16 +370,13 @@ priv fn decode_reaction_event(raw_d: str, added: bool) -> Option<GatewayEvent> f
     let wire = std.json.decode<WireReactionDispatch>(raw_d) catch {
         std.json.Bad { .. } => fail .Malformed("invalid reaction dispatch payload")
     }
-    let .Some(emoji) = emoji_of_wire(wire.emoji) else {
-        fail .Malformed("reaction dispatch missing emoji")
-    }
     if added {
         .Some(.ReactionAdd {
             user_id: wire.user_id
             channel_id: wire.channel_id
             message_id: wire.message_id
             guild_id: wire.guild_id
-            emoji
+            emoji: wire.emoji
         })
     } else {
         .Some(.ReactionRemove {
@@ -397,7 +384,7 @@ priv fn decode_reaction_event(raw_d: str, added: bool) -> Option<GatewayEvent> f
             channel_id: wire.channel_id
             message_id: wire.message_id
             guild_id: wire.guild_id
-            emoji
+            emoji: wire.emoji
         })
     }
 }
@@ -430,14 +417,6 @@ priv struct WireHello {
     heartbeat_interval: u64
 }
 
-@derive(std.Json)
-priv struct WireReady {
-    v: u64 = 10
-    user: WireUser
-    session_id: str = ""
-    resume_gateway_url: str = ""
-}
-
 @derive(Copy, std.Json)
 priv struct WireMessageDelete {
     id: MessageId
@@ -446,12 +425,12 @@ priv struct WireMessageDelete {
 }
 
 @derive(std.Json)
-priv struct WireReactionDispatch {
+struct WireReactionDispatch {
     user_id: UserId
     channel_id: ChannelId
     message_id: MessageId
     guild_id: Option<GuildId> = .None
-    emoji: WireEmoji
+    emoji: Emoji
 }
 
 @derive(std.Json)

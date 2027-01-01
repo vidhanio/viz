@@ -32,7 +32,7 @@ fn format_unix_ns_rfc3339(ns: u64) -> str {
     std.time.format_rfc3339(std.time.Timestamp { ns: ns.to_i64() })
 }
 
-priv fn build_usage_output(summary: viz.core.client.UsageSummary) -> UsageOutputJson {
+priv fn build_usage_output(summary: viz.core.UsageSummary) -> UsageOutputJson {
     let threads: Vec<UsageThreadJson> = []
     for t in summary.threads {
         let (currency, amount): (Option<str>, Option<str>) = match t.cost {

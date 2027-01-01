@@ -1,9 +1,9 @@
 namespace viz
 
-priv const DEFAULT_PAGE_LIMIT: u64 = viz.core.PAGE_SIZE
-
 @derive(std.Json)
 priv struct Entry {
+    @std.Json(omit_empty) priv machine: Option<str> = .None
+    @std.Json(omit_empty) priv machine_id: Option<u64> = .None
     priv project: Option<u64>
     priv name: str
     priv thread: u64
@@ -42,11 +42,30 @@ priv struct SendDetachedJson {
     priv mode: str
 }
 
+fn build_entry_record(e: viz.core.Entry, machine_meta: Option<(str, u64)> = .None) -> Entry {
+    let (machine, machine_id): (Option<str>, Option<u64>) = match machine_meta {
+        .Some((m, id)) => (.Some(m.clone()), .Some(id))
+        .None => (.None, .None)
+    }
+    Entry {
+        machine,
+        machine_id,
+        project: e.target.project_u64(),
+        name: e.project_name.clone(),
+        thread: e.target.thread.value,
+        title: e.title.clone(),
+        turn: e.turn.value,
+        entry: e.entry.value,
+        cursor: e.cursor.value,
+        kind: e.kind.as_str(),
+        text: e.text.clone(),
+    }
+}
+
 priv fn entries_from_page(page: view viz.core.Page) -> Vec<Entry> {
     let result: Vec<Entry> = []
     for e in page.entries {
-        result.push(Entry { project: e.target.project_u64(), name: e.project_name.clone(), thread: e.target.thread.value,
-            title: e.title.clone(), turn: e.turn.value, entry: e.entry.value, cursor: e.cursor.value, kind: e.kind.as_str(), text: e.text.clone() })
+        result.push(build_entry_record(e))
     }
     result
 }
@@ -74,7 +93,7 @@ fn show_command(thread: TargetRef, mode: ShowMode, limit_opt: Option<PageLimit>,
         return
     }
     let t = c.locate(key)?
-    let default_limit: u64 = if mode is .Latest { DEFAULT_PAGE_LIMIT } else { 24 }
+    let default_limit: u64 = if mode is .Latest { viz.core.PAGE_SIZE } else { 24 }
     let limit = if limit_opt is .Some(parsed) { parsed.value } else { default_limit }
     let query = match mode {
         .Full | .Latest => viz.core.client.page(t.thread, .Before, 0, limit)
@@ -130,7 +149,7 @@ fn history(key: str, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz
         let all: Vec<Entry> = []
         let cursor: u64 = 0
         while cursor < last {
-            let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, std.num.min(DEFAULT_PAGE_LIMIT, last - cursor)))?
+            let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, std.num.min(viz.core.PAGE_SIZE, last - cursor)))?
             let page_entries = entries_from_page(page)
             if page_entries.is_empty() { fail .Lost }
             let next_cursor = cursor
@@ -147,7 +166,7 @@ fn history(key: str, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz
     let out = std.io.StdoutWriter.new()
     let cursor: u64 = 0
     while cursor < last {
-        let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, std.num.min(DEFAULT_PAGE_LIMIT, last - cursor)))?
+        let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, std.num.min(viz.core.PAGE_SIZE, last - cursor)))?
         if page.entries.is_empty() { fail .Lost }
         let next_cursor = write_transcript(page, mut out)?
         if next_cursor <= cursor { fail .Lost }
@@ -295,7 +314,7 @@ priv fn recover_turn_output(
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) -> u64 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.runtime.wire.Failure, std.sys.IoError } {
-    let page = link.read(mut c, viz.core.client.page(thread, .Turn, turn, DEFAULT_PAGE_LIMIT))?
+    let page = link.read(mut c, viz.core.client.page(thread, .Turn, turn, viz.core.PAGE_SIZE))?
     if find_assistant_entry_text(page) is .Some(auth) && auth.len() > offset {
         emit_follow_slice(auth[offset..auth.len()], json, mut full_output)?
         return auth.len()
@@ -321,7 +340,7 @@ fn follow_sent(
             .Some(live) => .Some(live)
             .None => {
                 if c.snapshot().revision.value >= turn {
-                    let page = link.read(mut c, viz.core.client.page(thread, .Turn, turn, DEFAULT_PAGE_LIMIT))?
+                    let page = link.read(mut c, viz.core.client.page(thread, .Turn, turn, viz.core.PAGE_SIZE))?
                     .Some(turn_state_from_page(page)?)
                 } else {
                     .None
@@ -440,10 +459,10 @@ fn follow(key: str, prompt: str, attachments: [PathArg], options: FollowOptions,
         .SendText(resolved) => resolved
         .Handled(code) => return code
     }
-    let batch = ingest_attachments(attachments, mut link)?
+    let slots = ingest_attachments(attachments, mut link)?
     let cmd = match options.mode {
-        .Steer => c.send_batch(t.thread, text, batch)
-        .Queue => c.queue_batch(t.thread, text, batch)
+        .Steer => c.issue(.Send { thread: t.thread, prompt: text, attachments: slots })
+        .Queue => c.issue(.Queue { thread: t.thread, prompt: text, attachments: slots })
     }
     link.perform(mut c, cmd)?
     if options.detach {

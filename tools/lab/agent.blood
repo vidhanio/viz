@@ -29,7 +29,7 @@ pub fn main() -> u8 {
                 return u.code
             }
         }
-        let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: acp.MAX_FRAME })
+        let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: std.u64.MAX })
         let script = if parsed.bg { acp.Script.background() } else { acp.Script.new(parsed.steer) }
         std.sys.Stdio.eprintln("scripted agent ready")
         loop {

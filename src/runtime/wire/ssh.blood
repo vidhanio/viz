@@ -1,6 +1,6 @@
 namespace viz.runtime.wire
 
-priv const SSH_STDERR_RING_CAP: u64 = 16 * 1024
+priv const SSH_STDERR_TAIL_BYTES: u64 = 16 * 1024
 priv const SSH_POLL_SLICE_NS: u64 = 10_000_000u64
 priv const SSH_WRITE_TIMEOUT_NS: u64 = 10_000_000_000u64
 
@@ -46,13 +46,10 @@ pub struct SshTarget {
     pub extra_options: Vec<(str, str)> = []
 }
 
-priv fn ssh_is_ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
-priv fn ssh_is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
-priv fn ssh_is_ascii_alnum(b: u8) -> bool { ssh_is_ascii_alpha(b) || ssh_is_ascii_digit(b) }
 priv fn ssh_is_ctrl(b: u8) -> bool { b < 0x20 || b == 0x7f }
 
 priv fn ssh_is_unquoted_shell_byte(b: u8) -> bool {
-    ssh_is_ascii_alnum(b) || b == '_' || b == '.' || b == '/' || b == ':' || b == '=' || b == '+' || b == '@' || b == '-'
+    std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '/' || b == ':' || b == '=' || b == '+' || b == '@' || b == '-'
 }
 
 priv fn ssh_shell_token(arg: str) -> str {
@@ -90,11 +87,11 @@ pub fn SshHost.parse(raw: str) -> SshHost fails { SshError } {
         let _ = std.sys.Ipv6Addr.parse(raw) catch { std.Malformed { .. } => fail .InvalidHost }
         return SshHost { value: raw.clone() }
     }
-    if !ssh_is_ascii_alnum(first) { fail .InvalidHost }
+    if !std.text.is_ascii_alnum(first) { fail .InvalidHost }
     let prev: u8 = 0
     for i in 0u64..n {
         let b = raw.byte(i)
-        if !(ssh_is_ascii_alnum(b) || b == '.' || b == '-' || b == '_') { fail .InvalidHost }
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_') { fail .InvalidHost }
         if b == '.' && prev == '.' { fail .InvalidHost }
         prev = b
     }
@@ -107,10 +104,10 @@ pub fn SshUser.parse(raw: str) -> SshUser fails { SshError } {
     let n = raw.len()
     if n == 0 { fail .InvalidUser }
     let first = raw.byte(0)
-    if !(ssh_is_ascii_alnum(first) || first == '_') { fail .InvalidUser }
+    if !(std.text.is_ascii_alnum(first) || first == '_') { fail .InvalidUser }
     for i in 1u64..n {
         let b = raw.byte(i)
-        if !(ssh_is_ascii_alnum(b) || b == '.' || b == '-' || b == '_') { fail .InvalidUser }
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_') { fail .InvalidUser }
     }
     SshUser { value: raw.clone() }
 }
@@ -126,7 +123,7 @@ pub fn SshPort.parse(raw: str) -> SshPort fails { SshError } {
     let n = raw.len()
     if n == 0 || n > 5 { fail .InvalidPort }
     for i in 0u64..n {
-        if !ssh_is_ascii_digit(raw.byte(i)) { fail .InvalidPort }
+        if !std.text.is_ascii_digit(raw.byte(i)) { fail .InvalidPort }
     }
     let parsed = try { std.num.parse_u64(raw)? } catch {
         std.Malformed { .. } => fail .InvalidPort
@@ -147,7 +144,7 @@ pub fn SshTarget.destination(target: SshTarget) -> str {
 priv fn ssh_is_positive_u32(raw: str) -> bool {
     if raw.is_empty() || raw.len() > 10 { return false }
     for i in 0u64..raw.len() {
-        if !ssh_is_ascii_digit(raw.byte(i)) { return false }
+        if !std.text.is_ascii_digit(raw.byte(i)) { return false }
     }
     let parsed = try { std.num.parse_u64(raw)? } catch {
         std.Malformed { .. } | std.Overflow {} => return false
@@ -167,7 +164,7 @@ priv fn ssh_is_valid_ipqos_token(tok: str) -> bool {
     }
     if tok.len() > 3 { return false }
     for i in 0u64..tok.len() {
-        if !ssh_is_ascii_digit(tok.byte(i)) { return false }
+        if !std.text.is_ascii_digit(tok.byte(i)) { return false }
     }
     let parsed = try { std.num.parse_u64(tok)? } catch {
         std.Malformed { .. } | std.Overflow {} => return false
@@ -191,9 +188,9 @@ priv fn ssh_is_valid_known_hosts_path(value: str) -> bool {
 
 priv fn ssh_validate_option(key: str, value: str) fails { SshError } {
     if key.is_empty() { fail .InvalidOption }
-    if !ssh_is_ascii_alpha(key.byte(0)) { fail .InvalidOption }
+    if !std.text.is_ascii_alpha(key.byte(0)) { fail .InvalidOption }
     for i in 1u64..key.len() {
-        if !ssh_is_ascii_alnum(key.byte(i)) { fail .InvalidOption }
+        if !std.text.is_ascii_alnum(key.byte(i)) { fail .InvalidOption }
     }
     if value.is_empty() { fail .InvalidOption }
     if value.byte(0) == '-' { fail .InvalidOption }
@@ -242,7 +239,7 @@ priv fn ssh_validate_remote_bin(bin: str) fails { SshError } {
     if bin.byte(0) == '-' { fail .InvalidRemoteCommand }
     for i in 0u64..bin.len() {
         let b = bin.byte(i)
-        if !(ssh_is_ascii_alnum(b) || b == '.' || b == '_' || b == '/' || b == '+' || b == '-') {
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '/' || b == '+' || b == '-') {
             fail .InvalidRemoteCommand
         }
     }
@@ -333,7 +330,6 @@ fn StreamFramer.next_frame(mut f: StreamFramer) -> Option<Message> fails { Error
         return .None
     }
     let n = std.bytes.load_u32_be(f.buf.view_of(), 0).to_u64()
-    if n > MAX_FRAME { fail .Limit }
     let total = 4 + n
     if f.buf.len() < total {
         if f.eof { fail .Truncated }
@@ -384,7 +380,7 @@ struct StderrRing {
     priv cap: u64
 }
 
-fn StderrRing.new(cap: u64 = SSH_STDERR_RING_CAP) -> StderrRing {
+fn StderrRing.new(cap: u64 = SSH_STDERR_TAIL_BYTES) -> StderrRing {
     StderrRing { buf: std.bytes.Bytes.new(), cap }
 }
 

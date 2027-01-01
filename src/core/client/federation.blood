@@ -5,33 +5,21 @@ namespace viz.core.client
 @derive(Eq, Ord, Hash)
 pub struct MachineName { pub value: str }
 
-priv fn fed_is_ascii_alnum(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-}
-
 priv fn fed_is_name_char(b: u8) -> bool {
-    fed_is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
 }
 
 /// Parses and validates a non-empty machine name slug/label.
 pub fn MachineName.parse(raw: str) -> MachineName fails { std.Malformed } {
     let trimmed = raw.trim()
     let n = trimmed.len()
-    if n == 0 || !fed_is_ascii_alnum(trimmed.byte(0)) {
+    if n == 0 || !std.text.is_ascii_alnum(trimmed.byte(0)) {
         fail std.Malformed { at: 0 }
     }
     for i in 1u64..n {
         if !fed_is_name_char(trimmed.byte(i)) { fail std.Malformed { at: i } }
     }
     MachineName { value: trimmed.clone() }
-}
-
-/// Composite `(Machine, Target)` identity preventing local/remote thread ID collisions.
-@derive(Copy, Eq, Ord, Hash)
-pub struct RemoteKey { pub machine: viz.core.Machine, pub target: viz.core.Target }
-
-pub fn RemoteKey.new(machine: viz.core.Machine, target: viz.core.Target) -> RemoteKey {
-    RemoteKey { machine, target }
 }
 
 /// Connection and compatibility state of one registered machine peer.
@@ -53,20 +41,12 @@ pub struct PeerSummary {
     pub store_id: Option<viz.core.StoreId>
 }
 
-/// Directed parent -> child delegation link spanning two distinct machines.
-@derive(Copy, Eq, Ord, Hash)
-pub struct CrossMachineLink { pub parent: RemoteKey, pub child: RemoteKey }
-
 /// One search entry tagged with its originating machine and display name.
 @derive(Eq)
 pub struct FederatedHit {
     pub machine: viz.core.Machine
     pub machine_name: MachineName
     pub entry: viz.core.Entry
-}
-
-pub fn FederatedHit.key(h: FederatedHit) -> RemoteKey {
-    RemoteKey { machine: h.machine, target: h.entry.target }
 }
 
 /// Unified search output across online peers, explicitly naming unreachable peers.
@@ -85,10 +65,6 @@ pub struct FederatedThread {
     pub conversation: viz.core.Conversation
 }
 
-pub fn FederatedThread.key(t: FederatedThread) -> RemoteKey {
-    RemoteKey { machine: t.machine, target: t.conversation.target }
-}
-
 /// Machine-tagged visible project workspace entry.
 @derive(Eq)
 pub struct FederatedProject {
@@ -96,14 +72,6 @@ pub struct FederatedProject {
     pub machine_name: MachineName
     pub is_local: bool
     pub workspace: viz.core.Workspace
-}
-
-/// Machine-tagged visible turn entry.
-@derive(Eq)
-pub struct FederatedTurn { pub machine: viz.core.Machine, pub turn: viz.core.Turn }
-
-pub fn FederatedTurn.key(t: FederatedTurn) -> RemoteKey {
-    RemoteKey { machine: t.machine, target: t.turn.target }
 }
 
 /// Summary returned when an authoritative snapshot reconciles a peer on reconnect.
@@ -124,7 +92,6 @@ pub enum RouteError {
     UnknownMachine
     MachinePartitioned(viz.core.Machine)
     MachineIncompatible(viz.core.Machine)
-    AmbiguousTarget
 }
 
 priv struct PeerEntry {
@@ -137,10 +104,9 @@ priv struct PeerEntry {
 
 /// Multi-machine pure client state keyed strictly by `viz.core.Machine`.
 /// Keeps one isolated `Client` per registered machine so identical local and remote
-/// thread numbers never collide across snapshots, commands, search, or delegation links.
+/// thread numbers never collide across snapshots or search results.
 pub struct FederatedClient {
     priv peers: Map<viz.core.Machine, PeerEntry> = Map.new()
-    priv parent_by_child: Map<RemoteKey, RemoteKey> = Map.new()
 }
 
 pub fn FederatedClient.new() -> FederatedClient { FederatedClient {} }
@@ -161,15 +127,6 @@ priv fn fed_sorted_machines(peers: Map<viz.core.Machine, PeerEntry>) -> Vec<viz.
         if a_local && !b_local { .Less } else if !a_local && b_local { .Greater } else { a.cmp(b) }
     }
     machines
-}
-
-priv fn fed_require_online(f: FederatedClient, machine: viz.core.Machine) fails { RouteError } {
-    let .Some(peer) = f.peers.get_view(machine) else { fail RouteError.UnknownMachine }
-    match peer.status {
-        .Online => {}
-        .Partitioned { .. } => fail RouteError.MachinePartitioned(machine)
-        .Incompatible { .. } => fail RouteError.MachineIncompatible(machine)
-    }
 }
 
 /// Registers a local or remote machine peer with its own isolated `Client`.
@@ -200,12 +157,6 @@ pub fn FederatedClient.peers(f: FederatedClient) -> Vec<PeerSummary> {
         if f.peers.get_view(machine) is .Some(peer) { out.push(fed_peer_summary(machine, peer)) }
     }
     out
-}
-
-/// Returns the current connection status of `machine`, if registered.
-pub fn FederatedClient.peer_status(f: FederatedClient, machine: viz.core.Machine) -> Option<MachineStatus> {
-    let .Some(peer) = f.peers.get_view(machine) else { return .None }
-    .Some(peer.status.clone())
 }
 
 /// Returns the latest observed snapshot for `machine`, if registered.
@@ -272,17 +223,6 @@ pub fn FederatedClient.reconnect(
         }
         peer.status = .Online
     }
-    if store_replaced {
-        let stale_children: Vec<RemoteKey> = []
-        f.parent_by_child.for_each { child, parent =>
-            if child.machine == machine || parent.machine == machine {
-                stale_children.push(child)
-            }
-        }
-        for child in stale_children {
-            let _ = f.parent_by_child.remove(child)
-        }
-    }
 
     let current_revision = snapshot.revision
     let caught_up_revisions: u64 = if store_replaced {
@@ -301,105 +241,6 @@ pub fn FederatedClient.reconnect(
         if store_replaced || !prev_notices.contains(notice) { notices.push(notice.clone()) }
     }
     ReconnectReport { machine, previous_revision, current_revision, store_replaced, caught_up_revisions, new_turns, notices }
-}
-
-/// Applies a live snapshot strictly to its matching online peer.
-pub fn FederatedClient.observe(mut f: FederatedClient, snapshot: viz.core.Snapshot) -> bool {
-    let .Some(peer) = f.peers.get_view(snapshot.machine) else { return false }
-    if !(peer.status is .Online) || snapshot.revision < peer.client.view.revision { return false }
-    let _ = f.peers.modify(snapshot.machine) { mut entry => entry.client.observe(snapshot) }
-    true
-}
-
-/// Applies a live incremental delta batch strictly to its matching online peer.
-pub fn FederatedClient.apply_events(
-    mut f: FederatedClient,
-    machine: viz.core.Machine,
-    from_seq: viz.core.SyncSeq,
-    to_seq: viz.core.SyncSeq,
-    deltas: [viz.core.Delta],
-) -> bool {
-    let .Some(peer) = f.peers.get_view(machine) else { return false }
-    if !(peer.status is .Online) || to_seq <= peer.client.view.sync_seq { return false }
-    let _ = f.peers.modify(machine) { mut entry => entry.client.apply_events(from_seq, to_seq, deltas) }
-    true
-}
-
-/// Applies a live command reply strictly to its matching online peer.
-pub fn FederatedClient.receive(mut f: FederatedClient, machine: viz.core.Machine, reply: viz.core.Reply) -> bool {
-    let .Some(peer) = f.peers.get_view(machine) else { return false }
-    if !(peer.status is .Online) { return false }
-    let _ = f.peers.modify(machine) { mut entry => entry.client.receive(reply) }
-    true
-}
-
-/// Returns the recorded operation outcome on `machine`, or `.Unknown` if absent.
-pub fn FederatedClient.outcome(f: FederatedClient, machine: viz.core.Machine, id: viz.core.Operation) -> Outcome {
-    let .Some(peer) = f.peers.get_view(machine) else { return .Unknown }
-    peer.client.outcome(id)
-}
-
-/// Strictly routes a command to `machine`, refusing offline, incompatible,
-/// or unknown peers without ever falling back to another machine.
-pub fn FederatedClient.route_command(
-    mut f: FederatedClient, machine: viz.core.Machine, intent: viz.core.Intent,
-) -> viz.core.Command fails { RouteError } {
-    fed_require_online(f, machine)?
-    let issued: Option<viz.core.Command> = .None
-    let _ = f.peers.modify(machine) { mut peer => issued = .Some(peer.client.issue(intent.clone())) }
-    let .Some(cmd) = issued else { fail RouteError.UnknownMachine }
-    cmd
-}
-
-pub fn FederatedClient.route_send(mut f: FederatedClient, key: RemoteKey, prompt: str) -> viz.core.Command fails { RouteError } {
-    f.route_command(key.machine, .Send { thread: key.target.thread, prompt: prompt.clone() })?
-}
-
-pub fn FederatedClient.route_create(
-    mut f: FederatedClient,
-    machine: viz.core.Machine,
-    project: Option<viz.core.Project> = .None,
-    title: str = "",
-    parent: Option<viz.core.Thread> = .None,
-) -> viz.core.Command fails { RouteError } {
-    f.route_command(machine, .StartThread { project, title: title.clone(), parent })?
-}
-
-/// Resolves an optional machine + local target against online peers; fails
-/// `AmbiguousTarget` when multiple online peers hold `target`.
-pub fn FederatedClient.resolve_key(
-    f: FederatedClient, machine: Option<viz.core.Machine>, target: viz.core.Target,
-) -> RemoteKey fails { RouteError } {
-    if machine is .Some(m) {
-        fed_require_online(f, m)?
-        return RemoteKey { machine: m, target }
-    }
-    let found: Option<RemoteKey> = .None
-    for m in fed_sorted_machines(f.peers) {
-        let .Some(peer) = f.peers.get_view(m) else { continue }
-        if !(peer.status is .Online) || !peer.client.view.catalog.has_thread(target) { continue }
-        if found.is_some() { fail RouteError.AmbiguousTarget }
-        found = .Some(RemoteKey { machine: m, target })
-    }
-    let .Some(key) = found else { fail RouteError.UnknownMachine }
-    key
-}
-
-/// Locates a thread by numeric ID or title across online peers; fails `AmbiguousTarget` on collision.
-pub fn FederatedClient.locate_thread(f: FederatedClient, query: str) -> RemoteKey fails { RouteError, NotFound } {
-    let found: Option<RemoteKey> = .None
-    for m in fed_sorted_machines(f.peers) {
-        let .Some(peer) = f.peers.get_view(m) else { continue }
-        if !(peer.status is .Online) { continue }
-        for t in peer.client.view.catalog.threads {
-            if query == "${t.target.thread.value}" || query == t.title {
-                if found.is_some() { fail RouteError.AmbiguousTarget }
-                found = .Some(RemoteKey { machine: m, target: t.target })
-            }
-        }
-    }
-    let .Some(key) = found else { fail NotFound {} }
-    key
 }
 
 /// Returns all visible threads across `.Online` peers, hiding offline/incompatible peers.
@@ -426,44 +267,6 @@ pub fn FederatedClient.visible_projects(f: FederatedClient) -> Vec<FederatedProj
         }
     }
     out
-}
-
-/// Returns visible turns across `.Online` peers (optionally filtered to one `RemoteKey`).
-pub fn FederatedClient.visible_turns(f: FederatedClient, key: Option<RemoteKey> = .None) -> Vec<FederatedTurn> {
-    let out: Vec<FederatedTurn> = []
-    for machine in fed_sorted_machines(f.peers) {
-        if key is .Some(k) && k.machine != machine { continue }
-        let .Some(peer) = f.peers.get_view(machine) else { continue }
-        if !(peer.status is .Online) { continue }
-        for turn in peer.client.view.turns {
-            if key is .Some(k) && turn.target != k.target { continue }
-            out.push(FederatedTurn { machine, turn: turn.clone() })
-        }
-    }
-    out
-}
-
-/// Batch of per-machine search pages ready to merge via `FederatedClient.merge_search_pages`.
-pub struct FederatedSearchPages {
-    priv items: Vec<(viz.core.Machine, viz.core.Page)> = []
-}
-
-pub fn FederatedSearchPages.new() -> FederatedSearchPages { FederatedSearchPages {} }
-
-pub fn FederatedSearchPages.push(
-    mut p: FederatedSearchPages,
-    machine: viz.core.Machine,
-    move page: viz.core.Page,
-) {
-    p.items.push((machine, move page))
-}
-
-/// Merges a collected `FederatedSearchPages` batch via `merge_search_results`.
-pub fn FederatedClient.merge_search_pages(
-    f: FederatedClient,
-    pages: FederatedSearchPages,
-) -> FederatedSearchResult {
-    f.merge_search_results(pages.items.view_of())
 }
 
 /// Merges search pages from online machines tagged by `Machine` and populates
@@ -495,46 +298,4 @@ pub fn FederatedClient.merge_search_results(
         a.entry.entry.cmp(b.entry.entry)
     }
     FederatedSearchResult { hits, missed_machines: missed }
-}
-
-/// Records a directed cross-machine parent -> child delegation link keyed by `RemoteKey`.
-pub fn FederatedClient.link_cross_machine_child(
-    mut f: FederatedClient, parent: RemoteKey, child: RemoteKey,
-) -> bool fails { RouteError } {
-    fed_require_online(f, parent.machine)?
-    fed_require_online(f, child.machine)?
-    if parent.machine == child.machine || parent == child || f.parent_by_child.contains(child) {
-        return false
-    }
-    let cur = parent
-    while f.parent_by_child.lookup(cur) is .Some(anc) {
-        if anc == child { return false }
-        cur = anc
-    }
-    f.parent_by_child.insert(child, parent)
-    true
-}
-
-pub fn FederatedClient.unlink_cross_machine_child(mut f: FederatedClient, child: RemoteKey) -> bool {
-    f.parent_by_child.remove(child).is_some()
-}
-
-pub fn FederatedClient.children_of(f: FederatedClient, parent: RemoteKey) -> Vec<RemoteKey> {
-    let out: Vec<RemoteKey> = []
-    f.parent_by_child.for_each { child, recorded_parent =>
-        if recorded_parent == parent { out.push(child) }
-    }
-    out.sort()
-    out
-}
-
-pub fn FederatedClient.parent_of(f: FederatedClient, child: RemoteKey) -> Option<RemoteKey> {
-    f.parent_by_child.lookup(child)
-}
-
-pub fn FederatedClient.cross_machine_links(f: FederatedClient) -> Vec<CrossMachineLink> {
-    let out: Vec<CrossMachineLink> = []
-    f.parent_by_child.for_each { child, parent => out.push(CrossMachineLink { parent, child }) }
-    out.sort()
-    out
 }

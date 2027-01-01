@@ -182,37 +182,6 @@ priv fn parse_local_machine_id(root: toml.Value) -> viz.core.Machine fails { Con
     viz.core.Machine { value: v.to_u64() }
 }
 
-priv fn parse_duration_ms(raw: str) -> u64 fails { ConfigError } {
-    let text = raw.trim()
-    let (digits, factor): (str, u64) = if (try std.text.strip_suffix(text, "ms")) is .Ok(d) {
-        (d, 1u64)
-    } else if (try std.text.strip_suffix(text, "s")) is .Ok(d) {
-        (d, 1_000u64)
-    } else if (try std.text.strip_suffix(text, "m")) is .Ok(d) {
-        (d, 60_000u64)
-    } else if (try std.text.strip_suffix(text, "h")) is .Ok(d) {
-        (d, 3_600_000u64)
-    } else {
-        fail .InvalidField { section: "sessions", field: "idle_timeout", detail: "expected positive integer with ms, s, m, or h suffix" }
-    }
-    if digits.is_empty() {
-        fail .InvalidField { section: "sessions", field: "idle_timeout", detail: "missing duration magnitude" }
-    }
-    for i in 0..digits.len() {
-        if !std.text.is_ascii_digit(digits.byte(i)) {
-            fail .InvalidField { section: "sessions", field: "idle_timeout", detail: "duration magnitude must contain ASCII digits only" }
-        }
-    }
-    let parsed: Option<u64> = try std.num.parse_u64(digits)
-    let .Some(value) = parsed else {
-        fail .InvalidField { section: "sessions", field: "idle_timeout", detail: "duration magnitude out of range" }
-    }
-    if value == 0 || value > std.u64.MAX / factor {
-        fail .InvalidField { section: "sessions", field: "idle_timeout", detail: "duration must be positive and within range" }
-    }
-    value * factor
-}
-
 priv fn parse_sessions_limits(root: toml.Value) -> WarmLimits fails { ConfigError } {
     let .Some(tbl) = root.get("sessions") else { return default_warm_limits() }
     let section = "sessions"
@@ -222,11 +191,13 @@ priv fn parse_sessions_limits(root: toml.Value) -> WarmLimits fails { ConfigErro
     let idle_ttl_ns = match tbl.get("idle_timeout") {
         .Some(val) => {
             let v = toml_expect_str(val, section, "idle_timeout")?
-            let ttl_ms = parse_duration_ms(v)?
-            if ttl_ms > std.u64.MAX / NS_PER_MS {
-                fail .InvalidField { section, field: "idle_timeout", detail: "duration overflows nanoseconds" }
+            viz.core.parse_duration_ns(v) catch {
+                std.Malformed { .. } => fail .InvalidField {
+                    section,
+                    field: "idle_timeout",
+                    detail: "expected positive duration (e.g. 500ms, 30s, 5m, 1h)",
+                }
             }
-            ttl_ms * NS_PER_MS
         }
         .None => defaults.idle_ttl_ns
     }

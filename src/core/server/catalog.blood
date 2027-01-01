@@ -29,11 +29,6 @@ priv fn check_discord_profile_unique(
     }
 }
 
-// Upper bound for server-assigned IDs so both the allocated ID and the persisted
-// monotonic counter (`next_project` / `next_thread`) stay strictly within signed
-// 64-bit SQLite INTEGER range (`<= i64::MAX`).
-priv const MAX_SERVER_ID: u64 = 9_223_372_036_854_775_807u64
-
 priv fn lead_title_for(name: str) -> str {
     "$name lead"
 }
@@ -54,7 +49,8 @@ fn decide_new_project(
     revision: viz.core.Revision,
     valid: bool,
 ) -> (viz.core.Project, PlanEffect) fails { viz.core.Refusal } {
-    if s.next_project >= MAX_SERVER_ID || s.next_thread >= MAX_SERVER_ID { fail .Capacity }
+    let max_id = std.i64.MAX.to_u64()
+    if s.next_project >= max_id || s.next_thread >= max_id { fail .Capacity }
     check_name(name)?
     check_path(cwd, valid)?
     let id = viz.core.Project { value: s.next_project }
@@ -87,7 +83,7 @@ fn decide_start_thread(
     if project is .Some(pid) {
         if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
     }
-    if s.next_thread >= MAX_SERVER_ID { fail .Capacity }
+    if s.next_thread >= std.i64.MAX.to_u64() { fail .Capacity }
     let resolved_number = s.next_thread
     let resolved = viz.core.Target { project, thread: viz.core.Thread { value: resolved_number } }
     let resolved_title = if title.is_empty() { "Thread $resolved_number" } else { title.clone() }
@@ -114,7 +110,7 @@ fn decide_create_bot(
     if project is .Some(pid) {
         if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
     }
-    if s.next_thread >= MAX_SERVER_ID { fail .Capacity }
+    if s.next_thread >= std.i64.MAX.to_u64() { fail .Capacity }
     let resolved_number = s.next_thread
     let resolved = viz.core.Target { project, thread: viz.core.Thread { value: resolved_number } }
     let resolved_title = if title.is_empty() { "Bot $resolved_number" } else { title.clone() }

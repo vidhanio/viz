@@ -44,7 +44,6 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
         let machine = viz.core.Machine { value: 1 }
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let limits = viz.core.BlobLimits {
-            max_blob_bytes: 4096u64,
             retention_ns: 60u64 * 1_000_000_000u64,
         }
 
@@ -90,9 +89,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 assert(got_info == png_ref)
                 assert(got_bytes == png_bytes)
 
-                // 3. Reject oversized and empty PutBlob inputs cleanly with Refused.
-                let huge = Vec.filled<u8>(limits.max_blob_bytes + 1, 9u8)
-                assert(handle_put_blob(blobs, huge.view_of(), "huge.bin", .None, rt_blob_ts(12))? == .Refused(.TooLarge))
+                // 3. Reject empty PutBlob inputs cleanly with Refused.
                 let empty: Vec<u8> = []
                 assert(handle_put_blob(blobs, empty.view_of(), "empty.txt", .None, rt_blob_ts(12))? == .Refused(.EmptyInput))
 

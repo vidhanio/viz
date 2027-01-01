@@ -2,6 +2,9 @@ namespace viz
 
 @derive(std.Json)
 priv struct Project {
+    @std.Json(omit_empty) priv machine: Option<str> = .None
+    @std.Json(omit_empty) priv machine_id: Option<u64> = .None
+    @std.Json(omit_empty) priv is_local: Option<bool> = .None
     priv project: u64
     priv lead: Option<u64>
     priv name: str
@@ -10,6 +13,9 @@ priv struct Project {
 
 @derive(std.Json)
 priv struct Thread {
+    @std.Json(omit_empty) priv machine: Option<str> = .None
+    @std.Json(omit_empty) priv machine_id: Option<u64> = .None
+    @std.Json(omit_empty) priv is_local: Option<bool> = .None
     priv project: Option<u64>
     priv thread: u64
     priv title: str
@@ -52,12 +58,64 @@ priv fn format_deleted_json(project_id: Option<u64>, thread_id: u64) -> str {
     std.json.encode(DeletedRef { deleted: true, project: project_id, thread: thread_id })
 }
 
+priv fn selection_to_json(sel: viz.core.AgentSelection) -> SelectionJson {
+    SelectionJson {
+        harness: if sel.harness is .Some(h) { .Some(h.value.clone()) } else { .None },
+        model: if sel.model is .Some(m) { .Some(m.value.clone()) } else { .None },
+        effort: if sel.effort is .Some(e) { .Some(e.value.clone()) } else { .None },
+    }
+}
+
+fn build_project_record(
+    ws: viz.core.Workspace,
+    lead: Option<u64>,
+    machine_meta: Option<(str, u64, bool)> = .None,
+) -> Project {
+    let (machine, machine_id, is_local): (Option<str>, Option<u64>, Option<bool>) = match machine_meta {
+        .Some((m, id, local)) => (.Some(m.clone()), .Some(id), .Some(local))
+        .None => (.None, .None, .None)
+    }
+    Project { machine, machine_id, is_local, project: ws.id.value, lead, name: ws.name.clone(), cwd: ws.cwd.clone() }
+}
+
+fn build_thread_record(
+    t: viz.core.Conversation,
+    cwd: str,
+    machine_meta: Option<(str, u64, bool)> = .None,
+) -> Thread {
+    let (machine, machine_id, is_local): (Option<str>, Option<u64>, Option<bool>) = match machine_meta {
+        .Some((m, id, local)) => (.Some(m.clone()), .Some(id), .Some(local))
+        .None => (.None, .None, .None)
+    }
+    let parent_num: u64 = if t.parent is .Some(p) { p.value } else { 0u64 }
+    Thread {
+        machine,
+        machine_id,
+        is_local,
+        project: t.target.project_u64(),
+        thread: t.target.thread.value,
+        parent: parent_num,
+        title: t.title.clone(),
+        kind: t.kind.as_str(),
+        instructions: t.instructions.clone(),
+        discord_profile: if t.discord_profile is .Some(dp) { .Some(dp.value.clone()) } else { .None },
+        paused: t.paused,
+        wipe_gen: t.wipe_gen.value,
+        context_since: t.context_since.value,
+        archived: t.archived,
+        cwd: cwd.clone(),
+        inherits: t.inherits_directory(),
+        next: selection_to_json(t.next_selection),
+        active: t.active_selection.clone().map { move s => selection_to_json(s) },
+    }
+}
+
 priv fn project_records(c: viz.core.client.Client, project_id: Option<u64>) -> Vec<Project> {
     let projects: Vec<Project> = []
     let catalog = c.snapshot().catalog
     for p in catalog.projects {
         if project_id is .Some(pid) && pid != p.id.value { continue }
-        projects.push(Project { project: p.id.value, lead: c.project_lead(p.id.value), name: p.name.clone(), cwd: p.cwd.clone() })
+        projects.push(build_project_record(p, c.project_lead(p.id.value)))
     }
     projects
 }
@@ -67,38 +125,7 @@ priv fn thread_records(c: viz.core.client.Client, scope: viz.core.Scope) -> Vec<
     let catalog = c.snapshot().catalog
     for t in catalog.threads {
         if !scope.includes(t.target) { continue }
-        let parent_num: u64 = if t.parent is .Some(p) { p.value } else { 0 }
-        let next = SelectionJson {
-            harness: if t.next_selection.harness is .Some(h) { .Some(h.value.clone()) } else { .None },
-            model: if t.next_selection.model is .Some(m) { .Some(m.value.clone()) } else { .None },
-            effort: if t.next_selection.effort is .Some(e) { .Some(e.value.clone()) } else { .None },
-        }
-        let active: Option<SelectionJson> = if t.active_selection is .Some(s) {
-            .Some(SelectionJson {
-                harness: if s.harness is .Some(h) { .Some(h.value.clone()) } else { .None },
-                model: if s.model is .Some(m) { .Some(m.value.clone()) } else { .None },
-                effort: if s.effort is .Some(e) { .Some(e.value.clone()) } else { .None },
-            })
-        } else {
-            .None
-        }
-        threads.push(Thread {
-            project: t.target.project.map { move p => p.value },
-            thread: t.target.thread.value,
-            parent: parent_num,
-            title: t.title.clone(),
-            kind: t.kind.as_str(),
-            instructions: t.instructions.clone(),
-            discord_profile: if t.discord_profile is .Some(dp) { .Some(dp.value.clone()) } else { .None },
-            paused: t.paused,
-            wipe_gen: t.wipe_gen.value,
-            context_since: t.context_since.value,
-            archived: t.archived,
-            cwd: catalog.directory(t.target),
-            inherits: t.inherits_directory(),
-            next,
-            active,
-        })
+        threads.push(build_thread_record(t, catalog.directory(t.target)))
     }
     threads
 }
@@ -363,7 +390,7 @@ priv fn commit_thread_target(
 ) -> (Option<u64>, u64) needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure } {
     let proj_opt = planned.project_id.map { move p => viz.core.Project { value: p } }
     let parent_opt = planned.parent_thread.map { move pt => viz.core.Thread { value: pt } }
-    let cmd = c.start(proj_opt, planned.title, parent_opt)
+    let cmd = c.issue(.StartThread { project: proj_opt, title: planned.title.clone(), parent: parent_opt })
     link.perform(mut c, cmd)?
     let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
     refresh_to_sync(mut link, mut c, resolved.sync_seq)?
@@ -431,7 +458,7 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
     }
     let planned = plan_thread_target(c, args.project, args.title, args.parent)?
     validate_selection(c, args.selection)?
-    let batch = ingest_attachments(args.attachments.view_of(), mut link)?
+    let attachments = ingest_attachments(args.attachments.view_of(), mut link)?
     let effective_cwd: Option<str> = if args.cwd is .Some(dir) {
         .Some(dir.value.clone())
     } else if planned.project_id.is_none() {
@@ -442,11 +469,11 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
     let (project_id, thread_id) = commit_thread_target(planned, mut link, mut c)?
     let created_thread = viz.core.Thread { value: thread_id }
     if effective_cwd is .Some(dir) {
-        let move_cmd = c.move_thread(created_thread, .Some(dir))
+        let move_cmd = c.issue(.MoveThread { thread: created_thread, cwd: .Some(dir) })
         link.perform(mut c, move_cmd)?
     }
     apply_selection(project_id, thread_id, args.selection, mut link, mut c)?
-    let cmd = c.send_batch(created_thread, prompt, batch)
+    let cmd = c.issue(.Send { thread: created_thread, prompt, attachments })
     link.perform(mut c, cmd)?
     if args.detach {
         let _ = c.take_outcome(cmd.id)
@@ -476,7 +503,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire
         }
         .Create { dir, name } => {
             let .Some(resolved_dir) = dir else { fail .Refused }
-            let cmd = c.new_project(name, resolved_dir.value)
+            let cmd = c.issue(.NewProject { name: name.clone(), cwd: resolved_dir.value.clone() })
             link.perform(mut c, cmd)?
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
@@ -491,7 +518,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire
         }
         .Rename { project, name } => {
             let proj = c.locate_project(project.as_key())?
-            let cmd = c.rename(.Project(proj), name)
+            let cmd = c.issue(.Rename { target: .Project(proj), name: name.clone() })
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, cmd.id)?
@@ -500,7 +527,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire
         }
         .Move { dir, project } => {
             let proj = c.locate_project(project.as_key())?
-            let cmd = c.move_project(proj, dir.value)
+            let cmd = c.issue(.MoveProject { project: proj, cwd: dir.value.clone() })
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, cmd.id)?
@@ -537,7 +564,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
             }
             let (project_id, thread_id) = commit_thread_target(planned, mut link, mut c)?
             if effective_cwd is .Some(path) {
-                let move_cmd = c.move_thread(viz.core.Thread { value: thread_id }, .Some(path))
+                let move_cmd = c.issue(.MoveThread { thread: viz.core.Thread { value: thread_id }, cwd: .Some(path) })
                 link.perform(mut c, move_cmd)?
                 refresh_after_perform(mut link, mut c, move_cmd.id)?
             }
@@ -558,7 +585,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
         }
         .Rename { thread, title } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.rename(.Thread(t.thread), title)
+            let cmd = c.issue(.Rename { target: .Thread(t.thread), name: title.clone() })
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, cmd.id)?
@@ -575,7 +602,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
                     .None => .None
                 }
             }
-            let cmd = c.move_thread(t.thread, cwd)
+            let cmd = c.issue(.MoveThread { thread: t.thread, cwd })
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, cmd.id)?
@@ -584,7 +611,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
         }
         .Archive { thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.archive(t.thread)
+            let cmd = c.issue(.Archive(t.thread))
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, cmd.id)?
@@ -593,7 +620,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
         }
         .Restore { thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.restore(t.thread)
+            let cmd = c.issue(.Restore(t.thread))
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, cmd.id)?
