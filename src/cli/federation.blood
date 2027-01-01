@@ -1,5 +1,7 @@
 namespace viz.cli
 
+priv const DEFAULT_FEDERATED_SEARCH_LIMIT: u64 = 24u64
+
 @derive(std.Json)
 priv struct MachineStatusJson {
     priv name: str
@@ -92,13 +94,6 @@ priv fn fed_peer_reason(err: viz.connection.PeerError, stderr: str) -> str {
     }
 }
 
-priv fn fed_host_for(targets: [MachineTarget], id: u64) -> Option<str> {
-    for t in targets {
-        if t.id == id { return t.host.clone() }
-    }
-    .None
-}
-
 priv fn fed_missed_names(fed: viz.client.FederatedClient) -> Vec<str> {
     let missed: Vec<str> = []
     for peer in fed.peers() {
@@ -109,22 +104,26 @@ priv fn fed_missed_names(fed: viz.client.FederatedClient) -> Vec<str> {
     missed
 }
 
+priv fn fed_any_online(fed: viz.client.FederatedClient) -> bool {
+    for peer in fed.peers() {
+        if peer.status.is_online() { return true }
+    }
+    false
+}
+
 priv fn fed_warn_missed(missed: [str]) needs { std.sys.Stdio } {
     if missed.is_empty() { return }
     let list = std.text.join(missed.to_vec(), ", ")
     std.sys.Stdio.eprintln("warning: unreachable machines omitted: $list")
 }
 
-priv fn fed_open_target_link(
-    target: MachineTarget,
+priv fn fed_open_endpoint(
+    endpoint: MachineEndpoint,
     timeout_ns: u64,
 ) -> viz.connection.PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Process } fails { viz.connection.PeerError } {
-    if target.is_local {
-        let .Some(sock) = target.socket else { fail .Io("missing local socket path") }
-        viz.connection.PeerLink.open_unix(sock)?
-    } else {
-        let .Some(cmd) = target.ssh_cmd else { fail .Protocol("missing SSH command") }
-        viz.connection.PeerLink.open_ssh_command(cmd, timeout_ns)?
+    match endpoint {
+        .Local { socket } => viz.connection.PeerLink.open_unix(socket)?
+        .Remote { ssh_cmd, .. } => viz.connection.PeerLink.open_command(ssh_cmd, timeout_ns)?
     }
 }
 
@@ -134,39 +133,89 @@ priv enum ProbeStep {
     Partitioned(str)
 }
 
-priv fn fed_probe_peers(
-    targets: [MachineTarget],
+priv enum PeerSearchStatus {
+    None
+    Matched
+    NoProject
+    AmbiguousProject(str)
+    Refused(str)
+}
+
+priv enum PeerProbeOutcome {
+    Online {
+        client: viz.client.Client
+        search: PeerSearchStatus
+    }
+    Partitioned(str)
+    Incompatible(str)
+}
+
+priv fn fed_count_named_projects(c: viz.client.Client, name: str) -> u64 {
+    let count: u64 = 0u64
+    for p in c.snapshot().catalog.projects {
+        if p.name == name { count += 1u64 }
+    }
+    count
+}
+
+priv enum ProbeResultTag {
+    Online(PeerSearchStatus)
+    Partitioned(str)
+    Incompatible(str)
+}
+
+priv fn fed_probe_query(
+    mut link: viz.connection.PeerLink,
+    mut tmp: viz.client.Client,
+    machine_name: str,
+    s_args: SearchArgs,
+) -> ProbeResultTag needs { std.sys.Net, std.sys.Clock } {
+    let limit: u64 = if s_args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_LIMIT }
+    let scope = match s_args.scope {
+        .All => viz.client.destination(0, 0)
+        .Project(ref_key) => {
+            let pname = ref_key.as_key()
+            let matches = fed_count_named_projects(tmp, pname)
+            if matches == 0u64 { return .Online(.NoProject) }
+            if matches > 1u64 { return .Online(.AmbiguousProject(pname)) }
+            let .Ok(found) = try tmp.locate(pname, true) else { return .Online(.NoProject) }
+            found
+        }
+        .Thread(ref_key) => {
+            let .Ok(found) = try tmp.locate(ref_key.as_key()) else { return .Online(.NoProject) }
+            found
+        }
+    }
+    let q = match (try viz.client.search(scope, s_args.term, 0u64, limit)) {
+        .Ok(query) => query
+        .Err(_) => return .Online(.Refused("invalid search query (check term length and limits)")),
+    }
+    match (try link.read(mut tmp, q)) {
+        .Ok(_) => .Online(.Matched)
+        .Err(.Lost | .TimedOut) => {
+            let diag = link.recent_stderr()
+            .Partitioned(if diag.is_empty() { "search read failed" } else { diag })
+        }
+        .Err(.Incompatible(reason)) => .Incompatible(reason.clone())
+        .Err(.Capacity | .Refused) => .Online(.Refused("search request refused on '$machine_name' (check query and limits)"))
+        .Err(.Denied(reason)) => .Online(.Refused("search request refused on '$machine_name': ${std.text.show(reason)}"))
+    }
+}
+
+priv fn fed_probe_one(
+    target: MachineTarget,
+    sess_id: u64,
     timeout_ns: u64,
     search_opt: Option<SearchArgs>,
-) -> (viz.client.FederatedClient, viz.client.FederatedSearchPages) needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } fails { viz.client.RouteError } {
-    let base_seed: u64 = match (try std.sys.Random.bytes(8)) {
-        .Ok(b) => std.bytes.load_u64_be(b, 0)
-        .Err(_) => 1u64
+) -> PeerProbeOutcome needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let opened = try fed_open_endpoint(target.endpoint, timeout_ns)
+    let link = match move opened {
+        .Ok(l) => move l
+        .Err(.Incompatible) => return .Incompatible("protocol version incompatible")
+        .Err(err) => return .Partitioned(std.text.show(err))
     }
-    let fed = viz.client.FederatedClient.new()
-    let pages = viz.client.FederatedSearchPages.new()
-    let now_ts = viz.client.timestamp(fed_now_ns())
-
-    for idx in 0u64..targets.len {
-        let target = targets[idx]
-        let m = viz.client.machine(target.id)
-        let .Ok(m_name) = try viz.client.MachineName.parse(target.name) else { continue }
-        let sess = viz.client.session(base_seed + idx + 1u64)
-        if !fed.register_machine(m, m_name, target.is_local, sess) { continue }
-
-        let opened = try fed_open_target_link(target, timeout_ns)
-        let link = match move opened {
-            .Ok(l) => move l
-            .Err(.Incompatible) => {
-                fed.mark_incompatible(m, "protocol version incompatible")?
-                continue
-            }
-            .Err(err) => {
-                fed.partition(m, now_ts, std.text.show(err))?
-                continue
-            }
-        }
-        let tmp = viz.client.for_machine(sess, target.id)
+    let tmp = viz.client.for_machine(viz.client.session(sess_id), target.id)
+    let tag: ProbeResultTag = {
         defer viz.connection.PeerLink.close(move link, mut tmp)
 
         // 1. Hello -> Welcome handshake.
@@ -177,81 +226,126 @@ priv fn fed_probe_peers(
             viz.connection.PeerError.Incompatible => .Incompatible("protocol version incompatible")
             err => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
         }
-        match hello_step {
-            .Ok(.Connected) => {}
-            .Ok(_) => {
-                fed.partition(m, now_ts, "unexpected handshake response")?
-                continue
+        let hello_err: Option<ProbeResultTag> = match hello_step {
+            .Ok(.Connected) => .None
+            .Ok(_) => .Some(.Partitioned("unexpected handshake response"))
+            .Incompatible(reason) => .Some(.Incompatible(reason.clone()))
+            .Partitioned(reason) => .Some(.Partitioned(reason.clone()))
+        }
+        if hello_err is .Some(early) {
+            early
+        } else {
+            // 2. Subscribe -> authoritative Snapshot.
+            let sub_step: ProbeStep = try {
+                link.subscribe()?
+                .Ok(link.receive(mut tmp)?)
+            } catch {
+                viz.connection.Replaced.Store => .Incompatible("store replaced during subscribe")
+                viz.connection.PeerError.Incompatible => .Incompatible("protocol version incompatible")
+                err => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
             }
-            .Incompatible(reason) => {
-                fed.mark_incompatible(m, reason)?
-                continue
+            let sub_err: Option<ProbeResultTag> = match sub_step {
+                .Ok(.Snapshot) => .None
+                .Ok(_) => .Some(.Partitioned("unexpected subscribe response"))
+                .Incompatible(reason) => .Some(.Incompatible(reason.clone()))
+                .Partitioned(reason) => .Some(.Partitioned(reason.clone()))
             }
-            .Partitioned(reason) => {
-                fed.partition(m, now_ts, reason)?
-                continue
+            if sub_err is .Some(early) {
+                early
+            } else if tmp.store_id().is_none() {
+                .Partitioned("missing store ID after handshake")
+            } else if search_opt is .Some(s_args) {
+                fed_probe_query(mut link, mut tmp, target.name.value, s_args)
+            } else {
+                .Online(.None)
             }
         }
+    }
+    match move tag {
+        .Online(search) => .Online { client: move tmp, search }
+        .Partitioned(reason) => .Partitioned(move reason)
+        .Incompatible(reason) => .Incompatible(move reason)
+    }
+}
 
-        // 2. Subscribe -> authoritative Snapshot.
-        let sub_step: ProbeStep = try {
-            link.subscribe()?
-            .Ok(link.receive(mut tmp)?)
-        } catch {
-            viz.connection.Replaced.Store => .Incompatible("store replaced during subscribe")
-            viz.connection.PeerError.Incompatible => .Incompatible("protocol version incompatible")
-            err => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
-        }
-        match sub_step {
-            .Ok(.Snapshot) => {}
-            .Ok(_) => {
-                fed.partition(m, now_ts, "unexpected subscribe response")?
-                continue
-            }
-            .Incompatible(reason) => {
-                fed.mark_incompatible(m, reason)?
-                continue
-            }
-            .Partitioned(reason) => {
-                fed.partition(m, now_ts, reason)?
-                continue
-            }
-        }
+priv struct ProbeBatch {
+    priv fed: viz.client.FederatedClient
+    priv pages: viz.client.FederatedSearchPages
+    priv search_error: Option<str>
+    priv matched_search_project: bool
+}
 
-        let .Some(store_id) = tmp.store_id() else {
-            fed.partition(m, now_ts, "missing store ID after handshake")?
-            continue
+priv fn fed_probe_peers(
+    targets: [MachineTarget],
+    timeout_ns: u64,
+    search_opt: Option<SearchArgs>,
+) -> ProbeBatch needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } fails { viz.client.RouteError } {
+    let base_seed: u64 = match (try std.sys.Random.bytes(8)) {
+        .Ok(b) => std.bytes.load_u64_be(b, 0)
+        .Err(_) => 1u64
+    }
+    let now_ts = viz.client.timestamp(fed_now_ns())
+    let outcomes: Vec<PeerProbeOutcome> = scope {
+        let tasks = Vec.new_linear()
+        for idx in 0u64..targets.len {
+            let sess_id = base_seed ^ (idx + 1u64)
+            tasks.push_linear(fork { fed_probe_one(targets[idx], sess_id, timeout_ns, search_opt) })
         }
-        let snap = tmp.snapshot_owned()
-        let reconciled: Option<viz.client.ReconnectReport> = try fed.reconnect(m, store_id, snap)
-        if reconciled.is_none() {
-            fed.mark_incompatible(m, "snapshot machine mismatch")?
-            continue
+        let joined: Vec<PeerProbeOutcome> = Vec.with_capacity(targets.len)
+        std.Vec.drain_with(move tasks) { move task =>
+            joined.push(std.tasks.Task.join_ok(move task))
         }
+        joined
+    }
 
-        // 3. Optional Read(Query) for federated search while peer link is open.
-        if search_opt is .Some(s_args) {
-            let scope_opt = match s_args.scope {
-                .All => Option.Some(viz.client.destination(0, 0))
-                .Thread(key) => (try tmp.locate(key.as_key())).ok()
-                .Project(key) => (try tmp.locate(key.as_key(), true)).ok()
-            }
-            if scope_opt is .Some(scope) {
-                let cursor: u64 = if s_args.before is .Some(c) { c.value } else { 0u64 }
-                let limit: u64 = if s_args.limit is .Some(l) { l.value } else { 24u64 }
-                if (try viz.client.search(scope, s_args.term, cursor, limit)) is .Ok(q) {
-                    if (try link.read(mut tmp, q)).is_ok() {
-                        pages.push(m, tmp.reading_owned())
-                    } else {
-                        let diag = link.recent_stderr()
-                        let reason = if diag.is_empty() { "search read failed" } else { diag }
-                        fed.partition(m, now_ts, reason)?
+    let fed = viz.client.FederatedClient.new()
+    let pages = viz.client.FederatedSearchPages.new()
+    let search_error: Option<str> = .None
+    let matched_search_project = false
+
+    for idx in 0u64..targets.len {
+        let target = targets[idx]
+        let m = viz.client.machine(target.id)
+        let sess = viz.client.session(base_seed ^ (idx + 1u64))
+        let is_local = target.endpoint is .Local { .. }
+        if !fed.register_machine(m, target.name, is_local, sess) { continue }
+
+        match outcomes[idx] {
+            .Partitioned(reason) => fed.partition(m, now_ts, reason)?
+            .Incompatible(reason) => fed.mark_incompatible(m, reason)?
+            .Online { client, search } => {
+                let .Some(store_id) = client.store_id() else {
+                    fed.partition(m, now_ts, "missing store ID after handshake")?
+                    continue
+                }
+                let snap = client.snapshot_owned()
+                let reconciled: Option<viz.client.ReconnectReport> = try fed.reconnect(m, store_id, snap)
+                if reconciled.is_none() {
+                    fed.mark_incompatible(m, "snapshot machine mismatch")?
+                    continue
+                }
+                match search {
+                    .Matched => {
+                        matched_search_project = true
+                        pages.push(m, client.reading_owned())
                     }
+                    .AmbiguousProject(pname) => {
+                        if search_error.is_none() {
+                            search_error = .Some("ambiguous project name '$pname' on machine '${target.name.value}'")
+                        }
+                    }
+                    .Refused(msg) => {
+                        if search_error.is_none() {
+                            search_error = .Some(msg.clone())
+                        }
+                    }
+                    .None | .NoProject => {}
                 }
             }
         }
     }
-    (fed, pages)
+
+    ProbeBatch { fed, pages, search_error, matched_search_project }
 }
 
 priv fn write_machines_output(
@@ -259,6 +353,12 @@ priv fn write_machines_output(
     targets: [MachineTarget],
     json: bool,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let hosts_by_id: Map<u64, str> = Map.new()
+    for t in targets {
+        if t.endpoint is .Remote { host, .. } {
+            hosts_by_id.insert(t.id, host.clone())
+        }
+    }
     let rows: Vec<MachineStatusJson> = []
     for peer in fed.peers() {
         let (status_str, reason): (str, Option<str>) = match peer.status {
@@ -267,7 +367,7 @@ priv fn write_machines_output(
             .Incompatible { reason: r } => ("incompatible", .Some(r.clone()))
         }
         let store_id: Option<u64> = peer.store_id.map { move sid => sid.value }
-        let host = fed_host_for(targets, peer.machine.value)
+        let host = hosts_by_id.lookup(peer.machine.value)
         rows.push(MachineStatusJson {
             name: peer.name.value.clone(),
             id: peer.machine.value,
@@ -315,13 +415,6 @@ priv fn fed_peer_project_name(fed: viz.client.FederatedClient, machine_id: u64, 
     "$project_id"
 }
 
-priv fn fed_peer_project_matches(fed: viz.client.FederatedClient, machine_id: u64, project_id: u64, filter: TargetRef) -> bool {
-    match filter {
-        .Id(n) => project_id == n
-        .Name(name) => fed_peer_project_name(fed, machine_id, project_id) == name
-    }
-}
-
 priv fn fed_peer_lead_id(fed: viz.client.FederatedClient, machine_id: u64, project_id: u64) -> u64 {
     let .Some(snap) = fed.peer_snapshot(viz.client.machine(machine_id)) else { return project_id }
     for t in snap.catalog.threads {
@@ -332,17 +425,53 @@ priv fn fed_peer_lead_id(fed: viz.client.FederatedClient, machine_id: u64, proje
     project_id
 }
 
+priv enum ProjectFilterCheck {
+    Ok(Map<u64, u64>)
+    NotFound(str)
+    Ambiguous { name: str, machine: str }
+}
+
+/// Validates a `--project NAME` filter across online peers: rejects ambiguity on any peer
+/// and returns `.NotFound` when at least one peer is online yet none holds the named project.
+priv fn fed_resolve_project_filter(
+    fed: viz.client.FederatedClient,
+    project_name: str,
+) -> ProjectFilterCheck {
+    let matched_ids: Map<u64, u64> = Map.new()
+    let online_count: u64 = 0u64
+    for peer in fed.peers() {
+        if !peer.status.is_online() { continue }
+        online_count += 1u64
+        let .Some(snap) = fed.peer_snapshot(peer.machine) else { continue }
+        let found: Option<u64> = .None
+        for p in snap.catalog.projects {
+            if p.name == project_name {
+                if found.is_some() {
+                    return .Ambiguous { name: project_name.clone(), machine: peer.name.value.clone() }
+                }
+                found = .Some(p.id.value)
+            }
+        }
+        if found is .Some(pid) {
+            matched_ids.insert(peer.machine.value, pid)
+        }
+    }
+    if online_count > 0u64 && matched_ids.len() == 0u64 {
+        return .NotFound(project_name.clone())
+    }
+    .Ok(matched_ids)
+}
+
 priv fn fed_collect_threads(
     fed: viz.client.FederatedClient,
-    project_filter: Option<TargetRef>,
+    project_filter: Option<Map<u64, u64>>,
 ) -> Vec<FederatedThreadJson> {
     let out: Vec<FederatedThreadJson> = []
     for ft in fed.visible_threads() {
         let t = ft.conversation
-        if project_filter is .Some(ref_filter) {
-            if !fed_peer_project_matches(fed, ft.machine.value, t.target.project.value, ref_filter) {
-                continue
-            }
+        if project_filter is .Some(by_machine) {
+            let .Some(want_pid) = by_machine.lookup(ft.machine.value) else { continue }
+            if t.target.project.value != want_pid { continue }
         }
         let parent_num: u64 = if t.parent is .Some(p) { p.value } else { 0u64 }
         let next = SelectionJson {
@@ -388,101 +517,59 @@ priv fn fed_collect_threads(
     out
 }
 
-priv fn write_fed_thread_row(
-    mut out: std.io.StdoutWriter,
-    fed: viz.client.FederatedClient,
-    t: FederatedThreadJson,
-    depth: u64,
-) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    for _ in 0..depth { out.write_str("  ")? }
-    let proj = fed_peer_project_name(fed, t.machine_id, t.project)
-    let state = if t.archived { " [archived]" } else { "" }
-    let kind_tag = match t.kind {
-        "lead" => " [lead]"
-        "bot" => " [bot]"
-        _ => ""
-    }
-    let discord_tag = match t.discord_profile {
-        .Some(dp) => " [discord: $dp]"
-        .None => ""
-    }
-    let paused_tag = if t.paused { " [paused]" } else { "" }
-    let active_tag = if t.active is .Some(a) {
-        let label = format_selection(a)
-        if label.is_empty() { "" } else { " [active: $label]" }
-    } else {
-        ""
-    }
-    let next_tag = if selection_is_empty(t.next) {
-        ""
-    } else {
-        " [next: ${format_selection(t.next)}]"
-    }
-    out.write_str("[${t.machine}]  ${t.thread}  ${t.title}  ($proj)  ${t.cwd}$kind_tag$discord_tag$paused_tag$active_tag$next_tag$state\n")?
-}
-
-priv fn write_fed_tree_branch(
-    mut out: std.io.StdoutWriter,
-    fed: viz.client.FederatedClient,
-    threads: Vec<FederatedThreadJson>,
-    machine_id: u64,
-    parent_id: u64,
-    depth: u64,
-) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    for t in threads {
-        if t.machine_id != machine_id || t.parent != parent_id { continue }
-        write_fed_thread_row(mut out, fed, t, depth)?
-        write_fed_tree_branch(mut out, fed, threads, machine_id, t.thread, depth + 1)?
-    }
-}
-
 priv fn write_federated_list(
     fed: viz.client.FederatedClient,
     args: ListArgs,
     json: bool,
-) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let threads = fed_collect_threads(fed, args.project)
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let filter_map: Option<Map<u64, u64>> = match args.project {
+        .Some(ref_key) => match fed_resolve_project_filter(fed, ref_key.as_key()) {
+            .Ok(m) => .Some(m)
+            .NotFound(name) => {
+                std.sys.Stdio.eprintln("unknown project '$name' across online machines")
+                return 3u8
+            }
+            .Ambiguous { name, machine } => {
+                std.sys.Stdio.eprintln("ambiguous project '$name' on machine '$machine'")
+                return 3u8
+            }
+        }
+        .None => .None
+    }
+    let threads = fed_collect_threads(fed, filter_map)
     let missed = fed_missed_names(fed)
     if json {
         let body = std.json.encode(FederatedListJson { threads, missed_machines: missed })
         std.sys.Stdio.write_out("$body\n")?
-        return
+        return if fed_any_online(fed) { 0u8 } else { 4u8 }
     }
-    let visible = if args.include_archived {
-        threads
-    } else {
-        threads.filter { t => !t.archived }
+    let rows: Vec<ThreadRowView> = Vec.with_capacity(threads.len())
+    for t in threads {
+        rows.push(ThreadRowView {
+            machine_prefix: t.machine.clone(),
+            machine_id: t.machine_id,
+            project_name: fed_peer_project_name(fed, t.machine_id, t.project),
+            thread: t.thread,
+            parent: t.parent,
+            title: t.title.clone(),
+            kind: t.kind.clone(),
+            discord_profile: t.discord_profile.clone(),
+            paused: t.paused,
+            archived: t.archived,
+            cwd: t.cwd.clone(),
+            next: t.next.clone(),
+            active: t.active.clone(),
+        })
     }
-    let out = std.io.StdoutWriter.new()
-    if args.tree {
-        for t in visible {
-            let has_parent = false
-            if t.parent != 0 {
-                for other in visible {
-                    if other.machine_id == t.machine_id && other.thread == t.parent {
-                        has_parent = true
-                        break
-                    }
-                }
-            }
-            if !has_parent {
-                write_fed_thread_row(mut out, fed, t, 0)?
-                write_fed_tree_branch(mut out, fed, visible, t.machine_id, t.thread, 1)?
-            }
-        }
-    } else {
-        for t in visible {
-            write_fed_thread_row(mut out, fed, t, 0)?
-        }
-    }
-    out.finish()?
+    write_thread_rows(rows, args.tree, args.include_archived)?
     fed_warn_missed(missed.view_of())
+    if fed_any_online(fed) { 0u8 } else { 4u8 }
 }
 
 priv fn write_federated_projects(
     fed: viz.client.FederatedClient,
     json: bool,
-) needs { std.sys.Stdio } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let projects: Vec<FederatedProjectJson> = []
     for fp in fed.visible_projects() {
         let ws = fp.workspace
@@ -501,7 +588,7 @@ priv fn write_federated_projects(
     if json {
         let body = std.json.encode(FederatedProjectListJson { projects, missed_machines: missed })
         std.sys.Stdio.write_out("$body\n")?
-        return
+        return if fed_any_online(fed) { 0u8 } else { 4u8 }
     }
     let out = std.io.StdoutWriter.new()
     for p in projects {
@@ -509,17 +596,26 @@ priv fn write_federated_projects(
     }
     out.finish()?
     fed_warn_missed(missed.view_of())
+    if fed_any_online(fed) { 0u8 } else { 4u8 }
 }
 
 priv fn write_federated_search(
-    fed: viz.client.FederatedClient,
-    pages: viz.client.FederatedSearchPages,
-    limit: Option<PageLimit>,
+    batch: ProbeBatch,
+    args: SearchArgs,
     json: bool,
-) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let merged = fed.merge_search_pages(pages)
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if batch.search_error is .Some(err_msg) {
+        std.sys.Stdio.eprintln(err_msg)
+        return 3u8
+    }
+    let any_online = fed_any_online(batch.fed)
+    if any_online && args.scope is .Project(ref_key) && !batch.matched_search_project {
+        std.sys.Stdio.eprintln("unknown project '${ref_key.as_key()}' across online machines")
+        return 3u8
+    }
+    let merged = batch.fed.merge_search_pages(batch.pages)
     let hits: Vec<FederatedSearchHitJson> = []
-    let max_hits = if limit is .Some(l) { l.value } else { std.u64.MAX }
+    let max_hits = if args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_LIMIT }
     for h in merged.hits {
         if hits.len() >= max_hits { break }
         let e = h.entry
@@ -539,7 +635,7 @@ priv fn write_federated_search(
     }
     let missed: Vec<str> = []
     for m in merged.missed_machines {
-        if fed.peer(m) is .Some(peer) {
+        if batch.fed.peer(m) is .Some(peer) {
             missed.push(peer.name.value.clone())
         } else {
             missed.push("machine-${m.value}")
@@ -548,7 +644,7 @@ priv fn write_federated_search(
     if json {
         let body = std.json.encode(FederatedSearchJson { hits, missed_machines: missed })
         std.sys.Stdio.write_out("$body\n")?
-        return
+        return if any_online { 0u8 } else { 4u8 }
     }
     let out = std.io.StdoutWriter.new()
     for h in hits {
@@ -556,6 +652,7 @@ priv fn write_federated_search(
     }
     out.finish()?
     fed_warn_missed(missed.view_of())
+    if any_online { 0u8 } else { 4u8 }
 }
 
 /// Execute a multi-machine federated CLI command (`viz machines`, `viz list --all-machines`,
@@ -564,29 +661,30 @@ pub fn run_federated(
     command: FederatedCommand,
     targets: Vec<MachineTarget>,
     json: bool = false,
-) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     try {
         match command {
             .Machines => {
-                let (fed, _) = fed_probe_peers(targets.view_of(), viz.connection.SSH_PROBE_TIMEOUT_NS, .None)?
-                write_machines_output(fed, targets.view_of(), json)?
+                let batch = fed_probe_peers(targets.view_of(), viz.connection.SSH_PROBE_TIMEOUT_NS, .None)?
+                write_machines_output(batch.fed, targets.view_of(), json)?
                 0u8
             }
             .List(args) => {
-                let (fed, _) = fed_probe_peers(targets.view_of(), viz.connection.SSH_PROBE_TIMEOUT_NS, .None)?
-                write_federated_list(fed, args, json)?
-                0u8
+                let batch = fed_probe_peers(targets.view_of(), viz.connection.SSH_PROBE_TIMEOUT_NS, .None)?
+                write_federated_list(batch.fed, args, json)?
             }
             .ProjectList => {
-                let (fed, _) = fed_probe_peers(targets.view_of(), viz.connection.SSH_PROBE_TIMEOUT_NS, .None)?
-                write_federated_projects(fed, json)?
-                0u8
+                let batch = fed_probe_peers(targets.view_of(), viz.connection.SSH_PROBE_TIMEOUT_NS, .None)?
+                write_federated_projects(batch.fed, json)?
             }
             .Search(args) => {
-                let limit = args.limit
-                let (fed, pages) = fed_probe_peers(targets.view_of(), viz.connection.SSH_COMMAND_TIMEOUT_NS, .Some(args.clone()))?
-                write_federated_search(fed, pages, limit, json)?
-                0u8
+                let limit = if args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_LIMIT }
+                if (try viz.client.search(viz.client.destination(0, 0), args.term, 0u64, limit)).is_err() {
+                    std.sys.Stdio.eprintln("invalid search query (check term length and limits)")
+                    return 3u8
+                }
+                let batch = fed_probe_peers(targets.view_of(), viz.connection.SSH_COMMAND_TIMEOUT_NS, .Some(args.clone()))?
+                write_federated_search(batch, args, json)?
             }
         }
     } catch {

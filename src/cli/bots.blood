@@ -493,7 +493,29 @@ fn wait_command(
                 return 124
             }
         }
-        if link.refresh(mut c)? == .Idle {
+        let refresh_res = match deadline {
+            .Some(end_ns) => {
+                let now = std.sys.Clock.now()
+                if now >= end_ns {
+                    write_wait_output(args.mode, args.brief, json, true, move states)?
+                    return 124
+                }
+                try link.refresh_within(mut c, end_ns - now)
+            }
+            .None => try link.refresh(mut c)
+        }
+        let delivery = match refresh_res {
+            .Ok(d) => d
+            .Err(.TimedOut) => {
+                if deadline is .Some(end_ns) && std.sys.Clock.now() >= end_ns {
+                    write_wait_output(args.mode, args.brief, json, true, move states)?
+                    return 124
+                }
+                fail .TimedOut
+            }
+            .Err(err) => fail err
+        }
+        if delivery == .Idle {
             let sleep_ns = match deadline {
                 .Some(end_ns) => {
                     let now = std.sys.Clock.now()

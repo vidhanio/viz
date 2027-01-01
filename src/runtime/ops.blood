@@ -130,6 +130,16 @@ pub fn load_configured_machines(
 pub fn ConfigReloader.reload_from_toml(mut r: ConfigReloader, raw_toml: str, source_name: str = "config.toml") -> ReloadOutcome {
     match (try ops_parse_settings(raw_toml, source_name)) {
         .Ok(next_settings) => {
+            if next_settings.machine != r.active.machine {
+                return .Rejected {
+                    generation: r.generation,
+                    error: ReloadError {
+                        kind: .InvalidConfig,
+                        source: source_name.clone(),
+                        detail: "machine_id cannot be changed on live reload (restart with a matching store)",
+                    },
+                }
+            }
             r.active = next_settings
             r.generation = r.generation.next()
             r.source = source_name.clone()

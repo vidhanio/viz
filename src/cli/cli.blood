@@ -124,11 +124,32 @@ priv fn run_on_peer(
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")
             3
         }
+        viz.connection.Failure.Incompatible(reason) => {
+            if !machine_label.is_empty() {
+                std.sys.Stdio.eprintln("remote machine '$machine_label' is incompatible: $reason")
+            } else {
+                std.sys.Stdio.eprintln("server is incompatible: $reason")
+            }
+            4
+        }
+        viz.connection.Failure.TimedOut => {
+            let remote_diag = link.recent_stderr()
+            if !machine_label.is_empty() {
+                if remote_diag.is_empty() {
+                    std.sys.Stdio.eprintln("timed out communicating with remote machine '$machine_label'")
+                } else {
+                    std.sys.Stdio.eprintln("timed out communicating with remote machine '$machine_label': $remote_diag")
+                }
+            } else {
+                std.sys.Stdio.eprintln("timed out waiting for viz server response")
+            }
+            4
+        }
         viz.connection.Failure.Lost => {
             let remote_diag = link.recent_stderr()
             if !machine_label.is_empty() {
                 if remote_diag.is_empty() {
-                    std.sys.Stdio.eprintln("cannot reach remote machine '$machine_label' (connection lost or machine ID mismatch)")
+                    std.sys.Stdio.eprintln("cannot reach remote machine '$machine_label' (connection lost)")
                 } else {
                     std.sys.Stdio.eprintln("cannot reach remote machine '$machine_label': $remote_diag")
                 }
@@ -183,7 +204,7 @@ pub fn run_action_ssh(
     machine_id: u64,
     json: bool = false,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
-    let link = match (try viz.connection.PeerLink.open_ssh_command(cmd, viz.connection.SSH_COMMAND_TIMEOUT_NS)) {
+    let link = match (try viz.connection.PeerLink.open_command(cmd, viz.connection.SSH_COMMAND_TIMEOUT_NS)) {
         .Ok(opened) => move opened
         .Err(err) => {
             std.sys.Stdio.eprintln("cannot connect to remote machine '$machine_name': ${std.text.show(err)}")

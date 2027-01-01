@@ -173,10 +173,16 @@ test "Phase 2k: live config reload, offline server validate, and preserved worki
             // Wait for the running server's reload poll to observe and reject the invalid file.
             hops_wait_server_log_event(cfg, "config_reload_failed")?
 
-            // Preserved working config remains active and prompts continue serving cleanly!
-            let models_preserved = proc_cli(cfg, ["models", "--json"])?
-            assert(models_preserved.contains("m2") && models_preserved.contains("fast"))
-            assert(proc_cli(cfg, ["send", "1", "after bad reload"])? == "started after bad reload\n")
+            // Preserved working config remains active and prompts continue serving cleanly
+            // (implicit local CLI emits a concise stderr warning about malformed config.toml).
+            let models_preserved = proc_cli_raw(cfg, ["models", "--json"])?
+            assert(!models_preserved.timed_out && models_preserved.status == .Code { code: 0 })
+            assert(models_preserved.stdout.contains("m2") && models_preserved.stdout.contains("fast"))
+            assert(models_preserved.stderr.contains("warning:"))
+            let send_preserved = proc_cli_raw(cfg, ["send", "1", "after bad reload"])?
+            assert(!send_preserved.timed_out && send_preserved.status == .Code { code: 0 })
+            assert(send_preserved.stdout == "started after bad reload\n")
+            assert(send_preserved.stderr.contains("warning:"))
 
             // Missing config path fails offline validation cleanly with exit 1.
             let missing_val = proc_cli_raw(cfg, ["server", "validate", "--config", std.path.join(cfg.root, "missing.toml")])?

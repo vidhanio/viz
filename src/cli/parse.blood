@@ -123,7 +123,7 @@ priv fn refuse_machine_flag(s: cli.Spec, cmd: cli.CmdId) -> Parsed {
     refuse_cmd(s, cmd, "--machine cannot be used with this local-only command")
 }
 
-priv fn validate_project(s: cli.Spec, cmd: cli.CmdId, move action: ProjectAction, move machine: Option<MachineArg>, cwd: Option<str>, json: bool) -> Parsed {
+priv fn validate_project(s: cli.Spec, cmd: cli.CmdId, move action: ProjectAction, move machine: Option<MachineArg>, is_remote: bool, cwd: Option<str>, json: bool) -> Parsed {
     match move action {
         .List { all_machines } => {
             if all_machines {
@@ -140,12 +140,17 @@ priv fn validate_project(s: cli.Spec, cmd: cli.CmdId, move action: ProjectAction
             }
             let resolved_dir: DirArg = match dir {
                 .Some(d) => d
-                .None => match cwd {
-                    .Some(path) => match (try DirArg.parse(path)) {
-                        .Ok(d) => d
-                        .Err(_) => return refuse_cmd(s, cmd, "missing --dir PATH (current directory is unavailable)")
+                .None => {
+                    if is_remote {
+                        return refuse_cmd(s, cmd, "missing --dir PATH (required when targeting a remote --machine)")
                     }
-                    .None => return refuse_cmd(s, cmd, "missing --dir PATH (current directory is unavailable)")
+                    match cwd {
+                        .Some(path) => match (try DirArg.parse(path)) {
+                            .Ok(d) => d
+                            .Err(_) => return refuse_cmd(s, cmd, "missing --dir PATH (current directory is unavailable)")
+                        }
+                        .None => return refuse_cmd(s, cmd, "missing --dir PATH (current directory is unavailable)")
+                    }
                 }
             }
             if !is_abs_dir(resolved_dir) {
@@ -451,6 +456,20 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
             if term.is_empty() {
                 return refuse_cmd(matched.spec, active_cmd, "TERM must be non-empty")
             }
+            if all_machines {
+                if machine.is_some() {
+                    return refuse_cmd(matched.spec, active_cmd, "cannot combine --machine with --all-machines")
+                }
+                if before.is_some() {
+                    return refuse_cmd(matched.spec, active_cmd, "--before cannot be used with --all-machines (search cursors are per-machine)")
+                }
+                if thread.is_some() {
+                    return refuse_cmd(matched.spec, active_cmd, "--thread cannot be used with --all-machines (use --machine NAME to target one machine)")
+                }
+                if project is .Some(.Id(_)) {
+                    return refuse_cmd(matched.spec, active_cmd, "numeric --project ID cannot be used with --all-machines (use a project name or --machine NAME)")
+                }
+            }
             let scope: SearchScope = if thread is .Some(key) {
                 .Thread(key)
             } else if project is .Some(key) {
@@ -460,23 +479,22 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
             }
             let search_args = SearchArgs { term, scope, before, limit }
             if all_machines {
-                if machine.is_some() {
-                    return refuse_cmd(matched.spec, active_cmd, "cannot combine --machine with --all-machines")
-                }
                 .Federated { command: .Search(search_args), json }
             } else {
                 wrap_run(.Search(search_args), move machine, json)
             }
         }
         .List { project, tree, archived, all_machines } => {
-            let list_args = ListArgs { project, tree, include_archived: archived }
             if all_machines {
                 if machine.is_some() {
                     return refuse_cmd(matched.spec, active_cmd, "cannot combine --machine with --all-machines")
                 }
-                .Federated { command: .List(list_args), json }
+                if project is .Some(.Id(_)) {
+                    return refuse_cmd(matched.spec, active_cmd, "numeric --project ID cannot be used with --all-machines (use a project name or --machine NAME)")
+                }
+                .Federated { command: .List(ListArgs { project, tree, include_archived: archived }), json }
             } else {
-                wrap_run(.List(list_args), move machine, json)
+                wrap_run(.List(ListArgs { project, tree, include_archived: archived }), move machine, json)
             }
         }
         .Models { harness } => wrap_run(.Models { harness }, move machine, json)
@@ -490,7 +508,7 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
             }
             wrap_run(.Usage(UsageArgs { scope }), move machine, json)
         }
-        .Project { action } => validate_project(matched.spec, active_cmd, move action, move machine, cwd, json)
+        .Project { action } => validate_project(matched.spec, active_cmd, move action, move machine, is_remote_machine, cwd, json)
         .Thread { action } => validate_thread(matched.spec, active_cmd, move action, move machine, effective_caller, json)
         .Timer { action } => validate_timer(matched.spec, active_cmd, move action, move machine, json)
         .Bot { action } => match move action {

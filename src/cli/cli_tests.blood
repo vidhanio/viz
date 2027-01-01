@@ -1418,6 +1418,32 @@ test "Phase 2i: --machine, viz machines, --all-machines, conflicts, local-only r
     assert_usage_error(["--machine", "-bad", "list"])
     assert_usage_error(["--machine", "", "list"])
 
+    // 7b. --all-machines rejects per-machine cursors (--before), --thread, and numeric --project IDs,
+    //     while allowing --project NAME and --limit N.
+    assert_usage_error(["search", "alpha", "--all-machines", "--before", "10"])
+    assert_usage_error(["search", "alpha", "--all-machines", "--thread", "1"])
+    assert_usage_error(["search", "alpha", "--all-machines", "--thread", "Main"])
+    assert_usage_error(["search", "alpha", "--all-machines", "--project", "1"])
+    assert_usage_error(["list", "--all-machines", "--project", "1"])
+    assert(parse(["search", "alpha", "--all-machines", "--project", "local", "--limit", "5", "--json"]) is .Federated {
+        command: .Search(SearchArgs { term: "alpha", scope: .Project(.Name("local")), before: .None, limit: .Some(PageLimit { value: 5 }) }),
+        json: true,
+    })
+
+    // 7c. Remote `project create` requires explicit --dir PATH (never leaks local cwd);
+    //     `--machine local project create` still defaults --dir from local cwd.
+    assert_usage_error(["--machine", "remote", "project", "create", "RemoteProj"], .Absent, .Some("/local/cwd"))
+    assert(parse(["--machine", "remote", "project", "create", "RemoteProj", "--dir", "/remote/work"], .Absent, .Some("/local/cwd")) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Project(.Create { name: "RemoteProj", dir: .Some(DirArg { value: "/remote/work" }) }),
+        json: false,
+    })
+    assert(parse(["--machine", "local", "project", "create", "LocalProj"], .Absent, .Some("/local/cwd")) is .RunOn {
+        machine: MachineArg { value: "local" },
+        command: .Project(.Create { name: "LocalProj", dir: .Some(DirArg { value: "/local/cwd" }) }),
+        json: false,
+    })
+
     // 8. --machine is rejected cleanly with exit 2 on offline/local-only commands.
     let local_only_cmds: Vec<Vec<str>> = [
         ["server", "run"],

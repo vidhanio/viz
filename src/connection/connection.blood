@@ -6,7 +6,7 @@ pub enum Delivery { Connected, Reply, Snapshot, Event, Idle, Page }
 @derive(Copy, Show)
 pub enum Replaced { Store }
 
-/// Shared request/response protocol state for Unix `Connection` and SSH/stdio `SshConnection`.
+/// Shared request/response protocol state for Unix `Connection` and unified `PeerLink`.
 struct ProtocolState {
     ready: bool = false
     waiting: Option<viz.transport.Request> = .None
@@ -175,8 +175,15 @@ pub fn Connection.receive(mut link: Connection, mut client: viz.client.Client) -
     link.proto.apply_response(req, response, mut client)?
 }
 
-@derive(Copy, Show)
-pub enum Failure { Lost, Capacity, Refused, Denied(viz.contract.Refusal) }
+@derive(Eq, Show)
+pub enum Failure {
+    Lost
+    TimedOut
+    Capacity
+    Refused
+    Denied(viz.contract.Refusal)
+    Incompatible(str)
+}
 
 fn check_perform_outcome(client: viz.client.Client, id: viz.contract.Operation) fails { Failure } {
     match client.outcome(id) {
@@ -189,6 +196,8 @@ fn check_perform_outcome(client: viz.client.Client, id: viz.contract.Operation) 
 pub fn Connection.exchange(mut link: Connection, mut client: viz.client.Client) -> Delivery needs { std.sys.Net } fails { Failure } {
     try { link.receive(mut client)? } catch {
         viz.transport.Error.Limit | viz.transport.Error.Busy => fail .Capacity
+        viz.transport.Error.Incompatible => fail .Incompatible("protocol version incompatible")
+        Replaced.Store => fail .Incompatible("machine ID or store mismatch")
         _ => fail .Lost
     }
 }

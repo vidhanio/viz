@@ -143,40 +143,96 @@ priv fn write_projects(c: viz.client.Client, project_id: u64, json: bool) needs 
     out.finish()?
 }
 
-priv fn write_thread_row(mut out: std.io.StdoutWriter, c: viz.client.Client, t: Thread, depth: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// Shared human-readable thread row representation used by both local `viz list`
+/// and federated `viz list --all-machines`.
+priv struct ThreadRowView {
+    machine_prefix: str
+    machine_id: u64
+    project_name: str
+    thread: u64
+    parent: u64
+    title: str
+    kind: str
+    discord_profile: Option<str>
+    paused: bool
+    archived: bool
+    cwd: str
+    next: SelectionJson
+    active: Option<SelectionJson>
+}
+
+priv fn write_thread_row_view(mut out: std.io.StdoutWriter, row: ThreadRowView, depth: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
     for _ in 0..depth { out.write_str("  ")? }
-    let proj = project_name_of(c, t.project)
-    let state = if t.archived { " [archived]" } else { "" }
-    let kind_tag = match t.kind {
+    let state = if row.archived { " [archived]" } else { "" }
+    let kind_tag = match row.kind {
         "lead" => " [lead]"
         "bot" => " [bot]"
         _ => ""
     }
-    let discord_tag = match t.discord_profile {
+    let discord_tag = match row.discord_profile {
         .Some(dp) => " [discord: $dp]"
         .None => ""
     }
-    let paused_tag = if t.paused { " [paused]" } else { "" }
-    let active_tag = if t.active is .Some(a) {
+    let paused_tag = if row.paused { " [paused]" } else { "" }
+    let active_tag = if row.active is .Some(a) {
         let label = format_selection(a)
         if label.is_empty() { "" } else { " [active: $label]" }
     } else {
         ""
     }
-    let next_tag = if selection_is_empty(t.next) {
+    let next_tag = if selection_is_empty(row.next) {
         ""
     } else {
-        " [next: ${format_selection(t.next)}]"
+        " [next: ${format_selection(row.next)}]"
     }
-    out.write_str("${t.thread}  ${t.title}  ($proj)  ${t.cwd}$kind_tag$discord_tag$paused_tag$active_tag$next_tag$state\n")?
+    let prefix = if row.machine_prefix.is_empty() { "" } else { "[${row.machine_prefix}]  " }
+    out.write_str("$prefix${row.thread}  ${row.title}  (${row.project_name})  ${row.cwd}$kind_tag$discord_tag$paused_tag$active_tag$next_tag$state\n")?
 }
 
-priv fn write_tree_branch(mut out: std.io.StdoutWriter, c: viz.client.Client, threads: Vec<Thread>, parent_id: u64, depth: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    for t in threads {
-        if t.parent != parent_id { continue }
-        write_thread_row(mut out, c, t, depth)?
-        write_tree_branch(mut out, c, threads, t.thread, depth + 1)?
+priv fn write_tree_branch_views(
+    mut out: std.io.StdoutWriter,
+    rows: [ThreadRowView],
+    machine_id: u64,
+    parent_id: u64,
+    depth: u64,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for row in rows {
+        if row.machine_id != machine_id || row.parent != parent_id { continue }
+        write_thread_row_view(mut out, row, depth)?
+        write_tree_branch_views(mut out, rows, machine_id, row.thread, depth + 1)?
     }
+}
+
+/// Renders a list of thread rows (flat or `--tree` grouped per `machine_id`) to stdout.
+priv fn write_thread_rows(rows: Vec<ThreadRowView>, tree: bool, include_archived: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let visible = if include_archived {
+        rows
+    } else {
+        rows.filter { r => !r.archived }
+    }
+    let out = std.io.StdoutWriter.new()
+    if tree {
+        for row in visible {
+            let has_parent = false
+            if row.parent != 0 {
+                for other in visible {
+                    if other.machine_id == row.machine_id && other.thread == row.parent {
+                        has_parent = true
+                        break
+                    }
+                }
+            }
+            if !has_parent {
+                write_thread_row_view(mut out, row, 0)?
+                write_tree_branch_views(mut out, visible.view_of(), row.machine_id, row.thread, 1)?
+            }
+        }
+    } else {
+        for row in visible {
+            write_thread_row_view(mut out, row, 0)?
+        }
+    }
+    out.finish()?
 }
 
 priv fn write_threads(c: viz.client.Client, project_id: u64, thread_id: u64, tree: bool, include_archived: bool, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -185,31 +241,25 @@ priv fn write_threads(c: viz.client.Client, project_id: u64, thread_id: u64, tre
         return
     }
     let threads = thread_records(c, project_id, thread_id)
-    let visible = if include_archived {
-        threads
-    } else {
-        threads.filter { t => !t.archived }
+    let rows: Vec<ThreadRowView> = Vec.with_capacity(threads.len())
+    for t in threads {
+        rows.push(ThreadRowView {
+            machine_prefix: "",
+            machine_id: 0u64,
+            project_name: project_name_of(c, t.project),
+            thread: t.thread,
+            parent: t.parent,
+            title: t.title.clone(),
+            kind: t.kind.clone(),
+            discord_profile: t.discord_profile.clone(),
+            paused: t.paused,
+            archived: t.archived,
+            cwd: t.cwd.clone(),
+            next: t.next.clone(),
+            active: t.active.clone(),
+        })
     }
-    let out = std.io.StdoutWriter.new()
-    if tree {
-        for t in visible {
-            let has_parent = false
-            if t.parent != 0 {
-                for other in visible {
-                    if other.thread == t.parent { has_parent = true; break }
-                }
-            }
-            if !has_parent {
-                write_thread_row(mut out, c, t, 0)?
-                write_tree_branch(mut out, c, visible, t.thread, 1)?
-            }
-        }
-    } else {
-        for t in visible {
-            write_thread_row(mut out, c, t, 0)?
-        }
-    }
-    out.finish()?
+    write_thread_rows(rows, tree, include_archived)?
 }
 
 priv fn write_removal_preview(c: viz.client.Client, project_id: u64, thread_id: u64, as_project: bool, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {

@@ -4,18 +4,23 @@ namespace viz
 // Composes `viz.runtime` machine configuration with `viz.cli` execution while
 // keeping `viz.cli` strictly decoupled from `viz.runtime`.
 
-/// Resolves the configured local machine ID, falling back to `1` when config is missing
-/// or temporarily invalid on disk so local CLI commands continue working during bad reloads.
-fn resolve_local_machine_id(config_path: str) -> u64 needs { std.sys.Fs } {
+/// Resolves the configured local machine ID for implicit local commands.
+/// Missing `config.toml` silently defaults to `1`; a malformed existing `config.toml`
+/// emits a concise stderr warning before falling back to `1` so local CLI commands can
+/// still reach a server running its preserved last-good config.
+fn resolve_local_machine_id(config_path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
     match (try viz.runtime.load_configured_machines(config_path)) {
         .Ok((machine, _)) => machine.value
-        .Err(_) => 1u64
+        .Err(err) => {
+            std.sys.Stdio.eprintln("warning: ignoring malformed config in ${err.source} (${err.detail}); assuming machine_id=1")
+            1u64
+        }
     }
 }
 
 /// Routes a server-backed CLI command to `"local"` (Unix socket) or a configured remote
-/// machine (`[machines.<name>]` over SSH `viz server stdio`). Never falls back to local
-/// on unknown or unreachable remote machines.
+/// machine (`[machines.<name>]` over SSH `viz server stdio`). Fails cleanly on malformed
+/// `config.toml`, unknown machines (exit 2), or unreachable remotes (exit 4, never falling back).
 fn run_on_machine(
     command: viz.cli.ClientCommand,
     machine_arg: viz.cli.MachineArg,
@@ -23,17 +28,17 @@ fn run_on_machine(
     state_dir: str,
     config_path: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
-    let sock_path = std.path.join(state_dir, "viz.sock")
-    let lower_target = std.text.ascii_lower_str(machine_arg.value)
-    if lower_target == "local" {
-        return viz.cli.run_action(command, sock_path, json, resolve_local_machine_id(config_path))?
-    }
-    let (_, remotes) = match (try viz.runtime.load_configured_machines(config_path)) {
+    let (local_machine, remotes) = match (try viz.runtime.load_configured_machines(config_path)) {
         .Ok(pair) => pair
         .Err(err) => {
             std.sys.Stdio.eprintln("invalid config in ${err.source}: ${err.detail}")
             return 1
         }
+    }
+    let sock_path = std.path.join(state_dir, "viz.sock")
+    let lower_target = std.text.ascii_lower_str(machine_arg.value)
+    if lower_target == "local" {
+        return viz.cli.run_action(command, sock_path, json, local_machine.value)?
     }
     for remote in remotes {
         if std.text.ascii_lower_str(remote.name) == lower_target {
@@ -59,7 +64,7 @@ fn run_federated_command(
     json: bool,
     state_dir: str,
     config_path: str,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let (local_machine, remotes) = match (try viz.runtime.load_configured_machines(config_path)) {
         .Ok(pair) => pair
         .Err(err) => {
@@ -68,17 +73,22 @@ fn run_federated_command(
         }
     }
     let sock_path = std.path.join(state_dir, "viz.sock")
+    let .Ok(local_name) = try viz.cli.parse_machine_name("local") else {
+        std.sys.Stdio.eprintln("internal error: invalid local machine name")
+        return 1
+    }
     let targets: Vec<viz.cli.MachineTarget> = [
         viz.cli.MachineTarget {
             id: local_machine.value,
-            name: "local",
-            is_local: true,
-            host: .None,
-            socket: .Some(sock_path),
-            ssh_cmd: .None,
+            name: local_name,
+            endpoint: .Local { socket: sock_path },
         },
     ]
     for remote in remotes {
+        let .Ok(r_name) = try viz.cli.parse_machine_name(remote.name) else {
+            std.sys.Stdio.eprintln("invalid machine name '${remote.name}'")
+            return 2
+        }
         let ssh_cmd = match (try remote.ssh_command()) {
             .Ok(c) => c
             .Err(_) => {
@@ -88,11 +98,8 @@ fn run_federated_command(
         }
         targets.push(viz.cli.MachineTarget {
             id: remote.id.value,
-            name: remote.name.clone(),
-            is_local: false,
-            host: .Some(remote.host_display()),
-            socket: .None,
-            ssh_cmd: .Some(ssh_cmd),
+            name: r_name,
+            endpoint: .Remote { host: remote.host_display(), ssh_cmd },
         })
     }
     viz.cli.run_federated(command, targets, json)?

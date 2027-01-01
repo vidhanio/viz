@@ -72,6 +72,19 @@ test "ConfigReloader atomically swaps valid config and preserves active config o
     assert reloader.generation() == ConfigGeneration { value: 2u64 }
     assert reloader.program() == "/bin/beta"
     assert reloader.warm_limits().max_idle == 6
+
+    // 4. Changing machine_id on live reload is rejected cleanly while preserving active config.
+    let changed_machine = reloader.reload_from_toml("machine_id = 9\n${ops_valid_v2_toml()}", "changed_mid.toml")
+    let .Rejected { generation: g3, error: e3 } = changed_machine else {
+        assert false
+        return
+    }
+    assert g3 == ConfigGeneration { value: 2u64 }
+    assert e3.kind == .InvalidConfig
+    assert e3.source == "changed_mid.toml"
+    assert e3.detail.contains("machine_id")
+    assert reloader.machine() == viz.contract.Machine { value: 1u64 }
+    assert reloader.generation() == ConfigGeneration { value: 2u64 }
 }
 
 test "ConfigReloader reload_from_file reads MemFs and keeps previous config on missing or bad file" {

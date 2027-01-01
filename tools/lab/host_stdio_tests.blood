@@ -1,7 +1,7 @@
 namespace lab
 
 // Phase 2i real-process tests for `viz server stdio` and two-server federation:
-// - Test 1: Live `viz server run` + concurrent `viz server stdio` via `SshConnection`
+// - Test 1: Live `viz server run` + concurrent `viz server stdio` via `PeerLink`
 //   (zero StoreLock collision, Hello/Welcome, Subscribe, Submit, Next, Read, PutBlob/GetBlob).
 // - Test 2: Two independent `viz server run` daemons (Machine 1 over Unix socket,
 //   Machine 2 over `viz server stdio`), driven through real `viz.client.FederatedClient`
@@ -64,16 +64,15 @@ priv fn hstd_has_completed_turn(
 }
 
 priv fn hstd_wait_stdio_turn(
-    mut link: viz.connection.SshConnection,
+    mut link: viz.connection.PeerLink,
     mut client: viz.client.Client,
     target: viz.contract.Target,
     expected_output: str,
-) needs { std.sys.Clock } fails { viz.transport.SshError, viz.connection.Replaced, std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Clock } fails { viz.connection.Failure, std.sys.IoError } {
     let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
     let saw_progress = false
     loop {
-        link.next()?
-        let delivery = link.receive(mut client)?
+        let delivery = link.refresh(mut client)?
         if delivery == .Snapshot || delivery == .Event { saw_progress = true }
         if hstd_has_completed_turn(client.snapshot().turns.view_of(), target, expected_output) {
             assert(saw_progress)
@@ -205,7 +204,7 @@ priv fn hstd_stdio_read(
 }
 
 @tag("process")
-test "Phase 2i: viz server stdio proxy over SshConnection against live daemon" {
+test "Phase 2i: viz server stdio proxy over PeerLink against live daemon" {
     provide { hstd_Host } {
         let dir = std.r#test.TempDir.with_prefix("vs-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -218,8 +217,8 @@ test "Phase 2i: viz server stdio proxy over SshConnection against live daemon" {
 
             // Spawn `viz server stdio` against the live running daemon (proves zero StoreLock collision).
             let client = viz.client.local(viz.client.session(701u64))
-            let link = viz.connection.SshConnection.open_command(hstd_stdio_cmd(cfg))?
-            defer viz.connection.SshConnection.close(move link, mut client)
+            let link = viz.connection.PeerLink.open_command(hstd_stdio_cmd(cfg))?
+            defer viz.connection.PeerLink.close(move link, mut client)
 
             // 1. Hello -> Welcome handshake over stdio frames.
             assert(link.receive(mut client)? == .Connected)
@@ -242,8 +241,7 @@ test "Phase 2i: viz server stdio proxy over SshConnection against live daemon" {
 
             // 4. Next: observe progress to completion, then verify Idle once caught up.
             hstd_wait_stdio_turn(mut link, mut client, t1, expected_reply)?
-            link.next()?
-            assert(link.receive(mut client)? == .Idle)
+            assert(link.refresh(mut client)? == .Idle)
 
             // 5. Read history over stdio frames.
             let hist_q = viz.client.page(t1, .Before, 0u64, 24u64)
@@ -739,5 +737,147 @@ host = "remote.test"
             s1
         }
         proc_shutdown_server(move srv1, cfg1)?
+    }
+}
+
+@tag("process")
+test "Phase 2i: federation edge cases (machine_id!=1 local CLI, incompatible peer, local-down/all-down, malformed config, search limits/refusals)" {
+    provide { hstd_Host } {
+        let dir1 = std.r#test.TempDir.with_prefix("ve1-")?
+        defer std.r#test.TempDir.close_quiet(move dir1)
+        let dir2 = std.r#test.TempDir.with_prefix("ve2-")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+
+        let cfg1_base = proc_make_env(dir1.path())?
+        let cfg2 = proc_make_env(dir2.path())?
+        let shim_dir = std.path.join(dir1.path(), "ssh-bin")
+        hstd_install_ssh_shim(shim_dir, cfg2)?
+        let cfg1 = hstd_prepend_path(cfg1_base, shim_dir)
+
+        let remote_ok_toml = """
+[machines.remote]
+id = 2
+host = "remote.test"
+"""
+        let remote_mismatch_toml = """
+[machines.remote]
+id = 99
+host = "remote.test"
+"""
+        hstd_write_machine_config(cfg1, 1u64, remote_ok_toml)?
+        hstd_write_machine_config(cfg2, 2u64)?
+
+        // Start Server 2 (machine_id = 2) first, keeping Server 1 offline initially.
+        let s2 = {
+            let server2 = proc_start_server(cfg2)?
+            errdefer proc_abort_server(move server2)
+
+            // Edge Case 2: Plain local CLI (no --machine) works cleanly against Server 2 with machine_id = 2!
+            assert(proc_cli(cfg2, ["run", "edgetok on-m2-one"])? == "started edgetok on-m2-one\n")
+            assert(proc_cli(cfg2, ["run", "edgetok on-m2-two"])? == "started edgetok on-m2-two\n")
+            let m2_list = proc_cli(cfg2, ["list", "--json"])?
+            assert(proc_json_u64s(std.json.Cursor.new(m2_list), "thread")? == [1u64, 2u64])
+
+            // Edge Case 4a: Local Server 1 OFFLINE + Remote Server 2 ONLINE:
+            //   `viz machines`, `viz list --all-machines`, `viz search --all-machines` return remote data
+            //   with missed_machines = ["local"] and exit 0.
+            let m_local_down = proc_cli(cfg1, ["machines", "--json"])?
+            assert(hstd_find_machine_status(m_local_down, "local")? == (1u64, true, "partitioned", .None))
+            assert(hstd_find_machine_status(m_local_down, "remote")? == (2u64, false, "online", .Some("remote.test")))
+
+            let list_local_down = proc_cli(cfg1, ["list", "--all-machines", "--json"])?
+            let lld = std.json.Cursor.new(list_local_down)
+            assert(proc_json_strs(lld.field("missed_machines")?)? == ["local"])
+            assert(proc_json_u64s(lld.field("threads")?, "machine_id")? == [2u64, 2u64])
+
+            let search_local_down = proc_cli(cfg1, ["search", "edgetok", "--all-machines", "--json"])?
+            let sld = std.json.Cursor.new(search_local_down)
+            assert(proc_json_strs(sld.field("missed_machines")?)? == ["local"])
+            assert(proc_json_count(sld.field("hits")?)? >= 2u64)
+
+            // Edge Case 6: search --all-machines explicit --limit, default --limit 24,
+            //   nonexistent --project (exit 3), >256-byte term (exit 3, NOT partitioned).
+            let limited = proc_cli(cfg1, ["search", "edgetok", "--all-machines", "--limit", "1", "--json"])?
+            assert(proc_json_count(std.json.Cursor.new(limited).field("hits")?)? == 1u64)
+
+            let missing_proj_search = proc_cli_raw(cfg1, ["search", "edgetok", "--all-machines", "--project", "nope", "--json"])?
+            assert(!missing_proj_search.timed_out && missing_proj_search.status == .Code { code: 3 })
+            assert(missing_proj_search.stdout.is_empty() && missing_proj_search.stderr.contains("unknown project"))
+
+            let missing_proj_list = proc_cli_raw(cfg1, ["list", "--all-machines", "--project", "nope", "--json"])?
+            assert(!missing_proj_list.timed_out && missing_proj_list.status == .Code { code: 3 })
+            assert(missing_proj_list.stdout.is_empty() && missing_proj_list.stderr.contains("unknown project"))
+
+            let long_term = std.text.repeat("x", 257)
+            let too_long = proc_cli_raw(cfg1, ["search", long_term, "--all-machines", "--json"])?
+            assert(!too_long.timed_out && too_long.status == .Code { code: 3 })
+            assert(too_long.stdout.is_empty())
+            assert(!too_long.stderr.contains("unreachable"))
+
+            // Edge Case 3: Incompatible peer (remote configured id=99 vs Server 2 machine_id=2).
+            hstd_write_machine_config(cfg1, 1u64, remote_mismatch_toml)?
+            let m_incompat = proc_cli(cfg1, ["machines", "--json"])?
+            assert(hstd_find_machine_status(m_incompat, "remote")? == (99u64, false, "incompatible", .Some("remote.test")))
+
+            let direct_incompat = proc_cli_raw(cfg1, ["--machine", "remote", "list"])?
+            assert(!direct_incompat.timed_out && direct_incompat.status == .Code { code: 4 })
+            assert(direct_incompat.stdout.is_empty() && direct_incompat.stderr.contains("incompatible"))
+
+            // Edge Case 5: Malformed config.toml fails cleanly (exit 1) for --machine remote,
+            //   viz machines, and explicit --machine local.
+            std.sys.write_text(cfg1.config, "[broken toml\n")?
+            let malformed_cases: Vec<Vec<str>> = [
+                ["--machine", "remote", "list"],
+                ["machines", "--json"],
+                ["--machine", "local", "list"],
+            ]
+            for bad_args in malformed_cases {
+                let res = proc_cli_raw(cfg1, bad_args.view_of())?
+                assert(!res.timed_out && res.status == .Code { code: 1 })
+                assert(res.stdout.is_empty() && res.stderr.contains("invalid config"))
+            }
+
+            // Restore valid cfg1 pointing to remote id=2 and boot Server 1 briefly to verify
+            // default --limit 24 caps merged hits across both online machines (>24 total hits).
+            hstd_write_machine_config(cfg1, 1u64, remote_ok_toml)?
+            let s1_cap = {
+                let server1 = proc_start_server(cfg1)?
+                errdefer proc_abort_server(move server1)
+                assert(proc_cli(cfg1, ["run", "cap24 local-0"])? == "started cap24 local-0\n")
+                for i in 1u64..8u64 {
+                    assert(proc_cli(cfg1, ["send", "1", "cap24 local-$i"])? == "started cap24 local-$i\n")
+                }
+                for i in 0u64..8u64 {
+                    assert(proc_cli(cfg2, ["send", "1", "cap24 remote-$i"])? == "started cap24 remote-$i\n")
+                }
+                // 8 turns * 2 entries on Server 1 (16 hits) + 8 turns * 2 entries on Server 2 (16 hits) = 32 hits;
+                // default --all-machines search caps merged hits at 24!
+                let default_cap = proc_cli(cfg1, ["search", "cap24", "--all-machines", "--json"])?
+                assert(proc_json_count(std.json.Cursor.new(default_cap).field("hits")?)? == 24u64)
+                server1
+            }
+            proc_shutdown_server(move s1_cap, cfg1)?
+
+            server2
+        }
+        proc_shutdown_server(move s2, cfg2)?
+
+        // Edge Case 4b: ALL machines offline -> `viz machines` exits 0, while federated read commands
+        //   (`list --all-machines`, `project list --all-machines`, `search --all-machines`) emit
+        //   missed_machines = ["local", "remote"] and exit 4!
+        let m_all_down = proc_cli(cfg1, ["machines", "--json"])?
+        assert(hstd_find_machine_status(m_all_down, "local")? == (1u64, true, "partitioned", .None))
+        assert(hstd_find_machine_status(m_all_down, "remote")? == (2u64, false, "partitioned", .Some("remote.test")))
+
+        let all_down_cases: Vec<Vec<str>> = [
+            ["list", "--all-machines", "--json"],
+            ["project", "list", "--all-machines", "--json"],
+            ["search", "edgetok", "--all-machines", "--json"],
+        ]
+        for fed_args in all_down_cases {
+            let res = proc_cli_raw(cfg1, fed_args.view_of())?
+            assert(!res.timed_out && res.status == .Code { code: 4 })
+            assert(proc_json_strs(std.json.Cursor.new(res.stdout).field("missed_machines")?)? == ["local", "remote"])
+        }
     }
 }

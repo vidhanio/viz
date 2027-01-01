@@ -324,14 +324,17 @@ pub enum FederatedCommand {
     ProjectList
 }
 
+/// Typed transport endpoint for a configured local or remote machine.
+pub enum MachineEndpoint {
+    Local { socket: str }
+    Remote { host: str, ssh_cmd: std.sys.Command }
+}
+
 /// Configured local or remote machine target passed from `app/` to `viz.cli.run_federated`.
 pub struct MachineTarget {
     pub id: u64
-    pub name: str
-    pub is_local: bool
-    pub host: Option<str>
-    pub socket: Option<str>
-    pub ssh_cmd: Option<std.sys.Command>
+    pub name: viz.client.MachineName
+    pub endpoint: MachineEndpoint
 }
 
 /// Outcome of parsing a command line.

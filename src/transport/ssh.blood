@@ -6,6 +6,7 @@ priv const SSH_MAX_OPTION_LEN: u64 = 512
 priv const SSH_MAX_REMOTE_ARG: u64 = 4096
 priv const SSH_STDERR_RING_CAP: u64 = 16 * 1024
 priv const SSH_POLL_SLICE_NS: u64 = 10_000_000u64
+priv const SSH_MAX_TOTAL_TIMEOUT_NS: u64 = 120_000_000_000u64
 
 /// Errors produced by SSH target validation, command construction, framing, or stdio process I/O.
 @derive(Eq)
@@ -219,6 +220,15 @@ pub fn build_ssh_command(target: SshTarget) -> std.sys.Command fails { SshError 
     cmd.args.push("ServerAliveCountMax=3")
     cmd.args.push("-o")
     cmd.args.push("ExitOnForwardFailure=yes")
+    let has_connect_timeout = for (key, _) in target.extra_options {
+        if std.text.eq_ignore_ascii_case(key, "ConnectTimeout") { break true }
+    } else {
+        false
+    }
+    if !has_connect_timeout {
+        cmd.args.push("-o")
+        cmd.args.push("ConnectTimeout=5")
+    }
 
     if target.port is .Some(p) {
         if p.value == 0 { fail .InvalidPort }
@@ -466,19 +476,33 @@ pub fn SshStream.poll_response(mut s: SshStream, timeout_ns: u64 = 0) -> Option<
 }
 
 /// Polls until a complete `Response` frame arrives, draining child stderr nonblockingly
-/// between poll slices, or fails on timeout, EOF, or transport error.
+/// between poll slices. Resets the idle deadline whenever incoming bytes make forward
+/// progress (up to a bounded total transfer cap) so large active snapshots or blobs do not
+/// time out mid-stream.
 pub fn SshStream.receive_response(mut s: SshStream, timeout_ns: u64 = 10_000_000_000u64) -> Response needs { std.sys.Clock } fails { SshError } {
     if s.poll_response(0u64)? is .Some(res) { return res }
     let start = std.sys.Clock.now()
-    let deadline = if std.u64.MAX - start < timeout_ns { std.u64.MAX } else { start + timeout_ns }
+    let idle_deadline = std.u64.saturating_add(start, timeout_ns)
+    let scaled_cap = if timeout_ns > SSH_MAX_TOTAL_TIMEOUT_NS / 6u64 {
+        SSH_MAX_TOTAL_TIMEOUT_NS
+    } else {
+        timeout_ns * 6u64
+    }
+    let total_cap = std.num.max(timeout_ns, scaled_cap)
+    let hard_deadline = std.u64.saturating_add(start, total_cap)
     loop {
         let now = std.sys.Clock.now()
-        if now >= deadline {
+        let effective_deadline = std.num.min(idle_deadline, hard_deadline)
+        if now >= effective_deadline {
             s.drain_stderr()
             fail .Io(std.sys.io(.TimedOut, "ssh response"))
         }
-        let slice = std.num.min(deadline - now, SSH_POLL_SLICE_NS)
+        let slice = std.num.min(effective_deadline - now, SSH_POLL_SLICE_NS)
+        let prev_buffered = s.framer.buffered_len()
         if s.poll_response(slice)? is .Some(res) { return res }
+        if s.framer.buffered_len() > prev_buffered {
+            idle_deadline = std.num.min(hard_deadline, std.u64.saturating_add(std.sys.Clock.now(), timeout_ns))
+        }
     }
 }
 

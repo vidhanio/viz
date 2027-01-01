@@ -89,6 +89,7 @@ test "build_ssh_command produces exact safe argv structure with defaults and opt
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",
         "-o", "ExitOnForwardFailure=yes",
+        "-o", "ConnectTimeout=5",
         "--",
         "build.example.com",
         "viz",

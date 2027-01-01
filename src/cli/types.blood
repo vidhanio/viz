@@ -535,6 +535,12 @@ impl cli.Value for DiscordProfileArg {
     fn choices() -> Vec<str> { [] }
 }
 
+/// Parses a validated machine name for constructing `MachineTarget` from `app/` without
+/// requiring `app/` to depend on `viz.client` directly.
+pub fn parse_machine_name(raw: str) -> viz.client.MachineName fails { std.Malformed } {
+    viz.client.MachineName.parse(raw)?
+}
+
 /// Validated machine name argument (`--machine NAME`, or `"local"`).
 @derive(Eq)
 pub struct MachineArg { pub value: str }
