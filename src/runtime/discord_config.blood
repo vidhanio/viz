@@ -88,26 +88,20 @@ pub struct DiscordAccessPolicy {
     pub allow_dm: bool = false
 }
 
-pub fn DiscordAccessPolicy.is_owner(p: DiscordAccessPolicy, user: discord.UserId) -> bool {
-    p.owners.contains(user)
-}
-
 pub fn DiscordAccessPolicy.is_allowed_user(p: DiscordAccessPolicy, user: discord.UserId) -> bool {
     p.owners.contains(user) || p.allowed_users.contains(user)
 }
 
 /// Checks whether an outbound operation targeting `channel` is permitted by `p`.
-/// For DMs (`is_dm == true`), requires `allow_dm` AND a bound authorized recipient `UserId`
-/// so callers cannot target arbitrary channel IDs by setting `is_dm = true`.
+/// If `dm_recipient` is `.Some(user)`, requires `allow_dm` and an authorized recipient;
+/// otherwise requires `channel` to be in `allowed_channels`.
 pub fn DiscordAccessPolicy.allows_outbound_channel(
     p: DiscordAccessPolicy,
     channel: discord.ChannelId,
-    is_dm: bool,
     dm_recipient: Option<discord.UserId>,
 ) -> AccessDecision {
-    if is_dm {
+    if dm_recipient is .Some(recipient) {
         if !p.allow_dm { return .Denied(.DirectMessagesDisabled) }
-        let .Some(recipient) = dm_recipient else { return .Denied(.DisallowedChannel) }
         if !p.is_allowed_user(recipient) { return .Denied(.UnauthorizedUser) }
         return .Allowed
     }

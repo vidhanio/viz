@@ -65,7 +65,8 @@ pub enum WsCloseMode {
 /// Strictly non-blocking transport service for Discord REST and Gateway WebSocket I/O.
 pub service DiscordTransport {
     /// Enqueues one Discord v10 REST request for asynchronous execution without blocking.
-    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest) fails { DiscordTransportError }
+    /// `deadline_ns` is a monotonic deadline (0 = no deadline); expired queued jobs are skipped.
+    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest, deadline_ns: u64 = 0u64) fails { DiscordTransportError }
     /// Non-blockingly drains the next completed REST response or error, if any.
     fn poll_rest() -> Option<RestCompletion>
     /// Initiates an asynchronous TLS WebSocket connection to `url` without blocking.
@@ -84,6 +85,7 @@ priv struct LiveRestJob {
     priv connector: str
     priv id: DeliveryId
     priv req: discord.RestRequest
+    priv deadline_ns: u64 = 0u64
 }
 
 priv enum LiveWsOutbound {
@@ -267,10 +269,13 @@ priv fn live_execute_rest_blocking(req: discord.RestRequest) -> Result<discord.R
 fn live_rest_worker(
     rest_rx: std.sync.Channel<LiveRestJob>,
     rest_out_tx: std.sync.Sink<RestCompletion>,
-) needs { http.Client } {
+) needs { http.Client, std.sys.Clock } {
     loop {
         let job = rest_rx.recv() catch {
             std.sync.ChannelClosed {} => break
+        }
+        if job.deadline_ns > 0u64 && std.sys.Clock.now() >= job.deadline_ns {
+            continue
         }
         let result = live_execute_rest_blocking(job.req)
         let _ = rest_out_tx.try_send(RestCompletion {
@@ -476,11 +481,12 @@ fn live_ws_supervisor(
 pub layer LiveDiscordTransport(move bus: LiveDiscordBus): DiscordTransport {
     defer live_bus_close_and_release(move bus)
 
-    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest) fails { DiscordTransportError } {
+    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest, deadline_ns: u64) fails { DiscordTransportError } {
         let sent = bus.rest_tx.try_send(LiveRestJob {
             connector: connector.clone(),
             id,
             req: req.clone(),
+            deadline_ns,
         })
         if sent is .Err(_) {
             fail DiscordTransportError { detail: "Discord REST worker queue closed" }

@@ -64,7 +64,7 @@ priv fn drt_net_push_frame_all(mut st: DrtLocalNet, frame: str) {
 }
 
 priv layer DrtLocalTransport(net: std.sync.Shared<std.sync.Mutex<DrtLocalNet>>): DiscordTransport {
-    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest) fails { DiscordTransportError } {
+    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest, _deadline_ns: u64) fails { DiscordTransportError } {
         net.with_mutex { mut st =>
             st.submitted_rest += 1u64
             let resp = if st.shared_429_remaining > 0u64 {
@@ -432,7 +432,7 @@ allow_dm = true
 }
 
 @tag("host")
-test "discord driver: HELLO timeout closes with Shutdown (1000) and reconnects fresh" {
+test "discord driver: handshake timeout closes with Reconnect (4000) and reconnects" {
     let bot_uid = discord.UserId.new(100u64)
     let tok = discord.BotToken.parse("MTIzNDU2Nzg5.HELLO_TIMEOUT_TOK.abc")?
     let local = discord.LocalDiscord.new()
@@ -483,7 +483,7 @@ allowed_channels = ["300"]
         let _ = d.step(mut r, ops, now_ns, drt_ts(16u64))?
         assert(d.connector_infos()[0].state == .Reconnecting)
         let modes = net_shared.with_mutex { st => st.close_modes.clone() }
-        assert(modes.contains(.Shutdown))
+        assert(modes.contains(.Reconnect))
 
         net_shared.with_mutex { mut st => st.suppress_hello = false }
         now_ns += 6_000u64 * DRT_MS

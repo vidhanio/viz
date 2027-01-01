@@ -473,7 +473,7 @@ priv fn acc_LocalDiscordNet.broadcast_pending(mut net: acc_LocalDiscordNet) {
 }
 
 priv layer acc_LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<acc_LocalDiscordNet>>): viz.runtime.DiscordTransport {
-    fn submit_rest(connector: str, id: viz.runtime.DeliveryId, req: discord.RestRequest) fails { viz.runtime.DiscordTransportError } {
+    fn submit_rest(connector: str, id: viz.runtime.DeliveryId, req: discord.RestRequest, _deadline_ns: u64) fails { viz.runtime.DiscordTransportError } {
         net.with_mutex { mut st =>
             let resp = st.server.execute_rest(req)
             st.broadcast_pending()
