@@ -32,7 +32,7 @@ priv fn proc_wait_bg_notice(cfg: ProcEnv, thread: str, title: str) needs { std.s
 }
 
 @tag("process")
-test "questions, deferral, background tasks, cancellation, provenance, and slash resolution" {
+test "questions, deferral, background tasks, cancellation, provenance, and literal slash pass-through" {
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vb-")?
         defer std.r#test.TempDir.close_quiet(move dir)

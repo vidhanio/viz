@@ -8,10 +8,14 @@ test "BranchName.parse validates safe git branch names" {
     assert (try BranchName.parse("feat/worktree-1")) == .Ok(BranchName { value: "feat/worktree-1" })
     assert (try BranchName.parse("viz/wt-deadbeef")) == .Ok(BranchName { value: "viz/wt-deadbeef" })
     assert (try BranchName.parse("release_2.0")) == .Ok(BranchName { value: "release_2.0" })
+    assert (try BranchName.parse("dir./name")) == .Ok(BranchName { value: "dir./name" })
 
     let bad_names: Vec<str> = [
         "",
         "   ",
+        "HEAD",
+        " leadingspace",
+        "trailingspace ",
         "-leading-dash",
         "bad..branch",
         "bad~1",
@@ -142,5 +146,21 @@ test "worktree succeeds with LFS/SSH git config, resolves RepoRoot, and enforces
         assert advanced && rb_res is .Err(err) && err.message.contains("moved")
         assert std.sys.Fs.exists(std.path.join(wt_moved, "work.txt"))?
         assert wt_git_run(repo, ["rev-parse", "--verify", "refs/heads/feat/moved"])?.status == .Code { code: 0u8 }
+
+        // 5. Unborn (empty) repository fails cleanly before creating any worktree.
+        let unborn = dir.join("unborn")?
+        std.sys.Fs.make_dir_all(unborn)?
+        let _ = wt_git_must(unborn, ["init", "-b", "main"])?
+        let unborn_root = RepoRoot.parse(unborn)?
+        let wt_unborn = dir.join("wt-unborn")?
+        match (try create_unadmitted_worktree(unborn_root, wt_unborn, BranchName.parse("feat/unborn")?)) {
+            .Err(.GitCommandFailed { .. }) => {}
+            .Err(_) => assert false
+            .Ok(tok) => {
+                let _ = UnadmittedWorktree.commit(move tok)
+                assert false
+            }
+        }
+        assert !std.sys.Fs.exists(wt_unborn)?
     }
 }
