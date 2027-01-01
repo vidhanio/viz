@@ -2,7 +2,7 @@ namespace viz.runtime.wire
 
 priv const MAGIC: [u8; 3] = b"VIZ"
 
-priv fn validate(msg: Message) fails { Error } {
+priv fn Message.validate(msg: Message) fails { Error } {
     match msg {
         .Ask(.Submit(cmd)) => {
             if cmd.id.session.value == 0 || cmd.id.sequence == 0 { fail .Malformed }
@@ -28,17 +28,13 @@ priv fn validate(msg: Message) fails { Error } {
     }
 }
 
-priv fn pack_body_into(mut b: std.bytes.Bytes, msg: Message) {
+priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
+    msg.validate()?
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0)
     b.push_bytes(MAGIC)
     b.push_byte(ENVELOPE_VERSION)
     b.with_vec { mut v => bind.Pack.pack(msg, mut v.items) }
-}
-
-priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
-    validate(msg)?
-    let b = std.bytes.Bytes.new()
-    b.push_u32_be(0)
-    pack_body_into(mut b, msg)
     let len = b.len() - 4
     if len > std.u32.MAX.to_u64() { fail .Malformed }
     b.put_u32_be(0, len.to_u32())
@@ -65,7 +61,7 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
     } catch {
         std.Malformed { .. } => fail .Malformed
     }
-    validate(msg)?
+    msg.validate()?
     msg
 }
 

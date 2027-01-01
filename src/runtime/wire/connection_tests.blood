@@ -65,7 +65,7 @@ test "ProtocolState correlates Submit replies strictly by operation id and comma
     }), mut client)? == .Reply)
 }
 
-test "decode_get_blob verifies digest, size, and payload SHA-256 integrity" {
+test "Response.into_blob_data verifies digest, size, and payload SHA-256 integrity" {
     let good_bytes = std.bytes.of_str("authentic payload bytes")
     let good_digest = viz.core.BlobDigest.from_bytes(good_bytes.view_of())
     let other_digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("other bytes"))
@@ -77,19 +77,19 @@ test "decode_get_blob verifies digest, size, and payload SHA-256 integrity" {
     }
 
     // Authentic response succeeds.
-    let got = decode_get_blob(good_digest, .BlobData { info: good_ref.clone(), bytes: good_bytes.clone() })?
+    let got = Response.BlobData { info: good_ref.clone(), bytes: good_bytes.clone() }.into_blob_data(good_digest)?
     assert(got.info == good_ref && got.bytes == good_bytes)
 
     // Wrong metadata digest fails DigestMismatch.
     let wrong_meta = viz.core.BlobRef { digest: other_digest.clone(), ..good_ref.clone() }
-    assert((try decode_get_blob(good_digest, .BlobData { info: wrong_meta, bytes: good_bytes.clone() })) is .Err(.Blob(.DigestMismatch)))
+    assert((try Response.BlobData { info: wrong_meta, bytes: good_bytes.clone() }.into_blob_data(good_digest)) is .Err(.Blob(.DigestMismatch)))
 
     // Wrong metadata size_bytes fails DigestMismatch.
     let wrong_size = viz.core.BlobRef { size_bytes: good_bytes.len() + 1u64, ..good_ref.clone() }
-    assert((try decode_get_blob(good_digest, .BlobData { info: wrong_size, bytes: good_bytes.clone() })) is .Err(.Blob(.DigestMismatch)))
+    assert((try Response.BlobData { info: wrong_size, bytes: good_bytes.clone() }.into_blob_data(good_digest)) is .Err(.Blob(.DigestMismatch)))
 
     // Tampered payload bytes with matching length and claimed digest fail DigestMismatch!
     let tampered = std.bytes.of_str("TAMPERED! payload bytes")
     assert(tampered.len() == good_bytes.len())
-    assert((try decode_get_blob(good_digest, .BlobData { info: good_ref, bytes: tampered })) is .Err(.Blob(.DigestMismatch)))
+    assert((try Response.BlobData { info: good_ref, bytes: tampered }.into_blob_data(good_digest)) is .Err(.Blob(.DigestMismatch)))
 }

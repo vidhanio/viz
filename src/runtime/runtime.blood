@@ -77,7 +77,7 @@ pub fn Runtime.open(
 ) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
     let cwd = (try std.sys.Fs.resolve(".")).ok() ?? ""
     if !lock.existed && cwd.is_empty() { fail .Storage }
-    let .Ok(store) = try open_store(lock.existed, machine, cwd, agents) else { fail .Storage }
+    let .Ok(store) = try Store.open(lock.existed, machine, cwd, agents) else { fail .Storage }
     let state_dir = std.path.parent(socket) ?? "."
     let resolved_blob_dir = match blob_dir {
         .Some(dir) => dir.clone()
@@ -177,7 +177,7 @@ pub fn Runtime.submit_internal(
         let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
         let dir_ok = valid_directory(canon_cmd)
         try {
-            submit_with_effects(mut r.store, canon_cmd, now, dir_ok, repeating_due, blobs, .Some(raw_hash))?
+            r.store.submit_with_effects(canon_cmd, now, dir_ok, repeating_due, blobs, .Some(raw_hash))?
         } catch {
             Error.Stale => fail Error.Stale
             _ => fail Error.Storage
@@ -185,7 +185,7 @@ pub fn Runtime.submit_internal(
     } else {
         let dir_ok = valid_directory(cmd)
         try {
-            submit_with_effects(mut r.store, cmd, now, dir_ok, repeating_due, .Available, .Some(raw_hash))?
+            r.store.submit_with_effects(cmd, now, dir_ok, repeating_due, .Available, .Some(raw_hash))?
         } catch {
             Error.Stale => fail Error.Stale
             _ => fail Error.Storage
@@ -319,7 +319,7 @@ priv fn Runtime.commit_plan(
     move plan: viz.core.server.DeliveryPlan,
     binding: Option<Binding> = .None,
 ) needs { sql.Db } fails { Error } {
-    let changed = persist_delivery_plan(r.store, plan, binding) catch { _ => fail .Storage }
+    let changed = r.store.persist_delivery_plan(plan, binding) catch { _ => fail .Storage }
     if !changed { fail .Stale }
     if !r.store.state.commit_delivery(move plan) { fail .Stale }
 }
@@ -359,14 +359,14 @@ pub fn Runtime.attempt(mut r: Runtime, id: viz.core.Operation) -> viz.core.Comma
     work
 }
 
-priv fn handle_put_blob(
-    blobs: BlobStore,
+fn Runtime.put_blob(
+    r: Runtime,
     bytes: [u8],
     filename: str,
     mime: Option<str>,
     now: viz.core.Timestamp,
 ) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
-    match try blobs.put_bytes(bytes, filename, mime) {
+    match try r.blobs.put_bytes(bytes, filename, mime) {
         .Err(err) => .Refused(err)
         .Ok(stored) => {
             let .Ok(canonical) = try save_blob_metadata(stored, now) else { fail .Storage }
@@ -375,39 +375,38 @@ priv fn handle_put_blob(
     }
 }
 
-priv fn handle_get_blob(
-    blobs: BlobStore,
+fn Runtime.get_blob(
+    r: Runtime,
     digest: viz.core.BlobDigest,
 ) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
     let .Ok(meta_opt) = try load_blob_metadata(digest) else { fail .Storage }
     match meta_opt {
         .None => .Refused(.NotFound)
-        .Some(info) => match try blobs.get_bytes(digest) {
+        .Some(info) => match try r.blobs.get_bytes(digest) {
             .Ok(bytes) => .BlobData { info, bytes }
             .Err(err) => .Refused(err)
         }
     }
 }
 
-priv fn handle_cleanup_blobs(
-    store: Store,
-    blobs: BlobStore,
+fn Runtime.cleanup_blobs(
+    r: Runtime,
     retention_ns: u64,
     now: viz.core.Timestamp,
 ) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
-    let referenced = store.state.referenced_blobs()
+    let referenced = r.store.state.referenced_blobs()
     let .Ok((removed_digests, retained)) = try delete_eligible_unreferenced_blobs(referenced, retention_ns, now) else { fail .Storage }
     let unlinked: u64 = 0u64
     let had_io_error = false
     for digest in removed_digests {
-        let path = blobs.blob_path(digest)
+        let path = r.blobs.blob_path(digest)
         // Continue on error so one unreadable/locked file does not abort GC for the rest.
         match (try std.sys.Fs.remove(path)) {
             .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => unlinked += 1u64
             .Err(_) => had_io_error = true
         }
     }
-    let _ = blobs.sweep_temp_files()
+    let _ = r.blobs.sweep_temp_files()
     if had_io_error { return .Refused(.Io) }
     .BlobsCleaned { removed: unlinked, retained }
 }
@@ -474,9 +473,9 @@ pub fn Runtime.handle_request(
         .Connector(_) => {
             .ConnectorError { kind: .Refused, message: "external connectors unavailable on this server" }
         }
-        .PutBlob { bytes, filename, mime } => handle_put_blob(r.blobs, bytes.view_of(), filename, mime, now)?
-        .GetBlob(digest) => handle_get_blob(r.blobs, digest)?
-        .CleanupBlobs { retention_ns } => handle_cleanup_blobs(r.store, r.blobs, retention_ns, now)?
+        .PutBlob { bytes, filename, mime } => r.put_blob(bytes.view_of(), filename, mime, now)?
+        .GetBlob(digest) => r.get_blob(digest)?
+        .CleanupBlobs { retention_ns } => r.cleanup_blobs(retention_ns, now)?
         .Submit(cmd) => .Reply(r.submit_internal(cmd, now)?)
     }
 }

@@ -10,7 +10,7 @@ priv fn submit_cmd(
     let raw_hash = cmd.hash()
     let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)?
     let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
-    submit_with_effects(mut s, canon_cmd, now, directory_ok, repeating_next_due, blobs, .Some(raw_hash))?.reply
+    s.submit_with_effects(canon_cmd, now, directory_ok, repeating_next_due, blobs, .Some(raw_hash))?.reply
 }
 
 priv fn same_durable_snapshot(a: view viz.core.Snapshot, b: view viz.core.Snapshot) -> bool {
@@ -39,7 +39,7 @@ test "SQLite receipt persists refusals across reopen and rejects duplicate bot p
         let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let cmd = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: std.u64.MAX }, sequence: 1 }, intent: .Send { thread: target.thread, prompt: "Go" } }
         let reply = provide { sql.sqlite.Open(path, .{}) } {
-            let store = open_store(false, machine, ".")?
+            let store = Store.open(false, machine, ".")?
             let reply = submit_cmd(mut store, cmd, viz.core.Timestamp { value: 10 })?
             assert(reply.result == .Refused(.UnknownThread))
             assert(submit_cmd(mut store, cmd, viz.core.Timestamp { value: 11 })? == reply)
@@ -72,7 +72,7 @@ test "SQLite receipt persists refusals across reopen and rejects duplicate bot p
             reply
         }
         provide { sql.sqlite.Open(path, .{}) } {
-            let restored = open_store(true, machine, "")?
+            let restored = Store.open(true, machine, "")?
             assert(restored.state.snapshot_view().revision == viz.core.Revision { value: 4 })
             let lead_found = for t in restored.state.snapshot_view().catalog.threads {
                 if t.kind == .Lead { break t.connector_for(.Discord).map { move p => p.value } == .Some("lead") && t.instructions == "Lead role" }
@@ -95,9 +95,9 @@ test "SQLite receipt persists refusals across reopen and rejects duplicate bot p
                 0u64
             }
             let _ = sql"INSERT INTO connector_bindings(thread_id, kind, profile) VALUES($plain_id, 'discord', 'bad-plain')".exec()?
-            assert((try open_store(true, machine, "")) is .Err(sql.Error.Decode))
+            assert((try Store.open(true, machine, "")) is .Err(sql.Error.Decode))
             let _ = sql"DELETE FROM connector_bindings WHERE profile='bad-plain'".exec()?
-            let restored2 = open_store(true, machine, "")?
+            let restored2 = Store.open(true, machine, "")?
             assert(same_durable_reply(submit_cmd(mut restored2, cmd, viz.core.Timestamp { value: 17 })?, reply))
         }
     }
@@ -114,31 +114,31 @@ test "never initialize over an unversioned or future-format SQLite database" {
         }
         let before = std.sys.Fs.read(path)?
         provide { sql.sqlite.Open(path, .{}) } {
-            assert((try open_store(true, viz.core.Machine { value: 1 }, "")).is_err())
+            assert((try Store.open(true, viz.core.Machine { value: 1 }, "")).is_err())
         }
         assert(before == std.sys.Fs.read(path)?)
 
         let future = dir.join("future.db")?
         let machine = viz.core.Machine { value: 1 }
         provide { sql.sqlite.Open(future, .{}) } {
-            let _ = open_store(false, machine, ".")?
+            let _ = Store.open(false, machine, ".")?
             sql.exec_script("UPDATE head SET format=999 WHERE singleton=1;")?
         }
         let future_before = std.sys.Fs.read(future)?
         provide { sql.sqlite.Open(future, .{}) } {
-            assert((try open_store(true, machine, "")).is_err())
+            assert((try Store.open(true, machine, "")).is_err())
         }
         assert(future_before == std.sys.Fs.read(future)?)
 
         // Legacy v1 format DB is also rejected cleanly without mutation.
         let v1_path = dir.join("v1.db")?
         provide { sql.sqlite.Open(v1_path, .{}) } {
-            let _ = open_store(false, machine, ".")?
+            let _ = Store.open(false, machine, ".")?
             sql.exec_script("UPDATE head SET format=1 WHERE singleton=1;")?
         }
         let v1_before = std.sys.Fs.read(v1_path)?
         provide { sql.sqlite.Open(v1_path, .{}) } {
-            assert((try open_store(true, machine, "")).is_err())
+            assert((try Store.open(true, machine, "")).is_err())
         }
         assert(v1_before == std.sys.Fs.read(v1_path)?)
     }
@@ -148,7 +148,7 @@ test "in-memory store persists turns, history, and private session bindings with
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 9 }
         let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='deliveries'".scalar<u64>()? == 0)
 
         let create = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }, intent: .StartThread { title: "" } }
@@ -162,7 +162,7 @@ test "in-memory store persists turns, history, and private session bindings with
 
         let owner = viz.core.server.Finished { machine, target, id: send.id }
         let attempt_plan = store.state.plan_attempt(send.id)?
-        assert(persist_delivery_plan(store, attempt_plan)?)
+        assert(store.persist_delivery_plan(attempt_plan)?)
         assert(store.state.commit_delivery(move attempt_plan))
         assert(sql"SELECT attempted FROM turns WHERE revision=2".scalar<u64>()? == 1)
 
@@ -174,7 +174,7 @@ test "in-memory store persists turns, history, and private session bindings with
             session: acp.SessionId { value: secret_session.clone() },
         }
         let start_plan = store.state.plan_advance(owner, .Started)?
-        assert(persist_delivery_plan(store, start_plan, .Some(binding))?)
+        assert(store.persist_delivery_plan(start_plan, .Some(binding))?)
         assert(store.state.commit_delivery(move start_plan))
 
         // Private session binding lives only in `sessions`, never in `turns`, and assistant output lives only in `entries`.
@@ -184,22 +184,22 @@ test "in-memory store persists turns, history, and private session bindings with
         assert(sql"SELECT session_id FROM sessions WHERE thread_id=1 AND program='/bin/agent'".scalar<str>()? == secret_session)
 
         let chunk1 = store.state.plan_advance(owner, .Chunk("wor"))?
-        assert(persist_delivery_plan(store, chunk1)?)
+        assert(store.persist_delivery_plan(chunk1)?)
         assert(store.state.commit_delivery(move chunk1))
         let chunk2 = store.state.plan_advance(owner, .Chunk("ld"))?
-        assert(persist_delivery_plan(store, chunk2)?)
+        assert(store.persist_delivery_plan(chunk2)?)
         assert(store.state.commit_delivery(move chunk2))
         assert(sql"SELECT body FROM entries WHERE turn=2 AND kind='assistant'".scalar<str>()? == "world")
 
         // Mid-turn reopen restores running turn, output, pending, and attempted directly.
-        let mid = open_store(true, machine, "")?
+        let mid = Store.open(true, machine, "")?
         assert(mid.state.version() == store.state.version())
         assert(same_durable_snapshot(mid.state.snapshot_view(), store.state.snapshot_view()))
         assert(mid.state.pending_count() == 1)
         assert(mid.state.attempted(send.id))
 
         let done_plan = store.state.plan_advance(owner, .Completed)?
-        assert(persist_delivery_plan(store, done_plan)?)
+        assert(store.persist_delivery_plan(done_plan)?)
         assert(store.state.commit_delivery(move done_plan))
         assert(sql"SELECT status FROM turns WHERE revision=2".scalar<str>()? == "completed")
         assert(sql"SELECT pending FROM turns WHERE revision=2".scalar<u64>()? == 0)
@@ -223,7 +223,7 @@ test "in-memory store persists turns, history, and private session bindings with
             assert(!entry.text.contains(secret_session))
         }
 
-        let restored = open_store(true, machine, "")?
+        let restored = Store.open(true, machine, "")?
         assert(restored.state.version() == store.state.version())
         assert(same_durable_snapshot(restored.state.snapshot_view(), store.state.snapshot_view()))
         assert(restored.state.pending_count() == 0)
@@ -246,7 +246,7 @@ priv fn find_test_entries(store: Store, scope: viz.core.Scope, term: str) -> Vec
 test "relational STRICT v7 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 4 }
-        let store = open_store(false, machine, "/root")?
+        let store = Store.open(false, machine, "/root")?
         assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 7)
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
         assert(sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000)
@@ -301,11 +301,11 @@ test "relational STRICT v7 tables hydrate directly, track hashed receipts and mo
         assert(submit_cmd(mut store, send, viz.core.Timestamp { value: 10 })?.result is .Accepted(_))
         let owner = viz.core.server.Finished { machine, target: child_target, id: send.id }
         let ap = store.state.plan_attempt(send.id)?
-        assert(persist_delivery_plan(store, ap)?)
+        assert(store.persist_delivery_plan(ap)?)
         assert(store.state.commit_delivery(move ap))
         let bp = store.state.plan_advance(owner, .Started)?
         let b = Binding { program: "/bin/a", cwd: "/atlas", version: 2, session: acp.SessionId { value: "sid-1" } }
-        assert(persist_delivery_plan(store, bp, .Some(b))?)
+        assert(store.persist_delivery_plan(bp, .Some(b))?)
         assert(store.state.commit_delivery(move bp))
 
         // Stop updates turns.status to 'stopping' and survives reopen.
@@ -318,19 +318,19 @@ test "relational STRICT v7 tables hydrate directly, track hashed receipts and mo
         assert(stop_reply.result is .Accepted(_))
         assert(sql"SELECT status FROM turns WHERE session='1' AND sequence='10'".scalar<str>()? == "stopping")
 
-        let reopened_stopping = open_store(true, machine, "")?
+        let reopened_stopping = Store.open(true, machine, "")?
         assert(same_durable_snapshot(reopened_stopping.state.snapshot_view(), store.state.snapshot_view()))
         let replayed_stop = submit_cmd(mut reopened_stopping, stop_cmd, viz.core.Timestamp { value: 12 })?
         assert(replayed_stop.id == stop_reply.id && replayed_stop.command_hash == stop_reply.command_hash && replayed_stop.result == stop_reply.result)
 
         let cp = store.state.plan_advance(owner, .Cancelled)?
-        assert(persist_delivery_plan(store, cp)?)
+        assert(store.persist_delivery_plan(cp)?)
         assert(store.state.commit_delivery(move cp))
         assert(previous(child_target, "/bin/a", "/atlas")?.is_some())
 
         // Retry of auto-allocated NewProject after reopen returns the original allocated receipt,
         // while a mutated command reusing the same Operation ID is refused with OperationConflict!
-        let reopened = open_store(true, machine, "")?
+        let reopened = Store.open(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         let replayed_p = submit_cmd(mut reopened, p_cmd, viz.core.Timestamp { value: 99 })?
         assert(replayed_p.id == p_reply.id && replayed_p.command_hash == p_reply.command_hash && replayed_p.allocated == p_reply.allocated && replayed_p.result == p_reply.result)
@@ -355,7 +355,7 @@ test "relational STRICT v7 tables hydrate directly, track hashed receipts and mo
         assert(sql"SELECT COUNT(*) FROM threads WHERE project_id=1".scalar<u64>()? == 0)
 
         // After reopen, monotonic next_project / next_thread never reuse deleted IDs 1 (project) or 1, 2, 3 (threads).
-        let after_delete = open_store(true, machine, "")?
+        let after_delete = Store.open(true, machine, "")?
         assert(same_durable_snapshot(after_delete.state.snapshot_view(), store.state.snapshot_view()))
         let next_p = send_test_cmd(mut after_delete, machine, 14, .NewProject { name: "Nova", cwd: "/nova" })?
         assert(next_p.allocated == .Some(.Project(viz.core.Project { value: 2 })))
@@ -384,7 +384,7 @@ test "Intent.Select persists in relational columns on threads and receipts acros
                 },
             ]
         }
-        let store = open_store(false, machine, "/work", agents.clone())?
+        let store = Store.open(false, machine, "/work", agents.clone())?
         let t1 = viz.core.Thread { value: 1 }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "" })?.result is .Accepted(_))
 
@@ -422,7 +422,7 @@ test "Intent.Select persists in relational columns on threads and receipts acros
         assert(sql"SELECT harness FROM threads WHERE id=1".scalar<str>()? == "beta")
         assert(sql"SELECT COUNT(*) FROM threads WHERE id=1 AND model IS NULL AND effort IS NULL".scalar<u64>()? == 1)
 
-        let reopened = open_store(true, machine, "", agents)?
+        let reopened = Store.open(true, machine, "", agents)?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         assert(same_durable_reply(submit_cmd(mut reopened, sel_cmd, viz.core.Timestamp { value: 99 })?, sel_reply))
     }
@@ -431,7 +431,7 @@ test "Intent.Select persists in relational columns on threads and receipts acros
 test "direct hydration keeps older pending turn alongside latest live turns" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 11 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "" })?.result is .Accepted(_))
@@ -444,7 +444,7 @@ test "direct hydration keeps older pending turn alongside latest live turns" {
         }
         assert(submit_cmd(mut store, old_send, viz.core.Timestamp { value: 2 })?.result is .Accepted(_))
         let ap = store.state.plan_attempt(old_send.id)?
-        assert(persist_delivery_plan(store, ap)?)
+        assert(store.persist_delivery_plan(ap)?)
         assert(store.state.commit_delivery(move ap))
 
         for i in 3..60 {
@@ -455,18 +455,18 @@ test "direct hydration keeps older pending turn alongside latest live turns" {
             }
             assert(submit_cmd(mut store, cmd, viz.core.Timestamp { value: i })?.result is .Accepted(_))
             let a = store.state.plan_attempt(cmd.id)?
-            assert(persist_delivery_plan(store, a)?)
+            assert(store.persist_delivery_plan(a)?)
             assert(store.state.commit_delivery(move a))
             let o = viz.core.server.Finished { machine, target: t2, id: cmd.id }
             let st = store.state.plan_advance(o, .Started)?
-            assert(persist_delivery_plan(store, st)?)
+            assert(store.persist_delivery_plan(st)?)
             assert(store.state.commit_delivery(move st))
             let done = store.state.plan_advance(o, .Completed)?
-            assert(persist_delivery_plan(store, done)?)
+            assert(store.persist_delivery_plan(done)?)
             assert(store.state.commit_delivery(move done))
         }
 
-        let reopened = open_store(true, machine, "")?
+        let reopened = Store.open(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         assert(reopened.state.snapshot_view().turns.len() == 2)
         assert(reopened.state.pending_count() == 1)
@@ -478,7 +478,7 @@ test "direct hydration keeps older pending turn alongside latest live turns" {
 test "STRICT queue, edit, takeback, and halted state persist and hydrate across reopen" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 12 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Parent" })?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Child", parent: .Some(t1.thread) })?.result is .Accepted(_))
@@ -487,11 +487,11 @@ test "STRICT queue, edit, takeback, and halted state persist and hydrate across 
         let s1 = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }, intent: .Send { thread: t1.thread, prompt: "active" } }
         assert(submit_cmd(mut store, s1, viz.core.Timestamp { value: 3 })?.result is .Accepted(_))
         let ap1 = store.state.plan_attempt(s1.id)?
-        assert(persist_delivery_plan(store, ap1)?)
+        assert(store.persist_delivery_plan(ap1)?)
         assert(store.state.commit_delivery(move ap1))
         let o1 = viz.core.server.Finished { machine, target: t1, id: s1.id }
         let st1 = store.state.plan_advance(o1, .Started)?
-        assert(persist_delivery_plan(store, st1)?)
+        assert(store.persist_delivery_plan(st1)?)
         assert(store.state.commit_delivery(move st1))
 
         // Queue three items on t1, edit #2 in place, promote #2 to front, take back #3.
@@ -518,7 +518,7 @@ test "STRICT queue, edit, takeback, and halted state persist and hydrate across 
         assert(sql"SELECT COUNT(*) FROM queue WHERE state='halted'".scalar<u64>()? == 2)
 
         // Reopen directly from SQLite and verify exact snapshot parity, order, edit persistence, and monotonic next_queue.
-        let reopened = open_store(true, machine, "")?
+        let reopened = Store.open(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         assert(reopened.state.snapshot_view().queue.len() == 2)
         assert(reopened.state.snapshot_view().queue[0].id == q2_id)
@@ -531,7 +531,7 @@ test "STRICT queue, edit, takeback, and halted state persist and hydrate across 
 test "STRICT questions, choices, form answers, and receipts persist and recover cleanly across reopen" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 13 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Ask" })?.result is .Accepted(_))
 
@@ -542,17 +542,17 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
                 viz.core.PermissionChoice { id: "no", label: "Deny" }
             ],
         }, viz.core.Timestamp { value: 10 })?
-        assert(persist_delivery_plan(store, perm_plan)?)
+        assert(store.persist_delivery_plan(perm_plan)?)
         assert(store.state.commit_delivery(move perm_plan))
 
         let form_plan = store.state.plan_ask_question(t1, .Form { message: "Release?", schema_summary: "{}" }, viz.core.Timestamp { value: 20 })?
         let .Some(q2) = form_plan.asked_question() else { fail sql.Error.Decode }
         let q2_id = q2.id
-        assert(persist_delivery_plan(store, form_plan)?)
+        assert(store.persist_delivery_plan(form_plan)?)
         assert(store.state.commit_delivery(move form_plan))
 
         let url_plan = store.state.plan_ask_question(t1, .Url { message: "Auth?", url: "https://example.invalid/" }, viz.core.Timestamp { value: 30 })?
-        assert(persist_delivery_plan(store, url_plan)?)
+        assert(store.persist_delivery_plan(url_plan)?)
         assert(store.state.commit_delivery(move url_plan))
 
         assert(sql"SELECT COUNT(*) FROM questions WHERE status='pending'".scalar<u64>()? == 3)
@@ -570,7 +570,7 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
 
         // Reopen directly from SQLite: pending questions, choices, and next_question hydrate;
         // terminal (answered) questions stay lazily in SQLite rather than RAM, while receipts replay cleanly.
-        let reopened = open_store(true, machine, "")?
+        let reopened = Store.open(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         assert(reopened.state.snapshot_view().questions.len() == 2)
         assert(reopened.state.next_question_id() == 4)
@@ -581,7 +581,7 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
 
         // Restart recovery cancels remaining orphaned live-ticket pending questions cleanly.
         let cancel_plan = reopened.state.plan_cancel_all_pending_questions()?
-        assert(persist_delivery_plan(reopened, cancel_plan)?)
+        assert(reopened.persist_delivery_plan(cancel_plan)?)
         assert(reopened.state.commit_delivery(move cancel_plan))
         assert(reopened.state.snapshot_view().questions.is_empty())
         assert(sql"SELECT COUNT(*) FROM questions WHERE status='cancelled'".scalar<u64>()? == 2)
@@ -591,7 +591,7 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
 test "open_store enables PRAGMA foreign_keys = ON and enforces schema constraints" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 21 }
-        let _store = open_store(false, machine, "/work")?
+        let _store = Store.open(false, machine, "/work")?
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
         assert(sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000)
         // Foreign key enforcement rejects orphan thread referencing non-existent project.
@@ -622,7 +622,7 @@ test "open_store enables PRAGMA foreign_keys = ON and enforces schema constraint
 test "hydration orders projects and threads numerically by CAST(id AS INTEGER) ASC" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 22 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let seq: u64 = 1
         // Create 11 projectless threads (IDs 1..11 so '10' and '11' sort before '2' lexicographically).
         for i in 1..12 {
@@ -634,7 +634,7 @@ test "hydration orders projects and threads numerically by CAST(id AS INTEGER) A
             assert(send_test_cmd(mut store, machine, seq, .NewProject { name: "P$i", cwd: "/p$i" })?.result is .Accepted(_))
             seq += 1
         }
-        let reopened = open_store(true, machine, "")?
+        let reopened = Store.open(true, machine, "")?
         let orig_p = store.state.snapshot_view().catalog.projects
         let re_p = reopened.state.snapshot_view().catalog.projects
         assert(orig_p.len() == re_p.len())
@@ -655,7 +655,7 @@ test "hydration orders projects and threads numerically by CAST(id AS INTEGER) A
 test "sessions key by harness_name so harnesses sharing npx never hijack each other" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 23 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "SharedRunner" })?.result is .Accepted(_))
 
@@ -695,7 +695,7 @@ test "sessions key by harness_name so harnesses sharing npx never hijack each ot
 test "attachment slot metadata is canonicalized from SQLite blobs before persist and commit" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 24 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "BlobCanon" })?.result is .Accepted(_))
 
@@ -740,7 +740,7 @@ test "attachment slot metadata is canonicalized from SQLite blobs before persist
         assert(submit_cmd(mut store, q_cmd, viz.core.Timestamp { value: 102 })?.result is .Accepted(_))
         assert(store.state.snapshot_view().queue[0].attachments[0].blob == canonical)
 
-        let reopened = open_store(true, machine, "")?
+        let reopened = Store.open(true, machine, "")?
         assert(reopened.state.snapshot_view().turns[0].attachments[0].blob == canonical)
         assert(reopened.state.snapshot_view().queue[0].attachments[0].blob == canonical)
     }
@@ -749,7 +749,7 @@ test "attachment slot metadata is canonicalized from SQLite blobs before persist
 test "undrained pending_wakeups survive crash before drain and deliver once after restart" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 25 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let parent = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let child = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
         let watcher = viz.core.Target { project: .None, thread: viz.core.Thread { value: 3 } }
@@ -768,13 +768,13 @@ test "undrained pending_wakeups survive crash before drain and deliver once afte
         assert(submit_cmd(mut store, send_child, ts)?.result is .Accepted(_))
         let owner = viz.core.server.Finished { machine, target: child, id: send_child.id }
         let ap = store.state.plan_attempt(send_child.id)?
-        assert(persist_delivery_plan(store, ap)?)
+        assert(store.persist_delivery_plan(ap)?)
         assert(store.state.commit_delivery(move ap))
         let stp = store.state.plan_advance(owner, .Started, ts)?
-        assert(persist_delivery_plan(store, stp)?)
+        assert(store.persist_delivery_plan(stp)?)
         assert(store.state.commit_delivery(move stp))
         let dp = store.state.plan_advance(owner, .Completed, ts)?
-        assert(persist_delivery_plan(store, dp)?)
+        assert(store.persist_delivery_plan(dp)?)
         assert(store.state.commit_delivery(move dp))
 
         // Crash happens BEFORE drain_store_wakeups: pending_wakeups holds both parent and watcher wakeups!
@@ -782,7 +782,7 @@ test "undrained pending_wakeups survive crash before drain and deliver once afte
         assert(sql"SELECT COUNT(*) FROM wakeup_deliveries".scalar<u64>()? == 0)
 
         // Reboot directly from SQLite and drain recovered wakeups.
-        let reopened = open_store(true, machine, "")?
+        let reopened = Store.open(true, machine, "")?
         assert(reopened.drain_wakeups(viz.core.Timestamp { value: 600 })?.len() == 2)
         assert(sql"SELECT COUNT(*) FROM pending_wakeups".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM wakeup_deliveries".scalar<u64>()? == 2)
@@ -793,34 +793,35 @@ test "undrained pending_wakeups survive crash before drain and deliver once afte
         assert(watcher_turns.len() == 1 && watcher_turns[0].prompt.contains("Thread 2 completed"))
 
         // Second restart drains 0 duplicate wakeups.
-        let reopened2 = open_store(true, machine, "")?
+        let reopened2 = Store.open(true, machine, "")?
         assert(reopened2.drain_wakeups(viz.core.Timestamp { value: 700 })?.is_empty())
     }
 }
 
 @tag("host")
-test "handle_cleanup_blobs deletes SQLite rows before unlinking files on disk" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+test "Runtime.cleanup_blobs deletes SQLite rows before unlinking files on disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.with_prefix("viz-blob-gc-order-")?
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
+        let sock_path = dir.join("viz.sock")?
         let blob_dir = dir.join("blobs")?
         let machine = viz.core.Machine { value: 1 }
 
         let lock = StoreLock.acquire(db_path)?
         defer StoreLock.release(move lock)
         provide { sql.sqlite.Open(db_path, .{}) } {
-            let store = open_store(lock.existed, machine, "/work")?
-            let blobs = BlobStore.new(blob_dir)
+            let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir))?
+            defer { let _ = try Runtime.close(move r) }
             let raw = std.bytes.of_str("orphan payload")
-            let .BlobStored(info) = handle_put_blob(blobs, raw.view_of(), "orphan.txt", .None, viz.core.Timestamp { value: 10 })? else {
+            let .BlobStored(info) = r.put_blob(raw.view_of(), "orphan.txt", .None, viz.core.Timestamp { value: 10 })? else {
                 assert(false)
                 return
             }
             // Remove the file manually beforehand -> DB row is still deleted cleanly (no NotFound failure)
             // and DB never retains a dangling row pointing to a missing file.
-            std.sys.Fs.remove(blobs.blob_path(info.digest))?
-            let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(store, blobs, 10u64, viz.core.Timestamp { value: 100 })? else {
+            std.sys.Fs.remove(r.blobs.blob_path(info.digest))?
+            let .BlobsCleaned { removed, retained } = r.cleanup_blobs(10u64, viz.core.Timestamp { value: 100 })? else {
                 assert(false)
                 return
             }
@@ -834,7 +835,7 @@ test "handle_cleanup_blobs deletes SQLite rows before unlinking files on disk" {
 test "STRICT thread_usage persists CostLedger across restart and cascades on thread delete" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 27 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "One" })?.result is .Accepted(_))
@@ -860,7 +861,7 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
         persist_thread_usage(t2, rep2)?
 
         // Reopen restores exact thread_usage into CostLedger (served on demand via usage_report).
-        let reopened = open_store(true, machine, "")?
+        let reopened = Store.open(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         let usage_before = reopened.state.usage_report(.All)
         assert(usage_before.threads.len() == 2)
@@ -878,7 +879,7 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
 test "untruncated >64 KiB prompt, streaming output, timer, and queue execute cleanly across reopen" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 41 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "BigStream" })?.result is .Accepted(_))
 
@@ -892,10 +893,10 @@ test "untruncated >64 KiB prompt, streaming output, timer, and queue execute cle
         assert(submit_cmd(mut store, send, viz.core.Timestamp { value: 2 })?.result is .Accepted(_))
 
         let ap = store.state.plan_attempt(send.id)?
-        assert(persist_delivery_plan(store, ap)? && store.state.commit_delivery(move ap))
+        assert(store.persist_delivery_plan(ap)? && store.state.commit_delivery(move ap))
         let owner = viz.core.server.Finished { machine, target: t1, id: send.id }
         let stp = store.state.plan_advance(owner, .Started)?
-        assert(persist_delivery_plan(store, stp)? && store.state.commit_delivery(move stp))
+        assert(store.persist_delivery_plan(stp)? && store.state.commit_delivery(move stp))
 
         let head = std.text.repeat("a", 65_534)
         let emoji = "😀"
@@ -903,7 +904,7 @@ test "untruncated >64 KiB prompt, streaming output, timer, and queue execute cle
         let expected_full = "${head}${emoji}${tail}"
         for piece in [head, emoji, tail] {
             let cp = store.state.plan_advance(owner, .Chunk(piece.clone()))?
-            assert(persist_delivery_plan(store, cp)? && store.state.commit_delivery(move cp))
+            assert(store.persist_delivery_plan(cp)? && store.state.commit_delivery(move cp))
         }
         // Enqueue a >64 KiB prompt while turn is active, plus a >64 KiB one-shot timer.
         let big_queued = "${std.text.repeat("Q", 70_000)}-QTAIL"
@@ -912,7 +913,7 @@ test "untruncated >64 KiB prompt, streaming output, timer, and queue execute cle
         assert(send_test_cmd(mut store, machine, 4, .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 100 }, prompt: big_timer.clone() })?.result is .Accepted(_))
 
         let done = store.state.plan_advance(owner, .Completed)?
-        assert(persist_delivery_plan(store, done)? && store.state.commit_delivery(move done))
+        assert(store.persist_delivery_plan(done)? && store.state.commit_delivery(move done))
 
         // Snapshot, wire encoding, SQLite Read(Query), and reopen all preserve full >64 KiB text!
         let snap = store.state.snapshot()
@@ -922,13 +923,13 @@ test "untruncated >64 KiB prompt, streaming output, timer, and queue execute cle
         let page = read_history(snap, viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
         assert(page.entries.len() == 3 && page.entries[0].text == expected_prompt && page.entries[1].text == expected_full)
 
-        let reopened = open_store(true, machine, "")?
+        let reopened = Store.open(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
 
         // Dispatch queued >64 KiB prompt and fire >64 KiB timer after reopen -> full payloads execute!
         let .Some(qid) = reopened.state.next_queued_work(t1) else { assert(false); return }
         let disp = reopened.state.plan_dispatch_queued(t1, qid, viz.core.Timestamp { value: 50 })?
-        assert(persist_delivery_plan(reopened, disp)? && reopened.state.commit_delivery(move disp))
+        assert(reopened.persist_delivery_plan(disp)? && reopened.state.commit_delivery(move disp))
         let disp_op = reopened.state.snapshot_view().turns[0].id
         let .Send { prompt: disp_prompt, .. } = reopened.state.work(disp_op)?.intent else { assert(false); return }
         assert(disp_prompt == big_queued)
@@ -942,7 +943,7 @@ test "untruncated >64 KiB prompt, streaming output, timer, and queue execute cle
 test "hydration rejects cross-project parent_id and project delete cascades owner attachment tables" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 43 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         assert(send_test_cmd(mut store, machine, 1, .NewProject { name: "One", cwd: "/one" })?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, .NewProject { name: "Two", cwd: "/two" })?.result is .Accepted(_))
         let digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("proj-att"))
@@ -957,12 +958,12 @@ test "hydration rejects cross-project parent_id and project delete cascades owne
         }
         assert(submit_cmd(mut store, send_cmd, viz.core.Timestamp { value: 3 })?.result is .Accepted(_))
         let ap = store.state.plan_attempt(send_cmd.id)?
-        assert(persist_delivery_plan(store, ap)? && store.state.commit_delivery(move ap))
+        assert(store.persist_delivery_plan(ap)? && store.state.commit_delivery(move ap))
         let owner = viz.core.server.Finished { machine, target: t1, id: send_cmd.id }
         let stp = store.state.plan_advance(owner, .Started)?
-        assert(persist_delivery_plan(store, stp)? && store.state.commit_delivery(move stp))
+        assert(store.persist_delivery_plan(stp)? && store.state.commit_delivery(move stp))
         let dp = store.state.plan_advance(owner, .Completed)?
-        assert(persist_delivery_plan(store, dp)? && store.state.commit_delivery(move dp))
+        assert(store.persist_delivery_plan(dp)? && store.state.commit_delivery(move dp))
 
         let del_rev = store.state.snapshot_view().revision
         assert(send_test_cmd(mut store, machine, 4, .Delete { target: .Project(viz.core.Project { value: 1 }), seen: del_rev })?.result is .Accepted(_))
@@ -973,14 +974,14 @@ test "hydration rejects cross-project parent_id and project delete cascades owne
 
         assert(send_test_cmd(mut store, machine, 5, .StartThread { title: "OrphanParent" })?.result is .Accepted(_))
         sql.exec_script("UPDATE threads SET parent_id = 3 WHERE id = 2;")?
-        assert((try open_store(true, machine, "")) is .Err(.Decode))
+        assert((try Store.open(true, machine, "")) is .Err(.Decode))
     }
 }
 
 test "receipt_items persist TakeBack and Stop payloads + attachments across restart, replay, and GC" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 44 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Thread { value: 1 }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "QPersist" })?.result is .Accepted(_))
 
@@ -1021,7 +1022,7 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
         assert(stop_reply.halted[0].items[0].attachments == att2)
 
         // Restart store from SQLite and replay BOTH identical Operations -> exact taken & halted + attachments returned!
-        let reopened = open_store(true, machine, "")?
+        let reopened = Store.open(true, machine, "")?
         let replayed_take = submit_cmd(mut reopened, take_cmd, viz.core.Timestamp { value: 50 })?
         assert(same_durable_reply(replayed_take, take_reply))
         let replayed_stop = submit_cmd(mut reopened, stop_cmd, viz.core.Timestamp { value: 51 })?
@@ -1041,7 +1042,7 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
 test "Store.record_usage keeps memory behind disk on SQLite failure" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 45 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "UsageTx" })?.result is .Accepted(_))
 
@@ -1069,7 +1070,7 @@ test "Store.record_usage keeps memory behind disk on SQLite failure" {
 test "batch_load_entry_attachments loads exact sparse search hit cursors without over-fetching" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 46 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "SparseAtts" })?.result is .Accepted(_))
 
@@ -1095,13 +1096,13 @@ test "batch_load_entry_attachments loads exact sparse search hit cursors without
             assert(submit_cmd(mut store, cmd, viz.core.Timestamp { value: seq })?.result is .Accepted(_))
             let owner = viz.core.server.Finished { machine, target: t1, id: cmd.id }
             let ap = store.state.plan_attempt(cmd.id)?
-            assert(persist_delivery_plan(store, ap)?)
+            assert(store.persist_delivery_plan(ap)?)
             assert(store.state.commit_delivery(move ap))
             let stp = store.state.plan_advance(owner, .Started)?
-            assert(persist_delivery_plan(store, stp)?)
+            assert(store.persist_delivery_plan(stp)?)
             assert(store.state.commit_delivery(move stp))
             let dp = store.state.plan_advance(owner, .Completed)?
-            assert(persist_delivery_plan(store, dp)?)
+            assert(store.persist_delivery_plan(dp)?)
             assert(store.state.commit_delivery(move dp))
             seq += 1
         }
@@ -1128,7 +1129,7 @@ test "batch_load_entry_attachments loads exact sparse search hit cursors without
 test "slim Reply stays compact, historical receipts resolve lazily from SQLite, and entries.cursor stays monotonic across delete" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 61 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Slim1" })?.result is .Accepted(_))
@@ -1144,7 +1145,7 @@ test "slim Reply stays compact, historical receipts resolve lazily from SQLite, 
         assert(viz.runtime.wire.encode_response(.Reply(reply.clone()))?.len() < 256)
 
         // Reopen: historical receipts stay lazily in SQLite (0 in RAM) while replay & conflict still work.
-        let reopened = open_store(true, machine, "")?
+        let reopened = Store.open(true, machine, "")?
         assert(reopened.state.in_memory_receipt_count() == 0)
         let replayed = submit_cmd(mut reopened, raw_cmd, viz.core.Timestamp { value: 10 })?
         assert(replayed.sync_seq == reopened.state.sync_seq() && same_durable_reply(replayed, reply))
@@ -1162,11 +1163,11 @@ test "slim Reply stays compact, historical receipts resolve lazily from SQLite, 
         let t2_send = send_test_cmd(mut reopened, machine, 10, .Send { thread: t2.thread, prompt: "t2 prompt" })?
         let t2_job = viz.core.server.Finished { machine, target: t2, id: t2_send.id }
         let ap = reopened.state.plan_attempt(t2_send.id)?
-        assert(persist_delivery_plan(reopened, ap)? && reopened.state.commit_delivery(move ap))
+        assert(reopened.persist_delivery_plan(ap)? && reopened.state.commit_delivery(move ap))
         let sp = reopened.state.plan_advance(t2_job, .Started, viz.core.Timestamp { value: 12 })?
-        assert(persist_delivery_plan(reopened, sp)? && reopened.state.commit_delivery(move sp))
+        assert(reopened.persist_delivery_plan(sp)? && reopened.state.commit_delivery(move sp))
         let dp = reopened.state.plan_advance(t2_job, .Completed, viz.core.Timestamp { value: 13 })?
-        assert(persist_delivery_plan(reopened, dp)? && reopened.state.commit_delivery(move dp))
+        assert(reopened.persist_delivery_plan(dp)? && reopened.state.commit_delivery(move dp))
         let _ = send_test_cmd(mut reopened, machine, 11, .Delete { target: .Thread(t2.thread), seen: reopened.state.snapshot_view().revision })?
 
         let t3_reply = send_test_cmd(mut reopened, machine, 12, .StartThread {
@@ -1182,7 +1183,7 @@ test "slim Reply stays compact, historical receipts resolve lazily from SQLite, 
         let p3 = read_history(reopened.state.snapshot_view(), viz.core.Query { scope: .Thread(t3.thread), kind: .Page { direction: .Before }, limit: 10 })?
         assert(p3.entries[0].cursor.value == 7u64)
 
-        let rehydrated = open_store(true, machine, "")?
+        let rehydrated = Store.open(true, machine, "")?
         let found_t3: Option<viz.core.Conversation> = for th in rehydrated.state.snapshot_view().catalog.threads {
             if th.target == t3 { break .Some(th.clone()) }
         } else {
@@ -1199,22 +1200,22 @@ test "open_store recovers interrupted first-start DB while refusing foreign DBs 
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // 1. Empty 0-table DB with existed=true recovers cleanly.
         provide { sql.sqlite.Memory } {
-            let store = open_store(true, viz.core.Machine { value: 1 }, "/recovered")?
+            let store = Store.open(true, viz.core.Machine { value: 1 }, "/recovered")?
             assert(store.state.snapshot_view().catalog.default_cwd == "/recovered")
             assert(sql"SELECT COUNT(*) FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".scalar<u64>()? == 1)
         }
         // 2. Migrated empty v7 schema with 0 head rows recovers cleanly.
         provide { sql.sqlite.Memory } {
-            let _ = sql.migrate(migrations().view_of())?
+            let _ = sql.migrate([sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }])?
             assert(sql"SELECT COUNT(*) FROM head".scalar<u64>()? == 0)
-            let store = open_store(true, viz.core.Machine { value: 2 }, "/recovered2")?
+            let store = Store.open(true, viz.core.Machine { value: 2 }, "/recovered2")?
             assert(store.state.snapshot_view().catalog.default_cwd == "/recovered2")
             assert(sql"SELECT COUNT(*) FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".scalar<u64>()? == 1)
         }
         // 3. Foreign SQLite DB is refused cleanly without adding any viz tables.
         provide { sql.sqlite.Memory } {
             let _ = sql"CREATE TABLE foreign_app (id INTEGER PRIMARY KEY)".exec()?
-            assert((try open_store(true, viz.core.Machine { value: 1 }, "/nope")) is .Err(.Decode))
+            assert((try Store.open(true, viz.core.Machine { value: 1 }, "/nope")) is .Err(.Decode))
             assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 0)
         }
     }

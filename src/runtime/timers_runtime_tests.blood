@@ -34,7 +34,7 @@ test "SQLite timers persist, hydrate across restart, and never fire twice across
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = open_store(lock.existed, machine, "/work")?
+                let store = Store.open(lock.existed, machine, "/work")?
                 let zones = Map.new<str, time.TimeZone>()
 
                 let start_cmd = viz.core.Command {
@@ -64,7 +64,7 @@ test "SQLite timers persist, hydrate across restart, and never fire twice across
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = open_store(lock.existed, machine, "")?
+                let store = Store.open(lock.existed, machine, "")?
                 let zones = Map.new<str, time.TimeZone>()
                 assert(store.state.snapshot_view().timers.len() == 2)
 
@@ -97,7 +97,7 @@ test "SQLite timers persist, hydrate across restart, and never fire twice across
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = open_store(lock.existed, machine, "")?
+                let store = Store.open(lock.existed, machine, "")?
                 let zones = Map.new<str, time.TimeZone>()
                 assert(store.state.snapshot_view().turns.len() == 1)
                 assert(store.state.snapshot_view().queue.len() == 1)
@@ -122,7 +122,7 @@ test "SQLite timers persist, hydrate across restart, and never fire twice across
 test "Store.tick_timers defers halted thread one-shot timer without starving another thread and fires on resume" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 19 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let zones = Map.new<str, time.TimeZone>()
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
@@ -191,7 +191,7 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = open_store(lock.existed, machine, "/work")?
+                let store = Store.open(lock.existed, machine, "/work")?
                 let zones = Map.new<str, time.TimeZone>()
                 zones.insert("America/New_York", build_us_eastern_tzif()?)
 
@@ -278,7 +278,7 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = open_store(lock.existed, machine, "")?
+                let store = Store.open(lock.existed, machine, "")?
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].target == t1)
             }

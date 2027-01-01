@@ -352,12 +352,12 @@ test "step_peer_checked distinguishes peer-local wire errors from Error.Storage 
             let peer_good = r.accept(1_000u64)?
 
             bad_stream.send(.Subscribe)?
-            assert(step_peer_checked(mut r, peer_bad, mut connectors, ops, opsrt_ts(1), 2_000u64)?)
+            assert(r.step_peer_checked(peer_bad, mut connectors, ops, opsrt_ts(1), 2_000u64)?)
             assert(!r.listener.is_peer_live(peer_bad))
             assert(r.listener.is_peer_live(peer_good))
 
             good_stream.send(.Hello(viz.runtime.wire.VERSION))?
-            assert(step_peer_checked(mut r, peer_good, mut connectors, ops, opsrt_ts(2), 3_000u64)?)
+            assert(r.step_peer_checked(peer_good, mut connectors, ops, opsrt_ts(2), 3_000u64)?)
             assert(good_stream.receive()? is .Welcome(_, _))
 
             sql"DROP TABLE head".exec()?
@@ -366,7 +366,7 @@ test "step_peer_checked distinguishes peer-local wire errors from Error.Storage 
                 machine: viz.core.Machine { value: 1 },
                 intent: .StartThread { title: "MustFailStorage" },
             }))?
-            let storage_res = try step_peer_checked(mut r, peer_good, mut connectors, ops, opsrt_ts(3), 4_000u64)
+            let storage_res = try r.step_peer_checked(peer_good, mut connectors, ops, opsrt_ts(3), 4_000u64)
             assert(storage_res == .Err(Error.Storage))
 
             let srv_logs = read_server_logs(state_dir, 20u64)?
@@ -489,12 +489,12 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
             Worker.register_ticket(mut worker, q1, inq.ticket)
 
             let workers = Vec.new_linear<Worker>()
-            defer close_workers(move workers)
+            defer std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
             workers.push_linear(move worker)
             let pool = WarmPool.new(60_000_000_000u64)
             pool.mark_active(t1)
 
-            evict_worker(mut r, mut workers, mut pool, mut ops, 0u64, .Stopped, "test_evict", viz.core.Timestamp { value: 100 })?
+            r.evict_worker(mut workers, mut pool, mut ops, 0u64, .Stopped, "test_evict", viz.core.Timestamp { value: 100 })?
             assert(workers.is_empty_linear())
             assert(r.snapshot_view().commands.len() == 1u64 && r.snapshot_view().commands[0].target == t2 && r.snapshot_view().commands[0].name == "keep")
             assert(r.pending_answers.len() == 1u64 && r.pending_answers[0].0 == t2)

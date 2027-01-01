@@ -111,11 +111,6 @@ fn toml_opt_u64(table: toml.Value, section: str, field: str) -> Option<u64> fail
     .Some(v.to_u64())
 }
 
-fn toml_opt_bool(table: toml.Value, section: str, field: str) -> Option<bool> fails { ConfigError } {
-    let .Some(val) = table.get(field) else { return .None }
-    .Some(toml_expect_bool(val, section, field)?)
-}
-
 fn toml_opt_non_empty_str(table: toml.Value, section: str, field: str) -> Option<str> fails { ConfigError } {
     let .Some(val) = table.get(field) else { return .None }
     .Some(toml_expect_non_empty_str(val, section, field)?)
@@ -221,36 +216,6 @@ priv fn parse_acp_version(section: str, raw: u64) -> acp.Version fails { ConfigE
     }
 }
 
-priv fn parse_harness_name(section: str, field: str, raw: str) -> viz.core.HarnessName fails { ConfigError } {
-    viz.core.HarnessName.parse(raw) catch {
-        std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid harness name" }
-    }
-}
-
-priv fn parse_model_name(section: str, field: str, raw: str) -> viz.core.ModelName fails { ConfigError } {
-    viz.core.ModelName.parse(raw) catch {
-        std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid model name" }
-    }
-}
-
-priv fn parse_effort_level(section: str, field: str, raw: str) -> viz.core.EffortLevel fails { ConfigError } {
-    viz.core.EffortLevel.parse(raw) catch {
-        std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid effort level" }
-    }
-}
-
-priv fn parse_preset_name(section: str, field: str, raw: str) -> viz.core.PresetName fails { ConfigError } {
-    viz.core.PresetName.parse(raw) catch {
-        std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid preset name" }
-    }
-}
-
-priv fn validate_section_entry_name(section: str, name: str) fails { ConfigError } {
-    if name.trim().is_empty() || name.contains("\0") || name.contains(".") {
-        fail .InvalidField { section: section.clone(), field: "name", detail: "invalid section entry name" }
-    }
-}
-
 priv fn read_harness_env(table: toml.Value, section: str) -> Vec<(str, str)> fails { ConfigError } {
     let .Some(val) = table.get("env") else { return [] }
     let pairs = toml_expect_str_map(val, section, "env")?
@@ -318,7 +283,9 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
         } else {
             .None
         }
-        let default_name = parse_harness_name("root", "harness", "default")?
+        let default_name = viz.core.HarnessName.parse("default") catch {
+            std.Malformed { .. } => fail .InvalidField { section: "root", field: "harness", detail: "invalid harness name" }
+        }
         let spec = viz.core.HarnessSpec {
             name: default_name.clone()
             acp_version: acp_ver_opt
@@ -343,7 +310,9 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
     let endpoints: Map<viz.core.HarnessName, HarnessEndpoint> = Map.new()
     for entry in harness_entries {
         let raw_name = entry.key
-        validate_section_entry_name("harnesses", raw_name)?
+        if raw_name.trim().is_empty() || raw_name.contains("\0") || raw_name.contains(".") {
+            fail .InvalidField { section: "harnesses", field: "name", detail: "invalid section entry name" }
+        }
         let section = "harnesses.$raw_name"
         let h_val = entry.value
         let h_entries = toml_expect_table(h_val, section, raw_name)?
@@ -351,7 +320,9 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             "program", "args", "env", "acp_version",
             "models", "efforts", "default_model", "default_effort", "available",
         ])?
-        let name = parse_harness_name(section, "name", raw_name)?
+        let name = viz.core.HarnessName.parse(raw_name) catch {
+            std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: "name", detail: "invalid harness name" }
+        }
         let .Some(prog_val) = h_val.get("program") else {
             fail .MissingField { section, field: "program" }
         }
@@ -373,7 +344,9 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
         }
         let models: Vec<viz.core.ModelName> = []
         for m in raw_models {
-            models.push(parse_model_name(section, "models", m)?)
+            models.push(viz.core.ModelName.parse(m) catch {
+                std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: "models", detail: "invalid model name" }
+            })
         }
         let raw_efforts = match h_val.get("efforts") {
             .Some(v) => toml_expect_str_array(v, section, "efforts", false)?
@@ -381,11 +354,15 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
         }
         let efforts: Vec<viz.core.EffortLevel> = []
         for e in raw_efforts {
-            efforts.push(parse_effort_level(section, "efforts", e)?)
+            efforts.push(viz.core.EffortLevel.parse(e) catch {
+                std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: "efforts", detail: "invalid effort level" }
+            })
         }
         let default_model: Option<viz.core.ModelName> = match toml_opt_non_empty_str(h_val, section, "default_model")? {
             .Some(m) => {
-                let mn = parse_model_name(section, "default_model", m)?
+                let mn = viz.core.ModelName.parse(m) catch {
+                    std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: "default_model", detail: "invalid model name" }
+                }
                 if !models.is_empty() && !models.contains(mn) {
                     fail .InvalidField { section, field: "default_model", detail: "not present in models list" }
                 }
@@ -395,7 +372,9 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
         }
         let default_effort: Option<viz.core.EffortLevel> = match toml_opt_non_empty_str(h_val, section, "default_effort")? {
             .Some(e) => {
-                let en = parse_effort_level(section, "default_effort", e)?
+                let en = viz.core.EffortLevel.parse(e) catch {
+                    std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: "default_effort", detail: "invalid effort level" }
+                }
                 if !efforts.is_empty() && !efforts.contains(en) {
                     fail .InvalidField { section, field: "default_effort", detail: "not present in efforts list" }
                 }
@@ -403,7 +382,10 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             }
             .None => .None
         }
-        let avail_opt = toml_opt_bool(h_val, section, "available")?
+        let available = match h_val.get("available") {
+            .Some(val) => toml_expect_bool(val, section, "available")?
+            .None => true
+        }
         harnesses.push(viz.core.HarnessSpec {
             name: name.clone()
             acp_version: ver_opt
@@ -411,13 +393,15 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             efforts
             default_model
             default_effort
-            available: avail_opt ?? true
+            available
         })
         endpoints.insert(name, HarnessEndpoint { program, args, env, version })
     }
     let default_harness = match toml_opt_non_empty_str(root, "root", "default_harness")? {
         .Some(dh) => {
-            let name = parse_harness_name("root", "default_harness", dh)?
+            let name = viz.core.HarnessName.parse(dh) catch {
+                std.Malformed { .. } => fail .InvalidField { section: "root", field: "default_harness", detail: "invalid harness name" }
+            }
             if !endpoints.contains(name) {
                 fail .InvalidField { section: "root", field: "default_harness", detail: "references unknown harness" }
             }
@@ -432,7 +416,9 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
     }
     for entry in preset_entries {
         let raw_preset = entry.key
-        validate_section_entry_name("presets", raw_preset)?
+        if raw_preset.trim().is_empty() || raw_preset.contains("\0") || raw_preset.contains(".") {
+            fail .InvalidField { section: "presets", field: "name", detail: "invalid section entry name" }
+        }
         let section = "presets.$raw_preset"
         let p_val = entry.value
         let p_entries = toml_expect_table(p_val, section, raw_preset)?
@@ -444,15 +430,21 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             fail .InvalidField { section, field: raw_preset.clone(), detail: "preset must specify harness, model, or effort" }
         }
         let h_sel: Option<viz.core.HarnessName> = match h_opt {
-            .Some(h) => .Some(parse_harness_name(section, "harness", h)?)
+            .Some(h) => .Some(viz.core.HarnessName.parse(h) catch {
+                std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: "harness", detail: "invalid harness name" }
+            })
             .None => .None
         }
         let m_sel: Option<viz.core.ModelName> = match m_opt {
-            .Some(m) => .Some(parse_model_name(section, "model", m)?)
+            .Some(m) => .Some(viz.core.ModelName.parse(m) catch {
+                std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: "model", detail: "invalid model name" }
+            })
             .None => .None
         }
         let e_sel: Option<viz.core.EffortLevel> = match e_opt {
-            .Some(e) => .Some(parse_effort_level(section, "effort", e)?)
+            .Some(e) => .Some(viz.core.EffortLevel.parse(e) catch {
+                std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: "effort", detail: "invalid effort level" }
+            })
             .None => .None
         }
         let sel = viz.core.AgentSelection {
@@ -472,7 +464,9 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             }
         }
         agents.presets.push(viz.core.PresetSpec {
-            name: parse_preset_name(section, "name", raw_preset)?
+            name: viz.core.PresetName.parse(raw_preset) catch {
+                std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: "name", detail: "invalid preset name" }
+            }
             selection: sel
         })
     }

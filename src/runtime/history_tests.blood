@@ -78,9 +78,9 @@ priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.
     let machine = viz.core.Machine { value: 77 }
     let has_head = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 1
     let store = if has_head {
-        open_store(true, machine, "")?
+        Store.open(true, machine, "")?
     } else {
-        open_store(false, machine, "/work")?
+        Store.open(false, machine, "/work")?
     }
     let base_seq = store.state.snapshot_view().revision.value * 10 + 1
     let start = viz.core.Command {
@@ -100,13 +100,13 @@ priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.
         let _ = submit_cmd(mut store, send, viz.core.Timestamp { value: seq })?
         let owner = viz.core.server.Finished { machine, target: t1, id: send.id }
         let ap = store.state.plan_attempt(send.id)?
-        let _ = persist_delivery_plan(store, ap)?
+        let _ = store.persist_delivery_plan(ap)?
         let _ = store.state.commit_delivery(move ap)
         let stp = store.state.plan_advance(owner, .Started)?
-        let _ = persist_delivery_plan(store, stp)?
+        let _ = store.persist_delivery_plan(stp)?
         let _ = store.state.commit_delivery(move stp)
         let dp = store.state.plan_advance(owner, .Completed)?
-        let _ = persist_delivery_plan(store, dp)?
+        let _ = store.persist_delivery_plan(dp)?
         let _ = store.state.commit_delivery(move dp)
         seq += 1
     }
@@ -167,7 +167,7 @@ test "SQLite v5 substring search matches pure-Blood substring oracle across rand
 test "SQLite v5 substring search handles infix, emoji, symbols, quotes, operators, and Unicode without false negatives" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 78 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let _ = send_test_cmd(mut store, machine, 1, .StartThread { title: "EdgeSearch" })?
 
@@ -187,13 +187,13 @@ test "SQLite v5 substring search handles infix, emoji, symbols, quotes, operator
             let _ = submit_cmd(mut store, cmd, viz.core.Timestamp { value: seq })?
             let owner = viz.core.server.Finished { machine, target: t1, id: cmd.id }
             let ap = store.state.plan_attempt(cmd.id)?
-            assert(persist_delivery_plan(store, ap)?)
+            assert(store.persist_delivery_plan(ap)?)
             assert(store.state.commit_delivery(move ap))
             let stp = store.state.plan_advance(owner, .Started)?
-            assert(persist_delivery_plan(store, stp)?)
+            assert(store.persist_delivery_plan(stp)?)
             assert(store.state.commit_delivery(move stp))
             let dp = store.state.plan_advance(owner, .Completed)?
-            assert(persist_delivery_plan(store, dp)?)
+            assert(store.persist_delivery_plan(dp)?)
             assert(store.state.commit_delivery(move dp))
             seq += 1
         }
@@ -223,7 +223,7 @@ test "SQLite v5 substring search handles infix, emoji, symbols, quotes, operator
 test "large transcript >500 prompt entries hydrates attachments cleanly in SQL_IN_CHUNK batches" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 79 }
-        let store = open_store(false, machine, "/work")?
+        let store = Store.open(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "BigHistory" })?.result is .Accepted(_))
 

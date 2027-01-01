@@ -247,28 +247,33 @@ pub fn Listener.touch_peer(mut l: Listener, id: PeerId, now_ns: u64) {
     }
 }
 
-priv fn flush_peer_bytes(fd: std.os.Fd, mut output: std.bytes.Bytes, mut offset: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
-    while offset < output.len() {
-        let sent = try { std.sys.Net.send_from(fd, output, offset)? } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => return false
-            err => fail err
+priv fn Peer.flush_output(mut p: Peer) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let output = std.mem.replace(mut p.output, std.bytes.Bytes.new())
+    let offset = p.output_offset
+    let res: Result<bool, std.sys.IoError> = try {
+        let done = true
+        while offset < output.len() {
+            let sent = try { std.sys.Net.send_from(p.fd, output, offset)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => {
+                    done = false
+                    break
+                }
+                err => fail err
+            }
+            if sent == 0 {
+                done = false
+                break
+            }
+            offset += sent
         }
-        if sent == 0 { return false }
-        offset += sent
+        if done && !output.is_empty() {
+            output.clear()
+            offset = 0
+        }
+        done
     }
-    if !output.is_empty() {
-        output.clear()
-        offset = 0
-    }
-    true
-}
-
-priv fn flush_peer_at(mut peers: Vec<Peer>, idx: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
-    let output = std.mem.replace(mut peers[idx].output, std.bytes.Bytes.new())
-    let offset = peers[idx].output_offset
-    let res = try flush_peer_bytes(peers[idx].fd, mut output, mut offset)
-    peers[idx].output = move output
-    peers[idx].output_offset = offset
+    p.output = move output
+    p.output_offset = offset
     res?
 }
 
@@ -341,7 +346,7 @@ pub fn Listener.sweep_stalled(mut l: Listener, now_ns: u64) -> Vec<PeerId> needs
         let prev_offset = l.peers[idx].output_offset
         let should_drop = false
         if had_output {
-            match (try flush_peer_at(mut l.peers, idx)) {
+            match (try l.peers[idx].flush_output()) {
                 .Ok(true) => {
                     l.peers[idx].flush_stalled_since_ns = 0u64
                     l.peers[idx].last_activity_ns = now_ns
@@ -380,7 +385,7 @@ pub fn Listener.read(mut l: Listener, id: PeerId, now_ns: u64 = 0u64) -> Option<
     for i in 0..l.peers.len_linear() {
         if l.peers[i].id != id { continue }
         let prev_off = l.peers[i].output_offset
-        if !flush_peer_at(mut l.peers, i)? {
+        if !l.peers[i].flush_output()? {
             if now_ns > 0u64 {
                 if l.peers[i].output_offset > prev_off {
                     l.peers[i].last_activity_ns = now_ns
@@ -418,7 +423,7 @@ pub fn Listener.write(mut l: Listener, id: PeerId, move res: Response, now_ns: u
             _ => .None
         }
         let frame = encode(.Answer(move res))?
-        let _ = flush_peer_at(mut l.peers, i)?
+        let _ = l.peers[i].flush_output()?
         if l.peers[i].output_offset > 0 {
             let off = l.peers[i].output_offset
             l.peers[i].output.consume(off)
@@ -427,7 +432,7 @@ pub fn Listener.write(mut l: Listener, id: PeerId, move res: Response, now_ns: u
         l.peers[i].output.push_bytes(frame.view_of())
         if is_welcome { l.peers[i].ready = true }
         if next_cursor is .Some(seq) { l.peers[i].cursor = .Some(seq) }
-        let drained = flush_peer_at(mut l.peers, i)?
+        let drained = l.peers[i].flush_output()?
         if now_ns > 0u64 {
             l.peers[i].last_activity_ns = now_ns
             l.peers[i].flush_stalled_since_ns = if drained { 0u64 } else { now_ns }

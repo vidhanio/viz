@@ -23,7 +23,7 @@ pub struct BlobCleanupResult {
     pub retained: u64
 }
 
-fn decode_put_blob(move res: Response) -> viz.core.BlobRef fails { Failure } {
+fn Response.into_blob_ref(move res: Response) -> viz.core.BlobRef fails { Failure } {
     match move res {
         .BlobStored(info) => info
         .Refused(err) => fail .Blob(err)
@@ -31,9 +31,9 @@ fn decode_put_blob(move res: Response) -> viz.core.BlobRef fails { Failure } {
     }
 }
 
-fn decode_get_blob(
-    requested: viz.core.BlobDigest,
+fn Response.into_blob_data(
     move res: Response,
+    requested: viz.core.BlobDigest,
 ) -> BlobPayload fails { Failure } {
     match move res {
         .BlobData { info, bytes } => {
@@ -50,7 +50,7 @@ fn decode_get_blob(
     }
 }
 
-fn decode_cleanup_blobs(move res: Response) -> BlobCleanupResult fails { Failure } {
+fn Response.into_blobs_cleaned(move res: Response) -> BlobCleanupResult fails { Failure } {
     match move res {
         .BlobsCleaned { removed, retained } => BlobCleanupResult { removed, retained }
         .Refused(err) => fail .Blob(err)
@@ -211,7 +211,7 @@ priv linear enum PeerTransport {
     Ssh(SshPeer)
 }
 
-priv fn peer_send_unix(
+priv fn Stream.send_unix(
     mut stream: Stream,
     move req: Request,
     timeout_override_ns: Option<u64>,
@@ -228,7 +228,7 @@ priv fn peer_send_unix(
     }
 }
 
-priv fn peer_recv_unix(
+priv fn Stream.recv_unix(
     mut stream: Stream,
     timeout_override_ns: Option<u64>,
 ) -> Response needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
@@ -268,12 +268,6 @@ pub linear struct PeerLink {
     priv proto: ProtocolState
 }
 
-priv fn peer_slot(move t: PeerTransport) -> Vec<PeerTransport> {
-    let slot = Vec.new_linear<PeerTransport>()
-    slot.push_linear(move t)
-    slot
-}
-
 pub fn PeerLink.open_unix(
     path: str,
     version: Version = VERSION,
@@ -286,7 +280,9 @@ pub fn PeerLink.open_unix(
         std.sys.IoError { kind, path: err_path } => fail error_from_io(std.sys.IoError { kind, path: err_path })
         err => fail err
     }
-    PeerLink { transport: peer_slot(.Unix(move stream)), proto: ProtocolState.hello() }
+    let slot = Vec.new_linear<PeerTransport>()
+    slot.push_linear(.Unix(move stream))
+    PeerLink { transport: slot, proto: ProtocolState.hello() }
 }
 
 pub fn PeerLink.open_unix_within(
@@ -302,7 +298,9 @@ pub fn PeerLink.open_unix_within(
         std.sys.IoError { kind, path: err_path } => fail error_from_io(std.sys.IoError { kind, path: err_path })
         err => fail err
     }
-    PeerLink { transport: peer_slot(.Unix(move stream)), proto: ProtocolState.hello() }
+    let slot = Vec.new_linear<PeerTransport>()
+    slot.push_linear(.Unix(move stream))
+    PeerLink { transport: slot, proto: ProtocolState.hello() }
 }
 
 pub fn PeerLink.from_ssh_stream(
@@ -312,7 +310,9 @@ pub fn PeerLink.from_ssh_stream(
 ) -> PeerLink needs { std.sys.Process, std.sys.Clock } fails { Error } {
     errdefer SshStream.close(move stream)
     stream.send_request(.Hello(version), timeout_ns)?
-    PeerLink { transport: peer_slot(.Ssh(SshPeer { stream: move stream, timeout_ns })), proto: ProtocolState.hello() }
+    let slot = Vec.new_linear<PeerTransport>()
+    slot.push_linear(.Ssh(SshPeer { stream: move stream, timeout_ns }))
+    PeerLink { transport: slot, proto: ProtocolState.hello() }
 }
 
 pub fn PeerLink.open_command(
@@ -342,7 +342,7 @@ priv fn PeerLink.send_transport(
     let t = link.transport.pop_linear() catch { NotFound { .. } => fail .Closed("transport closed") }
     let res: Result<(), Error> = match move t {
         .Unix(stream) => {
-            let r: Result<(), Error> = try peer_send_unix(mut stream, move req, timeout_override_ns)
+            let r: Result<(), Error> = try stream.send_unix(move req, timeout_override_ns)
             link.transport.push_linear(.Unix(move stream))
             r
         }
@@ -363,7 +363,7 @@ priv fn PeerLink.recv_transport(
     let t = link.transport.pop_linear() catch { NotFound { .. } => fail .Closed("transport closed") }
     let res: Result<Response, Error> = match move t {
         .Unix(stream) => {
-            let r: Result<Response, Error> = try peer_recv_unix(mut stream, timeout_override_ns)
+            let r: Result<Response, Error> = try stream.recv_unix(timeout_override_ns)
             link.transport.push_linear(.Unix(move stream))
             move r
         }
@@ -677,7 +677,7 @@ pub fn PeerLink.put_blob(
     } catch {
         err => fail .Transport(err)
     }
-    decode_put_blob(move res)?
+    res.into_blob_ref()?
 }
 
 pub fn PeerLink.get_blob(
@@ -690,7 +690,7 @@ pub fn PeerLink.get_blob(
     } catch {
         err => fail .Transport(err)
     }
-    decode_get_blob(digest, move res)?
+    res.into_blob_data(digest)?
 }
 
 pub fn PeerLink.cleanup_blobs(
@@ -703,5 +703,5 @@ pub fn PeerLink.cleanup_blobs(
     } catch {
         err => fail .Transport(err)
     }
-    decode_cleanup_blobs(move res)?
+    res.into_blobs_cleaned()?
 }

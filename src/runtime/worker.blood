@@ -144,23 +144,6 @@ priv linear struct Worker {
     priv events: Vec<WorkerEvent> = []
 }
 
-priv fn is_allowed_baseline_env(key: str) -> bool {
-    if key.starts_with("LC_") { return true }
-    match key {
-        "PATH" | "HOME" | "USER" | "LOGNAME" | "SHELL" | "LANG" | "TERM"
-        | "COLORTERM" | "TMPDIR" | "XDG_CACHE_HOME" | "XDG_RUNTIME_DIR"
-        | "SSL_CERT_FILE" | "NIX_SSL_CERT_FILE" => true
-        _ => false
-    }
-}
-
-priv fn is_reserved_routing_env(key: str) -> bool {
-    match key {
-        "VIZ_THREAD" | "VIZ_STATE" | "VIZ_CONFIG" => true
-        _ => false
-    }
-}
-
 priv fn merge_worker_env(
     base: [(str, str)],
     target: viz.core.Target,
@@ -169,7 +152,13 @@ priv fn merge_worker_env(
 ) -> Vec<str> {
     let merged: Map<str, str> = Map.new<str, str>()
     for (key, value) in base {
-        if is_allowed_baseline_env(key) {
+        let allowed_baseline = key.starts_with("LC_") || (match key {
+            "PATH" | "HOME" | "USER" | "LOGNAME" | "SHELL" | "LANG" | "TERM"
+            | "COLORTERM" | "TMPDIR" | "XDG_CACHE_HOME" | "XDG_RUNTIME_DIR"
+            | "SSL_CERT_FILE" | "NIX_SSL_CERT_FILE" => true
+            _ => false
+        })
+        if allowed_baseline {
             merged.insert(key.clone(), value.clone())
         } else if (key == "XDG_STATE_HOME" || key == "XDG_CONFIG_HOME")
             && !value.is_empty()
@@ -179,7 +168,7 @@ priv fn merge_worker_env(
         }
     }
     for (key, value) in overrides {
-        if !is_reserved_routing_env(key) {
+        if !(key is "VIZ_THREAD" | "VIZ_STATE" | "VIZ_CONFIG") {
             merged.insert(key.clone(), value.clone())
         }
     }
@@ -286,10 +275,10 @@ fn WriteProgress.on_write_result(mut p: WriteProgress, wrote: u64, now: u64) fai
     }
 }
 
-priv fn begin_stopping_deadline(mut stopping: bool, mut deadline: u64, now: u64) -> bool {
-    if !stopping {
-        stopping = true
-        deadline = now + std.time.seconds(5).ns.to_u64()
+fn Worker.begin_stopping(mut w: Worker, now: u64) -> bool {
+    if !w.stopping {
+        w.stopping = true
+        w.deadline = now + std.time.seconds(5).ns.to_u64()
         return true
     }
     false
@@ -370,10 +359,6 @@ fn Worker.drain_errors(mut w: Worker) {
     }
 }
 
-priv fn format_worker_diagnostic(reason: str, exit: str, stderr: str) -> str {
-    "$reason ($exit) stderr ${std.json.encode(stderr.trim())}"
-}
-
 fn Worker.diagnostic(mut w: Worker, reason: str) -> str {
     w.drain_errors()
     let status = w.child.wait_within(0u64) ?? .None
@@ -382,7 +367,7 @@ fn Worker.diagnostic(mut w: Worker, reason: str) -> str {
         .Some(.Code { code }) => "exit $code"
         _ => "terminated"
     }
-    format_worker_diagnostic(reason, exit, w.stderr_tail.text())
+    "$reason ($exit) stderr ${std.json.encode(w.stderr_tail.text().trim())}"
 }
 
 fn Worker.line(mut w: Worker, allow_pipe_read: bool) -> (Option<str>, bool) fails { std.sys.IoError, acp.Error } {
@@ -527,35 +512,35 @@ fn Worker.cancel_task(mut w: Worker, task_id: viz.core.TaskId, kind: viz.core.Ta
     w.queue(call.frame)
 }
 
-priv fn reset_turn_usage(mut w: Worker) {
+priv fn Worker.reset_turn_usage(mut w: Worker) {
     w.turn_input_tokens = 0
     w.turn_output_tokens = 0
     w.turn_cost = .None
     w.usage_dirty = false
 }
 
-priv fn record_usage_update(mut w: Worker, u: acp.Usage) {
+fn Worker.record_usage(mut w: Worker, u: acp.Usage) {
     if u.cost is .Some(c) {
         w.turn_cost = .Some(c.clone())
         w.usage_dirty = true
     }
 }
 
-priv fn record_tokens_update(mut w: Worker, tok: acp.Tokens) {
+fn Worker.record_tokens(mut w: Worker, tok: acp.Tokens) {
     w.turn_input_tokens = tok.input_tokens ?? tok.total_tokens
     w.turn_output_tokens = tok.output_tokens ?? 0
     w.usage_dirty = true
 }
 
-priv fn record_change(mut w: Worker, change: acp.Change, background: bool) {
+priv fn Worker.record_change(mut w: Worker, change: acp.Change, background: bool) {
     match change.update {
         .Config(opts) => {
             let snap = extract_config_snapshot(opts.view_of())
             w.config_sync.observe_offers(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
             w.events.push(.ConfigOptions(opts.clone()))
         }
-        .Usage(u) => record_usage_update(mut w, u)
-        .Tokens(tok, _) => record_tokens_update(mut w, tok)
+        .Usage(u) => w.record_usage(u)
+        .Tokens(tok, _) => w.record_tokens(tok)
         .Tool(tool) => {
             if (try viz.core.TaskId.parse(tool.tool_call_id.value)).ok() is .Some(id) {
                 let title = tool.title.clone() ?? tool.name.clone() ?? tool.kind.clone() ?? id.value.clone()
@@ -619,7 +604,7 @@ fn Worker.reopen_fresh(
     w.config_sync = ConfigSyncState {}
     w.config_sync.begin_turn(w.model_name.clone(), w.effort_name.clone())
     w.deadline = 0u64
-    reset_turn_usage(mut w)
+    w.reset_turn_usage()
     let frame = w.protocol.open(w.cwd, .None)?
     w.queue(frame)
 }
@@ -641,7 +626,7 @@ fn Worker.begin(
     w.stopping = false
     w.cancel_sent = false
     w.deadline = 0u64
-    reset_turn_usage(mut w)
+    w.reset_turn_usage()
     if w.ready {
         w.advance_config_or_prompt()?
     } else {
@@ -667,7 +652,7 @@ priv fn Worker.step_once(
         w.events.push(.SteerResult { id: qid, outcome: .Halted, note: "steering timed out; outcome unknown" })
     }
     if turn_status is .Some(status) {
-        if status == .Stopping && begin_stopping_deadline(mut w.stopping, mut w.deadline, now) {
+        if status == .Stopping && w.begin_stopping(now) {
             if w.request.is_none() {
                 w.events.push(.Progress(.Cancelled))
                 return (true, false)
@@ -766,7 +751,7 @@ priv fn Worker.step_once(
             }
         }
         .Ended(reason) => {
-            if w.protocol.tokens is .Some(tok) { record_tokens_update(mut w, tok) }
+            if w.protocol.tokens is .Some(tok) { w.record_tokens(tok) }
             w.active_tickets.clear()
             w.request = .None
             match reason {
@@ -789,8 +774,8 @@ priv fn Worker.step_once(
             w.events.push(.Withdrawal(ticket))
             barrier = true
         }
-        .Stream(change) => record_change(mut w, change, false)
-        .Background(change) => record_change(mut w, change, true)
+        .Stream(change) => w.record_change(change, false)
+        .Background(change) => w.record_change(change, true)
         .Controlled(req_id, .Configured(opts)) => {
             let snap = extract_config_snapshot(opts.view_of())
             if w.config_req == .Some(req_id) {

@@ -21,17 +21,17 @@ priv fn sub_rt_complete_turn(
 ) needs { sql.Db } fails { sql.Error, NotFound } {
     let owner = viz.core.server.Finished { machine, target, id: op }
     let ap = store.state.plan_attempt(op)?
-    assert(persist_delivery_plan(store, ap)?)
+    assert(store.persist_delivery_plan(ap)?)
     assert(store.state.commit_delivery(move ap))
     let sp = store.state.plan_advance(owner, .Started, now)?
     let binding = Binding { program: "/bin/agent", cwd: "/work", version: 2, session: acp.SessionId { value: "sess-${target.thread.value}-${op.sequence}" } }
-    assert(persist_delivery_plan(store, sp, .Some(binding))?)
+    assert(store.persist_delivery_plan(sp, .Some(binding))?)
     assert(store.state.commit_delivery(move sp))
     let cp = store.state.plan_advance(owner, .Chunk(reply_text.clone()), now)?
-    assert(persist_delivery_plan(store, cp)?)
+    assert(store.persist_delivery_plan(cp)?)
     assert(store.state.commit_delivery(move cp))
     let dp = store.state.plan_advance(owner, .Completed, now)?
-    assert(persist_delivery_plan(store, dp)?)
+    assert(store.persist_delivery_plan(dp)?)
     assert(store.state.commit_delivery(move dp))
 }
 
@@ -57,7 +57,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = open_store(lock.existed, machine, "/work")?
+                let store = Store.open(lock.existed, machine, "/work")?
                 let zones = Map.new<str, time.TimeZone>()
 
                 let proj_reply = sub_rt_submit(mut store, viz.core.Command {
@@ -133,7 +133,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = open_store(lock.existed, machine, "")?
+                let store = Store.open(lock.existed, machine, "")?
                 let zones = Map.new<str, time.TimeZone>()
                 assert(store.state.thread_paused(bot_target))
                 assert(store.state.project_lead(viz.core.Project { value: 1 }) == .Some(lead_target))
@@ -206,7 +206,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = open_store(lock.existed, machine, "/work")?
+                let store = Store.open(lock.existed, machine, "/work")?
                 let zones = Map.new<str, time.TimeZone>()
 
                 assert(sub_rt_submit(mut store, viz.core.Command {
@@ -244,7 +244,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = open_store(lock.existed, machine, "")?
+                let store = Store.open(lock.existed, machine, "")?
                 let zones = Map.new<str, time.TimeZone>()
                 let conv = store.state.snapshot_view().catalog.threads[0].clone()
                 assert(conv.wipe_gen == viz.core.WipeGeneration { value: 1 })
@@ -306,7 +306,7 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = open_store(lock.existed, machine, "/work")?
+                let store = Store.open(lock.existed, machine, "/work")?
                 let zones = Map.new<str, time.TimeZone>()
 
                 assert(sub_rt_submit(mut store, viz.core.Command {
@@ -380,7 +380,7 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let store = open_store(lock.existed, machine, "")?
+                let store = Store.open(lock.existed, machine, "")?
                 let zones = Map.new<str, time.TimeZone>()
 
                 assert(store.state.snapshot_view().watches.len() == 2)
@@ -397,7 +397,7 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
                 }, t0)?
                 let .Some(q1) = q_plan.asked_question() else { fail sql.Error.Decode }
                 let q1_id = q1.id
-                assert(persist_delivery_plan(store, q_plan)?)
+                assert(store.persist_delivery_plan(q_plan)?)
                 assert(store.state.commit_delivery(move q_plan))
 
                 let s_a2 = viz.core.Command {
@@ -412,7 +412,7 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
                 }
                 assert(sub_rt_submit(mut store, ans_cmd, t0, mut zones)?.result is .Accepted(_))
                 let dq = store.state.plan_dispatch_queued(child_a2, store.state.snapshot_view().queue[0].id, t0)?
-                assert(persist_delivery_plan(store, dq)?)
+                assert(store.persist_delivery_plan(dq)?)
                 assert(store.state.commit_delivery(move dq))
                 sub_rt_complete_turn(mut store, machine, child_a2, s_a2.id, "deployed", t0)?
 

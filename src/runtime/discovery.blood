@@ -1,9 +1,5 @@
 namespace viz.runtime
 
-priv fn valid_discovered_name(text: str) -> bool {
-    !text.trim().is_empty() && !text.contains("\0")
-}
-
 priv fn push_option_values(opts_val: view std.json.Value, mut out: Vec<str>) {
     if !opts_val.is_array() { return }
     for i in 0..opts_val.len() {
@@ -21,7 +17,7 @@ priv fn push_option_values(opts_val: view std.json.Value, mut out: Vec<str>) {
             }
         }
         let .Some(text) = raw else { continue }
-        if !valid_discovered_name(text) { continue }
+        if text.trim().is_empty() || text.contains("\0") { continue }
         if !out.contains(text) {
             out.push(text)
         }
@@ -208,7 +204,7 @@ priv fn merge_discovered_harness(spec: viz.core.HarnessSpec, version: u64, optio
                     }
                 }
             }
-            if next.default_model.is_none() && opt.current is .Some(cur) && valid_discovered_name(cur) {
+            if next.default_model.is_none() && opt.current is .Some(cur) && !cur.trim().is_empty() && !cur.contains("\0") {
                 if (try viz.core.ModelName.parse(cur)).ok() is .Some(mn) {
                     if next.models.contains(mn) {
                         next.default_model = .Some(mn)
@@ -225,7 +221,7 @@ priv fn merge_discovered_harness(spec: viz.core.HarnessSpec, version: u64, optio
                     }
                 }
             }
-            if next.default_effort.is_none() && opt.current is .Some(cur) && valid_discovered_name(cur) {
+            if next.default_effort.is_none() && opt.current is .Some(cur) && !cur.trim().is_empty() && !cur.contains("\0") {
                 if (try viz.core.EffortLevel.parse(cur)).ok() is .Some(en) {
                     if next.efforts.contains(en) {
                         next.default_effort = .Some(en)

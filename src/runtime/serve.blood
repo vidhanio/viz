@@ -56,7 +56,7 @@ pub fn ServerOps.log_event(ops: ServerOps, event: LogEvent) -> bool needs { std.
     }
 }
 
-priv fn ops_log_systemd_err(ops: ServerOps, phase: str, err: SystemdStartupError) needs { std.Log, std.sys.Fs, std.sys.Clock } {
+priv fn ServerOps.log_systemd_err(ops: ServerOps, phase: str, err: SystemdStartupError) needs { std.Log, std.sys.Fs, std.sys.Clock } {
     let _ = ops.log_event(LogEvent {
         level: .Warn,
         thread_id: .None,
@@ -99,7 +99,7 @@ pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, 
                 fields: [std.log.OwnedField.str("phase", "ready")],
             })
         }
-        .Err(err) => ops_log_systemd_err(ops, "ready", err)
+        .Err(err) => ops.log_systemd_err("ready", err)
     }
 }
 
@@ -109,13 +109,6 @@ pub fn ServerOps.tick_watchdog(mut ops: ServerOps, now_ns: u64) -> bool needs { 
 
 pub fn ServerOps.next_watchdog_deadline_ns(ops: ServerOps) -> Option<u64> {
     ops.systemd.next_watchdog_due_usec().map { move usec => usec.saturating_mul(1_000u64) }
-}
-
-priv fn project_log_label(target: viz.core.Target) -> str {
-    match target.project {
-        .Some(p) => "${p.value}"
-        .None => "none"
-    }
 }
 
 priv fn project_log_fields(target: viz.core.Target, move extra: Vec<std.log.OwnedField>) -> Vec<std.log.OwnedField> {
@@ -140,7 +133,7 @@ pub fn ServerOps.log_turn_started(
         thread_id: .Some(target.thread),
         component: "worker",
         event: "turn_started",
-        detail: "project=${project_log_label(target)} harness=$harness op_seq=${op.sequence}",
+        detail: "project=${if target.project is .Some(p) { "${p.value}" } else { "none" }} harness=$harness op_seq=${op.sequence}",
         fields: project_log_fields(target, [
             std.log.OwnedField.str("harness", harness),
             std.log.OwnedField.uint("op_seq", op.sequence),
@@ -160,7 +153,7 @@ pub fn ServerOps.log_turn_finished(
         thread_id: .Some(target.thread),
         component: "worker",
         event: "turn_finished",
-        detail: "project=${project_log_label(target)} outcome=$outcome op_seq=${op.sequence}",
+        detail: "project=${if target.project is .Some(p) { "${p.value}" } else { "none" }} outcome=$outcome op_seq=${op.sequence}",
         fields: project_log_fields(target, [
             std.log.OwnedField.str("outcome", outcome),
             std.log.OwnedField.uint("op_seq", op.sequence),
@@ -180,7 +173,7 @@ pub fn ServerOps.log_worker_spawned(
         thread_id: .Some(target.thread),
         component: "worker",
         event: "worker_spawned",
-        detail: "project=${project_log_label(target)} harness=$harness session_gen=$session_gen pid=$pid",
+        detail: "project=${if target.project is .Some(p) { "${p.value}" } else { "none" }} harness=$harness session_gen=$session_gen pid=$pid",
         fields: project_log_fields(target, [
             std.log.OwnedField.str("harness", harness),
             std.log.OwnedField.uint("session_gen", session_gen),
@@ -199,7 +192,7 @@ pub fn ServerOps.log_worker_evicted(
         thread_id: .Some(target.thread),
         component: "worker",
         event: "worker_evicted",
-        detail: "project=${project_log_label(target)} reason=$reason",
+        detail: "project=${if target.project is .Some(p) { "${p.value}" } else { "none" }} reason=$reason",
         fields: project_log_fields(target, [
             std.log.OwnedField.str("reason", reason),
         ]),
@@ -216,7 +209,7 @@ pub fn ServerOps.log_timer_fired(
         thread_id: .Some(target.thread),
         component: "scheduler",
         event: "timer_fired",
-        detail: "project=${project_log_label(target)} timer_id=${timer_id.value}",
+        detail: "project=${if target.project is .Some(p) { "${p.value}" } else { "none" }} timer_id=${timer_id.value}",
         fields: project_log_fields(target, [
             std.log.OwnedField.uint("timer_id", timer_id.value),
         ]),
@@ -232,7 +225,7 @@ pub fn ServerOps.log_wakeup_delivered(
         thread_id: .Some(target.thread),
         component: "subscriptions",
         event: "wakeup_delivered",
-        detail: "project=${project_log_label(target)}",
+        detail: "project=${if target.project is .Some(p) { "${p.value}" } else { "none" }}",
         fields: project_log_fields(target, []),
     })
 }
@@ -248,7 +241,7 @@ pub fn begin_server_shutdown(
     if !ops.stopping_logged {
         ops.stopping_logged = true
         if (try ops.systemd.notify_stopping(.Some("stopping"))) is .Err(err) {
-            ops_log_systemd_err(ops, "stopping", err)
+            ops.log_systemd_err("stopping", err)
         }
         let _ = ops.log_event(LogEvent {
             level: .Info,
@@ -274,14 +267,10 @@ priv fn shutdown_workers_and_children(
     for i in 0..workers.len_linear() {
         active_targets.push(workers[i].target)
     }
-    close_workers(move workers)
+    std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
     for target in active_targets {
         ops.log_worker_evicted(target, "shutdown")
     }
-}
-
-priv fn owner(machine: viz.core.Machine, turn: viz.core.Turn) -> viz.core.server.Finished {
-    viz.core.server.Finished { machine, target: turn.target, id: turn.id }
 }
 
 priv fn clamped_wall_now() -> viz.core.Timestamp needs { std.sys.Clock } {
@@ -295,7 +284,7 @@ priv fn Runtime.recover(mut r: Runtime, wall_now: viz.core.Timestamp) needs { sq
         let s = r.snapshot_view()
         for turn in s.turns {
             if r.attempted(turn.id) && (try r.work(turn.id)).is_ok() {
-                stuck.push(owner(s.machine, turn))
+                stuck.push(viz.core.server.Finished { machine: s.machine, target: turn.target, id: turn.id })
             }
         }
     }
@@ -370,18 +359,10 @@ priv enum PlannedDispatch {
     }
 }
 
-priv fn effective_conv_instructions(conv: view viz.core.Conversation) -> str {
-    if conv.kind is .Bot | .Lead {
-        conv.instructions.trim().clone()
-    } else {
-        ""
-    }
-}
-
 /// Single worker-eviction funnel ensuring active tasks are retired, pending idle questions
 /// are withdrawn, commands/controls/warm pool are cleared, eviction is logged, and child
 /// teardown ALWAYS executes together.
-priv fn evict_worker(
+fn Runtime.evict_worker(
     mut r: Runtime,
     mut workers: Vec<Worker>,
     mut pool: WarmPool,
@@ -408,7 +389,7 @@ priv fn evict_worker(
     }
 }
 
-priv fn evict_worker_for_target(
+priv fn Runtime.evict_worker_for_target(
     mut r: Runtime,
     mut workers: Vec<Worker>,
     mut pool: WarmPool,
@@ -420,7 +401,7 @@ priv fn evict_worker_for_target(
 ) needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
     for i in 0..workers.len_linear() {
         if workers[i].target == target {
-            evict_worker(mut r, mut workers, mut pool, mut ops, i, retire_reason, reason_label, wall_now)?
+            r.evict_worker(mut workers, mut pool, mut ops, i, retire_reason, reason_label, wall_now)?
             return
         }
     }
@@ -429,7 +410,7 @@ priv fn evict_worker_for_target(
     let _ = pool.retire(target, retire_reason)
 }
 
-priv fn close_retired(
+priv fn Runtime.close_retired(
     mut r: Runtime,
     mut workers: Vec<Worker>,
     mut pool: WarmPool,
@@ -438,12 +419,8 @@ priv fn close_retired(
     wall_now: viz.core.Timestamp,
 ) needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
     for ret in retired {
-        evict_worker_for_target(mut r, mut workers, mut pool, mut ops, ret.target, ret.reason, std.text.show(ret.reason), wall_now)?
+        r.evict_worker_for_target(mut workers, mut pool, mut ops, ret.target, ret.reason, std.text.show(ret.reason), wall_now)?
     }
-}
-
-priv fn close_workers(move workers: Vec<Worker>) needs { std.sys.Process } {
-    std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
 }
 
 priv fn build_wire_prompt(
@@ -471,11 +448,6 @@ priv fn build_wire_prompt(
         recent_turns,
     })
     compose_prompt(.Some(summary), prompt)
-}
-
-priv fn build_warm_wire_prompt(warm_out: str, wire_prompt: str) -> str {
-    if warm_out.is_empty() || wire_prompt.starts_with("/") { return wire_prompt.clone() }
-    "## Unsolicited Output\n$warm_out\n\n$wire_prompt"
 }
 
 priv fn load_attachment_bytes(blobs: BlobStore, attachments: [viz.core.AttachmentSlot]) -> Map<viz.core.BlobDigest, Vec<u8>> needs { std.sys.Fs } {
@@ -517,7 +489,8 @@ priv fn Runtime.dispatch(
             }
             let (sel, context_since, instructions) = for conv in s.catalog.threads {
                 if conv.target == target {
-                    break (conv.next_selection.clone(), conv.context_since, effective_conv_instructions(conv))
+                    let instr = if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" }
+                    break (conv.next_selection.clone(), conv.context_since, instr)
                 }
             } else {
                 continue
@@ -557,7 +530,7 @@ priv fn Runtime.dispatch(
             .Unavailable { target, id, missing_harness } => {
                 let work = r.attempt(id)?
                 let job = viz.core.server.Finished { machine: work.machine, target, id }
-                evict_worker_for_target(mut r, mut workers, mut pool, mut ops, target, .Stopped, "harness_unavailable", wall_now)?
+                r.evict_worker_for_target(mut workers, mut pool, mut ops, target, .Stopped, "harness_unavailable", wall_now)?
                 r.progress(job, .Interrupted("configured harness '$missing_harness' is not available"), wall_now)?
                 ops.log_turn_finished(target, id, "interrupted")
                 continue
@@ -595,7 +568,7 @@ priv fn Runtime.dispatch(
             {
                 session_switched = true
                 let reason = if instructions_changed { "instructions_changed" } else { "switched" }
-                evict_worker(mut r, mut workers, mut pool, mut ops, index, .Stopped, reason, wall_now)?
+                r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, reason, wall_now)?
                 index = workers.len_linear()
             } else {
                 if model_changed {
@@ -636,11 +609,11 @@ priv fn Runtime.dispatch(
             ops.log_worker_spawned(item.target, item.harness_name, gen.value, pid)
             workers.push_linear(move worker)
         }
-        if !session_switched {
-            wire_prompt = build_warm_wire_prompt(warm_out, wire_prompt)
+        if !session_switched && !warm_out.is_empty() && !wire_prompt.starts_with("/") {
+            wire_prompt = "## Unsolicited Output\n$warm_out\n\n$wire_prompt"
         }
         if (try Worker.begin(mut workers[index], job, move wire_prompt, move attachments, move blob_bytes)).is_err() {
-            evict_worker(mut r, mut workers, mut pool, mut ops, index, .Stopped, "begin_failed", wall_now)?
+            r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, "begin_failed", wall_now)?
             r.progress(job, .Interrupted("cannot begin prompt"), wall_now)?
             ops.log_turn_finished(item.target, item.id, "interrupted")
         } else {
@@ -714,7 +687,7 @@ priv fn Runtime.evict_wiped_workers(
     let wiped = std.mem.replace(mut r.pending_wipes, [])
     for target in wiped {
         let _ = pool.take_warm_output(target)
-        evict_worker_for_target(mut r, mut workers, mut pool, mut ops, target, .Stopped, "wiped", wall_now)?
+        r.evict_worker_for_target(mut workers, mut pool, mut ops, target, .Stopped, "wiped", wall_now)?
     }
     true
 }
@@ -735,17 +708,6 @@ fn Runtime.resolve_steering_if_active(
     }
 }
 
-priv fn parse_opt_harness(raw: str) -> Option<viz.core.HarnessName> {
-    (try viz.core.HarnessName.parse(raw)).ok()
-}
-
-priv fn parse_opt_model(raw: Option<str>) -> Option<viz.core.ModelName> {
-    match raw {
-        .Some(m) => (try viz.core.ModelName.parse(m)).ok()
-        .None => .None
-    }
-}
-
 priv fn Runtime.drive_worker_controls(
     mut r: Runtime,
     mut worker: Worker,
@@ -755,6 +717,11 @@ priv fn Runtime.drive_worker_controls(
     wall_now: viz.core.Timestamp,
 ) -> bool needs { sql.Db, std.sys.Fs } fails { Error } {
     let did_work = false
+    let harness_opt = (try viz.core.HarnessName.parse(worker.harness_name)).ok()
+    let model_opt: Option<viz.core.ModelName> = match worker.model_name {
+        .Some(m) => (try viz.core.ModelName.parse(m)).ok()
+        .None => .None
+    }
     if !worker.has_pending_write() {
         if r.take_pending_answer_for(dest) is .Some((qid, val)) {
             did_work = true
@@ -765,8 +732,8 @@ priv fn Runtime.drive_worker_controls(
                         target: dest,
                         severity: .Warning,
                         title: "answer for question #${qid.value} could not be delivered: agent inquiry ticket is no longer active",
-                        harness: parse_opt_harness(worker.harness_name),
-                        model: parse_opt_model(worker.model_name),
+                        harness: harness_opt.clone(),
+                        model: model_opt.clone(),
                         session_gen: worker.session_gen,
                         background: false,
                         created_at: wall_now,
@@ -777,8 +744,8 @@ priv fn Runtime.drive_worker_controls(
                         target: dest,
                         severity: .Warning,
                         title: "failed to deliver answer for question #${qid.value} (${std.text.show(err)})",
-                        harness: parse_opt_harness(worker.harness_name),
-                        model: parse_opt_model(worker.model_name),
+                        harness: harness_opt.clone(),
+                        model: model_opt.clone(),
                         session_gen: worker.session_gen,
                         background: false,
                         created_at: wall_now,
@@ -798,8 +765,8 @@ priv fn Runtime.drive_worker_controls(
                         kind,
                         title: task_id.value.clone(),
                         status: .Running,
-                        harness: parse_opt_harness(worker.harness_name),
-                        model: parse_opt_model(worker.model_name),
+                        harness: harness_opt.clone(),
+                        model: model_opt.clone(),
                         session_gen: cancel_gen,
                         background: false,
                         cancellable: worker.version == .V2,
@@ -809,8 +776,8 @@ priv fn Runtime.drive_worker_controls(
                         target: dest,
                         severity: .Warning,
                         title: "failed to cancel task ${task_id.value}",
-                        harness: parse_opt_harness(worker.harness_name),
-                        model: parse_opt_model(worker.model_name),
+                        harness: harness_opt.clone(),
+                        model: model_opt.clone(),
                         session_gen: worker.session_gen,
                         background: false,
                         created_at: wall_now,
@@ -823,8 +790,8 @@ priv fn Runtime.drive_worker_controls(
                     kind,
                     title: task_id.value.clone(),
                     status: .Failed,
-                    harness: parse_opt_harness(worker.harness_name),
-                    model: parse_opt_model(worker.model_name),
+                    harness: harness_opt.clone(),
+                    model: model_opt.clone(),
                     session_gen: cancel_gen,
                     background: false,
                     cancellable: false,
@@ -834,8 +801,8 @@ priv fn Runtime.drive_worker_controls(
                     target: dest,
                     severity: .Warning,
                     title: "task ${task_id.value} belongs to superseded session ${cancel_gen.value}; cancel aborted",
-                    harness: parse_opt_harness(worker.harness_name),
-                    model: parse_opt_model(worker.model_name),
+                    harness: harness_opt.clone(),
+                    model: model_opt.clone(),
                     session_gen: worker.session_gen,
                     background: false,
                     created_at: wall_now,
@@ -857,8 +824,8 @@ priv fn Runtime.drive_worker_controls(
                             target: dest,
                             severity: .Warning,
                             title: notice.clone(),
-                            harness: parse_opt_harness(worker.harness_name),
-                            model: parse_opt_model(worker.model_name),
+                            harness: harness_opt.clone(),
+                            model: model_opt.clone(),
                             session_gen: worker.session_gen,
                             background: false,
                             created_at: wall_now,
@@ -904,7 +871,10 @@ priv fn Runtime.drive(
                     retire_reason = .Some(.Moved)
                 } else {
                     let (sel, expected_instructions) = for t in s.catalog.threads {
-                        if t.target == dest { break (t.next_selection.clone(), effective_conv_instructions(t)) }
+                        if t.target == dest {
+                            let instr = if t.kind is .Bot | .Lead { t.instructions.trim().clone() } else { "" }
+                            break (t.next_selection.clone(), instr)
+                        }
                     } else {
                         (viz.core.AgentSelection {}, "")
                     }
@@ -940,7 +910,7 @@ priv fn Runtime.drive(
         }
         if retire_reason is .Some(reason) {
             did_work = true
-            evict_worker(mut r, mut workers, mut pool, mut ops, index, reason, std.text.show(reason), wall_now)?
+            r.evict_worker(mut workers, mut pool, mut ops, index, reason, std.text.show(reason), wall_now)?
             continue
         }
 
@@ -951,8 +921,11 @@ priv fn Runtime.drive(
         let failed = !failure.is_empty()
 
         let harness_tag = workers[index].harness_name.clone()
-        let harness_opt = parse_opt_harness(harness_tag)
-        let model_opt = parse_opt_model(workers[index].model_name)
+        let harness_opt = (try viz.core.HarnessName.parse(harness_tag)).ok()
+        let model_opt: Option<viz.core.ModelName> = match workers[index].model_name {
+            .Some(m) => (try viz.core.ModelName.parse(m)).ok()
+            .None => .None
+        }
         let session_gen = workers[index].session_gen
         let is_v2 = workers[index].version == .V2
         let session_lost = false
@@ -1117,7 +1090,7 @@ priv fn Runtime.drive(
             } else {
                 ""
             }
-            evict_worker(mut r, mut workers, mut pool, mut ops, index, .Stopped, "failed", wall_now)?
+            r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, "failed", wall_now)?
             if active is .Some(job) {
                 if !coalesced_chunk.is_empty() {
                     r.progress(job, .Chunk(coalesced_chunk), wall_now)?
@@ -1155,7 +1128,10 @@ priv fn Runtime.drive(
             let .Ok(_) = try delete_session(dest, workers[index].harness_name) else { fail .Storage }
             let to_harness = workers[index].harness_name.clone()
             let (ctx_since, conv_instr) = for conv in r.snapshot_view().catalog.threads {
-                if conv.target == dest { break (conv.context_since, effective_conv_instructions(conv)) }
+                if conv.target == dest {
+                    let instr = if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" }
+                    break (conv.context_since, instr)
+                }
             } else {
                 (viz.core.EntryPos { value: 0 }, "")
             }
@@ -1167,7 +1143,7 @@ priv fn Runtime.drive(
                 load_attachment_bytes(r.blobs, full_attachments.view_of())
             }
             if (try Worker.reopen_fresh(mut workers[index], move wire_prompt, move full_attachments, move blob_bytes)).is_err() {
-                evict_worker(mut r, mut workers, mut pool, mut ops, index, .Stopped, "recovery_failed", wall_now)?
+                r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, "recovery_failed", wall_now)?
                 r.progress(job, .Interrupted("session recovery failed"), wall_now)?
                 ops.log_turn_finished(dest, job.id, "interrupted")
             }
@@ -1184,7 +1160,7 @@ priv fn Runtime.drive(
                 let discovered_ver = protocol_number(workers[index].version)
                 let dispatched_sel = workers[index].dispatched_selection.clone()
                 let current_instr = for conv in r.snapshot_view().catalog.threads {
-                    if conv.target == dest { break effective_conv_instructions(conv) }
+                    if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
                 } else {
                     ""
                 }
@@ -1208,7 +1184,7 @@ priv fn Runtime.drive(
             if change is .Completed | .Cancelled {
                 workers[index].active = .None
                 let current_instr = for conv in r.snapshot_view().catalog.threads {
-                    if conv.target == dest { break effective_conv_instructions(conv) }
+                    if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
                 } else {
                     ""
                 }
@@ -1226,7 +1202,7 @@ priv fn Runtime.drive(
                     } else {
                         "unresolved_side_rpc"
                     }
-                    evict_worker(mut r, mut workers, mut pool, mut ops, index, .Stopped, evict_reason, wall_now)?
+                    r.evict_worker(mut workers, mut pool, mut ops, index, .Stopped, evict_reason, wall_now)?
                 } else {
                     for retired in pool.mark_idle(dest, now) { to_close.push(retired) }
                 }
@@ -1235,7 +1211,7 @@ priv fn Runtime.drive(
     }
     if !to_close.is_empty() {
         did_work = true
-        close_retired(mut r, mut workers, mut pool, to_close.view_of(), mut ops, wall_now)?
+        r.close_retired(mut workers, mut pool, to_close.view_of(), mut ops, wall_now)?
     }
     did_work
 }
@@ -1260,7 +1236,7 @@ priv enum AcceptOutcome {
     Exhausted(i32)
 }
 
-priv fn try_accept_peer(mut r: Runtime, now_ns: u64 = 0u64) -> AcceptOutcome needs { std.sys.Unix, std.sys.Net } fails { Error } {
+priv fn Runtime.try_accept_peer(mut r: Runtime, now_ns: u64 = 0u64) -> AcceptOutcome needs { std.sys.Unix, std.sys.Net } fails { Error } {
     try {
         .Accepted(r.accept(now_ns)?)
     } catch {
@@ -1275,7 +1251,7 @@ priv fn try_accept_peer(mut r: Runtime, now_ns: u64 = 0u64) -> AcceptOutcome nee
 ///   `step_with_connectors`), log a warning on abnormal failures, and continue serving other peers.
 /// - Server-wide `Error.Storage` / `Error.Stale` / `Error.Locked` errors log an `.Error` event
 ///   and propagate out of the serve loop instead of being silently swallowed.
-priv fn step_peer_checked(
+fn Runtime.step_peer_checked(
     mut r: Runtime,
     id: viz.runtime.wire.PeerId,
     mut connectors: ConnectorHub,
@@ -1550,7 +1526,7 @@ priv fn run_serve_loop(
         }
         if accept_needed && accept_backoff_until_ns == 0u64 {
             loop {
-                match try_accept_peer(mut r, loop_now)? {
+                match r.try_accept_peer(loop_now)? {
                     .Accepted(pid) => {
                         let _ = ready_peers.insert(pid)
                         did_work = true
@@ -1583,7 +1559,7 @@ priv fn run_serve_loop(
             ready_peers.clear()
             for id in batch {
                 let step_now = std.sys.Clock.now()
-                if step_peer_checked(mut r, id, mut connectors, ops, wall_now, step_now)? {
+                if r.step_peer_checked(id, mut connectors, ops, wall_now, step_now)? {
                     did_work = true
                     if r.listener.is_peer_live(id) && !r.has_pending_next(id) && !connectors.has_pending_rpc_for_peer(id) {
                         let _ = ready_peers.insert(id)
@@ -1603,7 +1579,7 @@ priv fn run_serve_loop(
         let swept = pool.sweep(now)
         if !swept.is_empty() {
             did_work = true
-            close_retired(mut r, mut workers, mut pool, swept.view_of(), mut ops, wall_now)?
+            r.close_retired(mut workers, mut pool, swept.view_of(), mut ops, wall_now)?
         }
         if r.evict_wiped_workers(mut workers, mut pool, mut ops, wall_now)? { did_work = true }
         if !workers.is_empty_linear() {

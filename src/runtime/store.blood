@@ -11,10 +11,6 @@ fn Store.thread_directory(s: Store, target: viz.core.Target) -> str {
     s.state.snapshot_view().catalog.directory(target)
 }
 
-priv fn migrations() -> Vec<sql.Migration> {
-    [sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }]
-}
-
 priv fn is_recoverable_empty_viz_db() -> bool needs { sql.Db } fails { sql.Error } {
     let table_count = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'".scalar<u64>()?
     if table_count == 0 { return true }
@@ -35,7 +31,7 @@ SELECT
     total_rows == 0
 }
 
-priv fn open_store(existed: bool, machine: viz.core.Machine, cwd: str, agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
+fn Store.open(existed: bool, machine: viz.core.Machine, cwd: str, agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
     // Configure connection-local safety pragmas BEFORE probing or touching the database.
     sql.sqlite.Sqlite.pragma_exec("busy_timeout = 5000")?
     sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
@@ -48,7 +44,7 @@ priv fn open_store(existed: bool, machine: viz.core.Machine, cwd: str, agents: v
                 if unsigned(head.machine)? != machine.value { fail .Usage }
                 sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
                 sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
-                let _ = sql.migrate(migrations().view_of())?
+                let _ = sql.migrate([sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }])?
                 return hydrate_store(head, machine, agents)?
             }
         }
@@ -65,7 +61,7 @@ priv fn open_store(existed: bool, machine: viz.core.Machine, cwd: str, agents: v
     let token = "${instance.value}"
     sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
     sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
-    let _ = sql.migrate(migrations().view_of())?
+    let _ = sql.migrate([sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }])?
     sql.tx_write(|mut tx: sql.Tx| {
         let _ = tx.exec(sql"INSERT INTO head(singleton, format, cwd, machine, instance, version, revision, next_project, next_thread, next_queue, next_question, next_timer, next_watch) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0, 0, 1, 1, 1, 1, 1, 1)")?
         let count = tx.scalar<u64>(sql"SELECT COUNT(*) FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT")?
@@ -273,11 +269,6 @@ priv fn insert_turn_row(mut tx: sql.Tx, turn: view viz.core.Turn) needs { sql.Db
     insert_attachments(mut tx, .Turn(rev), turn.attachments.view_of())?
 }
 
-priv fn delete_queue_row(mut tx: sql.Tx, qid: viz.core.QueueId) needs { sql.Db } fails { sql.Error } {
-    let id = qid.value
-    let _ = tx.exec(sql"DELETE FROM queue WHERE id=$id")?
-}
-
 @derive(Copy, sql.Row)
 priv struct QueueIdRow {
     priv id: u64
@@ -323,7 +314,7 @@ priv fn sync_thread_queue_rows(
     }
     for id in existing.items_view() {
         if !kept.contains(id) {
-            delete_queue_row(mut tx, viz.core.QueueId { value: id })?
+            let _ = tx.exec(sql"DELETE FROM queue WHERE id=$id")?
         }
     }
 }
@@ -484,7 +475,7 @@ WHERE excluded.revision >= thread_usage.revision
     })?
 }
 
-priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn Store.persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs { sql.Db } fails { sql.Error } {
     let token = "${s.instance.value}"
     let version = plan.version()
     let reply = plan.reply_view()
@@ -752,7 +743,7 @@ ON CONFLICT(thread_id, kind) DO UPDATE SET profile = excluded.profile
     })?
 }
 
-priv fn persist_delivery_plan(
+fn Store.persist_delivery_plan(
     s: Store,
     plan: viz.core.server.DeliveryPlan,
     binding: Option<Binding> = .None,
@@ -922,7 +913,7 @@ priv struct SubmitEffects {
 
 /// Exclusive single-writer command submission (protected by `StoreLock`):
 /// pure `State.decide` -> atomic SQLite transaction -> `State.commit`.
-priv fn submit_with_effects(
+fn Store.submit_with_effects(
     mut s: Store,
     cmd: viz.core.Command,
     now: viz.core.Timestamp,
@@ -960,7 +951,7 @@ priv fn submit_with_effects(
             _ => {}
         }
     }
-    if !persist_command_plan(s, plan)? { fail Error.Stale }
+    if !s.persist_command_plan(plan)? { fail Error.Stale }
     let .Some(commit) = s.state.commit(move plan) else { fail Error.Stale }
     if commit.reply.result is .Accepted(_) {
         if removed_timer is .Some(old_id) {
@@ -1050,7 +1041,7 @@ fn Store.tick_timers(
             .FireTimer(act) => (act.target, act.timer_id, act.new_turn.is_some() || act.next_queue.is_some())
             _ => fail .Unavailable
         }
-        let changed = persist_delivery_plan(s, plan) catch { _ => fail .Storage }
+        let changed = s.persist_delivery_plan(plan) catch { _ => fail .Storage }
         if !changed { fail .Stale }
         if !s.state.commit_delivery(move plan) { fail .Stale }
         let did_fire = fire_plan.should_fire
@@ -1078,7 +1069,7 @@ fn Store.drain_wakeups(mut s: Store, now: viz.core.Timestamp) -> Vec<viz.core.Ta
             .DeliverWakeup(act) => act.subscriber
             _ => fail .Unavailable
         }
-        let changed = persist_delivery_plan(s, plan) catch { _ => fail .Storage }
+        let changed = s.persist_delivery_plan(plan) catch { _ => fail .Storage }
         if !changed { fail .Stale }
         if !s.state.commit_delivery(move plan) { fail .Stale }
         targets.push(subscriber)
