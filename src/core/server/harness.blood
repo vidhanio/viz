@@ -1,47 +1,25 @@
 namespace viz.core.server
 
-priv fn check_agent_name(text: str) fails { viz.core.Refusal } {
-    if text.trim().is_empty() || text.contains("\0") {
-        fail .Invalid
-    }
-}
-
 pub fn State.set_agent_catalog(mut s: State, catalog: viz.core.AgentCatalog) {
     if s.snapshot.agents == catalog { return }
     s.snapshot.agents = catalog.clone()
     s.push_delta(.Agents(s.snapshot.agents.clone()))
 }
 
-priv fn upsert_harness(mut agents: viz.core.AgentCatalog, spec: viz.core.HarnessSpec) -> bool {
-    if (try check_agent_name(spec.name.value)).is_err() { return false }
-    for h in mut agents.harnesses {
-        if h.name == spec.name {
-            if h == spec { return false }
-            h = spec.clone()
-            return true
-        }
-    }
-    agents.harnesses.push(spec.clone())
-    true
-}
-
 /// Update ephemeral runtime discovery metadata (such as negotiated ACP version)
 /// without advancing the durable receipt `version` or transcript `revision`.
 pub fn State.sync_discovery(mut s: State, spec: viz.core.HarnessSpec) -> bool {
-    if !upsert_harness(mut s.snapshot.agents, spec) { return false }
+    if !s.snapshot.agents.upsert_harness(spec) { return false }
     s.push_delta(.Agents(s.snapshot.agents.clone()))
     true
 }
 
-priv fn resolve_selection(
-    agents: view viz.core.AgentCatalog,
+fn State.resolve_selection(
+    s: State,
     current: viz.core.AgentSelection,
     requested: viz.core.AgentSelection,
 ) -> viz.core.AgentSelection fails { viz.core.Refusal } {
-    if requested.harness is .Some(h) { check_agent_name(h.value)? }
-    if requested.model is .Some(m) { check_agent_name(m.value)? }
-    if requested.effort is .Some(e) { check_agent_name(e.value)? }
-
+    let agents = s.snapshot.agents
     let harness_changed = requested.harness.is_some() && requested.harness != current.harness
     if requested.harness is .Some(h) {
         if agents.find_harness(h).is_none() { fail .Invalid }

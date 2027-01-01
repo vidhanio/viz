@@ -23,13 +23,13 @@ pub fn UsagePlan.report_view(p: UsagePlan) -> view UsageReport from { p } {
 pub fn State.plan_usage(s: State, target: viz.core.Target, move report: UsageReport) -> Option<UsagePlan> {
     if !s.snapshot.catalog.has_thread(target) { return .None }
     if !s.costs.can_record(target, report) { return .None }
-    .Some(UsagePlan { version: read_version(s), usage_version: s.usage_version, target, report })
+    .Some(UsagePlan { version: Version { machine: s.snapshot.machine, number: s.version }, usage_version: s.usage_version, target, report })
 }
 
 /// Commits a previously planned (and persisted) `UsagePlan` to in-memory `State`.
 /// Usage is served strictly on demand via `State.usage_report` (`Request.Usage`).
 pub fn State.commit_usage(mut s: State, move plan: UsagePlan) -> bool {
-    if read_version(s) != plan.version || s.usage_version != plan.usage_version { return false }
+    if s.snapshot.machine != plan.version.machine || s.version != plan.version.number || s.usage_version != plan.usage_version { return false }
     let UsagePlan { target, report, .. } = move plan
     if !s.snapshot.catalog.has_thread(target) { return false }
     let applied = s.costs.record(target, move report)

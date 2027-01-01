@@ -307,7 +307,7 @@ pub fn Snapshot.replace_thread_queue(mut s: Snapshot, target: Target, items: [Qu
     s.queue = next
 }
 
-pub fn compare_timer_info(a: TimerInfo, b: TimerInfo) -> Ordering {
+pub fn TimerInfo.cmp_due(a: TimerInfo, b: TimerInfo) -> Ordering {
     if a.next_due.value != b.next_due.value {
         return if a.next_due.value < b.next_due.value { .Less } else { .Greater }
     }
@@ -324,7 +324,7 @@ pub fn Snapshot.upsert_timer(mut s: Snapshot, move timer: TimerInfo) {
     let inserted = false
     for existing in s.timers {
         if existing.id == target_id { continue }
-        if !inserted && compare_timer_info(timer, existing) == .Less {
+        if !inserted && timer.cmp_due(existing) == .Less {
             next.push(timer.clone())
             inserted = true
         }
@@ -341,12 +341,6 @@ pub fn Snapshot.remove_timer(mut s: Snapshot, id: TimerId) {
     s.timers = s.timers.filter { t => t.id != id }
 }
 
-priv fn compare_watch_info(a: WatchInfo, b: WatchInfo) -> Ordering {
-    if a.id.value < b.id.value { .Less }
-    else if a.id.value > b.id.value { .Greater }
-    else { .Equal }
-}
-
 /// Upserts `watch` into `s.watches` maintaining canonical `SubscriptionId` order.
 pub fn Snapshot.upsert_watch(mut s: Snapshot, move watch: WatchInfo) {
     let target_id = watch.id
@@ -354,7 +348,7 @@ pub fn Snapshot.upsert_watch(mut s: Snapshot, move watch: WatchInfo) {
     let inserted = false
     for existing in s.watches {
         if existing.id == target_id { continue }
-        if !inserted && compare_watch_info(watch, existing) == .Less {
+        if !inserted && watch.id.cmp(existing.id) == .Less {
             next.push(watch.clone())
             inserted = true
         }

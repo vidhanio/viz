@@ -27,6 +27,10 @@ pub fn DeliveryState.as_str(s: DeliveryState) -> str {
     }
 }
 
+pub fn DeliveryState.is_editable(s: DeliveryState) -> bool {
+    s is .Waiting | .Halted
+}
+
 @derive(Eq, bind.Pack, std.Json)
 pub struct QueueItem {
     pub id: QueueId
@@ -38,6 +42,14 @@ pub struct QueueItem {
     pub state: DeliveryState = .Waiting
     pub note: str = ""
     pub accepted_at: Timestamp
+}
+
+pub fn QueueItem.to_taken(item: view QueueItem) -> TakenBackItem {
+    TakenBackItem {
+        id: item.id,
+        prompt: item.prompt.clone(),
+        attachments: item.attachments.clone(),
+    }
 }
 
 @derive(Eq, bind.Pack, std.Json)

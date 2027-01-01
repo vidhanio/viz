@@ -1,12 +1,6 @@
 namespace viz.core.server
 
-priv fn check_timer_prompt(prompt: str) fails { viz.core.Refusal } {
-    if prompt.trim().is_empty() || prompt.contains("\0") {
-        fail .Invalid
-    }
-}
-
-fn decide_add_timer_once(
+fn State.decide_add_timer_once(
     s: State,
     thread: viz.core.Thread,
     due_at: viz.core.Timestamp,
@@ -15,7 +9,7 @@ fn decide_add_timer_once(
 ) -> (viz.core.TimerId, PlanEffect) fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
-    check_timer_prompt(prompt)?
+    if prompt.trim().is_empty() || prompt.contains("\0") { fail .Invalid }
     let id = viz.core.TimerId { value: s.next_timer }
     let timer = viz.core.TimerInfo {
         id,
@@ -43,7 +37,7 @@ struct RepeatingTimerInput {
     prompt: str
 }
 
-fn decide_set_repeating_timer(
+fn State.decide_set_repeating_timer(
     s: State,
     thread: viz.core.Thread,
     spec: RepeatingTimerInput,
@@ -52,7 +46,7 @@ fn decide_set_repeating_timer(
 ) -> (viz.core.TimerId, PlanEffect) fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
-    check_timer_prompt(spec.prompt)?
+    if spec.prompt.trim().is_empty() || spec.prompt.contains("\0") { fail .Invalid }
     if spec.cron.trim().is_empty() { fail .Invalid }
     if spec.tz.trim().is_empty() { fail .Invalid }
     let .Some(due) = next_due else { fail .Invalid }
@@ -90,7 +84,7 @@ fn decide_set_repeating_timer(
     )
 }
 
-fn decide_cancel_timer(
+fn State.decide_cancel_timer(
     s: State,
     thread: viz.core.Thread,
     id: viz.core.TimerId,
@@ -107,7 +101,7 @@ fn decide_cancel_timer(
     .CancelTimer { revision, id }
 }
 
-fn decide_cancel_named_timer(
+fn State.decide_cancel_named_timer(
     s: State,
     thread: viz.core.Thread,
     name: viz.core.ScheduleName,
@@ -165,7 +159,7 @@ pub fn State.plan_fire_timer(
     }
 
     DeliveryPlan {
-        version: read_version(s),
+        version: Version { machine: s.snapshot.machine, number: s.version },
         action: .FireTimer(FireTimerAction {
             timer_id,
             target: existing.target,

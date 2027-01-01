@@ -17,18 +17,6 @@ pub enum SteeringOutcome {
     Halted
 }
 
-priv fn is_editable_state(state: viz.core.DeliveryState) -> bool {
-    state is .Waiting | .Halted
-}
-
-priv fn to_taken_item(item: view viz.core.QueueItem) -> viz.core.TakenBackItem {
-    viz.core.TakenBackItem {
-        id: item.id,
-        prompt: item.prompt.clone(),
-        attachments: item.attachments.clone(),
-    }
-}
-
 priv fn State.has_running_turn(s: State, target: viz.core.Target) -> bool {
     s.snapshot.turns.any({ t => t.target == target && t.status == .Running })
 }
@@ -109,14 +97,14 @@ priv fn collect_halted_groups(items: [viz.core.QueueItem], targets: Set<viz.core
         if !targets.contains(item.target) || item.state != .Halted { continue }
         let found = for g in mut groups {
             if g.target == item.target {
-                g.items.push(to_taken_item(item))
+                g.items.push(item.to_taken())
                 break true
             }
         } else {
             false
         }
         if !found {
-            groups.push(viz.core.HaltedGroup { target: item.target, items: [to_taken_item(item)] })
+            groups.push(viz.core.HaltedGroup { target: item.target, items: [item.to_taken()] })
         }
     }
     groups
@@ -124,7 +112,7 @@ priv fn collect_halted_groups(items: [viz.core.QueueItem], targets: Set<viz.core
 
 /// Evicts any prior completed/terminal turn on `target` when starting a new turn on `target`,
 /// keeping every active turn plus the latest completed turn per thread with zero global cap.
-fn evictable_turn_for(s: State, target: viz.core.Target) -> Option<viz.core.Operation> {
+fn State.evictable_turn_for(s: State, target: viz.core.Target) -> Option<viz.core.Operation> {
     for item in s.snapshot.turns {
         if item.target == target && !s.pending.contains(item.id) { return .Some(item.id) }
     }
@@ -146,7 +134,7 @@ priv fn validate_prompt_and_attachments(
     }
 }
 
-priv fn start_turn_effect(
+priv fn State.start_turn_effect(
     s: State,
     target: viz.core.Target,
     op: viz.core.Operation,
@@ -167,13 +155,13 @@ priv fn start_turn_effect(
     .StartTurn {
         revision,
         turn,
-        evicted: evictable_turn_for(s, target),
+        evicted: s.evictable_turn_for(target),
         clear_halted: s.thread_halted(target),
         removed_queue,
     }
 }
 
-priv fn enqueue_effect(
+priv fn State.enqueue_effect(
     s: State,
     target: viz.core.Target,
     op: viz.core.Operation,
@@ -199,7 +187,7 @@ priv fn enqueue_effect(
     .Enqueue { revision, item, next_queue: s.next_queue + 1 }
 }
 
-fn decide_send(
+fn State.decide_send(
     s: State,
     op: viz.core.Operation,
     thread: viz.core.Thread,
@@ -213,30 +201,30 @@ fn decide_send(
     s.check_thread_writable(target)?
     validate_prompt_and_attachments(prompt, attachments.view_of(), blobs_ok)?
     if s.has_pending_question(target) {
-        return enqueue_effect(s, target, op, prompt, attachments, .Queue, .Waiting, NOTE_QUESTION_PENDING, revision, now)
+        return s.enqueue_effect(target, op, prompt, attachments, .Queue, .Waiting, NOTE_QUESTION_PENDING, revision, now)
     }
     if s.has_running_turn(target) {
         if s.harness_supports_steering(target) {
             if !s.has_steering_in_flight(target) {
-                return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Steering, "", revision, now)
+                return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Steering, "", revision, now)
             }
-            return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_BUSY, revision, now)
+            return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_BUSY, revision, now)
         }
-        return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_UNAVAILABLE, revision, now)
+        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_UNAVAILABLE, revision, now)
     }
     if s.has_stopping_turn(target) {
-        return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Waiting, NOTE_STOPPING, revision, now)
+        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, NOTE_STOPPING, revision, now)
     }
     if s.has_active_or_pending_turn(target) {
-        return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)
+        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)
     }
     if s.has_waiting_queue(target) && !s.thread_halted(target) {
-        return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)
+        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)
     }
-    start_turn_effect(s, target, op, prompt, attachments, revision, now)
+    s.start_turn_effect(target, op, prompt, attachments, revision, now)
 }
 
-fn decide_queue(
+fn State.decide_queue(
     s: State,
     op: viz.core.Operation,
     thread: viz.core.Thread,
@@ -254,13 +242,13 @@ fn decide_queue(
         && !s.has_pending_question(target)
         && !s.has_steering_in_flight(target)
     {
-        return start_turn_effect(s, target, op, prompt, attachments, revision, now)
+        return s.start_turn_effect(target, op, prompt, attachments, revision, now)
     }
     let note = if s.has_pending_question(target) { NOTE_QUESTION_PENDING } else { "" }
-    enqueue_effect(s, target, op, prompt, attachments, .Queue, .Waiting, note, revision, now)
+    s.enqueue_effect(target, op, prompt, attachments, .Queue, .Waiting, note, revision, now)
 }
 
-fn decide_take_back(
+fn State.decide_take_back(
     s: State,
     thread: viz.core.Thread,
     chosen: Option<viz.core.QueueId>,
@@ -276,10 +264,10 @@ fn decide_take_back(
             for item in s.snapshot.queue {
                 if item.id == qid {
                     if item.target != target { fail .Invalid }
-                    if !is_editable_state(item.state) { fail .NotRunning }
+                    if !item.state.is_editable() { fail .NotRunning }
                     matched = true
                     removed.push(qid)
-                    taken.push(to_taken_item(item))
+                    taken.push(item.to_taken())
                     break
                 }
             }
@@ -287,9 +275,9 @@ fn decide_take_back(
         }
         .None => {
             for item in s.snapshot.queue {
-                if item.target == target && is_editable_state(item.state) {
+                if item.target == target && item.state.is_editable() {
                     removed.push(item.id)
-                    taken.push(to_taken_item(item))
+                    taken.push(item.to_taken())
                 }
             }
             if taken.is_empty() { fail .NotRunning }
@@ -298,7 +286,7 @@ fn decide_take_back(
     (.TakeBack { revision, target, removed }, taken)
 }
 
-fn decide_edit_queue(
+fn State.decide_edit_queue(
     s: State,
     thread: viz.core.Thread,
     id: viz.core.QueueId,
@@ -314,7 +302,7 @@ fn decide_edit_queue(
     let matched = for item in s.snapshot.queue {
         if item.id == id {
             if item.target != target { fail .Invalid }
-            if !is_editable_state(item.state) { fail .NotRunning }
+            if !item.state.is_editable() { fail .NotRunning }
             break true
         }
     } else {
@@ -324,7 +312,7 @@ fn decide_edit_queue(
     .EditQueue { revision, target, id, prompt: prompt.clone(), attachments: attachments.clone() }
 }
 
-fn decide_promote(
+fn State.decide_promote(
     s: State,
     thread: viz.core.Thread,
     chosen: Option<viz.core.QueueId>,
@@ -339,7 +327,7 @@ fn decide_promote(
             let found = for item in s.snapshot.queue {
                 if item.id == qid {
                     if item.target != target { fail .Invalid }
-                    if !is_editable_state(item.state) { fail .NotRunning }
+                    if !item.state.is_editable() { fail .NotRunning }
                     break true
                 }
             } else {
@@ -351,7 +339,7 @@ fn decide_promote(
         .None => {
             let oldest: Option<viz.core.QueueId> = .None
             for item in s.snapshot.queue {
-                if item.target == target && is_editable_state(item.state) {
+                if item.target == target && item.state.is_editable() {
                     if oldest is .Some(prev) {
                         if item.id.value < prev.value { oldest = .Some(item.id) }
                     } else {
@@ -377,7 +365,7 @@ fn decide_promote(
     let .Some(item) = picked else { fail .NotRunning }
 
     if !s.has_active_or_pending_turn(target) && !s.has_pending_question(target) && !s.has_steering_in_flight(target) {
-        return start_turn_effect(s, target, item.operation, item.prompt, item.attachments, revision, item.accepted_at, .Some(chosen_id))
+        return s.start_turn_effect(target, item.operation, item.prompt, item.attachments, revision, item.accepted_at, .Some(chosen_id))
     }
 
     let clear_halted = s.thread_halted(target)
@@ -403,7 +391,7 @@ fn decide_promote(
     .PromoteQueue { revision, target, promoted_id: chosen_id, promoted_steering: false, thread_queue, clear_halted }
 }
 
-priv fn preview_cancelled_effects(
+priv fn State.preview_cancelled_effects(
     s: State,
     cancelled_targets: [viz.core.Target],
     revision: viz.core.Revision,
@@ -417,7 +405,7 @@ priv fn preview_cancelled_effects(
     s.subscriptions.plan_child_events(s.snapshot.catalog, events.view_of())
 }
 
-fn decide_stop(
+fn State.decide_stop(
     s: State,
     thread: viz.core.Thread,
     stop_id: Option<viz.core.Operation>,
@@ -488,7 +476,7 @@ fn decide_stop(
         []
     }
     let halted_targets: Vec<viz.core.Target> = if !s.thread_halted(target) { [target] } else { [] }
-    let (updated_watches, planned_wakeups) = preview_cancelled_effects(s, cancelled_targets.view_of(), revision, now)
+    let (updated_watches, planned_wakeups) = s.preview_cancelled_effects(cancelled_targets.view_of(), revision, now)
     (
         .StopTurns {
             revision,
@@ -503,7 +491,7 @@ fn decide_stop(
     )
 }
 
-fn decide_stop_tree(
+fn State.decide_stop_tree(
     s: State,
     thread: viz.core.Thread,
     revision: viz.core.Revision,
@@ -558,7 +546,7 @@ fn decide_stop_tree(
         }
     }
     let halted = collect_halted_groups(halted_all.view_of(), subtree)
-    let (updated_watches, planned_wakeups) = preview_cancelled_effects(s, cancelled_targets.view_of(), revision, now)
+    let (updated_watches, planned_wakeups) = s.preview_cancelled_effects(cancelled_targets.view_of(), revision, now)
     (
         .StopTurns {
             revision,
@@ -626,8 +614,8 @@ pub fn State.plan_dispatch_queued(s: State, target: viz.core.Target, id: viz.cor
         accepted_at: item.accepted_at,
     }
     DeliveryPlan {
-        version: read_version(s),
-        action: .DispatchQueued(target, id, turn, evictable_turn_for(s, target), thread_queue),
+        version: Version { machine: s.snapshot.machine, number: s.version },
+        action: .DispatchQueued(target, id, turn, s.evictable_turn_for(target), thread_queue),
     }
 }
 
@@ -664,7 +652,7 @@ pub fn State.plan_resolve_steering(s: State, target: viz.core.Target, id: viz.co
         }
     }
     DeliveryPlan {
-        version: read_version(s),
+        version: Version { machine: s.snapshot.machine, number: s.version },
         action: .ResolveSteering(target, id, outcome, thread_queue),
     }
 }

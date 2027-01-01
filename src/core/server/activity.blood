@@ -119,27 +119,6 @@ fn State.validate_cancel_task(s: State, target: viz.core.Target, task_id: viz.co
     fail .NotRunning
 }
 
-priv fn validate_answer_for_kind(kind: viz.core.QuestionKind, value: viz.core.AnswerValue) -> viz.core.QuestionStatus fails { viz.core.Refusal } {
-    if value is .Decline { return .Declined }
-    match kind {
-        .Permission { options, .. } => {
-            let .AllowOption(chosen) = value else { fail .Invalid }
-            for opt in options {
-                if opt.id == chosen { return .Answered }
-            }
-            fail .Invalid
-        }
-        .Form { .. } => {
-            let .FormSubmit(fields) = value else { fail .Invalid }
-            for (k, _) in fields {
-                if k.trim().is_empty() || k.contains("\0") { fail .Invalid }
-            }
-            .Answered
-        }
-        .Url { .. } => if value is .AcceptUrl { .Answered } else { fail .Invalid }
-    }
-}
-
 /// Validates answering pending question `id` on `target` directly against `snapshot.questions`.
 fn State.validate_question_answer(
     s: State,
@@ -150,7 +129,24 @@ fn State.validate_question_answer(
     for q in s.snapshot.questions {
         if q.id != id { continue }
         if q.target != target { fail .Invalid }
-        return validate_answer_for_kind(q.kind, value)?
+        if value is .Decline { return .Declined }
+        return match q.kind {
+            .Permission { options, .. } => {
+                let .AllowOption(chosen) = value else { fail .Invalid }
+                for opt in options {
+                    if opt.id == chosen { return .Answered }
+                }
+                fail .Invalid
+            }
+            .Form { .. } => {
+                let .FormSubmit(fields) = value else { fail .Invalid }
+                for (k, _) in fields {
+                    if k.trim().is_empty() || k.contains("\0") { fail .Invalid }
+                }
+                .Answered
+            }
+            .Url { .. } => if value is .AcceptUrl { .Answered } else { fail .Invalid }
+        }
     }
     if id.value == 0 || id.value >= s.next_question {
         fail .Invalid
@@ -195,7 +191,7 @@ pub fn State.plan_ask_question(
         now,
     )
     DeliveryPlan {
-        version: read_version(s),
+        version: Version { machine: s.snapshot.machine, number: s.version },
         action: .AskQuestion(question, next_id, updated_watches),
         planned_wakeups,
     }
@@ -210,7 +206,7 @@ pub fn State.plan_withdraw_question(
     let found = s.snapshot.questions.any({ q => q.target == target && q.id == id })
     if !found { fail NotFound {} }
     DeliveryPlan {
-        version: read_version(s),
+        version: Version { machine: s.snapshot.machine, number: s.version },
         action: .WithdrawQuestion(target, id),
     }
 }
@@ -219,7 +215,7 @@ pub fn State.plan_withdraw_question(
 pub fn State.plan_cancel_all_pending_questions(s: State) -> DeliveryPlan fails { NotFound } {
     if s.snapshot.questions.is_empty() { fail NotFound {} }
     DeliveryPlan {
-        version: read_version(s),
+        version: Version { machine: s.snapshot.machine, number: s.version },
         action: .CancelAllPendingQuestions,
     }
 }

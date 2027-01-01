@@ -575,3 +575,25 @@ pub struct WatchInfo {
     pub observed: Vec<Target> = []
     pub active: bool = true
 }
+
+/// Returns a copy of `info` with deduplicated, canonically sorted `targets` and `observed`.
+pub fn WatchInfo.normalized(info: WatchInfo) -> WatchInfo {
+    let targets: Vec<Target> = []
+    for t in info.targets {
+        if !targets.contains(t) { targets.push(t) }
+    }
+    targets.sort()
+    let observed: Vec<Target> = []
+    for o in info.observed {
+        if !observed.contains(o) { observed.push(o) }
+    }
+    observed.sort()
+    WatchInfo {
+        id: info.id,
+        subscriber: info.subscriber,
+        mode: info.mode,
+        targets,
+        observed,
+        active: info.active,
+    }
+}

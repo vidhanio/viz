@@ -31,63 +31,6 @@ pub struct PendingWakeup {
     pub created_at: viz.core.Timestamp
 }
 
-priv fn catalog_thread(catalog: viz.core.Catalog, target: viz.core.Target) -> Option<view viz.core.Conversation> from { catalog } {
-    for i in 0..catalog.threads.len() {
-        if catalog.threads[i].target == target {
-            return catalog.threads.get_view(i)
-        }
-    }
-    .None
-}
-
-priv fn catalog_suppresses_wakeup(catalog: viz.core.Catalog, target: viz.core.Target) -> bool {
-    match catalog_thread(catalog, target) {
-        .Some(conv) => conv.paused || conv.archived
-        .None => true
-    }
-}
-
-priv fn catalog_parent(catalog: viz.core.Catalog, target: viz.core.Target) -> Option<viz.core.Target> {
-    let .Some(conv) = catalog_thread(catalog, target) else { return .None }
-    match conv.parent {
-        .Some(p) => .Some(viz.core.Target { project: target.project, thread: p })
-        .None => .None
-    }
-}
-
-priv fn compare_watch_info_by_id(a: viz.core.WatchInfo, b: viz.core.WatchInfo) -> Ordering {
-    if a.id.value < b.id.value { .Less }
-    else if a.id.value > b.id.value { .Greater }
-    else { .Equal }
-}
-
-priv fn compare_pending_by_id(a: PendingWakeup, b: PendingWakeup) -> Ordering {
-    if a.id.value < b.id.value { .Less }
-    else if a.id.value > b.id.value { .Greater }
-    else { .Equal }
-}
-
-priv fn normalize_watch_info(info: viz.core.WatchInfo) -> viz.core.WatchInfo {
-    let targets: Vec<viz.core.Target> = []
-    for t in info.targets {
-        if !targets.contains(t) { targets.push(t) }
-    }
-    targets.sort()
-    let observed: Vec<viz.core.Target> = []
-    for o in info.observed {
-        if !observed.contains(o) { observed.push(o) }
-    }
-    observed.sort()
-    viz.core.WatchInfo {
-        id: info.id,
-        subscriber: info.subscriber,
-        mode: info.mode,
-        targets,
-        observed,
-        active: info.active,
-    }
-}
-
 /// Pure coordinator for explicit watches and deduplicated, coalesced wakeups.
 /// Borrows `viz.core.Catalog` whenever it needs thread existence, pause state, or parentage.
 pub struct SubscriptionBook {
@@ -113,7 +56,7 @@ pub fn SubscriptionBook.new() -> SubscriptionBook {
 priv fn SubscriptionBook.replace_watches(mut b: SubscriptionBook, infos: [viz.core.WatchInfo]) {
     b.watches = std.OrderedMap.new<viz.core.SubscriptionId, viz.core.WatchInfo>()
     for info in infos {
-        b.watches.insert(info.id, normalize_watch_info(info))
+        b.watches.insert(info.id, info.normalized())
     }
 }
 
@@ -136,7 +79,7 @@ pub fn SubscriptionBook.hydrate(
     let max_watch_id: u64 = 0
     for w in pruned {
         if w.id.value > max_watch_id { max_watch_id = w.id.value }
-        book.watches.insert(w.id, normalize_watch_info(w))
+        book.watches.insert(w.id, w.normalized())
     }
     let min_watch = if max_watch_id == std.u64.MAX { std.u64.MAX } else { max_watch_id + 1 }
     book.next_watch_id = if next_watch_id > min_watch { next_watch_id } else { min_watch }
@@ -173,7 +116,7 @@ pub fn SubscriptionBook.delivered_keys(b: SubscriptionBook) -> Vec<WakeupKey> {
 
 pub fn SubscriptionBook.pending_items(b: SubscriptionBook) -> Vec<WakeupItem> {
     let batches = b.pending.values()
-    batches.sort_by(compare_pending_by_id)
+    batches.sort_by { a, b => a.id.cmp(b.id) }
     let out: Vec<WakeupItem> = []
     for pw in batches {
         for item in pw.items {
@@ -186,7 +129,7 @@ pub fn SubscriptionBook.pending_items(b: SubscriptionBook) -> Vec<WakeupItem> {
 /// Projects all watches in deterministic `SubscriptionId` order.
 pub fn SubscriptionBook.watch_infos(b: SubscriptionBook) -> Vec<viz.core.WatchInfo> {
     let out = b.watches.values()
-    out.sort_by(compare_watch_info_by_id)
+    out.sort_by { a, b => a.id.cmp(b.id) }
     out
 }
 
@@ -207,14 +150,14 @@ pub fn SubscriptionBook.plan_child_events(
         if !catalog.has_thread(source) { continue }
         if !trigger.is_child_event() {
             let key = WakeupKey { subscriber: source, source, revision, trigger }
-            if !catalog_suppresses_wakeup(catalog, source) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
+            if !catalog.suppresses_wakeup(source) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
                 planned.push(WakeupItem { key, watch_id: .None, summary: summary.clone(), at })
             }
             continue
         }
-        if catalog_parent(catalog, source) is .Some(parent_target) {
+        if catalog.parent(source) is .Some(parent_target) {
             let key = WakeupKey { subscriber: parent_target, source, revision, trigger }
-            if !catalog_suppresses_wakeup(catalog, parent_target) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
+            if !catalog.suppresses_wakeup(parent_target) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
                 planned.push(WakeupItem { key, watch_id: .None, summary: summary.clone(), at })
             }
         }
@@ -234,7 +177,7 @@ pub fn SubscriptionBook.plan_child_events(
                 watches[i].active = false
                 changed = true
                 let key = WakeupKey { subscriber: watches[i].subscriber, source, revision, trigger }
-                if !catalog_suppresses_wakeup(catalog, watches[i].subscriber) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
+                if !catalog.suppresses_wakeup(watches[i].subscriber) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
                     planned.push(WakeupItem { key, watch_id: .Some(watches[i].id), summary: summary.clone(), at })
                 }
             }
@@ -272,7 +215,7 @@ pub fn SubscriptionBook.plan_direct_wakeup(
     summary: str,
     at: viz.core.Timestamp,
 ) -> Option<WakeupItem> {
-    if catalog_suppresses_wakeup(catalog, subscriber) { return .None }
+    if catalog.suppresses_wakeup(subscriber) { return .None }
     let key = WakeupKey { subscriber, source, revision, trigger }
     if b.delivered.contains(key) || b.pending_keys.contains(key) { return .None }
     .Some(WakeupItem { key, watch_id: .None, summary: summary.clone(), at })
@@ -280,7 +223,7 @@ pub fn SubscriptionBook.plan_direct_wakeup(
 
 /// Inserts a pre-allocated watch subscription (used by two-phase State commit).
 fn SubscriptionBook.insert_planned_watch(mut b: SubscriptionBook, info: viz.core.WatchInfo, next_watch_id: u64) {
-    b.watches.insert(info.id, normalize_watch_info(info))
+    b.watches.insert(info.id, info.normalized())
     b.next_watch_id = std.num.max(b.next_watch_id, next_watch_id)
 }
 
@@ -345,7 +288,7 @@ fn SubscriptionBook.apply_planned(
     planned_wakeups: [WakeupItem],
 ) -> u64 {
     for w in changed_watches {
-        b.watches.insert(w.id, normalize_watch_info(w))
+        b.watches.insert(w.id, w.normalized())
     }
     let enqueued: u64 = 0
     for item in planned_wakeups {
@@ -365,7 +308,7 @@ pub fn SubscriptionBook.peek_next_wakeup_where(
 ) -> Option<PendingWakeup> {
     let best: Option<PendingWakeup> = .None
     for sub in b.pending.keys() {
-        if catalog_suppresses_wakeup(catalog, sub) || !allow(sub) { continue }
+        if catalog.suppresses_wakeup(sub) || !allow(sub) { continue }
         let .Some(pw) = b.pending.get_cloned(sub) else { continue }
         let take = match best {
             .Some(prev) => pw.id.value < prev.id.value

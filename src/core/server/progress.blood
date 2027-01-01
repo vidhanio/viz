@@ -90,10 +90,10 @@ priv fn State.check_owner(s: State, owner: Finished) fails { NotFound } {
 pub fn State.plan_attempt(s: State, id: viz.core.Operation) -> DeliveryPlan fails { NotFound } {
     let .Some(work) = s.pending.get_view(id) else { fail NotFound {} }
     if work.attempted { fail NotFound {} }
-    DeliveryPlan { version: read_version(s), action: .Attempt(id, work.cmd.clone()) }
+    DeliveryPlan { version: Version { machine: s.snapshot.machine, number: s.version }, action: .Attempt(id, work.cmd.clone()) }
 }
 
-priv fn terminal_wakeup_info(target: viz.core.Target, change: Progress) -> Option<(viz.core.WakeupTrigger, str)> {
+priv fn Progress.wakeup_info(change: Progress, target: viz.core.Target) -> Option<(viz.core.WakeupTrigger, str)> {
     match change {
         .Completed => .Some((.Completed, "Thread ${target.thread.value} completed"))
         .Cancelled => .Some((.Cancelled, "Thread ${target.thread.value} cancelled"))
@@ -148,7 +148,7 @@ pub fn State.plan_advance(
     let cancels_q = false
     let updated_watches: Vec<viz.core.WatchInfo> = []
     let planned_wakeups: Vec<WakeupItem> = []
-    if terminal_wakeup_info(owner.target, change) is .Some((trig, summary)) {
+    if change.wakeup_info(owner.target) is .Some((trig, summary)) {
         cancels_q = s.has_pending_question(owner.target)
         let thread_queue = s.snapshot.queue_for(owner.target)
         let changed = false
@@ -180,7 +180,7 @@ pub fn State.plan_advance(
         planned_wakeups = wakes
     }
     DeliveryPlan {
-        version: read_version(s),
+        version: Version { machine: s.snapshot.machine, number: s.version },
         action: .Advance(owner, change.clone(), resolved_status, active_selection.clone(), next_queue, halts, cancels_q, updated_watches),
         planned_wakeups,
     }
@@ -219,7 +219,7 @@ fn State.plan_synthetic_dispatch(
                 revision,
                 accepted_at: now,
             }),
-            evicted: evictable_turn_for(s, target),
+            evicted: s.evictable_turn_for(target),
             next_queue_id: s.next_queue,
         }
     }
@@ -270,7 +270,7 @@ priv fn State.commit_synthetic_dispatch(
     (new_turn_delta, queue_delta)
 }
 
-priv fn take_wakeup_batch(pw: PendingWakeup) -> (Vec<WakeupKey>, str) {
+priv fn PendingWakeup.into_batch(pw: PendingWakeup) -> (Vec<WakeupKey>, str) {
     if pw.items.is_empty() { return ([], "") }
     if pw.items.len() == 1 {
         let first = pw.items[0]
@@ -300,7 +300,7 @@ pub fn State.plan_deliver_wakeup(s: State, now: viz.core.Timestamp) -> DeliveryP
         fail NotFound {}
     }
     let subscriber = pw.subscriber
-    let (keys, prompt) = take_wakeup_batch(pw)
+    let (keys, prompt) = pw.into_batch()
     if keys.is_empty() { fail NotFound {} }
     let revision = s.snapshot.revision.next()
     let dispatch = s.plan_synthetic_dispatch(subscriber, prompt, revision, now)
@@ -309,7 +309,7 @@ pub fn State.plan_deliver_wakeup(s: State, now: viz.core.Timestamp) -> DeliveryP
     }
 
     DeliveryPlan {
-        version: read_version(s),
+        version: Version { machine: s.snapshot.machine, number: s.version },
         action: .DeliverWakeup(DeliverWakeupAction {
             subscriber,
             revision,
@@ -324,7 +324,7 @@ pub fn State.plan_deliver_wakeup(s: State, now: viz.core.Timestamp) -> DeliveryP
 
 // A stale delivery plan mutates nothing. Re-read the current state and plan again.
 pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
-    if read_version(s) != plan.version { return false }
+    if s.snapshot.machine != plan.version.machine || s.version != plan.version.number { return false }
     let DeliveryPlan { action, planned_wakeups, .. } = move plan
     match move action {
         .Attempt(id, _) => {
@@ -337,7 +337,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
         .Advance(owner, change, resolved_status, active_selection, next_queue, halts, cancels_q, updated_watches) => {
             let started = false
             let catalog_changed = false
-            let terminal = terminal_wakeup_info(owner.target, change).is_some()
+            let terminal = change.wakeup_info(owner.target).is_some()
             let rev = s.snapshot.revision.next()
             let turn_delta: Option<viz.core.Delta> = .None
             for turn in mut s.snapshot.turns {

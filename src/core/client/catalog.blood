@@ -96,15 +96,6 @@ pub fn Client.review_key(c: Client, target: viz.core.CatalogTarget) -> str {
     }
 }
 
-fn catalog_lead_id(catalog: view viz.core.Catalog, project_id: u64) -> Option<u64> {
-    for t in catalog.threads {
-        if t.target.project == .Some(viz.core.Project { value: project_id }) && t.kind == .Lead {
-            return .Some(t.target.thread.value)
-        }
-    }
-    .None
-}
-
 pub fn Client.project_lead(c: Client, project_id: u64) -> Option<u64> {
-    catalog_lead_id(c.view.catalog, project_id)
+    c.view.catalog.lead_for(viz.core.Project { value: project_id }).map { move t => t.thread.value }
 }

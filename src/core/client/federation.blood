@@ -5,10 +5,6 @@ namespace viz.core.client
 @derive(Eq, Ord, Hash)
 pub struct MachineName { pub value: str }
 
-priv fn fed_is_name_char(b: u8) -> bool {
-    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
-}
-
 /// Parses and validates a non-empty machine name slug/label.
 pub fn MachineName.parse(raw: str) -> MachineName fails { std.Malformed } {
     let trimmed = raw.trim()
@@ -17,7 +13,8 @@ pub fn MachineName.parse(raw: str) -> MachineName fails { std.Malformed } {
         fail std.Malformed { at: 0 }
     }
     for i in 1u64..n {
-        if !fed_is_name_char(trimmed.byte(i)) { fail std.Malformed { at: i } }
+        let b = trimmed.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { fail std.Malformed { at: i } }
     }
     MachineName { value: trimmed.clone() }
 }
@@ -110,19 +107,19 @@ pub struct FederatedClient {
 
 pub fn FederatedClient.new() -> FederatedClient { FederatedClient {} }
 
-priv fn fed_peer_summary(machine: viz.core.Machine, peer: view PeerEntry) -> PeerSummary {
+priv fn PeerEntry.to_summary(peer: view PeerEntry, machine: viz.core.Machine) -> PeerSummary {
     PeerSummary {
         machine, name: peer.name.clone(), is_local: peer.is_local,
         status: peer.status.clone(), revision: peer.client.view.revision, store_id: peer.client.instance,
     }
 }
 
-priv fn fed_sorted_machines(peers: Map<viz.core.Machine, PeerEntry>) -> Vec<viz.core.Machine> {
+priv fn FederatedClient.sorted_machines(f: FederatedClient) -> Vec<viz.core.Machine> {
     let machines: Vec<viz.core.Machine> = []
-    for m in peers.keys_view() { machines.push(m) }
+    for m in f.peers.keys_view() { machines.push(m) }
     machines.sort_by { a, b =>
-        let a_local = if peers.get_view(a) is .Some(p) { p.is_local } else { false }
-        let b_local = if peers.get_view(b) is .Some(p) { p.is_local } else { false }
+        let a_local = if f.peers.get_view(a) is .Some(p) { p.is_local } else { false }
+        let b_local = if f.peers.get_view(b) is .Some(p) { p.is_local } else { false }
         if a_local && !b_local { .Less } else if !a_local && b_local { .Greater } else { a.cmp(b) }
     }
     machines
@@ -156,16 +153,50 @@ pub fn FederatedClient.register_online(
 /// Returns the summary for one registered machine, regardless of online status.
 pub fn FederatedClient.peer(f: FederatedClient, machine: viz.core.Machine) -> Option<PeerSummary> {
     let .Some(peer) = f.peers.get_view(machine) else { return .None }
-    .Some(fed_peer_summary(machine, peer))
+    .Some(peer.to_summary(machine))
 }
 
 /// Returns summaries for all registered peers (local first, then by `Machine`).
 pub fn FederatedClient.peers(f: FederatedClient) -> Vec<PeerSummary> {
     let out: Vec<PeerSummary> = []
-    for machine in fed_sorted_machines(f.peers) {
-        if f.peers.get_view(machine) is .Some(peer) { out.push(fed_peer_summary(machine, peer)) }
+    for machine in f.sorted_machines() {
+        if f.peers.get_view(machine) is .Some(peer) { out.push(peer.to_summary(machine)) }
     }
     out
+}
+
+/// Returns display names of all non-online peers in canonical peer order.
+pub fn FederatedClient.missed_names(f: FederatedClient) -> Vec<str> {
+    let missed: Vec<str> = []
+    for machine in f.sorted_machines() {
+        if f.peers.get_view(machine) is .Some(peer) {
+            if !(peer.status is .Online) {
+                missed.push(peer.name.value.clone())
+            }
+        }
+    }
+    missed
+}
+
+/// True when at least one registered peer is currently `.Online`.
+pub fn FederatedClient.any_online(f: FederatedClient) -> bool {
+    for m in f.peers.keys_view() {
+        if f.peers.get_view(m) is .Some(peer) {
+            if peer.status is .Online { return true }
+        }
+    }
+    false
+}
+
+/// Resolves the display name of `project` on `machine` (`"-"` for projectless,
+/// numeric ID string when the snapshot or project is unavailable).
+pub fn FederatedClient.peer_project_name(f: FederatedClient, machine: viz.core.Machine, project: Option<viz.core.Project>) -> str {
+    let .Some(pid) = project else { return "-" }
+    let .Some(snap) = f.peer_snapshot(machine) else { return "${pid.value}" }
+    for p in snap.catalog.projects {
+        if p.id == pid { return p.name.clone() }
+    }
+    "${pid.value}"
 }
 
 /// Returns the latest observed snapshot for `machine`, if registered.
@@ -177,7 +208,7 @@ pub fn FederatedClient.peer_snapshot(f: FederatedClient, machine: viz.core.Machi
 /// Returns the authoritative lead thread ID for `project_id` on `machine`, if any.
 pub fn FederatedClient.peer_project_lead(f: FederatedClient, machine: viz.core.Machine, project_id: u64) -> Option<u64> {
     let .Some(peer) = f.peers.get_view(machine) else { return .None }
-    catalog_lead_id(peer.client.view.catalog, project_id)
+    peer.client.view.catalog.lead_for(viz.core.Project { value: project_id }).map { move t => t.thread.value }
 }
 
 /// Marks a registered peer incompatible and disconnects its `Client`.
@@ -255,7 +286,7 @@ pub fn FederatedClient.reconnect(
 /// Returns all visible threads across `.Online` peers, hiding offline/incompatible peers.
 pub fn FederatedClient.visible_threads(f: FederatedClient) -> Vec<FederatedThread> {
     let out: Vec<FederatedThread> = []
-    for machine in fed_sorted_machines(f.peers) {
+    for machine in f.sorted_machines() {
         let .Some(peer) = f.peers.get_view(machine) else { continue }
         if !(peer.status is .Online) { continue }
         for conv in peer.client.view.catalog.threads {
@@ -268,7 +299,7 @@ pub fn FederatedClient.visible_threads(f: FederatedClient) -> Vec<FederatedThrea
 /// Returns all visible projects across `.Online` peers, hiding offline/incompatible peers.
 pub fn FederatedClient.visible_projects(f: FederatedClient) -> Vec<FederatedProject> {
     let out: Vec<FederatedProject> = []
-    for machine in fed_sorted_machines(f.peers) {
+    for machine in f.sorted_machines() {
         let .Some(peer) = f.peers.get_view(machine) else { continue }
         if !(peer.status is .Online) { continue }
         for ws in peer.client.view.catalog.projects {
@@ -288,7 +319,7 @@ pub fn FederatedClient.merge_search_results(
 ) -> FederatedSearchResult {
     let missed: Vec<viz.core.Machine> = []
     let online_order: Vec<viz.core.Machine> = []
-    for machine in fed_sorted_machines(f.peers) {
+    for machine in f.sorted_machines() {
         let .Some(peer) = f.peers.get_view(machine) else { continue }
         if peer.status is .Online {
             online_order.push(machine)

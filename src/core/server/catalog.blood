@@ -10,29 +10,6 @@ priv fn check_path(path: str, valid: bool) fails { viz.core.Refusal } {
     if !valid || !std.path.is_abs_in(.Posix, path) || path.contains("\0") { fail .Invalid }
 }
 
-priv fn check_instructions(text: str) fails { viz.core.Refusal } {
-    if text.contains("\0") { fail .Invalid }
-}
-
-priv fn check_connector_unique(
-    catalog: viz.core.Catalog,
-    binding: viz.core.ConnectorRef,
-    ignore: Option<viz.core.Target>,
-) fails { viz.core.Refusal } {
-    for t in catalog.threads {
-        if ignore == .Some(t.target) { continue }
-        for existing in t.connectors {
-            if existing.kind == binding.kind && existing.profile.value == binding.profile.value {
-                fail .AlreadyCreated
-            }
-        }
-    }
-}
-
-priv fn lead_title_for(name: str) -> str {
-    "$name lead"
-}
-
 priv fn State.check_not_busy(s: State, scope: viz.core.Scope) fails { viz.core.Refusal } {
     for turn in s.snapshot.turns {
         if scope.includes(turn.target) && s.pending.contains(turn.id) { fail .Busy }
@@ -42,7 +19,7 @@ priv fn State.check_not_busy(s: State, scope: viz.core.Scope) fails { viz.core.R
     }
 }
 
-fn decide_new_project(
+fn State.decide_new_project(
     s: State,
     name: str,
     cwd: str,
@@ -55,7 +32,7 @@ fn decide_new_project(
     let lead_thread = viz.core.Thread { value: s.next_thread }
     let lead = viz.core.Conversation {
         target: viz.core.Target { project: .Some(id), thread: lead_thread },
-        title: lead_title_for(name),
+        title: "$name lead",
         kind: .Lead,
     }
     let project = viz.core.Workspace { id, name: name.clone(), cwd: cwd.clone() }
@@ -71,7 +48,7 @@ fn decide_new_project(
     )
 }
 
-fn decide_start_thread(
+fn State.decide_start_thread(
     s: State,
     project: Option<viz.core.Project>,
     title: str,
@@ -101,7 +78,7 @@ fn decide_start_thread(
         .None => ""
     }
     let resolved_selection = match selection {
-        .Some(sel) => resolve_selection(s.snapshot.agents, viz.core.AgentSelection {}, sel)?
+        .Some(sel) => s.resolve_selection(viz.core.AgentSelection {}, sel)?
         .None => viz.core.AgentSelection {}
     }
     let thread = viz.core.Conversation {
@@ -114,7 +91,7 @@ fn decide_start_thread(
     (resolved, .CreateThread { revision, thread, next_thread: s.next_thread + 1 })
 }
 
-fn decide_create_bot(
+fn State.decide_create_bot(
     s: State,
     project: Option<viz.core.Project>,
     title: str,
@@ -132,11 +109,11 @@ fn decide_create_bot(
     let resolved_title = if title.is_empty() { "Bot $resolved_number" } else { title.clone() }
     check_name(resolved_title)?
     if !cwd.is_empty() { check_path(cwd, valid)? }
-    check_instructions(instructions)?
+    if instructions.contains("\0") { fail .Invalid }
     let seen_kinds = Set.new<viz.core.ConnectorKind>()
     for c in connectors {
         if !seen_kinds.insert(c.kind) { fail .Invalid }
-        check_connector_unique(s.snapshot.catalog, c, .None)?
+        if s.snapshot.catalog.has_connector(c) { fail .AlreadyCreated }
     }
     let sorted_connectors = connectors.clone()
     sorted_connectors.sort()
@@ -152,7 +129,7 @@ fn decide_create_bot(
     (resolved, .CreateThread { revision, thread, next_thread: s.next_thread + 1 })
 }
 
-fn decide_rename(
+fn State.decide_rename(
     s: State,
     target: viz.core.CatalogTarget,
     name: str,
@@ -169,7 +146,7 @@ fn decide_rename(
     .Rename { revision, target, name: name.clone() }
 }
 
-fn decide_move_project(
+fn State.decide_move_project(
     s: State,
     project: viz.core.Project,
     cwd: str,
@@ -182,7 +159,7 @@ fn decide_move_project(
     .MoveProject { revision, project, cwd: cwd.clone() }
 }
 
-fn decide_move_thread(
+fn State.decide_move_thread(
     s: State,
     thread: viz.core.Thread,
     cwd: Option<str>,
@@ -198,7 +175,7 @@ fn decide_move_thread(
     .MoveThread { revision, target, cwd: cwd.clone() }
 }
 
-fn decide_set_archived(
+fn State.decide_set_archived(
     s: State,
     thread: viz.core.Thread,
     archived: bool,
@@ -214,7 +191,7 @@ fn decide_set_archived(
     .SetArchived { revision, target, archived }
 }
 
-fn decide_delete(
+fn State.decide_delete(
     s: State,
     target: viz.core.CatalogTarget,
     seen: viz.core.Revision,
@@ -240,7 +217,7 @@ fn decide_delete(
     .Delete { revision, target }
 }
 
-fn decide_update_bot(
+fn State.decide_update_bot(
     s: State,
     thread: viz.core.Thread,
     instructions: Option<str>,
@@ -256,9 +233,11 @@ fn decide_update_bot(
         false
     }
     if !is_persistent { fail .Invalid }
-    if instructions is .Some(text) { check_instructions(text)? }
+    if instructions is .Some(text) {
+        if text.contains("\0") { fail .Invalid }
+    }
     if connector is .Bind(cref) {
-        check_connector_unique(s.snapshot.catalog, cref, .Some(target))?
+        if s.snapshot.catalog.has_connector(cref, .Some(target)) { fail .AlreadyCreated }
     }
     .UpdateBot {
         revision,
@@ -268,7 +247,7 @@ fn decide_update_bot(
     }
 }
 
-fn decide_set_paused(
+fn State.decide_set_paused(
     s: State,
     thread: viz.core.Thread,
     paused: bool,
@@ -282,7 +261,7 @@ fn decide_set_paused(
     .SetPaused { revision, target, paused }
 }
 
-fn decide_wipe(
+fn State.decide_wipe(
     s: State,
     thread: viz.core.Thread,
     next_entry_pos: Option<u64>,

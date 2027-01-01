@@ -117,7 +117,7 @@ pub fn CostLedger.retain_catalog(mut l: CostLedger, catalog: view viz.core.Catal
     true
 }
 
-priv fn build_usage_view(target: viz.core.Target, report: view UsageReport) -> viz.core.ThreadUsageView {
+pub fn UsageReport.to_view(report: view UsageReport, target: viz.core.Target) -> viz.core.ThreadUsageView {
     viz.core.ThreadUsageView {
         target
         revision: report.revision
@@ -125,10 +125,6 @@ priv fn build_usage_view(target: viz.core.Target, report: view UsageReport) -> v
         output_tokens: report.output_tokens
         cost: report.cost.clone()
     }
-}
-
-priv fn sort_usage_views(mut out: Vec<viz.core.ThreadUsageView>) {
-    out.sort_by { a, b => a.target.cmp(b.target) }
 }
 
 /// Projects stored per-thread usage reports for an on-demand `Request.Usage(scope)` query.
@@ -150,8 +146,8 @@ pub fn CostLedger.to_report_views(
     let out: Vec<viz.core.ThreadUsageView> = []
     l.reports.for_each { target, report =>
         if allowed is .Some(set) && !set.contains(target) { return }
-        out.push(build_usage_view(target, report))
+        out.push(report.to_view(target))
     }
-    sort_usage_views(mut out)
+    out.sort_by { a, b => a.target.cmp(b.target) }
     out
 }

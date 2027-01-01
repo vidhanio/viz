@@ -104,7 +104,7 @@ pub fn State.hydrate(move data: PersistedState) -> State {
         }
     }
     let sorted_timers = move data.timers
-    sorted_timers.sort_by(viz.core.compare_timer_info)
+    sorted_timers.sort_by(viz.core.TimerInfo.cmp_due)
     let sub_book = SubscriptionBook.hydrate(
         data.catalog,
         data.watches.view_of(),
@@ -238,10 +238,6 @@ pub fn State.work(s: State, id: viz.core.Operation) -> viz.core.Command fails { 
 priv struct Version {
     priv machine: viz.core.Machine
     priv number: u64
-}
-
-priv fn read_version(s: State) -> Version {
-    Version { machine: s.snapshot.machine, number: s.version }
 }
 
 /// Planned attributed inter-thread message committed alongside a `RelayMessage` command.
@@ -464,7 +460,7 @@ priv struct ValidatedEffect {
     priv effect: Option<PlanEffect> = .None
 }
 
-priv fn disposition_for_effect(eff: view PlanEffect) -> Option<viz.core.SubmissionDisposition> {
+priv fn PlanEffect.disposition(eff: view PlanEffect) -> Option<viz.core.SubmissionDisposition> {
     match eff {
         .StartTurn { turn, .. } => .Some(.Started(turn.id))
         .Enqueue { item, .. } => {
@@ -477,7 +473,7 @@ priv fn disposition_for_effect(eff: view PlanEffect) -> Option<viz.core.Submissi
     }
 }
 
-priv fn validate(
+priv fn State.validate(
     state: State,
     command: viz.core.Command,
     revision: viz.core.Revision,
@@ -491,39 +487,39 @@ priv fn validate(
 
     match command.intent {
         .NewProject { name, cwd } => {
-            let (project_id, effect) = decide_new_project(state, name, cwd, revision, valid)?
+            let (project_id, effect) = state.decide_new_project(name, cwd, revision, valid)?
             ValidatedEffect { allocated: .Some(.Project(project_id)), effect: .Some(move effect) }
         }
         .StartThread { project, title, parent, cwd, selection } => {
-            let (allocated, effect) = decide_start_thread(state, project, title, parent, cwd, selection, revision, valid)?
+            let (allocated, effect) = state.decide_start_thread(project, title, parent, cwd, selection, revision, valid)?
             ValidatedEffect { allocated: .Some(.Thread(allocated)), effect: .Some(move effect) }
         }
         .CreateBot { project, title, cwd, instructions, connectors } => {
-            let (allocated, effect) = decide_create_bot(state, project, title, cwd, instructions, connectors, revision, valid)?
+            let (allocated, effect) = state.decide_create_bot(project, title, cwd, instructions, connectors, revision, valid)?
             ValidatedEffect { allocated: .Some(.Thread(allocated)), effect: .Some(move effect) }
         }
         .Rename { target, name } => {
-            let effect = decide_rename(state, target, name, revision)?
+            let effect = state.decide_rename(target, name, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .MoveProject { project, cwd } => {
-            let effect = decide_move_project(state, project, cwd, revision, valid)?
+            let effect = state.decide_move_project(project, cwd, revision, valid)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .MoveThread { thread, cwd } => {
-            let effect = decide_move_thread(state, thread, cwd, revision, valid)?
+            let effect = state.decide_move_thread(thread, cwd, revision, valid)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .Archive(thread) => {
-            let effect = decide_set_archived(state, thread, true, revision)?
+            let effect = state.decide_set_archived(thread, true, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .Restore(thread) => {
-            let effect = decide_set_archived(state, thread, false, revision)?
+            let effect = state.decide_set_archived(thread, false, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .Delete { target, seen } => {
-            let effect = decide_delete(state, target, seen, revision)?
+            let effect = state.decide_delete(target, seen, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .Select { thread, selection } => {
@@ -534,41 +530,41 @@ priv fn validate(
             } else {
                 fail .UnknownThread
             }
-            let resolved = resolve_selection(s.agents, existing, selection)?
+            let resolved = state.resolve_selection(existing, selection)?
             if resolved == existing {
                 return ValidatedEffect { effect: .None }
             }
             ValidatedEffect { effect: .Some(.Select { revision, target, selection: resolved }) }
         }
         .Send { thread, prompt, attachments } => {
-            let effect = decide_send(state, command.id, thread, prompt, attachments, revision, now, blobs_ok)?
-            let disposition = disposition_for_effect(effect)
+            let effect = state.decide_send(command.id, thread, prompt, attachments, revision, now, blobs_ok)?
+            let disposition = effect.disposition()
             ValidatedEffect { disposition, effect: .Some(move effect) }
         }
         .Queue { thread, prompt, attachments } => {
-            let effect = decide_queue(state, command.id, thread, prompt, attachments, revision, now, blobs_ok)?
-            let disposition = disposition_for_effect(effect)
+            let effect = state.decide_queue(command.id, thread, prompt, attachments, revision, now, blobs_ok)?
+            let disposition = effect.disposition()
             ValidatedEffect { disposition, effect: .Some(move effect) }
         }
         .TakeBack { thread, id } => {
-            let (effect, taken) = decide_take_back(state, thread, id, revision)?
+            let (effect, taken) = state.decide_take_back(thread, id, revision)?
             ValidatedEffect { taken, effect: .Some(move effect) }
         }
         .Promote { thread, id } => {
-            let effect = decide_promote(state, thread, id, revision)?
-            let disposition = disposition_for_effect(effect)
+            let effect = state.decide_promote(thread, id, revision)?
+            let disposition = effect.disposition()
             ValidatedEffect { disposition, effect: .Some(move effect) }
         }
         .EditQueue { thread, id, prompt, attachments } => {
-            let effect = decide_edit_queue(state, thread, id, prompt, attachments, revision, blobs_ok)?
+            let effect = state.decide_edit_queue(thread, id, prompt, attachments, revision, blobs_ok)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .Stop { thread, op } => {
-            let (effect, halted) = decide_stop(state, thread, op, revision, now)?
+            let (effect, halted) = state.decide_stop(thread, op, revision, now)?
             ValidatedEffect { halted, effect: .Some(move effect) }
         }
         .StopTree(thread) => {
-            let (effect, halted) = decide_stop_tree(state, thread, revision, now)?
+            let (effect, halted) = state.decide_stop_tree(thread, revision, now)?
             ValidatedEffect { halted, effect: .Some(move effect) }
         }
         .Answer { thread, question, value } => {
@@ -586,36 +582,36 @@ priv fn validate(
             }
         }
         .AddTimerOnce { thread, due_at, prompt } => {
-            let (timer_id, effect) = decide_add_timer_once(state, thread, due_at, prompt, revision)?
+            let (timer_id, effect) = state.decide_add_timer_once(thread, due_at, prompt, revision)?
             ValidatedEffect { allocated: .Some(.Timer(timer_id)), effect: .Some(move effect) }
         }
         .SetRepeatingTimer { thread, name, cron, tz, prompt } => {
             let spec = RepeatingTimerInput { name: name.clone(), cron: cron.clone(), tz: tz.clone(), prompt: prompt.clone() }
-            let (timer_id, effect) = decide_set_repeating_timer(state, thread, spec, ctx.repeating_next_due, revision)?
+            let (timer_id, effect) = state.decide_set_repeating_timer(thread, spec, ctx.repeating_next_due, revision)?
             ValidatedEffect { allocated: .Some(.Timer(timer_id)), effect: .Some(move effect) }
         }
         .CancelTimer { thread, id } => {
-            let effect = decide_cancel_timer(state, thread, id, revision)?
+            let effect = state.decide_cancel_timer(thread, id, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .CancelNamedTimer { thread, name } => {
-            let effect = decide_cancel_named_timer(state, thread, name, revision)?
+            let effect = state.decide_cancel_named_timer(thread, name, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .UpdateBot { thread, instructions, connector } => {
-            let effect = decide_update_bot(state, thread, instructions, connector, revision)?
+            let effect = state.decide_update_bot(thread, instructions, connector, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .Pause(thread) => {
-            let effect = decide_set_paused(state, thread, true, revision)?
+            let effect = state.decide_set_paused(thread, true, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .Resume(thread) => {
-            let effect = decide_set_paused(state, thread, false, revision)?
+            let effect = state.decide_set_paused(thread, false, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .Wipe(thread) => {
-            let effect = decide_wipe(state, thread, ctx.next_entry_pos, revision)?
+            let effect = state.decide_wipe(thread, ctx.next_entry_pos, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .AddWatch { subscriber, mode, targets } => {
@@ -682,7 +678,7 @@ pub fn State.decide(
     now: viz.core.Timestamp,
     ctx: DecideContext = DecideContext {},
 ) -> Plan {
-    let version = read_version(s)
+    let version = Version { machine: s.snapshot.machine, number: s.version }
     let command_hash = ctx.command_hash ?? command.hash()
     let id = command.id
     if id.session.value == 0 || id.sequence == 0 {
@@ -711,7 +707,7 @@ pub fn State.decide(
         return Plan { version, record: false, command_hash, reply }
     }
     let revision = s.snapshot.revision.next()
-    let checked = try { validate(s, command, revision, now, ctx)? } catch {
+    let checked = try { s.validate(command, revision, now, ctx)? } catch {
         reason => {
             let reply = viz.core.Reply { id, command_hash, sync_seq: s.sync_seq, result: .Refused(reason) }
             return Plan { version, record: true, command_hash, reply }
@@ -746,7 +742,7 @@ priv fn State.emit_thread_upsert(mut s: State, revision: viz.core.Revision, targ
 
 // A stale plan publishes nothing. Read the current facts and decide again.
 pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
-    if read_version(s) != plan.version { return .None }
+    if s.snapshot.machine != plan.version.machine || s.version != plan.version.number { return .None }
     let from_seq = s.sync_seq
     if plan.effect is .Some(effect) {
         match move effect {
@@ -1093,12 +1089,7 @@ pub fn State.thread_paused(s: State, target: viz.core.Target) -> bool {
 }
 
 pub fn State.project_lead(s: State, project: viz.core.Project) -> Option<viz.core.Target> {
-    for t in s.snapshot.catalog.threads {
-        if t.target.project == .Some(project) && t.kind == .Lead {
-            return .Some(t.target)
-        }
-    }
-    .None
+    s.snapshot.catalog.lead_for(project)
 }
 
 pub fn State.next_watch_id(s: State) -> u64 {

@@ -232,6 +232,18 @@ pub fn AgentCatalog.find_harness(c: AgentCatalog, name: HarnessName) -> Option<H
     .None
 }
 
+pub fn AgentCatalog.upsert_harness(mut c: AgentCatalog, spec: HarnessSpec) -> bool {
+    for h in mut c.harnesses {
+        if h.name == spec.name {
+            if h == spec { return false }
+            h = spec.clone()
+            return true
+        }
+    }
+    c.harnesses.push(spec.clone())
+    true
+}
+
 pub fn AgentCatalog.find_preset(c: AgentCatalog, name: PresetName) -> Option<PresetSpec> {
     for p in c.presets {
         if p.name == name { return .Some(p.clone()) }
