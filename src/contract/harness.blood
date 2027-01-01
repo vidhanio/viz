@@ -22,10 +22,6 @@ pub struct EffortLevel { pub value: str }
 @derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
 pub struct ProbeGen { pub value: u64 }
 
-pub fn ProbeGen.next(g: ProbeGen) -> ProbeGen {
-    ProbeGen { value: g.value + 1 }
-}
-
 @derive(Eq, Show, bind.Pack, std.Json)
 pub struct AgentSelection {
     pub harness: Option<HarnessName> = .None

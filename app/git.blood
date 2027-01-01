@@ -61,7 +61,6 @@ fn report_git_error(err: viz.runtime.GitError) -> u8 needs { std.sys.Stdio } {
         .NotARepo { path } => { std.sys.Stdio.eprintln("not a git repository: $path"); 1 }
         .BareRepo { path } => { std.sys.Stdio.eprintln("bare git repository is not supported: $path"); 1 }
         .InvalidRef { name } => { std.sys.Stdio.eprintln("invalid git ref: $name"); 2 }
-        .InvalidOid { value } => { std.sys.Stdio.eprintln("invalid git commit OID: $value"); 2 }
         .InvalidScope { detail } => { std.sys.Stdio.eprintln("invalid diff scope: $detail"); 2 }
         .InvalidLineRange { start_line, end_line, max_line } => {
             std.sys.Stdio.eprintln("invalid line range ${start_line}..=${end_line} (file has ${max_line} line(s))")
@@ -75,7 +74,6 @@ fn report_git_error(err: viz.runtime.GitError) -> u8 needs { std.sys.Stdio } {
         .BinaryFile { path } => { std.sys.Stdio.eprintln("cannot quote binary file: $path"); 1 }
         .Git { error } => { std.sys.Stdio.eprintln("git error: $error"); 1 }
         .Io { kind, path } => { std.sys.Stdio.eprintln("I/O error ($kind): $path"); 1 }
-        .Malformed { detail } => { std.sys.Stdio.eprintln("malformed git data: $detail"); 1 }
     }
 }
 

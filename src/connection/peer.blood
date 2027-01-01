@@ -175,23 +175,6 @@ fn ProtocolState.accept_wire_response(
         .Incompatible => fail .Incompatible
         .Busy => fail .Busy
         .Limit => fail .Limit
-        .Welcome(_, _) => {
-            if !(expected is .Hello) { fail .OutOfOrder }
-            p.ready = true
-        }
-        .Reply(reply) => {
-            let .Submit(op, hash) = expected else { fail .OutOfOrder }
-            if reply.command.id != op || reply.command.hash() != hash { fail .OutOfOrder }
-        }
-        .Snapshot(_) => {
-            if !(expected is .Subscribe | .Next) { fail .OutOfOrder }
-        }
-        .Events { .. } => {
-            if !(expected is .Next) { fail .OutOfOrder }
-        }
-        .Page(_) => {
-            if !(expected is .Read(_)) { fail .OutOfOrder }
-        }
         .Usage(_) => {
             if !(expected is .Usage) { fail .OutOfOrder }
         }
@@ -210,9 +193,6 @@ fn ProtocolState.accept_wire_response(
         .DiscordError(_) => {
             if !(expected is .DiscordSend | .DiscordRead | .DiscordReact) { fail .OutOfOrder }
         }
-        .Idle => {
-            if !(expected is .Next) { fail .OutOfOrder }
-        }
         .BlobStored(_) => {
             if !(expected is .PutBlob) { fail .OutOfOrder }
         }
@@ -225,6 +205,7 @@ fn ProtocolState.accept_wire_response(
         .Refused(_) => {
             if !(expected is .PutBlob | .GetBlob | .CleanupBlobs) { fail .OutOfOrder }
         }
+        .Welcome(_, _) | .Reply(_) | .Snapshot(_) | .Events { .. } | .Page(_) | .Idle => fail .OutOfOrder
     }
 }
 

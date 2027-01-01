@@ -32,20 +32,8 @@ pub struct CommitOid {
     pub value: str
 }
 
-pub fn CommitOid.parse(raw: str) -> CommitOid fails { GitError } {
-    let trimmed = raw.trim()
-    let .Ok(oid) = try git.Oid.parse(trimmed) else {
-        fail .InvalidOid { value: raw.clone() }
-    }
-    CommitOid { value: oid.to_hex() }
-}
-
 pub fn CommitOid.from_oid(oid: git.Oid) -> CommitOid {
     CommitOid { value: oid.to_hex() }
-}
-
-pub fn CommitOid.short(c: CommitOid) -> str {
-    if c.value.len() <= 7u64 { c.value.clone() } else { c.value[0u64..7u64].clone() }
 }
 
 pub const MAX_GIT_DIFF_FILE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
@@ -56,7 +44,6 @@ pub enum GitError {
     NotARepo { path: str }
     BareRepo { path: str }
     InvalidRef { name: str }
-    InvalidOid { value: str }
     InvalidScope { detail: str }
     InvalidLineRange { start_line: u64, end_line: u64, max_line: u64 }
     UnsafePath { path: str, detail: str }
@@ -64,7 +51,6 @@ pub enum GitError {
     BinaryFile { path: str }
     Git { error: git.Error }
     Io { kind: std.sys.IoKind, path: str }
-    Malformed { detail: str }
 }
 
 @derive(Eq, Show)

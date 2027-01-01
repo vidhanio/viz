@@ -27,7 +27,6 @@ test "quote_file_lines and domain newtype parsers format clean prompt excerpts" 
     assert (try RepoRoot.parse("   ")) is .Err(.NotARepo { .. })
     assert (try BranchName.parse("bad..branch")) is .Err(.InvalidRef { .. })
     assert (try BranchName.parse("feat/2e-git")) == .Ok(BranchName { value: "feat/2e-git" })
-    assert (try CommitOid.parse("not-a-hex-oid")) is .Err(.InvalidOid { .. })
 }
 
 // -----------------------------------------------------------------------------

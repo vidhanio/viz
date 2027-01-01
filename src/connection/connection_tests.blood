@@ -94,20 +94,32 @@ test "ProtocolState correlates Submit replies strictly by operation id and comma
     }
 
     let expected = ExpectedReply.from_request(.Submit(cmd.clone()))
-    assert((try proto.accept_wire_response(expected, .Reply(viz.contract.Reply {
-        command: other_op
-        result: .Accepted(viz.contract.Revision { value: 1 })
-    }))) == .Err(.OutOfOrder))
+    assert(try {
+        let _ = proto.apply_response(expected, .Reply(viz.contract.Reply {
+            command: other_op
+            result: .Accepted(viz.contract.Revision { value: 1 })
+        }), mut client)?
+        false
+    } catch {
+        viz.transport.Error.OutOfOrder => true
+        _ => ?
+    })
     let expected2 = ExpectedReply.from_request(.Submit(cmd.clone()))
-    assert((try proto.accept_wire_response(expected2, .Reply(viz.contract.Reply {
-        command: tampered_hash
-        result: .Accepted(viz.contract.Revision { value: 1 })
-    }))) == .Err(.OutOfOrder))
+    assert(try {
+        let _ = proto.apply_response(expected2, .Reply(viz.contract.Reply {
+            command: tampered_hash
+            result: .Accepted(viz.contract.Revision { value: 1 })
+        }), mut client)?
+        false
+    } catch {
+        viz.transport.Error.OutOfOrder => true
+        _ => ?
+    })
     let expected3 = ExpectedReply.from_request(.Submit(cmd.clone()))
-    assert((try proto.accept_wire_response(expected3, .Reply(viz.contract.Reply {
+    assert(proto.apply_response(expected3, .Reply(viz.contract.Reply {
         command: cmd
         result: .Accepted(viz.contract.Revision { value: 1 })
-    }))).is_ok())
+    }), mut client)? == .Reply)
 }
 
 test "decode_get_blob verifies digest, size, and payload SHA-256 integrity" {

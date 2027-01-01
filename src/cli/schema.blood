@@ -240,7 +240,7 @@ pub enum Action {
         @cli.Command(value_name: "NAME", help: "Filter harnesses and presets to one harness")
         harness: Option<AgentNameArg>
     }
-    /// Show token totals, per-currency costs, and subscription quota windows.
+    /// Show token totals and per-currency costs.
     Usage {
         @cli.Command(value_name: "THREAD", conflicts: "project", help: "Limit cost totals to one thread and its descendants")
         thread: Option<TargetRef>
