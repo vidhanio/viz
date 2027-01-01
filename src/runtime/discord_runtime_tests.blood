@@ -398,6 +398,117 @@ allowed_channels = ["700"]
 
 // --- End-to-End Runtime + DiscordDriver + LocalDiscordTransport Blood layer integration tests ---
 
+priv struct drt_LocalNet {
+    priv server: discord.LocalDiscord
+    priv next_handle: u64 = 1u64
+    priv open_handles: Set<u64> = Set.new<u64>()
+    priv closed_count: u64 = 0u64
+    priv queues: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
+    priv pending_close: Map<u64, Option<u16>> = Map.new<u64, Option<u16>>()
+    priv rest_done: Vec<RestCompletion> = []
+    priv fail_next_ws_open: bool = false
+}
+
+priv fn drt_LocalNet.new(move server: discord.LocalDiscord) -> drt_LocalNet {
+    drt_LocalNet { server }
+}
+
+priv fn drt_LocalNet.broadcast_pending(mut net: drt_LocalNet) {
+    let frames = net.server.drain_gateway_frames()
+    if frames.is_empty() { return }
+    for hid in net.open_handles.items_view() {
+        let q = net.queues.remove(hid) ?? []
+        for f in frames { q.push(f.clone()) }
+        net.queues.insert(hid, q)
+    }
+}
+
+priv layer LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<drt_LocalNet>>): DiscordTransport {
+    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest) fails { DiscordTransportError } {
+        net.with_mutex { mut st =>
+            let resp = st.server.execute_rest(req)
+            st.broadcast_pending()
+            st.rest_done.push(RestCompletion {
+                connector: connector.clone(),
+                id,
+                result: .Ok(resp),
+            })
+        }
+    }
+
+    fn poll_rest() -> Option<RestCompletion> {
+        net.with_mutex { mut st =>
+            st.rest_done.try_remove(0u64)
+        }
+    }
+
+    fn ws_open(_name: str, _url: str) -> GatewayHandle fails { DiscordTransportError } {
+        let opened: Option<GatewayHandle> = net.with_mutex { mut st =>
+            if st.fail_next_ws_open {
+                st.fail_next_ws_open = false
+                return .None
+            }
+            let id = st.next_handle
+            st.next_handle += 1u64
+            let _ = st.open_handles.insert(id)
+            let hello = st.server.connect_gateway(10_000u64)
+            st.queues.insert(id, [hello])
+            .Some(GatewayHandle { id })
+        }
+        let .Some(handle) = opened else {
+            fail DiscordTransportError { detail: "local ws_open injected failure" }
+        }
+        handle
+    }
+
+    fn ws_poll(handle: GatewayHandle) -> GatewayPoll {
+        net.with_mutex { mut st =>
+            if !st.open_handles.contains(handle.id) {
+                return .Closed(.None)
+            }
+            st.broadcast_pending()
+            let q = st.queues.remove(handle.id) ?? []
+            if q.try_remove(0u64) is .Some(frame) {
+                st.queues.insert(handle.id, q)
+                return .Frame(frame)
+            }
+            st.queues.insert(handle.id, q)
+            if st.pending_close.remove(handle.id) is .Some(code) {
+                let _ = st.open_handles.remove(handle.id)
+                let _ = st.queues.remove(handle.id)
+                st.closed_count += 1u64
+                return .Closed(code)
+            }
+            .Empty
+        }
+    }
+
+    fn ws_send(handle: GatewayHandle, frame: str) fails { DiscordTransportError } {
+        let ok = net.with_mutex { mut st =>
+            if !st.open_handles.contains(handle.id) { return false }
+            let reply = st.server.handle_gateway_frame(frame)
+            let q = st.queues.remove(handle.id) ?? []
+            for f in reply.frames { q.push(f.clone()) }
+            st.queues.insert(handle.id, q)
+            if reply.close_code is .Some(code) {
+                st.pending_close.insert(handle.id, .Some(code))
+            }
+            true
+        }
+        if !ok { fail DiscordTransportError { detail: "local gateway handle closed" } }
+    }
+
+    fn ws_close(handle: GatewayHandle) {
+        net.with_mutex { mut st =>
+            if st.open_handles.remove(handle.id) {
+                let _ = st.queues.remove(handle.id)
+                let _ = st.pending_close.remove(handle.id)
+                st.closed_count += 1u64
+            }
+        }
+    }
+}
+
 priv layer drt_MutableEnv(vars: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): std.sys.Env {
     fn var(key: str) -> Option<str> {
         vars.with_mutex { m => m.lookup(key) }
@@ -447,7 +558,7 @@ test "Phase 2h end-to-end: Runtime + DiscordDriver + LocalDiscordTransport route
     local.add_channel(ch_allowed, "ops")
     local.add_channel(ch_other, "random")
 
-    let net_shared = std.sync.Shared.new<std.sync.Mutex<LocalDiscordNet>>(std.sync.Mutex.new(LocalDiscordNet.new(move local)))
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<drt_LocalNet>>(std.sync.Mutex.new(drt_LocalNet.new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
     let env_map = Map.new<str, str>()
     env_map.insert("OPS_DISCORD_TOKEN", tok_raw.clone())
@@ -685,7 +796,7 @@ test "Phase 2h review fixes: in-place reload preserves DM reply & dedup, mid-tur
     local.add_channel(ch_extra, "extra")
     local.add_direct_channel(dm_ch, owner_uid, bot_uid)
 
-    let net_shared = std.sync.Shared.new<std.sync.Mutex<LocalDiscordNet>>(std.sync.Mutex.new(LocalDiscordNet.new(move local)))
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<drt_LocalNet>>(std.sync.Mutex.new(drt_LocalNet.new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
     let env_map = Map.new<str, str>()
     env_map.insert("OPS_TOKEN", tok_raw.clone())

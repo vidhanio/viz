@@ -17,12 +17,6 @@ namespace lab
 //    success with EXACTLY ONE thread on Server 2, source archived with forwarding pointer,
 //    and duplicate retry after `SourceArchived` is idempotent.
 
-priv layer hxfer_Host = {
-    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
-    std.sys.Clock.Live, std.sys.Random.Live,
-    std.sys.Net.Live, std.sys.Unix.Live,
-}
-
 priv fn hxfer_git(cwd: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("git")
     cmd.cwd = cwd.clone()
@@ -39,61 +33,6 @@ priv fn hxfer_git(cwd: str, args: [str]) -> str needs { std.sys.Process } fails 
     out.stdout.trim()
 }
 
-priv fn hxfer_write_config(
-    cfg: ProcEnv,
-    machine_id: u64,
-    extra_harness: str = "",
-    remote_section: str = "",
-) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let bash = proc_bash()?
-    let harness = std.path.join(cfg.root, "agent")
-    proc_write_exec(
-        harness,
-        "#!$bash\necho $$$$ >> \"$$HOME/children\"\nexec \"${cfg.agent_bin}\"\n",
-    )?
-    let enc_harness = std.json.encode(harness)
-    let cfg_text = "machine_id = $machine_id\ndefault_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
-    if !extra_harness.is_empty() {
-        cfg_text.push("\n[harnesses.${extra_harness}]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n")
-    }
-    if !remote_section.is_empty() {
-        cfg_text.push("\n")
-        cfg_text.push(remote_section)
-    }
-    std.sys.write_text(cfg.config, cfg_text)?
-}
-
-priv fn hxfer_prepend_path(cfg: ProcEnv, bin_dir: str) -> ProcEnv {
-    let out = cfg.clone()
-    let updated: Vec<str> = []
-    let found = false
-    for entry in cfg.env {
-        if (try std.text.strip_prefix(entry, "PATH=")) is .Ok(rest) {
-            updated.push("PATH=$bin_dir:$rest")
-            found = true
-        } else {
-            updated.push(entry.clone())
-        }
-    }
-    if !found { updated.push("PATH=$bin_dir") }
-    out.env = updated
-    out
-}
-
-priv fn hxfer_install_ssh_shim(shim_dir: str, remote_cfg: ProcEnv) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(shim_dir)?
-    let bash = proc_bash()?
-    let shim_path = std.path.join(shim_dir, "ssh")
-    let script = """
-#!$bash
-set -eu
-export VIZ_STATE="${remote_cfg.state}"
-export VIZ_CONFIG="${remote_cfg.config}"
-exec "${remote_cfg.viz_bin}" server stdio
-"""
-    proc_write_exec(shim_path, script)?
-}
-
 priv fn hxfer_setup_two_servers(
     root1: str,
     root2: str,
@@ -102,22 +41,22 @@ priv fn hxfer_setup_two_servers(
     let cfg1_base = proc_make_env(root1)?
     let cfg2 = proc_make_env(root2)?
     let shim_dir = std.path.join(root1, "ssh-bin")
-    hxfer_install_ssh_shim(shim_dir, cfg2)?
-    let cfg1 = hxfer_prepend_path(cfg1_base, shim_dir)
+    proc_install_ssh_shim(shim_dir, cfg2)?
+    let cfg1 = proc_prepend_path(cfg1_base, shim_dir)
 
     let remote_toml = """
 [machines.remote]
 id = 2
 host = "remote.test"
 """
-    hxfer_write_config(cfg1, 1u64, src_extra_harness, remote_toml)?
-    hxfer_write_config(cfg2, 2u64)?
+    proc_write_machine_config(cfg1, 1u64, remote_toml, false, src_extra_harness)?
+    proc_write_machine_config(cfg2, 2u64)?
     (cfg1, cfg2)
 }
 
 @tag("process")
 test "Phase 2j: full cross-machine move transfers real Git commits, dirty & deleted files, transcript, timers, and destination handoff" {
-    provide { hxfer_Host } {
+    provide { ProcNetHost } {
         let dir1 = std.r#test.TempDir.with_prefix("vx1-")?
         defer std.r#test.TempDir.close_quiet(move dir1)
         let dir2 = std.r#test.TempDir.with_prefix("vx2-")?
@@ -246,7 +185,7 @@ test "Phase 2j: full cross-machine move transfers real Git commits, dirty & dele
 
 @tag("process")
 test "Phase 2j: unsafe moves (busy, lead, bot, same machine, missing harness) refuse cleanly leaving source active and destination untouched" {
-    provide { hxfer_Host } {
+    provide { ProcNetHost } {
         let dir1 = std.r#test.TempDir.with_prefix("vr1-")?
         defer std.r#test.TempDir.close_quiet(move dir1)
         let dir2 = std.r#test.TempDir.with_prefix("vr2-")?
@@ -317,7 +256,7 @@ test "Phase 2j: unsafe moves (busy, lead, bot, same machine, missing harness) re
 
 @tag("process")
 test "Phase 2j: abort before adoption unfreezes source and leaves destination untouched" {
-    provide { hxfer_Host } {
+    provide { ProcNetHost } {
         let dir1 = std.r#test.TempDir.with_prefix("va1-")?
         defer std.r#test.TempDir.close_quiet(move dir1)
         let dir2 = std.r#test.TempDir.with_prefix("va2-")?
@@ -395,7 +334,7 @@ test "Phase 2j: abort before adoption unfreezes source and leaves destination un
 
 @tag("process")
 test "Phase 2j: lost confirmation and dual-server restart recovery completes idempotently with single owner" {
-    provide { hxfer_Host } {
+    provide { ProcNetHost } {
         let dir1 = std.r#test.TempDir.with_prefix("vl1-")?
         defer std.r#test.TempDir.close_quiet(move dir1)
         let dir2 = std.r#test.TempDir.with_prefix("vl2-")?
@@ -520,7 +459,7 @@ test "Phase 2j: lost confirmation and dual-server restart recovery completes ide
 
 @tag("process")
 test "Phase 2j: workspace edge cases (unborn HEAD, file-replaced-by-dir, non-git files, repo subdir cwd)" {
-    provide { hxfer_Host } {
+    provide { ProcNetHost } {
         let dir1 = std.r#test.TempDir.with_prefix("ve1-")?
         defer std.r#test.TempDir.close_quiet(move dir1)
         let dir2 = std.r#test.TempDir.with_prefix("ve2-")?

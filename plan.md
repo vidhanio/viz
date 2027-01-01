@@ -57,8 +57,8 @@ Enforced by Blood manifests and [tools/lab/boundaries_tests.blood](tools/lab/bou
 Reusable outside viz (no `viz.*` or `src/` deps even in tests; pure core with injected effects; exhaustive types, bounds, secret redaction, and deterministic test doubles included):
 
 - **`pkg/acp` (`acp`, `caps: []`)** — ACP v1 and v2 client protocol, capability negotiation, session lifecycle/resume/load, typed streaming updates, permissions/forms/URLs, opt-in extensions (steering), scripted agent double (`acp.Script`).
-- **`pkg/discord` (`discord`, starts in 2h)** — Discord v10 gateway heartbeat/resume/reconnect, REST sends/replies/reactions/history/files/typing, `ratelimit` buckets, typed models, local gateway+REST double.
-- **`pkg/systemd` (small audited package in 2k)** — `sd_notify` / socket activation / journald behind a narrow interface (no official Blood systemd package exists).
+- **`pkg/discord` (`discord`, `caps: []`)** — Discord v10 gateway heartbeat/resume/reconnect, REST sends/replies/reactions/history/files/typing, `ratelimit` buckets, typed models, local gateway+REST double.
+- **`pkg/systemd` (`systemd`, `caps: []`)** — `sd_notify` / socket activation / journald behind a narrow interface (no official Blood systemd package exists).
 
 ---
 
@@ -71,7 +71,7 @@ Generated from one `@derive(cli.Command)` definition (`cli.parse`, `cli.help`, `
   - `viz run` / `viz thread create`: auto-defaults `--parent` to `VIZ_THREAD` and inherits its project (override with `--parent`, `--project`, or `--root`).
   - Read-only `viz show` / `viz thread show`: defaults `THREAD` to `VIZ_THREAD` when omitted.
   - Mutating/destructive commands (`send`, `stop`, `delete`, `archive`, `move`, `rename`): always require explicit `THREAD`.
-  - Future 2g reactive wakeups (`--notify`, `viz watch`): automatically target `VIZ_THREAD`.
+  - Reactive watches (`viz watch`): automatically default `--from` to `VIZ_THREAD` when omitted.
 - **Core commands:** `server run|logs|validate`, `run`, `send`, `stop`, `show`, `search`, `list`, `project`, `thread`, `models`, `usage`, `queue`, `questions`, `answer`, `tasks`, `blob`, `git`, `worktree`, `timer`, `bot`, `watch`, `wait`, `message`, `completions`.
 
 ---
@@ -96,9 +96,9 @@ Generated from one `@derive(cli.Command)` definition (`cli.parse`, `cli.help`, `
 - [x] **Phase 2j:** Cross-machine thread move & durable adoption wired end-to-end across lifted `viz.contract` transfer types, `TransferCoordinator` embedded in pure `State` with single-owner freeze invariants (refusing mutations and timer firing while in-flight), `STRICT` SQLite `transfers`/`transfer_items`/`forwarding` persistence & restart hydration, SHA-256 `BlobDigest`-verified tar bundles carrying self-contained `repo.bundle` + dirty/deleted work + timers + transcript entries, wire protocol v12 (`TransferStatus`/`TransferPrepare`/`TransferAdopt`/`TransferArchiveSource`/`TransferAbort`), fresh destination ACP session handoff (`HandoffReason.MachineTransfer`), `viz thread move --to <MACHINE> [--transfer-id] [--project] [--dest-dir] [--abort]`, forwarding display in `viz thread show`, and isolated two-server `@tag("process")` recovery tests (`tools/lab/host_transfer_tests.blood`).
 - [x] **Phase 2k:** Live configuration validation & atomic swap-on-valid reload (`ConfigReloader` + `ServerOps` poll loop preserving active config on bad reload), structured offline-readable per-thread/server JSONL diagnostic logs (`ThreadLogStore` via `log` + `std.Log`, omitting prompts/answers/secrets by construction), standalone `pkg/systemd` readiness/watchdog/live socket-activation bridge (`Listener.from_activated_fd` + `Runtime.open(..., activated_fd)` preserving activated socket paths on close), linear-type + lexical-scope zero-leak graceful shutdown, offline `viz server logs` & `viz server validate` CLI commands, offline `--help` & `completions`, Nix/Home Manager support, and isolated real-process operational tests (`tools/lab/host_ops_tests.blood`).
 
-### Phase 2 · Remaining Headless Server, Client & CLI
+### Phase 2 · Completed Headless Feature Matrix
 
-Ship each row as small verified commits (failing case → pure decision → adapter → client projection → CLI → isolated process test) guided by architectural judgment and invariant proofs.
+Every Phase 2 row (2c–2k) shipped as verified commits (failing case → pure decision → adapter → client projection → CLI → isolated process test) guided by architectural judgment and invariant proofs:
 
 | Row | Deliverable | Stdlib / Packages to Use | Required Demonstration |
 | --- | --- | --- | --- |

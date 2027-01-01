@@ -771,8 +771,8 @@ fn Store.tick_timers(
                 if !s.timers.cancel(fire_plan.key.timer) { break }
                 continue
             }
-            let (target, timer_id) = match plan.action_view() {
-                .FireTimer(act) => (act.target, act.timer_id)
+            let (target, timer_id, dispatched) = match plan.action_view() {
+                .FireTimer(act) => (act.target, act.timer_id, act.new_turn.is_some() || act.next_queue.is_some())
                 _ => fail .Unavailable
             }
             let changed = persist_delivery_plan(s, plan) catch { _ => fail .Storage }
@@ -780,7 +780,7 @@ fn Store.tick_timers(
             if !s.state.commit_delivery(move plan) { fail .Stale }
             let did_fire = fire_plan.should_fire
             s.timers.commit_fire_plan(fire_plan)
-            if did_fire { fired.push((target, timer_id)) }
+            if did_fire && dispatched { fired.push((target, timer_id)) }
         }
         fired
     }

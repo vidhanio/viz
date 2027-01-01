@@ -409,6 +409,7 @@ priv fn proc_write_machine_config(
     machine_id: u64,
     remote_section: str = "",
     record_cwd: bool = false,
+    extra_harness: str = "",
 ) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let bash = proc_bash()?
     let harness = std.path.join(cfg.root, "agent")
@@ -419,6 +420,9 @@ priv fn proc_write_machine_config(
     )?
     let enc_harness = std.json.encode(harness)
     let cfg_text = "machine_id = $machine_id\ndefault_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
+    if !extra_harness.is_empty() {
+        cfg_text.push("\n[harnesses.${extra_harness}]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n")
+    }
     if !remote_section.is_empty() {
         cfg_text.push("\n")
         cfg_text.push(remote_section)

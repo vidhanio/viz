@@ -8,12 +8,6 @@ namespace lab
 //   across isolation, stdio link partition, local continuity, authoritative remote progress,
 //   and clean reconnect catch-up.
 
-priv layer hstd_Host = {
-    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
-    std.sys.Clock.Live, std.sys.Random.Live,
-    std.sys.Net.Live, std.sys.Unix.Live,
-}
-
 priv fn hstd_write_agent_config(cfg: ProcEnv) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let bash = proc_bash()?
     let harness = std.path.join(cfg.root, "agent")
@@ -24,12 +18,6 @@ priv fn hstd_write_agent_config(cfg: ProcEnv) needs { std.sys.Env, std.sys.Fs } 
     let enc_harness = std.json.encode(harness)
     let cfg_text = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
     std.sys.write_text(cfg.config, cfg_text)?
-}
-
-priv fn hstd_stdio_cmd(cfg: ProcEnv) -> std.sys.Command {
-    let cmd = proc_build_cmd(cfg, ["server", "stdio"])
-    cmd.timeout_ns = 0
-    cmd
 }
 
 priv fn hstd_remap_cmd(cmd: viz.contract.Command, machine: viz.contract.Machine) -> viz.contract.Command {
@@ -205,7 +193,7 @@ priv fn hstd_stdio_read(
 
 @tag("process")
 test "Phase 2i: viz server stdio proxy over PeerLink against live daemon" {
-    provide { hstd_Host } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.with_prefix("vs-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg = proc_make_env(dir.path())?
@@ -217,7 +205,7 @@ test "Phase 2i: viz server stdio proxy over PeerLink against live daemon" {
 
             // Spawn `viz server stdio` against the live running daemon (proves zero StoreLock collision).
             let client = viz.client.local(viz.client.session(701u64))
-            let link = viz.connection.PeerLink.open_command(hstd_stdio_cmd(cfg))?
+            let link = viz.connection.PeerLink.open_command(proc_stdio_cmd(cfg))?
             defer viz.connection.PeerLink.close(move link, mut client)
 
             // 1. Hello -> Welcome handshake over stdio frames.
@@ -299,7 +287,7 @@ priv fn hstd_run_federation_scenario(
     let store2 = viz.contract.StoreId { value: 0u64 }
     let m2_rev_before_partition = viz.contract.Revision { value: 0u64 }
     {
-        let link2 = viz.transport.SshStream.open_command(hstd_stdio_cmd(cfg2))?
+        let link2 = viz.transport.SshStream.open_command(proc_stdio_cmd(cfg2))?
         defer viz.transport.SshStream.close(move link2)
 
         let (w_m2, s2, snap2) = hstd_stdio_handshake_subscribe(mut link2)?
@@ -394,7 +382,7 @@ priv fn hstd_run_federation_scenario(
 
     // Phase 3: Reconnect a fresh `viz server stdio` link to Machine 2 and verify authoritative catch-up.
     {
-        let link2_re = viz.transport.SshStream.open_command(hstd_stdio_cmd(cfg2))?
+        let link2_re = viz.transport.SshStream.open_command(proc_stdio_cmd(cfg2))?
         defer viz.transport.SshStream.close(move link2_re)
 
         let (w_m2_re, store2_re, snap2_re) = hstd_stdio_handshake_subscribe(mut link2_re)?
@@ -434,7 +422,7 @@ priv fn hstd_run_federation_scenario(
 
 @tag("process")
 test "Phase 2i: real two-server federation over Unix and viz server stdio" {
-    provide { hstd_Host } {
+    provide { ProcNetHost } {
         let dir1 = std.r#test.TempDir.with_prefix("vf1-")?
         defer std.r#test.TempDir.close_quiet(move dir1)
         let dir2 = std.r#test.TempDir.with_prefix("vf2-")?
@@ -464,74 +452,6 @@ test "Phase 2i: real two-server federation over Unix and viz server stdio" {
     }
 }
 
-priv fn hstd_write_machine_config(
-    cfg: ProcEnv,
-    machine_id: u64,
-    remote_section: str = "",
-) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let bash = proc_bash()?
-    let harness = std.path.join(cfg.root, "agent")
-    proc_write_exec(
-        harness,
-        "#!$bash\necho $$$$ >> \"$$HOME/children\"\nexec \"${cfg.agent_bin}\"\n",
-    )?
-    let enc_harness = std.json.encode(harness)
-    let cfg_text = "machine_id = $machine_id\ndefault_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
-    if !remote_section.is_empty() {
-        cfg_text.push("\n")
-        cfg_text.push(remote_section)
-    }
-    std.sys.write_text(cfg.config, cfg_text)?
-}
-
-priv fn hstd_prepend_path(cfg: ProcEnv, bin_dir: str) -> ProcEnv {
-    let out = cfg.clone()
-    let updated: Vec<str> = []
-    let found = false
-    for entry in cfg.env {
-        if (try std.text.strip_prefix(entry, "PATH=")) is .Ok(rest) {
-            updated.push("PATH=$bin_dir:$rest")
-            found = true
-        } else {
-            updated.push(entry.clone())
-        }
-    }
-    if !found { updated.push("PATH=$bin_dir") }
-    out.env = updated
-    out
-}
-
-priv fn hstd_install_ssh_shim(shim_dir: str, remote_cfg: ProcEnv) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(shim_dir)?
-    let bash = proc_bash()?
-    let shim_path = std.path.join(shim_dir, "ssh")
-    // Verify the production build_ssh_command argv passes `-- remote.test viz server stdio`,
-    // then exec the real test `viz server stdio` targeting Server 2's isolated VIZ_STATE.
-    let script = """
-#!$bash
-set -eu
-seen_sep=0
-dest=""
-for arg in "$$@"; do
-  if [ "$$seen_sep" -eq 1 ]; then
-    dest="$$arg"
-    break
-  fi
-  if [ "$$arg" = "--" ]; then
-    seen_sep=1
-  fi
-done
-if [ "$$dest" != "remote.test" ]; then
-  echo "unexpected ssh destination: $$dest" >&2
-  exit 255
-fi
-export VIZ_STATE="${remote_cfg.state}"
-export VIZ_CONFIG="${remote_cfg.config}"
-exec "${remote_cfg.viz_bin}" server stdio
-"""
-    proc_write_exec(shim_path, script)?
-}
-
 priv fn hstd_find_machine_status(
     json_text: str,
     want_name: str,
@@ -554,7 +474,7 @@ priv fn hstd_find_machine_status(
 
 @tag("process")
 test "Phase 2i: end-to-end CLI SSH federation (--machine, machines, --all-machines, partition, reconnect)" {
-    provide { hstd_Host } {
+    provide { ProcNetHost } {
         let dir1 = std.r#test.TempDir.with_prefix("vc1-")?
         defer std.r#test.TempDir.close_quiet(move dir1)
         let dir2 = std.r#test.TempDir.with_prefix("vc2-")?
@@ -563,16 +483,16 @@ test "Phase 2i: end-to-end CLI SSH federation (--machine, machines, --all-machin
         let cfg1_base = proc_make_env(dir1.path())?
         let cfg2 = proc_make_env(dir2.path())?
         let shim_dir = std.path.join(dir1.path(), "ssh-bin")
-        hstd_install_ssh_shim(shim_dir, cfg2)?
-        let cfg1 = hstd_prepend_path(cfg1_base, shim_dir)
+        proc_install_ssh_shim(shim_dir, cfg2)?
+        let cfg1 = proc_prepend_path(cfg1_base, shim_dir)
 
         let remote_toml = """
 [machines.remote]
 id = 2
 host = "remote.test"
 """
-        hstd_write_machine_config(cfg1, 1u64, remote_toml)?
-        hstd_write_machine_config(cfg2, 2u64)?
+        proc_write_machine_config(cfg1, 1u64, remote_toml)?
+        proc_write_machine_config(cfg2, 2u64)?
 
         let srv1 = {
             let s1 = proc_start_server(cfg1)?
@@ -742,7 +662,7 @@ host = "remote.test"
 
 @tag("process")
 test "Phase 2i: federation edge cases (machine_id!=1 local CLI, incompatible peer, local-down/all-down, malformed config, search limits/refusals)" {
-    provide { hstd_Host } {
+    provide { ProcNetHost } {
         let dir1 = std.r#test.TempDir.with_prefix("ve1-")?
         defer std.r#test.TempDir.close_quiet(move dir1)
         let dir2 = std.r#test.TempDir.with_prefix("ve2-")?
@@ -751,8 +671,8 @@ test "Phase 2i: federation edge cases (machine_id!=1 local CLI, incompatible pee
         let cfg1_base = proc_make_env(dir1.path())?
         let cfg2 = proc_make_env(dir2.path())?
         let shim_dir = std.path.join(dir1.path(), "ssh-bin")
-        hstd_install_ssh_shim(shim_dir, cfg2)?
-        let cfg1 = hstd_prepend_path(cfg1_base, shim_dir)
+        proc_install_ssh_shim(shim_dir, cfg2)?
+        let cfg1 = proc_prepend_path(cfg1_base, shim_dir)
 
         let remote_ok_toml = """
 [machines.remote]
@@ -764,8 +684,8 @@ host = "remote.test"
 id = 99
 host = "remote.test"
 """
-        hstd_write_machine_config(cfg1, 1u64, remote_ok_toml)?
-        hstd_write_machine_config(cfg2, 2u64)?
+        proc_write_machine_config(cfg1, 1u64, remote_ok_toml)?
+        proc_write_machine_config(cfg2, 2u64)?
 
         // Start Server 2 (machine_id = 2) first, keeping Server 1 offline initially.
         let s2 = {
@@ -815,7 +735,7 @@ host = "remote.test"
             assert(!too_long.stderr.contains("unreachable"))
 
             // Edge Case 3: Incompatible peer (remote configured id=99 vs Server 2 machine_id=2).
-            hstd_write_machine_config(cfg1, 1u64, remote_mismatch_toml)?
+            proc_write_machine_config(cfg1, 1u64, remote_mismatch_toml)?
             let m_incompat = proc_cli(cfg1, ["machines", "--json"])?
             assert(hstd_find_machine_status(m_incompat, "remote")? == (99u64, false, "incompatible", .Some("remote.test")))
 
@@ -839,7 +759,7 @@ host = "remote.test"
 
             // Restore valid cfg1 pointing to remote id=2 and boot Server 1 briefly to verify
             // default --limit 24 caps merged hits across both online machines (>24 total hits).
-            hstd_write_machine_config(cfg1, 1u64, remote_ok_toml)?
+            proc_write_machine_config(cfg1, 1u64, remote_ok_toml)?
             let s1_cap = {
                 let server1 = proc_start_server(cfg1)?
                 errdefer proc_abort_server(move server1)

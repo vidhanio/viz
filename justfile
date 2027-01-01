@@ -20,15 +20,20 @@ test target="pure":
       host)    exec blood test --tag host app pkg src tools/lab ;;
       all)     exec blood test --skip-tag process app pkg src tools/lab ;;
       changed)
-        mapfile -t files < <(git diff --name-only HEAD; git ls-files --others --exclude-standard)
+        mapfile -t files < <(git diff --name-only --diff-filter=d HEAD; git ls-files --others --exclude-standard)
         blood_files=()
+        manifest_changed=0
         for f in "${files[@]}"; do
+          [ -f "$f" ] || continue
           [[ "$f" == *.blood ]] || continue
           case "$(basename "$f")" in
-            package.blood|workspace.blood) continue ;;
+            package.blood|workspace.blood) manifest_changed=1; continue ;;
           esac
           blood_files+=("$f")
         done
+        if [ "$manifest_changed" -eq 1 ]; then
+          blood_files+=(tools/lab/boundaries_tests.blood)
+        fi
         if [ "${#blood_files[@]}" -eq 0 ]; then
           exec blood test --skip-tag host --skip-tag process app pkg src tools/lab
         fi

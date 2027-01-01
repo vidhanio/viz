@@ -72,3 +72,25 @@ test "URL elicitation rejects non-http(s) schemes and empty elicitationId" {
     let ok_url = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Click\",\"elicitationId\":\"e3\",\"url\":\"https://example.invalid/auth\"}}"
     assert c.receive(ok_url)? is .Asked(Inquiry { question: .Url("Click", "e3", "https://example.invalid/auth"), .. })
 }
+
+test "Script dispatches first-line verbs on multi-line prompts while echoing plain multi-line prompts in full" {
+    let c = Client.new()
+    let a = Script.new()
+    let _ = c.receive(a.reply(c.initialize(.V2)?)?[0])?
+    let _ = c.receive(a.reply(c.open("/")?)?[0])?
+
+    // Multi-line prompt whose first line is a script verb triggers the verb cleanly.
+    let q = ask(mut c, mut a, "permission\nadditional context line")?
+    let frames = a.reply(c.respond(q.ticket, .AllowOnce)?)?
+    assert(c.receive(frames[0])? == .Text(" yes"))
+    assert(c.receive(frames[1])? == .Ended(.Complete))
+
+    // Multi-line plain prompt still echoes the full multi-line text.
+    let plain = "line one\nline two"
+    let call = c.prompt(plain)?
+    let out = ""
+    for f in a.reply(call.frame)? {
+        if c.receive(f)? is .Text(t) { out.push(t) }
+    }
+    assert(out == "started line one\nline two")
+}

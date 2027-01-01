@@ -2,59 +2,36 @@ namespace lab
 
 // Phase 2e end-to-end real-process tests for `viz git`, `viz worktree`, and `viz run --worktree`.
 
-priv fn hgit_make_env(root: str) -> ProcEnv needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    proc_make_env(root, [
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-        ("GIT_CONFIG_GLOBAL", "/dev/null"),
-        ("GIT_AUTHOR_NAME", "Viz Test"),
-        ("GIT_AUTHOR_EMAIL", "test@viz.local"),
-        ("GIT_COMMITTER_NAME", "Viz Test"),
-        ("GIT_COMMITTER_EMAIL", "test@viz.local"),
-    ])?
-}
-
-priv fn hgit_git(cfg: ProcEnv, cwd: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command("git")
-    for a in args { cmd.args.push(a.clone()) }
-    cmd.cwd = cwd.clone()
-    cmd.env = .Some(cfg.env.clone())
-    cmd.timeout_ns = std.time.seconds(10).ns.to_u64()
-    let out = std.sys.Process.run_status(cmd)?
-    assert(!out.timed_out)
-    assert(out.status == .Code { code: 0 })
-    out.stdout
-}
-
 @tag("process")
 test "viz git status, branches, files, diff, and quote on real temp repo" {
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vg-")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg = hgit_make_env(dir.path())?
+        let cfg = proc_git_env(dir.path())?
 
         let repo = std.path.join(cfg.root, "repo")
         let non_repo = std.path.join(cfg.root, "plain")
         std.sys.Fs.make_dir_all(repo)?
         std.sys.Fs.make_dir_all(non_repo)?
 
-        let _ = hgit_git(cfg, repo, ["init", "-b", "main"])?
+        let _ = proc_git(cfg, repo, ["init", "-b", "main"])?
         std.sys.write_text(std.path.join(repo, "a.txt"), "one\ntwo\nthree\n")?
         std.sys.write_text(std.path.join(repo, "b.txt"), "base-b\n")?
-        let _ = hgit_git(cfg, repo, ["add", "a.txt", "b.txt"])?
-        let _ = hgit_git(cfg, repo, ["commit", "-m", "initial commit"])?
+        let _ = proc_git(cfg, repo, ["add", "a.txt", "b.txt"])?
+        let _ = proc_git(cfg, repo, ["commit", "-m", "initial commit"])?
 
-        let _ = hgit_git(cfg, repo, ["checkout", "-b", "feature"])?
+        let _ = proc_git(cfg, repo, ["checkout", "-b", "feature"])?
         std.sys.write_text(std.path.join(repo, "b.txt"), "feature-b\n")?
         std.sys.write_text(std.path.join(repo, "c.txt"), "added-on-feature\n")?
-        let _ = hgit_git(cfg, repo, ["add", "b.txt", "c.txt"])?
-        let _ = hgit_git(cfg, repo, ["commit", "-m", "feature commit"])?
-        let feat_oid = hgit_git(cfg, repo, ["rev-parse", "HEAD"])?.trim()
+        let _ = proc_git(cfg, repo, ["add", "b.txt", "c.txt"])?
+        let _ = proc_git(cfg, repo, ["commit", "-m", "feature commit"])?
+        let feat_oid = proc_git(cfg, repo, ["rev-parse", "HEAD"])?.trim()
 
-        let _ = hgit_git(cfg, repo, ["checkout", "main"])?
+        let _ = proc_git(cfg, repo, ["checkout", "main"])?
 
         // Create staged edit, unstaged edit on same file, and untracked file.
         std.sys.write_text(std.path.join(repo, "a.txt"), "one\ntwo-staged\nthree\n")?
-        let _ = hgit_git(cfg, repo, ["add", "a.txt"])?
+        let _ = proc_git(cfg, repo, ["add", "a.txt"])?
         std.sys.write_text(std.path.join(repo, "a.txt"), "one\ntwo-unstaged\nthree\n")?
         std.sys.write_text(std.path.join(repo, "notes.txt"), "scratch\n")?
 
@@ -154,7 +131,7 @@ test "viz worktree create, copy, preview, and remove enforce index preservation 
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vg-")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg = hgit_make_env(dir.path())?
+        let cfg = proc_git_env(dir.path())?
 
         let repo = std.path.join(cfg.root, "main")
         let wt1 = std.path.join(cfg.root, "wt1")
@@ -162,11 +139,11 @@ test "viz worktree create, copy, preview, and remove enforce index preservation 
         let wt_force = std.path.join(cfg.root, "wt-force")
         std.sys.Fs.make_dir_all(repo)?
 
-        let _ = hgit_git(cfg, repo, ["init", "-b", "main"])?
+        let _ = proc_git(cfg, repo, ["init", "-b", "main"])?
         std.sys.write_text(std.path.join(repo, "keep.txt"), "base\n")?
         std.sys.write_text(std.path.join(repo, "drop.txt"), "remove-me\n")?
-        let _ = hgit_git(cfg, repo, ["add", "keep.txt", "drop.txt"])?
-        let _ = hgit_git(cfg, repo, ["commit", "-m", "base"])?
+        let _ = proc_git(cfg, repo, ["add", "keep.txt", "drop.txt"])?
+        let _ = proc_git(cfg, repo, ["commit", "-m", "base"])?
 
         // Plant a failing repository post-checkout hook; viz worktree create must never run it.
         let hooks_dir = std.path.join(repo, ".git/hooks")
@@ -200,7 +177,7 @@ test "viz worktree create, copy, preview, and remove enforce index preservation 
 
         // 2. Make source dirty with staged + unstaged + deleted + untracked files, snapshot index, copy to wt1.
         std.sys.write_text(std.path.join(repo, "keep.txt"), "staged-v1\n")?
-        let _ = hgit_git(cfg, repo, ["add", "keep.txt"])?
+        let _ = proc_git(cfg, repo, ["add", "keep.txt"])?
         std.sys.write_text(std.path.join(repo, "keep.txt"), "edited-in-src\n")?
         std.sys.Fs.remove(std.path.join(repo, "drop.txt"))?
         std.sys.write_text(std.path.join(repo, "new.txt"), "untracked-data\n")?
@@ -223,7 +200,7 @@ test "viz worktree create, copy, preview, and remove enforce index preservation 
         // Source index untouched and zero git stash created!
         assert(std.sys.Fs.read(index_path)? == index_before)
         assert(!std.sys.Fs.exists(stash_ref)?)
-        assert(hgit_git(cfg, repo, ["stash", "list"])?.trim().is_empty())
+        assert(proc_git(cfg, repo, ["stash", "list"])?.trim().is_empty())
 
         // 3. Overlapping dirty edit in destination refuses atomically with exit 3.
         std.sys.write_text(std.path.join(wt1, "keep.txt"), "conflicting-dst\n")?
@@ -248,7 +225,7 @@ test "viz worktree create, copy, preview, and remove enforce index preservation 
         let _ = proc_cli_expect(cfg, ["worktree", "remove", repo.clone()], 3)?
 
         // 5. Clean wt1 -> preview safe == true -> remove succeeds cleanly.
-        let _ = hgit_git(cfg, wt1, ["-c", "core.hooksPath=/dev/null", "checkout", "--", "keep.txt", "drop.txt"])?
+        let _ = proc_git(cfg, wt1, ["-c", "core.hooksPath=/dev/null", "checkout", "--", "keep.txt", "drop.txt"])?
         std.sys.Fs.remove(std.path.join(wt1, "new.txt"))?
 
         let prev_clean = proc_cli(cfg, ["worktree", "preview", wt1.clone(), "--json"])?
@@ -277,7 +254,7 @@ test "viz run --worktree --branch runs worker inside the created linked worktree
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vg-")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg = hgit_make_env(dir.path())?
+        let cfg = proc_git_env(dir.path())?
         let bash = proc_bash()?
 
         // Harness records worker cwd to $HOME/worker_dirs before exec'ing scripted-agent.
@@ -291,10 +268,10 @@ test "viz run --worktree --branch runs worker inside the created linked worktree
 
         let repo = std.path.join(cfg.root, "repo")
         std.sys.Fs.make_dir_all(repo)?
-        let _ = hgit_git(cfg, repo, ["init", "-b", "main"])?
+        let _ = proc_git(cfg, repo, ["init", "-b", "main"])?
         std.sys.write_text(std.path.join(repo, "readme.txt"), "hello repo\n")?
-        let _ = hgit_git(cfg, repo, ["add", "readme.txt"])?
-        let _ = hgit_git(cfg, repo, ["commit", "-m", "init"])?
+        let _ = proc_git(cfg, repo, ["add", "readme.txt"])?
+        let _ = proc_git(cfg, repo, ["commit", "-m", "init"])?
 
         let server = {
             let srv = proc_start_server(cfg)?

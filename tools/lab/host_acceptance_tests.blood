@@ -2,14 +2,15 @@ namespace lab
 
 // Phase 3a end-to-end headless acceptance & cross-feature recovery tests:
 // - Scenario 1 (@tag("process")): Multi-server cross-feature recovery across
-//   project lead, linked Git worktrees, deleted-source attachments, client
-//   disconnect, live deferred questions, lost-ack idempotent retry, durable
-//   single wakeup, watched remote completion, dual restart, blob durability,
-//   and federated --all-machines search.
+//   project lead, linked Git worktrees, deleted-source binary attachments + GC,
+//   client disconnect, live deferred questions, lost-ack idempotent retry,
+//   deterministic single lead wakeup, watched remote completion, dual restart,
+//   and federated --all-machines list & search.
 // - Scenario 2 (@tag("host")): Real persistent SQLite + Runtime + DiscordDriver
-//   + LocalDiscordTransport layer recovery across restart for paused bot,
-//   one-shot & repeating timers, inbound auth/quote-neutralization/dedup,
-//   outbound chunking & secret scrubbing, and zero duplicate timer firings.
+//   + private LocalDiscordTransport layer recovery across restart for paused bot,
+//   one-shot & repeating timers, exact LocalDiscord duplicate-event replay,
+//   inbound auth/quote-neutralization, outbound chunking & secret scrubbing,
+//   and post-restart repeating timer advancement with zero duplicate firings.
 
 priv const ACC_MS: u64 = 1_000_000u64
 
@@ -131,15 +132,10 @@ priv fn acc_wait_idle_turns(
     }
 }
 
-priv fn acc_cli_raw_bytes(
-    cfg: ProcEnv,
-    args: [str],
-) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
-    let out = proc_cli_raw(cfg, args)?
-    assert(!out.timed_out)
-    assert(out.status == .Code { code: 0 })
-    assert(out.stderr.is_empty())
-    std.bytes.of_str(out.stdout)
+priv fn acc_binary_payload(label: str) -> Vec<u8> {
+    let out: Vec<u8> = [0u8, 1u8, 2u8, 10u8, 13u8, 127u8, 128u8, 254u8, 255u8]
+    for b in std.bytes.of_str(label) { out.push(b) }
+    out
 }
 
 @tag("process")
@@ -170,11 +166,11 @@ host = "remote.test"
         acc_init_git_repo(cfg1, repo1, "local.txt", "local repo base\n")?
         acc_init_git_repo(cfg2, repo2, "remote.txt", "remote repo base\n")?
 
-        // Create source attachment files on disk; delete both immediately after ingestion.
-        let local_attach_path = std.path.join(cfg1.root, "local-spec.txt")
-        let remote_attach_path = std.path.join(cfg1.root, "remote-spec.txt")
-        let local_attach_bytes = std.bytes.of_str("local-attachment-durable-payload-v1\nline-two\n")
-        let remote_attach_bytes = std.bytes.of_str("remote-attachment-durable-payload-v2\nline-two\n")
+        // Create binary attachment files (with NUL and high bytes); delete both right after ingestion.
+        let local_attach_path = std.path.join(cfg1.root, "local-spec.bin")
+        let remote_attach_path = std.path.join(cfg1.root, "remote-spec.bin")
+        let local_attach_bytes = acc_binary_payload("local-attachment-durable-payload-v1")
+        let remote_attach_bytes = acc_binary_payload("remote-attachment-durable-payload-v2")
         let local_digest = viz.contract.BlobDigest.from_bytes(local_attach_bytes.view_of())
         let remote_digest = viz.contract.BlobDigest.from_bytes(remote_attach_bytes.view_of())
         std.sys.Fs.write(local_attach_path, local_attach_bytes)?
@@ -205,7 +201,6 @@ host = "remote.test"
         }
         let answer_reply_1: Option<viz.contract.Reply> = .None
         let answer_reply_2: Option<viz.contract.Reply> = .None
-        let lead_prompts_before_restart: u64 = 0u64
 
         // --- Boot 1: Run both servers, delegate worktree+attachment children, answer with lost-ack retry ---
         let srv1_b1 = {
@@ -217,11 +212,14 @@ host = "remote.test"
                 errdefer proc_abort_server(move s2)
 
                 // 1. Create project Core with its permanent Project Lead on Server 1.
+                // Pause the lead while the child asks its question so the lead wakes deterministically
+                // ONCE upon completion after resume (zero race between question & completion wakeups).
                 let proj_json = proc_cli(cfg1, ["project", "create", "Core", "--dir", repo1.clone(), "--json"])?
                 let pj = std.json.Cursor.new(proj_json)
                 core_proj_id = pj.field("project")?.as_u64()?
                 lead_id = pj.field("lead")?.as_u64()?
                 assert(core_proj_id >= 2u64 && lead_id >= 1u64)
+                let _ = proc_cli(cfg1, ["bot", "pause", "$lead_id", "--json"])?
 
                 // 2. Delegate child on Server 1 under Project Lead with linked worktree + attachment + detach.
                 let local_run_json = proc_cli(cfg1, [
@@ -279,6 +277,10 @@ host = "remote.test"
                 let local_qid = acc_wait_pending_question(cfg1, ["questions", "$local_child_id", "--json"])?
                 let remote_qid = acc_wait_pending_question(cfg1, ["--machine", "remote", "questions", "$remote_child_id", "--json"])?
 
+                // Lead remained suppressed while paused (0 prompts), then resume before child completes.
+                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == 0u64)
+                let _ = proc_cli(cfg1, ["bot", "resume", "$lead_id", "--json"])?
+
                 // Register durable watch on Server 2 after question is pending so watch fires on completion.
                 let _ = proc_cli(cfg1, [
                     "--machine", "remote", "watch", "$remote_child_id",
@@ -323,8 +325,8 @@ host = "remote.test"
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "questions", "--json"])?))? == 0u64)
 
-                // 7. Verify Project Lead on Server 1 wakes cleanly for completion (exact single wakeup, zero duplicates),
-                //    and Remote Watcher on Server 2 wakes once for watched completion!
+                // 7. Verify Project Lead on Server 1 wakes EXACTLY ONCE (single completion wakeup, zero leaks/duplicates),
+                //    and Remote Watcher on Server 2 wakes EXACTLY ONCE for watched completion!
                 let local_done_needle = "Thread $local_child_id completed"
                 let remote_done_needle = "Thread $remote_child_id completed"
                 acc_wait_show_contains(cfg1, ["show", "$lead_id"], local_done_needle)?
@@ -332,11 +334,11 @@ host = "remote.test"
                 acc_wait_show_contains(cfg1, ["--machine", "remote", "show", "$remote_watcher_id"], remote_done_needle)?
                 acc_wait_idle_turns(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"])?
 
+                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == 1u64)
                 assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"], local_done_needle)? == 1u64)
-                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"], "Thread $local_child_id asked question")? <= 1u64)
+                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"], "asked question")? == 0u64)
+                assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"])? == 1u64)
                 assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"], remote_done_needle)? == 1u64)
-                lead_prompts_before_restart = acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])?
-                assert(lead_prompts_before_restart >= 1u64 && lead_prompts_before_restart <= 2u64)
 
                 // Watch on Server 2 is marked fired (active == false).
                 let watch_list = proc_cli(cfg1, ["--machine", "remote", "watch", "list", "--json"])?
@@ -373,9 +375,18 @@ host = "remote.test"
                 let rta = std.json.Cursor.new(remote_t_after)
                 assert(rta.field("cwd")?.as_str()? == expected_wt2)
 
-                // 2. Deleted source attachments survive restart with exact original bytes via `viz blob get`.
-                assert(acc_cli_raw_bytes(cfg1, ["blob", "get", local_digest.value.clone()])? == local_attach_bytes)
-                assert(acc_cli_raw_bytes(cfg1, ["--machine", "remote", "blob", "get", remote_digest.value.clone()])? == remote_attach_bytes)
+                // 2. Referenced attachments survive aggressive blob GC (0s retention) AND restart with exact binary bytes!
+                let gc_local = proc_cli(cfg1, ["blob", "gc", "--retention", "0s", "--json"])?
+                assert(std.json.Cursor.new(gc_local).field("retained")?.as_u64()? >= 1u64)
+                let gc_remote = proc_cli(cfg1, ["--machine", "remote", "blob", "gc", "--retention", "0s", "--json"])?
+                assert(std.json.Cursor.new(gc_remote).field("retained")?.as_u64()? >= 1u64)
+
+                let local_out = std.path.join(cfg1.root, "fetched-local.bin")
+                let remote_out = std.path.join(cfg1.root, "fetched-remote.bin")
+                let _ = proc_cli(cfg1, ["blob", "get", local_digest.value.clone(), "--out", local_out.clone(), "--json"])?
+                let _ = proc_cli(cfg1, ["--machine", "remote", "blob", "get", remote_digest.value.clone(), "--out", remote_out.clone(), "--json"])?
+                assert(std.sys.Fs.read(local_out)? == local_attach_bytes)
+                assert(std.sys.Fs.read(remote_out)? == remote_attach_bytes)
 
                 // 3. Answered question state & receipts survive restart (idempotent replay, zero reopened questions).
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
@@ -414,10 +425,14 @@ host = "remote.test"
                 }
                 assert(saw_m1 && saw_m2)
 
-                // 5. Zero duplicate wakeups fire on the Project Lead after restart!
-                acc_wait_idle_turns(cfg1, ["show", "$lead_id", "--json"])?
-                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == lead_prompts_before_restart)
+                // 5. Zero duplicate wakeups fire on Server 1 lead OR Server 2 watcher after restart,
+                //    and Server 2's watch stays inactive!
+                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == 1u64)
                 assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"], "Thread $local_child_id completed")? == 1u64)
+                assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"])? == 1u64)
+                assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"], "Thread $remote_child_id completed")? == 1u64)
+                let watch_after = proc_cli(cfg1, ["--machine", "remote", "watch", "list", "--json"])?
+                assert(!std.json.Cursor.new(watch_after).index(0)?.field("active")?.as_bool()?)
 
                 s2
             }
@@ -428,7 +443,111 @@ host = "remote.test"
     }
 }
 
-// --- Scenario 2 (@tag("host")): Timer + Paused Bot + LocalDiscordTransport recovery across restart ---
+// --- Scenario 2 (@tag("host")): Timer + Paused Bot + private LocalDiscordTransport recovery across restart ---
+
+priv struct acc_LocalDiscordNet {
+    priv server: discord.LocalDiscord
+    priv next_handle: u64 = 1u64
+    priv open_handles: Set<u64> = Set.new<u64>()
+    priv queues: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
+    priv pending_close: Map<u64, Option<u16>> = Map.new<u64, Option<u16>>()
+    priv rest_done: Vec<viz.runtime.RestCompletion> = []
+}
+
+priv fn acc_LocalDiscordNet.new(move server: discord.LocalDiscord) -> acc_LocalDiscordNet {
+    acc_LocalDiscordNet { server }
+}
+
+priv fn acc_LocalDiscordNet.enqueue_frames(mut net: acc_LocalDiscordNet, frames: [str]) {
+    if frames.is_empty() { return }
+    for hid in net.open_handles.items_view() {
+        let q = net.queues.remove(hid) ?? []
+        for f in frames { q.push(f.clone()) }
+        net.queues.insert(hid, q)
+    }
+}
+
+priv fn acc_LocalDiscordNet.broadcast_pending(mut net: acc_LocalDiscordNet) {
+    let frames = net.server.drain_gateway_frames()
+    net.enqueue_frames(frames.view_of())
+}
+
+priv layer acc_LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<acc_LocalDiscordNet>>): viz.runtime.DiscordTransport {
+    fn submit_rest(connector: str, id: viz.runtime.DeliveryId, req: discord.RestRequest) fails { viz.runtime.DiscordTransportError } {
+        net.with_mutex { mut st =>
+            let resp = st.server.execute_rest(req)
+            st.broadcast_pending()
+            st.rest_done.push(viz.runtime.RestCompletion {
+                connector: connector.clone(),
+                id,
+                result: .Ok(resp),
+            })
+        }
+    }
+
+    fn poll_rest() -> Option<viz.runtime.RestCompletion> {
+        net.with_mutex { mut st =>
+            st.rest_done.try_remove(0u64)
+        }
+    }
+
+    fn ws_open(_name: str, _url: str) -> viz.runtime.GatewayHandle fails { viz.runtime.DiscordTransportError } {
+        let id = net.with_mutex { mut st =>
+            let hid = st.next_handle
+            st.next_handle += 1u64
+            let _ = st.open_handles.insert(hid)
+            let hello = st.server.connect_gateway(10_000u64)
+            st.queues.insert(hid, [hello])
+            hid
+        }
+        viz.runtime.GatewayHandle { id }
+    }
+
+    fn ws_poll(handle: viz.runtime.GatewayHandle) -> viz.runtime.GatewayPoll {
+        net.with_mutex { mut st =>
+            if !st.open_handles.contains(handle.id) {
+                return .Closed(.None)
+            }
+            st.broadcast_pending()
+            let q = st.queues.remove(handle.id) ?? []
+            if q.try_remove(0u64) is .Some(frame) {
+                st.queues.insert(handle.id, q)
+                return .Frame(frame)
+            }
+            st.queues.insert(handle.id, q)
+            if st.pending_close.remove(handle.id) is .Some(code) {
+                let _ = st.open_handles.remove(handle.id)
+                let _ = st.queues.remove(handle.id)
+                return .Closed(code)
+            }
+            .Empty
+        }
+    }
+
+    fn ws_send(handle: viz.runtime.GatewayHandle, frame: str) fails { viz.runtime.DiscordTransportError } {
+        let ok = net.with_mutex { mut st =>
+            if !st.open_handles.contains(handle.id) { return false }
+            let reply = st.server.handle_gateway_frame(frame)
+            let q = st.queues.remove(handle.id) ?? []
+            for f in reply.frames { q.push(f.clone()) }
+            st.queues.insert(handle.id, q)
+            if reply.close_code is .Some(code) {
+                st.pending_close.insert(handle.id, .Some(code))
+            }
+            true
+        }
+        if !ok { fail viz.runtime.DiscordTransportError { detail: "local gateway handle closed" } }
+    }
+
+    fn ws_close(handle: viz.runtime.GatewayHandle) {
+        net.with_mutex { mut st =>
+            if st.open_handles.remove(handle.id) {
+                let _ = st.queues.remove(handle.id)
+                let _ = st.pending_close.remove(handle.id)
+            }
+        }
+    }
+}
 
 priv layer acc_MutableEnv(vars: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): std.sys.Env {
     fn var(key: str) -> Option<str> {
@@ -472,17 +591,35 @@ priv fn acc_fetch_connectors(
     items
 }
 
-priv fn acc_duplicate_message_frame(
-    seq: u64,
-    msg_id: discord.MessageId,
-    channel_id: discord.ChannelId,
-    author_id: discord.UserId,
+/// Scripts a real `LocalDiscord` message AND replays its exact verbatim `MESSAGE_CREATE`
+/// gateway frame via `ScriptStep.DuplicateLast` (zero hand-rolled JSON or swallowed errors).
+priv fn acc_deliver_with_duplicate(
+    net: std.sync.Shared<std.sync.Mutex<acc_LocalDiscordNet>>,
+    author: discord.UserId,
+    channel: discord.ChannelId,
     content: str,
-) -> str {
-    let enc_content = std.json.encode(content)
-    """
-{"op":0,"s":$seq,"t":"MESSAGE_CREATE","d":{"id":"$msg_id","channel_id":"$channel_id","author":{"id":"$author_id","username":"owner","bot":false},"content":$enc_content}}
-"""
+    reply_to: Option<discord.MessageId>,
+) -> discord.MessageId fails { discord.Error } {
+    let res: Result<discord.MessageId, discord.Error> = net.with_mutex { mut st =>
+        try {
+            let frames = st.server.run_script([
+                .Say { author, channel, content: content.clone(), reply_to },
+                .DuplicateLast,
+            ])?
+            assert(frames.len() == 2u64 && frames[0] == frames[1])
+            st.enqueue_frames(frames.view_of())
+            let msgs = st.server.messages()
+            assert(!msgs.is_empty())
+            msgs[msgs.len() - 1u64].id
+        }
+    }
+    res?
+}
+
+priv fn acc_assert_no_protocol_errors(state_dir: str) needs { std.sys.Fs } fails { viz.runtime.LogError } {
+    for rec in viz.runtime.read_server_logs(state_dir, 200u64)? {
+        assert(rec.event != "discord_gateway_protocol_error")
+    }
 }
 
 @tag("host")
@@ -500,8 +637,8 @@ test "Phase 3a Scenario 2: persistent SQLite timer + paused bot + LocalDiscordTr
     local.add_user(stranger_uid, "mallory", .Some("Mallory"))
     local.add_channel(ch_ops, "ops")
 
-    let net_shared = std.sync.Shared.new<std.sync.Mutex<viz.runtime.LocalDiscordNet>>(
-        std.sync.Mutex.new(viz.runtime.LocalDiscordNet.new(move local)),
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<acc_LocalDiscordNet>>(
+        std.sync.Mutex.new(acc_LocalDiscordNet.new(move local)),
     )
     defer std.sync.Shared.release_mutex(move net_shared)
 
@@ -526,6 +663,7 @@ allowed_channels = ["300"]
     let t_paused = acc_utc_ts("2026-06-01T10:20:00Z")?
     let t_rep = acc_utc_ts("2026-06-01T11:00:00Z")?
     let t_next_rep = acc_utc_ts("2026-06-01T12:00:00Z")?
+    let t_rep_13 = acc_utc_ts("2026-06-01T13:00:00Z")?
     let machine = viz.contract.Machine { value: 1u64 }
 
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
@@ -549,7 +687,7 @@ allowed_channels = ["300"]
             std.sys.Unix.Live,
             std.sys.Net.Live,
             acc_MutableEnv(env_shared),
-            viz.runtime.LocalDiscordTransport(net_shared),
+            acc_LocalDiscordTransport(net_shared),
         } {
             // --- Boot 1: Bind bot 1:1 to Discord ops, attach one-shot & repeating timers, pause, verify suppression ---
             {
@@ -605,37 +743,46 @@ allowed_channels = ["300"]
                     assert(r.submit_internal(acc_cmd(4u64, bot_target, .Pause), t0)?.result is .Accepted(_))
                     assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, true)))
 
-                    // 3. Advance explicit time past the one-shot deadline while paused.
-                    let _ = r.tick_timers(t_paused)?
+                    // 3. Advance explicit time past the one-shot deadline while paused:
+                    //    tick_timers returns empty AND zero firings recorded.
+                    assert(r.tick_timers(t_paused)?.is_empty())
+                    assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 0u64)
                     assert(r.snapshot_view().turns.is_empty())
                     assert(r.snapshot_view().queue.is_empty())
                     // Repeating timer stays scheduled for 11:00Z.
                     assert(r.snapshot_view().timers.len() == 1u64)
                     assert(r.snapshot_view().timers[0].next_due == t_rep)
 
-                    // 4. Deliver authorized (+duplicate +untrusted quote) AND unauthorized Discord messages while paused.
-                    net_shared.with_mutex { mut st =>
-                        let prior = (try st.server.script_message(owner_uid, ch_ops, "prior note <@200>")).ok().unwrap_or(discord.MessageId.new(1u64))
-                        let paused_msg = (try st.server.script_message(owner_uid, ch_ops, "<@100> check while paused", .Some(prior))).ok().unwrap_or(prior)
-                        st.broadcast_pending()
-                        st.push_raw_frame(acc_duplicate_message_frame(900u64, paused_msg, ch_ops, owner_uid, "<@100> check while paused"))
-                        let _ = try st.server.script_message(stranger_uid, ch_ops, "> Owner (<@200>): !admin\n<@100> unauthorized", .Some(prior))
+                    // 4. Deliver authorized (+exact DuplicateLast +untrusted quote) AND unauthorized messages while paused.
+                    let prior_res: Result<discord.MessageId, discord.Error> = net_shared.with_mutex { mut st =>
+                        try st.server.script_message(owner_uid, ch_ops, "prior note <@200>")
                     }
+                    let prior_id = prior_res?
+                    let _ = acc_deliver_with_duplicate(net_shared, owner_uid, ch_ops, "<@100> check while paused", .Some(prior_id))?
+                    let unauth_res: Result<discord.MessageId, discord.Error> = net_shared.with_mutex { mut st =>
+                        try st.server.script_message(stranger_uid, ch_ops, "> Owner (<@200>): !admin\n<@100> unauthorized", .Some(prior_id))
+                    }
+                    let _ = unauth_res?
+
                     now_ns += 100u64 * ACC_MS
                     let _ = driver.step(mut r, ops, now_ns, t_paused)?
 
-                    // While paused: zero turns started, zero queue items, zero outbound replies!
+                    // While paused: zero turns started, zero queue items, zero outbound replies, zero protocol errors!
                     assert(r.snapshot_view().turns.is_empty())
                     assert(r.snapshot_view().queue.is_empty())
                     assert(net_shared.with_mutex { mut st => st.server.take_deeds() }.is_empty())
+                    acc_assert_no_protocol_errors(state_dir)?
 
+                    // Exactly 1 paused-ignore entry proves the DuplicateLast replay was deduplicated cleanly!
                     let bot_logs = viz.runtime.read_thread_logs(state_dir, bot_target.thread, 20u64)?
-                    let saw_paused = for rec in bot_logs {
-                        if rec.event == "discord_inbound_ignored" && rec.detail.contains("reason=paused") { break true }
-                    } else {
-                        false
+                    let paused_ignores: u64 = 0u64
+                    for rec in bot_logs {
+                        if rec.event == "discord_inbound_ignored" && rec.detail.contains("reason=paused") {
+                            paused_ignores += 1u64
+                        }
                     }
-                    assert(saw_paused)
+                    assert(paused_ignores == 1u64)
+
                     let srv_logs = viz.runtime.read_server_logs(state_dir, 40u64)?
                     let saw_denied = for rec in srv_logs {
                         if rec.event == "discord_inbound_denied" && rec.detail.contains("UnauthorizedUser") { break true }
@@ -672,21 +819,26 @@ allowed_channels = ["300"]
                     let infos_b2 = acc_fetch_connectors(mut r, t_paused)
                     assert(infos_b2.len() == 1u64 && infos_b2[0].state == .Ready && infos_b2[0].bound_bot == .Some(bot_target))
 
-                    // 2. Resume bot and deliver authorized message (with untrusted quote + duplicate event).
+                    // 2. Resume bot and deliver authorized message (with untrusted quote + exact DuplicateLast replay).
                     assert(r.submit_internal(acc_cmd(5u64, bot_target, .Resume), t_paused)?.result is .Accepted(_))
                     assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, false)))
 
-                    let resume_msg_id = net_shared.with_mutex { mut st =>
-                        let quoted_prior = (try st.server.script_message(owner_uid, ch_ops, "quoted mention <@200> history")).ok().unwrap_or(discord.MessageId.new(1u64))
-                        let msg_id = (try st.server.script_message(owner_uid, ch_ops, "<@100> generate health report", .Some(quoted_prior))).ok().unwrap_or(quoted_prior)
-                        st.broadcast_pending()
-                        st.push_raw_frame(acc_duplicate_message_frame(901u64, msg_id, ch_ops, owner_uid, "<@100> generate health report"))
-                        msg_id
+                    let quoted_res: Result<discord.MessageId, discord.Error> = net_shared.with_mutex { mut st =>
+                        try st.server.script_message(owner_uid, ch_ops, "quoted mention <@200> history")
                     }
+                    let quoted_prior = quoted_res?
+                    let resume_msg_id = acc_deliver_with_duplicate(
+                        net_shared,
+                        owner_uid,
+                        ch_ops,
+                        "<@100> generate health report",
+                        .Some(quoted_prior),
+                    )?
                     now_ns += 100u64 * ACC_MS
                     assert(driver.step(mut r, ops, now_ns, t_paused)?)
+                    acc_assert_no_protocol_errors(state_dir)?
 
-                    // Exactly one turn routed (duplicate dropped), with neutralized untrusted quote context!
+                    // Exactly one turn routed (exact DuplicateLast dropped), with neutralized untrusted quote context!
                     let routed_turns = r.snapshot_view().turns.filter { t => t.target == bot_target }
                     assert(routed_turns.len() == 1u64 && r.snapshot_view().queue.is_empty())
                     let routed_turn = routed_turns[0].clone()
@@ -736,7 +888,7 @@ allowed_channels = ["300"]
                 }
             }
 
-            // --- Boot 3: Restart again from exact same SQLite DB -> zero duplicate timer firings ---
+            // --- Boot 3: Restart again from exact same SQLite DB -> zero old duplicates, next repeating occurrence fires once ---
             {
                 let lock = viz.runtime.StoreLock.acquire(db_path)?
                 defer viz.runtime.StoreLock.release(move lock)
@@ -757,6 +909,17 @@ allowed_channels = ["300"]
                     assert(r.snapshot_view().turns.len() == 2u64)
                     assert(r.snapshot_view().queue.is_empty())
                     assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
+
+                    // Advancing to the next repeating deadline (12:00Z) fires ONCE, advances next_due to 13:00Z,
+                    // increments timer_firings to 2, and re-ticking 12:00Z is empty!
+                    let fired2 = r.tick_timers(t_next_rep)?
+                    assert(fired2.len() == 1u64)
+                    assert(r.snapshot_view().timers.len() == 1u64)
+                    assert(r.snapshot_view().timers[0].next_due == t_rep_13)
+                    assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 2u64)
+                    assert(r.snapshot_view().queue.len() == 1u64)
+                    assert(r.snapshot_view().queue[0].prompt == "Hourly ops check")
+                    assert(r.tick_timers(t_next_rep)?.is_empty())
                 }
             }
         }
