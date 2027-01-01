@@ -9,7 +9,7 @@ pub struct WireVersion { pub value: u64 }
 pub const ENVELOPE_VERSION: u8 = 1u8
 pub const VERSION: WireVersion = WireVersion { value: 14 }
 pub const MAX_TURNS: u64 = viz.contract.LIVE_TURNS
-pub const MAX_FRAME: u64 = viz.contract.DEFAULT_MAX_BLOB_BYTES + 1_048_576
+pub const MAX_FRAME: u64 = viz.contract.MAX_BLOB_BYTES + 1_048_576
 pub const MAX_STREAMS: u64 = 8
 
 @derive(Copy, Eq, Show)

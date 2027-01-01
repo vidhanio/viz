@@ -81,9 +81,22 @@ priv fn map_peer_failure(err: PeerError) -> Failure {
     }
 }
 
-priv linear enum PeerTransport {
-    Unix(viz.transport.Stream)
-    Ssh { stream: viz.transport.SshStream, timeout_ns: u64 }
+priv linear struct PeerTransport {
+    priv unix: Vec<viz.transport.Stream>
+    priv ssh: Vec<viz.transport.SshStream>
+    priv ssh_timeout_ns: u64 = 0u64
+}
+
+priv fn PeerTransport.unix(move stream: viz.transport.Stream) -> PeerTransport {
+    let unix = Vec.new_linear<viz.transport.Stream>()
+    unix.push_linear(move stream)
+    PeerTransport { unix, ssh: Vec.new_linear<viz.transport.SshStream>() }
+}
+
+priv fn PeerTransport.ssh(move stream: viz.transport.SshStream, timeout_ns: u64) -> PeerTransport {
+    let ssh = Vec.new_linear<viz.transport.SshStream>()
+    ssh.push_linear(move stream)
+    PeerTransport { unix: Vec.new_linear<viz.transport.Stream>(), ssh, ssh_timeout_ns: timeout_ns }
 }
 
 priv fn PeerTransport.send(
@@ -91,34 +104,25 @@ priv fn PeerTransport.send(
     move req: viz.transport.Request,
     timeout_override_ns: Option<u64> = .None,
 ) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
-    match move t {
-        .Unix(stream) => {
-            let res: Result<(), PeerError> = try {
-                match timeout_override_ns {
-                    .Some(ov) => stream.send_within(move req, ov) catch {
-                        std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
-                        err => fail peer_from_transport(err)
-                    }
-                    .None => stream.send(move req) catch {
-                        std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
-                        err => fail peer_from_transport(err)
-                    }
-                }
+    if t.unix.len_linear() > 0 {
+        match timeout_override_ns {
+            .Some(ov) => t.unix[0].send_within(move req, ov) catch {
+                std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
+                err => fail peer_from_transport(err)
             }
-            t = .Unix(move stream)
-            res?
+            .None => t.unix[0].send(move req) catch {
+                std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
+                err => fail peer_from_transport(err)
+            }
         }
-        .Ssh { stream, timeout_ns } => {
-            let effective_timeout = match timeout_override_ns {
-                .Some(ov) => ov
-                .None => timeout_ns
-            }
-            let res: Result<(), PeerError> = try {
-                stream.send_request(move req, effective_timeout) catch { err => fail peer_from_ssh(move err) }
-            }
-            t = .Ssh { stream: move stream, timeout_ns }
-            res?
+    } else if t.ssh.len_linear() > 0 {
+        let effective_timeout = match timeout_override_ns {
+            .Some(ov) => ov
+            .None => t.ssh_timeout_ns
         }
+        t.ssh[0].send_request(move req, effective_timeout) catch { err => fail peer_from_ssh(move err) }
+    } else {
+        fail .Closed("transport closed")
     }
 }
 
@@ -126,49 +130,36 @@ priv fn PeerTransport.recv(
     mut t: PeerTransport,
     timeout_override_ns: Option<u64> = .None,
 ) -> viz.transport.Response needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
-    match move t {
-        .Unix(stream) => {
-            let res: Result<viz.transport.Response, PeerError> = try {
-                match timeout_override_ns {
-                    .Some(ov) => stream.receive_within(ov) catch {
-                        std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
-                        err => fail peer_from_transport(err)
-                    }
-                    .None => stream.receive() catch {
-                        std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
-                        err => fail peer_from_transport(err)
-                    }
-                }
+    if t.unix.len_linear() > 0 {
+        match timeout_override_ns {
+            .Some(ov) => t.unix[0].receive_within(ov) catch {
+                std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
+                err => fail peer_from_transport(err)
             }
-            t = .Unix(move stream)
-            res?
+            .None => t.unix[0].receive() catch {
+                std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
+                err => fail peer_from_transport(err)
+            }
         }
-        .Ssh { stream, timeout_ns } => {
-            let effective_timeout = match timeout_override_ns {
-                .Some(ov) => ov
-                .None => timeout_ns
-            }
-            let res: Result<viz.transport.Response, PeerError> = try {
-                stream.receive_response(effective_timeout) catch { err => fail peer_from_ssh(move err) }
-            }
-            t = .Ssh { stream: move stream, timeout_ns }
-            res?
+    } else if t.ssh.len_linear() > 0 {
+        let effective_timeout = match timeout_override_ns {
+            .Some(ov) => ov
+            .None => t.ssh_timeout_ns
         }
+        t.ssh[0].receive_response(effective_timeout) catch { err => fail peer_from_ssh(move err) }
+    } else {
+        fail .Closed("transport closed")
     }
 }
 
 priv fn PeerTransport.close(move t: PeerTransport) needs { std.sys.Net, std.sys.Process } {
-    match move t {
-        .Unix(stream) => stream.close()
-        .Ssh { stream, .. } => stream.close()
-    }
+    let PeerTransport { unix, ssh, .. } = move t
+    unix.drain_with { move s => s.close() }
+    ssh.drain_with { move s => s.close() }
 }
 
 priv fn PeerTransport.recent_stderr(t: PeerTransport) -> str {
-    match t {
-        .Unix(_) => ""
-        .Ssh { stream, .. } => stream.recent_stderr()
-    }
+    if t.ssh.len_linear() > 0 { t.ssh[0].recent_stderr() } else { "" }
 }
 
 /// Unified client protocol connection over either a local Unix domain socket
@@ -190,7 +181,7 @@ pub fn PeerLink.open_unix(
         std.sys.IoError { kind, path: err_path } => fail peer_from_io(std.sys.IoError { kind, path: err_path })
         err => fail peer_from_transport(err)
     }
-    PeerLink { transport: .Unix(move stream), proto: ProtocolState.hello(version) }
+    PeerLink { transport: PeerTransport.unix(move stream), proto: ProtocolState.hello(version) }
 }
 
 pub fn PeerLink.open_unix_within(
@@ -206,7 +197,7 @@ pub fn PeerLink.open_unix_within(
         std.sys.IoError { kind, path: err_path } => fail peer_from_io(std.sys.IoError { kind, path: err_path })
         err => fail peer_from_transport(err)
     }
-    PeerLink { transport: .Unix(move stream), proto: ProtocolState.hello(version) }
+    PeerLink { transport: PeerTransport.unix(move stream), proto: ProtocolState.hello(version) }
 }
 
 pub fn PeerLink.from_ssh_stream(
@@ -216,7 +207,7 @@ pub fn PeerLink.from_ssh_stream(
 ) -> PeerLink needs { std.sys.Process, std.sys.Clock } fails { PeerError } {
     errdefer viz.transport.SshStream.close(move stream)
     stream.send_request(.Hello(version), timeout_ns) catch { err => fail peer_from_ssh(move err) }
-    PeerLink { transport: .Ssh { stream: move stream, timeout_ns }, proto: ProtocolState.hello(version) }
+    PeerLink { transport: PeerTransport.ssh(move stream, timeout_ns), proto: ProtocolState.hello(version) }
 }
 
 pub fn PeerLink.open_command(

@@ -43,8 +43,6 @@ pub enum MachineStatus {
     Incompatible { reason: str }
 }
 
-pub fn MachineStatus.is_online(s: MachineStatus) -> bool { s is .Online }
-
 /// Public summary of a registered machine peer and its last observed state.
 @derive(Eq)
 pub struct PeerSummary {
@@ -316,7 +314,7 @@ pub fn FederatedClient.reconnect(
 /// Applies a live snapshot strictly to its matching online peer.
 pub fn FederatedClient.observe(mut f: FederatedClient, snapshot: viz.contract.Snapshot) -> bool {
     let .Some(peer) = f.peers.get_view(snapshot.machine) else { return false }
-    if !peer.status.is_online() || snapshot.revision < peer.client.view.revision { return false }
+    if !(peer.status is .Online) || snapshot.revision < peer.client.view.revision { return false }
     let _ = f.peers.modify(snapshot.machine) { mut entry => entry.client.observe(snapshot) }
     true
 }
@@ -330,7 +328,7 @@ pub fn FederatedClient.apply_events(
     deltas: [viz.contract.Delta],
 ) -> bool {
     let .Some(peer) = f.peers.get_view(machine) else { return false }
-    if !peer.status.is_online() || to_seq <= peer.client.view.sync_seq { return false }
+    if !(peer.status is .Online) || to_seq <= peer.client.view.sync_seq { return false }
     let _ = f.peers.modify(machine) { mut entry => entry.client.apply_events(from_seq, to_seq, deltas) }
     true
 }
@@ -339,7 +337,7 @@ pub fn FederatedClient.apply_events(
 pub fn FederatedClient.receive(mut f: FederatedClient, reply: viz.contract.Reply) -> bool {
     let machine = reply.command.machine
     let .Some(peer) = f.peers.get_view(machine) else { return false }
-    if !peer.status.is_online() { return false }
+    if !(peer.status is .Online) { return false }
     let _ = f.peers.modify(machine) { mut entry => entry.client.receive(reply) }
     true
 }
@@ -384,7 +382,7 @@ pub fn FederatedClient.resolve_key(
     let found: Option<RemoteKey> = .None
     for m in fed_sorted_machines(f.peers) {
         let .Some(peer) = f.peers.get_view(m) else { continue }
-        if !peer.status.is_online() || !peer.client.view.catalog.has_thread(target) { continue }
+        if !(peer.status is .Online) || !peer.client.view.catalog.has_thread(target) { continue }
         if found.is_some() { fail RouteError.AmbiguousTarget }
         found = .Some(RemoteKey { machine: m, target })
     }
@@ -397,7 +395,7 @@ pub fn FederatedClient.locate_thread(f: FederatedClient, query: str) -> RemoteKe
     let found: Option<RemoteKey> = .None
     for m in fed_sorted_machines(f.peers) {
         let .Some(peer) = f.peers.get_view(m) else { continue }
-        if !peer.status.is_online() { continue }
+        if !(peer.status is .Online) { continue }
         for t in peer.client.view.catalog.threads {
             if query == "${t.target.thread.value}" || query == t.title {
                 if found.is_some() { fail RouteError.AmbiguousTarget }
@@ -414,7 +412,7 @@ pub fn FederatedClient.visible_threads(f: FederatedClient) -> Vec<FederatedThrea
     let out: Vec<FederatedThread> = []
     for machine in fed_sorted_machines(f.peers) {
         let .Some(peer) = f.peers.get_view(machine) else { continue }
-        if !peer.status.is_online() { continue }
+        if !(peer.status is .Online) { continue }
         for conv in peer.client.view.catalog.threads {
             out.push(FederatedThread { machine, machine_name: peer.name.clone(), is_local: peer.is_local, conversation: conv.clone() })
         }
@@ -427,7 +425,7 @@ pub fn FederatedClient.visible_projects(f: FederatedClient) -> Vec<FederatedProj
     let out: Vec<FederatedProject> = []
     for machine in fed_sorted_machines(f.peers) {
         let .Some(peer) = f.peers.get_view(machine) else { continue }
-        if !peer.status.is_online() { continue }
+        if !(peer.status is .Online) { continue }
         for ws in peer.client.view.catalog.projects {
             out.push(FederatedProject { machine, machine_name: peer.name.clone(), is_local: peer.is_local, workspace: ws.clone() })
         }
@@ -441,7 +439,7 @@ pub fn FederatedClient.visible_turns(f: FederatedClient, key: Option<RemoteKey> 
     for machine in fed_sorted_machines(f.peers) {
         if key is .Some(k) && k.machine != machine { continue }
         let .Some(peer) = f.peers.get_view(machine) else { continue }
-        if !peer.status.is_online() { continue }
+        if !(peer.status is .Online) { continue }
         for turn in peer.client.view.turns {
             if key is .Some(k) && turn.target != k.target { continue }
             out.push(FederatedTurn { machine, turn: turn.clone() })
@@ -482,12 +480,12 @@ pub fn FederatedClient.merge_search_results(
     let missed: Vec<viz.contract.Machine> = []
     for machine in fed_sorted_machines(f.peers) {
         let .Some(peer) = f.peers.get_view(machine) else { continue }
-        if !peer.status.is_online() { missed.push(machine) }
+        if !(peer.status is .Online) { missed.push(machine) }
     }
     missed.sort()
     for (machine, page) in pages {
         let .Some(peer) = f.peers.get_view(machine) else { continue }
-        if !peer.status.is_online() { continue }
+        if !(peer.status is .Online) { continue }
         for entry in page.entries {
             hits.push(FederatedHit { machine, machine_name: peer.name.clone(), entry: entry.clone() })
         }

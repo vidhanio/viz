@@ -51,7 +51,6 @@ pub fn ServerOps.warm_limits(ops: ServerOps) -> WarmLimits { ops.config.warm_lim
 pub fn ServerOps.agents(ops: ServerOps) -> view viz.contract.AgentCatalog from { ops } { ops.config.agents() }
 pub fn ServerOps.discord(ops: ServerOps) -> [DiscordTomlConfig] from { ops } { ops.config.discord() }
 fn ServerOps.settings_view(ops: ServerOps) -> view Settings from { ops } { ops.config.settings_view() }
-fn settings_view(ops: ServerOps) -> view Settings from { ops } { ops.settings_view() }
 
 pub fn ServerOps.log_event(ops: ServerOps, event: LogEvent) -> bool needs { std.Log, std.sys.Fs, std.sys.Clock } {
     try {
@@ -69,7 +68,7 @@ priv fn ops_log_systemd_err(ops: ServerOps, phase: str, err: SystemdStartupError
         component: "systemd",
         event: "systemd_notify_error",
         detail: "phase=$phase error=${std.text.show(err)}",
-        fields: [log.OwnedField.str("phase", phase)],
+        fields: [std.log.OwnedField.str("phase", phase)],
     })
 }
 
@@ -82,7 +81,7 @@ pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, 
                 component: "server",
                 event: "server_started",
                 detail: "ready systemd=true",
-                fields: [log.OwnedField.bool("systemd_notify", true)],
+                fields: [std.log.OwnedField.bool("systemd_notify", true)],
             })
         }
         .Ok(.Disabled) => {
@@ -92,7 +91,7 @@ pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, 
                 component: "server",
                 event: "server_started",
                 detail: "ready systemd=false",
-                fields: [log.OwnedField.bool("systemd_notify", false)],
+                fields: [std.log.OwnedField.bool("systemd_notify", false)],
             })
         }
         .Ok(.Failed) => {
@@ -102,7 +101,7 @@ pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, 
                 component: "systemd",
                 event: "systemd_notify_error",
                 detail: "phase=ready error=delivery_failed",
-                fields: [log.OwnedField.str("phase", "ready")],
+                fields: [std.log.OwnedField.str("phase", "ready")],
             })
         }
         .Err(err) => ops_log_systemd_err(ops, "ready", err)
@@ -120,10 +119,10 @@ priv fn project_log_label(target: viz.contract.Target) -> str {
     }
 }
 
-priv fn project_log_fields(target: viz.contract.Target, move extra: Vec<log.OwnedField>) -> Vec<log.OwnedField> {
-    let fields: Vec<log.OwnedField> = Vec.with_capacity(extra.len() + 1)
+priv fn project_log_fields(target: viz.contract.Target, move extra: Vec<std.log.OwnedField>) -> Vec<std.log.OwnedField> {
+    let fields: Vec<std.log.OwnedField> = Vec.with_capacity(extra.len() + 1)
     if target.project is .Some(p) {
-        fields.push(log.OwnedField.uint("project_id", p.value))
+        fields.push(std.log.OwnedField.uint("project_id", p.value))
     }
     for f in move extra {
         fields.push(move f)
@@ -144,8 +143,8 @@ pub fn ServerOps.log_turn_started(
         event: "turn_started",
         detail: "project=${project_log_label(target)} harness=$harness op_seq=${op.sequence}",
         fields: project_log_fields(target, [
-            log.OwnedField.str("harness", harness),
-            log.OwnedField.uint("op_seq", op.sequence),
+            std.log.OwnedField.str("harness", harness),
+            std.log.OwnedField.uint("op_seq", op.sequence),
         ]),
     })
 }
@@ -164,8 +163,8 @@ pub fn ServerOps.log_turn_finished(
         event: "turn_finished",
         detail: "project=${project_log_label(target)} outcome=$outcome op_seq=${op.sequence}",
         fields: project_log_fields(target, [
-            log.OwnedField.str("outcome", outcome),
-            log.OwnedField.uint("op_seq", op.sequence),
+            std.log.OwnedField.str("outcome", outcome),
+            std.log.OwnedField.uint("op_seq", op.sequence),
         ]),
     })
 }
@@ -184,9 +183,9 @@ pub fn ServerOps.log_worker_spawned(
         event: "worker_spawned",
         detail: "project=${project_log_label(target)} harness=$harness session_gen=$session_gen pid=$pid",
         fields: project_log_fields(target, [
-            log.OwnedField.str("harness", harness),
-            log.OwnedField.uint("session_gen", session_gen),
-            log.OwnedField.uint("pid", pid.to_u64()),
+            std.log.OwnedField.str("harness", harness),
+            std.log.OwnedField.uint("session_gen", session_gen),
+            std.log.OwnedField.uint("pid", pid.to_u64()),
         ]),
     })
 }
@@ -203,7 +202,7 @@ pub fn ServerOps.log_worker_evicted(
         event: "worker_evicted",
         detail: "project=${project_log_label(target)} reason=$reason",
         fields: project_log_fields(target, [
-            log.OwnedField.str("reason", reason),
+            std.log.OwnedField.str("reason", reason),
         ]),
     })
 }
@@ -220,7 +219,7 @@ pub fn ServerOps.log_timer_fired(
         event: "timer_fired",
         detail: "project=${project_log_label(target)} timer_id=${timer_id.value}",
         fields: project_log_fields(target, [
-            log.OwnedField.uint("timer_id", timer_id.value),
+            std.log.OwnedField.uint("timer_id", timer_id.value),
         ]),
     })
 }
@@ -259,7 +258,7 @@ pub fn begin_server_shutdown(
             event: "server_stopping",
             detail: "peers=${peers.len()}",
             fields: [
-                log.OwnedField.uint("peers", peers.len()),
+                std.log.OwnedField.uint("peers", peers.len()),
             ],
         })
     }
@@ -347,20 +346,20 @@ priv fn Runtime.promote_ready_queued(mut r: Runtime, now: viz.contract.Timestamp
     promoted
 }
 
-priv struct DispatchJob {
-    priv target: viz.contract.Target
-    priv id: viz.contract.Operation
-    priv revision: viz.contract.Revision
-    priv context_since: viz.contract.EntryPos
-    priv cwd: str
-    priv program: str
-    priv args: Vec<str>
-    priv env: Vec<(str, str)>
-    priv harness_name: str
-    priv model_name: Option<str>
-    priv effort_name: Option<str>
-    priv instructions: str
-    priv pinned: Option<acp.Version>
+struct DispatchJob {
+    target: viz.contract.Target
+    id: viz.contract.Operation
+    revision: viz.contract.Revision
+    context_since: viz.contract.EntryPos
+    cwd: str
+    program: str
+    args: Vec<str>
+    env: Vec<(str, str)>
+    harness_name: str
+    model_name: Option<str>
+    effort_name: Option<str>
+    instructions: str
+    pinned: Option<acp.Version>
 }
 
 priv fn effective_conv_instructions(conv: view viz.contract.Conversation) -> str {
@@ -485,7 +484,7 @@ priv fn Runtime.dispatch(
     let ready: Vec<DispatchJob> = []
     {
         let s = r.snapshot_view()
-        let settings = settings_view(ops)
+        let settings = ops.settings_view()
         for conv in s.catalog.threads {
             let target = conv.target
             let .Some(id) = r.store.state.next_work(target) else { continue }
@@ -579,21 +578,7 @@ priv fn Runtime.dispatch(
             }
             let gen = viz.contract.SessionGen { value: next_session_gen }
             next_session_gen += 1
-            let .Ok(worker) = try Worker.launch(
-                item.target,
-                item.program,
-                item.harness_name,
-                item.model_name,
-                item.effort_name,
-                item.instructions,
-                gen,
-                item.cwd,
-                offer,
-                move saved,
-                routing,
-                item.args.view_of(),
-                item.env.view_of(),
-            ) else {
+            let .Ok(worker) = try Worker.launch(item, gen, offer, move saved, routing) else {
                 r.progress(job, .Interrupted("agent launch failed"), wall_now)?
                 ops.log_turn_finished(item.target, item.id, "interrupted")
                 continue
@@ -734,7 +719,7 @@ priv fn Runtime.drive(
         let turn: Option<viz.contract.Turn> = .None
         {
             let s = r.snapshot_view()
-            let settings = settings_view(ops)
+            let settings = ops.settings_view()
             if active.is_none() {
                 if !s.catalog.has_thread(dest) {
                     retire_reason = .Some(.Deleted)
@@ -1125,7 +1110,7 @@ priv fn Runtime.drive(
                 } else {
                     .None
                 }
-                r.record_progress(job, change, save_binding, wall_now)?
+                r.progress(job, change, wall_now, save_binding)?
                 r.record_discovered_version(workers[index].harness_name, discovered_ver, workers[index].caps_steering, [])
                 ops.log_turn_started(dest, job.id, harness_tag)
             } else {
@@ -1287,9 +1272,8 @@ priv fn serve_loop(
     blob_dir: str,
     watch: std.sys.SignalWatcher,
     mut ops: ServerOps,
-    move activated: viz.transport.ActivatedSocket,
 ) needs { DiscordTransport, sql.Db, sql.sqlite.Sqlite, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    let r = Runtime.open(lock, sock_path, ops.machine(), ops.agents().to_owned(), .Some(blob_dir.clone()), viz.contract.BlobLimits {}, move activated)?
+    let r = Runtime.open(lock, sock_path, ops.machine(), ops.agents().to_owned(), .Some(blob_dir.clone()))?
     let workers = Vec.new_linear<Worker>()
     let pool = WarmPool.new(ops.warm_limits())
     let discord = DiscordDriver.new(ops.discord())
@@ -1323,14 +1307,10 @@ priv fn open_store_and_serve(
     blob_dir: str,
     watch: std.sys.SignalWatcher,
     mut ops: ServerOps,
-    move activated: viz.transport.ActivatedSocket,
 ) needs { DiscordTransport, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    let act = move activated
-    defer viz.transport.ActivatedSocket.close(move act)
     try {
         provide { sql.sqlite.Open(db_path, .{}) } {
-            let taken = std.mem.replace(mut act, viz.transport.ActivatedSocket.none())
-            serve_loop(lock, sock_path, blob_dir, watch, mut ops, move taken)?
+            serve_loop(lock, sock_path, blob_dir, watch, mut ops)?
         }
     } catch {
         Error.Locked => fail .Locked
@@ -1345,8 +1325,6 @@ priv fn open_store_and_serve(
 
 pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ConfigLoadError, SystemdStartupError, std.sys.IoError } {
     let systemd = SystemdBridge.from_current_process()?
-    let activated = systemd.take_activated_socket()?
-    defer viz.transport.ActivatedSocket.close(move activated)
     let ops = ServerOps.from_file(state, config, move systemd)?
     let watch = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move watch)?
@@ -1364,13 +1342,12 @@ pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, st
         defer std.sync.Channel.release(move rest_in)
         defer std.sync.Sink.release(move rest_out_tx)
         defer live_ws_cmd_channel_release(move ws_cmd_in)
-        let taken_act = std.mem.replace(mut activated, viz.transport.ActivatedSocket.none())
         let exit_err: ServeExit = scope {
             let rest_worker = fork { live_rest_worker(rest_in, rest_out_tx) }
             let ws_worker = fork { live_ws_supervisor(ws_cmd_in) }
             let res: ServeExit = provide { LiveDiscordTransport(move bus) } {
                 try {
-                    open_store_and_serve(db_path, lock, sock_path, blob_dir, watch, mut ops, move taken_act)?
+                    open_store_and_serve(db_path, lock, sock_path, blob_dir, watch, mut ops)?
                     .Ok
                 } catch {
                     Error.Locked => .Runtime(.Locked)

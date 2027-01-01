@@ -21,7 +21,7 @@ test "ThreadLogStore writes per-thread JSONL via MemFs and reads offline" {
                 component: "worker"
                 event: "turn.started"
                 detail: "harness=alpha op_seq=1"
-                fields: [log.OwnedField.str("harness", "alpha")]
+                fields: [std.log.OwnedField.str("harness", "alpha")]
             })?
 
             store.record(LogEvent {

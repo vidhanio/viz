@@ -1,7 +1,7 @@
 namespace viz.runtime
 
 /// Default remote binary invoked over SSH when not overridden in `[machines.<name>]`.
-pub const DEFAULT_REMOTE_BIN: str = "viz"
+priv const DEFAULT_REMOTE_BIN: str = "viz"
 /// Maximum number of configured remote machines in a single config file.
 pub const MAX_REMOTE_MACHINES: u64 = 128u64
 /// Maximum byte length of a validated machine name slug.

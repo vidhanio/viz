@@ -15,14 +15,14 @@ test "std.url route building, query encoding, and cursor validation" {
     assert(hist.url == "https://discord.com/api/v10/channels/555/messages?limit=100&before=777")
 
     let hist_min = build_read_history(
-        DEFAULT_API_BASE,
+        API_BASE,
         token,
         ReadHistoryRequest { channel_id: ch, limit: 0 },
     )?
     assert(hist_min.url == "https://discord.com/api/v10/channels/555/messages?limit=1")
 
     let hist_after = build_read_history(
-        DEFAULT_API_BASE,
+        API_BASE,
         token,
         ReadHistoryRequest { channel_id: ch, limit: 10, cursor: .Some(.After(msg)) },
     )?
@@ -39,11 +39,11 @@ test "std.url route building, query encoding, and cursor validation" {
     assert((try build_api_url("https://discord.com/api/v10", "no-leading-slash")) is .Err(.Malformed(_)))
 
     // Reaction URL encodes custom and Unicode emoji segments.
-    let react = build_add_reaction(DEFAULT_API_BASE, token, ch, msg, Emoji.parse("wave:999")?)?
+    let react = build_add_reaction(API_BASE, token, ch, msg, Emoji.parse("wave:999")?)?
     assert(react.method == .Put)
     assert(react.url == "https://discord.com/api/v10/channels/555/messages/777/reactions/wave%3A999/@me")
 
-    let unreact = build_remove_reaction(DEFAULT_API_BASE, token, ch, msg, Emoji.parse("🔥")?)?
+    let unreact = build_remove_reaction(API_BASE, token, ch, msg, Emoji.parse("🔥")?)?
     assert(unreact.method == .Delete)
     assert(unreact.url == "https://discord.com/api/v10/channels/555/messages/777/reactions/%F0%9F%94%A5/@me")
 }
@@ -53,11 +53,11 @@ test "REST send, multipart upload, edit, and response classification" {
     let ch = ChannelId.new(42)
 
     // Empty content + no files rejected.
-    assert((try build_send_message(DEFAULT_API_BASE, token, SendRequest { channel_id: ch })) is .Err(.Malformed(_)))
+    assert((try build_send_message(API_BASE, token, SendRequest { channel_id: ch })) is .Err(.Malformed(_)))
 
     // Default allowed_mentions never pings @everyone or roles.
     let send = build_send_message(
-        DEFAULT_API_BASE,
+        API_BASE,
         token,
         SendRequest { channel_id: ch, content: "hello", reply_to: .Some(MessageId.new(10)) },
     )?
@@ -69,7 +69,7 @@ test "REST send, multipart upload, edit, and response classification" {
 
     // Multipart upload encodes payload_json and file MIME parts.
     let mp = build_send_message(
-        DEFAULT_API_BASE,
+        API_BASE,
         token,
         SendRequest {
             channel_id: ch
@@ -87,7 +87,7 @@ test "REST send, multipart upload, edit, and response classification" {
 
     // Multipart boundary collision in payload_json or attachment bytes derives a collision-free suffix!
     let collide_req = build_send_message(
-        DEFAULT_API_BASE,
+        API_BASE,
         token,
         SendRequest {
             channel_id: ch
@@ -107,7 +107,7 @@ test "REST send, multipart upload, edit, and response classification" {
     // Aggregate upload size cap (25 MiB across all files in one message).
     let half_plus = Vec.filled<u8>(13u64 * 1024u64 * 1024u64, 65u8)
     let over_agg = try build_send_message(
-        DEFAULT_API_BASE,
+        API_BASE,
         token,
         SendRequest {
             channel_id: ch

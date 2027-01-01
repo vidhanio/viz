@@ -37,15 +37,20 @@ priv fn fedrt_cmd(
     }
 }
 
+priv fn fedrt_virtual_fd(id: u32) -> std.os.Fd fails { std.sys.IoError } {
+    let .Some(fd) = std.os.Fd.virtual(id) else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    move fd
+}
+
 // Lightweight Unix/Net stub for Runtime.open inside viz.runtime tests (package caps omit .Net).
 priv layer fedrt_StubUnix(): std.sys.Unix needs { std.sys.Fs } {
     fn listen(path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } {
         std.sys.Fs.write(path, [])?
-        std.os.from_raw(900)
+        fedrt_virtual_fd(900u32)?
     }
     fn listen_with_mode(path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
         std.sys.Fs.write(path, [])?
-        std.os.from_raw(901)
+        fedrt_virtual_fd(901u32)?
     }
     fn connect(_path: str) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ECONNREFUSED, "") }
     fn accept(_fd: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.IoError { kind: .WouldBlock, path: "" } }

@@ -282,7 +282,7 @@ test "discord connector: send, reply, history, react, upload, dedup, 429 backoff
             assert(false)
             return
         }
-        assert(outcome.is_delivered())
+        assert(outcome is .Delivered(_))
         now += 10 * DC_TEST_MS
     }
     assert(conn.next_rest_request(secrets, now).is_none())
@@ -328,7 +328,7 @@ test "discord connector: send, reply, history, react, upload, dedup, 429 backoff
         assert(false)
         return
     }
-    assert(rl_out2.is_delivered())
+    assert(rl_out2 is .Delivered(_))
 
     // 4. Explicit refusal (403 Forbidden) transitions cleanly to DeliveryOutcome.Refused without retrying.
     let d_refuse = DeliveryId { value: 201 }
@@ -400,7 +400,7 @@ test "discord connector: send, reply, history, react, upload, dedup, 429 backoff
         return
     }
     assert(dispatched_id == d_pending)
-    assert(after_out.is_delivered())
+    assert(after_out is .Delivered(_))
     assert(conn.next_rest_request(secrets, t_after + 1_000 * DC_TEST_MS).is_none())
 
     // Unresolved list still explicitly shows `d_inflight` as `.Uncertain`.
@@ -498,7 +498,7 @@ test "discord connector: secret redaction across Show/logs/errors/outbound messa
 
     let resp = server.execute_rest(disp.request)
     let out = conn.handle_rest_response(d_leak, resp, 1_000 * DC_TEST_MS)
-    assert(out.is_delivered())
+    assert(out is .Delivered(_))
 
     let stored = server.messages()
     assert(stored.len() == 1)
@@ -867,8 +867,8 @@ test "discord connector: pre-HELLO close, HELLO timeout, protocol error, check_s
     let t_send = ready_at3 + 2_000 * DC_TEST_MS
     let .Some((id0, out0)) = dc_pump_one_rest(mut conn, mut server, secrets, t_send) else { assert(false); return }
     let .Some((id1, out1)) = dc_pump_one_rest(mut conn, mut server, secrets, t_send + 100 * DC_TEST_MS) else { assert(false); return }
-    assert(id0 == DeliveryId { value: 20 } && out0.is_delivered())
-    assert(id1 == DeliveryId { value: 21 } && out1.is_delivered())
+    assert(id0 == DeliveryId { value: 20 } && out0 is .Delivered(_))
+    assert(id1 == DeliveryId { value: 21 } && out1 is .Delivered(_))
 
     // 6b. Non-resumable close code 1001 transitions to fresh reconnect and clears resume state.
     let ev_1001 = conn.on_gateway_closed(.Some(1001), t_send + 500 * DC_TEST_MS, 0)

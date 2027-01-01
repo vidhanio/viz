@@ -16,12 +16,12 @@ pub fn Client.promote(mut c: Client, target: viz.contract.Target, id: Option<viz
     c.issue(target, .Promote(id))
 }
 
-pub fn Client.edit_queue_with_attachments(
+pub fn Client.edit_queue(
     mut c: Client,
     target: viz.contract.Target,
     id: viz.contract.QueueId,
     prompt: str,
-    attachments: Vec<viz.contract.AttachmentSlot>,
+    attachments: Vec<viz.contract.AttachmentSlot> = [],
 ) -> viz.contract.Command {
     c.issue(target, .EditQueue { id, prompt: prompt.clone(), attachments: attachments.clone() })
 }
@@ -33,16 +33,7 @@ pub fn Client.edit_queue_batch(
     prompt: str,
     batch: AttachmentBatch,
 ) -> viz.contract.Command {
-    c.edit_queue_with_attachments(target, id, prompt, batch.slots)
-}
-
-pub fn Client.edit_queue(
-    mut c: Client,
-    target: viz.contract.Target,
-    id: viz.contract.QueueId,
-    prompt: str,
-) -> viz.contract.Command {
-    c.edit_queue_with_attachments(target, id, prompt, [])
+    c.edit_queue(target, id, prompt, batch.slots)
 }
 
 pub fn Client.stop_tree(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {

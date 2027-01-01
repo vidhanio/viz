@@ -167,7 +167,7 @@ priv fn validate_attachments(attachments: [viz.contract.AttachmentSlot], blobs_o
     if !blobs_ok || attachments.len > viz.contract.MAX_ATTACHMENTS { fail .Invalid }
     for slot in attachments {
         if !slot.blob.digest.is_valid() { fail .Invalid }
-        if slot.blob.size_bytes == 0 || slot.blob.size_bytes > viz.contract.DEFAULT_MAX_BLOB_BYTES { fail .Invalid }
+        if slot.blob.size_bytes == 0 || slot.blob.size_bytes > viz.contract.MAX_BLOB_BYTES { fail .Invalid }
         if slot.blob.mime.len() > viz.contract.MAX_BLOB_MIME || slot.blob.filename.len() > viz.contract.MAX_BLOB_FILENAME { fail .Invalid }
     }
 }

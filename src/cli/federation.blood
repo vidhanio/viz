@@ -97,7 +97,7 @@ priv fn fed_peer_reason(err: viz.connection.PeerError, stderr: str) -> str {
 priv fn fed_missed_names(fed: viz.client.FederatedClient) -> Vec<str> {
     let missed: Vec<str> = []
     for peer in fed.peers() {
-        if !peer.status.is_online() {
+        if !(peer.status is .Online) {
             missed.push(peer.name.value.clone())
         }
     }
@@ -106,7 +106,7 @@ priv fn fed_missed_names(fed: viz.client.FederatedClient) -> Vec<str> {
 
 priv fn fed_any_online(fed: viz.client.FederatedClient) -> bool {
     for peer in fed.peers() {
-        if peer.status.is_online() { return true }
+        if peer.status is .Online { return true }
     }
     false
 }
@@ -134,7 +134,7 @@ priv enum ProbeStep {
 }
 
 priv enum PeerSearchStatus {
-    None
+    Skipped
     Matched
     NoProject
     AmbiguousProject(str)
@@ -257,7 +257,7 @@ priv fn fed_probe_one(
             } else if search_opt is .Some(s_args) {
                 fed_probe_query(mut link, mut tmp, target.name.value, s_args)
             } else {
-                .Online(.None)
+                .Online(.Skipped)
             }
         }
     }
@@ -339,7 +339,7 @@ priv fn fed_probe_peers(
                             search_error = .Some(msg.clone())
                         }
                     }
-                    .None | .NoProject => {}
+                    .Skipped | .NoProject => {}
                 }
             }
         }
@@ -431,7 +431,7 @@ priv fn fed_resolve_project_filter(
     let matched_ids: Map<u64, u64> = Map.new()
     let online_count: u64 = 0u64
     for peer in fed.peers() {
-        if !peer.status.is_online() { continue }
+        if !(peer.status is .Online) { continue }
         online_count += 1u64
         let .Some(snap) = fed.peer_snapshot(peer.machine) else { continue }
         let found: Option<u64> = .None
@@ -552,7 +552,7 @@ priv fn write_federated_list(
             active: t.active.clone(),
         })
     }
-    write_thread_rows(rows, args.tree, args.include_archived)?
+    write_thread_rows(rows, ThreadListViewOptions { tree: args.tree, include_archived: args.include_archived })?
     fed_warn_missed(missed.view_of())
     if fed_any_online(fed) { 0u8 } else { 4u8 }
 }

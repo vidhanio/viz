@@ -38,7 +38,7 @@ Everything in viz builds on five orthogonal primitives:
 
 ## 2. Package Boundaries & Standalone SDKs
 
-Enforced by Blood manifests and [tools/lab/boundaries_tests.blood](tools/lab/boundaries_tests.blood):
+Enforced by Blood manifests and `blood check --frozen`:
 
 | Path & Package | Allowed App Deps | Caps | Owns |
 | --- | --- | --- | --- |

@@ -6,14 +6,23 @@ namespace viz.runtime
 // - Orderly ShutdownCoordinator teardown with zero leaked workers, children, peers, store, socket, lock
 
 priv struct opsrt_SockState {
-    priv next_fd: i32 = 100
-    priv pending_accept: Vec<i32> = []
+    priv next_fd: u32 = 100u32
+    priv pending_accept: Vec<u32> = []
     priv pending_accept_errors: Vec<std.sys.IoKind> = []
     priv stale_sockets: Set<str> = Set.new()
     priv live_sockets: Set<str> = Set.new()
-    priv peers: Map<i32, i32> = Map.new()
-    priv inbox: Map<i32, Vec<u8>> = Map.new()
-    priv closed: Set<i32> = Set.new()
+    priv peers: Map<u32, u32> = Map.new()
+    priv inbox: Map<u32, Vec<u8>> = Map.new()
+    priv closed: Set<u32> = Set.new()
+}
+
+priv fn opsrt_virtual_fd(id: u32) -> std.os.Fd fails { std.sys.IoError } {
+    let .Some(fd) = std.os.Fd.virtual(id) else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    move fd
+}
+
+priv fn opsrt_fd_id(fd: view std.os.Fd) -> u32 {
+    fd.borrow().virtual_id() ?? 0u32
 }
 
 priv layer opsrt_MockSocketFs(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>): std.sys.Fs needs { std.sys.Fs } {
@@ -38,7 +47,7 @@ priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>
             s.next_fd += 1
             id
         }
-        std.os.from_raw(fd)
+        opsrt_virtual_fd(fd)?
     }
     fn listen_with_mode(path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
         let busy = state.with_mutex { s => s.live_sockets.contains(path) || s.stale_sockets.contains(path) }
@@ -48,12 +57,12 @@ priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>
         std.sys.Fs.write(path, [])?
         let fd = state.with_mutex { mut s =>
             let id = s.next_fd
-            s.next_fd += 1
+            s.next_fd += 1u32
             let _ = s.stale_sockets.remove(path)
             let _ = s.live_sockets.insert(path.clone())
             id
         }
-        std.os.from_raw(fd)
+        opsrt_virtual_fd(fd)?
     }
     fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
         if !(std.sys.Fs.exists(path)?) {
@@ -65,8 +74,8 @@ priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>
         }
         let client_fd = state.with_mutex { mut s =>
             let cfd = s.next_fd
-            let sfd = s.next_fd + 1
-            s.next_fd += 2
+            let sfd = s.next_fd + 1u32
+            s.next_fd += 2u32
             s.peers.insert(cfd, sfd)
             s.peers.insert(sfd, cfd)
             s.inbox.insert(cfd, [])
@@ -74,7 +83,7 @@ priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>
             s.pending_accept.push(sfd)
             cfd
         }
-        std.os.from_raw(client_fd)
+        opsrt_virtual_fd(client_fd)?
     }
     fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         let injected_err: Option<std.sys.IoKind> = state.with_mutex { mut s =>
@@ -91,12 +100,12 @@ priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>
         if injected_err is .Some(kind) {
             fail std.sys.IoError { kind, path: "" }
         }
-        let accepted: Option<i32> = state.with_mutex { mut s =>
+        let accepted: Option<u32> = state.with_mutex { mut s =>
             if s.pending_accept.is_empty() {
                 .None
             } else {
                 let first = s.pending_accept[0]
-                let rest: Vec<i32> = []
+                let rest: Vec<u32> = []
                 for i in 1..s.pending_accept.len() { rest.push(s.pending_accept[i]) }
                 s.pending_accept = move rest
                 .Some(first)
@@ -105,7 +114,7 @@ priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>
         let .Some(fd) = accepted else {
             fail std.sys.IoError { kind: .WouldBlock, path: "" }
         }
-        std.os.from_raw(fd)
+        opsrt_virtual_fd(fd)?
     }
     fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
@@ -145,7 +154,7 @@ priv layer opsrt_MockNet(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>
         fail std.sys.io_of(std.os.ENOTSUP, "")
     }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        let raw = fd.borrow().raw_fd()
+        let raw = opsrt_fd_id(fd)
         let ok = state.with_mutex { mut s =>
             let .Some(peer) = s.peers.lookup(raw) else { return false }
             if s.closed.contains(peer) { return false }
@@ -159,7 +168,7 @@ priv layer opsrt_MockNet(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         let slice = tx.view_of()
         if from >= slice.len() { return 0u64 }
-        let raw = fd.borrow().raw_fd()
+        let raw = opsrt_fd_id(fd)
         let count = slice.len() - from
         let ok = state.with_mutex { mut s =>
             let .Some(peer) = s.peers.lookup(raw) else { return false }
@@ -181,7 +190,7 @@ priv layer opsrt_MockNet(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
         if max_bytes == 0u64 { return 0u64 }
-        let raw = fd.borrow().raw_fd()
+        let raw = opsrt_fd_id(fd)
         let (chunk, eof): (Vec<u8>, bool) = state.with_mutex { mut s =>
             let buf = s.inbox.remove(raw) ?? []
             if buf.is_empty() {
@@ -206,7 +215,7 @@ priv layer opsrt_MockNet(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>
         fail std.sys.IoError { kind: .WouldBlock, path: "" }
     }
     fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
-        let raw = fd.borrow().raw_fd()
+        let raw = opsrt_fd_id(fd)
         state.with_mutex { mut s =>
             match s.inbox.get_view(raw) {
                 .Some(buf) => buf.len()
@@ -225,7 +234,8 @@ priv layer opsrt_MockNet(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>
         fail std.sys.io_of(std.os.ENOTSUP, "")
     }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
-        let raw = std.os.into_raw(move fd)
+        let raw = opsrt_fd_id(fd)
+        let _ = std.os.into_raw(move fd)
         state.with_mutex { mut s =>
             let _ = s.closed.insert(raw)
         }
@@ -717,7 +727,7 @@ user = "bob"
 """)?
 
             let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
-            let sv = settings_view(ops)
+            let sv = ops.settings_view()
             assert(sv.program == "/bin/alpha")
             assert(sv.discord.len() == 1u64)
             assert(sv.discord[0].name == "ops")
@@ -745,20 +755,18 @@ priv layer opsrt_MockNotifyProcess(exit_code: u8): std.sys.Process needs { std.s
     ..
 }
 
-test "systemd bridge: status sanitization, env validation, multi-fd cleanup, ready failure, and watchdog confirmation" {
+test "systemd bridge: status sanitization, env validation, ready failure, and watchdog confirmation" {
     // 1. Status sanitization strips control chars/newlines and bounds length.
     assert(sanitize_systemd_status("ok\r\nready\t\u{0007}\u{007f}!") == "ok ready !")
     let long_status = std.text.repeat("x", 1200)
     assert(sanitize_systemd_status(long_status).len() == MAX_STATUS_BYTES)
 
-    // 2. Env parsing rejects malformed LISTEN_FDNAMES, WATCHDOG_USEC, and closes excess fds on LISTEN_FDS > 1.
+    // 2. Env parsing rejects malformed NOTIFY_SOCKET and WATCHDOG_USEC.
     let self_pid = 4242u64
-    let env_bad_names = std.sys.EnvMap.from([
-        ("LISTEN_PID", "$self_pid"),
-        ("LISTEN_FDS", "1"),
-        ("LISTEN_FDNAMES", "a:b"),
+    let env_bad_notify = std.sys.EnvMap.from([
+        ("NOTIFY_SOCKET", "relative/path"),
     ])?
-    provide { std.sys.Env.Fixed(move env_bad_names) } {
+    provide { std.sys.Env.Fixed(move env_bad_notify) } {
         assert((try SystemdBridge.from_env(self_pid)) is .Err(.Protocol(_)))
     }
 
@@ -766,29 +774,6 @@ test "systemd bridge: status sanitization, env validation, multi-fd cleanup, rea
     provide { std.sys.Env.Fixed(move env_bad_wd) } {
         assert((try SystemdBridge.from_env(self_pid)) is .Err(.Protocol(_)))
     }
-
-    let env_too_many = std.sys.EnvMap.from([
-        ("LISTEN_PID", "$self_pid"),
-        ("LISTEN_FDS", "3"),
-    ])?
-    let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
-    defer std.sync.Shared.release_mutex(move sock)
-    provide { std.sys.Env.Fixed(move env_too_many), std.sys.MemFs, opsrt_MockNet(sock) } {
-        let bridge_many = SystemdBridge.from_env(self_pid)?
-        let too_many = try {
-            let s = bridge_many.take_activated_socket()?
-            viz.transport.ActivatedSocket.close(move s)
-            false
-        } catch {
-            SystemdStartupError.TooManyActivatedFds { count: 3u64 } => true
-            SystemdStartupError.Protocol(_) | SystemdStartupError.TooManyActivatedFds { .. } | SystemdStartupError.InvalidActivatedFd { .. } => false
-        }
-        assert(too_many)
-    }
-    let closed_all = sock.with_mutex { s =>
-        s.closed.contains(3i32) && s.closed.contains(4i32) && s.closed.contains(5i32)
-    }
-    assert(closed_all)
 
     // 3. Failed systemd-notify --ready delivery keeps phase at Starting and does not arm watchdog;
     //    confirmed exit-0 delivery advances phase to Ready and confirms watchdog only on exit-0.

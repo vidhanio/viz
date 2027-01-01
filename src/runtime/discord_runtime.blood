@@ -800,9 +800,9 @@ pub fn DiscordDriver.start_peer_rpc(
             let metas: Vec<viz.contract.BlobRef> = Vec.with_capacity(attachments.len())
             let total_bytes: u64 = 0u64
             for digest in attachments {
-                let meta = match r.stat_discord_upload(digest) {
+                let meta = match (try r.stat_discord_upload(digest)) {
                     .Ok(m) => m
-                    .Err(msg) => return .Some(.DiscordError(msg))
+                    .Err(err) => return .Some(.DiscordError(err.message))
                 }
                 total_bytes = total_bytes.saturating_add(meta.size_bytes)
                 if total_bytes > discord.MAX_FILE_BYTES {
@@ -819,9 +819,9 @@ pub fn DiscordDriver.start_peer_rpc(
                     files.push(cached)
                     continue
                 }
-                let raw_upload = match r.read_discord_upload_bytes(meta, remaining_budget) {
+                let raw_upload = match (try r.read_discord_upload_bytes(meta, remaining_budget)) {
                     .Ok(u) => u
-                    .Err(msg) => return .Some(.DiscordError(msg))
+                    .Err(err) => return .Some(.DiscordError(err.message))
                 }
                 remaining_budget = remaining_budget.saturating_sub(raw_upload.bytes.len())
                 let scrubbed = d.hub.scrub_file_upload(raw_upload)
@@ -1157,7 +1157,7 @@ pub fn DiscordDriver.step(
                 }
                 match try d.hub.connect(name, secrets, now_ns) {
                     .Ok(_) => {
-                        let url = (try d.hub.connect_url(name)).ok() ?? discord.DEFAULT_GATEWAY_URL
+                        let url = (try d.hub.connect_url(name)).ok() ?? discord.GATEWAY_URL
                         match try DiscordTransport.ws_open(name, url) {
                             .Ok(handle) => {
                                 d.handles.insert(name.clone(), handle)

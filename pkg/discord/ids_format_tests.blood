@@ -48,7 +48,7 @@ test "BotToken validation and redaction across Show, RestRequest, GatewaySession
 
     // RestRequest and GatewaySession never expose raw token in Show.
     let req = build_send_message(
-        DEFAULT_API_BASE,
+        API_BASE,
         token,
         SendRequest { channel_id: ChannelId.new(10), content: "hello" },
     )?

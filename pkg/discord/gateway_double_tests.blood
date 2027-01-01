@@ -13,7 +13,7 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
 
     let gw = GatewaySession.new(token, Intents.default_bot())
     assert(gw.phase() == .Disconnected)
-    assert(gw.connect_url() == DEFAULT_GATEWAY_URL)
+    assert(gw.connect_url() == GATEWAY_URL)
 
     // 1. Hello -> Identify -> Ready.
     let hello = server.connect_gateway(10_000)
@@ -221,7 +221,7 @@ test "gateway rejects ws:// downgrade, handles partial MESSAGE_UPDATE, nullable 
     server.add_bot(UserId.new(10), "bot", token)
     server.add_channel(ch, "general")
     server.queue_rest_fault(.RateLimit { retry_after_ms: 1050, global: false })
-    let req = build_trigger_typing(DEFAULT_API_BASE, token, ch)?
+    let req = build_trigger_typing(API_BASE, token, ch)?
     let resp = server.execute_rest(req)
     assert(resp.header("Retry-After") == .Some("1.050"))
     assert((try classify_response(resp)) == .Err(.RateLimited { retry_after_ms: 1050, global: false }))
@@ -242,18 +242,18 @@ test "LocalDiscord REST operations, multipart files, faults, and replayable scri
     server.add_direct_channel(dm, alice, bot_id)
 
     // Bad token rejected with 401.
-    let bad_req = build_trigger_typing(DEFAULT_API_BASE, wrong_token, ch)?
+    let bad_req = build_trigger_typing(API_BASE, wrong_token, ch)?
     assert((try decode_empty_response(server.execute_rest(bad_req))) is .Err(.Unauthorized))
 
     // Normal send + reply + edit + reaction + unreaction + typing + multipart upload + history + get_channel.
     let m1 = decode_message_response(server.execute_rest(build_send_message(
-        DEFAULT_API_BASE,
+        API_BASE,
         token,
         SendRequest { channel_id: ch, content: "first message" },
     )?))?
     let binary_png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 0xffu8, 0xfeu8]
     let m2 = decode_message_response(server.execute_rest(build_send_message(
-        DEFAULT_API_BASE,
+        API_BASE,
         token,
         SendRequest {
             channel_id: ch
@@ -273,18 +273,18 @@ test "LocalDiscord REST operations, multipart files, faults, and replayable scri
     assert(m2.attachments[1].size == binary_png.len())
 
     let edited = decode_message_response(server.execute_rest(build_edit_message(
-        DEFAULT_API_BASE,
+        API_BASE,
         token,
         EditRequest { channel_id: ch, message_id: m1.id, content: "first message (edited)" },
     )?))?
     assert(edited.edited && edited.content == "first message (edited)")
 
-    decode_empty_response(server.execute_rest(build_add_reaction(DEFAULT_API_BASE, token, ch, m1.id, Emoji.parse("👍")?)?))?
-    decode_empty_response(server.execute_rest(build_remove_reaction(DEFAULT_API_BASE, token, ch, m1.id, Emoji.parse("👍")?)?))?
-    decode_empty_response(server.execute_rest(build_trigger_typing(DEFAULT_API_BASE, token, ch)?))?
+    decode_empty_response(server.execute_rest(build_add_reaction(API_BASE, token, ch, m1.id, Emoji.parse("👍")?)?))?
+    decode_empty_response(server.execute_rest(build_remove_reaction(API_BASE, token, ch, m1.id, Emoji.parse("👍")?)?))?
+    decode_empty_response(server.execute_rest(build_trigger_typing(API_BASE, token, ch)?))?
 
     let hist = decode_history_response(server.execute_rest(build_read_history(
-        DEFAULT_API_BASE,
+        API_BASE,
         token,
         ReadHistoryRequest { channel_id: ch, limit: 10 },
     )?))?
@@ -292,7 +292,7 @@ test "LocalDiscord REST operations, multipart files, faults, and replayable scri
     assert(hist[0].id == m1.id && hist[1].id == m2.id)
     assert(hist[0].guild_id.is_none())
 
-    let dm_chan = decode_channel_response(server.execute_rest(build_get_channel(DEFAULT_API_BASE, token, dm)?))?
+    let dm_chan = decode_channel_response(server.execute_rest(build_get_channel(API_BASE, token, dm)?))?
     assert(dm_chan.kind == .Direct)
     assert(dm_chan.recipients == [alice])
 
@@ -314,7 +314,7 @@ test "LocalDiscord REST operations, multipart files, faults, and replayable scri
     assert(script_frames[2].contains("\"op\":7"))
     assert(script_frames[3].contains("\"op\":9"))
 
-    let typing_req = build_trigger_typing(DEFAULT_API_BASE, token, ch)?
+    let typing_req = build_trigger_typing(API_BASE, token, ch)?
     assert((try decode_empty_response(server.execute_rest(typing_req))) == .Err(.RateLimited { retry_after_ms: MIN_RETRY_DELAY_MS, global: false }))
     assert((try decode_empty_response(server.execute_rest(typing_req))) == .Err(.Refused { status: 502, code: .None }))
     assert((try decode_empty_response(server.execute_rest(typing_req))) == .Err(.Forbidden { code: .Some(50013) }))

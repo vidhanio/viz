@@ -33,10 +33,6 @@ pub fn DeliveryOutcome.is_unresolved(o: DeliveryOutcome) -> bool {
     o is .Pending | .Uncertain(_)
 }
 
-pub fn DeliveryOutcome.is_delivered(o: DeliveryOutcome) -> bool {
-    o is .Delivered(_)
-}
-
 /// Supported outbound REST operations dispatched via `pkg/discord` builders & decoders.
 @derive(Eq, Show)
 pub enum OutboundOp {

@@ -47,7 +47,7 @@ test "ignore-late-confirmations" {
     let att2 = AttemptId { value: 11 }
     let att3 = AttemptId { value: 12 }
     assert(tracker.submit(target, qc, att1))
-    assert(tracker.abandon(target, qc, att1))
+    assert(tracker.confirm(target, qc, att1))
     assert(tracker.submit(target, qc, att2))
     assert(test_active_attempt(tracker, target, qc) == .Some(att2))
 
@@ -193,7 +193,7 @@ test "answer tracker preserves unrelated questions and newer attempts under rand
                 }
                 3 => {
                     if expected.get_cloned(key) is .Some(att) {
-                        if !tracker.abandon(target, qid, att) { ok = false }
+                        if !tracker.confirm(target, qid, att) { ok = false }
                         let _ = expected.remove(key)
                     }
                 }

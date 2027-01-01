@@ -3,8 +3,8 @@ namespace viz.runtime
 // Safe Git worktree lifecycle — creation with viz-only setup + timeout/cleanup
 // and guarded removal preview.
 
-pub const DEFAULT_SETUP_TIMEOUT_MS: u64 = 60_000u64
-pub const DEFAULT_GIT_TIMEOUT_MS: u64 = 30_000u64
+priv const DEFAULT_SETUP_TIMEOUT_MS: u64 = 60_000u64
+priv const DEFAULT_GIT_TIMEOUT_MS: u64 = 30_000u64
 
 @derive(Eq, Show)
 pub struct WorktreeConfig {
@@ -14,7 +14,10 @@ pub struct WorktreeConfig {
     pub setup_timeout_ms: u64 = DEFAULT_SETUP_TIMEOUT_MS
 }
 
-pub fn WorktreeConfig.default() -> WorktreeConfig { WorktreeConfig {} }
+@derive(Eq, Show)
+pub struct WorktreeRollbackError {
+    pub message: str
+}
 
 @derive(Eq, Show)
 pub struct CreatedWorktree {
@@ -277,9 +280,11 @@ pub fn UnadmittedWorktree.commit(move token: UnadmittedWorktree) -> CreatedWorkt
 /// Safely rolls back an unadmitted worktree: verifies linked worktree ownership and
 /// unchanged branch tip OID, removes via `git worktree remove` (never `remove_tree`),
 /// and atomically deletes the branch only if its tip still equals `base_oid`.
-pub fn UnadmittedWorktree.rollback(move token: UnadmittedWorktree) -> Result<(), str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+pub fn UnadmittedWorktree.rollback(move token: UnadmittedWorktree) needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { WorktreeRollbackError } {
     let UnadmittedWorktree { repo_root, created, base_oid } = move token
-    cleanup_failed_worktree(repo_root, created.path.path, created.branch, base_oid)
+    if cleanup_failed_worktree(repo_root, created.path.path, created.branch, base_oid) is .Err(message) {
+        fail WorktreeRollbackError { message }
+    }
 }
 
 priv fn cleanup_failed_worktree(
@@ -381,7 +386,7 @@ pub fn create_worktree(
     worktree_path: str,
     branch: BranchName,
     start_point: Option<str> = .None,
-    config: WorktreeConfig = WorktreeConfig.default(),
+    config: WorktreeConfig = WorktreeConfig {},
 ) -> CreatedWorktree needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { WorktreeError } {
     let target_path = validate_worktree_path(worktree_path)?
     let valid_branch = BranchName.parse(branch.value) catch { e => fail .Git { error: e } }
@@ -543,7 +548,7 @@ pub fn create_unadmitted_worktree(
     worktree_path: str,
     branch: BranchName,
     start_point: Option<str> = .None,
-    config: WorktreeConfig = WorktreeConfig.default(),
+    config: WorktreeConfig = WorktreeConfig {},
 ) -> UnadmittedWorktree needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { WorktreeError } {
     let created = create_worktree(repo_root, worktree_path, branch, start_point, config)?
     let base_oid = match resolve_branch_tip(repo_root, created.branch) {

@@ -114,7 +114,7 @@ test "discord config: parses [connectors.discord.*] with defaults, overrides, an
     assert(!policy.is_allowed_user(discord.UserId.new(999)))
 
     let conn_cfg = ops.to_connector_config()
-    assert(conn_cfg.token_secret == ops.token_env && conn_cfg.api_base == discord.DEFAULT_API_BASE)
+    assert(conn_cfg.token_secret == ops.token_env && conn_cfg.api_base == discord.API_BASE)
 
     let custom = cfgs[1].clone()
     assert(custom.name == "custom" && !custom.enabled && custom.allow_dm)
@@ -215,7 +215,7 @@ allowed_channels = ["300"]
         assert(false)
         return
     }
-    assert(outcome.is_delivered())
+    assert(outcome is .Delivered(_))
 }
 
 test "discord runtime: end-to-end hub auth, untrusted quote rejection, 429/disconnect recovery, revocation, and zero leaks" {
@@ -294,7 +294,7 @@ allowed_channels = ["700"]
     assert(rl_out1 == .Pending && hub.next_rest_request("alpha", secrets, t_rl + 100 * DRT_MS)?.is_none())
     let t_rl_ok = t_rl + discord.MIN_RETRY_DELAY_NS
     let (_, rl_out2) = drt_expect_pump(drt_pump_local_rest_one(mut hub, "alpha", mut server, secrets, t_rl_ok)?)?
-    assert(rl_out2.is_delivered())
+    assert(rl_out2 is .Delivered(_))
 
     let d_inflight = DeliveryId { value: 201 }
     let d_pending = DeliveryId { value: 202 }
@@ -315,7 +315,7 @@ allowed_channels = ["700"]
 
     let _ = drt_handshake_local(mut hub, "alpha", mut server, secrets, t_disc + 2_000 * DRT_MS)?
     let (dispatched_id, after_out) = drt_expect_pump(drt_pump_local_rest_one(mut hub, "alpha", mut server, secrets, t_disc + 3_000 * DRT_MS)?)?
-    assert(dispatched_id == d_pending && after_out.is_delivered())
+    assert(dispatched_id == d_pending && after_out is .Delivered(_))
 
     // 4. Status summaries & zero token leaks across Show, status_summaries, diagnostics, and ThreadLogStore JSONL logs.
     let summaries = hub.status_summaries()

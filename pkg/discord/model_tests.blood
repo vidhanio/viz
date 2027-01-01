@@ -572,7 +572,7 @@ test "deterministic Emoji, keycap #️⃣, build_api_url traversal, resume host 
     let encoded_keycap = encode_emoji_path(keycap)
     assert(encoded_keycap.starts_with("%23") && !encoded_keycap.contains("#"))
     let tok = BotToken.parse("emoji-keycap-token")?
-    let react_req = build_add_reaction(DEFAULT_API_BASE, tok, ChannelId.new(10), MessageId.new(20), keycap)?
+    let react_req = build_add_reaction(API_BASE, tok, ChannelId.new(10), MessageId.new(20), keycap)?
     assert(react_req.url.contains("/reactions/%23") && !react_req.url.contains("#"))
 
     let bad_paths: Vec<str> = [
@@ -584,7 +584,7 @@ test "deterministic Emoji, keycap #️⃣, build_api_url traversal, resume host 
         "no-slash",
     ]
     for bad_p in bad_paths {
-        assert((try build_api_url(DEFAULT_API_BASE, bad_p)).is_err())
+        assert((try build_api_url(API_BASE, bad_p)).is_err())
     }
 
     // Resume gateway URL host & port 443 pinning.

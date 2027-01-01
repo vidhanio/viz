@@ -166,7 +166,7 @@ fn run_worktree_command(move cmd: viz.cli.WorktreeCommand, json: bool) -> u8 nee
             }
             let cfg = viz.runtime.WorktreeConfig {
                 setup_cmd,
-                setup_timeout_ms: timeout_ms ?? viz.runtime.DEFAULT_SETUP_TIMEOUT_MS,
+                setup_timeout_ms: timeout_ms ?? (viz.runtime.WorktreeConfig {}).setup_timeout_ms,
             }
             let created = match (try viz.runtime.create_worktree(repo_root, target_path, branch_name, start_point, cfg)) {
                 .Ok(c) => c
@@ -271,7 +271,7 @@ fn run_in_worktree(
         }
     }
     let target_path = std.path.join(abs_base, sanitize_branch_dir(branch.value))
-    let token = match (try viz.runtime.create_unadmitted_worktree(repo_root.clone(), target_path, branch, .None, viz.runtime.WorktreeConfig.default())) {
+    let token = match (try viz.runtime.create_unadmitted_worktree(repo_root.clone(), target_path, branch, .None, viz.runtime.WorktreeConfig {})) {
         .Ok(tok) => move tok
         .Err(e) => {
             viz.cli.PreparedWorktreeRun.abort(move prepared)
@@ -283,8 +283,8 @@ fn run_in_worktree(
         .Err(code) => {
             let wt_path = token.path().to_owned()
             let wt_branch = token.branch().to_owned()
-            if viz.runtime.UnadmittedWorktree.rollback(move token) is .Err(err) {
-                std.sys.Stdio.eprintln("warning: failed to roll back worktree '$wt_path' (branch '$wt_branch'): $err")
+            if (try viz.runtime.UnadmittedWorktree.rollback(move token)) is .Err(err) {
+                std.sys.Stdio.eprintln("warning: failed to roll back worktree '$wt_path' (branch '$wt_branch'): ${err.message}")
             }
             return code
         }

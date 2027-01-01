@@ -123,10 +123,10 @@ pub struct LogEvent {
     pub component: str
     pub event: str
     pub detail: str = ""
-    pub fields: Vec<log.OwnedField> = []
+    pub fields: Vec<std.log.OwnedField> = []
 }
 
-priv fn ops_owned_as_field(f: log.OwnedField) -> std.log.Field {
+priv fn ops_owned_as_field(f: std.log.OwnedField) -> std.log.Field {
     match f.value {
         .Str(s) => .Str(f.key, s)
         .Int(x) => .Int(f.key, x)
@@ -219,15 +219,15 @@ priv fn ops_append_jsonl(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Lo
 pub fn ThreadLogStore.record(store: ThreadLogStore, event: LogEvent) needs { std.Log, std.sys.Fs, std.sys.Clock } fails { LogError } {
     if store.state_dir.is_empty() || store.state_dir.contains("\0") { fail .InvalidPath }
     if !log.level_at_least(event.level, store.min_level) { return }
-    let owned: Vec<log.OwnedField> = Vec.with_capacity(4u64 + event.fields.len())
-    if event.thread_id is .Some(t) { owned.push(log.OwnedField.uint("thread_id", t.value)) }
-    owned.push(log.OwnedField.str("component", event.component))
-    owned.push(log.OwnedField.str("event", event.event))
-    owned.push(log.OwnedField.str("detail", event.detail))
+    let owned: Vec<std.log.OwnedField> = Vec.with_capacity(4u64 + event.fields.len())
+    if event.thread_id is .Some(t) { owned.push(std.log.OwnedField.uint("thread_id", t.value)) }
+    owned.push(std.log.OwnedField.str("component", event.component))
+    owned.push(std.log.OwnedField.str("event", event.event))
+    owned.push(std.log.OwnedField.str("detail", event.detail))
     for extra in event.fields {
         if !ops_is_reserved_log_key(extra.key) { owned.push(extra.clone()) }
     }
-    let rec = log.OwnedRecord {
+    let rec = std.log.Record {
         kind: .Event,
         level: event.level,
         target: event.component.clone(),

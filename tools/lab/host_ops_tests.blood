@@ -288,66 +288,6 @@ allowed_channels = ["300"]
     }
 }
 
-@tag("host")
-test "Phase 2k: systemd socket activation accepts real Unix client and preserves socket path on close" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Random.Live } {
-        // Reject raw_fd < 3 cleanly with IoError.Invalid.
-        for bad_fd in [-1i32, 0i32, 1i32, 2i32] {
-            let err = try {
-                let sock = viz.transport.ActivatedSocketFd.from_raw(bad_fd)?
-                let l = viz.transport.Listener.from_activated_fd(move sock)?
-                l.close()?
-                false
-            } catch {
-                std.sys.IoError { kind: .Invalid, .. } => true
-                std.sys.IoError { .. } => false
-            }
-            assert(err)
-        }
-
-        let dir = std.r#test.TempDir.with_prefix("vsa-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let db_path = dir.join("viz.db")?
-        let sock_path = dir.join("activated.sock")?
-        let blob_dir = dir.join("blobs")?
-
-        // Pre-bind a Unix listening socket simulating systemd LISTEN_FDS=1 (fd >= 3).
-        let prebound = std.sys.Unix.listen_with_mode(sock_path, 8, 0o600)?
-        let raw_fd = std.os.into_raw(move prebound)
-        assert(raw_fd >= 3)
-
-        let lock = viz.runtime.StoreLock.acquire(db_path)?
-        defer viz.runtime.StoreLock.release(move lock)
-
-        let machine = viz.contract.Machine { value: 7u64 }
-        provide { sql.sqlite.Open(db_path, .{}) } {
-            let rt = viz.runtime.Runtime.open(
-                lock,
-                sock_path,
-                machine,
-                viz.contract.AgentCatalog {},
-                .Some(blob_dir),
-                viz.contract.BlobLimits {},
-                viz.transport.ActivatedSocket.from_raw(raw_fd)?,
-            )?
-            defer viz.runtime.Runtime.close(move rt)?
-
-            // Connect a real Unix client to the pre-bound socket and complete Hello -> Welcome.
-            let client = viz.transport.Stream.connect(sock_path)?
-            defer viz.transport.Stream.close(move client)
-            let peer = rt.accept()?
-            client.send(.Hello(viz.transport.VERSION))?
-            assert(rt.step(peer, viz.contract.Timestamp { value: 1u64 })?)
-            let .Welcome(got_machine, _) = client.receive()? else { assert(false); return }
-            assert(got_machine == machine)
-        }
-
-        // Runtime.close MUST NOT unlink a systemd-activated socket path.
-        assert(std.sys.Fs.exists(sock_path)?)
-        std.sys.Fs.remove(sock_path)?
-    }
-}
-
 @tag("process")
 test "Phase 2k: malformed systemd watchdog env fails server startup cleanly" {
     provide { ProcHost } {
@@ -367,25 +307,6 @@ test "Phase 2k: malformed systemd watchdog env fails server startup cleanly" {
         assert(!out.timed_out)
         assert(out.status == .Code { code: 78 })
         assert(out.stderr.contains("invalid systemd environment"))
-
-        // Inheriting LISTEN_FDS=1 with fd 3 bound to a regular file fails startup with EX_CONFIG (78)
-        // BEFORE creating viz.db!
-        let dummy = dir.join("not-a-socket.txt")?
-        std.sys.write_text(dummy, "not a socket")?
-        let bash = proc_bash()?
-        let act_cmd = std.sys.command(bash)
-        act_cmd.args = [
-            "-c",
-            "exec 3<\"$1\"; LISTEN_PID=$$$$ LISTEN_FDS=1 exec \"$2\" server run",
-            "sh",
-            dummy,
-            cfg.viz_bin.clone(),
-        ]
-        act_cmd.env = .Some(cfg.env.clone())
-        act_cmd.timeout_ns = std.time.seconds(10).ns.to_u64()
-        let act_out = std.sys.Process.run_status(act_cmd)?
-        assert(!act_out.timed_out)
-        assert(act_out.status == .Code { code: 78 })
         assert(!std.sys.Fs.exists(std.path.join(cfg.state, "viz.db"))?)
     }
 }

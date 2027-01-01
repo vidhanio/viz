@@ -95,19 +95,27 @@ priv fn write_watches(items: [WatchJson], json: bool) needs { std.sys.Stdio } fa
     out.finish()?
 }
 
-priv fn write_thread_json_or_id(
+@derive(Copy, Eq)
+priv enum ThreadOutputMode {
+    Json
+    PlainId
+    Silent
+}
+
+priv fn write_thread_output(
     c: viz.client.Client,
     project_id: Option<u64>,
     thread_id: u64,
-    json: bool,
-    print_id_when_plain: bool,
+    mode: ThreadOutputMode,
 ) needs { std.sys.Stdio } fails { viz.connection.Failure, std.sys.IoError } {
-    if json {
-        let items = thread_records(c, project_id, thread_id)
-        if items.is_empty() { fail .Lost }
-        std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
-    } else if print_id_when_plain {
-        std.sys.Stdio.write_out("$thread_id\n")?
+    match mode {
+        .Json => {
+            let items = thread_records(c, project_id, thread_id)
+            if items.is_empty() { fail .Lost }
+            std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+        }
+        .PlainId => std.sys.Stdio.write_out("$thread_id\n")?
+        .Silent => {}
     }
 }
 
@@ -185,7 +193,7 @@ fn bot_command(
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
-            write_thread_json_or_id(c, created.project_u64(), created.thread.value, json, true)?
+            write_thread_output(c, created.project_u64(), created.thread.value, if json { .Json } else { .PlainId })?
         }
         .Set { thread, instructions, discord } => {
             let t = c.locate(thread.as_key())?
@@ -206,28 +214,28 @@ fn bot_command(
             }
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            write_thread_json_or_id(c, t.project_u64(), t.thread.value, json, false)?
+            write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
         }
         .Pause { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.pause(t)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            write_thread_json_or_id(c, t.project_u64(), t.thread.value, json, false)?
+            write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
         }
         .Resume { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.resume(t)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            write_thread_json_or_id(c, t.project_u64(), t.thread.value, json, false)?
+            write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
         }
         .Wipe { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.wipe(t)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            write_thread_json_or_id(c, t.project_u64(), t.thread.value, json, false)?
+            write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
         }
     }
 }

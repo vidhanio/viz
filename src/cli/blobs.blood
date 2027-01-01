@@ -24,7 +24,7 @@ priv struct Exit {
 priv fn report_blob_failure(err: viz.connection.BlobFailure, context: str) -> u8 needs { std.sys.Stdio } {
     match err {
         .TooLarge => {
-            std.sys.Stdio.eprintln("$context: blob exceeds maximum size limit (${viz.client.DEFAULT_MAX_BLOB_BYTES} bytes)")
+            std.sys.Stdio.eprintln("$context: blob exceeds maximum size limit (${viz.client.MAX_BLOB_BYTES} bytes)")
             3
         }
         .EmptyInput => {
@@ -88,8 +88,8 @@ fn ingest_attachments(
             std.sys.Stdio.eprintln("cannot attach '$path': file is empty")
             fail Exit { code: 3 }
         }
-        if info.len > viz.client.DEFAULT_MAX_BLOB_BYTES {
-            std.sys.Stdio.eprintln("cannot attach '$path': file is ${info.len} bytes (exceeds ${viz.client.DEFAULT_MAX_BLOB_BYTES} byte limit)")
+        if info.len > viz.client.MAX_BLOB_BYTES {
+            std.sys.Stdio.eprintln("cannot attach '$path': file is ${info.len} bytes (exceeds ${viz.client.MAX_BLOB_BYTES} byte limit)")
             fail Exit { code: 3 }
         }
         let bytes = std.sys.Fs.read(path) catch {

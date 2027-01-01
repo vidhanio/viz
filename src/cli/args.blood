@@ -309,13 +309,13 @@ pub struct RunWorktreeArgs {
 }
 
 /// Default number of recent diagnostic log records shown by `viz server logs`.
-pub const DEFAULT_SERVER_LOG_LIMIT: u64 = 100u64
+priv const DEFAULT_SERVER_LOG_LIMIT: u64 = 100u64
 
 /// Validated offline server or thread diagnostic log inspection request.
 @derive(Copy, Eq)
 pub struct ServerLogsArgs {
     pub thread: Option<PositiveId>
-    pub limit: u64
+    pub limit: u64 = DEFAULT_SERVER_LOG_LIMIT
 }
 
 /// Validated offline server configuration validation request.

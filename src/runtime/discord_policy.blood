@@ -379,8 +379,8 @@ pub fn DiscordAccessPolicy.authorize_message(
 pub struct DiscordConnectorConfig {
     pub token_secret: SecretRef
     pub extra_secrets: Vec<SecretRef> = []
-    pub api_base: str = discord.DEFAULT_API_BASE
-    pub gateway_url: str = discord.DEFAULT_GATEWAY_URL
+    pub api_base: str = discord.API_BASE
+    pub gateway_url: str = discord.GATEWAY_URL
     pub intents: discord.Intents = discord.Intents.default_bot()
     pub policy: DiscordAccessPolicy = DiscordAccessPolicy {}
     pub buckets: discord.BucketConfig = discord.BucketConfig {}

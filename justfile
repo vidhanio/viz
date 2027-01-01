@@ -5,8 +5,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Check declared dependencies, capabilities, pure-core invariants and imports
 check:
-    blood test tools/lab/boundaries_tests.blood
-    blood check app pkg src tools/lab
+    blood check --frozen app pkg src tools/lab
 
 lint:
     blood lint app pkg src tools/lab
@@ -31,13 +30,10 @@ test target="pure":
           esac
           blood_files+=("$f")
         done
-        if [ "$manifest_changed" -eq 1 ]; then
-          blood_files+=(tools/lab/boundaries_tests.blood)
-        fi
-        if [ "${#blood_files[@]}" -eq 0 ]; then
+        if [ "$manifest_changed" -eq 1 ] || [ "${#blood_files[@]}" -eq 0 ]; then
           exec blood test --skip-tag host --skip-tag process app pkg src tools/lab
         fi
-        exec blood test --all-reaching "${blood_files[@]}"
+        exec blood test --skip-tag process --all-reaching "${blood_files[@]}"
         ;;
       *)       exec blood test --all-reaching "{{target}}" ;;
     esac

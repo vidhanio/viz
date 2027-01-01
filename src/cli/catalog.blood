@@ -112,21 +112,36 @@ priv fn project_name_of(c: viz.client.Client, id: Option<u64>) -> str {
     "$pid"
 }
 
-priv fn describe_json(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, as_project: bool, removal: bool) -> str {
+@derive(Copy, Eq)
+priv enum CatalogEntityKind { Project, Thread }
+
+@derive(Copy, Eq)
+priv enum DescribeMode { Info, RemovalPreview }
+
+@derive(Copy, Eq)
+priv enum OutputFormat { Plain, Json }
+
+@derive(Copy, Eq)
+priv struct ThreadListViewOptions {
+    priv tree: bool = false
+    priv include_archived: bool = false
+}
+
+priv fn describe_json(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, kind: CatalogEntityKind, mode: DescribeMode) -> str {
     let scope = viz.client.destination(project_id, thread_id)
-    if removal {
-        let projects = if as_project { project_records(c, project_id) } else { [] }
+    if mode == .RemovalPreview {
+        let projects = if kind == .Project { project_records(c, project_id) } else { [] }
         let conversations = thread_records(c, project_id, thread_id)
         return std.json.encode(Removal { confirm: c.review_key(scope), projects, conversations,
             effect: "Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories. Busy targets and individual parents with children are refused." })
     }
-    if as_project { return std.json.encode(project_records(c, project_id)) }
+    if kind == .Project { return std.json.encode(project_records(c, project_id)) }
     std.json.encode(thread_records(c, project_id, thread_id))
 }
 
 priv fn write_projects(c: viz.client.Client, project_id: Option<u64>, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if json {
-        std.sys.Stdio.write_out("${describe_json(c, project_id, 0, true, false)}\n")?
+        std.sys.Stdio.write_out("${describe_json(c, project_id, 0, .Project, .Info)}\n")?
         return
     }
     let out = std.io.StdoutWriter.new()
@@ -197,14 +212,14 @@ priv fn write_tree_branch_views(
 }
 
 /// Renders a list of thread rows (flat or `--tree` grouped per `machine_id`) to stdout.
-priv fn write_thread_rows(rows: Vec<ThreadRowView>, tree: bool, include_archived: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let visible = if include_archived {
+priv fn write_thread_rows(rows: Vec<ThreadRowView>, opts: ThreadListViewOptions) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let visible = if opts.include_archived {
         rows
     } else {
         rows.filter { r => !r.archived }
     }
     let out = std.io.StdoutWriter.new()
-    if tree {
+    if opts.tree {
         for row in visible {
             let has_parent = false
             if row.parent != 0 {
@@ -228,9 +243,9 @@ priv fn write_thread_rows(rows: Vec<ThreadRowView>, tree: bool, include_archived
     out.finish()?
 }
 
-priv fn write_threads(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, tree: bool, include_archived: bool, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if json {
-        std.sys.Stdio.write_out("${describe_json(c, project_id, thread_id, false, false)}\n")?
+priv fn write_threads(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, opts: ThreadListViewOptions, format: OutputFormat) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if format == .Json {
+        std.sys.Stdio.write_out("${describe_json(c, project_id, thread_id, .Thread, .Info)}\n")?
         return
     }
     let threads = thread_records(c, project_id, thread_id)
@@ -252,18 +267,18 @@ priv fn write_threads(c: viz.client.Client, project_id: Option<u64>, thread_id: 
             active: t.active.clone(),
         })
     }
-    write_thread_rows(rows, tree, include_archived)?
+    write_thread_rows(rows, opts)?
 }
 
-priv fn write_removal_preview(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, as_project: bool, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if json {
-        std.sys.Stdio.write_out("${describe_json(c, project_id, thread_id, as_project, true)}\n")?
+priv fn write_removal_preview(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, kind: CatalogEntityKind, format: OutputFormat) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if format == .Json {
+        std.sys.Stdio.write_out("${describe_json(c, project_id, thread_id, kind, .RemovalPreview)}\n")?
         return
     }
     let scope = viz.client.destination(project_id, thread_id)
     let confirm = c.review_key(scope)
     let out = std.io.StdoutWriter.new()
-    if as_project {
+    if kind == .Project {
         for p in project_records(c, project_id) {
             out.write_str("project ${p.project} (${p.name})  ${p.cwd}\n")?
         }
@@ -273,23 +288,23 @@ priv fn write_removal_preview(c: viz.client.Client, project_id: Option<u64>, thr
         out.write_str("thread ${t.thread} (${t.title})$state\n")?
     }
     out.write_str("Effect: Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories.\n")?
-    let kind = if as_project { "project" } else { "thread" }
-    let target_num = if as_project { project_id ?? 0 } else { thread_id }
-    out.write_str("Confirm: viz $kind delete $target_num --confirm $confirm\n")?
+    let label = if kind == .Project { "project" } else { "thread" }
+    let target_num = if kind == .Project { project_id ?? 0 } else { thread_id }
+    out.write_str("Confirm: viz $label delete $target_num --confirm $confirm\n")?
     out.finish()?
 }
 
-priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, as_project: bool, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
-    let t = c.locate(key.as_key(), as_project)?
+priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: CatalogEntityKind, format: OutputFormat, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    let t = c.locate(key.as_key(), kind == .Project)?
     let pid = t.project.map { move p => p.value }
     let .Some(token) = confirm else {
-        write_removal_preview(c, pid, t.thread.value, as_project, json)?
+        write_removal_preview(c, pid, t.thread.value, kind, format)?
         return
     }
     if token.value != c.review_key(t) { fail .Refused }
     let cmd = c.remove(t)
     link.perform(mut c, cmd)?
-    if json {
+    if format == .Json {
         std.sys.Stdio.write_out("${format_deleted_json(pid, t.thread.value)}\n")?
     }
 }
@@ -367,7 +382,7 @@ fn list_command(args: ListArgs, json: bool, mut c: viz.client.Client) needs { st
         .Some(key) => c.locate(key.as_key(), true)?.project.map { move p => p.value }
         .None => .None
     }
-    write_threads(c, project_id, 0, args.tree, args.include_archived, json)?
+    write_threads(c, project_id, 0, ThreadListViewOptions { tree: args.tree, include_archived: args.include_archived }, if json { .Json } else { .Plain })?
 }
 
 priv fn resolve_run_prompt(raw_prompt: str, force_agent: bool) -> Result<str, u8> needs { std.sys.Stdio } {
@@ -488,7 +503,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.connection.P
                 write_project_json(c, pid)?
             }
         }
-        .Delete { project, confirm } => delete_target(project, confirm, true, json, mut link, mut c)?
+        .Delete { project, confirm } => delete_target(project, confirm, .Project, if json { .Json } else { .Plain }, mut link, mut c)?
     }
 }
 
@@ -503,7 +518,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.connection.Pee
                 if items.is_empty() { fail NotFound {} }
                 std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
             } else {
-                write_threads(c, pid, scope.thread.value, false, true, false)?
+                write_threads(c, pid, scope.thread.value, ThreadListViewOptions { include_archived: true }, .Plain)?
             }
         }
         .Create { project, dir, parent, harness, model, effort, preset, title, .. } => {
@@ -579,6 +594,6 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.connection.Pee
                 write_thread_json(c, pid, t.thread.value)?
             }
         }
-        .Delete { thread, confirm } => delete_target(thread, confirm, false, json, mut link, mut c)?
+        .Delete { thread, confirm } => delete_target(thread, confirm, .Thread, if json { .Json } else { .Plain }, mut link, mut c)?
     }
 }

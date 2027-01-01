@@ -72,10 +72,7 @@ pub fn Runtime.open(
     agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {},
     blob_dir: Option<str> = .None,
     blob_limits: viz.contract.BlobLimits = viz.contract.BlobLimits {},
-    move activated_fd: viz.transport.ActivatedSocket = viz.transport.ActivatedSocket.none(),
 ) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
-    let activated = move activated_fd
-    defer viz.transport.ActivatedSocket.close(move activated)
     let cwd = if lock.existed {
         ""
     } else {
@@ -99,14 +96,8 @@ pub fn Runtime.open(
     for tz in init_tzs {
         let _ = load_timezone_cached(mut zones, mut store.missing_zones, tz)
     }
-    let taken_fd = std.mem.replace(mut activated, viz.transport.ActivatedSocket.none())
-    let listener = if taken_fd.is_some() {
-        viz.transport.Listener.from_activated_socket(move taken_fd)?
-    } else {
-        viz.transport.ActivatedSocket.close(move taken_fd)
-        cleanup_stale_socket(socket)?
-        viz.transport.Listener.bind(socket)?
-    }
+    cleanup_stale_socket(socket)?
+    let listener = viz.transport.Listener.bind(socket)?
     Runtime { store, state_dir, blobs, listener, zones }
 }
 
@@ -156,33 +147,38 @@ pub fn Runtime.find_discord_profile_for_thread(r: Runtime, thread: viz.contract.
     .None
 }
 
-pub fn Runtime.stat_discord_upload(r: Runtime, digest: viz.contract.BlobDigest) -> Result<viz.contract.BlobRef, str> needs { sql.Db } {
+@derive(Eq, Show)
+struct DiscordUploadError {
+    message: str
+}
+
+fn Runtime.stat_discord_upload(r: Runtime, digest: viz.contract.BlobDigest) -> viz.contract.BlobRef needs { sql.Db } fails { DiscordUploadError } {
     if !digest.is_valid() {
-        return .Err("invalid attachment blob digest")
+        fail DiscordUploadError { message: "invalid attachment blob digest" }
     }
     match (try load_blob_metadata(digest)) {
-        .Ok(.Some(info)) => .Ok(info)
-        .Ok(.None) => .Err("attachment blob not found: ${digest.value}")
-        .Err(_) => .Err("failed to read attachment blob metadata")
+        .Ok(.Some(info)) => info
+        .Ok(.None) => fail DiscordUploadError { message: "attachment blob not found: ${digest.value}" }
+        .Err(_) => fail DiscordUploadError { message: "failed to read attachment blob metadata" }
     }
 }
 
-pub fn Runtime.read_discord_upload_bytes(r: Runtime, meta: viz.contract.BlobRef, max_bytes: u64) -> Result<discord.FileUpload, str> needs { std.sys.Fs } {
+fn Runtime.read_discord_upload_bytes(r: Runtime, meta: viz.contract.BlobRef, max_bytes: u64) -> discord.FileUpload needs { std.sys.Fs } fails { DiscordUploadError } {
     if meta.size_bytes > max_bytes {
-        return .Err("attachment '${meta.filename}' exceeds size limit")
+        fail DiscordUploadError { message: "attachment '${meta.filename}' exceeds size limit" }
     }
     let bytes = match (try r.blobs.get_bytes(meta.digest)) {
         .Ok(raw) => raw
-        .Err(_) => return .Err("attachment blob bytes missing: ${meta.digest.value}")
+        .Err(_) => fail DiscordUploadError { message: "attachment blob bytes missing: ${meta.digest.value}" }
     }
     if bytes.len() > max_bytes || bytes.len() != meta.size_bytes {
-        return .Err("attachment blob size mismatch: ${meta.digest.value}")
+        fail DiscordUploadError { message: "attachment blob size mismatch: ${meta.digest.value}" }
     }
-    .Ok(discord.FileUpload {
+    discord.FileUpload {
         filename: meta.filename.clone(),
         content_type: if meta.mime.is_empty() { .None } else { .Some(meta.mime.clone()) },
         bytes,
-    })
+    }
 }
 
 pub fn Runtime.write_peer_response(mut r: Runtime, id: viz.transport.PeerId, response: viz.transport.Response, mono_now_ns: u64 = 0u64) needs { std.sys.Net } {
@@ -214,7 +210,8 @@ pub fn Runtime.submit_internal(
     if r.stopped { fail Error.Interrupted }
     let repeating_due = compute_repeating_due(cmd, now, mut r.zones, mut r.store.missing_zones)
     let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)
-    let proposal = prepare(r.store, canon_cmd, now, valid_directory(canon_cmd), repeating_due, blobs_ok)?
+    let blobs: viz.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
+    let proposal = prepare(r.store, canon_cmd, now, valid_directory(canon_cmd), repeating_due, blobs)?
     r.stopped = true
     let effects = try {
         submit_with_effects(mut r.store, move proposal)?
@@ -513,11 +510,7 @@ pub fn Runtime.step_with_discord(
     true
 }
 
-pub fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, now: viz.contract.Timestamp = viz.contract.Timestamp { value: 0 }) needs { sql.Db } fails { Error } {
-    r.record_progress(owner, change, .None, now)?
-}
-
-fn Runtime.record_progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, binding: Option<Binding>, now: viz.contract.Timestamp = viz.contract.Timestamp { value: 0 }) needs { sql.Db } fails { Error } {
+pub fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, now: viz.contract.Timestamp = viz.contract.Timestamp { value: 0 }, binding: Option<Binding> = .None) needs { sql.Db } fails { Error } {
     let .Ok(plan) = try r.store.state.plan_advance(owner, change, now) else { fail .Unavailable }
     r.commit_plan(move plan, binding)?
 }

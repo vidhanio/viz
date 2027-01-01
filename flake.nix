@@ -171,10 +171,12 @@
               pkgs.just
             ];
             shellHook = ''
-              # Keep one compiler store per checkout, outside Blood's source tree.
+              # Keep one compiler store per checkout and Blood toolchain vintage, outside Blood's source tree.
               if [ -z "''${BLOOD_DB:-}" ]; then
                 checkout=$(printf %s "$PWD" | sha256sum | cut -c1-16)
-                export BLOOD_DB="''${XDG_CACHE_HOME:-$HOME/.cache}/viz-blood/$checkout"
+                export BLOOD_DB="''${XDG_CACHE_HOME:-$HOME/.cache}/viz-blood/$checkout-${
+                  builtins.substring 0 8 (baseNameOf (toString blood-src))
+                }"
               fi
               # Stage matching upstream Blood packages into gitignored `vendor/*` (see nix/blood-pkgs.nix).
               if [ ! -f vendor/.vendor-rev ] || [ "$(cat vendor/.vendor-rev)" != "${blood-src}:${blood-pkgs.rev}" ]; then

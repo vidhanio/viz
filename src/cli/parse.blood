@@ -123,16 +123,22 @@ priv fn refuse_machine_flag(s: cli.Spec, cmd: cli.CmdId) -> Parsed {
     refuse_cmd(s, cmd, "--machine cannot be used with this local-only command")
 }
 
-priv fn validate_project(s: cli.Spec, cmd: cli.CmdId, move action: ProjectAction, move machine: Option<MachineArg>, is_remote: bool, cwd: Option<str>, json: bool) -> Parsed {
+@derive(Copy, Eq)
+priv struct RouteFlags {
+    priv is_remote: bool
+    priv json: bool
+}
+
+priv fn validate_project(s: cli.Spec, cmd: cli.CmdId, move action: ProjectAction, move machine: Option<MachineArg>, flags: RouteFlags, cwd: Option<str>) -> Parsed {
     match move action {
         .List { all_machines } => {
             if all_machines {
                 if machine.is_some() {
                     return refuse_cmd(s, cmd, "cannot combine --machine with --all-machines")
                 }
-                return .Federated { command: .ProjectList, json }
+                return .Federated { command: .ProjectList, json: flags.json }
             }
-            wrap_run(.Project(.List { all_machines: false }), move machine, json)
+            wrap_run(.Project(.List { all_machines: false }), move machine, flags.json)
         }
         .Create { dir, name } => {
             if is_blank_or_nul(name) {
@@ -141,7 +147,7 @@ priv fn validate_project(s: cli.Spec, cmd: cli.CmdId, move action: ProjectAction
             let resolved_dir: DirArg = match dir {
                 .Some(d) => d
                 .None => {
-                    if is_remote {
+                    if flags.is_remote {
                         return refuse_cmd(s, cmd, "missing --dir PATH (required when targeting a remote --machine)")
                     }
                     match cwd {
@@ -156,21 +162,21 @@ priv fn validate_project(s: cli.Spec, cmd: cli.CmdId, move action: ProjectAction
             if !is_abs_dir(resolved_dir) {
                 return refuse_cmd(s, cmd, "--dir PATH must be an absolute directory path")
             }
-            wrap_run(.Project(.Create { dir: .Some(resolved_dir), name }), move machine, json)
+            wrap_run(.Project(.Create { dir: .Some(resolved_dir), name }), move machine, flags.json)
         }
         .Rename { project, name } => {
             if is_blank_or_nul(name) {
                 return refuse_cmd(s, cmd, "NAME must be non-empty")
             }
-            wrap_run(.Project(.Rename { project, name }), move machine, json)
+            wrap_run(.Project(.Rename { project, name }), move machine, flags.json)
         }
         .Move { dir, project } => {
             if !is_abs_dir(dir) {
                 return refuse_cmd(s, cmd, "--dir PATH must be an absolute directory path")
             }
-            wrap_run(.Project(.Move { dir, project }), move machine, json)
+            wrap_run(.Project(.Move { dir, project }), move machine, flags.json)
         }
-        other => wrap_run(.Project(move other), move machine, json)
+        other => wrap_run(.Project(move other), move machine, flags.json)
     }
 }
 
@@ -179,10 +185,9 @@ priv fn validate_thread(
     cmd: cli.CmdId,
     move action: ThreadAction,
     move machine: Option<MachineArg>,
-    is_remote_machine: bool,
+    flags: RouteFlags,
     cwd: Option<str>,
     caller: CallerEnv,
-    json: bool,
 ) -> Parsed {
     match move action {
         .Move { dir, inherit, thread } => {
@@ -192,7 +197,7 @@ priv fn validate_thread(
             if dir is .Some(d) && !is_abs_dir(d) {
                 return refuse_cmd(s, cmd, "--dir PATH must be an absolute directory path")
             }
-            wrap_run(.Thread(.Move { dir, inherit, thread }), move machine, json)
+            wrap_run(.Thread(.Move { dir, inherit, thread }), move machine, flags.json)
         }
         .Set { harness: .None, model: .None, effort: .None, preset: .None, .. } => {
             refuse_cmd(s, cmd, "expected at least one of --harness, --model, --effort, or --as")
@@ -210,7 +215,7 @@ priv fn validate_thread(
             }
             let resolved_dir: Option<DirArg> = if dir is .Some(d) {
                 .Some(d)
-            } else if !is_remote_machine && project.is_none() && effective_parent.is_none() {
+            } else if !flags.is_remote && project.is_none() && effective_parent.is_none() {
                 match cwd {
                     .Some(c) if std.path.is_abs_in(.Posix, c) => .Some(DirArg { value: c.clone() })
                     _ => .None
@@ -218,13 +223,13 @@ priv fn validate_thread(
             } else {
                 .None
             }
-            wrap_run(.Thread(.Create { project, dir: resolved_dir, parent: effective_parent, root, harness, model, effort, preset, title }), move machine, json)
+            wrap_run(.Thread(.Create { project, dir: resolved_dir, parent: effective_parent, root, harness, model, effort, preset, title }), move machine, flags.json)
         }
         .Rename { thread, title } => {
             if is_blank_or_nul(title) {
                 return refuse_cmd(s, cmd, "TITLE must be non-empty")
             }
-            wrap_run(.Thread(.Rename { thread, title }), move machine, json)
+            wrap_run(.Thread(.Rename { thread, title }), move machine, flags.json)
         }
         .Show { thread } => {
             let resolved_opt = match resolve_thread_target(move thread, caller) {
@@ -234,9 +239,9 @@ priv fn validate_thread(
             let .Some(resolved_thread) = resolved_opt else {
                 return refuse_cmd(s, cmd, "missing THREAD (or set VIZ_THREAD)")
             }
-            wrap_run(.Thread(.Show { thread: .Some(resolved_thread) }), move machine, json)
+            wrap_run(.Thread(.Show { thread: .Some(resolved_thread) }), move machine, flags.json)
         }
-        other => wrap_run(.Thread(move other), move machine, json)
+        other => wrap_run(.Thread(move other), move machine, flags.json)
     }
 }
 
@@ -626,8 +631,8 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
             }
             wrap_run(.Usage(UsageArgs { scope }), move machine, json)
         }
-        .Project { action } => validate_project(matched.spec, active_cmd, move action, move machine, is_remote_machine, cwd, json)
-        .Thread { action } => validate_thread(matched.spec, active_cmd, move action, move machine, is_remote_machine, cwd, effective_caller, json)
+        .Project { action } => validate_project(matched.spec, active_cmd, move action, move machine, RouteFlags { is_remote: is_remote_machine, json }, cwd)
+        .Thread { action } => validate_thread(matched.spec, active_cmd, move action, move machine, RouteFlags { is_remote: is_remote_machine, json }, cwd, effective_caller)
         .Timer { action } => validate_timer(matched.spec, active_cmd, move action, move machine, json)
         .Bot { action } => match move action {
             .Create { dir, instructions, discord, project, title } => {

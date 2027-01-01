@@ -19,7 +19,7 @@ priv fn validate_blob_digest(digest: viz.contract.BlobDigest) fails { Error } {
 
 priv fn validate_blob_ref(info: viz.contract.BlobRef) fails { Error } {
     validate_blob_digest(info.digest)?
-    if info.size_bytes == 0 || info.size_bytes > viz.contract.DEFAULT_MAX_BLOB_BYTES { fail .Limit }
+    if info.size_bytes == 0 || info.size_bytes > viz.contract.MAX_BLOB_BYTES { fail .Limit }
     check_len(info.mime, viz.contract.MAX_BLOB_MIME)?
     check_len(info.filename, viz.contract.MAX_BLOB_FILENAME)?
 }

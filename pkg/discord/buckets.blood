@@ -17,17 +17,8 @@ pub const MIN_RETRY_DELAY_NS: u64 = 250_000_000
 /// Maximum clamped retry delay (60 s).
 pub const MAX_RETRY_DELAY_NS: u64 = 60_000_000_000
 
-/// Default maximum 429 retry attempts before giving up on a request.
-pub const DEFAULT_MAX_RETRIES: u64 = 8
-
 /// Discord's global REST rate limit (50 requests per second).
 pub const GLOBAL_RATE_PER_SEC: u64 = 50
-
-/// Conservative default per-route rate limit before Discord reports bucket headers.
-pub const DEFAULT_ROUTE_PER_SEC: u64 = 5
-
-/// Conservative default per-route burst before Discord reports bucket headers.
-pub const DEFAULT_ROUTE_BURST: u64 = 5
 
 /// Maximum accepted byte length for an untrusted `X-RateLimit-Bucket` header value.
 pub const MAX_BUCKET_ID_BYTES: u64 = 128
@@ -89,10 +80,10 @@ pub struct BucketHeaders {
 pub struct BucketConfig {
     pub global_per_sec: u64 = GLOBAL_RATE_PER_SEC
     pub global_burst: u64 = GLOBAL_RATE_PER_SEC
-    pub default_route_per_sec: u64 = DEFAULT_ROUTE_PER_SEC
-    pub default_route_burst: u64 = DEFAULT_ROUTE_BURST
+    pub default_route_per_sec: u64 = 5
+    pub default_route_burst: u64 = 5
     pub max_routes: u64 = 1024
-    pub max_retries: u64 = DEFAULT_MAX_RETRIES
+    pub max_retries: u64 = 8
     pub min_retry_ns: u64 = MIN_RETRY_DELAY_NS
     pub max_retry_ns: u64 = MAX_RETRY_DELAY_NS
 }

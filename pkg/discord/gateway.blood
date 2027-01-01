@@ -1,8 +1,8 @@
 /// Pure Sans-I/O Discord v10 Gateway state machine (`caps: []`, explicit clock & RNG).
 namespace discord
 
-/// Default Discord v10 Gateway WebSocket URL.
-pub const DEFAULT_GATEWAY_URL: str = "wss://gateway.discord.gg/?v=10&encoding=json"
+/// Discord v10 Gateway WebSocket URL.
+pub const GATEWAY_URL: str = "wss://gateway.discord.gg/?v=10&encoding=json"
 
 /// Maximum accepted inbound Gateway JSON frame size (4 MiB).
 pub const MAX_GATEWAY_FRAME_BYTES: u64 = 4 * 1024 * 1024
@@ -129,7 +129,7 @@ pub fn GatewaySession.next_deadline_ns(s: GatewaySession) -> Option<u64> {
 
 /// Selects `resume_gateway_url` (preserving gateway query parameters via `std.url.resolve`)
 /// when resumable and valid `wss://` on `discord.gg` / `discord.com`, otherwise `default_url`.
-pub fn GatewaySession.connect_url(s: GatewaySession, default_url: str = DEFAULT_GATEWAY_URL) -> str {
+pub fn GatewaySession.connect_url(s: GatewaySession, default_url: str = GATEWAY_URL) -> str {
     if !s.can_resume() { return default_url.clone() }
     let .Some(resume_raw) = s.resume_url.clone() else { return default_url.clone() }
     let .Ok(resume) = (try validate_resume_gateway_url(resume_raw)) else { return default_url.clone() }

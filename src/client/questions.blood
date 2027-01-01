@@ -34,11 +34,6 @@ pub fn AnswerTracker.confirm(mut t: AnswerTracker, target: viz.contract.Target, 
     true
 }
 
-/// Releases an in-flight attempt (e.g. after local transport failure) only if `attempt` is still active.
-pub fn AnswerTracker.abandon(mut t: AnswerTracker, target: viz.contract.Target, id: viz.contract.QuestionId, attempt: AttemptId) -> bool {
-    t.confirm(target, id, attempt)
-}
-
 /// Returns whether `(target, id)` currently has an in-flight submission.
 pub fn AnswerTracker.is_pending(t: AnswerTracker, target: viz.contract.Target, id: viz.contract.QuestionId) -> bool {
     t.in_flight.contains(QuestionKey { target, id })

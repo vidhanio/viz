@@ -241,40 +241,32 @@ priv fn build_worker_env(target: viz.contract.Target, routing: WorkerRoutingEnv,
 }
 
 fn Worker.launch(
-    target: viz.contract.Target,
-    program: str,
-    harness_name: str,
-    model_name: Option<str>,
-    effort_name: Option<str>,
-    instructions: str,
+    item: DispatchJob,
     session_gen: viz.contract.SessionGen,
-    cwd: str,
     version: acp.Version,
     move binding: Option<Binding>,
     routing: WorkerRoutingEnv,
-    args: [str] = [],
-    env: [(str, str)] = [],
 ) -> Worker needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
-    let command = std.sys.command(program)
-    for arg in args {
+    let command = std.sys.command(item.program)
+    for arg in item.args {
         command.args.push(arg.clone())
     }
-    command.cwd = cwd.clone()
-    command.env = .Some(build_worker_env(target, routing, env))
+    command.cwd = item.cwd.clone()
+    command.env = .Some(build_worker_env(item.target, routing, item.env.view_of()))
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
     })?
     Worker {
-        target,
-        program: program.clone(),
-        harness_name: harness_name.clone(),
-        model_name: model_name.clone(),
-        effort_name: effort_name.clone(),
-        instructions: instructions.clone(),
+        target: item.target,
+        program: item.program.clone(),
+        harness_name: item.harness_name.clone(),
+        model_name: item.model_name.clone(),
+        effort_name: item.effort_name.clone(),
+        instructions: item.instructions.clone(),
         session_gen,
         version,
         binding,
-        cwd: cwd.clone(),
+        cwd: item.cwd.clone(),
         child,
         protocol: acp.Client.new(),
         frames: FrameQueue.new(acp.MAX_FRAME),

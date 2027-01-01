@@ -577,7 +577,7 @@ test "create_worktree runs only viz setup and cleans up on setup failure, timeou
         defer std.sync.Shared.release_mutex(move state_none)
         let wt0_path = dir.join("wt-no-setup")?
         provide { git_WorktreeProc(state_none) } {
-            let created = create_worktree(repo_root, wt0_path, BranchName.parse("feat/no-setup")?, .Some("main"), WorktreeConfig.default())?
+            let created = create_worktree(repo_root, wt0_path, BranchName.parse("feat/no-setup")?, .Some("main"), WorktreeConfig {})?
             assert !created.setup_ran
             assert created.setup_stdout.is_empty()
             assert std.sys.Fs.exists(std.path.join(wt0_path, "app.txt"))?
@@ -1024,9 +1024,9 @@ test "worktree refuses repo-local filter config, rollback fails closed on moved 
             .Ok(ok) => ok
             .Err(_) => false
         }
-        let rb_res = UnadmittedWorktree.rollback(move token)
+        let rb_res = try UnadmittedWorktree.rollback(move token)
         assert advance_ok
-        assert rb_res is .Err(msg) && msg.contains("moved")
+        assert rb_res is .Err(err) && err.message.contains("moved")
         assert std.sys.Fs.exists(std.path.join(wt_moved, "new-work.txt"))?
         assert git_real_run(repo, ["rev-parse", "--verify", "refs/heads/feat/moved"])?.status == .Code { code: 0u8 }
 

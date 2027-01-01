@@ -1,13 +1,10 @@
 namespace viz.runtime
 
-// Lean systemd Type=notify, watchdog, and socket-activation integration.
+// Lean systemd Type=notify and watchdog integration (zero FFI / no LISTEN_FDS).
 
-priv const SD_LISTEN_FDS_START: i32 = 3
-priv const MAX_LISTEN_FDS: u64 = 64
 priv const MAX_SUN_PATH_BYTES: u64 = 107
 priv const MAX_STATUS_BYTES: u64 = 1024
 priv const MAX_PID: u64 = 2_147_483_647
-priv const MAX_FD_NAME_BYTES: u64 = 255
 priv const SYSTEMD_NOTIFY_TIMEOUT_NS: u64 = 2_000_000_000u64
 
 @derive(Copy, Eq, Show)
@@ -19,8 +16,6 @@ pub enum NotifyOutcome { Disabled, Sent, Failed }
 @derive(Eq, Show)
 pub enum SystemdStartupError {
     Protocol(str)
-    TooManyActivatedFds { count: u64 }
-    InvalidActivatedFd { fd: i32 }
 }
 
 @derive(Copy, Eq, Show)
@@ -32,7 +27,6 @@ pub struct WatchdogSchedule {
 pub struct SystemdBridge {
     priv phase: SystemdPhase = .Starting
     priv notify_socket: Option<str> = .None
-    priv activated_fds: Vec<i32> = []
     priv watchdog: Option<WatchdogSchedule> = .None
     priv last_watchdog_usec: Option<u64> = .None
     priv watchdog_pings: u64 = 0u64
@@ -73,38 +67,6 @@ priv fn parse_notify_socket(raw: Option<str>) -> Option<str> fails { SystemdStar
         if bytes[i] == 0u8 { fail .Protocol("NOTIFY_SOCKET contains NUL") }
     }
     .Some(v.clone())
-}
-
-priv fn parse_listen_fds(
-    current_pid: u64,
-    listen_pid: Option<str>,
-    listen_fds: Option<str>,
-    listen_fdnames: Option<str>,
-) -> Vec<i32> fails { SystemdStartupError } {
-    let .Some(pid_raw) = listen_pid else { return [] }
-    let .Some(fds_raw) = listen_fds else { return [] }
-    if parse_pid_env(pid_raw, "LISTEN_PID")? != current_pid { return [] }
-    let .Some(count) = parse_ascii_u64(fds_raw) else { fail .Protocol("invalid LISTEN_FDS: $fds_raw") }
-    if count == 0u64 { return [] }
-    if count > MAX_LISTEN_FDS { fail .Protocol("too many LISTEN_FDS: $count") }
-    if listen_fdnames is .Some(raw_names) {
-        let parts = raw_names.split(":")
-        if raw_names.is_empty() || parts.len() != count {
-            fail .Protocol("LISTEN_FDNAMES count mismatch")
-        }
-        for part in parts {
-            let pbytes: [u8] = part
-            if pbytes.is_empty() || pbytes.len() > MAX_FD_NAME_BYTES {
-                fail .Protocol("invalid LISTEN_FDNAMES entry")
-            }
-            for b in pbytes {
-                if b < 32u8 || b > 126u8 { fail .Protocol("invalid LISTEN_FDNAMES character") }
-            }
-        }
-    }
-    let fds: Vec<i32> = Vec.with_capacity(count)
-    for i in 0u64..count { fds.push(SD_LISTEN_FDS_START + i.to_i32()) }
-    fds
 }
 
 priv fn parse_watchdog_env(
@@ -163,18 +125,12 @@ pub fn sanitize_systemd_status(text: str) -> str {
 
 pub fn SystemdBridge.from_env(current_pid: u64) -> SystemdBridge needs { std.sys.Env } fails { SystemdStartupError } {
     let notify_socket = parse_notify_socket(env_non_empty("NOTIFY_SOCKET"))?
-    let activated_fds = parse_listen_fds(
-        current_pid,
-        env_non_empty("LISTEN_PID"),
-        env_non_empty("LISTEN_FDS"),
-        env_non_empty("LISTEN_FDNAMES"),
-    )?
     let watchdog = parse_watchdog_env(
         current_pid,
         env_non_empty("WATCHDOG_USEC"),
         env_non_empty("WATCHDOG_PID"),
     )?
-    SystemdBridge { notify_socket, activated_fds, watchdog }
+    SystemdBridge { notify_socket, watchdog }
 }
 
 pub fn SystemdBridge.from_current_process() -> SystemdBridge needs { std.sys.Env, std.sys.Process } fails { SystemdStartupError } {
@@ -199,24 +155,6 @@ pub fn SystemdBridge.confirm_watchdog_sent(mut b: SystemdBridge, now_usec: u64) 
     if b.phase == .Stopping || b.watchdog.is_none() { return }
     b.last_watchdog_usec = .Some(now_usec)
     b.watchdog_pings += 1u64
-}
-
-pub fn SystemdBridge.take_activated_socket(
-    mut b: SystemdBridge,
-) -> viz.transport.ActivatedSocket needs { std.sys.Fs, std.sys.Net } fails { SystemdStartupError } {
-    let fds = std.mem.replace(mut b.activated_fds, [])
-    if fds.is_empty() { return viz.transport.ActivatedSocket.none() }
-    if fds.len() > 1u64 {
-        for raw in fds {
-            if raw >= SD_LISTEN_FDS_START { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
-        }
-        fail .TooManyActivatedFds { count: fds.len() }
-    }
-    let raw = fds[0]
-    let sock = viz.transport.ActivatedSocket.from_raw(raw) catch {
-        _ => fail .InvalidActivatedFd { fd: raw }
-    }
-    move sock
 }
 
 priv fn dispatch_systemd_notify(b: SystemdBridge, control_arg: str, status: Option<str>) -> NotifyOutcome needs { std.sys.Process } {

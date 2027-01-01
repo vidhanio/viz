@@ -647,7 +647,7 @@ priv struct Proposal {
     priv now: viz.contract.Timestamp
     priv directory_ok: bool
     priv repeating_next_due: Option<viz.contract.Timestamp> = .None
-    priv blobs_ok: bool = true
+    priv blobs: viz.server.BlobCheck = .Available
 }
 
 priv fn prepare(
@@ -656,15 +656,14 @@ priv fn prepare(
     now: viz.contract.Timestamp,
     directory_ok: bool = true,
     repeating_next_due: Option<viz.contract.Timestamp> = .None,
-    blobs_ok: bool = true,
+    blobs: viz.server.BlobCheck = .Available,
 ) -> Proposal fails { viz.transport.Error } {
-    let blob_check: viz.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
-    let plan = s.state.decide(cmd, now, viz.server.DecideContext { directory_ok, repeating_next_due, blobs: blob_check })
+    let plan = s.state.decide(cmd, now, viz.server.DecideContext { directory_ok, repeating_next_due, blobs })
     if plan.reply_view().result == .Refused(.Capacity) { fail .Limit }
     if plan.records() && (!plan.reply_view().taken.is_empty() || !plan.reply_view().halted.is_empty()) {
         viz.transport.check_reply_fits(plan.reply())?
     }
-    Proposal { plan, now, directory_ok, repeating_next_due, blobs_ok }
+    Proposal { plan, now, directory_ok, repeating_next_due, blobs }
 }
 
 priv struct SubmitEffects {
@@ -680,8 +679,9 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
         let first_cmd = proposal.plan.reply_view().command.clone()
         if first_cmd.intent is .Send { attachments, .. } | .Queue { attachments, .. } | .EditQueue { attachments, .. } && !attachments.is_empty() {
             let (canon_cmd, canon_ok) = canonicalize_command_blobs(first_cmd)
-            if canon_cmd != first_cmd || canon_ok != proposal.blobs_ok {
-                proposal = prepare(s, canon_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, canon_ok)?
+            let canon_blobs: viz.server.BlobCheck = if canon_ok { .Available } else { .Missing }
+            if canon_cmd != first_cmd || canon_blobs != proposal.blobs {
+                proposal = prepare(s, canon_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, canon_blobs)?
             }
         }
     }
@@ -725,7 +725,7 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
         // A database mismatch with no intervening local commit is fatal.
         if version == s.state.version() { fail .Stale }
         let retry_cmd = proposal.plan.reply_view().command.clone()
-        proposal = prepare(s, retry_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, proposal.blobs_ok)?
+        proposal = prepare(s, retry_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, proposal.blobs)?
     }
 }
 

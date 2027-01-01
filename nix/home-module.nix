@@ -83,24 +83,11 @@ in
       run ${pkgs.coreutils}/bin/mkdir -m 700 -p -- ${lib.escapeShellArg cfg.stateDirectory}
     '';
     xdg.configFile."viz/config.toml".source = generated;
-    systemd.user.sockets.viz = lib.mkIf cfg.server.enable {
-      Unit.Description = "viz workspace socket";
-      Socket = {
-        ListenStream = "${cfg.stateDirectory}/viz.sock";
-        SocketMode = "0600";
-        DirectoryMode = "0700";
-      };
-      Install.WantedBy = [ "sockets.target" ];
-    };
     systemd.user.services.viz = lib.mkIf cfg.server.enable {
       Unit = {
         Description = "viz workspace";
         Documentation = [ "https://github.com/vidhanio/viz" ];
-        After = [
-          "viz.socket"
-          "network.target"
-        ];
-        Requires = [ "viz.socket" ];
+        After = [ "network.target" ];
         StartLimitIntervalSec = 0;
         X-Restart-Triggers = [ generated ];
         X-SwitchMethod = "restart";
@@ -126,7 +113,6 @@ in
       // lib.optionalAttrs (cfg.environmentFile != null) { EnvironmentFile = cfg.environmentFile; };
       Install = {
         WantedBy = [ "default.target" ];
-        Also = [ "viz.socket" ];
       };
     };
   };
