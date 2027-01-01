@@ -3,7 +3,6 @@ namespace viz.runtime
 // Lean systemd Type=notify and watchdog integration (zero FFI / no LISTEN_FDS).
 
 priv const MAX_SUN_PATH_BYTES: u64 = 107
-priv const MAX_STATUS_BYTES: u64 = 1024
 priv const MAX_PID: u64 = 2_147_483_647
 priv const SYSTEMD_NOTIFY_TIMEOUT_NS: u64 = 2_000_000_000u64
 
@@ -88,35 +87,25 @@ priv fn parse_watchdog_env(
 
 pub fn sanitize_systemd_status(text: str) -> str {
     let out = std.text.Builder.new()
-    let written = 0u64
     let prev_cr = false
     for ch in text.chars() {
         let u: u32 = ch
         if u == 13u32 {
-            if written + 1u64 > MAX_STATUS_BYTES { break }
             out.push_byte(' ')
-            written += 1u64
             prev_cr = true
         } else if u == 10u32 {
             if !prev_cr {
-                if written + 1u64 > MAX_STATUS_BYTES { break }
                 out.push_byte(' ')
-                written += 1u64
             }
             prev_cr = false
         } else {
             prev_cr = false
             if u == 9u32 || u == 0x2028u32 || u == 0x2029u32 {
-                if written + 1u64 > MAX_STATUS_BYTES { break }
                 out.push_byte(' ')
-                written += 1u64
             } else if u < 32u32 || u == 127u32 || (u >= 0x80u32 && u <= 0x9Fu32) {
                 // Strip control characters so KEY=VALUE injection is impossible.
             } else {
-                let add = if u < 0x80u32 { 1u64 } else if u < 0x800u32 { 2u64 } else if u < 0x10000u32 { 3u64 } else { 4u64 }
-                if written + add > MAX_STATUS_BYTES { break }
                 out.push_char(ch)
-                written += add
             }
         }
     }

@@ -64,9 +64,16 @@ priv fn format_section(title: str, lines: [str]) -> str {
     out
 }
 
+priv fn normalize_turn_field(text: str) -> str {
+    let single = text.replace("\r", " ").replace("\n", " ")
+    single.trim().clone()
+}
+
 priv fn format_turn(t: TurnDigest) -> str {
-    let line = "- [r${t.revision.value} ${std.text.show(t.status)}] ${t.prompt}"
-    if !t.reply.is_empty() { line.push(" -> ${t.reply}") }
+    let prompt = normalize_turn_field(t.prompt)
+    let reply = normalize_turn_field(t.reply)
+    let line = "- [r${t.revision.value} ${std.text.show(t.status)}] $prompt"
+    if !reply.is_empty() { line.push(" -> $reply") }
     line.push("\n")
     line
 }
@@ -94,6 +101,20 @@ pub fn build_handoff(input: HandoffInput) -> HandoffSummary {
         return HandoffSummary { text: move out, included_turns: turn_lines.len(), truncated: false }
     }
     let heading = "\n## Recent Work\n"
+    let goal_prefix = "\n## Original Goal\n"
+    let goal_suffix = "\n"
+    let goal_overhead = goal_prefix.len() + goal_suffix.len()
+    if !turn_lines.is_empty() && !input.original_goal.is_empty() {
+        let base_len = header.len() + heading.len() + goal_overhead
+        if base_len < input.max_bytes {
+            let max_goal_body = (input.max_bytes - base_len) / 2u64
+            if input.original_goal.len() > max_goal_body {
+                let clipped_goal = truncate_with_marker(input.original_goal, max_goal_body)
+                goal = "$goal_prefix$clipped_goal$goal_suffix"
+                fixed_len = header.len() + goal.len()
+            }
+        }
+    }
     if fixed_len + heading.len() <= input.max_bytes {
         let line_budget = input.max_bytes - fixed_len - heading.len()
         let chosen_rev: Vec<str> = []
@@ -157,7 +178,7 @@ pub fn compose_instructions(instructions: str, prompt: str) -> str {
     "$header$body$sep$prompt"
 }
 
-priv const HANDOFF_RECENT_TURNS: u64 = 4u64
+priv const HANDOFF_RECENT_TURNS: u64 = 12u64
 
 @derive(sql.Row)
 priv struct TurnEntryRow {

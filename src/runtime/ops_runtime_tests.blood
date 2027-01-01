@@ -756,10 +756,10 @@ priv layer opsrt_MockNotifyProcess(exit_code: u8): std.sys.Process needs { std.s
 }
 
 test "systemd bridge: status sanitization, env validation, ready failure, and watchdog confirmation" {
-    // 1. Status sanitization strips control chars/newlines and bounds length.
+    // 1. Status sanitization strips control chars/newlines without truncating printable text.
     assert(sanitize_systemd_status("ok\r\nready\t\u{0007}\u{007f}!") == "ok ready !")
     let long_status = std.text.repeat("x", 1200)
-    assert(sanitize_systemd_status(long_status).len() == MAX_STATUS_BYTES)
+    assert(sanitize_systemd_status(long_status).len() == 1200)
 
     // 2. Env parsing rejects malformed NOTIFY_SOCKET and WATCHDOG_USEC.
     let self_pid = 4242u64

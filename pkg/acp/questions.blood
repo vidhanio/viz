@@ -44,7 +44,7 @@ pub enum Reply {
 }
 
 priv fn validate_elicitation_url(raw: str) -> str fails { Error } {
-    if raw.is_empty() || raw.len() > 4096 { fail .Malformed }
+    if raw.is_empty() { fail .Malformed }
     let bytes: [u8] = raw
     for b in bytes {
         if b < 0x20u8 || b == 0x7Fu8 { fail .Malformed }
@@ -73,7 +73,7 @@ priv fn validate_elicitation_url(raw: str) -> str fails { Error } {
 }
 
 fn Client.ask(mut c: Client, request: jsonrpc.Request) -> Event fails { Error, std.json.Bad } {
-    if c.pending.len() >= 16 || c.sequence == std.u64.MAX { fail .Limit }
+    if c.sequence == std.u64.MAX { fail .Limit }
     if request.id.is_null() { fail .Malformed }
     for old in c.pending { if old.ticket.id == request.id { fail .Mismatch } }
     let params = request.params.clone() ?? "{}"
@@ -98,7 +98,6 @@ fn Client.ask(mut c: Client, request: jsonrpc.Request) -> Event fails { Error, s
                 tool.str_or("title", "")?
             } else { p.field("title")?.as_str()? }
             let options = p.field("options")?.decode<Vec<Choice>>()?
-            if options.len() > 128 { fail .Limit }
             let ids: Vec<ChoiceId> = []
             for opt in options {
                 if opt.option_id.value.is_empty() || ids.contains(opt.option_id) { fail .Malformed }
@@ -116,7 +115,7 @@ fn Client.ask(mut c: Client, request: jsonrpc.Request) -> Event fails { Error, s
                 }
                 "url" => {
                     let elicit_id = p.field("elicitationId")?.as_str()?
-                    if elicit_id.is_empty() || elicit_id.len() > 512 { fail .Malformed }
+                    if elicit_id.is_empty() { fail .Malformed }
                     let safe_url = validate_elicitation_url(p.field("url")?.as_str()?)?
                     .Url(message, elicit_id, safe_url)
                 }

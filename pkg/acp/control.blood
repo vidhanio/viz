@@ -133,7 +133,6 @@ pub fn Client.control(mut c: Client, operation: Control) -> Call fails { Error }
     match operation {
         .Login(method) => {
             if method.value.is_empty() { fail .Malformed }
-            if method.value.len() > 512 { fail .Limit }
             c.side_call(if modern { "auth/login" } else { "authenticate" }, LoginParams { method_id: method.clone() }, .Login)?
         }
         .Logout => {
@@ -146,7 +145,7 @@ pub fn Client.control(mut c: Client, operation: Control) -> Call fails { Error }
         }
         .Options(cwd) => {
             if !c.capabilities.options { fail .Unsupported }
-            if cwd.len() > 4096 || !std.path.is_abs_in(.Posix, cwd) { fail .Malformed }
+            if !std.path.is_abs_in(.Posix, cwd) { fail .Malformed }
             let session_id: Option<str> = if c.session.is_empty() { .None } else { .Some(c.session.clone()) }
             c.side_call("session/options", OptionsParams { cwd: cwd.clone(), session_id }, .Options)?
         }
@@ -159,12 +158,10 @@ pub fn Client.control(mut c: Client, operation: Control) -> Call fails { Error }
         .Mode(mode) => {
             if modern { fail .Unsupported }
             if mode.is_empty() { fail .Malformed }
-            if mode.len() > 512 { fail .Limit }
             c.side_call("session/set_mode", ModeParams { session_id: c.session.clone(), mode_id: mode.clone() }, .Mode)?
         }
         .Set(key, setting) => {
             if key.value.is_empty() { fail .Malformed }
-            if key.value.len() > 512 { fail .Limit }
             match setting {
                 .Boolean(on) => {
                     let params = SetBoolParams { session_id: c.session.clone(), config_id: key.clone(), value: on }
@@ -182,13 +179,11 @@ pub fn Client.control(mut c: Client, operation: Control) -> Call fails { Error }
         .CancelTool(tool) => {
             if !modern { fail .Unsupported }
             if tool.value.is_empty() { fail .Malformed }
-            if tool.value.len() > 512 { fail .Limit }
             c.side_call("tool_call/cancel", CancelToolParams { session_id: c.session.clone(), tool_call_id: tool.clone() }, .Tool)?
         }
         .CancelTerminal(terminal) => {
             if !modern { fail .Unsupported }
             if terminal.value.is_empty() { fail .Malformed }
-            if terminal.value.len() > 512 { fail .Limit }
             c.side_call("terminal/cancel", CancelTerminalParams { session_id: c.session.clone(), terminal_id: terminal.clone() }, .Terminal)?
         }
     }

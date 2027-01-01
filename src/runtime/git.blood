@@ -23,7 +23,7 @@ pub struct BranchName {
 
 pub fn BranchName.parse(raw: str) -> BranchName fails { GitError } {
     let trimmed = raw.trim()
-    if trimmed.is_empty() || !git.refs.is_safe_ref_name(trimmed) {
+    if trimmed.is_empty() || trimmed.starts_with("-") || !git.refs.is_safe_ref_name(trimmed) {
         fail .InvalidRef { name: raw.clone() }
     }
     BranchName { value: trimmed.clone() }

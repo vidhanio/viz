@@ -393,36 +393,6 @@ priv fn close_workers(move workers: Vec<Worker>) needs { std.sys.Process } {
     std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
 }
 
-priv const MAX_HANDOFF_TURNS: u64 = 4
-priv const MAX_DIGEST_FIELD_BYTES: u64 = 72
-
-priv fn compact_field(text: str, limit: u64) -> str {
-    let single = text.replace("\r", " ").replace("\n", " ")
-    let trimmed = single.trim()
-    if trimmed.len() <= limit { return trimmed.clone() }
-    let marker = "..."
-    if limit <= marker.len() {
-        return trimmed[0..trimmed.floor_char_boundary(limit)].clone()
-    }
-    let body = trimmed[0..trimmed.floor_char_boundary(limit - marker.len())].clone()
-    "$body$marker"
-}
-
-priv fn compact_turns(turns: [TurnDigest]) -> Vec<TurnDigest> {
-    let start = if turns.len() > MAX_HANDOFF_TURNS { turns.len() - MAX_HANDOFF_TURNS } else { 0u64 }
-    let out: Vec<TurnDigest> = []
-    for i in start..turns.len() {
-        let t = turns[i]
-        out.push(TurnDigest {
-            revision: t.revision,
-            prompt: compact_field(t.prompt, MAX_DIGEST_FIELD_BYTES),
-            reply: compact_field(t.reply, MAX_DIGEST_FIELD_BYTES),
-            status: t.status,
-        })
-    }
-    out
-}
-
 priv fn build_wire_prompt(
     target: viz.core.Target,
     revision: viz.core.Revision,
@@ -447,7 +417,7 @@ priv fn build_wire_prompt(
         from_harness: from_harness.clone(),
         to_harness: to_harness.clone(),
         original_goal,
-        recent_turns: compact_turns(recent_turns.view_of()),
+        recent_turns,
         max_bytes,
     })
     let composed = compose_prompt(.Some(summary), prompt)

@@ -200,10 +200,10 @@ pub fn Client.initialize(mut c: Client, version: Version) -> str fails { Error }
 
 pub fn Client.open(mut c: Client, cwd: str, resume: Option<SessionId> = .None, replay: bool = false) -> str fails { Error } {
     if !(c.phase is .Ready) { fail .Busy }
-    if cwd.len() > 4096 || !std.path.is_abs_in(.Posix, cwd) { fail .Malformed }
+    if !std.path.is_abs_in(.Posix, cwd) { fail .Malformed }
     if resume is .Some(session) {
         if !c.capabilities.resume && !c.capabilities.load { fail .Unsupported }
-        if session.value.is_empty() || session.value.len() > 512 { fail .Limit }
+        if session.value.is_empty() { fail .Limit }
         if replay && c.capabilities.version == .V2 {
             let params = ResumeReplayParams { cwd: cwd.clone(), session_id: session.value.clone() }
             return c.request("session/resume", params, .Opening(resume.clone()))?
@@ -249,7 +249,7 @@ pub fn Client.prompt_blocks(mut c: Client, blocks: [PromptBlock]) -> Call fails 
             }
             .Image { data, mime_type } => {
                 if !c.capabilities.image { fail .Unsupported }
-                if data.is_empty() || mime_type.is_empty() || mime_type.len() > 256 { fail .Malformed }
+                if data.is_empty() || mime_type.is_empty() { fail .Malformed }
                 let img_len = data.len().saturating_add(mime_type.len())
                 if img_len > MAX_FRAME || total_payload > MAX_FRAME - img_len { fail .Limit }
                 total_payload += img_len
@@ -312,9 +312,8 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
     match c.phase {
         .Listing => {
             let page = value.decode<Page>()?
-            if page.sessions.len() > 512 { fail .Limit }
             for entry in page.sessions {
-                if entry.session_id.value.is_empty() || entry.session_id.value.len() > 512 { fail .Malformed }
+                if entry.session_id.value.is_empty() { fail .Malformed }
             }
             c.phase = .Ready
             .Listed(page)
@@ -343,7 +342,7 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
         }
         .Opening(old) => {
             let session = if old is .Some(saved) { saved.clone() } else { SessionId { value: value.field("sessionId")?.as_str()? } }
-            if session.value.is_empty() || session.value.len() > 512 { fail .Malformed }
+            if session.value.is_empty() { fail .Malformed }
             if opt_non_null_str(value, "sessionId")? is .Some(actual) && actual != session.value { fail .Mismatch }
             c.offers = value.decode<Offers>()?
             c.session = session.value.clone()
@@ -356,7 +355,7 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
                 return c.end(value.field("stopReason")?.as_str()?)
             }
             let message = value.field("messageId")?.as_str()?
-            if message.is_empty() || message.len() > 512 { fail .Malformed }
+            if message.is_empty() { fail .Malformed }
             c.phase = .Inserted
             .Inserted(MessageId { value: message })
         }
@@ -367,7 +366,6 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
 priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.Bad } {
     let params = std.json.Cursor.new(raw)
     let id = params.field("sessionId")?.as_str()?
-    if id.len() > 512 { fail .Malformed }
     let u = params.field("update")?
     let change = Change { update: decode_update(u, c.capabilities.version)?, params: raw.clone() }
     if c.phase is .Opening(.Some(old)) {
@@ -492,7 +490,7 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
             if notification.method == "$$/cancel_request" { return c.withdraw(raw)? }
             if notification.method == "elicitation/complete" {
                 let eid = std.json.Cursor.new(raw).field("elicitationId")?.as_str()?
-                if eid.is_empty() || eid.len() > 512 { fail .Malformed }
+                if eid.is_empty() { fail .Malformed }
                 return .ElicitationComplete(eid)
             }
             .Unknown(notification.method.clone(), raw)

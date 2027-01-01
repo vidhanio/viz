@@ -496,9 +496,9 @@ test "BucketManager property: fixed-window reset, in-flight reservation, saturat
         assert(mgr.acquire(fw_route, now_ns + reset_ms * ratelimit.NS_PER_MS) == .Allowed)
         let _ = rt.sometimes("fixed_window_reset", true)
 
-        // Overlong bucket IDs (> MAX_BUCKET_ID_BYTES) are ignored and maps stay bounded <= max_routes.
-        let huge = std.text.repeat("z", MAX_BUCKET_ID_BYTES + 1)
-        mgr.record_response(fw_route, BucketHeaders { bucket: .Some(huge), remaining: .Some(0), reset_after_ms: .Some(500) }, now_ns)
+        // Long bucket IDs are accepted while maps remain bounded <= max_routes.
+        let long_bucket = std.text.repeat("z", 256)
+        mgr.record_response(fw_route, BucketHeaders { bucket: .Some(long_bucket), remaining: .Some(0), reset_after_ms: .Some(500) }, now_ns)
         assert(mgr.route_bucket_count() <= 4 && mgr.shared_bucket_count() <= 4)
 
         let attempts_a = 0u64

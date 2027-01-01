@@ -107,7 +107,52 @@ test "build_handoff handles tiny budgets and multibyte UTF-8 without panicking" 
     assert mid.included_turns == 1
 }
 
-test "load_turn_digests runs bounded SQL preserving original_goal and newest 32 turns chronologically" {
+test "build_handoff preserves >72-byte multi-line turns and prevents oversized goal from starving turns" {
+    let long_prompt = "first line of a detailed prompt explaining the exact parser issue\nsecond line with more than 72 bytes total"
+    let long_reply = "patched the lexer\r\nand verified all UTF-8 edge cases cleanly beyond seventy-two bytes"
+    let summary = build_handoff(HandoffInput {
+        reason: .HarnessSwitch,
+        from_harness: .Some("alpha"),
+        to_harness: "beta",
+        original_goal: "Keep full turn context",
+        recent_turns: [TurnDigest {
+            revision: rev(5),
+            prompt: long_prompt,
+            reply: long_reply,
+            status: .Completed,
+        }],
+    })
+    assert !summary.truncated
+    assert summary.included_turns == 1
+    assert summary.text.contains("second line with more than 72 bytes total")
+    assert summary.text.contains("verified all UTF-8 edge cases cleanly beyond seventy-two bytes")
+    assert !summary.text.contains("first line of a detailed prompt explaining the exact parser issue\nsecond")
+    assert !summary.text.contains("patched the lexer\r\nand")
+
+    let huge_goal = std.text.repeat("☃g", 2500)
+    let bounded = build_handoff(HandoffInput {
+        reason: .SessionLost,
+        from_harness: .Some("alpha"),
+        to_harness: "beta",
+        original_goal: huge_goal,
+        recent_turns: [TurnDigest {
+            revision: rev(9),
+            prompt: "newest prompt survives",
+            reply: "newest reply survives",
+            status: .Completed,
+        }],
+        max_bytes: 4096,
+    })
+    assert bounded.truncated
+    assert bounded.text.len() <= 4096
+    assert bounded.text.is_char_boundary(bounded.text.len())
+    assert bounded.included_turns == 1
+    assert bounded.text.contains("...")
+    assert bounded.text.contains("newest prompt survives")
+    assert bounded.text.contains("newest reply survives")
+}
+
+test "load_turn_digests runs bounded SQL preserving original_goal and newest HANDOFF_RECENT_TURNS turns chronologically" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 88 }
         let store = open_store(false, machine, "/work")?
@@ -141,9 +186,10 @@ test "load_turn_digests runs bounded SQL preserving original_goal and newest 32 
         let exclude_rev = viz.core.Revision { value: store.state.snapshot_view().revision.value + 1 }
         let (goal, digests) = load_turn_digests(t1, exclude_rev)?
         assert(goal == "prompt-1")
+        assert(HANDOFF_RECENT_TURNS == 12)
         assert(digests.len() == HANDOFF_RECENT_TURNS)
-        assert(digests[0].prompt == "prompt-37")
-        assert(digests[0].reply == "reply-37")
+        assert(digests[0].prompt == "prompt-29")
+        assert(digests[0].reply == "reply-29")
         assert(digests[digests.len() - 1].prompt == "prompt-40")
         assert(digests[digests.len() - 1].reply == "reply-40")
         for idx in 1..digests.len() {

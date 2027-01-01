@@ -20,9 +20,6 @@ pub const MAX_RETRY_DELAY_NS: u64 = 60_000_000_000
 /// Discord's global REST rate limit (50 requests per second).
 pub const GLOBAL_RATE_PER_SEC: u64 = 50
 
-/// Maximum accepted byte length for an untrusted `X-RateLimit-Bucket` header value.
-pub const MAX_BUCKET_ID_BYTES: u64 = 128
-
 /// Major-parameter route key for Discord REST rate-limit buckets.
 @derive(Copy, Eq, Hash, Show)
 pub enum RouteKey {
@@ -447,7 +444,7 @@ pub fn BucketManager.record_response(mut m: BucketManager, route: RouteKey, head
     }
     let remaining_in_flight = dec_in_flight(mut m, route, existing_key)
 
-    if headers.bucket is .Some(bucket) && !bucket.is_empty() && bucket.len() <= MAX_BUCKET_ID_BYTES {
+    if headers.bucket is .Some(bucket) && !bucket.is_empty() {
         let key = scoped_bucket_key(bucket, route.channel_id())
         let mapped = try_insert_route_bucket(mut m, route, bucket, now_ns)
         if headers.remaining is .Some(rem) {

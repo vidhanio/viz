@@ -18,7 +18,6 @@ priv fn migrations() -> Vec<sql.Migration> {
 }
 
 priv fn open_store(existed: bool, machine: viz.core.Machine, cwd: str, agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
-    if !existed && cwd.len() > 1024 { fail .Usage }
     // Configure connection-local safety pragmas BEFORE probing or touching the database.
     sql.sqlite.Sqlite.pragma_exec("busy_timeout = 5000")?
     sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?

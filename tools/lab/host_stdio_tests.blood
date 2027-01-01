@@ -721,7 +721,7 @@ host = "remote.test"
             assert(proc_json_count(sld.field("hits")?)? >= 2u64)
 
             // Edge Case 6: search --all-machines explicit --limit, default --limit 24,
-            //   nonexistent --project (exit 3), >256-byte term (exit 3, NOT partitioned).
+            //   nonexistent --project (exit 3), >256-byte term accepted (no arbitrary cap).
             let limited = proc_cli(cfg1, ["search", "edgetok", "--all-machines", "--limit", "1", "--json"])?
             assert(proc_json_count(std.json.Cursor.new(limited).field("hits")?)? == 1u64)
 
@@ -734,10 +734,8 @@ host = "remote.test"
             assert(missing_proj_list.stdout.is_empty() && missing_proj_list.stderr.contains("unknown project"))
 
             let long_term = std.text.repeat("x", 257)
-            let too_long = proc_cli_raw(cfg1, ["search", long_term, "--all-machines", "--json"])?
-            assert(!too_long.timed_out && too_long.status == .Code { code: 3 })
-            assert(too_long.stdout.is_empty())
-            assert(!too_long.stderr.contains("unreachable"))
+            let long_ok = proc_cli(cfg1, ["search", long_term, "--all-machines", "--json"])?
+            assert(proc_json_count(std.json.Cursor.new(long_ok).field("hits")?)? == 0u64)
 
             // Edge Case 3: Incompatible peer (remote configured id=99 vs Server 2 machine_id=2).
             proc_write_machine_config(cfg1, 1u64, remote_mismatch_toml)?

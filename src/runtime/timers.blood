@@ -101,8 +101,6 @@ pub fn compute_repeating_next_due(
     next_cron_due(parsed, now, zone, gap, fold)
 }
 
-priv const MAX_MISSING_TZ_CACHE: u64 = 256u64
-
 pub fn load_timezone(mut zones: Map<str, time.TimeZone>, tz: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
     if !time.is_valid_zone_name(tz) { return .None }
     if tz == "UTC" || tz == "Etc/UTC" { return .Some(time.TimeZone.utc()) }
@@ -113,7 +111,7 @@ pub fn load_timezone(mut zones: Map<str, time.TimeZone>, tz: str) -> Option<time
     .Some(loaded)
 }
 
-/// Loads `tz` with a bounded negative cache so definitively missing/invalid zone names
+/// Loads `tz` with a negative cache so definitively missing/invalid zone names
 /// never hammer disk, while transient I/O errors are NOT cached.
 pub fn load_timezone_cached(
     mut zones: Map<str, time.TimeZone>,
@@ -126,15 +124,11 @@ pub fn load_timezone_cached(
     if missing.contains(tz) { return .None }
     let loaded = time.load_system(tz) catch {
         std.sys.IoError { kind: .NotFound | .NotDir, .. } => {
-            if missing.len() < MAX_MISSING_TZ_CACHE {
-                let _ = missing.insert(tz.clone())
-            }
+            let _ = missing.insert(tz.clone())
             return .None
         }
         time.TzError { .. } => {
-            if missing.len() < MAX_MISSING_TZ_CACHE {
-                let _ = missing.insert(tz.clone())
-            }
+            let _ = missing.insert(tz.clone())
             return .None
         }
         std.sys.IoError { .. } => {

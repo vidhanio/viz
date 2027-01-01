@@ -696,14 +696,9 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
     }
 }
 
-test "open_store enables PRAGMA foreign_keys = ON and rejects oversized cwd before creating schema" {
+test "open_store enables PRAGMA foreign_keys = ON and enforces schema constraints" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 21 }
-        let too_long = ""
-        for _ in 0..1025 { too_long.push("a") }
-        assert((try open_store(false, machine, too_long)) is .Err(.Usage))
-        assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 0)
-
         let _store = open_store(false, machine, "/work")?
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
         assert(sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000)

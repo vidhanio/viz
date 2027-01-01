@@ -130,7 +130,7 @@ priv fn decode_update(u: std.json.Cursor, version: Version) -> Update fails { Er
         "agent_message_chunk" | "user_message_chunk" | "agent_thought_chunk" | "session_message_chunk" => {
             let message: Option<MessageId> = .None
             if opt_non_null_str(u, "messageId")? is .Some(id) {
-                if id.is_empty() || id.len() > 512 { fail .Malformed }
+                if id.is_empty() { fail .Malformed }
                 message = .Some(MessageId { value: id.clone() })
             } else if version == .V2 || kind == "session_message_chunk" { fail .Malformed }
             let content = u.field("content")?.decode<Block>()?
@@ -139,7 +139,7 @@ priv fn decode_update(u: std.json.Cursor, version: Version) -> Update fails { Er
         }
         "user_message" | "agent_message" | "agent_thought" | "session_message" => {
             let mid = u.field("messageId")?.decode<MessageId>()?
-            if mid.value.is_empty() || mid.value.len() > 512 { fail .Malformed }
+            if mid.value.is_empty() { fail .Malformed }
             let content: Option<Vec<Block>> = .None
             if opt_non_null(u, "content")? is .Some(items) { content = .Some(items.decode<Vec<Block>>()?) }
             .Message(author(kind), mid, content)
@@ -180,7 +180,7 @@ priv fn decode_update(u: std.json.Cursor, version: Version) -> Update fails { Er
         "compaction_summary_chunk" => .Summary(u.field("compactionId")?.as_str()?, u.field("content")?.decode<Block>()?)
         "subagent_update" => {
             let sid = u.field("sessionId")?.decode<SessionId>()?
-            if sid.value.is_empty() || sid.value.len() > 512 { fail .Malformed }
+            if sid.value.is_empty() { fail .Malformed }
             .Subagent(sid)
         }
         "cursor_update" => .Cursor(u.field("cursorId")?.as_str()?)

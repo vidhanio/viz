@@ -15,7 +15,7 @@ pub fn State.allows(s: State, q: viz.core.Query) -> bool {
             cursor.value != 0 || direction is .Before | .After
         }
         .Search { term, before } => {
-            if term.is_empty() || term.len() > 256 || before.value > max_pos { return false }
+            if term.is_empty() || before.value > max_pos { return false }
             true
         }
     }

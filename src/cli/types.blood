@@ -310,13 +310,13 @@ impl cli.Value for DurationArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Validated schedule name argument (1..=128 bytes, no leading/trailing whitespace or control bytes).
+/// Validated schedule name argument (non-empty, no leading/trailing whitespace or control bytes).
 @derive(Eq)
 pub struct TimerNameArg { pub value: str }
 
 pub fn TimerNameArg.parse(text: str) -> TimerNameArg fails { cli.ValueError } {
     if !viz.core.is_valid_schedule_name(text) {
-        fail cli.ValueError { text: text.clone(), expected: "a valid schedule name (1-128 printable bytes, no leading/trailing spaces)", detail: "" }
+        fail cli.ValueError { text: text.clone(), expected: "a valid schedule name (non-empty printable bytes, no leading/trailing spaces)", detail: "" }
     }
     TimerNameArg { value: text.clone() }
 }
@@ -437,43 +437,19 @@ impl cli.Value for RetentionArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Validated Git branch name argument (non-empty, safe ref syntax, <= 255 bytes).
+/// Validated Git branch name argument (non-empty, safe ref syntax).
 @derive(Eq)
 pub struct BranchNameArg { pub value: str }
 
-priv fn is_valid_branch_arg(s: str) -> bool {
-    if s.is_empty() || s.len() > 255 || s == "@" { return false }
-    if s.starts_with("-") || s.starts_with("/") || s.ends_with("/") || s.ends_with(".") || s.ends_with(".lock") {
-        return false
-    }
-    if s.contains("..") || s.contains("//") || s.contains("@{") || s.contains("\\") {
-        return false
-    }
-    let bytes: [u8] = s
-    for i in 0u64..bytes.len() {
-        let b = bytes[i]
-        if b <= 32u8 || b == 127u8 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' {
-            return false
-        }
-    }
-    for seg in s.split("/") {
-        if seg.is_empty() || seg.starts_with(".") || seg.ends_with(".lock") {
-            return false
-        }
-    }
-    true
-}
-
 pub fn BranchNameArg.parse(text: str) -> BranchNameArg fails { cli.ValueError } {
-    let trimmed = text.trim()
-    if !is_valid_branch_arg(trimmed) {
-        fail cli.ValueError {
+    let parsed = viz.runtime.BranchName.parse(text) catch {
+        _ => fail cli.ValueError {
             text: text.clone(),
             expected: "a valid Git branch name (e.g. feat/worktree)",
             detail: "",
         }
     }
-    BranchNameArg { value: trimmed }
+    BranchNameArg { value: parsed.value }
 }
 
 impl cli.Value for BranchNameArg {
@@ -490,7 +466,7 @@ pub struct GitRefArg { pub value: str }
 
 pub fn GitRefArg.parse(text: str) -> GitRefArg fails { cli.ValueError } {
     let trimmed = text.trim()
-    if trimmed.is_empty() || trimmed.len() > 255 || trimmed.starts_with("-") || trimmed.contains("\0") {
+    if trimmed.is_empty() || trimmed.starts_with("-") || trimmed.contains("\0") {
         fail cli.ValueError { text: text.clone(), expected: "a valid Git revision or ref", detail: "" }
     }
     let bytes: [u8] = trimmed
@@ -577,7 +553,7 @@ impl cli.Value for DiscordReadLimit {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Validated Discord connector profile slug (`1..=64` ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
+/// Validated Discord connector profile slug (non-empty ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
 @derive(Eq)
 pub struct DiscordProfileArg { pub value: str }
 
@@ -586,7 +562,7 @@ pub fn DiscordProfileArg.parse(text: str) -> DiscordProfileArg fails { cli.Value
     if !viz.core.is_valid_discord_profile(trimmed) {
         fail cli.ValueError {
             text: text.clone(),
-            expected: "a valid Discord profile slug (1-64 ASCII [A-Za-z0-9][A-Za-z0-9_-]*)",
+            expected: "a valid Discord profile slug (ASCII [A-Za-z0-9][A-Za-z0-9_-]*)",
             detail: "",
         }
     }
@@ -609,7 +585,7 @@ pub fn MachineArg.parse(text: str) -> MachineArg fails { cli.ValueError } {
     let parsed = viz.core.client.MachineName.parse(text) catch {
         std.Malformed { .. } => fail cli.ValueError {
             text: text.clone(),
-            expected: "a valid machine name (1-64 ASCII [A-Za-z0-9][A-Za-z0-9._-]*)",
+            expected: "a valid machine name (ASCII [A-Za-z0-9][A-Za-z0-9._-]*)",
             detail: "",
         }
     }
