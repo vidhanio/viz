@@ -76,7 +76,6 @@ priv fn sub_restart_state(s: State) -> State {
         agents: snap.agents,
         next_queue: s.next_queue,
         queue: snap.queue,
-        recovered: snap.recovered,
         next_question: s.questions.next_id(),
         questions: snap.questions,
         next_timer: s.next_timer,

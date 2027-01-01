@@ -7,7 +7,7 @@ pub struct PeerId { pub value: u64 }
 pub struct WireVersion { pub value: u64 }
 
 pub const ENVELOPE_VERSION: u8 = 1u8
-pub const VERSION: WireVersion = WireVersion { value: 13 }
+pub const VERSION: WireVersion = WireVersion { value: 14 }
 pub const MAX_TURNS: u64 = viz.contract.LIVE_TURNS
 pub const MAX_FRAME: u64 = viz.contract.DEFAULT_MAX_BLOB_BYTES + 1_048_576
 pub const MAX_STREAMS: u64 = 8
@@ -24,6 +24,28 @@ pub enum Request {
     Next
     Usage(Option<viz.contract.Target>)
     Connectors
+    DiscordSend {
+        profile: Option<viz.contract.DiscordProfile> = .None
+        caller: Option<viz.contract.Thread> = .None
+        channel_id: u64
+        reply_to: Option<u64> = .None
+        content: str = ""
+        attachments: Vec<viz.contract.BlobDigest> = []
+    }
+    DiscordRead {
+        profile: Option<viz.contract.DiscordProfile> = .None
+        caller: Option<viz.contract.Thread> = .None
+        channel_id: u64
+        limit: u64 = 20
+        before: Option<u64> = .None
+    }
+    DiscordReact {
+        profile: Option<viz.contract.DiscordProfile> = .None
+        caller: Option<viz.contract.Thread> = .None
+        channel_id: u64
+        message_id: u64
+        emoji: str
+    }
     PutBlob { bytes: Vec<u8>, filename: str, mime: Option<str> }
     GetBlob(viz.contract.BlobDigest)
     CleanupBlobs { retention_ns: u64 }
@@ -42,6 +64,10 @@ pub enum Response {
     Page(viz.contract.Page)
     Usage(viz.contract.UsageSnapshot)
     Connectors(Vec<viz.contract.ConnectorInfo>)
+    DiscordSent { message_ids: Vec<u64> }
+    DiscordMessages(Vec<viz.contract.DiscordMessageView>)
+    DiscordReacted
+    DiscordError(str)
     BlobStored(viz.contract.BlobRef)
     BlobData { info: viz.contract.BlobRef, bytes: Vec<u8> }
     BlobsCleaned { removed: u64, retained: u64 }

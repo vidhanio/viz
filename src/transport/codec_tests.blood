@@ -117,6 +117,47 @@ test "every request and response variant round-trips" {
 
     round_trip(.Ask(.Usage(.None)))?
     round_trip(.Ask(.Usage(.Some(dest))))?
+    round_trip(.Ask(.DiscordSend {
+        profile: .Some(viz.contract.DiscordProfile { value: "ops" }),
+        caller: .Some(viz.contract.Thread { value: 42 }),
+        channel_id: 300,
+        reply_to: .Some(999),
+        content: "hello discord",
+        attachments: [viz.contract.BlobDigest { value: std.text.repeat("a", 64) }],
+    }))?
+    round_trip(.Ask(.DiscordRead {
+        profile: .None,
+        caller: .Some(viz.contract.Thread { value: 42 }),
+        channel_id: 300,
+        limit: 20,
+        before: .Some(888),
+    }))?
+    round_trip(.Ask(.DiscordReact {
+        profile: .Some(viz.contract.DiscordProfile { value: "ops" }),
+        caller: .None,
+        channel_id: 300,
+        message_id: 999,
+        emoji: "✅",
+    }))?
+    round_trip(.Answer(.DiscordSent { message_ids: [1001, 1002] }))?
+    round_trip(.Answer(.DiscordMessages([
+        viz.contract.DiscordMessageView {
+            id: 1001,
+            channel_id: 300,
+            author_id: 200,
+            author_name: "Owner",
+            timestamp: "2026-06-01T10:00:00Z",
+            content: "hi",
+            reply_to: .Some(999),
+            attachment_names: ["log.txt"],
+        },
+    ])))?
+    round_trip(.Answer(.DiscordReacted))?
+    round_trip(.Answer(.DiscordError("channel disallowed")))?
+    assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 0, limit: 10, before: .None }))) is .Err(.Malformed))
+    assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 300, limit: 101, before: .None }))) is .Err(.Limit))
+    assert((try encode(.Ask(.DiscordReact { profile: .None, caller: .None, channel_id: 300, message_id: 1, emoji: "" }))) is .Err(.Malformed))
+    assert((try encode(.Answer(.DiscordError(std.text.repeat("e", viz.contract.MAX_DISCORD_ERROR + 1))))) is .Err(.Limit))
     round_trip(.Answer(.Events {
         from_seq: viz.contract.SyncSeq { value: 0 },
         to_seq: viz.contract.SyncSeq { value: 1 },
@@ -293,7 +334,7 @@ test "large prompts, outputs, and catalogs round-trip while structural limits fa
     }))
     assert((try decode(raw_diag.view_of())) is .Err(.Limit))
 
-    // Queue and recovered items round-trip and enforce ID / note / length bounds.
+    // Queue items, TakenBackItem, HaltedGroup, and EditQueue round-trip and enforce ID / note / length bounds.
     let q_item = viz.contract.QueueItem {
         id: viz.contract.QueueId { value: 1 },
         target: dest,
@@ -304,17 +345,19 @@ test "large prompts, outputs, and catalogs round-trip while structural limits fa
         note: "queued",
         accepted_at: viz.contract.Timestamp { value: 12 },
     }
-    let rec_item = viz.contract.RecoveredPrompt {
+    let taken_item = viz.contract.TakenBackItem {
         id: viz.contract.QueueId { value: 2 },
-        target: dest,
-        operation: id,
         prompt: "Taken back",
-        accepted_at: viz.contract.Timestamp { value: 13 },
     }
     round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
         machine, revision: viz.contract.Revision { value: 1 },
         queue: [q_item.clone()],
-        recovered: [rec_item.clone()],
+    })))?
+    round_trip(.Answer(.Reply(viz.contract.Reply {
+        taken: [taken_item.clone()],
+        halted: [viz.contract.HaltedGroup { target: dest, items: [taken_item.clone()] }],
+        command: viz.contract.Command { id, machine, target: dest, intent: .EditQueue { id: viz.contract.QueueId { value: 1 }, prompt: "Updated" } },
+        result: .Accepted(viz.contract.Revision { value: 2 }),
     })))?
     let bad_qid = q_item.clone()
     bad_qid.id = viz.contract.QueueId { value: 0 }
@@ -616,13 +659,9 @@ test "blob RPCs and ordered attachments round-trip and reject invalid digests or
         prompt: "later", attachments: slots.clone(), mode: .Queue, state: .Waiting,
         accepted_at: viz.contract.Timestamp { value: 11 },
     }
-    let rec_item = viz.contract.RecoveredPrompt {
-        id: viz.contract.QueueId { value: 2 }, target: dest, operation: id,
-        prompt: "taken", attachments: slots.clone(), accepted_at: viz.contract.Timestamp { value: 12 },
-    }
     round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
         machine, revision: viz.contract.Revision { value: 3 },
-        turns: [turn], queue: [q_item], recovered: [rec_item],
+        turns: [turn], queue: [q_item],
     })))?
 
     // Invalid digests (wrong length, uppercase hex, path traversal) fail encode and decode.

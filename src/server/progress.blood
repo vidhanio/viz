@@ -35,7 +35,7 @@ pub struct DeliverWakeupAction {
 pub enum DeliveryAction {
     Attempt(viz.contract.Operation, viz.contract.Command)
     Finish(Finished)
-    Advance(Finished, Progress, Option<Vec<viz.contract.QueueItem>>, bool, bool, Option<Vec<viz.contract.WatchInfo>>)
+    Advance(Finished, Progress, viz.contract.Status, Option<Vec<viz.contract.QueueItem>>, bool, bool, Option<Vec<viz.contract.WatchInfo>>)
     DispatchQueued(viz.contract.Target, viz.contract.QueueId, viz.contract.Turn, Option<viz.contract.Operation>, Vec<viz.contract.QueueItem>)
     ResolveSteering(viz.contract.Target, viz.contract.QueueId, SteeringOutcome, Vec<viz.contract.QueueItem>)
     AskQuestion(viz.contract.PendingQuestion, u64, Option<Vec<viz.contract.WatchInfo>>)
@@ -119,23 +119,30 @@ priv fn terminal_wakeup_info(target: viz.contract.Target, change: Progress) -> O
 
 pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.contract.Timestamp = viz.contract.Timestamp { value: 0 }) -> DeliveryPlan fails { NotFound } {
     s.check_owner(owner)?
-    for turn in s.snapshot.turns {
+    let resolved_status: viz.contract.Status = for turn in s.snapshot.turns {
         if turn.id != owner.id { continue }
         match change {
             .Started => {
                 if !(turn.status is .Accepted | .Stopping) { fail NotFound {} }
+                break if turn.status == .Stopping { .Stopping } else { .Running }
             }
             .Chunk(text) => {
                 if !(turn.status is .Running | .Stopping) || text.is_empty() { fail NotFound {} }
+                break turn.status
             }
-            .Completed | .Cancelled => {
+            .Completed => {
                 if !(turn.status is .Running | .Stopping) { fail NotFound {} }
+                break .Completed
+            }
+            .Cancelled => {
+                if !(turn.status is .Running | .Stopping) { fail NotFound {} }
+                break .Cancelled
             }
             .Interrupted(reason) => {
                 if reason.len() > viz.contract.MAX_DIAGNOSTIC { fail NotFound {} }
+                break .Interrupted
             }
         }
-        break
     } else {
         fail NotFound {}
     }
@@ -152,7 +159,7 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.
         for item in mut updated {
             if item.target != owner.target { continue }
             if item.state == .Steering {
-                item.state = .Uncertain
+                item.state = .Halted
                 item.note = if change is .Completed { NOTE_STEER_FINISHED } else { NOTE_STEER_ENDED }
                 changed = true
             } else if item.state == .Waiting && (change is .Cancelled | .Interrupted(_)) {
@@ -178,7 +185,7 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.
     }
     DeliveryPlan {
         version: read_version(s),
-        action: .Advance(owner, change.clone(), next_queue, halts, cancels_q, updated_watches),
+        action: .Advance(owner, change.clone(), resolved_status, next_queue, halts, cancels_q, updated_watches),
         planned_wakeups,
     }
 }
@@ -328,7 +335,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             let _ = s.pending.remove(done.id)
             s.version += 1
         }
-        .Advance(owner, change, next_queue, halts, cancels_q, updated_watches) => {
+        .Advance(owner, change, resolved_status, next_queue, halts, cancels_q, updated_watches) => {
             let started = false
             let catalog_changed = false
             let terminal = terminal_wakeup_info(owner.target, change).is_some()
@@ -338,7 +345,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 if turn.id != owner.id { continue }
                 match move change {
                     .Started => {
-                        if turn.status == .Accepted { turn.status = .Running }
+                        turn.status = resolved_status
                         started = true
                         turn_delta = .Some(.TurnStatus { revision: rev, id: owner.id, status: turn.status })
                     }
@@ -413,7 +420,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 emitted_rev = true
             }
             if queue_changed {
-                s.push_delta(.Queue { revision: rev, queue: s.snapshot.queue.clone(), recovered: .None })
+                s.push_delta(.Queue { revision: rev, queue: s.snapshot.queue.clone() })
                 emitted_rev = true
             }
             if cancels_q {
@@ -429,7 +436,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             }
             s.version += 1
         }
-        .DispatchQueued(target, qid, turn, evicted, next_queue) => {
+        .DispatchQueued(target, _, turn, evicted, next_queue) => {
             let work_cmd = viz.contract.Command {
                 id: turn.id,
                 machine: s.snapshot.machine,
@@ -437,23 +444,19 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 intent: .Send { prompt: turn.prompt.clone(), attachments: turn.attachments.clone() },
             }
             s.pending.insert(turn.id, work_cmd)
-            let _ = s.started_queue.insert(qid)
             if evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
             s.snapshot.turns.push(turn.clone())
             s.bump_entries(target, 3)
             s.snapshot.queue = next_queue
             s.snapshot.revision = turn.revision
             s.push_delta(.TurnUpsert { revision: turn.revision, turn, evicted })
-            s.push_delta(.Queue { revision: s.snapshot.revision, queue: s.snapshot.queue.clone(), recovered: .None })
+            s.push_delta(.Queue { revision: s.snapshot.revision, queue: s.snapshot.queue.clone() })
             s.version += 1
         }
-        .ResolveSteering(_, qid, outcome, next_queue) => {
-            if outcome == .Confirmed {
-                let _ = s.started_queue.insert(qid)
-            }
+        .ResolveSteering(_, _, _, next_queue) => {
             s.snapshot.queue = next_queue
             s.snapshot.revision = s.snapshot.revision.next()
-            s.push_delta(.Queue { revision: s.snapshot.revision, queue: s.snapshot.queue.clone(), recovered: .None })
+            s.push_delta(.Queue { revision: s.snapshot.revision, queue: s.snapshot.queue.clone() })
             s.version += 1
         }
         .AskQuestion(q, next_id, updated_watches) => {
@@ -499,7 +502,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 s.push_delta(move d)
             }
             if queue_changed {
-                s.push_delta(.Queue { revision: act.revision, queue: s.snapshot.queue.clone(), recovered: .None })
+                s.push_delta(.Queue { revision: act.revision, queue: s.snapshot.queue.clone() })
             }
             s.version += 1
         }
@@ -519,7 +522,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 emitted_rev = true
             }
             if queue_changed {
-                s.push_delta(.Queue { revision: act.revision, queue: s.snapshot.queue.clone(), recovered: .None })
+                s.push_delta(.Queue { revision: act.revision, queue: s.snapshot.queue.clone() })
                 emitted_rev = true
             }
             if !emitted_rev {

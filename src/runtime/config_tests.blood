@@ -365,7 +365,6 @@ enabled = true
 token_env = "VIZ_DISCORD_BOT_TOKEN"
 owners = ["100000000000000001"]
 allowed_channels = ["200000000000000002"]
-max_bot_hops = 2
 
 [machines.devbox]
 id = 2

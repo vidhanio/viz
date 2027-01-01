@@ -1456,3 +1456,74 @@ test "viz thread move parses local --dir and --inherit and requires explicit THR
     assert_usage_error(["thread", "move", "1"])
     assert_usage_error(["thread", "move", "1", "--dir", "/tmp/work", "--inherit"])
 }
+
+test "queue edit and autonomous CLI Discord (send/read/react) parse, validate flags, and propagate caller" {
+    let caller = CallerEnv.Valid(PositiveId { value: 42 })
+
+    // queue edit
+    assert(parse(["queue", "edit", "1", "7", "revised text", "--json"]) is .Run {
+        command: .Queue(.Edit { thread: .Id(1), id: PositiveId { value: 7 }, text: "revised text", attach: no_atts }),
+        json: true,
+    } && no_atts.is_empty())
+    let .Run {
+        command: .Queue(.Edit { thread: .Name("Ops"), id: PositiveId { value: 3 }, text: "new", attach: edit_atts }),
+        json: false,
+    } = parse(["queue", "edit", "Ops", "3", "new", "--attach", "/tmp/a.txt"]) else {
+        assert(false)
+        return
+    }
+    assert(edit_atts == [PathArg { value: "/tmp/a.txt" }])
+    assert_usage_error(["queue", "edit", "1", "0", "bad"])
+    assert_usage_error(["queue", "edit", "1", "7"])
+
+    // viz send discord:<channel_id>
+    assert(parse(["send", "discord:12345", "Done!", "--reply", "67890", "--profile", "ops", "--json"], caller) is .Run {
+        command: .DiscordSend(DiscordSendArgs {
+            place: DiscordPlace { channel_id: 12345 },
+            prompt: .Text("Done!"),
+            reply: .Some(PositiveId { value: 67890 }),
+            profile: .Some(DiscordProfileArg { value: "ops" }),
+            caller: .Some(PositiveId { value: 42 }),
+            attachments: d_atts,
+        }),
+        json: true,
+    } && d_atts.is_empty())
+    // Thread-only flags rejected on Discord targets; Discord-only flags rejected on thread targets!
+    assert_usage_error(["send", "discord:123", "hi", "--queue"])
+    assert_usage_error(["send", "discord:123", "hi", "--detach"])
+    assert_usage_error(["send", "discord:123", "hi", "--command"])
+    assert_usage_error(["send", "1", "hi", "--reply", "99"])
+    assert_usage_error(["send", "1", "hi", "--profile", "ops"])
+    assert_usage_error(["send", "discord:0", "hi"])
+    assert_usage_error(["send", "discord:notanumber", "hi"])
+
+    // viz read discord:<channel_id>
+    assert(parse(["read", "discord:12345", "--limit", "25", "--before", "999", "--profile", "ops", "--json"], caller) is .Run {
+        command: .DiscordRead(DiscordReadArgs {
+            place: DiscordPlace { channel_id: 12345 },
+            limit: 25,
+            before: .Some(PositiveId { value: 999 }),
+            profile: .Some(DiscordProfileArg { value: "ops" }),
+            caller: .Some(PositiveId { value: 42 }),
+        }),
+        json: true,
+    })
+    assert_usage_error(["read", "12345"])
+    assert_usage_error(["read", "discord:123", "--limit", "0"])
+    assert_usage_error(["read", "discord:123", "--limit", "101"])
+
+    // viz react discord:<channel_id> <message_id> <emoji>
+    assert(parse(["react", "discord:12345", "67890", "✅", "--json"], caller) is .Run {
+        command: .DiscordReact(DiscordReactArgs {
+            place: DiscordPlace { channel_id: 12345 },
+            message: PositiveId { value: 67890 },
+            emoji: "✅",
+            profile: .None,
+            caller: .Some(PositiveId { value: 42 }),
+        }),
+        json: true,
+    })
+    assert_usage_error(["react", "12345", "67890", "✅"])
+    assert_usage_error(["react", "discord:12345", "0", "✅"])
+    assert_usage_error(["react", "discord:12345", "67890", "   "])
+}

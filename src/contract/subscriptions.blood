@@ -6,6 +6,11 @@ pub const MAX_WATCH_TARGETS: u64 = 64
 pub const MAX_MESSAGE_BODY: u64 = 16384
 pub const MAX_DISCORD_PROFILE: u64 = 64
 pub const MAX_CONNECTORS: u64 = 32
+pub const MAX_DISCORD_MESSAGES: u64 = 100
+pub const MAX_DISCORD_SEND_CONTENT: u64 = 65_536
+pub const MAX_DISCORD_EMOJI: u64 = 128
+pub const MAX_DISCORD_ERROR: u64 = 1024
+pub const MAX_DISCORD_ATTACHMENTS: u64 = 10
 
 /// Validated Discord connector profile slug (`1..=64` ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
 @derive(Eq, Ord, Hash, Show, bind.Pack)
@@ -67,6 +72,19 @@ pub struct ConnectorInfo {
     pub unresolved_count: u64
     pub bot_user_id: Option<u64> = .None
     pub bound_bot: Option<Target> = .None
+}
+
+/// Structured summary of one Discord channel message returned by `viz read discord:<channel_id>`.
+@derive(Eq, bind.Pack)
+pub struct DiscordMessageView {
+    pub id: u64
+    pub channel_id: u64
+    pub author_id: u64
+    pub author_name: str
+    pub timestamp: str = ""
+    pub content: str
+    pub reply_to: Option<u64> = .None
+    pub attachment_names: Vec<str> = []
 }
 
 /// Identity role of a thread within a project.

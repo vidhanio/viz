@@ -426,7 +426,7 @@ fn resolve_cli_slash(
     options: FollowOptions,
     mut link: viz.connection.PeerLink,
     mut c: viz.client.Client,
-) -> SlashAction needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+) -> SlashAction needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
     let target = viz.client.destination(project_id, thread_id)
     let agent_cmds = c.agent_commands_for(target)
     match decide_cli_slash(raw, agent_cmds.view_of(), options.force_agent) {
@@ -441,16 +441,16 @@ fn resolve_cli_slash(
                 "help" => std.sys.Stdio.write_out(help_text(.Short))?
                 "stop" => {
                     let tree = args == "tree"
-                    if tree {
-                        let cmd = c.stop_tree(target)
-                        link.perform(mut c, cmd)?
+                    let cmd = if tree {
+                        c.stop_tree(target)
                     } else {
-                        let .Ok(cmd) = try c.stop(target) else { fail .Refused }
-                        link.perform(mut c, cmd)?
+                        let .Ok(sc) = try c.stop(target) else { fail .Refused }
+                        sc
                     }
-                    if options.json {
-                        std.sys.Stdio.write_out("${format_stop_json(project_id, thread_id, tree)}\n")?
-                    }
+                    link.perform(mut c, cmd)?
+                    refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
+                    let scope = if tree { StopScope.Tree } else { StopScope.Thread }
+                    write_stop_output(c, project_id, thread_id, scope, cmd.id.session.value, cmd.id.sequence, options.json)?
                 }
                 "queue" => queue_command(.List { thread: .Some(thread_ref) }, options.json, mut link, mut c)?
                 "questions" => questions_command(QuestionsArgs { thread: .Some(thread_ref), next: false }, options.json, mut c)?

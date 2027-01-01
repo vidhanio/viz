@@ -12,18 +12,35 @@ pub enum Emoji {
     Custom { name: str, id: Snowflake }
 }
 
+priv fn is_safe_unicode_emoji(text: str) -> bool {
+    if text.trim_view().is_empty() || std.text.grapheme_count(text) != 1 { return false }
+    if text == "." || text == ".." { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 || b == '/' || b == '\\' || b == '?' || b == '#' || b == '%' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_safe_custom_emoji_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
 pub fn Emoji.parse(text: str) -> Emoji fails { InvalidEmoji } {
     if (try std.text.split_once(text, ":")) is .Ok(pair) {
-        if pair.before.is_empty() { fail InvalidEmoji {} }
-        for i in 0..pair.before.len() {
-            let b = pair.before.byte(i)
-            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-            if !ok { fail InvalidEmoji {} }
-        }
+        if !is_safe_custom_emoji_name(pair.before) { fail InvalidEmoji {} }
         let id = Snowflake.from_str(pair.after) catch { InvalidId {} => fail InvalidEmoji {} }
         return .Custom { name: pair.before, id }
     }
-    if text.trim_view().is_empty() || std.text.grapheme_count(text) != 1 { fail InvalidEmoji {} }
+    if !is_safe_unicode_emoji(text) { fail InvalidEmoji {} }
     .Unicode(text.clone())
 }
 
@@ -86,6 +103,7 @@ pub struct Reaction {
 pub struct ReferencedMessage {
     pub id: MessageId
     pub author: User
+    pub timestamp: str = ""
     pub content: str
 }
 
@@ -96,6 +114,7 @@ pub struct Message {
     pub channel_id: ChannelId
     pub guild_id: Option<GuildId> = .None
     pub author: User
+    pub timestamp: str = ""
     pub content: str
     pub mentions: Vec<User> = []
     pub attachments: Vec<Attachment> = []
@@ -307,6 +326,7 @@ struct WireReaction {
 struct WireReferenced {
     id: MessageId
     author: WireUser
+    timestamp: str = ""
     content: str = ""
 }
 
@@ -316,6 +336,7 @@ struct WireMessage {
     channel_id: ChannelId
     guild_id: Option<GuildId> = .None
     author: WireUser
+    timestamp: str = ""
     content: str = ""
     mentions: Vec<WireUser> = []
     attachments: Vec<WireAttachment> = []
@@ -330,6 +351,7 @@ struct WireMessageUpdate {
     channel_id: ChannelId
     guild_id: Option<GuildId> = .None
     author: Option<WireUser> = .None
+    timestamp: str = ""
     content: Option<str> = .None
     mentions: Vec<WireUser> = []
     attachments: Vec<WireAttachment> = []
@@ -354,9 +376,13 @@ fn user_of_wire(raw: WireUser) -> User {
 
 fn emoji_of_wire(raw: WireEmoji) -> Option<Emoji> {
     match raw.id {
-        .Some(id) => .Some(.Custom { name: raw.name.clone() ?? "", id })
+        .Some(id) => {
+            let name = raw.name.clone() ?? ""
+            if !name.is_empty() && !is_safe_custom_emoji_name(name) { return .None }
+            .Some(.Custom { name, id })
+        }
         .None => match raw.name.clone() {
-            .Some(name) if !name.is_empty() => .Some(.Unicode(name))
+            .Some(name) if is_safe_unicode_emoji(name) => .Some(.Unicode(name))
             _ => .None
         }
     }
@@ -369,6 +395,7 @@ fn message_of_wire_update(raw: WireMessageUpdate) -> Option<Message> {
         channel_id: raw.channel_id
         guild_id: raw.guild_id
         author
+        timestamp: raw.timestamp.clone()
         content: raw.content.clone() ?? ""
         mentions: raw.mentions.clone()
         attachments: raw.attachments.clone()
@@ -395,6 +422,7 @@ fn message_of_wire(raw: WireMessage) -> Message {
         channel_id: raw.channel_id
         guild_id: raw.guild_id
         author: user_of_wire(raw.author)
+        timestamp: raw.timestamp.clone()
         content: raw.content.clone()
         mentions: [user_of_wire(u) for u in raw.mentions]
         attachments: [Attachment { id: a.id, filename: a.filename.clone(), content_type: a.content_type.clone(), size: a.size, url: a.url.clone() } for a in raw.attachments]

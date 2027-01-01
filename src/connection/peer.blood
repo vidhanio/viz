@@ -404,6 +404,130 @@ pub fn PeerLink.connectors(
     }
 }
 
+/// Structured error returned by `PeerLink.discord_*` RPC helpers.
+@derive(Eq, Show)
+pub enum DiscordFailure {
+    Error(str)
+    TimedOut
+    Capacity
+    Lost
+}
+
+priv fn map_discord_peer_error(err: PeerError) -> DiscordFailure {
+    match err {
+        .TimedOut => .TimedOut
+        .Busy | .Limit => .Capacity
+        _ => .Lost
+    }
+}
+
+pub fn PeerLink.discord_send(
+    mut link: PeerLink,
+    profile: Option<str>,
+    caller_thread: Option<u64>,
+    channel_id: u64,
+    reply_to: Option<u64>,
+    content: str,
+    attachments: Vec<viz.contract.BlobDigest> = [],
+) -> Vec<u64> needs { std.sys.Net, std.sys.Clock } fails { DiscordFailure } {
+    let prof: Option<viz.contract.DiscordProfile> = match profile {
+        .Some(p) => .Some(viz.contract.DiscordProfile { value: p.clone() })
+        .None => .None
+    }
+    let caller: Option<viz.contract.Thread> = match caller_thread {
+        .Some(t) => .Some(viz.contract.Thread { value: t })
+        .None => .None
+    }
+    let res = try {
+        link.request(.DiscordSend {
+            profile: prof,
+            caller,
+            channel_id,
+            reply_to,
+            content: content.clone(),
+            attachments: attachments.clone(),
+        })?
+        link.receive_response()?
+    } catch {
+        err => fail map_discord_peer_error(err)
+    }
+    match move res {
+        .DiscordSent { message_ids } => message_ids
+        .DiscordError(msg) => fail .Error(move msg)
+        _ => fail .Lost
+    }
+}
+
+pub fn PeerLink.discord_read(
+    mut link: PeerLink,
+    profile: Option<str>,
+    caller_thread: Option<u64>,
+    channel_id: u64,
+    limit: u64 = 20,
+    before: Option<u64> = .None,
+) -> Vec<viz.contract.DiscordMessageView> needs { std.sys.Net, std.sys.Clock } fails { DiscordFailure } {
+    let prof: Option<viz.contract.DiscordProfile> = match profile {
+        .Some(p) => .Some(viz.contract.DiscordProfile { value: p.clone() })
+        .None => .None
+    }
+    let caller: Option<viz.contract.Thread> = match caller_thread {
+        .Some(t) => .Some(viz.contract.Thread { value: t })
+        .None => .None
+    }
+    let res = try {
+        link.request(.DiscordRead {
+            profile: prof,
+            caller,
+            channel_id,
+            limit,
+            before,
+        })?
+        link.receive_response()?
+    } catch {
+        err => fail map_discord_peer_error(err)
+    }
+    match move res {
+        .DiscordMessages(items) => items
+        .DiscordError(msg) => fail .Error(move msg)
+        _ => fail .Lost
+    }
+}
+
+pub fn PeerLink.discord_react(
+    mut link: PeerLink,
+    profile: Option<str>,
+    caller_thread: Option<u64>,
+    channel_id: u64,
+    message_id: u64,
+    emoji: str,
+) needs { std.sys.Net, std.sys.Clock } fails { DiscordFailure } {
+    let prof: Option<viz.contract.DiscordProfile> = match profile {
+        .Some(p) => .Some(viz.contract.DiscordProfile { value: p.clone() })
+        .None => .None
+    }
+    let caller: Option<viz.contract.Thread> = match caller_thread {
+        .Some(t) => .Some(viz.contract.Thread { value: t })
+        .None => .None
+    }
+    let res = try {
+        link.request(.DiscordReact {
+            profile: prof,
+            caller,
+            channel_id,
+            message_id,
+            emoji: emoji.clone(),
+        })?
+        link.receive_response()?
+    } catch {
+        err => fail map_discord_peer_error(err)
+    }
+    match move res {
+        .DiscordReacted => {}
+        .DiscordError(msg) => fail .Error(move msg)
+        _ => fail .Lost
+    }
+}
+
 pub fn PeerLink.put_blob(
     mut link: PeerLink,
     move bytes: Vec<u8>,

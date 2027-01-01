@@ -1,0 +1,180 @@
+namespace viz.cli
+
+@derive(std.Json)
+priv struct DiscordSentJson {
+    priv channel_id: u64
+    priv message_ids: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct DiscordMessageJson {
+    priv id: u64
+    priv channel_id: u64
+    priv author_id: u64
+    priv author_name: str
+    priv timestamp: str
+    priv content: str
+    @std.Json(omit_empty) priv reply_to: Option<u64> = .None
+    priv attachment_names: Vec<str>
+}
+
+@derive(std.Json)
+priv struct DiscordReactJson {
+    priv channel_id: u64
+    priv message_id: u64
+    priv emoji: str
+    priv reacted: bool
+}
+
+priv fn report_discord_failure(err: viz.connection.DiscordFailure) -> u8 needs { std.sys.Stdio } {
+    match err {
+        .Error(msg) => {
+            std.sys.Stdio.eprintln("discord error: $msg")
+            if msg.starts_with("missing --profile") || msg.starts_with("invalid Discord emoji") {
+                2u8
+            } else {
+                3u8
+            }
+        }
+        .TimedOut => {
+            std.sys.Stdio.eprintln("timed out waiting for Discord response")
+            4u8
+        }
+        .Capacity => {
+            std.sys.Stdio.eprintln("server busy or frame size limit exceeded")
+            3u8
+        }
+        .Lost => {
+            std.sys.Stdio.eprintln("connection lost while talking to Discord connector")
+            4u8
+        }
+    }
+}
+
+fn discord_send_command(
+    args: DiscordSendArgs,
+    json: bool,
+    mut link: viz.connection.PeerLink,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { Exit, std.sys.IoError } {
+    let text = match args.prompt {
+        .Stdin => read_prompt(.Stdin)?
+        .Text(s) => s.clone()
+    }
+    let batch = ingest_attachments(args.attachments.view_of(), mut link)?
+    let profile: Option<str> = match args.profile {
+        .Some(p) => .Some(p.value.clone())
+        .None => .None
+    }
+    let caller: Option<u64> = match args.caller {
+        .Some(c) => .Some(c.value)
+        .None => .None
+    }
+    let reply_to: Option<u64> = match args.reply {
+        .Some(r) => .Some(r.value)
+        .None => .None
+    }
+    let ids = link.discord_send(
+        profile,
+        caller,
+        args.place.channel_id,
+        reply_to,
+        text,
+        batch.digests(),
+    ) catch { err => return report_discord_failure(err) }
+    if json {
+        let body = std.json.encode(DiscordSentJson { channel_id: args.place.channel_id, message_ids: ids })
+        std.sys.Stdio.write_out("$body\n")?
+        return 0
+    }
+    let out = std.io.StdoutWriter.new()
+    for mid in ids {
+        out.write_str("sent discord:${args.place.channel_id} message:$mid\n")?
+    }
+    out.finish()?
+    0
+}
+
+fn discord_read_command(
+    args: DiscordReadArgs,
+    json: bool,
+    mut link: viz.connection.PeerLink,
+) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let profile: Option<str> = match args.profile {
+        .Some(p) => .Some(p.value.clone())
+        .None => .None
+    }
+    let caller: Option<u64> = match args.caller {
+        .Some(c) => .Some(c.value)
+        .None => .None
+    }
+    let before: Option<u64> = match args.before {
+        .Some(b) => .Some(b.value)
+        .None => .None
+    }
+    let msgs = link.discord_read(profile, caller, args.place.channel_id, args.limit, before) catch {
+        err => return report_discord_failure(err)
+    }
+    let items: Vec<DiscordMessageJson> = []
+    for m in msgs {
+        items.push(DiscordMessageJson {
+            id: m.id,
+            channel_id: m.channel_id,
+            author_id: m.author_id,
+            author_name: m.author_name.clone(),
+            timestamp: m.timestamp.clone(),
+            content: m.content.clone(),
+            reply_to: m.reply_to,
+            attachment_names: m.attachment_names.clone(),
+        })
+    }
+    if json {
+        std.sys.Stdio.write_out("${std.json.encode(items)}\n")?
+        return 0
+    }
+    let out = std.io.StdoutWriter.new()
+    for m in items {
+        let ts_tag = if m.timestamp.is_empty() { "" } else { " ${m.timestamp}" }
+        let reply_tag = match m.reply_to {
+            .Some(rid) => " reply:$rid"
+            .None => ""
+        }
+        let att_tag = if m.attachment_names.is_empty() {
+            ""
+        } else {
+            " [attachments: ${std.text.join(m.attachment_names, ", ")}]"
+        }
+        out.write_str("[msg:${m.id}$ts_tag$reply_tag] ${m.author_name} (user:${m.author_id}): ${m.content}$att_tag\n")?
+    }
+    out.finish()?
+    0
+}
+
+fn discord_react_command(
+    args: DiscordReactArgs,
+    json: bool,
+    mut link: viz.connection.PeerLink,
+) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let profile: Option<str> = match args.profile {
+        .Some(p) => .Some(p.value.clone())
+        .None => .None
+    }
+    let caller: Option<u64> = match args.caller {
+        .Some(c) => .Some(c.value)
+        .None => .None
+    }
+    link.discord_react(profile, caller, args.place.channel_id, args.message.value, args.emoji) catch {
+        err => return report_discord_failure(err)
+    }
+    if json {
+        let body = std.json.encode(DiscordReactJson {
+            channel_id: args.place.channel_id,
+            message_id: args.message.value,
+            emoji: args.emoji.clone(),
+            reacted: true,
+        })
+        std.sys.Stdio.write_out("$body\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("reacted discord:${args.place.channel_id} message:${args.message.value} ${args.emoji}\n")?
+    0
+}

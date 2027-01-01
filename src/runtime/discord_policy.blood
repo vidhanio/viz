@@ -1,9 +1,12 @@
-/// Discord connector policy, secret references, redaction, and bot-chain guard.
+/// Discord connector policy, secret references, and outbound redaction.
 ///
 /// Enforces parse-don't-validate secret references, owner/user/channel/DM access control
-/// (immune to untrusted quoted history), bounded bot-to-bot reply chains, and outbound
+/// (immune to untrusted quoted history), display-name sanitization, and raw-byte outbound
 /// secret scrubbing.
 namespace viz.runtime
+
+/// Maximum DM channel→recipient bindings retained per connector instance.
+pub const DISCORD_MAX_DM_CHANNELS: u64 = 1024u64
 
 /// Replacement marker substituted for registered secrets in outbound Discord text.
 pub const DISCORD_REDACTED_MARKER: str = "[REDACTED]"
@@ -190,6 +193,62 @@ pub fn SecretRedactor.scrub(r: SecretRedactor, text: str) -> str {
     out
 }
 
+/// Replaces all occurrences of `needle` in `haystack` with `replacement` over raw bytes.
+priv fn replace_bytes(haystack: [u8], needle: [u8], replacement: [u8]) -> Vec<u8> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_vec()
+    }
+    let out = std.bytes.Bytes.with_capacity(haystack.len())
+    let i: u64 = 0u64
+    let nlen = needle.len()
+    while i < haystack.len() {
+        if i + nlen <= haystack.len() {
+            let matched = for j in 0u64..nlen {
+                if haystack[i + j] != needle[j] { break false }
+            } else {
+                true
+            }
+            if matched {
+                out.push_bytes(replacement)
+                i += nlen
+                continue
+            }
+        }
+        out.push_byte(haystack[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Replaces all registered secret byte sequences in `raw` with `DISCORD_REDACTED_MARKER` bytes.
+/// Works on both UTF-8 text and arbitrary binary payloads without failing UTF-8 decoding.
+pub fn SecretRedactor.scrub_bytes(r: SecretRedactor, raw: [u8]) -> Vec<u8> {
+    let out = raw.to_vec()
+    let marker: [u8] = DISCORD_REDACTED_MARKER
+    for secret in r.secrets {
+        let needle_str = secret.expose().to_owned()
+        let needle: [u8] = needle_str
+        if !needle.is_empty() && out.len() >= needle.len() {
+            out = replace_bytes(out.view_of(), needle, marker)
+        }
+    }
+    out
+}
+
+/// Strips `\r`, `\n`, `]`, and ASCII control bytes from untrusted Discord display/file names
+/// so they cannot break `[discord:...]` headers or inject fake lines.
+pub fn sanitize_discord_display_name(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        let u: u32 = c
+        if u < 32u32 || u == 127u32 || u == 93u32 {
+            continue
+        }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
 /// Scrubs any registered secret values from `text` prior to Discord transmission.
 pub fn scrub_secrets(text: str, redactor: SecretRedactor) -> str {
     redactor.scrub(text)
@@ -200,10 +259,7 @@ fn dc_scrub_file_upload(redactor: SecretRedactor, upload: discord.FileUpload) ->
         .Some(ct) => .Some(redactor.scrub(ct))
         .None => .None
     }
-    let safe_bytes = match try std.text.from_utf8_slice(upload.bytes.view_of()) {
-        .Ok(text) => std.bytes.of_str(redactor.scrub(text))
-        .Err(_) => upload.bytes.clone()
-    }
+    let safe_bytes = redactor.scrub_bytes(upload.bytes.view_of())
     discord.FileUpload {
         filename: redactor.scrub(upload.filename)
         content_type: safe_ct
@@ -229,7 +285,6 @@ pub enum AccessDenial {
     OwnerRequired
     DisallowedChannel
     DirectMessagesDisabled
-    BotLoopBlocked
     SelfAuthored
 }
 
@@ -242,7 +297,7 @@ pub enum AccessDecision {
 
 pub fn AccessDecision.is_allowed(d: AccessDecision) -> bool { d == .Allowed }
 
-/// Access rules for owners, allowed users, allowed channels, DMs, and bot reply depth.
+/// Access rules for owners, allowed users, allowed channels, and DMs.
 ///
 /// Authorization checks only server-verified actor and channel identity. Untrusted
 /// quoted history, replied-to message authors, or mentions inside message content can
@@ -253,7 +308,6 @@ pub struct DiscordAccessPolicy {
     pub allowed_users: Set<discord.UserId> = Set.new<discord.UserId>()
     pub allowed_channels: Set<discord.ChannelId> = Set.new<discord.ChannelId>()
     pub allow_dm: bool = false
-    pub max_bot_hops: u64 = DISCORD_DEFAULT_MAX_BOT_HOPS
 }
 
 pub fn DiscordAccessPolicy.is_owner(p: DiscordAccessPolicy, user: discord.UserId) -> bool {
@@ -339,51 +393,9 @@ pub struct DiscordConnectorConfig {
 pub fn format_untrusted_history(messages: [discord.Message], redactor: SecretRedactor) -> str {
     let parts: Vec<str> = []
     for msg in messages {
-        let safe_author = redactor.scrub(msg.author.display_name())
+        let safe_author = sanitize_discord_display_name(redactor.scrub(msg.author.display_name()))
         let safe_body = redactor.scrub(msg.content)
         parts.push(discord.quote_untrusted(safe_author, safe_body))
     }
     std.text.join(parts, "\n")
-}
-
-/// Tracks consecutive bot-authored messages per channel without human participation.
-/// Blocks further bot replies once `max_bot_hops` is reached and resets on any human post.
-@derive(Eq, Show)
-pub struct BotChainGuard {
-    priv max_bot_hops: u64
-    priv consecutive: Map<discord.ChannelId, u64> = Map.new<discord.ChannelId, u64>()
-}
-
-pub fn BotChainGuard.new(max_bot_hops: u64) -> BotChainGuard {
-    BotChainGuard { max_bot_hops }
-}
-
-pub fn BotChainGuard.max_hops(g: BotChainGuard) -> u64 { g.max_bot_hops }
-
-pub fn BotChainGuard.hops_in(g: BotChainGuard, channel: discord.ChannelId) -> u64 {
-    g.consecutive.lookup(channel) ?? 0u64
-}
-
-/// Whether another bot reply is currently allowed in `channel`.
-pub fn BotChainGuard.can_bot_reply(g: BotChainGuard, channel: discord.ChannelId) -> bool {
-    g.hops_in(channel) < g.max_bot_hops
-}
-
-/// Resets the consecutive bot counter for `channel` when any human user posts.
-pub fn BotChainGuard.record_human(mut g: BotChainGuard, channel: discord.ChannelId) {
-    let _ = g.consecutive.remove(channel)
-}
-
-/// Records one observed bot-authored message in `channel` and returns the new streak count.
-pub fn BotChainGuard.observe_bot_message(mut g: BotChainGuard, channel: discord.ChannelId) -> u64 {
-    let next = g.hops_in(channel).saturating_add(1)
-    g.consecutive.insert(channel, next)
-    next
-}
-
-/// Attempts to consume one bot reply hop in `channel`; returns `false` if the bound is reached.
-pub fn BotChainGuard.try_record_bot_reply(mut g: BotChainGuard, channel: discord.ChannelId) -> bool {
-    if !g.can_bot_reply(channel) { return false }
-    let _ = g.observe_bot_message(channel)
-    true
 }

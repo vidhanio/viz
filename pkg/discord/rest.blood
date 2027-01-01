@@ -85,20 +85,39 @@ priv fn parse_opt_u64(opt: Option<str>) -> Option<u64> {
     .Some(parsed)
 }
 
+priv const MAX_HEADER_DURATION_MS: f64 = 86_400_000.0
+
 priv fn parse_opt_seconds_ms(opt: Option<str>) -> Option<i64> {
     let .Some(text) = opt else { return .None }
     let trimmed = text.trim()
     let secs = std.num.parse_f64(trimmed) catch { std.Malformed { .. } => return .None }
-    if !std.f64.is_finite(secs) { return .Some(0) }
-    if secs <= 0.0 { return .Some(0) }
+    if !std.f64.is_finite(secs) || secs <= 0.0 { return .Some(0) }
     let ms_f = secs * 1000.0
-    if ms_f >= 60_000.0 { .Some(60_000) } else { .Some(ms_f.to_u64().to_i64()) }
+    if ms_f >= MAX_HEADER_DURATION_MS { return .Some(MAX_HEADER_DURATION_MS.to_u64().to_i64()) }
+    let floor_ms = ms_f.to_u64()
+    let ceiled = if ms_f > floor_ms.to_f64() { floor_ms + 1u64 } else { floor_ms }
+    .Some(ceiled.to_i64())
+}
+
+priv fn is_dot_segment(seg: str) -> bool {
+    let lower = std.text.ascii_lower_str(seg)
+    lower == "." || lower == ".." || lower == "%2e" || lower == "%2e%2e" || lower == ".%2e" || lower == "%2e."
 }
 
 /// Safely builds and validates a Discord REST URL using `std.url`.
-/// Requires `https://` with empty query, fragment, and userinfo.
+/// Requires `https://`, rejects `#`, dot-segment traversal (`..` / `.`), and prefix escapes.
 pub fn build_api_url(base: str, path: str) -> str fails { Error } {
     if !path.starts_with("/") { fail .Malformed("API path must start with '/'") }
+    if path.contains("#") || path.contains("\\") { fail .Malformed("API path contains forbidden character") }
+    let path_only = match (try std.text.split_once(path, "?")) {
+        .Ok(p) => p.before
+        .Err(_) => path.clone()
+    }
+    for seg in path_only.split("/") {
+        if is_dot_segment(seg) {
+            fail .Malformed("API path must not contain dot-segments")
+        }
+    }
     let parsed_base = std.url.parse(base) catch {
         std.Malformed { .. } => fail .Malformed("invalid API base URL")
     }
@@ -120,7 +139,11 @@ pub fn build_api_url(base: str, path: str) -> str fails { Error } {
     let validated = std.url.parse(full) catch {
         std.Malformed { .. } => fail .Malformed("invalid API request URL")
     }
-    validated.href()
+    let out = validated.href()
+    if validated.fragment.is_some() || !out.starts_with("$clean_base/") {
+        fail .Malformed("API request URL escaped base prefix")
+    }
+    out
 }
 
 @derive(std.Json)

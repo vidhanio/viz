@@ -130,7 +130,6 @@ pub fn Snapshot.replace_catalog(mut s: Snapshot, catalog: Catalog) {
     s.catalog = catalog.clone()
     s.turns = s.turns.filter { turn => s.catalog.has_thread(turn.target) }
     s.queue = s.queue.filter { item => s.catalog.has_thread(item.target) }
-    s.recovered = s.recovered.filter { item => s.catalog.has_thread(item.target) }
     s.questions = s.questions.filter { q => s.catalog.has_thread(q.target) }
     s.tasks = s.tasks.filter { task => s.catalog.has_thread(task.target) }
     s.notices = s.notices.filter { notice => s.catalog.has_thread(notice.target) }

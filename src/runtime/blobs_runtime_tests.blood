@@ -156,7 +156,8 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='turn'".scalar<u64>()? == 3)
                 assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='entry'".scalar<u64>()? == 3)
 
-                // Queue an attached prompt while turn 1 is pending, then TakeBack -> recovered preserves order!
+                // Queue two attached prompts while turn 1 is pending: take back #1 (returns ordered slots in reply)
+                // and keep #2 queued so queue attachment_refs persist across restart!
                 let q_slots: Vec<viz.contract.AttachmentSlot> = [
                     viz.contract.AttachmentSlot { position: 2, blob: doc_ref.clone() },
                     viz.contract.AttachmentSlot { position: 5, blob: png_ref.clone() },
@@ -167,17 +168,23 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                     intent: .Queue { prompt: "Queued follow-up", attachments: q_slots.clone() },
                 }
                 assert(rt_blob_submit(mut store, q_cmd, rt_blob_ts(18))?.result is .Accepted(_))
-                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='queue'".scalar<u64>()? == 2)
-
-                let tb_cmd = viz.contract.Command {
+                let q_cmd2 = viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 5 },
-                    machine, target: t1, intent: .TakeBack(.None),
+                    machine, target: t1,
+                    intent: .Queue { prompt: "Keep queued", attachments: q_slots.clone() },
                 }
-                assert(rt_blob_submit(mut store, tb_cmd, rt_blob_ts(19))?.result is .Accepted(_))
-                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='queue'".scalar<u64>()? == 0)
-                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='recovered'".scalar<u64>()? == 2)
-                assert(store.state.snapshot_view().recovered.len() == 1)
-                assert(store.state.snapshot_view().recovered[0].attachments == q_slots)
+                assert(rt_blob_submit(mut store, q_cmd2, rt_blob_ts(19))?.result is .Accepted(_))
+                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='queue'".scalar<u64>()? == 4)
+
+                let q1_id = store.state.snapshot_view().queue[0].id
+                let tb_cmd = viz.contract.Command {
+                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 6 },
+                    machine, target: t1, intent: .TakeBack(.Some(q1_id)),
+                }
+                let tb_reply = rt_blob_submit(mut store, tb_cmd, rt_blob_ts(20))?
+                assert(tb_reply.result is .Accepted(_))
+                assert(tb_reply.taken.len() == 1 && tb_reply.taken[0].attachments == q_slots)
+                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='queue'".scalar<u64>()? == 2)
 
                 // Read transcript history and verify prompt entry preserves ordered attachments.
                 let page = read_history(store.state.snapshot_view(), viz.contract.Query { scope: t1, limit: 10 })?
@@ -217,17 +224,17 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 let store = open_store(lock.existed, machine, "")?
                 let blobs = BlobStore.new(blob_dir, limits)
 
-                // Hydrated snapshot retains ordered turn and recovered attachments.
+                // Hydrated snapshot retains ordered turn and queued attachments.
                 let snap = store.state.snapshot_view()
                 assert(snap.turns.len() == 1)
                 assert(snap.turns[0].attachments.len() == 3)
                 assert(snap.turns[0].attachments[0].position == 0 && snap.turns[0].attachments[0].blob == png_ref)
                 assert(snap.turns[0].attachments[1].position == 4 && snap.turns[0].attachments[1].blob == doc_ref)
                 assert(snap.turns[0].attachments[2].position == 9 && snap.turns[0].attachments[2].blob == png_ref)
-                assert(snap.recovered.len() == 1)
-                assert(snap.recovered[0].attachments.len() == 2)
-                assert(snap.recovered[0].attachments[0].blob == doc_ref)
-                assert(snap.recovered[0].attachments[1].blob == png_ref)
+                assert(snap.queue.len() == 1)
+                assert(snap.queue[0].attachments.len() == 2)
+                assert(snap.queue[0].attachments[0].blob == doc_ref)
+                assert(snap.queue[0].attachments[1].blob == png_ref)
 
                 // Referenced blobs fetch back exact bytes after restart; GC'd blob stays gone.
                 let .BlobData { info: info_after, bytes: bytes_after } = handle_get_blob(blobs, png_ref.digest)? else {

@@ -67,6 +67,18 @@ fn ProtocolState.accept_wire_response(
         .Connectors(_) => {
             if !(req is .Connectors) { fail .OutOfOrder }
         }
+        .DiscordSent { .. } => {
+            if !(req is .DiscordSend { .. }) { fail .OutOfOrder }
+        }
+        .DiscordMessages(_) => {
+            if !(req is .DiscordRead { .. }) { fail .OutOfOrder }
+        }
+        .DiscordReacted => {
+            if !(req is .DiscordReact { .. }) { fail .OutOfOrder }
+        }
+        .DiscordError(_) => {
+            if !(req is .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. }) { fail .OutOfOrder }
+        }
         .Idle => {
             if !(req is .Next) { fail .OutOfOrder }
         }
@@ -129,7 +141,7 @@ fn ProtocolState.apply_response(
             p.last_batch_full = false
             .Idle
         }
-        .Usage(_) | .Connectors(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
+        .Usage(_) | .Connectors(_) | .DiscordSent { .. } | .DiscordMessages(_) | .DiscordReacted | .DiscordError(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
     }
 }
 

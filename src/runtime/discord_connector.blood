@@ -154,7 +154,6 @@ priv struct OutboundEntry {
     attempts: u64 = 0u64
     next_attempt_ns: u64 = 0u64
     in_flight: bool = false
-    counted_bot_hop: bool = false
     history: Vec<discord.Message> = []
 }
 
@@ -168,9 +167,9 @@ pub struct DiscordConnector {
     priv gateway: Option<discord.GatewaySession> = .None
     priv bot_user: Option<discord.User> = .None
     priv buckets: discord.BucketManager
-    priv bot_chain: BotChainGuard
     priv redactor: SecretRedactor = SecretRedactor.new()
     priv dm_channels: Map<discord.ChannelId, discord.UserId> = Map.new<discord.ChannelId, discord.UserId>()
+    priv dm_order: Vec<discord.ChannelId> = []
     priv seen_messages: Set<discord.MessageId> = Set.new<discord.MessageId>()
     priv seen_order: Vec<discord.MessageId> = []
     priv duplicate_events_dropped: u64 = 0u64
@@ -212,8 +211,7 @@ fn dc_validate_config(config: DiscordConnectorConfig) fails { DiscordConnectorEr
 pub fn DiscordConnector.new(config: DiscordConnectorConfig) -> DiscordConnector fails { DiscordConnectorError } {
     dc_validate_config(config)?
     let buckets = discord.BucketManager.new(config.buckets)
-    let bot_chain = BotChainGuard.new(config.policy.max_bot_hops)
-    DiscordConnector { config: config.clone(), buckets, bot_chain }
+    DiscordConnector { config: config.clone(), buckets }
 }
 
 pub fn DiscordConnector.phase(c: DiscordConnector) -> ConnectorPhase { c.phase }
@@ -247,14 +245,6 @@ pub fn DiscordConnector.duplicate_events_dropped(c: DiscordConnector) -> u64 {
     c.duplicate_events_dropped
 }
 
-pub fn DiscordConnector.bot_chain_hops(c: DiscordConnector, channel: discord.ChannelId) -> u64 {
-    c.bot_chain.hops_in(channel)
-}
-
-pub fn DiscordConnector.can_bot_reply(c: DiscordConnector, channel: discord.ChannelId) -> bool {
-    c.bot_chain.can_bot_reply(channel)
-}
-
 pub fn DiscordConnector.diagnostics(c: DiscordConnector) -> Vec<str> { c.diagnostics.clone() }
 
 pub fn DiscordConnector.scrub_text(c: DiscordConnector, text: str) -> str {
@@ -266,13 +256,21 @@ pub fn DiscordConnector.register_secret(mut c: DiscordConnector, secret: str) {
     c.redactor.register(secret)
 }
 
-/// Binds a verified DM channel ID to its recipient `UserId` so outbound DM operations
-/// can verify the recipient against `DiscordAccessPolicy`.
+/// Binds a verified DM channel ID to its recipient `UserId` (bounded at `DISCORD_MAX_DM_CHANNELS`)
+/// so outbound DM operations can verify the recipient against `DiscordAccessPolicy`.
 pub fn DiscordConnector.bind_dm_channel(
     mut c: DiscordConnector,
     channel: discord.ChannelId,
     recipient: discord.UserId,
 ) {
+    if !c.dm_channels.contains(channel) {
+        if c.dm_order.len() >= DISCORD_MAX_DM_CHANNELS {
+            if c.dm_order.try_remove(0) is .Some(oldest) {
+                let _ = c.dm_channels.remove(oldest)
+            }
+        }
+        c.dm_order.push(channel)
+    }
     c.dm_channels.insert(channel, recipient)
 }
 
@@ -579,12 +577,6 @@ pub fn DiscordConnector.enqueue_send_chunks(
             is_dm,
         )
         if outcome == .Pending {
-            // Count a multi-chunk reply as ONE bot hop in BotChainGuard (chunk 0 records the hop).
-            if !enqueued_ids.is_empty() {
-                if c.delivery_index.lookup(id) is .Some(didx) {
-                    c.deliveries[didx].counted_bot_hop = true
-                }
-            }
             enqueued_ids.push(id)
         }
     }
@@ -606,8 +598,7 @@ pub fn DiscordConnector.enqueue_reply(
     )
 }
 
-/// Enqueues a reply to an evaluated `InboundMessage`, enforcing both access policy and `BotChainGuard`.
-/// Reserves bot-chain hops atomically via `try_record_bot_reply` to prevent concurrent bypasses.
+/// Enqueues a reply to an evaluated `InboundMessage`, enforcing access policy.
 pub fn DiscordConnector.enqueue_reply_to_inbound(
     mut c: DiscordConnector,
     delivery_id: DeliveryId,
@@ -640,20 +631,10 @@ pub fn DiscordConnector.enqueue_reply_to_inbound(
         }
         .Allowed => {}
     }
-    let counted_bot_hop = false
-    if inbound.message.author.bot {
-        if !c.bot_chain.try_record_bot_reply(ch) {
-            let reason = "bot-to-bot reply chain limit (${c.bot_chain.max_hops()}) reached"
-            dc_log(mut c, reason)
-            return dc_record_refused(mut c, delivery_id, op, reason)
-        }
-        counted_bot_hop = true
-    }
     dc_push_delivery(mut c, OutboundEntry {
         id: delivery_id
         op
         outcome: .Pending
-        counted_bot_hop
     })
     .Pending
 }
@@ -760,6 +741,7 @@ pub fn DiscordConnector.next_rest_request(
 }
 
 /// Processes a REST response for `delivery_id`, updating rate-limit buckets and delivery state.
+/// Stale responses for deliveries that are no longer `in_flight` are ignored without mutating state.
 pub fn DiscordConnector.handle_rest_response(
     mut c: DiscordConnector,
     delivery_id: DeliveryId,
@@ -768,6 +750,9 @@ pub fn DiscordConnector.handle_rest_response(
 ) -> DeliveryOutcome {
     let .Some(idx) = c.delivery_index.lookup(delivery_id) else {
         return .Refused("unknown delivery id ${delivery_id.value}")
+    }
+    if !c.deliveries[idx].in_flight {
+        return c.deliveries[idx].outcome.clone()
     }
     let route = c.deliveries[idx].op.route()
     c.buckets.record_response(route, resp.rate_limit_headers(), now_ns)
@@ -778,10 +763,6 @@ pub fn DiscordConnector.handle_rest_response(
         .Send(_) | .Edit(_) => match (try discord.decode_message_response(resp)) {
             .Ok(msg) => {
                 dc_remember_message(mut c, msg.id)
-                if op is .Send(_) && !c.deliveries[idx].counted_bot_hop {
-                    let _ = c.bot_chain.observe_bot_message(msg.channel_id)
-                    c.deliveries[idx].counted_bot_hop = true
-                }
                 dc_release_op_payloads(mut c.deliveries[idx].op)
                 c.deliveries[idx].outcome = .Delivered(.Some(msg.id))
                 c.deliveries[idx].outcome.clone()
@@ -820,6 +801,9 @@ pub fn DiscordConnector.handle_rest_transport_error(
 ) -> DeliveryOutcome {
     let .Some(idx) = c.delivery_index.lookup(delivery_id) else {
         return .Uncertain(dc_scrub(c, detail))
+    }
+    if !c.deliveries[idx].in_flight {
+        return c.deliveries[idx].outcome.clone()
     }
     c.deliveries[idx].in_flight = false
     dc_release_op_payloads(mut c.deliveries[idx].op)
@@ -1063,25 +1047,17 @@ priv fn dc_handle_message_create(mut c: DiscordConnector, msg: discord.Message) 
         c.duplicate_events_dropped += 1
         return .DuplicateIgnored { message_id: msg.id }
     }
-    if msg.author.bot {
-        let _ = c.bot_chain.observe_bot_message(msg.channel_id)
-    } else {
-        c.bot_chain.record_human(msg.channel_id)
-    }
     if c.bot_user is .Some(me) && msg.author.id == me.id {
         return .SelfMessageObserved { message_id: msg.id, channel_id: msg.channel_id }
     }
     let is_dm = msg.guild_id.is_none()
-    if is_dm {
-        c.dm_channels.insert(msg.channel_id, msg.author.id)
-    }
     let is_for_bot = is_dm || (c.bot_user is .Some(me) && msg.is_for(me.id))
     let access = c.config.policy.authorize_message(msg, .Reply)
-    if access.is_allowed() && msg.author.bot && !c.bot_chain.can_bot_reply(msg.channel_id) {
-        access = .Denied(.BotLoopBlocked)
+    if is_dm && access.is_allowed() {
+        c.bind_dm_channel(msg.channel_id, msg.author.id)
     }
     let quoted_reference: Option<str> = if msg.reply_to is .Some(ref_msg) {
-        let safe_author = c.redactor.scrub(ref_msg.author.display_name())
+        let safe_author = sanitize_discord_display_name(c.redactor.scrub(ref_msg.author.display_name()))
         let safe_ref = c.redactor.scrub(ref_msg.content)
         .Some(discord.quote_untrusted(safe_author, safe_ref))
     } else {

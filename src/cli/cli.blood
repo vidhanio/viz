@@ -6,18 +6,6 @@ priv enum StdinPromptError {
     Empty
 }
 
-@derive(Copy, std.Json)
-priv struct StopResultJson {
-    priv project: Option<u64>
-    priv thread: u64
-    priv tree: bool
-    priv stopped: bool
-}
-
-priv fn format_stop_json(project_id: Option<u64>, thread_id: u64, tree: bool) -> str {
-    std.json.encode(StopResultJson { project: project_id, thread: thread_id, tree, stopped: true })
-}
-
 priv fn decode_stdin_prompt(raw: [u8]) -> str fails { StdinPromptError } {
     let text = std.text.from_utf8_slice(raw) catch {
         std.Malformed { at } => fail StdinPromptError.InvalidUtf8 { at }
@@ -88,7 +76,7 @@ priv fn execute(
         .Some(rem) => { let _ = link.exchange_within(mut client, rem)? }
         .None => { let _ = link.exchange(mut client)? }
     }
-    if !(command is .Blob(_) | .Connectors) {
+    if !(command is .Blob(_) | .Connectors | .DiscordSend(_) | .DiscordRead(_) | .DiscordReact(_)) {
         match wait_deadline_remaining(deadline) {
             .Some(0u64) => fail viz.connection.Failure.TimedOut
             .Some(rem) => { let _ = link.refresh_within(mut client, rem)? }
@@ -102,22 +90,25 @@ priv fn execute(
             let mode: SubmitMode = if queue { .Queue } else { .Steer }
             return follow(thread.as_key(), text, attachments.view_of(), FollowOptions { mode, force_agent, detach, json }, mut link, mut client)?
         }
+        .DiscordSend(args) => return discord_send_command(args, json, mut link)?
+        .DiscordRead(args) => return discord_read_command(args, json, mut link)?
+        .DiscordReact(args) => return discord_react_command(args, json, mut link)?
         .Queue(action) => queue_command(action, json, mut link, mut client)?
         .Questions(args) => questions_command(args, json, mut client)?
         .Answer(args) => answer_command(args, json, mut link, mut client)?
         .Tasks(args) => tasks_command(args, json, mut link, mut client)?
         .Stop { thread, tree } => {
             let t = client.locate(thread.as_key())?
-            if tree {
-                let cmd = client.stop_tree(t)
-                link.perform(mut client, cmd)?
+            let cmd = if tree {
+                client.stop_tree(t)
             } else {
-                let .Ok(cmd) = try client.stop(t) else { fail .Refused }
-                link.perform(mut client, cmd)?
+                let .Ok(c) = try client.stop(t) else { fail .Refused }
+                c
             }
-            if json {
-                std.sys.Stdio.write_out("${format_stop_json(t.project_u64(), t.thread.value, tree)}\n")?
-            }
+            link.perform(mut client, cmd)?
+            refresh_after_perform(mut link, mut client, client.outcome(cmd.id))?
+            let scope = if tree { StopScope.Tree } else { StopScope.Thread }
+            write_stop_output(client, t.project_u64(), t.thread.value, scope, cmd.id.session.value, cmd.id.sequence, json)?
         }
         .Show(args) => show_command(args, json, mut link, mut client)?
         .Search(args) => search_command(args, json, mut link, mut client)?

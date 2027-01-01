@@ -595,7 +595,7 @@ models = ["b1"]
 
                 // 2. Stale/already-resolved steering returns false cleanly instead of failing Error.Unavailable.
                 let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
-                assert(!(r.resolve_steering_if_active(t1, viz.contract.QueueId { value: 999 }, .Uncertain, "stale")?))
+                assert(!(r.resolve_steering_if_active(t1, viz.contract.QueueId { value: 999 }, .Halted, "stale")?))
 
                 // 3. Discovery updates the worker's harness_name ("alpha"), NOT t.next_selection ("beta").
                 let sess = viz.contract.SessionId { value: 1 }

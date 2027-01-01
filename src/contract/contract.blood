@@ -107,6 +107,7 @@ pub enum Intent {
     Queue { prompt: str, attachments: Vec<AttachmentSlot> = [] }
     TakeBack(Option<QueueId>)
     Promote(Option<QueueId>)
+    EditQueue { id: QueueId, prompt: str, attachments: Vec<AttachmentSlot> = [] }
     Stop(Option<Operation>)
     StopTree
     Answer(QuestionId, AnswerValue)
@@ -163,6 +164,8 @@ pub enum Decision {
 @derive(Eq, bind.Pack)
 pub struct Reply {
     pub allocated: Option<Target> = .None
+    pub taken: Vec<TakenBackItem> = []
+    pub halted: Vec<HaltedGroup> = []
     pub command: Command
     pub result: Decision
 }
@@ -244,7 +247,6 @@ pub struct Snapshot {
     pub sync_seq: SyncSeq = SyncSeq { value: 0 }
     pub turns: Vec<Turn> = []
     pub queue: Vec<QueueItem> = []
-    pub recovered: Vec<RecoveredPrompt> = []
     pub questions: Vec<PendingQuestion> = []
     pub tasks: Vec<BackgroundTask> = []
     pub notices: Vec<NoticeEntry> = []
@@ -260,7 +262,7 @@ pub enum Delta {
     TurnUpsert { revision: Revision, turn: Turn, evicted: Option<Operation> = .None }
     TurnChunk { revision: Revision, id: Operation, text: str, output_bytes: u64, output_truncated: bool }
     TurnStatus { revision: Revision, id: Operation, status: Status, diagnostic: str = "" }
-    Queue { revision: Revision, queue: Vec<QueueItem>, recovered: Option<Vec<RecoveredPrompt>> = .None }
+    Queue { revision: Revision, queue: Vec<QueueItem> }
     Questions { revision: Revision, questions: Vec<PendingQuestion> }
     Timers { revision: Revision, timers: Vec<TimerInfo> }
     Watches { revision: Revision, watches: Vec<WatchInfo> }

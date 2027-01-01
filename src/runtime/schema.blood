@@ -1,14 +1,15 @@
 namespace viz.runtime
 
-// Direct relational STRICT SQLite schema v2 (`viz_relational_v2`).
+// Direct relational STRICT SQLite schema v3 (`viz_relational_v3`).
 // Uniform INTEGER server-assigned IDs, optional projects (nullable threads.project_id),
 // normalized child tables deriving project ownership strictly via JOIN threads through
 // FOREIGN KEY ... ON DELETE CASCADE, 7-column hashed receipts, thread_usage persistence,
+// lean 3-state queue (no persisted recovered table or confirmed row retention),
 // and zero-amplification FTS5 entries.
 // Decimal TEXT is kept only for caller-supplied u64 IDs (machine, instance, session, sequence)
 // that can exceed i64::MAX.
-priv const SCHEMA_FORMAT: u64 = 2
-priv const MIGRATION_NAME: str = "viz_relational_v2"
+priv const SCHEMA_FORMAT: u64 = 3
+priv const MIGRATION_NAME: str = "viz_relational_v3"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -77,22 +78,12 @@ CREATE TABLE queue (
     sequence TEXT NOT NULL,
     prompt TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('steer','queue')),
-    state TEXT NOT NULL CHECK (state IN ('waiting','steering','confirmed','uncertain','halted')),
+    state TEXT NOT NULL CHECK (state IN ('waiting','steering','halted')),
     note TEXT NOT NULL,
     accepted_at INTEGER NOT NULL,
     position INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX queue_by_thread ON queue(thread_id, position);
-CREATE TABLE recovered (
-    id INTEGER PRIMARY KEY,
-    thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    takeback_session TEXT NOT NULL,
-    takeback_sequence TEXT NOT NULL,
-    prompt TEXT NOT NULL,
-    accepted_at INTEGER NOT NULL,
-    position INTEGER NOT NULL
-) STRICT;
-CREATE INDEX recovered_by_thread ON recovered(thread_id, position);
 CREATE TABLE questions (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -208,7 +199,7 @@ CREATE TABLE blobs (
     created_at INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE attachment_refs (
-    scope TEXT NOT NULL CHECK (scope IN ('entry','turn','queue','recovered')),
+    scope TEXT NOT NULL CHECK (scope IN ('entry','turn','queue')),
     owner_id INTEGER NOT NULL,
     ord INTEGER NOT NULL,
     position INTEGER NOT NULL,
@@ -258,8 +249,6 @@ fn delivery_state_from_str(text: str) -> viz.contract.DeliveryState fails { sql.
     match text {
         "waiting" => .Waiting
         "steering" => .Steering
-        "confirmed" => .Confirmed
-        "uncertain" => .Uncertain
         "halted" => .Halted
         _ => fail .Decode
     }

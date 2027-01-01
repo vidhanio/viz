@@ -314,7 +314,7 @@ priv fn Runtime.recover(mut r: Runtime, wall_now: viz.contract.Timestamp) needs 
         }
     }
     for (target, qid) in inflight_steer {
-        r.resolve_steering(target, qid, .Uncertain, "server restarted while steering was in flight; outcome unknown")?
+        r.resolve_steering(target, qid, .Halted, "server restarted while steering was in flight; outcome unknown")?
     }
     r.cancel_all_pending_questions()?
 }
@@ -1042,7 +1042,7 @@ priv fn Runtime.drive(
                         plain
                     }
                     if (try Worker.steer(mut workers[index], item.id, steer_text, now)).is_err() {
-                        let _resolved = r.resolve_steering_if_active(dest, item.id, .Uncertain, "cannot send steering request; outcome unknown")?
+                        let _resolved = r.resolve_steering_if_active(dest, item.id, .Halted, "cannot send steering request; outcome unknown")?
                     }
                 } else {
                     let _resolved = r.resolve_steering_if_active(dest, item.id, .Missed, viz.server.NOTE_STEERING_UNAVAILABLE)?
@@ -1225,7 +1225,7 @@ priv fn run_serve_loop(
             for id in live_peers {
                 let step_now = std.sys.Clock.now()
                 let _ = ops.tick_watchdog(step_now)
-                let handled: Option<bool> = try r.step(id, wall_now, step_now)
+                let handled: Option<bool> = try r.step_with_discord(id, mut discord, ops, wall_now, step_now)
                 let _ = ops.tick_watchdog(std.sys.Clock.now())
                 match handled {
                     .Some(true) | .None => did_work = true

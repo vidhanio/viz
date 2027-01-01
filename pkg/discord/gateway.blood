@@ -13,6 +13,12 @@ pub const MIN_BACKOFF_MS: u64 = 1_000
 /// Maximum reconnect backoff delay (60 seconds).
 pub const MAX_BACKOFF_MS: u64 = 60_000
 
+/// Minimum clamped Gateway heartbeat interval (1 second).
+pub const MIN_HEARTBEAT_INTERVAL_MS: u64 = 1_000
+
+/// Maximum clamped Gateway heartbeat interval (5 minutes).
+pub const MAX_HEARTBEAT_INTERVAL_MS: u64 = 300_000
+
 /// Current lifecycle phase of a `GatewaySession`.
 @derive(Copy, Eq, Hash, Show)
 pub enum GatewayPhase {
@@ -59,6 +65,26 @@ pub fn validate_gateway_url(url: str) -> str fails { Error } {
     parsed.href()
 }
 
+priv fn is_discord_gateway_host(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host)
+    lower == "discord.gg"
+        || lower == "discord.com"
+        || lower.ends_with(".discord.gg")
+        || lower.ends_with(".discord.com")
+}
+
+/// Validates a `resume_gateway_url` strictly pinned to `wss://` on `discord.gg` / `discord.com`.
+pub fn validate_resume_gateway_url(url: str) -> str fails { Error } {
+    let normalized = validate_gateway_url(url)?
+    let parsed = std.url.parse(normalized) catch {
+        std.Malformed { .. } => fail .Malformed("invalid resume gateway URL")
+    }
+    if !is_discord_gateway_host(parsed.host) {
+        fail .Malformed("resume_gateway_url host must be discord.gg or discord.com")
+    }
+    normalized
+}
+
 impl std.Show for GatewaySession {
     fn show(s: Self, mut out: str) {
         out.push("GatewaySession { phase: ${s.phase}, seq: ${s.seq}, awaiting_ack: ${s.awaiting_ack}, reconnect_attempts: ${s.reconnect_attempts} }")
@@ -90,17 +116,17 @@ pub fn GatewaySession.next_deadline_ns(s: GatewaySession) -> Option<u64> {
 }
 
 /// Selects `resume_gateway_url` (preserving gateway query parameters via `std.url.resolve`)
-/// when resumable and valid `wss://`, otherwise `default_url`.
+/// when resumable and valid `wss://` on `discord.gg` / `discord.com`, otherwise `default_url`.
 pub fn GatewaySession.connect_url(s: GatewaySession, default_url: str = DEFAULT_GATEWAY_URL) -> str {
     if !s.can_resume() { return default_url.clone() }
     let .Some(resume_raw) = s.resume_url.clone() else { return default_url.clone() }
-    let .Ok(resume) = (try validate_gateway_url(resume_raw)) else { return default_url.clone() }
+    let .Ok(resume) = (try validate_resume_gateway_url(resume_raw)) else { return default_url.clone() }
     if resume.contains("?") { return resume }
     let q_idx = std.text.find(default_url, "?") catch { NotFound {} => return resume }
     let resolved = std.url.resolve(resume, default_url[q_idx..]) catch {
         std.Malformed { .. } => return resume
     }
-    let .Ok(valid_resolved) = (try validate_gateway_url(resolved.href())) else { return default_url.clone() }
+    let .Ok(valid_resolved) = (try validate_resume_gateway_url(resolved.href())) else { return default_url.clone() }
     valid_resolved
 }
 
@@ -213,14 +239,15 @@ priv fn handle_hello(mut s: GatewaySession, raw_d: str, now_ns: u64, rand_u64: u
     if hello.heartbeat_interval == 0 {
         fail .Malformed("gateway heartbeat_interval must be positive")
     }
-    let interval_ns = hello.heartbeat_interval.saturating_mul(ratelimit.NS_PER_MS)
+    let clamped_ms = std.num.clamp(hello.heartbeat_interval, MIN_HEARTBEAT_INTERVAL_MS, MAX_HEARTBEAT_INTERVAL_MS)
+    let interval_ns = clamped_ms.saturating_mul(ratelimit.NS_PER_MS)
     let permille = rand_u64 % 1000
     let jitter_ns = (interval_ns / 1000).saturating_mul(permille)
     s.interval_ns = interval_ns
     s.next_heartbeat_ns = now_ns.saturating_add(jitter_ns)
     s.awaiting_ack = false
     s.phase = .Connected
-    if s.session_id is .Some(sid) {
+    if s.can_resume() && s.session_id is .Some(sid) {
         s.out.push(std.Redacted.new<str>(encode_resume(s.token, sid, s.seq)))
     } else {
         s.out.push(std.Redacted.new<str>(encode_identify(s.token, s.intents)))
@@ -256,6 +283,32 @@ priv fn handle_invalid_session(mut s: GatewaySession, raw_d: str, rand_u64: u64)
 }
 
 priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<GatewayEvent> fails { Error } {
+    let .Some(kind) = f.t else { return .None }
+    if kind == "READY" {
+        if s.phase != .Connected {
+            fail .Malformed("unexpected READY outside connected handshake")
+        }
+        let data = std.json.decode<WireReady>(f.d) catch {
+            std.json.Bad { .. } => fail .Malformed("invalid READY payload")
+        }
+        if data.session_id.is_empty() { fail .Malformed("READY missing session_id") }
+        let validated_resume: Option<str> = if data.resume_gateway_url.is_empty() {
+            .None
+        } else {
+            .Some(validate_resume_gateway_url(data.resume_gateway_url)?)
+        }
+        s.seq = f.s
+        s.session_id = .Some(data.session_id.clone())
+        s.resume_url = validated_resume.clone()
+        s.phase = .Ready
+        s.reconnect_attempts = 0
+        return .Some(.Ready(Ready {
+            user: user_of_wire(data.user)
+            session_id: data.session_id
+            resume_gateway_url: validated_resume ?? ""
+            v: data.v
+        }))
+    }
     if f.s is .Some(seq) {
         let should_advance = match s.seq {
             .None => true
@@ -263,30 +316,11 @@ priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<Gatewa
         }
         if should_advance { s.seq = .Some(seq) }
     }
-    let .Some(kind) = f.t else { return .None }
     match kind {
-        "READY" => {
-            let data = std.json.decode<WireReady>(f.d) catch {
-                std.json.Bad { .. } => fail .Malformed("invalid READY payload")
-            }
-            if data.session_id.is_empty() { fail .Malformed("READY missing session_id") }
-            let validated_resume: Option<str> = if data.resume_gateway_url.is_empty() {
-                .None
-            } else {
-                .Some(validate_gateway_url(data.resume_gateway_url)?)
-            }
-            s.session_id = .Some(data.session_id.clone())
-            s.resume_url = validated_resume.clone()
-            s.phase = .Ready
-            s.reconnect_attempts = 0
-            .Some(.Ready(Ready {
-                user: user_of_wire(data.user)
-                session_id: data.session_id
-                resume_gateway_url: validated_resume ?? ""
-                v: data.v
-            }))
-        }
         "RESUMED" => {
+            if s.phase != .Connected {
+                fail .Malformed("unexpected RESUMED outside connected handshake")
+            }
             s.phase = .Ready
             s.reconnect_attempts = 0
             .Some(.Resumed)

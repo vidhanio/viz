@@ -163,7 +163,7 @@ priv fn handle_double_identify(mut d: LocalDiscord, raw_d: str) -> GatewayReply 
         v: 10
         user: wire_of_user(bot_user)
         session_id: sid
-        resume_gateway_url: "wss://resume.discord.test"
+        resume_gateway_url: "wss://resume.gateway.discord.gg"
     })
     let frame = record_dispatch(mut d, "READY", payload)
     GatewayReply { frames: [frame] }
@@ -184,11 +184,14 @@ priv fn handle_double_resume(mut d: LocalDiscord, raw_d: str) -> GatewayReply {
     let after_seq = data.seq ?? 0
     let out: Vec<str> = []
     for rec in d.history_dispatches {
-        if d.duplicate_on_resume && after_seq > 0 && rec.seq == after_seq {
+        if d.duplicate_on_resume && after_seq > 0 && rec.seq == after_seq && !rec.frame.contains("\"t\":\"READY\"") && !rec.frame.contains("\"t\":\"RESUMED\"") {
             out.push(rec.frame.clone())
         }
         if rec.seq > after_seq {
             out.push(rec.frame.clone())
+            if d.duplicate_on_resume && !rec.frame.contains("\"t\":\"READY\"") && !rec.frame.contains("\"t\":\"RESUMED\"") {
+                out.push(rec.frame.clone())
+            }
         }
     }
     out.push(record_dispatch(mut d, "RESUMED", "{}"))
@@ -562,28 +565,67 @@ priv fn apply_reaction_remove(mut msg: Message, emoji: Emoji) {
     msg.reactions = keep
 }
 
+priv fn bytes_find_from(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() { return .Some(start) }
+    if start + needle.len() > haystack.len() { return .None }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in start..limit {
+        let matched = for j in 0u64..needle.len() {
+            if haystack[i + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
 priv fn parse_multipart_payload(boundary: str, bytes: Vec<u8>) -> (str, Vec<ValidatedFile>) {
-    let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return ("{}", []) }
-    let delim = "--$boundary"
+    let raw = bytes.view_of()
+    let delim_str = "--$boundary"
+    let delim: [u8] = delim_str
+    let crlfcrlf: [u8] = "\r\n\r\n"
     let payload = "{}"
     let files: Vec<ValidatedFile> = []
-    for section in text.split(delim) {
-        let trimmed = section.trim_view()
-        if trimmed.is_empty() || trimmed == "--" { continue }
-        let .Ok(pair) = (try std.text.split_once(section, "\r\n\r\n")) else { continue }
-        let headers = pair.before
-        let raw_body = if pair.after.ends_with("\r\n") { pair.after[0..pair.after.len() - 2].clone() } else { pair.after }
-        if headers.contains("name=\"payload_json\"") {
-            payload = raw_body
-        } else if headers.contains("filename=\"") {
-            let fname = extract_quoted_attr(headers, "filename=\"")
-            let ct = extract_header_value(headers, "Content-Type:")
-            files.push(ValidatedFile {
-                filename: fname
-                content_type: if ct.is_empty() { "application/octet-stream" } else { ct }
-                bytes: std.bytes.of_str(raw_body)
-            })
+    let pos: u64 = 0u64
+    loop {
+        let .Some(found) = bytes_find_from(raw, delim, pos) else { break }
+        let part_start = found + delim.len()
+        if part_start + 2u64 <= raw.len() && raw[part_start] == '-' && raw[part_start + 1u64] == '-' {
+            break
         }
+        let body_start = if part_start + 2u64 <= raw.len() && raw[part_start] == '\r' && raw[part_start + 1u64] == '\n' {
+            part_start + 2u64
+        } else {
+            part_start
+        }
+        let next_delim = bytes_find_from(raw, delim, body_start) ?? raw.len()
+        let part_end = if next_delim >= body_start + 2u64 && raw[next_delim - 2u64] == '\r' && raw[next_delim - 1u64] == '\n' {
+            next_delim - 2u64
+        } else {
+            next_delim
+        }
+        if bytes_find_from(raw[body_start..part_end], crlfcrlf, 0u64) is .Some(sep) {
+            let hdr_bytes = raw[body_start..(body_start + sep)]
+            let val_start = body_start + sep + 4u64
+            let val_bytes = raw[val_start..part_end]
+            if (try std.text.from_utf8_slice(hdr_bytes)) is .Ok(headers) {
+                if headers.contains("name=\"payload_json\"") {
+                    if (try std.text.from_utf8_slice(val_bytes)) is .Ok(p) {
+                        payload = p
+                    }
+                } else if headers.contains("filename=\"") {
+                    let fname = extract_quoted_attr(headers, "filename=\"")
+                    let ct = extract_header_value(headers, "Content-Type:")
+                    files.push(ValidatedFile {
+                        filename: fname
+                        content_type: if ct.is_empty() { "application/octet-stream" } else { ct }
+                        bytes: val_bytes.to_vec()
+                    })
+                }
+            }
+        }
+        pos = next_delim
     }
     (payload, files)
 }
@@ -663,6 +705,7 @@ priv fn wire_of_message(m: Message) -> WireMessage {
         channel_id: m.channel_id
         guild_id: m.guild_id
         author: wire_of_user(m.author)
+        timestamp: m.timestamp.clone()
         content: m.content.clone()
         mentions: [wire_of_user(u) for u in m.mentions]
         attachments: [WireAttachment { id: a.id, filename: a.filename.clone(), content_type: a.content_type.clone(), size: a.size, url: a.url.clone() } for a in m.attachments]

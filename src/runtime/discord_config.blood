@@ -5,9 +5,6 @@
 /// `token =` field with a clear security error, and validating snowflake IDs and URLs.
 namespace viz.runtime
 
-/// Default maximum consecutive bot-to-bot replies allowed per channel.
-pub const DISCORD_DEFAULT_MAX_BOT_HOPS: u64 = 3u64
-
 /// Maximum entries allowed in each snowflake allowlist (`owners`, `allowed_users`, `allowed_channels`).
 pub const DISCORD_MAX_ID_LIST: u64 = 256u64
 
@@ -42,7 +39,6 @@ pub struct DiscordTomlConfig {
     pub allowed_users: Vec<discord.UserId> = []
     pub allowed_channels: Vec<discord.ChannelId> = []
     pub allow_dm: bool = false
-    pub max_bot_hops: u64 = DISCORD_DEFAULT_MAX_BOT_HOPS
 }
 
 /// Converts this TOML configuration into a `DiscordAccessPolicy`.
@@ -58,7 +54,6 @@ pub fn DiscordTomlConfig.to_access_policy(c: DiscordTomlConfig) -> DiscordAccess
         allowed_users
         allowed_channels
         allow_dm: c.allow_dm
-        max_bot_hops: c.max_bot_hops
     }
 }
 
@@ -87,8 +82,8 @@ pub fn parse_discord_configs_toml(raw_toml: str) -> Vec<DiscordTomlConfig> fails
 }
 
 /// Parses all `[connectors.discord.<name>]` sections from a pre-parsed `toml.Value` root table.
-/// Supports optional global `[connectors.discord]` defaults (`owners`, `max_bot_hops`) inherited
-/// by every profile (merging and deduping `owners`).
+/// Supports optional global `[connectors.discord]` `owners` inherited by every profile
+/// (merging and deduping `owners`).
 pub fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> fails { DiscordConfigError } {
     let .Some(connectors_val) = root.get("connectors") else { return [] }
     let toml.Value.Table { .. } = connectors_val else {
@@ -100,7 +95,6 @@ pub fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> f
     }
 
     let global_owners: Vec<discord.UserId> = []
-    let global_max_bot_hops: u64 = DISCORD_DEFAULT_MAX_BOT_HOPS
     let profile_count: u64 = 0u64
 
     for entry in entries {
@@ -109,7 +103,6 @@ pub fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> f
         }
         match entry.key {
             "owners" => global_owners = dcfg_parse_user_ids("*", "owners", entry.value)?
-            "max_bot_hops" => global_max_bot_hops = dcfg_parse_u64("*", "max_bot_hops", entry.value)?
             _ => match entry.value {
                 toml.Value.Table { .. } => profile_count += 1u64
                 _ => fail .UnknownField { connector: "*", field: entry.key.clone() }
@@ -122,12 +115,12 @@ pub fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> f
 
     let configs: Vec<DiscordTomlConfig> = []
     for entry in entries {
-        if entry.key == "owners" || entry.key == "max_bot_hops" { continue }
+        if entry.key == "owners" { continue }
         let slug = dcfg_validate_slug(entry.key)?
         let toml.Value.Table { entries: fields } = entry.value else {
             fail .InvalidField { connector: slug, field: "connectors.discord.$slug", detail: "expected TOML table" }
         }
-        configs.push(dcfg_parse_connector_table(slug, fields, global_owners, global_max_bot_hops)?)
+        configs.push(dcfg_parse_connector_table(slug, fields, global_owners)?)
     }
     configs
 }
@@ -165,16 +158,6 @@ priv fn dcfg_parse_bool(connector: str, field: str, val: toml.Value) -> bool fai
         fail .InvalidField { connector: connector.clone(), field: field.clone(), detail: "expected boolean" }
     }
     v
-}
-
-priv fn dcfg_parse_u64(connector: str, field: str, val: toml.Value) -> u64 fails { DiscordConfigError } {
-    let toml.Value.Int { v } = val else {
-        fail .InvalidField { connector: connector.clone(), field: field.clone(), detail: "expected non-negative integer" }
-    }
-    if v < 0 {
-        fail .InvalidField { connector: connector.clone(), field: field.clone(), detail: "must be non-negative" }
-    }
-    v.to_u64()
 }
 
 priv fn dcfg_parse_snowflake(connector: str, field: str, val: toml.Value) -> discord.Snowflake fails { DiscordConfigError } {
@@ -242,7 +225,6 @@ priv fn dcfg_parse_connector_table(
     name: str,
     fields: Vec<toml.Entry>,
     global_owners: Vec<discord.UserId>,
-    global_max_bot_hops: u64,
 ) -> DiscordTomlConfig fails { DiscordConfigError } {
     let enabled: bool = true
     let token_env: Option<SecretRef> = .None
@@ -250,7 +232,6 @@ priv fn dcfg_parse_connector_table(
     let allowed_users: Vec<discord.UserId> = []
     let allowed_channels: Vec<discord.ChannelId> = []
     let allow_dm: bool = false
-    let max_bot_hops: u64 = global_max_bot_hops
 
     // Security check first: reject any raw token field regardless of other errors,
     // without ever echoing the field's value.
@@ -280,7 +261,6 @@ priv fn dcfg_parse_connector_table(
             "allowed_users" => allowed_users = dcfg_parse_user_ids(name, k, entry.value)?
             "allowed_channels" => allowed_channels = dcfg_parse_channel_ids(name, k, entry.value)?
             "allow_dm" => allow_dm = dcfg_parse_bool(name, k, entry.value)?
-            "max_bot_hops" => max_bot_hops = dcfg_parse_u64(name, k, entry.value)?
             _ => fail .UnknownField { connector: name.clone(), field: k.clone() }
         }
     }
@@ -307,6 +287,5 @@ priv fn dcfg_parse_connector_table(
         allowed_users
         allowed_channels
         allow_dm
-        max_bot_hops
     }
 }

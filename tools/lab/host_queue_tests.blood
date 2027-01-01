@@ -64,43 +64,62 @@ test "steering, queueing, promote, takeback, and tree-stop" {
             proc_show_contains(cfg, t_steer, "[steered: finish]\n[completed]\n> Write docs\nstarted Write docs\n[completed]\n> Write docs\nstarted Write docs\n[completed]")?
             assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", t_steer.clone(), "--json"])?))? == 0)
 
-            // 2. Non-steering fallback + promote + takeback + stale promote refusal.
+            // 2. Non-steering fallback + edit + promote + takeback (with attachments) + stale promote refusal + promote-halted.
+            let att_file = std.path.join(cfg.root, "note.txt")
+            std.sys.write_text(att_file, "attached queue note\n")?
             let t_plain = proc_cli(cfg, ["thread", "create", "Plain", "--harness", "plain"])?.trim()
             let plain_done = {
                 let plain_holder = proc_follow(cfg, t_plain)?
                 errdefer proc_abort_stream(move plain_holder)
                 let _ = proc_cli(cfg, ["send", t_plain.clone(), "first", "--queue", "--detach"])?
                 let _ = proc_cli(cfg, ["send", t_plain.clone(), "second", "--queue", "--detach"])?
-                let fb_out = proc_cli(cfg, ["send", t_plain.clone(), "third"])?
+                let fb_out = proc_cli(cfg, ["send", t_plain.clone(), "third", "--attach", att_file.clone()])?
                 assert(fb_out.contains("steering unavailable; queued to run next"))
                 let plain_q = proc_cli(cfg, ["queue", "list", t_plain.clone(), "--json"])?
                 let pq = std.json.Cursor.new(plain_q)
                 assert(proc_json_strs(pq, "prompt")? == ["first", "second", "third"])
                 assert(pq.index(2)?.field("note")?.as_str()? == "steering unavailable; queued to run next")
+                let qid_0 = "${pq.index(0)?.field("id")?.as_u64()?}"
                 let qid_1 = "${pq.index(1)?.field("id")?.as_u64()?}"
                 let qid_2 = "${pq.index(2)?.field("id")?.as_u64()?}"
 
+                // Edit first item in-place (preserving ID and queue position!).
+                let edited = proc_cli(cfg, ["queue", "edit", t_plain.clone(), qid_0.clone(), "first-edited", "--json"])?
+                let eq = std.json.Cursor.new(edited).field("queue")?
+                assert(proc_json_strs(eq, "prompt")? == ["first-edited", "second", "third"])
+                assert("${eq.index(0)?.field("id")?.as_u64()?}" == qid_0)
+
                 // Promote second to front without cancelling active turn.
                 let promoted = proc_cli(cfg, ["queue", "promote", t_plain.clone(), qid_1, "--json"])?
-                assert(proc_json_strs(std.json.Cursor.new(promoted).field("queue")?, "prompt")? == ["second", "first", "third"])
+                assert(proc_json_strs(std.json.Cursor.new(promoted).field("queue")?, "prompt")? == ["second", "first-edited", "third"])
                 assert(plain_holder.child.try_wait()? is .None)
 
-                // Take back third, then stale promote of third MUST fail cleanly (exit 3).
+                // Take back third (verifying attachment slot is returned directly!), then stale promote MUST fail (exit 3).
                 let taken_one = proc_cli(cfg, ["queue", "take", t_plain.clone(), qid_2.clone(), "--json"])?
-                assert(proc_json_strs(std.json.Cursor.new(taken_one), "prompt")? == ["third"])
+                let t1c = std.json.Cursor.new(taken_one)
+                assert(proc_json_strs(t1c, "prompt")? == ["third"])
+                assert(proc_json_count(t1c.index(0)?.field("attachments")?)? == 1)
                 let _ = proc_cli_expect(cfg, ["queue", "promote", t_plain.clone(), qid_2.clone()], 3)?
                 let after_stale = proc_cli(cfg, ["queue", "list", t_plain.clone(), "--json"])?
-                assert(proc_json_strs(std.json.Cursor.new(after_stale), "prompt")? == ["second", "first"])
+                assert(proc_json_strs(std.json.Cursor.new(after_stale), "prompt")? == ["second", "first-edited"])
 
-                // Stop plain thread -> halts dispatch; take back all remaining prompts in order.
-                let _ = proc_cli(cfg, ["stop", t_plain.clone()])?
+                // Stop plain thread -> halts dispatch and displays halted items in stop output!
+                let stop_plain_out = proc_cli(cfg, ["stop", t_plain.clone()])?
+                assert(stop_plain_out.contains("halted") && stop_plain_out.contains("second") && stop_plain_out.contains("first-edited"))
                 plain_holder
             }
             proc_wait_stream_code(move plain_done, 5)?
+            // Promote a HALTED item on idle thread -> unhalts and starts it immediately, while other halted items stay halted!
+            let q_halted = std.json.Cursor.new(proc_cli(cfg, ["queue", "list", t_plain.clone(), "--json"])?)
+            let halted_second_id = "${q_halted.index(0)?.field("id")?.as_u64()?}"
+            let _ = proc_cli(cfg, ["queue", "promote", t_plain.clone(), halted_second_id])?
+            proc_show_contains(cfg, t_plain, "> second\nstarted second\n[completed]")?
+            // Remaining halted item (`first-edited`) stayed halted and can be taken back cleanly!
             let taken_rest = proc_cli(cfg, ["queue", "take", t_plain.clone(), "--json"])?
-            assert(proc_json_strs(std.json.Cursor.new(taken_rest), "prompt")? == ["second", "first"])
+            assert(proc_json_strs(std.json.Cursor.new(taken_rest), "prompt")? == ["first-edited"])
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", t_plain.clone(), "--json"])?))? == 0)
 
-            // 3. Tree stop across parent + child + restart recovery of halted prompts.
+            // 3. Tree stop across parent + child + grouped halted stop output + restart recovery of halted prompts.
             parent = proc_cli(cfg, ["thread", "create", "TreeParent", "--harness", "plain"])?.trim()
             child = proc_cli(cfg, ["thread", "create", "TreeChild", "--parent", parent.clone(), "--harness", "plain"])?.trim()
             let (p_done, c_done) = {
@@ -111,7 +130,8 @@ test "steering, queueing, promote, takeback, and tree-stop" {
                 let _ = proc_cli(cfg, ["send", parent.clone(), "parent-queued", "--queue", "--detach"])?
                 let _ = proc_cli(cfg, ["send", child.clone(), "child-queued-1", "--queue", "--detach"])?
                 let _ = proc_cli(cfg, ["send", child.clone(), "child-queued-2", "--queue", "--detach"])?
-                let _ = proc_cli(cfg, ["stop", parent.clone(), "--tree"])?
+                let tree_stop_out = proc_cli(cfg, ["stop", parent.clone(), "--tree"])?
+                assert(tree_stop_out.contains("parent-queued") && tree_stop_out.contains("child-queued-1"))
                 (p_hold, c_hold)
             }
             let c_ready = {

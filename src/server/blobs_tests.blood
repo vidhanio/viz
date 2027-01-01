@@ -101,14 +101,16 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     assert(s.snapshot_view().queue[0].id == q2_id)
     assert(s.snapshot_view().queue[0].attachments == slots3)
 
-    // 4. TakeBack q1 -> RecoveredPrompt preserves exact attachments and positions!
+    // 4. TakeBack q1 -> Reply.taken preserves exact attachments and positions with zero server recovered table!
     let tb_plan = s.decide(viz.contract.Command {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 6 },
         machine, target: t, intent: .TakeBack(.Some(q1_id)),
     }, viz.contract.Timestamp { value: 6 })
-    assert(s.commit(move tb_plan).is_some())
-    assert(s.snapshot_view().recovered.len() == 1)
-    assert(s.snapshot_view().recovered[0].attachments == slots2)
+    let .Some(tb_done) = s.commit(move tb_plan) else { assert(false); return }
+    assert(tb_done.reply.taken.len() == 1)
+    assert(tb_done.reply.taken[0].id == q1_id)
+    assert(tb_done.reply.taken[0].prompt == "first-q")
+    assert(tb_done.reply.taken[0].attachments == slots2)
 
     // 5. Complete active turn and dispatch promoted q2 -> new Turn and pending work preserve slots3!
     b_advance(mut s, Finished { machine, target: t, id: op1 }, .Completed)?
@@ -118,7 +120,7 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     let work2 = s.work(dispatched.id)?
     assert(work2.intent == .Send { prompt: "second-q", attachments: slots3.clone() })
 
-    // 6. Referenced digests include b1, b2, and b3 across live turns + recovered.
+    // 6. Referenced digests include b1, b2, and b3 across live turns + pending work.
     let refs = s.referenced_blobs()
     assert(refs.len() == 3)
     assert(refs.contains(b1.digest))

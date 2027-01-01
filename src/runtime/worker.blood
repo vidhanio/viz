@@ -743,7 +743,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
     w.flush(now)?
     if w.steering is .Some((qid, _)) && now > w.steer_deadline {
         w.steering = .None
-        w.pending_steer_result = .Some((qid, .Uncertain, "steering timed out; outcome unknown"))
+        w.pending_steer_result = .Some((qid, .Halted, "steering timed out; outcome unknown"))
     }
     if turn is .Some(t) {
         if t.status == .Stopping && begin_stopping_deadline(mut w.stopping, mut w.deadline, now) {
@@ -773,7 +773,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
         acp.Error.Cancelled => {
             if w.steering is .Some((qid, _)) && w.protocol.outstanding().is_some() {
                 w.steering = .None
-                w.pending_steer_result = .Some((qid, .Uncertain, "steering call cancelled; outcome unknown"))
+                w.pending_steer_result = .Some((qid, .Halted, "steering call cancelled; outcome unknown"))
                 return .None
             }
             if w.cancelling_task is .Some((task_id, kind, _)) && w.protocol.outstanding().is_some() {
@@ -793,7 +793,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
         e => {
             if (e is acp.Error.Refused) && w.steering is .Some((qid, _)) && w.protocol.outstanding().is_some() {
                 w.steering = .None
-                w.pending_steer_result = .Some((qid, .Uncertain, "steering call refused; outcome unknown"))
+                w.pending_steer_result = .Some((qid, .Halted, "steering call refused; outcome unknown"))
                 return .None
             }
             if (e is acp.Error.Refused) && w.cancelling_task is .Some((task_id, kind, _)) && w.protocol.outstanding().is_some() {
@@ -896,7 +896,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                         if other == "missed" || other == "promptRequired" || other == "idle" {
                             w.pending_steer_result = .Some((qid, .Missed, viz.server.NOTE_MISSED))
                         } else {
-                            w.pending_steer_result = .Some((qid, .Uncertain, format_unknown_steer_note(other)))
+                            w.pending_steer_result = .Some((qid, .Halted, format_unknown_steer_note(other)))
                         }
                     }
                 }

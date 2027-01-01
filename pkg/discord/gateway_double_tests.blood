@@ -32,7 +32,7 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     assert(gw.phase() == .Ready)
     assert(gw.seq() == .Some(1))
     assert(gw.can_resume())
-    assert(gw.connect_url() == "wss://resume.discord.test/?v=10&encoding=json")
+    assert(gw.connect_url() == "wss://resume.gateway.discord.gg/?v=10&encoding=json")
 
     // 2. Heartbeat -> ACK keeps session healthy.
     assert(gw.tick(5_000 * ratelimit.NS_PER_MS, 2).is_none())
@@ -138,13 +138,15 @@ test "gateway rejects ws:// downgrade, handles partial MESSAGE_UPDATE, nullable 
     assert((try validate_gateway_url("wss://user:pass@gateway.discord.gg/")) is .Err(.Malformed(_)))
     assert(validate_gateway_url("wss://gateway.discord.gg/?v=10")? == "wss://gateway.discord.gg/?v=10")
 
-    // 2. READY with ws:// resume_gateway_url is rejected!
+    // 2. READY with ws:// or non-Discord resume_gateway_url is rejected!
     assert(gw.receive("{\"op\":10,\"d\":{\"heartbeat_interval\":10000}}", 0, 500)?.is_none())
     let _ = gw.take_output()
-    let bad_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"ws://evil.test\"}}"
+    let bad_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"ws://evil.discord.gg\"}}"
     assert((try gw.receive(bad_ready, 1_000, 1)) is .Err(.Malformed(_)))
+    let evil_host_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://evil.example.com\"}}"
+    assert((try gw.receive(evil_host_ready, 1_000, 1)) is .Err(.Malformed(_)))
 
-    let ok_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://resume.discord.test\"}}"
+    let ok_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://resume.gateway.discord.gg\"}}"
     assert(gw.receive(ok_ready, 1_000, 1)? is .Some(.Ready(_)))
 
     // 3. Partial MESSAGE_UPDATE (URL unfurl without author/content) does not fail!
@@ -206,20 +208,26 @@ test "LocalDiscord REST operations, multipart files, faults, and replayable scri
         token,
         SendRequest { channel_id: ch, content: "first message" },
     )?))?
+    let binary_png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 0xffu8, 0xfeu8]
     let m2 = decode_message_response(server.execute_rest(build_send_message(
         DEFAULT_API_BASE,
         token,
         SendRequest {
             channel_id: ch
-            content: "reply with file"
+            content: "reply with binary file"
             reply_to: .Some(m1.id)
-            files: [FileUpload { filename: "log.txt", bytes: std.bytes.of_str("line1\nline2") }]
+            files: [
+                FileUpload { filename: "log.txt", bytes: std.bytes.of_str("line1\nline2") }
+                FileUpload { filename: "pic.png", bytes: binary_png.clone() }
+            ]
         },
     )?))?
     assert(m2.reply_to is .Some(ref_msg) && ref_msg.id == m1.id)
-    assert(m2.attachments.len() == 1)
+    assert(m2.attachments.len() == 2)
     assert(m2.attachments[0].filename == "log.txt")
     assert(m2.attachments[0].content_type == .Some("text/plain"))
+    assert(m2.attachments[1].filename == "pic.png")
+    assert(m2.attachments[1].size == binary_png.len())
 
     let edited = decode_message_response(server.execute_rest(build_edit_message(
         DEFAULT_API_BASE,

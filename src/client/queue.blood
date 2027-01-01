@@ -16,6 +16,35 @@ pub fn Client.promote(mut c: Client, target: viz.contract.Target, id: Option<viz
     c.issue(target, .Promote(id))
 }
 
+pub fn Client.edit_queue_with_attachments(
+    mut c: Client,
+    target: viz.contract.Target,
+    id: viz.contract.QueueId,
+    prompt: str,
+    attachments: Vec<viz.contract.AttachmentSlot>,
+) -> viz.contract.Command {
+    c.issue(target, .EditQueue { id, prompt: prompt.clone(), attachments: attachments.clone() })
+}
+
+pub fn Client.edit_queue_batch(
+    mut c: Client,
+    target: viz.contract.Target,
+    id: viz.contract.QueueId,
+    prompt: str,
+    batch: AttachmentBatch,
+) -> viz.contract.Command {
+    c.edit_queue_with_attachments(target, id, prompt, batch.slots)
+}
+
+pub fn Client.edit_queue(
+    mut c: Client,
+    target: viz.contract.Target,
+    id: viz.contract.QueueId,
+    prompt: str,
+) -> viz.contract.Command {
+    c.edit_queue_with_attachments(target, id, prompt, [])
+}
+
 pub fn Client.stop_tree(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {
     c.issue(target, .StopTree)
 }
@@ -25,16 +54,6 @@ pub fn Client.queued_items(c: Client, target: Option<viz.contract.Target> = .Non
     for item in c.view.queue {
         if target is .Some(t) && item.target != t { continue }
         out.push(item.clone())
-    }
-    out
-}
-
-pub fn Client.recovered_by(c: Client, operation: viz.contract.Operation) -> Vec<viz.contract.RecoveredPrompt> {
-    let out: Vec<viz.contract.RecoveredPrompt> = []
-    for item in c.view.recovered {
-        if item.operation == operation {
-            out.push(item.clone())
-        }
     }
     out
 }

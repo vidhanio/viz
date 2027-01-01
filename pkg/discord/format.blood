@@ -61,55 +61,81 @@ priv fn split_parts(text: str) -> Vec<Part> {
 }
 
 priv fn Place.reach(start: Place, text: str, room: u64) -> Place {
-    let here = start.clone()
-    let line_end: Option<Place> = .None
+    let at = start.at
+    let fence = start.fence.clone()
+    let line_end_at: Option<u64> = .None
+    let line_end_fence: Option<str> = .None
     let used = 0u64
-    while here.at < text.len() {
-        let next = here.after_fence(text) ?? here.after_char(text)
-        let more = std.text.char_count(text[here.at..next.at])
-        let close_len = std.text.char_count(next.close(text))
-        if used + more + close_len > room {
-            if here.at > start.at { return line_end ?? here }
-            // Guarantee forward progress by taking at least one UTF-8 scalar value.
-            next = here.after_char(text)
-            more = 1
-            if 1 + std.text.char_count(next.close(text)) > room { return next }
-        }
-        let is_opening_fence = here.fence.is_none() && next.fence.is_some()
-        used += more
-        here = next.clone()
-        if text.byte(here.at - 1) == '\n' && !(is_opening_fence && used == more) {
-            line_end = .Some(next)
+    while at < text.len() {
+        if after_fence(at, fence, text) is .Some((na, nf)) {
+            let opened = fence.is_none() && nf.is_some()
+            let more = std.text.char_count(text[at..na])
+            let close_len = std.text.char_count(close_for(na, nf.is_some(), text))
+            if used + more + close_len > room {
+                if at > start.at {
+                    return match line_end_at {
+                        .Some(la) => Place { at: la, fence: line_end_fence }
+                        .None => Place { at, fence }
+                    }
+                }
+                let decoded = std.text.decode_char(text, at)
+                return Place { at: at + decoded.len, fence }
+            }
+            used += more
+            at = na
+            fence = nf
+            if text.byte(at - 1) == '\n' && !(opened && used == more) {
+                line_end_at = .Some(at)
+                line_end_fence = fence.clone()
+            }
+        } else {
+            let decoded = std.text.decode_char(text, at)
+            let na = at + decoded.len
+            let close_len = std.text.char_count(close_for(na, fence.is_some(), text))
+            if used + 1 + close_len > room {
+                if at > start.at {
+                    return match line_end_at {
+                        .Some(la) => Place { at: la, fence: line_end_fence }
+                        .None => Place { at, fence }
+                    }
+                }
+                return Place { at: na, fence }
+            }
+            used += 1
+            at = na
+            if text.byte(at - 1) == '\n' {
+                line_end_at = .Some(at)
+                line_end_fence = fence.clone()
+            }
         }
     }
-    here
+    Place { at, fence }
 }
 
-priv fn Place.after_fence(p: Place, text: str) -> Option<Place> {
-    if (p.at > 0 && text.byte(p.at - 1) != '\n') || !std.text.matches_at(text, p.at, "```") {
+priv fn after_fence(at: u64, fence: Option<str>, text: str) -> Option<(u64, Option<str>)> {
+    if (at > 0 && text.byte(at - 1) != '\n') || !std.text.matches_at(text, at, "```") {
         return .None
     }
-    let end = std.text.find_from(text, "\n", p.at) catch { NotFound {} => text.len() }
-    let at = std.num.min(end + 1, text.len())
-    if p.fence is .Some(_) { return .Some(Place { at, fence: .None }) }
-    let language = std.text.trim(text[p.at + 3..end])
+    let end = std.text.find_from(text, "\n", at) catch { NotFound {} => text.len() }
+    let next_at = std.num.min(end + 1, text.len())
+    if fence is .Some(_) { return .Some((next_at, .None)) }
+    let language = std.text.trim(text[at + 3..end])
     if std.text.char_count(language) + 9 > MAX_MESSAGE_CHARS { return .None }
-    .Some(Place { at, fence: .Some(language) })
+    .Some((next_at, .Some(language)))
 }
 
-priv fn Place.after_char(p: Place, text: str) -> Place {
-    let decoded = std.text.decode_char(text, p.at)
-    Place { at: p.at + decoded.len, fence: p.fence.clone() }
-}
-
-priv fn Place.close(p: Place, text: str) -> str {
-    if p.fence is .None || p.at == text.len() {
+priv fn close_for(at: u64, in_fence: bool, text: str) -> str {
+    if !in_fence || at == text.len() {
         ""
-    } else if text.byte(p.at - 1) == '\n' {
+    } else if text.byte(at - 1) == '\n' {
         "```"
     } else {
         "\n```"
     }
+}
+
+priv fn Place.close(p: Place, text: str) -> str {
+    close_for(p.at, p.fence.is_some(), text)
 }
 
 /// Neutralizes `@everyone`, `@here`, and raw `<@...>` mentions so untrusted text cannot trigger pings.
@@ -168,7 +194,7 @@ pub fn validate_file(upload: FileUpload, max_bytes: u64 = MAX_FILE_BYTES) -> Val
     let mime = match upload.content_type {
         .Some(ct) => {
             let trimmed = ct.trim()
-            if trimmed.is_empty() || has_control_bytes(trimmed) || !trimmed.contains("/") {
+            if trimmed.is_empty() || !is_ascii_content_type(trimmed) || !trimmed.contains("/") {
                 fail .Malformed("invalid attachment content type")
             }
             trimmed
@@ -178,10 +204,10 @@ pub fn validate_file(upload: FileUpload, max_bytes: u64 = MAX_FILE_BYTES) -> Val
     ValidatedFile { filename: name, content_type: mime, bytes: upload.bytes.clone() }
 }
 
-priv fn has_control_bytes(s: str) -> bool {
+priv fn is_ascii_content_type(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b < 32 || b == 127 { return true }
+        if b < 32 || b >= 127 { return false }
     }
-    false
+    true
 }

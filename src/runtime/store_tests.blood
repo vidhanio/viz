@@ -206,7 +206,7 @@ test "EntryKind, Status, QueueIntent, DeliveryState, and Refusal round-trip exha
     }
     assert((try queue_intent_from_str("bogus")) is .Err(.Decode))
 
-    let states: Vec<viz.contract.DeliveryState> = [.Waiting, .Steering, .Confirmed, .Uncertain, .Halted]
+    let states: Vec<viz.contract.DeliveryState> = [.Waiting, .Steering, .Halted]
     for st in states {
         assert(delivery_state_from_str(st.as_str())? == st)
     }
@@ -249,11 +249,11 @@ priv fn find_test_entries(store: Store, scope: viz.contract.Target, term: str) -
     read_history(store.state.snapshot_view(), viz.contract.Query { scope, term: term.clone(), limit: 10 })?.entries
 }
 
-test "relational STRICT v2 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
+test "relational STRICT v3 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.contract.Machine { value: 4 }
         let store = open_store(false, machine, "/root")?
-        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 2)
+        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 3)
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
         assert(sql"SELECT COUNT(*) FROM projects".scalar<u64>()? == 0)
 
@@ -567,7 +567,7 @@ test "direct hydration keeps older pending turn alongside latest live turns" {
     }
 }
 
-test "STRICT queue, recovered, and halted state persist and hydrate across reopen" {
+test "STRICT queue, edit, takeback, and halted state persist and hydrate across reopen" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.contract.Machine { value: 12 }
         let store = open_store(false, machine, "/work")?
@@ -587,7 +587,7 @@ test "STRICT queue, recovered, and halted state persist and hydrate across reope
         assert(persist_delivery_plan(store, st1)?)
         assert(store.state.commit_delivery(move st1))
 
-        // Queue three items on t1, promote #2 to front, take back #3.
+        // Queue three items on t1, edit #2 in place, promote #2 to front, take back #3.
         assert(send_test_cmd(mut store, machine, 4, 0, 1, .Queue { prompt: "q1" })?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 5, 0, 1, .Queue { prompt: "q2" })?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 6, 0, 1, .Queue { prompt: "q3" })?.result is .Accepted(_))
@@ -595,24 +595,28 @@ test "STRICT queue, recovered, and halted state persist and hydrate across reope
 
         let q2_id = store.state.snapshot_view().queue[1].id
         let q3_id = store.state.snapshot_view().queue[2].id
-        assert(send_test_cmd(mut store, machine, 7, 0, 1, .Promote(.Some(q2_id)))?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 8, 0, 1, .TakeBack(.Some(q3_id)))?.result is .Accepted(_))
-        assert(sql"SELECT COUNT(*) FROM recovered".scalar<u64>()? == 1)
+        assert(send_test_cmd(mut store, machine, 7, 0, 1, .EditQueue { id: q2_id, prompt: "q2-edited" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 8, 0, 1, .Promote(.Some(q2_id)))?.result is .Accepted(_))
+        let tb_reply = send_test_cmd(mut store, machine, 9, 0, 1, .TakeBack(.Some(q3_id)))?
+        assert(tb_reply.result is .Accepted(_))
+        assert(tb_reply.taken.len() == 1 && tb_reply.taken[0].id == q3_id && tb_reply.taken[0].prompt == "q3")
+        assert(sql"SELECT COUNT(*) FROM queue".scalar<u64>()? == 2)
 
-        // StopTree halts parent + child and marks waiting items halted.
-        assert(send_test_cmd(mut store, machine, 9, 0, 1, .StopTree)?.result is .Accepted(_))
+        // StopTree halts parent + child, marks waiting items halted, and returns halted groups.
+        let stop_reply = send_test_cmd(mut store, machine, 10, 0, 1, .StopTree)?
+        assert(stop_reply.result is .Accepted(_))
+        assert(stop_reply.halted.len() == 1 && stop_reply.halted[0].items.len() == 2)
         assert(sql"SELECT halted FROM threads WHERE id=1".scalar<u64>()? == 1)
         assert(sql"SELECT halted FROM threads WHERE id=2".scalar<u64>()? == 1)
         assert(sql"SELECT COUNT(*) FROM queue WHERE state='halted'".scalar<u64>()? == 2)
 
-        // Reopen directly from SQLite and verify exact snapshot parity, order, and monotonic next_queue.
+        // Reopen directly from SQLite and verify exact snapshot parity, order, edit persistence, and monotonic next_queue.
         let reopened = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         assert(reopened.state.snapshot_view().queue.len() == 2)
         assert(reopened.state.snapshot_view().queue[0].id == q2_id)
+        assert(reopened.state.snapshot_view().queue[0].prompt == "q2-edited")
         assert(reopened.state.snapshot_view().queue[0].state == .Halted)
-        assert(reopened.state.snapshot_view().recovered.len() == 1)
-        assert(reopened.state.snapshot_view().recovered[0].id == q3_id)
         assert(reopened.state.next_queue_id() == store.state.next_queue_id())
     }
 }

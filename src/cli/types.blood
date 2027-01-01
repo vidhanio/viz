@@ -511,6 +511,72 @@ impl cli.Value for GitRefArg {
     fn choices() -> Vec<str> { [] }
 }
 
+/// Validated external Discord channel target (`discord:<channel_id>`).
+@derive(Copy, Eq)
+pub struct DiscordPlace { pub channel_id: u64 }
+
+pub fn DiscordPlace.parse(text: str) -> DiscordPlace fails { cli.ValueError } {
+    let expected = "discord:<channel_id> (positive Discord channel snowflake)"
+    let rest = std.text.strip_prefix(text, "discord:") catch {
+        NotFound {} => fail cli.ValueError { text: text.clone(), expected, detail: "must start with 'discord:'" }
+    }
+    let id = PositiveId.parse(rest) catch {
+        _ => fail cli.ValueError { text: text.clone(), expected, detail: "invalid Discord channel ID" }
+    }
+    DiscordPlace { channel_id: id.value }
+}
+
+impl cli.Value for DiscordPlace {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        DiscordPlace.parse(last_text(move texts, "discord:<channel_id>")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Primary target for `viz send`: either a viz thread or `discord:<channel_id>`.
+@derive(Eq)
+pub enum SendTarget {
+    Thread(TargetRef)
+    Discord(DiscordPlace)
+}
+
+pub fn SendTarget.parse(text: str) -> SendTarget fails { cli.ValueError } {
+    if text.starts_with("discord:") {
+        return .Discord(DiscordPlace.parse(text)?)
+    }
+    .Thread(TargetRef.parse(text)?)
+}
+
+impl cli.Value for SendTarget {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        SendTarget.parse(last_text(move texts, "a thread ID/title or discord:<channel_id>")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Bounded limit for `viz read discord:<channel_id> --limit N` (`1..=100`).
+@derive(Copy, Eq)
+pub struct DiscordReadLimit { pub value: u64 }
+
+pub fn DiscordReadLimit.parse(text: str) -> DiscordReadLimit fails { cli.ValueError } {
+    let expected = "an integer from 1 to ${viz.client.MAX_DISCORD_MESSAGES}"
+    let n = parse_unsigned(text, expected)?
+    if n == 0 || n > viz.client.MAX_DISCORD_MESSAGES {
+        fail cli.ValueError { text: text.clone(), expected, detail: "" }
+    }
+    DiscordReadLimit { value: n }
+}
+
+impl cli.Value for DiscordReadLimit {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        DiscordReadLimit.parse(last_text(move texts, "an integer from 1 to ${viz.client.MAX_DISCORD_MESSAGES}")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
 /// Validated Discord connector profile slug (`1..=64` ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
 @derive(Eq)
 pub struct DiscordProfileArg { pub value: str }

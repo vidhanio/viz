@@ -121,6 +121,15 @@ priv fn canonicalize_command_blobs(cmd: viz.contract.Command) -> (viz.contract.C
             }, true)
             .None => (cmd.clone(), false)
         }
+        .EditQueue { id, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
+            .Some(canon) => (viz.contract.Command {
+                id: cmd.id,
+                machine: cmd.machine,
+                target: cmd.target,
+                intent: .EditQueue { id, prompt: prompt.clone(), attachments: canon },
+            }, true)
+            .None => (cmd.clone(), false)
+        }
         _ => (cmd.clone(), true)
     }
 }
@@ -177,10 +186,10 @@ priv fn insert_turn_row(mut tx: sql.Tx, turn: view viz.contract.Turn) needs { sq
     insert_attachment_refs(mut tx, "turn", rev, turn.attachments.view_of())?
 }
 
-priv fn confirm_queue_row(mut tx: sql.Tx, qid: viz.contract.QueueId) needs { sql.Db } fails { sql.Error } {
+priv fn delete_queue_row(mut tx: sql.Tx, qid: viz.contract.QueueId) needs { sql.Db } fails { sql.Error } {
     let id = qid.value
-    let _ = tx.exec(sql"UPDATE queue SET state='confirmed', note='' WHERE id=$id")?
     let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id=$id")?
+    let _ = tx.exec(sql"DELETE FROM queue WHERE id=$id")?
 }
 
 @derive(Copy, sql.Row)
@@ -188,14 +197,10 @@ priv struct QueueIdRow {
     priv id: u64
 }
 
-// Reconciles active queue rows in-place (insert new, update changed, delete removed)
-// without wiping unrelated queue rows or rewriting existing queue attachment_refs.
-priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], confirmed: Option<viz.contract.QueueId>) needs { sql.Db } fails { sql.Error } {
-    if confirmed is .Some(qid) {
-        confirm_queue_row(mut tx, qid)?
-    }
+// Reconciles active queue rows in-place (insert new, update changed, delete removed).
+priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], edited: Option<viz.contract.QueueId>) needs { sql.Db } fails { sql.Error } {
     let existing = Set.new<u64>()
-    for row in (tx.query_as<QueueIdRow>(sql"SELECT id FROM queue WHERE state <> 'confirmed'")?) {
+    for row in (tx.query_as<QueueIdRow>(sql"SELECT id FROM queue")?) {
         let _ = existing.insert(row.id)
     }
     let kept = Set.new<u64>()
@@ -206,13 +211,17 @@ priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], confirm
         let mode = item.mode.as_str()
         let state = item.state.as_str()
         let note = item.note
+        let prompt = item.prompt
         if existing.contains(id) {
-            let _ = tx.exec(sql"UPDATE queue SET mode=$mode, state=$state, note=$note, position=$i WHERE id=$id")?
+            let _ = tx.exec(sql"UPDATE queue SET prompt=$prompt, mode=$mode, state=$state, note=$note, position=$i WHERE id=$id")?
+            if edited == .Some(item.id) {
+                let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id=$id")?
+                insert_attachment_refs(mut tx, "queue", id, item.attachments.view_of())?
+            }
         } else {
             let tid = item.target.thread.value
             let session = "${item.operation.session.value}"
             let sequence = "${item.operation.sequence}"
-            let prompt = item.prompt
             let stamp = item.accepted_at.value
             let _ = tx.exec(sql"INSERT INTO queue(id, thread_id, session, sequence, prompt, mode, state, note, accepted_at, position) VALUES($id,$tid,$session,$sequence,$prompt,$mode,$state,$note,$stamp,$i)")?
             insert_attachment_refs(mut tx, "queue", id, item.attachments.view_of())?
@@ -220,32 +229,8 @@ priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], confirm
     }
     for id in existing.items_view() {
         if !kept.contains(id) {
-            let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id=$id")?
-            let _ = tx.exec(sql"DELETE FROM queue WHERE id=$id")?
+            delete_queue_row(mut tx, viz.contract.QueueId { value: id })?
         }
-    }
-}
-
-priv fn insert_recovered_rows(mut tx: sql.Tx, items: [viz.contract.RecoveredPrompt]) needs { sql.Db } fails { sql.Error } {
-    if items.is_empty() { return }
-    let base = tx.scalar<u64>(sql"SELECT COALESCE(MAX(position), 0) FROM recovered")?
-    for i in 0..items.len {
-        let item = items[i]
-        let id = item.id.value
-        let tid = item.target.thread.value
-        let session = "${item.operation.session.value}"
-        let sequence = "${item.operation.sequence}"
-        let prompt = item.prompt
-        let stamp = item.accepted_at.value
-        let pos = base + i + 1
-        let _ = tx.exec(sql"INSERT INTO recovered(id, thread_id, takeback_session, takeback_sequence, prompt, accepted_at, position) VALUES($id,$tid,$session,$sequence,$prompt,$stamp,$pos)")?
-        insert_attachment_refs(mut tx, "recovered", id, item.attachments.view_of())?
-    }
-    let count = tx.scalar<u64>(sql"SELECT COUNT(*) FROM recovered")?
-    if count > viz.contract.MAX_RECOVERED {
-        let drop = count - viz.contract.MAX_RECOVERED
-        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='recovered' AND owner_id IN (SELECT id FROM recovered ORDER BY position ASC, id ASC LIMIT $drop)")?
-        let _ = tx.exec(sql"DELETE FROM recovered WHERE id IN (SELECT id FROM recovered ORDER BY position ASC, id ASC LIMIT $drop)")?
     }
 }
 
@@ -475,9 +460,8 @@ priv fn persist_command_plan(s: Store, plan: viz.server.Plan) -> bool needs { sq
             }
             apply_halted_changes(mut tx, plan.halted_changes_view())?
             if plan.queue_snapshot_view() is .Some(q) {
-                sync_queue_rows(mut tx, q, plan.confirmed_queue())?
+                sync_queue_rows(mut tx, q, plan.edited_queue())?
             }
-            insert_recovered_rows(mut tx, plan.added_recovered_view())?
             // 3. Synchronize transcript entries and planned wakeups.
             index_command_entries(mut tx, plan)?
             insert_pending_wakeups(mut tx, plan.planned_wakeups_view())?
@@ -498,7 +482,7 @@ priv fn persist_delivery_plan(
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         let changed = match action {
             .Attempt(_, _) | .Finish(_) => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
-            .Advance(_, _, _, _, _, _) | .ResolveSteering(_, _, _, _) | .WithdrawQuestion(_, _) | .CancelAllPendingQuestions => {
+            .Advance(_, _, _, _, _, _, _) | .ResolveSteering(_, _, _, _) | .WithdrawQuestion(_, _) | .CancelAllPendingQuestions => {
                 tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND version=$version AND instance=$token")?
             }
             .DispatchQueued(_, _, turn, _, _) => {
@@ -533,11 +517,17 @@ priv fn persist_delivery_plan(
                 let n = tx.exec(sql"UPDATE turns SET pending=0 WHERE session=$session AND sequence=$sequence")?
                 if n != 1 { fail .Decode }
             }
-            .Advance(owner, change, next_queue, halts_target, cancels_q, updated_watches) => {
+            .Advance(owner, change, resolved_status, next_queue, halts_target, cancels_q, updated_watches) => {
                 let session = "${owner.id.session.value}"
                 let sequence = "${owner.id.sequence}"
                 let updated = match change {
-                    .Started => tx.exec(sql"UPDATE turns SET status='running' WHERE session=$session AND sequence=$sequence")?
+                    .Started => {
+                        if resolved_status == .Running {
+                            tx.exec(sql"UPDATE turns SET status='running' WHERE session=$session AND sequence=$sequence AND status='accepted'")?
+                        } else {
+                            tx.exec(sql"UPDATE turns SET status='stopping' WHERE session=$session AND sequence=$sequence AND status='stopping'")?
+                        }
+                    }
                     .Chunk(text) => tx.exec(sql"UPDATE turns SET output=output || $text WHERE session=$session AND sequence=$sequence")?
                     .Completed => tx.exec(sql"UPDATE turns SET status='completed', pending=0 WHERE session=$session AND sequence=$sequence")?
                     .Cancelled => tx.exec(sql"UPDATE turns SET status='cancelled', pending=0 WHERE session=$session AND sequence=$sequence")?
@@ -560,16 +550,16 @@ priv fn persist_delivery_plan(
                 if updated_watches is .Some(ws) {
                     sync_watch_observations(mut tx, ws.view_of())?
                 }
-                index_progress(mut tx, owner.id, change)?
+                index_progress(mut tx, owner.id, change, resolved_status)?
             }
             .DispatchQueued(_, qid, turn, _, _) => {
                 insert_turn_row(mut tx, turn)?
-                confirm_queue_row(mut tx, qid)?
+                delete_queue_row(mut tx, qid)?
                 index_new_turn(mut tx, turn)?
             }
             .ResolveSteering(_, qid, outcome, next_queue) => {
                 if outcome == .Confirmed {
-                    confirm_queue_row(mut tx, qid)?
+                    delete_queue_row(mut tx, qid)?
                 } else {
                     sync_queue_rows(mut tx, next_queue.view_of(), .None)?
                 }
@@ -664,7 +654,7 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
     let proposal = move first
     {
         let first_cmd = proposal.plan.reply_view().command.clone()
-        if first_cmd.intent is .Send { attachments, .. } | .Queue { attachments, .. } && !attachments.is_empty() {
+        if first_cmd.intent is .Send { attachments, .. } | .Queue { attachments, .. } | .EditQueue { attachments, .. } && !attachments.is_empty() {
             let (canon_cmd, canon_ok) = canonicalize_command_blobs(first_cmd)
             if canon_cmd != first_cmd || canon_ok != proposal.blobs_ok {
                 proposal = prepare(s, canon_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, canon_ok)?

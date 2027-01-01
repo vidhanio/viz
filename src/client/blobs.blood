@@ -34,6 +34,10 @@ pub fn AttachmentBatch.push(mut b: AttachmentBatch, position: u64, blob: viz.con
     b.slots.push(viz.contract.AttachmentSlot { position, blob: blob.clone() })
 }
 
+pub fn AttachmentBatch.digests(b: AttachmentBatch) -> Vec<viz.contract.BlobDigest> {
+    [slot.blob.digest.clone() for slot in b.slots]
+}
+
 pub fn Client.send_batch(
     mut c: Client,
     target: viz.contract.Target,

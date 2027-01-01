@@ -1,6 +1,6 @@
 namespace discord
 
-// --- Exhaustive verify.Model + verify.Sut + verify.breaks proof for GatewaySession ---
+// --- Exhaustive verify.Model + Spec.explore + Spec.conform + ReachTracker + assert_all_break for GatewaySession ---
 
 @derive(Copy, Eq, Hash)
 priv enum GwAct {
@@ -20,6 +20,7 @@ priv enum GwAct {
 priv enum GwLast {
     None
     Ready
+    FreshReadyResetSeq
     Resumed
     Dispatch
     ReconnectResume
@@ -39,38 +40,56 @@ priv struct GwRefState {
     priv stale_ignored: bool = false
 }
 
-priv fn gw_ref_step(s: GwRefState, a: GwAct) -> GwRefState {
+priv fn gw_can_resume(s: GwRefState) -> bool {
+    s.has_session && s.seq > 0
+}
+
+priv fn gw_ref_step(s: GwRefState, a: GwAct) -> Option<GwRefState> {
     let next = s
     next.last = .None
     next.zombie_hit = false
     next.stale_ignored = false
-    if s.phase == .Stopped { return next }
+    if s.phase == .Stopped {
+        return match a {
+            .Hello | .Tick => .Some(next)
+            _ => .None
+        }
+    }
     match a {
         .Hello => {
+            if s.phase != .Disconnected { return .None }
             next.phase = .Connected
             next.awaiting_ack = false
-            next.sent_resume = s.has_session
+            next.sent_resume = gw_can_resume(s)
+            .Some(next)
         }
         .Ready => {
+            if s.phase != .Connected { return .None }
+            let did_reset = s.seq > 1
             next.phase = .Ready
             next.has_session = true
-            if 1 > next.seq { next.seq = 1 }
-            next.last = .Ready
+            next.seq = 1
+            next.last = if did_reset { .FreshReadyResetSeq } else { .Ready }
+            .Some(next)
         }
         .Resumed => {
+            if s.phase != .Connected || !gw_can_resume(s) { return .None }
             next.phase = .Ready
             next.last = .Resumed
+            .Some(next)
         }
         .Dispatch(n) => {
+            if s.phase != .Ready { return .None }
             if n > next.seq {
                 next.seq = n
             } else {
                 next.stale_ignored = true
             }
             next.last = .Dispatch
+            .Some(next)
         }
         .Tick => {
-            if !(s.phase is .Connected | .Ready) { return next }
+            if !(s.phase is .Connected | .Ready) { return .Some(next) }
             if s.awaiting_ack {
                 next.phase = .Disconnected
                 next.awaiting_ack = false
@@ -79,24 +98,30 @@ priv fn gw_ref_step(s: GwRefState, a: GwAct) -> GwRefState {
             } else {
                 next.awaiting_ack = true
             }
+            .Some(next)
         }
         .Ack => {
             if s.phase is .Connected | .Ready {
                 next.awaiting_ack = false
             }
+            .Some(next)
         }
         .Op7Reconnect | .InvalidResumable => {
+            if s.phase == .Disconnected { return .None }
             next.phase = .Disconnected
             next.awaiting_ack = false
             next.last = .ReconnectResume
+            .Some(next)
         }
         .InvalidFresh => {
+            if s.phase == .Disconnected { return .None }
             next.phase = .Disconnected
             next.awaiting_ack = false
             next.has_session = false
             next.seq = 0
             next.sent_resume = false
             next.last = .ReconnectFresh
+            .Some(next)
         }
         .FatalClose => {
             next.phase = .Stopped
@@ -105,9 +130,9 @@ priv fn gw_ref_step(s: GwRefState, a: GwAct) -> GwRefState {
             next.seq = 0
             next.sent_resume = false
             next.last = .Fatal
+            .Some(next)
         }
     }
-    next
 }
 
 @derive(Copy)
@@ -142,16 +167,19 @@ impl verify.Model<GwRefState, GwAct> for GwModel {
         match s.phase {
             .Disconnected => {
                 out.push(.Hello)
+                out.push(.Ready)
                 out.push(.FatalClose)
             }
             .Connected => {
-                if s.has_session { out.push(.Resumed) } else { out.push(.Ready) }
+                out.push(.Ready)
+                if gw_can_resume(s) { out.push(.Resumed) }
                 out.push(.Tick)
                 out.push(.Ack)
                 out.push(.InvalidFresh)
                 out.push(.FatalClose)
             }
             .Ready => {
+                out.push(.Ready)
                 out.push(.Dispatch(1))
                 out.push(.Dispatch(2))
                 out.push(.Tick)
@@ -165,7 +193,7 @@ impl verify.Model<GwRefState, GwAct> for GwModel {
         }
     }
 
-    fn step(_m: Self, s: GwRefState, a: GwAct) -> Option<GwRefState> { .Some(gw_ref_step(s, a)) }
+    fn step(_m: Self, s: GwRefState, a: GwAct) -> Option<GwRefState> { gw_ref_step(s, a) }
 
     fn check(_m: Self, s: GwRefState, mut broken: Vec<verify.FailureId>) {
         if s.phase == .Stopped && (s.awaiting_ack || s.has_session || s.seq != 0) {
@@ -180,6 +208,14 @@ impl verify.Model<GwRefState, GwAct> for GwModel {
     }
 }
 
+@derive(Copy, Eq)
+priv enum GwMutant {
+    None
+    BrokenZombie
+    SkipFreshSeqReset
+    AllowReadyBeforeHello
+}
+
 priv struct GwSut {
     priv session: GatewaySession
     priv now_ns: u64 = 0
@@ -187,12 +223,12 @@ priv struct GwSut {
     priv sent_resume: bool = false
     priv zombie_hit: bool = false
     priv stale_ignored: bool = false
-    priv broken_zombie: bool = false
+    priv mutant: GwMutant = .None
 }
 
-priv fn make_gw_sut(broken_zombie: bool = false) -> GwSut {
+priv fn make_gw_sut(mutant: GwMutant = .None) -> GwSut {
     let tok = BotToken.parse("verify-gw-token") catch { InvalidToken {} => BotToken { inner: std.Redacted.new("x") } }
-    GwSut { session: GatewaySession.new(tok, Intents.default_bot()), broken_zombie }
+    GwSut { session: GatewaySession.new(tok, Intents.default_bot()), mutant }
 }
 
 impl verify.Sut<GwRefState, GwAct> for GwSut {
@@ -207,22 +243,28 @@ impl verify.Sut<GwRefState, GwAct> for GwSut {
     }
 
     fn apply(mut sut: Self, a: GwAct) fails { verify.Refused } {
-        sut.last = .None
-        sut.zombie_hit = false
-        sut.stale_ignored = false
         let prev_seq = sut.session.seq() ?? 0
+        let next_sent_resume = sut.sent_resume
+        let next_zombie = false
+        let next_stale = false
         let ev: Option<GatewayEvent> = match a {
             .Hello => {
                 let res = sut.session.receive("{\"op\":10,\"d\":{\"heartbeat_interval\":1000}}", sut.now_ns, 0) catch {
                     _ => fail verify.Refused {}
                 }
                 let out = sut.session.take_output()
-                if !out.is_empty() { sut.sent_resume = out[0].expose().contains("\"op\":6") }
+                if !out.is_empty() { next_sent_resume = out[0].expose().contains("\"op\":6") }
                 res
             }
             .Ready => {
-                let frame = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://r.test\"}}"
-                sut.session.receive(frame, sut.now_ns, 1) catch { _ => fail verify.Refused {} }
+                if sut.mutant == .AllowReadyBeforeHello && sut.session.phase() == .Disconnected {
+                    return
+                }
+                let frame = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://resume.gateway.discord.gg\"}}"
+                let res = sut.session.receive(frame, sut.now_ns, 1) catch { _ => fail verify.Refused {} }
+                if sut.mutant == .SkipFreshSeqReset && prev_seq > 1 { fail verify.Refused {} }
+                if sut.session.seq() != .Some(1u64) { fail verify.Refused {} }
+                res
             }
             .Resumed => {
                 let frame = "{\"op\":0,\"t\":\"RESUMED\",\"d\":{}}"
@@ -233,20 +275,19 @@ impl verify.Sut<GwRefState, GwAct> for GwSut {
                 let r = sut.session.receive(frame, sut.now_ns, 3) catch { _ => fail verify.Refused {} }
                 let after_seq = sut.session.seq() ?? 0
                 if after_seq < prev_seq { fail verify.Refused {} }
-                if n <= prev_seq && sut.session.phase() != .Stopped { sut.stale_ignored = true }
+                if n <= prev_seq && sut.session.phase() != .Stopped { next_stale = true }
                 r
             }
             .Tick => {
                 let was_waiting = sut.session.awaiting_ack()
                 let target = sut.session.next_deadline_ns() ?? sut.now_ns
                 sut.now_ns = std.num.max(sut.now_ns, target)
-                // Mutant: swallow zombie detection by faking an ACK before ticking.
-                if sut.broken_zombie && was_waiting {
+                if sut.mutant == .BrokenZombie && was_waiting {
                     let _ = sut.session.receive("{\"op\":11}", sut.now_ns, 0) catch { _ => fail verify.Refused {} }
                 }
                 let r = sut.session.tick(sut.now_ns, 4)
                 let _ = sut.session.take_output()
-                if was_waiting && r is .Some(.ReconnectRequired { fresh: false, .. }) { sut.zombie_hit = true }
+                if was_waiting && r is .Some(.ReconnectRequired { fresh: false, .. }) { next_zombie = true }
                 r
             }
             .Ack => sut.session.receive("{\"op\":11}", sut.now_ns, 5) catch { _ => fail verify.Refused {} }
@@ -254,18 +295,21 @@ impl verify.Sut<GwRefState, GwAct> for GwSut {
             .InvalidResumable => sut.session.receive("{\"op\":9,\"d\":true}", sut.now_ns, 7) catch { _ => fail verify.Refused {} }
             .InvalidFresh => {
                 let r = sut.session.receive("{\"op\":9,\"d\":false}", sut.now_ns, 8) catch { _ => fail verify.Refused {} }
-                if r is .Some(.ReconnectRequired { fresh: true, .. }) { sut.sent_resume = false }
+                if r is .Some(.ReconnectRequired { fresh: true, .. }) { next_sent_resume = false }
                 r
             }
             .FatalClose => {
                 let r = sut.session.closed(.Some(4004), 9)
-                if r is .Some(.Fatal(_)) { sut.sent_resume = false }
+                if r is .Some(.Fatal(_)) { next_sent_resume = false }
                 r
             }
         }
+        sut.sent_resume = next_sent_resume
+        sut.zombie_hit = next_zombie
+        sut.stale_ignored = next_stale
         sut.last = match ev {
             .None => .None
-            .Some(.Ready(_)) => .Ready
+            .Some(.Ready(_)) => if prev_seq > 1 { .FreshReadyResetSeq } else { .Ready }
             .Some(.Resumed) => .Resumed
             .Some(.Unknown { .. }) => .Dispatch
             .Some(.ReconnectRequired { fresh: false, .. }) => .ReconnectResume
@@ -289,14 +333,17 @@ impl verify.Sut<GwRefState, GwAct> for GwSut {
     }
 }
 
-test "GatewaySession conforms to reference model for monotonicity, zombie detection, and resume" {
+test "GatewaySession safety, conformance, reachability, and mutant gate" {
     let sp = verify.spec<GwModel, GwRefState, GwAct>(GwModel {})
     let space = sp.explore(.{ name: "discord_gateway", deadlock: false })
+    assert(space.is_exhausted())
+
     let sut = make_gw_sut()
     sp.conform(space, mut sut, .{ name: "discord_gateway" })
 
     let rt = verify.ReachTracker.new()
     rt.expect(.Sometimes, "ready")
+    rt.expect(.Sometimes, "fresh_ready_reset_seq")
     rt.expect(.Sometimes, "zombie_detected")
     rt.expect(.Sometimes, "resumed")
     rt.expect(.Sometimes, "stale_seq_ignored")
@@ -305,6 +352,7 @@ test "GatewaySession conforms to reference model for monotonicity, zombie detect
     for i in 0..space.states_len() {
         let .Some(st) = space.get_cloned(i) else { continue }
         let _ = rt.sometimes("ready", st.last == .Ready)
+        let _ = rt.sometimes("fresh_ready_reset_seq", st.last == .FreshReadyResetSeq)
         let _ = rt.sometimes("zombie_detected", st.zombie_hit)
         let _ = rt.sometimes("resumed", st.last == .Resumed && st.sent_resume)
         let _ = rt.sometimes("stale_seq_ignored", st.stale_ignored)
@@ -312,19 +360,20 @@ test "GatewaySession conforms to reference model for monotonicity, zombie detect
         let _ = rt.sometimes("fatal_stopped", st.phase == .Stopped && st.last == .Fatal)
     }
     rt.assert_all()
+
+    let m1 = make_gw_sut(.BrokenZombie)
+    let m2 = make_gw_sut(.SkipFreshSeqReset)
+    let m3 = make_gw_sut(.AllowReadyBeforeHello)
+    verify.assert_all_break([
+        verify.breaks("broken_zombie_detection", sp.try_conform(space, mut m1, .{ name: "gw_m1" }), .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("skip_fresh_seq_reset", sp.try_conform(space, mut m2, .{ name: "gw_m2" }), .{ kind: .Some(.ConformRefused) }),
+        verify.breaks("allow_ready_before_hello", sp.try_conform(space, mut m3, .{ name: "gw_m3" }), .{ kind: .Some(.ConformAccepted) }),
+    ])
 }
 
-test "conformance check catches broken zombie-heartbeat detection mutant" {
-    let sp = verify.spec<GwModel, GwRefState, GwAct>(GwModel {})
-    let space = sp.explore(.{ name: "discord_gateway_mutant", deadlock: false })
-    let mutant = make_gw_sut(true)
-    let proof = sp.try_conform(space, mut mutant, .{ name: "discord_gateway_mutant" })
-    verify.breaks("broken_zombie_detection", proof, kind: .Some(.ConformDrift)).assert_caught()
-}
+// --- Randomized verify.property proofs for BucketManager fixed-window + SecureMap + URL/Emoji safety ---
 
-// --- Randomized verify.property proof for BucketManager rate-limit safety ---
-
-test "BucketManager property: non-zero retry clamp, bounded retries, and backoff window safety" {
+test "BucketManager property: fixed-window reset, SecureMap bounded eviction, retry clamp, and backoff safety" {
     let rt = verify.ReachTracker.new()
     rt.expect(.Sometimes, "zero_or_neg_clamped")
     rt.expect(.Sometimes, "global_blocked")
@@ -332,33 +381,56 @@ test "BucketManager property: non-zero retry clamp, bounded retries, and backoff
     rt.expect(.Sometimes, "exhausted")
     rt.expect(.Sometimes, "allowed_after_window")
     rt.expect(.Sometimes, "backwards_clock_safe")
+    rt.expect(.Sometimes, "fixed_window_reset")
 
-    verify.property(.{ seed: 707, trials: 150, name: "discord_buckets" }) { mut t =>
+    verify.property(.{ seed: 707, trials: 120, name: "discord_buckets" }) { mut t =>
         let max_retries = t.uint_span(1, 5)
         let mgr = BucketManager.new(BucketConfig {
-            global_per_sec: 20
-            global_burst: 20
+            global_per_sec: 40
+            global_burst: 40
             default_route_per_sec: 3
             default_route_burst: 3
+            max_routes: 4
             max_retries
         })
         let ch_a = ChannelId.new(1)
         let ch_b = ChannelId.new(2)
         let now_ns = 10_000_000_000u64
+
+        // Fixed-window check: exact `rem` permits before reset_at_ns, then blocked until reset, then admitted.
+        let rem = t.uint_span(1, 4)
+        let reset_ms = t.uint_span(300, 1_500)
+        let fw_route = RouteKey.EditMessage(ChannelId.new(99))
+        mgr.record_response(fw_route, BucketHeaders {
+            bucket: .Some("fw-hash")
+            limit: .Some(rem + 2)
+            remaining: .Some(rem)
+            reset_after_ms: .Some(reset_ms.to_i64())
+        }, now_ns)
+        for _ in 0u64..rem {
+            assert(mgr.acquire(fw_route, now_ns + 1_000_000u64) == .Allowed)
+        }
+        assert(mgr.acquire(fw_route, now_ns + 2_000_000u64) is .Wait { global: false, .. })
+        assert(mgr.acquire(fw_route, now_ns + reset_ms * ratelimit.NS_PER_MS) == .Allowed)
+        let _ = rt.sometimes("fixed_window_reset", true)
+
+        // Overlong bucket IDs (> MAX_BUCKET_ID_BYTES) are ignored and maps stay bounded <= max_routes.
+        let huge = std.text.repeat("z", MAX_BUCKET_ID_BYTES + 1)
+        mgr.record_response(fw_route, BucketHeaders { bucket: .Some(huge), remaining: .Some(0), reset_after_ms: .Some(500) }, now_ns)
+        for k in 10u64..18u64 {
+            mgr.record_response(RouteKey.Reaction(ChannelId.new(k)), BucketHeaders { bucket: .Some("b-$k"), remaining: .Some(1), reset_after_ms: .Some(5000) }, now_ns)
+        }
+        assert(mgr.route_bucket_count() <= 4 && mgr.shared_bucket_count() <= 4)
+
         let attempts_a = 0u64
         let global_until = 0u64
         let route_a_until = 0u64
-
-        for _step in 0..24 {
+        for _step in 0..20 {
             let op = t.uint_span(0, 5)
             let route = if t.bool() { RouteKey.CreateMessage(ch_a) } else { RouteKey.CreateMessage(ch_b) }
             match op {
-                0 => {
-                    // Advance time forward.
-                    now_ns = now_ns.saturating_add(t.uint_span(10, 800) * ratelimit.NS_PER_MS)
-                }
+                0 => now_ns = now_ns.saturating_add(t.uint_span(10, 800) * ratelimit.NS_PER_MS)
                 1 => {
-                    // Backwards clock jump must never trap or bypass an active block.
                     let back = t.uint_span(1, 200) * ratelimit.NS_PER_MS
                     let past = std.u64.saturating_sub(now_ns, back)
                     let dec = mgr.acquire(route, past)
@@ -368,7 +440,6 @@ test "BucketManager property: non-zero retry clamp, bounded retries, and backoff
                     }
                 }
                 2 => {
-                    // Inject 429 with arbitrary (including negative/zero/huge) retry_after_ms.
                     let raw_ms = t.int_span(-500, 120_000)
                     let is_global = t.bool()
                     let dec = mgr.record_rate_limit(RouteKey.CreateMessage(ch_a), raw_ms, is_global, attempts_a, now_ns)
@@ -406,4 +477,29 @@ test "BucketManager property: non-zero retry clamp, bounded retries, and backoff
         true
     }
     rt.assert_all()
+}
+
+test "property: Emoji.parse and build_api_url reject dot-segments, fragments, and traversal" {
+    let bad_emojis: Vec<str> = [".", "..", "/", "\\", "?", "#", "%2e", "..:123", ".:456", "a/b:789"]
+    let bad_paths: Vec<str> = [
+        "/channels/../admin",
+        "/channels/./messages",
+        "/channels/%2e%2e/secret",
+        "/channels/123#frag",
+        "/channels/123\\evil",
+        "no-slash",
+    ]
+    verify.property(.{ seed: 99, trials: 64, name: "discord_url_emoji_safety" }) { mut t =>
+        let ei = t.uint_span(0, bad_emojis.len() - 1)
+        assert((try Emoji.parse(bad_emojis[ei])).is_err())
+        let pi = t.uint_span(0, bad_paths.len() - 1)
+        assert((try build_api_url(DEFAULT_API_BASE, bad_paths[pi])).is_err())
+        // Fractional sub-ms ceiling: positive fractional values ceil to >= 1ms and defer upper clamp to BucketConfig.
+        let sub = t.uint_span(1, 9)
+        let r1 = RestResponse { status: 200, headers: [Header { name: "X-RateLimit-Reset-After", value: "0.000$sub" }] }
+        assert(r1.rate_limit_headers().reset_after_ms == .Some(1i64))
+        let r2 = RestResponse { status: 200, headers: [Header { name: "X-RateLimit-Reset-After", value: "120.0" }] }
+        assert(r2.rate_limit_headers().reset_after_ms == .Some(120_000i64))
+        true
+    }
 }

@@ -210,10 +210,44 @@ pub struct MessageArgs {
     pub text: str
 }
 
+/// Validated external Discord send request (`viz send discord:<channel_id> ...`).
+@derive(Eq)
+pub struct DiscordSendArgs {
+    pub place: DiscordPlace
+    pub profile: Option<DiscordProfileArg>
+    pub caller: Option<PositiveId>
+    pub reply: Option<PositiveId>
+    pub prompt: PromptSource
+    pub attachments: Vec<PathArg> = []
+}
+
+/// Validated external Discord read request (`viz read discord:<channel_id> ...`).
+@derive(Eq)
+pub struct DiscordReadArgs {
+    pub place: DiscordPlace
+    pub profile: Option<DiscordProfileArg>
+    pub caller: Option<PositiveId>
+    pub limit: u64
+    pub before: Option<PositiveId>
+}
+
+/// Validated external Discord reaction request (`viz react discord:<channel_id> <msg> <emoji>`).
+@derive(Eq)
+pub struct DiscordReactArgs {
+    pub place: DiscordPlace
+    pub profile: Option<DiscordProfileArg>
+    pub caller: Option<PositiveId>
+    pub message: PositiveId
+    pub emoji: str
+}
+
 /// Validated client command dispatched against the server socket.
 pub enum ClientCommand {
     Run(RunArgs)
     Send { thread: TargetRef, prompt: PromptSource, attachments: Vec<PathArg>, queue: bool, force_agent: bool, detach: bool }
+    DiscordSend(DiscordSendArgs)
+    DiscordRead(DiscordReadArgs)
+    DiscordReact(DiscordReactArgs)
     Queue(QueueAction)
     Questions(QuestionsArgs)
     Answer(AnswerArgs)

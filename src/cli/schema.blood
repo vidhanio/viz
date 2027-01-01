@@ -9,6 +9,10 @@ Examples:
   viz run - --detach --json < prompt.txt
   viz send 1 "Follow up" --attach patch.diff
   viz send 1 "Write docs" --queue --json
+  viz send discord:123456 "Done!" --reply 789 --json
+  viz read discord:123456 --limit 10 --json
+  viz react discord:123456 789 ✅ --json
+  viz queue edit 1 2 "Updated follow-up" --json
   viz blob get <sha256> --out copy.png
   viz blob gc --retention 24h --json
   viz queue list --json
@@ -109,22 +113,48 @@ pub enum Action {
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
         prompt: str
     }
-    /// Send a prompt to a thread (steers when busy; use --queue for a separate turn).
+    /// Send a prompt to a thread (steers when busy) or post to `discord:<channel_id>`.
     Send {
-        @cli.Command(help: "Queue as a separate follow-up turn instead of steering an active turn")
+        @cli.Command(help: "Queue as a separate follow-up turn instead of steering an active turn (threads only)")
         queue: bool
-        @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt (repeatable, preserves order)")
+        @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt or Discord message (repeatable, preserves order)")
         attach: Vec<PathArg>
-        @cli.Command(help: "Route a colliding /command to the agent instead of viz")
+        @cli.Command(help: "Route a colliding /command to the agent instead of viz (threads only)")
         command: bool
-        @cli.Command(help: "Exit silently after durable acceptance without waiting for completion")
+        @cli.Command(help: "Exit silently after durable acceptance without waiting for completion (threads only)")
         detach: bool
-        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
-        thread: TargetRef
-        @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
+        @cli.Command(value_name: "MESSAGE_ID", help: "Reply to a Discord message ID (discord:<channel_id> targets only)")
+        reply: Option<PositiveId>
+        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (discord:<channel_id> targets only)")
+        profile: Option<DiscordProfileArg>
+        @cli.Command(positional: true, value_name: "TARGET", help: "Thread ID/title or discord:<channel_id>")
+        target: SendTarget
+        @cli.Command(positional: true, value_name: "TEXT", allow_hyphen_values: true, help: "Prompt or message text, or - to read from standard input")
         prompt: str
     }
-    /// Manage waiting, steering, halted, and uncertain queued prompts.
+    /// Read recent messages from an external Discord channel (`discord:<channel_id>`).
+    Read {
+        @cli.Command(value_name: "N", help: "Maximum number of messages to read (1-100, default 20)")
+        limit: Option<DiscordReadLimit>
+        @cli.Command(value_name: "MESSAGE_ID", help: "Read messages strictly before MESSAGE_ID")
+        before: Option<PositiveId>
+        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound bots or single profile)")
+        profile: Option<DiscordProfileArg>
+        @cli.Command(positional: true, value_name: "PLACE", help: "Discord channel target (discord:<channel_id>)")
+        place: DiscordPlace
+    }
+    /// Add an emoji reaction to a Discord message (`discord:<channel_id> <message_id> <emoji>`).
+    React {
+        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound bots or single profile)")
+        profile: Option<DiscordProfileArg>
+        @cli.Command(positional: true, value_name: "PLACE", help: "Discord channel target (discord:<channel_id>)")
+        place: DiscordPlace
+        @cli.Command(positional: true, value_name: "MESSAGE_ID", help: "Target Discord message ID")
+        message: PositiveId
+        @cli.Command(positional: true, value_name: "EMOJI", help: "Unicode emoji or custom name:id")
+        emoji: str
+    }
+    /// Manage waiting, steering, and halted queued prompts.
     Queue { action: QueueAction }
     /// List pending agent questions or find the next blocked thread.
     Questions {
@@ -288,7 +318,7 @@ pub enum ServerAction {
 /// Queue subcommands.
 @derive(cli.Command)
 pub enum QueueAction {
-    /// List waiting, steering, halted, or uncertain queued prompts.
+    /// List waiting, steering, or halted queued prompts.
     List {
         @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
         thread: Option<TargetRef>
@@ -300,12 +330,23 @@ pub enum QueueAction {
         @cli.Command(positional: true, value_name: "QUEUE_ID", help: "Optional queue item ID (omit to take back all)")
         id: Option<PositiveId>
     }
-    /// Promote one waiting prompt (or the oldest by default) without cancelling a running turn.
+    /// Promote one waiting or halted prompt (or the oldest by default) without cancelling a running turn.
     Promote {
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
-        @cli.Command(positional: true, value_name: "QUEUE_ID", help: "Optional queue item ID (defaults to oldest waiting)")
+        @cli.Command(positional: true, value_name: "QUEUE_ID", help: "Optional queue item ID (defaults to oldest waiting/halted)")
         id: Option<PositiveId>
+    }
+    /// Edit a waiting or halted queued prompt in place, preserving its ID and queue position.
+    Edit {
+        @cli.Command(value_name: "PATH", help: "Replace attachments with these local files in order (repeatable)")
+        attach: Vec<PathArg>
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+        @cli.Command(positional: true, value_name: "QUEUE_ID", help: "Queue item ID to edit")
+        id: PositiveId
+        @cli.Command(positional: true, value_name: "TEXT", allow_hyphen_values: true, help: "Updated prompt text, or - to read from standard input")
+        text: str
     }
 }
 

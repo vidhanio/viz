@@ -24,7 +24,6 @@ priv fn delete_scope_tx(mut tx: sql.Tx, scope: viz.contract.Target) needs { sql.
         let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='entry' AND owner_id IN (SELECT cursor FROM entries WHERE thread_id=$tid)")?
         let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='turn' AND owner_id IN (SELECT revision FROM turns WHERE thread_id=$tid)")?
         let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id IN (SELECT id FROM queue WHERE thread_id=$tid)")?
-        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='recovered' AND owner_id IN (SELECT id FROM recovered WHERE thread_id=$tid)")?
         let n = tx.exec(sql"DELETE FROM threads WHERE id=$tid")?
         if n != 1 { fail .Decode }
     } else {
@@ -33,7 +32,6 @@ priv fn delete_scope_tx(mut tx: sql.Tx, scope: viz.contract.Target) needs { sql.
         let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='entry' AND owner_id IN (SELECT e.cursor FROM entries e JOIN threads t ON t.id = e.thread_id WHERE t.project_id=$pid)")?
         let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='turn' AND owner_id IN (SELECT tu.revision FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE t.project_id=$pid)")?
         let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id IN (SELECT q.id FROM queue q JOIN threads t ON t.id = q.thread_id WHERE t.project_id=$pid)")?
-        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='recovered' AND owner_id IN (SELECT r.id FROM recovered r JOIN threads t ON t.id = r.thread_id WHERE t.project_id=$pid)")?
         let n = tx.exec(sql"DELETE FROM projects WHERE id=$pid")?
         if n != 1 { fail .Decode }
     }
@@ -235,11 +233,15 @@ fn index_command_entries(mut tx: sql.Tx, plan: viz.server.Plan) needs { sql.Db }
 }
 
 // Updates transcript entries for turn progress without touching entries_fts on streaming chunks.
-fn index_progress(mut tx: sql.Tx, id: viz.contract.Operation, change: view viz.server.Progress) needs { sql.Db } fails { sql.Error } {
+fn index_progress(mut tx: sql.Tx, id: viz.contract.Operation, change: view viz.server.Progress, resolved_status: viz.contract.Status) needs { sql.Db } fails { sql.Error } {
     let session = "${id.session.value}"
     let sequence = "${id.sequence}"
     match change {
-        .Started => set_state_entry(mut tx, session, sequence, .Started, "")?
+        .Started => {
+            if resolved_status == .Running {
+                set_state_entry(mut tx, session, sequence, .Started, "")?
+            }
+        }
         .Chunk(text) => {
             let assistant_k = EntryKind.as_str(.Assistant)
             let n = tx.exec(sql"UPDATE entries SET body = body || $text WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")?

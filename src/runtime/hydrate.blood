@@ -57,17 +57,6 @@ priv struct QueueRow {
 }
 
 @derive(sql.Row)
-priv struct RecoveredRow {
-    priv id: u64
-    priv project_id: Option<u64>
-    priv thread_id: u64
-    priv takeback_session: str
-    priv takeback_sequence: str
-    priv prompt: str
-    priv accepted_at: u64
-}
-
-@derive(sql.Row)
 priv struct TurnRow {
     priv revision: u64
     priv project_id: Option<u64>
@@ -267,14 +256,12 @@ priv fn decode_answer_value(kind: str, option: Option<str>, move fields: Vec<(st
 priv struct HydratedAttachments {
     priv turns: Map<u64, Vec<viz.contract.AttachmentSlot>>
     priv queue: Map<u64, Vec<viz.contract.AttachmentSlot>>
-    priv recovered: Map<u64, Vec<viz.contract.AttachmentSlot>>
 }
 
 priv fn batch_load_hydrated_attachments() -> HydratedAttachments needs { sql.Db } fails { sql.Error } {
     let turns = Map.new<u64, Vec<viz.contract.AttachmentSlot>>()
     let queue = Map.new<u64, Vec<viz.contract.AttachmentSlot>>()
-    let recovered = Map.new<u64, Vec<viz.contract.AttachmentSlot>>()
-    for row in (sql"SELECT r.scope, r.owner_id, r.position, b.digest, b.size, b.mime, b.filename FROM attachment_refs r JOIN blobs b ON r.digest = b.digest WHERE r.scope IN ('turn','queue','recovered') ORDER BY r.scope ASC, r.owner_id ASC, r.ord ASC".query_as<ScopedAttachmentRow>()?) {
+    for row in (sql"SELECT r.scope, r.owner_id, r.position, b.digest, b.size, b.mime, b.filename FROM attachment_refs r JOIN blobs b ON r.digest = b.digest WHERE r.scope IN ('turn','queue') ORDER BY r.scope ASC, r.owner_id ASC, r.ord ASC".query_as<ScopedAttachmentRow>()?) {
         let .Ok(digest) = try viz.contract.BlobDigest.parse(row.digest) else { fail .Decode }
         let slot = viz.contract.AttachmentSlot {
             position: row.position,
@@ -296,15 +283,10 @@ priv fn batch_load_hydrated_attachments() -> HydratedAttachments needs { sql.Db 
                 list.push(move slot)
                 queue.insert(row.owner_id, move list)
             }
-            "recovered" => {
-                let list = recovered.remove(row.owner_id) ?? []
-                list.push(move slot)
-                recovered.insert(row.owner_id, move list)
-            }
             _ => {}
         }
     }
-    HydratedAttachments { turns, queue, recovered }
+    HydratedAttachments { turns, queue }
 }
 
 priv fn target_from_cols(project_id: Option<u64>, thread_id: u64) -> viz.contract.Target {
@@ -441,41 +423,21 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
     }
 
     let queue: Vec<viz.contract.QueueItem> = []
-    let started_queue: Vec<viz.contract.QueueId> = []
     for row in (sql"SELECT q.id, t.project_id, q.thread_id, q.session, q.sequence, q.prompt, q.mode, q.state, q.note, q.accepted_at FROM queue q JOIN threads t ON t.id = q.thread_id ORDER BY q.position ASC, q.id ASC".query_as<QueueRow>()?) {
         let qid = viz.contract.QueueId { value: row.id }
         let state = delivery_state_from_str(row.state)?
-        if state == .Confirmed {
-            started_queue.push(qid)
-        } else {
-            queue.push(viz.contract.QueueItem {
-                id: qid,
-                target: target_from_cols(row.project_id, row.thread_id),
-                operation: viz.contract.Operation {
-                    session: viz.contract.SessionId { value: unsigned(row.session)? },
-                    sequence: unsigned(row.sequence)?,
-                },
-                prompt: row.prompt.clone(),
-                attachments: atts.queue.remove(row.id) ?? [],
-                mode: queue_intent_from_str(row.mode)?,
-                state,
-                note: row.note.clone(),
-                accepted_at: viz.contract.Timestamp { value: row.accepted_at },
-            })
-        }
-    }
-
-    let recovered: Vec<viz.contract.RecoveredPrompt> = []
-    for row in (sql"SELECT r.id, t.project_id, r.thread_id, r.takeback_session, r.takeback_sequence, r.prompt, r.accepted_at FROM recovered r JOIN threads t ON t.id = r.thread_id ORDER BY r.position ASC, r.id ASC".query_as<RecoveredRow>()?) {
-        recovered.push(viz.contract.RecoveredPrompt {
-            id: viz.contract.QueueId { value: row.id },
+        queue.push(viz.contract.QueueItem {
+            id: qid,
             target: target_from_cols(row.project_id, row.thread_id),
             operation: viz.contract.Operation {
-                session: viz.contract.SessionId { value: unsigned(row.takeback_session)? },
-                sequence: unsigned(row.takeback_sequence)?,
+                session: viz.contract.SessionId { value: unsigned(row.session)? },
+                sequence: unsigned(row.sequence)?,
             },
             prompt: row.prompt.clone(),
-            attachments: atts.recovered.remove(row.id) ?? [],
+            attachments: atts.queue.remove(row.id) ?? [],
+            mode: queue_intent_from_str(row.mode)?,
+            state,
+            note: row.note.clone(),
             accepted_at: viz.contract.Timestamp { value: row.accepted_at },
         })
     }
@@ -664,8 +626,6 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         agents: agents.clone(),
         next_queue: head.next_queue,
         queue: move queue,
-        recovered: move recovered,
-        started_queue,
         next_question: head.next_question,
         questions: move questions,
         next_timer: head.next_timer,

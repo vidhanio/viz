@@ -14,25 +14,27 @@ pub const NOTE_QUESTION_PENDING: str = "question pending; ordinary text cannot a
 pub enum SteeringOutcome {
     Confirmed
     Missed
-    Uncertain
+    Halted
 }
 
-priv fn is_recoverable_state(state: viz.contract.DeliveryState) -> bool {
-    state is .Waiting | .Halted | .Uncertain
+priv fn is_editable_state(state: viz.contract.DeliveryState) -> bool {
+    state is .Waiting | .Halted
+}
+
+priv fn to_taken_item(item: view viz.contract.QueueItem) -> viz.contract.TakenBackItem {
+    viz.contract.TakenBackItem {
+        id: item.id,
+        prompt: item.prompt.clone(),
+        attachments: item.attachments.clone(),
+    }
 }
 
 priv fn State.has_running_turn(s: State, target: viz.contract.Target) -> bool {
-    for turn in s.snapshot.turns {
-        if turn.target == target && turn.status == .Running { return true }
-    }
-    false
+    s.snapshot.turns.any({ t => t.target == target && t.status == .Running })
 }
 
 priv fn State.has_stopping_turn(s: State, target: viz.contract.Target) -> bool {
-    for turn in s.snapshot.turns {
-        if turn.target == target && turn.status == .Stopping { return true }
-    }
-    false
+    s.snapshot.turns.any({ t => t.target == target && t.status == .Stopping })
 }
 
 fn State.has_active_or_pending_turn(s: State, target: viz.contract.Target) -> bool {
@@ -45,24 +47,15 @@ fn State.has_active_or_pending_turn(s: State, target: viz.contract.Target) -> bo
 }
 
 fn State.has_waiting_queue(s: State, target: viz.contract.Target) -> bool {
-    for item in s.snapshot.queue {
-        if item.target == target && item.state == .Waiting { return true }
-    }
-    false
+    s.snapshot.queue.any({ q => q.target == target && q.state == .Waiting })
 }
 
 fn State.has_steering_in_flight(s: State, target: viz.contract.Target) -> bool {
-    for item in s.snapshot.queue {
-        if item.target == target && item.state == .Steering { return true }
-    }
-    false
+    s.snapshot.queue.any({ q => q.target == target && q.state == .Steering })
 }
 
 fn State.has_any_queue_item(s: State, target: viz.contract.Target) -> bool {
-    for item in s.snapshot.queue {
-        if item.target == target { return true }
-    }
-    false
+    s.snapshot.queue.any({ q => q.target == target })
 }
 
 fn State.thread_archived(s: State, target: viz.contract.Target) -> bool {
@@ -101,25 +94,17 @@ pub fn State.harness_supports_steering(s: State, target: viz.contract.Target) ->
 }
 
 priv fn place_at_thread_front(items: Vec<viz.contract.QueueItem>, target: viz.contract.Target, move promoted: viz.contract.QueueItem, before_steering: bool) -> Vec<viz.contract.QueueItem> {
-    let out: Vec<viz.contract.QueueItem> = []
+    let out: Vec<viz.contract.QueueItem> = Vec.with_capacity(items.len() + 1)
     let inserted = false
     for item in items {
-        if !inserted && item.target == target && (before_steering || item.state == .Waiting) {
+        if !inserted && item.target == target && (before_steering || item.state != .Steering) {
             out.push(promoted.clone())
             inserted = true
         }
         out.push(item.clone())
     }
-    if !inserted {
-        out.push(promoted)
-    }
+    if !inserted { out.push(promoted) }
     out
-}
-
-priv fn trim_recovered(move items: Vec<viz.contract.RecoveredPrompt>) -> Vec<viz.contract.RecoveredPrompt> {
-    if items.len() <= viz.contract.MAX_RECOVERED { return items }
-    let start = items.len() - viz.contract.MAX_RECOVERED
-    items.slice(start, items.len())
 }
 
 priv fn set_halted_on_catalog(catalog: view viz.contract.Catalog, target: viz.contract.Target, halted: bool) -> Option<viz.contract.Catalog> {
@@ -133,6 +118,25 @@ priv fn set_halted_on_catalog(catalog: view viz.contract.Catalog, target: viz.co
     .Some(next)
 }
 
+priv fn collect_halted_groups(items: [viz.contract.QueueItem], targets: Set<viz.contract.Target>) -> Vec<viz.contract.HaltedGroup> {
+    let groups: Vec<viz.contract.HaltedGroup> = []
+    for item in items {
+        if !targets.contains(item.target) || item.state != .Halted { continue }
+        let found = for g in mut groups {
+            if g.target == item.target {
+                g.items.push(to_taken_item(item))
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            groups.push(viz.contract.HaltedGroup { target: item.target, items: [to_taken_item(item)] })
+        }
+    }
+    groups
+}
+
 priv struct QueueDecision {
     priv new_turn: Option<viz.contract.Turn> = .None
     priv evicted: Option<viz.contract.Operation> = .None
@@ -140,12 +144,12 @@ priv struct QueueDecision {
     priv cancelled_turns: Vec<viz.contract.Operation> = []
     priv catalog: Option<viz.contract.Catalog> = .None
     priv queue: Option<Vec<viz.contract.QueueItem>> = .None
-    priv recovered: Option<Vec<viz.contract.RecoveredPrompt>> = .None
     priv updated_questions: Option<Vec<viz.contract.PendingQuestion>> = .None
     priv updated_watches: Option<Vec<viz.contract.WatchInfo>> = .None
     priv planned_wakeups: Vec<WakeupItem> = []
-    priv added_recovered: Vec<viz.contract.RecoveredPrompt> = []
-    priv confirmed_queue: Option<viz.contract.QueueId> = .None
+    priv taken: Vec<viz.contract.TakenBackItem> = []
+    priv halted: Vec<viz.contract.HaltedGroup> = []
+    priv edited_queue: Option<viz.contract.QueueId> = .None
     priv halted_changes: Vec<(viz.contract.Target, bool)> = []
     priv next_queue: u64 = 1
 }
@@ -182,13 +186,7 @@ priv fn start_turn_decision(
     let evicted = oldest_evictable_turn(s)
     let catalog = set_halted_on_catalog(s.snapshot.catalog, target, false)
     let halted_changes: Vec<(viz.contract.Target, bool)> = if catalog.is_some() { [(target, false)] } else { [] }
-    QueueDecision {
-        new_turn: .Some(turn),
-        evicted,
-        catalog,
-        halted_changes,
-        next_queue: s.next_queue,
-    }
+    QueueDecision { new_turn: .Some(turn), evicted, catalog, halted_changes, next_queue: s.next_queue }
 }
 
 priv fn append_queue_decision(
@@ -206,20 +204,10 @@ priv fn append_queue_decision(
     let id = viz.contract.QueueId { value: s.next_queue }
     let next = s.snapshot.queue.clone()
     next.push(viz.contract.QueueItem {
-        id,
-        target,
-        operation: op,
-        prompt: prompt.clone(),
-        attachments: attachments.clone(),
-        mode,
-        state,
-        note: note.clone(),
-        accepted_at: now,
+        id, target, operation: op, prompt: prompt.clone(), attachments: attachments.clone(),
+        mode, state, note: note.clone(), accepted_at: now,
     })
-    QueueDecision {
-        queue: .Some(next),
-        next_queue: s.next_queue + 1,
-    }
+    QueueDecision { queue: .Some(next), next_queue: s.next_queue + 1 }
 }
 
 fn decide_send(
@@ -283,42 +271,27 @@ fn decide_queue(
 fn decide_take_back(s: State, cmd: viz.contract.Command, chosen: Option<viz.contract.QueueId>) -> QueueDecision fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
     let remaining: Vec<viz.contract.QueueItem> = []
-    let taken: Vec<viz.contract.RecoveredPrompt> = []
+    let taken: Vec<viz.contract.TakenBackItem> = []
     match chosen {
         .Some(qid) => {
+            if qid.value == 0 { fail .Invalid }
             let matched = false
             for item in s.snapshot.queue {
-                if item.id == qid && item.target == cmd.target {
-                    if !is_recoverable_state(item.state) { fail .NotRunning }
+                if item.id == qid {
+                    if item.target != cmd.target { fail .Invalid }
+                    if !is_editable_state(item.state) { fail .NotRunning }
                     matched = true
-                    taken.push(viz.contract.RecoveredPrompt {
-                        id: item.id,
-                        target: item.target,
-                        operation: cmd.id,
-                        prompt: item.prompt.clone(),
-                        attachments: item.attachments.clone(),
-                        accepted_at: item.accepted_at,
-                    })
+                    taken.push(to_taken_item(item))
                 } else {
                     remaining.push(item.clone())
                 }
             }
-            if !matched {
-                if s.started_queue.contains(qid) { fail .NotRunning }
-                fail .Invalid
-            }
+            if !matched { fail .NotRunning }
         }
         .None => {
             for item in s.snapshot.queue {
-                if item.target == cmd.target && is_recoverable_state(item.state) {
-                    taken.push(viz.contract.RecoveredPrompt {
-                        id: item.id,
-                        target: item.target,
-                        operation: cmd.id,
-                        prompt: item.prompt.clone(),
-                        attachments: item.attachments.clone(),
-                        accepted_at: item.accepted_at,
-                    })
+                if item.target == cmd.target && is_editable_state(item.state) {
+                    taken.push(to_taken_item(item))
                 } else {
                     remaining.push(item.clone())
                 }
@@ -326,38 +299,60 @@ fn decide_take_back(s: State, cmd: viz.contract.Command, chosen: Option<viz.cont
             if taken.is_empty() { fail .NotRunning }
         }
     }
-    let next_recovered = s.snapshot.recovered.clone()
-    for rec in taken { next_recovered.push(rec.clone()) }
-    QueueDecision {
-        queue: .Some(remaining),
-        recovered: .Some(trim_recovered(move next_recovered)),
-        added_recovered: taken,
-        next_queue: s.next_queue,
+    QueueDecision { queue: .Some(remaining), taken, next_queue: s.next_queue }
+}
+
+fn decide_edit_queue(
+    s: State,
+    cmd: viz.contract.Command,
+    id: viz.contract.QueueId,
+    prompt: str,
+    attachments: Vec<viz.contract.AttachmentSlot>,
+    blobs_ok: bool,
+) -> QueueDecision fails { viz.contract.Refusal } {
+    s.check_thread_writable(cmd.target)?
+    if id.value == 0 { fail .Invalid }
+    if (prompt.trim().is_empty() && attachments.is_empty()) || prompt.len() > viz.contract.MAX_PROMPT_BYTES || prompt.contains("\0") {
+        fail .Invalid
     }
+    validate_attachments(attachments.view_of(), blobs_ok)?
+    let next = s.snapshot.queue.clone()
+    let matched = for item in mut next {
+        if item.id == id {
+            if item.target != cmd.target { fail .Invalid }
+            if !is_editable_state(item.state) { fail .NotRunning }
+            item.prompt = prompt.clone()
+            item.attachments = attachments.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !matched { fail .NotRunning }
+    QueueDecision { queue: .Some(next), edited_queue: .Some(id), next_queue: s.next_queue }
 }
 
 fn decide_promote(s: State, cmd: viz.contract.Command, chosen: Option<viz.contract.QueueId>, revision: viz.contract.Revision) -> QueueDecision fails { viz.contract.Refusal } {
     s.check_thread_writable(cmd.target)?
     let chosen_id: viz.contract.QueueId = match chosen {
         .Some(qid) => {
-            let found_waiting = for item in s.snapshot.queue {
-                if item.id == qid && item.target == cmd.target {
-                    if item.state != .Waiting { fail .NotRunning }
+            if qid.value == 0 { fail .Invalid }
+            let found = for item in s.snapshot.queue {
+                if item.id == qid {
+                    if item.target != cmd.target { fail .Invalid }
+                    if !is_editable_state(item.state) { fail .NotRunning }
                     break true
                 }
             } else {
                 false
             }
-            if !found_waiting {
-                if s.started_queue.contains(qid) { fail .NotRunning }
-                fail .Invalid
-            }
+            if !found { fail .NotRunning }
             qid
         }
         .None => {
             let oldest: Option<viz.contract.QueueId> = .None
             for item in s.snapshot.queue {
-                if item.target == cmd.target && item.state == .Waiting {
+                if item.target == cmd.target && is_editable_state(item.state) {
                     if oldest is .Some(prev) {
                         if item.id.value < prev.value { oldest = .Some(item.id) }
                     } else {
@@ -379,14 +374,16 @@ fn decide_promote(s: State, cmd: viz.contract.Command, chosen: Option<viz.contra
             others.push(item.clone())
         }
     }
-    let .Some(item) = picked else { fail .Invalid }
+    let .Some(item) = picked else { fail .NotRunning }
 
-    if !s.has_active_or_pending_turn(cmd.target) && !s.thread_halted(cmd.target) && !s.questions.has_pending(cmd.target) && !s.has_steering_in_flight(cmd.target) {
-        let mut_dec = start_turn_decision(s, cmd.target, item.operation, item.prompt, item.attachments, revision, item.accepted_at)?
-        mut_dec.queue = .Some(others)
-        mut_dec.confirmed_queue = .Some(item.id)
-        return mut_dec
+    if !s.has_active_or_pending_turn(cmd.target) && !s.questions.has_pending(cmd.target) && !s.has_steering_in_flight(cmd.target) {
+        let dec = start_turn_decision(s, cmd.target, item.operation, item.prompt, item.attachments, revision, item.accepted_at)?
+        dec.queue = .Some(others)
+        return dec
     }
+
+    let catalog = set_halted_on_catalog(s.snapshot.catalog, cmd.target, false)
+    let halted_changes: Vec<(viz.contract.Target, bool)> = if catalog.is_some() { [(cmd.target, false)] } else { [] }
 
     if s.has_running_turn(cmd.target) && s.harness_supports_steering(cmd.target) && !s.has_steering_in_flight(cmd.target) && !s.questions.has_pending(cmd.target) {
         let steered = item.clone()
@@ -394,13 +391,11 @@ fn decide_promote(s: State, cmd: viz.contract.Command, chosen: Option<viz.contra
         steered.state = .Steering
         steered.note = ""
         let reordered = place_at_thread_front(others, cmd.target, move steered, true)
-        return QueueDecision {
-            queue: .Some(reordered),
-            next_queue: s.next_queue,
-        }
+        return QueueDecision { catalog, queue: .Some(reordered), halted_changes, next_queue: s.next_queue }
     }
 
     let promoted = item.clone()
+    promoted.state = .Waiting
     promoted.note = if s.questions.has_pending(cmd.target) {
         NOTE_QUESTION_PENDING
     } else if !s.harness_supports_steering(cmd.target) {
@@ -409,10 +404,7 @@ fn decide_promote(s: State, cmd: viz.contract.Command, chosen: Option<viz.contra
         NOTE_PROMOTED_NEXT
     }
     let reordered = place_at_thread_front(others, cmd.target, move promoted, false)
-    QueueDecision {
-        queue: .Some(reordered),
-        next_queue: s.next_queue,
-    }
+    QueueDecision { catalog, queue: .Some(reordered), halted_changes, next_queue: s.next_queue }
 }
 
 priv fn preview_cancelled_effects(
@@ -433,12 +425,7 @@ priv fn preview_cancelled_effects(
         false
     }
     let updated_questions: Option<Vec<viz.contract.PendingQuestion>> = if cancels_q {
-        .Some(s.snapshot.questions.filter { q =>
-            for t in cancelled_targets {
-                if q.target == t { return false }
-            }
-            true
-        })
+        .Some(s.snapshot.questions.filter { q => !cancelled_targets.any({ t => t == q.target }) })
     } else {
         .None
     }
@@ -501,19 +488,17 @@ fn decide_stop(s: State, cmd: viz.contract.Command, stop_id: Option<viz.contract
             queue_changed = true
         }
     }
+    let affected = Set.new<viz.contract.Target>()
+    let _ = affected.insert(cmd.target)
+    let halted = collect_halted_groups(next_queue.view_of(), affected)
     let catalog = set_halted_on_catalog(s.snapshot.catalog, cmd.target, true)
     let halted_changes: Vec<(viz.contract.Target, bool)> = if catalog.is_some() { [(cmd.target, true)] } else { [] }
     let (updated_questions, updated_watches, planned_wakeups) = preview_cancelled_effects(s, cancelled_targets.view_of(), revision, now)
     QueueDecision {
-        stopping_turns,
-        cancelled_turns,
-        catalog,
+        stopping_turns, cancelled_turns, catalog,
         queue: if queue_changed { .Some(next_queue) } else { .None },
-        updated_questions,
-        updated_watches,
-        planned_wakeups,
-        halted_changes,
-        next_queue: s.next_queue,
+        updated_questions, updated_watches, planned_wakeups,
+        halted, halted_changes, next_queue: s.next_queue,
     }
 }
 
@@ -526,11 +511,9 @@ fn decide_stop_tree(s: State, cmd: viz.contract.Command, revision: viz.contract.
     let next_catalog = s.snapshot.catalog.clone()
     let halted_changes: Vec<(viz.contract.Target, bool)> = []
     for conv in mut next_catalog.threads {
-        if subtree.contains(conv.target) {
-            if !conv.halted {
-                conv.halted = true
-                halted_changes.push((conv.target, true))
-            }
+        if subtree.contains(conv.target) && !conv.halted {
+            conv.halted = true
+            halted_changes.push((conv.target, true))
         }
     }
     let stopping_turns: Vec<viz.contract.Operation> = []
@@ -557,17 +540,14 @@ fn decide_stop_tree(s: State, cmd: viz.contract.Command, revision: viz.contract.
             queue_changed = true
         }
     }
+    let halted = collect_halted_groups(next_queue.view_of(), subtree)
     let (updated_questions, updated_watches, planned_wakeups) = preview_cancelled_effects(s, cancelled_targets.view_of(), revision, now)
     QueueDecision {
-        stopping_turns,
-        cancelled_turns,
+        stopping_turns, cancelled_turns,
         catalog: if !halted_changes.is_empty() { .Some(next_catalog) } else { .None },
         queue: if queue_changed { .Some(next_queue) } else { .None },
-        updated_questions,
-        updated_watches,
-        planned_wakeups,
-        halted_changes,
-        next_queue: s.next_queue,
+        updated_questions, updated_watches, planned_wakeups,
+        halted, halted_changes, next_queue: s.next_queue,
     }
 }
 
@@ -582,11 +562,8 @@ pub fn State.next_steering_work(s: State, target: viz.contract.Target) -> Option
 }
 
 /// Returns the oldest `.Waiting` queue item ready for automatic dispatch on `target`.
-/// Never returns work when the thread is archived, halted, has an active/pending turn,
-/// or has a steering item currently in flight.
 pub fn State.next_queued_work(s: State, target: viz.contract.Target) -> Option<viz.contract.QueueId> {
-    if s.snapshot.queue.is_empty() { return .None }
-    if s.pending_count() >= viz.contract.LIVE_TURNS { return .None }
+    if s.snapshot.queue.is_empty() || s.pending_count() >= viz.contract.LIVE_TURNS { return .None }
     let eligible = for conv in s.snapshot.catalog.threads {
         if conv.target == target {
             if conv.archived || conv.halted { return .None }
@@ -595,12 +572,11 @@ pub fn State.next_queued_work(s: State, target: viz.contract.Target) -> Option<v
     } else {
         false
     }
-    if !eligible { return .None }
-    if s.has_active_or_pending_turn(target) || s.has_steering_in_flight(target) || s.questions.has_pending(target) { return .None }
+    if !eligible || s.has_active_or_pending_turn(target) || s.has_steering_in_flight(target) || s.questions.has_pending(target) {
+        return .None
+    }
     for item in s.snapshot.queue {
-        if item.target == target && item.state == .Waiting {
-            return .Some(item.id)
-        }
+        if item.target == target && item.state == .Waiting { return .Some(item.id) }
     }
     .None
 }
@@ -619,17 +595,12 @@ pub fn State.plan_dispatch_queued(s: State, target: viz.contract.Target, id: viz
     let .Some(item) = picked else { fail NotFound {} }
     let revision = s.snapshot.revision.next()
     let turn = viz.contract.Turn {
-        target,
-        id: item.operation,
-        prompt: item.prompt.clone(),
-        attachments: item.attachments.clone(),
-        revision,
-        accepted_at: item.accepted_at,
+        target, id: item.operation, prompt: item.prompt.clone(),
+        attachments: item.attachments.clone(), revision, accepted_at: item.accepted_at,
     }
-    let evicted = oldest_evictable_turn(s)
     DeliveryPlan {
         version: read_version(s),
-        action: .DispatchQueued(target, id, turn, evicted, next_queue),
+        action: .DispatchQueued(target, id, turn, oldest_evictable_turn(s), next_queue),
     }
 }
 
@@ -638,7 +609,7 @@ pub fn State.plan_resolve_steering(s: State, target: viz.contract.Target, id: vi
     let found: Option<viz.contract.QueueItem> = .None
     let others: Vec<viz.contract.QueueItem> = []
     for item in s.snapshot.queue {
-        if item.id == id && item.target == target && (item.state is .Steering | .Uncertain) {
+        if item.id == id && item.target == target && item.state == .Steering {
             found = .Some(item.clone())
         } else {
             others.push(item.clone())
@@ -649,15 +620,15 @@ pub fn State.plan_resolve_steering(s: State, target: viz.contract.Target, id: vi
         .Confirmed => others
         .Missed => {
             let missed = item.clone()
-            missed.state = .Waiting
+            missed.state = if s.thread_halted(target) { .Halted } else { .Waiting }
             missed.note = if note.is_empty() { NOTE_MISSED } else { note.clone() }
             place_at_thread_front(others, target, move missed, false)
         }
-        .Uncertain => {
+        .Halted => {
             let updated = s.snapshot.queue.clone()
             for q in mut updated {
                 if q.id == id && q.target == target {
-                    q.state = .Uncertain
+                    q.state = .Halted
                     q.note = if note.is_empty() { NOTE_STEER_FINISHED } else { note.clone() }
                 }
             }
@@ -670,6 +641,4 @@ pub fn State.plan_resolve_steering(s: State, target: viz.contract.Target, id: vi
     }
 }
 
-pub fn State.next_queue_id(s: State) -> u64 {
-    s.next_queue
-}
+pub fn State.next_queue_id(s: State) -> u64 { s.next_queue }

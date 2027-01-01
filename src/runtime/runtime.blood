@@ -147,6 +147,42 @@ pub fn Runtime.find_bot_for_discord_profile(r: Runtime, profile: str) -> Option<
     .None
 }
 
+pub fn Runtime.find_discord_profile_for_thread(r: Runtime, thread: viz.contract.Thread) -> Option<str> {
+    for t in r.store.state.snapshot_view().catalog.threads {
+        if t.target.thread == thread && t.kind == .Bot {
+            return t.discord_profile.clone().map { move dp => dp.value }
+        }
+    }
+    .None
+}
+
+pub fn Runtime.load_discord_upload(r: Runtime, digest: viz.contract.BlobDigest) -> Result<discord.FileUpload, str> needs { sql.Db, std.sys.Fs } {
+    if !digest.is_valid() {
+        return .Err("invalid attachment blob digest")
+    }
+    let meta = match (try load_blob_metadata(digest)) {
+        .Ok(.Some(info)) => info
+        .Ok(.None) => return .Err("attachment blob not found: ${digest.value}")
+        .Err(_) => return .Err("failed to read attachment blob metadata")
+    }
+    let bytes = match (try r.blobs.get_bytes(digest)) {
+        .Ok(raw) => raw
+        .Err(_) => return .Err("attachment blob bytes missing: ${digest.value}")
+    }
+    .Ok(discord.FileUpload {
+        filename: meta.filename,
+        content_type: if meta.mime.is_empty() { .None } else { .Some(meta.mime) },
+        bytes,
+    })
+}
+
+pub fn Runtime.write_peer_response(mut r: Runtime, id: viz.transport.PeerId, response: viz.transport.Response, mono_now_ns: u64 = 0u64) needs { std.sys.Net } {
+    let wrote: Option<()> = try r.listener.write(id, response, mono_now_ns)
+    if wrote.is_none() {
+        r.listener.drop_peer(id)
+    }
+}
+
 pub fn Runtime.turn_output_text(r: Runtime, op: viz.contract.Operation) -> Option<str> needs { sql.Db } {
     for t in r.store.state.snapshot_view().turns {
         if t.id == op {
@@ -403,6 +439,9 @@ pub fn Runtime.handle_request(
         }
         .Usage(scope) => .Usage(r.store.state.usage_report(scope))
         .Connectors => .Connectors(r.connector_statuses())
+        .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. } => {
+            .DiscordError("Discord connector unavailable on this server")
+        }
         .PutBlob { bytes, filename, mime } => handle_put_blob(r.blobs, bytes.view_of(), filename, mime, now)?
         .GetBlob(digest) => handle_get_blob(r.blobs, digest)?
         .CleanupBlobs { retention_ns } => handle_cleanup_blobs(r.store, r.blobs, retention_ns, now)?
@@ -423,6 +462,35 @@ pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.
     if r.stopped { fail .Interrupted }
     errdefer r.listener.drop_peer(id)
     let .Some(req) = r.listener.read(id, mono_now_ns)? else { return false }
+    let cursor: Option<viz.contract.SyncSeq> = if req is .Next { r.listener.peer_cursor(id)? } else { .None }
+    let response = r.handle_request(req, now, cursor)?
+    if response == .Incompatible {
+        r.listener.write(id, .Incompatible, mono_now_ns)?
+        fail viz.transport.Error.Incompatible
+    }
+    r.listener.write(id, response, mono_now_ns)?
+    true
+}
+
+/// Pumps one peer request, routing explicit `DiscordSend`/`DiscordRead`/`DiscordReact` RPCs
+/// asynchronously through `discord` without blocking the server event loop.
+pub fn Runtime.step_with_discord(
+    mut r: Runtime,
+    id: viz.transport.PeerId,
+    mut discord: DiscordDriver,
+    ops: ServerOps,
+    now: viz.contract.Timestamp,
+    mono_now_ns: u64 = 0u64,
+) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.transport.Error } {
+    if r.stopped { fail .Interrupted }
+    errdefer r.listener.drop_peer(id)
+    let .Some(req) = r.listener.read(id, mono_now_ns)? else { return false }
+    if req is .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. } {
+        if discord.start_peer_rpc(id, req, r, ops, mono_now_ns) is .Some(immediate) {
+            r.listener.write(id, immediate, mono_now_ns)?
+        }
+        return true
+    }
     let cursor: Option<viz.contract.SyncSeq> = if req is .Next { r.listener.peer_cursor(id)? } else { .None }
     let response = r.handle_request(req, now, cursor)?
     if response == .Incompatible {

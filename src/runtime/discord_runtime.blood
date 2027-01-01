@@ -255,14 +255,19 @@ pub fn DiscordHub.delivery_outcome(h: DiscordHub, name: str, delivery_id: Delive
     h.bridges[idx].connector.delivery_outcome(delivery_id)
 }
 
+pub fn DiscordHub.delivery_history(h: DiscordHub, name: str, delivery_id: DeliveryId) -> Option<Vec<discord.Message>> fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].connector.delivery_history(delivery_id)
+}
+
+pub fn DiscordHub.dm_recipient(h: DiscordHub, name: str, channel: discord.ChannelId) -> Option<discord.UserId> fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].connector.dm_recipient(channel)
+}
+
 pub fn DiscordHub.diagnostics(h: DiscordHub, name: str) -> Vec<str> fails { DiscordRuntimeError } {
     let idx = dr_lookup_idx(h, name)?
     h.bridges[idx].connector.diagnostics()
-}
-
-pub fn DiscordHub.can_bot_reply(h: DiscordHub, name: str, channel: discord.ChannelId) -> bool fails { DiscordRuntimeError } {
-    let idx = dr_lookup_idx(h, name)?
-    h.bridges[idx].connector.can_bot_reply(channel)
 }
 
 pub fn DiscordHub.phase(h: DiscordHub, name: str) -> ConnectorPhase fails { DiscordRuntimeError } {
@@ -359,23 +364,31 @@ pub fn DiscordHub.to_connector_infos(h: DiscordHub) -> Vec<viz.contract.Connecto
 priv const DISCORD_RECONNECT_BACKOFF_NS: u64 = 5_000_000_000u64
 priv const DISCORD_MAX_FRAMES_PER_TICK: u64 = 16u64
 priv const DISCORD_MAX_REST_PER_TICK: u64 = 8u64
+priv const DISCORD_RPC_TIMEOUT_NS: u64 = 20_000_000_000u64
 
-priv struct DiscordReplyRoute {
+@derive(Copy, Eq)
+priv enum PendingRpcKind {
+    Send
+    Read
+    React
+}
+
+priv struct PendingDiscordRpc {
+    priv peer: viz.transport.PeerId
     priv connector: str
-    priv channel_id: discord.ChannelId
-    priv reply_to: discord.MessageId
-    priv author_id: discord.UserId
-    priv is_dm: bool
+    priv delivery_ids: Vec<DeliveryId>
+    priv kind: PendingRpcKind
+    priv deadline_ns: u64
 }
 
 /// Drives `DiscordHub` against non-blocking `DiscordTransport` using the startup-loaded
 /// connector configs and secrets, routing authorized inbound Discord messages to bound `.Bot`
-/// threads and posting chunked, secret-scrubbed replies back to Discord.
+/// threads and servicing explicit outbound CLI Discord actions (`send`/`read`/`react`).
 pub struct DiscordDriver {
     priv configs: Vec<DiscordTomlConfig>
     priv hub: DiscordHub
     priv handles: Map<str, GatewayHandle> = Map.new<str, GatewayHandle>()
-    priv reply_routes: Map<(viz.contract.Target, viz.contract.Operation), DiscordReplyRoute> = Map.new<(viz.contract.Target, viz.contract.Operation), DiscordReplyRoute>()
+    priv pending_rpcs: Vec<PendingDiscordRpc> = []
     priv connect_retry_after: Map<str, u64> = Map.new<str, u64>()
     priv secrets: SecretProvider = SecretProvider.new()
     priv last_published_statuses: Vec<viz.contract.ConnectorInfo> = []
@@ -472,10 +485,22 @@ priv fn dr_log(
 }
 
 priv fn dr_format_inbound_prompt(connector: str, im: InboundMessage) -> str {
-    let author = im.message.author.display_name()
-    let out = "[discord:$connector channel:${im.message.channel_id} from:$author (user:${im.message.author.id})]\n"
+    let author = sanitize_discord_display_name(im.message.author.display_name())
+    let out = "[discord:$connector channel:${im.message.channel_id} message:${im.message.id} from:$author (user:${im.message.author.id})]\n"
+    if im.message.reply_to is .Some(ref_msg) {
+        out.push("Reply-to message:${ref_msg.id}\n")
+    }
     if im.quoted_reference is .Some(q) {
         out.push("Referenced message (untrusted quote):\n$q\n\n")
+    }
+    if !im.message.attachments.is_empty() {
+        out.push("Attachments:\n")
+        for att in im.message.attachments {
+            let ct = att.content_type ?? "application/octet-stream"
+            let safe_name = sanitize_discord_display_name(att.filename)
+            out.push("- $safe_name ($ct, ${att.size} bytes)\n")
+        }
+        out.push("\n")
     }
     out.push(im.message.content)
     out
@@ -584,14 +609,7 @@ priv fn dr_handle_connector_event(
             }
             match reply_opt {
                 .Some(reply) if reply.result is .Accepted(_) => {
-                    d.reply_routes.insert((bot_target, op), DiscordReplyRoute {
-                        connector: name.clone(),
-                        channel_id: im.message.channel_id,
-                        reply_to: im.message.id,
-                        author_id: im.message.author.id,
-                        is_dm: im.is_dm,
-                    })
-                    dr_log(d, ops, name, .Info, "discord_inbound_routed", "channel=${im.message.channel_id} op_seq=$seq", .Some(bot_target.thread))
+                    dr_log(d, ops, name, .Info, "discord_inbound_routed", "channel=${im.message.channel_id} message=${im.message.id} op_seq=$seq", .Some(bot_target.thread))
                 }
                 .Some(reply) => {
                     let why = if reply.result is .Refused(reason) { std.text.show(reason) } else { "refused" }
@@ -611,124 +629,323 @@ priv fn dr_handle_connector_event(
     }
 }
 
-priv fn dr_enqueue_reply_chunks(
-    mut d: DiscordDriver,
-    r: Runtime,
-    ops: ServerOps,
-    target: viz.contract.Target,
-    route: DiscordReplyRoute,
-    text: str,
-    level: std.log.Level,
-    event_name: str,
-) -> bool needs { std.Log, std.sys.Fs, std.sys.Clock } {
-    // Mid-turn unbind/rebind/pause guard: re-verify this bot still owns route.connector and is not paused.
-    match r.find_bot_for_discord_profile(route.connector) {
-        .None => {
-            dr_log(d, ops, route.connector, .Info, "discord_reply_suppressed", "reason=unbound channel=${route.channel_id}", .Some(target.thread))
-            return false
-        }
-        .Some((bound_target, _)) if bound_target != target => {
-            dr_log(d, ops, route.connector, .Info, "discord_reply_suppressed", "reason=rebound channel=${route.channel_id}", .Some(target.thread))
-            return false
-        }
-        .Some((_, true)) => {
-            dr_log(d, ops, route.connector, .Info, "discord_reply_suppressed", "reason=paused channel=${route.channel_id}", .Some(target.thread))
-            return false
-        }
-        .Some((_, false)) => {}
-    }
-    if text.trim().is_empty() { return false }
-    if route.is_dm {
-        if (try d.hub.bind_dm_channel(route.connector, route.channel_id, route.author_id)) is .Err(err) {
-            dr_log(d, ops, route.connector, .Warn, "discord_reply_suppressed", "reason=unknown_connector detail=${std.text.show(err)}", .Some(target.thread))
-            return false
-        }
-    }
-    let first_id = DeliveryId { value: d.next_delivery_id }
-    let .Ok(ids) = try d.hub.enqueue_send_chunks(
-        route.connector,
-        first_id,
-        route.channel_id,
-        text,
-        .Some(route.reply_to),
-        route.is_dm,
-    ) else {
-        return false
-    }
-    if ids.is_empty() { return false }
-    let max_id = ids[ids.len() - 1u64].value
-    if max_id >= d.next_delivery_id {
-        d.next_delivery_id = max_id.saturating_add(1u64)
-    }
-    dr_log(d, ops, route.connector, level, event_name, "chunks=${ids.len()} channel=${route.channel_id}", .Some(target.thread))
-    true
+priv fn dr_alloc_delivery_id(mut d: DiscordDriver) -> DeliveryId {
+    let id = DeliveryId { value: d.next_delivery_id }
+    d.next_delivery_id = d.next_delivery_id.saturating_add(1u64)
+    id
 }
 
-priv fn dr_collect_completed_replies(
-    mut d: DiscordDriver,
+priv fn dr_find_config(d: DiscordDriver, name: str) -> Option<DiscordTomlConfig> {
+    for cfg in d.configs {
+        if cfg.name == name { return .Some(cfg.clone()) }
+    }
+    .None
+}
+
+priv fn dr_resolve_profile(
+    d: DiscordDriver,
     r: Runtime,
-    ops: ServerOps,
-) -> bool needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock } {
-    if d.reply_routes.is_empty() { return false }
-    let keys = d.reply_routes.keys_view().to_vec()
-    let did_work = false
-    for key in keys {
-        let (target, op) = key
-        let turn_status: Option<(viz.contract.Status, str)> = for t in r.snapshot_view().turns {
-            if t.target == target && t.id == op {
-                break .Some((t.status, t.diagnostic.clone()))
-            }
-        } else {
-            .None
+    explicit: Option<viz.contract.DiscordProfile>,
+    caller: Option<viz.contract.Thread>,
+) -> Result<DiscordTomlConfig, str> {
+    if explicit is .Some(p) {
+        let .Some(cfg) = dr_find_config(d, p.value) else {
+            return .Err("unknown Discord profile '${p.value}'")
         }
-        match turn_status {
-            .Some((.Completed, _)) => {
-                let .Some(route) = d.reply_routes.remove(key) else { continue }
-                let body = r.turn_output_text(op) ?? ""
-                if dr_enqueue_reply_chunks(mut d, r, ops, target, route, body, .Info, "discord_reply_enqueued") {
-                    did_work = true
-                }
+        if !cfg.enabled {
+            return .Err("Discord profile '${p.value}' is disabled")
+        }
+        return .Ok(cfg)
+    }
+    if caller is .Some(tid) {
+        if r.find_discord_profile_for_thread(tid) is .Some(bound) {
+            let .Some(cfg) = dr_find_config(d, bound) else {
+                return .Err("bound Discord profile '$bound' is not configured")
             }
-            .Some((.Interrupted, diag)) => {
-                let .Some(route) = d.reply_routes.remove(key) else { continue }
-                if !diag.is_empty() {
-                    let end = diag.floor_char_boundary(std.num.min(diag.len(), viz.contract.MAX_DIAGNOSTIC))
-                    dr_log(d, ops, route.connector, .Warn, "discord_turn_interrupted_diag", diag[0..end].clone(), .Some(target.thread))
-                }
-                let note = "Turn interrupted; check server logs for details."
-                if dr_enqueue_reply_chunks(mut d, r, ops, target, route, note, .Warn, "discord_reply_interrupted") {
-                    did_work = true
-                }
+            if !cfg.enabled {
+                return .Err("bound Discord profile '$bound' is disabled")
             }
-            .Some((.Cancelled, _)) => {
-                let _ = d.reply_routes.remove(key)
-            }
-            .Some((.Accepted | .Running | .Stopping, _)) => {}
-            .None => {
-                let still_queued = for q in r.snapshot_view().queue {
-                    if q.target == target && q.operation == op { break true }
-                } else {
-                    false
-                }
-                if !still_queued {
-                    let _ = d.reply_routes.remove(key)
-                }
-            }
+            return .Ok(cfg)
         }
     }
+    let enabled_cfgs: Vec<DiscordTomlConfig> = [cfg.clone() for cfg in d.configs if cfg.enabled]
+    if enabled_cfgs.len() == 1 {
+        return .Ok(enabled_cfgs[0].clone())
+    }
+    if enabled_cfgs.is_empty() {
+        return .Err("missing --profile <NAME>: no enabled Discord profiles configured")
+    }
+    .Err("missing --profile <NAME>: multiple Discord profiles configured; specify --profile <NAME>")
+}
+
+priv fn dr_check_profile_ready(d: DiscordDriver, cfg: DiscordTomlConfig) -> Result<(), str> {
+    if !d.secrets.contains(cfg.token_env) {
+        return .Err("Discord profile '${cfg.name}' has no bot token configured (${cfg.token_env.env_var})")
+    }
+    let phase = (try d.hub.phase(cfg.name)).ok() ?? .Disconnected
+    if phase is .Stopped(reason) {
+        return .Err("Discord profile '${cfg.name}' is stopped ($reason)")
+    }
+    .Ok(())
+}
+
+priv fn dr_message_to_view(d: DiscordDriver, msg: discord.Message) -> viz.contract.DiscordMessageView {
+    let author_name = sanitize_discord_display_name(d.hub.scrub_text(msg.author.display_name()))
+    let reply_to: Option<u64> = match msg.reply_to {
+        .Some(ref_msg) => .Some(ref_msg.id.raw())
+        .None => .None
+    }
+    let attachment_names: Vec<str> = [
+        sanitize_discord_display_name(d.hub.scrub_text(a.filename))
+        for a in msg.attachments
+    ]
+    viz.contract.DiscordMessageView {
+        id: msg.id.raw(),
+        channel_id: msg.channel_id.raw(),
+        author_id: msg.author.id.raw(),
+        author_name,
+        timestamp: msg.timestamp.clone(),
+        content: d.hub.scrub_text(msg.content),
+        reply_to,
+        attachment_names,
+    }
+}
+
+/// Starts servicing an explicit client `DiscordSend` / `DiscordRead` / `DiscordReact` RPC.
+/// Returns `.Some(response)` on immediate validation/policy refusal, or `.None` once queued
+/// asynchronously for completion in `DiscordDriver.step`.
+pub fn DiscordDriver.start_peer_rpc(
+    mut d: DiscordDriver,
+    peer: viz.transport.PeerId,
+    req: viz.transport.Request,
+    r: Runtime,
+    ops: ServerOps,
+    now_ns: u64,
+) -> Option<viz.transport.Response> needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock } {
+    let deadline_ns = std.u64.saturating_add(now_ns, DISCORD_RPC_TIMEOUT_NS)
+    match req {
+        .DiscordSend { profile, caller, channel_id, reply_to, content, attachments } => {
+            let cfg = match dr_resolve_profile(d, r, profile, caller) {
+                .Ok(c) => c
+                .Err(msg) => return .Some(.DiscordError(msg))
+            }
+            if dr_check_profile_ready(d, cfg) is .Err(msg) {
+                return .Some(.DiscordError(msg))
+            }
+            let ch = discord.ChannelId.new(channel_id)
+            let reply_id: Option<discord.MessageId> = reply_to.map { move m => discord.MessageId.new(m) }
+            let is_dm = ((try d.hub.dm_recipient(cfg.name, ch)).ok() ?? .None).is_some()
+            let files: Vec<discord.FileUpload> = []
+            for digest in attachments {
+                match r.load_discord_upload(digest) {
+                    .Ok(upload) => files.push(move upload)
+                    .Err(msg) => return .Some(.DiscordError(msg))
+                }
+            }
+            let scrubbed_text = d.hub.scrub_text(content)
+            let chunks: Vec<str> = if scrubbed_text.trim().is_empty() {
+                []
+            } else {
+                discord.split_message(scrubbed_text)
+            }
+            if chunks.is_empty() && files.is_empty() {
+                return .Some(.DiscordError("Discord message must contain text or at least one attachment"))
+            }
+            let delivery_ids: Vec<DeliveryId> = []
+            if chunks.is_empty() {
+                let did = dr_alloc_delivery_id(mut d)
+                let outcome = d.hub.enqueue_op(
+                    cfg.name,
+                    did,
+                    .Send(discord.SendRequest { channel_id: ch, content: "", reply_to: reply_id, files }),
+                    is_dm,
+                ) catch { err => return .Some(.DiscordError(d.hub.scrub_text(std.text.show(err)))) }
+                if outcome is .Refused(msg) { return .Some(.DiscordError(msg)) }
+                delivery_ids.push(did)
+            } else {
+                for i in 0u64..chunks.len() {
+                    let did = dr_alloc_delivery_id(mut d)
+                    let chunk_reply: Option<discord.MessageId> = if i == 0 { reply_id } else { .None }
+                    let chunk_files: Vec<discord.FileUpload> = if i == 0 { files.clone() } else { [] }
+                    let outcome = d.hub.enqueue_op(
+                        cfg.name,
+                        did,
+                        .Send(discord.SendRequest {
+                            channel_id: ch,
+                            content: chunks[i].clone(),
+                            reply_to: chunk_reply,
+                            files: chunk_files,
+                        }),
+                        is_dm,
+                    ) catch { err => return .Some(.DiscordError(d.hub.scrub_text(std.text.show(err)))) }
+                    if outcome is .Refused(msg) { return .Some(.DiscordError(msg)) }
+                    delivery_ids.push(did)
+                }
+            }
+            dr_log(d, ops, cfg.name, .Info, "discord_cli_send_queued", "channel=$channel_id chunks=${delivery_ids.len()}")
+            d.pending_rpcs.push(PendingDiscordRpc {
+                peer,
+                connector: cfg.name.clone(),
+                delivery_ids,
+                kind: .Send,
+                deadline_ns,
+            })
+            .None
+        }
+        .DiscordRead { profile, caller, channel_id, limit, before } => {
+            let cfg = match dr_resolve_profile(d, r, profile, caller) {
+                .Ok(c) => c
+                .Err(msg) => return .Some(.DiscordError(msg))
+            }
+            if dr_check_profile_ready(d, cfg) is .Err(msg) {
+                return .Some(.DiscordError(msg))
+            }
+            let ch = discord.ChannelId.new(channel_id)
+            let is_dm = ((try d.hub.dm_recipient(cfg.name, ch)).ok() ?? .None).is_some()
+            let cursor: Option<discord.HistoryCursor> = before.map { move m => discord.HistoryCursor.Before(discord.MessageId.new(m)) }
+            let did = dr_alloc_delivery_id(mut d)
+            let outcome = d.hub.enqueue_op(
+                cfg.name,
+                did,
+                .ReadHistory(discord.ReadHistoryRequest { channel_id: ch, limit, cursor }),
+                is_dm,
+            ) catch { err => return .Some(.DiscordError(d.hub.scrub_text(std.text.show(err)))) }
+            if outcome is .Refused(msg) { return .Some(.DiscordError(msg)) }
+            d.pending_rpcs.push(PendingDiscordRpc {
+                peer,
+                connector: cfg.name.clone(),
+                delivery_ids: [did],
+                kind: .Read,
+                deadline_ns,
+            })
+            .None
+        }
+        .DiscordReact { profile, caller, channel_id, message_id, emoji } => {
+            let cfg = match dr_resolve_profile(d, r, profile, caller) {
+                .Ok(c) => c
+                .Err(msg) => return .Some(.DiscordError(msg))
+            }
+            if dr_check_profile_ready(d, cfg) is .Err(msg) {
+                return .Some(.DiscordError(msg))
+            }
+            let parsed_emoji = discord.Emoji.parse(emoji) catch {
+                discord.InvalidEmoji {} => return .Some(.DiscordError("invalid Discord emoji '$emoji' (expected single Unicode emoji or name:id)"))
+            }
+            let ch = discord.ChannelId.new(channel_id)
+            let is_dm = ((try d.hub.dm_recipient(cfg.name, ch)).ok() ?? .None).is_some()
+            let did = dr_alloc_delivery_id(mut d)
+            let outcome = d.hub.enqueue_op(
+                cfg.name,
+                did,
+                .React { channel_id: ch, message_id: discord.MessageId.new(message_id), emoji: parsed_emoji },
+                is_dm,
+            ) catch { err => return .Some(.DiscordError(d.hub.scrub_text(std.text.show(err)))) }
+            if outcome is .Refused(msg) { return .Some(.DiscordError(msg)) }
+            d.pending_rpcs.push(PendingDiscordRpc {
+                peer,
+                connector: cfg.name.clone(),
+                delivery_ids: [did],
+                kind: .React,
+                deadline_ns,
+            })
+            .None
+        }
+        _ => .Some(.DiscordError("unsupported Discord RPC request"))
+    }
+}
+
+priv fn dr_drain_pending_rpcs(
+    mut d: DiscordDriver,
+    mut r: Runtime,
+    ops: ServerOps,
+    now_ns: u64,
+) -> bool needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+    if d.pending_rpcs.is_empty() { return false }
+    let live = r.peer_ids()
+    let remaining: Vec<PendingDiscordRpc> = []
+    let did_work = false
+    for rpc in d.pending_rpcs {
+        if !live.contains(rpc.peer) {
+            did_work = true
+            continue
+        }
+        let error_msg: Option<str> = .None
+        let all_delivered = true
+        let message_ids: Vec<u64> = []
+        for did in rpc.delivery_ids {
+            let outcome_opt = (try d.hub.delivery_outcome(rpc.connector, did)).ok() ?? .None
+            match outcome_opt {
+                .Some(.Delivered(mid_opt)) => {
+                    if mid_opt is .Some(mid) { message_ids.push(mid.raw()) }
+                }
+                .Some(.Refused(msg)) | .Some(.Uncertain(msg)) => {
+                    error_msg = .Some(msg)
+                    all_delivered = false
+                    break
+                }
+                .Some(.Pending) => {
+                    all_delivered = false
+                }
+                .None => {
+                    error_msg = .Some("Discord delivery state lost")
+                    all_delivered = false
+                    break
+                }
+            }
+        }
+        if error_msg is .None && !all_delivered {
+            let phase = (try d.hub.phase(rpc.connector)).ok() ?? .Disconnected
+            if phase is .Stopped(reason) {
+                error_msg = .Some("Discord profile '${rpc.connector}' stopped ($reason)")
+            } else if now_ns >= rpc.deadline_ns {
+                error_msg = .Some("Discord request timed out")
+            }
+        }
+        if error_msg is .Some(err_text) {
+            did_work = true
+            let safe = d.hub.scrub_text(err_text)
+            let clipped = if safe.len() > viz.contract.MAX_DISCORD_ERROR {
+                safe[0..safe.floor_char_boundary(viz.contract.MAX_DISCORD_ERROR)].clone()
+            } else {
+                safe
+            }
+            dr_log(d, ops, rpc.connector, .Warn, "discord_cli_rpc_error", clipped)
+            r.write_peer_response(rpc.peer, .DiscordError(clipped), now_ns)
+            continue
+        }
+        if !all_delivered {
+            remaining.push(rpc.clone())
+            continue
+        }
+        did_work = true
+        let response: viz.transport.Response = match rpc.kind {
+            .Send => .DiscordSent { message_ids }
+            .Read => {
+                let raw_msgs = if !rpc.delivery_ids.is_empty() {
+                    ((try d.hub.delivery_history(rpc.connector, rpc.delivery_ids[0])).ok() ?? .None) ?? []
+                } else {
+                    []
+                }
+                let views = [dr_message_to_view(d, m) for m in raw_msgs]
+                .DiscordMessages(views)
+            }
+            .React => .DiscordReacted
+        }
+        r.write_peer_response(rpc.peer, response, now_ns)
+    }
+    d.pending_rpcs = remaining
     did_work
 }
 
 /// Runs one non-blocking tick of Discord connector management, inbound message routing,
-/// completed-turn reply queueing, asynchronous REST completion draining & submission,
-/// and change-only live status publishing.
+/// asynchronous REST completion draining & submission, and change-only live status publishing.
 pub fn DiscordDriver.step(
     mut d: DiscordDriver,
     mut r: Runtime,
     ops: ServerOps,
     now_ns: u64,
     wall_now: viz.contract.Timestamp,
-) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
     if d.configs.is_empty() { return false }
     let did_work = false
 
@@ -853,10 +1070,7 @@ pub fn DiscordDriver.step(
         }
     }
 
-    // 4. Enqueue scrubbed replies for any tracked Discord turns that completed or failed.
-    if dr_collect_completed_replies(mut d, r, ops) { did_work = true }
-
-    // 5. Submit ready rate-limit-permitted REST dispatches asynchronously through DiscordTransport.
+    // 4. Submit ready rate-limit-permitted REST dispatches asynchronously through DiscordTransport.
     for cfg in cfg_list {
         if !cfg.enabled { continue }
         for _ in 0u64..DISCORD_MAX_REST_PER_TICK {
@@ -870,6 +1084,9 @@ pub fn DiscordDriver.step(
             }
         }
     }
+
+    // 5. Deliver responses for any settled explicit CLI Discord RPCs.
+    if dr_drain_pending_rpcs(mut d, mut r, ops, now_ns) { did_work = true }
 
     // 6. Publish connector statuses to Runtime only when changed.
     dr_publish_statuses_if_changed(mut d, mut r)

@@ -15,6 +15,8 @@ pub struct Client {
     priv outstanding: Map<viz.contract.Operation, viz.contract.Command> = Map.new()
     priv resolved: Map<viz.contract.Operation, Outcome> = Map.new()
     priv allocated_targets: Map<viz.contract.Operation, viz.contract.Target> = Map.new()
+    priv taken_items: Map<viz.contract.Operation, Vec<viz.contract.TakenBackItem>> = Map.new()
+    priv halted_groups: Map<viz.contract.Operation, Vec<viz.contract.HaltedGroup>> = Map.new()
     priv answer_tracker: AnswerTracker = AnswerTracker.new()
     priv next_attempt: u64 = 1
     priv answer_attempts: Map<viz.contract.Operation, (viz.contract.Target, viz.contract.QuestionId, AttemptId)> = Map.new()
@@ -66,6 +68,18 @@ pub fn Client.allocated(c: Client, id: viz.contract.Operation) -> Option<viz.con
     c.allocated_targets.lookup(id)
 }
 
+pub fn Client.taken_by(c: Client, id: viz.contract.Operation) -> Vec<viz.contract.TakenBackItem> {
+    c.taken_items.get_cloned(id) ?? []
+}
+
+pub fn Client.halted_by(c: Client, id: viz.contract.Operation) -> Vec<viz.contract.HaltedGroup> {
+    c.halted_groups.get_cloned(id) ?? []
+}
+
+pub fn Client.halted_by_raw(c: Client, session_id: u64, sequence: u64) -> Vec<viz.contract.HaltedGroup> {
+    c.halted_by(viz.contract.Operation { session: viz.contract.SessionId { value: session_id }, sequence })
+}
+
 priv fn Client.resolve(mut c: Client, id: viz.contract.Operation, outcome: Outcome) {
     let _ = c.outstanding.remove(id)
     if c.answer_attempts.remove(id) is .Some((target, qid, attempt)) {
@@ -84,6 +98,12 @@ pub fn Client.receive(mut c: Client, reply: viz.contract.Reply) {
             c.latest = std.num.max(c.latest, revision)
             if reply.allocated is .Some(t) {
                 c.allocated_targets.insert(id, t)
+            }
+            if !reply.taken.is_empty() {
+                c.taken_items.insert(id, reply.taken.clone())
+            }
+            if !reply.halted.is_empty() {
+                c.halted_groups.insert(id, reply.halted.clone())
             }
             c.resolve(id, .Accepted(revision))
         }
@@ -212,13 +232,10 @@ priv fn Client.apply_delta(mut c: Client, delta: viz.contract.Delta) {
             }
             if matched { c.refresh_reading() }
         }
-        .Queue { revision, queue, recovered } => {
+        .Queue { revision, queue } => {
             c.advance_revision(revision)
             for item in queue { c.confirm_queued(item, revision) }
             c.view.queue = queue.clone()
-            if recovered is .Some(rec) {
-                c.view.recovered = rec.clone()
-            }
         }
         .Questions { revision, questions } => {
             c.advance_revision(revision)
