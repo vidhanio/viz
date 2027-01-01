@@ -42,14 +42,6 @@ test "client usage_view and tree_usage aggregate subtrees, separate currencies, 
             viz.contract.ThreadUsageView { target: outsider, revision: viz.contract.Revision { value: 5 }, input_tokens: 500, output_tokens: 500, cost: .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "USD" }, amount: "9.00" }) }
             viz.contract.ThreadUsageView { target: other_proj, revision: viz.contract.Revision { value: 6 }, input_tokens: 600, output_tokens: 600, cost: .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "EUR" }, amount: "4.00" }) }
         ]
-        quotas: [
-            viz.contract.QuotaView {
-                provider: "anthropic"
-                windows: [viz.contract.QuotaWindowView { name: "5h", used_basis_points: 6000, resets_at: viz.contract.Timestamp { value: 10800000000000 }, ahead_of_pace: true }]
-                checked_at: .Some(viz.contract.Timestamp { value: 1000000000 })
-                last_error: .Some("rate limited")
-            }
-        ]
     }
 
     let c = local(session(1))
@@ -68,7 +60,6 @@ test "client usage_view and tree_usage aggregate subtrees, separate currencies, 
     assert(sub.currencies[1].currency == viz.contract.CurrencyCode { value: "USD" })
     assert(sub.currencies[1].total == "0.30")
     assert(sub.currencies[1].counted_threads == 2)
-    assert(sub.quotas.len() == 1)
 
     // Project scoped to project 1 includes outsider but not other_proj.
     let proj = c.tree_usage(destination(.Some(1), 0))

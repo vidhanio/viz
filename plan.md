@@ -50,7 +50,7 @@ Enforced by Blood manifests and `blood check --frozen`:
 | `src/connection` (`viz.connection`) | Client, Contract, Transport | `[]` | Client connection driver delivering replies and ordered events |
 | `src/cli` (`viz.cli`) | Client, Connection | `[]` | Unified `@derive(cli.Command)` tree, `cli.Value` parsers, formatting, exit codes |
 | `app/` (`viz`) | Runtime, CLI (later TUI/Desktop) | Host | Root composition (`VIZ_STATE`, `VIZ_CONFIG`, `VIZ_THREAD`), live layers |
-| `tools/lab` (`lab`) | Both sides & drivers | Test/Host | Deterministic simulation, replay (`just replay FILE`), scripted agent |
+| `tools/lab` (`lab`) | Both sides & drivers | Test/Host | Model/E2E tests and scripted agent |
 
 ### Standalone Libraries under `pkg/`
 
@@ -130,8 +130,7 @@ Four deterministic sequences required in 2c: (1) *Correct now, follow up later*,
 - **Testing ladder:**
   1. Plain Blood unit tests for local rules and newtype parsing.
   2. `verify.Model` + `verify.Spec.explore`/`conform` + `verify.ReachTracker` + `verify.breaks` for stateful/concurrent invariants (server admission, queue/steering, client reconciliation, wakeups).
-  3. Seeded simulation & typed replay in `tools/lab` (`just replay FILE`) sharing production transitions and virtual time/faults (`std.sim` where adapters use services).
-  4. Real isolated boundaries (`sql.sqlite.Open`, Unix sockets, ACP v1/v2 subprocess pipes, temp Git repos, isolated SSH) in `tools/lab/host_*_tests.blood` (`@tag("process")`).
+  3. Real isolated boundaries (`sql.sqlite.Open`, Unix sockets, ACP v1/v2 subprocess pipes, temp Git repos, isolated SSH) in `tools/lab/host_*_tests.blood` (`@tag("process")`).
 - **Deliverables:**
   - [x] **3a · Cross-feature recovery (`tools/lab/host_acceptance_tests.blood`):** Project lead delegates local & remote worktree children with deleted-source attachments; disconnect, live deferred questions, second client answers with lost ack + idempotent retry, finishes, wakes lead once + watched remote completion; restart both servers and verify blobs, receipts, worktrees, federated search, and zero post-restart wakeups. Second scenario (`@tag("host")`) with persistent `sql.sqlite.Open`, one-shot + repeating timers, paused bot, and `LocalDiscordTransport` layer across restarts.
   - [x] **3b · Isolation, report & speed:** Stale plan cleanup, clean isolated temp paths across all suites, zero-lint `just gate`, reproducible `nix build .#default`, and verified speed budgets: focused rule (`<1s` warm), `just test changed` (`<10s`), warm `just gate` (`<30s`).

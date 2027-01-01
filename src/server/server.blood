@@ -33,7 +33,6 @@ pub struct State {
     priv subscriptions: SubscriptionBook = SubscriptionBook.new()
     priv entry_counts: Map<viz.contract.Target, u64> = Map.new()
     priv costs: CostLedger = CostLedger.new()
-    priv quotas: QuotaTracker = QuotaTracker.new()
 }
 
 pub fn State.new(machine: viz.contract.Machine, cwd: str = ".") -> State {

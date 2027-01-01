@@ -1,6 +1,6 @@
 namespace viz.client
 
-/// Aggregated token totals, exact per-currency costs, and visible subscription quotas.
+/// Aggregated token totals and exact per-currency costs.
 @derive(Eq)
 pub struct UsageSummary {
     pub threads: Vec<viz.contract.ThreadUsageView> = []
@@ -8,7 +8,6 @@ pub struct UsageSummary {
     pub missing_cost_threads: u64 = 0
     pub input_tokens: u64 = 0
     pub output_tokens: u64 = 0
-    pub quotas: Vec<viz.contract.QuotaView> = []
 }
 
 priv fn parse_decimal(text: str) -> decimal.Decimal {
@@ -100,28 +99,21 @@ pub fn summarize_usage_snapshot(
     }
     currencies.sort_by { a, b => a.currency.cmp(b.currency) }
 
-    let quotas: Vec<viz.contract.QuotaView> = []
-    for q in usage.quotas {
-        quotas.push(q.clone())
-    }
-
     UsageSummary {
         threads
         currencies
         missing_cost_threads
         input_tokens
         output_tokens
-        quotas
     }
 }
 
-/// Projects all observed thread usage reports and visible subscription quotas.
+/// Projects all observed thread usage reports.
 pub fn Client.usage_view(c: Client) -> UsageSummary {
     summarize_usage_snapshot(c.view.usage, c.view.catalog, .None)
 }
 
-/// Projects usage reports scoped to `scope` (project when `thread == 0`, subtree otherwise)
-/// along with visible subscription quotas.
+/// Projects usage reports scoped to `scope` (project when `thread == 0`, subtree otherwise).
 pub fn Client.tree_usage(c: Client, scope: viz.contract.Target) -> UsageSummary {
     summarize_usage_snapshot(c.view.usage, c.view.catalog, .Some(scope))
 }

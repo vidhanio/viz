@@ -311,16 +311,6 @@ priv fn validate_usage(usage: viz.contract.UsageSnapshot, max_threads: u64) fail
             check_len(cost.amount, viz.contract.MAX_USAGE_TEXT)?
         }
     }
-    if usage.quotas.len() > viz.contract.MAX_QUOTA_PROVIDERS { fail .Limit }
-    for q in usage.quotas {
-        check_len(q.provider, viz.contract.MAX_USAGE_TEXT)?
-        if q.windows.len() > viz.contract.MAX_QUOTA_WINDOWS { fail .Limit }
-        for w in q.windows {
-            check_len(w.name, viz.contract.MAX_USAGE_TEXT)?
-            if w.used_basis_points > 10000 { fail .Malformed }
-        }
-        if q.last_error is .Some(e) { check_len(e, viz.contract.MAX_USAGE_TEXT)? }
-    }
 }
 
 priv fn validate_delta(d: viz.contract.Delta) fails { Error } {

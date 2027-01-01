@@ -37,7 +37,7 @@ priv fn lab_withdraw_question(mut s: viz.server.State, target: viz.contract.Targ
 
 test "retry-after-lost-reply with only client and server values" {
     let machine = viz.contract.Machine { value: 1 }
-    let target = thread_target(atlas("retry-after-lost-reply", []), 1)
+    let target = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
     let a = viz.client.Client.new(viz.contract.SessionId { value: 11 }, machine)
     let b = viz.client.Client.new(viz.contract.SessionId { value: 22 }, machine)
     let s = viz.server.State.new(machine)
@@ -259,7 +259,7 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
     assert(s.commit_delivery(move wake_plan))
     assert(!sync_client_via_deltas(s, mut sub))
 
-    // 5. Ephemeral tasks, CancelTask, notices, commands, usage, and quotas.
+    // 5. Ephemeral tasks, CancelTask, notices, commands, and usage.
     s.record_task(viz.contract.BackgroundTask {
         id: viz.contract.TaskId { value: "tool-1" },
         target: t1,
@@ -298,16 +298,6 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
         output_tokens: 45,
         cost: .Some(viz.server.CostAmount.parse_str("USD", "0.15")?),
     })?)
-    assert(!sync_client_via_deltas(s, mut sub))
-
-    let sref = viz.server.SecretRef.parse("ANTHROPIC_API_KEY")?
-    s.configure_quota(viz.server.ProviderConfig {
-        id: viz.server.ProviderId.parse("anthropic")?,
-        enabled: true,
-        secret: .Some(sref.clone()),
-        interval_ns: 60_000_000_000u64,
-    }, viz.contract.Timestamp { value: 100 })?
-    s.set_secret_presence(sref, .Available, viz.contract.Timestamp { value: 100 })
     assert(!sync_client_via_deltas(s, mut sub))
 
     // 6. Stop + Interrupted + Delete (cascading catalog prune).

@@ -476,41 +476,7 @@ test "host git inspection covers status, branches, files, and diffs" {
 
         let root = RepoRoot.parse(repo_dir)?
 
-        // 1. Status
-        let st = repo_status(root)?
-        assert !st.is_clean()
-        assert st.head_branch == .Some(BranchName { value: "main" })
-        assert st.head_oid == .Some(CommitOid.from_oid(c1))
-        assert st.has_staged()
-        assert st.has_unstaged()
-        assert st.has_untracked()
-        assert !st.has_conflicts()
-
-        // 2. Branches
-        let branches = list_branches(root)?
-        assert branches.len() == 2u64
-        let saw_main = false
-        let saw_feat = false
-        for b in branches {
-            if b.name.value == "main" {
-                saw_main = true
-                assert b.is_current
-                assert b.head == .Some(CommitOid.from_oid(c1))
-            } else if b.name.value == "feature" {
-                saw_feat = true
-                assert !b.is_current
-                assert b.head == .Some(CommitOid.from_oid(c2))
-            }
-        }
-        assert saw_main && saw_feat
-
-        // 3. Files (tracked, modified, untracked)
-        let files = list_files(root)?
-        assert files.tracked == ["a.txt", "b.txt"]
-        assert files.modified == ["a.txt"]
-        assert files.untracked == ["notes.txt"]
-
-        // 4. Staged diff (HEAD -> index)
+        // 1. Staged diff (HEAD -> index)
         let staged = compute_diff(root, .Staged)?
         assert staged.files.len() == 1u64
         assert staged.files[0].path == "a.txt"
@@ -518,26 +484,26 @@ test "host git inspection covers status, branches, files, and diffs" {
         assert staged.unified.contains("+two-staged")
         assert !staged.unified.contains("two-unstaged")
 
-        // 5. Unstaged diff (index -> working tree)
+        // 2. Unstaged diff (index -> working tree)
         let unstaged = compute_diff(root, .Unstaged)?
         assert unstaged.files.len() == 1u64
         assert unstaged.files[0].path == "a.txt"
         assert unstaged.unified.contains("-two-staged")
         assert unstaged.unified.contains("+two-unstaged")
 
-        // 6. Working tree diff (HEAD -> working tree + untracked)
+        // 3. Working tree diff (HEAD -> working tree + untracked)
         let wt = compute_diff(root, .WorkingTree)?
         assert wt.files.len() == 2u64
         assert wt.unified.contains("+two-unstaged")
         assert wt.unified.contains("+scratch")
 
-        // 7. Commit diff (feature commit c2)
+        // 4. Commit diff (feature commit c2)
         let cdiff = compute_diff(root, .Commit(c2.to_hex()))?
         assert cdiff.files.len() == 2u64
         assert cdiff.unified.contains("+feature-b")
         assert cdiff.unified.contains("+added-on-feature")
 
-        // 8. BranchRange diff (main..feature)
+        // 5. BranchRange diff (main..feature)
         let bdiff = compute_diff(root, .BranchRange { base: "main", head: "feature" })?
         assert bdiff.files.len() == 2u64
         assert bdiff.unified.contains("-base-b")

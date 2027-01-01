@@ -19,37 +19,12 @@ priv struct UsageThreadJson {
 }
 
 @derive(std.Json)
-priv struct UsageQuotaWindowJson {
-    priv name: str
-    priv used_percent: str
-    priv used_basis_points: u64
-    priv resets_at: str
-    priv ahead_of_pace: bool
-}
-
-@derive(std.Json)
-priv struct UsageQuotaJson {
-    priv provider: str
-    priv checked_at: Option<str>
-    priv last_error: Option<str>
-    priv windows: Vec<UsageQuotaWindowJson>
-}
-
-@derive(std.Json)
 priv struct UsageOutputJson {
     priv threads: Vec<UsageThreadJson>
     priv currencies: Vec<UsageCurrencyJson>
     priv missing_cost_threads: u64
     priv input_tokens: u64
     priv output_tokens: u64
-    priv quotas: Vec<UsageQuotaJson>
-}
-
-priv fn format_basis_points(bp: u64) -> str {
-    let whole = bp / 100
-    let frac = bp % 100
-    let pad = if frac < 10 { "0" } else { "" }
-    "$whole.$pad$frac%"
 }
 
 fn format_unix_ns_rfc3339(ns: u64) -> str {
@@ -82,37 +57,12 @@ priv fn build_usage_output(summary: viz.client.UsageSummary) -> UsageOutputJson 
             counted_threads: c.counted_threads
         })
     }
-    let quotas: Vec<UsageQuotaJson> = []
-    for q in summary.quotas {
-        let windows: Vec<UsageQuotaWindowJson> = []
-        for w in q.windows {
-            windows.push(UsageQuotaWindowJson {
-                name: w.name.clone()
-                used_percent: format_basis_points(w.used_basis_points)
-                used_basis_points: w.used_basis_points
-                resets_at: format_unix_ns_rfc3339(w.resets_at.value)
-                ahead_of_pace: w.ahead_of_pace
-            })
-        }
-        let checked_at: Option<str> = if q.checked_at is .Some(ts) {
-            .Some(format_unix_ns_rfc3339(ts.value))
-        } else {
-            .None
-        }
-        quotas.push(UsageQuotaJson {
-            provider: q.provider.clone()
-            checked_at
-            last_error: q.last_error.clone()
-            windows
-        })
-    }
     UsageOutputJson {
         threads
         currencies
         missing_cost_threads: summary.missing_cost_threads
         input_tokens: summary.input_tokens
         output_tokens: summary.output_tokens
-        quotas
     }
 }
 
@@ -133,21 +83,6 @@ priv fn render_usage_human(out: UsageOutputJson) -> str {
         if out.missing_cost_threads > 0 {
             let label = if out.missing_cost_threads == 1 { "thread" } else { "threads" }
             text.push("  missing: ${out.missing_cost_threads} $label\n")
-        }
-    }
-    if out.quotas.is_empty() {
-        text.push("Quotas: none\n")
-    } else {
-        text.push("Quotas:\n")
-        for q in out.quotas {
-            text.push("  ${q.provider}\n")
-            for w in q.windows {
-                let pace = if w.ahead_of_pace { "  [ahead of pace]" } else { "" }
-                text.push("    ${w.name}  ${w.used_percent} used  resets ${w.resets_at}$pace\n")
-            }
-            if q.last_error is .Some(err) {
-                text.push("    last error: $err\n")
-            }
         }
     }
     text

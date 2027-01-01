@@ -626,19 +626,30 @@ priv fn collect_unmerged_commits(repo: git.Repo, head_branch: Option<BranchName>
 }
 
 priv fn preview_worktree_removal_with_repo(resolved: RepoRoot, repo: git.Repo) -> RemovalPreview needs { std.sys.Fs } fails { WorktreeError } {
-    let st = repo_status_with_repo(resolved, repo) catch { e => fail .Git { error: e } }
+    let head_branch_raw = git.refs.head_branch(repo) catch {
+        std.sys.IoError { kind, path, .. } => fail .Git { error: .Io { kind, path } }
+        e => fail .Git { error: .Git { error: e } }
+    }
+    let head_branch: Option<BranchName> = match head_branch_raw {
+        .Some(name) => .Some(BranchName.parse(name) catch { e => fail .Git { error: e } })
+        .None => .None
+    }
+    let raw_entries = git.status.status(repo, git.status.Options.default()) catch {
+        std.sys.IoError { kind, path, .. } => fail .Git { error: .Io { kind, path } }
+        e => fail .Git { error: .Git { error: e } }
+    }
 
     let uncommitted: Vec<str> = []
     let untracked: Vec<str> = []
     let seen_uncommitted: Set<str> = Set.new<str>()
-    for e in st.entries {
+    for e in raw_entries {
         if e.worktree is .Untracked {
             untracked.push(e.path.clone())
         } else if seen_uncommitted.insert(e.path.clone()) {
             uncommitted.push(e.path.clone())
         }
     }
-    let unmerged = collect_unmerged_commits(repo, st.head_branch)?
+    let unmerged = collect_unmerged_commits(repo, head_branch)?
     let reasons: Vec<str> = []
     if !uncommitted.is_empty() {
         reasons.push("${uncommitted.len()} uncommitted file(s)")
@@ -652,7 +663,7 @@ priv fn preview_worktree_removal_with_repo(resolved: RepoRoot, repo: git.Repo) -
     let safe = reasons.is_empty()
     RemovalPreview {
         worktree: resolved.clone(),
-        branch: st.head_branch,
+        branch: head_branch,
         uncommitted_files: move uncommitted,
         untracked_files: move untracked,
         unmerged_commits: move unmerged,

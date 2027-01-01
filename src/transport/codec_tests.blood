@@ -549,17 +549,6 @@ test "usage snapshot round-trips and enforces bounds" {
                 input_tokens: 10, output_tokens: 2, cost: .None,
             },
         ],
-        quotas: [
-            viz.contract.QuotaView {
-                provider: "anthropic",
-                windows: [viz.contract.QuotaWindowView {
-                    name: "5h", used_basis_points: 6000,
-                    resets_at: viz.contract.Timestamp { value: 10800000000000 }, ahead_of_pace: true,
-                }],
-                checked_at: .Some(viz.contract.Timestamp { value: 1000000000 }),
-                last_error: .Some("rate limited"),
-            },
-        ],
     }
     round_trip(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 5 }, usage: usage.clone() })))?
     round_trip(.Answer(.Usage(usage)))?
@@ -573,26 +562,6 @@ test "usage snapshot round-trips and enforces bounds" {
     // On-demand Response.Usage allows > MAX_THREAD_USAGE threads without silent truncation.
     round_trip(.Answer(.Usage(too_many_threads)))?
 
-    let too_many_providers = viz.contract.UsageSnapshot {
-        quotas: Vec.filled(viz.contract.MAX_QUOTA_PROVIDERS + 1, viz.contract.QuotaView { provider: "p" }),
-    }
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: too_many_providers })))) is .Err(.Limit))
-
-    let too_many_windows = viz.contract.UsageSnapshot {
-        quotas: [viz.contract.QuotaView {
-            provider: "p",
-            windows: Vec.filled(viz.contract.MAX_QUOTA_WINDOWS + 1, viz.contract.QuotaWindowView {
-                name: "w", used_basis_points: 100, resets_at: viz.contract.Timestamp { value: 1 }, ahead_of_pace: false,
-            }),
-        }],
-    }
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: too_many_windows })))) is .Err(.Limit))
-
-    let long_err = viz.contract.UsageSnapshot {
-        quotas: [viz.contract.QuotaView { provider: "p", last_error: .Some(std.text.repeat("e", viz.contract.MAX_USAGE_TEXT + 1)) }],
-    }
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: long_err })))) is .Err(.Limit))
-
     let empty_cost = viz.contract.UsageSnapshot {
         threads: [viz.contract.ThreadUsageView {
             target: dest, revision: viz.contract.Revision { value: 1 }, input_tokens: 1, output_tokens: 1,
@@ -600,17 +569,6 @@ test "usage snapshot round-trips and enforces bounds" {
         }],
     }
     assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: empty_cost })))) is .Err(.Malformed))
-
-    let bad_bp = pack_body(.Answer(.Snapshot(viz.contract.Snapshot {
-        machine, revision: viz.contract.Revision { value: 1 },
-        usage: viz.contract.UsageSnapshot {
-            quotas: [viz.contract.QuotaView {
-                provider: "p",
-                windows: [viz.contract.QuotaWindowView { name: "5h", used_basis_points: 10001, resets_at: viz.contract.Timestamp { value: 1 }, ahead_of_pace: true }],
-            }],
-        },
-    })))
-    assert((try decode(bad_bp.view_of())) is .Err(.Malformed))
 }
 
 test "blob RPCs and ordered attachments round-trip and reject invalid digests or bounds" {

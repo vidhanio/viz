@@ -1,5 +1,282 @@
 namespace viz.connection
 
+@derive(Copy, Eq, Show)
+pub enum Delivery { Connected, Reply, Snapshot, Event, Idle, Page }
+
+@derive(Copy, Show)
+pub enum Replaced { Store }
+
+@derive(Eq, Show)
+pub enum Failure {
+    Lost
+    TimedOut
+    Capacity
+    Refused
+    Denied(viz.contract.Refusal)
+    Incompatible(str)
+}
+
+fn check_perform_outcome(client: viz.client.Client, id: viz.contract.Operation) fails { Failure } {
+    match client.outcome(id) {
+        .Accepted(_) => {}
+        .Refused(reason) => fail .Denied(reason)
+        .Unknown => fail .Lost
+    }
+}
+
+@derive(Eq)
+pub struct BlobPayload {
+    pub info: viz.contract.BlobRef
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub struct BlobCleanupResult {
+    pub removed: u64
+    pub retained: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlobFailure {
+    Lost
+    Capacity
+    TooLarge
+    NotFound
+    DigestMismatch
+    InvalidDigest
+    EmptyInput
+    UnsupportedImage
+    Io
+}
+
+fn map_blob_error(err: viz.contract.BlobError) -> BlobFailure {
+    match err {
+        .TooLarge => .TooLarge
+        .NotFound => .NotFound
+        .DigestMismatch => .DigestMismatch
+        .InvalidDigest => .InvalidDigest
+        .EmptyInput => .EmptyInput
+        .UnsupportedImage => .UnsupportedImage
+        .Io => .Io
+    }
+}
+
+fn decode_put_blob(move res: viz.transport.Response) -> viz.contract.BlobRef fails { BlobFailure } {
+    match move res {
+        .BlobStored(info) => info
+        .Refused(err) => fail map_blob_error(err)
+        .Limit | .Busy => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
+fn decode_get_blob(
+    requested: viz.contract.BlobDigest,
+    move res: viz.transport.Response,
+) -> BlobPayload fails { BlobFailure } {
+    match move res {
+        .BlobData { info, bytes } => {
+            if info.digest != requested
+                || info.size_bytes != bytes.len()
+                || viz.contract.BlobDigest.from_bytes(bytes.view_of()) != requested
+            {
+                fail .DigestMismatch
+            }
+            BlobPayload { info, bytes }
+        }
+        .Refused(err) => fail map_blob_error(err)
+        .Limit | .Busy => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
+fn decode_cleanup_blobs(move res: viz.transport.Response) -> BlobCleanupResult fails { BlobFailure } {
+    match move res {
+        .BlobsCleaned { removed, retained } => BlobCleanupResult { removed, retained }
+        .Refused(err) => fail map_blob_error(err)
+        .Limit | .Busy => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
+/// Compact reply-correlation token stored instead of cloning full outbound requests
+/// (such as 20 MiB `PutBlob` payloads).
+enum ExpectedReply {
+    Hello
+    Submit(viz.contract.Operation, viz.contract.CommandHash)
+    Subscribe
+    Next
+    Read(viz.contract.Query)
+    Usage
+    Connectors
+    DiscordSend
+    DiscordRead
+    DiscordReact
+    PutBlob
+    GetBlob
+    CleanupBlobs
+}
+
+fn ExpectedReply.from_request(req: viz.transport.Request) -> ExpectedReply {
+    match req {
+        .Hello(_) => .Hello
+        .Submit(cmd) => .Submit(cmd.id, cmd.hash())
+        .Subscribe => .Subscribe
+        .Next => .Next
+        .Read(q) => .Read(q.clone())
+        .Usage(_) => .Usage
+        .Connectors => .Connectors
+        .DiscordSend { .. } => .DiscordSend
+        .DiscordRead { .. } => .DiscordRead
+        .DiscordReact { .. } => .DiscordReact
+        .PutBlob { .. } => .PutBlob
+        .GetBlob(_) => .GetBlob
+        .CleanupBlobs { .. } => .CleanupBlobs
+    }
+}
+
+/// Shared request/response protocol state for unified `PeerLink`.
+struct ProtocolState {
+    ready: bool = false
+    waiting: Option<ExpectedReply> = .None
+    last_batch_full: bool = false
+}
+
+fn ProtocolState.hello() -> ProtocolState {
+    ProtocolState { ready: false, waiting: .Some(.Hello), last_batch_full: false }
+}
+
+fn ProtocolState.expect_ready(p: ProtocolState) fails { viz.transport.Error } {
+    if !p.ready { fail .OutOfOrder }
+    if p.waiting.is_some() { fail .Busy }
+}
+
+fn ProtocolState.mark_waiting(mut p: ProtocolState, move expected: ExpectedReply) {
+    p.waiting = .Some(move expected)
+}
+
+fn ProtocolState.reset(mut p: ProtocolState) {
+    p.ready = false
+    p.waiting = .None
+}
+
+fn ProtocolState.take_waiting(mut p: ProtocolState) -> ExpectedReply fails { viz.transport.Error } {
+    let .Some(expected) = std.mem.take(mut p.waiting) else { fail .OutOfOrder }
+    expected
+}
+
+fn ProtocolState.accept_wire_response(
+    mut p: ProtocolState,
+    expected: ExpectedReply,
+    response: viz.transport.Response,
+) fails { viz.transport.Error } {
+    p.waiting = .None
+    match response {
+        .Incompatible => fail .Incompatible
+        .Busy => fail .Busy
+        .Limit => fail .Limit
+        .Welcome(_, _) => {
+            if !(expected is .Hello) { fail .OutOfOrder }
+            p.ready = true
+        }
+        .Reply(reply) => {
+            let .Submit(op, hash) = expected else { fail .OutOfOrder }
+            if reply.command.id != op || reply.command.hash() != hash { fail .OutOfOrder }
+        }
+        .Snapshot(_) => {
+            if !(expected is .Subscribe | .Next) { fail .OutOfOrder }
+        }
+        .Events { .. } => {
+            if !(expected is .Next) { fail .OutOfOrder }
+        }
+        .Page(_) => {
+            if !(expected is .Read(_)) { fail .OutOfOrder }
+        }
+        .Usage(_) => {
+            if !(expected is .Usage) { fail .OutOfOrder }
+        }
+        .Connectors(_) => {
+            if !(expected is .Connectors) { fail .OutOfOrder }
+        }
+        .DiscordSent { .. } => {
+            if !(expected is .DiscordSend) { fail .OutOfOrder }
+        }
+        .DiscordMessages(_) => {
+            if !(expected is .DiscordRead) { fail .OutOfOrder }
+        }
+        .DiscordReacted => {
+            if !(expected is .DiscordReact) { fail .OutOfOrder }
+        }
+        .DiscordError(_) => {
+            if !(expected is .DiscordSend | .DiscordRead | .DiscordReact) { fail .OutOfOrder }
+        }
+        .Idle => {
+            if !(expected is .Next) { fail .OutOfOrder }
+        }
+        .BlobStored(_) => {
+            if !(expected is .PutBlob) { fail .OutOfOrder }
+        }
+        .BlobData { .. } => {
+            if !(expected is .GetBlob) { fail .OutOfOrder }
+        }
+        .BlobsCleaned { .. } => {
+            if !(expected is .CleanupBlobs) { fail .OutOfOrder }
+        }
+        .Refused(_) => {
+            if !(expected is .PutBlob | .GetBlob | .CleanupBlobs) { fail .OutOfOrder }
+        }
+    }
+}
+
+fn ProtocolState.apply_response(
+    mut p: ProtocolState,
+    expected: ExpectedReply,
+    response: viz.transport.Response,
+    mut client: viz.client.Client,
+) -> Delivery fails { viz.transport.Error, Replaced } {
+    p.waiting = .None
+    match response {
+        .Incompatible => fail .Incompatible
+        .Busy => fail .Busy
+        .Limit => fail .Limit
+        .Welcome(machine, instance) => {
+            if !(expected is .Hello) { fail .OutOfOrder }
+            if !client.attach(machine, instance) { fail .Store }
+            p.ready = true
+            .Connected
+        }
+        .Reply(reply) => {
+            let .Submit(op, hash) = expected else { fail .OutOfOrder }
+            if reply.command.id != op || reply.command.hash() != hash { fail .OutOfOrder }
+            client.receive(reply)
+            .Reply
+        }
+        .Snapshot(snapshot) => {
+            if !(expected is .Subscribe | .Next) { fail .OutOfOrder }
+            p.last_batch_full = false
+            client.observe(snapshot)
+            .Snapshot
+        }
+        .Events { from_seq, to_seq, deltas } => {
+            if !(expected is .Next) { fail .OutOfOrder }
+            p.last_batch_full = deltas.len() >= viz.contract.MAX_DELTAS_PER_BATCH
+            client.apply_events(from_seq, to_seq, deltas.view_of())
+            .Event
+        }
+        .Page(page) => {
+            let .Read(q) = expected else { fail .OutOfOrder }
+            if !client.observe_page(q, page) { fail .OutOfOrder }
+            .Page
+        }
+        .Idle => {
+            if !(expected is .Next) { fail .OutOfOrder }
+            p.last_batch_full = false
+            .Idle
+        }
+        .Usage(_) | .Connectors(_) | .DiscordSent { .. } | .DiscordMessages(_) | .DiscordReacted | .DiscordError(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
+    }
+}
+
 /// Bounded timeout used when probing remote machines (`viz machines` / `--all-machines`).
 pub const SSH_PROBE_TIMEOUT_NS: u64 = 3_000_000_000u64
 /// Default bounded timeout for remote commands executed over SSH (`viz --machine <name>`).
@@ -181,7 +458,7 @@ pub fn PeerLink.open_unix(
         std.sys.IoError { kind, path: err_path } => fail peer_from_io(std.sys.IoError { kind, path: err_path })
         err => fail peer_from_transport(err)
     }
-    PeerLink { transport: PeerTransport.unix(move stream), proto: ProtocolState.hello(version) }
+    PeerLink { transport: PeerTransport.unix(move stream), proto: ProtocolState.hello() }
 }
 
 pub fn PeerLink.open_unix_within(
@@ -197,7 +474,7 @@ pub fn PeerLink.open_unix_within(
         std.sys.IoError { kind, path: err_path } => fail peer_from_io(std.sys.IoError { kind, path: err_path })
         err => fail peer_from_transport(err)
     }
-    PeerLink { transport: PeerTransport.unix(move stream), proto: ProtocolState.hello(version) }
+    PeerLink { transport: PeerTransport.unix(move stream), proto: ProtocolState.hello() }
 }
 
 pub fn PeerLink.from_ssh_stream(
@@ -207,7 +484,7 @@ pub fn PeerLink.from_ssh_stream(
 ) -> PeerLink needs { std.sys.Process, std.sys.Clock } fails { PeerError } {
     errdefer viz.transport.SshStream.close(move stream)
     stream.send_request(.Hello(version), timeout_ns) catch { err => fail peer_from_ssh(move err) }
-    PeerLink { transport: PeerTransport.ssh(move stream, timeout_ns), proto: ProtocolState.hello(version) }
+    PeerLink { transport: PeerTransport.ssh(move stream, timeout_ns), proto: ProtocolState.hello() }
 }
 
 pub fn PeerLink.open_command(
@@ -239,12 +516,25 @@ priv fn PeerLink.request(
     timeout_override_ns: Option<u64> = .None,
 ) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
     link.proto.expect_ready() catch { err => fail peer_from_transport(err) }
-    link.transport.send(req.clone(), timeout_override_ns)?
-    link.proto.mark_waiting(move req)
+    let expected = ExpectedReply.from_request(req)
+    link.transport.send(move req, timeout_override_ns)?
+    link.proto.mark_waiting(move expected)
+}
+
+pub fn PeerLink.submit(mut link: PeerLink, cmd: viz.contract.Command) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+    link.request(.Submit(cmd.clone()))?
 }
 
 pub fn PeerLink.subscribe(mut link: PeerLink) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
     link.request(.Subscribe)?
+}
+
+pub fn PeerLink.next(mut link: PeerLink) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+    link.request(.Next)?
+}
+
+pub fn PeerLink.query(mut link: PeerLink, q: viz.contract.Query) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+    link.request(.Read(q.clone()))?
 }
 
 priv fn PeerLink.receive_response(
@@ -252,9 +542,9 @@ priv fn PeerLink.receive_response(
     timeout_override_ns: Option<u64> = .None,
 ) -> viz.transport.Response needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
     errdefer link.proto.reset()
-    let req = link.proto.peek_waiting() catch { err => fail peer_from_transport(err) }
+    let expected = link.proto.take_waiting() catch { err => fail peer_from_transport(err) }
     let response = link.transport.recv(timeout_override_ns)?
-    link.proto.accept_wire_response(req, response) catch { err => fail peer_from_transport(err) }
+    link.proto.accept_wire_response(expected, response) catch { err => fail peer_from_transport(err) }
     response
 }
 
@@ -267,9 +557,9 @@ priv fn PeerLink.receive_with_timeout(
         link.proto.reset()
         client.disconnect()
     }
-    let req = link.proto.peek_waiting() catch { err => fail peer_from_transport(err) }
+    let expected = link.proto.take_waiting() catch { err => fail peer_from_transport(err) }
     let response = link.transport.recv(timeout_override_ns)?
-    try { link.proto.apply_response(req, response, mut client)? } catch {
+    try { link.proto.apply_response(expected, response, mut client)? } catch {
         Replaced.Store => fail Replaced.Store
         err => fail peer_from_transport(err)
     }

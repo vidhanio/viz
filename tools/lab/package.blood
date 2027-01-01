@@ -1,6 +1,5 @@
 Package {
     name: "lab"
-    entry: "lab.main"
     caps: [.Env, .Stdio, .Fs]
     test_caps: [.Net, .Clock, .Random, .Process, .Scheduler]
     test_deps: [

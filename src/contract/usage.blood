@@ -2,8 +2,6 @@ namespace viz.contract
 
 pub const MAX_THREAD_USAGE: u64 = 64
 pub const MAX_USAGE_QUERY_THREADS: u64 = 16_384
-pub const MAX_QUOTA_PROVIDERS: u64 = 32
-pub const MAX_QUOTA_WINDOWS: u64 = 16
 pub const MAX_USAGE_TEXT: u64 = 64
 
 /// ISO-4217 currency code label (e.g. "USD", "EUR").
@@ -35,27 +33,8 @@ pub struct ThreadUsageView {
     pub cost: Option<CostView> = .None
 }
 
-/// One visible subscription quota accounting window evaluated at snapshot time.
-@derive(Eq, bind.Pack)
-pub struct QuotaWindowView {
-    pub name: str
-    pub used_basis_points: u64
-    pub resets_at: Timestamp
-    pub ahead_of_pace: bool
-}
-
-/// Visible quota status for a single provider whose secret requirement is met.
-@derive(Eq, bind.Pack)
-pub struct QuotaView {
-    pub provider: str
-    pub windows: Vec<QuotaWindowView> = []
-    pub checked_at: Option<Timestamp> = .None
-    pub last_error: Option<str> = .None
-}
-
-/// Snapshot projection of per-thread usage reports and visible subscription quotas.
+/// Snapshot projection of per-thread usage reports.
 @derive(Eq, bind.Pack)
 pub struct UsageSnapshot {
     pub threads: Vec<ThreadUsageView> = []
-    pub quotas: Vec<QuotaView> = []
 }

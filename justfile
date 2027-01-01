@@ -38,18 +38,11 @@ test target="pure":
       *)       exec blood test --all-reaching "{{target}}" ;;
     esac
 
-# Rebuild Lab from this checkout and replay a saved trace
-replay file:
-    mkdir -p target/bin
-    blood build lab.main -o target/bin/lab
-    target/bin/lab {{quote(file)}}
-
 # Build both executables locally
 build:
     mkdir -p target/bin
     blood build viz.main -o target/bin/viz
     blood build lab.agent.main -o target/bin/scripted-agent
-    blood build lab.main -o target/bin/lab
 
 # Exercise only the freshly built CLI
 test-cli: build

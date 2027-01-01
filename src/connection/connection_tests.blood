@@ -2,11 +2,11 @@ namespace viz.connection
 
 test "ProtocolState tracks last_batch_full across split >64-delta same-revision batches" {
     let client = viz.client.for_machine(viz.client.session(1u64), 1u64)
-    let proto = ProtocolState.hello(viz.transport.VERSION)
+    let proto = ProtocolState.hello()
     let machine = viz.contract.Machine { value: 1u64 }
     let store_id = viz.contract.StoreId { value: 42u64 }
 
-    assert(proto.apply_response(.Hello(viz.transport.VERSION), .Welcome(machine, store_id), mut client)? == .Connected)
+    assert(proto.apply_response(.Hello, .Welcome(machine, store_id), mut client)? == .Connected)
     assert(proto.apply_response(.Subscribe, .Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 1u64 } }), mut client)? == .Snapshot)
     assert(!proto.last_batch_full)
 
@@ -60,16 +60,54 @@ test "ProtocolState tracks last_batch_full across split >64-delta same-revision 
 
 test "ProtocolState.expect_ready refuses unready and in-flight requests" {
     let client = viz.client.for_machine(viz.client.session(1u64), 1u64)
-    let proto = ProtocolState.hello(viz.transport.VERSION)
+    let proto = ProtocolState.hello()
     assert((try proto.expect_ready()) == .Err(.OutOfOrder))
 
     let machine = viz.contract.Machine { value: 1u64 }
     let store_id = viz.contract.StoreId { value: 7u64 }
-    assert(proto.apply_response(.Hello(viz.transport.VERSION), .Welcome(machine, store_id), mut client)? == .Connected)
+    assert(proto.apply_response(.Hello, .Welcome(machine, store_id), mut client)? == .Connected)
     assert((try proto.expect_ready()).is_ok())
 
     proto.mark_waiting(.Subscribe)
     assert((try proto.expect_ready()) == .Err(.Busy))
+}
+
+test "ProtocolState correlates Submit replies strictly by operation id and command hash" {
+    let client = viz.client.for_machine(viz.client.session(1u64), 1u64)
+    let proto = ProtocolState.hello()
+    let machine = viz.contract.Machine { value: 1u64 }
+    let store_id = viz.contract.StoreId { value: 7u64 }
+    assert(proto.apply_response(.Hello, .Welcome(machine, store_id), mut client)? == .Connected)
+
+    let cmd = client.create(viz.contract.Target.all())
+    let other_op = viz.contract.Command {
+        id: viz.contract.Operation { session: cmd.id.session, sequence: cmd.id.sequence + 1 }
+        machine
+        target: cmd.target
+        intent: cmd.intent.clone()
+    }
+    let tampered_hash = viz.contract.Command {
+        id: cmd.id
+        machine
+        target: cmd.target
+        intent: .StartThread("tampered", .None)
+    }
+
+    let expected = ExpectedReply.from_request(.Submit(cmd.clone()))
+    assert((try proto.accept_wire_response(expected, .Reply(viz.contract.Reply {
+        command: other_op
+        result: .Accepted(viz.contract.Revision { value: 1 })
+    }))) == .Err(.OutOfOrder))
+    let expected2 = ExpectedReply.from_request(.Submit(cmd.clone()))
+    assert((try proto.accept_wire_response(expected2, .Reply(viz.contract.Reply {
+        command: tampered_hash
+        result: .Accepted(viz.contract.Revision { value: 1 })
+    }))) == .Err(.OutOfOrder))
+    let expected3 = ExpectedReply.from_request(.Submit(cmd.clone()))
+    assert((try proto.accept_wire_response(expected3, .Reply(viz.contract.Reply {
+        command: cmd
+        result: .Accepted(viz.contract.Revision { value: 1 })
+    }))).is_ok())
 }
 
 test "decode_get_blob verifies digest, size, and payload SHA-256 integrity" {

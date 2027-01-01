@@ -1,25 +1,29 @@
 namespace lab
 
+priv fn local_target(thread: u64) -> viz.contract.Target {
+    viz.contract.Target { project: .None, thread: viz.contract.Thread { value: thread } }
+}
+
 priv linear struct Local {
-    priv link: viz.connection.Connection
+    priv link: viz.connection.PeerLink
     priv id: viz.transport.PeerId
 }
 
-priv fn pump(mut server: viz.runtime.Runtime, mut peer: Local, mut client: viz.client.Client, now: u64 = 9) -> viz.connection.Delivery needs { sql.Db, std.sys.Fs, std.sys.Net } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.Replaced } {
-    if !server.step(peer.id, viz.contract.Timestamp { value: now })? { fail .OutOfOrder }
+priv fn pump(mut server: viz.runtime.Runtime, mut peer: Local, mut client: viz.client.Client, now: u64 = 9) -> viz.connection.Delivery needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.PeerError, viz.connection.Replaced } {
+    if !server.step(peer.id, viz.contract.Timestamp { value: now })? { fail viz.transport.Error.OutOfOrder }
     peer.link.receive(mut client)?
 }
 
-priv fn connect(mut server: viz.runtime.Runtime, socket: str, mut client: viz.client.Client) -> Local needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.Replaced } {
-    let link = viz.connection.Connection.open(socket)?
-    errdefer viz.connection.Connection.close(move link, mut client)
+priv fn connect(mut server: viz.runtime.Runtime, socket: str, mut client: viz.client.Client) -> Local needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.PeerError, viz.connection.Replaced } {
+    let link = viz.connection.PeerLink.open_unix(socket)?
+    errdefer viz.connection.PeerLink.close(move link, mut client)
     let id = server.accept()?
-    if !server.step(id, viz.contract.Timestamp { value: 0 })? { fail .OutOfOrder }
-    if link.receive(mut client)? != .Connected { fail .OutOfOrder }
+    if !server.step(id, viz.contract.Timestamp { value: 0 })? { fail viz.transport.Error.OutOfOrder }
+    if link.receive(mut client)? != .Connected { fail viz.transport.Error.OutOfOrder }
     Local { link, id }
 }
 
-priv fn detach(move peer: Local, mut client: viz.client.Client) needs { std.sys.Net } {
+priv fn detach(move peer: Local, mut client: viz.client.Client) needs { std.sys.Net, std.sys.Process } {
     let Local { link, .. } = move peer
     link.close(mut client)
 }
@@ -61,11 +65,10 @@ test "retry-after-lost-reply over Unix and SQLite" {
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("store")?
         let socket = dir.join("local")?
-        let t = atlas("retry-after-lost-reply", [])
-        let machine = viz.contract.Machine { value: t.machine }
-        let target = thread_target(t, t.thread)
-        let alice = viz.client.Client.new(viz.contract.SessionId { value: t.alice }, machine)
-        let bob = viz.client.Client.new(viz.contract.SessionId { value: t.bob }, machine)
+        let machine = viz.contract.Machine { value: 1 }
+        let target = local_target(1)
+        let alice = viz.client.Client.new(viz.contract.SessionId { value: 11 }, machine)
+        let bob = viz.client.Client.new(viz.contract.SessionId { value: 22 }, machine)
         let _ = {
             let lock = viz.runtime.StoreLock.acquire(path)?
             defer viz.runtime.StoreLock.release(move lock)
@@ -161,7 +164,7 @@ test "SQLite rollback, committed before publication and published before reply" 
             let path = dir.join("store")?
             let socket = dir.join("socket")?
             let machine = viz.contract.Machine { value: 4 }
-            let target = thread_target(atlas("crash", []), 1)
+            let target = local_target(1)
             let alice = viz.client.Client.new(viz.contract.SessionId { value: 101 }, machine)
             let create = alice.create(viz.contract.Target.all())
             let cmd = alice.send(target, "Go")
@@ -211,7 +214,7 @@ test "SQLite rollback, committed before publication and published before reply" 
                         let _ = a.link.receive(mut alice)?
                         false
                     } catch {
-                        viz.transport.Error.Closed => true
+                        viz.connection.PeerError.Closed(_) => true
                         _ => ?
                     }
                     assert(closed)
@@ -269,7 +272,7 @@ test "a vanished client cannot cancel, repeat or resurrect an external attempt" 
         let path = dir.join("store")?
         let socket = dir.join("socket")?
         let machine = viz.contract.Machine { value: 5 }
-        let target = thread_target(atlas("vanish", []), 1)
+        let target = local_target(1)
         let alice = viz.client.Client.new(viz.contract.SessionId { value: 11 }, machine)
         let create = alice.create(viz.contract.Target.all())
         let cmd = alice.send(target, "Go")
@@ -356,19 +359,19 @@ test "one unread snapshot, bounded lag, then ordered catch-up across the snapsho
                 b.link.next()?
                 false
             } catch {
-                viz.transport.Error.Busy => true
+                viz.connection.PeerError.Busy => true
                 _ => ?
             }
             assert(busy)
             let count: u64 = 4
             for i in 0..count {
-                let t_i = thread_target(atlas("lag", []), i + 1)
+                let t_i = local_target(i + 1)
                 a.link.submit(alice.create(viz.contract.Target.all()))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
                 a.link.submit(alice.send(t_i, "message $i"))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
             }
-            let extra_target = thread_target(atlas("lag", []), count + 1)
+            let extra_target = local_target(count + 1)
             a.link.submit(alice.create(viz.contract.Target.all()))?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
             assert(b.link.receive(mut bob)? == .Snapshot)
@@ -407,8 +410,8 @@ test "incompatible handshake and replacement store cannot settle outstanding ope
             provide { sql.sqlite.Open(orig_path, .{}) } {
                 let server = viz.runtime.Runtime.open(lock, socket, machine)?
                 defer viz.runtime.Runtime.close(move server)?
-                let old = viz.connection.Connection.open(socket, viz.transport.WireVersion { value: viz.transport.VERSION.value + 1 })?
-                defer viz.connection.Connection.close(move old, mut alice)
+                let old = viz.connection.PeerLink.open_unix(socket, viz.transport.WireVersion { value: viz.transport.VERSION.value + 1 })?
+                defer viz.connection.PeerLink.close(move old, mut alice)
                 let id = server.accept()?
                 let refused = try {
                     let _ = server.step(id, viz.contract.Timestamp { value: 0 })?
@@ -422,7 +425,7 @@ test "incompatible handshake and replacement store cannot settle outstanding ope
                     let _ = old.receive(mut alice)?
                     false
                 } catch {
-                    viz.transport.Error.Incompatible => true
+                    viz.connection.PeerError.Incompatible => true
                     _ => ?
                 }
                 assert(incompatible)
@@ -438,8 +441,8 @@ test "incompatible handshake and replacement store cannot settle outstanding ope
         provide { sql.sqlite.Open(new_path, .{}) } {
             let replacement = viz.runtime.Runtime.open(lock, socket, machine)?
             defer viz.runtime.Runtime.close(move replacement)?
-            let link = viz.connection.Connection.open(socket)?
-            defer viz.connection.Connection.close(move link, mut alice)
+            let link = viz.connection.PeerLink.open_unix(socket)?
+            defer viz.connection.PeerLink.close(move link, mut alice)
             let id = replacement.accept()?
             assert(replacement.step(id, viz.contract.Timestamp { value: 0 })?)
             let replaced = try {
@@ -530,7 +533,7 @@ test "a full pending queue stays readable and retries still resolve" {
         provide { sql.sqlite.Open(path, .{}) } {
             let server = viz.runtime.Runtime.open(lock, socket, machine)?
             defer viz.runtime.Runtime.close(move server)?
-            let target = thread_target(atlas("full", []), 1)
+            let target = local_target(1)
             let alice = viz.client.Client.new(viz.contract.SessionId { value: 5 }, machine)
             let create = alice.create(viz.contract.Target.all())
             let a = connect(mut server, socket, mut alice)?
@@ -539,7 +542,7 @@ test "a full pending queue stays readable and retries still resolve" {
             assert(pump(mut server, mut a, mut alice)? == .Reply)
             for i in 0..viz.transport.MAX_TURNS {
                 let t_i = if i == 0 { target } else {
-                    let next_t = thread_target(atlas("full", []), i + 1)
+                    let next_t = local_target(i + 1)
                     a.link.submit(alice.create(viz.contract.Target.all()))?
                     assert(pump(mut server, mut a, mut alice)? == .Reply)
                     next_t
@@ -547,7 +550,7 @@ test "a full pending queue stays readable and retries still resolve" {
                 a.link.submit(alice.send(t_i, "message $i"))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
             }
-            let extra_t = thread_target(atlas("full", []), viz.transport.MAX_TURNS + 1)
+            let extra_t = local_target(viz.transport.MAX_TURNS + 1)
             a.link.submit(alice.create(viz.contract.Target.all()))?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
             let overflow = alice.send(extra_t, "one too many")
@@ -556,7 +559,7 @@ test "a full pending queue stays readable and retries still resolve" {
                 let _ = pump(mut server, mut a, mut alice)?
                 false
             } catch {
-                viz.transport.Error.Limit => true
+                viz.connection.PeerError.Limit => true
                 _ => ?
             }
             assert(limited)
@@ -564,7 +567,7 @@ test "a full pending queue stays readable and retries still resolve" {
                 a.link.subscribe()?
                 false
             } catch {
-                viz.transport.Error.OutOfOrder => true
+                viz.connection.PeerError.Protocol(_) => true
                 _ => ?
             }
             assert(retired)
@@ -731,7 +734,7 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
 }
 
 @tag("host")
-test "Wave 2B-2: socket ring overflow falls back to Snapshot and Connection.usage returns >64 threads" {
+test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC returns >64 threads" {
     provide { LocalHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
@@ -757,7 +760,7 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Connection.usag
 
             // Create 70 threads and record usage on all 70 (> MAX_THREAD_USAGE = 64).
             for i in 1u64..=70u64 {
-                let target = thread_target(atlas("ring", []), i)
+                let target = local_target(i)
                 a.link.submit(alice.start(viz.contract.Target.all(), "T$i"))?
                 assert(pump(mut server, mut a, mut alice, i)? == .Reply)
                 assert(server.record_usage(target, viz.server.UsageReport {
@@ -769,7 +772,7 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Connection.usag
             }
 
             // Exceed MAX_DELTA_RING (512) mutations while Bob is idle using extra thread renames.
-            let t1 = thread_target(atlas("ring", []), 1)
+            let t1 = local_target(1)
             for j in 0u64..420u64 {
                 a.link.submit(alice.rename(t1, "T1-r$j"))?
                 assert(pump(mut server, mut a, mut alice, 100 + j)? == .Reply)
@@ -802,7 +805,7 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Connection.usag
             assert(server.step(u_peer, viz.contract.Timestamp { value: 1001 })?)
             let .Usage(full_usage) = raw_stream.receive()? else { assert(false); return }
             assert(full_usage.threads.len() == 70)
-            let t70 = thread_target(atlas("ring", []), 70)
+            let t70 = local_target(70)
             raw_stream.send(.Usage(.Some(t70)))?
             assert(server.step(u_peer, viz.contract.Timestamp { value: 1002 })?)
             let .Usage(scoped_usage) = raw_stream.receive()? else { assert(false); return }
