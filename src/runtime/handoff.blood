@@ -4,20 +4,6 @@ namespace viz.runtime
 pub enum HandoffReason {
     HarnessSwitch
     SessionLost
-    ManualHandoff
-}
-
-@derive(Eq)
-pub struct ChangedFile {
-    pub path: str
-    pub status: str
-}
-
-@derive(Eq)
-pub struct CommandOutcome {
-    pub command: str
-    pub exit_code: i32
-    pub summary: str
 }
 
 @derive(Eq)
@@ -34,8 +20,6 @@ pub struct HandoffInput {
     pub to_harness: str
     pub original_goal: str
     pub recent_turns: Vec<TurnDigest>
-    pub changed_files: Vec<ChangedFile>
-    pub command_outcomes: Vec<CommandOutcome>
     pub max_bytes: u64 = 4096
 }
 
@@ -50,7 +34,6 @@ priv fn reason_label(reason: HandoffReason) -> str {
     match reason {
         .HarnessSwitch => "harness switch"
         .SessionLost => "session lost"
-        .ManualHandoff => "manual handoff"
     }
 }
 
@@ -64,22 +47,6 @@ priv fn truncate_with_marker(text: str, max_bytes: u64) -> str {
     let marker = "..."
     if max_bytes <= marker.len() { return truncate_utf8(text, max_bytes) }
     "${truncate_utf8(text, max_bytes - marker.len())}$marker"
-}
-
-priv fn dedup_files(files: [ChangedFile]) -> Vec<ChangedFile> {
-    let out: Vec<ChangedFile> = []
-    let index: Map<str, u64> = Map.new<str, u64>()
-    for f in files {
-        let entry = ChangedFile { path: f.path.clone(), status: f.status.clone() }
-        match index.lookup(f.path) {
-            .Some(pos) => out[pos] = entry
-            .None => {
-                index.insert(f.path.clone(), out.len())
-                out.push(entry)
-            }
-        }
-    }
-    out
 }
 
 priv fn format_header(reason: HandoffReason, from_harness: Option<str>, to_harness: str) -> str {
@@ -105,8 +72,7 @@ priv fn format_turn(t: TurnDigest) -> str {
 }
 
 // Builds a deterministic, strictly byte-bounded, UTF-8-safe handoff summary.
-// Prioritizes the newest turns within the remaining byte budget after structured
-// header, goal, changed-file, and command-outcome sections.
+// Prioritizes the newest turns within the remaining byte budget after header and goal.
 pub fn build_handoff(input: HandoffInput) -> HandoffSummary {
     if input.max_bytes == 0 {
         return HandoffSummary { text: "", included_turns: 0, truncated: true }
@@ -119,30 +85,12 @@ pub fn build_handoff(input: HandoffInput) -> HandoffSummary {
             turn_lines.push(format_turn(t))
         }
     }
-    let file_lines: Vec<str> = []
-    for f in dedup_files(input.changed_files.view_of()) {
-        file_lines.push("- ${f.status}: ${f.path}\n")
-    }
-    let cmd_lines: Vec<str> = []
-    let seen_cmds: Vec<CommandOutcome> = []
-    for c in input.command_outcomes {
-        if !seen_cmds.contains(c) {
-            seen_cmds.push(c.clone())
-            if c.summary.is_empty() {
-                cmd_lines.push("- `${c.command}` (exit ${c.exit_code})\n")
-            } else {
-                cmd_lines.push("- `${c.command}` (exit ${c.exit_code}): ${c.summary}\n")
-            }
-        }
-    }
     let header = format_header(input.reason, input.from_harness, input.to_harness)
     let goal = if input.original_goal.is_empty() { "\n## Original Goal\n(none)\n" } else { "\n## Original Goal\n${input.original_goal}\n" }
-    let files_sec = format_section("Changed Files", file_lines.view_of())
-    let cmds_sec = format_section("Command Outcomes", cmd_lines.view_of())
     let full_turns_sec = format_section("Recent Work", turn_lines.view_of())
-    let fixed_len = header.len() + goal.len() + files_sec.len() + cmds_sec.len()
+    let fixed_len = header.len() + goal.len()
     if fixed_len + full_turns_sec.len() <= input.max_bytes {
-        let out = "$header$goal$full_turns_sec$files_sec$cmds_sec"
+        let out = "$header$goal$full_turns_sec"
         return HandoffSummary { text: move out, included_turns: turn_lines.len(), truncated: false }
     }
     let heading = "\n## Recent Work\n"
@@ -169,13 +117,13 @@ pub fn build_handoff(input: HandoffInput) -> HandoffSummary {
             chosen.push(chosen_rev[j].clone())
         }
         let turns_sec = if chosen.is_empty() { heading } else { format_section("Recent Work", chosen.view_of()) }
-        let out = "$header$goal$turns_sec$files_sec$cmds_sec"
+        let out = "$header$goal$turns_sec"
         if out.len() <= input.max_bytes {
             return HandoffSummary { text: move out, included_turns: chosen.len(), truncated: true }
         }
     }
     // Tight budget fallback: keep section headers in priority order and clip at UTF-8 boundary.
-    let clipped = truncate_with_marker("$header$goal$full_turns_sec$files_sec$cmds_sec", input.max_bytes)
+    let clipped = truncate_with_marker("$header$goal$full_turns_sec", input.max_bytes)
     let included = 0u64
     for line in turn_lines {
         if clipped.contains(line) { included += 1 }
@@ -189,19 +137,6 @@ pub fn compose_prompt(handoff: Option<HandoffSummary>, next_prompt: str) -> str 
         .Some(summary) if !summary.text.is_empty() => "${summary.text}\n\n## Next Request\n$next_prompt"
         _ => next_prompt.clone()
     }
-}
-
-// Filters out already-seen turns (revision <= already_seen_rev) and deduplicates
-// repeated revisions so resuming or rebuilding never duplicates transcript history.
-pub fn dedup_replay_turns(turns: [TurnDigest], already_seen_rev: viz.contract.Revision) -> Vec<TurnDigest> {
-    let out: Vec<TurnDigest> = []
-    let seen: Set<viz.contract.Revision> = Set.new<viz.contract.Revision>()
-    for t in turns {
-        if t.revision.value > already_seen_rev.value && seen.insert(t.revision) {
-            out.push(t.clone())
-        }
-    }
-    out
 }
 
 @derive(sql.Row)

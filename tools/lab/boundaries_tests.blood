@@ -105,7 +105,7 @@ test "workspace package boundaries and pure core invariants" {
         }
         for m in manifests {
             let parent = std.path.parent(m)?
-            assert(b_contains_str(expected_paths, parent))
+            assert(expected_paths.contains(parent))
         }
 
         // 3. Per-member manifest edges, pure caps, and source purity guards.
@@ -117,10 +117,10 @@ test "workspace package boundaries and pure core invariants" {
             assert(b_str_field(pkg_fields, "name")? == .Some(p.name.clone()))
 
             for dep in b_extract_dep_names(clean, "deps")? {
-                assert(b_contains_str(p.allowed_deps, dep))
+                assert(p.allowed_deps.contains(dep))
             }
             for dep in b_extract_dep_names(clean, "test_deps")? {
-                assert(dep == "verify" || b_contains_str(p.allowed_deps, dep))
+                assert(dep == "verify" || p.allowed_deps.contains(dep))
             }
 
             if p.pure {

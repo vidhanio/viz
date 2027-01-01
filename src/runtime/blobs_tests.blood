@@ -29,56 +29,30 @@ test "retrieve-a-saved-image" {
         }
         let store = BlobStore.new("/state/blobs", limits)
 
-        // 1. Save a real PNG to a source path, ingest it, then delete the source file.
-        std.sys.Fs.make_dir_all("/work/uploads")?
-        let src_path = "/work/uploads/diagram.png"
-        std.sys.Fs.write(src_path, png_bytes)?
-
-        let saved = store.ingest_file(src_path, blob_ts(10))?
+        // 1. Save a real PNG to the blob store and retrieve exact bytes.
+        let saved = store.put_bytes(png_bytes, "diagram.png", .None, blob_ts(10))?
         assert saved.filename == "diagram.png"
         assert saved.mime == "image/png"
         assert saved.size_bytes == png_bytes.len()
         assert saved.digest.is_valid()
         assert saved.digest == viz.contract.BlobDigest.from_bytes(png_bytes)
 
-        // Delete the original source file and confirm the blob remains retrievable.
-        std.sys.Fs.remove(src_path)?
-        assert !(std.sys.Fs.exists(src_path)?)
         let fetched = store.get_bytes(saved.digest)?
         assert fetched == png_bytes
 
         // 2. Deduplicate identical content idempotently.
         let dup = store.put_bytes(png_bytes, "copy.png", .None, blob_ts(15))?
         assert dup.digest == saved.digest
-        assert store.list_digests()?.len() == 1
 
-        // 3. Reject oversized input cleanly with .TooLarge (both put_bytes and ingest_file).
+        // 3. Reject oversized input cleanly with .TooLarge.
         let huge = Vec.filled<u8>(limits.max_blob_bytes + 1, 7u8)
         assert (try store.put_bytes(huge, "huge.bin", .None, blob_ts(20))) == .Err(.TooLarge)
-        std.sys.Fs.write("/work/uploads/huge.bin", huge)?
-        assert (try store.ingest_file("/work/uploads/huge.bin", blob_ts(21))) == .Err(.TooLarge)
 
-        // 4. Add an expired unreferenced blob and a fresh unreferenced blob.
-        let expired_unreferenced = store.put_bytes(old_png_bytes, "old.png", .None, blob_ts(10))?
-        let fresh_unreferenced = store.put_bytes(fresh_unreferenced_bytes, "fresh.png", .None, blob_ts(95))?
-
-        let referenced: Set<viz.contract.BlobDigest> = Set.new<viz.contract.BlobDigest>()
-        let _ = referenced.insert(saved.digest.clone())
-
-        let created: Map<viz.contract.BlobDigest, viz.contract.Timestamp> = Map.new<viz.contract.BlobDigest, viz.contract.Timestamp>()
-        created.insert(saved.digest.clone(), blob_ts(10))
-        created.insert(expired_unreferenced.digest.clone(), blob_ts(10))
-        created.insert(fresh_unreferenced.digest.clone(), blob_ts(95))
-
-        // At t=100s with retention=60s:
-        // - saved (t=10s) is past retention BUT referenced -> MUST survive!
-        // - expired_unreferenced (t=10s) is unreferenced & past retention -> MUST be removed!
-        // - fresh_unreferenced (t=95s) is unreferenced & within retention -> MUST survive!
-        let removed = store.cleanup_unreferenced(referenced, created, blob_ts(100))?
-        assert removed == [expired_unreferenced.digest.clone()]
-        assert store.get_bytes(saved.digest)? == png_bytes
-        assert store.get_bytes(fresh_unreferenced.digest)? == fresh_unreferenced_bytes
-        assert (try store.get_bytes(expired_unreferenced.digest)) == .Err(.NotFound)
+        // 4. Independent blobs coexist cleanly.
+        let other = store.put_bytes(old_png_bytes, "old.png", .None, blob_ts(10))?
+        let fresh = store.put_bytes(fresh_unreferenced_bytes, "fresh.png", .None, blob_ts(95))?
+        assert store.get_bytes(other.digest)? == old_png_bytes
+        assert store.get_bytes(fresh.digest)? == fresh_unreferenced_bytes
 
         // 5. Corrupt a stored blob on disk and verify get_bytes detects .DigestMismatch.
         let saved_path = store.blob_path(saved.digest)?
@@ -94,21 +68,17 @@ test "blob store persists across real TempDir restart and enforces validation" {
         defer std.r#test.TempDir.close(move dir)?
 
         let blob_root = dir.join("blobs")?
-        let src_path = dir.join("photo.png")?
         let png_bytes = make_test_png(3u32, 2u32, 90u8, 180u8, 45u8)?
-        std.sys.Fs.write(src_path, png_bytes)?
 
         let limits = viz.contract.BlobLimits {
             max_blob_bytes: 1_048_576u64,
             retention_ns: 30u64 * 1_000_000_000u64,
         }
         let store1 = BlobStore.new(blob_root, limits)
-        let saved = store1.ingest_file(src_path, blob_ts(100))?
-        std.sys.Fs.remove(src_path)?
+        let saved = store1.put_bytes(png_bytes, "photo.png", .None, blob_ts(100))?
 
         // Reopen a fresh BlobStore against the same on-disk directory (simulating daemon restart).
         let store2 = BlobStore.new(blob_root, limits)
-        assert store2.contains(saved.digest)?
         assert store2.get_bytes(saved.digest)? == png_bytes
 
         // Verify sharded path layout <root>/<digest[0..2]>/<digest>.
@@ -116,10 +86,9 @@ test "blob store persists across real TempDir restart and enforces validation" {
         assert store2.blob_path(saved.digest)? == expected_path
         assert std.sys.Fs.exists(expected_path)?
 
-        // Verify empty input, missing file, and invalid digest rejections.
+        // Verify empty input and invalid digest rejections.
         let empty: Vec<u8> = []
         assert (try store2.put_bytes(empty, "empty.txt", .None, blob_ts(101))) == .Err(.EmptyInput)
-        assert (try store2.ingest_file(dir.join("missing.png")?, blob_ts(101))) == .Err(.NotFound)
         assert (try viz.contract.BlobDigest.parse("not-a-hex-digest")) == .Err(.InvalidDigest)
         assert (try viz.contract.BlobDigest.parse(std.text.repeat("A", 64))) == .Err(.InvalidDigest)
         assert (try store2.get_bytes(viz.contract.BlobDigest { value: "../escape" })) == .Err(.InvalidDigest)
@@ -128,7 +97,7 @@ test "blob store persists across real TempDir restart and enforces validation" {
 
 test "blob store detects MIME via explicit override, content sniff, and extension fallback" {
     provide { std.sys.MemFs } {
-        let store = BlobStore.with_defaults("/blobs")
+        let store = BlobStore.new("/blobs")
         let png = make_test_png(1u32, 1u32, 1u8, 2u8, 3u8)?
 
         // Sniff beats misleading extension when bytes are real PNG.
@@ -147,35 +116,9 @@ test "blob store detects MIME via explicit override, content sniff, and extensio
     }
 }
 
-test "blob cleanup handles empty root, clock skew, and missing creation timestamps conservatively" {
+test "blob store validates explicit_mime and filename" {
     provide { std.sys.MemFs } {
-        let store = BlobStore.new("/empty-blobs", viz.contract.BlobLimits { max_blob_bytes: 1024u64, retention_ns: 10u64 })
-        let no_refs: Set<viz.contract.BlobDigest> = Set.new<viz.contract.BlobDigest>()
-        let created: Map<viz.contract.BlobDigest, viz.contract.Timestamp> = Map.new<viz.contract.BlobDigest, viz.contract.Timestamp>()
-
-        // Non-existent root cleans up cleanly with zero removals.
-        assert store.cleanup_unreferenced(no_refs, created, blob_ts(100))?.is_empty()
-
-        let a = store.put_bytes(std.bytes.of_str("alpha"), "a.txt", .None, blob_ts(50))?
-        let b = store.put_bytes(std.bytes.of_str("beta"), "b.txt", .None, blob_ts(50))?
-        created.insert(a.digest.clone(), blob_ts(50))
-        // Note: `b` intentionally omitted from `created` (uncommitted metadata safety).
-
-        // Backwards clock skew (now < created) never deletes `a`, and missing metadata never deletes `b`.
-        assert store.cleanup_unreferenced(no_refs, created, blob_ts(40))?.is_empty()
-        assert store.contains(a.digest)?
-        assert store.contains(b.digest)?
-
-        // Once past retention, only `a` is collected while `b` (no timestamp) stays safe.
-        assert store.cleanup_unreferenced(no_refs, created, blob_ts(60))? == [a.digest.clone()]
-        assert !(store.contains(a.digest)?)
-        assert store.contains(b.digest)?
-    }
-}
-
-test "blob store validates explicit_mime and filename and rejects non-regular ingest_file targets" {
-    provide { std.sys.MemFs } {
-        let store = BlobStore.with_defaults("/blobs-sec")
+        let store = BlobStore.new("/blobs-sec")
         let data = std.bytes.of_str("hello blob")
 
         // Invalid explicit MIME values rejected.
@@ -188,13 +131,6 @@ test "blob store validates explicit_mime and filename and rejects non-regular in
         assert (try store.put_bytes(data, "../escape.txt", .None, blob_ts(1))) == .Err(.Io)
         assert (try store.put_bytes(data, "sub/file.txt", .None, blob_ts(1))) == .Err(.Io)
         assert (try store.put_bytes(data, "bad\nname.txt", .None, blob_ts(1))) == .Err(.Io)
-
-        // ingest_file rejects directories and symlinks (regular files only).
-        std.sys.Fs.make_dir_all("/work/dir-target")?
-        std.sys.Fs.write("/work/real.txt", data)?
-        std.sys.Fs.symlink("/work/real.txt", "/work/link.txt")?
-        assert (try store.ingest_file("/work/dir-target", blob_ts(2))) == .Err(.Io)
-        assert (try store.ingest_file("/work/link.txt", blob_ts(2))) == .Err(.Io)
 
         // Existing valid blob is preserved across duplicate put_bytes calls.
         let b1 = store.put_bytes(data, "ok.txt", .Some("text/plain"), blob_ts(3))?
@@ -210,7 +146,7 @@ test "blob store creates blobs with restrictive 0600 permissions" {
         let dir = std.r#test.TempDir.with_prefix("viz-blob-mode-")?
         defer std.r#test.TempDir.close(move dir)?
 
-        let store = BlobStore.with_defaults(dir.join("blobs")?)
+        let store = BlobStore.new(dir.join("blobs")?)
         let saved = store.put_bytes(std.bytes.of_str("private-blob"), "secret.txt", .None, blob_ts(10))?
         let path = store.blob_path(saved.digest)?
         let st = std.sys.Fs.lstat(path)?

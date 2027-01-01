@@ -292,16 +292,7 @@ priv fn validate_worktree(s: cli.Spec, cmd: cli.CmdId, move action: WorktreeActi
 }
 
 /// Parse and validate command-line arguments without performing I/O.
-pub fn parse(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str> = .None) -> Parsed {
-    let env: CallerEnv = match caller {
-        .Some(id) => .Valid(id)
-        .None => .Absent
-    }
-    parse_env(args, env, cwd)
-}
-
-/// Parse and validate command-line arguments with deferred `VIZ_THREAD` caller validation.
-pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .None) -> Parsed {
+pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .None) -> Parsed {
     let s = spec()
     let matched = match (try cli.matches(s, args)) {
         .Ok(m) => m
@@ -326,8 +317,6 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
             }
             .Validate { config } => .ServerValidate { args: ServerValidateArgs { config }, json }
         }
-        .Tui => .Output { code: 2, stdout: "", stderr: "viz tui is unavailable in this build\n" }
-        .Desktop => .Output { code: 2, stdout: "", stderr: "viz desktop is unavailable in this build\n" }
         .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }
         .Run { project, title, parent, root, harness, model, effort, preset, worktree, branch, attach, command, detach, prompt } => {
             if !worktree && branch.is_some() {
@@ -348,7 +337,7 @@ pub fn parse_env(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> =
                 .Invalid(out) => return out
             }
             let selection = SelectionArgs { harness, model, effort, preset }
-            let run_args = RunArgs { prompt: source, project, title, parent: effective_parent, selection, attachments: attach, force_agent: command, root, detach }
+            let run_args = RunArgs { prompt: source, project, title, parent: effective_parent, selection, attachments: attach, force_agent: command, detach }
             if worktree {
                 .RunWorktree {
                     args: RunWorktreeArgs { repo: resolve_local_dir(.None, cwd), branch, run: run_args },

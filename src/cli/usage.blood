@@ -53,11 +53,8 @@ priv fn format_basis_points(bp: u64) -> str {
 }
 
 fn format_unix_ns_rfc3339(ns: u64) -> str {
-    let epoch = try std.time.parse_rfc3339("1970-01-01T00:00:00Z")
-    let .Ok(base) = epoch else { return "$ns" }
-    let absolute = try std.time.add(base, std.time.nanos(ns))
-    let .Ok(t) = absolute else { return "$ns" }
-    std.time.format_rfc3339(t)
+    if ns > std.i64.MAX.to_u64() { return "$ns" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ns.to_i64() })
 }
 
 priv fn build_usage_output(summary: viz.client.UsageSummary) -> UsageOutputJson {

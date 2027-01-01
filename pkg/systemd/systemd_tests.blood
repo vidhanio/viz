@@ -244,56 +244,36 @@ test "Session enforces notify-reload lifecycle transitions and watchdog schedule
     assert(disabled.tick_watchdog(1_000).is_empty())
 }
 
-test "FakeSystemd captures payloads, watchdog heartbeats, and lifecycle transitions" {
+test "Session formats notify-reload lifecycle payloads and watchdog heartbeats end-to-end" {
     let ep = NotifyEndpoint.parse("@/viz/test-notify")?
     let wd = parse_watchdog(100, .Some("2000000"), .Some("100"))?
-    let act = parse_activation(100, .Some("100"), .Some("2"), .Some("ipc:http"))?
+    let s = Session.new(.Some(ep), wd)
+    assert(s.phase() == .Starting)
+    assert(s.endpoint() == .Some(NotifyEndpoint.parse("@/viz/test-notify")?))
 
-    let fake = FakeSystemd.with_endpoint(ep, wd, act)
-    assert(fake.phase() == .Starting)
-    assert(fake.endpoint().is_abstract())
-    assert(fake.activation() == act)
-
-    let p1 = fake.mark_ready(1_000_000, .Some("Ready\non unix"))?
-    assert(p1 == "READY=1\nSTATUS=Ready on unix")
+    let p1 = s.format_if_enabled(s.mark_ready(1_000_000, .Some("Ready\non unix"))?)
+    assert(p1 == .Some("READY=1\nSTATUS=Ready on unix"))
 
     // Before heartbeat interval (1_000_000 usec) -> no ping.
-    assert(fake.tick_watchdog(1_999_999).is_none())
-    assert(fake.tick_watchdog(2_000_000) == .Some("WATCHDOG=1"))
+    assert(s.format_if_enabled(s.tick_watchdog(1_999_999)).is_none())
+    assert(s.format_if_enabled(s.tick_watchdog(2_000_000)) == .Some("WATCHDOG=1"))
 
-    let p2 = fake.begin_reload(2_500_000, .Some("Reloading"))?
-    assert(p2 == "RELOADING=1\nMONOTONIC_USEC=2500000\nSTATUS=Reloading")
+    let p2 = s.format_if_enabled(s.begin_reload(2_500_000, .Some("Reloading"))?)
+    assert(p2 == .Some("RELOADING=1\nMONOTONIC_USEC=2500000\nSTATUS=Reloading"))
+    assert(s.phase() == .Reloading)
 
-    let p3 = fake.finish_reload(2_750_000)?
-    assert(p3 == "READY=1")
+    let p3 = s.format_if_enabled(s.finish_reload(2_750_000)?)
+    assert(p3 == .Some("READY=1"))
+    assert(s.phase() == .Ready)
 
-    let p4 = fake.begin_stop(3_000_000, .Some("Shutting down"))?
-    assert(p4 == "STOPPING=1\nSTATUS=Shutting down")
-
-    assert(fake.watchdog_pings() == 1)
-    assert(fake.reload_count() == 1)
-    assert(fake.payloads() == [
-        "READY=1\nSTATUS=Ready on unix",
-        "WATCHDOG=1",
-        "RELOADING=1\nMONOTONIC_USEC=2500000\nSTATUS=Reloading",
-        "READY=1",
-        "STOPPING=1\nSTATUS=Shutting down",
-    ])
-    assert(fake.transitions() == [
-        TransitionRecord { from: .Starting, to: .Ready, at_usec: 1_000_000 },
-        TransitionRecord { from: .Ready, to: .Reloading, at_usec: 2_500_000 },
-        TransitionRecord { from: .Reloading, to: .Ready, at_usec: 2_750_000 },
-        TransitionRecord { from: .Ready, to: .Stopping, at_usec: 3_000_000 },
-    ])
-    assert(fake.records().len() == 5)
-
-    fake.clear()
-    assert(fake.payloads().is_empty())
-    assert(fake.transitions().is_empty())
-    assert(fake.phase() == .Stopping)
+    let p4 = s.format_if_enabled(s.begin_stop(.Some("Shutting down"))?)
+    assert(p4 == .Some("STOPPING=1\nSTATUS=Shutting down"))
+    assert(s.phase() == .Stopping)
+    assert(s.watchdog_ping_count() == 1)
+    assert(s.reload_count() == 1)
 }
 
-test "Session and FakeSystemd handle startup/reload stops, slow-start watchdog, and saturating deadlines" {
+test "Session handles startup/reload stops, slow-start watchdog, and saturating deadlines" {
     // Watchdog ping during slow startup before Ready, plus u64.MAX saturation.
     let wd = WatchdogSchedule { timeout_usec: 2_000, heartbeat_usec: 1_000 }
     let s = Session.new(.None, .Some(wd))
@@ -322,22 +302,14 @@ test "Session and FakeSystemd handle startup/reload stops, slow-start watchdog, 
     assert(!capped_payload.is_empty())
 
     // Stopping directly from Starting and from Reloading are both valid.
-    let abort_start = FakeSystemd.new()
-    assert(abort_start.begin_stop(100, .Some("Startup aborted"))? == "STOPPING=1\nSTATUS=Startup aborted")
+    let abort_start = Session.new(.None, .None)
+    assert(format_payload(abort_start.begin_stop(.Some("Startup aborted"))?) == "STOPPING=1\nSTATUS=Startup aborted")
     assert(abort_start.phase() == .Stopping)
 
-    let abort_reload = FakeSystemd.new(.Some(wd))
-    let _ = abort_reload.mark_ready(100)?
-    let _ = abort_reload.set_status("Healthy", .Some(150))
-    let _ = abort_reload.begin_reload(200)?
-    let _ = abort_reload.begin_stop(250, .Some("Stopped mid-reload"))?
-    abort_reload.record_payload("ERRNO=4", .Some(260))
+    let abort_reload = Session.new(.None, .Some(wd))
+    assert(format_payload(abort_reload.mark_ready(100)?) == "READY=1")
+    assert(format_payload(abort_reload.set_status("Healthy")) == "STATUS=Healthy")
+    assert(format_payload(abort_reload.begin_reload(200)?) == "RELOADING=1\nMONOTONIC_USEC=200")
+    assert(format_payload(abort_reload.begin_stop(.Some("Stopped mid-reload"))?) == "STOPPING=1\nSTATUS=Stopped mid-reload")
     assert(abort_reload.phase() == .Stopping)
-    assert(abort_reload.payloads() == [
-        "READY=1",
-        "STATUS=Healthy",
-        "RELOADING=1\nMONOTONIC_USEC=200",
-        "STOPPING=1\nSTATUS=Stopped mid-reload",
-        "ERRNO=4",
-    ])
 }

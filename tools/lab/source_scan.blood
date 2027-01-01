@@ -3,22 +3,12 @@ namespace lab
 // Blood comment/char/raw/block-string lexer and manifest/lockfile parser helpers
 // used by boundaries_tests.blood to enforce workspace boundaries and pure-core invariants.
 
-priv fn b_bytes_to_str(bytes: Vec<u8>) -> str fails { std.Malformed } {
-    str.from_utf8(bytes)?
-}
-
 priv fn b_is_ident(b: u8) -> bool {
     (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
 }
 
 priv fn b_is_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
-}
-
-priv fn b_slice(bytes: [u8], start: u64, end: u64) -> str fails { std.Malformed } {
-    let out: Vec<u8> = []
-    for i in start..end { out.push(bytes[i]) }
-    b_bytes_to_str(out)?
 }
 
 priv fn b_skip_ws(bytes: [u8], start: u64) -> u64 {
@@ -145,7 +135,7 @@ priv fn b_strip_line_comments(src: str) -> str fails { std.Malformed } {
             i += 1
         }
     }
-    b_bytes_to_str(out)?
+    str.from_utf8(out)?
 }
 
 priv fn b_find_field_value(src: str, field: str) -> Option<u64> {
@@ -187,7 +177,7 @@ priv fn b_read_quoted_at(bytes: [u8], at: u64) -> Option<(str, u64)> fails { std
             out.push(bytes[i + 1])
             i += 2
         } else if b == 34u8 {
-            let s = b_bytes_to_str(out)?
+            let s = str.from_utf8(out)?
             return .Some((s, i + 1))
         } else {
             out.push(b)
@@ -223,7 +213,7 @@ priv fn b_find_delimited_end(bytes: [u8], at: u64, open: u8, close: u8) -> Optio
 priv fn b_extract_bracket_block(src: str, at: u64) -> Option<str> fails { std.Malformed } {
     let bytes: [u8] = src
     let .Some(end) = b_find_delimited_end(bytes, at, 91u8, 93u8) else { return .None }
-    .Some(b_slice(bytes, at + 1, end)?)
+    .Some(std.text.from_utf8_slice(bytes[at + 1..end])?)
 }
 
 priv fn b_extract_quoted_strings(src: str) -> Vec<str> fails { std.Malformed } {
@@ -260,7 +250,7 @@ priv fn b_strip_dep_blocks(src: str) -> str fails { std.Malformed } {
         out.push(bytes[i])
         i += 1
     }
-    b_bytes_to_str(out)?
+    str.from_utf8(out)?
 }
 
 priv fn b_extract_dep_names(src: str, field: str) -> Vec<str> fails { std.Malformed } {
@@ -307,17 +297,10 @@ priv fn b_has_bool_true(src: str, field: str) -> bool {
     b_match_word_at(bytes, pos, "true")
 }
 
-priv fn b_contains_str(list: Vec<str>, item: str) -> bool {
-    for x in list {
-        if x == item { return true }
-    }
-    false
-}
-
 priv fn b_sets_equal(a: Vec<str>, b: Vec<str>) -> bool {
     if a.len() != b.len() { return false }
     for x in a {
-        if !b_contains_str(b, x) { return false }
+        if !b.contains(x) { return false }
     }
     true
 }
@@ -325,7 +308,7 @@ priv fn b_sets_equal(a: Vec<str>, b: Vec<str>) -> bool {
 priv fn b_walk_files(dir: str, filename: str, suffix: str, mut acc: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(dir)? { return }
     for entry in std.sys.Fs.list(dir)? {
-        let child = if dir == "." { entry.name.clone() } else { "${dir}/${entry.name}" }
+        let child = std.path.join(dir, entry.name)
         match entry.kind {
             .Dir => b_walk_files(child, filename, suffix, mut acc)?,
             .File => {
@@ -401,7 +384,7 @@ priv fn b_split_locked_deps(lock_text: str) -> Vec<str> fails { std.Malformed } 
         if b_match_word_at(bytes, i, "LockedDep") {
             let k = b_skip_ws(bytes, i + 9)
             if b_find_delimited_end(bytes, k, 123u8, 125u8) is .Some(end) {
-                blocks.push(b_slice(bytes, k + 1, end)?)
+                blocks.push(std.text.from_utf8_slice(bytes[k + 1..end])?)
                 i = end + 1
                 continue
             }

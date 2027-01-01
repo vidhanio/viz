@@ -27,8 +27,6 @@ priv struct ServerValidateJson {
     priv warm_max_background: u64
 }
 
-priv const STDIO_PROXY_MAX_FRAME: u64 = 20_971_520u64 + 1_048_576u64
-
 priv fn ops_reload_kind_str(kind: viz.runtime.ReloadErrorKind) -> str {
     match kind {
         .TooLarge => "too_large"
@@ -185,7 +183,7 @@ priv fn recv_exact_frame(fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs 
         if got == 0u64 { return false }
     }
     let body_len = std.bytes.load_u32_be(out.view_of(), 0u64).to_u64()
-    if body_len == 0u64 || body_len > STDIO_PROXY_MAX_FRAME { return false }
+    if body_len == 0u64 || body_len > viz.runtime.MAX_WIRE_FRAME { return false }
     let total = 4u64 + body_len
     while out.len() < total {
         let got = std.sys.Net.recv_upto(fd, mut out, total - out.len())?
@@ -220,7 +218,7 @@ fn run_server_stdio(state_dir: str) -> u8 needs { std.sys.Unix, std.sys.Net, std
             }
         }
         let body_len = std.bytes.load_u32_be(in_buf.view_of(), in_off).to_u64()
-        if body_len == 0u64 || body_len > STDIO_PROXY_MAX_FRAME {
+        if body_len == 0u64 || body_len > viz.runtime.MAX_WIRE_FRAME {
             std.sys.Stdio.eprintln("invalid frame length $body_len on stdin")
             return 1
         }

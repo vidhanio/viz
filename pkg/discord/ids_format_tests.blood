@@ -25,7 +25,7 @@ test "snowflake parsing, ordering, timestamp, and string JSON round-trip" {
     }
 }
 
-test "BotToken validation and redaction across Show, Json, RestRequest, GatewaySession, and Error" {
+test "BotToken validation and redaction across Show, RestRequest, GatewaySession, and Error" {
     let raw_secret = "MTAxSuperSecretBotToken.XyZ987.NeverLeakThisValue"
     let token = BotToken.parse(raw_secret)?
     assert(token.eq_str(raw_secret))
@@ -36,17 +36,14 @@ test "BotToken validation and redaction across Show, Json, RestRequest, GatewayS
         assert((try BotToken.parse(bad)) is .Err(InvalidToken {}))
     }
 
-    // Token itself never leaks in Show, interpolation, authorization wrapper, or JSON.
+    // Token itself never leaks in Show, interpolation, or authorization wrapper.
     let shown = std.text.show(token)
     let interp = "$token"
-    let json_tok = std.json.encode(token)
     let auth_shown = "${token.authorization()}"
     assert(shown == "<REDACTED>")
     assert(interp == "<REDACTED>")
-    assert(json_tok == "\"<REDACTED>\"")
     assert(auth_shown == "<REDACTED>")
     assert(!shown.contains(raw_secret))
-    assert(!json_tok.contains(raw_secret))
     assert(!auth_shown.contains(raw_secret))
 
     // RestRequest and GatewaySession never expose raw token in Show.
@@ -78,7 +75,7 @@ test "message chunking respects 2000 code points, UTF-8 boundaries, and code fen
 
     let short = split_message("hello world")
     assert(short.len() == 1)
-    assert(short[0].as_str() == "hello world")
+    assert(short[0] == "hello world")
 
     // Multi-byte UTF-8 characters (4-byte emoji + 3-byte CJK) counted by code point, never split mid-char.
     let emoji_text = std.text.repeat("🚀漢", 1200)
@@ -86,23 +83,21 @@ test "message chunking respects 2000 code points, UTF-8 boundaries, and code fen
     let utf8_chunks = split_message(emoji_text)
     assert(utf8_chunks.len() == 2)
     for c in utf8_chunks {
-        assert(std.text.char_count(c.as_str()) <= MAX_MESSAGE_CHARS)
-        std.bytes.validate_utf8(std.bytes.of_str(c.as_str().to_owned()).view_of())?
+        assert(std.text.char_count(c) <= MAX_MESSAGE_CHARS)
+        std.bytes.validate_utf8(std.bytes.of_str(c).view_of())?
     }
 
     // Splitting inside a fenced code block closes and reopens the fence with the same language.
     let code = "```blood\n${std.text.repeat("let x = 1\n", 250)}```"
     let fenced = split_message(code)
     assert(fenced.len() == 2)
-    assert(fenced[0].as_str().starts_with("```blood\n"))
-    assert(fenced[0].as_str().ends_with("```"))
-    assert(fenced[1].as_str().starts_with("```blood\n"))
-    assert(fenced[1].as_str().ends_with("```"))
+    assert(fenced[0].starts_with("```blood\n"))
+    assert(fenced[0].ends_with("```"))
+    assert(fenced[1].starts_with("```blood\n"))
+    assert(fenced[1].ends_with("```"))
     for c in fenced {
-        assert(std.text.char_count(c.as_str()) <= MAX_MESSAGE_CHARS)
+        assert(std.text.char_count(c) <= MAX_MESSAGE_CHARS)
     }
-
-    assert((try Content.parse(std.text.repeat("x", MAX_MESSAGE_CHARS + 1))) is .Err(.Limit(_)))
 }
 
 test "mention and untrusted quote sanitization neutralizes pings and code fences" {

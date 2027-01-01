@@ -80,7 +80,7 @@ test "readme: safe chunking and 429 zero-delay clamp" {
     let chunks = discord.split_message(body)
     assert(chunks.len() == 2)
     for c in chunks {
-        assert(std.text.char_count(c.as_str()) <= discord.MAX_MESSAGE_CHARS)
+        assert(std.text.char_count(c) <= discord.MAX_MESSAGE_CHARS)
     }
 
     let buckets = discord.BucketManager.new()
@@ -93,7 +93,7 @@ test "readme: safe chunking and 429 zero-delay clamp" {
 ## Guarantees & Limits
 
 - **Token redaction:** `BotToken`, `RestRequest`, `GatewaySession`, and `Error` never expose
-  raw credentials in `Show` or `Json` output.
+  raw credentials in `Show` output.
 - **No 0 ns retry spin:** Zero, negative, or non-finite `Retry-After` values always clamp
   to `>= MIN_RETRY_DELAY_NS` (250 ms) and stop at `max_retries`.
 - **Bounds:** 2,000-char messages, 10 files / 25 MiB per upload, 4 MiB Gateway frames,

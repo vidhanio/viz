@@ -290,11 +290,11 @@ test "discord connector: send, reply, history, react, upload, dedup, 429 backoff
     assert(conn.next_rest_request(secrets, now).is_none())
 
     // Verify all 5 outcomes and decoded history + attachments.
-    let .Some(.Delivered(sent_id)) = conn.delivery_outcome(d_send) else { assert(false); return }
-    let .Some(.Delivered(reply_id)) = conn.delivery_outcome(d_reply) else { assert(false); return }
-    let .Some(.Delivered(upload_id)) = conn.delivery_outcome(d_upload) else { assert(false); return }
-    assert(conn.delivery_outcome(d_react) == .Some(.Delivered(alice_msg_id)))
-    assert(conn.delivery_outcome(d_hist) is .Some(.Delivered(_)))
+    let .Some(.Delivered(.Some(sent_id))) = conn.delivery_outcome(d_send) else { assert(false); return }
+    let .Some(.Delivered(.Some(reply_id))) = conn.delivery_outcome(d_reply) else { assert(false); return }
+    let .Some(.Delivered(.Some(upload_id))) = conn.delivery_outcome(d_upload) else { assert(false); return }
+    assert(conn.delivery_outcome(d_react) == .Some(.Delivered(.Some(alice_msg_id))))
+    assert(conn.delivery_outcome(d_hist) == .Some(.Delivered(.Some(upload_id))))
 
     let .Some(history) = conn.delivery_history(d_hist) else { assert(false); return }
     assert(history.len() == 4)
@@ -395,8 +395,7 @@ test "discord connector: send, reply, history, react, upload, dedup, 429 backoff
     assert(saw_missed && saw_resumed)
 
     // After reconnect, `d_inflight` stays explicitly `.Uncertain` (NEVER auto-duplicated!),
-    // while `d_pending` dispatches cleanly with Delay fault and delivers once.
-    server.queue_rest_fault(.Delay { extra_ms: 150 })
+    // while `d_pending` dispatches cleanly and delivers once.
     let t_after = t_disc + 3_000 * DC_TEST_MS
     let .Some((dispatched_id, after_out)) = dc_pump_one_rest(mut conn, mut server, secrets, t_after) else {
         assert(false)

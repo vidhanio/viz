@@ -43,7 +43,7 @@ test "Phase 2k: clean SIGTERM shutdown and offline privacy-preserving diagnostic
         let enc_harness = std.json.encode(harness)
         let config_secret = "sk-ops-env-secret-773311"
         let cfg_text = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n\n[harnesses.alpha.env]\nOPENAI_API_KEY = \"$config_secret\"\n"
-        proc_write_text(cfg.config, cfg_text)?
+        std.sys.write_text(cfg.config, cfg_text)?
 
         let prompt_secret = "TOPSECRET_PROMPT_PHRASE_X9Z7"
         let expected_answer = "started $prompt_secret"
@@ -118,7 +118,7 @@ test "Phase 2k: live config reload, offline server validate, and preserved worki
 
         let enc_agent = std.json.encode(cfg.agent_bin)
         let initial_cfg = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
-        proc_write_text(cfg.config, initial_cfg)?
+        std.sys.write_text(cfg.config, initial_cfg)?
 
         // Validate offline BEFORE starting the server (default VIZ_CONFIG and explicit --config).
         let val_human = proc_cli(cfg, ["server", "validate"])?
@@ -142,7 +142,7 @@ test "Phase 2k: live config reload, offline server validate, and preserved worki
 
             // 1. Valid live reload: add model "m2" and preset "fast" -> verify reload applies live!
             let updated_cfg = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nmodels = [\"m1\", \"m2\"]\nefforts = [\"low\", \"high\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n\n[presets.fast]\nharness = \"alpha\"\nmodel = \"m2\"\neffort = \"low\"\n"
-            proc_write_text(cfg.config, updated_cfg)?
+            std.sys.write_text(cfg.config, updated_cfg)?
             hops_wait_models_contains(cfg, "m2")?
             hops_wait_server_log_event(cfg, "config_reloaded")?
 
@@ -157,7 +157,7 @@ test "Phase 2k: live config reload, offline server validate, and preserved worki
             //    while the running server preserves its last valid config and keeps serving prompts!
             let broken_secret = "sk-broken-toml-secret-884422"
             let broken_cfg = "api_key = \"$broken_secret\"\n[harnesses.alpha\nprogram = $enc_agent\nmodels = [\"broken\"\n"
-            proc_write_text(cfg.config, broken_cfg)?
+            std.sys.write_text(cfg.config, broken_cfg)?
 
             let bad_val = proc_cli_raw(cfg, ["server", "validate"])?
             assert(!bad_val.timed_out && bad_val.status == .Code { code: 1 })

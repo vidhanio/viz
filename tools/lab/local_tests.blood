@@ -29,6 +29,31 @@ priv layer LocalHost = {
     std.sys.Net.Live, std.sys.Unix.Live,
 }
 
+@derive(Copy, Eq)
+priv enum CrashPoint { BeforeCommit, AfterCommit, BeforeReply }
+
+priv layer FailBeforeCommit: sql.Db needs { sql.Db } {
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        fail sql.Error.Connection
+    }
+    ..
+}
+
+priv layer FailAfterCommit: sql.Db needs { sql.Db } {
+    fn commit(tx_id: u64) fails { sql.Error } {
+        sql.Db.commit(tx_id)?
+        fail sql.Error.Connection
+    }
+    ..
+}
+
+priv layer FailSendFrom: std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .BrokenPipe, path: "" }
+    }
+    ..
+}
+
 @tag("host")
 test "retry-after-lost-reply over Unix and SQLite" {
     provide { LocalHost } {
@@ -87,7 +112,9 @@ test "retry-after-lost-reply over Unix and SQLite" {
                 assert(server.attempt(first.id)? == first)
                 assert(server.attempted(first.id))
                 assert(server.pending_count() == 1)
-                server.finish(viz.server.Finished { machine, target, id: first.id })?
+                let first_job = viz.server.Finished { machine, target, id: first.id }
+                server.progress(first_job, .Started)?
+                server.progress(first_job, .Completed)?
                 assert(server.pending_count() == 0)
                 let second = alice.send(target, "Go")
                 assert(second.id != first.id)
@@ -127,7 +154,7 @@ test "retry-after-lost-reply over Unix and SQLite" {
 @tag("host")
 test "SQLite rollback, committed before publication and published before reply" {
     provide { LocalHost } {
-        let faults: Vec<viz.runtime.Fault> = [.BeforeCommit, .AfterCommit, .BeforeReply]
+        let faults: Vec<CrashPoint> = [.BeforeCommit, .AfterCommit, .BeforeReply]
         for fault in faults {
             let dir = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close(move dir)?
@@ -149,12 +176,34 @@ test "SQLite rollback, committed before publication and published before reply" 
                     a.link.submit(create)?
                     assert(pump(mut server, mut a, mut alice)? == .Reply)
                     a.link.submit(cmd)?
-                    let interrupted = try {
-                        let _ = server.step(a.id, viz.contract.Timestamp { value: 9 }, fault)?
-                        false
-                    } catch {
-                        viz.runtime.Error.Interrupted => true
-                        _ => ?
+                    let interrupted = match fault {
+                        .BeforeCommit => provide { FailBeforeCommit } {
+                            try {
+                                let _ = server.step(a.id, viz.contract.Timestamp { value: 9 })?
+                                false
+                            } catch {
+                                viz.runtime.Error.Storage => true
+                                _ => ?
+                            }
+                        }
+                        .AfterCommit => provide { FailAfterCommit } {
+                            try {
+                                let _ = server.step(a.id, viz.contract.Timestamp { value: 9 })?
+                                false
+                            } catch {
+                                viz.runtime.Error.Storage => true
+                                _ => ?
+                            }
+                        }
+                        .BeforeReply => provide { FailSendFrom } {
+                            try {
+                                let _ = server.step(a.id, viz.contract.Timestamp { value: 9 })?
+                                false
+                            } catch {
+                                std.sys.IoError { kind: .BrokenPipe, .. } => true
+                                _ => ?
+                            }
+                        }
                     }
                     assert(interrupted)
                     assert(server.snapshot().turns.len() == if fault == .BeforeReply { 1 } else { 0 })
@@ -261,7 +310,9 @@ test "a vanished client cannot cancel, repeat or resurrect an external attempt" 
                 assert(server.attempted(cmd.id))
                 assert(server.work(cmd.id)? == cmd)
                 assert((try server.attempt(cmd.id)).is_err())
-                server.finish(viz.server.Finished { machine, target, id: cmd.id })?
+                let cmd_job = viz.server.Finished { machine, target, id: cmd.id }
+                server.progress(cmd_job, .Started)?
+                server.progress(cmd_job, .Completed)?
             }
         }
         let lock = viz.runtime.StoreLock.acquire(path)?
@@ -639,12 +690,14 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
                 assert(bob.reading().entries.len() == 1)
                 let cmd = alice.remove(scope)
                 a.link.submit(cmd)?
-                let failed = try {
-                    let _ = server.step(a.id, viz.contract.Timestamp { value: 10 }, .AfterCommit)?
-                    false
-                } catch {
-                    viz.runtime.Error.Interrupted => true
-                    _ => ?
+                let failed = provide { FailAfterCommit } {
+                    try {
+                        let _ = server.step(a.id, viz.contract.Timestamp { value: 10 })?
+                        false
+                    } catch {
+                        viz.runtime.Error.Storage => true
+                        _ => ?
+                    }
                 }
                 assert(failed)
                 cmd

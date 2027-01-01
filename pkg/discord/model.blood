@@ -36,15 +36,6 @@ impl std.Show for Emoji {
     }
 }
 
-impl cli.Value for Emoji {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        let text: str = cli.Value.read(move texts)?
-        Emoji.parse(text) catch { InvalidEmoji {} => fail cli.ValueError { text, expected: "an emoji or name:id" } }
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
 impl std.Json for Emoji {
     fn to_json(x: Self, mut out: [u8], mut at: u64) { "$x".to_json(mut out, mut at) }
     fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { Emoji.from_json_at(bytes, mut at, 0)? }
@@ -90,14 +81,6 @@ pub struct Reaction {
     pub me: bool = false
 }
 
-/// Reference target when sending a reply.
-@derive(Copy, Eq, Show)
-pub struct MessageReference {
-    pub message_id: MessageId
-    pub channel_id: Option<ChannelId> = .None
-    pub guild_id: Option<GuildId> = .None
-}
-
 /// Summary of the message being replied to.
 @derive(Eq, Show)
 pub struct ReferencedMessage {
@@ -124,23 +107,6 @@ pub struct Message {
 /// Whether `m` mentions `user` or directly replies to a message authored by `user`.
 pub fn Message.is_for(m: Message, user: UserId) -> bool {
     m.mentions.any({ mentioned => mentioned.id == user }) || (m.reply_to is .Some(replied) && replied.author.id == user)
-}
-
-/// Replaces raw `<@id>` / `<@!id>` mention tags with `@display_name` for resolved users.
-pub fn Message.readable(m: Message) -> str {
-    let text = m.content.clone()
-    for user in m.mentions {
-        let label = "@${user.display_name()}"
-        text = text.replace("<@${user.id}>", label)
-        text = text.replace("<@!${user.id}>", label)
-    }
-    text
-}
-
-/// Returns the canonical Discord web link for a message (`@me` when outside a guild).
-pub fn message_link(guild: Option<GuildId>, channel: ChannelId, message: MessageId) -> str {
-    let place = if guild is .Some(id) { "$id" } else { "@me" }
-    "https://discord.com/channels/$place/$channel/$message"
 }
 
 @derive(Copy, Eq, Show)
@@ -277,14 +243,20 @@ pub struct EditRequest {
     pub allowed_mentions: AllowedMentions = AllowedMentions {}
 }
 
-/// Channel history query parameters (`limit` clamped to `1..=100`; at most one cursor).
+/// Pagination anchor for reading channel history (mutually exclusive by construction).
+@derive(Copy, Eq, Show)
+pub enum HistoryCursor {
+    Before(MessageId)
+    After(MessageId)
+    Around(MessageId)
+}
+
+/// Channel history query parameters (`limit` clamped to `1..=100`).
 @derive(Copy, Eq, Show)
 pub struct ReadHistoryRequest {
     pub channel_id: ChannelId
     pub limit: u64 = 50
-    pub before: Option<MessageId> = .None
-    pub after: Option<MessageId> = .None
-    pub around: Option<MessageId> = .None
+    pub cursor: Option<HistoryCursor> = .None
 }
 
 /// Structured Discord SDK errors. Never carries bot tokens or raw private payloads.
@@ -296,9 +268,7 @@ pub enum Error {
     Forbidden { code: Option<u64> }
     NotFound { code: Option<u64> }
     Refused { status: u16, code: Option<u64> }
-    Transport(str)
     Limit(str)
-    ReconnectRequired { fresh: bool, after_ms: u64 }
 }
 
 // --- Package-private Discord v10 JSON wire DTOs ---

@@ -149,7 +149,7 @@ test "append_rolling_tail retains last 512 bytes on valid UTF-8 boundary" {
 test "WriteProgress enforces write-stall timeout, resets deadline on progress, and appends without Busy deadlock" {
     let wp = WriteProgress {}
     wp.enqueue("{\"id\":1}")?
-    assert wp.has_pending()
+    assert wp.offset < wp.output.len()
     let t0: u64 = 1_000_000_000u64
 
     // Stalled WouldBlock/0-byte write arms deadline at t0 + WORKER_WRITE_TIMEOUT_NS.
@@ -167,7 +167,7 @@ test "WriteProgress enforces write-stall timeout, resets deadline on progress, a
     // Appending a second frame while first is partially flushed succeeds without Busy deadlock.
     wp.enqueue("{\"id\":2}")?
     assert wp.offset == 0u64
-    assert wp.has_pending()
+    assert wp.offset < wp.output.len()
 
     // Exceeding the write deadline with 0 progress fails acp.Error.Transport.
     assert (try wp.on_write_result(0u64, t1 + WORKER_WRITE_TIMEOUT_NS + 1u64)) is .Err(acp.Error.Transport)
@@ -175,7 +175,7 @@ test "WriteProgress enforces write-stall timeout, resets deadline on progress, a
     // Draining all remaining bytes clears buffer and deadline.
     let rem = wp.output.len() - wp.offset
     wp.on_write_result(rem, t1 + 1_000u64)?
-    assert !wp.has_pending()
+    assert wp.offset == wp.output.len()
     assert wp.deadline == 0u64
 }
 
@@ -210,12 +210,12 @@ test "respond_ticket_into_buffer removes active_tickets only after protocol.resp
     // Invalid option fails protocol.respond -> ticket MUST remain in active_tickets!
     assert (try respond_ticket_into_buffer(mut client, mut tickets, mut out, qid, .AllowOption("nope"))).is_err()
     assert tickets.len() == 1
-    assert !out.has_pending()
+    assert out.offset == out.output.len()
 
     // Valid option succeeds -> frame queued AND ticket removed from active_tickets!
     assert respond_ticket_into_buffer(mut client, mut tickets, mut out, qid, .AllowOption("yes"))?
     assert tickets.is_empty()
-    assert out.has_pending()
+    assert out.offset < out.output.len()
 }
 
 test "format_worker_diagnostic preserves real trimmed stderr diagnostics" {

@@ -35,9 +35,6 @@ struct HarnessEndpoint {
 }
 
 priv const MAX_CONFIG_BYTES: u64 = 65_536u64
-priv const DEFAULT_WARM_IDLE_TTL_MS: u64 = 300_000u64
-priv const DEFAULT_WARM_MAX_IDLE: u64 = 8u64
-priv const DEFAULT_WARM_MAX_BACKGROUND: u64 = 4u64
 priv const NS_PER_MS: u64 = 1_000_000u64
 priv const MAX_HARNESS_ARGS: u64 = 64u64
 priv const MAX_ARG_LEN: u64 = 4096u64
@@ -47,9 +44,9 @@ priv const MAX_ENV_VAL_LEN: u64 = 4096u64
 
 priv fn default_warm_limits() -> WarmLimits {
     WarmLimits {
-        idle_ttl_ns: DEFAULT_WARM_IDLE_TTL_MS * NS_PER_MS
-        max_idle: DEFAULT_WARM_MAX_IDLE
-        max_background: DEFAULT_WARM_MAX_BACKGROUND
+        idle_ttl_ns: DEFAULT_IDLE_TTL_NS
+        max_idle: DEFAULT_MAX_IDLE
+        max_background: DEFAULT_MAX_BACKGROUND
     }
 }
 
@@ -57,8 +54,7 @@ priv fn is_allowed_top_level_key(key: str) -> bool {
     match key {
         "harness" | "acp_version" | "default_harness"
         | "sessions" | "harnesses" | "presets"
-        | "connectors" | "machines"
-        | "secrets" | "usage" | "theme" => true
+        | "connectors" | "machines" => true
         _ => false
     }
 }
@@ -116,29 +112,33 @@ priv fn parse_opt_bool(table: toml.Value, section: str, field: str) -> Option<bo
 
 priv fn parse_sessions_limits(root: toml.Value) -> WarmLimits fails { ConfigError } {
     let .Some(tbl) = root.get("sessions") else { return default_warm_limits() }
-    if !(tbl is toml.Value.Table { .. }) {
+    let toml.Value.Table { entries } = tbl else {
         fail .InvalidField { section: "sessions", field: "sessions", detail: "expected TOML table" }
     }
     let section = "sessions"
-    let timeout_val = tbl.get("idle_timeout")
-    let ttl_ms_opt = parse_opt_u64(tbl, section, "idle_ttl_ms")?
-    if timeout_val.is_some() && ttl_ms_opt.is_some() {
-        fail .InvalidField { section, field: "idle_timeout", detail: "cannot set both idle_timeout and idle_ttl_ms" }
+    for entry in entries {
+        match entry.key {
+            "idle_timeout" | "max_idle" | "max_background" => {}
+            other => fail .InvalidField { section, field: other.clone(), detail: "unknown field in [sessions]" }
+        }
     }
-    let ttl_ms = match timeout_val {
-        .Some(toml.Value.Str { v }) => parse_duration_ms(v)?
+    let idle_ttl_ns = match tbl.get("idle_timeout") {
+        .Some(toml.Value.Str { v }) => {
+            let ttl_ms = parse_duration_ms(v)?
+            if ttl_ms > std.u64.MAX / NS_PER_MS {
+                fail .InvalidField { section, field: "idle_timeout", detail: "duration overflows nanoseconds" }
+            }
+            ttl_ms * NS_PER_MS
+        }
         .Some(_) => fail .InvalidField { section, field: "idle_timeout", detail: "expected duration string" }
-        .None => ttl_ms_opt ?? DEFAULT_WARM_IDLE_TTL_MS
-    }
-    if ttl_ms > std.u64.MAX / NS_PER_MS {
-        fail .InvalidField { section, field: "idle_ttl_ms", detail: "duration overflows nanoseconds" }
+        .None => DEFAULT_IDLE_TTL_NS
     }
     let idle_opt = parse_opt_u64(tbl, section, "max_idle")?
     let bg_opt = parse_opt_u64(tbl, section, "max_background")?
     let limits = WarmLimits {
-        idle_ttl_ns: ttl_ms * NS_PER_MS
-        max_idle: idle_opt ?? DEFAULT_WARM_MAX_IDLE
-        max_background: bg_opt ?? DEFAULT_WARM_MAX_BACKGROUND
+        idle_ttl_ns
+        max_idle: idle_opt ?? DEFAULT_MAX_IDLE
+        max_background: bg_opt ?? DEFAULT_MAX_BACKGROUND
     }
     let .Ok(_) = try limits.validate() else {
         fail .InvalidField { section, field: "sessions", detail: "warm session limits out of range" }
@@ -465,16 +465,4 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
         fail .InvalidField { section: "root", field: "default_harness", detail: "missing endpoint for default harness" }
     }
     Settings { program: default_ep.program, version: default_ep.version, warm, agents, endpoints, discord, machines }
-}
-
-fn load_settings_str(text: str, _source_name: str) -> Settings fails { Error } {
-    parse_settings_toml(text) catch {
-        _ => fail .Unavailable
-    }
-}
-
-fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
-    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
-    let .Some(text) = text_opt else { fail .Unavailable }
-    load_settings_str(text, path)?
 }

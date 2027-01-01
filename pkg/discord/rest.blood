@@ -96,8 +96,7 @@ priv fn parse_opt_seconds_ms(opt: Option<str>) -> Option<i64> {
 }
 
 /// Safely builds and validates a Discord REST URL using `std.url`.
-/// Requires `https://` with empty query and fragment (explicit `http://127.0.0.1` or
-/// `http://localhost` is permitted only for local test doubles).
+/// Requires `https://` with empty query, fragment, and userinfo.
 pub fn build_api_url(base: str, path: str) -> str fails { Error } {
     if !path.starts_with("/") { fail .Malformed("API path must start with '/'") }
     let parsed_base = std.url.parse(base) catch {
@@ -112,15 +111,8 @@ pub fn build_api_url(base: str, path: str) -> str fails { Error } {
     if parsed_base.host.is_empty() {
         fail .Malformed("API base URL must include a host")
     }
-    let scheme_ok = if parsed_base.scheme == "https" {
-        true
-    } else if parsed_base.scheme == "http" {
-        parsed_base.host == "127.0.0.1" || parsed_base.host == "localhost"
-    } else {
-        false
-    }
-    if !scheme_ok {
-        fail .Malformed("API base URL must use https:// (or http://127.0.0.1 / http://localhost)")
+    if parsed_base.scheme != "https" {
+        fail .Malformed("API base URL must use https://")
     }
     let href = parsed_base.href()
     let clean_base = if href.ends_with("/") { href[0..href.len() - 1].clone() } else { href }
@@ -169,7 +161,6 @@ pub fn build_send_message(
     base: str,
     token: BotToken,
     req: SendRequest,
-    boundary: str = "discord-blood-boundary",
 ) -> RestRequest fails { Error } {
     if req.content.is_empty() && req.files.is_empty() {
         fail .Malformed("message must contain text or at least one attachment")
@@ -202,7 +193,6 @@ pub fn build_send_message(
             body: .Json(payload_json)
         }
     }
-    let requested_boundary = validate_boundary(boundary)?
     let validated_files: Vec<ValidatedFile> = []
     let total_bytes: u64 = 0u64
     for i in 0..req.files.len() {
@@ -213,7 +203,7 @@ pub fn build_send_message(
         }
         validated_files.push(move valid)
     }
-    let safe_boundary = derive_safe_boundary(requested_boundary, payload_json, validated_files)?
+    let safe_boundary = derive_safe_boundary("discord-blood-boundary", payload_json, validated_files)?
     let mp = build_multipart(payload_json, validated_files, safe_boundary)
     RestRequest {
         method: .Post
@@ -224,16 +214,6 @@ pub fn build_send_message(
         token: token.clone()
         body: .Multipart { boundary: safe_boundary, bytes: mp }
     }
-}
-
-priv fn validate_boundary(boundary: str) -> str fails { Error } {
-    if boundary.is_empty() || boundary.len() > 70 { fail .Malformed("invalid multipart boundary") }
-    for i in 0..boundary.len() {
-        let b = boundary.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
-        if !ok { fail .Malformed("invalid multipart boundary character") }
-    }
-    boundary.clone()
 }
 
 priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
@@ -333,28 +313,17 @@ pub fn build_edit_message(base: str, token: BotToken, req: EditRequest) -> RestR
 
 /// Builds a `GET /channels/{id}/messages` request using `std.url.push_with_query`.
 pub fn build_read_history(base: str, token: BotToken, req: ReadHistoryRequest) -> RestRequest fails { Error } {
-    let cursors = (if req.before.is_some() { 1u64 } else { 0u64 })
-        + (if req.after.is_some() { 1u64 } else { 0u64 })
-        + (if req.around.is_some() { 1u64 } else { 0u64 })
-    if cursors > 1 {
-        fail .Malformed("history query accepts at most one of before, after, or around")
-    }
     let limit = std.num.clamp(req.limit, 1, 100)
     let path = ""
     std.url.push_with_query(mut path, "/channels/${req.channel_id}/messages", "limit", "$limit", .Percent)
-    if req.before is .Some(id) {
+    if req.cursor is .Some(cursor) {
+        let (key, id) = match cursor {
+            .Before(id) => ("before", id)
+            .After(id) => ("after", id)
+            .Around(id) => ("around", id)
+        }
         let next = ""
-        std.url.push_with_query(mut next, path, "before", "$id", .Percent)
-        path = next
-    }
-    if req.after is .Some(id) {
-        let next = ""
-        std.url.push_with_query(mut next, path, "after", "$id", .Percent)
-        path = next
-    }
-    if req.around is .Some(id) {
-        let next = ""
-        std.url.push_with_query(mut next, path, "around", "$id", .Percent)
+        std.url.push_with_query(mut next, path, key, "$id", .Percent)
         path = next
     }
     let url = build_api_url(base, path)?

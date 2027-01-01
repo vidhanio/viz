@@ -24,30 +24,15 @@ test "resume-or-rebuild-context" {
         status: .Completed,
     }
 
-    // Switch harness A -> B -> A: when resuming an intact session at revision 2,
-    // dedup_replay_turns drops already-seen turns and duplicate revisions without rebuilding.
-    let replayed = dedup_replay_turns([t1.clone(), t2.clone(), t2.clone(), t3.clone(), t3.clone()], rev(2))
-    assert replayed.len() == 1
-    assert replayed[0].revision == rev(3)
-    assert replayed[0].prompt == "verify café ☃ handling"
     assert compose_prompt(.None, "continue work") == "continue work"
 
-    // Switch harness A -> B with a full structured handoff summary.
+    // Switch harness A -> B with a structured handoff summary.
     let switch_summary = build_handoff(HandoffInput {
         reason: .HarnessSwitch,
         from_harness: .Some("alpha"),
         to_harness: "beta",
         original_goal: "Ship UTF-8 safe parser fix",
         recent_turns: [t1.clone(), t2.clone(), t2.clone(), t3.clone()],
-        changed_files: [
-            ChangedFile { path: "src/parser.blood", status: "added" },
-            ChangedFile { path: "src/parser.blood", status: "modified" },
-            ChangedFile { path: "src/lexer.blood", status: "modified" },
-        ],
-        command_outcomes: [
-            CommandOutcome { command: "just test", exit_code: 0, summary: "12 passed" },
-            CommandOutcome { command: "just test", exit_code: 0, summary: "12 passed" },
-        ],
     })
     assert !switch_summary.truncated
     assert switch_summary.included_turns == 3
@@ -55,34 +40,26 @@ test "resume-or-rebuild-context" {
     assert switch_summary.text.contains("From: alpha")
     assert switch_summary.text.contains("To: beta")
     assert switch_summary.text.contains("Ship UTF-8 safe parser fix")
-    assert switch_summary.text.contains("modified: src/parser.blood")
-    assert !switch_summary.text.contains("added: src/parser.blood")
-    assert switch_summary.text.contains("modified: src/lexer.blood")
-    assert switch_summary.text.contains("`just test` (exit 0): 12 passed")
     assert switch_summary.text.len() <= 4096
 
     let combined = compose_prompt(.Some(switch_summary), "finish edge cases")
     assert combined.contains("## Next Request\nfinish edge cases")
 
-    // Simulate a lost session and verify rebuild carries goal, newest turns,
-    // changed files, and command outcomes within strict byte & UTF-8 bounds.
+    // Simulate a lost session and verify rebuild carries goal and newest turns
+    // within strict byte & UTF-8 bounds.
     let lost_summary = build_handoff(HandoffInput {
         reason: .SessionLost,
         from_harness: .Some("beta"),
         to_harness: "alpha",
         original_goal: "Ship UTF-8 safe parser fix",
         recent_turns: [t1, t2, t3],
-        changed_files: [ChangedFile { path: "src/parser.blood", status: "modified" }],
-        command_outcomes: [CommandOutcome { command: "just gate", exit_code: 0, summary: "ok" }],
-        max_bytes: 260,
+        max_bytes: 200,
     })
     assert lost_summary.truncated
-    assert lost_summary.text.len() <= 260
+    assert lost_summary.text.len() <= 200
     assert lost_summary.text.is_char_boundary(lost_summary.text.len())
     assert lost_summary.text.contains("Reason: session lost")
     assert lost_summary.text.contains("Ship UTF-8 safe parser fix")
-    assert lost_summary.text.contains("modified: src/parser.blood")
-    assert lost_summary.text.contains("`just gate` (exit 0): ok")
     // Newest turn is prioritized when older turns must be dropped.
     assert lost_summary.included_turns == 1
     assert lost_summary.text.contains("r3")
@@ -93,7 +70,7 @@ test "build_handoff handles tiny budgets and multibyte UTF-8 without panicking" 
     let input_goal = "café ☃ 日本語"
     for budget in 0u64..16u64 {
         let s = build_handoff(HandoffInput {
-            reason: .ManualHandoff,
+            reason: .HarnessSwitch,
             from_harness: .None,
             to_harness: "agent-b",
             original_goal: input_goal.clone(),
@@ -103,8 +80,6 @@ test "build_handoff handles tiny budgets and multibyte UTF-8 without panicking" 
                 reply: "日本語",
                 status: .Completed,
             }],
-            changed_files: [],
-            command_outcomes: [],
             max_bytes: budget,
         })
         assert s.text.len() <= budget
@@ -124,8 +99,6 @@ test "build_handoff handles tiny budgets and multibyte UTF-8 without panicking" 
             reply: "☃☃☃☃☃☃",
             status: .Interrupted,
         }],
-        changed_files: [],
-        command_outcomes: [],
         max_bytes: 140,
     })
     assert mid.text.len() <= 140

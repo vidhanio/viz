@@ -17,26 +17,12 @@ pub struct ImageInfo {
     pub format: str
 }
 
-/// Ordered delivery unit produced from a mixed prompt before dispatch to an agent harness.
+/// Ordered delivery unit produced from an attachment before dispatch to an agent harness.
 @derive(Eq, Show)
 pub enum DeliveryPart {
     Text(str)
     ImageBlob { blob: viz.contract.BlobRef, info: ImageInfo }
     FileFallback { blob: viz.contract.BlobRef, reason: str }
-}
-
-/// Ordered input segment preserving interleaved text, `@file` mentions, and repeated attachments.
-@derive(Eq, Show)
-pub enum PromptPart {
-    Text(str)
-    Mention { path: str }
-    Attachment(viz.contract.BlobRef)
-}
-
-/// Editable ordered mixed prompt preserving exact positions of text, mentions, and attachments.
-@derive(Eq, Show)
-pub struct MixedPrompt {
-    pub parts: Vec<PromptPart> = []
 }
 
 pub fn is_image_mime(mime: str) -> bool {
@@ -120,202 +106,12 @@ pub fn prepare_attachment(blob: viz.contract.BlobRef, bytes: [u8], target_suppor
     }
 }
 
-priv fn is_mention_boundary(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r'
-        || b == '(' || b == '[' || b == '{'
-        || b == '"' || b == '\'' || b == '`'
-}
-
-priv fn is_mention_stop(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r'
-        || b == ')' || b == ']' || b == '}'
-        || b == '"' || b == '\'' || b == '`'
-        || b == ',' || b == ';' || b == '!'
-        || b == '?' || b == '<' || b == '>'
-}
-
-priv fn is_ascii_word(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-priv fn is_valid_mention_path(path: str) -> bool {
-    if path.is_empty() || path.starts_with("@") { return false }
-    let bytes: [u8] = path
-    let has_word = false
-    for b in bytes {
-        if b == '@' { return false }
-        if is_ascii_word(b) || b >= 128u8 { has_word = true }
-    }
-    has_word
-}
-
-/// Split interleaved text and `@path/to/file` mentions in exact order without mangling emails.
-pub fn parse_mentions(text: str) -> Vec<PromptPart> {
-    if text.is_empty() { return [] }
-    let bytes: [u8] = text
-    let n = bytes.len()
-    let parts: Vec<PromptPart> = []
-    let seg_start: u64 = 0
-    let i: u64 = 0
-
-    while i < n {
-        if bytes[i] == '@' && (i == 0 || is_mention_boundary(bytes[i - 1])) {
-            let start = i + 1
-            let end = start
-            while end < n && !is_mention_stop(bytes[end]) {
-                end += 1
-            }
-            // Trim sentence-ending '.' or ':' without dropping internal dots like file.blood.
-            while end > start && (bytes[end - 1] == '.' || bytes[end - 1] == ':') {
-                end -= 1
-            }
-            if end > start {
-                let candidate = text[start..end].clone()
-                if is_valid_mention_path(candidate) {
-                    if i > seg_start {
-                        parts.push(.Text(text[seg_start..i].clone()))
-                    }
-                    parts.push(.Mention { path: move candidate })
-                    i = end
-                    seg_start = end
-                    continue
-                }
-            }
-        }
-        i += 1
-    }
-
-    if seg_start < n {
-        parts.push(.Text(text[seg_start..n].clone()))
-    }
-    move parts
-}
-
-pub fn MixedPrompt.new() -> MixedPrompt { MixedPrompt { parts: [] } }
-pub fn MixedPrompt.from_parts(move parts: Vec<PromptPart>) -> MixedPrompt { MixedPrompt { parts: move parts } }
-pub fn MixedPrompt.from_text(text: str) -> MixedPrompt { MixedPrompt { parts: parse_mentions(text) } }
-pub fn MixedPrompt.len(p: MixedPrompt) -> u64 { p.parts.len() }
-pub fn MixedPrompt.is_empty(p: MixedPrompt) -> bool { p.parts.is_empty() }
-pub fn MixedPrompt.push_part(mut p: MixedPrompt, move part: PromptPart) { p.parts.push(move part) }
-pub fn MixedPrompt.push_mention(mut p: MixedPrompt, path: str) { p.parts.push(.Mention { path: path.clone() }) }
-pub fn MixedPrompt.push_attachment(mut p: MixedPrompt, blob: viz.contract.BlobRef) { p.parts.push(.Attachment(blob.clone())) }
-
-pub fn MixedPrompt.push_text(mut p: MixedPrompt, text: str) {
-    if !text.is_empty() { p.parts.push(.Text(text.clone())) }
-}
-
-/// Insert a part at `index` (`0..=len`), preserving the exact relative order of existing parts.
-pub fn MixedPrompt.insert_part(mut p: MixedPrompt, index: u64, move part: PromptPart) -> bool {
-    let n = p.parts.len()
-    if index > n { return false }
-    let next: Vec<PromptPart> = Vec.with_capacity<PromptPart>(n + 1)
-    for i in 0..index {
-        next.push(p.parts[i].clone())
-    }
-    next.push(move part)
-    for i in index..n {
-        next.push(p.parts[i].clone())
-    }
-    p.parts = move next
-    true
-}
-
-/// Replace the part at `index` without shifting surrounding attachments or mentions.
-pub fn MixedPrompt.replace_part(mut p: MixedPrompt, index: u64, move part: PromptPart) -> bool {
-    let n = p.parts.len()
-    if index >= n { return false }
-    let next: Vec<PromptPart> = Vec.with_capacity<PromptPart>(n)
-    for i in 0..n {
-        if i == index {
-            next.push(part.clone())
-        } else {
-            next.push(p.parts[i].clone())
-        }
-    }
-    p.parts = move next
-    true
-}
-
-/// Remove the part at `index`, returning it and preserving order of all remaining parts.
-pub fn MixedPrompt.remove_part(mut p: MixedPrompt, index: u64) -> Option<PromptPart> {
-    let n = p.parts.len()
-    if index >= n { return .None }
-    let removed = p.parts[index].clone()
-    let next: Vec<PromptPart> = Vec.with_capacity<PromptPart>(n - 1)
-    for i in 0..n {
-        if i != index {
-            next.push(p.parts[i].clone())
-        }
-    }
-    p.parts = move next
-    .Some(move removed)
-}
-
-/// Return every distinct 0-based position at which `digest` is attached in this prompt.
-pub fn MixedPrompt.attachment_positions(p: MixedPrompt, digest: viz.contract.BlobDigest) -> Vec<u64> {
-    let positions: Vec<u64> = []
-    for i in 0..p.parts.len() {
-        if p.parts[i] is .Attachment(blob) && blob.digest == digest {
-            positions.push(i)
-        }
-    }
-    move positions
-}
-
-/// Collect the set of unique blob digests referenced by this prompt (for GC retention).
-pub fn MixedPrompt.referenced_digests(p: MixedPrompt) -> Set<viz.contract.BlobDigest> {
-    let refs: Set<viz.contract.BlobDigest> = Set.new<viz.contract.BlobDigest>()
-    for part in p.parts {
-        if part is .Attachment(blob) {
-            let _ = refs.insert(blob.digest.clone())
-        }
-    }
-    move refs
-}
-
 priv fn blob_label(blob: viz.contract.BlobRef) -> str {
     if blob.filename.trim().is_empty() {
         blob.digest.value.clone()
     } else {
         blob.filename.clone()
     }
-}
-
-/// Render ordered `PromptPart`s into `DeliveryPart`s plus human-readable fallback notices.
-pub fn render_for_delivery(
-    parts: [PromptPart],
-    blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>>,
-    target_supports_image: bool,
-) -> (Vec<DeliveryPart>, Vec<str>) {
-    let delivery: Vec<DeliveryPart> = Vec.with_capacity<DeliveryPart>(parts.len())
-    let notices: Vec<str> = []
-
-    for part in parts {
-        match part {
-            .Text(s) => delivery.push(.Text(s.clone()))
-            .Mention { path } => delivery.push(.Text("@$path"))
-            .Attachment(blob) => {
-                match blob_bytes.get_view(blob.digest) {
-                    .Some(raw) => {
-                        let rendered = prepare_attachment(blob, raw.view_of(), target_supports_image)
-                        if rendered is .FileFallback { blob: fb_blob, reason } && !reason.is_empty() {
-                            notices.push("${blob_label(fb_blob)}: $reason")
-                        }
-                        delivery.push(move rendered)
-                    }
-                    .None => {
-                        notices.push("${blob_label(blob)}: $BLOB_MISSING_FALLBACK")
-                        delivery.push(.FileFallback {
-                            blob: blob.clone(),
-                            reason: BLOB_MISSING_FALLBACK,
-                        })
-                    }
-                }
-            }
-        }
-    }
-
-    (move delivery, move notices)
 }
 
 priv fn format_file_fallback_line(blob: viz.contract.BlobRef, reason: str) -> str {
@@ -350,11 +146,30 @@ pub fn render_acp_prompt(
     if attachments.is_empty() {
         return ([.Text(prompt.clone())], [])
     }
-    let parts = parse_mentions(prompt)
-    for slot in attachments {
-        parts.push(.Attachment(slot.blob.clone()))
+    let delivery: Vec<DeliveryPart> = Vec.with_capacity<DeliveryPart>(attachments.len() + 1)
+    let notices: Vec<str> = []
+    if !prompt.is_empty() {
+        delivery.push(.Text(prompt.clone()))
     }
-    let (delivery, notices) = render_for_delivery(parts.view_of(), blob_bytes, target_supports_image)
+    for slot in attachments {
+        let blob = slot.blob
+        match blob_bytes.get_view(blob.digest) {
+            .Some(raw) => {
+                let rendered = prepare_attachment(blob, raw.view_of(), target_supports_image)
+                if rendered is .FileFallback { blob: fb_blob, reason } && !reason.is_empty() {
+                    notices.push("${blob_label(fb_blob)}: $reason")
+                }
+                delivery.push(move rendered)
+            }
+            .None => {
+                notices.push("${blob_label(blob)}: $BLOB_MISSING_FALLBACK")
+                delivery.push(.FileFallback {
+                    blob: blob.clone(),
+                    reason: BLOB_MISSING_FALLBACK,
+                })
+            }
+        }
+    }
 
     let blocks: Vec<acp.PromptBlock> = []
     let text_buf = ""

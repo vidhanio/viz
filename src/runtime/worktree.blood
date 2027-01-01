@@ -66,7 +66,7 @@ priv fn exit_code_i32(status: std.sys.Exit) -> i32 {
 }
 
 priv fn validate_worktree_path(raw: str) -> str fails { WorktreeError } {
-    if safe_has_nul_byte(raw) {
+    if raw.contains("\0") {
         fail .InvalidPath { path: raw.clone(), detail: "worktree path must not contain NUL bytes" }
     }
     let trimmed = raw.trim()
@@ -74,7 +74,7 @@ priv fn validate_worktree_path(raw: str) -> str fails { WorktreeError } {
         fail .InvalidPath { path: raw.clone(), detail: "worktree path must be non-empty and must not start with '-'" }
     }
     let target_path = std.path.normalize(trimmed)
-    if target_path.is_empty() || target_path == "." || target_path.starts_with("-") || safe_has_nul_byte(target_path) {
+    if target_path.is_empty() || target_path == "." || target_path.starts_with("-") || target_path.contains("\0") {
         fail .InvalidPath { path: raw.clone(), detail: "worktree path must be non-empty and must not start with '-'" }
     }
     target_path
@@ -216,7 +216,6 @@ pub fn create_worktree(
     branch: BranchName,
     start_point: Option<str> = .None,
     config: WorktreeConfig = WorktreeConfig.default(),
-    cancelled: bool = false,
 ) -> CreatedWorktree needs { std.sys.Process, std.sys.Fs } fails { WorktreeError } {
     let target_path = validate_worktree_path(worktree_path)?
     let valid_branch = BranchName.parse(branch.value) catch { e => fail .Git { error: e } }
@@ -227,11 +226,8 @@ pub fn create_worktree(
         validate_start_point(sp)?
     }
 
-    if cancelled {
-        fail .SetupInterrupted { path: target_path, detail: "cancelled before setup", cleaned_up: true }
-    }
     if config.setup_cmd is .Some(argv) {
-        if argv.is_empty() || argv[0].trim().is_empty() || safe_has_nul_byte(argv[0]) {
+        if argv.is_empty() || argv[0].trim().is_empty() || argv[0].contains("\0") {
             fail .SetupFailed {
                 path: target_path,
                 code: -1i32,
@@ -365,14 +361,14 @@ pub fn copy_uncommitted_work(
     src_repo: RepoRoot,
     dst_worktree: RepoRoot,
 ) -> CopyUncommittedResult needs { std.sys.Fs } fails { WorktreeError } {
-    let (src_root, _) = open_repo(src_repo.path) catch { e => fail .Git { error: e } }
-    let (dst_root, _) = open_repo(dst_worktree.path) catch { e => fail .Git { error: e } }
+    let (src_root, src_git) = open_repo(src_repo.path) catch { e => fail .Git { error: e } }
+    let (dst_root, dst_git) = open_repo(dst_worktree.path) catch { e => fail .Git { error: e } }
     if src_root.path == dst_root.path {
         fail .InvalidPath { path: dst_root.path, detail: "source and destination worktrees must differ" }
     }
 
-    let src_status = repo_status(src_root) catch { e => fail .Git { error: e } }
-    let dst_status = repo_status(dst_root) catch { e => fail .Git { error: e } }
+    let src_status = repo_status_with_repo(src_root, src_git) catch { e => fail .Git { error: e } }
+    let dst_status = repo_status_with_repo(dst_root, dst_git) catch { e => fail .Git { error: e } }
 
     // Reject if source has unresolved merge conflicts.
     let src_conflicts: Vec<str> = []
@@ -534,11 +530,8 @@ priv fn collect_unmerged_commits(repo: git.Repo, head_branch: Option<BranchName>
     out
 }
 
-/// Inspects a worktree read-only to preview uncommitted files, untracked files, and
-/// unpushed/unmerged commits before deciding whether removal is safe.
-pub fn preview_worktree_removal(worktree: RepoRoot) -> RemovalPreview needs { std.sys.Fs } fails { WorktreeError } {
-    let (resolved, repo) = open_repo(worktree.path) catch { e => fail .Git { error: e } }
-    let st = repo_status(resolved) catch { e => fail .Git { error: e } }
+priv fn preview_worktree_removal_with_repo(resolved: RepoRoot, repo: git.Repo) -> RemovalPreview needs { std.sys.Fs } fails { WorktreeError } {
+    let st = repo_status_with_repo(resolved, repo) catch { e => fail .Git { error: e } }
 
     let uncommitted: Vec<str> = []
     let untracked: Vec<str> = []
@@ -563,7 +556,7 @@ pub fn preview_worktree_removal(worktree: RepoRoot) -> RemovalPreview needs { st
     }
     let safe = reasons.is_empty()
     RemovalPreview {
-        worktree: resolved,
+        worktree: resolved.clone(),
         branch: st.head_branch,
         uncommitted_files: move uncommitted,
         untracked_files: move untracked,
@@ -573,14 +566,21 @@ pub fn preview_worktree_removal(worktree: RepoRoot) -> RemovalPreview needs { st
     }
 }
 
+/// Inspects a worktree read-only to preview uncommitted files, untracked files, and
+/// unpushed/unmerged commits before deciding whether removal is safe.
+pub fn preview_worktree_removal(worktree: RepoRoot) -> RemovalPreview needs { std.sys.Fs } fails { WorktreeError } {
+    let (resolved, repo) = open_repo(worktree.path) catch { e => fail .Git { error: e } }
+    preview_worktree_removal_with_repo(resolved, repo)?
+}
+
 /// Removes a linked worktree only when `preview_worktree_removal` reports `safe == true`,
 /// or when `force == true` is explicitly supplied. Refuses removing the main repository worktree.
 pub fn remove_worktree(worktree: RepoRoot, force: bool) -> RemovalPreview needs { std.sys.Process, std.sys.Fs } fails { WorktreeError } {
-    let (_, repo) = open_repo(worktree.path) catch { e => fail .Git { error: e } }
+    let (resolved, repo) = open_repo(worktree.path) catch { e => fail .Git { error: e } }
     if repo.git_dir == repo.common_dir {
         fail .NotALinkedWorktree { path: repo.root }
     }
-    let preview = preview_worktree_removal(worktree)?
+    let preview = preview_worktree_removal_with_repo(resolved, repo)?
     if !preview.safe && !force {
         fail .UnsafeRemoval { preview }
     }

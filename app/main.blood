@@ -29,16 +29,24 @@ priv fn run_main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys
     let caller = viz.cli.CallerEnv.from_raw(std.sys.Env.var_non_empty("VIZ_THREAD"))
     let args = std.os.args()
     let cwd = resolve_cwd()
-    match viz.cli.parse_env(args, caller, cwd) {
+    match viz.cli.parse(args, caller, cwd) {
         .Serve => {
             let state = path(.State)
             let config = path(.Config)
-            let ran: Option<()> = try viz.runtime.serve(state, config)
-            if ran.is_none() {
-                std.sys.Stdio.eprintln("server failed, check harness in $config and store format or socket in $state. For incompatible data use a matching build or a fresh VIZ_STATE")
-                return 1
+            try {
+                viz.runtime.serve(state, config)?
+                0
+            } catch {
+                viz.runtime.ReloadError { source, detail, .. } => {
+                    std.sys.Stdio.eprintln("invalid config in $source: $detail")
+                    1
+                }
+                std.sys.IoError { kind, path: err_path } => fail std.sys.IoError { kind, path: err_path }
+                _ => {
+                    std.sys.Stdio.eprintln("server failed, check harness in $config and store format or socket in $state. For incompatible data use a matching build or a fresh VIZ_STATE")
+                    1
+                }
             }
-            0
         }
         .ServerStdio => run_server_stdio(path(.State))?
         .ServerLogs { args: log_args, json } => run_server_logs(log_args, json, path(.State))?

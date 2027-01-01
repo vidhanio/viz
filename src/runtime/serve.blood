@@ -26,38 +26,15 @@ priv fn stat_config_stamp(config_path: str) -> Option<ConfigStamp> needs { std.s
 }
 
 /// Live server operational state tying together Phase 2k diagnostic logging,
-/// atomic live configuration reload, systemd readiness/watchdog, and graceful shutdown.
+/// atomic live configuration reload, and systemd readiness/watchdog notifications.
 pub struct ServerOps {
     priv config_path: str
     priv reloader: ConfigReloader
     priv logs: ThreadLogStore
     priv systemd: SystemdBridge
-    priv shutdown: ShutdownCoordinator
     priv last_config_stamp: Option<ConfigStamp> = .None
     priv last_config_check_ns: u64 = 0u64
-    priv next_worker_handle: u64 = 1u64
-    priv worker_handles: Vec<(viz.contract.Target, WorkerHandleId, Option<ChildPid>)> = []
-    priv next_sub_id: u64 = 1u64
-    priv peer_subs: Vec<(viz.transport.PeerId, SubscriptionId)> = []
     priv stopping_logged: bool = false
-}
-
-fn ServerOps.new(
-    state_dir: str,
-    config_path: str,
-    move settings: Settings,
-    move systemd: SystemdBridge,
-) -> ServerOps needs { std.sys.Fs } {
-    let logs = ThreadLogStore.new(state_dir)
-    let stamp = stat_config_stamp(config_path)
-    ServerOps {
-        config_path: config_path.clone(),
-        reloader: ConfigReloader.new(move settings, config_path),
-        logs: move logs,
-        systemd: move systemd,
-        shutdown: ShutdownCoordinator.new(),
-        last_config_stamp: stamp,
-    }
 }
 
 pub fn ServerOps.from_file(
@@ -73,7 +50,6 @@ pub fn ServerOps.from_file(
         reloader: move reloader,
         logs: move logs,
         systemd: move systemd,
-        shutdown: ShutdownCoordinator.new(),
         last_config_stamp: stamp,
     }
 }
@@ -84,66 +60,6 @@ pub fn ServerOps.warm_limits(ops: ServerOps) -> WarmLimits { ops.reloader.warm_l
 pub fn ServerOps.agents(ops: ServerOps) -> view viz.contract.AgentCatalog from { ops } { ops.reloader.agents() }
 fn ServerOps.settings_view(ops: ServerOps) -> view Settings from { ops } { ops.reloader.settings_view() }
 fn settings_view(ops: ServerOps) -> view Settings from { ops } { ops.settings_view() }
-pub fn ServerOps.systemd_bridge(ops: ServerOps) -> view SystemdBridge from { ops } { ops.systemd }
-pub fn ServerOps.leak_report(ops: ServerOps) -> LeakReport { ops.shutdown.leak_report() }
-pub fn ServerOps.shutdown_next_phase(ops: ServerOps) -> Option<ShutdownPhase> { ops.shutdown.next_phase() }
-
-pub fn ServerOps.mark_lock_held(mut ops: ServerOps) { ops.shutdown.mark_lock_held() }
-pub fn ServerOps.mark_store_open(mut ops: ServerOps) { ops.shutdown.mark_store_open() }
-pub fn ServerOps.mark_socket_bound(mut ops: ServerOps) { ops.shutdown.mark_socket_bound() }
-
-pub fn ServerOps.register_peer(mut ops: ServerOps, peer: viz.transport.PeerId) -> SubscriptionId {
-    for (existing_peer, sub_id) in ops.peer_subs {
-        if existing_peer == peer { return sub_id }
-    }
-    let id = SubscriptionId { value: ops.next_sub_id }
-    ops.next_sub_id += 1u64
-    ops.peer_subs.push((peer, id))
-    ops.shutdown.register_subscription(id)
-    id
-}
-
-pub fn ServerOps.sync_peers(mut ops: ServerOps, active: [viz.transport.PeerId]) {
-    let kept: Vec<(viz.transport.PeerId, SubscriptionId)> = []
-    for (peer, sub_id) in ops.peer_subs {
-        let still_live = for live in active {
-            if live == peer { break true }
-        } else {
-            false
-        }
-        if still_live {
-            kept.push((peer, sub_id))
-        } else {
-            let _ = ops.shutdown.drop_subscription(sub_id)
-        }
-    }
-    ops.peer_subs = move kept
-}
-
-pub fn ServerOps.register_worker(mut ops: ServerOps, target: viz.contract.Target, pid: u32) -> WorkerHandleId {
-    let id = WorkerHandleId { value: ops.next_worker_handle }
-    ops.next_worker_handle += 1u64
-    let child_pid: Option<ChildPid> = if pid > 0u32 { .Some(ChildPid { value: pid.to_u64() }) } else { .None }
-    ops.worker_handles.push((target, id, child_pid))
-    ops.shutdown.register_worker(id)
-    if child_pid is .Some(cp) { ops.shutdown.register_child(cp) }
-    id
-}
-
-pub fn ServerOps.unregister_worker(mut ops: ServerOps, target: viz.contract.Target) {
-    let kept: Vec<(viz.contract.Target, WorkerHandleId, Option<ChildPid>)> = []
-    let removed = false
-    for (t, wid, child_pid) in ops.worker_handles {
-        if !removed && t == target {
-            removed = true
-            let _ = ops.shutdown.cancel_worker(wid)
-            if child_pid is .Some(cp) { let _ = ops.shutdown.reap_child(cp) }
-        } else {
-            kept.push((t, wid, child_pid))
-        }
-    }
-    ops.worker_handles = move kept
-}
 
 pub fn ServerOps.log_event(ops: ServerOps, event: LogEvent) -> bool needs { std.Log, std.sys.Fs, std.sys.Clock } {
     try {
@@ -162,17 +78,6 @@ priv fn ops_log_systemd_err(ops: ServerOps, phase: str, err: systemd.Error) need
         event: "systemd_notify_error",
         detail: "phase=$phase error=${std.text.show(err)}",
         fields: [log.OwnedField.str("phase", phase)],
-    })
-}
-
-priv fn ops_log_shutdown_err(ops: ServerOps, stage: str, err: ShutdownError) needs { std.Log, std.sys.Fs, std.sys.Clock } {
-    let _ = ops.log_event(LogEvent {
-        level: .Warn,
-        thread_id: .None,
-        component: "shutdown",
-        event: "shutdown_check_failed",
-        detail: "stage=$stage error=${std.text.show(err)}",
-        fields: [log.OwnedField.str("stage", stage)],
     })
 }
 
@@ -396,11 +301,13 @@ pub fn check_config_reload_if_due(
 }
 
 /// Begins orderly server shutdown: logs `server_stopping`, notifies systemd stopping,
-/// stops accepting new connections, and drops all live peer connections/subscriptions.
+/// and drops all live peer connections. Linear ownership of `Worker`, `Runtime`, `sql.sqlite.Open`,
+/// and `StoreLock` enforces the remaining teardown order at compile time.
 pub fn begin_server_shutdown(
     mut ops: ServerOps,
     mut r: Runtime,
-) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } fails { ShutdownError } {
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net } {
+    let peers = r.peer_ids()
     if !ops.stopping_logged {
         ops.stopping_logged = true
         if (try ops.systemd.notify_stopping(.Some("stopping"))) is .Err(err) {
@@ -411,78 +318,29 @@ pub fn begin_server_shutdown(
             thread_id: .None,
             component: "server",
             event: "server_stopping",
-            detail: "generation=${ops.generation().value} peers=${ops.peer_subs.len()} workers=${ops.worker_handles.len()}",
+            detail: "generation=${ops.generation().value} peers=${peers.len()}",
             fields: [
                 log.OwnedField.uint("generation", ops.generation().value),
-                log.OwnedField.uint("peers", ops.peer_subs.len()),
-                log.OwnedField.uint("workers", ops.worker_handles.len()),
+                log.OwnedField.uint("peers", peers.len()),
             ],
         })
     }
-    ops.shutdown.advance_phase(.StopAccepting)?
-    for peer in r.peer_ids() {
+    for peer in peers {
         r.drop_peer(peer)
     }
-    let pending_subs = std.mem.replace(mut ops.peer_subs, [])
-    for (_, sub_id) in pending_subs {
-        let _ = ops.shutdown.drop_subscription(sub_id)
-    }
-}
-
-/// Advances `CancelWorkers` and `DrainChildren` for tracked handles when workers have been closed.
-pub fn ServerOps.complete_worker_shutdown(mut ops: ServerOps) fails { ShutdownError } {
-    ops.shutdown.advance_phase(.CancelWorkers)?
-    let remaining = std.mem.replace(mut ops.worker_handles, [])
-    let children: Vec<ChildPid> = []
-    for (_, wid, child_opt) in remaining {
-        let _ = ops.shutdown.cancel_worker(wid)
-        if child_opt is .Some(cp) { children.push(cp) }
-    }
-    ops.shutdown.advance_phase(.DrainChildren)?
-    for cp in children {
-        let _ = ops.shutdown.reap_child(cp)
-    }
-}
-
-/// Records store and socket closure phases after `Runtime.close` and exiting `sql.sqlite.Open`.
-pub fn ServerOps.complete_store_and_socket_shutdown(mut ops: ServerOps) fails { ShutdownError } {
-    ops.shutdown.advance_phase(.CloseStore)?
-    ops.shutdown.mark_store_closed()
-    ops.shutdown.advance_phase(.RemoveSocket)?
-    ops.shutdown.mark_socket_removed()
-}
-
-/// Records `StoreLock` release and verifies zero leaked children, workers, locks, stores,
-/// sockets, or subscriptions.
-pub fn ServerOps.complete_lock_shutdown(mut ops: ServerOps) -> ShutdownReport fails { ShutdownError } {
-    ops.shutdown.advance_phase(.ReleaseLock)?
-    ops.shutdown.mark_lock_released()
-    ops.shutdown.verify_clean()?
 }
 
 priv fn shutdown_workers_and_children(
-    mut ops: ServerOps,
+    ops: ServerOps,
     move workers: Vec<Worker>,
-) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { ShutdownError } {
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let active_targets: Vec<viz.contract.Target> = []
     for i in 0..workers.len_linear() {
         active_targets.push(workers[i].target)
     }
-    let cancel_res = try ops.shutdown.advance_phase(.CancelWorkers)
     close_workers(move workers)
     for target in active_targets {
         ops.log_worker_evicted(target, "shutdown")
-    }
-    let remaining = std.mem.replace(mut ops.worker_handles, [])
-    let children: Vec<ChildPid> = []
-    for (_, wid, child_opt) in remaining {
-        let _ = ops.shutdown.cancel_worker(wid)
-        if child_opt is .Some(cp) { children.push(cp) }
-    }
-    cancel_res?
-    ops.shutdown.advance_phase(.DrainChildren)?
-    for cp in children {
-        let _ = ops.shutdown.reap_child(cp)
     }
 }
 
@@ -562,7 +420,6 @@ priv fn close_retired(
         if found < workers.len_linear() {
             if (try workers.swap_remove(found)) is .Ok(stale) {
                 ops.log_worker_evicted(r.target, std.text.show(r.reason))
-                ops.unregister_worker(r.target)
                 Worker.close(move stale)
             }
         }
@@ -627,8 +484,6 @@ priv fn build_wire_prompt(
         to_harness: to_harness.clone(),
         original_goal,
         recent_turns: compact_turns(recent_turns.view_of()),
-        changed_files: [],
-        command_outcomes: [],
         max_bytes,
     })
     let composed = compose_prompt(.Some(summary), prompt)
@@ -716,7 +571,6 @@ priv fn Runtime.dispatch(
                 let _ = pool.retire(item.target, .Stopped)
                 let .Ok(stale) = try workers.swap_remove(index) else { fail .Unavailable }
                 ops.log_worker_evicted(item.target, "switched")
-                ops.unregister_worker(item.target)
                 Worker.close(move stale)
                 index = workers.len_linear()
             } else if model_changed {
@@ -749,7 +603,6 @@ priv fn Runtime.dispatch(
                 continue
             }
             let pid = worker.child.pid()
-            let _ = ops.register_worker(item.target, pid)
             ops.log_worker_spawned(item.target, item.harness_name, gen.value, pid)
             workers.push_linear(move worker)
         }
@@ -762,10 +615,9 @@ priv fn Runtime.dispatch(
             let _ = pool.retire(item.target, .Stopped)
             let .Ok(failed) = try workers.swap_remove(index) else { fail .Unavailable }
             ops.log_worker_evicted(item.target, "begin_failed")
-            ops.unregister_worker(item.target)
             Worker.close(move failed)
         } else {
-            pool.mark_active(item.target, now)
+            pool.mark_active(item.target)
         }
     }
     true
@@ -843,7 +695,6 @@ priv fn Runtime.evict_wiped_workers(
         if found < workers.len_linear() {
             if (try workers.swap_remove(found)) is .Ok(stale) {
                 ops.log_worker_evicted(target, "wiped")
-                ops.unregister_worker(target)
                 Worker.close(move stale)
             }
         }
@@ -922,7 +773,6 @@ priv fn Runtime.drive(
             let _ = pool.retire(dest, reason)
             let .Ok(retired) = try workers.swap_remove(index) else { fail .Unavailable }
             ops.log_worker_evicted(dest, std.text.show(reason))
-            ops.unregister_worker(dest)
             Worker.close(move retired)
             continue
         }
@@ -972,7 +822,6 @@ priv fn Runtime.drive(
             let _ = pool.retire(dest, .Stopped)
             let .Ok(dead) = try workers.swap_remove(index) else { fail .Unavailable }
             ops.log_worker_evicted(dest, "failed")
-            ops.unregister_worker(dest)
             defer Worker.close(move dead)
             if active is .Some(job) {
                 if !coalesced_chunk.is_empty() {
@@ -1083,7 +932,7 @@ priv fn Runtime.drive(
                 }
             }
         }
-        if workers[index].offset == workers[index].output.len() {
+        if workers[index].write.offset == workers[index].write.output.len() {
             if r.take_pending_answer_for(dest) is .Some((qid, val)) {
                 did_work = true
                 if (try Worker.respond_question(mut workers[index], qid, val)).is_err() {
@@ -1100,7 +949,7 @@ priv fn Runtime.drive(
                 }
             }
         }
-        if workers[index].offset == workers[index].output.len() && workers[index].cancelling_task.is_none() && workers[index].steering.is_none() && workers[index].ready {
+        if workers[index].write.offset == workers[index].write.output.len() && workers[index].cancelling_task.is_none() && workers[index].steering.is_none() && workers[index].ready {
             if r.take_pending_cancel_for(dest) is .Some((task_id, kind)) {
                 did_work = true
                 if (try Worker.cancel_task(mut workers[index], task_id, kind)).is_err() {
@@ -1121,7 +970,7 @@ priv fn Runtime.drive(
             did_work = true
             let _resolved = r.resolve_steering_if_active(dest, qid, outcome, note)?
         }
-        if active.is_some() && !workers[index].stopping && workers[index].steering.is_none() && workers[index].offset == workers[index].output.len() && workers[index].ready {
+        if active.is_some() && !workers[index].stopping && workers[index].steering.is_none() && workers[index].write.offset == workers[index].write.output.len() && workers[index].ready {
             if r.store.state.next_steering_work(dest) is .Some(item) {
                 did_work = true
                 if workers[index].caps_steering {
@@ -1202,7 +1051,6 @@ priv fn Runtime.drive(
                 let _ = pool.retire(dest, .Stopped)
                 let .Ok(dead) = try workers.swap_remove(index) else { fail .Unavailable }
                 ops.log_worker_evicted(dest, "recovery_failed")
-                ops.unregister_worker(dest)
                 defer Worker.close(move dead)
                 r.progress(job, .Interrupted("session recovery failed"), wall_now)?
                 ops.log_turn_finished(dest, job.id, "interrupted")
@@ -1256,10 +1104,9 @@ priv fn is_transient_accept_io(kind: std.sys.IoKind) -> bool {
     }
 }
 
-priv fn try_accept_peer(mut r: Runtime, mut ops: ServerOps) -> bool needs { std.sys.Unix, std.sys.Net } fails { Error } {
+priv fn try_accept_peer(mut r: Runtime) -> bool needs { std.sys.Unix, std.sys.Net } fails { Error } {
     try {
-        let peer = r.accept()?
-        let _ = ops.register_peer(peer)
+        let _ = r.accept()?
         true
     } catch {
         std.sys.IoError { kind, .. } if is_transient_accept_io(kind) => false
@@ -1280,26 +1127,18 @@ priv fn run_serve_loop(
     ops.notify_ready(std.sys.Clock.now())
     let next_session_gen: u64 = 1
     while std.sys.Signals.try_recv(watch)?.is_none() {
-        let did_work = try_accept_peer(mut r, mut ops)?
+        let did_work = try_accept_peer(mut r)?
         let wall_now = viz.contract.Timestamp { value: std.sys.Clock.wall().ns.to_u64() }
         let live_peers = r.peer_ids()
-        let peers_changed = live_peers.len() != ops.peer_subs.len()
         if !live_peers.is_empty() {
             for id in live_peers {
                 let handled: Option<bool> = try r.step(id, wall_now)
                 match handled {
-                    .Some(true) => did_work = true
+                    .Some(true) | .None => did_work = true
                     .Some(false) => {}
-                    .None => {
-                        peers_changed = true
-                        did_work = true
-                    }
                 }
                 if r.stopped { fail .Storage }
             }
-        }
-        if peers_changed {
-            ops.sync_peers(r.peer_ids().view_of())
         }
         let now = std.sys.Clock.now()
         let _ = ops.tick_watchdog(now)
@@ -1326,39 +1165,19 @@ priv fn run_serve_loop(
         if !workers.is_empty_linear() {
             if r.drive(mut workers, mut pool, now, wall_now, mut ops)? { did_work = true }
         }
-        let (timer_count, fired_timers) = r.tick_timers_with_targets(wall_now)?
-        if timer_count > 0 { did_work = true }
+        let fired_timers = r.tick_timers(wall_now)?
         if !fired_timers.is_empty() {
+            did_work = true
             for (target, timer_id) in fired_timers {
                 ops.log_timer_fired(target, timer_id)
             }
-        } else if timer_count > 0 {
-            let _ = ops.log_event(LogEvent {
-                level: .Info,
-                thread_id: .None,
-                component: "scheduler",
-                event: "timer_fired",
-                detail: "count=$timer_count",
-                fields: [log.OwnedField.uint("count", timer_count)],
-            })
         }
-        let (wakeup_count, wakeup_targets) = r.drain_wakeups_with_targets(wall_now)?
-        if wakeup_count > 0 { did_work = true }
+        let wakeup_targets = r.drain_wakeups(wall_now)?
         if !wakeup_targets.is_empty() {
+            did_work = true
             for target in wakeup_targets {
                 ops.log_wakeup_delivered(target)
             }
-        }
-        if wakeup_count > wakeup_targets.len() {
-            let extra = wakeup_count - wakeup_targets.len()
-            let _ = ops.log_event(LogEvent {
-                level: .Info,
-                thread_id: .None,
-                component: "subscriptions",
-                event: "wakeup_delivered",
-                detail: "count=$extra",
-                fields: [log.OwnedField.uint("count", extra)],
-            })
         }
         if r.promote_ready_queued(wall_now)? { did_work = true }
         if r.pending_count() > 0 {
@@ -1382,7 +1201,6 @@ priv fn serve_loop(
     mut ops: ServerOps,
 ) needs { sql.Db, sql.sqlite.Sqlite, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
     let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir.clone()))?
-    ops.mark_socket_bound()
     let workers = Vec.new_linear<Worker>()
     let pool = WarmPool.new(ops.warm_limits())
     let run_exit: ServeExit = try {
@@ -1396,12 +1214,8 @@ priv fn serve_loop(
         Error.Unavailable => .Runtime(.Unavailable)
         std.sys.IoError { path, kind } => .Io(std.sys.IoError { path, kind })
     }
-    if (try begin_server_shutdown(mut ops, mut r)) is .Err(err) {
-        ops_log_shutdown_err(ops, "stop_accepting", err)
-    }
-    if (try shutdown_workers_and_children(mut ops, move workers)) is .Err(err) {
-        ops_log_shutdown_err(ops, "workers_and_children", err)
-    }
+    begin_server_shutdown(mut ops, mut r)
+    shutdown_workers_and_children(ops, move workers)
     let close_res = try Runtime.close(move r)
     match run_exit {
         .Ok => {}
@@ -1421,7 +1235,6 @@ priv fn open_store_and_serve(
 ) needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
     try {
         provide { sql.sqlite.Open(db_path, .{}) } {
-            ops.mark_store_open()
             serve_loop(lock, sock_path, blob_dir, watch, mut ops)?
         }
     } catch {
@@ -1435,8 +1248,9 @@ priv fn open_store_and_serve(
     }
 }
 
-pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    let settings = load_settings(config)?
+pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, ReloadError, std.sys.IoError } {
+    let systemd = SystemdBridge.from_current_process_or_disabled()
+    let ops = ServerOps.from_file(state, config, move systemd)?
     let watch = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move watch)?
     if !std.sys.Fs.exists(state)? {
@@ -1446,36 +1260,9 @@ pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Env, std.sy
     let db_path = std.path.join(state, "viz.db")
     let sock_path = std.path.join(state, "viz.sock")
     let blob_dir = std.path.join(state, "blobs")
-    let systemd = SystemdBridge.from_current_process_or_disabled()
-    let ops = ServerOps.new(state, config, move settings, move systemd)
     let lock = StoreLock.acquire(db_path)?
-    ops.mark_lock_held()
-    let loop_exit: ServeExit = provide { std.Log.Null } {
-        let exit: ServeExit = try {
-            open_store_and_serve(db_path, lock, sock_path, blob_dir, watch, mut ops)?
-            .Ok
-        } catch {
-            Error.Locked => .Runtime(.Locked)
-            Error.Interrupted => .Runtime(.Interrupted)
-            Error.Stale => .Runtime(.Stale)
-            Error.Storage => .Runtime(.Storage)
-            Error.Unavailable => .Runtime(.Unavailable)
-            std.sys.IoError { path, kind } => .Io(std.sys.IoError { path, kind })
-        }
-        if (try ops.complete_store_and_socket_shutdown()) is .Err(err) {
-            ops_log_shutdown_err(ops, "store_and_socket", err)
-        }
-        exit
-    }
-    StoreLock.release(move lock)
+    defer StoreLock.release(move lock)
     provide { std.Log.Null } {
-        if (try ops.complete_lock_shutdown()) is .Err(err) {
-            ops_log_shutdown_err(ops, "release_lock", err)
-        }
-    }
-    match loop_exit {
-        .Ok => {}
-        .Runtime(e) => fail e
-        .Io(io_err) => fail io_err
+        open_store_and_serve(db_path, lock, sock_path, blob_dir, watch, mut ops)?
     }
 }

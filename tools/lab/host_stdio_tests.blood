@@ -23,7 +23,7 @@ priv fn hstd_write_agent_config(cfg: ProcEnv) needs { std.sys.Env, std.sys.Fs } 
     )?
     let enc_harness = std.json.encode(harness)
     let cfg_text = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
-    proc_write_text(cfg.config, cfg_text)?
+    std.sys.write_text(cfg.config, cfg_text)?
 }
 
 priv fn hstd_stdio_cmd(cfg: ProcEnv) -> std.sys.Command {

@@ -17,7 +17,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         "#!$bash\necho $$$$ >> \"$$HOME/children\"\npwd >> \"$$HOME/directories\"\necho \"$$VIZ_THREAD\" >> \"$$HOME/viz_threads\"\nexec \"${cfg.agent_bin}\"\n",
     )?
     let enc_harness = std.json.encode(harness)
-    proc_write_text(cfg.config, "harness = $enc_harness\nacp_version = $version\n")?
+    std.sys.write_text(cfg.config, "harness = $enc_harness\nacp_version = $version\n")?
 
     let old_dir = std.path.join(cfg.root, "old")
     let new_dir = std.path.join(cfg.root, "new folder")
@@ -220,7 +220,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         // move-a-project: record actual child launch directories, including warm worker replacement.
         std.sys.Fs.make_dir_all(old_dir)?
         std.sys.Fs.make_dir_all(new_dir)?
-        proc_write_text(source, "external")?
+        std.sys.write_text(source, "external")?
 
         // Project creation defaults --dir to current working directory when omitted.
         let cwd_proj_dir = std.path.join(cfg.root, "cwd_proj")
@@ -550,7 +550,7 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
         proc_write_exec(beta, "#!$bash\necho \"beta $$$$\" >> \"$$HOME/launches\"\nexec \"${cfg.agent_bin}\"\n")?
         let enc_alpha = std.json.encode(alpha)
         let enc_beta = std.json.encode(beta)
-        proc_write_text(
+        std.sys.write_text(
             cfg.config,
             "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_alpha\nmodels = [\"m1\", \"m2\"]\nefforts = [\"low\", \"high\", \"max\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n\n[harnesses.beta]\nprogram = $enc_beta\nacp_version = 1\nmodels = [\"b1\"]\nefforts = [\"low\", \"high\"]\ndefault_model = \"b1\"\ndefault_effort = \"low\"\n\n[presets.fast]\nharness = \"alpha\"\nmodel = \"m1\"\neffort = \"low\"\n",
         )?
@@ -738,7 +738,7 @@ test "warm-session LRU eviction" {
         let harness = std.path.join(cfg.root, "agent")
         proc_write_exec(harness, "#!$bash\necho \"$$$$\" >> \"$$HOME/pids\"\nexec \"${cfg.agent_bin}\"\n")?
         let enc_harness = std.json.encode(harness)
-        proc_write_text(cfg.config, "harness = $enc_harness\n[sessions]\nidle_timeout = \"5m\"\nmax_idle = 1\nmax_background = 1\n")?
+        std.sys.write_text(cfg.config, "harness = $enc_harness\n[sessions]\nidle_timeout = \"5m\"\nmax_idle = 1\nmax_background = 1\n")?
 
         let done_server = {
             let server = proc_start_server(cfg)?

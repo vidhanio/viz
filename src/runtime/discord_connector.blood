@@ -20,7 +20,7 @@ pub struct DeliveryId {
 @derive(Eq, Show)
 pub enum DeliveryOutcome {
     Pending
-    Delivered(discord.MessageId)
+    Delivered(Option<discord.MessageId>)
     Refused(str)
     Uncertain(str)
 }
@@ -533,7 +533,7 @@ pub fn DiscordConnector.enqueue_send_chunks(
             id,
             .Send(discord.SendRequest {
                 channel_id
-                content: chunks[i].as_str().to_owned()
+                content: chunks[i].clone()
                 reply_to: target_reply
             }),
             is_dm,
@@ -734,17 +734,17 @@ pub fn DiscordConnector.handle_rest_response(
                     c.deliveries[idx].counted_bot_hop = true
                 }
                 dc_release_op_payloads(mut c.deliveries[idx].op)
-                c.deliveries[idx].outcome = .Delivered(msg.id)
+                c.deliveries[idx].outcome = .Delivered(.Some(msg.id))
                 c.deliveries[idx].outcome.clone()
             }
             .Err(err) => dc_handle_rest_error(mut c, idx, route, err, true, now_ns)
         }
         .ReadHistory(_) => match (try discord.decode_history_response(resp)) {
             .Ok(messages) => {
-                let anchor = if messages.is_empty() {
-                    discord.MessageId.new(0)
+                let anchor: Option<discord.MessageId> = if messages.is_empty() {
+                    .None
                 } else {
-                    messages[messages.len() - 1].id
+                    .Some(messages[messages.len() - 1].id)
                 }
                 c.deliveries[idx].history = messages
                 c.deliveries[idx].outcome = .Delivered(anchor)
@@ -754,7 +754,7 @@ pub fn DiscordConnector.handle_rest_response(
         }
         .React { message_id, .. } | .Unreact { message_id, .. } => match (try discord.decode_empty_response(resp)) {
             .Ok(_) => {
-                c.deliveries[idx].outcome = .Delivered(message_id)
+                c.deliveries[idx].outcome = .Delivered(.Some(message_id))
                 c.deliveries[idx].outcome.clone()
             }
             .Err(err) => dc_handle_rest_error(mut c, idx, route, err, true, now_ns)
@@ -1126,24 +1126,10 @@ priv fn dc_handle_rest_error(
             }
             c.deliveries[idx].outcome.clone()
         }
-        .Transport(detail) => {
-            dc_release_op_payloads(mut c.deliveries[idx].op)
-            let reason = dc_scrub(c, "transport error (outcome uncertain): $detail")
-            c.deliveries[idx].outcome = .Uncertain(reason.clone())
-            dc_log(mut c, reason)
-            c.deliveries[idx].outcome.clone()
-        }
         .Malformed(detail) | .Limit(detail) => {
             dc_release_op_payloads(mut c.deliveries[idx].op)
             let reason = dc_scrub(c, "rejected request/response: $detail")
             c.deliveries[idx].outcome = .Refused(reason.clone())
-            dc_log(mut c, reason)
-            c.deliveries[idx].outcome.clone()
-        }
-        .ReconnectRequired { .. } => {
-            dc_release_op_payloads(mut c.deliveries[idx].op)
-            let reason = "gateway reconnect required during REST call"
-            c.deliveries[idx].outcome = .Uncertain(reason.clone())
             dc_log(mut c, reason)
             c.deliveries[idx].outcome.clone()
         }

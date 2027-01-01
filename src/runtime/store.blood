@@ -1,6 +1,6 @@
 namespace viz.runtime
 
-priv struct Store {
+struct Store {
     priv instance: viz.contract.StoreId
     priv state: viz.server.State
     priv timers: TimerBook
@@ -117,11 +117,6 @@ priv fn canonicalize_command_blobs(cmd: viz.contract.Command) -> (viz.contract.C
         }
         _ => (cmd.clone(), true)
     }
-}
-
-priv fn blobs_exist_in_db(cmd: viz.contract.Command) -> bool needs { sql.Db } {
-    let (_, ok) = canonicalize_command_blobs(cmd)
-    ok
 }
 
 // Deletes eligible unreferenced rows from SQLite `blobs` inside a single write
@@ -413,7 +408,7 @@ WHERE excluded.revision >= thread_usage.revision
     })?
 }
 
-priv fn persist_command_plan(s: Store, plan: viz.server.Plan, fault: Fault) -> bool needs { sql.Db } fails { sql.Error, Error } {
+priv fn persist_command_plan(s: Store, plan: viz.server.Plan) -> bool needs { sql.Db } fails { sql.Error } {
     let token = "${s.instance.value}"
     let version = plan.version()
     let reply = plan.reply_view()
@@ -491,7 +486,6 @@ priv fn persist_command_plan(s: Store, plan: viz.server.Plan, fault: Fault) -> b
             index_command_entries(mut tx, plan)?
             insert_pending_wakeups(mut tx, plan.planned_wakeups_view())?
         }
-        if fault == .BeforeCommit { fail Error.Interrupted }
         true
     })?
 }
@@ -500,8 +494,7 @@ priv fn persist_delivery_plan(
     s: Store,
     plan: viz.server.DeliveryPlan,
     binding: Option<Binding> = .None,
-    fault: Fault = .None,
-) -> bool needs { sql.Db } fails { sql.Error, Error } {
+) -> bool needs { sql.Db } fails { sql.Error } {
     let token = "${s.instance.value}"
     let version = plan.version()
     let next_version = version + 1
@@ -651,7 +644,6 @@ priv fn persist_delivery_plan(
             }
         }
         insert_pending_wakeups(mut tx, plan.planned_wakeups_view())?
-        if fault == .BeforeCommit { fail Error.Interrupted }
         true
     })?
 }
@@ -685,7 +677,7 @@ priv struct SubmitEffects {
     priv wiped_target: Option<viz.contract.Target> = .None
 }
 
-priv fn submit_with_effects(mut s: Store, move first: Proposal, fault: Fault) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
+priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
     let proposal = move first
     {
         let first_cmd = proposal.plan.reply_view().command.clone()
@@ -713,8 +705,7 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal, fault: Fault) ->
                 .Some((t, _, _)) => .Some(t)
                 .None => .None
             }
-            if persist_command_plan(s, proposal.plan, fault)? {
-                if fault == .AfterCommit { fail .Interrupted }
+            if persist_command_plan(s, proposal.plan)? {
                 let .Some(commit) = s.state.commit(move proposal.plan) else { fail .Stale }
                 if commit.reply.result is .Accepted(_) {
                     if commit.reply.command.intent is .Delete(_) {
@@ -741,8 +732,8 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal, fault: Fault) ->
     }
 }
 
-priv fn submit(mut s: Store, move first: Proposal, fault: Fault) -> viz.contract.Reply needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
-    submit_with_effects(mut s, move first, fault)?.reply
+priv fn submit(mut s: Store, move first: Proposal) -> viz.contract.Reply needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
+    submit_with_effects(mut s, move first)?.reply
 }
 
 priv fn compute_repeating_due(cmd: viz.contract.Command, now: viz.contract.Timestamp, mut zones: Map<str, time.TimeZone>) -> Option<viz.contract.Timestamp> needs { std.sys.Fs } {
@@ -755,7 +746,13 @@ priv fn compute_repeating_due(cmd: viz.contract.Command, now: viz.contract.Times
     }
 }
 
-priv fn tick_store_timers(mut s: Store, now: viz.contract.Timestamp, mut zones: Map<str, time.TimeZone>, policy: MissedPolicy = .CatchUpOnce) -> u64 needs { sql.Db, std.sys.Fs } fails { Error } {
+fn Store.tick_timers(
+    mut s: Store,
+    now: viz.contract.Timestamp,
+    mut zones: Map<str, time.TimeZone>,
+) -> Vec<(viz.contract.Target, viz.contract.TimerId)> needs { sql.Db, std.sys.Fs } fails { Error } {
+    let .Some(next_due) = s.timers.next_due() else { return [] }
+    if next_due.value > now.value { return [] }
     let needed_tzs: Vec<str> = []
     for timer in s.state.snapshot_view().timers {
         if timer.kind is .Repeating { tz, .. } {
@@ -768,10 +765,10 @@ priv fn tick_store_timers(mut s: Store, now: viz.contract.Timestamp, mut zones: 
         let _ = load_timezone(mut zones, tz)
     }
     let skipped: Vec<viz.contract.TimerInfo> = []
-    let run_res: Result<u64, Error> = try {
-        let fired_count: u64 = 0
+    let run_res: Result<Vec<(viz.contract.Target, viz.contract.TimerId)>, Error> = try {
+        let fired: Vec<(viz.contract.Target, viz.contract.TimerId)> = []
         loop {
-            let .Some(fire_plan) = s.timers.next_fire_plan(now, zones, policy) else { break }
+            let .Some(fire_plan) = s.timers.next_fire_plan(now, zones) else { break }
             let .Ok(plan) = try s.state.plan_fire_timer(
                 fire_plan.key.timer,
                 fire_plan.key.scheduled_at,
@@ -779,26 +776,24 @@ priv fn tick_store_timers(mut s: Store, now: viz.contract.Timestamp, mut zones: 
                 now,
                 fire_plan.should_fire,
             ) else {
-                if (try s.timers.get(fire_plan.key.timer)) is .Ok(entry) {
-                    skipped.push(entry)
+                if s.timers.get_view(fire_plan.key.timer) is .Some(entry) {
+                    skipped.push(entry.to_owned())
                 }
                 if !s.timers.cancel(fire_plan.key.timer) { break }
                 continue
             }
-            let changed = try {
-                persist_delivery_plan(s, plan)?
-            } catch {
-                Error.Interrupted => fail .Interrupted
-                Error.Stale => fail .Stale
-                _ => fail .Storage
+            let (target, timer_id) = match plan.action_view() {
+                .FireTimer(act) => (act.target, act.timer_id)
+                _ => fail .Unavailable
             }
+            let changed = persist_delivery_plan(s, plan) catch { _ => fail .Storage }
             if !changed { fail .Stale }
             if !s.state.commit_delivery(move plan) { fail .Stale }
             let did_fire = fire_plan.should_fire
             s.timers.commit_fire_plan(fire_plan)
-            if did_fire { fired_count += 1 }
+            if did_fire { fired.push((target, timer_id)) }
         }
-        fired_count
+        fired
     }
     for entry in skipped {
         if (try s.timers.apply_upsert(entry)).is_err() { fail .Storage }
@@ -806,20 +801,18 @@ priv fn tick_store_timers(mut s: Store, now: viz.contract.Timestamp, mut zones: 
     run_res?
 }
 
-priv fn drain_store_wakeups(mut s: Store, now: viz.contract.Timestamp) -> u64 needs { sql.Db } fails { Error } {
-    let delivered: u64 = 0
+fn Store.drain_wakeups(mut s: Store, now: viz.contract.Timestamp) -> Vec<viz.contract.Target> needs { sql.Db } fails { Error } {
+    let targets: Vec<viz.contract.Target> = []
     loop {
         let .Ok(plan) = try s.state.plan_deliver_wakeup(now) else { break }
-        let changed = try {
-            persist_delivery_plan(s, plan)?
-        } catch {
-            Error.Interrupted => fail .Interrupted
-            Error.Stale => fail .Stale
-            _ => fail .Storage
+        let subscriber = match plan.action_view() {
+            .DeliverWakeup(act) => act.subscriber
+            _ => fail .Unavailable
         }
+        let changed = persist_delivery_plan(s, plan) catch { _ => fail .Storage }
         if !changed { fail .Stale }
         if !s.state.commit_delivery(move plan) { fail .Stale }
-        delivered += 1
+        targets.push(subscriber)
     }
-    delivered
+    targets
 }

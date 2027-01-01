@@ -3,7 +3,7 @@ namespace viz.runtime
 // Default bounds for warm-session residency when a caller has not loaded overrides.
 pub const DEFAULT_IDLE_TTL_NS: u64 = 300_000_000_000u64
 pub const DEFAULT_MAX_IDLE: u64 = 8u64
-pub const DEFAULT_MAX_BACKGROUND: u64 = 8u64
+pub const DEFAULT_MAX_BACKGROUND: u64 = 4u64
 pub const MAX_BG_OUTPUT: u64 = 65_536u64
 
 @derive(Copy, Eq, Show)
@@ -13,34 +13,11 @@ pub struct WarmLimits {
     pub max_background: u64
 }
 
-pub fn WarmLimits.default() -> WarmLimits {
-    WarmLimits { idle_ttl_ns: DEFAULT_IDLE_TTL_NS, max_idle: DEFAULT_MAX_IDLE, max_background: DEFAULT_MAX_BACKGROUND }
-}
-
-priv fn duration_ns(d: std.time.Duration) -> u64 {
-    if d.ns <= 0 { 0u64 } else { d.ns.to_u64() }
-}
-
-pub fn WarmLimits.from_durations(idle_ttl: std.time.Duration, max_idle: u64, max_background: u64) -> WarmLimits {
-    WarmLimits { idle_ttl_ns: duration_ns(idle_ttl), max_idle, max_background }
-}
-
-pub fn WarmLimits.idle_ttl(limits: WarmLimits) -> std.time.Duration {
-    std.time.nanos(limits.idle_ttl_ns)
-}
-
-pub fn WarmLimits.with_idle_ttl(limits: WarmLimits, idle_ttl: std.time.Duration) -> WarmLimits {
-    WarmLimits { idle_ttl_ns: duration_ns(idle_ttl), ..limits }
-}
-
 pub fn WarmLimits.validate(limits: WarmLimits) fails { cache.Error } {
     if limits.max_idle > cache.MAX_ENTRIES || limits.max_background > cache.MAX_ENTRIES {
         fail cache.Error.InvalidConfig
     }
 }
-
-@derive(Copy, Eq, Show)
-pub enum SessionState { Active, Idle, Background }
 
 @derive(Copy, Eq, Show)
 pub enum RetireReason { IdleTimeout, IdleLru, BackgroundLru, Moved, Deleted, Stopped }
@@ -110,26 +87,6 @@ priv fn compare_targets(a: viz.contract.Target, b: viz.contract.Target) -> Order
 
 pub fn WarmPool.new(limits: WarmLimits) -> WarmPool {
     WarmPool { limits, idle: make_idle_cache(limits.max_idle, limits.idle_ttl_ns), background: make_bg_cache(limits.max_background) }
-}
-
-pub fn WarmPool.limits(p: WarmPool) -> WarmLimits { p.limits }
-pub fn WarmPool.active_count(p: WarmPool) -> u64 { p.active.len() }
-pub fn WarmPool.idle_count(p: WarmPool) -> u64 { p.idle_targets.len() }
-pub fn WarmPool.background_count(p: WarmPool) -> u64 { p.bg_targets.len() }
-
-pub fn WarmPool.state_of(p: WarmPool, target: viz.contract.Target) -> Option<SessionState> {
-    if p.active.contains(target) { return .Some(.Active) }
-    if p.idle_targets.contains(target) { return .Some(.Idle) }
-    if p.bg_targets.contains(target) { return .Some(.Background) }
-    .None
-}
-
-pub fn WarmPool.idle_stats(p: WarmPool) -> Option<cache.Stats> {
-    match p.idle { .Some(c) => .Some(c.stats()), .None => .None }
-}
-
-pub fn WarmPool.background_stats(p: WarmPool) -> Option<cache.Stats> {
-    match p.background { .Some(bg) => .Some(bg.stats()), .None => .None }
 }
 
 pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64) -> Vec<Retired> {
@@ -230,8 +187,7 @@ pub fn WarmPool.set_limits(mut p: WarmPool, limits: WarmLimits, now_ns: u64) -> 
     retired
 }
 
-pub fn WarmPool.mark_active(mut p: WarmPool, target: viz.contract.Target, now_ns: u64) {
-    let _ = now_ns
+pub fn WarmPool.mark_active(mut p: WarmPool, target: viz.contract.Target) {
     drop_idle_target(mut p, target)
     drop_bg_target(mut p, target)
     let _ = p.active.insert(target)
@@ -293,46 +249,12 @@ pub fn WarmPool.mark_background(mut p: WarmPool, target: viz.contract.Target, no
     retired
 }
 
-pub fn WarmPool.touch(mut p: WarmPool, target: viz.contract.Target, now_ns: u64) {
-    if p.idle_targets.contains(target) {
-        if std.mem.replace(mut p.idle, .None) is .Some(c) {
-            let idle = move c
-            if idle.contains_at(target, now_ns) {
-                let _ = idle.with_get_mut_at(target, now_ns) { mut ts => if now_ns > ts { ts = now_ns } }
-            }
-            p.idle = .Some(move idle)
-        }
-    } else if p.bg_targets.contains(target) {
-        if std.mem.replace(mut p.background, .None) is .Some(c) {
-            let bg = move c
-            let _ = bg.with_get_mut(target) { mut ts => if now_ns > ts { ts = now_ns } }
-            p.background = .Some(move bg)
-        }
-    }
-}
-
 pub fn WarmPool.retire(mut p: WarmPool, target: viz.contract.Target, reason: RetireReason) -> Option<Retired> {
     let seen = p.active.remove(target) || p.idle_targets.contains(target) || p.bg_targets.contains(target)
     drop_idle_target(mut p, target)
     drop_bg_target(mut p, target)
     evict_target_output(mut p, target)
     if seen { .Some(Retired { target, reason }) } else { .None }
-}
-
-pub fn WarmPool.retire_scope(mut p: WarmPool, scope: viz.contract.Target, reason: RetireReason) -> Vec<Retired> {
-    let matches: Vec<viz.contract.Target> = []
-    for t in p.active.items_view() { if scope.includes(t) { matches.push(t) } }
-    for t in p.idle_targets.items_view() { if scope.includes(t) { matches.push(t) } }
-    for t in p.bg_targets.items_view() { if scope.includes(t) { matches.push(t) } }
-    let stale_outputs: Vec<viz.contract.Target> = []
-    for t in p.outputs.keys_view() { if scope.includes(t) { stale_outputs.push(t) } }
-    matches.sort_by(compare_targets)
-    let retired: Vec<Retired> = []
-    for t in matches {
-        if p.retire(t, reason) is .Some(r) { retired.push(r) }
-    }
-    for t in stale_outputs { evict_target_output(mut p, t) }
-    retired
 }
 
 // Buffers unsolicited output emitted by a warm session so the runtime can drain

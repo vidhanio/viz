@@ -19,7 +19,6 @@ pub enum RestFault {
     RateLimit { retry_after_ms: i64, global: bool }
     ServerError { status: u16 }
     Refuse { status: u16, code: Option<u64> }
-    Delay { extra_ms: u64 }
 }
 
 /// One step in a replayable deterministic event script.
@@ -237,7 +236,6 @@ pub fn LocalDiscord.run_script(mut d: LocalDiscord, steps: Vec<ScriptStep>) -> V
 
 /// Executes a pure `RestRequest` against `LocalDiscord`, applying any queued faults first.
 pub fn LocalDiscord.execute_rest(mut d: LocalDiscord, req: RestRequest) -> RestResponse {
-    let extra_headers: Vec<Header> = []
     if d.rest_faults.try_remove(0) is .Some(fault) {
         match fault {
             .RateLimit { retry_after_ms, global } => {
@@ -273,52 +271,51 @@ pub fn LocalDiscord.execute_rest(mut d: LocalDiscord, req: RestRequest) -> RestR
                 }
                 return RestResponse { status, headers: [], body }
             }
-            .Delay { extra_ms } => extra_headers.push(Header { name: "X-Test-Delay-Ms", value: "$extra_ms" })
         }
     }
 
     let .Some(bot_id) = authenticate_token(d, req.token) else {
-        return RestResponse { status: 401, headers: extra_headers, body: "{\"code\":0,\"message\":\"401: Unauthorized\"}" }
+        return RestResponse { status: 401, headers: [], body: "{\"code\":0,\"message\":\"401: Unauthorized\"}" }
     }
 
     match req.route {
-        .CreateMessage(ch) => rest_create_message(mut d, bot_id, ch, req.body, extra_headers)
-        .EditMessage(ch) => rest_edit_message(mut d, bot_id, ch, req.path, req.body, extra_headers)
-        .ReadHistory(ch) => rest_read_history(d, ch, req.path, extra_headers)
-        .Reaction(ch) => rest_reaction(mut d, bot_id, ch, req.method, req.path, extra_headers)
-        .TriggerTyping(ch) => rest_typing(mut d, bot_id, ch, extra_headers)
-        .GetChannel(ch) => rest_get_channel(d, ch, bot_id, extra_headers)
+        .CreateMessage(ch) => rest_create_message(mut d, bot_id, ch, req.body)
+        .EditMessage(ch) => rest_edit_message(mut d, bot_id, ch, req.path, req.body)
+        .ReadHistory(ch) => rest_read_history(d, ch, req.path)
+        .Reaction(ch) => rest_reaction(mut d, bot_id, ch, req.method, req.path)
+        .TriggerTyping(ch) => rest_typing(mut d, bot_id, ch)
+        .GetChannel(ch) => rest_get_channel(d, ch, bot_id)
     }
 }
 
-priv fn default_rl_headers(bucket: str, extra: Vec<Header>) -> Vec<Header> {
-    let out = extra.clone()
-    out.push(Header { name: "X-RateLimit-Bucket", value: bucket.clone() })
-    out.push(Header { name: "X-RateLimit-Limit", value: "5" })
-    out.push(Header { name: "X-RateLimit-Remaining", value: "4" })
-    out.push(Header { name: "X-RateLimit-Reset-After", value: "1.0" })
-    out
+priv fn default_rl_headers(bucket: str) -> Vec<Header> {
+    [
+        Header { name: "X-RateLimit-Bucket", value: bucket.clone() }
+        Header { name: "X-RateLimit-Limit", value: "5" }
+        Header { name: "X-RateLimit-Remaining", value: "4" }
+        Header { name: "X-RateLimit-Reset-After", value: "1.0" }
+    ]
 }
 
-priv fn rest_create_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, body: RestBody, extra: Vec<Header>) -> RestResponse {
+priv fn rest_create_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, body: RestBody) -> RestResponse {
     let empty_files: Vec<ValidatedFile> = []
     let (json_str, files) = match body {
         .Json(s) => (s.clone(), empty_files)
         .Multipart { boundary, bytes } => parse_multipart_payload(boundary, bytes)
-        .Empty => return RestResponse { status: 400, headers: extra.clone(), body: "{\"code\":50006,\"message\":\"empty body\"}" }
+        .Empty => return RestResponse { status: 400, headers: [], body: "{\"code\":50006,\"message\":\"empty body\"}" }
     }
     let parsed = std.json.decode<WireCreateMessage>(json_str) catch {
-        std.json.Bad { .. } => return RestResponse { status: 400, headers: extra.clone(), body: "{\"code\":50035,\"message\":\"invalid json\"}" }
+        std.json.Bad { .. } => return RestResponse { status: 400, headers: [], body: "{\"code\":50035,\"message\":\"invalid json\"}" }
     }
     let reply_to: Option<MessageId> = match parsed.message_reference {
         .Some(r) => .Some(r.message_id)
         .None => .None
     }
     let msg = create_stored_message(mut d, bot, ch, parsed.content, reply_to, files) catch {
-        Error.NotFound { code } => return not_found_response(code, extra)
+        Error.NotFound { code } => return not_found_response(code)
         Error.Malformed(_) | Error.RateLimited { .. } | Error.Unauthorized | Error.Forbidden { .. }
-        | Error.Refused { .. } | Error.Transport(_) | Error.Limit(_) | Error.ReconnectRequired { .. } => {
-            return RestResponse { status: 400, headers: extra.clone(), body: "{\"message\":\"bad request\"}" }
+        | Error.Refused { .. } | Error.Limit(_) => {
+            return RestResponse { status: 400, headers: [], body: "{\"message\":\"bad request\"}" }
         }
     }
     d.deeds.push(.Posted {
@@ -333,20 +330,20 @@ priv fn rest_create_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, bod
     d.pending_frames.push(frame)
     RestResponse {
         status: 200
-        headers: default_rl_headers("create-msg-$ch", extra)
+        headers: default_rl_headers("create-msg-$ch")
         body: std.json.encode(wire_of_message(msg))
     }
 }
 
-priv fn rest_edit_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, path: str, body: RestBody, extra: Vec<Header>) -> RestResponse {
+priv fn rest_edit_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, path: str, body: RestBody) -> RestResponse {
     let .Json(json_str) = body else {
-        return RestResponse { status: 400, headers: extra.clone(), body: "{\"message\":\"expected json\"}" }
+        return RestResponse { status: 400, headers: [], body: "{\"message\":\"expected json\"}" }
     }
     let parsed = std.json.decode<WireEditMessage>(json_str) catch {
-        std.json.Bad { .. } => return RestResponse { status: 400, headers: extra.clone(), body: "{\"message\":\"invalid json\"}" }
+        std.json.Bad { .. } => return RestResponse { status: 400, headers: [], body: "{\"message\":\"invalid json\"}" }
     }
     let .Some(msg_id) = extract_message_id_from_path(path) else {
-        return not_found_response(.Some(10008), extra)
+        return not_found_response(.Some(10008))
     }
     for i in 0..d.messages.len() {
         if d.messages[i].id == msg_id && d.messages[i].channel_id == ch {
@@ -358,16 +355,16 @@ priv fn rest_edit_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, path:
             d.pending_frames.push(frame)
             return RestResponse {
                 status: 200
-                headers: default_rl_headers("edit-msg-$ch", extra)
+                headers: default_rl_headers("edit-msg-$ch")
                 body: std.json.encode(wire_of_message(updated))
             }
         }
     }
-    not_found_response(.Some(10008), extra)
+    not_found_response(.Some(10008))
 }
 
-priv fn rest_read_history(d: LocalDiscord, ch: ChannelId, path: str, extra: Vec<Header>) -> RestResponse {
-    if !d.channels.contains(ch) { return not_found_response(.Some(10003), extra) }
+priv fn rest_read_history(d: LocalDiscord, ch: ChannelId, path: str) -> RestResponse {
+    if !d.channels.contains(ch) { return not_found_response(.Some(10003)) }
     let query = match (try std.text.split_once(path, "?")) {
         .Ok(p) => p.after
         .Err(_) => ""
@@ -389,17 +386,17 @@ priv fn rest_read_history(d: LocalDiscord, ch: ChannelId, path: str, extra: Vec<
     page.reverse()
     RestResponse {
         status: 200
-        headers: default_rl_headers("history-$ch", extra)
+        headers: default_rl_headers("history-$ch")
         body: std.json.encode(page)
     }
 }
 
-priv fn rest_reaction(mut d: LocalDiscord, bot: UserId, ch: ChannelId, method: HttpMethod, path: str, extra: Vec<Header>) -> RestResponse {
+priv fn rest_reaction(mut d: LocalDiscord, bot: UserId, ch: ChannelId, method: HttpMethod, path: str) -> RestResponse {
     let .Some(msg_id) = extract_message_id_from_path(path) else {
-        return not_found_response(.Some(10008), extra)
+        return not_found_response(.Some(10008))
     }
     let .Some(emoji) = extract_reaction_emoji(path) else {
-        return RestResponse { status: 400, headers: extra.clone(), body: "{\"code\":10014,\"message\":\"Unknown Emoji\"}" }
+        return RestResponse { status: 400, headers: [], body: "{\"code\":10014,\"message\":\"Unknown Emoji\"}" }
     }
     for i in 0..d.messages.len() {
         if d.messages[i].id == msg_id && d.messages[i].channel_id == ch {
@@ -422,20 +419,20 @@ priv fn rest_reaction(mut d: LocalDiscord, bot: UserId, ch: ChannelId, method: H
             })
             let frame = record_dispatch(mut d, ev_type, payload)
             d.pending_frames.push(frame)
-            return RestResponse { status: 204, headers: default_rl_headers("react-$ch", extra), body: "" }
+            return RestResponse { status: 204, headers: default_rl_headers("react-$ch"), body: "" }
         }
     }
-    not_found_response(.Some(10008), extra)
+    not_found_response(.Some(10008))
 }
 
-priv fn rest_typing(mut d: LocalDiscord, bot: UserId, ch: ChannelId, extra: Vec<Header>) -> RestResponse {
-    if !d.channels.contains(ch) { return not_found_response(.Some(10003), extra) }
+priv fn rest_typing(mut d: LocalDiscord, bot: UserId, ch: ChannelId) -> RestResponse {
+    if !d.channels.contains(ch) { return not_found_response(.Some(10003)) }
     d.deeds.push(.Typed { by: bot, channel: ch })
-    RestResponse { status: 204, headers: default_rl_headers("typing-$ch", extra), body: "" }
+    RestResponse { status: 204, headers: default_rl_headers("typing-$ch"), body: "" }
 }
 
-priv fn rest_get_channel(d: LocalDiscord, ch: ChannelId, me: UserId, extra: Vec<Header>) -> RestResponse {
-    let .Some(found) = d.channels.get_cloned(ch) else { return not_found_response(.Some(10003), extra) }
+priv fn rest_get_channel(d: LocalDiscord, ch: ChannelId, me: UserId) -> RestResponse {
+    let .Some(found) = d.channels.get_cloned(ch) else { return not_found_response(.Some(10003)) }
     let kind_num: u64 = match found.kind {
         .GuildText => 0
         .Direct => 1
@@ -450,14 +447,14 @@ priv fn rest_get_channel(d: LocalDiscord, ch: ChannelId, me: UserId, extra: Vec<
         guild_id: found.guild_id
         recipients: recips
     }
-    RestResponse { status: 200, headers: default_rl_headers("channel-$ch", extra), body: std.json.encode(wire) }
+    RestResponse { status: 200, headers: default_rl_headers("channel-$ch"), body: std.json.encode(wire) }
 }
 
 // --- Internal helpers ---
 
-priv fn not_found_response(code: Option<u64>, extra: Vec<Header>) -> RestResponse {
+priv fn not_found_response(code: Option<u64>) -> RestResponse {
     let c = code ?? 10003
-    RestResponse { status: 404, headers: extra.clone(), body: "{\"code\":$c,\"message\":\"Not Found\"}" }
+    RestResponse { status: 404, headers: [], body: "{\"code\":$c,\"message\":\"Not Found\"}" }
 }
 
 priv fn authenticate_token(d: LocalDiscord, token: BotToken) -> Option<UserId> {

@@ -1,6 +1,6 @@
 namespace viz.cli
 
-priv fn assert_usage_error(args: Vec<str>, caller: Option<PositiveId> = .None, cwd: Option<str> = .None) needs { std.r#test.Asserts } {
+priv fn assert_usage_error(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .None) needs { std.r#test.Asserts } {
     let res = parse(args, caller, cwd)
     let .Output { code, stdout, stderr } = res else { assert(false); return }
     assert(code == 2)
@@ -44,10 +44,6 @@ test "help prints usage, examples, exit codes, and lists new commands" {
     let short = parse(["-h"])
     let .Output { code: sc, stdout: so, stderr: se } = short else { assert(false); return }
     assert(sc == 0 && se.is_empty() && so.contains("Usage:"))
-
-    let all = parse(["--help-all"])
-    let .Output { code: ac, stdout: ao, stderr: ae } = all else { assert(false); return }
-    assert(ac == 0 && ae.is_empty() && ao.contains("tui") && ao.contains("desktop"))
 }
 
 test "subcommand help prints usage and inherited Global Options --json for each command" {
@@ -72,8 +68,10 @@ test "completions emit shell scripts for bash, zsh, and fish" {
     assert_usage_error(["completions", "powershell"])
 }
 
-test "bare viz, tui, desktop, old commands, and unknown commands exit 2 with empty stdout" {
+test "bare viz, old commands, and unknown commands exit 2 with empty stdout" {
     assert_usage_error([])
+    assert_usage_error(["tui"])
+    assert_usage_error(["desktop"])
     assert_usage_error(["unknown"])
     assert_usage_error(["--unknown"])
     assert_usage_error(["history", "1"])
@@ -82,14 +80,6 @@ test "bare viz, tui, desktop, old commands, and unknown commands exit 2 with emp
     assert_usage_error(["harnesses"])
     assert_usage_error(["harnesses", "--json"])
     assert_usage_error(["thread", "list"])
-
-    let tui = parse(["tui"])
-    let .Output { code: tc, stdout: to, stderr: te } = tui else { assert(false); return }
-    assert(tc == 2 && to.is_empty() && te == "viz tui is unavailable in this build\n")
-
-    let desktop = parse(["desktop"])
-    let .Output { code: dc, stdout: do_, stderr: de } = desktop else { assert(false); return }
-    assert(dc == 2 && do_.is_empty() && de == "viz desktop is unavailable in this build\n")
 }
 
 test "server run, stdio, logs, and validate parse offline options and help" {
@@ -142,10 +132,10 @@ test "server run, stdio, logs, and validate parse offline options and help" {
 
     // Server subcommands do not fail on invalid VIZ_THREAD.
     let bad = CallerEnv.from_raw(.Some("invalid"))
-    assert(parse_env(["server", "stdio"], bad) is .ServerStdio)
-    assert(parse_env(["server", "logs"], bad) is .ServerLogs { args: ServerLogsArgs { thread: .None, .. }, json: false })
-    assert(parse_env(["server", "logs", "3"], bad) is .ServerLogs { args: ServerLogsArgs { thread: .Some(PositiveId { value: 3 }), .. }, json: false })
-    assert(parse_env(["server", "validate"], bad) is .ServerValidate { args: ServerValidateArgs { config: .None }, json: false })
+    assert(parse(["server", "stdio"], bad) is .ServerStdio)
+    assert(parse(["server", "logs"], bad) is .ServerLogs { args: ServerLogsArgs { thread: .None, .. }, json: false })
+    assert(parse(["server", "logs", "3"], bad) is .ServerLogs { args: ServerLogsArgs { thread: .Some(PositiveId { value: 3 }), .. }, json: false })
+    assert(parse(["server", "validate"], bad) is .ServerValidate { args: ServerValidateArgs { config: .None }, json: false })
 }
 
 test "run supports prompt, stdin dash, flags, --detach, --json, and rejects removed --id/--stdin" {
@@ -156,7 +146,6 @@ test "run supports prompt, stdin dash, flags, --detach, --json, and rejects remo
             title: .None
             parent: .None
             selection: SelectionArgs {}
-            root: false
             detach: false
             ..
         }),
@@ -175,7 +164,6 @@ test "run supports prompt, stdin dash, flags, --detach, --json, and rejects remo
                 effort: .Some(AgentNameArg { value: "high" })
                 preset: .Some(AgentNameArg { value: "fast" })
             }
-            root: false
             detach: true
             ..
         }),
@@ -275,10 +263,10 @@ test "project and thread catalog subcommands use flags, cwd default, universal -
     assert(parse(["project", "create", "draft", "--dir", "/tmp"]) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }) }), json: false })
     assert(parse(["project", "create", "draft", "--dir", "/tmp", "--json"]) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }) }), json: true })
     assert(parse(["--json", "project", "create", "draft", "--dir", "/tmp"]) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }) }), json: true })
-    assert(parse(["project", "create", "draft"], .None, .Some("/work/repo")) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/work/repo" }) }), json: false })
-    assert(parse(["project", "create", "draft", "--dir", "/tmp"], .None, .Some("/work/repo")) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }) }), json: false })
+    assert(parse(["project", "create", "draft"], .Absent, .Some("/work/repo")) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/work/repo" }) }), json: false })
+    assert(parse(["project", "create", "draft", "--dir", "/tmp"], .Absent, .Some("/work/repo")) is .Run { command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }) }), json: false })
     assert_usage_error(["project", "create", "draft"])
-    assert_usage_error(["project", "create", "draft"], .None, .Some(""))
+    assert_usage_error(["project", "create", "draft"], .Absent, .Some(""))
     assert_usage_error(["project", "create", "draft", "--dir", ""])
     assert_usage_error(["project", "create", "draft", "--dir", "/tmp", "--id", "2"])
 
@@ -374,16 +362,16 @@ test "cli.Value parsers validate domain constraints" {
 }
 
 test "VIZ_THREAD sets safe defaults on run, thread create, and show while requiring explicit target on mutations" {
-    let caller = Option.Some(PositiveId { value: 42 })
+    let caller = CallerEnv.Valid(PositiveId { value: 42 })
 
     // run defaults parent to caller when neither --parent, --project, nor --root is set.
-    assert(parse(["run", "child"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("child"), project: .None, parent: .Some(.Id(42)), root: false, .. }), json: false })
+    assert(parse(["run", "child"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("child"), project: .None, parent: .Some(.Id(42)), .. }), json: false })
     // --root overrides VIZ_THREAD so parent stays None.
-    assert(parse(["run", "root", "--root"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("root"), project: .None, parent: .None, root: true, .. }), json: false })
+    assert(parse(["run", "root", "--root"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("root"), project: .None, parent: .None, .. }), json: false })
     // Explicit --project without --parent creates a root thread in that project.
-    assert(parse(["run", "other", "--project", "Atlas"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("other"), project: .Some(.Name("Atlas")), parent: .None, root: false, .. }), json: false })
+    assert(parse(["run", "other", "--project", "Atlas"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("other"), project: .Some(.Name("Atlas")), parent: .None, .. }), json: false })
     // Explicit --parent overrides VIZ_THREAD.
-    assert(parse(["run", "sib", "--parent", "7"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("sib"), project: .None, parent: .Some(.Id(7)), root: false, .. }), json: false })
+    assert(parse(["run", "sib", "--parent", "7"], caller) is .Run { command: .Run(RunArgs { prompt: .Text("sib"), project: .None, parent: .Some(.Id(7)), .. }), json: false })
     assert_usage_error(["run", "bad", "--parent", "7", "--root"], caller)
 
     // thread create follows the same rules.
@@ -536,7 +524,7 @@ test "send --queue, queue list/take/promote, and stop --tree parse flags, univer
     assert(parse(["queue", "promote", "1"]) is .Run { command: .Queue(.Promote { thread: .Id(1), id: .None }), json: false })
     assert(parse(["queue", "promote", "1", "7", "--json"]) is .Run { command: .Queue(.Promote { thread: .Id(1), id: .Some(PositiveId { value: 7 }) }), json: true })
 
-    let caller = Option.Some(PositiveId { value: 42 })
+    let caller = CallerEnv.Valid(PositiveId { value: 42 })
     assert_usage_error(["stop", "--tree"], caller)
     assert_usage_error(["queue", "take"], caller)
     assert_usage_error(["queue", "promote"], caller)
@@ -683,7 +671,7 @@ test "timer add, set, list, and cancel parse flags, durations, timestamps, and e
         json: true,
     })
 
-    let caller = Option.Some(PositiveId { value: 42 })
+    let caller = CallerEnv.Valid(PositiveId { value: 42 })
     assert_usage_error(["timer", "cancel", "1"])
     assert_usage_error(["timer", "cancel", "1", "--id", "4", "--name", "standup"])
     assert_usage_error(["timer", "cancel", "1", "--id", "0"])
@@ -794,7 +782,7 @@ test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and vali
     assert_usage_error(["bot", "wipe"])
 
     // watch default action (THREAD...), watch list, watch cancel ID
-    let caller = Option.Some(PositiveId { value: 11 })
+    let caller = CallerEnv.Valid(PositiveId { value: 11 })
     let .Run { command: .Watch(.Add { from: wf1, mode: wm1, targets: wt1 }), json: wj1 } = parse(["watch", "3", "4", "--json"], caller) else {
         assert(false)
         return
@@ -854,21 +842,21 @@ test "git subcommands parse flags, defaults, conflicts, and line ranges" {
     }
 
     assert(parse(["git", "status"]) is .Git { command: .Status { dir: DirArg { value: "." } }, json: false })
-    assert(parse(["git", "status", "--json"], .None, .Some("/work/repo")) is .Git {
+    assert(parse(["git", "status", "--json"], .Absent, .Some("/work/repo")) is .Git {
         command: .Status { dir: DirArg { value: "/work/repo" } }, json: true,
     })
-    assert(parse(["--json", "git", "status", "--dir", "/other"], .None, .Some("/work/repo")) is .Git {
+    assert(parse(["--json", "git", "status", "--dir", "/other"], .Absent, .Some("/work/repo")) is .Git {
         command: .Status { dir: DirArg { value: "/other" } }, json: true,
     })
 
-    assert(parse(["git", "branches"], .None, .Some("/work/repo")) is .Git {
+    assert(parse(["git", "branches"], .Absent, .Some("/work/repo")) is .Git {
         command: .Branches { dir: DirArg { value: "/work/repo" } }, json: false,
     })
     assert(parse(["git", "branches", "--dir", "/r", "--json"]) is .Git {
         command: .Branches { dir: DirArg { value: "/r" } }, json: true,
     })
 
-    assert(parse(["git", "files"], .None, .Some("/work/repo")) is .Git {
+    assert(parse(["git", "files"], .Absent, .Some("/work/repo")) is .Git {
         command: .Files { dir: DirArg { value: "/work/repo" } }, json: false,
     })
     assert(parse(["git", "files", "--dir", "/r", "--json"]) is .Git {
@@ -876,10 +864,10 @@ test "git subcommands parse flags, defaults, conflicts, and line ranges" {
     })
 
     // git diff scopes
-    assert(parse(["git", "diff"], .None, .Some("/work/repo")) is .Git {
+    assert(parse(["git", "diff"], .Absent, .Some("/work/repo")) is .Git {
         command: .Diff { dir: DirArg { value: "/work/repo" }, scope: .WorkingTree }, json: false,
     })
-    assert(parse(["git", "diff", "--staged", "--json"], .None, .Some("/work/repo")) is .Git {
+    assert(parse(["git", "diff", "--staged", "--json"], .Absent, .Some("/work/repo")) is .Git {
         command: .Diff { dir: DirArg { value: "/work/repo" }, scope: .Staged }, json: true,
     })
     assert(parse(["git", "diff", "--unstaged", "--dir", "/r"]) is .Git {
@@ -915,7 +903,7 @@ test "git subcommands parse flags, defaults, conflicts, and line ranges" {
         },
         json: true,
     })
-    assert(parse(["git", "quote", "a.txt", "--start", "3", "--end", "3"], .None, .Some("/work/repo")) is .Git {
+    assert(parse(["git", "quote", "a.txt", "--start", "3", "--end", "3"], .Absent, .Some("/work/repo")) is .Git {
         command: .Quote {
             dir: DirArg { value: "/work/repo" },
             file: PathArg { value: "a.txt" },
@@ -938,7 +926,7 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
     }
 
     // worktree create
-    assert(parse(["worktree", "create", "/tmp/wt1", "--branch", "feat/demo"], .None, .Some("/work/repo")) is .Worktree {
+    assert(parse(["worktree", "create", "/tmp/wt1", "--branch", "feat/demo"], .Absent, .Some("/work/repo")) is .Worktree {
         command: .Create {
             path: DirArg { value: "/tmp/wt1" },
             branch: BranchNameArg { value: "feat/demo" },
@@ -992,7 +980,7 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
     assert_usage_error(["worktree", "remove"])
 
     // viz run --worktree [--branch NAME]
-    let caller = Option.Some(PositiveId { value: 9 })
+    let caller = CallerEnv.Valid(PositiveId { value: 9 })
     assert(parse(["run", "do work", "--worktree", "--branch", "feat/x", "--detach", "--json"], caller, .Some("/work/repo")) is .RunWorktree {
         args: RunWorktreeArgs {
             repo: DirArg { value: "/work/repo" },
@@ -1006,7 +994,7 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
         },
         json: true,
     })
-    assert(parse(["run", "auto branch", "--worktree"], .None, .Some("/work/repo")) is .RunWorktree {
+    assert(parse(["run", "auto branch", "--worktree"], .Absent, .Some("/work/repo")) is .RunWorktree {
         args: RunWorktreeArgs {
             repo: DirArg { value: "/work/repo" },
             branch: .None,
@@ -1140,25 +1128,25 @@ test "P1-11: invalid VIZ_THREAD does not break non-caller commands and fails exi
     assert(CallerEnv.from_raw(.Some("42")) == .Valid(PositiveId { value: 42 }))
 
     // Commands that do not consult caller thread context succeed even with invalid VIZ_THREAD.
-    let .Output { code: hc, stdout: ho, stderr: he } = parse_env(["--help"], bad) else { assert(false); return }
+    let .Output { code: hc, stdout: ho, stderr: he } = parse(["--help"], bad) else { assert(false); return }
     assert(hc == 0 && he.is_empty() && ho.contains("Usage:"))
 
-    let .Output { code: cc, stdout: co, stderr: ce } = parse_env(["completions", "bash"], bad) else { assert(false); return }
+    let .Output { code: cc, stdout: co, stderr: ce } = parse(["completions", "bash"], bad) else { assert(false); return }
     assert(cc == 0 && ce.is_empty() && co.contains("viz"))
 
-    assert(parse_env(["server", "run"], bad) is .Serve)
-    assert(parse_env(["server", "stdio"], bad) is .ServerStdio)
-    assert(parse_env(["git", "status"], bad, .Some("/work/repo")) is .Git { command: .Status { .. }, .. })
-    assert(parse_env(["worktree", "preview", "/tmp/wt"], bad) is .Worktree { command: .Preview { .. }, .. })
-    assert(parse_env(["list"], bad) is .Run { command: .List(_), .. })
-    assert(parse_env(["show", "6"], bad) is .Run { command: .Show(ShowArgs { thread: .Id(6), .. }), .. })
-    assert(parse_env(["thread", "show", "6"], bad) is .Run { command: .Thread(.Show { thread: .Some(.Id(6)) }), .. })
-    assert(parse_env(["run", "hi", "--root"], bad) is .Run { command: .Run(RunArgs { parent: .None, root: true, .. }), .. })
-    assert(parse_env(["run", "hi", "--project", "Atlas"], bad) is .Run { command: .Run(RunArgs { parent: .None, .. }), .. })
-    assert(parse_env(["run", "hi", "--parent", "7"], bad) is .Run { command: .Run(RunArgs { parent: .Some(.Id(7)), .. }), .. })
-    assert(parse_env(["thread", "create", "--root"], bad) is .Run { command: .Thread(.Create { parent: .None, root: true, .. }), .. })
-    assert(parse_env(["watch", "3", "--from", "2"], bad) is .Run { command: .Watch(.Add { from: .Id(2), .. }), .. })
-    assert(parse_env(["message", "2", "hi", "--from", "1"], bad) is .Run { command: .Message(MessageArgs { from: .Id(1), .. }), .. })
+    assert(parse(["server", "run"], bad) is .Serve)
+    assert(parse(["server", "stdio"], bad) is .ServerStdio)
+    assert(parse(["git", "status"], bad, .Some("/work/repo")) is .Git { command: .Status { .. }, .. })
+    assert(parse(["worktree", "preview", "/tmp/wt"], bad) is .Worktree { command: .Preview { .. }, .. })
+    assert(parse(["list"], bad) is .Run { command: .List(_), .. })
+    assert(parse(["show", "6"], bad) is .Run { command: .Show(ShowArgs { thread: .Id(6), .. }), .. })
+    assert(parse(["thread", "show", "6"], bad) is .Run { command: .Thread(.Show { thread: .Some(.Id(6)) }), .. })
+    assert(parse(["run", "hi", "--root"], bad) is .Run { command: .Run(RunArgs { parent: .None, .. }), .. })
+    assert(parse(["run", "hi", "--project", "Atlas"], bad) is .Run { command: .Run(RunArgs { parent: .None, .. }), .. })
+    assert(parse(["run", "hi", "--parent", "7"], bad) is .Run { command: .Run(RunArgs { parent: .Some(.Id(7)), .. }), .. })
+    assert(parse(["thread", "create", "--root"], bad) is .Run { command: .Thread(.Create { parent: .None, root: true, .. }), .. })
+    assert(parse(["watch", "3", "--from", "2"], bad) is .Run { command: .Watch(.Add { from: .Id(2), .. }), .. })
+    assert(parse(["message", "2", "hi", "--from", "1"], bad) is .Run { command: .Message(MessageArgs { from: .Id(1), .. }), .. })
 
     // Commands that actually consult caller thread context fail cleanly with exit 2.
     let caller_cmds: Vec<Vec<str>> = [
@@ -1171,7 +1159,7 @@ test "P1-11: invalid VIZ_THREAD does not break non-caller commands and fails exi
         ["message", "2", "hi"],
     ]
     for cmd in caller_cmds {
-        let .Output { code, stdout, stderr } = parse_env(cmd, bad) else { assert(false); return }
+        let .Output { code, stdout, stderr } = parse(cmd, bad) else { assert(false); return }
         assert(code == 2)
         assert(stdout.is_empty())
         assert(stderr.contains("invalid VIZ_THREAD 'invalid'"))
@@ -1230,7 +1218,7 @@ test "P1-14: offline exit 2 validation for empty query/prompt, blank names, NUL 
     // Relative DirArg rejected where schema specifies absolute directory.
     assert_usage_error(["project", "create", "demo", "--dir", "relative/dir"])
     assert_usage_error(["project", "create", "demo", "--dir", "."])
-    assert_usage_error(["project", "create", "demo"], .None, .Some("relative/cwd"))
+    assert_usage_error(["project", "create", "demo"], .Absent, .Some("relative/cwd"))
     assert_usage_error(["project", "move", "1", "--dir", "relative/dir"])
     assert_usage_error(["thread", "move", "1", "--dir", "relative/dir"])
     assert_usage_error(["bot", "create", "Ops", "--dir", "relative/dir"])
@@ -1238,7 +1226,7 @@ test "P1-14: offline exit 2 validation for empty query/prompt, blank names, NUL 
 
     // Relative paths remain valid for local git and worktree commands.
     assert(parse(["git", "status", "--dir", "."]) is .Git { command: .Status { dir: DirArg { value: "." } }, json: false })
-    assert(parse(["worktree", "create", "../wt-rel", "--branch", "feat/rel"], .None, .Some("/work/repo")) is .Worktree {
+    assert(parse(["worktree", "create", "../wt-rel", "--branch", "feat/rel"], .Absent, .Some("/work/repo")) is .Worktree {
         command: .Create { path: DirArg { value: "../wt-rel" }, .. },
         json: false,
     })

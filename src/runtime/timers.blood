@@ -5,9 +5,6 @@ namespace viz.runtime
 // take explicit UTC timestamps and loaded `time.TimeZone`s; never reads the
 // live wall clock directly.
 
-pub const MAX_SCHEDULE_NAME_LEN: u64 = viz.contract.MAX_TIMER_NAME
-/// Grace window (60 seconds) within which `MissedPolicy.SkipMissed` still fires an on-time occurrence.
-pub const SKIP_MISSED_TOLERANCE_NS: u64 = 60_000_000_000u64
 priv const MAX_MISSED_SCAN: u64 = 10_000u64
 
 @derive(Copy, Eq, Ord, Hash)
@@ -23,20 +20,6 @@ pub enum TimerError {
     InvalidName
     EmptyPrompt
     UnknownTimer
-}
-
-@derive(Copy, Eq, Show)
-pub enum MissedPolicy {
-    CatchUpOnce
-    SkipMissed
-}
-
-@derive(Eq)
-pub struct DueOccurrence {
-    pub key: OccurrenceKey
-    pub target: viz.contract.Target
-    pub prompt: str
-    pub missed_count: u64
 }
 
 @derive(Eq)
@@ -56,18 +39,12 @@ priv struct NamedKey {
 }
 
 pub struct TimerBook {
-    priv next_id: u64 = 1u64
     priv gap_policy: schedule.GapPolicy = .ShiftForward
     priv fold_policy: schedule.FoldPolicy = .First
     priv entries: Map<viz.contract.TimerId, viz.contract.TimerInfo> = Map.new<viz.contract.TimerId, viz.contract.TimerInfo>()
     priv crons: Map<viz.contract.TimerId, schedule.CronSchedule> = Map.new<viz.contract.TimerId, schedule.CronSchedule>()
     priv named: Map<NamedKey, viz.contract.TimerId> = Map.new<NamedKey, viz.contract.TimerId>()
     priv fired: Set<OccurrenceKey> = Set.new<OccurrenceKey>()
-}
-
-pub fn parse_schedule_name(raw: str) -> viz.contract.ScheduleName fails { TimerError } {
-    if !viz.contract.is_valid_schedule_name(raw) { fail .InvalidName }
-    viz.contract.ScheduleName { value: raw.clone() }
 }
 
 priv fn validate_prompt(prompt: str) fails { TimerError } {
@@ -134,26 +111,6 @@ pub fn load_timezone(mut zones: Map<str, time.TimeZone>, tz: str) -> Option<time
     .Some(loaded)
 }
 
-priv fn compare_entries(a: viz.contract.TimerInfo, b: viz.contract.TimerInfo) -> Ordering {
-    if a.next_due.value != b.next_due.value {
-        return if a.next_due.value < b.next_due.value { .Less } else { .Greater }
-    }
-    if a.id.value != b.id.value {
-        return if a.id.value < b.id.value { .Less } else { .Greater }
-    }
-    .Equal
-}
-
-priv fn compare_keys(a: OccurrenceKey, b: OccurrenceKey) -> Ordering {
-    if a.scheduled_at.value != b.scheduled_at.value {
-        return if a.scheduled_at.value < b.scheduled_at.value { .Less } else { .Greater }
-    }
-    if a.timer.value != b.timer.value {
-        return if a.timer.value < b.timer.value { .Less } else { .Greater }
-    }
-    .Equal
-}
-
 priv fn compare_due_ids(a: (viz.contract.Timestamp, viz.contract.TimerId), b: (viz.contract.Timestamp, viz.contract.TimerId)) -> Ordering {
     let (at, aid) = a
     let (bt, bid) = b
@@ -199,52 +156,8 @@ pub fn TimerBook.with_dst_policy(gap_policy: schedule.GapPolicy, fold_policy: sc
     TimerBook { gap_policy, fold_policy }
 }
 
-pub fn TimerBook.len(b: TimerBook) -> u64 { b.entries.len() }
-pub fn TimerBook.is_empty(b: TimerBook) -> bool { b.entries.len() == 0u64 }
-
-pub fn TimerBook.get(b: TimerBook, id: viz.contract.TimerId) -> viz.contract.TimerInfo fails { TimerError } {
-    match b.entries.lookup(id) {
-        .Some(entry) => entry,
-        .None => fail .UnknownTimer,
-    }
-}
-
 pub fn TimerBook.get_view(b: TimerBook, id: viz.contract.TimerId) -> Option<view viz.contract.TimerInfo> {
     b.entries.get_view(id)
-}
-
-pub fn TimerBook.find_named(b: TimerBook, target: viz.contract.Target, name: viz.contract.ScheduleName) -> Option<viz.contract.TimerId> {
-    b.named.lookup(NamedKey { target, name: name.clone() })
-}
-
-pub fn TimerBook.has_fired(b: TimerBook, key: OccurrenceKey) -> bool {
-    b.fired.contains(key)
-}
-
-pub fn TimerBook.fired_keys(b: TimerBook) -> Vec<OccurrenceKey> {
-    let out = b.fired.items_view().to_vec()
-    out.sort_by(compare_keys)
-    out
-}
-
-pub fn TimerBook.list(b: TimerBook) -> Vec<viz.contract.TimerInfo> {
-    let out: Vec<viz.contract.TimerInfo> = []
-    for id in b.entries.keys_view() {
-        if b.entries.lookup(id) is .Some(entry) { out.push(move entry) }
-    }
-    out.sort_by(compare_entries)
-    out
-}
-
-pub fn TimerBook.list_for_target(b: TimerBook, target: viz.contract.Target) -> Vec<viz.contract.TimerInfo> {
-    let out: Vec<viz.contract.TimerInfo> = []
-    for id in b.entries.keys_view() {
-        if b.entries.lookup(id) is .Some(entry) {
-            if entry.target == target { out.push(move entry) }
-        }
-    }
-    out.sort_by(compare_entries)
-    out
 }
 
 pub fn TimerBook.next_due(b: TimerBook) -> Option<viz.contract.Timestamp> {
@@ -261,73 +174,9 @@ pub fn TimerBook.next_due(b: TimerBook) -> Option<viz.contract.Timestamp> {
     best
 }
 
-pub fn TimerBook.add_once(
-    mut b: TimerBook,
-    target: viz.contract.Target,
-    due_at: viz.contract.Timestamp,
-    prompt: str,
-) -> viz.contract.TimerId fails { TimerError } {
-    validate_prompt(prompt)?
-    let id = viz.contract.TimerId { value: b.next_id }
-    b.next_id += 1u64
-    let entry = viz.contract.TimerInfo {
-        id,
-        target,
-        kind: .Once { due_at },
-        prompt: prompt.clone(),
-        next_due: due_at,
-        last_fired: .None,
-    }
-    b.entries.insert(id, move entry)
-    id
-}
-
-pub fn TimerBook.set_repeating(
-    mut b: TimerBook,
-    target: viz.contract.Target,
-    name: viz.contract.ScheduleName,
-    cron: str,
-    tz: str,
-    zone: time.TimeZone,
-    prompt: str,
-    now: viz.contract.Timestamp,
-) -> viz.contract.TimerId fails { TimerError } {
-    if !viz.contract.is_valid_schedule_name(name.value) { fail .InvalidName }
-    if !time.is_valid_zone_name(tz) { fail .InvalidTimezone }
-    validate_prompt(prompt)?
-    let parsed = parse_cron_expr(cron)?
-    let .Some(next_due) = next_cron_due(parsed, now, zone, b.gap_policy, b.fold_policy) else {
-        fail .InvalidCron
-    }
-
-    // Atomic replacement: only remove the old named schedule after all validation succeeds.
-    let named_key = NamedKey { target, name: name.clone() }
-    if b.named.lookup(named_key) is .Some(old_id) {
-        let _ = remove_entry_internal(mut b, old_id)
-    }
-
-    let id = viz.contract.TimerId { value: b.next_id }
-    b.next_id += 1u64
-    let entry = viz.contract.TimerInfo {
-        id,
-        target,
-        kind: .Repeating { name: name.clone(), cron: cron.clone(), tz: tz.clone() },
-        prompt: prompt.clone(),
-        next_due,
-        last_fired: .None,
-    }
-    b.entries.insert(id, move entry)
-    b.crons.insert(id, parsed)
-    b.named.insert(move named_key, id)
-    id
-}
-
 /// Inserts or replaces a server-committed `TimerInfo` with its authoritative ID.
 pub fn TimerBook.apply_upsert(mut b: TimerBook, entry: viz.contract.TimerInfo) fails { TimerError } {
     let id = entry.id
-    if id.value >= b.next_id && id.value < std.u64.MAX {
-        b.next_id = id.value + 1u64
-    }
     match entry.kind {
         .Once { .. } => {
             b.entries.insert(id, entry.clone())
@@ -347,24 +196,6 @@ pub fn TimerBook.apply_upsert(mut b: TimerBook, entry: viz.contract.TimerInfo) f
 
 pub fn TimerBook.cancel(mut b: TimerBook, id: viz.contract.TimerId) -> bool {
     remove_entry_internal(mut b, id)
-}
-
-pub fn TimerBook.cancel_named(mut b: TimerBook, target: viz.contract.Target, name: viz.contract.ScheduleName) -> bool {
-    let key = NamedKey { target, name: name.clone() }
-    let .Some(id) = b.named.lookup(key) else { return false }
-    remove_entry_internal(mut b, id)
-}
-
-pub fn TimerBook.cancel_thread(mut b: TimerBook, target: viz.contract.Target) {
-    let to_remove: Vec<viz.contract.TimerId> = []
-    for id in b.entries.keys_view() {
-        if b.entries.get_view(id) is .Some(entry) {
-            if entry.target == target { to_remove.push(id) }
-        }
-    }
-    for id in to_remove {
-        let _ = remove_entry_internal(mut b, id)
-    }
 }
 
 pub fn TimerBook.cancel_scope(mut b: TimerBook, scope: viz.contract.Target) {
@@ -418,7 +249,6 @@ pub fn TimerBook.next_fire_plan(
     b: TimerBook,
     now: viz.contract.Timestamp,
     zones: Map<str, time.TimeZone>,
-    policy: MissedPolicy = .CatchUpOnce,
 ) -> Option<TimerFirePlan> {
     let due_ids: Vec<(viz.contract.Timestamp, viz.contract.TimerId)> = []
     for id in b.entries.keys_view() {
@@ -438,12 +268,7 @@ pub fn TimerBook.next_fire_plan(
         match entry.kind {
             .Once { due_at } => {
                 let key = OccurrenceKey { timer: id, scheduled_at: due_at }
-                let lag_ns = now.value.saturating_sub(due_at.value)
-                let policy_allows = match policy {
-                    .CatchUpOnce => true,
-                    .SkipMissed => lag_ns <= SKIP_MISSED_TOLERANCE_NS,
-                }
-                let should_fire = policy_allows && !b.fired.contains(key)
+                let should_fire = !b.fired.contains(key)
                 return .Some(TimerFirePlan {
                     key,
                     target: entry.target,
@@ -464,12 +289,7 @@ pub fn TimerBook.next_fire_plan(
                     },
                 }
                 let key = OccurrenceKey { timer: id, scheduled_at: last_due }
-                let lag_ns = now.value.saturating_sub(last_due.value)
-                let policy_allows = match policy {
-                    .CatchUpOnce => true,
-                    .SkipMissed => missed == 0u64 && lag_ns <= SKIP_MISSED_TOLERANCE_NS,
-                }
-                let should_fire = policy_allows && !b.fired.contains(key)
+                let should_fire = !b.fired.contains(key)
                 let next_last_fired: Option<viz.contract.Timestamp> = if should_fire { .Some(last_due) } else { entry.last_fired }
                 let next_entry: Option<viz.contract.TimerInfo> = next_after.map { move next_due =>
                     viz.contract.TimerInfo {
@@ -511,28 +331,6 @@ pub fn TimerBook.commit_fire_plan(mut b: TimerBook, plan: TimerFirePlan) {
     }
 }
 
-pub fn TimerBook.tick(
-    mut b: TimerBook,
-    now: viz.contract.Timestamp,
-    zones: Map<str, time.TimeZone>,
-    policy: MissedPolicy = .CatchUpOnce,
-) -> Vec<DueOccurrence> {
-    let emitted: Vec<DueOccurrence> = []
-    loop {
-        let .Some(plan) = b.next_fire_plan(now, zones, policy) else { break }
-        if plan.should_fire {
-            emitted.push(DueOccurrence {
-                key: plan.key,
-                target: plan.target,
-                prompt: plan.prompt.clone(),
-                missed_count: plan.missed_count,
-            })
-        }
-        b.commit_fire_plan(plan)
-    }
-    emitted
-}
-
 pub fn hydrate_timers(
     entries: Vec<viz.contract.TimerInfo>,
     fired: Vec<OccurrenceKey> = [],
@@ -543,11 +341,9 @@ pub fn hydrate_timers(
     for k in fired {
         let _ = book.fired.insert(k)
     }
-    let max_id: u64 = 0u64
     for entry in entries {
         if entry.id.value == 0u64 { fail .UnknownTimer }
         validate_prompt(entry.prompt)?
-        if entry.id.value > max_id { max_id = entry.id.value }
         if entry.last_fired is .Some(ts) {
             let _ = book.fired.insert(OccurrenceKey { timer: entry.id, scheduled_at: ts })
         }
@@ -573,6 +369,5 @@ pub fn hydrate_timers(
             }
         }
     }
-    book.next_id = max_id + 1u64
     book
 }

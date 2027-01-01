@@ -24,7 +24,7 @@ test "steering, queueing, promote, takeback, and tree-stop" {
         proc_write_exec(plain_agent, "#!$bash\nexec \"${cfg.agent_bin}\"\n")?
         let enc_steer = std.json.encode(steer_agent)
         let enc_plain = std.json.encode(plain_agent)
-        proc_write_text(
+        std.sys.write_text(
             cfg.config,
             "default_harness = \"steerable\"\n\n[harnesses.steerable]\nprogram = $enc_steer\nacp_version = 1\n\n[harnesses.plain]\nprogram = $enc_plain\nacp_version = 1\n",
         )?

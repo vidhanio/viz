@@ -1,136 +1,26 @@
 namespace viz.runtime
 
-// Phase 2e tests: pure ReviewSession / authorship / line-quoting tests, plus @tag("host")
+// Phase 2e tests: pure line-quoting & newtype parser tests, plus @tag("host")
 // TempDir tests over real on-disk Git repositories and safe worktree lifecycle operations.
-
-priv fn git_op(session: u64, sequence: u64) -> viz.contract.Operation {
-    viz.contract.Operation {
-        session: viz.contract.SessionId { value: session },
-        sequence,
-    }
-}
-
-priv fn git_snap(entries: [(str, str)]) -> Map<str, Vec<u8>> {
-    let m: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
-    for (k, v) in entries {
-        m.insert(k.clone(), std.bytes.of_str(v))
-    }
-    m
-}
 
 // -----------------------------------------------------------------------------
 // Pure unit tests (untagged)
 // -----------------------------------------------------------------------------
 
-test "ReviewSession fences stale async diff generations monotonically" {
-    let s = ReviewSession.new(.WorkingTree)
-    let g1 = s.generation()
-    assert g1 == ReviewGen { value: 1u64 }
-    assert s.scope() == .WorkingTree
-    assert s.current_diff() is .None
-
-    let diff_wt = DiffResult {
-        scope: .WorkingTree,
-        files: [],
-        unified: "diff-wt",
-    }
-    assert s.apply_diff(g1, diff_wt)
-    assert s.current_diff() == .Some(diff_wt.clone())
-    assert s.discarded_count() == 0u64
-
-    // Switch target mid-review: generation increments and old diff clears.
-    let g2 = s.select_scope(.Staged)
-    assert g2 == ReviewGen { value: 2u64 }
-    assert s.scope() == .Staged
-    assert s.current_diff() is .None
-
-    // Stale async result from g1 must be discarded.
-    assert !s.apply_diff(g1, diff_wt)
-    assert s.current_diff() is .None
-    assert s.discarded_count() == 1u64
-
-    // Switch again to a commit scope before g2 finishes.
-    let g3 = s.select_scope(.Commit("HEAD"))
-    assert g3 == ReviewGen { value: 3u64 }
-    let diff_staged = DiffResult { scope: .Staged, files: [], unified: "diff-staged" }
-    assert !s.apply_diff(g2, diff_staged)
-    assert s.discarded_count() == 2u64
-
-    // Matching g3 diff applies cleanly.
-    let diff_commit = DiffResult { scope: .Commit("HEAD"), files: [], unified: "diff-commit" }
-    assert s.apply_diff(g3, diff_commit)
-    assert s.current_diff() == .Some(diff_commit)
-    assert s.discarded_count() == 2u64
-}
-
-test "ReviewSession distinguishes proven turn authorship from shared working folder edits" {
-    let s = ReviewSession.new(.WorkingTree)
-    let op1 = git_op(1u64, 1u64)
-    let op2 = git_op(1u64, 2u64)
-
-    let before = git_snap([("a.txt", "line1\n"), ("b.txt", "orig\n")])
-    s.record_turn_baseline(op1, before)
-
-    // Turn op1 explicitly writes a.txt; meanwhile someone else edits b.txt in the shared folder.
-    let after1 = git_snap([("a.txt", "line1\nline2\n"), ("b.txt", "user-edit\n")])
-    s.complete_turn(op1, after1, ["a.txt"])
-
-    assert s.classify_authorship("a.txt", std.bytes.of_str("line1\nline2\n").view_of()) == .ProvenTurn(op1)
-    assert s.classify_authorship("b.txt", std.bytes.of_str("user-edit\n").view_of()) == .SharedWorkingTree
-    assert s.classify_authorship("unseen.txt", std.bytes.of_str("x\n").view_of()) == .SharedWorkingTree
-
-    // If a user later modifies a.txt in the shared folder, authorship downgrades to SharedWorkingTree.
-    assert s.classify_authorship("a.txt", std.bytes.of_str("line1\nline2\nmanual\n").view_of()) == .SharedWorkingTree
-
-    // A later turn op2 that provably writes b.txt takes ownership of b.txt's new digest.
-    s.record_turn_baseline(op2, after1)
-    let after2 = git_snap([("a.txt", "line1\nline2\n"), ("b.txt", "agent-b\n")])
-    s.complete_turn(op2, after2, ["b.txt"])
-    assert s.classify_authorship("b.txt", std.bytes.of_str("agent-b\n").view_of()) == .ProvenTurn(op2)
-    assert s.classify_authorship("a.txt", std.bytes.of_str("line1\nline2\n").view_of()) == .ProvenTurn(op1)
-
-    // TurnSnapshot diff computes unified patch from op1's baseline to post-snapshot.
-    let turn_diff = s.diff_turn(op1)?
-    assert turn_diff.scope == .TurnSnapshot { turn_op: op1 }
-    assert turn_diff.files.len() == 2u64
-    assert turn_diff.unified.contains("+line2")
-    assert turn_diff.unified.contains("+user-edit")
-}
-
-test "quote_changed_lines and quote_file_lines format clean prompt excerpts" {
-    let old_text = "alpha\nbeta\ngamma\ndelta\n"
-    let new_text = "alpha\nbeta-fixed\ngamma\ndelta\n"
-    let fp = build_file_patch(
-        "src/demo.txt",
-        .Modified,
-        0o100644u32,
-        0o100644u32,
-        .Some(git.Oid.hash_object(.Sha1, .Blob, std.bytes.of_str(old_text).view_of())),
-        .Some(git.Oid.hash_object(.Sha1, .Blob, std.bytes.of_str(new_text).view_of())),
-        std.bytes.of_str(old_text).view_of(),
-        std.bytes.of_str(new_text).view_of(),
-        3u64,
-    )
-    let diff = assemble_diff(.WorkingTree, [fp])
-    let q = quote_changed_lines(diff, "src/demo.txt", 2u64, 3u64)?
-    assert q.path == "src/demo.txt"
-    assert q.start_line == 2u64
-    assert q.end_line == 3u64
-    assert q.excerpt.contains("-beta")
-    assert q.excerpt.contains("2 | +beta-fixed")
-    assert q.excerpt.contains("3 |  gamma")
-
-    let prompt_md = q.format_prompt()
-    assert prompt_md.starts_with("`src/demo.txt:L2-L3`\n```diff\n")
-    assert prompt_md.ends_with("\n```")
-
+test "quote_file_lines and domain newtype parsers format clean prompt excerpts" {
     let single = quote_file_lines("README.md", "one\ntwo\nthree\n", 2u64, 2u64)?
     assert single.excerpt == "2 | two"
     assert single.format_prompt() == "`README.md:L2`\n```diff\n2 | two\n```"
 
-    assert (try quote_changed_lines(diff, "missing.txt", 1u64, 1u64)) is .Err(.NotFound { .. })
-    assert (try quote_changed_lines(diff, "src/demo.txt", 0u64, 2u64)) is .Err(.InvalidLineRange { .. })
-    assert (try quote_changed_lines(diff, "src/demo.txt", 4u64, 2u64)) is .Err(.InvalidLineRange { .. })
+    let multi = quote_file_lines("src/demo.txt", "alpha\nbeta\ngamma\ndelta\n", 2u64, 3u64)?
+    assert multi.path == "src/demo.txt"
+    assert multi.start_line == 2u64
+    assert multi.end_line == 3u64
+    assert multi.excerpt == "2 | beta\n3 | gamma"
+    assert multi.format_prompt() == "`src/demo.txt:L2-L3`\n```diff\n2 | beta\n3 | gamma\n```"
+
+    assert (try quote_file_lines("README.md", "one\n", 0u64, 1u64)) is .Err(.InvalidLineRange { .. })
+    assert (try quote_file_lines("README.md", "one\ntwo\n", 2u64, 1u64)) is .Err(.InvalidLineRange { .. })
     assert (try quote_file_lines("README.md", "one\n", 1u64, 5u64)) is .Err(.InvalidLineRange { .. })
 
     // Domain newtype parsers reject invalid inputs.
@@ -478,7 +368,7 @@ priv layer git_WorktreeProc(state: std.sync.Shared<std.sync.Mutex<git_ProcState>
 // -----------------------------------------------------------------------------
 
 @tag("host")
-test "host git inspection covers status, branches, files, diffs, and quote_changed_lines" {
+test "host git inspection covers status, branches, files, and diffs" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let dir = std.r#test.TempDir.with_prefix("viz-git-inspect-")?
         defer std.r#test.TempDir.close(move dir)?
@@ -587,12 +477,6 @@ test "host git inspection covers status, branches, files, diffs, and quote_chang
         assert bdiff.unified.contains("-base-b")
         assert bdiff.unified.contains("+feature-b")
         assert bdiff.unified.contains("+added-on-feature")
-
-        // 9. quote_changed_lines against real unstaged diff
-        let quoted = quote_changed_lines(unstaged, "a.txt", 2u64, 2u64)?
-        assert quoted.path == "a.txt"
-        assert quoted.excerpt.contains("-two-staged")
-        assert quoted.excerpt.contains("2 | +two-unstaged")
     }
 }
 
@@ -883,64 +767,27 @@ test "preview_worktree_removal and remove_worktree guard dirty, untracked, and u
     }
 }
 
-test "parse_hunk_header rejects UTF-8/malformed headers and quote_changed_lines checks line overflow" {
-    // Non-ASCII multi-byte UTF-8 leading byte must NOT trap when parsing hunk headers.
-    assert parse_hunk_header("@@ é +1 @@") is .None
-    assert parse_hunk_header("@@ -1 é @@") is .None
-    assert parse_hunk_header("@@ +1 -1 @@") is .None
-    assert parse_hunk_header("@@ -1 +1") is .None
-    assert parse_hunk_header("@@ -1,bad +1 @@") is .None
-    assert parse_hunk_header("@@ -10,2 +20,3 @@ fn demo()") == .Some((10u64, 20u64))
-
-    // Overflowing hunk line number returns GitError.Malformed instead of trapping.
-    let overflow_patch = FilePatch {
-        path: "big.txt",
-        kind: .Modified,
-        is_binary: false,
-        added_lines: 1u64,
-        deleted_lines: 0u64,
-        patch: "--- a/big.txt\n+++ b/big.txt\n@@ -1,1 +18446744073709551615,2 @@\n+overflow\n+next\n",
-    }
-    let diff = assemble_diff(.WorkingTree, [overflow_patch])
-    assert (try quote_changed_lines(diff, "big.txt", 1u64, 1u64)) is .Err(.Malformed { .. })
-}
-
-test "ReviewSession distinguishes missing vs empty file snapshots cleanly" {
-    let s = ReviewSession.new(.WorkingTree)
-    let op_create = git_op(9u64, 1u64)
-    let op_delete = git_op(9u64, 2u64)
-
-    // Turn 1: creates an empty file (missing -> present empty).
-    s.record_turn_baseline(op_create, git_snap([]))
-    s.complete_turn(op_create, git_snap([("empty.txt", "")]), ["empty.txt"])
-    assert s.classify_authorship("empty.txt", []) == .ProvenTurn(op_create)
-    assert s.classify_snapshot_authorship("empty.txt", .None) == .SharedWorkingTree
-
-    // Turn 2: deletes a previously non-empty file (present -> missing).
-    s.record_turn_baseline(op_delete, git_snap([("gone.txt", "data\n")]))
-    s.complete_turn(op_delete, git_snap([]), ["gone.txt"])
-    // An empty file created later at gone.txt must NOT be attributed to the delete turn.
-    assert s.classify_authorship("gone.txt", []) == .SharedWorkingTree
-    assert s.classify_snapshot_authorship("gone.txt", .None) == .ProvenTurn(op_delete)
+priv fn git_rel_valid(raw: str) -> bool {
+    (try SafeRelPath.parse(raw)).is_ok()
 }
 
 test "SafeRelPath and verify_rel_path_no_symlinks reject traversal, NUL, drive prefixes, .git, >4096B, and symlinks" {
-    assert SafeRelPath.is_valid("src/main.blood")
-    assert !SafeRelPath.is_valid("")
-    assert !SafeRelPath.is_valid("/abs/path")
-    assert !SafeRelPath.is_valid("trailing/")
-    assert !SafeRelPath.is_valid("dup//slash")
-    assert !SafeRelPath.is_valid("./dot")
-    assert !SafeRelPath.is_valid("a/../b")
-    assert !SafeRelPath.is_valid("a\\b.txt")
-    assert !SafeRelPath.is_valid("C:secret.txt")
-    assert !SafeRelPath.is_valid(".git")
-    assert !SafeRelPath.is_valid(".GIT/config")
-    assert !SafeRelPath.is_valid("sub/.Git/hooks/post-checkout")
+    assert git_rel_valid("src/main.blood")
+    assert !git_rel_valid("")
+    assert !git_rel_valid("/abs/path")
+    assert !git_rel_valid("trailing/")
+    assert !git_rel_valid("dup//slash")
+    assert !git_rel_valid("./dot")
+    assert !git_rel_valid("a/../b")
+    assert !git_rel_valid("a\\b.txt")
+    assert !git_rel_valid("C:secret.txt")
+    assert !git_rel_valid(".git")
+    assert !git_rel_valid(".GIT/config")
+    assert !git_rel_valid("sub/.Git/hooks/post-checkout")
     let with_nul = str.from_utf8([97u8, 0u8, 98u8])?
-    assert !SafeRelPath.is_valid(with_nul)
+    assert !git_rel_valid(with_nul)
     let too_long = std.text.repeat("a", MAX_SAFE_REL_PATH_BYTES + 1u64)
-    assert !SafeRelPath.is_valid(too_long)
+    assert !git_rel_valid(too_long)
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/safe-root/sub")?
@@ -1011,13 +858,23 @@ test "worktree creation validates flags/inputs before git, inserts --, saturates
             assert (try create_worktree(repo_root, dir.join("wt-sp2")?, BranchName.parse("feat/x")?, .Some("main --exec"))) is .Err(.Git { error: .InvalidRef { .. } })
             assert (try create_worktree(repo_root, dir.join("wt-sp3")?, BranchName.parse("feat/x")?, .Some("main\n"))) is .Err(.Git { error: .InvalidRef { .. } })
 
-            // 2. Cancelled and empty setup_cmd fail BEFORE git worktree add (zero processes spawned!).
-            let wt_cancel = dir.join("wt-cancel")?
-            assert (try create_worktree(repo_root, wt_cancel, BranchName.parse("feat/cancel")?, .None, WorktreeConfig.default(), true)) is .Err(.SetupInterrupted { .. })
+            // 2. Empty setup_cmd fails BEFORE git worktree add (zero processes spawned!).
             let wt_empty = dir.join("wt-empty-cmd")?
             let empty_cfg = WorktreeConfig { setup_cmd: .Some(["   "]), setup_timeout_ms: 1000u64 }
             assert (try create_worktree(repo_root, wt_empty, BranchName.parse("feat/empty")?, .None, empty_cfg)) is .Err(.SetupFailed { .. })
             state.with_mutex { s => assert s.recorded.is_empty() }
+
+            // 3. Signal interruption during setup cleans up worktree and branch via Process layer.
+            state.with_mutex { mut s => s.setup_behavior = .SignalInterrupt(15u8) }
+            let wt_int = dir.join("wt-int")?
+            let int_cfg = WorktreeConfig { setup_cmd: .Some(["viz-setup"]), setup_timeout_ms: 1000u64 }
+            assert (try create_worktree(repo_root, wt_int, BranchName.parse("feat/int")?, .None, int_cfg)) is .Err(.SetupInterrupted { cleaned_up: true, .. })
+            assert !std.sys.Fs.exists(wt_int)?
+            assert !std.sys.Fs.exists(std.path.join(main_dir, ".git/refs/heads/feat/int"))?
+            state.with_mutex { mut s =>
+                s.setup_behavior = .Succeed
+                s.recorded.clear()
+            }
 
             // 3. Saturated timeout does not trap and '--' precedes path operand in git worktree add.
             let wt_sat = dir.join("wt-sat")?

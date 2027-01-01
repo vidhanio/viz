@@ -253,7 +253,7 @@ pub struct DiscordAccessPolicy {
     pub allowed_users: Set<discord.UserId> = Set.new<discord.UserId>()
     pub allowed_channels: Set<discord.ChannelId> = Set.new<discord.ChannelId>()
     pub allow_dm: bool = false
-    pub max_bot_hops: u64 = 2u64
+    pub max_bot_hops: u64 = DISCORD_DEFAULT_MAX_BOT_HOPS
 }
 
 pub fn DiscordAccessPolicy.is_owner(p: DiscordAccessPolicy, user: discord.UserId) -> bool {

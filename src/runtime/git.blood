@@ -1,8 +1,7 @@
 namespace viz.runtime
 
-// Phase 2e: Read-only Git repository inspection and unified diffing.
+// Phase 2e: Read-only Git repository inspection, unified diffing, and line quoting.
 // Uses Blood's official `git` package (`needs { std.sys.Fs }`, zero shell-outs).
-// ReviewSession generation fencing, line quoting, and authorship live in `git_review.blood`.
 
 @derive(Eq, Ord, Hash, Show)
 pub struct RepoRoot {
@@ -139,13 +138,55 @@ pub struct FilePatch {
 }
 
 @derive(Eq)
+pub enum DiffScope {
+    WorkingTree
+    Staged
+    Unstaged
+    Commit(str)
+    BranchRange { base: str, head: str }
+}
+
+@derive(Eq, Show)
+pub struct QuotedChange {
+    pub path: str
+    pub start_line: u64
+    pub end_line: u64
+    pub excerpt: str
+}
+
+pub fn QuotedChange.format_prompt(q: QuotedChange) -> str {
+    let header = if q.start_line == q.end_line {
+        "`${q.path}:L${q.start_line}`"
+    } else {
+        "`${q.path}:L${q.start_line}-L${q.end_line}`"
+    }
+    "${header}\n```diff\n${q.excerpt}\n```"
+}
+
+pub fn quote_file_lines(path: str, content: str, start_line: u64, end_line: u64) -> QuotedChange fails { GitError } {
+    let lines = content.lines()
+    let total = lines.len()
+    if start_line == 0u64 || end_line < start_line || end_line > total {
+        fail .InvalidLineRange { start_line, end_line, max_line: total }
+    }
+    let picked: Vec<str> = []
+    for line_no in start_line..=end_line {
+        picked.push("${line_no} | ${lines[line_no - 1u64]}")
+    }
+    QuotedChange {
+        path: path.clone(),
+        start_line,
+        end_line,
+        excerpt: std.text.join(picked, "\n"),
+    }
+}
+
+@derive(Eq)
 pub struct DiffResult {
     pub scope: DiffScope
     pub files: Vec<FilePatch>
     pub unified: str
 }
-
-pub fn DiffResult.is_empty(d: DiffResult) -> bool { d.files.is_empty() }
 
 // -----------------------------------------------------------------------------
 // Repository inspection via Blood's official `git` package
@@ -169,8 +210,7 @@ pub fn open_repo(path: str) -> (RepoRoot, git.Repo) needs { std.sys.Fs } fails {
     (RepoRoot { path: repo.root.clone() }, move repo)
 }
 
-pub fn repo_status(root: RepoRoot) -> RepoStatus needs { std.sys.Fs } fails { GitError } {
-    let (resolved, repo) = open_repo(root.path)?
+fn repo_status_with_repo(resolved: RepoRoot, repo: git.Repo) -> RepoStatus needs { std.sys.Fs } fails { GitError } {
     let head_branch_raw = git.refs.head_branch(repo) catch {
         std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
         e => fail .Git { error: e }
@@ -201,7 +241,12 @@ pub fn repo_status(root: RepoRoot) -> RepoStatus needs { std.sys.Fs } fails { Gi
             conflict: e.conflict,
         })
     }
-    RepoStatus { root: resolved, head_branch, head_oid, entries: move entries }
+    RepoStatus { root: resolved.clone(), head_branch, head_oid, entries: move entries }
+}
+
+pub fn repo_status(root: RepoRoot) -> RepoStatus needs { std.sys.Fs } fails { GitError } {
+    let (resolved, repo) = open_repo(root.path)?
+    repo_status_with_repo(resolved, repo)?
 }
 
 pub fn list_branches(root: RepoRoot) -> Vec<BranchInfo> needs { std.sys.Fs } fails { GitError } {
@@ -530,9 +575,6 @@ pub fn compute_diff(root: RepoRoot, scope: DiffScope, context: u64 = 3u64) -> Di
             }
             let patches = render_store_diffs(mut store, diffs, context)?
             assemble_diff(scope, move patches)
-        }
-        .TurnSnapshot { .. } => {
-            fail .InvalidScope { detail: "TurnSnapshot requires a ReviewSession turn baseline" }
         }
     }
 }

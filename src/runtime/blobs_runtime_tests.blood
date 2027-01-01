@@ -22,9 +22,9 @@ priv fn rt_blob_submit(
     cmd: viz.contract.Command,
     now: viz.contract.Timestamp,
 ) -> viz.contract.Reply needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
-    let blobs_ok = blobs_exist_in_db(cmd)
-    let proposal = prepare(store, cmd, now, true, .None, blobs_ok)?
-    submit(mut store, move proposal, .None)?
+    let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)
+    let proposal = prepare(store, canon_cmd, now, true, .None, blobs_ok)?
+    submit(mut store, move proposal)?
 }
 
 @tag("host")
@@ -198,7 +198,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 assert(retained == 2)
                 assert(sql"SELECT COUNT(*) FROM blobs".scalar<u64>()? == 2)
                 assert(handle_get_blob(blobs, unref_ref.digest)? == .Refused(.NotFound))
-                assert(!(blobs.contains(unref_ref.digest)?))
+                assert(!(std.sys.Fs.exists(blobs.blob_path(unref_ref.digest)?)?))
             }
         }
 
@@ -252,7 +252,7 @@ test "mixed attachment order, ACP image block encoding, and fallback notices" {
         let dir = std.r#test.TempDir.with_prefix("viz-acp-img-")?
         defer std.r#test.TempDir.close(move dir)?
 
-        let store = BlobStore.with_defaults(dir.join("blobs")?)
+        let store = BlobStore.new(dir.join("blobs")?)
         let png_bytes = make_runtime_png(4u32, 3u32, 10u8, 200u8, 90u8)?
         let txt_bytes = std.bytes.of_str("error at line 42\n")
         let corrupt_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8]

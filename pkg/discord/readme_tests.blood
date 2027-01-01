@@ -42,7 +42,7 @@ test "readme: safe chunking and 429 zero-delay clamp" {
     let chunks = discord.split_message(body)
     assert(chunks.len() == 2)
     for c in chunks {
-        assert(std.text.char_count(c.as_str()) <= discord.MAX_MESSAGE_CHARS)
+        assert(std.text.char_count(c) <= discord.MAX_MESSAGE_CHARS)
     }
 
     let buckets = discord.BucketManager.new()

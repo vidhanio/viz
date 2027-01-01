@@ -366,39 +366,20 @@ fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract
     let tid = q.scope.thread.value
     let n = q.limit
     let pos = q.cursor.value
-    let end: u64 = if pos == 0 { 9223372036854775807 } else { pos }
+    let end: u64 = if pos == 0 { std.i64.MAX.to_u64() } else { pos }
     let term = q.term
     let page = viz.contract.Page { revision: s.revision }
     let hits = if !term.is_empty() {
         let (fts_opt, needs_exact) = build_fts_query(term)
         match fts_opt {
+            .Some(fts_q) if needs_exact => {
+                sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid=0 OR e.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+            }
             .Some(fts_q) => {
-                if needs_exact {
-                    if tid != 0 {
-                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.thread_id=$tid AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-                    } else if pid != 0 {
-                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.project_id=$pid AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-                    } else {
-                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-                    }
-                } else {
-                    if tid != 0 {
-                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.thread_id=$tid AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-                    } else if pid != 0 {
-                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.project_id=$pid AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-                    } else {
-                        sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-                    }
-                }
+                sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid=0 OR e.project_id=$pid) AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
             }
             .None => {
-                if tid != 0 {
-                    sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE thread_id=$tid AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
-                } else if pid != 0 {
-                    sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE project_id=$pid AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
-                } else {
-                    sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
-                }
+                sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE ($tid=0 OR thread_id=$tid) AND ($pid=0 OR project_id=$pid) AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
             }
         }
     } else {

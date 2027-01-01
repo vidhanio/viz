@@ -4,14 +4,6 @@ priv fn cli_proc_assert_unavailable(cfg: ProcEnv, args: [str]) needs { std.sys.P
     let _ = proc_cli_expect(cfg, args, 2)?
 }
 
-priv fn cli_proc_assert_exact_unavailable(cfg: ProcEnv, args: [str], expected_err: str) needs { std.sys.Process } fails { std.sys.IoError } {
-    let out = proc_cli_raw(cfg, args)?
-    assert(!out.timed_out)
-    assert(out.status == .Code { code: 2 })
-    assert(out.stdout.is_empty())
-    assert(out.stderr == expected_err)
-}
-
 @tag("process")
 test "CLI help, completions, unavailable commands, and no state side effects" {
     provide { ProcHost } {
@@ -44,8 +36,8 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         }
 
         cli_proc_assert_unavailable(cfg, [])?
-        cli_proc_assert_exact_unavailable(cfg, ["tui"], "viz tui is unavailable in this build\n")?
-        cli_proc_assert_exact_unavailable(cfg, ["desktop"], "viz desktop is unavailable in this build\n")?
+        cli_proc_assert_unavailable(cfg, ["tui"])?
+        cli_proc_assert_unavailable(cfg, ["desktop"])?
         cli_proc_assert_unavailable(cfg, ["unknown"])?
         cli_proc_assert_unavailable(cfg, ["--unknown"])?
         cli_proc_assert_unavailable(cfg, ["history", "1"])?
@@ -121,7 +113,7 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, --command /s
 
         let enc_agent = std.json.encode(cfg.agent_bin)
         let cfg_text = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
-        proc_write_text(cfg.config, cfg_text)?
+        std.sys.write_text(cfg.config, cfg_text)?
 
         let done_srv = {
             let server = proc_start_server(cfg)?
@@ -129,7 +121,7 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, --command /s
 
             // [P1-9] Invalid --harness/--as/--model/--effort must not leak threads or blobs!
             let sample_file = std.path.join(cfg.root, "note.txt")
-            proc_write_text(sample_file, "hello attachment")?
+            std.sys.write_text(sample_file, "hello attachment")?
             let bad_cases: Vec<Vec<str>> = [
                 ["thread", "create", "--harness", "nope"],
                 ["thread", "create", "--as", "nope"],

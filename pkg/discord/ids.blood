@@ -18,7 +18,7 @@ pub struct Snowflake {
     priv raw: u64
 }
 
-pub fn Snowflake.new(raw: u64) -> Snowflake { Snowflake { raw } }
+pub fn Snowflake.new(raw: u64) -> Snowflake requires raw > 0 { Snowflake { raw } }
 
 pub fn Snowflake.raw(s: Snowflake) -> u64 { s.raw }
 
@@ -51,25 +51,12 @@ impl std.Json for Snowflake {
     }
 }
 
-priv fn read_snowflake(move texts: Vec<str>) -> Snowflake fails { cli.ValueError } {
-    let text: str = cli.Value.read(move texts)?
-    Snowflake.from_str(text) catch {
-        InvalidId {} => fail cli.ValueError { text, expected: "a Discord snowflake" }
-    }
-}
-
-impl cli.Value for Snowflake {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { read_snowflake(move texts)? }
-    fn choices() -> Vec<str> { [] }
-}
-
 /// A Discord user snowflake.
 @derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct UserId { priv id: Snowflake }
 
-pub fn UserId.new(raw: u64) -> UserId { UserId { id: Snowflake.new(raw) } }
+pub fn UserId.new(raw: u64) -> UserId requires raw > 0 { UserId { id: Snowflake.new(raw) } }
 pub fn UserId.from_snowflake(id: Snowflake) -> UserId { UserId { id } }
 pub fn UserId.from_str(text: str) -> UserId fails { InvalidId } { UserId { id: Snowflake.from_str(text)? } }
 pub fn UserId.raw(u: UserId) -> u64 { u.id.raw() }
@@ -77,18 +64,12 @@ pub fn UserId.snowflake(u: UserId) -> Snowflake { u.id }
 
 impl std.Show for UserId { fn show(x: Self, mut s: str) { s.push("${x.id}") } }
 
-impl cli.Value for UserId {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { UserId { id: read_snowflake(move texts)? } }
-    fn choices() -> Vec<str> { [] }
-}
-
 /// A Discord channel or DM snowflake.
 @derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct ChannelId { priv id: Snowflake }
 
-pub fn ChannelId.new(raw: u64) -> ChannelId { ChannelId { id: Snowflake.new(raw) } }
+pub fn ChannelId.new(raw: u64) -> ChannelId requires raw > 0 { ChannelId { id: Snowflake.new(raw) } }
 pub fn ChannelId.from_snowflake(id: Snowflake) -> ChannelId { ChannelId { id } }
 pub fn ChannelId.from_str(text: str) -> ChannelId fails { InvalidId } { ChannelId { id: Snowflake.from_str(text)? } }
 pub fn ChannelId.raw(c: ChannelId) -> u64 { c.id.raw() }
@@ -96,18 +77,12 @@ pub fn ChannelId.snowflake(c: ChannelId) -> Snowflake { c.id }
 
 impl std.Show for ChannelId { fn show(x: Self, mut s: str) { s.push("${x.id}") } }
 
-impl cli.Value for ChannelId {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { ChannelId { id: read_snowflake(move texts)? } }
-    fn choices() -> Vec<str> { [] }
-}
-
 /// A Discord guild (server) snowflake.
 @derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct GuildId { priv id: Snowflake }
 
-pub fn GuildId.new(raw: u64) -> GuildId { GuildId { id: Snowflake.new(raw) } }
+pub fn GuildId.new(raw: u64) -> GuildId requires raw > 0 { GuildId { id: Snowflake.new(raw) } }
 pub fn GuildId.from_snowflake(id: Snowflake) -> GuildId { GuildId { id } }
 pub fn GuildId.from_str(text: str) -> GuildId fails { InvalidId } { GuildId { id: Snowflake.from_str(text)? } }
 pub fn GuildId.raw(g: GuildId) -> u64 { g.id.raw() }
@@ -115,18 +90,12 @@ pub fn GuildId.snowflake(g: GuildId) -> Snowflake { g.id }
 
 impl std.Show for GuildId { fn show(x: Self, mut s: str) { s.push("${x.id}") } }
 
-impl cli.Value for GuildId {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { GuildId { id: read_snowflake(move texts)? } }
-    fn choices() -> Vec<str> { [] }
-}
-
 /// A Discord message snowflake.
 @derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct MessageId { priv id: Snowflake }
 
-pub fn MessageId.new(raw: u64) -> MessageId { MessageId { id: Snowflake.new(raw) } }
+pub fn MessageId.new(raw: u64) -> MessageId requires raw > 0 { MessageId { id: Snowflake.new(raw) } }
 pub fn MessageId.from_snowflake(id: Snowflake) -> MessageId { MessageId { id } }
 pub fn MessageId.from_str(text: str) -> MessageId fails { InvalidId } { MessageId { id: Snowflake.from_str(text)? } }
 pub fn MessageId.raw(m: MessageId) -> u64 { m.id.raw() }
@@ -134,18 +103,12 @@ pub fn MessageId.snowflake(m: MessageId) -> Snowflake { m.id }
 
 impl std.Show for MessageId { fn show(x: Self, mut s: str) { s.push("${x.id}") } }
 
-impl cli.Value for MessageId {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { MessageId { id: read_snowflake(move texts)? } }
-    fn choices() -> Vec<str> { [] }
-}
-
 /// A Discord attachment snowflake.
 @derive(Copy, Eq, Ord, Hash, std.Json)
 @std.Json(transparent)
 pub struct AttachmentId { priv id: Snowflake }
 
-pub fn AttachmentId.new(raw: u64) -> AttachmentId { AttachmentId { id: Snowflake.new(raw) } }
+pub fn AttachmentId.new(raw: u64) -> AttachmentId requires raw > 0 { AttachmentId { id: Snowflake.new(raw) } }
 pub fn AttachmentId.from_snowflake(id: Snowflake) -> AttachmentId { AttachmentId { id } }
 pub fn AttachmentId.from_str(text: str) -> AttachmentId fails { InvalidId } { AttachmentId { id: Snowflake.from_str(text)? } }
 pub fn AttachmentId.raw(a: AttachmentId) -> u64 { a.id.raw() }
@@ -153,14 +116,8 @@ pub fn AttachmentId.snowflake(a: AttachmentId) -> Snowflake { a.id }
 
 impl std.Show for AttachmentId { fn show(x: Self, mut s: str) { s.push("${x.id}") } }
 
-impl cli.Value for AttachmentId {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } { AttachmentId { id: read_snowflake(move texts)? } }
-    fn choices() -> Vec<str> { [] }
-}
-
 /// A validated Discord bot token wrapped in `std.Redacted<str>`.
-/// Its `Show` and `Json` encodings always emit `"<REDACTED>"` so credentials never leak.
+/// Its `Show` encoding always emits `"<REDACTED>"` so credentials never leak.
 pub struct BotToken {
     priv inner: std.Redacted<str>
 }
@@ -189,19 +146,4 @@ impl std.Eq for BotToken {
 
 impl std.Show for BotToken {
     fn show(_x: Self, mut s: str) { s.push("<REDACTED>") }
-}
-
-impl std.Json for BotToken {
-    fn to_json(_x: Self, mut out: [u8], mut at: u64) { "<REDACTED>".to_json(mut out, mut at) }
-    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { BotToken.from_json_at(bytes, mut at, 0)? }
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        let start = at
-        let text: str = std.Json.from_json_at(bytes, mut at, depth)?
-        BotToken.parse(text) catch {
-            InvalidToken {} => fail std.json.Bad { at: start, field: .None, expected: "a Discord bot token", found: .Str }
-        }
-    }
-    fn absent() -> Self fails { std.json.Bad } {
-        fail std.json.Bad { at: 0, field: .None, expected: "a Discord bot token", found: .Missing }
-    }
 }

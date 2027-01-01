@@ -38,12 +38,6 @@ impl std.Show for SafePathError {
     }
 }
 
-/// Returns whether `s` contains an embedded NUL byte.
-priv fn safe_has_nul_byte(s: str) -> bool {
-    let bytes: [u8] = s
-    std.bytes.find_byte_opt(bytes, 0u8).is_some()
-}
-
 priv fn safe_segment_valid(bytes: [u8], start: u64, end: u64) -> bool {
     if end <= start { return false }
     let seg_len = end - start
@@ -74,11 +68,6 @@ pub fn SafeRelPath.parse(raw: str) -> SafeRelPath fails { SafePathError } {
     }
     if !safe_segment_valid(bytes, seg_start, n) { fail .UnsafePath(raw.clone()) }
     SafeRelPath { value: raw.clone() }
-}
-
-/// Returns whether `raw` is a valid `SafeRelPath`.
-pub fn SafeRelPath.is_valid(raw: str) -> bool {
-    (try SafeRelPath.parse(raw)).is_ok()
 }
 
 /// Joins this validated relative path cleanly beneath `base_dir`.

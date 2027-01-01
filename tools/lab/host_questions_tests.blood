@@ -44,7 +44,7 @@ test "questions, deferral, background tasks, cancellation, provenance, and slash
         let bg_agent = std.path.join(cfg.root, "bg-agent")
         proc_write_exec(bg_agent, "#!$bash\nexec \"${cfg.agent_bin}\" --bg\n")?
         let enc_bg = std.json.encode(bg_agent)
-        proc_write_text(
+        std.sys.write_text(
             cfg.config,
             "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_bg\nacp_version = 2\nmodels = [\"m1\", \"m2\"]\ndefault_model = \"m1\"\n",
         )?

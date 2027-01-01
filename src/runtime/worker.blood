@@ -125,9 +125,7 @@ priv linear struct Worker {
     priv cancel_sent: bool = false
     priv ready: bool = false
     priv frames: FrameQueue
-    priv output: Vec<u8> = []
-    priv offset: u64 = 0
-    priv write_deadline: u64 = 0
+    priv write: WriteProgress = WriteProgress {}
     priv stderr: str = ""
     priv deadline: u64 = 0
 }
@@ -232,10 +230,6 @@ struct WriteProgress {
     priv deadline: u64 = 0
 }
 
-fn WriteProgress.has_pending(p: WriteProgress) -> bool {
-    p.offset < p.output.len()
-}
-
 fn WriteProgress.enqueue(mut p: WriteProgress, frame: str) fails { acp.Error } {
     if p.offset == p.output.len() {
         p.output.clear()
@@ -312,42 +306,24 @@ priv fn respond_ticket_into_buffer(
 }
 
 fn Worker.queue(mut w: Worker, frame: str) fails { acp.Error } {
-    let wp = WriteProgress {
-        output: std.mem.replace(mut w.output, []),
-        offset: w.offset,
-        deadline: w.write_deadline,
-    }
-    let res = try wp.enqueue(frame)
-    w.output = move wp.output
-    w.offset = wp.offset
-    w.write_deadline = wp.deadline
-    res?
+    w.write.enqueue(frame)?
 }
 
 fn Worker.flush(mut w: Worker, now: u64) fails { std.sys.IoError, acp.Error } {
-    if w.offset == w.output.len() {
-        w.output.clear()
-        w.offset = 0
-        w.write_deadline = 0
+    if w.write.offset == w.write.output.len() {
+        w.write.output.clear()
+        w.write.offset = 0
+        w.write.deadline = 0
         return
     }
-    if w.write_deadline == 0 {
-        w.write_deadline = now + WORKER_WRITE_TIMEOUT_NS
+    if w.write.deadline == 0 {
+        w.write.deadline = now + WORKER_WRITE_TIMEOUT_NS
     }
-    let count = w.child.write_some(w.output.view_of()[w.offset..w.output.len()]) catch {
+    let count = w.child.write_some(w.write.output.view_of()[w.write.offset..w.write.output.len()]) catch {
         std.sys.IoError { kind: .WouldBlock, .. } => 0u64
         _ => ?
     }
-    let wp = WriteProgress {
-        output: std.mem.replace(mut w.output, []),
-        offset: w.offset,
-        deadline: w.write_deadline,
-    }
-    let res = try wp.on_write_result(count, now)
-    w.output = move wp.output
-    w.offset = wp.offset
-    w.write_deadline = wp.deadline
-    res?
+    w.write.on_write_result(count, now)?
 }
 
 fn Worker.drain_errors(mut w: Worker) fails { std.sys.IoError } {
@@ -514,16 +490,7 @@ priv fn encode_form_fields_json(fields: [(str, str)]) -> str {
 }
 
 fn Worker.respond_question(mut w: Worker, id: viz.contract.QuestionId, val: viz.contract.AnswerValue) -> bool fails { acp.Error } {
-    let wp = WriteProgress {
-        output: std.mem.replace(mut w.output, []),
-        offset: w.offset,
-        deadline: w.write_deadline,
-    }
-    let res = try respond_ticket_into_buffer(mut w.protocol, mut w.active_tickets, mut wp, id, val)
-    w.output = move wp.output
-    w.offset = wp.offset
-    w.write_deadline = wp.deadline
-    res?
+    respond_ticket_into_buffer(mut w.protocol, mut w.active_tickets, mut w.write, id, val)?
 }
 
 fn Worker.decline_ticket(mut w: Worker, ticket: acp.Ticket) fails { acp.Error } {
@@ -668,7 +635,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
         if t.status == .Stopping && begin_stopping_deadline(mut w.stopping, mut w.deadline, now) {
             if w.request.is_none() { return .Some(.Cancelled) }
         }
-        if w.stopping && !w.cancel_sent && w.offset == w.output.len() {
+        if w.stopping && !w.cancel_sent && w.write.offset == w.write.output.len() {
             let .Some(id) = w.request else { return .Some(.Cancelled) }
             let frame = w.protocol.cancel(id)?
             w.queue(frame)?
@@ -676,7 +643,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
             w.flush(now)?
         }
         if (w.stopping || t.status == .Accepted) && now > w.deadline { fail acp.Error.Transport }
-        if t.status == .Accepted && w.request.is_some() && w.offset == w.output.len() {
+        if t.status == .Accepted && w.request.is_some() && w.write.offset == w.write.output.len() {
             return .Some(.Started)
         }
     }

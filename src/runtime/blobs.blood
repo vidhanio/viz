@@ -8,12 +8,8 @@ pub struct BlobStore {
     pub limits: viz.contract.BlobLimits = viz.contract.BlobLimits {}
 }
 
-pub fn BlobStore.new(root: str, limits: viz.contract.BlobLimits) -> BlobStore {
+pub fn BlobStore.new(root: str, limits: viz.contract.BlobLimits = viz.contract.BlobLimits {}) -> BlobStore {
     BlobStore { root: root.clone(), limits }
-}
-
-pub fn BlobStore.with_defaults(root: str) -> BlobStore {
-    BlobStore { root: root.clone(), limits: viz.contract.BlobLimits {} }
 }
 
 priv fn map_io_error(err: std.sys.IoError) -> viz.contract.BlobError {
@@ -122,11 +118,6 @@ pub fn BlobStore.blob_path(store: BlobStore, digest: viz.contract.BlobDigest) ->
     std.path.join(dir, digest.value)
 }
 
-pub fn BlobStore.contains(store: BlobStore, digest: viz.contract.BlobDigest) -> bool needs { std.sys.Fs } fails { viz.contract.BlobError } {
-    let path = store.blob_path(digest)?
-    std.sys.Fs.exists(path) catch { _ => fail .Io }
-}
-
 /// Store raw bytes under their SHA-256 digest, enforcing size bounds and deduplicating identical blobs.
 pub fn BlobStore.put_bytes(
     store: BlobStore,
@@ -155,10 +146,6 @@ pub fn BlobStore.put_bytes(
     } else {
         let tmp_path = write_blob_temp_0600(dir, digest, now, bytes)?
         errdefer { let _ = remove_if_present(tmp_path) }
-        let staged = std.sys.Fs.read(tmp_path) catch { e => fail map_io_error(e) }
-        if viz.contract.BlobDigest.from_bytes(staged) != digest {
-            fail .DigestMismatch
-        }
         // Only publish if destination does not already exist; never unlink an existing valid blob.
         let raced = std.sys.Fs.exists(path) catch { _ => fail .Io }
         if raced {
@@ -180,27 +167,6 @@ pub fn BlobStore.put_bytes(
     }
 }
 
-/// Read a regular file from `source_path` with bounded no-follow I/O and ingest its content into the blob store.
-/// Deleting `source_path` afterward leaves the saved blob intact and retrievable.
-pub fn BlobStore.ingest_file(
-    store: BlobStore,
-    source_path: str,
-    now: viz.contract.Timestamp,
-) -> viz.contract.BlobRef needs { std.sys.Fs } fails { viz.contract.BlobError } {
-    let info = std.sys.Fs.lstat(source_path) catch { e => fail map_io_error(e) }
-    if info.kind != .File { fail .Io }
-    if info.len == 0 { fail .EmptyInput }
-    if info.len > store.limits.max_blob_bytes { fail .TooLarge }
-
-    let cap = store.limits.max_blob_bytes.saturating_add(1u64)
-    let buf = std.sys.Fs.read_regular_bounded_nofollow(source_path, cap) catch { e => fail map_io_error(e) }
-    let bytes = std.bytes.Bytes.into_vec(move buf)
-    if bytes.len() == 0 { fail .EmptyInput }
-    if bytes.len() > store.limits.max_blob_bytes { fail .TooLarge }
-    let name = std.path.file_name(source_path) catch { NotFound => source_path.clone() }
-    store.put_bytes(bytes, name, .None, now)?
-}
-
 /// Retrieve stored bytes by digest and verify their SHA-256 matches `digest`.
 pub fn BlobStore.get_bytes(
     store: BlobStore,
@@ -212,59 +178,4 @@ pub fn BlobStore.get_bytes(
         fail .DigestMismatch
     }
     move bytes
-}
-
-/// List all valid blob digests currently stored on disk in deterministic sorted order.
-pub fn BlobStore.list_digests(store: BlobStore) -> Vec<viz.contract.BlobDigest> needs { std.sys.Fs } fails { viz.contract.BlobError } {
-    let root_exists = std.sys.Fs.exists(store.root) catch { _ => fail .Io }
-    if !root_exists { return [] }
-
-    let mut_out: Vec<viz.contract.BlobDigest> = []
-    let shards = std.sys.Fs.list(store.root) catch { e => fail map_io_error(e) }
-    for shard in shards {
-        if shard.kind != .Dir || shard.name.len() != 2 || !std.enc.is_lower_hex(shard.name) {
-            continue
-        }
-        let shard_path = std.path.join(store.root, shard.name)
-        let entries = std.sys.Fs.list(shard_path) catch { e => fail map_io_error(e) }
-        for entry in entries {
-            if entry.kind != .File { continue }
-            if !entry.name.starts_with(shard.name) { continue }
-            if (try viz.contract.BlobDigest.parse(entry.name)) is .Ok(d) {
-                mut_out.push(move d)
-            }
-        }
-    }
-    mut_out.sort()
-    move mut_out
-}
-
-/// Retain every referenced digest unconditionally and delete unreferenced blobs whose age
-/// meets or exceeds `store.limits.retention_ns`. Returns removed digests in sorted order.
-pub fn BlobStore.cleanup_unreferenced(
-    store: BlobStore,
-    referenced: Set<viz.contract.BlobDigest>,
-    created_times: Map<viz.contract.BlobDigest, viz.contract.Timestamp>,
-    now: viz.contract.Timestamp,
-) -> Vec<viz.contract.BlobDigest> needs { std.sys.Fs } fails { viz.contract.BlobError } {
-    let all = store.list_digests()?
-    let removed: Vec<viz.contract.BlobDigest> = []
-    for digest in all {
-        if referenced.contains(digest) { continue }
-        let .Some(created) = created_times.lookup(digest) else { continue }
-        if now.value < created.value { continue }
-        let age_ns = now.value - created.value
-        if age_ns < store.limits.retention_ns { continue }
-
-        let path = store.blob_path(digest)?
-        let res = try std.sys.Fs.remove(path)
-        match res {
-            .Ok(_) => removed.push(digest.clone())
-            .Err(err) => {
-                if err.kind != .NotFound { fail .Io }
-            }
-        }
-    }
-    removed.sort()
-    move removed
 }

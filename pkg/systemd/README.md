@@ -25,29 +25,26 @@ and drives the `Type=notify-reload` lifecycle state machine.
 - **`Session`** — Pure sans-I/O state machine enforcing
   `Starting -> Ready -> Reloading -> Ready -> Stopping` transitions and deterministic
   watchdog heartbeat scheduling.
-- **`FakeSystemd`** — In-memory test double capturing emitted payloads and lifecycle
-  transitions.
 
 ## Example
 
 ```blood
 let ep = systemd.NotifyEndpoint.parse("/run/systemd/notify")?
 let wd = systemd.parse_watchdog(1234, .Some("10000000"), .Some("1234"))?
-let act = systemd.parse_activation(1234, .Some("1234"), .Some("2"), .Some("ipc:http"))?
 
-let fake = systemd.FakeSystemd.with_endpoint(ep, wd, act)
-let ready_payload = fake.mark_ready(1_000_000, .Some("Serving"))?
-// "READY=1\nSTATUS=Serving"
+let session = systemd.Session.new(.Some(ep), wd)
+let ready_payload = session.format_if_enabled(session.mark_ready(1_000_000, .Some("Serving"))?)
+// .Some("READY=1\nSTATUS=Serving")
 
-let hb = fake.tick_watchdog(6_000_000)
+let hb = session.format_if_enabled(session.tick_watchdog(6_000_000))
 // .Some("WATCHDOG=1")
 
-let reload_payload = fake.begin_reload(7_000_000, .Some("Reloading config"))?
-// "RELOADING=1\nMONOTONIC_USEC=7000000\nSTATUS=Reloading config"
+let reload_payload = session.format_if_enabled(session.begin_reload(7_000_000, .Some("Reloading config"))?)
+// .Some("RELOADING=1\nMONOTONIC_USEC=7000000\nSTATUS=Reloading config")
 
-let done_payload = fake.finish_reload(7_250_000, .Some("Serving"))?
-// "READY=1\nSTATUS=Serving"
+let done_payload = session.format_if_enabled(session.finish_reload(7_250_000, .Some("Serving"))?)
+// .Some("READY=1\nSTATUS=Serving")
 
-let stop_payload = fake.begin_stop(9_000_000, .Some("Shutting down"))?
-// "STOPPING=1\nSTATUS=Shutting down"
+let stop_payload = session.format_if_enabled(session.begin_stop(.Some("Shutting down"))?)
+// .Some("STOPPING=1\nSTATUS=Shutting down")
 ```

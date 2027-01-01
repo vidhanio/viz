@@ -243,12 +243,6 @@ pub enum Action {
         @cli.Command(positional: true, value_name: "SHELL", help: "Shell name")
         shell: Shell
     }
-    /// Open the terminal client (unavailable in this build).
-    @cli.Command(hidden: true)
-    Tui
-    /// Open the desktop client (unavailable in this build).
-    @cli.Command(hidden: true)
-    Desktop
 }
 
 /// Server subcommands.

@@ -38,14 +38,14 @@ test "viz git status, branches, files, diff, and quote on real temp repo" {
         std.sys.Fs.make_dir_all(non_repo)?
 
         let _ = hgit_git(cfg, repo, ["init", "-b", "main"])?
-        proc_write_text(std.path.join(repo, "a.txt"), "one\ntwo\nthree\n")?
-        proc_write_text(std.path.join(repo, "b.txt"), "base-b\n")?
+        std.sys.write_text(std.path.join(repo, "a.txt"), "one\ntwo\nthree\n")?
+        std.sys.write_text(std.path.join(repo, "b.txt"), "base-b\n")?
         let _ = hgit_git(cfg, repo, ["add", "a.txt", "b.txt"])?
         let _ = hgit_git(cfg, repo, ["commit", "-m", "initial commit"])?
 
         let _ = hgit_git(cfg, repo, ["checkout", "-b", "feature"])?
-        proc_write_text(std.path.join(repo, "b.txt"), "feature-b\n")?
-        proc_write_text(std.path.join(repo, "c.txt"), "added-on-feature\n")?
+        std.sys.write_text(std.path.join(repo, "b.txt"), "feature-b\n")?
+        std.sys.write_text(std.path.join(repo, "c.txt"), "added-on-feature\n")?
         let _ = hgit_git(cfg, repo, ["add", "b.txt", "c.txt"])?
         let _ = hgit_git(cfg, repo, ["commit", "-m", "feature commit"])?
         let feat_oid = hgit_git(cfg, repo, ["rev-parse", "HEAD"])?.trim()
@@ -53,10 +53,10 @@ test "viz git status, branches, files, diff, and quote on real temp repo" {
         let _ = hgit_git(cfg, repo, ["checkout", "main"])?
 
         // Create staged edit, unstaged edit on same file, and untracked file.
-        proc_write_text(std.path.join(repo, "a.txt"), "one\ntwo-staged\nthree\n")?
+        std.sys.write_text(std.path.join(repo, "a.txt"), "one\ntwo-staged\nthree\n")?
         let _ = hgit_git(cfg, repo, ["add", "a.txt"])?
-        proc_write_text(std.path.join(repo, "a.txt"), "one\ntwo-unstaged\nthree\n")?
-        proc_write_text(std.path.join(repo, "notes.txt"), "scratch\n")?
+        std.sys.write_text(std.path.join(repo, "a.txt"), "one\ntwo-unstaged\nthree\n")?
+        std.sys.write_text(std.path.join(repo, "notes.txt"), "scratch\n")?
 
         // 1. viz git status (default cwd + explicit --dir --json)
         let st_human = proc_cli(cfg, ["git", "status"], repo)?
@@ -163,8 +163,8 @@ test "viz worktree create, copy, preview, and remove enforce index preservation 
         std.sys.Fs.make_dir_all(repo)?
 
         let _ = hgit_git(cfg, repo, ["init", "-b", "main"])?
-        proc_write_text(std.path.join(repo, "keep.txt"), "base\n")?
-        proc_write_text(std.path.join(repo, "drop.txt"), "remove-me\n")?
+        std.sys.write_text(std.path.join(repo, "keep.txt"), "base\n")?
+        std.sys.write_text(std.path.join(repo, "drop.txt"), "remove-me\n")?
         let _ = hgit_git(cfg, repo, ["add", "keep.txt", "drop.txt"])?
         let _ = hgit_git(cfg, repo, ["commit", "-m", "base"])?
 
@@ -199,11 +199,11 @@ test "viz worktree create, copy, preview, and remove enforce index preservation 
         assert(!std.sys.Fs.exists(wt_fail)?)
 
         // 2. Make source dirty with staged + unstaged + deleted + untracked files, snapshot index, copy to wt1.
-        proc_write_text(std.path.join(repo, "keep.txt"), "staged-v1\n")?
+        std.sys.write_text(std.path.join(repo, "keep.txt"), "staged-v1\n")?
         let _ = hgit_git(cfg, repo, ["add", "keep.txt"])?
-        proc_write_text(std.path.join(repo, "keep.txt"), "edited-in-src\n")?
+        std.sys.write_text(std.path.join(repo, "keep.txt"), "edited-in-src\n")?
         std.sys.Fs.remove(std.path.join(repo, "drop.txt"))?
-        proc_write_text(std.path.join(repo, "new.txt"), "untracked-data\n")?
+        std.sys.write_text(std.path.join(repo, "new.txt"), "untracked-data\n")?
 
         let index_path = std.path.join(repo, ".git/index")
         let stash_ref = std.path.join(repo, ".git/refs/stash")
@@ -226,8 +226,8 @@ test "viz worktree create, copy, preview, and remove enforce index preservation 
         assert(hgit_git(cfg, repo, ["stash", "list"])?.trim().is_empty())
 
         // 3. Overlapping dirty edit in destination refuses atomically with exit 3.
-        proc_write_text(std.path.join(wt1, "keep.txt"), "conflicting-dst\n")?
-        proc_write_text(std.path.join(repo, "extra.txt"), "must-not-copy\n")?
+        std.sys.write_text(std.path.join(wt1, "keep.txt"), "conflicting-dst\n")?
+        std.sys.write_text(std.path.join(repo, "extra.txt"), "must-not-copy\n")?
         let conflict_out = proc_cli_raw(cfg, ["worktree", "copy", repo.clone(), wt1.clone()])?
         assert(!conflict_out.timed_out && conflict_out.status == .Code { code: 3 })
         assert(conflict_out.stdout.is_empty() && conflict_out.stderr.contains("keep.txt"))
@@ -262,7 +262,7 @@ test "viz worktree create, copy, preview, and remove enforce index preservation 
 
         // 6. Dirty worktree succeeds when --force is explicitly supplied.
         let _ = proc_cli(cfg, ["worktree", "create", wt_force.clone(), "--branch", "feat/force", "--repo", repo.clone()])?
-        proc_write_text(std.path.join(wt_force, "dirty.txt"), "unsaved\n")?
+        std.sys.write_text(std.path.join(wt_force, "dirty.txt"), "unsaved\n")?
         let _ = proc_cli_expect(cfg, ["worktree", "remove", wt_force.clone()], 3)?
         let rm_forced = proc_cli(cfg, ["worktree", "remove", wt_force.clone(), "--force", "--json"])?
         let rf_cur = std.json.Cursor.new(rm_forced)
@@ -287,12 +287,12 @@ test "viz run --worktree --branch runs worker inside the created linked worktree
             "#!$bash\npwd >> \"$$HOME/worker_dirs\"\nexec \"${cfg.agent_bin}\"\n",
         )?
         let enc_harness = std.json.encode(harness)
-        proc_write_text(cfg.config, "harness = $enc_harness\nacp_version = 2\n")?
+        std.sys.write_text(cfg.config, "harness = $enc_harness\nacp_version = 2\n")?
 
         let repo = std.path.join(cfg.root, "repo")
         std.sys.Fs.make_dir_all(repo)?
         let _ = hgit_git(cfg, repo, ["init", "-b", "main"])?
-        proc_write_text(std.path.join(repo, "readme.txt"), "hello repo\n")?
+        std.sys.write_text(std.path.join(repo, "readme.txt"), "hello repo\n")?
         let _ = hgit_git(cfg, repo, ["add", "readme.txt"])?
         let _ = hgit_git(cfg, repo, ["commit", "-m", "init"])?
 

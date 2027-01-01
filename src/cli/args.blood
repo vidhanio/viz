@@ -75,7 +75,6 @@ pub struct RunArgs {
     pub selection: SelectionArgs = SelectionArgs {}
     pub attachments: Vec<PathArg> = []
     pub force_agent: bool = false
-    pub root: bool
     pub detach: bool
 }
 

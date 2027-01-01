@@ -3,7 +3,7 @@ namespace viz.server
 // Bound every read before asking storage for facts. Zero scope is reserved
 // for cross-project search and zero cursor starts at the newest entry.
 pub fn State.allows(s: State, q: viz.contract.Query) -> bool {
-    if q.limit == 0 || q.limit > viz.contract.PAGE_SIZE || q.cursor.value > 9223372036854775807 { return false }
+    if q.limit == 0 || q.limit > viz.contract.PAGE_SIZE || q.cursor.value > std.i64.MAX.to_u64() { return false }
     if q.scope.thread.value != 0 && !s.snapshot.catalog.has_thread(q.scope) { return false }
     if q.scope.project.value != 0 && s.snapshot.catalog.directory(q.scope).is_empty() { return false }
     if !q.term.is_empty() {

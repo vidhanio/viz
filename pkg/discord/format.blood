@@ -16,21 +16,6 @@ pub const MAX_FILENAME_BYTES: u64 = 255
 /// Zero-width space used to neutralize accidental or spoofed mentions.
 priv const ZWS: str = "\u{200B}"
 
-/// A validated outgoing message chunk guaranteed to fit within `MAX_MESSAGE_CHARS` code points.
-@derive(Eq, Show)
-pub struct Content {
-    priv text: str
-}
-
-pub fn Content.parse(text: str) -> Content fails { Error } {
-    if std.text.char_count(text) > MAX_MESSAGE_CHARS {
-        fail .Limit("message exceeds $MAX_MESSAGE_CHARS characters")
-    }
-    Content { text: text.clone() }
-}
-
-pub fn Content.as_str(c: Content) -> view str from { c } { c.text }
-
 /// Whether `text` is blank or the literal `NO_REPLY` once trimmed.
 pub fn is_silent(text: str) -> bool {
     let trimmed = text.trim_view()
@@ -39,8 +24,8 @@ pub fn is_silent(text: str) -> bool {
 
 /// Splits `text` into chunks of at most `MAX_MESSAGE_CHARS` Unicode code points,
 /// respecting UTF-8 char boundaries and closing/reopening Markdown code fences across splits.
-pub fn split_message(text: str) -> Vec<Content> {
-    [Content { text: part.chunk() } for part in split_parts(text) if !part.said.trim_view().is_empty()]
+pub fn split_message(text: str) -> Vec<str> {
+    [part.chunk() for part in split_parts(text) if !part.said.trim_view().is_empty()]
 }
 
 priv struct Part {

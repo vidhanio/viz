@@ -33,7 +33,6 @@ pub enum DiscordConfigError {
     InvalidField { connector: str, field: str, detail: str }
     InvalidSecretRef { connector: str, detail: str }
     InvalidSnowflake { connector: str, field: str, raw: str }
-    InvalidUrl { connector: str, field: str, detail: str }
     UnknownField { connector: str, field: str }
     LimitExceeded(str)
 }
@@ -50,9 +49,6 @@ pub struct DiscordTomlConfig {
     pub allowed_channels: Vec<discord.ChannelId> = []
     pub allow_dm: bool = false
     pub max_bot_hops: u64 = DISCORD_DEFAULT_MAX_BOT_HOPS
-    pub live_send_opt_in: bool = false
-    pub gateway_url: str = discord.DEFAULT_GATEWAY_URL
-    pub api_base: str = discord.DEFAULT_API_BASE
 }
 
 /// Converts this TOML configuration into a `DiscordAccessPolicy`.
@@ -79,8 +75,6 @@ pub fn DiscordTomlConfig.to_connector_config(
 ) -> DiscordConnectorConfig {
     DiscordConnectorConfig {
         token_secret: c.token_env.clone()
-        api_base: c.api_base.clone()
-        gateway_url: c.gateway_url.clone()
         policy: c.to_access_policy()
         buckets
     }
@@ -99,6 +93,8 @@ pub fn parse_discord_configs_toml(raw_toml: str) -> Vec<DiscordTomlConfig> fails
 }
 
 /// Parses all `[connectors.discord.<name>]` sections from a pre-parsed `toml.Value` root table.
+/// Supports optional global `[connectors.discord]` defaults (`owners`, `max_bot_hops`) inherited
+/// by every profile (merging and deduping `owners`).
 pub fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> fails { DiscordConfigError } {
     let .Some(connectors_val) = root.get("connectors") else { return [] }
     let toml.Value.Table { .. } = connectors_val else {
@@ -108,16 +104,36 @@ pub fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> f
     let toml.Value.Table { entries } = discord_val else {
         fail .InvalidField { connector: "*", field: "connectors.discord", detail: "expected TOML table" }
     }
-    if entries.len() > DISCORD_MAX_CONNECTORS {
+
+    let global_owners: Vec<discord.UserId> = []
+    let global_max_bot_hops: u64 = DISCORD_DEFAULT_MAX_BOT_HOPS
+    let profile_count: u64 = 0u64
+
+    for entry in entries {
+        if dcfg_is_forbidden_raw_token_key(entry.key) {
+            fail .RawTokenForbidden { connector: "*", field: entry.key.clone() }
+        }
+        match entry.key {
+            "owners" => global_owners = dcfg_parse_user_ids("*", "owners", entry.value)?
+            "max_bot_hops" => global_max_bot_hops = dcfg_parse_u64("*", "max_bot_hops", entry.value)?
+            _ => match entry.value {
+                toml.Value.Table { .. } => profile_count += 1u64
+                _ => fail .UnknownField { connector: "*", field: entry.key.clone() }
+            }
+        }
+    }
+    if profile_count > DISCORD_MAX_CONNECTORS {
         fail .LimitExceeded("too many Discord connectors (max $DISCORD_MAX_CONNECTORS)")
     }
+
     let configs: Vec<DiscordTomlConfig> = []
     for entry in entries {
+        if entry.key == "owners" || entry.key == "max_bot_hops" { continue }
         let slug = dcfg_validate_slug(entry.key)?
         let toml.Value.Table { entries: fields } = entry.value else {
             fail .InvalidField { connector: slug, field: "connectors.discord.$slug", detail: "expected TOML table" }
         }
-        configs.push(dcfg_parse_connector_table(slug, fields)?)
+        configs.push(dcfg_parse_connector_table(slug, fields, global_owners, global_max_bot_hops)?)
     }
     configs
 }
@@ -244,17 +260,19 @@ priv fn dcfg_parse_channel_ids(connector: str, field: str, val: toml.Value) -> V
     out
 }
 
-priv fn dcfg_parse_connector_table(name: str, fields: Vec<toml.Entry>) -> DiscordTomlConfig fails { DiscordConfigError } {
+priv fn dcfg_parse_connector_table(
+    name: str,
+    fields: Vec<toml.Entry>,
+    global_owners: Vec<discord.UserId>,
+    global_max_bot_hops: u64,
+) -> DiscordTomlConfig fails { DiscordConfigError } {
     let enabled: bool = true
     let token_env: Option<SecretRef> = .None
-    let owners: Vec<discord.UserId> = []
+    let profile_owners: Vec<discord.UserId> = []
     let allowed_users: Vec<discord.UserId> = []
     let allowed_channels: Vec<discord.ChannelId> = []
     let allow_dm: bool = false
-    let max_bot_hops: u64 = DISCORD_DEFAULT_MAX_BOT_HOPS
-    let live_send_opt_in: bool = false
-    let gateway_url: str = discord.DEFAULT_GATEWAY_URL
-    let api_base: str = discord.DEFAULT_API_BASE
+    let max_bot_hops: u64 = global_max_bot_hops
 
     // Security check first: reject any raw token field regardless of other errors,
     // without ever echoing the field's value.
@@ -280,35 +298,27 @@ priv fn dcfg_parse_connector_table(name: str, fields: Vec<toml.Entry>) -> Discor
                 }
                 token_env = .Some(parsed_ref)
             }
-            "owners" => owners = dcfg_parse_user_ids(name, k, entry.value)?
+            "owners" => profile_owners = dcfg_parse_user_ids(name, k, entry.value)?
             "allowed_users" => allowed_users = dcfg_parse_user_ids(name, k, entry.value)?
             "allowed_channels" => allowed_channels = dcfg_parse_channel_ids(name, k, entry.value)?
             "allow_dm" => allow_dm = dcfg_parse_bool(name, k, entry.value)?
             "max_bot_hops" => max_bot_hops = dcfg_parse_u64(name, k, entry.value)?
-            "live_send_opt_in" => live_send_opt_in = dcfg_parse_bool(name, k, entry.value)?
-            "gateway_url" => {
-                let toml.Value.Str { v } = entry.value else {
-                    fail .InvalidField { connector: name.clone(), field: k.clone(), detail: "expected wss:// URL string" }
-                }
-                gateway_url = discord.validate_gateway_url(v) catch {
-                    err => fail .InvalidUrl { connector: name.clone(), field: k.clone(), detail: "$err" }
-                }
-            }
-            "api_base" => {
-                let toml.Value.Str { v } = entry.value else {
-                    fail .InvalidField { connector: name.clone(), field: k.clone(), detail: "expected https:// URL string" }
-                }
-                let _ = discord.build_api_url(v, "/gateway") catch {
-                    err => fail .InvalidUrl { connector: name.clone(), field: k.clone(), detail: "$err" }
-                }
-                api_base = v.clone()
-            }
             _ => fail .UnknownField { connector: name.clone(), field: k.clone() }
         }
     }
 
     let .Some(resolved_token_env) = token_env else {
         fail .MissingField { connector: name.clone(), field: "token_env" }
+    }
+
+    let owners: Vec<discord.UserId> = global_owners.clone()
+    for uid in profile_owners {
+        if !owners.contains(uid) {
+            if owners.len() >= DISCORD_MAX_ID_LIST {
+                fail .LimitExceeded("$name.owners exceeds max $DISCORD_MAX_ID_LIST entries")
+            }
+            owners.push(uid)
+        }
     }
 
     DiscordTomlConfig {
@@ -320,8 +330,5 @@ priv fn dcfg_parse_connector_table(name: str, fields: Vec<toml.Entry>) -> Discor
         allowed_channels
         allow_dm
         max_bot_hops
-        live_send_opt_in
-        gateway_url
-        api_base
     }
 }

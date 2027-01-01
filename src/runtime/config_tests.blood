@@ -14,24 +14,24 @@ test "parse_settings_toml decodes auto-negotiated default, pinned v1, and pinned
     assert s3.version == .Some(.V2)
 }
 
-test "load_settings reads TOML file from MemFs and rejects invalid configs" {
+test "ConfigReloader.from_file reads TOML file from MemFs and rejects invalid configs" {
     provide { std.sys.MemFs } {
         std.sys.Fs.create_dir("/cfg")?
         std.sys.write_text("/cfg/ok.toml", "harness = \"/bin/agent\"\nacp_version = 2\n")?
-        let ok = load_settings("/cfg/ok.toml")?
-        assert ok.program == "/bin/agent"
-        assert ok.version == .Some(.V2)
+        let ok = ConfigReloader.from_file("/cfg/ok.toml")?
+        assert ok.program() == "/bin/agent"
+        assert ok.settings_view().version == .Some(.V2)
 
         std.sys.write_text("/cfg/empty.toml", "harness = \"\"\n")?
-        assert (try load_settings("/cfg/empty.toml")).is_err()
+        assert (try ConfigReloader.from_file("/cfg/empty.toml")).is_err()
 
         std.sys.write_text("/cfg/long.toml", "harness = \"${std.text.repeat("a", 4097)}\"\n")?
-        assert (try load_settings("/cfg/long.toml")).is_err()
+        assert (try ConfigReloader.from_file("/cfg/long.toml")).is_err()
 
         std.sys.write_text("/cfg/bad_ver.toml", "harness = \"/bin/agent\"\nacp_version = 3\n")?
-        assert (try load_settings("/cfg/bad_ver.toml")).is_err()
+        assert (try ConfigReloader.from_file("/cfg/bad_ver.toml")).is_err()
 
-        assert (try load_settings("/cfg/missing.toml")).is_err()
+        assert (try ConfigReloader.from_file("/cfg/missing.toml")).is_err()
     }
 }
 
@@ -78,7 +78,7 @@ effort = "low"
 harness = "beta"
 model = "b1"
 """
-    let s = load_settings_str(toml, "config.toml")?
+    let s = parse_settings_toml(toml)?
     assert s.program == "/bin/alpha"
     assert s.version.is_none()
     assert s.agents.harnesses[0].acp_version.is_none()
@@ -99,10 +99,10 @@ model = "b1"
 
     // Invalid references and mixing legacy + multi-harness keys are rejected.
     let mixed = "harness = \"/bin/a\"\n[harnesses.alpha]\nprogram = \"/bin/a\"\n"
-    assert (try load_settings_str(mixed, "config.toml")).is_err()
+    assert (try parse_settings_toml(mixed)).is_err()
 
     let bad_default = "default_harness = \"missing\"\n[harnesses.alpha]\nprogram = \"/bin/a\"\n"
-    assert (try load_settings_str(bad_default, "config.toml")).is_err()
+    assert (try parse_settings_toml(bad_default)).is_err()
 
     let bad_preset_model = """
 [harnesses.alpha]
@@ -112,7 +112,7 @@ models = ["m1"]
 harness = "alpha"
 model = "nope"
 """
-    assert (try load_settings_str(bad_preset_model, "config.toml")).is_err()
+    assert (try parse_settings_toml(bad_preset_model)).is_err()
 
     let bad_default_effort = """
 [harnesses.alpha]
@@ -120,83 +120,82 @@ program = "/bin/a"
 efforts = ["low"]
 default_effort = "max"
 """
-    assert (try load_settings_str(bad_default_effort, "config.toml")).is_err()
+    assert (try parse_settings_toml(bad_default_effort)).is_err()
 
     let empty_preset = """
 [harnesses.alpha]
 program = "/bin/a"
 [presets.empty]
 """
-    assert (try load_settings_str(empty_preset, "config.toml")).is_err()
+    assert (try parse_settings_toml(empty_preset)).is_err()
 }
 
 test "legacy single-harness config populates default AgentCatalog entry" {
-    let s = load_settings_str("harness = \"/bin/single\"\n", "config.toml")?
+    let s = parse_settings_toml("harness = \"/bin/single\"\n")?
     assert s.agents.default_harness == .Some(viz.contract.HarnessName { value: "default" })
     assert s.agents.harnesses.len() == 1
     assert s.agents.harnesses[0].name == viz.contract.HarnessName { value: "default" }
     assert s.agents.harnesses[0].acp_version.is_none()
     assert s.agents.presets.is_empty()
 
-    let pinned = load_settings_str("harness = \"/bin/single\"\nacp_version = 2\n", "config.toml")?
+    let pinned = parse_settings_toml("harness = \"/bin/single\"\nacp_version = 2\n")?
     assert pinned.agents.harnesses[0].acp_version == .Some(2)
 }
 
 test "sessions TOML table parses defaults, overrides, and rejects invalid values" {
-    let defaults = load_settings_str("harness = \"/bin/single\"\n", "config.toml")?
+    let defaults = parse_settings_toml("harness = \"/bin/single\"\n")?
     assert defaults.warm == WarmLimits { idle_ttl_ns: 300_000_000_000u64, max_idle: 8, max_background: 4 }
 
     let single_sessions = """
 harness = "/bin/single"
 [sessions]
-idle_ttl_ms = 5000
+idle_timeout = "5s"
 max_idle = 1
 max_background = 2
 """
-    let lw = load_settings_str(single_sessions, "config.toml")?
+    let lw = parse_settings_toml(single_sessions)?
     assert lw.warm == WarmLimits { idle_ttl_ns: 5_000_000_000u64, max_idle: 1, max_background: 2 }
 
     let multi_sessions = """
 [harnesses.alpha]
 program = "/bin/alpha"
 [sessions]
-idle_ttl_ms = 0
 max_idle = 0
 max_background = 0
 """
-    let mw = load_settings_str(multi_sessions, "config.toml")?
-    assert mw.warm == WarmLimits { idle_ttl_ns: 0, max_idle: 0, max_background: 0 }
+    let mw = parse_settings_toml(multi_sessions)?
+    assert mw.warm == WarmLimits { idle_ttl_ns: DEFAULT_IDLE_TTL_NS, max_idle: 0, max_background: 0 }
 
     let too_many_idle = """
 harness = "/bin/single"
 [sessions]
 max_idle = ${cache.MAX_ENTRIES + 1}
 """
-    assert (try load_settings_str(too_many_idle, "config.toml")).is_err()
+    assert (try parse_settings_toml(too_many_idle)).is_err()
 
     let too_many_bg = """
 harness = "/bin/single"
 [sessions]
 max_background = ${cache.MAX_ENTRIES + 1}
 """
-    assert (try load_settings_str(too_many_bg, "config.toml")).is_err()
+    assert (try parse_settings_toml(too_many_bg)).is_err()
 
-    let overflow_ttl = """
+    let legacy_ttl_ms = """
 harness = "/bin/single"
 [sessions]
-idle_ttl_ms = 18446744073709551615
+idle_ttl_ms = 5000
 """
-    assert (try load_settings_str(overflow_ttl, "config.toml")).is_err()
+    assert (try parse_settings_toml(legacy_ttl_ms)) is .Err(.InvalidField { section: "sessions", field: "idle_ttl_ms", .. })
 
     let bad_type = """
 harness = "/bin/single"
 [sessions]
 max_idle = "lots"
 """
-    assert (try load_settings_str(bad_type, "config.toml")).is_err()
+    assert (try parse_settings_toml(bad_type)).is_err()
 }
 
-test "sessions TOML supports human-readable idle_timeout and rejects invalid or conflicting values" {
+test "sessions TOML supports human-readable idle_timeout and rejects invalid values" {
     assert parse_duration_ms("500ms")? == 500
     assert parse_duration_ms("30s")? == 30_000
     assert parse_duration_ms("5m")? == 300_000
@@ -207,53 +206,36 @@ test "sessions TOML supports human-readable idle_timeout and rejects invalid or 
         assert (try parse_duration_ms(bad)).is_err()
     }
 
-    let s = load_settings_str("""
+    let s = parse_settings_toml("""
 [harnesses.alpha]
 program = "/bin/alpha"
 [sessions]
 idle_timeout = "5m"
 max_idle = 3
 max_background = 2
-""", "config.toml")?
+""")?
     assert s.warm == WarmLimits { idle_ttl_ns: 300_000_000_000u64, max_idle: 3, max_background: 2 }
 
-    let s_ms = load_settings_str("""
+    let s_ms = parse_settings_toml("""
 harness = "/bin/single"
 [sessions]
 idle_timeout = "500ms"
-""", "config.toml")?
+""")?
     assert s_ms.warm == WarmLimits { idle_ttl_ns: 500_000_000u64, max_idle: 8, max_background: 4 }
-
-    let s_numeric = load_settings_str("""
-harness = "/bin/single"
-[sessions]
-idle_ttl_ms = 0
-max_idle = 0
-max_background = 0
-""", "config.toml")?
-    assert s_numeric.warm == WarmLimits { idle_ttl_ns: 0, max_idle: 0, max_background: 0 }
-
-    let conflict_duration = """
-harness = "/bin/single"
-[sessions]
-idle_timeout = "5m"
-idle_ttl_ms = 1000
-"""
-    assert (try load_settings_str(conflict_duration, "config.toml")).is_err()
 
     let non_string_timeout = """
 harness = "/bin/single"
 [sessions]
 idle_timeout = 500
 """
-    assert (try load_settings_str(non_string_timeout, "config.toml")).is_err()
+    assert (try parse_settings_toml(non_string_timeout)).is_err()
 
     let zero_timeout = """
 harness = "/bin/single"
 [sessions]
 idle_timeout = "0s"
 """
-    assert (try load_settings_str(zero_timeout, "config.toml")).is_err()
+    assert (try parse_settings_toml(zero_timeout)).is_err()
 }
 
 test "harnesses parse args and env tables and reject invalid entries" {
@@ -265,7 +247,7 @@ args = ["--acp", "--model", "gpt-5"]
 FOO = "bar"
 EMPTY_VAL = ""
 """
-    let s = load_settings_str(toml, "config.toml")?
+    let s = parse_settings_toml(toml)?
     let ep = s.resolve_endpoint(viz.contract.AgentSelection {
         harness: .Some(viz.contract.HarnessName { value: "codex" })
     })?
@@ -273,22 +255,22 @@ EMPTY_VAL = ""
     assert ep.args == ["--acp", "--model", "gpt-5"]
     assert ep.env == [("FOO", "bar"), ("EMPTY_VAL", "")]
 
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\nargs = \"--acp\"\n", "config.toml")).is_err()
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\nargs = [123]\n", "config.toml")).is_err()
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\nargs = [\"a\\u0000b\"]\n", "config.toml")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\nargs = \"--acp\"\n")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\nargs = [123]\n")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\nargs = [\"a\\u0000b\"]\n")).is_err()
 
     let many_args = ""
     for i in 0..65 {
         if i > 0 { many_args.push(", ") }
         many_args.push("\"$i\"")
     }
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\nargs = [$many_args]\n", "config.toml")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\nargs = [$many_args]\n")).is_err()
 
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"\" = \"v\"\n", "config.toml")).is_err()
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"A=B\" = \"v\"\n", "config.toml")).is_err()
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"A\\u0000B\" = \"v\"\n", "config.toml")).is_err()
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\nFOO = 42\n", "config.toml")).is_err()
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\nFOO = \"a\\u0000b\"\n", "config.toml")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"\" = \"v\"\n")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"A=B\" = \"v\"\n")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"A\\u0000B\" = \"v\"\n")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\nFOO = 42\n")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\nFOO = \"a\\u0000b\"\n")).is_err()
 }
 
 test "real TOML parsing handles comments, multiline strings, and quoted table names" {
@@ -309,14 +291,14 @@ models = ["fast"] # [presets.commented]
 harness = "my-agent"
 model = "fast"
 """
-    let s = load_settings_str(toml, "config.toml")?
+    let s = parse_settings_toml(toml)?
     assert s.agents.harnesses.len() == 1
     assert s.agents.harnesses[0].name == viz.contract.HarnessName { value: "my-agent" }
     assert s.agents.presets.len() == 1
     assert s.agents.presets[0].name == viz.contract.PresetName { value: "fast-mode" }
 
-    assert (try load_settings_str("[harnesses.\"a.b\"]\nprogram = \"/bin/a\"\n", "config.toml")).is_err()
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"/bin/a\"\n[presets.\"empty\"]\n", "config.toml")).is_err()
+    assert (try parse_settings_toml("[harnesses.\"a.b\"]\nprogram = \"/bin/a\"\n")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"/bin/a\"\n[presets.\"empty\"]\n")).is_err()
 }
 
 test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
@@ -374,13 +356,13 @@ test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
 }
 
 test "config rejects whitespace-only and NUL-containing harness program paths" {
-    assert (try load_settings_str("harness = \"   \"\n", "config.toml")).is_err()
-    assert (try load_settings_str("harness = \"/bin/a\\u0000b\"\n", "config.toml")).is_err()
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"\\t  \"\n", "config.toml")).is_err()
-    assert (try load_settings_str("[harnesses.a]\nprogram = \"/bin/a\\u0000b\"\n", "config.toml")).is_err()
+    assert (try parse_settings_toml("harness = \"   \"\n")).is_err()
+    assert (try parse_settings_toml("harness = \"/bin/a\\u0000b\"\n")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"\\t  \"\n")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"/bin/a\\u0000b\"\n")).is_err()
 }
 
-test "unified single-parse config validates harnesses, sessions, discord, machines, and allowed top-level sections" {
+test "unified single-parse config validates harnesses, sessions, discord, and machines" {
     let full_toml = """
 default_harness = "alpha"
 
@@ -410,15 +392,6 @@ id = 2
 host = "devbox.internal"
 user = "alice"
 port = 2222
-
-[secrets]
-backend = "env"
-
-[usage]
-enabled = true
-
-[theme]
-name = "dark"
 """
     let s = parse_settings_toml(full_toml)?
     assert s.program == "/bin/alpha"
@@ -444,6 +417,9 @@ test "unified single-parse config rejects bad [connectors.discord.*], bad [machi
 
     let assert .Err(unknown_tbl) = try parse_settings_toml("harness = \"/bin/agent\"\n[bogus_section]\nfoo = 1\n")
     assert unknown_tbl == .UnknownTopLevelKey("bogus_section")
+    assert (try parse_settings_toml("harness = \"/bin/agent\"\n[secrets]\nbackend = \"env\"\n")) is .Err(.UnknownTopLevelKey("secrets"))
+    assert (try parse_settings_toml("harness = \"/bin/agent\"\n[usage]\nenabled = true\n")) is .Err(.UnknownTopLevelKey("usage"))
+    assert (try parse_settings_toml("harness = \"/bin/agent\"\n[theme]\nname = \"dark\"\n")) is .Err(.UnknownTopLevelKey("theme"))
 
     // 2. Bad [connectors.discord.*]: raw token forbidden without echoing token, missing token_env, bad snowflake.
     let raw_tok = "MTIzNDU2Nzg5.secret-bot-token-value"

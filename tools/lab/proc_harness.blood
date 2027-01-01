@@ -36,10 +36,6 @@ priv fn proc_bash() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoE
     b
 }
 
-priv fn proc_write_text(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write(path, std.bytes.of_str(content))?
-}
-
 priv fn proc_write_exec(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write(path, std.bytes.of_str(content))?
     let fd = std.sys.Fs.open(path, .Read)?
