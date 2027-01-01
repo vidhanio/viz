@@ -88,8 +88,8 @@ priv fn render_usage_human(out: UsageOutputJson) -> str {
     text
 }
 
-fn usage_command(args: UsageArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
-    let summary = match args.scope {
+fn usage_command(scope: TargetScope, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+    let summary = match scope {
         .All => {
             let raw = link.usage(.None)?
             viz.core.client.summarize_usage_snapshot(raw, c.snapshot().catalog, .None)

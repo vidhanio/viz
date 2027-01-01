@@ -50,6 +50,8 @@ pub fn Client.send(mut c: Client, thread: viz.core.Thread, prompt: str) -> viz.c
 pub fn Client.disconnect(mut c: Client) {
     c.connected = false
     c.resync = true
+    c.answer_tracker = AnswerTracker.new()
+    c.answer_attempts.clear()
 }
 
 pub fn Client.reconnect(mut c: Client) {
@@ -288,7 +290,7 @@ pub fn Client.apply_events(
     to_seq: viz.core.SyncSeq,
     deltas: [viz.core.Delta],
 ) {
-    if !c.connected || to_seq <= c.view.sync_seq { return }
+    if !c.connected || c.resync || to_seq <= c.view.sync_seq { return }
     if from_seq != c.view.sync_seq {
         c.resync = true
         return

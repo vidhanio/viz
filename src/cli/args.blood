@@ -1,5 +1,22 @@
 namespace viz
 
+/// Canonical CLI exit codes matching `viz --help`.
+const EXIT_OK: u8 = 0u8
+const EXIT_FAILURE: u8 = 1u8
+const EXIT_USAGE: u8 = 2u8
+const EXIT_REFUSED: u8 = 3u8
+const EXIT_CONNECTION: u8 = 4u8
+const EXIT_CANCELLED: u8 = 5u8
+const EXIT_INTERRUPTED: u8 = 6u8
+const EXIT_CONFIG: u8 = 78u8
+const EXIT_TIMEOUT: u8 = 124u8
+
+/// Early exit signal carrying a canonical CLI exit code.
+@derive(Copy, Eq)
+struct Exit {
+    code: u8
+}
+
 /// Source of prompt text for run and send.
 @derive(Eq)
 pub enum PromptSource {
@@ -7,15 +24,15 @@ pub enum PromptSource {
     Stdin
 }
 
-/// Optional target scope for search.
+/// Optional target scope shared by `viz search` and `viz usage`.
 @derive(Eq)
-pub enum SearchScope {
+pub enum TargetScope {
     All
     Thread(TargetRef)
     Project(TargetRef)
 }
 
-/// Selected paging mode for show.
+/// Selected paging mode for `viz show`.
 @derive(Copy, Eq)
 pub enum ShowMode {
     Full
@@ -26,24 +43,16 @@ pub enum ShowMode {
     Turn(PositiveId)
 }
 
-/// Validated show request.
-@derive(Eq)
-pub struct ShowArgs {
-    pub thread: TargetRef
-    pub mode: ShowMode
-    pub limit: Option<PageLimit>
-}
-
-/// Validated search request.
+/// Validated search request (shared by local and federated search).
 @derive(Eq)
 pub struct SearchArgs {
     pub term: str
-    pub scope: SearchScope
+    pub scope: TargetScope
     pub before: Option<CursorArg>
     pub limit: Option<PageLimit>
 }
 
-/// Validated thread list request.
+/// Validated thread list request (shared by local and federated list).
 @derive(Eq)
 pub struct ListArgs {
     pub project: Option<TargetRef>
@@ -64,7 +73,7 @@ pub fn SelectionArgs.is_empty(s: SelectionArgs) -> bool {
     s.harness.is_none() && s.model.is_none() && s.effort.is_none() && s.preset.is_none()
 }
 
-/// Validated run request.
+/// Validated run request (shared by `viz run` and `viz run --worktree`).
 @derive(Eq)
 pub struct RunArgs {
     pub prompt: PromptSource
@@ -78,13 +87,6 @@ pub struct RunArgs {
     pub detach: bool
 }
 
-/// Validated questions list or next-blocked-thread request.
-@derive(Eq)
-pub struct QuestionsArgs {
-    pub thread: Option<TargetRef>
-    pub next: bool
-}
-
 /// Validated answer submission payload.
 @derive(Eq)
 pub enum AnswerChoice {
@@ -94,234 +96,36 @@ pub enum AnswerChoice {
     Decline
 }
 
-/// Validated answer request.
-@derive(Eq)
-pub struct AnswerArgs {
-    pub thread: TargetRef
-    pub question: PositiveId
-    pub choice: AnswerChoice
-}
-
-/// Validated background tasks/notices/commands request.
-@derive(Eq)
-pub struct TasksArgs {
-    pub thread: Option<TargetRef>
-    pub cancel: Option<str>
-}
-
-/// Optional target scope for usage reporting.
-@derive(Eq)
-pub enum UsageScope {
-    All
-    Thread(TargetRef)
-    Project(TargetRef)
-}
-
-/// Validated usage request.
-@derive(Eq)
-pub struct UsageArgs {
-    pub scope: UsageScope
-}
-
-/// Target fire time for a one-shot reminder (`--at` vs `--in`).
-@derive(Copy, Eq)
-pub enum TimerWhen {
-    At(u64)
-    In(u64)
-}
-
-/// Target selector for cancelling a timer (`--id` vs `--name`).
-@derive(Eq)
-pub enum TimerCancelBy {
-    Id(PositiveId)
-    Name(TimerNameArg)
-}
-
-/// Validated timer subcommand.
-@derive(Eq)
-pub enum TimerCommand {
-    Add { thread: TargetRef, prompt: str, when: TimerWhen }
-    Set { thread: TargetRef, name: TimerNameArg, prompt: str, cron: str, tz: str }
-    List { thread: Option<TargetRef> }
-    Cancel { thread: TargetRef, selector: TimerCancelBy }
-}
-
-/// Validated blob store subcommand.
-@derive(Eq)
-pub enum BlobCommand {
-    Get { digest: BlobDigestArg, out: Option<PathArg> }
-    Gc { retention_ns: u64 }
-}
-
 /// Condition mode for `viz watch` and `viz wait`.
 @derive(Copy, Eq)
 pub enum WaitMode { All, Any }
 
-/// Discord profile binding update for `viz bot set`.
-@derive(Eq)
-pub enum DiscordBindingChange {
-    Unchanged
-    Bind(DiscordProfileArg)
-    Unbind
-}
-
-/// Validated bot subcommand.
-@derive(Eq)
-pub enum BotCommand {
-    Create {
-        title: str
-        dir: Option<DirArg>
-        instructions: str
-        discord: Option<DiscordProfileArg>
-        project: Option<TargetRef>
-    }
-    Set {
-        thread: TargetRef
-        instructions: Option<str>
-        discord: DiscordBindingChange
-    }
-    Pause { thread: TargetRef }
-    Resume { thread: TargetRef }
-    Wipe { thread: TargetRef }
-}
-
-/// Validated watch subcommand.
-@derive(Eq)
-pub enum WatchCommand {
-    Add { from: TargetRef, mode: WaitMode, targets: Vec<TargetRef> }
-    List
-    Cancel { id: PositiveId }
-}
-
-/// Validated blocking wait request.
-@derive(Eq)
-pub struct WaitArgs {
-    pub targets: Vec<TargetRef>
-    pub mode: WaitMode
-    pub brief: bool
-    pub timeout_ns: Option<u64>
-}
-
-/// Validated attributed inter-thread message request.
-@derive(Eq)
-pub struct MessageArgs {
-    pub from: TargetRef
-    pub to: TargetRef
-    pub text: str
-}
-
-/// Validated external Discord send request (`viz send discord:<channel_id> ...`).
-@derive(Eq)
-pub struct DiscordSendArgs {
-    pub place: DiscordPlace
-    pub profile: Option<DiscordProfileArg>
-    pub caller: Option<PositiveId>
-    pub reply: Option<PositiveId>
-    pub prompt: PromptSource
-    pub attachments: Vec<PathArg> = []
-}
-
-/// Validated external Discord read request (`viz read discord:<channel_id> ...`).
-@derive(Eq)
-pub struct DiscordReadArgs {
-    pub place: DiscordPlace
-    pub profile: Option<DiscordProfileArg>
-    pub caller: Option<PositiveId>
-    pub limit: u64
-    pub before: Option<PositiveId>
-}
-
-/// Validated external Discord reaction request (`viz react discord:<channel_id> <msg> <emoji>`).
-@derive(Eq)
-pub struct DiscordReactArgs {
-    pub place: DiscordPlace
-    pub profile: Option<DiscordProfileArg>
-    pub caller: Option<PositiveId>
-    pub message: PositiveId
-    pub emoji: str
-}
-
-/// Validated client command dispatched against the server socket.
+/// Validated client command dispatched against a server peer.
 pub enum ClientCommand {
     Run(RunArgs)
     Send { thread: TargetRef, prompt: PromptSource, attachments: Vec<PathArg>, queue: bool, force_agent: bool, detach: bool }
-    DiscordSend(DiscordSendArgs)
-    DiscordRead(DiscordReadArgs)
-    DiscordReact(DiscordReactArgs)
+    DiscordSend { place: DiscordPlace, profile: Option<DiscordProfileArg>, caller: Option<PositiveId>, reply: Option<PositiveId>, prompt: PromptSource, attachments: Vec<PathArg> }
+    DiscordRead { place: DiscordPlace, profile: Option<DiscordProfileArg>, caller: Option<PositiveId>, limit: u64, before: Option<PositiveId> }
+    DiscordReact { place: DiscordPlace, profile: Option<DiscordProfileArg>, caller: Option<PositiveId>, message: PositiveId, emoji: str }
     Queue(QueueAction)
-    Questions(QuestionsArgs)
-    Answer(AnswerArgs)
-    Tasks(TasksArgs)
+    Questions { thread: Option<TargetRef>, next: bool }
+    Answer { thread: TargetRef, question: PositiveId, choice: AnswerChoice }
+    Tasks { thread: Option<TargetRef>, cancel: Option<str> }
     Stop { thread: TargetRef, tree: bool }
-    Show(ShowArgs)
+    Show { thread: TargetRef, mode: ShowMode, limit: Option<PageLimit> }
     Search(SearchArgs)
     List(ListArgs)
     Models { harness: Option<AgentNameArg> }
-    Usage(UsageArgs)
+    Usage { scope: TargetScope }
     Project(ProjectAction)
     Thread(ThreadAction)
-    Timer(TimerCommand)
-    Bot(BotCommand)
-    Watch(WatchCommand)
-    Wait(WaitArgs)
-    Message(MessageArgs)
-    Blob(BlobCommand)
+    Timer(TimerAction)
+    Bot(BotAction)
+    Watch(WatchAction)
+    Wait { targets: Vec<TargetRef>, mode: WaitMode, brief: bool, timeout_ns: Option<u64> }
+    Message { from: TargetRef, to: TargetRef, text: str }
+    Blob(BlobAction)
     Connectors
-}
-
-/// Validated diff scope for `viz git diff`.
-@derive(Eq)
-pub enum GitDiffScope {
-    WorkingTree
-    Staged
-    Unstaged
-    Commit(GitRefArg)
-    BranchRange { base: GitRefArg, head: GitRefArg }
-}
-
-/// Validated local Git inspection command.
-@derive(Eq)
-pub enum GitCommand {
-    Diff { dir: DirArg, scope: GitDiffScope }
-    Quote { dir: DirArg, file: PathArg, start: PositiveId, end: PositiveId }
-}
-
-/// Validated local Git worktree command.
-@derive(Eq)
-pub enum WorktreeCommand {
-    Create {
-        path: DirArg
-        branch: BranchNameArg
-        repo: DirArg
-        base: Option<GitRefArg>
-        setup: Option<str>
-        timeout_ms: Option<u64>
-    }
-    Remove { path: DirArg, force: bool }
-}
-
-/// Validated `viz run --worktree` request.
-@derive(Eq)
-pub struct RunWorktreeArgs {
-    pub repo: DirArg
-    pub branch: Option<BranchNameArg>
-    pub run: RunArgs
-}
-
-/// Default number of recent diagnostic log records shown by `viz server logs`.
-priv const DEFAULT_SERVER_LOG_LIMIT: u64 = 100u64
-
-/// Validated offline server or thread diagnostic log inspection request.
-@derive(Copy, Eq)
-pub struct ServerLogsArgs {
-    pub thread: Option<PositiveId>
-    pub limit: u64 = DEFAULT_SERVER_LOG_LIMIT
-}
-
-/// Validated offline server configuration validation request.
-@derive(Eq)
-pub struct ServerValidateArgs {
-    pub config: Option<PathArg>
 }
 
 /// Raw or pre-parsed `VIZ_THREAD` caller context supplied to the CLI parser.
@@ -373,21 +177,19 @@ pub enum Parsed {
     /// Serve framed transport requests over stdin/stdout (`viz server stdio`).
     ServerStdio
     /// Read offline structured diagnostic logs (`viz server logs`).
-    ServerLogs { args: ServerLogsArgs, json: bool }
+    ServerLogs { thread: Option<PositiveId>, limit: u64, json: bool }
     /// Validate server configuration offline (`viz server validate`).
-    ServerValidate { args: ServerValidateArgs, json: bool }
-    /// Run a client command against the default local server socket.
-    Run { command: ClientCommand, json: bool }
-    /// Run a client command routed explicitly to a named machine (`--machine NAME`).
-    RunOn { machine: MachineArg, command: ClientCommand, json: bool }
+    ServerValidate { config: Option<PathArg>, json: bool }
+    /// Run a client command against the default local server or `--machine NAME`.
+    Client { machine: Option<MachineArg>, command: ClientCommand, json: bool }
     /// Run a multi-machine federated command (`viz machines`, `--all-machines`).
     Federated { command: FederatedCommand, json: bool }
     /// Run a local Git inspection command.
-    Git { command: GitCommand, json: bool }
+    Git { action: GitAction, json: bool }
     /// Run a local Git worktree lifecycle command.
-    Worktree { command: WorktreeCommand, json: bool }
+    Worktree { action: WorktreeAction, json: bool }
     /// Create a fresh linked worktree and run a thread inside it.
-    RunWorktree { args: RunWorktreeArgs, json: bool }
+    RunWorktree { repo: DirArg, branch: Option<BranchNameArg>, run: RunArgs, json: bool }
     /// Already produced output (help, completions, or usage error) and exit code.
     Output { code: u8, stdout: str, stderr: str }
 }

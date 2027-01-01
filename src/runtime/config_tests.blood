@@ -166,7 +166,7 @@ harness = "/bin/single"
 [sessions]
 idle_ttl_ms = 5000
 """
-    assert (try parse_settings_toml(legacy_ttl_ms)) is .Err(.InvalidField { section: "sessions", field: "idle_ttl_ms", .. })
+    assert (try parse_settings_toml(legacy_ttl_ms)) is .Err(.UnknownKey { section: "sessions", field: "idle_ttl_ms" })
 
     let bad_type = """
 harness = "/bin/single"
@@ -379,16 +379,16 @@ test "unified single-parse config rejects bad [connectors.discord.*], bad [machi
     // 1. Unknown top-level key rejected without echoing secret value.
     let secret = "sk-top-level-secret-value-998877"
     let assert .Err(unknown_err) = try parse_settings_toml("harness = \"/bin/agent\"\napi_key = \"$secret\"\n")
-    assert unknown_err == .UnknownTopLevelKey("api_key")
+    assert unknown_err == .UnknownKey { section: "root", field: "api_key" }
     let unknown_msg = std.text.show(unknown_err)
     assert unknown_msg.contains("api_key")
     assert !unknown_msg.contains(secret)
 
     let assert .Err(unknown_tbl) = try parse_settings_toml("harness = \"/bin/agent\"\n[bogus_section]\nfoo = 1\n")
-    assert unknown_tbl == .UnknownTopLevelKey("bogus_section")
-    assert (try parse_settings_toml("harness = \"/bin/agent\"\n[secrets]\nbackend = \"env\"\n")) is .Err(.UnknownTopLevelKey("secrets"))
-    assert (try parse_settings_toml("harness = \"/bin/agent\"\n[usage]\nenabled = true\n")) is .Err(.UnknownTopLevelKey("usage"))
-    assert (try parse_settings_toml("harness = \"/bin/agent\"\n[theme]\nname = \"dark\"\n")) is .Err(.UnknownTopLevelKey("theme"))
+    assert unknown_tbl == .UnknownKey { section: "root", field: "bogus_section" }
+    assert (try parse_settings_toml("harness = \"/bin/agent\"\n[secrets]\nbackend = \"env\"\n")) is .Err(.UnknownKey { section: "root", field: "secrets" })
+    assert (try parse_settings_toml("harness = \"/bin/agent\"\n[usage]\nenabled = true\n")) is .Err(.UnknownKey { section: "root", field: "usage" })
+    assert (try parse_settings_toml("harness = \"/bin/agent\"\n[theme]\nname = \"dark\"\n")) is .Err(.UnknownKey { section: "root", field: "theme" })
 
     // 2. Bad [connectors.discord.*]: raw token forbidden without echoing token, missing token_env, bad snowflake.
     let raw_tok = "MTIzNDU2Nzg5.secret-bot-token-value"
@@ -398,7 +398,7 @@ harness = "/bin/agent"
 token = "$raw_tok"
 token_env = "VIZ_DISCORD_TOKEN"
 """)
-    assert raw_tok_err is .InvalidDiscord(.RawTokenForbidden { connector: "main", field: "token" })
+    assert raw_tok_err == .RawTokenForbidden { section: "connectors.discord.main", field: "token" }
     assert !std.text.show(raw_tok_err).contains(raw_tok)
 
     let assert .Err(missing_env_err) = try parse_settings_toml("""
@@ -406,7 +406,7 @@ harness = "/bin/agent"
 [connectors.discord.main]
 owners = ["100000000000000001"]
 """)
-    assert missing_env_err is .InvalidDiscord(.MissingField { connector: "main", field: "token_env" })
+    assert missing_env_err == .MissingField { section: "connectors.discord.main", field: "token_env" }
 
     let assert .Err(bad_sf_err) = try parse_settings_toml("""
 harness = "/bin/agent"
@@ -414,7 +414,7 @@ harness = "/bin/agent"
 token_env = "VIZ_DISCORD_TOKEN"
 owners = ["not-a-snowflake"]
 """)
-    assert bad_sf_err is .InvalidDiscord(.InvalidSnowflake { connector: "main", field: "owners", .. })
+    assert bad_sf_err is .InvalidField { section: "connectors.discord.main", field: "owners", .. }
 
     // 3. Bad [machines.*]: missing host, duplicate ID, SSH option injection.
     let assert .Err(missing_host_err) = try parse_settings_toml("""
@@ -422,7 +422,7 @@ harness = "/bin/agent"
 [machines.box1]
 id = 2
 """)
-    assert missing_host_err is .InvalidMachines(.MissingField { name: "box1", field: "host" })
+    assert missing_host_err == .MissingField { section: "machines.box1", field: "host" }
 
     let assert .Err(dup_id_err) = try parse_settings_toml("""
 harness = "/bin/agent"
@@ -433,7 +433,7 @@ host = "box1.example.com"
 id = 2
 host = "box2.example.com"
 """)
-    assert dup_id_err is .InvalidMachines(.DuplicateMachineId { .. })
+    assert dup_id_err is .InvalidField { section: "machines.box2", field: "id", .. }
 
     let assert .Err(bad_ssh_err) = try parse_settings_toml("""
 harness = "/bin/agent"
@@ -441,7 +441,7 @@ harness = "/bin/agent"
 id = 3
 host = "-oProxyCommand=evil"
 """)
-    assert bad_ssh_err is .InvalidMachines(.InvalidSsh { name: "badhost", .. })
+    assert bad_ssh_err is .InvalidSsh { section: "machines.badhost", .. }
 }
 
 test "Phase 2i: machine_id defaults to 1, validates positive integers, rejects remote ID/local-name collision, and load_configured_machines handles missing config" {

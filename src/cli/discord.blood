@@ -31,67 +31,69 @@ priv fn report_discord_failure(err: viz.runtime.wire.DiscordFailure) -> u8 needs
         .Error(msg) => {
             std.sys.Stdio.eprintln("discord error: $msg")
             if msg.starts_with("missing --profile") || msg.starts_with("invalid Discord emoji") {
-                2u8
+                EXIT_USAGE
             } else {
-                3u8
+                EXIT_REFUSED
             }
         }
         .TimedOut => {
             std.sys.Stdio.eprintln("timed out waiting for Discord response")
-            4u8
+            EXIT_TIMEOUT
         }
         .Capacity => {
             std.sys.Stdio.eprintln("server busy or frame size limit exceeded")
-            3u8
+            EXIT_REFUSED
         }
         .Lost => {
             std.sys.Stdio.eprintln("connection lost while talking to Discord connector")
-            4u8
+            EXIT_CONNECTION
         }
     }
 }
 
 fn discord_send_command(
-    args: DiscordSendArgs,
+    place: DiscordPlace,
+    profile_arg: Option<DiscordProfileArg>,
+    caller_arg: Option<PositiveId>,
+    reply_arg: Option<PositiveId>,
+    prompt: PromptSource,
+    attachments: [PathArg],
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { Exit, std.sys.IoError } {
-    let text = match args.prompt {
-        .Stdin => read_prompt(.Stdin)?
-        .Text(s) => s.clone()
-    }
-    let batch = ingest_attachments(args.attachments.view_of(), mut link)?
-    let profile: Option<str> = match args.profile {
+    let text = read_prompt(prompt, attachments.len > 0)?
+    let batch = ingest_attachments(attachments, mut link)?
+    let profile: Option<str> = match profile_arg {
         .Some(p) => .Some(p.value.clone())
         .None => .None
     }
-    let caller: Option<u64> = match args.caller {
+    let caller: Option<u64> = match caller_arg {
         .Some(c) => .Some(c.value)
         .None => .None
     }
-    let reply_to: Option<u64> = match args.reply {
+    let reply_to: Option<u64> = match reply_arg {
         .Some(r) => .Some(r.value)
         .None => .None
     }
     let ids = link.discord_send(
         profile,
         caller,
-        args.place.channel_id,
+        place.channel_id,
         reply_to,
         text,
         batch.digests(),
     ) catch { err => return report_discord_failure(err) }
     if json {
-        let body = std.json.encode(DiscordSentJson { channel_id: args.place.channel_id, message_ids: ids })
+        let body = std.json.encode(DiscordSentJson { channel_id: place.channel_id, message_ids: ids })
         std.sys.Stdio.write_out("$body\n")?
-        return 0
+        return EXIT_OK
     }
     let out = std.io.StdoutWriter.new()
     for mid in ids {
-        out.write_str("sent discord:${args.place.channel_id} message:$mid\n")?
+        out.write_str("sent discord:${place.channel_id} message:$mid\n")?
     }
     out.finish()?
-    0
+    EXIT_OK
 }
 
 priv fn escape_terminal_char(mut out: str, c: std.text.Char) {
@@ -151,23 +153,27 @@ priv fn render_discord_messages_human(items: [DiscordMessageJson]) -> str {
 }
 
 fn discord_read_command(
-    args: DiscordReadArgs,
+    place: DiscordPlace,
+    profile_arg: Option<DiscordProfileArg>,
+    caller_arg: Option<PositiveId>,
+    limit: u64,
+    before_arg: Option<PositiveId>,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let profile: Option<str> = match args.profile {
+    let profile: Option<str> = match profile_arg {
         .Some(p) => .Some(p.value.clone())
         .None => .None
     }
-    let caller: Option<u64> = match args.caller {
+    let caller: Option<u64> = match caller_arg {
         .Some(c) => .Some(c.value)
         .None => .None
     }
-    let before: Option<u64> = match args.before {
+    let before: Option<u64> = match before_arg {
         .Some(b) => .Some(b.value)
         .None => .None
     }
-    let msgs = link.discord_read(profile, caller, args.place.channel_id, args.limit, before) catch {
+    let msgs = link.discord_read(profile, caller, place.channel_id, limit, before) catch {
         err => return report_discord_failure(err)
     }
     let items: Vec<DiscordMessageJson> = []
@@ -185,38 +191,42 @@ fn discord_read_command(
     }
     if json {
         std.sys.Stdio.write_out("${std.json.encode(items)}\n")?
-        return 0
+        return EXIT_OK
     }
     std.sys.Stdio.write_out(render_discord_messages_human(items.view_of()))?
-    0
+    EXIT_OK
 }
 
 fn discord_react_command(
-    args: DiscordReactArgs,
+    place: DiscordPlace,
+    profile_arg: Option<DiscordProfileArg>,
+    caller_arg: Option<PositiveId>,
+    message: PositiveId,
+    emoji: str,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let profile: Option<str> = match args.profile {
+    let profile: Option<str> = match profile_arg {
         .Some(p) => .Some(p.value.clone())
         .None => .None
     }
-    let caller: Option<u64> = match args.caller {
+    let caller: Option<u64> = match caller_arg {
         .Some(c) => .Some(c.value)
         .None => .None
     }
-    link.discord_react(profile, caller, args.place.channel_id, args.message.value, args.emoji) catch {
+    link.discord_react(profile, caller, place.channel_id, message.value, emoji) catch {
         err => return report_discord_failure(err)
     }
     if json {
         let body = std.json.encode(DiscordReactJson {
-            channel_id: args.place.channel_id,
-            message_id: args.message.value,
-            emoji: args.emoji.clone(),
+            channel_id: place.channel_id,
+            message_id: message.value,
+            emoji: emoji.clone(),
             reacted: true,
         })
         std.sys.Stdio.write_out("$body\n")?
-        return 0
+        return EXIT_OK
     }
-    std.sys.Stdio.write_out("reacted discord:${args.place.channel_id} message:${args.message.value} ${args.emoji}\n")?
-    0
+    std.sys.Stdio.write_out("reacted discord:${place.channel_id} message:${message.value} $emoji\n")?
+    EXIT_OK
 }

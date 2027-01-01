@@ -71,21 +71,21 @@ priv fn ops_report_log_error(err: viz.runtime.LogError, log_path: str) -> u8 nee
         .InvalidRecord => std.sys.Stdio.eprintln("corrupt diagnostic log record in $log_path")
         .Io => std.sys.Stdio.eprintln("failed to read diagnostic logs from $log_path")
     }
-    1
+    EXIT_FAILURE
 }
 
 /// Read structured diagnostic logs offline directly from `<VIZ_STATE>/logs/`.
-fn run_server_logs(args: ServerLogsArgs, json: bool, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let log_path = match args.thread {
+fn run_server_logs(thread: Option<PositiveId>, limit: u64, json: bool, state_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let log_path = match thread {
         .Some(tid) => viz.runtime.thread_log_path(state_dir, .Some(.{ value: tid.value }))
         .None => viz.runtime.thread_log_path(state_dir, .None)
     }
-    let records = match args.thread {
-        .Some(tid) => match (try viz.runtime.read_thread_logs(state_dir, .{ value: tid.value }, args.limit)) {
+    let records = match thread {
+        .Some(tid) => match (try viz.runtime.read_thread_logs(state_dir, .{ value: tid.value }, limit)) {
             .Ok(recs) => recs
             .Err(err) => return ops_report_log_error(err, log_path)
         }
-        .None => match (try viz.runtime.read_server_logs(state_dir, args.limit)) {
+        .None => match (try viz.runtime.read_server_logs(state_dir, limit)) {
             .Ok(recs) => recs
             .Err(err) => return ops_report_log_error(err, log_path)
         }
@@ -96,19 +96,19 @@ fn run_server_logs(args: ServerLogsArgs, json: bool, state_dir: str) -> u8 needs
             rows.push(ops_record_to_json(rec))
         }
         write_json_line(rows)?
-        return 0
+        return EXIT_OK
     }
     let out = std.io.StdoutWriter.new()
     for rec in records {
         out.write_str(ops_format_log_line(rec))?
     }
     out.finish()?
-    0
+    EXIT_OK
 }
 
 /// Validate a server configuration file offline without contacting or disturbing a running server.
-fn run_server_validate(args: ServerValidateArgs, json: bool, default_config: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let config_path = match args.config {
+fn run_server_validate(config: Option<PathArg>, json: bool, default_config: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let config_path = match config {
         .Some(p) => p.value.clone()
         .None => default_config.clone()
     }
@@ -117,7 +117,7 @@ fn run_server_validate(args: ServerValidateArgs, json: bool, default_config: str
         .Err(err) => {
             let kind = ops_config_error_kind_str(err.kind)
             std.sys.Stdio.eprintln("invalid config ($kind) in ${err.source}: ${err.detail}")
-            return 1
+            return EXIT_FAILURE
         }
     }
     let agents = loaded.agents()
@@ -200,7 +200,7 @@ fn run_server_stdio(state_dir: str) -> u8 needs { std.sys.Unix, std.sys.Net, std
     let fd_opt: Option<std.os.Fd> = try std.sys.Unix.connect(sock_path)
     let .Some(fd) = move fd_opt else {
         std.sys.Stdio.eprintln("cannot connect to viz server at $sock_path")
-        return 4
+        return EXIT_CONNECTION
     }
     defer std.sys.Net.close_quiet(move fd)
 
@@ -214,15 +214,15 @@ fn run_server_stdio(state_dir: str) -> u8 needs { std.sys.Unix, std.sys.Net, std
             if got == 0u64 {
                 if in_buf.len() > in_off {
                     std.sys.Stdio.eprintln("truncated frame header on stdin")
-                    return 1
+                    return EXIT_FAILURE
                 }
-                return 0
+                return EXIT_OK
             }
         }
         let body_len = std.bytes.load_u32_be(in_buf.view_of(), in_off).to_u64()
         if body_len == 0u64 || body_len > viz.runtime.wire.MAX_FRAME {
             std.sys.Stdio.eprintln("invalid frame length $body_len on stdin")
-            return 1
+            return EXIT_FAILURE
         }
         let total = 4u64 + body_len
         while in_buf.len() - in_off < total {
@@ -230,14 +230,14 @@ fn run_server_stdio(state_dir: str) -> u8 needs { std.sys.Unix, std.sys.Net, std
             let got = std.sys.Stdio.read_in(mut in_buf)?
             if got == 0u64 {
                 std.sys.Stdio.eprintln("truncated frame payload on stdin")
-                return 1
+                return EXIT_FAILURE
             }
         }
         let frame_end = in_off + total
         let send_ok: Option<()> = try std.sys.Net.send(fd, in_buf.view_of()[in_off..frame_end])
         if send_ok.is_none() {
             std.sys.Stdio.eprintln("connection lost while forwarding stdio frame")
-            return 4
+            return EXIT_CONNECTION
         }
         in_off = frame_end
         if in_off == in_buf.len() {
@@ -247,7 +247,7 @@ fn run_server_stdio(state_dir: str) -> u8 needs { std.sys.Unix, std.sys.Net, std
         let recv_res: Option<bool> = try recv_exact_frame(fd, mut resp_buf)
         let .Some(true) = recv_res else {
             std.sys.Stdio.eprintln("connection lost while reading server response frame")
-            return 4
+            return EXIT_CONNECTION
         }
         std.sys.Stdio.write_out(resp_buf.view_of())?
     }

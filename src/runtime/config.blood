@@ -5,25 +5,158 @@ namespace viz.runtime
 @derive(Eq)
 pub enum ConfigError {
     InvalidToml(str)
-    UnknownTopLevelKey(str)
+    UnknownKey { section: str, field: str }
     MissingField { section: str, field: str }
     InvalidField { section: str, field: str, detail: str }
-    InvalidDiscord(DiscordConfigError)
-    InvalidMachines(MachinesConfigError)
+    RawTokenForbidden { section: str, field: str }
+    InvalidSsh { section: str, error: viz.runtime.wire.SshError }
+}
+
+priv fn show_ssh_error(err: viz.runtime.wire.SshError) -> str {
+    match err {
+        .InvalidHost => "invalid SSH host"
+        .InvalidUser => "invalid SSH user"
+        .InvalidPort => "invalid SSH port"
+        .InvalidOption => "invalid SSH option"
+        .InvalidRemoteCommand => "invalid remote command"
+        .SpawnFailed(msg) => "spawn failed: $msg"
+        .Closed => "closed"
+        .ClosedWithStderr(msg) => "closed: $msg"
+        .Transport(e) => "transport error: ${std.text.show(e)}"
+        .Io(e) => "io error: ${e.kind.message()}"
+    }
 }
 
 impl std.Show for ConfigError {
     fn show(err: ConfigError, mut s: str) {
         match err {
             .InvalidToml(msg) => s.push("invalid TOML: $msg")
-            .UnknownTopLevelKey(key) => s.push("unknown top-level config key '$key'")
+            .UnknownKey { section, field } => {
+                if section == "root" {
+                    s.push("unknown top-level config key '$field'")
+                } else {
+                    s.push("unknown field '$field' in [$section]")
+                }
+            }
             .MissingField { section, field } => s.push("missing required field '$field' in [$section]")
             .InvalidField { section, field, detail } => s.push("invalid field '$field' in [$section]: $detail")
-            .InvalidDiscord(e) => s.push("invalid [connectors.discord] config: ${std.text.show(e)}")
-            .InvalidMachines(e) => s.push("invalid [machines] config: ${std.text.show(e)}")
+            .RawTokenForbidden { section, field } => {
+                s.push("raw credential field '$field' is forbidden in [$section]; use 'token_env' instead")
+            }
+            .InvalidSsh { section, error } => {
+                s.push("invalid SSH config in [$section]: ${show_ssh_error(error)}")
+            }
         }
     }
 }
+
+// --- Shared package-private TOML reading and validation helpers ---
+
+fn toml_parse_root(text: str) -> toml.Value fails { ConfigError } {
+    toml.parse(text) catch {
+        err => fail .InvalidToml("line ${err.line}, col ${err.col}: ${err.msg}")
+    }
+}
+
+fn toml_expect_table(val: toml.Value, section: str, field: str) -> [toml.Entry] from { val } fails { ConfigError } {
+    let toml.Value.Table { entries } = val else {
+        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected TOML table" }
+    }
+    entries.view_of()
+}
+
+fn toml_check_allowed_keys(entries: [toml.Entry], section: str, allowed: [str]) fails { ConfigError } {
+    for entry in entries {
+        let ok = for k in allowed {
+            if k == entry.key { break true }
+        } else {
+            false
+        }
+        if !ok {
+            fail .UnknownKey { section: section.clone(), field: entry.key.clone() }
+        }
+    }
+}
+
+fn toml_expect_str(val: toml.Value, section: str, field: str) -> str fails { ConfigError } {
+    let toml.Value.Str { v } = val else {
+        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected string" }
+    }
+    v.clone()
+}
+
+fn toml_expect_non_empty_str(val: toml.Value, section: str, field: str) -> str fails { ConfigError } {
+    let v = toml_expect_str(val, section, field)?
+    if v.trim().is_empty() || v.contains("\0") {
+        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "must be non-empty without NUL" }
+    }
+    v
+}
+
+fn toml_expect_bool(val: toml.Value, section: str, field: str) -> bool fails { ConfigError } {
+    let toml.Value.Bool { v } = val else {
+        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected boolean" }
+    }
+    v
+}
+
+fn toml_expect_i64(val: toml.Value, section: str, field: str) -> i64 fails { ConfigError } {
+    let toml.Value.Int { v } = val else {
+        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected integer" }
+    }
+    v
+}
+
+fn toml_opt_u64(table: toml.Value, section: str, field: str) -> Option<u64> fails { ConfigError } {
+    let .Some(val) = table.get(field) else { return .None }
+    let v = toml_expect_i64(val, section, field)?
+    if v < 0 {
+        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "must be non-negative" }
+    }
+    .Some(v.to_u64())
+}
+
+fn toml_opt_bool(table: toml.Value, section: str, field: str) -> Option<bool> fails { ConfigError } {
+    let .Some(val) = table.get(field) else { return .None }
+    .Some(toml_expect_bool(val, section, field)?)
+}
+
+fn toml_opt_non_empty_str(table: toml.Value, section: str, field: str) -> Option<str> fails { ConfigError } {
+    let .Some(val) = table.get(field) else { return .None }
+    .Some(toml_expect_non_empty_str(val, section, field)?)
+}
+
+fn toml_expect_str_array(
+    val: toml.Value,
+    section: str,
+    field: str,
+    allow_blank: bool = true,
+) -> Vec<str> fails { ConfigError } {
+    let toml.Value.Array { items } = val else {
+        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected array of strings" }
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        let v = toml_expect_str(item, section, field)?
+        if v.contains("\0") || (!allow_blank && v.trim().is_empty()) {
+            fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid string entry" }
+        }
+        out.push(v)
+    }
+    out
+}
+
+fn toml_expect_str_map(val: toml.Value, section: str, field: str) -> Vec<(str, str)> fails { ConfigError } {
+    let entries = toml_expect_table(val, section, field)?
+    let out: Vec<(str, str)> = Vec.with_capacity(entries.len)
+    for entry in entries {
+        let v = toml_expect_str(entry.value, section, field)?
+        out.push((entry.key.clone(), v))
+    }
+    out
+}
+
+// --- Settings and section parsers ---
 
 struct HarnessEndpoint {
     priv program: str
@@ -42,22 +175,11 @@ priv fn default_warm_limits() -> WarmLimits {
     }
 }
 
-priv fn is_allowed_top_level_key(key: str) -> bool {
-    match key {
-        "machine_id" | "harness" | "acp_version" | "default_harness"
-        | "sessions" | "harnesses" | "presets"
-        | "connectors" | "machines" => true
-        _ => false
-    }
-}
-
 priv fn parse_local_machine_id(root: toml.Value) -> viz.core.Machine fails { ConfigError } {
     let .Some(val) = root.get("machine_id") else {
         return viz.core.Machine { value: 1u64 }
     }
-    let toml.Value.Int { v } = val else {
-        fail .InvalidField { section: "root", field: "machine_id", detail: "expected positive integer (> 0)" }
-    }
+    let v = toml_expect_i64(val, "root", "machine_id")?
     if v <= 0 {
         fail .InvalidField { section: "root", field: "machine_id", detail: "must be a positive integer (> 0)" }
     }
@@ -81,8 +203,7 @@ priv fn parse_duration_ms(raw: str) -> u64 fails { ConfigError } {
         fail .InvalidField { section: "sessions", field: "idle_timeout", detail: "missing duration magnitude" }
     }
     for i in 0..digits.len() {
-        let b = digits.byte(i)
-        if b < '0' || b > '9' {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
             fail .InvalidField { section: "sessions", field: "idle_timeout", detail: "duration magnitude must contain ASCII digits only" }
         }
     }
@@ -96,50 +217,24 @@ priv fn parse_duration_ms(raw: str) -> u64 fails { ConfigError } {
     value * factor
 }
 
-priv fn parse_opt_u64(table: toml.Value, section: str, field: str) -> Option<u64> fails { ConfigError } {
-    let .Some(val) = table.get(field) else { return .None }
-    let toml.Value.Int { v } = val else {
-        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected non-negative integer" }
-    }
-    if v < 0 {
-        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "must be non-negative" }
-    }
-    .Some(v.to_u64())
-}
-
-priv fn parse_opt_bool(table: toml.Value, section: str, field: str) -> Option<bool> fails { ConfigError } {
-    let .Some(val) = table.get(field) else { return .None }
-    let toml.Value.Bool { v } = val else {
-        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected boolean" }
-    }
-    .Some(v)
-}
-
 priv fn parse_sessions_limits(root: toml.Value) -> WarmLimits fails { ConfigError } {
     let .Some(tbl) = root.get("sessions") else { return default_warm_limits() }
-    let toml.Value.Table { entries } = tbl else {
-        fail .InvalidField { section: "sessions", field: "sessions", detail: "expected TOML table" }
-    }
     let section = "sessions"
-    for entry in entries {
-        match entry.key {
-            "idle_timeout" | "max_idle" | "max_background" => {}
-            other => fail .InvalidField { section, field: other.clone(), detail: "unknown field in [sessions]" }
-        }
-    }
+    let entries = toml_expect_table(tbl, section, section)?
+    toml_check_allowed_keys(entries, section, ["idle_timeout", "max_idle", "max_background"])?
     let idle_ttl_ns = match tbl.get("idle_timeout") {
-        .Some(toml.Value.Str { v }) => {
+        .Some(val) => {
+            let v = toml_expect_str(val, section, "idle_timeout")?
             let ttl_ms = parse_duration_ms(v)?
             if ttl_ms > std.u64.MAX / NS_PER_MS {
                 fail .InvalidField { section, field: "idle_timeout", detail: "duration overflows nanoseconds" }
             }
             ttl_ms * NS_PER_MS
         }
-        .Some(_) => fail .InvalidField { section, field: "idle_timeout", detail: "expected duration string" }
         .None => DEFAULT_IDLE_TTL_NS
     }
-    let idle_opt = parse_opt_u64(tbl, section, "max_idle")?
-    let bg_opt = parse_opt_u64(tbl, section, "max_background")?
+    let idle_opt = toml_opt_u64(tbl, section, "max_idle")?
+    let bg_opt = toml_opt_u64(tbl, section, "max_background")?
     let limits = WarmLimits {
         idle_ttl_ns
         max_idle: idle_opt ?? DEFAULT_MAX_IDLE
@@ -187,124 +282,47 @@ priv fn parse_acp_version(section: str, raw: u64) -> acp.Version fails { ConfigE
     }
 }
 
-priv fn check_config_name(section: str, raw: str) -> str fails { ConfigError } {
-    if raw.trim().is_empty() || raw.contains("\0") || raw.contains(".") {
-        fail .InvalidField { section: section.clone(), field: "name", detail: "invalid section entry name" }
-    }
-    raw.clone()
-}
-
 priv fn table_child_names(root: toml.Value, key: str) -> Vec<str> fails { ConfigError } {
     let .Some(val) = root.get(key) else { return [] }
-    let toml.Value.Table { entries } = val else {
-        fail .InvalidField { section: key.clone(), field: key.clone(), detail: "expected TOML table" }
-    }
-    let names: Vec<str> = Vec.with_capacity(entries.len())
+    let entries = toml_expect_table(val, key, key)?
+    let names: Vec<str> = Vec.with_capacity(entries.len)
     for entry in entries {
-        names.push(check_config_name(key, entry.key)?)
+        if entry.key.trim().is_empty() || entry.key.contains("\0") || entry.key.contains(".") {
+            fail .InvalidField { section: key.clone(), field: "name", detail: "invalid section entry name" }
+        }
+        names.push(entry.key.clone())
     }
     names
 }
 
-priv fn read_name_list(table: toml.Value, section: str, field: str) -> Vec<str> fails { ConfigError } {
-    let .Some(val) = table.get(field) else { return [] }
-    let toml.Value.Array { items } = val else {
-        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected array of strings" }
-    }
-    let out: Vec<str> = Vec.with_capacity(items.len())
-    for item in items {
-        let toml.Value.Str { v } = item else {
-            fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected string entry" }
-        }
-        if v.trim().is_empty() || v.contains("\0") {
-            fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid name entry" }
-        }
-        out.push(v.clone())
-    }
-    out
-}
-
-priv fn read_harness_args(table: toml.Value, section: str) -> Vec<str> fails { ConfigError } {
-    let .Some(val) = table.get("args") else { return [] }
-    let toml.Value.Array { items } = val else {
-        fail .InvalidField { section: section.clone(), field: "args", detail: "expected array of strings" }
-    }
-    let out: Vec<str> = Vec.with_capacity(items.len())
-    for item in items {
-        let toml.Value.Str { v } = item else {
-            fail .InvalidField { section: section.clone(), field: "args", detail: "expected string argument" }
-        }
-        if v.contains("\0") {
-            fail .InvalidField { section: section.clone(), field: "args", detail: "argument must not contain NUL byte" }
-        }
-        out.push(v.clone())
-    }
-    out
-}
-
 priv fn read_harness_env(table: toml.Value, section: str) -> Vec<(str, str)> fails { ConfigError } {
     let .Some(val) = table.get("env") else { return [] }
-    let toml.Value.Table { entries } = val else {
-        fail .InvalidField { section: section.clone(), field: "env", detail: "expected TOML table" }
-    }
-    let out: Vec<(str, str)> = Vec.with_capacity(entries.len())
-    for entry in entries {
-        let key = entry.key
+    let pairs = toml_expect_str_map(val, section, "env")?
+    for (key, value) in pairs {
         if key.is_empty() || key.contains("=") || key.contains("\0") {
             fail .InvalidField { section: section.clone(), field: "env", detail: "invalid environment variable key" }
         }
-        let toml.Value.Str { v } = entry.value else {
-            fail .InvalidField { section: section.clone(), field: "env", detail: "expected string value for '$key'" }
-        }
-        if v.contains("\0") {
+        if value.contains("\0") {
             fail .InvalidField { section: section.clone(), field: "env", detail: "environment value must not contain NUL byte for '$key'" }
         }
-        out.push((key.clone(), v.clone()))
     }
-    out
-}
-
-priv fn parse_agent_string(table: toml.Value, section: str, field: str) -> Option<str> fails { ConfigError } {
-    let .Some(val) = table.get(field) else { return .None }
-    let toml.Value.Str { v } = val else {
-        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected string" }
-    }
-    if v.trim().is_empty() || v.contains("\0") {
-        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "must be non-empty name without NUL" }
-    }
-    .Some(v.clone())
-}
-
-priv fn check_program_path(section: str, field: str, raw: str) -> str fails { ConfigError } {
-    if raw.trim().is_empty() || raw.contains("\0") {
-        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "must be non-empty path without NUL" }
-    }
-    raw.clone()
+    pairs
 }
 
 /// Parses and validates an entire `config.toml` document in a single `toml.parse` pass,
 /// producing the unified `Settings` tree (harnesses, presets, sessions, Discord connectors,
 /// and remote SSH machines).
 fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
-    let root = toml.parse(text) catch {
-        err => fail .InvalidToml("line ${err.line}, col ${err.col}: ${err.msg}")
-    }
-    let toml.Value.Table { entries: root_entries } = root else {
-        fail .InvalidToml("root document must be a TOML table")
-    }
-    for entry in root_entries {
-        if !is_allowed_top_level_key(entry.key) {
-            fail .UnknownTopLevelKey(entry.key.clone())
-        }
-    }
+    let root = toml_parse_root(text)?
+    let root_entries = toml_expect_table(root, "root", "root")?
+    toml_check_allowed_keys(root_entries, "root", [
+        "machine_id", "harness", "acp_version", "default_harness",
+        "sessions", "harnesses", "presets", "connectors", "machines",
+    ])?
     let machine = parse_local_machine_id(root)?
     let warm = parse_sessions_limits(root)?
-    let discord = parse_discord_configs_value(root) catch {
-        err => fail .InvalidDiscord(err)
-    }
-    let machines = parse_machines_from_value(root) catch {
-        err => fail .InvalidMachines(err)
-    }
+    let discord = parse_discord_configs_value(root)?
+    let machines = parse_machines_from_value(root)?
     for m in machines {
         if m.id == machine {
             fail .InvalidField {
@@ -330,11 +348,8 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
         let .Some(harness_val) = root.get("harness") else {
             fail .MissingField { section: "root", field: "harness" }
         }
-        let toml.Value.Str { v: raw_harness } = harness_val else {
-            fail .InvalidField { section: "root", field: "harness", detail: "expected string" }
-        }
-        let program = check_program_path("root", "harness", raw_harness)?
-        let acp_ver_opt = parse_opt_u64(root, "root", "acp_version")?
+        let program = toml_expect_non_empty_str(harness_val, "root", "harness")?
+        let acp_ver_opt = toml_opt_u64(root, "root", "acp_version")?
         let version: Option<acp.Version> = if acp_ver_opt is .Some(v) {
             .Some(parse_acp_version("root", v)?)
         } else {
@@ -366,44 +381,41 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
     let endpoints: Map<viz.core.HarnessName, HarnessEndpoint> = Map.new()
     for raw_name in harness_names {
         let section = "harnesses.$raw_name"
-        let .Some(h_tbl) = harnesses_tbl.get_table(raw_name) else {
+        let .Some(h_val) = harnesses_tbl.get(raw_name) else {
             fail .InvalidField { section, field: raw_name.clone(), detail: "expected TOML table" }
         }
-        if h_tbl is toml.Value.Table { entries: h_entries } {
-            for entry in h_entries {
-                match entry.key {
-                    "program" | "args" | "env" | "acp_version"
-                    | "models" | "efforts" | "default_model" | "default_effort"
-                    | "available" => {}
-                    other => fail .InvalidField { section, field: other.clone(), detail: "unknown field in [$section]" }
-                }
-            }
-        }
+        let h_entries = toml_expect_table(h_val, section, raw_name)?
+        toml_check_allowed_keys(h_entries, section, [
+            "program", "args", "env", "acp_version",
+            "models", "efforts", "default_model", "default_effort", "available",
+        ])?
         let name = viz.core.HarnessName { value: raw_name.clone() }
-        let .Some(prog_val) = h_tbl.get("program") else {
+        let .Some(prog_val) = h_val.get("program") else {
             fail .MissingField { section, field: "program" }
         }
-        let toml.Value.Str { v: raw_program } = prog_val else {
-            fail .InvalidField { section, field: "program", detail: "expected string" }
+        let program = toml_expect_non_empty_str(prog_val, section, "program")?
+        let args = match h_val.get("args") {
+            .Some(v) => toml_expect_str_array(v, section, "args", true)?
+            .None => []
         }
-        let program = check_program_path(section, "program", raw_program)?
-        let args = read_harness_args(h_tbl, section)?
-        let env = read_harness_env(h_tbl, section)?
-        let ver_opt = parse_opt_u64(h_tbl, section, "acp_version")?
+        let env = read_harness_env(h_val, section)?
+        let ver_opt = toml_opt_u64(h_val, section, "acp_version")?
         let version: Option<acp.Version> = if ver_opt is .Some(v) {
             .Some(parse_acp_version(section, v)?)
         } else {
             .None
         }
-        let models: Vec<viz.core.ModelName> = []
-        for m in read_name_list(h_tbl, section, "models")? {
-            models.push(viz.core.ModelName { value: m.clone() })
+        let raw_models = match h_val.get("models") {
+            .Some(v) => toml_expect_str_array(v, section, "models", false)?
+            .None => []
         }
-        let efforts: Vec<viz.core.EffortLevel> = []
-        for e in read_name_list(h_tbl, section, "efforts")? {
-            efforts.push(viz.core.EffortLevel { value: e.clone() })
+        let models: Vec<viz.core.ModelName> = [viz.core.ModelName { value: m.clone() } for m in raw_models]
+        let raw_efforts = match h_val.get("efforts") {
+            .Some(v) => toml_expect_str_array(v, section, "efforts", false)?
+            .None => []
         }
-        let default_model: Option<viz.core.ModelName> = match parse_agent_string(h_tbl, section, "default_model")? {
+        let efforts: Vec<viz.core.EffortLevel> = [viz.core.EffortLevel { value: e.clone() } for e in raw_efforts]
+        let default_model: Option<viz.core.ModelName> = match toml_opt_non_empty_str(h_val, section, "default_model")? {
             .Some(m) => {
                 let mn = viz.core.ModelName { value: m }
                 if !models.is_empty() && !models.contains(mn) {
@@ -413,7 +425,7 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             }
             .None => .None
         }
-        let default_effort: Option<viz.core.EffortLevel> = match parse_agent_string(h_tbl, section, "default_effort")? {
+        let default_effort: Option<viz.core.EffortLevel> = match toml_opt_non_empty_str(h_val, section, "default_effort")? {
             .Some(e) => {
                 let en = viz.core.EffortLevel { value: e }
                 if !efforts.is_empty() && !efforts.contains(en) {
@@ -423,7 +435,7 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             }
             .None => .None
         }
-        let avail_opt = parse_opt_bool(h_tbl, section, "available")?
+        let avail_opt = toml_opt_bool(h_val, section, "available")?
         harnesses.push(viz.core.HarnessSpec {
             name: name.clone()
             acp_version: ver_opt
@@ -436,7 +448,7 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
         })
         endpoints.insert(name, HarnessEndpoint { program, args, env, version })
     }
-    let default_harness = match parse_agent_string(root, "root", "default_harness")? {
+    let default_harness = match toml_opt_non_empty_str(root, "root", "default_harness")? {
         .Some(dh) => {
             let name = viz.core.HarnessName { value: dh }
             if !endpoints.contains(name) {
@@ -457,20 +469,14 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
         }
         for raw_preset in preset_names {
             let section = "presets.$raw_preset"
-            let .Some(p_tbl) = presets_tbl.get_table(raw_preset) else {
+            let .Some(p_val) = presets_tbl.get(raw_preset) else {
                 fail .InvalidField { section, field: raw_preset.clone(), detail: "expected TOML table" }
             }
-            if p_tbl is toml.Value.Table { entries: p_entries } {
-                for entry in p_entries {
-                    match entry.key {
-                        "harness" | "model" | "effort" => {}
-                        other => fail .InvalidField { section, field: other.clone(), detail: "unknown field in [$section]" }
-                    }
-                }
-            }
-            let h_opt = parse_agent_string(p_tbl, section, "harness")?
-            let m_opt = parse_agent_string(p_tbl, section, "model")?
-            let e_opt = parse_agent_string(p_tbl, section, "effort")?
+            let p_entries = toml_expect_table(p_val, section, raw_preset)?
+            toml_check_allowed_keys(p_entries, section, ["harness", "model", "effort"])?
+            let h_opt = toml_opt_non_empty_str(p_val, section, "harness")?
+            let m_opt = toml_opt_non_empty_str(p_val, section, "model")?
+            let e_opt = toml_opt_non_empty_str(p_val, section, "effort")?
             if h_opt.is_none() && m_opt.is_none() && e_opt.is_none() {
                 fail .InvalidField { section, field: raw_preset.clone(), detail: "preset must specify harness, model, or effort" }
             }

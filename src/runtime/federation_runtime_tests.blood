@@ -228,8 +228,14 @@ priv fn fedrt_FedView.merge_search(
     (hits, missed)
 }
 
+priv fn test_parse_machines_toml(text: str) -> Vec<RemoteMachineConfig> fails { ConfigError } {
+    parse_machines_from_value(toml_parse_root(text)?)?
+}
+
 test "fedrt: [machines.*] TOML parses valid peers and rejects duplicate IDs, names, and SSH injection" {
     let valid_toml = """
+harness = "/bin/agent"
+
 [machines.arm_node]
 id = 3
 host = "::1"
@@ -248,7 +254,7 @@ remote_args = ["server", "stdio", "--state", "/var/lib/viz"]
 ConnectTimeout = "10"
 IdentitiesOnly = "yes"
 """
-    let parsed = parse_machines_toml(valid_toml)?
+    let parsed = test_parse_machines_toml(valid_toml)?
     assert(parsed.len() == 2)
     assert(parsed[0].id == FEDRT_M2 && parsed[0].name == "gpu-box")
     assert(parsed[0].ssh.remote_bin == "/usr/local/bin/viz")
@@ -263,7 +269,7 @@ IdentitiesOnly = "yes"
     assert(parsed[1].ssh.port == .Some(viz.runtime.wire.SshPort { value: 2222u16 }))
 
     // Missing [machines] table yields an empty list cleanly.
-    assert(parse_machines_toml("harness = \"/bin/agent\"\n")?.is_empty())
+    assert(test_parse_machines_toml("harness = \"/bin/agent\"\n")?.is_empty())
 
     // Duplicate Machine ID rejected with offending peer names.
     let dup_id = """
@@ -274,7 +280,7 @@ host = "a.example.com"
 id = 2
 host = "b.example.com"
 """
-    assert((try parse_machines_toml(dup_id)) == .Err(.DuplicateMachineId { id: FEDRT_M2, first: "alpha", second: "beta" }))
+    assert((try test_parse_machines_toml(dup_id)) is .Err(.InvalidField { section: "machines.beta", field: "id", .. }))
 
     // Duplicate name (case-insensitive) and zero/negative IDs rejected.
     let dup_name = """
@@ -285,28 +291,29 @@ host = "a.example.com"
 id = 3
 host = "b.example.com"
 """
-    assert((try parse_machines_toml(dup_name)) == .Err(.DuplicateName("gpubox")))
-    assert((try parse_machines_toml("[machines.zero]\nid = 0\nhost = \"a.local\"\n")) == .Err(.InvalidMachineId { name: "zero", raw: 0 }))
-    assert((try parse_machines_toml("[machines.\"-bad\"]\nid = 2\nhost = \"a.local\"\n")) == .Err(.InvalidName("-bad")))
+    assert((try test_parse_machines_toml(dup_name)) is .Err(.InvalidField { section: "machines.gpubox", field: "name", .. }))
+    assert((try test_parse_machines_toml("[machines.zero]\nid = 0\nhost = \"a.local\"\n")) is .Err(.InvalidField { section: "machines.zero", field: "id", .. }))
+    assert((try test_parse_machines_toml("[machines.\"-bad\"]\nid = 2\nhost = \"a.local\"\n")) is .Err(.InvalidField { section: "machines", field: "-bad", .. }))
 
     // SSH option injection across host, user, port, identity_file, ssh_options, and remote_bin.
-    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidHost }))
-    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nuser = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidUser }))
-    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = \"2222\"\n")) == .Err(.InvalidFieldType { name: "m", field: "port" }))
-    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 0\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidPort }))
-    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 70000\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidPort }))
-    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\ndefault_remote_bin = \"viz\"\n")) == .Err(.UnknownField { name: "m", field: "default_remote_bin" }))
-    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.extra_options]\nConnectTimeout = \"5\"\n")) == .Err(.UnknownField { name: "m", field: "extra_options" }))
-    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nidentity_file = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidOption }))
-    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_bin = \"viz;rm -rf /\"\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidRemoteCommand }))
-    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nProxyCommand = \"id\"\n")) == .Err(.InvalidSsh { name: "m", error: .InvalidOption }))
-    assert((try parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nunknown_key = \"x\"\n")) == .Err(.UnknownField { name: "m", field: "unknown_key" }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidHost }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nuser = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidUser }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = \"2222\"\n")) is .Err(.InvalidField { section: "machines.m", field: "port", .. }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 0\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidPort }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 70000\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidPort }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\ndefault_remote_bin = \"viz\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "default_remote_bin" }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.extra_options]\nConnectTimeout = \"5\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "extra_options" }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nidentity_file = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidOption }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_bin = \"viz;rm -rf /\"\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidRemoteCommand }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nProxyCommand = \"id\"\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidOption }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nunknown_key = \"x\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "unknown_key" }))
 
-    // File loading via MemFs.
+    // File loading via MemFs through unified load_configured_machines.
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/etc/viz")?
-        std.sys.write_text("/etc/viz/machines.toml", valid_toml)?
-        let loaded = load_machines_config("/etc/viz/machines.toml")?
+        std.sys.write_text("/etc/viz/config.toml", valid_toml)?
+        let (local_m, loaded) = load_configured_machines("/etc/viz/config.toml")?
+        assert(local_m == viz.core.Machine { value: 1u64 })
         assert(loaded == parsed)
     }
 }
@@ -558,7 +565,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
         assert(fed.route_send(FEDRT_M2, FEDRT_T1, "blocked-incompatible").is_none())
 
         // Bracketed IPv6 host `[::1]` is rejected cleanly.
-        assert((try parse_machines_toml("[machines.badv6]\nid = 9\nhost = \"[::1]\"\n")) == .Err(.InvalidSsh { name: "badv6", error: .InvalidHost }))
+        assert((try test_parse_machines_toml("[machines.badv6]\nid = 9\nhost = \"[::1]\"\n")) == .Err(.InvalidSsh { section: "machines.badv6", error: .InvalidHost }))
 
         // H2: Client sending Hello(WireVersion { value: 1 }) against live Runtime receives Response.Incompatible!
         let v1_dir = std.r#test.TempDir.with_prefix("viz-v1neg-")?

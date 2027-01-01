@@ -58,42 +58,42 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
             let config = resolve_path(.Config)?
             try {
                 viz.runtime.serve(state, config)?
-                0
+                EXIT_OK
             } catch {
                 viz.runtime.ConfigLoadError { source, detail, .. } => {
                     std.sys.Stdio.eprintln("invalid config in $source: $detail")
-                    78
+                    EXIT_CONFIG
                 }
                 viz.runtime.SystemdStartupError.Protocol(msg) => {
                     std.sys.Stdio.eprintln("invalid systemd environment: $msg")
-                    78
+                    EXIT_CONFIG
                 }
                 std.sys.IoError { kind, path: err_path } => fail std.sys.IoError { kind, path: err_path }
                 _ => {
                     std.sys.Stdio.eprintln("server failed, check harness in $config and store format or socket in $state. For incompatible data use a matching build or a fresh VIZ_STATE")
-                    1
+                    EXIT_FAILURE
                 }
             }
         }
         .ServerStdio => run_server_stdio(resolve_path(.State)?)?
-        .ServerLogs { args: log_args, json } => run_server_logs(log_args, json, resolve_path(.State)?)?
-        .ServerValidate { args: val_args, json } => {
-            let default_cfg = if val_args.config.is_some() { "" } else { resolve_path(.Config)? }
-            run_server_validate(val_args, json, default_cfg)?
+        .ServerLogs { thread, limit, json } => run_server_logs(thread, limit, json, resolve_path(.State)?)?
+        .ServerValidate { config, json } => {
+            let default_cfg = if config.is_some() { "" } else { resolve_path(.Config)? }
+            run_server_validate(config, json, default_cfg)?
         }
-        .Run { command, json } => {
+        .Client { machine: .None, command, json } => {
             let state = resolve_path(.State)?
             let config = resolve_path(.Config)?
             run_action(command, std.path.join(state, "viz.sock"), json, resolve_local_machine_id(config))?
         }
-        .RunOn { machine, command, json } => run_on_machine(command, machine, json, resolve_path(.State)?, resolve_path(.Config)?)?
+        .Client { machine: .Some(machine), command, json } => run_on_machine(command, machine, json, resolve_path(.State)?, resolve_path(.Config)?)?
         .Federated { command, json } => run_federated_command(command, json, resolve_path(.State)?, resolve_path(.Config)?)?
-        .Git { command, json } => run_git_command(command, json)?
-        .Worktree { command, json } => run_worktree_command(move command, json)?
-        .RunWorktree { args: wt_run, json } => {
+        .Git { action, json } => run_git_command(action, json)?
+        .Worktree { action, json } => run_worktree_command(move action, json)?
+        .RunWorktree { repo, branch, run, json } => {
             let state = resolve_path(.State)?
             let config = resolve_path(.Config)?
-            run_in_worktree(move wt_run, json, state, std.path.join(state, "viz.sock"), resolve_local_machine_id(config))?
+            run_in_worktree(repo, branch, run, json, state, std.path.join(state, "viz.sock"), resolve_local_machine_id(config))?
         }
         .Output { code, stdout, stderr } => {
             if !stdout.is_empty() { std.sys.Stdio.write_out(stdout)? }
@@ -110,7 +110,7 @@ pub fn main() -> u8 {
         } catch {
             MissingBaseDir { message } => {
                 std.sys.Stdio.eprintln(message)
-                2
+                EXIT_USAGE
             }
             std.sys.IoError { kind, path } => {
                 if kind != .BrokenPipe {
@@ -120,7 +120,7 @@ pub fn main() -> u8 {
                         std.sys.Stdio.eprintln("I/O error ($kind): $path")
                     }
                 }
-                1
+                EXIT_FAILURE
             }
         }
     }

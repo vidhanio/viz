@@ -519,11 +519,11 @@ priv fn write_federated_list(
             .Ok(m) => .Some(m)
             .NotFound(name) => {
                 std.sys.Stdio.eprintln("unknown project '$name' across online machines")
-                return 3u8
+                return EXIT_REFUSED
             }
             .Ambiguous { name, machine } => {
                 std.sys.Stdio.eprintln("ambiguous project '$name' on machine '$machine'")
-                return 3u8
+                return EXIT_REFUSED
             }
         }
         .None => .None
@@ -533,7 +533,7 @@ priv fn write_federated_list(
     if json {
         let body = std.json.encode(FederatedListJson { threads, missed_machines: missed })
         std.sys.Stdio.write_out("$body\n")?
-        return if fed_any_online(fed) { 0u8 } else { 4u8 }
+        return if fed_any_online(fed) { EXIT_OK } else { EXIT_CONNECTION }
     }
     let rows: Vec<ThreadRowView> = Vec.with_capacity(threads.len())
     for t in threads {
@@ -555,7 +555,7 @@ priv fn write_federated_list(
     }
     write_thread_rows(rows, ThreadListViewOptions { tree: args.tree, include_archived: args.include_archived })?
     fed_warn_missed(missed.view_of())
-    if fed_any_online(fed) { 0u8 } else { 4u8 }
+    if fed_any_online(fed) { EXIT_OK } else { EXIT_CONNECTION }
 }
 
 priv fn write_federated_projects(
@@ -580,7 +580,7 @@ priv fn write_federated_projects(
     if json {
         let body = std.json.encode(FederatedProjectListJson { projects, missed_machines: missed })
         std.sys.Stdio.write_out("$body\n")?
-        return if fed_any_online(fed) { 0u8 } else { 4u8 }
+        return if fed_any_online(fed) { EXIT_OK } else { EXIT_CONNECTION }
     }
     let out = std.io.StdoutWriter.new()
     for p in projects {
@@ -588,7 +588,7 @@ priv fn write_federated_projects(
     }
     out.finish()?
     fed_warn_missed(missed.view_of())
-    if fed_any_online(fed) { 0u8 } else { 4u8 }
+    if fed_any_online(fed) { EXIT_OK } else { EXIT_CONNECTION }
 }
 
 priv fn write_federated_search(
@@ -598,12 +598,12 @@ priv fn write_federated_search(
 ) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if batch.search_error is .Some(err_msg) {
         std.sys.Stdio.eprintln(err_msg)
-        return 3u8
+        return EXIT_REFUSED
     }
     let any_online = fed_any_online(batch.fed)
     if any_online && args.scope is .Project(ref_key) && !batch.matched_search_project {
         std.sys.Stdio.eprintln("unknown project '${ref_key.as_key()}' across online machines")
-        return 3u8
+        return EXIT_REFUSED
     }
     let merged = batch.fed.merge_search_pages(batch.pages)
     let hits: Vec<FederatedSearchHitJson> = []
@@ -636,7 +636,7 @@ priv fn write_federated_search(
     if json {
         let body = std.json.encode(FederatedSearchJson { hits, missed_machines: missed })
         std.sys.Stdio.write_out("$body\n")?
-        return if any_online { 0u8 } else { 4u8 }
+        return if any_online { EXIT_OK } else { EXIT_CONNECTION }
     }
     let out = std.io.StdoutWriter.new()
     for h in hits {
@@ -645,7 +645,7 @@ priv fn write_federated_search(
     }
     out.finish()?
     fed_warn_missed(missed.view_of())
-    if any_online { 0u8 } else { 4u8 }
+    if any_online { EXIT_OK } else { EXIT_CONNECTION }
 }
 
 /// Execute a multi-machine federated CLI command (`viz machines`, `viz list --all-machines`,
@@ -660,7 +660,7 @@ fn run_federated(
             .Machines => {
                 let batch = fed_probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
                 write_machines_output(batch.fed, targets.view_of(), json)?
-                0u8
+                EXIT_OK
             }
             .List(args) => {
                 let batch = fed_probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
@@ -674,7 +674,7 @@ fn run_federated(
                 let limit = if args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_LIMIT }
                 if (try viz.core.client.search(.All, args.term, 0u64, limit)).is_err() {
                     std.sys.Stdio.eprintln("invalid search query (check term length and limits)")
-                    return 3u8
+                    return EXIT_REFUSED
                 }
                 let batch = fed_probe_peers(targets.view_of(), viz.runtime.wire.SSH_COMMAND_TIMEOUT_NS, .Some(args.clone()))?
                 write_federated_search(batch, args, json)?
@@ -686,7 +686,7 @@ fn run_federated(
         | viz.core.client.RouteError.MachineIncompatible(_)
         | viz.core.client.RouteError.AmbiguousTarget => {
             std.sys.Stdio.eprintln("internal federation routing error while probing machines")
-            1u8
+            EXIT_FAILURE
         }
         _ => ?
     }
@@ -722,7 +722,7 @@ fn run_on_machine(
         .Ok(pair) => pair
         .Err(err) => {
             std.sys.Stdio.eprintln("invalid config in ${err.source}: ${err.detail}")
-            return 1
+            return EXIT_FAILURE
         }
     }
     let sock_path = std.path.join(state_dir, "viz.sock")
@@ -736,14 +736,14 @@ fn run_on_machine(
                 .Ok(c) => c
                 .Err(_) => {
                     std.sys.Stdio.eprintln("invalid SSH configuration for machine '${remote.name}'")
-                    return 2
+                    return EXIT_USAGE
                 }
             }
             return run_action_ssh(command, ssh_cmd, remote.name, remote.id.value, json)?
         }
     }
     std.sys.Stdio.eprintln("unknown machine '${machine_arg.value}' (configure [machines.${machine_arg.value}] in $config_path)")
-    2
+    EXIT_USAGE
 }
 
 /// Builds the full local + configured remote machine target list and dispatches federated
@@ -759,13 +759,13 @@ fn run_federated_command(
         .Ok(pair) => pair
         .Err(err) => {
             std.sys.Stdio.eprintln("invalid config in ${err.source}: ${err.detail}")
-            return 1
+            return EXIT_FAILURE
         }
     }
     let sock_path = std.path.join(state_dir, "viz.sock")
     let .Ok(local_name) = try viz.core.client.MachineName.parse("local") else {
         std.sys.Stdio.eprintln("internal error: invalid local machine name")
-        return 1
+        return EXIT_FAILURE
     }
     let targets: Vec<MachineTarget> = [
         MachineTarget {
@@ -777,13 +777,13 @@ fn run_federated_command(
     for remote in remotes {
         let .Ok(r_name) = try viz.core.client.MachineName.parse(remote.name) else {
             std.sys.Stdio.eprintln("invalid machine name '${remote.name}'")
-            return 2
+            return EXIT_USAGE
         }
         let ssh_cmd = match (try viz.runtime.wire.build_ssh_command(remote.ssh)) {
             .Ok(c) => c
             .Err(_) => {
                 std.sys.Stdio.eprintln("invalid SSH configuration for machine '${remote.name}'")
-                return 2
+                return EXIT_USAGE
             }
         }
         targets.push(MachineTarget {

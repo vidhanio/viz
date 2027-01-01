@@ -23,27 +23,52 @@ pub enum SlashPreference {
     ForceAgent
 }
 
-priv fn is_ascii_space(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+priv fn leading_ws_end(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(d.c) { break }
+        i += d.len
+    }
+    i
+}
+
+priv fn trim_unicode(s: str) -> str {
+    let n = s.len()
+    let start = leading_ws_end(s)
+    if start >= n { return "" }
+    let end = start
+    let i = start
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        if !std.text.is_whitespace(d.c) {
+            end = i
+        }
+    }
+    s[start..end].clone()
 }
 
 priv fn strip_optional_slash(name: str) -> str {
-    let clean = name.trim()
+    let clean = trim_unicode(name)
     if clean.starts_with("/") {
         clean[1..clean.len()].clone()
     } else {
-        clean.clone()
+        clean
     }
 }
 
 priv fn split_command(body: str) -> (str, str) {
     let n = body.len()
     let i: u64 = 0
-    while i < n && !is_ascii_space(body.byte(i)) {
-        i += 1
+    while i < n {
+        let d = std.text.decode_char(body, i)
+        if std.text.is_whitespace(d.c) { break }
+        i += d.len
     }
     let name = body[0..i].clone()
-    let args = if i < n { body[i..n].trim() } else { "" }
+    let args = if i < n { trim_unicode(body[i..n]) } else { "" }
     (name, args)
 }
 
@@ -68,14 +93,10 @@ priv fn has_agent_command(agent_commands: [AgentCommand], name: str) -> bool {
 /// Escapes text whose trimmed form starts with `/` by adding one leading `/`,
 /// guaranteeing `resolve_slash_input` delivers it as `.LiteralText`.
 pub fn escape_literal_slash(text: str) -> str {
-    let trimmed = text.trim()
-    if !trimmed.starts_with("/") {
-        return text.clone()
-    }
+    let i = leading_ws_end(text)
     let n = text.len()
-    let i: u64 = 0
-    while i < n && is_ascii_space(text.byte(i)) {
-        i += 1
+    if i >= n || text.byte(i) != '/' {
+        return text.clone()
     }
     "${text[0..i]}/${text[i..n]}"
 }
@@ -94,7 +115,7 @@ pub fn resolve_slash_input(
     agent_commands: [AgentCommand],
     preference: SlashPreference = .Auto,
 ) -> SlashResolution {
-    let trimmed = raw.trim()
+    let trimmed = trim_unicode(raw)
     if !trimmed.starts_with("/") {
         return .LiteralText(raw.clone())
     }

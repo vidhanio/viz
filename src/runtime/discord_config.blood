@@ -1,24 +1,8 @@
-/// Phase 2h Configuration: Parse-don't-validate TOML loader for `[connectors.discord.<name>]`.
+/// Parse-don't-validate TOML loader for `[connectors.discord.<name>]`.
 ///
-/// Parses Discord connector sections using Blood's official `toml` package, storing only
-/// `SecretRef` environment variable names (never raw credentials), rejecting any raw
-/// `token =` field with a clear security error, and validating snowflake IDs and URLs.
+/// Stores only `SecretRef` environment variable names (never raw credentials), rejecting any raw
+/// `token =` field with a clear security error, and validating snowflake IDs and access rules.
 namespace viz.runtime
-
-/// Structured errors returned when parsing `[connectors.discord.<name>]` TOML configuration.
-/// Never echoes raw secret or token values.
-@derive(Eq, Show)
-pub enum DiscordConfigError {
-    ReadFailed(str)
-    InvalidToml(str)
-    RawTokenForbidden { connector: str, field: str }
-    InvalidSlug(str)
-    MissingField { connector: str, field: str }
-    InvalidField { connector: str, field: str, detail: str }
-    InvalidSecretRef { connector: str, detail: str }
-    InvalidSnowflake { connector: str, field: str, raw: str }
-    UnknownField { connector: str, field: str }
-}
 
 /// Named reference to an external secret (an environment variable name).
 /// Connector configuration stores only this reference name, never the raw credential.
@@ -28,20 +12,18 @@ pub struct SecretRef {
 }
 
 /// Parses and validates an ASCII environment variable reference (`[A-Za-z_][A-Za-z0-9_]*`).
-pub fn SecretRef.parse(raw: str, connector: str = "*") -> SecretRef fails { DiscordConfigError } {
+pub fn SecretRef.parse(raw: str, section: str = "connectors.discord") -> SecretRef fails { ConfigError } {
     if raw.is_empty() {
-        fail .InvalidSecretRef { connector: connector.clone(), detail: "secret reference must be non-empty" }
+        fail .InvalidField { section: section.clone(), field: "token_env", detail: "secret reference must be non-empty" }
     }
     let first = raw.byte(0)
-    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
-    if !first_ok {
-        fail .InvalidSecretRef { connector: connector.clone(), detail: "secret reference must start with an ASCII letter or '_'" }
+    if !(std.text.is_ascii_alpha(first) || first == '_') {
+        fail .InvalidField { section: section.clone(), field: "token_env", detail: "secret reference must start with an ASCII letter or '_'" }
     }
     for i in 1u64..raw.len() {
         let b = raw.byte(i)
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-        if !ok {
-            fail .InvalidSecretRef { connector: connector.clone(), detail: "secret reference contains invalid character" }
+        if !(std.text.is_ascii_alnum(b) || b == '_') {
+            fail .InvalidField { section: section.clone(), field: "token_env", detail: "secret reference contains invalid character" }
         }
     }
     SecretRef { env_var: raw.clone() }
@@ -147,47 +129,29 @@ pub fn DiscordTomlConfig.to_access_policy(c: DiscordTomlConfig) -> DiscordAccess
     for u in c.allowed_users { let _ = allowed_users.insert(u) }
     let allowed_channels = Set.new<discord.ChannelId>()
     for ch in c.allowed_channels { let _ = allowed_channels.insert(ch) }
-    DiscordAccessPolicy {
-        owners
-        allowed_users
-        allowed_channels
-        allow_dm: c.allow_dm
-    }
-}
-
-/// Parses all `[connectors.discord.<name>]` sections from a TOML string.
-/// Returns an empty `Vec` when `[connectors]` or `[connectors.discord]` is absent.
-pub fn parse_discord_configs_toml(raw_toml: str) -> Vec<DiscordTomlConfig> fails { DiscordConfigError } {
-    let root = toml.parse(raw_toml) catch {
-        _ => fail .InvalidToml("invalid TOML syntax")
-    }
-    parse_discord_configs_value(root)?
+    DiscordAccessPolicy { owners, allowed_users, allowed_channels, allow_dm: c.allow_dm }
 }
 
 /// Parses all `[connectors.discord.<name>]` sections from a pre-parsed `toml.Value` root table.
 /// Supports optional global `[connectors.discord]` `owners` inherited by every profile
 /// (merging and deduping `owners`).
-pub fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> fails { DiscordConfigError } {
+fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> fails { ConfigError } {
     let .Some(connectors_val) = root.get("connectors") else { return [] }
-    let toml.Value.Table { .. } = connectors_val else {
-        fail .InvalidField { connector: "*", field: "connectors", detail: "expected TOML table" }
-    }
+    let _ = toml_expect_table(connectors_val, "connectors", "connectors")?
     let .Some(discord_val) = connectors_val.get("discord") else { return [] }
-    let toml.Value.Table { entries } = discord_val else {
-        fail .InvalidField { connector: "*", field: "connectors.discord", detail: "expected TOML table" }
-    }
+    let section = "connectors.discord"
+    let entries = toml_expect_table(discord_val, section, section)?
 
     let global_owners: Vec<discord.UserId> = []
-
     for entry in entries {
         if dcfg_is_forbidden_raw_token_key(entry.key) {
-            fail .RawTokenForbidden { connector: "*", field: entry.key.clone() }
+            fail .RawTokenForbidden { section, field: entry.key.clone() }
         }
         match entry.key {
-            "owners" => global_owners = dcfg_parse_user_ids("*", "owners", entry.value)?
+            "owners" => global_owners = dcfg_parse_user_ids(section, "owners", entry.value)?
             _ => match entry.value {
                 toml.Value.Table { .. } => {}
-                _ => fail .UnknownField { connector: "*", field: entry.key.clone() }
+                _ => fail .UnknownKey { section, field: entry.key.clone() }
             }
         }
     }
@@ -195,153 +159,123 @@ pub fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> f
     let configs: Vec<DiscordTomlConfig> = []
     for entry in entries {
         if entry.key == "owners" { continue }
-        let slug = dcfg_validate_slug(entry.key)?
-        let toml.Value.Table { entries: fields } = entry.value else {
-            fail .InvalidField { connector: slug, field: "connectors.discord.$slug", detail: "expected TOML table" }
+        let slug = entry.key
+        if !viz.core.is_valid_discord_profile(slug) {
+            fail .InvalidField {
+                section,
+                field: slug.clone(),
+                detail: "connector name must be non-empty ASCII slug characters ([A-Za-z0-9][A-Za-z0-9_-]*)",
+            }
         }
-        configs.push(dcfg_parse_connector_table(slug, fields, global_owners)?)
+        let child_section = "connectors.discord.$slug"
+        let fields = toml_expect_table(entry.value, child_section, child_section)?
+        configs.push(dcfg_parse_connector_table(slug, child_section, fields, global_owners)?)
     }
     configs
 }
 
-/// Loads and parses `[connectors.discord.<name>]` sections from a TOML file via `std.sys.Fs`.
-pub fn load_discord_configs_file(path: str) -> Vec<DiscordTomlConfig> needs { std.sys.Fs } fails { DiscordConfigError } {
-    let text = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => fail .ReadFailed(path.clone())
-        std.Malformed { .. } => fail .InvalidToml("configuration file is not valid UTF-8")
-    }
-    parse_discord_configs_toml(text)?
-}
-
-// --- Private TOML validation helpers (`dcfg_` prefix) ---
-
-priv fn dcfg_validate_slug(raw: str) -> str fails { DiscordConfigError } {
-    if !viz.core.is_valid_discord_profile(raw) {
-        fail .InvalidSlug("connector name '$raw' must be non-empty ASCII slug characters ([A-Za-z0-9][A-Za-z0-9_-]*)")
-    }
-    raw.clone()
-}
-
 priv fn dcfg_is_forbidden_raw_token_key(key: str) -> bool {
-    let lower = std.text.ascii_lower_str(key)
-    match lower {
+    match std.text.ascii_lower_str(key) {
         "token" | "bot_token" | "raw_token" | "secret" | "secret_token" => true
         _ => false
     }
 }
 
-priv fn dcfg_parse_bool(connector: str, field: str, val: toml.Value) -> bool fails { DiscordConfigError } {
-    let toml.Value.Bool { v } = val else {
-        fail .InvalidField { connector: connector.clone(), field: field.clone(), detail: "expected boolean" }
-    }
-    v
-}
-
-priv fn dcfg_parse_snowflake(connector: str, field: str, val: toml.Value) -> discord.Snowflake fails { DiscordConfigError } {
+priv fn dcfg_parse_snowflake(section: str, field: str, val: toml.Value) -> discord.Snowflake fails { ConfigError } {
     match val {
         toml.Value.Str { v } => {
             discord.Snowflake.from_str(v) catch {
-                discord.InvalidId {} => fail .InvalidSnowflake {
-                    connector: connector.clone()
-                    field: field.clone()
-                    raw: v.clone()
+                discord.InvalidId {} => fail .InvalidField {
+                    section: section.clone(),
+                    field: field.clone(),
+                    detail: "invalid snowflake ID",
                 }
             }
         }
         toml.Value.Int { v } => {
             if v <= 0 {
-                fail .InvalidSnowflake {
-                    connector: connector.clone()
-                    field: field.clone()
-                    raw: "$v"
+                fail .InvalidField {
+                    section: section.clone(),
+                    field: field.clone(),
+                    detail: "invalid snowflake ID",
                 }
             }
             discord.Snowflake.new(v.to_u64())
         }
         _ => fail .InvalidField {
-            connector: connector.clone()
-            field: field.clone()
-            detail: "expected snowflake string or positive integer"
+            section: section.clone(),
+            field: field.clone(),
+            detail: "expected snowflake string or positive integer",
         }
     }
 }
 
-priv fn dcfg_parse_user_ids(connector: str, field: str, val: toml.Value) -> Vec<discord.UserId> fails { DiscordConfigError } {
+priv fn dcfg_parse_snowflakes(section: str, field: str, val: toml.Value) -> Vec<discord.Snowflake> fails { ConfigError } {
     let toml.Value.Array { items } = val else {
-        fail .InvalidField { connector: connector.clone(), field: field.clone(), detail: "expected array of user snowflake IDs" }
+        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected array of snowflake IDs" }
     }
-    let out: Vec<discord.UserId> = Vec.with_capacity(items.len())
+    let out: Vec<discord.Snowflake> = Vec.with_capacity(items.len())
     for item in items {
-        let sf = dcfg_parse_snowflake(connector, field, item)?
-        let uid = discord.UserId.from_snowflake(sf)
-        if !out.contains(uid) { out.push(uid) }
+        let sf = dcfg_parse_snowflake(section, field, item)?
+        if !out.contains(sf) { out.push(sf) }
     }
     out
 }
 
-priv fn dcfg_parse_channel_ids(connector: str, field: str, val: toml.Value) -> Vec<discord.ChannelId> fails { DiscordConfigError } {
-    let toml.Value.Array { items } = val else {
-        fail .InvalidField { connector: connector.clone(), field: field.clone(), detail: "expected array of channel snowflake IDs" }
-    }
-    let out: Vec<discord.ChannelId> = Vec.with_capacity(items.len())
-    for item in items {
-        let sf = dcfg_parse_snowflake(connector, field, item)?
-        let cid = discord.ChannelId.from_snowflake(sf)
-        if !out.contains(cid) { out.push(cid) }
-    }
-    out
+priv fn dcfg_parse_user_ids(section: str, field: str, val: toml.Value) -> Vec<discord.UserId> fails { ConfigError } {
+    let raw = dcfg_parse_snowflakes(section, field, val)?
+    [discord.UserId.from_snowflake(sf) for sf in raw]
+}
+
+priv fn dcfg_parse_channel_ids(section: str, field: str, val: toml.Value) -> Vec<discord.ChannelId> fails { ConfigError } {
+    let raw = dcfg_parse_snowflakes(section, field, val)?
+    [discord.ChannelId.from_snowflake(sf) for sf in raw]
 }
 
 priv fn dcfg_parse_connector_table(
     name: str,
-    fields: Vec<toml.Entry>,
+    section: str,
+    fields: [toml.Entry],
     global_owners: Vec<discord.UserId>,
-) -> DiscordTomlConfig fails { DiscordConfigError } {
-    let enabled: bool = true
-    let token_env: Option<SecretRef> = .None
-    let profile_owners: Vec<discord.UserId> = []
-    let allowed_users: Vec<discord.UserId> = []
-    let allowed_channels: Vec<discord.ChannelId> = []
-    let allow_dm: bool = false
-
+) -> DiscordTomlConfig fails { ConfigError } {
     // Security check first: reject any raw token field regardless of other errors,
     // without ever echoing the field's value.
     for entry in fields {
         if dcfg_is_forbidden_raw_token_key(entry.key) {
-            fail .RawTokenForbidden { connector: name.clone(), field: entry.key.clone() }
+            fail .RawTokenForbidden { section: section.clone(), field: entry.key.clone() }
         }
     }
+
+    let enabled = true
+    let token_env: Option<SecretRef> = .None
+    let profile_owners: Vec<discord.UserId> = []
+    let allowed_users: Vec<discord.UserId> = []
+    let allowed_channels: Vec<discord.ChannelId> = []
+    let allow_dm = false
 
     for entry in fields {
         let k = entry.key
         match k {
-            "enabled" => enabled = dcfg_parse_bool(name, k, entry.value)?
+            "enabled" => enabled = toml_expect_bool(entry.value, section, k)?
             "token_env" => {
-                let toml.Value.Str { v } = entry.value else {
-                    fail .InvalidField { connector: name.clone(), field: k.clone(), detail: "expected env var name string" }
-                }
-                let parsed_ref = SecretRef.parse(v, name)?
-                token_env = .Some(parsed_ref)
+                let v = toml_expect_str(entry.value, section, k)?
+                token_env = .Some(SecretRef.parse(v, section)?)
             }
-            "owners" => profile_owners = dcfg_parse_user_ids(name, k, entry.value)?
-            "allowed_users" => allowed_users = dcfg_parse_user_ids(name, k, entry.value)?
-            "allowed_channels" => allowed_channels = dcfg_parse_channel_ids(name, k, entry.value)?
-            "allow_dm" => allow_dm = dcfg_parse_bool(name, k, entry.value)?
-            _ => fail .UnknownField { connector: name.clone(), field: k.clone() }
+            "owners" => profile_owners = dcfg_parse_user_ids(section, k, entry.value)?
+            "allowed_users" => allowed_users = dcfg_parse_user_ids(section, k, entry.value)?
+            "allowed_channels" => allowed_channels = dcfg_parse_channel_ids(section, k, entry.value)?
+            "allow_dm" => allow_dm = toml_expect_bool(entry.value, section, k)?
+            _ => fail .UnknownKey { section: section.clone(), field: k.clone() }
         }
     }
 
     let .Some(resolved_token_env) = token_env else {
-        fail .MissingField { connector: name.clone(), field: "token_env" }
+        fail .MissingField { section: section.clone(), field: "token_env" }
     }
 
-    let owners: Vec<discord.UserId> = global_owners.clone()
+    let owners = global_owners.clone()
     for uid in profile_owners {
-        if !owners.contains(uid) {
-            owners.push(uid)
-        }
+        if !owners.contains(uid) { owners.push(uid) }
     }
 
     DiscordTomlConfig {

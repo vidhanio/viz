@@ -201,9 +201,10 @@ priv fn format_answer_json(project_id: Option<u64>, thread_id: u64, question_id:
     })
 }
 
-fn questions_command(args: QuestionsArgs, json: bool, mut c: viz.core.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
-    if args.next {
-        let blocked = match args.thread {
+fn questions_command(thread: Option<TargetRef>, next: bool, format: OutputFormat, mut c: viz.core.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
+    let json = format == .Json
+    if next {
+        let blocked = match thread {
             .Some(key) => {
                 let t = c.locate(key.as_key())?
                 c.next_blocked_thread(.Some(t))
@@ -229,7 +230,7 @@ fn questions_command(args: QuestionsArgs, json: bool, mut c: viz.core.client.Cli
         write_questions_human(qs.view_of())?
         return
     }
-    let items = match args.thread {
+    let items = match thread {
         .Some(key) => {
             let t = c.locate(key.as_key())?
             collect_questions(c, t.project_u64(), t.thread.value, true)
@@ -243,12 +244,12 @@ fn questions_command(args: QuestionsArgs, json: bool, mut c: viz.core.client.Cli
     write_questions_human(items.view_of())?
 }
 
-fn answer_command(args: AnswerArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
-    let t = c.locate(args.thread.as_key())?
+fn answer_command(thread: TargetRef, question: PositiveId, choice: AnswerChoice, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+    let t = c.locate(thread.as_key())?
     let pid = t.project_u64()
     let tid = t.thread.value
-    let qid = args.question.value
-    let answer_val: viz.core.AnswerValue = match args.choice {
+    let qid = question.value
+    let answer_val: viz.core.AnswerValue = match choice {
         .Choose(opt) => .AllowOption(opt.clone())
         .Fields(pairs) => .FormSubmit(pairs.clone())
         .Accept => .AcceptUrl
@@ -258,7 +259,7 @@ fn answer_command(args: AnswerArgs, json: bool, mut link: viz.runtime.wire.PeerL
     let .Some(cmd) = submitted else { fail .Refused }
     link.perform(mut c, cmd)?
     if json {
-        std.sys.Stdio.write_out("${format_answer_json(pid, tid, qid, args.choice)}\n")?
+        std.sys.Stdio.write_out("${format_answer_json(pid, tid, qid, choice)}\n")?
     }
 }
 
@@ -351,9 +352,9 @@ priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails {
     out.finish()?
 }
 
-fn tasks_command(args: TasksArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
-    if args.cancel is .Some(task_id) {
-        let .Some(thread_ref) = args.thread else { fail NotFound {} }
+fn tasks_command(thread: Option<TargetRef>, cancel: Option<str>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+    if cancel is .Some(task_id) {
+        let .Some(thread_ref) = thread else { fail NotFound {} }
         let t = c.locate(thread_ref.as_key())?
         let cmd = c.cancel_task(t.thread, task_id)
         link.perform(mut c, cmd)?
@@ -364,7 +365,7 @@ fn tasks_command(args: TasksArgs, json: bool, mut link: viz.runtime.wire.PeerLin
         }
         return
     }
-    let data = match args.thread {
+    let data = match thread {
         .Some(key) => {
             let t = c.locate(key.as_key())?
             collect_tasks_output(c, t.project_u64(), t.thread.value, true)
@@ -376,6 +377,28 @@ fn tasks_command(args: TasksArgs, json: bool, mut link: viz.runtime.wire.PeerLin
         return
     }
     write_tasks_human(data)?
+}
+
+@derive(std.Json)
+priv struct SlashHelpJson {
+    priv help: str
+    priv commands: Vec<str>
+}
+
+priv fn parse_slash_stop_tree(args: str) -> Option<bool> {
+    match args {
+        "" => .Some(false)
+        "tree" | "--tree" => .Some(true)
+        _ => .None
+    }
+}
+
+priv fn parse_slash_help_json(args: str, cli_json: bool) -> Option<bool> {
+    match args {
+        "" => .Some(cli_json)
+        "--json" => .Some(true)
+        _ => .None
+    }
 }
 
 priv fn viz_slash_commands() -> Vec<str> {
@@ -434,14 +457,27 @@ fn resolve_cli_slash(
         .SendText(text) => .SendText(text)
         .Unknown(name) => {
             std.sys.Stdio.eprintln("unknown slash command '/$name' (prefix with '//' to send a literal slash or pass --command)")
-            .Handled(2)
+            .Handled(EXIT_USAGE)
         }
         .LocalViz { name, args } => {
             let thread_ref = TargetRef.Id(thread_id)
             match name {
-                "help" => std.sys.Stdio.write_out(help_text(.Short))?
+                "help" => {
+                    let .Some(use_json) = parse_slash_help_json(args, options.json) else {
+                        std.sys.Stdio.eprintln("invalid /help argument '$args' (expected empty or '--json')")
+                        return .Handled(EXIT_USAGE)
+                    }
+                    if use_json {
+                        write_json_line(SlashHelpJson { help: help_text(.Short), commands: viz_slash_commands() })?
+                    } else {
+                        std.sys.Stdio.write_out(help_text(.Short))?
+                    }
+                }
                 "stop" => {
-                    let tree = args == "tree"
+                    let .Some(tree) = parse_slash_stop_tree(args) else {
+                        std.sys.Stdio.eprintln("invalid /stop argument '$args' (expected empty, 'tree', or '--tree')")
+                        return .Handled(EXIT_USAGE)
+                    }
                     let cmd = if tree {
                         c.stop_tree(target.thread)
                     } else {
@@ -453,16 +489,16 @@ fn resolve_cli_slash(
                     write_stop_output(c, project_id, thread_id, scope, cmd.id, options.json)?
                 }
                 "queue" => queue_command(.List { thread: .Some(thread_ref) }, options.json, mut link, mut c)?
-                "questions" => questions_command(QuestionsArgs { thread: .Some(thread_ref), next: false }, options.json, mut c)?
-                "tasks" => tasks_command(TasksArgs { thread: .Some(thread_ref), cancel: .None }, options.json, mut link, mut c)?
+                "questions" => questions_command(.Some(thread_ref), false, if options.json { .Json } else { .Plain }, mut c)?
+                "tasks" => tasks_command(.Some(thread_ref), .None, options.json, mut link, mut c)?
                 "models" => models_command(.None, options.json, mut c)?
-                "usage" => usage_command(UsageArgs { scope: .Thread(thread_ref) }, options.json, mut link, mut c)?
+                "usage" => usage_command(.Thread(thread_ref), options.json, mut link, mut c)?
                 _ => {
                     std.sys.Stdio.eprintln("unknown viz slash command '/$name'")
-                    return .Handled(2)
+                    return .Handled(EXIT_USAGE)
                 }
             }
-            .Handled(0)
+            .Handled(EXIT_OK)
         }
     }
 }

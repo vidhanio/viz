@@ -47,48 +47,48 @@ priv fn report_worktree_error(err: viz.runtime.WorktreeError) -> u8 needs { std.
     match err {
         .InvalidPath { path, detail } => {
             std.sys.Stdio.eprintln("invalid worktree path '$path': $detail")
-            2
+            EXIT_USAGE
         }
         .AlreadyExists { path } => {
             std.sys.Stdio.eprintln("refused: destination path already exists: $path")
-            3
+            EXIT_REFUSED
         }
         .NotALinkedWorktree { path } => {
             std.sys.Stdio.eprintln("refused: '$path' is the main repository, not a linked worktree")
-            3
+            EXIT_REFUSED
         }
         .UnsafeRemoval { preview } => {
             let joined = std.text.join(preview.reasons, "; ")
             std.sys.Stdio.eprintln("refused to remove worktree '${preview.worktree.path}': $joined (pass --force to override)")
-            3
+            EXIT_REFUSED
         }
         .Git { error } => report_git_error(error)
         .Io { kind, path } => {
             std.sys.Stdio.eprintln("I/O error ($kind): $path")
-            1
+            EXIT_FAILURE
         }
         .GitCommandFailed { command, code, stderr } => {
             std.sys.Stdio.eprintln("$command failed (exit $code): $stderr")
-            1
+            EXIT_FAILURE
         }
         .SetupFailed { path, code, stderr, cleaned_up } => {
             std.sys.Stdio.eprintln("worktree setup failed for '$path' (exit $code, cleaned_up=$cleaned_up): $stderr")
-            1
+            EXIT_FAILURE
         }
         .SetupTimedOut { path, timeout_ms, cleaned_up } => {
             std.sys.Stdio.eprintln("worktree setup timed out for '$path' after ${timeout_ms}ms (cleaned_up=$cleaned_up)")
-            124
+            EXIT_TIMEOUT
         }
         .SetupInterrupted { path, detail, cleaned_up } => {
             std.sys.Stdio.eprintln("worktree setup interrupted for '$path' (cleaned_up=$cleaned_up): $detail")
-            6
+            EXIT_INTERRUPTED
         }
         .CleanupIncomplete { path, cause, cleanup_error, manual_steps } => {
             std.sys.Stdio.eprintln("worktree cleanup incomplete for '$path': $cause; cleanup error: $cleanup_error")
             for step in manual_steps {
                 std.sys.Stdio.eprintln("  manual step: $step")
             }
-            1
+            EXIT_FAILURE
         }
     }
 }
@@ -141,10 +141,11 @@ priv fn repo_hash_dir(repo_root_path: str) -> str {
 }
 
 /// Dispatch local `viz worktree` lifecycle subcommands.
-fn run_worktree_command(move cmd: WorktreeCommand, json: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    match move cmd {
-        .Create { path, branch, repo, base, setup, timeout_ms } => {
-            let (repo_root, _) = match (try viz.runtime.open_repo(repo.value)) {
+fn run_worktree_command(move action: WorktreeAction, json: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    match move action {
+        .Create { branch, repo, base, setup, timeout, path } => {
+            let repo_path = if repo is .Some(r) { r.value } else { "." }
+            let (repo_root, _) = match (try viz.runtime.open_repo(repo_path)) {
                 .Ok(pair) => pair
                 .Err(e) => return report_git_error(e)
             }
@@ -164,6 +165,10 @@ fn run_worktree_command(move cmd: WorktreeCommand, json: bool) -> u8 needs { std
                 }
                 .None => .None
             }
+            let timeout_ms: Option<u64> = timeout.map { move d =>
+                let ms = d.nanos / 1_000_000u64
+                if ms == 0u64 { 1u64 } else { ms }
+            }
             let cfg = viz.runtime.WorktreeConfig {
                 setup_cmd,
                 setup_timeout_ms: timeout_ms ?? (viz.runtime.WorktreeConfig {}).setup_timeout_ms,
@@ -180,15 +185,15 @@ fn run_worktree_command(move cmd: WorktreeCommand, json: bool) -> u8 needs { std
                     setup_ran: created.setup_ran,
                     setup_stdout: created.setup_stdout,
                 })?
-                return 0
+                return EXIT_OK
             }
             let out = std.io.StdoutWriter.new()
             out.write_str("path: ${created.path.path}\nbranch: ${created.branch.value}\nrepo: ${created.repo_root.path}\n")?
             if created.setup_ran { out.write_str("setup: ok\n")? }
             out.finish()?
-            0
+            EXIT_OK
         }
-        .Remove { path, force } => {
+        .Remove { force, path } => {
             let wt_root = match (try viz.runtime.RepoRoot.parse(path.value)) {
                 .Ok(r) => r
                 .Err(e) => return report_git_error(e)
@@ -203,11 +208,11 @@ fn run_worktree_command(move cmd: WorktreeCommand, json: bool) -> u8 needs { std
                     forced: force && !preview.safe,
                     preview: preview_to_json(preview),
                 })?
-                return 0
+                return EXIT_OK
             }
             let suffix = if force && !preview.safe { " (forced)" } else { "" }
             std.sys.Stdio.write_out("removed ${preview.worktree.path}${suffix}\n")?
-            0
+            EXIT_OK
         }
     }
 }
@@ -218,13 +223,14 @@ fn run_worktree_command(move cmd: WorktreeCommand, json: bool) -> u8 needs { std
 /// admission; any post-admission non-zero exit or I/O failure preserves the worktree and
 /// prints its path on stderr.
 fn run_in_worktree(
-    move args: RunWorktreeArgs,
+    repo: DirArg,
+    move branch_opt: Option<BranchNameArg>,
+    run_args: RunArgs,
     json: bool,
     state_dir: str,
     socket: str,
     machine_id: u64 = 1u64,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
-    let RunWorktreeArgs { repo, branch: branch_opt, run: run_args } = move args
     let prepared = match prepare_worktree_run(run_args, socket, json, machine_id)? {
         .Ok(p) => move p
         .Err(code) => return code

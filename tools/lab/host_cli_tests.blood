@@ -142,17 +142,40 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, --command /s
             assert(gc_cur.field("removed")?.as_u64()? == 0)
             assert(gc_cur.field("retained")?.as_u64()? == 0)
 
-            // [P1-14] Non-UTF-8 stdin reports clean error instead of generic refusal.
+            // [P1-14] Non-UTF-8 and empty stdin report clean exit 2 without leaking blobs or orphan threads.
             let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8]
             let utf8_out = proc_cli_bytes_stdin(cfg, ["run", "-"], bad_utf8.view_of())?
             assert(!utf8_out.timed_out && utf8_out.status == .Code { code: 2 })
             assert(utf8_out.stdout.is_empty())
             assert(utf8_out.stderr.contains("invalid UTF-8 in prompt on stdin"))
 
-            // [P0-20] viz send THREAD "/stop" --command sends /stop to the agent instead of local viz stop!
+            let empty_stdin_out = proc_cli_bytes_stdin(cfg, ["run", "-", "--attach", sample_file.clone()], std.bytes.of_str("   \n").view_of())?
+            assert(!empty_stdin_out.timed_out && empty_stdin_out.status == .Code { code: 2 })
+            assert(empty_stdin_out.stdout.is_empty())
+            assert(empty_stdin_out.stderr.contains("non-empty"))
+            let list_after_empty = proc_cli(cfg, ["list", "--json"])?
+            assert(proc_json_count(std.json.Cursor.new(list_after_empty))? == 0)
+            let gc_after_empty = proc_cli(cfg, ["blob", "gc", "--retention", "0s", "--json"])?
+            assert(std.json.Cursor.new(gc_after_empty).field("removed")?.as_u64()? == 0)
+
+            // [P0-20] viz send THREAD "/stop" --command sends /stop to the agent; /help --json emits valid JSON; /stop --tree stops subtree.
             let base_create = proc_cli(cfg, ["thread", "create", "Base", "--json"])?
             let base_tid = std.json.Cursor.new(base_create).field("thread")?.as_u64()?
             assert(proc_cli(cfg, ["send", "$base_tid", "/stop", "--command"])? == "started /stop\n")
+
+            let slash_help_json = proc_cli(cfg, ["send", "$base_tid", "/help --json"])?
+            let sh_cur = std.json.Cursor.new(slash_help_json)
+            assert(sh_cur.field("help")?.as_str()?.contains("Usage: viz"))
+            assert(proc_json_count(sh_cur.field("commands")?)? >= 5u64)
+
+            let bad_stop_arg = proc_cli_raw(cfg, ["send", "$base_tid", "/stop bogus"])?
+            assert(!bad_stop_arg.timed_out && bad_stop_arg.status == .Code { code: 2 })
+            assert(bad_stop_arg.stdout.is_empty())
+
+            let stop_tree_json = proc_cli(cfg, ["send", "$base_tid", "/stop --tree", "--json"])?
+            let st_cur = std.json.Cursor.new(stop_tree_json)
+            assert(st_cur.field("tree")?.as_bool()?)
+            assert(st_cur.field("stopped")?.as_bool()?)
 
             // [P0-19] viz send --queue never prints "steered".
             let _ = proc_cli(cfg, ["send", "$base_tid", "hold", "--detach"])?

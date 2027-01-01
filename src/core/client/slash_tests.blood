@@ -77,10 +77,13 @@ test "escape_literal_slash always resolves back to literal text" {
     let agent_cmds = sample_agent_commands()
     let samples = [
         "/stop"
+        "/stop --tree"
+        "/help --json"
         "/review diff"
         "/compact"
         "/bogus"
         "//already"
+        "//server/share/path"
         "///triple"
         "/"
         "hello"
@@ -93,4 +96,16 @@ test "escape_literal_slash always resolves back to literal text" {
         assert(!is_agent_slash_command(escaped, viz_cmds, agent_cmds))
         assert(!is_agent_slash_command(escaped, viz_cmds, agent_cmds, .ForceAgent))
     }
+
+    // Unicode and ASCII control whitespace (NBSP, ideographic space, form feed) are handled
+    // consistently across escape_literal_slash, split_command, and resolve_slash_input.
+    assert(escape_literal_slash("\u{00A0}/help") == "\u{00A0}//help")
+    assert(escape_literal_slash("\u{3000}//server/share") == "\u{3000}///server/share")
+    assert(escape_literal_slash("\x0c/stop") == "\x0c//stop")
+    assert(resolve_slash_input("\u{00A0}//help", viz_cmds, agent_cmds) == .LiteralText("/help"))
+    assert(resolve_slash_input("\u{3000}///server/share", viz_cmds, agent_cmds) == .LiteralText("//server/share"))
+    assert(resolve_slash_input("\x0c//stop", viz_cmds, agent_cmds) == .LiteralText("/stop"))
+    assert(resolve_slash_input("\u{00A0}/stop\u{00A0}--tree\u{3000}", viz_cmds, agent_cmds) == .VizCommand { name: "stop", args: "--tree" })
+    assert(resolve_slash_input("/help --json", viz_cmds, agent_cmds) == .VizCommand { name: "help", args: "--json" })
+    assert(resolve_slash_input("/\u{00A0}literal", viz_cmds, agent_cmds) == .LiteralText("/\u{00A0}literal"))
 }

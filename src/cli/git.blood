@@ -28,23 +28,13 @@ priv struct QuotedChangeJson {
     priv prompt: str
 }
 
-priv fn diff_scope_label(scope: GitDiffScope) -> str {
+priv fn diff_scope_label(scope: viz.runtime.DiffScope) -> str {
     match scope {
         .WorkingTree => "working_tree"
         .Staged => "staged"
         .Unstaged => "unstaged"
-        .Commit(rev) => "commit:${rev.value}"
-        .BranchRange { base, head } => "range:${base.value}..${head.value}"
-    }
-}
-
-priv fn to_runtime_scope(scope: GitDiffScope) -> viz.runtime.DiffScope {
-    match scope {
-        .WorkingTree => .WorkingTree
-        .Staged => .Staged
-        .Unstaged => .Unstaged
-        .Commit(rev) => .Commit(rev.value.clone())
-        .BranchRange { base, head } => .BranchRange { base: base.value.clone(), head: head.value.clone() }
+        .Commit(rev) => "commit:$rev"
+        .BranchRange { base, head } => "range:$base..$head"
     }
 }
 
@@ -57,22 +47,22 @@ fn opt_branch_str(b: Option<viz.runtime.BranchName>) -> Option<str> {
 
 fn report_git_error(err: viz.runtime.GitError) -> u8 needs { std.sys.Stdio } {
     match err {
-        .NotARepo { path } => { std.sys.Stdio.eprintln("not a git repository: $path"); 1 }
-        .BareRepo { path } => { std.sys.Stdio.eprintln("bare git repository is not supported: $path"); 1 }
-        .InvalidRef { name } => { std.sys.Stdio.eprintln("invalid git ref: $name"); 2 }
-        .InvalidScope { detail } => { std.sys.Stdio.eprintln("invalid diff scope: $detail"); 2 }
+        .NotARepo { path } => { std.sys.Stdio.eprintln("not a git repository: $path"); EXIT_FAILURE }
+        .BareRepo { path } => { std.sys.Stdio.eprintln("bare git repository is not supported: $path"); EXIT_FAILURE }
+        .InvalidRef { name } => { std.sys.Stdio.eprintln("invalid git ref: $name"); EXIT_USAGE }
+        .InvalidScope { detail } => { std.sys.Stdio.eprintln("invalid diff scope: $detail"); EXIT_USAGE }
         .InvalidLineRange { start_line, end_line, max_line } => {
             std.sys.Stdio.eprintln("invalid line range ${start_line}..=${end_line} (file has ${max_line} line(s))")
-            1
+            EXIT_FAILURE
         }
         .UnsafePath { path, detail } => {
             std.sys.Stdio.eprintln("refused unsafe file path '$path': $detail")
-            2
+            EXIT_USAGE
         }
-        .NotFound { path } => { std.sys.Stdio.eprintln("file not found: $path"); 1 }
-        .BinaryFile { path } => { std.sys.Stdio.eprintln("cannot quote binary file: $path"); 1 }
-        .Git { error } => { std.sys.Stdio.eprintln("git error: $error"); 1 }
-        .Io { kind, path } => { std.sys.Stdio.eprintln("I/O error ($kind): $path"); 1 }
+        .NotFound { path } => { std.sys.Stdio.eprintln("file not found: $path"); EXIT_FAILURE }
+        .BinaryFile { path } => { std.sys.Stdio.eprintln("cannot quote binary file: $path"); EXIT_FAILURE }
+        .Git { error } => { std.sys.Stdio.eprintln("git error: $error"); EXIT_FAILURE }
+        .Io { kind, path } => { std.sys.Stdio.eprintln("I/O error ($kind): $path"); EXIT_FAILURE }
     }
 }
 
@@ -81,15 +71,27 @@ fn write_json_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sy
 }
 
 /// Dispatch local `viz git` inspection subcommands.
-fn run_git_command(cmd: GitCommand, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    match cmd {
-        .Diff { dir, scope } => {
-            let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
+fn run_git_command(action: GitAction, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match action {
+        .Diff { dir, staged, unstaged, commit, base, head } => {
+            let dir_val = if dir is .Some(d) { d.value } else { "." }
+            let root = match (try viz.runtime.RepoRoot.parse(dir_val)) {
                 .Ok(r) => r
                 .Err(e) => return report_git_error(e)
             }
+            let scope: viz.runtime.DiffScope = if staged {
+                .Staged
+            } else if unstaged {
+                .Unstaged
+            } else if commit is .Some(rev) {
+                .Commit(rev.value.clone())
+            } else if base is .Some(b) && head is .Some(h) {
+                .BranchRange { base: b.value.clone(), head: h.value.clone() }
+            } else {
+                .WorkingTree
+            }
             let label = diff_scope_label(scope)
-            let diff = match (try viz.runtime.compute_diff(root, to_runtime_scope(scope))) {
+            let diff = match (try viz.runtime.compute_diff(root, scope)) {
                 .Ok(d) => d
                 .Err(e) => return report_git_error(e)
             }
@@ -116,15 +118,16 @@ fn run_git_command(cmd: GitCommand, json: bool) -> u8 needs { std.sys.Fs, std.sy
                     files: move files,
                     unified: diff.unified,
                 })?
-                return 0
+                return EXIT_OK
             }
             if !diff.unified.is_empty() {
                 std.sys.Stdio.write_out(diff.unified)?
             }
-            0
+            EXIT_OK
         }
-        .Quote { dir, file, start, end } => {
-            let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
+        .Quote { start, end, dir, file } => {
+            let dir_val = if dir is .Some(d) { d.value } else { "." }
+            let root = match (try viz.runtime.RepoRoot.parse(dir_val)) {
                 .Ok(r) => r
                 .Err(e) => return report_git_error(e)
             }
@@ -144,7 +147,7 @@ fn run_git_command(cmd: GitCommand, json: bool) -> u8 needs { std.sys.Fs, std.sy
             } else {
                 std.sys.Stdio.write_out("$prompt\n")?
             }
-            0
+            EXIT_OK
         }
     }
 }

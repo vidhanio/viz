@@ -119,7 +119,7 @@ priv enum CatalogEntityKind { Project, Thread }
 priv enum DescribeMode { Info, RemovalPreview }
 
 @derive(Copy, Eq)
-priv enum OutputFormat { Plain, Json }
+enum OutputFormat { Plain, Json }
 
 @derive(Copy, Eq)
 priv struct ThreadListViewOptions {
@@ -399,7 +399,7 @@ priv fn resolve_run_prompt(raw_prompt: str, force_agent: bool) -> Result<str, u8
                 .Ok(if a.is_empty() { "/$name" } else { "/$name $a" })
             } else {
                 std.sys.Stdio.eprintln("unknown slash command '/$name' (prefix with '//' to send a literal slash or pass --command)")
-                .Err(2u8)
+                .Err(EXIT_USAGE)
             }
         }
         .VizCommand { name, .. } => {
@@ -407,7 +407,7 @@ priv fn resolve_run_prompt(raw_prompt: str, force_agent: bool) -> Result<str, u8
                 .Ok(raw_prompt.trim())
             } else {
                 std.sys.Stdio.eprintln("viz command '/$name' cannot be used with viz run (prefix with '//' to send a literal slash or pass --command)")
-                .Err(2u8)
+                .Err(EXIT_USAGE)
             }
         }
     }
@@ -427,6 +427,10 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
     let prompt = match resolve_run_prompt(raw_prompt, args.force_agent) {
         .Ok(p) => p
         .Err(code) => return code
+    }
+    if prompt.trim().is_empty() {
+        std.sys.Stdio.eprintln("prompt must be non-empty")
+        return EXIT_USAGE
     }
     let planned = plan_thread_target(c, args.project, args.title, args.parent)?
     validate_selection(c, args.selection)?
@@ -454,7 +458,7 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
         } else {
             std.sys.Stdio.write_out("$thread_id\n")?
         }
-        return 0
+        return EXIT_OK
     }
     let .Accepted(turn) = c.outcome(cmd.id) else { fail .Lost }
     follow_sent(project_id, thread_id, turn.value, json, mut link, mut c)?

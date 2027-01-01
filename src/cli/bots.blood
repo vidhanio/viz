@@ -168,13 +168,13 @@ fn connectors_command(
 }
 
 fn bot_command(
-    command: BotCommand,
+    action: BotAction,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
-    match command {
-        .Create { title, dir, instructions, discord, project } => {
+    match action {
+        .Create { dir, instructions, discord, project, title } => {
             let project_opt: Option<viz.core.Project> = match project {
                 .Some(proj_ref) => c.locate(proj_ref.as_key(), true)?.project
                 .None => .None
@@ -187,7 +187,7 @@ fn bot_command(
                 project_opt,
                 title,
                 bot_dir,
-                instructions,
+                instructions ?? "",
                 if discord is .Some(d) { .Some(viz.core.DiscordProfile { value: d.value.clone() }) } else { .None },
             )
             link.perform(mut c, cmd)?
@@ -195,20 +195,23 @@ fn bot_command(
             let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
             write_thread_output(c, created.project_u64(), created.thread.value, if json { .Json } else { .PlainId })?
         }
-        .Set { thread, instructions, discord } => {
+        .Set { instructions, discord, no_discord, thread } => {
             let t = c.locate(thread.as_key())?
             let is_lead = for conv in c.snapshot().catalog.threads {
                 if conv.target == t { break conv.kind == .Lead }
             } else {
                 false
             }
-            let cmd = if is_lead && discord is .Unchanged && instructions is .Some(instr) {
+            let binding_unchanged = !no_discord && discord.is_none()
+            let cmd = if is_lead && binding_unchanged && instructions is .Some(instr) {
                 c.set_instructions(t.thread, instr)
             } else {
-                let patch: viz.core.DiscordBindingPatch = match discord {
-                    .Unchanged => .Unchanged
-                    .Bind(profile) => .Set(viz.core.DiscordProfile { value: profile.value.clone() })
-                    .Unbind => .Clear
+                let patch: viz.core.DiscordBindingPatch = if no_discord {
+                    .Clear
+                } else if discord is .Some(profile) {
+                    .Set(viz.core.DiscordProfile { value: profile.value.clone() })
+                } else {
+                    .Unchanged
                 }
                 c.update_bot(t.thread, instructions, patch)
             }
@@ -241,22 +244,20 @@ fn bot_command(
 }
 
 fn watch_command(
-    command: WatchCommand,
+    action: WatchAction,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
-    match command {
-        .Add { from, mode, targets } => {
-            let subscriber = c.locate(from.as_key())?
+    match action {
+        .Add { any, from, targets, .. } => {
+            let .Some(from_ref) = from else { fail NotFound {} }
+            let subscriber = c.locate(from_ref.as_key())?
             let resolved_targets: Vec<viz.core.Thread> = []
             for key in targets {
                 resolved_targets.push(c.locate(key.as_key())?.thread)
             }
-            let wire_mode: viz.core.WatchMode = match mode {
-                .All => .All
-                .Any => .Any
-            }
+            let wire_mode: viz.core.WatchMode = if any { .Any } else { .All }
             let before_max: u64 = 0
             for w in c.watches() {
                 if w.id.value > before_max { before_max = w.id.value }
@@ -298,14 +299,16 @@ fn watch_command(
 }
 
 fn message_command(
-    args: MessageArgs,
+    from: TargetRef,
+    to: TargetRef,
+    text: str,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
-    let from_target = c.locate(args.from.as_key())?
-    let to_target = c.locate(args.to.as_key())?
-    let cmd = c.relay_message(from_target.thread, to_target.thread, args.text)
+    let from_target = c.locate(from.as_key())?
+    let to_target = c.locate(to.as_key())?
+    let cmd = c.relay_message(from_target.thread, to_target.thread, text)
     link.perform(mut c, cmd)?
     refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
     if json {
@@ -314,7 +317,7 @@ fn message_command(
             from_thread: from_target.thread.value,
             to_project: to_target.project_u64(),
             to_thread: to_target.thread.value,
-            body: args.text.clone(),
+            body: text.clone(),
         }
         std.sys.Stdio.write_out("${std.json.encode(payload)}\n")?
     } else {
@@ -470,37 +473,41 @@ fn write_wait_output(
     }
     let out = std.io.StdoutWriter.new()
     for s in states {
-        if options.brief {
-            out.write_str("thread ${s.thread} (${s.title}): ${s.status}\n")?
-        } else {
-            out.write_str("thread ${s.thread} (${s.title}): ${s.status}\n")?
-            if !s.output.is_empty() {
-                out.write_str("${s.output}\n")?
-            }
-            if !s.diagnostic.is_empty() {
-                out.write_str("diagnostic: ${s.diagnostic}\n")?
-            }
+        out.write_str("thread ${s.thread} (${s.title}): ${s.status}\n")?
+        if !options.brief && !s.output.is_empty() {
+            out.write_str("${s.output}\n")?
         }
     }
     out.finish()?
+    if !options.brief {
+        for s in states {
+            if !s.diagnostic.is_empty() && s.status != "deleted" {
+                std.sys.Stdio.eprintln("thread ${s.thread} (${s.title}) diagnostic: ${s.diagnostic}")
+            }
+        }
+    }
 }
 
 fn wait_command(
-    args: WaitArgs,
-    json: bool,
+    targets: Vec<TargetRef>,
+    mode: WaitMode,
+    brief: bool,
+    timeout_ns: Option<u64>,
+    format: OutputFormat,
     deadline_opt: Option<u64>,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+    let json = format == .Json
     let resolved: Vec<(Option<u64>, u64)> = []
-    for key in args.targets {
+    for key in targets {
         let t = c.locate(key.as_key())?
         let pair = (t.project_u64(), t.thread.value)
         if !resolved.contains(pair) { resolved.push(pair) }
     }
     let deadline: Option<u64> = match deadline_opt {
         .Some(end_ns) => .Some(end_ns)
-        .None => match args.timeout_ns {
+        .None => match timeout_ns {
             .Some(dur) => .Some(std.u64.saturating_add(std.sys.Clock.now(), dur))
             .None => .None
         }
@@ -514,8 +521,8 @@ fn wait_command(
             metas.push(move m)
         }
         let has_deleted = wait_has_deleted(states.view_of())
-        if has_deleted || wait_satisfied(args.mode, states.view_of()) {
-            if !args.brief {
+        if has_deleted || wait_satisfied(mode, states.view_of()) {
+            if !brief {
                 for i in 0u64..metas.len() {
                     if metas[i].output_truncated && metas[i].latest_rev > 0u64 {
                         let query = viz.core.client.page(viz.core.Thread { value: states[i].thread }, .Turn, metas[i].latest_rev, 3)
@@ -523,15 +530,15 @@ fn wait_command(
                             .Some(end_ns) => {
                                 let now = std.sys.Clock.now()
                                 if now >= end_ns {
-                                    write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: true }, move states)?
-                                    return 124
+                                    write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
+                                    return EXIT_TIMEOUT
                                 }
                                 match (try link.read_within(mut c, query, end_ns - now)) {
                                     .Ok(()) => {}
                                     .Err(.TimedOut) => {
                                         if std.sys.Clock.now() >= end_ns {
-                                            write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: true }, move states)?
-                                            return 124
+                                            write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
+                                            return EXIT_TIMEOUT
                                         }
                                         fail .TimedOut
                                     }
@@ -552,22 +559,22 @@ fn wait_command(
                     std.sys.Stdio.eprintln("watched thread ${s.thread} was deleted")
                 }
             }
-            write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: false }, move states)?
-            return if has_deleted { 1 } else { 0 }
+            write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: false }, move states)?
+            return if has_deleted { EXIT_FAILURE } else { EXIT_OK }
         }
         if deadline is .Some(end_ns) {
             let now = std.sys.Clock.now()
             if now >= end_ns {
-                write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: true }, move states)?
-                return 124
+                write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
+                return EXIT_TIMEOUT
             }
         }
         let refresh_res = match deadline {
             .Some(end_ns) => {
                 let now = std.sys.Clock.now()
                 if now >= end_ns {
-                    write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: true }, move states)?
-                    return 124
+                    write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
+                    return EXIT_TIMEOUT
                 }
                 try link.refresh_within(mut c, end_ns - now)
             }
@@ -577,8 +584,8 @@ fn wait_command(
             .Ok(d) => d
             .Err(.TimedOut) => {
                 if deadline is .Some(end_ns) && std.sys.Clock.now() >= end_ns {
-                    write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: true }, move states)?
-                    return 124
+                    write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
+                    return EXIT_TIMEOUT
                 }
                 fail .TimedOut
             }

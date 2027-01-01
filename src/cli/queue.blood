@@ -263,7 +263,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.wire.Pee
         }
         .Edit { attach, thread, id, text } => {
             let t = c.locate(thread.as_key())?
-            let prompt = read_prompt(resolve_prompt(text.clone()))?
+            let prompt = read_prompt(resolve_prompt(text.clone()), !attach.is_empty())?
             let batch = ingest_attachments(attach.view_of(), mut link)?
             let cmd = c.edit_queue_batch(t.thread, viz.core.QueueId { value: id.value }, prompt, batch)
             link.perform(mut c, cmd)?

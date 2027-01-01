@@ -206,8 +206,12 @@ priv fn drt_bind_bot(mut r: Runtime, profile: str, paused: bool = false) -> viz.
     target
 }
 
+priv fn test_parse_discord_toml(raw: str) -> Vec<DiscordTomlConfig> fails { ConfigError } {
+    parse_discord_configs_value(toml_parse_root(raw)?)?
+}
+
 test "discord config: parses TOML, inherits global owners, forbids raw tokens, rejects unknown fields" {
-    assert(parse_discord_configs_toml("harness = \"/bin/agent\"\n")?.is_empty())
+    assert(test_parse_discord_toml("harness = \"/bin/agent\"\n")?.is_empty())
 
     let raw = """
 [connectors.discord]
@@ -224,7 +228,7 @@ enabled = false
 token_env = "DM_TOKEN"
 allow_dm = true
 """
-    let cfgs = parse_discord_configs_toml(raw)?
+    let cfgs = test_parse_discord_toml(raw)?
     assert(cfgs.len() == 2u64)
     assert(cfgs[0].owners == [discord.UserId.new(100), discord.UserId.new(200), discord.UserId.new(300)])
     assert(cfgs[0].allowed_users == [discord.UserId.new(201)])
@@ -232,16 +236,16 @@ allow_dm = true
     assert(cfgs[1].enabled == false && cfgs[1].allow_dm)
 
     let raw_secret = "MTIzNDU2Nzg5.RAW_LEAKED_SECRET.abcdef"
-    let .Err(raw_err) = try parse_discord_configs_toml("[connectors.discord.bad]\ntoken = \"$raw_secret\"\ntoken_env = \"T\"\n") else {
+    let .Err(raw_err) = try test_parse_discord_toml("[connectors.discord.bad]\ntoken = \"$raw_secret\"\ntoken_env = \"T\"\n") else {
         assert(false)
         return
     }
-    assert(raw_err == .RawTokenForbidden { connector: "bad", field: "token" })
+    assert(raw_err == .RawTokenForbidden { section: "connectors.discord.bad", field: "token" })
     assert(!std.text.show(raw_err).contains(raw_secret))
-    assert((try parse_discord_configs_toml("[connectors.discord.a]\nowners = [\"1\"]\n")) is .Err(.MissingField { field: "token_env", .. }))
-    assert((try parse_discord_configs_toml("[connectors.discord.a]\ntoken_env = \"123_BAD\"\n")) is .Err(.InvalidSecretRef { .. }))
-    assert((try parse_discord_configs_toml("[connectors.discord.a]\ntoken_env = \"TOK\"\nmax_bot_hops = 2\n")) is .Err(.UnknownField { field: "max_bot_hops", .. }))
-    assert((try parse_discord_configs_toml("[connectors.discord.a]\ntoken_env = \"TOK\"\nowners = [\"0\"]\n")) is .Err(.InvalidSnowflake { .. }))
+    assert((try test_parse_discord_toml("[connectors.discord.a]\nowners = [\"1\"]\n")) is .Err(.MissingField { section: "connectors.discord.a", field: "token_env" }))
+    assert((try test_parse_discord_toml("[connectors.discord.a]\ntoken_env = \"123_BAD\"\n")) is .Err(.InvalidField { section: "connectors.discord.a", field: "token_env", .. }))
+    assert((try test_parse_discord_toml("[connectors.discord.a]\ntoken_env = \"TOK\"\nmax_bot_hops = 2\n")) is .Err(.UnknownKey { section: "connectors.discord.a", field: "max_bot_hops" }))
+    assert((try test_parse_discord_toml("[connectors.discord.a]\ntoken_env = \"TOK\"\nowners = [\"0\"]\n")) is .Err(.InvalidField { section: "connectors.discord.a", field: "owners", .. }))
 }
 
 @tag("host")

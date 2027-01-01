@@ -67,16 +67,16 @@ priv fn write_transcript(c: viz.core.client.Client, mut out: std.io.StdoutWriter
     last
 }
 
-fn show_command(args: ShowArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
-    let key = args.thread.as_key()
-    if args.mode is .Full {
+fn show_command(thread: TargetRef, mode: ShowMode, limit_opt: Option<PageLimit>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+    let key = thread.as_key()
+    if mode is .Full {
         history(key, json, mut link, mut c)?
         return
     }
     let t = c.locate(key)?
-    let default_limit: u64 = if args.mode is .Latest { DEFAULT_PAGE_LIMIT } else { 24 }
-    let limit = if args.limit is .Some(parsed) { parsed.value } else { default_limit }
-    let query = match args.mode {
+    let default_limit: u64 = if mode is .Latest { DEFAULT_PAGE_LIMIT } else { 24 }
+    let limit = if limit_opt is .Some(parsed) { parsed.value } else { default_limit }
+    let query = match mode {
         .Full | .Latest => viz.core.client.page(t.thread, .Before, 0, limit)
         .Before(entry) => viz.core.client.page(t.thread, .Before, entry.value, limit)
         .After(entry) => viz.core.client.page(t.thread, .After, entry.value, limit)
@@ -173,9 +173,9 @@ priv fn follow_state(c: viz.core.client.Client, project_id: Option<u64>, thread_
         }
         let exit_code: Option<u8> = match item.status {
             .Accepted | .Running | .Stopping => .None
-            .Completed => .Some(0)
-            .Cancelled => .Some(5)
-            .Interrupted => .Some(6)
+            .Completed => .Some(EXIT_OK)
+            .Cancelled => .Some(EXIT_CANCELLED)
+            .Interrupted => .Some(EXIT_INTERRUPTED)
         }
         return .Some(TurnState {
             label: item.status.as_str(),
@@ -275,9 +275,9 @@ fn follow_sent(project_id: Option<u64>, thread_id: u64, turn: u64, json: bool, m
                     let .State(status) = page.entries[2].kind else { fail .Lost }
                     let exit_code: Option<u8> = match status {
                         .Accepted | .Running | .Stopping => .None
-                        .Completed => .Some(0)
-                        .Cancelled => .Some(5)
-                        .Interrupted => .Some(6)
+                        .Completed => .Some(EXIT_OK)
+                        .Cancelled => .Some(EXIT_CANCELLED)
+                        .Interrupted => .Some(EXIT_INTERRUPTED)
                     }
                     .Some(TurnState {
                         label: status.as_str(),
@@ -298,7 +298,7 @@ fn follow_sent(project_id: Option<u64>, thread_id: u64, turn: u64, json: bool, m
             }
             if state.exit_code.is_none() {
                 if check_pending_question_exit(c, project_id, thread_id, turn, state.output, json)? {
-                    return 3
+                    return EXIT_REFUSED
                 }
             }
             if state.exit_code is .Some(code) {
@@ -317,18 +317,18 @@ fn follow_sent(project_id: Option<u64>, thread_id: u64, turn: u64, json: bool, m
                 if json {
                     let encoded = std.json.encode(RunResult { project: project_id, thread: thread_id, turn, status: state.label, output: final_output, diagnostic: state.diagnostic.clone() })
                     std.sys.Stdio.write_out("$encoded\n")?
-                } else if code == 0 {
+                } else if code == EXIT_OK {
                     std.sys.Stdio.write_out("\n")?
                 }
-                if code == 5 {
+                if code == EXIT_CANCELLED {
                     std.sys.Stdio.eprintln("turn cancelled")
-                } else if code == 6 {
+                } else if code == EXIT_INTERRUPTED {
                     std.sys.Stdio.eprintln("turn interrupted: ${state.diagnostic}")
                 }
                 return code
             }
         } else if check_pending_question_exit(c, project_id, thread_id, turn, "", json)? {
-            return 3
+            return EXIT_REFUSED
         }
         if link.refresh(mut c)? == .Idle {
             std.sys.Clock.sleep(std.time.millis(10))

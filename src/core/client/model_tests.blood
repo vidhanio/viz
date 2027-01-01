@@ -114,3 +114,52 @@ test "client records server-assigned target only on accepted matching replies" {
     assert(c.outcome(refused.id) == .Refused(.Invalid))
     assert(c.allocated(refused.id) == .None)
 }
+
+test "Client.apply_events ignores deltas while awaiting resync snapshot" {
+    let machine = viz.core.Machine { value: 1 }
+    let c = Client.new(viz.core.SessionId { value: 9 }, machine)
+    assert(c.needs_snapshot())
+
+    // Fresh client awaiting initial snapshot ignores deltas even at matching sync_seq.
+    c.apply_events(
+        viz.core.SyncSeq { value: 0 },
+        viz.core.SyncSeq { value: 1 },
+        [viz.core.Delta.Revision(viz.core.Revision { value: 1 })],
+    )
+    assert(c.needs_snapshot())
+    assert(c.snapshot().sync_seq == viz.core.SyncSeq { value: 0 })
+    assert(c.snapshot().revision == viz.core.Revision { value: 0 })
+
+    // After observing a snapshot, contiguous deltas apply cleanly.
+    c.observe(viz.core.Snapshot {
+        machine
+        revision: viz.core.Revision { value: 2 }
+        sync_seq: viz.core.SyncSeq { value: 5 }
+    })
+    assert(!c.needs_snapshot())
+    c.apply_events(
+        viz.core.SyncSeq { value: 5 },
+        viz.core.SyncSeq { value: 6 },
+        [viz.core.Delta.Revision(viz.core.Revision { value: 3 })],
+    )
+    assert(!c.needs_snapshot())
+    assert(c.snapshot().sync_seq == viz.core.SyncSeq { value: 6 })
+    assert(c.snapshot().revision == viz.core.Revision { value: 3 })
+
+    // A sequence gap sets resync=true; subsequent delayed deltas at old sync_seq must be ignored.
+    c.apply_events(
+        viz.core.SyncSeq { value: 8 },
+        viz.core.SyncSeq { value: 9 },
+        [viz.core.Delta.Revision(viz.core.Revision { value: 5 })],
+    )
+    assert(c.needs_snapshot())
+    assert(c.snapshot().sync_seq == viz.core.SyncSeq { value: 6 })
+    c.apply_events(
+        viz.core.SyncSeq { value: 6 },
+        viz.core.SyncSeq { value: 7 },
+        [viz.core.Delta.Revision(viz.core.Revision { value: 4 })],
+    )
+    assert(c.needs_snapshot())
+    assert(c.snapshot().sync_seq == viz.core.SyncSeq { value: 6 })
+    assert(c.snapshot().revision == viz.core.Revision { value: 3 })
+}

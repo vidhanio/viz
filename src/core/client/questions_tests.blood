@@ -301,3 +301,42 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
     assert(!c.answer_tracker.is_pending(t2, q2))
     assert(c.answer(t2, q2, .Decline).is_some())
 }
+
+test "Client.disconnect resets pending answer attempts so reconnect can retry safely" {
+    let machine = viz.core.Machine { value: 1 }
+    let t = cq_target(0, 4)
+    let q = viz.core.QuestionId { value: 1 }
+    let pq = viz.core.PendingQuestion {
+        id: q, target: t,
+        kind: .Permission { title: "Allow?", options: [viz.core.PermissionChoice { id: "yes", label: "Yes" }] },
+        created_at: viz.core.Timestamp { value: 1 },
+    }
+    let c = Client.new(viz.core.SessionId { value: 8 }, machine)
+    let snap = viz.core.Snapshot {
+        machine
+        revision: viz.core.Revision { value: 1 }
+        questions: [pq.clone()]
+    }
+    c.observe(snap)
+
+    // Submit answer, then lose the connection before any Reply arrives.
+    let .Some(first_cmd) = c.answer(t, q, .AllowOption("yes")) else { assert false; return }
+    assert(c.answer(t, q, .Decline).is_none())
+    c.disconnect()
+    c.reconnect()
+    c.observe(snap)
+
+    // After disconnect/reconnect with question still pending, a fresh answer attempt succeeds.
+    let .Some(second_cmd) = c.answer(t, q, .Decline) else { assert false; return }
+    assert(second_cmd.id != first_cmd.id)
+    assert(c.answer(t, q, .Decline).is_none())
+
+    // A stale Reply for the pre-disconnect command must not clear the new in-flight attempt.
+    c.receive(viz.core.Reply { command: first_cmd, result: .Refused(.Invalid) })
+    assert(c.answer_tracker.is_pending(t, q))
+    assert(c.answer(t, q, .Decline).is_none())
+
+    // Confirming the new attempt clears pending state cleanly.
+    c.receive(viz.core.Reply { command: second_cmd, result: .Accepted(viz.core.Revision { value: 2 }) })
+    assert(!c.answer_tracker.is_pending(t, q))
+}
