@@ -66,6 +66,9 @@ fn ProtocolState.accept_wire_response(
         .Usage(_) => {
             if !(req is .Usage(_)) { fail .OutOfOrder }
         }
+        .Connectors(_) => {
+            if !(req is .Connectors) { fail .OutOfOrder }
+        }
         .Idle => {
             if !(req is .Next) { fail .OutOfOrder }
         }
@@ -114,7 +117,7 @@ fn ProtocolState.apply_response(
             if !(req is .Next) { fail .OutOfOrder }
             .Idle
         }
-        .Usage(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
+        .Usage(_) | .Connectors(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
     }
 }
 
@@ -226,6 +229,22 @@ pub fn Connection.usage(
         let res = link.receive_response()?
         match move res {
             .Usage(u) => u
+            _ => fail viz.transport.Error.OutOfOrder
+        }
+    } catch {
+        viz.transport.Error.Limit | viz.transport.Error.Busy => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
+pub fn Connection.connectors(
+    mut link: Connection,
+) -> Vec<viz.contract.ConnectorInfo> needs { std.sys.Net } fails { Failure } {
+    try {
+        link.request(.Connectors)?
+        let res = link.receive_response()?
+        match move res {
+            .Connectors(items) => items
             _ => fail viz.transport.Error.OutOfOrder
         }
     } catch {

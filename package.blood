@@ -3,9 +3,9 @@ Package {
     version: "0.2.0"
     src: "app"
     entry: "viz.main"
-    caps: [.Env, .Stdio, .Clock, .Fs, .Random, .Net, .Process]
+    caps: [.Env, .Stdio, .Clock, .Fs, .Random, .Net, .Process, .Scheduler]
     deps: [
-        Dep { name: "viz.runtime", caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "viz.runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "viz.cli" }
     ]
 }

@@ -316,6 +316,7 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
                 .ServerLogs { args: ServerLogsArgs { thread, limit: effective_limit }, json }
             }
             .Validate { config } => .ServerValidate { args: ServerValidateArgs { config }, json }
+            .Connectors => .Run { command: .Connectors, json }
         }
         .Completions { shell } => .Output { code: 0, stdout: completion_script(shell), stderr: "" }
         .Run { project, title, parent, root, harness, model, effort, preset, worktree, branch, attach, command, detach, prompt } => {
@@ -429,7 +430,7 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
         .Thread { action } => validate_thread(matched.spec, active_cmd, move action, caller, json)
         .Timer { action } => validate_timer(matched.spec, active_cmd, move action, json)
         .Bot { action } => match move action {
-            .Create { dir, instructions, project, title } => {
+            .Create { dir, instructions, discord, project, title } => {
                 if is_blank_or_nul(title) {
                     return refuse_cmd(matched.spec, active_cmd, "TITLE must be non-empty")
                 }
@@ -437,10 +438,28 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
                     return refuse_cmd(matched.spec, active_cmd, "--dir PATH must be an absolute directory path")
                 }
                 let instr = instructions ?? ""
-                if instr.len() > viz.client.MAX_INSTRUCTIONS {
-                    return refuse_cmd(matched.spec, active_cmd, "--instructions exceeds maximum length")
+                if instr.len() > viz.client.MAX_INSTRUCTIONS || instr.contains("\0") {
+                    return refuse_cmd(matched.spec, active_cmd, "--instructions exceeds maximum length or contains NUL")
                 }
-                .Run { command: .Bot(.Create { title, dir, instructions: instr, project }), json }
+                .Run { command: .Bot(.Create { title, dir, instructions: instr, discord, project }), json }
+            }
+            .Set { instructions, discord, no_discord, thread } => {
+                if instructions.is_none() && discord.is_none() && !no_discord {
+                    return refuse_cmd(matched.spec, active_cmd, "expected at least one of --instructions, --discord, or --no-discord")
+                }
+                if instructions is .Some(instr) {
+                    if instr.len() > viz.client.MAX_INSTRUCTIONS || instr.contains("\0") {
+                        return refuse_cmd(matched.spec, active_cmd, "--instructions exceeds maximum length or contains NUL")
+                    }
+                }
+                let binding: DiscordBindingChange = if no_discord {
+                    .Unbind
+                } else if discord is .Some(p) {
+                    .Bind(p)
+                } else {
+                    .Unchanged
+                }
+                .Run { command: .Bot(.Set { thread, instructions, discord: binding }), json }
             }
             .Pause { thread } => .Run { command: .Bot(.Pause { thread }), json }
             .Resume { thread } => .Run { command: .Bot(.Resume { thread }), json }

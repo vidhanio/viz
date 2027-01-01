@@ -218,3 +218,99 @@ test "Phase 2k: offline help and shell completions work with no server and no st
         assert(!std.sys.Fs.exists(cfg.xdg_config)?)
     }
 }
+
+@tag("process")
+test "Phase 2h: CLI bot --discord 1:1 binding, bot set, and live server connectors" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vd-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+
+        let enc_agent = std.json.encode(cfg.agent_bin)
+        // Missing env var (VIZ_TEST_UNSET_DISCORD_TOKEN) ensures zero live network dials while exercising full config+status wiring.
+        let cfg_text = """
+default_harness = "alpha"
+
+[harnesses.alpha]
+program = $enc_agent
+models = ["m1"]
+efforts = ["low"]
+default_model = "m1"
+default_effort = "low"
+
+[connectors.discord.main]
+token_env = "VIZ_TEST_UNSET_DISCORD_TOKEN"
+owners = ["200"]
+allowed_channels = ["300"]
+"""
+        std.sys.write_text(cfg.config, cfg_text)?
+
+        let srv = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            // 1. Live `viz server connectors --json` reports configured "main" profile before any bot is bound.
+            let conns_initial = proc_cli(cfg, ["server", "connectors", "--json"])?
+            let c0 = std.json.Cursor.new(conns_initial)
+            let .Some(el0) = c0.next_elem()? else { assert(false); return }
+            assert(el0.field("name")?.as_str()? == "main")
+            assert(el0.field("enabled")?.as_bool()?)
+            assert(!el0.field("secret_present")?.as_bool()?)
+            el0.field("bound_bot")?.as_null()?
+            assert(c0.next_elem()?.is_none())
+
+            // 2. Create bot bound to "main" -> visible in JSON, `viz list`, `viz thread show`, and `viz server connectors`!
+            let bot1_json = proc_cli(cfg, ["bot", "create", "Ops", "--discord", "main", "--json"])?
+            let bot1_id = std.json.Cursor.new(bot1_json).field("thread")?.as_u64()?
+            assert(std.json.Cursor.new(bot1_json).field("discord_profile")?.as_str()? == "main")
+
+            let list_human = proc_cli(cfg, ["list"])?
+            assert(list_human.contains("[bot]") && list_human.contains("[discord: main]"))
+
+            let show_json = proc_cli(cfg, ["thread", "show", "$bot1_id", "--json"])?
+            assert(std.json.Cursor.new(show_json).field("discord_profile")?.as_str()? == "main")
+
+            let conns_bound = proc_cli(cfg, ["server", "connectors", "--json"])?
+            let cb = std.json.Cursor.new(conns_bound)
+            let .Some(elb) = cb.next_elem()? else { assert(false); return }
+            assert(elb.field("name")?.as_str()? == "main")
+            assert(elb.field("bound_bot")?.as_u64()? == bot1_id)
+
+            let conns_human = proc_cli(cfg, ["server", "connectors"])?
+            assert(conns_human.contains("main") && conns_human.contains("bot:#$bot1_id"))
+
+            // 3. Duplicate `--discord main` on a second bot is refused cleanly (exit 3)!
+            let dup = proc_cli_raw(cfg, ["bot", "create", "OpsTwo", "--discord", "main", "--json"])?
+            assert(!dup.timed_out && dup.status == .Code { code: 3 })
+            assert(dup.stdout.is_empty() && !dup.stderr.is_empty())
+
+            // 4. Regular thread refused for `viz bot set --discord main` (exit 3)!
+            let plain_json = proc_cli(cfg, ["thread", "create", "PlainThread", "--json"])?
+            let plain_id = std.json.Cursor.new(plain_json).field("thread")?.as_u64()?
+            let bad_set = proc_cli_raw(cfg, ["bot", "set", "$plain_id", "--discord", "main", "--json"])?
+            assert(!bad_set.timed_out && bad_set.status == .Code { code: 3 })
+
+            // 5. `viz bot set <bot1> --no-discord` unbinds and frees "main"!
+            let unbound_json = proc_cli(cfg, ["bot", "set", "$bot1_id", "--no-discord", "--json"])?
+            std.json.Cursor.new(unbound_json).field("discord_profile")?.as_null()?
+
+            let conns_unbound = proc_cli(cfg, ["server", "connectors", "--json"])?
+            let cu = std.json.Cursor.new(conns_unbound)
+            let .Some(elu) = cu.next_elem()? else { assert(false); return }
+            elu.field("bound_bot")?.as_null()?
+
+            // 6. `viz bot set <bot1> --instructions "..." --discord main` rebinds "main" and updates instructions!
+            let rebound_json = proc_cli(cfg, ["bot", "set", "$bot1_id", "--instructions", "Handle Discord alerts", "--discord", "main", "--json"])?
+            assert(std.json.Cursor.new(rebound_json).field("instructions")?.as_str()? == "Handle Discord alerts")
+            assert(std.json.Cursor.new(rebound_json).field("discord_profile")?.as_str()? == "main")
+
+            let conns_rebound = proc_cli(cfg, ["server", "connectors", "--json"])?
+            let cr = std.json.Cursor.new(conns_rebound)
+            let .Some(elr) = cr.next_elem()? else { assert(false); return }
+            assert(elr.field("bound_bot")?.as_u64()? == bot1_id)
+
+            server
+        }
+        proc_shutdown_server(move srv, cfg)?
+    }
+}

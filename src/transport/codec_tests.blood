@@ -669,8 +669,10 @@ test "v9 bots, pause/wipe, watches, and relay messages round-trip and enforce bo
     let id = viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 1 }
 
     let intents: Vec<viz.contract.Intent> = [
-        .CreateBot { title: "Docs Bot", cwd: "/work/docs", instructions: "Keep docs fresh" },
+        .CreateBot { title: "Docs Bot", cwd: "/work/docs", instructions: "Keep docs fresh", discord_profile: .Some(viz.contract.DiscordProfile { value: "ops" }) },
         .SetInstructions("Updated instructions"),
+        .SetBotDiscord(.Some(viz.contract.DiscordProfile { value: "main" })),
+        .SetBotDiscord(.None),
         .Pause,
         .Resume,
         .Wipe,
@@ -682,6 +684,40 @@ test "v9 bots, pause/wipe, watches, and relay messages round-trip and enforce bo
     for intent in intents {
         round_trip(.Ask(.Submit(viz.contract.Command { machine, target: dest, id, intent: intent.clone() })))?
     }
+    round_trip(.Ask(.Connectors))?
+    round_trip(.Answer(.Connectors([
+        viz.contract.ConnectorInfo {
+            name: "ops",
+            enabled: true,
+            state: .Ready,
+            secret_present: true,
+            unresolved_count: 1,
+            bot_user_id: .Some(123456),
+            bound_bot: .Some(dest),
+        },
+        viz.contract.ConnectorInfo {
+            name: "standby",
+            enabled: false,
+            state: .Disconnected,
+            secret_present: false,
+            unresolved_count: 0,
+            bot_user_id: .None,
+            bound_bot: .None,
+        },
+    ])))?
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .SetBotDiscord(.Some(viz.contract.DiscordProfile { value: "-invalid" })),
+    })))) is .Err(.Malformed))
+    assert((try encode(.Answer(.Connectors([
+        viz.contract.ConnectorInfo {
+            name: "bad slug!",
+            enabled: true,
+            state: .Disconnected,
+            secret_present: false,
+            unresolved_count: 0,
+        },
+    ])))) is .Err(.Malformed))
 
     let watch = viz.contract.WatchInfo {
         id: viz.contract.SubscriptionId { value: 1 },

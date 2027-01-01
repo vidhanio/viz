@@ -152,24 +152,8 @@ pub fn load_discord_configs_file(path: str) -> Vec<DiscordTomlConfig> needs { st
 // --- Private TOML validation helpers (`dcfg_` prefix) ---
 
 priv fn dcfg_validate_slug(raw: str) -> str fails { DiscordConfigError } {
-    if raw.is_empty() || raw.len() > DISCORD_MAX_SLUG_LEN {
-        fail .InvalidSlug("connector name must be 1..=$DISCORD_MAX_SLUG_LEN ASCII slug characters")
-    }
-    let first = raw.byte(0)
-    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
-    if !first_ok {
-        fail .InvalidSlug("connector name '$raw' must start with an ASCII letter or digit")
-    }
-    for i in 1u64..raw.len() {
-        let b = raw.byte(i)
-        let ok = (b >= 'a' && b <= 'z')
-            || (b >= 'A' && b <= 'Z')
-            || (b >= '0' && b <= '9')
-            || b == '-'
-            || b == '_'
-        if !ok {
-            fail .InvalidSlug("connector name '$raw' contains invalid character")
-        }
+    if !viz.contract.is_valid_discord_profile(raw) {
+        fail .InvalidSlug("connector name '$raw' must be 1..=$DISCORD_MAX_SLUG_LEN ASCII slug characters ([A-Za-z0-9][A-Za-z0-9_-]*)")
     }
     raw.clone()
 }

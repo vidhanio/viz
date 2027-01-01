@@ -16,6 +16,7 @@ priv struct Thread {
     priv kind: str
     priv parent: u64
     priv instructions: str
+    priv discord_profile: Option<str>
     priv paused: bool
     priv wipe_gen: u64
     priv context_since: u64
@@ -97,6 +98,7 @@ priv fn thread_records(c: viz.client.Client, project_id: u64, thread_id: u64) ->
             title: t.title.clone(),
             kind: t.kind.as_str(),
             instructions: t.instructions.clone(),
+            discord_profile: if t.discord_profile is .Some(dp) { .Some(dp.value.clone()) } else { .None },
             paused: t.paused,
             wipe_gen: t.wipe_gen.value,
             context_since: t.context_since.value,
@@ -150,6 +152,10 @@ priv fn write_thread_row(mut out: std.io.StdoutWriter, c: viz.client.Client, t: 
         "bot" => " [bot]"
         _ => ""
     }
+    let discord_tag = match t.discord_profile {
+        .Some(dp) => " [discord: $dp]"
+        .None => ""
+    }
     let paused_tag = if t.paused { " [paused]" } else { "" }
     let active_tag = if t.active is .Some(a) {
         let label = format_selection(a)
@@ -162,7 +168,7 @@ priv fn write_thread_row(mut out: std.io.StdoutWriter, c: viz.client.Client, t: 
     } else {
         " [next: ${format_selection(t.next)}]"
     }
-    out.write_str("${t.thread}  ${t.title}  ($proj)  ${t.cwd}$kind_tag$paused_tag$active_tag$next_tag$state\n")?
+    out.write_str("${t.thread}  ${t.title}  ($proj)  ${t.cwd}$kind_tag$discord_tag$paused_tag$active_tag$next_tag$state\n")?
 }
 
 priv fn write_tree_branch(mut out: std.io.StdoutWriter, c: viz.client.Client, threads: Vec<Thread>, parent_id: u64, depth: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {

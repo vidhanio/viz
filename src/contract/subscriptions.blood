@@ -4,6 +4,62 @@ pub const MAX_INSTRUCTIONS: u64 = 4096
 pub const MAX_WATCHES: u64 = 256
 pub const MAX_WATCH_TARGETS: u64 = 64
 pub const MAX_MESSAGE_BODY: u64 = 16384
+pub const MAX_DISCORD_PROFILE: u64 = 64
+pub const MAX_CONNECTORS: u64 = 32
+
+/// Validated Discord connector profile slug (`1..=64` ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
+@derive(Eq, Ord, Hash, Show, bind.Pack)
+pub struct DiscordProfile { pub value: str }
+
+/// Returns whether `raw` is a valid Discord connector profile slug matching `[connectors.discord.<profile>]`.
+pub fn is_valid_discord_profile(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_DISCORD_PROFILE { return false }
+    let first = raw.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    for i in 1u64..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Live lifecycle state of a configured external connector.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum ConnectorState {
+    Disconnected
+    Connecting
+    Ready
+    Reconnecting
+    Stopped
+}
+
+pub fn ConnectorState.as_str(s: ConnectorState) -> str {
+    match s {
+        .Disconnected => "disconnected"
+        .Connecting => "connecting"
+        .Ready => "ready"
+        .Reconnecting => "reconnecting"
+        .Stopped => "stopped"
+    }
+}
+
+/// Redacted live status for one configured connector (zero secret values).
+@derive(Eq, bind.Pack)
+pub struct ConnectorInfo {
+    pub name: str
+    pub enabled: bool
+    pub state: ConnectorState
+    pub secret_present: bool
+    pub unresolved_count: u64
+    pub bot_user_id: Option<u64> = .None
+    pub bound_bot: Option<Target> = .None
+}
 
 /// Identity role of a thread within a project.
 @derive(Copy, Eq, Ord, Hash, Show, bind.Pack)

@@ -37,6 +37,7 @@ CREATE TABLE threads (
     cwd TEXT,
     kind TEXT NOT NULL DEFAULT 'thread' CHECK (kind IN ('thread','lead','bot')),
     instructions TEXT NOT NULL DEFAULT '',
+    discord_profile TEXT CHECK (discord_profile IS NULL OR kind = 'bot'),
     paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
     wipe_gen INTEGER NOT NULL DEFAULT 0,
     context_since INTEGER NOT NULL DEFAULT 0,
@@ -50,6 +51,7 @@ CREATE TABLE threads (
 CREATE INDEX threads_by_project ON threads(project_id);
 CREATE INDEX threads_by_parent ON threads(parent_id);
 CREATE UNIQUE INDEX threads_one_lead ON threads(project_id) WHERE kind = 'lead';
+CREATE UNIQUE INDEX threads_one_discord_profile ON threads(discord_profile) WHERE discord_profile IS NOT NULL;
 CREATE TABLE turns (
     revision INTEGER PRIMARY KEY,
     project_id INTEGER NOT NULL,

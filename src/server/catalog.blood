@@ -14,6 +14,21 @@ priv fn check_instructions(text: str) fails { viz.contract.Refusal } {
     if text.len() > viz.contract.MAX_INSTRUCTIONS || text.contains("\0") { fail .Invalid }
 }
 
+priv fn check_discord_profile(profile: Option<viz.contract.DiscordProfile>) fails { viz.contract.Refusal } {
+    if profile is .Some(p) && !viz.contract.is_valid_discord_profile(p.value) { fail .Invalid }
+}
+
+priv fn check_discord_profile_unique(
+    catalog: viz.contract.Catalog,
+    profile: viz.contract.DiscordProfile,
+    ignore: Option<viz.contract.Target>,
+) fails { viz.contract.Refusal } {
+    for t in catalog.threads {
+        if ignore == .Some(t.target) { continue }
+        if t.discord_profile is .Some(dp) && dp.value == profile.value { fail .AlreadyCreated }
+    }
+}
+
 priv fn lead_title_for(name: str) -> str {
     if name.len() <= 120 { "$name lead" } else { name.clone() }
 }
@@ -79,7 +94,7 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
         c.threads.push(viz.contract.Conversation { target: resolved, title: resolved_title, parent })
         return (resolved, c)
     }
-    if intent is .CreateBot { title, cwd, instructions } {
+    if intent is .CreateBot { title, cwd, instructions, discord_profile } {
         let resolved_number = if number == 0 {
             if s.next_thread == std.u64.MAX { fail .Capacity }
             s.next_thread
@@ -92,6 +107,10 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
         check_name(resolved_title)?
         if !cwd.is_empty() { check_path(cwd, valid)? }
         check_instructions(instructions)?
+        check_discord_profile(discord_profile)?
+        if discord_profile is .Some(p) {
+            check_discord_profile_unique(s.snapshot.catalog, p, .None)?
+        }
         let c = s.snapshot.catalog.clone()
         c.threads.push(viz.contract.Conversation {
             target: resolved,
@@ -100,6 +119,7 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
             cwd: cwd.clone(),
             kind: .Bot,
             instructions: instructions.clone(),
+            discord_profile: discord_profile.clone(),
         })
         return (resolved, c)
     }
@@ -119,6 +139,19 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
         .SetInstructions(text) => {
             if project { fail .Invalid }
             check_instructions(text)?
+        }
+        .SetBotDiscord(profile) => {
+            if project { fail .Invalid }
+            let is_bot = for t in s.snapshot.catalog.threads {
+                if t.target == target { break t.kind == .Bot }
+            } else {
+                false
+            }
+            if !is_bot { fail .Invalid }
+            check_discord_profile(profile)?
+            if profile is .Some(p) {
+                check_discord_profile_unique(s.snapshot.catalog, p, .Some(target))?
+            }
         }
         .Pause | .Resume => {
             if project { fail .Invalid }
@@ -163,6 +196,11 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
         .SetInstructions(text) => {
             for t in mut c.threads {
                 if t.target == target { t.instructions = text.clone() }
+            }
+        }
+        .SetBotDiscord(profile) => {
+            for t in mut c.threads {
+                if t.target == target { t.discord_profile = profile.clone() }
             }
         }
         .Pause => {

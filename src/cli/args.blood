@@ -157,10 +157,29 @@ pub enum BlobCommand {
 @derive(Copy, Eq)
 pub enum WaitMode { All, Any }
 
+/// Discord profile binding update for `viz bot set`.
+@derive(Eq)
+pub enum DiscordBindingChange {
+    Unchanged
+    Bind(DiscordProfileArg)
+    Unbind
+}
+
 /// Validated bot subcommand.
 @derive(Eq)
 pub enum BotCommand {
-    Create { title: str, dir: Option<DirArg>, instructions: str, project: Option<TargetRef> }
+    Create {
+        title: str
+        dir: Option<DirArg>
+        instructions: str
+        discord: Option<DiscordProfileArg>
+        project: Option<TargetRef>
+    }
+    Set {
+        thread: TargetRef
+        instructions: Option<str>
+        discord: DiscordBindingChange
+    }
     Pause { thread: TargetRef }
     Resume { thread: TargetRef }
     Wipe { thread: TargetRef }
@@ -213,6 +232,7 @@ pub enum ClientCommand {
     Wait(WaitArgs)
     Message(MessageArgs)
     Blob(BlobCommand)
+    Connectors
 }
 
 /// Validated diff scope for `viz git diff`.

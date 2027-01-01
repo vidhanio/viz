@@ -742,7 +742,7 @@ test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and vali
     }
     assert(help.contains("124"))
 
-    for sub in ["create", "pause", "resume", "wipe"] {
+    for sub in ["create", "set", "pause", "resume", "wipe"] {
         let res = parse(["bot", sub.clone(), "--help"])
         let .Output { code, stdout, stderr } = res else { assert(false); return }
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz bot $sub"))
@@ -753,12 +753,13 @@ test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and vali
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz watch $sub"))
     }
 
-    // bot create uses --dir (unified with project/thread/git) and rejects removed --cwd
-    assert(parse(["bot", "create", "Docs Bot", "--dir", "/work/docs", "--instructions", "Keep docs fresh", "--project", "2", "--json"]) is .Run {
+    // bot create uses --dir (unified with project/thread/git), supports --discord, and rejects removed --cwd
+    assert(parse(["bot", "create", "Docs Bot", "--dir", "/work/docs", "--instructions", "Keep docs fresh", "--discord", "docs_bot-1", "--project", "2", "--json"]) is .Run {
         command: .Bot(.Create {
             title: "Docs Bot",
             dir: .Some(DirArg { value: "/work/docs" }),
             instructions: "Keep docs fresh",
+            discord: .Some(DiscordProfileArg { value: "docs_bot-1" }),
             project: .Some(.Id(2)),
         }),
         json: true,
@@ -768,11 +769,47 @@ test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and vali
             title: "Ops",
             dir: .None,
             instructions: "",
+            discord: .None,
             project: .None,
         }),
         json: false,
     })
+    assert_usage_error(["bot", "create", "Ops", "--discord", "-bad-slug"])
     assert_usage_error(["bot", "create", "Docs Bot", "--cwd", "/work/docs"])
+
+    // bot set updates instructions and/or Discord binding, enforcing conflicts and non-empty updates
+    assert(parse(["bot", "set", "2", "--instructions", "New role", "--discord", "main", "--json"]) is .Run {
+        command: .Bot(.Set {
+            thread: .Id(2),
+            instructions: .Some("New role"),
+            discord: .Bind(DiscordProfileArg { value: "main" }),
+        }),
+        json: true,
+    })
+    assert(parse(["bot", "set", "Ops", "--no-discord"]) is .Run {
+        command: .Bot(.Set {
+            thread: .Name("Ops"),
+            instructions: .None,
+            discord: .Unbind,
+        }),
+        json: false,
+    })
+    assert(parse(["bot", "set", "2", "--instructions", "Only instructions"]) is .Run {
+        command: .Bot(.Set {
+            thread: .Id(2),
+            instructions: .Some("Only instructions"),
+            discord: .Unchanged,
+        }),
+        json: false,
+    })
+    assert_usage_error(["bot", "set", "2"])
+    assert_usage_error(["bot", "set", "2", "--discord", "main", "--no-discord"])
+    assert_usage_error(["bot", "set", "2", "--discord", "bad slug!"])
+
+    // server connectors parses plain and --json
+    assert(parse(["server", "connectors"]) is .Run { command: .Connectors, json: false })
+    assert(parse(["server", "connectors", "--json"]) is .Run { command: .Connectors, json: true })
+
     assert(parse(["bot", "pause", "2", "--json"]) is .Run { command: .Bot(.Pause { thread: .Id(2) }), json: true })
     assert(parse(["bot", "resume", "Ops"]) is .Run { command: .Bot(.Resume { thread: .Name("Ops") }), json: false })
     assert(parse(["bot", "wipe", "2", "--json"]) is .Run { command: .Bot(.Wipe { thread: .Id(2) }), json: true })

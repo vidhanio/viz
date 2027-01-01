@@ -17,6 +17,7 @@ pub struct Conversation {
     pub cwd: str = ""
     pub kind: ThreadKind = .Thread
     pub instructions: str = ""
+    pub discord_profile: Option<DiscordProfile> = .None
     pub paused: bool = false
     pub wipe_gen: WipeGeneration = WipeGeneration { value: 0 }
     pub context_since: EntryPos = EntryPos { value: 0 }

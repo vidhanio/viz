@@ -31,6 +31,7 @@ priv struct ThreadRow {
     priv cwd: Option<str>
     priv kind: str
     priv instructions: str
+    priv discord_profile: Option<str>
     priv paused: u64
     priv wipe_gen: u64
     priv context_since: u64
@@ -358,12 +359,19 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         })
     }
 
-    for row in (sql"SELECT id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, halted, harness, model, effort FROM threads ORDER BY id ASC".query_as<ThreadRow>()?) {
+    for row in (sql"SELECT id, project_id, title, parent_id, cwd, kind, instructions, discord_profile, paused, wipe_gen, context_since, archived, halted, harness, model, effort FROM threads ORDER BY id ASC".query_as<ThreadRow>()?) {
         let target = viz.contract.Target {
             project: viz.contract.Project { value: row.project_id },
             thread: viz.contract.Thread { value: row.id },
         }
         let parent: Option<viz.contract.Thread> = row.parent_id.map { move p => viz.contract.Thread { value: p } }
+        let discord_profile: Option<viz.contract.DiscordProfile> = match row.discord_profile {
+            .Some(raw) => {
+                if !viz.contract.is_valid_discord_profile(raw) { fail .Decode }
+                .Some(viz.contract.DiscordProfile { value: raw.clone() })
+            }
+            .None => .None
+        }
         let next_selection = viz.contract.AgentSelection {
             harness: row.harness.clone().map { move h => viz.contract.HarnessName { value: h } },
             model: row.model.clone().map { move m => viz.contract.ModelName { value: m } },
@@ -376,6 +384,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
             cwd: row.cwd.clone() ?? "",
             kind: thread_kind_from_str(row.kind)?,
             instructions: row.instructions.clone(),
+            discord_profile,
             paused: row.paused == 1,
             wipe_gen: viz.contract.WipeGeneration { value: row.wipe_gen },
             context_since: viz.contract.EntryPos { value: row.context_since },

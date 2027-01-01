@@ -154,6 +154,21 @@ priv fn validate_watches(items: [viz.contract.WatchInfo]) fails { Error } {
     }
 }
 
+priv fn validate_discord_profile(profile: Option<viz.contract.DiscordProfile>) fails { Error } {
+    if profile is .Some(p) {
+        check_len(p.value, viz.contract.MAX_DISCORD_PROFILE)?
+        if !viz.contract.is_valid_discord_profile(p.value) { fail .Malformed }
+    }
+}
+
+priv fn validate_connectors(items: [viz.contract.ConnectorInfo]) fails { Error } {
+    if items.len > viz.contract.MAX_CONNECTORS { fail .Limit }
+    for item in items {
+        check_len(item.name, viz.contract.MAX_DISCORD_PROFILE)?
+        if !viz.contract.is_valid_discord_profile(item.name) { fail .Malformed }
+    }
+}
+
 priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
     if cmd.id.session.value == 0 || cmd.id.sequence == 0 { fail .Malformed }
     match cmd.intent {
@@ -190,12 +205,14 @@ priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
             if op.sequence == 0 { fail .Malformed }
         }
         .Stop(.None) => {}
-        .CreateBot { title, cwd, instructions } => {
+        .CreateBot { title, cwd, instructions, discord_profile } => {
             check_len(title, MAX_NAME)?
             check_len(cwd, MAX_PATH)?
             check_len(instructions, viz.contract.MAX_INSTRUCTIONS)?
+            validate_discord_profile(discord_profile)?
         }
         .SetInstructions(text) => check_len(text, viz.contract.MAX_INSTRUCTIONS)?
+        .SetBotDiscord(profile) => validate_discord_profile(profile)?
         .AddWatch { targets, .. } => {
             if targets.is_empty() { fail .Malformed }
             if targets.len() > viz.contract.MAX_WATCH_TARGETS { fail .Limit }
@@ -238,6 +255,7 @@ priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
         check_len(t.title, MAX_NAME)?
         check_len(t.cwd, MAX_PATH)?
         check_len(t.instructions, viz.contract.MAX_INSTRUCTIONS)?
+        validate_discord_profile(t.discord_profile)?
         validate_selection(t.next_selection)?
         if t.active_selection is .Some(sel) { validate_selection(sel)? }
     }
@@ -353,6 +371,7 @@ priv fn validate(msg: Message) fails { Error } {
             for d in deltas { validate_delta(d)? }
         }
         .Answer(.Usage(u)) => validate_usage(u, viz.contract.MAX_USAGE_QUERY_THREADS)?
+        .Answer(.Connectors(items)) => validate_connectors(items.view_of())?
         _ => {}
     }
 }

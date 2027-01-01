@@ -510,3 +510,27 @@ impl cli.Value for GitRefArg {
     }
     fn choices() -> Vec<str> { [] }
 }
+
+/// Validated Discord connector profile slug (`1..=64` ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
+@derive(Eq)
+pub struct DiscordProfileArg { pub value: str }
+
+pub fn DiscordProfileArg.parse(text: str) -> DiscordProfileArg fails { cli.ValueError } {
+    let trimmed = text.trim()
+    if !viz.client.is_valid_discord_profile(trimmed) {
+        fail cli.ValueError {
+            text: text.clone(),
+            expected: "a valid Discord profile slug (1-64 ASCII [A-Za-z0-9][A-Za-z0-9_-]*)",
+            detail: "",
+        }
+    }
+    DiscordProfileArg { value: trimmed }
+}
+
+impl cli.Value for DiscordProfileArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        DiscordProfileArg.parse(last_text(move texts, "a valid Discord profile slug")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}

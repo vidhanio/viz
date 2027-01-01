@@ -52,7 +52,7 @@ priv fn execute(
     mut client: viz.client.Client,
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
     let _ = link.exchange(mut client)?
-    if !(command is .Blob(_)) {
+    if !(command is .Blob(_) | .Connectors) {
         let _ = link.refresh(mut client)?
     }
     match command {
@@ -92,6 +92,7 @@ priv fn execute(
         .Wait(args) => return wait_command(args, json, mut link, mut client)?
         .Message(args) => message_command(args, json, mut link, mut client)?
         .Blob(cmd) => return blob_command(cmd, json, mut link)?
+        .Connectors => connectors_command(json, mut link)?
     }
     0
 }

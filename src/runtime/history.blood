@@ -66,10 +66,16 @@ priv fn sync_catalog(mut tx: sql.Tx, plan: viz.server.Plan) needs { sql.Db } fai
             let bot_title = bot.title
             let bot_cwd: Option<str> = if bot.cwd.is_empty() { .None } else { .Some(bot.cwd.clone()) }
             let bot_instr = bot.instructions
-            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions) VALUES($bot_id, $pid, $bot_title, NULL, $bot_cwd, 'bot', $bot_instr)")?
+            let bot_discord: Option<str> = bot.discord_profile.clone().map { move p => p.value }
+            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, discord_profile) VALUES($bot_id, $pid, $bot_title, NULL, $bot_cwd, 'bot', $bot_instr, $bot_discord)")?
         }
         .SetInstructions(text) => {
             let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid AND project_id=$pid")?
+            if n != 1 { fail .Decode }
+        }
+        .SetBotDiscord(profile) => {
+            let dp: Option<str> = if profile is .Some(p) { .Some(p.value.clone()) } else { .None }
+            let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid AND project_id=$pid")?
             if n != 1 { fail .Decode }
         }
         .Pause => {
@@ -359,6 +365,16 @@ priv fn Hit.entry_value(
         }
     }
     fail .Decode
+}
+
+fn read_turn_assistant_text(op: viz.contract.Operation) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let session = "${op.session.value}"
+    let sequence = "${op.sequence}"
+    let assistant_k = EntryKind.as_str(.Assistant)
+    let .Some(row) = sql"SELECT cursor, body, indexed FROM entries WHERE session=$session AND sequence=$sequence AND kind=$assistant_k".query_opt<EntryBodyRow>()? else {
+        return .None
+    }
+    .Some(row.body)
 }
 
 fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract.Page needs { sql.Db } fails { sql.Error } {

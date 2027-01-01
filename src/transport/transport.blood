@@ -6,7 +6,7 @@ pub struct PeerId { pub value: u64 }
 @derive(Copy, Eq, bind.Pack)
 pub struct WireVersion { pub value: u64 }
 
-pub const VERSION: WireVersion = WireVersion { value: 10 }
+pub const VERSION: WireVersion = WireVersion { value: 11 }
 pub const MAX_TURNS: u64 = viz.contract.LIVE_TURNS
 pub const MAX_FRAME: u64 = viz.contract.DEFAULT_MAX_BLOB_BYTES + 1_048_576
 pub const MAX_STREAMS: u64 = 8
@@ -22,6 +22,7 @@ pub enum Request {
     Read(viz.contract.Query)
     Next
     Usage(Option<viz.contract.Target>)
+    Connectors
     PutBlob { bytes: Vec<u8>, filename: str, mime: Option<str> }
     GetBlob(viz.contract.BlobDigest)
     CleanupBlobs { retention_ns: u64 }
@@ -39,6 +40,7 @@ pub enum Response {
     Idle
     Page(viz.contract.Page)
     Usage(viz.contract.UsageSnapshot)
+    Connectors(Vec<viz.contract.ConnectorInfo>)
     BlobStored(viz.contract.BlobRef)
     BlobData { info: viz.contract.BlobRef, bytes: Vec<u8> }
     BlobsCleaned { removed: u64, retained: u64 }

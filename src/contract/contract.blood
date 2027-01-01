@@ -99,8 +99,9 @@ pub enum Intent {
     SetRepeatingTimer { name: ScheduleName, cron: str, tz: str, prompt: str }
     CancelTimer(TimerId)
     CancelNamedTimer(ScheduleName)
-    CreateBot { title: str, cwd: str, instructions: str }
+    CreateBot { title: str, cwd: str, instructions: str, discord_profile: Option<DiscordProfile> = .None }
     SetInstructions(str)
+    SetBotDiscord(Option<DiscordProfile>)
     Pause
     Resume
     Wipe

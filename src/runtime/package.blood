@@ -1,6 +1,6 @@
 Package {
     name: "viz.runtime"
-    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "acp" }
         Dep { name: "cache", source: .Blood }
@@ -19,5 +19,7 @@ Package {
         Dep { name: "viz.server" }
         Dep { name: "viz.contract" }
         Dep { name: "viz.transport" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

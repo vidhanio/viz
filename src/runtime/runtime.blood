@@ -31,6 +31,7 @@ pub linear struct Runtime {
     priv pending_answers: Vec<(viz.contract.Target, viz.contract.QuestionId, viz.contract.AnswerValue)> = []
     priv pending_cancels: Vec<(viz.contract.Target, viz.contract.TaskId, viz.contract.TaskKind)> = []
     priv pending_wipes: Vec<viz.contract.Target> = []
+    priv connector_statuses: Vec<viz.contract.ConnectorInfo> = []
     priv stopped: bool = false
 }
 
@@ -100,6 +101,87 @@ pub fn Runtime.open(
 
 pub fn Runtime.set_agent_catalog(mut r: Runtime, catalog: viz.contract.AgentCatalog) {
     r.store.state.set_agent_catalog(catalog)
+}
+
+pub fn Runtime.set_connector_statuses(mut r: Runtime, move statuses: Vec<viz.contract.ConnectorInfo>) {
+    r.connector_statuses = move statuses
+}
+
+pub fn Runtime.connector_statuses(r: Runtime) -> Vec<viz.contract.ConnectorInfo> {
+    let catalog = r.store.state.snapshot_view().catalog
+    let out: Vec<viz.contract.ConnectorInfo> = Vec.with_capacity(r.connector_statuses.len())
+    for info in r.connector_statuses {
+        let bound_bot: Option<viz.contract.Target> = for t in catalog.threads {
+            if t.kind == .Bot && t.discord_profile == .Some(viz.contract.DiscordProfile { value: info.name.clone() }) {
+                break .Some(t.target)
+            }
+        } else {
+            .None
+        }
+        out.push(viz.contract.ConnectorInfo {
+            name: info.name.clone(),
+            enabled: info.enabled,
+            state: info.state,
+            secret_present: info.secret_present,
+            unresolved_count: info.unresolved_count,
+            bot_user_id: info.bot_user_id,
+            bound_bot,
+        })
+    }
+    out
+}
+
+pub fn Runtime.find_bot_for_discord_profile(r: Runtime, profile: str) -> Option<(viz.contract.Target, bool)> {
+    for t in r.store.state.snapshot_view().catalog.threads {
+        if t.kind == .Bot && t.discord_profile is .Some(dp) && dp.value == profile {
+            return .Some((t.target, t.paused))
+        }
+    }
+    .None
+}
+
+pub fn Runtime.turn_output_text(r: Runtime, op: viz.contract.Operation) -> Option<str> needs { sql.Db } {
+    for t in r.store.state.snapshot_view().turns {
+        if t.id == op {
+            if t.output_truncated {
+                if (try read_turn_assistant_text(op)) is .Ok(.Some(full)) {
+                    return .Some(full)
+                }
+            }
+            return .Some(t.output.clone())
+        }
+    }
+    .None
+}
+
+pub fn Runtime.submit_internal(
+    mut r: Runtime,
+    cmd: viz.contract.Command,
+    now: viz.contract.Timestamp,
+) -> viz.contract.Reply needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
+    if r.stopped { fail Error.Interrupted }
+    let repeating_due = compute_repeating_due(cmd, now, mut r.zones)
+    let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)
+    let proposal = prepare(r.store, canon_cmd, now, valid_directory(canon_cmd), repeating_due, blobs_ok)?
+    r.stopped = true
+    let effects = try {
+        submit_with_effects(mut r.store, move proposal)?
+    } catch {
+        Error.Interrupted => fail Error.Interrupted
+        Error.Stale => fail Error.Stale
+        _ => fail Error.Storage
+    }
+    if effects.answered is .Some((qid, val)) {
+        r.pending_answers.push((effects.reply.command.target, qid, val))
+    }
+    if effects.cancelled_task is .Some((task_id, kind)) {
+        r.pending_cancels.push((effects.reply.command.target, task_id, kind))
+    }
+    if effects.wiped_target is .Some(wt) {
+        r.pending_wipes.push(wt)
+    }
+    r.stopped = false
+    effects.reply
 }
 
 pub fn Runtime.record_usage(
@@ -309,6 +391,7 @@ pub fn Runtime.handle_request(
             }
         }
         .Usage(scope) => .Usage(r.store.state.usage_report(scope))
+        .Connectors => .Connectors(r.connector_statuses())
         .PutBlob { bytes, filename, mime } => handle_put_blob(r.blobs, bytes.view_of(), filename, mime, now)?
         .GetBlob(digest) => handle_get_blob(r.blobs, digest)?
         .CleanupBlobs { retention_ns } => handle_cleanup_blobs(r.store, r.blobs, retention_ns, now)?

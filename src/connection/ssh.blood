@@ -139,6 +139,22 @@ pub fn SshConnection.usage(
     }
 }
 
+pub fn SshConnection.connectors(
+    mut link: SshConnection,
+) -> Vec<viz.contract.ConnectorInfo> needs { std.sys.Clock } fails { Failure } {
+    try {
+        link.request(.Connectors)?
+        let res = link.receive_response()?
+        match move res {
+            .Connectors(items) => items
+            _ => fail viz.transport.SshError.Transport(.OutOfOrder)
+        }
+    } catch {
+        viz.transport.SshError.Transport(.Limit | .Busy) => fail .Capacity
+        _ => fail .Lost
+    }
+}
+
 priv fn SshConnection.blob_roundtrip(mut link: SshConnection, move req: viz.transport.Request) -> viz.transport.Response needs { std.sys.Clock } fails { BlobFailure } {
     if !link.proto.can_blob_roundtrip() { fail .Lost }
     try {

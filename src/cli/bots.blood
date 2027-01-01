@@ -1,6 +1,18 @@
 namespace viz.cli
 
 @derive(std.Json)
+priv struct ConnectorJson {
+    priv name: str
+    priv enabled: bool
+    priv state: str
+    priv secret_present: bool
+    priv unresolved_count: u64
+    priv bot_user_id: Option<u64>
+    priv bound_project: Option<u64>
+    priv bound_bot: Option<u64>
+}
+
+@derive(std.Json)
 priv struct WatchJson {
     priv id: u64
     priv subscriber_project: u64
@@ -99,6 +111,54 @@ priv fn write_thread_json_or_id(
     }
 }
 
+fn connectors_command(
+    json: bool,
+    mut link: viz.connection.Connection,
+) needs { std.sys.Net, std.sys.Stdio } fails { viz.connection.Failure, std.sys.IoError } {
+    let items = link.connectors()?
+    let rows: Vec<ConnectorJson> = Vec.with_capacity(items.len())
+    for item in items {
+        let (bound_project, bound_bot): (Option<u64>, Option<u64>) = match item.bound_bot {
+            .Some(t) => (.Some(t.project.value), .Some(t.thread.value))
+            .None => (.None, .None)
+        }
+        rows.push(ConnectorJson {
+            name: item.name.clone(),
+            enabled: item.enabled,
+            state: item.state.as_str(),
+            secret_present: item.secret_present,
+            unresolved_count: item.unresolved_count,
+            bot_user_id: item.bot_user_id,
+            bound_project,
+            bound_bot,
+        })
+    }
+    if json {
+        std.sys.Stdio.write_out("${std.json.encode(rows)}\n")?
+        return
+    }
+    if rows.is_empty() {
+        std.sys.Stdio.write_out("no connectors configured\n")?
+        return
+    }
+    let out = std.io.StdoutWriter.new()
+    for row in rows {
+        let enabled_str = if row.enabled { "enabled" } else { "disabled" }
+        let secret_str = if row.secret_present { "secret:ok" } else { "secret:missing" }
+        let bot_str = match row.bound_bot {
+            .Some(tid) => "bot:#$tid"
+            .None => "bot:unbound"
+        }
+        let user_str = match row.bot_user_id {
+            .Some(uid) => "  user:$uid"
+            .None => ""
+        }
+        let unres_str = if row.unresolved_count > 0u64 { "  unresolved:${row.unresolved_count}" } else { "" }
+        out.write_str("${row.name}  ${row.state}  $enabled_str  $secret_str  $bot_str$user_str$unres_str\n")?
+    }
+    out.finish()?
+}
+
 fn bot_command(
     command: BotCommand,
     json: bool,
@@ -106,7 +166,7 @@ fn bot_command(
     mut c: viz.client.Client,
 ) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match command {
-        .Create { title, dir, instructions, project } => {
+        .Create { title, dir, instructions, discord, project } => {
             let project_id: u64 = match project {
                 .Some(proj_ref) => c.locate(proj_ref.as_key(), true)?.project.value
                 .None => 1
@@ -115,11 +175,37 @@ fn bot_command(
                 .Some(d) => d.value
                 .None => ""
             }
-            let cmd = c.create_bot(viz.client.destination(project_id, 0), title, bot_dir, instructions)
+            let cmd = c.create_bot(
+                viz.client.destination(project_id, 0),
+                title,
+                bot_dir,
+                instructions,
+                if discord is .Some(d) { .Some(viz.client.discord_profile(d.value)) } else { .None },
+            )
             link.perform(mut c, cmd)?
             let _ = link.refresh(mut c)?
             let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
             write_thread_json_or_id(c, created.project.value, created.thread.value, json, true)?
+        }
+        .Set { thread, instructions, discord } => {
+            let t = c.locate(thread.as_key())?
+            if instructions is .Some(instr) {
+                let cmd = c.set_instructions(t, instr)
+                link.perform(mut c, cmd)?
+            }
+            match discord {
+                .Unchanged => {}
+                .Bind(profile) => {
+                    let cmd = c.set_bot_discord(t, .Some(viz.client.discord_profile(profile.value)))
+                    link.perform(mut c, cmd)?
+                }
+                .Unbind => {
+                    let cmd = c.set_bot_discord(t, .None)
+                    link.perform(mut c, cmd)?
+                }
+            }
+            let _ = link.refresh(mut c)?
+            write_thread_json_or_id(c, t.project.value, t.thread.value, json, false)?
         }
         .Pause { thread } => {
             let t = c.locate(thread.as_key())?

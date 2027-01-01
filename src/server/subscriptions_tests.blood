@@ -839,3 +839,598 @@ test "P1-9: watch and relay guards enforce writability, forbid self-watch, scope
     assert(sub_state_apply(mut s, m, 16, viz.contract.Target { project: p1, thread: viz.contract.Thread { value: 0 } }, .CancelWatch(wid)).reply.result is .Accepted(_))
     assert(s.snapshot_view().watches.is_empty())
 }
+
+// --- Formal state-machine proof for 1:1 bot <-> DiscordProfile binding ---
+
+@derive(Copy, Eq, Hash)
+priv enum DpSlot {
+    Absent
+    Unbound
+    BoundA
+    BoundB
+}
+
+@derive(Copy, Eq, Hash)
+priv enum DpAct {
+    CreateB1Unbound
+    CreateB1A
+    CreateB1B
+    CreateB2Unbound
+    CreateB2A
+    CreateB2B
+    BindB1A
+    BindB1B
+    UnbindB1
+    BindB2A
+    BindB2B
+    UnbindB2
+    DeleteB1
+    DeleteB2
+    BindLeadA
+    BindThreadA
+    BindB1InvalidSlug
+}
+
+@derive(Copy, Eq, Hash)
+priv enum DpOutcome {
+    None
+    Accepted
+    DuplicateRefused
+    NonBotRefused
+    InvalidSlugRefused
+    ReboundAfterUnbind
+    ReboundAfterDelete
+}
+
+@derive(Copy, Eq, Hash)
+priv struct DpRefState {
+    priv b1: DpSlot = .Absent
+    priv b2: DpSlot = .Absent
+    priv lead_bound: bool = false
+    priv thread_bound: bool = false
+    priv freed_a_by_unbind: bool = false
+    priv freed_a_by_delete: bool = false
+    priv last: DpOutcome = .None
+}
+
+priv fn dp_holds(slot: DpSlot, want: DpSlot) -> bool { slot == want }
+
+priv fn dp_ref_step(s: DpRefState, a: DpAct) -> DpRefState {
+    let next = s
+    next.last = .None
+    match a {
+        .CreateB1Unbound => {
+            if s.b1 == .Absent {
+                next.b1 = .Unbound
+                next.last = .Accepted
+            }
+        }
+        .CreateB1A => {
+            if s.b1 == .Absent {
+                if dp_holds(s.b2, .BoundA) {
+                    next.last = .DuplicateRefused
+                } else {
+                    next.b1 = .BoundA
+                    next.last = if s.freed_a_by_delete { .ReboundAfterDelete }
+                        else if s.freed_a_by_unbind { .ReboundAfterUnbind }
+                        else { .Accepted }
+                    next.freed_a_by_unbind = false
+                    next.freed_a_by_delete = false
+                }
+            }
+        }
+        .CreateB1B => {
+            if s.b1 == .Absent {
+                if dp_holds(s.b2, .BoundB) {
+                    next.last = .DuplicateRefused
+                } else {
+                    next.b1 = .BoundB
+                    next.last = .Accepted
+                }
+            }
+        }
+        .CreateB2Unbound => {
+            if s.b2 == .Absent {
+                next.b2 = .Unbound
+                next.last = .Accepted
+            }
+        }
+        .CreateB2A => {
+            if s.b2 == .Absent {
+                if dp_holds(s.b1, .BoundA) {
+                    next.last = .DuplicateRefused
+                } else {
+                    next.b2 = .BoundA
+                    next.last = if s.freed_a_by_delete { .ReboundAfterDelete }
+                        else if s.freed_a_by_unbind { .ReboundAfterUnbind }
+                        else { .Accepted }
+                    next.freed_a_by_unbind = false
+                    next.freed_a_by_delete = false
+                }
+            }
+        }
+        .CreateB2B => {
+            if s.b2 == .Absent {
+                if dp_holds(s.b1, .BoundB) {
+                    next.last = .DuplicateRefused
+                } else {
+                    next.b2 = .BoundB
+                    next.last = .Accepted
+                }
+            }
+        }
+        .BindB1A => {
+            if s.b1 != .Absent {
+                if dp_holds(s.b2, .BoundA) {
+                    next.last = .DuplicateRefused
+                } else {
+                    next.b1 = .BoundA
+                    next.last = if s.freed_a_by_delete { .ReboundAfterDelete }
+                        else if s.freed_a_by_unbind { .ReboundAfterUnbind }
+                        else { .Accepted }
+                    next.freed_a_by_unbind = false
+                    next.freed_a_by_delete = false
+                }
+            }
+        }
+        .BindB1B => {
+            if s.b1 != .Absent {
+                if dp_holds(s.b2, .BoundB) {
+                    next.last = .DuplicateRefused
+                } else {
+                    if s.b1 == .BoundA { next.freed_a_by_unbind = true }
+                    next.b1 = .BoundB
+                    next.last = .Accepted
+                }
+            }
+        }
+        .UnbindB1 => {
+            if s.b1 != .Absent {
+                if s.b1 == .BoundA { next.freed_a_by_unbind = true }
+                next.b1 = .Unbound
+                next.last = .Accepted
+            }
+        }
+        .BindB2A => {
+            if s.b2 != .Absent {
+                if dp_holds(s.b1, .BoundA) {
+                    next.last = .DuplicateRefused
+                } else {
+                    next.b2 = .BoundA
+                    next.last = if s.freed_a_by_delete { .ReboundAfterDelete }
+                        else if s.freed_a_by_unbind { .ReboundAfterUnbind }
+                        else { .Accepted }
+                    next.freed_a_by_unbind = false
+                    next.freed_a_by_delete = false
+                }
+            }
+        }
+        .BindB2B => {
+            if s.b2 != .Absent {
+                if dp_holds(s.b1, .BoundB) {
+                    next.last = .DuplicateRefused
+                } else {
+                    if s.b2 == .BoundA { next.freed_a_by_unbind = true }
+                    next.b2 = .BoundB
+                    next.last = .Accepted
+                }
+            }
+        }
+        .UnbindB2 => {
+            if s.b2 != .Absent {
+                if s.b2 == .BoundA { next.freed_a_by_unbind = true }
+                next.b2 = .Unbound
+                next.last = .Accepted
+            }
+        }
+        .DeleteB1 => {
+            if s.b1 != .Absent {
+                if s.b1 == .BoundA { next.freed_a_by_delete = true }
+                next.b1 = .Absent
+                next.last = .Accepted
+            }
+        }
+        .DeleteB2 => {
+            if s.b2 != .Absent {
+                if s.b2 == .BoundA { next.freed_a_by_delete = true }
+                next.b2 = .Absent
+                next.last = .Accepted
+            }
+        }
+        .BindLeadA | .BindThreadA => {
+            next.last = .NonBotRefused
+        }
+        .BindB1InvalidSlug => {
+            if s.b1 != .Absent {
+                next.last = .InvalidSlugRefused
+            }
+        }
+    }
+    next
+}
+
+@derive(Copy)
+priv struct DpModel {}
+
+impl verify.Named<DpAct> for DpModel {
+    fn action_name(_m: Self, a: DpAct) -> str {
+        match a {
+            .CreateB1Unbound => "create_b1_unbound"
+            .CreateB1A => "create_b1_a"
+            .CreateB1B => "create_b1_b"
+            .CreateB2Unbound => "create_b2_unbound"
+            .CreateB2A => "create_b2_a"
+            .CreateB2B => "create_b2_b"
+            .BindB1A => "bind_b1_a"
+            .BindB1B => "bind_b1_b"
+            .UnbindB1 => "unbind_b1"
+            .BindB2A => "bind_b2_a"
+            .BindB2B => "bind_b2_b"
+            .UnbindB2 => "unbind_b2"
+            .DeleteB1 => "delete_b1"
+            .DeleteB2 => "delete_b2"
+            .BindLeadA => "bind_lead_a"
+            .BindThreadA => "bind_thread_a"
+            .BindB1InvalidSlug => "bind_b1_invalid_slug"
+        }
+    }
+}
+
+impl verify.Model<DpRefState, DpAct> for DpModel {
+    fn init(_m: Self, mut out: Vec<DpRefState>) {
+        out.push(DpRefState {})
+    }
+
+    fn actions(_m: Self, s: DpRefState, mut out: Vec<DpAct>) {
+        if s.b1 == .Absent {
+            out.push(.CreateB1Unbound)
+            out.push(.CreateB1A)
+            out.push(.CreateB1B)
+        } else {
+            out.push(.BindB1A)
+            out.push(.BindB1B)
+            out.push(.UnbindB1)
+            out.push(.DeleteB1)
+            out.push(.BindB1InvalidSlug)
+        }
+        if s.b2 == .Absent {
+            out.push(.CreateB2Unbound)
+            out.push(.CreateB2A)
+            out.push(.CreateB2B)
+        } else {
+            out.push(.BindB2A)
+            out.push(.BindB2B)
+            out.push(.UnbindB2)
+            out.push(.DeleteB2)
+        }
+        out.push(.BindLeadA)
+        out.push(.BindThreadA)
+    }
+
+    fn step(_m: Self, s: DpRefState, a: DpAct) -> Option<DpRefState> {
+        .Some(dp_ref_step(s, a))
+    }
+
+    fn check(_m: Self, s: DpRefState, mut broken: Vec<verify.FailureId>) {
+        if (s.b1 == .BoundA && s.b2 == .BoundA) || (s.b1 == .BoundB && s.b2 == .BoundB) {
+            broken.push(verify.FailureId.invariant("discord_binding", .Custom("duplicate-discord-profile")))
+        }
+        if s.lead_bound {
+            broken.push(verify.FailureId.invariant("discord_binding", .Custom("lead-bound-to-discord")))
+        }
+        if s.thread_bound {
+            broken.push(verify.FailureId.invariant("discord_binding", .Custom("regular-thread-bound-to-discord")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DpMutant {
+    None
+    AllowDuplicateProfile
+}
+
+priv struct DpSut {
+    priv state: State
+    priv seq: u64 = 10u64
+    priv lead: viz.contract.Target
+    priv regular: viz.contract.Target
+    priv b1: Option<viz.contract.Target> = .None
+    priv b2: Option<viz.contract.Target> = .None
+    priv freed_a_by_unbind: bool = false
+    priv freed_a_by_delete: bool = false
+    priv last: DpOutcome = .None
+    priv mutant: DpMutant = .None
+}
+
+priv fn dp_init_state() -> (State, viz.contract.Target, viz.contract.Target) {
+    let m = viz.contract.Machine { value: 1 }
+    let s = State.new(m, "/work")
+    let _ = sub_state_apply(mut s, m, 1, sub_target(2, 0), .NewProject("OpsProj", "/work/ops"))
+    let lead = s.project_lead(viz.contract.Project { value: 2 }) ?? sub_target(2, 2)
+    let regular = sub_state_apply(mut s, m, 2, sub_target(2, 0), .StartThread("Plain", .None)).reply.allocated ?? sub_target(2, 3)
+    (s, lead, regular)
+}
+
+priv fn DpSut.new(mutant: DpMutant = .None) -> DpSut {
+    let (state, lead, regular) = dp_init_state()
+    DpSut { state, lead, regular, mutant }
+}
+
+priv fn dp_slot_of(s: State, target_opt: Option<viz.contract.Target>) -> DpSlot {
+    let .Some(target) = target_opt else { return .Absent }
+    for t in s.snapshot_view().catalog.threads {
+        if t.target == target {
+            return match t.discord_profile {
+                .None => .Unbound
+                .Some(p) if p.value == "ops" => .BoundA
+                .Some(p) if p.value == "alerts" => .BoundB
+                .Some(_) => .Unbound
+            }
+        }
+    }
+    .Absent
+}
+
+priv fn dp_profile(name: str) -> viz.contract.DiscordProfile {
+    viz.contract.DiscordProfile { value: name.clone() }
+}
+
+priv fn dp_apply_cmd(mut sut: DpSut, target: viz.contract.Target, move intent: viz.contract.Intent) -> Committed {
+    let seq = sut.seq
+    sut.seq += 1u64
+    sub_state_apply(mut sut.state, viz.contract.Machine { value: 1 }, seq, target, move intent)
+}
+
+impl verify.Sut<DpRefState, DpAct> for DpSut {
+    fn reset(mut sut: Self) {
+        let (state, lead, regular) = dp_init_state()
+        sut.state = state
+        sut.seq = 10u64
+        sut.lead = lead
+        sut.regular = regular
+        sut.b1 = .None
+        sut.b2 = .None
+        sut.freed_a_by_unbind = false
+        sut.freed_a_by_delete = false
+        sut.last = .None
+    }
+
+    fn apply(mut sut: Self, a: DpAct) fails { verify.Refused } {
+        sut.last = .None
+        let p2 = sub_target(2, 0)
+        match a {
+            .CreateB1Unbound => {
+                let res = dp_apply_cmd(mut sut, p2, .CreateBot { title: "B1", cwd: "", instructions: "", discord_profile: .None })
+                if res.reply.result is .Accepted(_) {
+                    sut.b1 = res.reply.allocated
+                    sut.last = .Accepted
+                }
+            }
+            .CreateB1A => {
+                let res = dp_apply_cmd(mut sut, p2, .CreateBot { title: "B1", cwd: "", instructions: "", discord_profile: .Some(dp_profile("ops")) })
+                match res.reply.result {
+                    .Accepted(_) => {
+                        sut.b1 = res.reply.allocated
+                        sut.last = if sut.freed_a_by_delete { .ReboundAfterDelete }
+                            else if sut.freed_a_by_unbind { .ReboundAfterUnbind }
+                            else { .Accepted }
+                        sut.freed_a_by_unbind = false
+                        sut.freed_a_by_delete = false
+                    }
+                    .Refused(.AlreadyCreated) => { sut.last = .DuplicateRefused }
+                    .Refused(_) => {}
+                }
+            }
+            .CreateB1B => {
+                let res = dp_apply_cmd(mut sut, p2, .CreateBot { title: "B1", cwd: "", instructions: "", discord_profile: .Some(dp_profile("alerts")) })
+                match res.reply.result {
+                    .Accepted(_) => { sut.b1 = res.reply.allocated; sut.last = .Accepted }
+                    .Refused(.AlreadyCreated) => { sut.last = .DuplicateRefused }
+                    .Refused(_) => {}
+                }
+            }
+            .CreateB2Unbound => {
+                let res = dp_apply_cmd(mut sut, p2, .CreateBot { title: "B2", cwd: "", instructions: "", discord_profile: .None })
+                if res.reply.result is .Accepted(_) {
+                    sut.b2 = res.reply.allocated
+                    sut.last = .Accepted
+                }
+            }
+            .CreateB2A => {
+                let res = dp_apply_cmd(mut sut, p2, .CreateBot { title: "B2", cwd: "", instructions: "", discord_profile: .Some(dp_profile("ops")) })
+                match res.reply.result {
+                    .Accepted(_) => {
+                        sut.b2 = res.reply.allocated
+                        sut.last = if sut.freed_a_by_delete { .ReboundAfterDelete }
+                            else if sut.freed_a_by_unbind { .ReboundAfterUnbind }
+                            else { .Accepted }
+                        sut.freed_a_by_unbind = false
+                        sut.freed_a_by_delete = false
+                    }
+                    .Refused(.AlreadyCreated) => { sut.last = .DuplicateRefused }
+                    .Refused(_) => {}
+                }
+            }
+            .CreateB2B => {
+                let res = dp_apply_cmd(mut sut, p2, .CreateBot { title: "B2", cwd: "", instructions: "", discord_profile: .Some(dp_profile("alerts")) })
+                match res.reply.result {
+                    .Accepted(_) => { sut.b2 = res.reply.allocated; sut.last = .Accepted }
+                    .Refused(.AlreadyCreated) => { sut.last = .DuplicateRefused }
+                    .Refused(_) => {}
+                }
+            }
+            .BindB1A => {
+                let .Some(t) = sut.b1 else { return }
+                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.Some(dp_profile("ops"))))
+                match res.reply.result {
+                    .Accepted(_) => {
+                        sut.last = if sut.freed_a_by_delete { .ReboundAfterDelete }
+                            else if sut.freed_a_by_unbind { .ReboundAfterUnbind }
+                            else { .Accepted }
+                        sut.freed_a_by_unbind = false
+                        sut.freed_a_by_delete = false
+                    }
+                    .Refused(.AlreadyCreated) => { sut.last = .DuplicateRefused }
+                    .Refused(_) => {}
+                }
+            }
+            .BindB1B => {
+                let .Some(t) = sut.b1 else { return }
+                let was_a = dp_slot_of(sut.state, sut.b1) == .BoundA
+                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.Some(dp_profile("alerts"))))
+                match res.reply.result {
+                    .Accepted(_) => {
+                        if was_a { sut.freed_a_by_unbind = true }
+                        sut.last = .Accepted
+                    }
+                    .Refused(.AlreadyCreated) => { sut.last = .DuplicateRefused }
+                    .Refused(_) => {}
+                }
+            }
+            .UnbindB1 => {
+                let .Some(t) = sut.b1 else { return }
+                let was_a = dp_slot_of(sut.state, sut.b1) == .BoundA
+                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.None))
+                if res.reply.result is .Accepted(_) {
+                    if was_a { sut.freed_a_by_unbind = true }
+                    sut.last = .Accepted
+                }
+            }
+            .BindB2A => {
+                let .Some(t) = sut.b2 else { return }
+                if sut.mutant == .AllowDuplicateProfile && dp_slot_of(sut.state, sut.b1) == .BoundA {
+                    for conv in mut sut.state.snapshot.catalog.threads {
+                        if conv.target == t { conv.discord_profile = .Some(dp_profile("ops")) }
+                    }
+                    sut.last = .Accepted
+                    return
+                }
+                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.Some(dp_profile("ops"))))
+                match res.reply.result {
+                    .Accepted(_) => {
+                        sut.last = if sut.freed_a_by_delete { .ReboundAfterDelete }
+                            else if sut.freed_a_by_unbind { .ReboundAfterUnbind }
+                            else { .Accepted }
+                        sut.freed_a_by_unbind = false
+                        sut.freed_a_by_delete = false
+                    }
+                    .Refused(.AlreadyCreated) => { sut.last = .DuplicateRefused }
+                    .Refused(_) => {}
+                }
+            }
+            .BindB2B => {
+                let .Some(t) = sut.b2 else { return }
+                let was_a = dp_slot_of(sut.state, sut.b2) == .BoundA
+                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.Some(dp_profile("alerts"))))
+                match res.reply.result {
+                    .Accepted(_) => {
+                        if was_a { sut.freed_a_by_unbind = true }
+                        sut.last = .Accepted
+                    }
+                    .Refused(.AlreadyCreated) => { sut.last = .DuplicateRefused }
+                    .Refused(_) => {}
+                }
+            }
+            .UnbindB2 => {
+                let .Some(t) = sut.b2 else { return }
+                let was_a = dp_slot_of(sut.state, sut.b2) == .BoundA
+                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.None))
+                if res.reply.result is .Accepted(_) {
+                    if was_a { sut.freed_a_by_unbind = true }
+                    sut.last = .Accepted
+                }
+            }
+            .DeleteB1 => {
+                let .Some(t) = sut.b1 else { return }
+                let was_a = dp_slot_of(sut.state, sut.b1) == .BoundA
+                let rev = sut.state.snapshot_view().revision
+                let res = dp_apply_cmd(mut sut, t, .Delete(rev))
+                if res.reply.result is .Accepted(_) {
+                    if was_a { sut.freed_a_by_delete = true }
+                    sut.b1 = .None
+                    sut.last = .Accepted
+                }
+            }
+            .DeleteB2 => {
+                let .Some(t) = sut.b2 else { return }
+                let was_a = dp_slot_of(sut.state, sut.b2) == .BoundA
+                let rev = sut.state.snapshot_view().revision
+                let res = dp_apply_cmd(mut sut, t, .Delete(rev))
+                if res.reply.result is .Accepted(_) {
+                    if was_a { sut.freed_a_by_delete = true }
+                    sut.b2 = .None
+                    sut.last = .Accepted
+                }
+            }
+            .BindLeadA => {
+                let res = dp_apply_cmd(mut sut, sut.lead, .SetBotDiscord(.Some(dp_profile("ops"))))
+                if res.reply.result == .Refused(.Invalid) { sut.last = .NonBotRefused }
+            }
+            .BindThreadA => {
+                let res = dp_apply_cmd(mut sut, sut.regular, .SetBotDiscord(.Some(dp_profile("ops"))))
+                if res.reply.result == .Refused(.Invalid) { sut.last = .NonBotRefused }
+            }
+            .BindB1InvalidSlug => {
+                let .Some(t) = sut.b1 else { return }
+                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.Some(dp_profile("-bad slug"))))
+                if res.reply.result == .Refused(.Invalid) { sut.last = .InvalidSlugRefused }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> DpRefState {
+        let lead_bound = for t in sut.state.snapshot_view().catalog.threads {
+            if t.target == sut.lead { break t.discord_profile.is_some() }
+        } else {
+            false
+        }
+        let thread_bound = for t in sut.state.snapshot_view().catalog.threads {
+            if t.target == sut.regular { break t.discord_profile.is_some() }
+        } else {
+            false
+        }
+        DpRefState {
+            b1: dp_slot_of(sut.state, sut.b1),
+            b2: dp_slot_of(sut.state, sut.b2),
+            lead_bound,
+            thread_bound,
+            freed_a_by_unbind: sut.freed_a_by_unbind,
+            freed_a_by_delete: sut.freed_a_by_delete,
+            last: sut.last,
+        }
+    }
+}
+
+test "bot DiscordProfile 1:1 binding conforms to formal state-machine model" {
+    let sp = verify.spec<DpModel, DpRefState, DpAct>(DpModel {})
+    let space = sp.explore(.{ name: "discord_binding_model", deadlock: false })
+    let sut = DpSut.new()
+    sp.conform(space, mut sut, .{ name: "discord_binding_model" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "both_profiles_bound")
+    rt.expect(.Sometimes, "duplicate_profile_refused")
+    rt.expect(.Sometimes, "non_bot_refused")
+    rt.expect(.Sometimes, "invalid_slug_refused")
+    rt.expect(.Sometimes, "rebound_after_unbind")
+    rt.expect(.Sometimes, "rebound_after_delete")
+    for i in 0..space.states_len() {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        let _ = rt.sometimes("both_profiles_bound", (st.b1 == .BoundA && st.b2 == .BoundB) || (st.b1 == .BoundB && st.b2 == .BoundA))
+        let _ = rt.sometimes("duplicate_profile_refused", st.last == .DuplicateRefused)
+        let _ = rt.sometimes("non_bot_refused", st.last == .NonBotRefused)
+        let _ = rt.sometimes("invalid_slug_refused", st.last == .InvalidSlugRefused)
+        let _ = rt.sometimes("rebound_after_unbind", st.last == .ReboundAfterUnbind)
+        let _ = rt.sometimes("rebound_after_delete", st.last == .ReboundAfterDelete)
+    }
+    rt.assert_all()
+}
+
+test "conformance check catches duplicate DiscordProfile binding mutant" {
+    let sp = verify.spec<DpModel, DpRefState, DpAct>(DpModel {})
+    let space = sp.explore(.{ name: "discord_binding_mutant", deadlock: false })
+    let mutant = DpSut.new(.AllowDuplicateProfile)
+    let proof = sp.try_conform(space, mut mutant, .{ name: "mutant_duplicate_profile" })
+    verify.breaks("duplicate_profile_mutant", proof, kind: .Some(.ConformDrift)).assert_caught()
+}
