@@ -66,7 +66,7 @@ priv linear struct RpcOp {
     priv peer_gone: bool = false
 }
 
-priv fn dr_drop_idle_op(move op: RpcOp, mut bots: Vec<DiscordBot>) {
+priv fn RpcOp.drop_idle(move op: RpcOp, mut bots: Vec<DiscordBot>) {
     let RpcOp { bot_idx, permit, .. } = move op
     if move permit is .Some(p) {
         bots[bot_idx].buckets.cancel(move p)
@@ -85,13 +85,13 @@ pub linear struct DiscordDriver {
     priv next_op_seq: u64 = 1u64
 }
 
-priv fn dr_rand_u64() -> u64 needs { std.sys.Random } {
+priv fn rand_u64() -> u64 needs { std.sys.Random } {
     let .Ok(bytes) = try std.sys.Random.bytes(8u64) else { return 1u64 }
     let v = std.bytes.load_u64_be(bytes, 0u64)
     if v == 0u64 { 1u64 } else { v }
 }
 
-priv fn dr_random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
+priv fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
     if (try std.sys.Random.bytes(16u64)) is .Ok(raw) && raw.len() >= 16u64 {
         let key_bytes: [u8; 16] = [
             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
@@ -108,7 +108,7 @@ pub fn DiscordDriver.new(
     configs: [DiscordTomlConfig],
     buckets: discord.BucketConfig = discord.BucketConfig {},
 ) -> DiscordDriver needs { std.sys.Env, std.sys.Random } {
-    let sip_key = dr_random_sip_key()
+    let sip_key = random_sip_key()
     let bots: Vec<DiscordBot> = Vec.with_capacity(configs.len())
     let bot_index = Map.new<str, u64>()
     for cfg in configs {
@@ -134,7 +134,7 @@ pub fn DiscordDriver.new(
         bots,
         bot_index,
         rpc_ops: Vec.new_linear<RpcOp>(),
-        op_session: viz.core.SessionId { value: dr_rand_u64() },
+        op_session: viz.core.SessionId { value: rand_u64() },
     }
 }
 
@@ -145,13 +145,6 @@ pub fn DiscordDriver.has_pending_rpc_for_peer(d: DiscordDriver, peer: viz.runtim
     false
 }
 
-priv fn dr_min_deadline(earliest: Option<u64>, candidate: u64) -> Option<u64> {
-    match earliest {
-        .Some(prev) => .Some(std.num.min(prev, candidate))
-        .None => .Some(candidate)
-    }
-}
-
 /// Returns the earliest real scheduled monotonic deadline (ns) at which `DiscordDriver.step`
 /// needs to run (RPC timeout/backoff, Gateway handshake timeout, Gateway heartbeat tick, or
 /// reconnect backoff). Returns `.None` when no timers are armed; async REST completions and
@@ -160,33 +153,36 @@ pub fn DiscordDriver.next_deadline_ns(d: DiscordDriver, now_ns: u64) -> Option<u
     if d.bots.is_empty() { return .None }
     let earliest: Option<u64> = .None
     for i in 0u64..d.rpc_ops.len_linear() {
-        earliest = dr_min_deadline(earliest, d.rpc_ops[i].deadline_ns)
+        let dl = d.rpc_ops[i].deadline_ns
+        earliest = .Some(std.num.min(earliest ?? dl, dl))
         let bot = d.bots[d.rpc_ops[i].bot_idx]
-        let bot_actionable = bot.config.enabled && dr_bot_state(bot) == .Ready && bot.token.is_some()
+        let bot_actionable = bot.config.enabled && bot.state() == .Ready && bot.token.is_some()
         if bot_actionable && !d.rpc_ops[i].peer_gone && d.rpc_ops[i].permit.is_none() && d.rpc_ops[i].next_attempt_ns > 0u64 {
-            earliest = dr_min_deadline(earliest, d.rpc_ops[i].next_attempt_ns)
+            let na = d.rpc_ops[i].next_attempt_ns
+            earliest = .Some(std.num.min(earliest ?? na, na))
         }
     }
     for bot in d.bots {
         if !bot.config.enabled || bot.stopped.is_some() { continue }
         if bot.ws_handle.is_some() {
             if bot.ws_connecting_since_ns is .Some(since) {
-                earliest = dr_min_deadline(earliest, since.saturating_add(DISCORD_HELLO_TIMEOUT_NS))
+                let hello_dl = since.saturating_add(DISCORD_HELLO_TIMEOUT_NS)
+                earliest = .Some(std.num.min(earliest ?? hello_dl, hello_dl))
             }
             if bot.gateway is .Some(gw) {
                 if gw.next_tick_ns() is .Some(tick_ns) {
-                    earliest = dr_min_deadline(earliest, tick_ns)
+                    earliest = .Some(std.num.min(earliest ?? tick_ns, tick_ns))
                 }
             }
         } else if bot.token.is_some() {
             let retry = bot.reconnect_at_ns ?? now_ns
-            earliest = dr_min_deadline(earliest, retry)
+            earliest = .Some(std.num.min(earliest ?? retry, retry))
         }
     }
     earliest
 }
 
-priv fn dr_bot_state(bot: DiscordBot) -> viz.core.ConnectorState {
+priv fn DiscordBot.state(bot: DiscordBot) -> viz.core.ConnectorState {
     if bot.stopped.is_some() { return .Stopped }
     if bot.bot_user.is_some() && bot.ws_handle.is_some() {
         if bot.gateway is .Some(gw) && gw.phase() == .Ready {
@@ -224,7 +220,7 @@ pub fn DiscordDriver.connector_infos(d: DiscordDriver, catalog: view viz.core.Ca
             kind: .Discord,
             name: profile_name,
             enabled: bot.config.enabled,
-            state: dr_bot_state(bot),
+            state: bot.state(),
             secret_present: bot.token.is_some(),
             unresolved_count: unresolved,
             identity,
@@ -237,13 +233,13 @@ pub fn DiscordDriver.connector_infos(d: DiscordDriver, catalog: view viz.core.Ca
 /// Closes all open gateway connections and cancels any in-flight rate-limit permits on shutdown.
 pub fn DiscordDriver.close(move d: DiscordDriver) needs { DiscordTransport } {
     let DiscordDriver { bots, rpc_ops, .. } = move d
-    std.Vec.drain_with(move rpc_ops) { move op => dr_drop_idle_op(move op, mut bots) }
+    std.Vec.drain_with(move rpc_ops) { move op => RpcOp.drop_idle(move op, mut bots) }
     for i in 0u64..bots.len() {
-        dr_stop_bot(mut bots[i], .Shutdown)
+        bots[i].stop(.Shutdown)
     }
 }
 
-priv fn dr_log(
+priv fn log_discord(
     ops: ServerOps,
     connector: str,
     level: std.log.Level,
@@ -260,21 +256,13 @@ priv fn dr_log(
     })
 }
 
-priv fn dr_alloc_req_id(mut d: DiscordDriver) -> DeliveryId {
+priv fn DiscordDriver.alloc_req_id(mut d: DiscordDriver) -> DeliveryId {
     let id = DeliveryId { value: d.next_req_id }
     d.next_req_id = d.next_req_id.saturating_add(1u64)
     id
 }
 
-priv fn dr_remember_message(mut bot: DiscordBot, id: discord.MessageId) -> bool {
-    bot.seen_messages.insert(id)
-}
-
-priv fn dr_bind_dm_channel(mut bot: DiscordBot, channel: discord.ChannelId, recipient: discord.UserId) {
-    bot.dm_channels.insert(channel, recipient)
-}
-
-priv fn dr_stop_bot(mut bot: DiscordBot, reason: BotStopReason) needs { DiscordTransport } {
+priv fn DiscordBot.stop(mut bot: DiscordBot, reason: BotStopReason) needs { DiscordTransport } {
     if bot.ws_handle is .Some(h) {
         DiscordTransport.ws_close(h, .Shutdown)
     }
@@ -292,7 +280,7 @@ priv enum ReconnectClose {
     CloseSocket
 }
 
-priv fn dr_schedule_reconnect(
+priv fn DiscordBot.schedule_reconnect(
     mut bot: DiscordBot,
     fresh: bool,
     wait_ns: u64,
@@ -309,7 +297,7 @@ priv fn dr_schedule_reconnect(
     bot.reconnect_at_ns = .Some(now_ns.saturating_add(wait_ns))
 }
 
-priv fn dr_format_inbound_prompt(connector: str, msg: discord.Message, quoted_ref: Option<str>) -> str {
+priv fn format_inbound_prompt(connector: str, msg: discord.Message, quoted_ref: Option<str>) -> str {
     let author = sanitize_discord_display_name(msg.author.display_name())
     let out = "[discord:$connector channel:${msg.channel_id} message:${msg.id} from:$author (user:${msg.author.id})]\n"
     if msg.reply_to is .Some(ref_msg) {
@@ -331,7 +319,7 @@ priv fn dr_format_inbound_prompt(connector: str, msg: discord.Message, quoted_re
     out
 }
 
-priv fn dr_handle_message_create(
+priv fn DiscordDriver.handle_message_create(
     mut d: DiscordDriver,
     bot_idx: u64,
     msg: discord.Message,
@@ -346,25 +334,25 @@ priv fn dr_handle_message_create(
     let is_for_bot = is_dm || (d.bots[bot_idx].bot_user is .Some(me) && msg.is_for(me.id))
     let access = d.bots[bot_idx].policy.authorize_message(msg)
     if !access.is_allowed() {
-        dr_log(ops, name, .Info, "discord_inbound_denied", "reason=${std.text.show(access)} channel=${msg.channel_id} user=${msg.author.id}")
+        log_discord(ops, name, .Info, "discord_inbound_denied", "reason=${std.text.show(access)} channel=${msg.channel_id} user=${msg.author.id}")
         return
     }
     if is_dm {
-        dr_bind_dm_channel(mut d.bots[bot_idx], msg.channel_id, msg.author.id)
+        d.bots[bot_idx].dm_channels.insert(msg.channel_id, msg.author.id)
     }
     if !is_for_bot { return }
-    if !dr_remember_message(mut d.bots[bot_idx], msg.id) { return }
+    if !d.bots[bot_idx].seen_messages.insert(msg.id) { return }
 
     let .Ok(profile) = try viz.core.ConnectorProfile.parse(name) else {
-        dr_log(ops, name, .Warn, "discord_inbound_ignored", "reason=invalid_profile channel=${msg.channel_id}")
+        log_discord(ops, name, .Warn, "discord_inbound_ignored", "reason=invalid_profile channel=${msg.channel_id}")
         return
     }
     let .Some((bot_target, paused)) = r.find_thread_for_connector(viz.core.ConnectorRef { kind: .Discord, profile }) else {
-        dr_log(ops, name, .Info, "discord_inbound_ignored", "reason=unbound channel=${msg.channel_id}")
+        log_discord(ops, name, .Info, "discord_inbound_ignored", "reason=unbound channel=${msg.channel_id}")
         return
     }
     if paused {
-        dr_log(ops, name, .Info, "discord_inbound_ignored", "reason=paused channel=${msg.channel_id}", .Some(bot_target.thread))
+        log_discord(ops, name, .Info, "discord_inbound_ignored", "reason=paused channel=${msg.channel_id}", .Some(bot_target.thread))
         return
     }
 
@@ -377,7 +365,7 @@ priv fn dr_handle_message_create(
     let seq = d.next_op_seq
     d.next_op_seq += 1u64
     let op = viz.core.Operation { session: d.op_session, sequence: seq }
-    let prompt = dr_format_inbound_prompt(name, msg, quoted_ref)
+    let prompt = format_inbound_prompt(name, msg, quoted_ref)
     let cmd = viz.core.Command {
         id: op,
         machine: r.snapshot_view().machine,
@@ -385,14 +373,14 @@ priv fn dr_handle_message_create(
     }
     let reply = r.submit_internal(cmd, wall_now)?
     if reply.result is .Accepted(_) {
-        dr_log(ops, name, .Info, "discord_inbound_routed", "channel=${msg.channel_id} message=${msg.id} op_seq=$seq", .Some(bot_target.thread))
+        log_discord(ops, name, .Info, "discord_inbound_routed", "channel=${msg.channel_id} message=${msg.id} op_seq=$seq", .Some(bot_target.thread))
     } else {
         let why = if reply.result is .Refused(reason) { std.text.show(reason) } else { "refused" }
-        dr_log(ops, name, .Warn, "discord_inbound_ignored", "reason=refused detail=$why", .Some(bot_target.thread))
+        log_discord(ops, name, .Warn, "discord_inbound_ignored", "reason=refused detail=$why", .Some(bot_target.thread))
     }
 }
 
-priv fn dr_handle_gateway_event(
+priv fn DiscordDriver.handle_gateway_event(
     mut d: DiscordDriver,
     bot_idx: u64,
     ev: discord.GatewayEvent,
@@ -407,24 +395,24 @@ priv fn dr_handle_gateway_event(
             d.bots[bot_idx].ws_connecting_since_ns = .None
             d.bots[bot_idx].bot_user = .Some(ready.user.clone())
             d.bots[bot_idx].seen_messages.clear()
-            dr_log(ops, name, .Info, "discord_ready", "user_id=${ready.user.id}")
+            log_discord(ops, name, .Info, "discord_ready", "user_id=${ready.user.id}")
         }
         .Resumed => {
             d.bots[bot_idx].ws_connecting_since_ns = .None
-            dr_log(ops, name, .Info, "discord_resumed", "session resumed")
+            log_discord(ops, name, .Info, "discord_resumed", "session resumed")
         }
         .MessageCreate(msg) => {
-            dr_handle_message_create(mut d, bot_idx, msg, mut r, ops, wall_now)?
+            d.handle_message_create(bot_idx, msg, mut r, ops, wall_now)?
         }
         .ReconnectRequired { fresh, after_ms } => {
             let wait_ns = after_ms.saturating_mul(DISCORD_NS_PER_MS)
-            dr_schedule_reconnect(mut d.bots[bot_idx], fresh, wait_ns, now_ns, .CloseSocket)
-            dr_log(ops, name, .Warn, "discord_reconnect_scheduled", "fresh=$fresh after_ms=$after_ms")
+            d.bots[bot_idx].schedule_reconnect(fresh, wait_ns, now_ns, .CloseSocket)
+            log_discord(ops, name, .Warn, "discord_reconnect_scheduled", "fresh=$fresh after_ms=$after_ms")
         }
         .Fatal(reason) => {
             let detail = std.text.show(reason)
-            dr_stop_bot(mut d.bots[bot_idx], .FatalGateway(reason))
-            dr_log(ops, name, .Warn, "discord_disconnected", "resumable=false reason=$detail")
+            d.bots[bot_idx].stop(.FatalGateway(reason))
+            log_discord(ops, name, .Warn, "discord_disconnected", "resumable=false reason=$detail")
         }
         .MessageUpdate(_)
         | .MessageDelete { .. }
@@ -434,7 +422,7 @@ priv fn dr_handle_gateway_event(
     }
 }
 
-priv fn dr_handle_ws_closed(
+priv fn DiscordDriver.handle_ws_closed(
     mut d: DiscordDriver,
     bot_idx: u64,
     code: Option<u16>,
@@ -448,22 +436,22 @@ priv fn dr_handle_ws_closed(
     d.bots[bot_idx].ws_connecting_since_ns = .None
     let ev_opt: Option<discord.GatewayEvent> = match std.mem.take(mut d.bots[bot_idx].gateway) {
         .Some(gw) => {
-            let ev = gw.closed(code, dr_rand_u64())
+            let ev = gw.closed(code, rand_u64())
             d.bots[bot_idx].gateway = .Some(gw)
             ev
         }
         .None => .None
     }
     if ev_opt is .Some(ev) {
-        dr_handle_gateway_event(mut d, bot_idx, ev, mut r, ops, now_ns, wall_now)?
+        d.handle_gateway_event(bot_idx, ev, mut r, ops, now_ns, wall_now)?
     } else if was_connecting {
         // Pre-HELLO transport drop: preserve any existing resumable GatewaySession state.
-        dr_schedule_reconnect(mut d.bots[bot_idx], false, DISCORD_RECONNECT_BACKOFF_NS, now_ns, .KeepOpen)
-        dr_log(ops, d.bots[bot_idx].config.name, .Warn, "discord_reconnect_scheduled", "fresh=false after_ms=${DISCORD_RECONNECT_BACKOFF_NS / DISCORD_NS_PER_MS}")
+        d.bots[bot_idx].schedule_reconnect(false, DISCORD_RECONNECT_BACKOFF_NS, now_ns, .KeepOpen)
+        log_discord(ops, d.bots[bot_idx].config.name, .Warn, "discord_reconnect_scheduled", "fresh=false after_ms=${DISCORD_RECONNECT_BACKOFF_NS / DISCORD_NS_PER_MS}")
     }
 }
 
-priv fn dr_flush_gateway_output(
+priv fn DiscordDriver.flush_gateway_output(
     mut d: DiscordDriver,
     bot_idx: u64,
     mut r: Runtime,
@@ -479,8 +467,8 @@ priv fn dr_flush_gateway_output(
     for frame in frames {
         if (try DiscordTransport.ws_send(handle, frame.expose().to_owned())) is .Err(err) {
             DiscordTransport.ws_close(handle, .Reconnect)
-            dr_handle_ws_closed(mut d, bot_idx, .None, mut r, ops, now_ns, wall_now)?
-            dr_log(ops, d.bots[bot_idx].config.name, .Warn, "discord_gateway_send_error", err.detail)
+            d.handle_ws_closed(bot_idx, .None, mut r, ops, now_ns, wall_now)?
+            log_discord(ops, d.bots[bot_idx].config.name, .Warn, "discord_gateway_send_error", err.detail)
             return true
         }
     }
@@ -491,7 +479,7 @@ priv fn dr_flush_gateway_output(
 ///
 /// Authority model: `viz.sock` is a local `0o600` owner-only socket granting socket-wide peer
 /// authority across threads/bots. Raw Discord bot tokens never cross the socket or enter worker envs.
-priv fn dr_resolve_bot_idx(
+priv fn DiscordDriver.resolve_bot_idx(
     d: DiscordDriver,
     r: Runtime,
     explicit: Option<viz.core.ConnectorProfile>,
@@ -534,7 +522,7 @@ priv fn dr_resolve_bot_idx(
     .Err((.Usage, "missing --profile <NAME>: multiple Discord profiles configured; specify --profile <NAME>"))
 }
 
-priv fn dr_check_bot_ready(bot: DiscordBot) -> Result<(), str> {
+priv fn DiscordBot.check_ready(bot: DiscordBot) -> Result<(), str> {
     if bot.token.is_none() {
         let reason = match bot.stopped {
             .Some(.InvalidToken) => "has an invalid bot token (${bot.config.token_env.env_var})"
@@ -546,7 +534,7 @@ priv fn dr_check_bot_ready(bot: DiscordBot) -> Result<(), str> {
     .Ok(())
 }
 
-priv fn dr_clip_error(delivered_ids: [u64], raw_err: str) -> str {
+priv fn clip_rpc_error(delivered_ids: [u64], raw_err: str) -> str {
     let prefix = if delivered_ids.is_empty() {
         ""
     } else {
@@ -556,7 +544,7 @@ priv fn dr_clip_error(delivered_ids: [u64], raw_err: str) -> str {
     "$prefix$raw_err"
 }
 
-priv fn dr_message_to_view(msg: discord.Message) -> viz.core.DiscordMessage fails { std.Malformed } {
+priv fn message_to_view(msg: discord.Message) -> viz.core.DiscordMessage fails { std.Malformed } {
     let author_name = sanitize_discord_display_name(msg.author.display_name())
     let reply_to: Option<viz.core.DiscordMessageId> = match msg.reply_to {
         .Some(ref_msg) => .Some(viz.core.DiscordMessageId.parse(ref_msg.id.raw())?)
@@ -575,7 +563,7 @@ priv fn dr_message_to_view(msg: discord.Message) -> viz.core.DiscordMessage fail
     }
 }
 
-priv fn dr_op_delivered_ids(kind: RpcOpKind) -> Vec<u64> {
+priv fn RpcOpKind.delivered_ids(kind: RpcOpKind) -> Vec<u64> {
     match kind {
         .Send { delivered_ids, .. } => delivered_ids.clone()
         .Read { .. } | .React { .. } => []
@@ -596,11 +584,11 @@ pub fn DiscordDriver.start_peer_rpc(
     now_ns: u64,
 ) -> Option<viz.runtime.wire.Response> needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock } {
     let deadline_ns = std.u64.saturating_add(now_ns, DISCORD_RPC_TIMEOUT_NS)
-    let bot_idx = match dr_resolve_bot_idx(d, r, profile, caller) {
+    let bot_idx = match d.resolve_bot_idx(r, profile, caller) {
         .Ok(i) => i
         .Err((kind, message)) => return .Some(.ConnectorError { kind, message })
     }
-    if dr_check_bot_ready(d.bots[bot_idx]) is .Err(message) {
+    if d.bots[bot_idx].check_ready() is .Err(message) {
         return .Some(.ConnectorError { kind: .Refused, message })
     }
     match action {
@@ -686,7 +674,7 @@ pub fn DiscordDriver.start_peer_rpc(
             }
             let name = d.bots[bot_idx].config.name.clone()
             let total_chunks = remaining_chunks.len() + 1u64
-            dr_log(ops, name, .Info, "discord_cli_send_queued", "channel=$channel_id chunks=$total_chunks")
+            log_discord(ops, name, .Info, "discord_cli_send_queued", "channel=$channel_id chunks=$total_chunks")
             d.rpc_ops.push_linear(RpcOp {
                 id: DeliveryId { value: 0u64 },
                 peer,
@@ -745,7 +733,7 @@ pub fn DiscordDriver.start_peer_rpc(
     }
 }
 
-priv fn dr_build_rpc_request(token: discord.BotToken, mut op: RpcOp) -> discord.RestRequest fails { discord.Error } {
+priv fn RpcOp.build_request(mut op: RpcOp, token: discord.BotToken) -> discord.RestRequest fails { discord.Error } {
     match op.kind {
         .Send { current_content, reply_to, .. } => {
             let files = std.mem.take(mut op.files)
@@ -775,7 +763,7 @@ priv fn dr_build_rpc_request(token: discord.BotToken, mut op: RpcOp) -> discord.
     }
 }
 
-priv fn dr_reply_err(
+priv fn reply_rpc_err(
     ops: ServerOps,
     connector: str,
     mut r: Runtime,
@@ -786,12 +774,12 @@ priv fn dr_reply_err(
     now_ns: u64,
 ) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Net } {
     if peer_gone { return }
-    let clipped = dr_clip_error(delivered_ids, raw_err)
-    dr_log(ops, connector, .Warn, "discord_cli_rpc_error", clipped)
+    let clipped = clip_rpc_error(delivered_ids, raw_err)
+    log_discord(ops, connector, .Warn, "discord_cli_rpc_error", clipped)
     r.write_peer_response(peer, .ConnectorError { kind: .Refused, message: clipped }, now_ns)
 }
 
-priv fn dr_handle_rest_error(
+priv fn DiscordDriver.handle_rest_error(
     mut d: DiscordDriver,
     move op: RpcOp,
     move permit_opt: Option<discord.Permit>,
@@ -802,7 +790,7 @@ priv fn dr_handle_rest_error(
 ) -> Option<RpcOp> needs { DiscordTransport, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Net } {
     let bot_idx = op.bot_idx
     let name = d.bots[bot_idx].config.name.clone()
-    let delivered = dr_op_delivered_ids(op.kind)
+    let delivered = op.kind.delivered_ids()
     let is_mutation = !(op.kind is .Read { .. })
     if err is .RateLimited { retry_after_ms, scope, .. } {
         let attempt = if op.attempts > 0u64 { op.attempts - 1u64 } else { 0u64 }
@@ -814,7 +802,7 @@ priv fn dr_handle_rest_error(
             .RetryAfter { wait_ns, .. } => {
                 op.next_attempt_ns = now_ns.saturating_add(wait_ns)
                 if op.peer_gone {
-                    dr_drop_idle_op(move op, mut d.bots)
+                    RpcOp.drop_idle(move op, mut d.bots)
                     return .None
                 }
                 return .Some(move op)
@@ -822,8 +810,8 @@ priv fn dr_handle_rest_error(
             .Exhausted => {
                 let peer = op.peer
                 let peer_gone = op.peer_gone
-                dr_drop_idle_op(move op, mut d.bots)
-                dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "rate limit retries exhausted", now_ns)
+                RpcOp.drop_idle(move op, mut d.bots)
+                reply_rpc_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "rate limit retries exhausted", now_ns)
                 return .None
             }
         }
@@ -831,17 +819,17 @@ priv fn dr_handle_rest_error(
     if move permit_opt is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
     let peer = op.peer
     let peer_gone = op.peer_gone
-    dr_drop_idle_op(move op, mut d.bots)
+    RpcOp.drop_idle(move op, mut d.bots)
     match err {
         .Unauthorized => {
-            dr_stop_bot(mut d.bots[bot_idx], .InvalidToken)
-            dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "Discord rejected credentials (401 Unauthorized)", now_ns)
+            d.bots[bot_idx].stop(.InvalidToken)
+            reply_rpc_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "Discord rejected credentials (401 Unauthorized)", now_ns)
         }
         .Forbidden { code } => {
-            dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "Discord refused action (403 Forbidden, code=$code)", now_ns)
+            reply_rpc_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "Discord refused action (403 Forbidden, code=$code)", now_ns)
         }
         .NotFound { code } => {
-            dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "Discord target not found (404, code=$code)", now_ns)
+            reply_rpc_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "Discord target not found (404, code=$code)", now_ns)
         }
         .Refused { status, code } => {
             let msg = if status >= 500u16 && is_mutation {
@@ -849,17 +837,17 @@ priv fn dr_handle_rest_error(
             } else {
                 "Discord refused request ($status, code=$code)"
             }
-            dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), msg, now_ns)
+            reply_rpc_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), msg, now_ns)
         }
         .Malformed(detail) | .Limit(detail) => {
-            dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "rejected request/response: $detail", now_ns)
+            reply_rpc_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "rejected request/response: $detail", now_ns)
         }
         .RateLimited { .. } => {}
     }
     .None
 }
 
-priv fn dr_complete_rpc(
+priv fn DiscordDriver.complete_rpc(
     mut d: DiscordDriver,
     move op: RpcOp,
     result: Result<discord.RestResponse, str>,
@@ -878,14 +866,14 @@ priv fn dr_complete_rpc(
             }
             let peer = op.peer
             let peer_gone = op.peer_gone
-            let delivered = dr_op_delivered_ids(op.kind)
-            dr_drop_idle_op(move op, mut d.bots)
-            dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "transport error (delivery outcome unknown): $detail", now_ns)
-            dr_log(ops, name, .Warn, "discord_rest_transport_error", detail)
+            let delivered = op.kind.delivered_ids()
+            RpcOp.drop_idle(move op, mut d.bots)
+            reply_rpc_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "transport error (delivery outcome unknown): $detail", now_ns)
+            log_discord(ops, name, .Warn, "discord_rest_transport_error", detail)
             return .None
         }
     }
-    // 429 responses consume the linear permit via `rate_limited` in `dr_handle_rest_error`;
+    // 429 responses consume the linear permit via `rate_limited` in `handle_rest_error`;
     // non-429 responses consume it here via `complete`.
     let remaining_permit: Option<discord.Permit> = if resp.status != 429u16 {
         if move permit_opt is .Some(p) {
@@ -899,7 +887,7 @@ priv fn dr_complete_rpc(
         .Send { .. } => match (try discord.decode_message_response(resp)) {
             .Ok(msg) => {
                 if move remaining_permit is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
-                let _ = dr_remember_message(mut d.bots[bot_idx], msg.id)
+                let _ = d.bots[bot_idx].seen_messages.insert(msg.id)
                 let RpcOp { id, peer, bot_idx: op_bot, channel_id, route, kind, permit, deadline_ns, peer_gone, .. } = move op
                 if move permit is .Some(p) { d.bots[op_bot].buckets.cancel(move p) }
                 let (next_chunks, next_delivered): (Vec<str>, Vec<u64>) = match move kind {
@@ -939,51 +927,51 @@ priv fn dr_complete_rpc(
                 }
                 .None
             }
-            .Err(err) => dr_handle_rest_error(mut d, move op, move remaining_permit, err, mut r, ops, now_ns)
+            .Err(err) => d.handle_rest_error(move op, move remaining_permit, err, mut r, ops, now_ns)
         }
         .Read { channel_id: req_ch, limit: req_limit, .. } => match (try discord.decode_history_response(resp)) {
             .Ok(raw_msgs) => {
                 if move remaining_permit is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
                 let peer = op.peer
                 let peer_gone = op.peer_gone
-                dr_drop_idle_op(move op, mut d.bots)
+                RpcOp.drop_idle(move op, mut d.bots)
                 if peer_gone { return .None }
                 let views: Vec<viz.core.DiscordMessage> = []
                 let valid = for m in raw_msgs {
                     if m.channel_id.raw() != req_ch { break false }
                     if views.len() < req_limit {
-                        let .Ok(view_msg) = try dr_message_to_view(m) else { break false }
+                        let .Ok(view_msg) = try message_to_view(m) else { break false }
                         views.push(view_msg)
                     }
                 } else {
                     true
                 }
                 if !valid {
-                    dr_reply_err(ops, name, mut r, peer, peer_gone, [], "Discord history response contained message from unexpected channel", now_ns)
+                    reply_rpc_err(ops, name, mut r, peer, peer_gone, [], "Discord history response contained message from unexpected channel", now_ns)
                 } else {
                     r.write_peer_response(peer, .Connector(.Discord(.Messages(views))), now_ns)
                 }
                 .None
             }
-            .Err(err) => dr_handle_rest_error(mut d, move op, move remaining_permit, err, mut r, ops, now_ns)
+            .Err(err) => d.handle_rest_error(move op, move remaining_permit, err, mut r, ops, now_ns)
         }
         .React { .. } => match (try discord.decode_empty_response(resp)) {
             .Ok(_) => {
                 if move remaining_permit is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
                 let peer = op.peer
                 let peer_gone = op.peer_gone
-                dr_drop_idle_op(move op, mut d.bots)
+                RpcOp.drop_idle(move op, mut d.bots)
                 if !peer_gone { r.write_peer_response(peer, .Connector(.Discord(.Reacted)), now_ns) }
                 .None
             }
-            .Err(err) => dr_handle_rest_error(mut d, move op, move remaining_permit, err, mut r, ops, now_ns)
+            .Err(err) => d.handle_rest_error(move op, move remaining_permit, err, mut r, ops, now_ns)
         }
     }
 }
 
-priv fn dr_find_inflight_rpc(ops: Vec<RpcOp>, connector: str, req_id: DeliveryId, bots: [DiscordBot]) -> Option<u64> {
-    for i in 0u64..ops.len_linear() {
-        if ops[i].permit.is_some() && ops[i].id == req_id && bots[ops[i].bot_idx].config.name == connector {
+priv fn DiscordDriver.find_inflight_rpc(d: DiscordDriver, connector: str, req_id: DeliveryId) -> Option<u64> {
+    for i in 0u64..d.rpc_ops.len_linear() {
+        if d.rpc_ops[i].permit.is_some() && d.rpc_ops[i].id == req_id && d.bots[d.rpc_ops[i].bot_idx].config.name == connector {
             return .Some(i)
         }
     }
@@ -1006,9 +994,9 @@ pub fn DiscordDriver.step(
     loop {
         let .Some(done) = DiscordTransport.poll_rest() else { break }
         did_work = true
-        if dr_find_inflight_rpc(d.rpc_ops, done.connector, done.id, d.bots.view_of()) is .Some(idx) {
+        if d.find_inflight_rpc(done.connector, done.id) is .Some(idx) {
             if (try d.rpc_ops.swap_remove(idx)) is .Ok(op) {
-                if dr_complete_rpc(mut d, move op, done.result, mut r, ops, now_ns) is .Some(kept) {
+                if d.complete_rpc(move op, done.result, mut r, ops, now_ns) is .Some(kept) {
                     d.rpc_ops.push_linear(move kept)
                 }
             }
@@ -1050,8 +1038,8 @@ pub fn DiscordDriver.step(
                         did_work = true
                     }
                     .Err(err) => {
-                        dr_schedule_reconnect(mut d.bots[i], false, DISCORD_RECONNECT_BACKOFF_NS, now_ns, .KeepOpen)
-                        dr_log(ops, name, .Warn, "discord_connect_failed", err.detail)
+                        d.bots[i].schedule_reconnect(false, DISCORD_RECONNECT_BACKOFF_NS, now_ns, .KeepOpen)
+                        log_discord(ops, name, .Warn, "discord_connect_failed", err.detail)
                     }
                 }
             }
@@ -1059,7 +1047,7 @@ pub fn DiscordDriver.step(
 
         // Poll all ready inbound Gateway frames and advance heartbeat / handshake timers.
         if d.bots[i].ws_handle.is_some() {
-            if dr_flush_gateway_output(mut d, i, mut r, ops, now_ns, wall_now)? { did_work = true }
+            if d.flush_gateway_output(i, mut r, ops, now_ns, wall_now)? { did_work = true }
             loop {
                 let .Some(handle) = d.bots[i].ws_handle else { break }
                 match DiscordTransport.ws_poll(handle) {
@@ -1068,31 +1056,31 @@ pub fn DiscordDriver.step(
                         did_work = true
                         let recv_res: Result<Option<discord.GatewayEvent>, discord.Error> = match std.mem.take(mut d.bots[i].gateway) {
                             .Some(gw) => {
-                                let res = try gw.receive(text, now_ns, dr_rand_u64())
+                                let res = try gw.receive(text, now_ns, rand_u64())
                                 d.bots[i].gateway = .Some(gw)
                                 res
                             }
                             .None => .Ok(.None)
                         }
                         match recv_res {
-                            .Ok(.Some(ev)) => dr_handle_gateway_event(mut d, i, ev, mut r, ops, now_ns, wall_now)?
+                            .Ok(.Some(ev)) => d.handle_gateway_event(i, ev, mut r, ops, now_ns, wall_now)?
                             .Ok(.None) => {}
                             .Err(err) => {
-                                dr_log(ops, name, .Warn, "discord_gateway_protocol_error", std.text.show(err))
+                                log_discord(ops, name, .Warn, "discord_gateway_protocol_error", std.text.show(err))
                                 if d.bots[i].ws_connecting_since_ns.is_some() {
                                     if d.bots[i].ws_handle is .Some(h) {
                                         DiscordTransport.ws_close(h, .Shutdown)
                                     }
-                                    dr_handle_ws_closed(mut d, i, .Some(1000u16), mut r, ops, now_ns, wall_now)?
+                                    d.handle_ws_closed(i, .Some(1000u16), mut r, ops, now_ns, wall_now)?
                                     break
                                 }
                             }
                         }
-                        if dr_flush_gateway_output(mut d, i, mut r, ops, now_ns, wall_now)? { did_work = true }
+                        if d.flush_gateway_output(i, mut r, ops, now_ns, wall_now)? { did_work = true }
                     }
                     .Closed(code) => {
                         did_work = true
-                        dr_handle_ws_closed(mut d, i, code, mut r, ops, now_ns, wall_now)?
+                        d.handle_ws_closed(i, code, mut r, ops, now_ns, wall_now)?
                         break
                     }
                 }
@@ -1104,12 +1092,12 @@ pub fn DiscordDriver.step(
                 if d.bots[i].ws_handle is .Some(h) {
                     DiscordTransport.ws_close(h, .Reconnect)
                 }
-                dr_handle_ws_closed(mut d, i, .None, mut r, ops, now_ns, wall_now)?
-                dr_log(ops, name, .Warn, "discord_reconnect_scheduled", "reason=handshake_timeout")
+                d.handle_ws_closed(i, .None, mut r, ops, now_ns, wall_now)?
+                log_discord(ops, name, .Warn, "discord_reconnect_scheduled", "reason=handshake_timeout")
             } else if d.bots[i].ws_handle.is_some() {
                 let tick_ev: Option<discord.GatewayEvent> = match std.mem.take(mut d.bots[i].gateway) {
                     .Some(gw) => {
-                        let ev = gw.tick(now_ns, dr_rand_u64())
+                        let ev = gw.tick(now_ns, rand_u64())
                         d.bots[i].gateway = .Some(gw)
                         ev
                     }
@@ -1117,9 +1105,9 @@ pub fn DiscordDriver.step(
                 }
                 if tick_ev is .Some(ev) {
                     did_work = true
-                    dr_handle_gateway_event(mut d, i, ev, mut r, ops, now_ns, wall_now)?
+                    d.handle_gateway_event(i, ev, mut r, ops, now_ns, wall_now)?
                 }
-                if dr_flush_gateway_output(mut d, i, mut r, ops, now_ns, wall_now)? { did_work = true }
+                if d.flush_gateway_output(i, mut r, ops, now_ns, wall_now)? { did_work = true }
             }
         }
     }
@@ -1132,7 +1120,7 @@ pub fn DiscordDriver.step(
             if !live.contains(d.rpc_ops[idx].peer) {
                 if d.rpc_ops[idx].permit.is_none() {
                     if (try d.rpc_ops.swap_remove(idx)) is .Ok(gone) {
-                        dr_drop_idle_op(move gone, mut d.bots)
+                        RpcOp.drop_idle(move gone, mut d.bots)
                     }
                     did_work = true
                     continue
@@ -1158,9 +1146,9 @@ pub fn DiscordDriver.step(
                     let bot_name = d.bots[bot_idx].config.name.clone()
                     let peer = removed.peer
                     let peer_gone = removed.peer_gone
-                    let delivered = dr_op_delivered_ids(removed.kind)
-                    dr_drop_idle_op(move removed, mut d.bots)
-                    dr_reply_err(ops, bot_name, mut r, peer, peer_gone, delivered.view_of(), err_text, now_ns)
+                    let delivered = removed.kind.delivered_ids()
+                    RpcOp.drop_idle(move removed, mut d.bots)
+                    reply_rpc_err(ops, bot_name, mut r, peer, peer_gone, delivered.view_of(), err_text, now_ns)
                 }
             } else {
                 idx += 1u64
@@ -1176,7 +1164,7 @@ pub fn DiscordDriver.step(
             continue
         }
         let bot_idx = d.rpc_ops[i].bot_idx
-        if !d.bots[bot_idx].config.enabled || dr_bot_state(d.bots[bot_idx]) != .Ready {
+        if !d.bots[bot_idx].config.enabled || d.bots[bot_idx].state() != .Ready {
             i += 1u64
             continue
         }
@@ -1192,10 +1180,10 @@ pub fn DiscordDriver.step(
                 continue
             }
         }
-        let built = try dr_build_rpc_request(token, mut d.rpc_ops[i])
+        let built = try d.rpc_ops[i].build_request(token)
         match move built {
             .Ok(req) => {
-                let req_id = dr_alloc_req_id(mut d)
+                let req_id = d.alloc_req_id()
                 let name = d.bots[bot_idx].config.name.clone()
                 match (try DiscordTransport.submit_rest(name, req_id, move req, d.rpc_ops[i].deadline_ns)) {
                     .Ok(_) => {
@@ -1212,10 +1200,10 @@ pub fn DiscordDriver.step(
                         if (try d.rpc_ops.swap_remove(i)) is .Ok(removed) {
                             let peer = removed.peer
                             let peer_gone = removed.peer_gone
-                            let delivered = dr_op_delivered_ids(removed.kind)
-                            dr_drop_idle_op(move removed, mut d.bots)
-                            dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "transport error: ${err.detail}", now_ns)
-                            dr_log(ops, name, .Warn, "discord_rest_transport_error", err.detail)
+                            let delivered = removed.kind.delivered_ids()
+                            RpcOp.drop_idle(move removed, mut d.bots)
+                            reply_rpc_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "transport error: ${err.detail}", now_ns)
+                            log_discord(ops, name, .Warn, "discord_rest_transport_error", err.detail)
                         }
                         did_work = true
                     }
@@ -1227,9 +1215,9 @@ pub fn DiscordDriver.step(
                 if (try d.rpc_ops.swap_remove(i)) is .Ok(removed) {
                     let peer = removed.peer
                     let peer_gone = removed.peer_gone
-                    let delivered = dr_op_delivered_ids(removed.kind)
-                    dr_drop_idle_op(move removed, mut d.bots)
-                    dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "failed to build Discord REST request: $err", now_ns)
+                    let delivered = removed.kind.delivered_ids()
+                    RpcOp.drop_idle(move removed, mut d.bots)
+                    reply_rpc_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "failed to build Discord REST request: $err", now_ns)
                 }
                 did_work = true
             }

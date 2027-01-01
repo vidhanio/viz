@@ -28,7 +28,7 @@ pub struct HandoffSummary {
     pub included_turns: u64
 }
 
-priv fn reason_label(reason: HandoffReason) -> str {
+priv fn HandoffReason.label(reason: HandoffReason) -> str {
     match reason {
         .HarnessSwitch => "harness switch"
         .SessionLost => "session lost"
@@ -40,24 +40,12 @@ priv fn format_header(reason: HandoffReason, from_harness: Option<str>, to_harne
         .Some(name) => if name.is_empty() { "none" } else { name }
         .None => "none"
     }
-    "## Handoff\nReason: ${reason_label(reason)}\nFrom: $from\nTo: $to_harness\n"
+    "## Handoff\nReason: ${reason.label()}\nFrom: $from\nTo: $to_harness\n"
 }
 
-priv fn format_section(title: str, lines: [str]) -> str {
-    if lines.is_empty() { return "\n## $title\n(none)\n" }
-    let out = "\n## $title\n"
-    for line in lines { out.push(line) }
-    out
-}
-
-priv fn normalize_turn_field(text: str) -> str {
-    let single = text.replace("\r", " ").replace("\n", " ")
-    single.trim().clone()
-}
-
-priv fn format_turn(t: TurnDigest) -> str {
-    let prompt = normalize_turn_field(t.prompt)
-    let reply = normalize_turn_field(t.reply)
+priv fn TurnDigest.format(t: TurnDigest) -> str {
+    let prompt = t.prompt.replace("\r", " ").replace("\n", " ").trim().clone()
+    let reply = t.reply.replace("\r", " ").replace("\n", " ").trim().clone()
     let line = "- [r${t.revision.value} ${std.text.show(t.status)}] $prompt"
     if !reply.is_empty() { line.push(" -> $reply") }
     line.push("\n")
@@ -71,12 +59,18 @@ pub fn build_handoff(input: HandoffInput) -> HandoffSummary {
     for t in input.recent_turns {
         if !seen_turns.contains(t) {
             seen_turns.push(t.clone())
-            turn_lines.push(format_turn(t))
+            turn_lines.push(t.format())
         }
     }
     let header = format_header(input.reason, input.from_harness, input.to_harness)
     let goal = if input.original_goal.is_empty() { "\n## Original Goal\n(none)\n" } else { "\n## Original Goal\n${input.original_goal}\n" }
-    let turns_sec = format_section("Recent Work", turn_lines.view_of())
+    let turns_sec = if turn_lines.is_empty() {
+        "\n## Recent Work\n(none)\n"
+    } else {
+        let out = "\n## Recent Work\n"
+        for line in turn_lines { out.push(line) }
+        out
+    }
     let text = "$header$goal$turns_sec"
     HandoffSummary { text, included_turns: turn_lines.len() }
 }

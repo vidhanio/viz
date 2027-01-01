@@ -146,11 +146,11 @@ fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> fails
 
     let global_owners: Vec<discord.UserId> = []
     for entry in entries {
-        if dcfg_is_forbidden_raw_token_key(entry.key) {
+        if std.text.ascii_lower_str(entry.key) is "token" | "bot_token" | "raw_token" | "secret" | "secret_token" {
             fail .RawTokenForbidden { section, field: entry.key.clone() }
         }
         match entry.key {
-            "owners" => global_owners = dcfg_parse_user_ids(section, "owners", entry.value)?
+            "owners" => global_owners = [discord.UserId.from_snowflake(sf) for sf in parse_snowflakes(section, "owners", entry.value)?]
             _ => match entry.value {
                 toml.Value.Table { .. } => {}
                 _ => fail .UnknownKey { section, field: entry.key.clone() }
@@ -171,19 +171,12 @@ fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> fails
         }
         let child_section = "connectors.discord.$slug"
         let fields = toml_expect_table(entry.value, child_section, child_section)?
-        configs.push(dcfg_parse_connector_table(slug, child_section, fields, global_owners)?)
+        configs.push(parse_connector_table(slug, child_section, fields, global_owners)?)
     }
     configs
 }
 
-priv fn dcfg_is_forbidden_raw_token_key(key: str) -> bool {
-    match std.text.ascii_lower_str(key) {
-        "token" | "bot_token" | "raw_token" | "secret" | "secret_token" => true
-        _ => false
-    }
-}
-
-priv fn dcfg_parse_snowflake(section: str, field: str, val: toml.Value) -> discord.Snowflake fails { ConfigError } {
+priv fn parse_snowflake(section: str, field: str, val: toml.Value) -> discord.Snowflake fails { ConfigError } {
     match val {
         toml.Value.Str { v } => {
             discord.Snowflake.from_str(v) catch {
@@ -212,29 +205,19 @@ priv fn dcfg_parse_snowflake(section: str, field: str, val: toml.Value) -> disco
     }
 }
 
-priv fn dcfg_parse_snowflakes(section: str, field: str, val: toml.Value) -> Vec<discord.Snowflake> fails { ConfigError } {
+priv fn parse_snowflakes(section: str, field: str, val: toml.Value) -> Vec<discord.Snowflake> fails { ConfigError } {
     let toml.Value.Array { items } = val else {
         fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected array of snowflake IDs" }
     }
     let out: Vec<discord.Snowflake> = Vec.with_capacity(items.len())
     for item in items {
-        let sf = dcfg_parse_snowflake(section, field, item)?
+        let sf = parse_snowflake(section, field, item)?
         if !out.contains(sf) { out.push(sf) }
     }
     out
 }
 
-priv fn dcfg_parse_user_ids(section: str, field: str, val: toml.Value) -> Vec<discord.UserId> fails { ConfigError } {
-    let raw = dcfg_parse_snowflakes(section, field, val)?
-    [discord.UserId.from_snowflake(sf) for sf in raw]
-}
-
-priv fn dcfg_parse_channel_ids(section: str, field: str, val: toml.Value) -> Vec<discord.ChannelId> fails { ConfigError } {
-    let raw = dcfg_parse_snowflakes(section, field, val)?
-    [discord.ChannelId.from_snowflake(sf) for sf in raw]
-}
-
-priv fn dcfg_parse_connector_table(
+priv fn parse_connector_table(
     name: str,
     section: str,
     fields: [toml.Entry],
@@ -243,7 +226,7 @@ priv fn dcfg_parse_connector_table(
     // Security check first: reject any raw token field regardless of other errors,
     // without ever echoing the field's value.
     for entry in fields {
-        if dcfg_is_forbidden_raw_token_key(entry.key) {
+        if std.text.ascii_lower_str(entry.key) is "token" | "bot_token" | "raw_token" | "secret" | "secret_token" {
             fail .RawTokenForbidden { section: section.clone(), field: entry.key.clone() }
         }
     }
@@ -263,9 +246,9 @@ priv fn dcfg_parse_connector_table(
                 let v = toml_expect_str(entry.value, section, k)?
                 token_env = .Some(SecretRef.parse(v, section)?)
             }
-            "owners" => profile_owners = dcfg_parse_user_ids(section, k, entry.value)?
-            "allowed_users" => allowed_users = dcfg_parse_user_ids(section, k, entry.value)?
-            "allowed_channels" => allowed_channels = dcfg_parse_channel_ids(section, k, entry.value)?
+            "owners" => profile_owners = [discord.UserId.from_snowflake(sf) for sf in parse_snowflakes(section, k, entry.value)?]
+            "allowed_users" => allowed_users = [discord.UserId.from_snowflake(sf) for sf in parse_snowflakes(section, k, entry.value)?]
+            "allowed_channels" => allowed_channels = [discord.ChannelId.from_snowflake(sf) for sf in parse_snowflakes(section, k, entry.value)?]
             "allow_dm" => allow_dm = toml_expect_bool(entry.value, section, k)?
             _ => fail .UnknownKey { section: section.clone(), field: k.clone() }
         }

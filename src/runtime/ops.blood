@@ -20,7 +20,7 @@ pub struct LogEvent {
     pub fields: Vec<std.log.OwnedField> = []
 }
 
-priv fn ops_owned_as_field(f: std.log.OwnedField) -> std.log.Field {
+priv fn owned_as_field(f: std.log.OwnedField) -> std.log.Field {
     match f.value {
         .Str(s) => .Str(f.key, s)
         .Int(x) => .Int(f.key, x)
@@ -69,14 +69,7 @@ pub fn ThreadLogStore.log_path(store: ThreadLogStore, thread_id: Option<viz.core
     thread_log_path(store.state_dir, thread_id)
 }
 
-priv fn ops_is_reserved_log_key(key: str) -> bool {
-    match key {
-        "thread_id" | "component" | "event" | "detail" => true
-        _ => false
-    }
-}
-
-priv fn ops_append_jsonl(path: str, bytes: [u8]) needs { std.sys.Fs } fails { LogError } {
+priv fn append_jsonl(path: str, bytes: [u8]) needs { std.sys.Fs } fails { LogError } {
     match (try std.sys.Fs.lstat(path)) {
         .Ok(st) => {
             if st.kind != .File { fail .InvalidPath }
@@ -124,21 +117,14 @@ pub fn ThreadLogStore.record(store: ThreadLogStore, event: LogEvent) needs { std
     owned.push(std.log.OwnedField.str("event", event.event))
     owned.push(std.log.OwnedField.str("detail", event.detail))
     for extra in event.fields {
-        if !ops_is_reserved_log_key(extra.key) { owned.push(extra.clone()) }
+        if !(extra.key is "thread_id" | "component" | "event" | "detail") { owned.push(extra.clone()) }
     }
-    if store.server_via_ambient_log && event.thread_id.is_none() {
-        // Live server runs `log.File` targeting `<state_dir>/logs/server.jsonl` as the single
-        // coordinated writer for server-level events and direct `std.Log.*` diagnostics.
-        let wire_fields: Vec<std.log.Field> = Vec.with_capacity(owned.len())
-        for i in 0..owned.len() { wire_fields.push(ops_owned_as_field(owned[i])) }
-        std.Log.log(event.level, event.component, event.event, wire_fields)
-        return
-    }
+    let emit_server_ambient = store.server_via_ambient_log && event.thread_id.is_none()
     let rec = std.log.Record {
         kind: .Event,
         level: event.level,
         target: event.component.clone(),
-        ts_ns: std.sys.Clock.wall().ns,
+        ts_ns: if emit_server_ambient { 0i64 } else { std.sys.Clock.wall().ns },
         ctx: .None,
         parent_id: .None,
         msg: event.event.clone(),
@@ -146,17 +132,21 @@ pub fn ThreadLogStore.record(store: ThreadLogStore, event: LogEvent) needs { std
         duration_ns: 0u64,
         status: .Ok,
     }
-    let line = std.bytes.Bytes.with_capacity(192u64)
-    log.push_jsonl(mut line, rec)
-    ops_append_jsonl(thread_log_path(store.state_dir, event.thread_id), line.view_of())?
-    if !store.server_via_ambient_log {
+    if !emit_server_ambient {
+        let line = std.bytes.Bytes.with_capacity(192u64)
+        log.push_jsonl(mut line, rec)
+        append_jsonl(thread_log_path(store.state_dir, event.thread_id), line.view_of())?
+    }
+    // Live server runs `log.File` targeting `<state_dir>/logs/server.jsonl` as the single
+    // coordinated writer for server-level events and direct `std.Log.*` diagnostics.
+    if emit_server_ambient || !store.server_via_ambient_log {
         let wire_fields: Vec<std.log.Field> = Vec.with_capacity(rec.fields.len())
-        for i in 0..rec.fields.len() { wire_fields.push(ops_owned_as_field(rec.fields[i])) }
+        for i in 0..rec.fields.len() { wire_fields.push(owned_as_field(rec.fields[i])) }
         std.Log.log(event.level, event.component, event.event, wire_fields)
     }
 }
 
-priv fn ops_parse_level(raw: str) -> std.log.Level fails { LogError } {
+priv fn parse_log_level(raw: str) -> std.log.Level fails { LogError } {
     match std.text.ascii_lower_str(raw.trim()) {
         "trace" => .Trace
         "debug" => .Debug
@@ -167,14 +157,14 @@ priv fn ops_parse_level(raw: str) -> std.log.Level fails { LogError } {
     }
 }
 
-priv fn ops_parse_jsonl_record(line: str, fallback_thread: Option<viz.core.Thread>) -> LogRecord fails { LogError } {
+priv fn parse_jsonl_record(line: str, fallback_thread: Option<viz.core.Thread>) -> LogRecord fails { LogError } {
     let .Ok(val) = try std.json.Value.parse(line) else { fail .InvalidRecord }
     let .Some(ts_val) = val.get_view("ts") else { fail .InvalidRecord }
     let .Some(ts_str) = ts_val.as_str() else { fail .InvalidRecord }
     let .Ok(timestamp) = try std.time.parse_rfc3339(ts_str) else { fail .InvalidRecord }
     let .Some(lvl_val) = val.get_view("level") else { fail .InvalidRecord }
     let .Some(lvl_str) = lvl_val.as_str() else { fail .InvalidRecord }
-    let level = ops_parse_level(lvl_str)?
+    let level = parse_log_level(lvl_str)?
 
     let component: str = if val.get_view("target") is .Some(v) { v.as_str() ?? "" } else { "" }
     let event: str = if val.get_view("msg") is .Some(v) { v.as_str() ?? "" } else { "" }
@@ -191,16 +181,16 @@ priv fn ops_parse_jsonl_record(line: str, fallback_thread: Option<viz.core.Threa
     LogRecord { timestamp, level, thread_id, component, event, detail }
 }
 
-priv fn ops_try_parse_line(raw_line: [u8], fallback_thread: Option<viz.core.Thread>) -> Option<LogRecord> {
+priv fn try_parse_log_line(raw_line: [u8], fallback_thread: Option<viz.core.Thread>) -> Option<LogRecord> {
     let .Ok(line_str) = try std.text.from_utf8_slice(raw_line) else { return .None }
     let trimmed = line_str.trim()
     if trimmed.is_empty() { return .None }
-    (try ops_parse_jsonl_record(trimmed, fallback_thread)).ok()
+    (try parse_jsonl_record(trimmed, fallback_thread)).ok()
 }
 
 /// Scans backwards from EOF in fixed-size chunks via `read_exact_at`, decoding only enough
 /// trailing lines to satisfy `limit` (O(tail) instead of parsing the entire log file).
-priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
+priv fn read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
     if limit == 0u64 { return [] }
     match (try std.sys.Fs.lstat(path)) {
         .Ok(st) => if st.kind != .File { fail .InvalidPath }
@@ -235,7 +225,7 @@ priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, l
                 let line_start = i + 1u64
                 if pending_parts.is_empty() {
                     if line_start < end {
-                        if ops_try_parse_line(chunk.view_of()[line_start..end], fallback_thread) is .Some(rec) {
+                        if try_parse_log_line(chunk.view_of()[line_start..end], fallback_thread) is .Some(rec) {
                             rev_records.push(move rec)
                         }
                     }
@@ -249,7 +239,7 @@ priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, l
                         for b in pending_parts[pn - 1u64 - k] { assembled.push(b) }
                     }
                     pending_parts.clear()
-                    if ops_try_parse_line(assembled.view_of(), fallback_thread) is .Some(rec) {
+                    if try_parse_log_line(assembled.view_of(), fallback_thread) is .Some(rec) {
                         rev_records.push(move rec)
                     }
                 }
@@ -269,7 +259,7 @@ priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, l
                     for b in pending_parts[pn - 1u64 - k] { assembled.push(b) }
                 }
                 pending_parts.clear()
-                if ops_try_parse_line(assembled.view_of(), fallback_thread) is .Some(rec) {
+                if try_parse_log_line(assembled.view_of(), fallback_thread) is .Some(rec) {
                     rev_records.push(move rec)
                 }
             }
@@ -288,12 +278,12 @@ priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, l
 /// returns an empty `Vec` when no log file exists yet.
 pub fn read_thread_logs(state_dir: str, thread: viz.core.Thread, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
     if state_dir.is_empty() || state_dir.contains("\0") { fail .InvalidPath }
-    ops_read_log_file(thread_log_path(state_dir, .Some(thread)), .Some(thread), limit)?
+    read_log_file(thread_log_path(state_dir, .Some(thread)), .Some(thread), limit)?
 }
 
 /// Offline reader for `<state_dir>/logs/server.jsonl`; works with the server down and returns
 /// an empty `Vec` when no server log file exists yet.
 pub fn read_server_logs(state_dir: str, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
     if state_dir.is_empty() || state_dir.contains("\0") { fail .InvalidPath }
-    ops_read_log_file(thread_log_path(state_dir, .None), .None, limit)?
+    read_log_file(thread_log_path(state_dir, .None), .None, limit)?
 }

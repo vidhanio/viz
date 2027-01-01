@@ -20,14 +20,6 @@ pub struct WarmPool {
     priv outputs: Map<viz.core.Target, str> = Map.new<viz.core.Target, str>()
 }
 
-priv fn evict_target_output(mut p: WarmPool, target: viz.core.Target) {
-    let _ = p.outputs.remove(target)
-}
-
-priv fn compare_targets(a: viz.core.Target, b: viz.core.Target) -> Ordering {
-    a.cmp(b)
-}
-
 pub fn WarmPool.new(idle_ttl_ns: u64 = DEFAULT_IDLE_TIMEOUT_NS) -> WarmPool {
     WarmPool { idle_ttl_ns }
 }
@@ -60,10 +52,10 @@ pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64) -> Vec<Retired> {
         }
     }
     if expired.is_empty() { return retired }
-    expired.sort_by(compare_targets)
+    expired.sort_by { a, b => a.cmp(b) }
     for t in expired {
         let _ = p.idle.remove(t)
-        evict_target_output(mut p, t)
+        let _ = p.outputs.remove(t)
         retired.push(Retired { target: t, reason: .IdleTimeout })
     }
     retired
@@ -90,7 +82,7 @@ pub fn WarmPool.mark_background(mut p: WarmPool, target: viz.core.Target, now_ns
 
 pub fn WarmPool.retire(mut p: WarmPool, target: viz.core.Target, reason: RetireReason) -> Option<Retired> {
     let seen = p.active.remove(target) || p.idle.remove(target).is_some()
-    evict_target_output(mut p, target)
+    let _ = p.outputs.remove(target)
     if seen { .Some(Retired { target, reason }) } else { .None }
 }
 

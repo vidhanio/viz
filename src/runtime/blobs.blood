@@ -11,21 +11,6 @@ pub fn BlobStore.new(root: str) -> BlobStore {
     BlobStore { root: root.clone() }
 }
 
-priv fn map_io_error(err: std.sys.IoError) -> viz.core.BlobError {
-    match err.kind {
-        .NotFound => .NotFound
-        _ => .Io
-    }
-}
-
-priv fn is_valid_mime_token_char(b: u8) -> bool {
-    std.text.is_ascii_alnum(b)
-        || b == '-'
-        || b == '.'
-        || b == '+'
-        || b == '_'
-}
-
 priv fn validate_blob_filename(filename: str) -> str fails { viz.core.BlobError } {
     if filename == "." || filename == ".." { fail .Io }
     let bytes: [u8] = filename
@@ -45,7 +30,8 @@ priv fn validate_explicit_mime(raw: str) -> str fails { viz.core.BlobError } {
     let bytes: [u8] = cleaned
     for i in 0u64..bytes.len() {
         if i == slash_idx { continue }
-        if !is_valid_mime_token_char(bytes[i]) { fail .Io }
+        let b = bytes[i]
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '+' || b == '_') { fail .Io }
     }
     std.text.ascii_lower_str(cleaned)
 }
@@ -119,7 +105,7 @@ pub fn BlobStore.put_bytes(
                 }
             }
         }
-        .Err(e) => fail map_io_error(e)
+        .Err(e) => fail if e.kind == .NotFound { .NotFound } else { .Io }
     }
 
     viz.core.BlobRef {
@@ -136,25 +122,12 @@ pub fn BlobStore.get_bytes(
     digest: viz.core.BlobDigest,
 ) -> Vec<u8> needs { std.sys.Fs } fails { viz.core.BlobError } {
     let path = store.blob_path(digest)
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail map_io_error(e) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail if e.kind == .NotFound { .NotFound } else { .Io } }
     let vec = std.bytes.Bytes.into_vec(move bytes)
     if viz.core.BlobDigest.from_bytes(vec) != digest {
         fail .DigestMismatch
     }
     move vec
-}
-
-priv fn is_hex_shard_dir(name: str) -> bool {
-    if name.len() != 2u64 { return false }
-    let b0 = name.byte(0)
-    let b1 = name.byte(1)
-    let hex0 = std.text.is_ascii_hexdigit(b0) && !std.text.is_ascii_upper(b0)
-    let hex1 = std.text.is_ascii_hexdigit(b1) && !std.text.is_ascii_upper(b1)
-    hex0 && hex1
-}
-
-priv fn is_blob_temp_name(name: str) -> bool {
-    name.starts_with(".") && (name.contains(".tmp.") || name.contains(".blood-tmp-"))
 }
 
 /// Best-effort sweep of leftover temp files (`.<...>.tmp.*` and `AtomicFile` `.<...>.blood-tmp-*`)
@@ -167,12 +140,14 @@ pub fn BlobStore.sweep_temp_files(store: BlobStore) -> u64 needs { std.sys.Fs } 
     for entry in top_entries {
         let entry_path = std.path.join(store.root, entry.name)
         match entry.kind {
-            .Dir if is_hex_shard_dir(entry.name) => {
+            .Dir if entry.name.len() == 2u64
+                && std.text.is_ascii_hexdigit(entry.name.byte(0)) && !std.text.is_ascii_upper(entry.name.byte(0))
+                && std.text.is_ascii_hexdigit(entry.name.byte(1)) && !std.text.is_ascii_upper(entry.name.byte(1)) => {
                 let .Ok(shard_st) = try std.sys.Fs.lstat(entry_path) else { continue }
                 if !(shard_st.kind is .Dir) { continue }
                 let .Ok(shard_entries) = try std.sys.Fs.list(entry_path) else { continue }
                 for child in shard_entries {
-                    if child.kind is .File && is_blob_temp_name(child.name) {
+                    if child.kind is .File && child.name.starts_with(".") && (child.name.contains(".tmp.") || child.name.contains(".blood-tmp-")) {
                         let tmp_path = std.path.join(entry_path, child.name)
                         if (try std.sys.Fs.remove(tmp_path)) is .Ok(_) {
                             removed += 1u64
@@ -180,7 +155,7 @@ pub fn BlobStore.sweep_temp_files(store: BlobStore) -> u64 needs { std.sys.Fs } 
                     }
                 }
             }
-            .File if is_blob_temp_name(entry.name) => {
+            .File if entry.name.starts_with(".") && (entry.name.contains(".tmp.") || entry.name.contains(".blood-tmp-")) => {
                 if (try std.sys.Fs.remove(entry_path)) is .Ok(_) {
                     removed += 1u64
                 }

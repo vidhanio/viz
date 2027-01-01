@@ -35,18 +35,6 @@ pub struct TimerBook {
     priv fired: Set<OccurrenceKey> = Set.new<OccurrenceKey>()
 }
 
-priv fn validate_prompt(prompt: str) fails { TimerError } {
-    if prompt.trim().is_empty() { fail .EmptyPrompt }
-}
-
-priv fn timestamp_to_ns(ts: viz.core.Timestamp) -> Option<i64> {
-    if ts.value > std.i64.MAX.to_u64() { .None } else { .Some(ts.value.to_i64()) }
-}
-
-priv fn ns_to_timestamp(ns: i64) -> Option<viz.core.Timestamp> {
-    if ns < 0i64 { .None } else { .Some(viz.core.Timestamp { value: ns.to_u64() }) }
-}
-
 priv fn parse_cron_expr(expr: str) -> schedule.CronSchedule fails { TimerError } {
     try {
         schedule.CronSchedule.parse(expr)?
@@ -62,16 +50,16 @@ pub fn next_cron_due(
     gap: schedule.GapPolicy = .ShiftForward,
     fold: schedule.FoldPolicy = .First,
 ) -> Option<viz.core.Timestamp> {
-    let .Some(after_ns) = timestamp_to_ns(after) else { return .None }
+    if after.value > std.i64.MAX.to_u64() { return .None }
     let .Some(next_ns) = cron.next_after_with_offset(
-        after_ns,
+        after.value.to_i64(),
         { t_ns => zone.offset_at_timestamp(std.time.Timestamp { ns: t_ns }).offset_secs },
         gap,
         fold,
     ) else {
         return .None
     }
-    ns_to_timestamp(next_ns)
+    if next_ns < 0i64 { .None } else { .Some(viz.core.Timestamp { value: next_ns.to_u64() }) }
 }
 
 pub fn compute_repeating_next_due(
@@ -118,19 +106,7 @@ pub fn load_timezone_cached(
     .Some(loaded)
 }
 
-priv fn compare_due_ids(a: (viz.core.Timestamp, viz.core.TimerId), b: (viz.core.Timestamp, viz.core.TimerId)) -> Ordering {
-    let (at, aid) = a
-    let (bt, bid) = b
-    if at.value != bt.value {
-        return if at.value < bt.value { .Less } else { .Greater }
-    }
-    if aid.value != bid.value {
-        return if aid.value < bid.value { .Less } else { .Greater }
-    }
-    .Equal
-}
-
-priv fn prune_fired_for_timer(mut b: TimerBook, id: viz.core.TimerId, keep: Option<OccurrenceKey> = .None) {
+priv fn TimerBook.prune_fired(mut b: TimerBook, id: viz.core.TimerId, keep: Option<OccurrenceKey> = .None) {
     let to_drop: Vec<OccurrenceKey> = []
     for k in b.fired.items_view() {
         if k.timer == id && keep != .Some(k) {
@@ -174,18 +150,17 @@ pub fn TimerBook.prune_absent(mut b: TimerBook, timers: [viz.core.TimerInfo]) {
 
 pub fn TimerBook.forget_timer(mut b: TimerBook, id: viz.core.TimerId) {
     let _ = b.crons.remove(id)
-    prune_fired_for_timer(mut b, id, .None)
+    b.prune_fired(id, .None)
 }
 
-priv fn advance_repeating(
+priv fn TimerBook.advance_repeating(
+    b: TimerBook,
     cron: schedule.CronSchedule,
     first_due: viz.core.Timestamp,
     now: viz.core.Timestamp,
     zone: time.TimeZone,
-    gap: schedule.GapPolicy,
-    fold: schedule.FoldPolicy,
 ) -> (viz.core.Timestamp, Option<viz.core.Timestamp>) {
-    let first_after = next_cron_due(cron, first_due, zone, gap, fold)
+    let first_after = next_cron_due(cron, first_due, zone, b.gap_policy, b.fold_policy)
     let .Some(c1) = first_after else {
         return (first_due, .None)
     }
@@ -197,7 +172,7 @@ priv fn advance_repeating(
     let hi = now.value
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
-        match next_cron_due(cron, viz.core.Timestamp { value: mid }, zone, gap, fold) {
+        match next_cron_due(cron, viz.core.Timestamp { value: mid }, zone, b.gap_policy, b.fold_policy) {
             .Some(ts) if ts.value <= now.value => {
                 last_due = ts
                 lo = ts.value
@@ -207,7 +182,7 @@ priv fn advance_repeating(
             }
         }
     }
-    let next_after = next_cron_due(cron, now, zone, gap, fold)
+    let next_after = next_cron_due(cron, now, zone, b.gap_policy, b.fold_policy)
     (last_due, next_after)
 }
 
@@ -229,7 +204,11 @@ pub fn TimerBook.next_fire_plan(
         }
     }
     if due_ids.is_empty() { return .None }
-    due_ids.sort_by(compare_due_ids)
+    due_ids.sort_by { a, b =>
+        let (at, aid) = a
+        let (bt, bid) = b
+        if at.value != bt.value { at.value.cmp(bt.value) } else { aid.value.cmp(bid.value) }
+    }
     let utc = time.TimeZone.utc()
 
     for (_, id) in due_ids {
@@ -260,9 +239,9 @@ pub fn TimerBook.next_fire_plan(
                     }
                 }
                 let (last_due, next_after) = match zones.get_view(tz) {
-                    .Some(z) => advance_repeating(parsed, entry.next_due, now, z, b.gap_policy, b.fold_policy),
+                    .Some(z) => b.advance_repeating(parsed, entry.next_due, now, z),
                     .None => if tz == "UTC" || tz == "Etc/UTC" {
-                        advance_repeating(parsed, entry.next_due, now, utc, b.gap_policy, b.fold_policy)
+                        b.advance_repeating(parsed, entry.next_due, now, utc)
                     } else {
                         continue
                     },
@@ -296,7 +275,7 @@ pub fn TimerBook.commit_fire_plan(mut b: TimerBook, plan: TimerFirePlan) {
     match plan.next_entry {
         .Some(_) => {
             if plan.should_fire {
-                prune_fired_for_timer(mut b, plan.key.timer, .Some(plan.key))
+                b.prune_fired(plan.key.timer, .Some(plan.key))
                 let _ = b.fired.insert(plan.key)
             }
         }
@@ -318,7 +297,7 @@ pub fn hydrate_timers(
     }
     for entry in entries {
         if entry.id.value == 0u64 { fail .UnknownTimer }
-        validate_prompt(entry.prompt)?
+        if entry.prompt.trim().is_empty() { fail .EmptyPrompt }
         if entry.last_fired is .Some(ts) {
             let _ = book.fired.insert(OccurrenceKey { timer: entry.id, scheduled_at: ts })
         }

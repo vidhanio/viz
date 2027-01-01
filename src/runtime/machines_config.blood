@@ -21,7 +21,7 @@ priv fn validate_machine_slug(raw: str) -> str fails { ConfigError } {
     parsed.value
 }
 
-priv fn mc_parse_port(section: str, val: toml.Value) -> viz.runtime.wire.SshPort fails { ConfigError } {
+priv fn parse_ssh_port(section: str, val: toml.Value) -> viz.runtime.wire.SshPort fails { ConfigError } {
     let v = toml_expect_i64(val, section, "port")?
     if v <= 0 || v > 65535 {
         fail .InvalidSsh { section: section.clone(), error: .InvalidConfig("invalid SSH port") }
@@ -31,7 +31,7 @@ priv fn mc_parse_port(section: str, val: toml.Value) -> viz.runtime.wire.SshPort
     }
 }
 
-priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fails { ConfigError } {
+priv fn parse_machine_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fails { ConfigError } {
     let name = validate_machine_slug(raw_name)?
     let section = "machines.$name"
     let entries = toml_expect_table(val, section, name)?
@@ -68,7 +68,7 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
                 }
                 user_opt = .Some(user)
             }
-            "port" => port_opt = .Some(mc_parse_port(section, field.value)?)
+            "port" => port_opt = .Some(parse_ssh_port(section, field.value)?)
             "identity_file" => identity_opt = .Some(toml_expect_str(field.value, section, "identity_file")?)
             "remote_bin" => bin_opt = .Some(toml_expect_str(field.value, section, "remote_bin")?)
             "remote_args" => args_opt = .Some(toml_expect_str_array(field.value, section, "remote_args", true)?)
@@ -103,7 +103,7 @@ fn parse_machines_from_value(root: toml.Value) -> Vec<RemoteMachineConfig> fails
     let entries = toml_expect_table(section_val, "machines", "machines")?
     let out: Vec<RemoteMachineConfig> = Vec.with_capacity(entries.len)
     for entry in entries {
-        out.push(mc_parse_entry(entry.key, entry.value)?)
+        out.push(parse_machine_entry(entry.key, entry.value)?)
     }
     let seen_ids: Map<viz.core.Machine, str> = Map.new()
     let seen_names: Set<str> = Set.new()
