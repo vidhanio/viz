@@ -1,22 +1,154 @@
 namespace viz.core
 
-/// ISO-4217 currency code label (e.g. "USD", "EUR").
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
-@std.Json(transparent)
+/// Validated uppercase 3-letter ASCII ISO-4217 currency code (e.g. "USD", "EUR").
+@sealed
+@derive(Eq, Ord, Hash, Show)
 pub struct CurrencyCode { pub value: str }
+
+pub fn CurrencyCode.parse(raw: str) -> CurrencyCode fails { std.Malformed } {
+    let trimmed = raw.trim()
+    if trimmed.len() != 3 { fail std.Malformed { at: 0 } }
+    for i: u64 in 0..3 {
+        if !std.text.is_ascii_alpha(trimmed.byte(i)) { fail std.Malformed { at: i } }
+    }
+    CurrencyCode { value: std.text.ascii_upper_str(trimmed) }
+}
+
+impl bind.Pack for CurrencyCode {
+    fn pack(c: CurrencyCode, mut out: buf<u8>) {
+        bind.Pack.pack(c.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> CurrencyCode fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        CurrencyCode.parse(raw)?
+    }
+}
+
+impl std.Json for CurrencyCode {
+    fn to_json(x: CurrencyCode, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> CurrencyCode fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CurrencyCode fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        CurrencyCode.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "3-letter ASCII ISO-4217 currency code", found: .Str }
+        }
+    }
+
+    fn absent() -> CurrencyCode fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "3-letter ASCII ISO-4217 currency code", found: .Missing }
+    }
+}
+
+/// Guaranteed non-negative exact decimal monetary amount.
+@sealed
+@derive(Copy, Eq)
+pub struct DecimalAmount { pub value: decimal.Decimal }
+
+pub fn DecimalAmount.new(amount: decimal.Decimal) -> DecimalAmount fails { std.Malformed } {
+    if amount.is_negative() { fail std.Malformed { at: 0 } }
+    DecimalAmount { value: amount }
+}
+
+pub fn DecimalAmount.parse(raw: str) -> DecimalAmount fails { std.Malformed } {
+    let parsed = try { decimal.Decimal.parse_exact(raw.trim())? } catch {
+        std.Malformed { at } => fail std.Malformed { at }
+        std.Overflow { .. } | decimal.Inexact { .. } => fail std.Malformed { at: 0 }
+    }
+    DecimalAmount.new(parsed)?
+}
+
+pub fn DecimalAmount.from_f64(amount: f64) -> DecimalAmount fails { std.Malformed } {
+    let parsed = try { decimal.Decimal.from_f64(amount)? } catch {
+        std.Malformed { at } => fail std.Malformed { at }
+        std.Overflow { .. } => fail std.Malformed { at: 0 }
+    }
+    DecimalAmount.new(parsed.normalize())?
+}
+
+pub fn DecimalAmount.to_str(a: DecimalAmount) -> str {
+    a.value.to_str()
+}
+
+pub fn DecimalAmount.add_saturating(a: DecimalAmount, b: DecimalAmount) -> DecimalAmount {
+    let sum = try { a.value.checked_add(b.value)? } catch {
+        std.Overflow {} => a.value.saturating_add(b.value)
+    }
+    DecimalAmount { value: sum }
+}
+
+impl std.Show for DecimalAmount {
+    fn show(a: DecimalAmount, mut s: str) {
+        s.push(a.value.to_str())
+    }
+}
+
+impl bind.Pack for DecimalAmount {
+    fn pack(a: DecimalAmount, mut out: buf<u8>) {
+        bind.Pack.pack(a.to_str(), mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> DecimalAmount fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        DecimalAmount.parse(raw)?
+    }
+}
+
+impl std.Json for DecimalAmount {
+    fn to_json(x: DecimalAmount, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.to_str(), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> DecimalAmount fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DecimalAmount fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        DecimalAmount.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "non-negative exact decimal amount", found: .Str }
+        }
+    }
+
+    fn absent() -> DecimalAmount fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "non-negative exact decimal amount", found: .Missing }
+    }
+}
 
 /// Exact decimal monetary cost paired with its currency code.
 @derive(Eq, bind.Pack, std.Json)
 pub struct CostView {
     pub currency: CurrencyCode
-    pub amount: str
+    pub amount: DecimalAmount
+}
+
+pub fn CostView.from_f64(currency_raw: str, amount: f64) -> CostView fails { std.Malformed } {
+    CostView {
+        currency: CurrencyCode.parse(currency_raw)?
+        amount: DecimalAmount.from_f64(amount)?
+    }
+}
+
+pub fn CostView.parse_str(currency_raw: str, amount_raw: str) -> CostView fails { std.Malformed } {
+    CostView {
+        currency: CurrencyCode.parse(currency_raw)?
+        amount: DecimalAmount.parse(amount_raw)?
+    }
 }
 
 /// Exact summed cost for a single currency across a set of threads.
 @derive(Eq, bind.Pack, std.Json)
 pub struct CurrencyTotalView {
     pub currency: CurrencyCode
-    pub total: str
+    pub total: DecimalAmount
     pub counted_threads: u64
 }
 
@@ -46,23 +178,9 @@ pub struct UsageSummary {
     pub output_tokens: u64 = 0
 }
 
-priv fn parse_non_negative_decimal(text: str) -> Option<decimal.Decimal> {
-    let parsed = try { decimal.Decimal.parse_exact(text.trim())? } catch {
-        std.Malformed { .. } | std.Overflow { .. } | decimal.Inexact { .. } => return .None
-    }
-    if parsed.is_negative() { return .None }
-    .Some(parsed)
-}
-
-priv fn add_decimal_saturating(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal {
-    try { a.checked_add(b)? } catch {
-        std.Overflow {} => a.saturating_add(b)
-    }
-}
-
 @derive(Copy)
 priv struct UsageCurrencyAcc {
-    priv total: decimal.Decimal
+    priv total: DecimalAmount
     priv counted_threads: u64
 }
 
@@ -97,21 +215,17 @@ pub fn summarize_usage(
         input_tokens = std.u64.saturating_add(input_tokens, entry.input_tokens)
         output_tokens = std.u64.saturating_add(output_tokens, entry.output_tokens)
         if entry.cost is .Some(cost) {
-            if parse_non_negative_decimal(cost.amount) is .Some(parsed) {
-                if by_currency.get_view(cost.currency) is .Some(acc) {
-                    let next_total = add_decimal_saturating(acc.total, parsed)
-                    by_currency.insert(cost.currency.clone(), UsageCurrencyAcc {
-                        total: next_total
-                        counted_threads: std.u64.saturating_add(acc.counted_threads, 1u64)
-                    })
-                } else {
-                    by_currency.insert(cost.currency.clone(), UsageCurrencyAcc {
-                        total: parsed
-                        counted_threads: 1u64
-                    })
-                }
+            if by_currency.get_view(cost.currency) is .Some(acc) {
+                let next_total = DecimalAmount.add_saturating(acc.total, cost.amount)
+                by_currency.insert(cost.currency.clone(), UsageCurrencyAcc {
+                    total: next_total
+                    counted_threads: std.u64.saturating_add(acc.counted_threads, 1u64)
+                })
             } else {
-                missing_cost_threads += 1u64
+                by_currency.insert(cost.currency.clone(), UsageCurrencyAcc {
+                    total: cost.amount
+                    counted_threads: 1u64
+                })
             }
         } else {
             missing_cost_threads += 1u64
@@ -122,7 +236,7 @@ pub fn summarize_usage(
     by_currency.for_each { currency, acc =>
         currencies.push(CurrencyTotalView {
             currency: currency.clone()
-            total: acc.total.to_str()
+            total: acc.total
             counted_threads: acc.counted_threads
         })
     }

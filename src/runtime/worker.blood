@@ -557,19 +557,21 @@ priv fn record_change(mut w: Worker, change: acp.Change, background: bool) {
         .Usage(u) => record_usage_update(mut w, u)
         .Tokens(tok, _) => record_tokens_update(mut w, tok)
         .Tool(tool) => {
-            let id = viz.core.TaskId { value: tool.tool_call_id.value.clone() }
-            let title = tool.title.clone() ?? tool.name.clone() ?? tool.kind.clone() ?? id.value.clone()
-            let status: viz.core.TaskStatus = match tool.status {
-                .Some(raw) => viz.core.TaskStatus.from_acp_str(raw)
-                .None => .Running
+            if (try viz.core.TaskId.parse(tool.tool_call_id.value)).ok() is .Some(id) {
+                let title = tool.title.clone() ?? tool.name.clone() ?? tool.kind.clone() ?? id.value.clone()
+                let status: viz.core.TaskStatus = match tool.status {
+                    .Some(raw) => viz.core.TaskStatus.from_acp_str(raw)
+                    .None => .Running
+                }
+                w.events.push(.Task(PendingTaskEvent { kind: .Tool, id, title, status, background }))
             }
-            w.events.push(.Task(PendingTaskEvent { kind: .Tool, id, title, status, background }))
         }
         .Terminal(term) => {
-            let id = viz.core.TaskId { value: term.terminal_id.value.clone() }
-            let title = term.command.clone() ?? id.value.clone()
-            let status: viz.core.TaskStatus = if term.exit_status.is_some() { .Completed } else { .Running }
-            w.events.push(.Task(PendingTaskEvent { kind: .Terminal, id, title, status, background }))
+            if (try viz.core.TaskId.parse(term.terminal_id.value)).ok() is .Some(id) {
+                let title = term.command.clone() ?? id.value.clone()
+                let status: viz.core.TaskStatus = if term.exit_status.is_some() { .Completed } else { .Running }
+                w.events.push(.Task(PendingTaskEvent { kind: .Terminal, id, title, status, background }))
+            }
         }
         .Notice(severity, title) => {
             if !title.is_empty() {

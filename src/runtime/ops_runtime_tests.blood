@@ -183,15 +183,15 @@ models = ["b1"]
             assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
                 id: viz.core.Operation { session: sess, sequence: 2 },
                 machine: viz.core.Machine { value: 1 },
-                intent: .Select { thread: t1.thread, selection: viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "beta" }) } },
+                intent: .Select { thread: t1.thread, selection: viz.core.AgentSelection { harness: .Some(viz.core.HarnessName.parse("beta")?) } },
             }, opsrt_ts(3))?.result is .Accepted(_))
 
             r.record_discovered_version("alpha", 2u64, true, [])
-            let .Some(alpha_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "alpha" }) else {
+            let .Some(alpha_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName.parse("alpha")?) else {
                 assert(false)
                 return
             }
-            let .Some(beta_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "beta" }) else {
+            let .Some(beta_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName.parse("beta")?) else {
                 assert(false)
                 return
             }
@@ -437,26 +437,27 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
                 machine, intent: .StartThread { title: "Evict2" },
             }, viz.core.Timestamp { value: 2 })?.result is .Accepted(_))
 
-            r.store.state.set_commands(t1, "alpha", gen1, [("plan", "create plan"), ("review", "review code")])
-            r.store.state.set_commands(t2, "alpha", gen2, [("keep", "untouched")])
+            let alpha_h = viz.core.HarnessName.parse("alpha")?
+            r.store.state.set_commands(t1, .Some(alpha_h.clone()), gen1, [("plan", "create plan"), ("review", "review code")])
+            r.store.state.set_commands(t2, .Some(alpha_h.clone()), gen2, [("keep", "untouched")])
             r.store.state.record_task(viz.core.BackgroundTask {
-                id: viz.core.TaskId { value: "task-active-1" },
+                id: viz.core.TaskId.parse("task-active-1")?,
                 target: t1, kind: .Tool, title: "Running job", status: .Running,
-                harness: "alpha", model: .None, session_gen: gen1,
+                harness: .Some(alpha_h.clone()), model: .None, session_gen: gen1,
                 background: true, cancellable: true, updated_at: viz.core.Timestamp { value: 10 },
             })
             r.store.state.record_task(viz.core.BackgroundTask {
-                id: viz.core.TaskId { value: "task-active-2" },
+                id: viz.core.TaskId.parse("task-active-2")?,
                 target: t2, kind: .Tool, title: "Other thread job", status: .Running,
-                harness: "alpha", model: .None, session_gen: gen2,
+                harness: .Some(alpha_h.clone()), model: .None, session_gen: gen2,
                 background: true, cancellable: true, updated_at: viz.core.Timestamp { value: 10 },
             })
             let q1 = r.ask_question(t1, .Url { message: "Idle OAuth", url: "https://example.invalid/auth" }, viz.core.Timestamp { value: 11 })?
             let q2 = r.ask_question(t2, .Url { message: "Keep Q2", url: "https://example.invalid/keep" }, viz.core.Timestamp { value: 12 })?
             r.pending_answers.push((t1, viz.core.QuestionId { value: 10 }, .Decline))
             r.pending_answers.push((t2, viz.core.QuestionId { value: 20 }, .Decline))
-            r.pending_cancels.push((t1, viz.core.TaskId { value: "task-1" }, .Tool, gen1))
-            r.pending_cancels.push((t2, viz.core.TaskId { value: "task-2" }, .Tool, gen2))
+            r.pending_cancels.push((t1, viz.core.TaskId.parse("task-1")?, .Tool, gen1))
+            r.pending_cancels.push((t2, viz.core.TaskId.parse("task-2")?, .Tool, gen2))
 
             let job = DispatchJob {
                 target: t1,
@@ -470,7 +471,7 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
                 harness_name: "alpha",
                 model_name: .None,
                 effort_name: .None,
-                effective_selection: viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "alpha" }) },
+                effective_selection: viz.core.AgentSelection { harness: .Some(alpha_h) },
                 instructions: "",
                 pinned: .None,
             }
@@ -503,10 +504,10 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
             let retired_t1 = false
             let running_t2 = false
             for task in r.snapshot_view().tasks {
-                if task.id == (viz.core.TaskId { value: "task-active-1" }) {
+                if task.id == viz.core.TaskId.parse("task-active-1")? {
                     assert(task.status == .Failed && !task.cancellable)
                     retired_t1 = true
-                } else if task.id == (viz.core.TaskId { value: "task-active-2" }) {
+                } else if task.id == viz.core.TaskId.parse("task-active-2")? {
                     assert(task.status == .Running && task.cancellable)
                     running_t2 = true
                 }

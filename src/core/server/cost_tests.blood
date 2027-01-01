@@ -24,17 +24,20 @@ priv fn currency_total(summary: viz.core.UsageSummary, code: str) -> Option<viz.
 }
 
 test "total-tree-costs" {
-    let usd_cur = Currency.parse("usd")?
-    let eur_cur = Currency.parse(" EUR ")?
-    assert(usd_cur.as_str() == "USD")
-    assert(eur_cur.as_str() == "EUR")
-    assert((try Currency.parse("US")).is_err())
-    assert((try Currency.parse("US1")).is_err())
-    assert((try Currency.parse("USDD")).is_err())
-    assert((try Currency.parse("")).is_err())
+    let usd_cur = parse_currency("usd")?
+    let eur_cur = parse_currency(" EUR ")?
+    assert(usd_cur.value == "USD")
+    assert(eur_cur.value == "EUR")
+    assert((try parse_currency("US")).is_err())
+    assert((try parse_currency("US1")).is_err())
+    assert((try parse_currency("USDD")).is_err())
+    assert((try parse_currency("")).is_err())
+    assert((try viz.core.CurrencyCode.parse("US")).is_err())
+    assert((try viz.core.DecimalAmount.parse("-0.01")).is_err())
+    assert((try viz.core.DecimalAmount.from_f64(-0.01)).is_err())
 
     // Negative amounts must be rejected at construction and at record time.
-    assert((try CostAmount.new(usd_cur.clone(), decimal.Decimal.parse_exact("-0.01")?)).is_err())
+    assert((try cost_new(usd_cur.clone(), decimal.Decimal.parse_exact("-0.01")?)).is_err())
 
     let root = cost_target(1, 1)
     let child = cost_target(1, 2)
@@ -62,33 +65,33 @@ test "total-tree-costs" {
     assert(ledger.is_empty())
 
     // Exact decimal arithmetic: 0.10 + 0.20 == 0.30 (no binary float drift).
-    let amt_010 = CostAmount.new(usd_cur.clone(), decimal.Decimal.parse_exact("0.10")?)?
-    let amt_020 = CostAmount.new(usd_cur.clone(), decimal.Decimal.parse_exact("0.20")?)?
-    let amt_old = CostAmount.new(usd_cur.clone(), decimal.Decimal.parse_exact("9.99")?)?
-    let amt_eur = CostAmount.new(eur_cur.clone(), decimal.Decimal.parse_exact("1.50")?)?
+    let amt_010 = cost_new(usd_cur.clone(), decimal.Decimal.parse_exact("0.10")?)?
+    let amt_020 = cost_new(usd_cur.clone(), decimal.Decimal.parse_exact("0.20")?)?
+    let amt_old = cost_new(usd_cur.clone(), decimal.Decimal.parse_exact("9.99")?)?
+    let amt_eur = cost_new(eur_cur.clone(), decimal.Decimal.parse_exact("1.50")?)?
 
     assert(ledger.record(root, UsageReport { revision: cost_rev(1), input_tokens: 100, output_tokens: 50, cost: .Some(amt_010) }))
     // Update child twice: rev 1 (9.99 USD), then rev 3 (0.20 USD); stale rev 2 must be ignored.
     assert(ledger.record(child, UsageReport { revision: cost_rev(1), input_tokens: 500, output_tokens: 200, cost: .Some(amt_old) }))
     assert(ledger.record(child, UsageReport { revision: cost_rev(3), input_tokens: 200, output_tokens: 80, cost: .Some(amt_020) }))
-    assert(!ledger.record(child, UsageReport { revision: cost_rev(2), input_tokens: 9999, output_tokens: 9999, cost: .Some(CostAmount.new(usd_cur.clone(), decimal.Decimal.parse_exact("99.99")?)?) }))
+    assert(!ledger.record(child, UsageReport { revision: cost_rev(2), input_tokens: 9999, output_tokens: 9999, cost: .Some(cost_new(usd_cur.clone(), decimal.Decimal.parse_exact("99.99")?)?) }))
 
     // Grandchild reports EUR; must stay strictly separate from USD.
     assert(ledger.record(grandchild, UsageReport { revision: cost_rev(2), input_tokens: 40, output_tokens: 20, cost: .Some(amt_eur) }))
     // Missing cost stays .None and counts toward missing_cost_threads, never as 0.00.
     assert(ledger.record(missing, UsageReport { revision: cost_rev(1), input_tokens: 10, output_tokens: 5, cost: .None }))
     // Unrelated root and other-project thread must be excluded from root's subtree.
-    assert(ledger.record(unrelated, UsageReport { revision: cost_rev(1), input_tokens: 1000, output_tokens: 1000, cost: .Some(CostAmount.new(usd_cur.clone(), decimal.Decimal.parse_exact("50.00")?)?) }))
-    assert(ledger.record(other_project, UsageReport { revision: cost_rev(1), input_tokens: 2000, output_tokens: 2000, cost: .Some(CostAmount.new(eur_cur.clone(), decimal.Decimal.parse_exact("75.00")?)?) }))
+    assert(ledger.record(unrelated, UsageReport { revision: cost_rev(1), input_tokens: 1000, output_tokens: 1000, cost: .Some(cost_new(usd_cur.clone(), decimal.Decimal.parse_exact("50.00")?)?) }))
+    assert(ledger.record(other_project, UsageReport { revision: cost_rev(1), input_tokens: 2000, output_tokens: 2000, cost: .Some(cost_new(eur_cur.clone(), decimal.Decimal.parse_exact("75.00")?)?) }))
 
     let summary = summarize_ledger(ledger, catalog.clone(), .Thread(root.thread))
     assert(summary.currencies.len() == 2)
     // Sorted deterministically by currency code: EUR before USD.
-    assert(summary.currencies[0].currency == viz.core.CurrencyCode { value: "EUR" })
-    assert(summary.currencies[0].total == "1.50")
+    assert(summary.currencies[0].currency == viz.core.CurrencyCode.parse("EUR")?)
+    assert(summary.currencies[0].total.to_str() == "1.50")
     assert(summary.currencies[0].counted_threads == 1)
-    assert(summary.currencies[1].currency == viz.core.CurrencyCode { value: "USD" })
-    assert(summary.currencies[1].total == "0.30")
+    assert(summary.currencies[1].currency == viz.core.CurrencyCode.parse("USD")?)
+    assert(summary.currencies[1].total.to_str() == "0.30")
     assert(summary.currencies[1].counted_threads == 2)
     assert(summary.missing_cost_threads == 1)
     assert(summary.input_tokens == 350)
@@ -104,12 +107,12 @@ test "total-tree-costs" {
 
     // Project scope includes root subtree plus unrelated sibling in project 1, never project 2.
     let proj_summary = summarize_ledger(ledger, catalog, .Project(viz.core.Project { value: 1 }))
-    assert(proj_summary.currencies[1].total == "50.30")
-    assert(proj_summary.currencies[0].total == "1.50")
+    assert(proj_summary.currencies[1].total.to_str() == "50.30")
+    assert(proj_summary.currencies[0].total.to_str() == "1.50")
 }
 
 test "cost ledger guards parent cycles and duplicate catalog entries" {
-    let usd_cur = Currency.parse("USD")?
+    let usd_cur = parse_currency("USD")?
     let t1 = cost_target(0, 1)
     let t2 = cost_target(0, 2)
     let catalog = viz.core.Catalog {
@@ -121,29 +124,29 @@ test "cost ledger guards parent cycles and duplicate catalog entries" {
         ]
     }
     let ledger = CostLedger.new()
-    let _ = ledger.record(t1, UsageReport { revision: cost_rev(1), input_tokens: 1, output_tokens: 2, cost: .Some(CostAmount.new(usd_cur.clone(), decimal.Decimal.parse_exact("0.10")?)?) })
-    let _ = ledger.record(t2, UsageReport { revision: cost_rev(1), input_tokens: 3, output_tokens: 4, cost: .Some(CostAmount.new(usd_cur, decimal.Decimal.parse_exact("0.20")?)?) })
+    let _ = ledger.record(t1, UsageReport { revision: cost_rev(1), input_tokens: 1, output_tokens: 2, cost: .Some(cost_new(usd_cur.clone(), decimal.Decimal.parse_exact("0.10")?)?) })
+    let _ = ledger.record(t2, UsageReport { revision: cost_rev(1), input_tokens: 3, output_tokens: 4, cost: .Some(cost_new(usd_cur, decimal.Decimal.parse_exact("0.20")?)?) })
     let s = summarize_ledger(ledger, catalog, .Thread(t1.thread))
     assert(s.currencies.len() == 1)
     assert(s.currencies[0].counted_threads == 2)
-    assert(s.currencies[0].total == "0.30")
+    assert(s.currencies[0].total.to_str() == "0.30")
     assert(s.input_tokens == 4)
     assert(s.output_tokens == 6)
 }
 
-test "sealed CostAmount rejects negative amounts at construction and ledger replaces equal revisions" {
-    let usd_cur = Currency.parse("USD")?
-    assert((try CostAmount.new(usd_cur.clone(), decimal.Decimal.parse_exact("-5.00")?)) == .Err(.NegativeAmount))
+test "sealed CostView rejects negative amounts at construction and ledger replaces equal revisions" {
+    let usd_cur = parse_currency("USD")?
+    assert((try cost_new(usd_cur.clone(), decimal.Decimal.parse_exact("-5.00")?)) == .Err(.NegativeAmount))
     let ledger = CostLedger.new()
 
     // Equal revision replaces the previous report without double counting.
-    let _ = ledger.record(cost_target(1, 1), UsageReport { revision: cost_rev(4), input_tokens: 10, output_tokens: 1, cost: .Some(CostAmount.new(usd_cur.clone(), decimal.Decimal.parse_exact("1.00")?)?) })
-    let _ = ledger.record(cost_target(1, 1), UsageReport { revision: cost_rev(4), input_tokens: 20, output_tokens: 2, cost: .Some(CostAmount.new(usd_cur, decimal.Decimal.parse_exact("2.50")?)?) })
+    let _ = ledger.record(cost_target(1, 1), UsageReport { revision: cost_rev(4), input_tokens: 10, output_tokens: 1, cost: .Some(cost_new(usd_cur.clone(), decimal.Decimal.parse_exact("1.00")?)?) })
+    let _ = ledger.record(cost_target(1, 1), UsageReport { revision: cost_rev(4), input_tokens: 20, output_tokens: 2, cost: .Some(cost_new(usd_cur, decimal.Decimal.parse_exact("2.50")?)?) })
     let solo_cat = viz.core.Catalog {
         threads: [viz.core.Conversation { target: cost_target(1, 1), title: "solo" }]
     }
     let s = summarize_ledger(ledger, solo_cat, .Thread(viz.core.Thread { value: 1 }))
-    assert(s.currencies[0].total == "2.50")
+    assert(s.currencies[0].total.to_str() == "2.50")
     assert(s.currencies[0].counted_threads == 1)
     assert(s.input_tokens == 20)
     assert(s.output_tokens == 2)
@@ -173,8 +176,8 @@ test "cost ledger properties hold under random updates and sibling ordering" {
         ]
     }
     let root = cost_target(1, 1)
-    let usd_cur = Currency.parse("USD")?
-    let eur_cur = Currency.parse("EUR")?
+    let usd_cur = parse_currency("USD")?
+    let eur_cur = parse_currency("EUR")?
 
     verify.property(.{ seed: 202, trials: 120, name: "cost_ledger" }) { mut t =>
         let ok = true
@@ -187,7 +190,7 @@ test "cost ledger properties hold under random updates and sibling ordering" {
         let latest_cents = [0u64, 0u64, 0u64, 0u64, 0u64]
 
         // Record noise outside the subtree first (must never affect root totals).
-        let .Ok(noise_amt) = try CostAmount.new(usd_cur, decimal.Decimal.from_u64(500)) else { return false }
+        let .Ok(noise_amt) = try cost_new(usd_cur, decimal.Decimal.from_u64(500)) else { return false }
         let _ = l_fwd.record(cost_target(1, 9), UsageReport { revision: cost_rev(9), input_tokens: 999, output_tokens: 999, cost: .Some(noise_amt.clone()) })
         let _ = l_fwd.record(cost_target(2, 1), UsageReport { revision: cost_rev(9), input_tokens: 888, output_tokens: 888, cost: .Some(noise_amt) })
 
@@ -198,14 +201,14 @@ test "cost ledger properties hold under random updates and sibling ordering" {
             let cur_pick = t.pick(3) // 0=None, 1=USD, 2=EUR
             let cents = t.uint_span(0, 500)
             let .Ok(amt) = try decimal.Decimal.from_u64_scale(cents, 2) else { return false }
-            let cost: Option<CostAmount> = match cur_pick {
+            let cost: Option<viz.core.CostView> = match cur_pick {
                 0 => .None
                 1 => {
-                    let .Ok(c) = try CostAmount.new(usd_cur.clone(), amt) else { return false }
+                    let .Ok(c) = try cost_new(usd_cur.clone(), amt) else { return false }
                     .Some(c)
                 }
                 _ => {
-                    let .Ok(c) = try CostAmount.new(eur_cur.clone(), amt) else { return false }
+                    let .Ok(c) = try cost_new(eur_cur.clone(), amt) else { return false }
                     .Some(c)
                 }
             }
@@ -231,7 +234,7 @@ test "cost ledger properties hold under random updates and sibling ordering" {
         while k >= 1 {
             if latest_rev[k] > 0 {
                 let .Ok(amt) = try decimal.Decimal.from_u64_scale(latest_cents[k], 2) else { return false }
-                let cost: Option<CostAmount> = match latest_cur[k] {
+                let cost: Option<viz.core.CostView> = match latest_cur[k] {
                     0 => {
                         exp_missing += 1
                         .None
@@ -239,13 +242,13 @@ test "cost ledger properties hold under random updates and sibling ordering" {
                     1 => {
                         exp_usd_cents += latest_cents[k]
                         exp_usd_count += 1
-                        let .Ok(c) = try CostAmount.new(usd_cur.clone(), amt) else { return false }
+                        let .Ok(c) = try cost_new(usd_cur.clone(), amt) else { return false }
                         .Some(c)
                     }
                     _ => {
                         exp_eur_cents += latest_cents[k]
                         exp_eur_count += 1
-                        let .Ok(c) = try CostAmount.new(eur_cur.clone(), amt) else { return false }
+                        let .Ok(c) = try cost_new(eur_cur.clone(), amt) else { return false }
                         .Some(c)
                     }
                 }
@@ -268,11 +271,11 @@ test "cost ledger properties hold under random updates and sibling ordering" {
         let got_eur = currency_total(s_fwd, "EUR")
         let usd_ok = match got_usd {
             .None => exp_usd_count == 0
-            .Some(ct) => ct.total == exp_usd.to_str() && ct.counted_threads == exp_usd_count
+            .Some(ct) => ct.total.to_str() == exp_usd.to_str() && ct.counted_threads == exp_usd_count
         }
         let eur_ok = match got_eur {
             .None => exp_eur_count == 0
-            .Some(ct) => ct.total == exp_eur.to_str() && ct.counted_threads == exp_eur_count
+            .Some(ct) => ct.total.to_str() == exp_eur.to_str() && ct.counted_threads == exp_eur_count
         }
         let counts_ok = rt.always("no_double_count", usd_ok && eur_ok && s_fwd.missing_cost_threads == exp_missing)
         if !counts_ok { ok = false }
@@ -307,32 +310,32 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
         intent: .StartThread { title: "Child", parent: .Some(t1.thread) }
     }).is_some())
 
-    let usd = Currency.parse("USD")?
+    let usd = parse_currency("USD")?
     assert(s.record_usage(t1, UsageReport {
         revision: cost_rev(1)
         input_tokens: 100
         output_tokens: 40
-        cost: .Some(CostAmount.new(usd.clone(), decimal.Decimal.parse_exact("0.10")?)?)
+        cost: .Some(cost_new(usd.clone(), decimal.Decimal.parse_exact("0.10")?)?)
     }))
     assert(s.record_usage(t2, UsageReport {
         revision: cost_rev(2)
         input_tokens: 200
         output_tokens: 60
-        cost: .Some(CostAmount.new(usd.clone(), decimal.Decimal.parse_exact("0.20")?)?)
+        cost: .Some(cost_new(usd.clone(), decimal.Decimal.parse_exact("0.20")?)?)
     }))
 
     let report = s.usage_report(.All)
     assert(report.threads.len() == 2)
     assert(report.threads[0].target == t1)
-    assert(report.threads[0].cost == .Some(viz.core.CostView { currency: viz.core.CurrencyCode { value: "USD" }, amount: "0.10" }))
+    assert(report.threads[0].cost == .Some(viz.core.CostView.parse_str("USD", "0.10")?))
     assert(report.threads[1].target == t2)
-    assert(report.threads[1].cost == .Some(viz.core.CostView { currency: viz.core.CurrencyCode { value: "USD" }, amount: "0.20" }))
+    assert(report.threads[1].cost == .Some(viz.core.CostView.parse_str("USD", "0.20")?))
 
     let tree = viz.core.summarize_usage(s.usage_report(.Thread(t1.thread)).threads.view_of(), s.snapshot().catalog, .Thread(t1.thread))
     assert(tree.input_tokens == 300)
     assert(tree.output_tokens == 100)
     assert(tree.currencies.len() == 1)
-    assert(tree.currencies[0].total == "0.30")
+    assert(tree.currencies[0].total.to_str() == "0.30")
     assert(tree.currencies[0].counted_threads == 2)
 
     // Deleting the child thread removes its cost from the ledger.
@@ -349,7 +352,7 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
     let after = viz.core.summarize_usage(s.usage_report(.Thread(t1.thread)).threads.view_of(), s.snapshot().catalog, .Thread(t1.thread))
     assert(after.input_tokens == 100)
     assert(after.output_tokens == 40)
-    assert(after.currencies[0].total == "0.10")
+    assert(after.currencies[0].total.to_str() == "0.10")
     assert(after.currencies[0].counted_threads == 1)
 
     // Version fence (B10.4): a UsagePlan created before an intervening State commit OR

@@ -29,6 +29,82 @@ priv fn has_word(s: str, word: str) -> bool {
     false
 }
 
+priv fn has_sealed_attr(code: str) -> bool {
+    let at: u64 = 0
+    while at + 7 <= code.len() {
+        let i = code.find_from("@sealed", at) catch { NotFound { .. } => return false }
+        let r = i + 7 == code.len() || !(std.text.is_ascii_alnum(code.byte(i + 7)) || code.byte(i + 7) == '_')
+        if r { return true }
+        at = i + 1
+    }
+    false
+}
+
+priv fn is_single_str_value_body(body: str) -> bool {
+    let trimmed = body.trim()
+    let clean = if trimmed.ends_with(",") { trimmed[0..(trimmed.len() - 1)].trim() } else { trimmed }
+    clean == "pub value: str"
+}
+
+priv fn check_sealed_newtypes(path: str, lines: [str], mut violations: Vec<str>) {
+    let saw_sealed = false
+    let in_struct = false
+    let struct_sealed = false
+    let struct_line: u64 = 0
+    let body = ""
+    let line_no: u64 = 0
+    for raw in lines {
+        line_no += 1
+        let code = strip_comment(raw).trim()
+        if in_struct {
+            if code.contains("}") {
+                let close_at = code.find("}") catch { NotFound { .. } => code.len() }
+                let part = code[0..close_at].trim()
+                if !part.is_empty() {
+                    if !body.is_empty() { body.push(" ") }
+                    body.push(part)
+                }
+                if is_single_str_value_body(body) && !struct_sealed {
+                    violations.push("$path:$struct_line: [sealed-newtype] single-field string newtype must be @sealed")
+                }
+                in_struct = false
+                struct_sealed = false
+                body = ""
+            } else if !code.is_empty() {
+                if !body.is_empty() { body.push(" ") }
+                body.push(code)
+            }
+            continue
+        }
+        if code.is_empty() { continue }
+        if code.starts_with("@") {
+            if has_sealed_attr(code) { saw_sealed = true }
+            if !code.contains("pub struct ") { continue }
+        }
+        if code.contains("pub struct ") && (code.starts_with("pub struct ") || code.starts_with("@")) {
+            let is_sealed_here = saw_sealed || has_sealed_attr(code)
+            saw_sealed = false
+            if code.contains("{") {
+                let open_at = code.find("{") catch { NotFound { .. } => continue }
+                let after = code[(open_at + 1)..code.len()]
+                if after.contains("}") {
+                    let close_at = after.find("}") catch { NotFound { .. } => continue }
+                    if is_single_str_value_body(after[0..close_at]) && !is_sealed_here {
+                        violations.push("$path:$line_no: [sealed-newtype] single-field string newtype must be @sealed")
+                    }
+                } else {
+                    in_struct = true
+                    struct_sealed = is_sealed_here
+                    struct_line = line_no
+                    body = after.trim().clone()
+                }
+            }
+            continue
+        }
+        saw_sealed = false
+    }
+}
+
 priv fn walk_repo(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     for entry in std.sys.Fs.list(dir)? {
         let rel = if dir == "." { entry.name.clone() } else { "$dir/${entry.name}" }
@@ -77,6 +153,8 @@ priv fn run_guard() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
         else if path.ends_with(".blood") && !is_manifest && (is_test || path.starts_with("tools/lab/")) { test_loc += lines.len() }
 
         let check_wiring = prod && path.starts_with("src/") && path != "src/cli/main.blood"
+        let check_sealed = (path.starts_with("src/core/model/") && path.ends_with(".blood") && !is_test) || path == "src/runtime/wire/transport.blood"
+        if check_sealed { check_sealed_newtypes(path, lines.view_of(), mut violations) }
         let saw_lt = false
         let line_no: u64 = 0
         for raw in lines {

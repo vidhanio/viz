@@ -55,7 +55,7 @@ pub fn State.record_notice(mut s: State, move notice: viz.core.NoticeEntry) {
 pub fn State.set_commands(
     mut s: State,
     target: viz.core.Target,
-    harness: str,
+    harness: Option<viz.core.HarnessName>,
     session_gen: viz.core.SessionGen,
     commands: [(str, str)],
 ) {

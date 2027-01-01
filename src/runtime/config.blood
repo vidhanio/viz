@@ -221,6 +221,30 @@ priv fn parse_acp_version(section: str, raw: u64) -> acp.Version fails { ConfigE
     }
 }
 
+priv fn parse_harness_name(section: str, field: str, raw: str) -> viz.core.HarnessName fails { ConfigError } {
+    viz.core.HarnessName.parse(raw) catch {
+        std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid harness name" }
+    }
+}
+
+priv fn parse_model_name(section: str, field: str, raw: str) -> viz.core.ModelName fails { ConfigError } {
+    viz.core.ModelName.parse(raw) catch {
+        std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid model name" }
+    }
+}
+
+priv fn parse_effort_level(section: str, field: str, raw: str) -> viz.core.EffortLevel fails { ConfigError } {
+    viz.core.EffortLevel.parse(raw) catch {
+        std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid effort level" }
+    }
+}
+
+priv fn parse_preset_name(section: str, field: str, raw: str) -> viz.core.PresetName fails { ConfigError } {
+    viz.core.PresetName.parse(raw) catch {
+        std.Malformed { .. } => fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid preset name" }
+    }
+}
+
 priv fn validate_section_entry_name(section: str, name: str) fails { ConfigError } {
     if name.trim().is_empty() || name.contains("\0") || name.contains(".") {
         fail .InvalidField { section: section.clone(), field: "name", detail: "invalid section entry name" }
@@ -294,7 +318,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
         } else {
             .None
         }
-        let default_name = viz.core.HarnessName { value: "default" }
+        let default_name = parse_harness_name("root", "harness", "default")?
         let spec = viz.core.HarnessSpec {
             name: default_name.clone()
             acp_version: acp_ver_opt
@@ -327,7 +351,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             "program", "args", "env", "acp_version",
             "models", "efforts", "default_model", "default_effort", "available",
         ])?
-        let name = viz.core.HarnessName { value: raw_name.clone() }
+        let name = parse_harness_name(section, "name", raw_name)?
         let .Some(prog_val) = h_val.get("program") else {
             fail .MissingField { section, field: "program" }
         }
@@ -347,15 +371,21 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             .Some(v) => toml_expect_str_array(v, section, "models", false)?
             .None => []
         }
-        let models: Vec<viz.core.ModelName> = [viz.core.ModelName { value: m.clone() } for m in raw_models]
+        let models: Vec<viz.core.ModelName> = []
+        for m in raw_models {
+            models.push(parse_model_name(section, "models", m)?)
+        }
         let raw_efforts = match h_val.get("efforts") {
             .Some(v) => toml_expect_str_array(v, section, "efforts", false)?
             .None => []
         }
-        let efforts: Vec<viz.core.EffortLevel> = [viz.core.EffortLevel { value: e.clone() } for e in raw_efforts]
+        let efforts: Vec<viz.core.EffortLevel> = []
+        for e in raw_efforts {
+            efforts.push(parse_effort_level(section, "efforts", e)?)
+        }
         let default_model: Option<viz.core.ModelName> = match toml_opt_non_empty_str(h_val, section, "default_model")? {
             .Some(m) => {
-                let mn = viz.core.ModelName { value: m }
+                let mn = parse_model_name(section, "default_model", m)?
                 if !models.is_empty() && !models.contains(mn) {
                     fail .InvalidField { section, field: "default_model", detail: "not present in models list" }
                 }
@@ -365,7 +395,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
         }
         let default_effort: Option<viz.core.EffortLevel> = match toml_opt_non_empty_str(h_val, section, "default_effort")? {
             .Some(e) => {
-                let en = viz.core.EffortLevel { value: e }
+                let en = parse_effort_level(section, "default_effort", e)?
                 if !efforts.is_empty() && !efforts.contains(en) {
                     fail .InvalidField { section, field: "default_effort", detail: "not present in efforts list" }
                 }
@@ -387,7 +417,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
     }
     let default_harness = match toml_opt_non_empty_str(root, "root", "default_harness")? {
         .Some(dh) => {
-            let name = viz.core.HarnessName { value: dh }
+            let name = parse_harness_name("root", "default_harness", dh)?
             if !endpoints.contains(name) {
                 fail .InvalidField { section: "root", field: "default_harness", detail: "references unknown harness" }
             }
@@ -413,10 +443,22 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
         if h_opt.is_none() && m_opt.is_none() && e_opt.is_none() {
             fail .InvalidField { section, field: raw_preset.clone(), detail: "preset must specify harness, model, or effort" }
         }
+        let h_sel: Option<viz.core.HarnessName> = match h_opt {
+            .Some(h) => .Some(parse_harness_name(section, "harness", h)?)
+            .None => .None
+        }
+        let m_sel: Option<viz.core.ModelName> = match m_opt {
+            .Some(m) => .Some(parse_model_name(section, "model", m)?)
+            .None => .None
+        }
+        let e_sel: Option<viz.core.EffortLevel> = match e_opt {
+            .Some(e) => .Some(parse_effort_level(section, "effort", e)?)
+            .None => .None
+        }
         let sel = viz.core.AgentSelection {
-            harness: h_opt.map { move h => viz.core.HarnessName { value: h } }
-            model: m_opt.map { move m => viz.core.ModelName { value: m } }
-            effort: e_opt.map { move e => viz.core.EffortLevel { value: e } }
+            harness: h_sel
+            model: m_sel
+            effort: e_sel
         }
         if sel.harness is .Some(h) && agents.find_harness(h).is_none() {
             fail .InvalidField { section, field: "harness", detail: "references unknown harness" }
@@ -430,7 +472,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             }
         }
         agents.presets.push(viz.core.PresetSpec {
-            name: viz.core.PresetName { value: raw_preset.clone() }
+            name: parse_preset_name(section, "name", raw_preset)?
             selection: sel
         })
     }

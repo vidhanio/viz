@@ -8,7 +8,7 @@ test "LoadedConfig.from_file reads TOML file from MemFs and rejects invalid conf
         let ok_ep = ok.resolve_endpoint(viz.core.AgentSelection {})?
         assert ok_ep.program == "/bin/agent"
         assert ok_ep.version == .Some(.V2)
-        assert ok.agents.default_harness == .Some(viz.core.HarnessName { value: "default" })
+        assert ok.agents.default_harness == .Some(viz.core.HarnessName.parse("default")?)
         assert ok.agents.harnesses[0].acp_version == .Some(2)
 
         let auto = LoadedConfig.from_toml("harness = \"/bin/single\"\n")?
@@ -77,24 +77,24 @@ model = "b1"
     assert def_ep.program == "/bin/alpha"
     assert def_ep.version.is_none()
     assert s.agents.harnesses[0].acp_version.is_none()
-    assert s.agents.default_harness == .Some(viz.core.HarnessName { value: "alpha" })
+    assert s.agents.default_harness == .Some(viz.core.HarnessName.parse("alpha")?)
     assert s.agents.harnesses.len() == 2
     assert s.agents.presets.len() == 2
     let beta_ep = s.resolve_endpoint(viz.core.AgentSelection {
-        harness: .Some(viz.core.HarnessName { value: "beta" })
+        harness: .Some(viz.core.HarnessName.parse("beta")?)
     })?
     assert beta_ep.program == "/bin/beta"
     assert beta_ep.version == .Some(.V1)
     // Removed/missing explicit harness MUST fail Unavailable instead of routing to default!
     assert (try s.resolve_endpoint(viz.core.AgentSelection {
-        harness: .Some(viz.core.HarnessName { value: "removed-harness" })
+        harness: .Some(viz.core.HarnessName.parse("removed-harness")?)
     })) is .Err(.Unavailable)
-    let .Some(fast) = s.agents.find_preset(viz.core.PresetName { value: "fast" }) else {
+    let .Some(fast) = s.agents.find_preset(viz.core.PresetName.parse("fast")?) else {
         assert false
         return
     }
-    assert fast.selection.model == .Some(viz.core.ModelName { value: "m1" })
-    assert fast.selection.effort == .Some(viz.core.EffortLevel { value: "low" })
+    assert fast.selection.model == .Some(viz.core.ModelName.parse("m1")?)
+    assert fast.selection.effort == .Some(viz.core.EffortLevel.parse("low")?)
 
     // Invalid references and mixing legacy + multi-harness keys are rejected.
     let mixed = "harness = \"/bin/a\"\n[harnesses.alpha]\nprogram = \"/bin/a\"\n"
@@ -160,7 +160,7 @@ EMPTY_VAL = ""
 """
     let s = LoadedConfig.from_toml(toml)?
     let ep = s.resolve_endpoint(viz.core.AgentSelection {
-        harness: .Some(viz.core.HarnessName { value: "codex" })
+        harness: .Some(viz.core.HarnessName.parse("codex")?)
     })?
     assert ep.program == "codex"
     assert ep.args == ["--acp", "--model", "gpt-5"]
@@ -185,9 +185,9 @@ EMPTY_VAL = ""
 
 test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
     let base = viz.core.HarnessSpec {
-        name: viz.core.HarnessName { value: "alpha" }
-        models: [viz.core.ModelName { value: "m1" }]
-        default_model: .Some(viz.core.ModelName { value: "m1" })
+        name: viz.core.HarnessName.parse("alpha")?
+        models: [viz.core.ModelName.parse("m1")?]
+        default_model: .Some(viz.core.ModelName.parse("m1")?)
     }
     let arr: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>("""
 [
@@ -219,17 +219,17 @@ test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
     }
     assert merged.acp_version == .Some(2)
     assert merged.models == [
-        viz.core.ModelName { value: "m1" },
-        viz.core.ModelName { value: "m-new" },
-        viz.core.ModelName { value: "m-alt" },
+        viz.core.ModelName.parse("m1")?,
+        viz.core.ModelName.parse("m-new")?,
+        viz.core.ModelName.parse("m-alt")?,
     ]
-    assert merged.default_model == .Some(viz.core.ModelName { value: "m1" })
+    assert merged.default_model == .Some(viz.core.ModelName.parse("m1")?)
     assert merged.efforts == [
-        viz.core.EffortLevel { value: "low" },
-        viz.core.EffortLevel { value: "medium" },
-        viz.core.EffortLevel { value: "high" },
+        viz.core.EffortLevel.parse("low")?,
+        viz.core.EffortLevel.parse("medium")?,
+        viz.core.EffortLevel.parse("high")?,
     ]
-    assert merged.default_effort == .Some(viz.core.EffortLevel { value: "medium" })
+    assert merged.default_effort == .Some(viz.core.EffortLevel.parse("medium")?)
 
     // Re-applying identical options produces no update and does not bump generation.
     assert merge_discovered_harness(merged, 2, arr.view_of()).is_none()

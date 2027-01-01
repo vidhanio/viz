@@ -18,17 +18,41 @@ pub fn Client.resolve_selection(
     effort: Option<str>,
 ) -> viz.core.AgentSelection fails { NotFound } {
     let base: viz.core.AgentSelection = if preset is .Some(name) {
-        let .Some(found) = c.view.agents.find_preset(viz.core.PresetName { value: name.clone() }) else {
+        let parsed = viz.core.PresetName.parse(name) catch {
+            std.Malformed { .. } => fail NotFound {}
+        }
+        let .Some(found) = c.view.agents.find_preset(parsed) else {
             fail NotFound {}
         }
         found.selection
     } else {
         viz.core.AgentSelection {}
     }
+    let parsed_harness: Option<viz.core.HarnessName> = if harness is .Some(h) {
+        .Some(viz.core.HarnessName.parse(h) catch {
+            std.Malformed { .. } => fail NotFound {}
+        })
+    } else {
+        .None
+    }
+    let parsed_model: Option<viz.core.ModelName> = if model is .Some(m) {
+        .Some(viz.core.ModelName.parse(m) catch {
+            std.Malformed { .. } => fail NotFound {}
+        })
+    } else {
+        .None
+    }
+    let parsed_effort: Option<viz.core.EffortLevel> = if effort is .Some(e) {
+        .Some(viz.core.EffortLevel.parse(e) catch {
+            std.Malformed { .. } => fail NotFound {}
+        })
+    } else {
+        .None
+    }
     let over = viz.core.AgentSelection {
-        harness: if harness is .Some(h) { .Some(viz.core.HarnessName { value: h.clone() }) } else { .None },
-        model: if model is .Some(m) { .Some(viz.core.ModelName { value: m.clone() }) } else { .None },
-        effort: if effort is .Some(e) { .Some(viz.core.EffortLevel { value: e.clone() }) } else { .None },
+        harness: parsed_harness,
+        model: parsed_model,
+        effort: parsed_effort,
     }
     viz.core.AgentSelection.merge(base, over)
 }

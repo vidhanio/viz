@@ -1,54 +1,54 @@
 namespace viz.core.server
 
-priv fn sample_agents() -> viz.core.AgentCatalog {
+priv fn sample_agents() -> viz.core.AgentCatalog fails { std.Malformed } {
     let alpha = viz.core.HarnessSpec {
-        name: viz.core.HarnessName { value: "alpha" }
+        name: viz.core.HarnessName.parse("alpha")?
         acp_version: .Some(2)
         models: [
-            viz.core.ModelName { value: "m1" },
-            viz.core.ModelName { value: "m2" },
+            viz.core.ModelName.parse("m1")?,
+            viz.core.ModelName.parse("m2")?,
         ]
         efforts: [
-            viz.core.EffortLevel { value: "low" },
-            viz.core.EffortLevel { value: "high" },
-            viz.core.EffortLevel { value: "max" },
+            viz.core.EffortLevel.parse("low")?,
+            viz.core.EffortLevel.parse("high")?,
+            viz.core.EffortLevel.parse("max")?,
         ]
-        default_model: .Some(viz.core.ModelName { value: "m1" })
-        default_effort: .Some(viz.core.EffortLevel { value: "low" })
+        default_model: .Some(viz.core.ModelName.parse("m1")?)
+        default_effort: .Some(viz.core.EffortLevel.parse("low")?)
         available: true
     }
     let beta = viz.core.HarnessSpec {
-        name: viz.core.HarnessName { value: "beta" }
+        name: viz.core.HarnessName.parse("beta")?
         acp_version: .Some(1)
         models: [
-            viz.core.ModelName { value: "b1" },
+            viz.core.ModelName.parse("b1")?,
         ]
         efforts: [
-            viz.core.EffortLevel { value: "low" },
-            viz.core.EffortLevel { value: "high" },
+            viz.core.EffortLevel.parse("low")?,
+            viz.core.EffortLevel.parse("high")?,
         ]
-        default_model: .Some(viz.core.ModelName { value: "b1" })
-        default_effort: .Some(viz.core.EffortLevel { value: "low" })
+        default_model: .Some(viz.core.ModelName.parse("b1")?)
+        default_effort: .Some(viz.core.EffortLevel.parse("low")?)
         available: true
     }
     let fast = viz.core.PresetSpec {
-        name: viz.core.PresetName { value: "fast" }
+        name: viz.core.PresetName.parse("fast")?
         selection: viz.core.AgentSelection {
-            harness: .Some(viz.core.HarnessName { value: "alpha" })
-            model: .Some(viz.core.ModelName { value: "m1" })
-            effort: .Some(viz.core.EffortLevel { value: "low" })
+            harness: .Some(viz.core.HarnessName.parse("alpha")?)
+            model: .Some(viz.core.ModelName.parse("m1")?)
+            effort: .Some(viz.core.EffortLevel.parse("low")?)
         }
     }
     viz.core.AgentCatalog {
-        default_harness: .Some(viz.core.HarnessName { value: "alpha" })
+        default_harness: .Some(viz.core.HarnessName.parse("alpha")?)
         harnesses: [alpha, beta]
         presets: [fast]
     }
 }
 
-priv fn setup_harness_state() -> State {
+priv fn setup_harness_state() -> State fails { std.Malformed } {
     let state = State.new(MODEL_MACHINE)
-    state.set_agent_catalog(sample_agents())
+    state.set_agent_catalog(sample_agents()?)
     let create = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
         machine: MODEL_MACHINE
@@ -87,50 +87,50 @@ priv fn h_advance(mut s: State, owner: Finished, change: Progress) fails { NotFo
 }
 
 test "discover-available-agents updates existing and new harnesses without bumping durable revision" {
-    let state = setup_harness_state()
+    let state = setup_harness_state()?
     let v0 = state.version()
     let r0 = state.snapshot_view().revision
     let seq0 = state.sync_seq()
 
     // Updating existing harness refreshes in place without bumping durable version/revision.
     let updated = viz.core.HarnessSpec {
-        name: viz.core.HarnessName { value: "alpha" }
+        name: viz.core.HarnessName.parse("alpha")?
         acp_version: .Some(2)
-        models: [viz.core.ModelName { value: "m3" }]
-        efforts: [viz.core.EffortLevel { value: "high" }]
+        models: [viz.core.ModelName.parse("m3")?]
+        efforts: [viz.core.EffortLevel.parse("high")?]
         available: true
     }
     assert(state.sync_discovery(updated))
     assert(state.version() == v0)
     assert(state.snapshot_view().revision == r0)
     assert(state.sync_seq() == seq0.next())
-    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "alpha" }) == .Some(updated))
+    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName.parse("alpha")?) == .Some(updated))
 
     // New harness is inserted cleanly.
     let gamma = viz.core.HarnessSpec {
-        name: viz.core.HarnessName { value: "gamma" }
+        name: viz.core.HarnessName.parse("gamma")?
         acp_version: .None
     }
     assert(state.sync_discovery(gamma))
-    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "gamma" }) == .Some(gamma))
+    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName.parse("gamma")?) == .Some(gamma))
 
     // Negotiated handshake version replaces unprobed None with Some(2).
     let gamma_probed = viz.core.HarnessSpec {
-        name: viz.core.HarnessName { value: "gamma" }
+        name: viz.core.HarnessName.parse("gamma")?
         acp_version: .Some(2)
     }
     assert(state.sync_discovery(gamma_probed))
-    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "gamma" }) == .Some(gamma_probed))
+    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName.parse("gamma")?) == .Some(gamma_probed))
 }
 
 test "change-model-mid-turn isolates active from next selection, keeps effort, and skips no-ops" {
-    let state = setup_harness_state()
+    let state = setup_harness_state()?
 
     // Initial selection on alpha: m1 + high.
     let p1 = state.decide(select_cmd(2, viz.core.AgentSelection {
-        harness: .Some(viz.core.HarnessName { value: "alpha" })
-        model: .Some(viz.core.ModelName { value: "m1" })
-        effort: .Some(viz.core.EffortLevel { value: "high" })
+        harness: .Some(viz.core.HarnessName.parse("alpha")?)
+        model: .Some(viz.core.ModelName.parse("m1")?)
+        effort: .Some(viz.core.EffortLevel.parse("high")?)
     }), viz.core.Timestamp { value: 2 })
     assert(p1.records())
     assert(state.commit(move p1).is_some())
@@ -139,9 +139,9 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     let v_before_noop = state.version()
     let r_before_noop = state.snapshot_view().revision
     let noop_cmd = select_cmd(3, viz.core.AgentSelection {
-        harness: .Some(viz.core.HarnessName { value: "alpha" })
-        model: .Some(viz.core.ModelName { value: "m1" })
-        effort: .Some(viz.core.EffortLevel { value: "high" })
+        harness: .Some(viz.core.HarnessName.parse("alpha")?)
+        model: .Some(viz.core.ModelName.parse("m1")?)
+        effort: .Some(viz.core.EffortLevel.parse("high")?)
     })
     let p_noop = state.decide(noop_cmd, viz.core.Timestamp { value: 3 })
     assert(p_noop.records() && p_noop.effect_view().is_none())
@@ -156,7 +156,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     assert(!p_noop_retry.records())
     assert(p_noop_retry.reply() == c_noop.reply)
     let conflict_cmd = select_cmd(3, viz.core.AgentSelection {
-        model: .Some(viz.core.ModelName { value: "m2" })
+        model: .Some(viz.core.ModelName.parse("m2")?)
     })
     let p_noop_conflict = state.decide(conflict_cmd, viz.core.Timestamp { value: 3 })
     assert(!p_noop_conflict.records())
@@ -176,22 +176,22 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
 
     let running = thread_of(state, MODEL_TARGET)?
     let expected_active = viz.core.AgentSelection {
-        harness: .Some(viz.core.HarnessName { value: "alpha" })
-        model: .Some(viz.core.ModelName { value: "m1" })
-        effort: .Some(viz.core.EffortLevel { value: "high" })
+        harness: .Some(viz.core.HarnessName.parse("alpha")?)
+        model: .Some(viz.core.ModelName.parse("m1")?)
+        effort: .Some(viz.core.EffortLevel.parse("high")?)
     }
     assert(running.active_selection == .Some(expected_active.clone()))
 
     // Change model mid-turn; active_selection stays on m1 and supported effort "high" is preserved.
     let p_mid = state.decide(select_cmd(5, viz.core.AgentSelection {
-        model: .Some(viz.core.ModelName { value: "m2" })
+        model: .Some(viz.core.ModelName.parse("m2")?)
     }), viz.core.Timestamp { value: 5 })
     assert(p_mid.records())
     assert(state.commit(move p_mid).is_some())
     let mid = thread_of(state, MODEL_TARGET)?
     assert(mid.active_selection == .Some(expected_active))
-    assert(mid.next_selection.model == .Some(viz.core.ModelName { value: "m2" }))
-    assert(mid.next_selection.effort == .Some(viz.core.EffortLevel { value: "high" }))
+    assert(mid.next_selection.model == .Some(viz.core.ModelName.parse("m2")?))
+    assert(mid.next_selection.effort == .Some(viz.core.EffortLevel.parse("high")?))
 
     // Finish turn -> active_selection clears.
     h_advance(mut state, owner1, .Completed)?
@@ -199,18 +199,18 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
 
     // Switch to effort "max" on alpha (valid on alpha, unsupported on beta).
     let p_max = state.decide(select_cmd(6, viz.core.AgentSelection {
-        effort: .Some(viz.core.EffortLevel { value: "max" })
+        effort: .Some(viz.core.EffortLevel.parse("max")?)
     }), viz.core.Timestamp { value: 6 })
     assert(state.commit(move p_max).is_some())
-    assert(thread_of(state, MODEL_TARGET)?.next_selection.effort == .Some(viz.core.EffortLevel { value: "max" }))
+    assert(thread_of(state, MODEL_TARGET)?.next_selection.effort == .Some(viz.core.EffortLevel.parse("max")?))
 
     // Switch harness to beta: incompatible model "m2" and effort "max" are cleared cleanly.
     let p_beta = state.decide(select_cmd(7, viz.core.AgentSelection {
-        harness: .Some(viz.core.HarnessName { value: "beta" })
+        harness: .Some(viz.core.HarnessName.parse("beta")?)
     }), viz.core.Timestamp { value: 7 })
     assert(state.commit(move p_beta).is_some())
     let on_beta = thread_of(state, MODEL_TARGET)?.next_selection
-    assert(on_beta.harness == .Some(viz.core.HarnessName { value: "beta" }))
+    assert(on_beta.harness == .Some(viz.core.HarnessName.parse("beta")?))
     assert(on_beta.model.is_none())
     assert(on_beta.effort.is_none())
 
@@ -226,24 +226,24 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     let owner2 = Finished { machine: MODEL_MACHINE, target: MODEL_TARGET, id: send2.id }
     h_advance(mut state, owner2, .Started)?
     assert(thread_of(state, MODEL_TARGET)?.active_selection == .Some(viz.core.AgentSelection {
-        harness: .Some(viz.core.HarnessName { value: "beta" })
-        model: .Some(viz.core.ModelName { value: "b1" })
-        effort: .Some(viz.core.EffortLevel { value: "low" })
+        harness: .Some(viz.core.HarnessName.parse("beta")?)
+        model: .Some(viz.core.ModelName.parse("b1")?)
+        effort: .Some(viz.core.EffortLevel.parse("low")?)
     }))
 
     // Explicit invalid harness/model/effort are refused with Invalid.
     let bad_harness = state.decide(select_cmd(9, viz.core.AgentSelection {
-        harness: .Some(viz.core.HarnessName { value: "missing" })
+        harness: .Some(viz.core.HarnessName.parse("missing")?)
     }), viz.core.Timestamp { value: 9 })
     assert(bad_harness.reply().result == .Refused(.Invalid))
 
     let bad_model = state.decide(select_cmd(10, viz.core.AgentSelection {
-        model: .Some(viz.core.ModelName { value: "nonexistent" })
+        model: .Some(viz.core.ModelName.parse("nonexistent")?)
     }), viz.core.Timestamp { value: 10 })
     assert(bad_model.reply().result == .Refused(.Invalid))
 
     let bad_effort = state.decide(select_cmd(11, viz.core.AgentSelection {
-        effort: .Some(viz.core.EffortLevel { value: "max" })
+        effort: .Some(viz.core.EffortLevel.parse("max")?)
     }), viz.core.Timestamp { value: 11 })
     assert(bad_effort.reply().result == .Refused(.Invalid))
 
@@ -251,14 +251,14 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     let zero_sel = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 12 }
         machine: MODEL_MACHINE
-        intent: .Select { thread: viz.core.Thread { value: 0 }, selection: viz.core.AgentSelection { model: .Some(viz.core.ModelName { value: "b1" }) } }
+        intent: .Select { thread: viz.core.Thread { value: 0 }, selection: viz.core.AgentSelection { model: .Some(viz.core.ModelName.parse("b1")?) } }
     }
     assert(state.decide(zero_sel, viz.core.Timestamp { value: 12 }).reply().result == .Refused(.UnknownThread))
 
     let missing_sel = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 13 }
         machine: MODEL_MACHINE
-        intent: .Select { thread: viz.core.Thread { value: 99 }, selection: viz.core.AgentSelection { model: .Some(viz.core.ModelName { value: "b1" }) } }
+        intent: .Select { thread: viz.core.Thread { value: 99 }, selection: viz.core.AgentSelection { model: .Some(viz.core.ModelName.parse("b1")?) } }
     }
     assert(state.decide(missing_sel, viz.core.Timestamp { value: 13 }).reply().result == .Refused(.UnknownThread))
 
@@ -277,16 +277,16 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
         intent: .StartThread {
             title: "BadSel"
             cwd: .Some("/work/ok")
-            selection: .Some(viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "missing" }) })
+            selection: .Some(viz.core.AgentSelection { harness: .Some(viz.core.HarnessName.parse("missing")?) })
         }
     }
     assert(state.decide(bad_sel_start, viz.core.Timestamp { value: 15 }).reply().result == .Refused(.Invalid))
     assert(state.snapshot_view().catalog.threads.len() == before_count)
 
     let atomic_sel = viz.core.AgentSelection {
-        harness: .Some(viz.core.HarnessName { value: "alpha" })
-        model: .Some(viz.core.ModelName { value: "m2" })
-        effort: .Some(viz.core.EffortLevel { value: "high" })
+        harness: .Some(viz.core.HarnessName.parse("alpha")?)
+        model: .Some(viz.core.ModelName.parse("m2")?)
+        effort: .Some(viz.core.EffortLevel.parse("high")?)
     }
     let ok_start = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 16 }

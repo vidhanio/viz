@@ -221,7 +221,7 @@ priv fn launch_dummy_usage_worker(cwd: str) -> Worker needs { std.sys.Process, s
         harness_name: "alpha",
         model_name: .None,
         effort_name: .None,
-        effective_selection: viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "alpha" }) },
+        effective_selection: viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("alpha")).ok() },
         instructions: "",
         pinned: .None,
     }
@@ -313,7 +313,7 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         let (_, _, f_ins) = Worker.drain_events(mut w2, .Some(.Running), 0u64)
         assert f_ins.is_empty() && w2.protocol.outstanding().is_none()
 
-        w2.cancel_task(viz.core.TaskId { value: "tc-1" }, .Tool)?
+        w2.cancel_task(viz.core.TaskId.parse("tc-1")?, .Tool)?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32800,\"message\":\"cancelled\"}}\n")?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"part1 \"}}}}\n")?
         let (evs_c, chunk_c, fail_c) = Worker.drain_events(mut w2, .Some(.Running), 0u64)
@@ -324,7 +324,7 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
         let .Task(t_c) = evs_c[0] else { assert false; return }
         assert t_c.id.value == "tc-1" && t_c.kind == .Tool && t_c.status == .Running
 
-        w2.cancel_task(viz.core.TaskId { value: "term-1" }, .Terminal)?
+        w2.cancel_task(viz.core.TaskId.parse("term-1")?, .Terminal)?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32000,\"message\":\"refused\"}}\n")?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m2\",\"content\":{\"type\":\"text\",\"text\":\"part2\"}}}}\n")?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}\n")?
@@ -339,7 +339,7 @@ test "ControlFailed keeps ACP v2 Inserted/Idle task cancels and v1 steering aliv
 
         // 2. ACP v2 .Idle background task cancel returning -32000 keeps worker alive and idle.
         assert w2.protocol.is_idle()
-        w2.cancel_task(viz.core.TaskId { value: "bg-tc" }, .Tool)?
+        w2.cancel_task(viz.core.TaskId.parse("bg-tc")?, .Tool)?
         w2.frames.feed("{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32000,\"message\":\"refused\"}}\n")?
         let (evs_idle, _, fail_idle) = Worker.drain_events(mut w2, .None, 0u64)
         assert fail_idle.is_empty() && w2.protocol.is_idle() && w2.cancelling_task.is_none()

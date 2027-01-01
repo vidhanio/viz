@@ -368,19 +368,19 @@ test "Intent.Select persists in relational columns on threads and receipts acros
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 6 }
         let agents = viz.core.AgentCatalog {
-            default_harness: .Some(viz.core.HarnessName { value: "alpha" })
+            default_harness: .Some(viz.core.HarnessName.parse("alpha")?)
             harnesses: [
                 viz.core.HarnessSpec {
-                    name: viz.core.HarnessName { value: "alpha" }
+                    name: viz.core.HarnessName.parse("alpha")?
                     acp_version: .Some(2)
-                    models: [viz.core.ModelName { value: "m1" }, viz.core.ModelName { value: "m2" }]
-                    efforts: [viz.core.EffortLevel { value: "low" }, viz.core.EffortLevel { value: "high" }, viz.core.EffortLevel { value: "max" }]
+                    models: [viz.core.ModelName.parse("m1")?, viz.core.ModelName.parse("m2")?]
+                    efforts: [viz.core.EffortLevel.parse("low")?, viz.core.EffortLevel.parse("high")?, viz.core.EffortLevel.parse("max")?]
                 },
                 viz.core.HarnessSpec {
-                    name: viz.core.HarnessName { value: "beta" }
+                    name: viz.core.HarnessName.parse("beta")?
                     acp_version: .Some(1)
-                    models: [viz.core.ModelName { value: "b1" }]
-                    efforts: [viz.core.EffortLevel { value: "low" }]
+                    models: [viz.core.ModelName.parse("b1")?]
+                    efforts: [viz.core.EffortLevel.parse("low")?]
                 },
             ]
         }
@@ -389,9 +389,9 @@ test "Intent.Select persists in relational columns on threads and receipts acros
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "" })?.result is .Accepted(_))
 
         let sel1 = viz.core.AgentSelection {
-            harness: .Some(viz.core.HarnessName { value: "alpha" })
-            model: .Some(viz.core.ModelName { value: "m1" })
-            effort: .Some(viz.core.EffortLevel { value: "max" })
+            harness: .Some(viz.core.HarnessName.parse("alpha")?)
+            model: .Some(viz.core.ModelName.parse("m1")?)
+            effort: .Some(viz.core.EffortLevel.parse("max")?)
         }
         let sel_cmd = viz.core.Command {
             machine,
@@ -416,7 +416,7 @@ test "Intent.Select persists in relational columns on threads and receipts acros
 
         // Switching to beta clears incompatible model/effort in threads while keeping raw receipt.
         let sel_beta = viz.core.AgentSelection {
-            harness: .Some(viz.core.HarnessName { value: "beta" })
+            harness: .Some(viz.core.HarnessName.parse("beta")?)
         }
         assert(send_test_cmd(mut store, machine, 4, .Select { thread: t1, selection: sel_beta })?.result is .Accepted(_))
         assert(sql"SELECT harness FROM threads WHERE id=1".scalar<str>()? == "beta")
@@ -840,7 +840,7 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "One" })?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Two" })?.result is .Accepted(_))
 
-        let usd = viz.core.server.CostAmount.parse_str("USD", "0.42")?
+        let usd = viz.core.server.cost_parse_str("USD", "0.42")?
         let rep1 = viz.core.server.UsageReport {
             revision: viz.core.Revision { value: 2 },
             input_tokens: 1200,
@@ -864,7 +864,7 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         let usage_before = reopened.state.usage_report(.All)
         assert(usage_before.threads.len() == 2)
-        assert(usage_before.threads[0].cost == .Some(viz.core.CostView { currency: viz.core.CurrencyCode { value: "USD" }, amount: "0.42" }))
+        assert(usage_before.threads[0].cost == .Some(viz.core.CostView.parse_str("USD", "0.42")?))
         assert(usage_before.threads[1].cost.is_none())
 
         // Deleting t1 cascades to thread_usage automatically.
@@ -1049,7 +1049,7 @@ test "Store.record_usage keeps memory behind disk on SQLite failure" {
             revision: store.state.snapshot_view().revision,
             input_tokens: 50,
             output_tokens: 25,
-            cost: .Some(viz.core.server.CostAmount.parse_str("USD", "0.10")?),
+            cost: .Some(viz.core.server.cost_parse_str("USD", "0.10")?),
         }
         // Simulate SQLite persistence failure inside the real Store.record_usage entrypoint:
         // must fail with Error.Storage and leave in-memory State untouched!
@@ -1173,8 +1173,8 @@ test "slim Reply stays compact, historical receipts resolve lazily from SQLite, 
             title: "t3",
             cwd: .Some("/work/atomic-t3"),
             selection: .Some(viz.core.AgentSelection {
-                model: .Some(viz.core.ModelName { value: "gpt-atomic" }),
-                effort: .Some(viz.core.EffortLevel { value: "high" }),
+                model: .Some(viz.core.ModelName.parse("gpt-atomic")?),
+                effort: .Some(viz.core.EffortLevel.parse("high")?),
             }),
         })?
         let .Some(.Thread(t3)) = t3_reply.allocated else { assert false; return }
@@ -1190,8 +1190,8 @@ test "slim Reply stays compact, historical receipts resolve lazily from SQLite, 
         }
         let .Some(t3_conv) = found_t3 else { assert false; return }
         assert(t3_conv.cwd == "/work/atomic-t3")
-        assert(t3_conv.next_selection.model == .Some(viz.core.ModelName { value: "gpt-atomic" }))
-        assert(t3_conv.next_selection.effort == .Some(viz.core.EffortLevel { value: "high" }))
+        assert(t3_conv.next_selection.model == .Some(viz.core.ModelName.parse("gpt-atomic")?))
+        assert(t3_conv.next_selection.effort == .Some(viz.core.EffortLevel.parse("high")?))
     }
 }
 

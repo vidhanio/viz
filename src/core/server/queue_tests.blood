@@ -597,11 +597,14 @@ priv fn qm_slot_att(pos: u8) -> Vec<viz.core.AttachmentSlot> {
 
 priv fn qm_make_state() -> State {
     let s = State.new(QM_MACHINE, "/work")
-    let h = viz.core.HarnessName { value: "steer" }
-    s.set_agent_catalog(viz.core.AgentCatalog {
-        default_harness: .Some(h.clone()),
-        harnesses: [viz.core.HarnessSpec { name: h, acp_version: .Some(2), steering: true, available: true }],
-    })
+    if (try viz.core.HarnessName.parse("steer")) is .Ok(h) {
+        s.set_agent_catalog(viz.core.AgentCatalog {
+            default_harness: .Some(h.clone()),
+            harnesses: [viz.core.HarnessSpec { name: h, acp_version: .Some(2), steering: true, available: true }],
+        })
+    } else {
+        assert false
+    }
     let plan = s.decide(viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
         machine: QM_MACHINE,

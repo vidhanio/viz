@@ -95,8 +95,8 @@ test "TurnChunk >64 KiB streaming, Delta.ThreadUpsert, take_outcome, unchanged c
 
     // Unchanged set_agent_catalog skips emitting Delta.Agents.
     let catalog = viz.core.AgentCatalog {
-        default_harness: .Some(viz.core.HarnessName { value: "alpha" }),
-        harnesses: [viz.core.HarnessSpec { name: viz.core.HarnessName { value: "alpha" }, acp_version: .Some(2), available: true }],
+        default_harness: .Some(viz.core.HarnessName.parse("alpha")?),
+        harnesses: [viz.core.HarnessSpec { name: viz.core.HarnessName.parse("alpha")?, acp_version: .Some(2), available: true }],
     }
     s.set_agent_catalog(catalog)
     let seq_after_cat = s.snapshot_view().sync_seq

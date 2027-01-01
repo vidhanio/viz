@@ -71,17 +71,20 @@ test "Client exposes pending_questions, next_blocked_thread, tasks, notices, com
         kind: .Url { message: "Auth", url: "https://example.com/" },
         created_at: viz.core.Timestamp { value: 2 },
     }
+    let alpha = viz.core.HarnessName.parse("alpha")?
+    let m1 = viz.core.ModelName.parse("m1")?
+    let tool7 = viz.core.TaskId.parse("tool-7")?
     let task = viz.core.BackgroundTask {
-        id: viz.core.TaskId { value: "tool-7" }, target: t2, kind: .Tool, title: "Build", status: .Running,
-        harness: "alpha", model: .Some("m1"), session_gen: viz.core.SessionGen { value: 1 }, cancellable: true,
+        id: tool7.clone(), target: t2, kind: .Tool, title: "Build", status: .Running,
+        harness: .Some(alpha.clone()), model: .Some(m1.clone()), session_gen: viz.core.SessionGen { value: 1 }, cancellable: true,
         updated_at: viz.core.Timestamp { value: 3 },
     }
     let notice = viz.core.NoticeEntry {
-        target: t2, severity: .Warning, title: "slow", harness: "alpha", model: .Some("m1"),
+        target: t2, severity: .Warning, title: "slow", harness: .Some(alpha.clone()), model: .Some(m1),
         session_gen: viz.core.SessionGen { value: 1 }, background: true, created_at: viz.core.Timestamp { value: 4 },
     }
     let cmd_info = viz.core.AgentCommandInfo {
-        target: t2, name: "review", description: "Review diff", harness: "alpha", session_gen: viz.core.SessionGen { value: 1 },
+        target: t2, name: "review", description: "Review diff", harness: .Some(alpha), session_gen: viz.core.SessionGen { value: 1 },
     }
     c.observe(viz.core.Snapshot {
         machine: viz.core.Machine { value: 1 },
@@ -102,8 +105,8 @@ test "Client exposes pending_questions, next_blocked_thread, tasks, notices, com
     assert(c.notices(.Some(t2)).len() == 1)
     assert(c.available_commands(.Some(t2)).len() == 1)
 
-    let cancel_cmd = c.issue(.CancelTask { thread: t2.thread, task: viz.core.TaskId { value: "tool-7" } })
-    assert(cancel_cmd.intent == .CancelTask { thread: t2.thread, task: viz.core.TaskId { value: "tool-7" } })
+    let cancel_cmd = c.issue(.CancelTask { thread: t2.thread, task: tool7.clone() })
+    assert(cancel_cmd.intent == .CancelTask { thread: t2.thread, task: tool7 })
 }
 
 test "pending_answers preserves unrelated questions and newer attempts under random interleavings" {

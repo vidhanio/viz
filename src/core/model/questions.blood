@@ -93,9 +93,47 @@ pub fn TaskKind.as_str(k: TaskKind) -> str {
 }
 
 /// Identifier of a live tool or terminal task reported by an agent worker.
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
-@std.Json(transparent)
+@sealed
+@derive(Eq, Ord, Hash, Show)
 pub struct TaskId { pub value: str }
+
+pub fn TaskId.parse(raw: str) -> TaskId fails { std.Malformed } {
+    if !is_valid_label(raw) { fail std.Malformed { at: 0 } }
+    TaskId { value: raw.clone() }
+}
+
+impl bind.Pack for TaskId {
+    fn pack(id: TaskId, mut out: buf<u8>) {
+        bind.Pack.pack(id.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> TaskId fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        TaskId.parse(raw)?
+    }
+}
+
+impl std.Json for TaskId {
+    fn to_json(x: TaskId, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> TaskId fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TaskId fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        TaskId.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "task id", found: .Str }
+        }
+    }
+
+    fn absent() -> TaskId fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "task id", found: .Missing }
+    }
+}
 
 /// Lifecycle status of a live background task.
 @derive(Copy, Eq, Hash, Show, bind.Pack, std.Json)
@@ -166,8 +204,8 @@ pub struct BackgroundTask {
     pub kind: TaskKind
     pub title: str
     pub status: TaskStatus
-    pub harness: str = ""
-    pub model: Option<str> = .None
+    pub harness: Option<HarnessName> = .None
+    pub model: Option<ModelName> = .None
     pub session_gen: SessionGen = SessionGen { value: 0 }
     pub background: bool = false
     pub cancellable: bool = false
@@ -180,8 +218,8 @@ pub struct NoticeEntry {
     @std.Json(flatten) pub target: Target
     pub severity: NoticeSeverity
     pub title: str
-    pub harness: str = ""
-    pub model: Option<str> = .None
+    pub harness: Option<HarnessName> = .None
+    pub model: Option<ModelName> = .None
     pub session_gen: SessionGen = SessionGen { value: 0 }
     pub background: bool = false
     pub created_at: Timestamp
@@ -193,7 +231,7 @@ pub struct AgentCommandInfo {
     @std.Json(flatten) pub target: Target
     pub name: str
     pub description: str
-    pub harness: str = ""
+    pub harness: Option<HarnessName> = .None
     pub session_gen: SessionGen = SessionGen { value: 0 }
 }
 

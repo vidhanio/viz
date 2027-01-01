@@ -1,20 +1,184 @@
 namespace viz.core
 
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
-@std.Json(transparent)
+/// Validates a non-empty trimmed label without ASCII control bytes (`< 0x20` or `0x7f`).
+fn is_valid_label(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    if raw.trim().len() != raw.len() { return false }
+    let bytes: [u8] = raw
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+@sealed
+@derive(Eq, Ord, Hash, Show)
 pub struct HarnessName { pub value: str }
 
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
-@std.Json(transparent)
+pub fn HarnessName.parse(raw: str) -> HarnessName fails { std.Malformed } {
+    if !is_valid_label(raw) { fail std.Malformed { at: 0 } }
+    HarnessName { value: raw.clone() }
+}
+
+impl bind.Pack for HarnessName {
+    fn pack(n: HarnessName, mut out: buf<u8>) {
+        bind.Pack.pack(n.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> HarnessName fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        HarnessName.parse(raw)?
+    }
+}
+
+impl std.Json for HarnessName {
+    fn to_json(x: HarnessName, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> HarnessName fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> HarnessName fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        HarnessName.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "harness name", found: .Str }
+        }
+    }
+
+    fn absent() -> HarnessName fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "harness name", found: .Missing }
+    }
+}
+
+@sealed
+@derive(Eq, Ord, Hash, Show)
 pub struct PresetName { pub value: str }
 
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
-@std.Json(transparent)
+pub fn PresetName.parse(raw: str) -> PresetName fails { std.Malformed } {
+    if !is_valid_label(raw) { fail std.Malformed { at: 0 } }
+    PresetName { value: raw.clone() }
+}
+
+impl bind.Pack for PresetName {
+    fn pack(n: PresetName, mut out: buf<u8>) {
+        bind.Pack.pack(n.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> PresetName fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        PresetName.parse(raw)?
+    }
+}
+
+impl std.Json for PresetName {
+    fn to_json(x: PresetName, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> PresetName fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PresetName fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        PresetName.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "preset name", found: .Str }
+        }
+    }
+
+    fn absent() -> PresetName fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "preset name", found: .Missing }
+    }
+}
+
+@sealed
+@derive(Eq, Ord, Hash, Show)
 pub struct ModelName { pub value: str }
 
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
-@std.Json(transparent)
+pub fn ModelName.parse(raw: str) -> ModelName fails { std.Malformed } {
+    if !is_valid_label(raw) { fail std.Malformed { at: 0 } }
+    ModelName { value: raw.clone() }
+}
+
+impl bind.Pack for ModelName {
+    fn pack(n: ModelName, mut out: buf<u8>) {
+        bind.Pack.pack(n.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> ModelName fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        ModelName.parse(raw)?
+    }
+}
+
+impl std.Json for ModelName {
+    fn to_json(x: ModelName, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ModelName fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ModelName fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        ModelName.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "model name", found: .Str }
+        }
+    }
+
+    fn absent() -> ModelName fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "model name", found: .Missing }
+    }
+}
+
+@sealed
+@derive(Eq, Ord, Hash, Show)
 pub struct EffortLevel { pub value: str }
+
+pub fn EffortLevel.parse(raw: str) -> EffortLevel fails { std.Malformed } {
+    if !is_valid_label(raw) { fail std.Malformed { at: 0 } }
+    EffortLevel { value: raw.clone() }
+}
+
+impl bind.Pack for EffortLevel {
+    fn pack(n: EffortLevel, mut out: buf<u8>) {
+        bind.Pack.pack(n.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> EffortLevel fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        EffortLevel.parse(raw)?
+    }
+}
+
+impl std.Json for EffortLevel {
+    fn to_json(x: EffortLevel, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> EffortLevel fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> EffortLevel fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        EffortLevel.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "effort level", found: .Str }
+        }
+    }
+
+    fn absent() -> EffortLevel fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "effort level", found: .Missing }
+    }
+}
 
 @derive(Eq, Show, bind.Pack, std.Json)
 pub struct AgentSelection {

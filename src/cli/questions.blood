@@ -193,6 +193,15 @@ priv fn collect_tasks_output(c: viz.core.client.Client, target: Option<viz.core.
     }
 }
 
+priv fn format_provenance(harness: Option<viz.core.HarnessName>, model: Option<viz.core.ModelName>, session_gen: viz.core.SessionGen) -> str {
+    match (harness, model) {
+        (.Some(h), .Some(m)) => "${h.value}/${m.value}#s${session_gen.value}"
+        (.Some(h), .None) => "${h.value}#s${session_gen.value}"
+        (.None, .Some(m)) => "${m.value}#s${session_gen.value}"
+        (.None, .None) => "#s${session_gen.value}"
+    }
+}
+
 priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let out = std.io.StdoutWriter.new()
     if !data.tasks.is_empty() {
@@ -200,7 +209,7 @@ priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails {
         for t in data.tasks {
             let bg = if t.background { " bg" } else { "" }
             let cancel_tag = if t.cancellable { " [cancellable]" } else { "" }
-            let prov = if t.model is .Some(m) { "${t.harness}/$m#s${t.session_gen.value}" } else { "${t.harness}#s${t.session_gen.value}" }
+            let prov = format_provenance(t.harness, t.model, t.session_gen)
             out.write_str("  thread ${t.target.thread.value}  ${t.kind.as_str()}/${t.id.value}  [${t.status.as_str()}$bg]  ${t.title}  ($prov)$cancel_tag\n")?
         }
     }
@@ -208,7 +217,7 @@ priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails {
         out.write_str("Notices:\n")?
         for n in data.notices {
             let bg = if n.background { " bg" } else { "" }
-            let prov = if n.model is .Some(m) { "${n.harness}/$m#s${n.session_gen.value}" } else { "${n.harness}#s${n.session_gen.value}" }
+            let prov = format_provenance(n.harness, n.model, n.session_gen)
             out.write_str("  thread ${n.target.thread.value}  [${n.severity.as_str()}$bg]  ${n.title}  ($prov)\n")?
         }
     }
@@ -225,7 +234,10 @@ fn tasks_command(thread: Option<TargetRef>, cancel: Option<str>, json: bool, mut
     if cancel is .Some(task_id) {
         let .Some(thread_ref) = thread else { fail NotFound {} }
         let t = c.locate(thread_ref.as_key())?
-        let cmd = c.issue(.CancelTask { thread: t.thread, task: viz.core.TaskId { value: task_id.clone() } })
+        let parsed_task = viz.core.TaskId.parse(task_id) catch {
+            std.Malformed { .. } => fail NotFound {}
+        }
+        let cmd = c.issue(.CancelTask { thread: t.thread, task: parsed_task })
         link.perform(mut c, cmd)?
         refresh_after_perform(mut link, mut c, cmd.id)?
         if json {

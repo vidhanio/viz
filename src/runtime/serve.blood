@@ -735,6 +735,17 @@ fn Runtime.resolve_steering_if_active(
     }
 }
 
+priv fn parse_opt_harness(raw: str) -> Option<viz.core.HarnessName> {
+    (try viz.core.HarnessName.parse(raw)).ok()
+}
+
+priv fn parse_opt_model(raw: Option<str>) -> Option<viz.core.ModelName> {
+    match raw {
+        .Some(m) => (try viz.core.ModelName.parse(m)).ok()
+        .None => .None
+    }
+}
+
 priv fn Runtime.drive_worker_controls(
     mut r: Runtime,
     mut worker: Worker,
@@ -754,8 +765,8 @@ priv fn Runtime.drive_worker_controls(
                         target: dest,
                         severity: .Warning,
                         title: "answer for question #${qid.value} could not be delivered: agent inquiry ticket is no longer active",
-                        harness: worker.harness_name.clone(),
-                        model: worker.model_name.clone(),
+                        harness: parse_opt_harness(worker.harness_name),
+                        model: parse_opt_model(worker.model_name),
                         session_gen: worker.session_gen,
                         background: false,
                         created_at: wall_now,
@@ -766,8 +777,8 @@ priv fn Runtime.drive_worker_controls(
                         target: dest,
                         severity: .Warning,
                         title: "failed to deliver answer for question #${qid.value} (${std.text.show(err)})",
-                        harness: worker.harness_name.clone(),
-                        model: worker.model_name.clone(),
+                        harness: parse_opt_harness(worker.harness_name),
+                        model: parse_opt_model(worker.model_name),
                         session_gen: worker.session_gen,
                         background: false,
                         created_at: wall_now,
@@ -787,8 +798,8 @@ priv fn Runtime.drive_worker_controls(
                         kind,
                         title: task_id.value.clone(),
                         status: .Running,
-                        harness: worker.harness_name.clone(),
-                        model: worker.model_name.clone(),
+                        harness: parse_opt_harness(worker.harness_name),
+                        model: parse_opt_model(worker.model_name),
                         session_gen: cancel_gen,
                         background: false,
                         cancellable: worker.version == .V2,
@@ -798,8 +809,8 @@ priv fn Runtime.drive_worker_controls(
                         target: dest,
                         severity: .Warning,
                         title: "failed to cancel task ${task_id.value}",
-                        harness: worker.harness_name.clone(),
-                        model: worker.model_name.clone(),
+                        harness: parse_opt_harness(worker.harness_name),
+                        model: parse_opt_model(worker.model_name),
                         session_gen: worker.session_gen,
                         background: false,
                         created_at: wall_now,
@@ -812,8 +823,8 @@ priv fn Runtime.drive_worker_controls(
                     kind,
                     title: task_id.value.clone(),
                     status: .Failed,
-                    harness: worker.harness_name.clone(),
-                    model: worker.model_name.clone(),
+                    harness: parse_opt_harness(worker.harness_name),
+                    model: parse_opt_model(worker.model_name),
                     session_gen: cancel_gen,
                     background: false,
                     cancellable: false,
@@ -823,8 +834,8 @@ priv fn Runtime.drive_worker_controls(
                     target: dest,
                     severity: .Warning,
                     title: "task ${task_id.value} belongs to superseded session ${cancel_gen.value}; cancel aborted",
-                    harness: worker.harness_name.clone(),
-                    model: worker.model_name.clone(),
+                    harness: parse_opt_harness(worker.harness_name),
+                    model: parse_opt_model(worker.model_name),
                     session_gen: worker.session_gen,
                     background: false,
                     created_at: wall_now,
@@ -846,8 +857,8 @@ priv fn Runtime.drive_worker_controls(
                             target: dest,
                             severity: .Warning,
                             title: notice.clone(),
-                            harness: worker.harness_name.clone(),
-                            model: worker.model_name.clone(),
+                            harness: parse_opt_harness(worker.harness_name),
+                            model: parse_opt_model(worker.model_name),
                             session_gen: worker.session_gen,
                             background: false,
                             created_at: wall_now,
@@ -940,7 +951,8 @@ priv fn Runtime.drive(
         let failed = !failure.is_empty()
 
         let harness_tag = workers[index].harness_name.clone()
-        let model_tag = workers[index].model_name.clone()
+        let harness_opt = parse_opt_harness(harness_tag)
+        let model_opt = parse_opt_model(workers[index].model_name)
         let session_gen = workers[index].session_gen
         let is_v2 = workers[index].version == .V2
         let session_lost = false
@@ -959,7 +971,7 @@ priv fn Runtime.drive(
                     r.record_discovered_version(harness_tag, protocol_number(workers[index].version), workers[index].caps_steering, opts.view_of())
                 }
                 .Commands(cmds) => {
-                    r.store.state.set_commands(dest, harness_tag, session_gen, cmds.view_of())
+                    r.store.state.set_commands(dest, harness_opt, session_gen, cmds.view_of())
                 }
                 .Task(tev) => {
                     r.store.state.record_task(viz.core.BackgroundTask {
@@ -968,8 +980,8 @@ priv fn Runtime.drive(
                         kind: tev.kind,
                         title: tev.title,
                         status: tev.status,
-                        harness: harness_tag.clone(),
-                        model: model_tag.clone(),
+                        harness: harness_opt.clone(),
+                        model: model_opt.clone(),
                         session_gen,
                         background: tev.background,
                         cancellable: is_v2,
@@ -981,8 +993,8 @@ priv fn Runtime.drive(
                         target: dest,
                         severity: nev.severity,
                         title: nev.title,
-                        harness: harness_tag.clone(),
-                        model: model_tag.clone(),
+                        harness: harness_opt.clone(),
+                        model: model_opt.clone(),
                         session_gen,
                         background: nev.background,
                         created_at: wall_now,
@@ -1004,8 +1016,8 @@ priv fn Runtime.drive(
                                     target: dest,
                                     severity: .Warning,
                                     title: if declined { "declined inquiry rejected by server state" } else { "failed to decline inquiry rejected by server state" },
-                                    harness: harness_tag.clone(),
-                                    model: model_tag.clone(),
+                                    harness: harness_opt.clone(),
+                                    model: model_opt.clone(),
                                     session_gen,
                                     background: false,
                                     created_at: wall_now,
@@ -1018,8 +1030,8 @@ priv fn Runtime.drive(
                                 target: dest,
                                 severity: .Warning,
                                 title: "failed to decline unsupported inquiry",
-                                harness: harness_tag.clone(),
-                                model: model_tag.clone(),
+                                harness: harness_opt.clone(),
+                                model: model_opt.clone(),
                                 session_gen,
                                 background: false,
                                 created_at: wall_now,
@@ -1032,8 +1044,8 @@ priv fn Runtime.drive(
                 }
                 .Usage(u) => {
                     let rev = r.snapshot_view().revision
-                    let cost: Option<viz.core.server.CostAmount> = match u.cost {
-                        .Some(c) => (try viz.core.server.CostAmount.from_f64(c.currency, c.amount)).ok()
+                    let cost: Option<viz.core.CostView> = match u.cost {
+                        .Some(c) => (try viz.core.server.cost_from_f64(c.currency, c.amount)).ok()
                         .None => .None
                     }
                     try {

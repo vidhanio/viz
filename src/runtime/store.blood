@@ -466,7 +466,7 @@ priv fn persist_thread_usage(target: viz.core.Target, report: view viz.core.serv
     let in_tok = report.input_tokens
     let out_tok = report.output_tokens
     let (currency, amount): (Option<str>, Option<str>) = match report.cost {
-        .Some(c) => (.Some(c.currency.as_str()), .Some(c.amount_str()))
+        .Some(c) => (.Some(c.currency.value.clone()), .Some(c.amount.to_str()))
         .None => (.None, .None)
     }
     sql.tx_write(|mut tx: sql.Tx| {

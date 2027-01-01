@@ -24,8 +24,8 @@ test "P1-6: Snapshot.replace_catalog filters all per-thread collections and sett
             PendingQuestion { id: QuestionId { value: 2 }, target: t_drop, kind: .Url { message: "d", url: "https://example.com" }, created_at: ts }
         ]
         tasks: [
-            BackgroundTask { id: TaskId { value: "k" }, target: t_keep, kind: .Tool, title: "k", status: .Running, updated_at: ts }
-            BackgroundTask { id: TaskId { value: "d" }, target: t_drop, kind: .Tool, title: "d", status: .Running, updated_at: ts }
+            BackgroundTask { id: TaskId.parse("k")?, target: t_keep, kind: .Tool, title: "k", status: .Running, updated_at: ts }
+            BackgroundTask { id: TaskId.parse("d")?, target: t_drop, kind: .Tool, title: "d", status: .Running, updated_at: ts }
         ]
         notices: [
             NoticeEntry { target: t_keep, severity: .Info, title: "k", created_at: ts }
@@ -106,4 +106,37 @@ test "Catalog.subtree traverses project, nested subtree, and cyclic parents safe
 
     // All scope returns every thread in the catalog.
     assert(catalog.subtree(.All).len() == 7)
+}
+
+test "sealed label newtypes reject empty, untrimmed, and control bytes across parse, JSON, and Pack" {
+    for bad in ["", "  ", " alpha", "alpha ", "a\0b", "a\nb", "a\x7fb"] {
+        assert((try HarnessName.parse(bad)).is_err())
+        assert((try PresetName.parse(bad)).is_err())
+        assert((try ModelName.parse(bad)).is_err())
+        assert((try EffortLevel.parse(bad)).is_err())
+        assert((try TaskId.parse(bad)).is_err())
+    }
+
+    assert((try std.json.decode<HarnessName>("\"\"")).is_err())
+    assert((try std.json.decode<ModelName>("\" lead \"")).is_err())
+    assert((try std.json.decode<TaskId>("\"a\\u0000b\"")).is_err())
+
+    let sel = AgentSelection {
+        harness: .Some(HarnessName.parse("alpha")?)
+        model: .Some(ModelName.parse("m1")?)
+        effort: .Some(EffortLevel.parse("high")?)
+    }
+    let json = std.json.encode(sel)
+    assert(std.json.decode<AgentSelection>(json)? == sel)
+
+    let buf_vec: Vec<u8> = []
+    let tid = TaskId.parse("task-1")?
+    bind.Pack.pack(tid.clone(), mut buf_vec.items)
+    let r = bind.reader(buf_vec.view_of())?
+    assert(bind.Pack.unpack<TaskId>(buf_vec.view_of(), mut r)? == tid)
+
+    let bad_vec: Vec<u8> = []
+    bind.Pack.pack("  ", mut bad_vec.items)
+    let bad_r = bind.reader(bad_vec.view_of())?
+    assert((try bind.Pack.unpack<TaskId>(bad_vec.view_of(), mut bad_r)).is_err())
 }

@@ -479,10 +479,31 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
         let target = target_from_cols(row.project_id, row.id)
         let parent: Option<viz.core.Thread> = row.parent_id.map { move p => viz.core.Thread { value: p } }
         let kind = thread_kind_from_str(row.kind)?
+        let harness: Option<viz.core.HarnessName> = match row.harness {
+            .Some(h) => {
+                let .Ok(parsed) = try viz.core.HarnessName.parse(h) else { fail .Decode }
+                .Some(parsed)
+            }
+            .None => .None
+        }
+        let model: Option<viz.core.ModelName> = match row.model {
+            .Some(m) => {
+                let .Ok(parsed) = try viz.core.ModelName.parse(m) else { fail .Decode }
+                .Some(parsed)
+            }
+            .None => .None
+        }
+        let effort: Option<viz.core.EffortLevel> = match row.effort {
+            .Some(e) => {
+                let .Ok(parsed) = try viz.core.EffortLevel.parse(e) else { fail .Decode }
+                .Some(parsed)
+            }
+            .None => .None
+        }
         let next_selection = viz.core.AgentSelection {
-            harness: row.harness.clone().map { move h => viz.core.HarnessName { value: h } },
-            model: row.model.clone().map { move m => viz.core.ModelName { value: m } },
-            effort: row.effort.clone().map { move e => viz.core.EffortLevel { value: e } },
+            harness,
+            model,
+            effort,
         }
         thread_projects.insert(row.id, row.project_id)
         thread_persistent.insert(row.id, kind.is_persistent())
@@ -672,9 +693,9 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
 
     let usage_reports: Vec<(viz.core.Target, viz.core.server.UsageReport)> = []
     for row in (sql"SELECT t.project_id, u.thread_id, u.revision, u.input_tokens, u.output_tokens, u.currency, u.amount FROM thread_usage u JOIN threads t ON t.id = u.thread_id".query_as<ThreadUsageRow>()?) {
-        let cost: Option<viz.core.server.CostAmount> = match (row.currency, row.amount) {
+        let cost: Option<viz.core.CostView> = match (row.currency, row.amount) {
             (.Some(cur), .Some(amt)) => {
-                let .Ok(parsed) = try viz.core.server.CostAmount.parse_str(cur, amt) else { fail .Decode }
+                let .Ok(parsed) = try viz.core.server.cost_parse_str(cur, amt) else { fail .Decode }
                 .Some(move parsed)
             }
             (.None, .None) => .None
