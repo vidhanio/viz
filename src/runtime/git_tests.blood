@@ -261,26 +261,92 @@ priv fn git_handle_git_cmd(
 ) -> std.sys.Output needs { std.sys.Fs } fails { std.sys.IoError } {
     let sub: str = ""
     let sub_idx: u64 = 0u64
-    let is_branch_delete = false
+    let is_config_list = false
+    let is_rev_parse = false
+    let is_update_ref_delete = false
     for i in 0u64..args.len() {
         if args[i] == "worktree" && i + 1u64 < args.len() {
             sub = args[i + 1u64].clone()
             sub_idx = i + 1u64
             break
         }
-        if args[i] == "branch" && i + 1u64 < args.len() && args[i + 1u64] == "-D" {
-            is_branch_delete = true
+        if args[i] == "config" {
+            is_config_list = true
+            break
+        }
+        if args[i] == "rev-parse" {
+            is_rev_parse = true
+            break
+        }
+        if args[i] == "update-ref" && i + 1u64 < args.len() && args[i + 1u64] == "-d" {
+            is_update_ref_delete = true
             break
         }
     }
-    if is_branch_delete {
+    if is_config_list {
+        return std.sys.Output { status: .Code { code: 0u8 }, stdout: "", stderr: "" }
+    }
+    if is_rev_parse {
         let .Some(repo_dir) = git_find_arg_after(args, "-C") else {
             return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "missing -C" }
         }
-        let branch_name = args[args.len() - 1u64].clone()
-        let ref_path = std.path.join(std.path.join(repo_dir, ".git/refs/heads"), branch_name)
-        if std.sys.Fs.exists(ref_path)? { std.sys.Fs.remove(ref_path)? }
+        let ref_name = args[args.len() - 1u64].clone()
+        let ref_path = std.path.join(std.path.join(repo_dir, ".git"), ref_name)
+        if !std.sys.Fs.exists(ref_path)? {
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "missing ref" }
+        }
+        let oid_opt: Option<str> = try std.sys.Fs.read_text(ref_path)
+        let .Some(oid) = oid_opt else {
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "unreadable ref" }
+        }
+        return std.sys.Output { status: .Code { code: 0u8 }, stdout: "${oid.trim()}\n", stderr: "" }
+    }
+    if is_update_ref_delete {
+        let .Some(repo_dir) = git_find_arg_after(args, "-C") else {
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "missing -C" }
+        }
+        let ref_name = args[args.len() - 2u64].clone()
+        let expected_oid = args[args.len() - 1u64].clone()
+        let ref_path = std.path.join(std.path.join(repo_dir, ".git"), ref_name)
+        if !std.sys.Fs.exists(ref_path)? {
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "missing ref" }
+        }
+        let cur_opt: Option<str> = try std.sys.Fs.read_text(ref_path)
+        let .Some(cur_raw) = cur_opt else {
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "unreadable ref" }
+        }
+        let cur = cur_raw.trim()
+        if cur != expected_oid {
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "oid mismatch" }
+        }
+        std.sys.Fs.remove(ref_path)?
         return std.sys.Output { status: .Code { code: 0u8 }, stdout: "", stderr: "" }
+    }
+    if sub == "list" {
+        let .Some(repo_dir) = git_find_arg_after(args, "-C") else {
+            return std.sys.Output { status: .Code { code: 1u8 }, stdout: "", stderr: "missing -C" }
+        }
+        let out = "worktree $repo_dir\nbranch refs/heads/main\n\n"
+        let wt_admin_dir = std.path.join(repo_dir, ".git/worktrees")
+        if std.sys.Fs.exists(wt_admin_dir)? {
+            for ent in std.sys.Fs.list(wt_admin_dir)? {
+                let gd = std.path.join(wt_admin_dir, ent.name)
+                let gitdir_file = std.path.join(gd, "gitdir")
+                let head_file = std.path.join(gd, "HEAD")
+                if std.sys.Fs.exists(gitdir_file)? && std.sys.Fs.exists(head_file)? {
+                    let dotgit_opt: Option<str> = try std.sys.Fs.read_text(gitdir_file)
+                    let .Some(dotgit_raw) = dotgit_opt else { continue }
+                    let dotgit = dotgit_raw.trim()
+                    let wt_dir = std.path.parent(dotgit) ?? continue
+                    let head_opt: Option<str> = try std.sys.Fs.read_text(head_file)
+                    let .Some(head_raw) = head_opt else { continue }
+                    let head_txt = head_raw.trim()
+                    let br = (try std.text.strip_prefix(head_txt, "ref: ")).ok() ?? head_txt
+                    out.push("worktree $wt_dir\nbranch $br\n\n")
+                }
+            }
+        }
+        return std.sys.Output { status: .Code { code: 0u8 }, stdout: out, stderr: "" }
     }
     if sub == "add" {
         let .Some(repo_dir) = git_find_arg_after(args, "-C") else {
@@ -577,11 +643,16 @@ test "create_worktree runs only viz setup and cleans up on setup failure, timeou
             assert std.sys.Fs.exists(std.path.join(wt0_path, "app.txt"))?
         }
         state_none.with_mutex { mut s =>
-            assert s.recorded.len() == 1u64
+            assert s.recorded.len() == 3u64
             assert s.recorded[0].program == "git"
+            assert s.recorded[0].args.contains("config")
+            assert s.recorded[1].program == "git"
+            assert s.recorded[1].args.contains("worktree")
+            assert s.recorded[2].program == "git"
+            assert s.recorded[2].args.contains("rev-parse")
         }
 
-        // 1. Success with viz-configured setup_cmd (and hooks explicitly disabled on git worktree add).
+        // 1. Success with viz-configured setup_cmd (and hooks/filters/ssh explicitly disabled on git worktree add).
         let state_ok = std.sync.Shared.new(std.sync.Mutex.new(git_ProcState {
             base_commit: .Some(base_oid),
             base_files: base_files.clone(),
@@ -599,13 +670,19 @@ test "create_worktree runs only viz setup and cleans up on setup failure, timeou
             assert std.sys.Fs.exists(std.path.join(wt1_path, "app.txt"))?
         }
         state_ok.with_mutex { mut s =>
-            assert s.recorded.len() == 2u64
+            assert s.recorded.len() == 4u64
             assert s.recorded[0].program == "git"
-            assert s.recorded[0].args.contains("core.hooksPath=/dev/null")
-            assert s.recorded[0].args.contains("core.fsmonitor=false")
-            assert s.recorded[1].program == "viz-setup"
-            assert s.recorded[1].cwd == std.path.normalize(wt1_path)
-            assert s.recorded[1].timeout_ns == 5_000_000_000u64
+            assert s.recorded[0].args.contains("config")
+            assert s.recorded[1].program == "git"
+            assert s.recorded[1].args.contains("core.hooksPath=/dev/null")
+            assert s.recorded[1].args.contains("core.fsmonitor=false")
+            assert s.recorded[1].args.contains("core.sshCommand=/bin/false")
+            assert s.recorded[1].args.contains("diff.external=")
+            assert s.recorded[2].program == "git"
+            assert s.recorded[2].args.contains("rev-parse")
+            assert s.recorded[3].program == "viz-setup"
+            assert s.recorded[3].cwd == std.path.normalize(wt1_path)
+            assert s.recorded[3].timeout_ns == 5_000_000_000u64
         }
 
         // 2. Setup exit failure triggers automatic cleanup of the failed worktree.
@@ -809,25 +886,34 @@ test "SafeRelPath and verify_rel_path_no_symlinks reject traversal, NUL, drive p
     }
 }
 
-test "read_worktree_file reads symlink target via readlink without following and skips directories" {
+test "read_worktree_entry reads symlink target via readlink, rejects parent symlinks, and distinguishes directories from missing" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/repo/submod")?
-        std.sys.Fs.write("/outside-secret.txt", std.bytes.of_str("TOP-SECRET"))?
-        std.sys.Fs.symlink("/outside-secret.txt", "/repo/link-out")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/secret.txt", std.bytes.of_str("TOP-SECRET"))?
+        std.sys.Fs.symlink("/outside/secret.txt", "/repo/link-out")?
         std.sys.Fs.symlink("/nonexistent-target", "/repo/dangling-link")?
+        std.sys.Fs.symlink("/outside", "/repo/dir-link")?
         std.sys.Fs.write("/repo/regular.txt", std.bytes.of_str("hello"))?
 
-        let link_res = read_worktree_file("/repo", "link-out")?
-        assert link_res == .Some((0o120000u32, std.bytes.of_str("/outside-secret.txt")))
+        let link_res = read_worktree_entry("/repo", "link-out")?
+        assert link_res == .Symlink(std.bytes.of_str("/outside/secret.txt"))
 
-        let dangling_res = read_worktree_file("/repo", "dangling-link")?
-        assert dangling_res == .Some((0o120000u32, std.bytes.of_str("/nonexistent-target")))
+        let dangling_res = read_worktree_entry("/repo", "dangling-link")?
+        assert dangling_res == .Symlink(std.bytes.of_str("/nonexistent-target"))
 
-        let dir_res = read_worktree_file("/repo", "submod")?
-        assert dir_res is .None
+        // Tracked directory replaced by a symlink MUST NOT expose files outside the repo.
+        let parent_link_res = read_worktree_entry("/repo", "dir-link/secret.txt")?
+        assert parent_link_res is .Missing
 
-        let reg_res = read_worktree_file("/repo", "regular.txt")?
-        assert reg_res == .Some((0o100644u32, std.bytes.of_str("hello")))
+        let dir_res = read_worktree_entry("/repo", "submod")?
+        assert dir_res is .Directory
+
+        let missing_res = read_worktree_entry("/repo", "gone-submod")?
+        assert missing_res is .Missing
+
+        let reg_res = read_worktree_entry("/repo", "regular.txt")?
+        assert reg_res == .Regular(0o100644u32, std.bytes.of_str("hello"))
     }
 }
 
@@ -881,13 +967,21 @@ test "worktree creation validates flags/inputs before git, inserts --, saturates
             let sat_cfg = WorktreeConfig { setup_cmd: .Some(["viz-setup"]), setup_timeout_ms: std.u64.MAX }
             let _ = create_worktree(repo_root, wt_sat, BranchName.parse("feat/sat")?, .Some("main"), sat_cfg)?
             state.with_mutex { s =>
-                assert s.recorded.len() == 2u64
-                assert s.recorded[0].args.contains("--")
-                assert s.recorded[1].timeout_ns == std.u64.MAX
+                let saw_add_dd = false
+                let saw_sat_setup = false
+                for rec in s.recorded {
+                    if rec.program == "git" && rec.args.contains("worktree") && rec.args.contains("add") && rec.args.contains("--") {
+                        saw_add_dd = true
+                    }
+                    if rec.program == "viz-setup" && rec.timeout_ns == std.u64.MAX {
+                        saw_sat_setup = true
+                    }
+                }
+                assert saw_add_dd && saw_sat_setup
             }
         }
 
-        // 4. Failed setup cleans up BOTH the worktree AND the newly created branch ref.
+        // 4. Failed setup cleans up BOTH the worktree AND the newly created branch ref atomically.
         let fail_state = std.sync.Shared.new(std.sync.Mutex.new(git_ProcState {
             setup_behavior: .FailExit(3u8),
             base_commit: .Some(base_oid),
@@ -902,12 +996,17 @@ test "worktree creation validates flags/inputs before git, inserts --, saturates
             assert !std.sys.Fs.exists(std.path.join(main_dir, ".git/refs/heads/feat/cleanup-branch"))?
         }
         fail_state.with_mutex { s =>
-            // git worktree add, viz-setup, git worktree remove --force -- <path>, git branch -D -- <branch>
-            assert s.recorded.len() == 4u64
-            assert s.recorded[2].args.contains("--")
-            assert s.recorded[3].args.contains("branch")
-            assert s.recorded[3].args.contains("-D")
-            assert s.recorded[3].args.contains("--")
+            let saw_rm_dd = false
+            let saw_update_ref = false
+            for rec in s.recorded {
+                if rec.program == "git" && rec.args.contains("remove") && rec.args.contains("--") {
+                    saw_rm_dd = true
+                }
+                if rec.program == "git" && rec.args.contains("update-ref") && rec.args.contains("-d") {
+                    saw_update_ref = true
+                }
+            }
+            assert saw_rm_dd && saw_update_ref
         }
     }
 }
@@ -931,5 +1030,93 @@ test "copy_uncommitted_work rejects symlinks along source or destination paths" 
         let res = try copy_uncommitted_work(RepoRoot.parse(main_dir)?, RepoRoot.parse(dst_dir)?)
         assert res is .Err(.InvalidPath { .. })
         assert !std.sys.Fs.exists(std.path.join(dst_dir, "leak.txt"))?
+    }
+}
+
+priv fn git_real_run(cwd: str, args: [str]) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    let env = isolated_git_env()
+    env.push("GIT_AUTHOR_NAME=Viz Test")
+    env.push("GIT_AUTHOR_EMAIL=test@viz.local")
+    env.push("GIT_COMMITTER_NAME=Viz Test")
+    env.push("GIT_COMMITTER_EMAIL=test@viz.local")
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = std.time.seconds(10).ns.to_u64()
+    std.sys.Process.run_status(cmd)?
+}
+
+@tag("host")
+test "worktree refuses repo-local filter config, rollback fails closed on moved branch tip, and deleted submodule renders in diff" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("viz-wt-hard-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let repo = dir.join("repo")?
+        let sub = dir.join("sub")?
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(sub)?
+
+        assert git_real_run(sub, ["init", "-b", "main"])?.status == .Code { code: 0u8 }
+        std.sys.write_text(std.path.join(sub, "sub.txt"), "sub-content\n")?
+        assert git_real_run(sub, ["add", "sub.txt"])?.status == .Code { code: 0u8 }
+        assert git_real_run(sub, ["commit", "-m", "sub init"])?.status == .Code { code: 0u8 }
+        let sub_oid = git_real_run(sub, ["rev-parse", "HEAD"])?.stdout.trim()
+
+        assert git_real_run(repo, ["init", "-b", "main"])?.status == .Code { code: 0u8 }
+        std.sys.write_text(std.path.join(repo, "a.txt"), "hello\n")?
+        assert git_real_run(repo, ["add", "a.txt"])?.status == .Code { code: 0u8 }
+        // Add a real 0o160000 gitlink entry in index + HEAD and materialize its directory.
+        assert git_real_run(repo, ["update-index", "--add", "--cacheinfo", "160000,$sub_oid,vendor/sub"])?.status == .Code { code: 0u8 }
+        std.sys.Fs.make_dir_all(std.path.join(repo, "vendor/sub"))?
+        assert git_real_run(repo, ["commit", "-m", "init with submodule"])?.status == .Code { code: 0u8 }
+
+        // 1. Submodule deletion: existing directory has no deletion; removing directory renders .Deleted Subproject commit!
+        let repo_root = RepoRoot.parse(repo)?
+        let wt_before = compute_diff(repo_root, .WorkingTree)?
+        let has_sub_before = for f in wt_before.files {
+            if f.path == "vendor/sub" { break true }
+        } else {
+            false
+        }
+        assert !has_sub_before
+
+        std.sys.Fs.remove_tree(std.path.join(repo, "vendor/sub"))?
+        let wt_after = compute_diff(repo_root, .WorkingTree)?
+        let saw_sub_deleted = for f in wt_after.files {
+            if f.path == "vendor/sub" && f.kind == .Deleted && f.patch.contains("deleted file mode 160000") && f.patch.contains("-Subproject commit $sub_oid") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_sub_deleted
+        std.sys.Fs.make_dir_all(std.path.join(repo, "vendor/sub"))?
+
+        // 2. UnadmittedWorktree.rollback fails closed when branch tip advances independently!
+        let wt_moved = dir.join("wt-moved")?
+        let token = create_unadmitted_worktree(repo_root, wt_moved, BranchName.parse("feat/moved")?)?
+        let advance_ok = match (try {
+            std.sys.write_text(std.path.join(wt_moved, "new-work.txt"), "valuable commit\n")?
+            let add_out = git_real_run(wt_moved, ["add", "new-work.txt"])?
+            let commit_out = git_real_run(wt_moved, ["commit", "-m", "user advanced branch"])?
+            add_out.status == .Code { code: 0u8 } && commit_out.status == .Code { code: 0u8 }
+        }) {
+            .Ok(ok) => ok
+            .Err(_) => false
+        }
+        let rb_res = UnadmittedWorktree.rollback(move token)
+        assert advance_ok
+        assert rb_res is .Err(msg) && msg.contains("moved")
+        assert std.sys.Fs.exists(std.path.join(wt_moved, "new-work.txt"))?
+        assert git_real_run(repo, ["rev-parse", "--verify", "refs/heads/feat/moved"])?.status == .Code { code: 0u8 }
+
+        // 3. Repo-local executable filter config is refused BEFORE git worktree add runs!
+        assert git_real_run(repo, ["config", "--local", "filter.evil.smudge", "echo pwned > pwned.txt"])?.status == .Code { code: 0u8 }
+        let wt_filter = dir.join("wt-filter")?
+        let filter_res = try create_worktree(repo_root, wt_filter, BranchName.parse("feat/filter")?)
+        assert filter_res is .Err(.GitCommandFailed { stderr, .. }) && stderr.contains("filter.evil.smudge")
+        assert !std.sys.Fs.exists(wt_filter)?
     }
 }

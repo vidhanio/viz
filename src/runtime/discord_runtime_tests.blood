@@ -934,3 +934,106 @@ allow_dm = true
         assert(ops_401 is .Some(i) && i.state == .Stopped)
     }
 }
+
+test "DiscordDriver interrupted turn never forwards private stderr diagnostic to Discord" {
+    let bot_uid = discord.UserId.new(900u64)
+    let owner_uid = discord.UserId.new(901u64)
+    let ch_ops = discord.ChannelId.new(910u64)
+    let tok_raw = "MTIzNDU2Nzg5.NO_STDERR_LEAK_TOKEN.zzz111"
+    let private_stderr = "UNIQUE_PRIVATE_STDERR_MARKER_98765"
+
+    let local = discord.LocalDiscord.new()
+    local.add_bot(bot_uid, "ops-bot", discord.BotToken.parse(tok_raw)?)
+    local.add_user(owner_uid, "owner", .Some("Owner"))
+    local.add_channel(ch_ops, "ops")
+
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<drt_LocalNet>>(std.sync.Mutex.new(drt_LocalNet.new(move local)))
+    defer std.sync.Shared.release_mutex(move net_shared)
+    let env_map = Map.new<str, str>()
+    env_map.insert("OPS_TOKEN", tok_raw.clone())
+    let env_shared = std.sync.Shared.new<std.sync.Mutex<Map<str, str>>>(std.sync.Mutex.new(move env_map))
+    defer std.sync.Shared.release_mutex(move env_shared)
+
+    let cfg_toml = """
+harness = "/bin/agent"
+
+[connectors.discord.ops]
+token_env = "OPS_TOKEN"
+owners = ["901"]
+allowed_channels = ["910"]
+"""
+
+    provide {
+        std.Log.Null,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.SystemProcess,
+        drt_MutableEnv(env_shared),
+        fedrt_StubUnix(),
+        fedrt_StubNet(),
+        LocalDiscordTransport(net_shared),
+        sql.sqlite.Memory,
+    } {
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("/state/config.toml", cfg_toml)?
+
+        let lock = StoreLock.acquire("/state/viz.db")?
+        defer StoreLock.release(move lock)
+        let r = Runtime.open(lock, "/state/viz.sock", viz.contract.Machine { value: 1u64 })?
+        defer { let _ = try Runtime.close(move r) }
+
+        let ops = ServerOps.from_file("/state", "/state/config.toml", SystemdBridge.disabled())?
+        let driver = DiscordDriver.new(ops.discord(), drt_fast_buckets())
+        defer driver.close()
+
+        let now_ns: u64 = 1_000u64 * DRT_MS
+        let wall = viz.contract.Timestamp { value: 300u64 }
+        let create_reply = r.submit_internal(
+            drt_cmd(1u64, viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
+                title: "Ops Bot",
+                cwd: "",
+                instructions: "Handle ops",
+                discord_profile: .Some(viz.contract.DiscordProfile { value: "ops" }),
+            }),
+            wall,
+        )?
+        let .Some(bot_target) = create_reply.allocated else { assert(false); return }
+
+        assert(driver.step(mut r, ops, now_ns, wall)?)
+        now_ns += 50u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+
+        let _ = net_shared.with_mutex { mut st =>
+            (try st.server.script_message(owner_uid, ch_ops, "<@900> crash cleanly")).ok()
+        }
+        now_ns += 100u64 * DRT_MS
+        assert(driver.step(mut r, ops, now_ns, wall)?)
+        let turns = r.snapshot_view().turns.filter { t => t.target == bot_target }
+        assert(turns.len() == 1u64)
+        let turn = turns[0].clone()
+        let _ = r.attempt(turn.id)?
+        let job = viz.server.Finished { machine: viz.contract.Machine { value: 1u64 }, target: bot_target, id: turn.id }
+        r.progress(job, .Started, wall)?
+        r.progress(job, .Interrupted("ACP Refused (exit 1) stderr \"$private_stderr\""), wall)?
+
+        now_ns += 50u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+        now_ns += 50u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+
+        let deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
+        assert(deeds.len() == 1u64)
+        let discord.Deed.Posted { content: posted, .. } = deeds[0] else { assert(false); return }
+        assert(posted == "Turn interrupted; check server logs for details.")
+        assert(!posted.contains(private_stderr))
+
+        let logs = read_thread_logs("/state", bot_target.thread, 20u64)?
+        let saw_private = for rec in logs {
+            if rec.event == "discord_turn_interrupted_diag" && rec.detail.contains(private_stderr) { break true }
+        } else {
+            false
+        }
+        assert(saw_private)
+    }
+}

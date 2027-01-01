@@ -48,6 +48,37 @@ pub fn Stream.send(mut s: Stream, move req: Request) needs { std.sys.Net } fails
     s.waiting = true
 }
 
+pub fn Stream.send_within(mut s: Stream, move req: Request, timeout_ns: u64) needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if s.waiting { fail .Busy }
+    let frame = encode(.Ask(move req))?
+    let start = std.sys.Clock.now()
+    let deadline = std.u64.saturating_add(start, timeout_ns)
+    std.sys.Net.set_nonblocking(s.fd, true)?
+    defer {
+        let _ = try std.sys.Net.set_nonblocking(s.fd, false)
+    }
+    let off: u64 = 0u64
+    while off < frame.len() {
+        let wrote = std.sys.Net.send_from(s.fd, frame, off) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail std.sys.io(.TimedOut, "socket send")
+                }
+                let slice = std.num.min(deadline - now, 2_000_000u64)
+                std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+                continue
+            }
+            e => fail e
+        }
+        if wrote == 0u64 {
+            fail std.sys.io(.BrokenPipe, "socket send")
+        }
+        off += wrote
+    }
+    s.waiting = true
+}
+
 pub fn Stream.receive(mut s: Stream) -> Response needs { std.sys.Net } fails { Error, std.sys.IoError } {
     if !s.waiting { fail .OutOfOrder }
     let .Some(.Answer(answer)) = read_frame(s.fd, mut s.input)? else { fail .Malformed }

@@ -60,17 +60,14 @@ priv fn validate_elicitation_url(raw: str) -> str fails { Error } {
     }
     if (try raw.find("://")) is .Ok(pos) {
         let rest = raw[(pos + 3u64)..raw.len()]
-        let end = rest.len()
         let rest_bytes: [u8] = rest
         for i in 0u64..rest_bytes.len() {
             let b = rest_bytes[i]
             if b == '/' || b == '?' || b == '#' {
-                end = i
                 break
             }
             if b == '@' { fail .Malformed }
         }
-        let _ = end
     }
     raw.clone()
 }

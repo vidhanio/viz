@@ -91,27 +91,30 @@ fn State.clear_activity_for_scope(mut s: State, scope: viz.contract.Target) {
     s.snapshot.commands = s.snapshot.commands.filter { c => !scope.includes(c.target) }
 }
 
-/// Validates a `CancelTask` request against live tracked tasks for `target`,
-/// qualifying by `(target, id, session_gen)` so an earlier completed task with the
-/// same ID never blocks cancelling a newer session's live task.
+/// Validates a `CancelTask` request against live tracked tasks for `target` in the
+/// thread's current (latest) session generation, so a stale older running task from a
+/// superseded generation can never be cancelled after a newer generation has taken over.
 fn State.validate_cancel_task(s: State, target: viz.contract.Target, task_id: viz.contract.TaskId) -> (viz.contract.TaskKind, viz.contract.SessionGen) fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(target) { fail .UnknownThread }
     if task_id.value.is_empty() || task_id.value.len() > viz.contract.MAX_ACTIVITY_TEXT { fail .Invalid }
-    let best: Option<(viz.contract.TaskKind, viz.contract.SessionGen, bool)> = .None
+    let latest_gen: u64 = 0u64
+    let has_any = false
     for task in s.snapshot.tasks {
-        if task.target != target || task.id != task_id { continue }
-        if task.status.is_terminal() || task.status == .Cancelling { continue }
-        let take = match best {
-            .None => true
-            .Some((_, prev_gen, _)) => task.session_gen.value >= prev_gen.value
-        }
-        if take {
-            best = .Some((task.kind, task.session_gen, task.cancellable))
+        if task.target != target { continue }
+        if !has_any || task.session_gen.value > latest_gen {
+            latest_gen = task.session_gen.value
+            has_any = true
         }
     }
-    let .Some((kind, gen, cancellable)) = best else { fail .NotRunning }
-    if !cancellable { fail .Invalid }
-    (kind, gen)
+    if !has_any { fail .NotRunning }
+    for task in s.snapshot.tasks {
+        if task.target != target || task.id != task_id { continue }
+        if task.session_gen.value != latest_gen { continue }
+        if task.status.is_terminal() || task.status == .Cancelling { fail .NotRunning }
+        if !task.cancellable { fail .Invalid }
+        return (task.kind, task.session_gen)
+    }
+    fail .NotRunning
 }
 
 /// Plans registering a new pending question for `target`.

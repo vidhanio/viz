@@ -22,7 +22,7 @@ test "bound-warm-sessions" {
     let act = warm_target(1, 20)
     let p2_t1 = warm_target(2, 1)
 
-    let limits = WarmLimits { idle_ttl_ns: sec(60), max_idle: 2, max_background: 2 }
+    let limits = WarmLimits { idle_ttl_ns: sec(10), max_idle: 2, max_background: 2 }
     assert (try limits.validate()).is_ok()
     assert (try WarmLimits { idle_ttl_ns: 0, max_idle: cache.MAX_ENTRIES + 1, max_background: 0 }.validate()).is_err()
 
@@ -65,39 +65,31 @@ test "bound-warm-sessions" {
     assert pool.bg_targets.len() == 2
     assert pool.active.contains(act)
 
-    // Vary the idle period via set_limits: tightening TTL retires t1 (last touched at 3s)
-    // while keeping t3 (last touched at 4s) alive at now=10s with ttl=7s.
-    let tighter = WarmLimits { idle_ttl_ns: sec(7), max_idle: 2, max_background: 1 }
-    let changed = pool.set_limits(tighter, sec(10))
-    assert changed == [
-        Retired { target: t1, reason: .IdleTimeout },
-        Retired { target: b1, reason: .BackgroundLru },
-    ]
+    // Advance past fixed 10s idle deadline (t1 last touched at 3s -> expires at 13s; t3 at 4s -> expires at 14s).
+    assert pool.sweep(sec(12)).is_empty()
+    assert pool.sweep(sec(13)) == [Retired { target: t1, reason: .IdleTimeout }]
     assert !pool.idle_targets.contains(t1)
     assert pool.idle_targets.contains(t3)
-    assert !pool.bg_targets.contains(b1)
-    assert pool.bg_targets.contains(b3)
-
-    // Advance past t3's idle deadline and sweep.
-    assert pool.sweep(sec(10)).is_empty()
-    assert pool.sweep(sec(11)) == [Retired { target: t3, reason: .IdleTimeout }]
+    assert pool.sweep(sec(14)) == [Retired { target: t3, reason: .IdleTimeout }]
     assert pool.idle_targets.is_empty()
 
     // Moving or deleting a thread retires its session (active, idle, or background) and output.
-    assert pool.mark_idle(t4, sec(12)).is_empty()
+    assert pool.mark_idle(t4, sec(15)).is_empty()
     pool.push_warm_output(t4, "unsent")
     assert pool.retire(t4, .Moved) == .Some(Retired { target: t4, reason: .Moved })
     assert !pool.idle_targets.contains(t4)
     assert pool.take_warm_output(t4) == ""
     assert pool.retire(t4, .Moved) is .None
 
-    assert pool.mark_idle(p2_t1, sec(13)).is_empty()
+    assert pool.mark_idle(p2_t1, sec(16)).is_empty()
     pool.push_warm_output(b3, "bg output")
     pool.push_warm_output(p2_t1, "p2 output")
     assert pool.retire(b3, .Deleted) == .Some(Retired { target: b3, reason: .Deleted })
     assert pool.retire(act, .Deleted) == .Some(Retired { target: act, reason: .Deleted })
     assert pool.active.is_empty()
-    assert pool.bg_targets.is_empty()
+    assert !pool.bg_targets.contains(b3)
+    assert pool.bg_targets.contains(b1)
+    assert pool.bg_targets.len() == 1
     assert pool.take_warm_output(b3) == ""
     assert pool.idle_targets.contains(p2_t1)
     assert pool.take_warm_output(p2_t1) == "p2 output"

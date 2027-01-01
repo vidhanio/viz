@@ -212,12 +212,8 @@ pub fn quote_repo_file(root: RepoRoot, file_arg: str, start_line: u64, end_line:
     let safe_rel = SafeRelPath.parse(rel_raw) catch {
         err => fail git_map_safe_quote_error(file_arg, err)
     }
-    let _ = verify_rel_path_no_symlinks(repo_root.path, safe_rel, true) catch {
+    let (_, raw_bytes) = read_safe_rel_file_bounded(repo_root.path, safe_rel, MAX_GIT_QUOTE_FILE_BYTES) catch {
         err => fail git_map_safe_quote_error(safe_rel.value, err)
-    }
-    let abs = safe_rel.resolve_under(repo_root.path)
-    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_GIT_QUOTE_FILE_BYTES) catch {
-        std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
     }
     for b in raw_bytes.view_of() {
         if b == 0u8 { fail .BinaryFile { path: safe_rel.value.clone() } }
@@ -404,25 +400,49 @@ priv fn read_diff_side(mut store: git.object.Store, mode: u32, oid: Option<git.O
     read_blob_opt(mut store, oid)?
 }
 
-priv fn read_worktree_file(root: str, rel_path: str) -> Option<(u32, Vec<u8>)> needs { std.sys.Fs } fails { GitError } {
-    let abs = std.path.join(root, rel_path)
+@derive(Eq)
+priv enum WorktreeEntry {
+    Missing
+    Directory
+    Symlink(Vec<u8>)
+    Regular(u32, Vec<u8>)
+}
+
+priv fn read_worktree_entry(root: str, rel_path: str) -> WorktreeEntry needs { std.sys.Fs } fails { GitError } {
+    let safe_rel = match (try SafeRelPath.parse(rel_path)) {
+        .Ok(r) => r
+        .Err(_) => return .Missing
+    }
+    let parents_ok = match (try verify_parent_dirs_no_symlinks(root, safe_rel, false)) {
+        .Ok(ok) => ok
+        .Err(.NotADirectory(_)) => return .Missing
+        .Err(.UnsafePath(_)) => return .Missing
+        .Err(.NotFound(_)) => return .Missing
+        .Err(.NotARegularFile(_)) => return .Missing
+        .Err(.Io(std.sys.IoError { kind, path, .. })) => fail .Io { kind, path }
+    }
+    if !parents_ok { return .Missing }
+    let abs = safe_rel.resolve_under(root)
     let st = match (try std.sys.Fs.lstat(abs)) {
         .Ok(s) => s
-        .Err(std.sys.IoError { kind: .NotFound | .NotDir, .. }) => return .None
+        .Err(std.sys.IoError { kind: .NotFound | .NotDir, .. }) => return .Missing
         .Err(std.sys.IoError { kind, path, .. }) => fail .Io { kind, path }
     }
     match st.kind {
         .Symlink => {
             let target = std.sys.Fs.read_link(abs) catch { std.sys.IoError { kind, path, .. } => fail .Io { kind, path } }
-            .Some((0o120000u32, std.bytes.of_str(target)))
+            .Symlink(std.bytes.of_str(target))
         }
-        .Dir | .Other => .None
+        .Dir => .Directory
+        .Other => .Missing
         .File => {
-            let data = std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_GIT_DIFF_FILE_BYTES) catch {
-                std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
+            let (fd_st, data) = read_safe_rel_file_bounded(root, safe_rel, MAX_GIT_DIFF_FILE_BYTES) catch {
+                SafePathError.NotFound(_) => return .Missing
+                SafePathError.NotADirectory(_) | SafePathError.NotARegularFile(_) | SafePathError.UnsafePath(_) => return .Missing
+                SafePathError.Io(std.sys.IoError { kind, path, .. }) => fail .Io { kind, path }
             }
-            let mode: u32 = if (st.mode.to_u32() & 0o111u32) != 0u32 { 0o100755u32 } else { 0o100644u32 }
-            .Some((mode, std.bytes.Bytes.into_vec(move data)))
+            let mode: u32 = if (fd_st.mode.to_u32() & 0o111u32) != 0u32 { 0o100755u32 } else { 0o100644u32 }
+            .Regular(mode, std.bytes.Bytes.into_vec(move data))
         }
     }
 }
@@ -520,17 +540,22 @@ priv fn compute_working_tree_diff(
             }
             .None => (0u32, .None, [])
         }
-        let (new_mode, new_oid, new_data): (u32, Option<git.Oid>, Vec<u8>) = match read_worktree_file(repo.root, p)? {
-            .Some((m, data)) => {
+        let (new_mode, new_oid, new_data): (u32, Option<git.Oid>, Vec<u8>) = match read_worktree_entry(repo.root, p)? {
+            .Regular(m, data) => {
                 let oid = git.Oid.hash_object(fmt, .Blob, data.view_of())
                 (m, .Some(oid), move data)
             }
-            .None => {
+            .Symlink(data) => {
+                let oid = git.Oid.hash_object(fmt, .Blob, data.view_of())
+                (0o120000u32, .Some(oid), move data)
+            }
+            .Directory => {
                 if old_mode == 0o160000u32 {
                     continue
                 }
                 (0u32, .None, [])
             }
+            .Missing => (0u32, .None, [])
         }
         if old_mode == new_mode && std.bytes.eq(old_data.view_of(), new_data.view_of()) { continue }
         let kind: git.diff.DeltaKind = if old_mode == 0u32 {
@@ -578,9 +603,10 @@ pub fn compute_diff(root: RepoRoot, scope: DiffScope, context: u64 = 3u64) -> Di
                 let (new_mode, new_data): (u32, Vec<u8>) = if fd.kind is .Deleted {
                     (fd.new_mode, [])
                 } else {
-                    match read_worktree_file(repo.root, fd.path)? {
-                        .Some((m, d)) => (m, move d)
-                        .None => continue
+                    match read_worktree_entry(repo.root, fd.path)? {
+                        .Regular(m, d) => (m, move d)
+                        .Symlink(d) => (0o120000u32, move d)
+                        .Directory | .Missing => continue
                     }
                 }
                 patches.push(build_file_patch(fd.path, fd.kind, fd.old_mode, new_mode, fd.old_oid, fd.new_oid, old_data.view_of(), new_data.view_of(), context))

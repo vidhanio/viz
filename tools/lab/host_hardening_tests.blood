@@ -73,6 +73,21 @@ default_effort = "medium"
             assert(bot_reply2.starts_with("started ## Instructions\nRule Beta\n\n"))
             assert(bot_reply2.contains("check again"))
 
+            // 6. Project lead instructions delivered on fresh session AND refreshed on `viz bot set --instructions`.
+            let proj_dir = std.path.join(cfg.root, "lead-proj")
+            std.sys.Fs.make_dir_all(proj_dir)?
+            let proj_created = proc_cli(cfg, ["project", "create", "LeadProj", "--dir", proj_dir, "--json"])?
+            let lead_tid = std.json.Cursor.new(proj_created).field("lead")?.as_u64()?
+            let _ = proc_cli(cfg, ["bot", "set", "$lead_tid", "--instructions", "Lead Rule One", "--json"])?
+            let lead_reply1 = proc_cli(cfg, ["send", "$lead_tid", "status report"])?
+            assert(lead_reply1.starts_with("started ## Instructions\nLead Rule One\n\n"))
+            assert(lead_reply1.contains("status report"))
+
+            let _ = proc_cli(cfg, ["bot", "set", "$lead_tid", "--instructions", "Lead Rule Two", "--json"])?
+            let lead_reply2 = proc_cli(cfg, ["send", "$lead_tid", "next report"])?
+            assert(lead_reply2.starts_with("started ## Instructions\nLead Rule Two\n\n"))
+            assert(lead_reply2.contains("next report"))
+
             server
         }
         proc_shutdown_server(move srv, cfg, "")?
@@ -114,6 +129,9 @@ if [ ! -f "$nested_out_dir/ran" ]; then
   printf '%s\n' "$${DISCORD_TOKEN:-}" > "$nested_out_dir/discord_tok"
   printf '%s\n' "$${ANTHROPIC_API_KEY:-}" > "$nested_out_dir/ant_key"
   printf '%s\n' "$${VIZ_STATE:-}" > "$nested_out_dir/viz_state"
+  printf '%s\n' "$${VIZ_CONFIG:-}" > "$nested_out_dir/viz_config"
+  printf '%s\n' "$${XDG_CONFIG_HOME:-}" > "$nested_out_dir/xdg_cfg"
+  printf '%s\n' "$${XDG_STATE_HOME:-}" > "$nested_out_dir/xdg_state"
 fi
 exec "${cfg_a.agent_bin}"
 """
@@ -167,10 +185,14 @@ VIZ_CONFIG = $enc_b_cfg
             assert(proc_json_count(std.json.Cursor.new(list_b))? == 1)
             assert(std.json.Cursor.new(list_b).index(0)?.field("title")?.as_str()? == "ServerB-Thread1")
 
-            // Secrets stripped and VIZ_STATE hijack overridden back to Server A.
+            // Secrets stripped, VIZ_STATE/VIZ_CONFIG hijack overridden back to Server A,
+            // and valid inherited XDG_CONFIG_HOME/XDG_STATE_HOME preserved independently!
             assert(std.sys.Fs.read_text(std.path.join(nested_out_dir, "discord_tok"))?.trim().is_empty())
             assert(std.sys.Fs.read_text(std.path.join(nested_out_dir, "ant_key"))?.trim().is_empty())
             assert(std.sys.Fs.read_text(std.path.join(nested_out_dir, "viz_state"))?.trim() == cfg_a.state)
+            assert(std.sys.Fs.read_text(std.path.join(nested_out_dir, "viz_config"))?.trim() == cfg_a.config)
+            assert(std.sys.Fs.read_text(std.path.join(nested_out_dir, "xdg_cfg"))?.trim() == cfg_a.xdg_config)
+            assert(std.sys.Fs.read_text(std.path.join(nested_out_dir, "xdg_state"))?.trim() == cfg_a.xdg_state)
 
             (sa, sb)
         }
@@ -195,7 +217,6 @@ test "H1: >32 KiB (40 KiB) reply prints full untruncated output across viz run, 
 
         let body_40k = "HEAD-40K:${std.text.repeat("x", 40_960)}:TAIL-40K"
         let expected_reply = "started $body_40k"
-        assert(expected_reply.len() > 40_960)
 
         let srv = {
             let server = proc_start_server(cfg)?

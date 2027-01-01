@@ -90,43 +90,13 @@ priv const MAX_WORKER_WRITE_BUF: u64 = acp.MAX_FRAME * 2
 struct WorkerRoutingEnv {
     priv state_dir: str = ""
     priv config_path: str = ""
-    priv xdg_state_home: str = ""
-    priv xdg_config_home: str = ""
 }
 
 fn WorkerRoutingEnv.from_paths(state_dir: str, config_path: str) -> WorkerRoutingEnv {
-    let xdg_state = if state_dir.is_empty() {
-        ""
-    } else if (try std.path.file_name(state_dir)) == .Ok("viz") {
-        std.path.parent(state_dir) ?? state_dir.clone()
-    } else {
-        state_dir.clone()
-    }
-    let xdg_config = if config_path.is_empty() {
-        ""
-    } else {
-        let cfg_dir = std.path.parent(config_path) ?? ""
-        if cfg_dir.is_empty() {
-            ""
-        } else if (try std.path.file_name(cfg_dir)) == .Ok("viz") {
-            std.path.parent(cfg_dir) ?? cfg_dir
-        } else {
-            cfg_dir
-        }
-    }
     WorkerRoutingEnv {
         state_dir: state_dir.clone(),
         config_path: config_path.clone(),
-        xdg_state_home: xdg_state,
-        xdg_config_home: xdg_config,
     }
-}
-
-@derive(Eq)
-priv enum PendingConfigStep {
-    None
-    WaitingModel { req_id: acp.RequestId, target_val: str }
-    WaitingEffort { req_id: acp.RequestId, target_val: str }
 }
 
 // One child per thread. No task or descriptor belongs to the submitting peer.
@@ -137,10 +107,10 @@ priv linear struct Worker {
     priv harness_name: str
     priv model_name: Option<str>
     priv effort_name: Option<str>
-    priv applied_model: Option<str> = .None
-    priv applied_effort: Option<str> = .None
-    priv config_step: PendingConfigStep = .None
+    priv config_sync: ConfigSyncState = ConfigSyncState {}
+    priv config_req: Option<acp.RequestId> = .None
     priv instructions: str = ""
+    priv opened_fresh: bool = false
     priv session_gen: viz.contract.SessionGen
     priv version: acp.Version
     priv binding: Option<Binding>
@@ -191,7 +161,7 @@ priv fn is_allowed_baseline_env(key: str) -> bool {
 
 priv fn is_reserved_routing_env(key: str) -> bool {
     match key {
-        "VIZ_THREAD" | "VIZ_STATE" | "VIZ_CONFIG" | "XDG_STATE_HOME" | "XDG_CONFIG_HOME" => true
+        "VIZ_THREAD" | "VIZ_STATE" | "VIZ_CONFIG" => true
         _ => false
     }
 }
@@ -206,6 +176,11 @@ priv fn merge_worker_env(
     for (key, value) in base {
         if is_allowed_baseline_env(key) {
             merged.insert(key.clone(), value.clone())
+        } else if (key == "XDG_STATE_HOME" || key == "XDG_CONFIG_HOME")
+            && !value.is_empty()
+            && std.path.is_abs_in(.Posix, value)
+        {
+            merged.insert(key.clone(), value.clone())
         }
     }
     for (key, value) in overrides {
@@ -218,12 +193,6 @@ priv fn merge_worker_env(
     }
     if !routing.config_path.is_empty() {
         merged.insert("VIZ_CONFIG", routing.config_path.clone())
-    }
-    if !routing.xdg_state_home.is_empty() {
-        merged.insert("XDG_STATE_HOME", routing.xdg_state_home.clone())
-    }
-    if !routing.xdg_config_home.is_empty() {
-        merged.insert("XDG_CONFIG_HOME", routing.xdg_config_home.clone())
     }
     let entries: Vec<str> = []
     for key in merged.keys_view() {
@@ -474,22 +443,38 @@ fn Worker.prompt(mut w: Worker, text: str) fails { acp.Error } {
     w.queue(call.frame)?
 }
 
+fn Worker.execute_config_action(mut w: Worker, move action: ConfigSyncAction) fails { acp.Error } {
+    match move action {
+        .SetModel { config_id, value } => {
+            let call = w.protocol.control(.Set(acp.ConfigId { value: move config_id }, .Id(move value)))?
+            w.config_req = .Some(call.id)
+            w.queue(call.frame)?
+        }
+        .SetEffort { config_id, value } => {
+            let call = w.protocol.control(.Set(acp.ConfigId { value: move config_id }, .Id(move value)))?
+            w.config_req = .Some(call.id)
+            w.queue(call.frame)?
+        }
+        .SendPrompt => {
+            w.config_req = .None
+            w.send_wire_prompt()?
+        }
+        .RejectUnsupported => {
+            w.config_req = .None
+            fail acp.Error.Unsupported
+        }
+        .RejectRefused => {
+            w.config_req = .None
+            fail acp.Error.Refused
+        }
+    }
+}
+
 fn Worker.advance_config_or_prompt(mut w: Worker) fails { acp.Error } {
-    let (model_cfg_id, effort_cfg_id) = find_config_option_ids(w.protocol.offers.config_options.view_of())
-    if model_cfg_id is .Some(cfg_id) && w.model_name is .Some(want_model) && w.applied_model != .Some(want_model.clone()) {
-        let call = w.protocol.control(.Set(acp.ConfigId { value: cfg_id }, .Id(want_model.clone())))?
-        w.config_step = .WaitingModel { req_id: call.id, target_val: want_model.clone() }
-        w.queue(call.frame)?
-        return
-    }
-    if effort_cfg_id is .Some(cfg_id) && w.effort_name is .Some(want_effort) && w.applied_effort != .Some(want_effort.clone()) {
-        let call = w.protocol.control(.Set(acp.ConfigId { value: cfg_id }, .Id(want_effort.clone())))?
-        w.config_step = .WaitingEffort { req_id: call.id, target_val: want_effort.clone() }
-        w.queue(call.frame)?
-        return
-    }
-    w.config_step = .None
-    w.send_wire_prompt()?
+    let snap = extract_config_snapshot(w.protocol.offers.config_options.view_of())
+    w.config_sync.observe_offers(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
+    let action = w.config_sync.next_action()
+    w.execute_config_action(move action)?
 }
 
 fn Worker.send_wire_prompt(mut w: Worker) fails { acp.Error } {
@@ -629,7 +614,11 @@ fn Worker.cancel_task(mut w: Worker, task_id: viz.contract.TaskId, kind: viz.con
 
 priv fn record_change(mut w: Worker, change: acp.Change, background: bool) {
     match change.update {
-        .Config(opts) => w.pending_config = .Some(opts.clone())
+        .Config(opts) => {
+            let snap = extract_config_snapshot(opts.view_of())
+            w.config_sync.observe_offers(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
+            w.pending_config = .Some(opts.clone())
+        }
         .Usage(u) => record_usage_update(mut w, u)
         .Tokens(tok, _) => record_tokens_update(mut w, tok)
         .Tool(tool) => {
@@ -702,9 +691,10 @@ fn Worker.reopen_fresh(
     w.wire_attachments = attachments.clone()
     w.wire_blob_bytes = blob_bytes.clone()
     w.binding = .None
-    w.applied_model = .None
-    w.applied_effort = .None
-    w.config_step = .None
+    w.opened_fresh = true
+    w.config_req = .None
+    w.config_sync = ConfigSyncState {}
+    w.config_sync.begin_turn(w.model_name.clone(), w.effort_name.clone())
     w.deadline = now + std.time.seconds(10).ns.to_u64()
     let frame = w.protocol.open(w.cwd, .None)?
     w.queue(frame)?
@@ -729,7 +719,8 @@ fn Worker.begin(
 ) fails { acp.Error } {
     w.active = .Some(owner)
     w.request = .None
-    w.config_step = .None
+    w.config_req = .None
+    w.config_sync.begin_turn(w.model_name.clone(), w.effort_name.clone())
     w.wire_prompt = prompt.clone()
     w.wire_attachments = attachments.clone()
     w.wire_blob_bytes = blob_bytes.clone()
@@ -779,13 +770,33 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
             w.lost_session = true
             return .None
         }
+        acp.Error.Cancelled => {
+            if w.steering is .Some((qid, _)) && w.protocol.outstanding().is_some() {
+                w.steering = .None
+                w.pending_steer_result = .Some((qid, .Uncertain, "steering call cancelled; outcome unknown"))
+                return .None
+            }
+            if w.cancelling_task is .Some((task_id, kind, _)) && w.protocol.outstanding().is_some() {
+                let id_copy = task_id.clone()
+                let kind_copy = kind
+                w.cancelling_task = .None
+                w.pending_tasks.push(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Running, background: false })
+                return .None
+            }
+            if turn.is_some() && w.ready && w.protocol.is_idle() {
+                w.active_tickets.clear()
+                w.config_req = .None
+                return .Some(.Cancelled)
+            }
+            fail acp.Error.Cancelled
+        }
         e => {
-            if (e is acp.Error.Refused | acp.Error.Cancelled) && w.steering is .Some((qid, _)) && w.protocol.outstanding().is_some() {
+            if (e is acp.Error.Refused) && w.steering is .Some((qid, _)) && w.protocol.outstanding().is_some() {
                 w.steering = .None
                 w.pending_steer_result = .Some((qid, .Uncertain, "steering call refused; outcome unknown"))
                 return .None
             }
-            if (e is acp.Error.Refused | acp.Error.Cancelled) && w.cancelling_task is .Some((task_id, kind, _)) && w.protocol.outstanding().is_some() {
+            if (e is acp.Error.Refused) && w.cancelling_task is .Some((task_id, kind, _)) && w.protocol.outstanding().is_some() {
                 let id_copy = task_id.clone()
                 let kind_copy = kind
                 w.cancelling_task = .None
@@ -805,6 +816,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
             if w.binding is .Some(saved) && saved.version == protocol_number(caps.version) && (caps.resume || caps.load) {
                 old = .Some(saved.session.clone())
             }
+            w.opened_fresh = old.is_none()
             let frame = w.protocol.open(w.cwd, old)?
             w.queue(frame)?
         }
@@ -823,6 +835,15 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                     list.push((c.name.clone(), c.description.clone()))
                 }
                 w.pending_commands = .Some(list)
+            }
+            // Capture initial session offers BEFORE applying per-thread model/effort overrides
+            // so harness-wide default discovery reflects the agent's true defaults.
+            if !w.protocol.offers.config_options.is_empty() {
+                w.pending_config = .Some(w.protocol.offers.config_options.clone())
+            }
+            // Compose instructions once the actual open mode (fresh vs resumed) is known.
+            if w.opened_fresh && !w.instructions.is_empty() {
+                w.wire_prompt = compose_instructions(w.instructions, w.wire_prompt)
             }
             w.advance_config_or_prompt()?
         }
@@ -855,19 +876,13 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
         .Stream(change) => record_change(mut w, change, false)
         .Background(change) => record_change(mut w, change, true)
         .Controlled(req_id, .Configured(opts)) => {
-            w.pending_config = .Some(opts.clone())
-            match w.config_step {
-                .WaitingModel { req_id: expected, target_val } if req_id == expected => {
-                    w.applied_model = .Some(target_val.clone())
-                    w.config_step = .None
-                    w.advance_config_or_prompt()?
-                }
-                .WaitingEffort { req_id: expected, target_val } if req_id == expected => {
-                    w.applied_effort = .Some(target_val.clone())
-                    w.config_step = .None
-                    w.advance_config_or_prompt()?
-                }
-                _ => {}
+            let snap = extract_config_snapshot(opts.view_of())
+            if w.config_req == .Some(req_id) {
+                w.config_req = .None
+                let action = w.config_sync.on_configured(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
+                w.execute_config_action(move action)?
+            } else {
+                w.config_sync.observe_offers(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
             }
         }
         .Controlled(req_id, .Steered(res)) => {

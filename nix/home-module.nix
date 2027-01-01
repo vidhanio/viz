@@ -116,8 +116,8 @@ in
         Restart = "on-failure";
         RestartSec = 5;
         RestartPreventExitStatus = [
-          1
           2
+          78
         ];
         SyslogIdentifier = "viz";
         UMask = "0077";

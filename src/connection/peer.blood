@@ -89,13 +89,20 @@ priv linear enum PeerTransport {
 priv fn PeerTransport.send(
     mut t: PeerTransport,
     move req: viz.transport.Request,
-) needs { std.sys.Net } fails { PeerError } {
+    timeout_override_ns: Option<u64> = .None,
+) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
     match move t {
         .Unix(stream) => {
             let res: Result<(), PeerError> = try {
-                stream.send(move req) catch {
-                    std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
-                    err => fail peer_from_transport(err)
+                match timeout_override_ns {
+                    .Some(ov) => stream.send_within(move req, ov) catch {
+                        std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
+                        err => fail peer_from_transport(err)
+                    }
+                    .None => stream.send(move req) catch {
+                        std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
+                        err => fail peer_from_transport(err)
+                    }
                 }
             }
             t = .Unix(move stream)
@@ -182,6 +189,22 @@ pub fn PeerLink.open_unix(
     PeerLink { transport: .Unix(move stream), proto: ProtocolState.hello(version) }
 }
 
+pub fn PeerLink.open_unix_within(
+    path: str,
+    timeout_ns: u64,
+    version: viz.transport.WireVersion = viz.transport.VERSION,
+) -> PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Clock } fails { PeerError } {
+    let stream = viz.transport.Stream.connect(path) catch {
+        std.sys.IoError { kind, path: err_path } => fail peer_from_io(std.sys.IoError { kind, path: err_path })
+    }
+    errdefer viz.transport.Stream.close(move stream)
+    try { stream.send_within(.Hello(version), timeout_ns)? } catch {
+        std.sys.IoError { kind, path: err_path } => fail peer_from_io(std.sys.IoError { kind, path: err_path })
+        err => fail peer_from_transport(err)
+    }
+    PeerLink { transport: .Unix(move stream), proto: ProtocolState.hello(version) }
+}
+
 pub fn PeerLink.from_ssh_stream(
     move stream: viz.transport.SshStream,
     timeout_ns: u64 = SSH_COMMAND_TIMEOUT_NS,
@@ -211,16 +234,21 @@ pub fn PeerLink.recent_stderr(link: PeerLink) -> str {
     link.transport.recent_stderr()
 }
 
+pub fn PeerLink.has_more_deltas(link: PeerLink) -> bool {
+    link.proto.last_batch_full
+}
+
 priv fn PeerLink.request(
     mut link: PeerLink,
     move req: viz.transport.Request,
-) needs { std.sys.Net } fails { PeerError } {
+    timeout_override_ns: Option<u64> = .None,
+) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
     link.proto.expect_ready() catch { err => fail peer_from_transport(err) }
-    link.transport.send(req.clone())?
+    link.transport.send(req.clone(), timeout_override_ns)?
     link.proto.mark_waiting(move req)
 }
 
-pub fn PeerLink.subscribe(mut link: PeerLink) needs { std.sys.Net } fails { PeerError } {
+pub fn PeerLink.subscribe(mut link: PeerLink) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
     link.request(.Subscribe)?
 }
 
@@ -305,15 +333,19 @@ pub fn PeerLink.refresh(
 }
 
 /// Refreshes client state with a caller-supplied timeout ceiling (used by `viz wait --timeout`
-/// so short deadlines over SSH return timeout promptly rather than waiting for the default ceiling).
+/// so short deadlines over Unix/SSH bound both write and read cleanly).
 pub fn PeerLink.refresh_within(
     mut link: PeerLink,
     mut client: viz.client.Client,
     timeout_ns: u64,
 ) -> Delivery needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+    let start = std.sys.Clock.now()
+    let deadline = std.u64.saturating_add(start, timeout_ns)
     let req: viz.transport.Request = if client.needs_snapshot() { .Subscribe } else { .Next }
-    link.request(move req) catch { err => fail map_peer_failure(err) }
-    link.exchange_with_timeout(mut client, .Some(timeout_ns))?
+    link.request(move req, .Some(timeout_ns)) catch { err => fail map_peer_failure(err) }
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .TimedOut }
+    link.exchange_with_timeout(mut client, .Some(deadline - now))?
 }
 
 pub fn PeerLink.read(
@@ -323,6 +355,20 @@ pub fn PeerLink.read(
 ) needs { std.sys.Net, std.sys.Clock } fails { Failure } {
     link.request(.Read(q.clone())) catch { err => fail map_peer_failure(err) }
     let _ = link.exchange(mut client)?
+}
+
+pub fn PeerLink.read_within(
+    mut link: PeerLink,
+    mut client: viz.client.Client,
+    q: viz.contract.Query,
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+    let start = std.sys.Clock.now()
+    let deadline = std.u64.saturating_add(start, timeout_ns)
+    link.request(.Read(q.clone()), .Some(timeout_ns)) catch { err => fail map_peer_failure(err) }
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .TimedOut }
+    let _ = link.exchange_with_timeout(mut client, .Some(deadline - now))?
 }
 
 pub fn PeerLink.usage(

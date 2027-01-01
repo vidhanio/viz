@@ -57,17 +57,145 @@ priv fn extract_config_options(options: [std.json.Value]) -> Vec<DiscoveredOptio
     out
 }
 
-priv fn find_config_option_ids(options: [std.json.Value]) -> (Option<str>, Option<str>) {
-    let model_id: Option<str> = .None
-    let effort_id: Option<str> = .None
+priv struct ConfigOptionSnapshot {
+    priv model_id: Option<str> = .None
+    priv effort_id: Option<str> = .None
+    priv current_model: Option<str> = .None
+    priv current_effort: Option<str> = .None
+}
+
+priv fn extract_config_snapshot(options: [std.json.Value]) -> ConfigOptionSnapshot {
+    let snap = ConfigOptionSnapshot {}
     for opt in extract_config_options(options) {
-        if opt.is_model && model_id.is_none() {
-            model_id = .Some(opt.id.clone())
-        } else if !opt.is_model && effort_id.is_none() {
-            effort_id = .Some(opt.id.clone())
+        if opt.is_model && snap.model_id.is_none() {
+            snap.model_id = .Some(opt.id.clone())
+            snap.current_model = opt.current.clone()
+        } else if !opt.is_model && snap.effort_id.is_none() {
+            snap.effort_id = .Some(opt.id.clone())
+            snap.current_effort = opt.current.clone()
         }
     }
-    (model_id, effort_id)
+    snap
+}
+
+/// Pure sans-I/O state machine sequencing ACP `session/set_config_option` calls
+/// against authoritative `currentValue` responses before sending `session/prompt`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ConfigSyncPhase {
+    Idle
+    WaitingModel
+    WaitingEffort
+    Ready
+    Failed
+}
+
+@derive(Eq, Hash, Show)
+pub struct ConfigSyncState {
+    pub phase: ConfigSyncPhase = .Idle
+    pub want_model: Option<str> = .None
+    pub want_effort: Option<str> = .None
+    pub model_opt_id: Option<str> = .None
+    pub effort_opt_id: Option<str> = .None
+    pub current_model: Option<str> = .None
+    pub current_effort: Option<str> = .None
+    pub attempts: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub enum ConfigSyncAction {
+    SetModel { config_id: str, value: str }
+    SetEffort { config_id: str, value: str }
+    SendPrompt
+    RejectUnsupported
+    RejectRefused
+}
+
+pub const MAX_CONFIG_SYNC_ATTEMPTS: u64 = 4u64
+
+pub fn ConfigSyncState.begin_turn(mut s: ConfigSyncState, want_model: Option<str>, want_effort: Option<str>) {
+    s.want_model = want_model.clone()
+    s.want_effort = want_effort.clone()
+    s.attempts = 0u64
+    s.phase = .Idle
+}
+
+pub fn ConfigSyncState.observe_offers(
+    mut s: ConfigSyncState,
+    model_opt_id: Option<str>,
+    effort_opt_id: Option<str>,
+    current_model: Option<str>,
+    current_effort: Option<str>,
+) {
+    s.model_opt_id = model_opt_id.clone()
+    s.effort_opt_id = effort_opt_id.clone()
+    s.current_model = current_model.clone()
+    s.current_effort = current_effort.clone()
+}
+
+pub fn ConfigSyncState.next_action(mut s: ConfigSyncState) -> ConfigSyncAction {
+    if s.want_model is .Some(want_m) {
+        let .Some(cfg_id) = s.model_opt_id.clone() else {
+            s.phase = .Failed
+            return .RejectUnsupported
+        }
+        if s.current_model != .Some(want_m.clone()) {
+            if s.attempts >= MAX_CONFIG_SYNC_ATTEMPTS {
+                s.phase = .Failed
+                return .RejectRefused
+            }
+            s.attempts += 1u64
+            s.phase = .WaitingModel
+            return .SetModel { config_id: cfg_id, value: want_m.clone() }
+        }
+    }
+    if s.want_effort is .Some(want_e) {
+        let .Some(cfg_id) = s.effort_opt_id.clone() else {
+            s.phase = .Failed
+            return .RejectUnsupported
+        }
+        if s.current_effort != .Some(want_e.clone()) {
+            if s.attempts >= MAX_CONFIG_SYNC_ATTEMPTS {
+                s.phase = .Failed
+                return .RejectRefused
+            }
+            s.attempts += 1u64
+            s.phase = .WaitingEffort
+            return .SetEffort { config_id: cfg_id, value: want_e.clone() }
+        }
+    }
+    s.phase = .Ready
+    .SendPrompt
+}
+
+pub fn ConfigSyncState.on_configured(
+    mut s: ConfigSyncState,
+    model_opt_id: Option<str>,
+    effort_opt_id: Option<str>,
+    current_model: Option<str>,
+    current_effort: Option<str>,
+) -> ConfigSyncAction {
+    let prev = s.phase
+    s.observe_offers(model_opt_id, effort_opt_id, current_model, current_effort)
+    match prev {
+        .WaitingModel => {
+            if s.want_model is .Some(want_m) && s.current_model != .Some(want_m.clone()) {
+                s.phase = .Failed
+                return .RejectRefused
+            }
+        }
+        .WaitingEffort => {
+            if s.want_effort is .Some(want_e) && s.current_effort != .Some(want_e.clone()) {
+                s.phase = .Failed
+                return .RejectRefused
+            }
+        }
+        _ => {}
+    }
+    s.next_action()
+}
+
+pub fn ConfigSyncState.is_waiting(s: ConfigSyncState) -> bool {
+    s.phase is .WaitingModel | .WaitingEffort
 }
 
 priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, options: [std.json.Value], steering: bool = false) -> Option<viz.contract.HarnessSpec> {

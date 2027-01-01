@@ -10,10 +10,11 @@ pub enum Replaced { Store }
 struct ProtocolState {
     ready: bool = false
     waiting: Option<viz.transport.Request> = .None
+    last_batch_full: bool = false
 }
 
 fn ProtocolState.hello(version: viz.transport.WireVersion) -> ProtocolState {
-    ProtocolState { ready: false, waiting: .Some(.Hello(version)) }
+    ProtocolState { ready: false, waiting: .Some(.Hello(version)), last_batch_full: false }
 }
 
 fn ProtocolState.expect_ready(p: ProtocolState) fails { viz.transport.Error } {
@@ -117,11 +118,13 @@ fn ProtocolState.apply_response(
         }
         .Snapshot(snapshot) => {
             if !(req is .Subscribe | .Next) { fail .OutOfOrder }
+            p.last_batch_full = false
             client.observe(snapshot)
             .Snapshot
         }
         .Events { from_seq, to_seq, deltas } => {
             if !(req is .Next) { fail .OutOfOrder }
+            p.last_batch_full = deltas.len() >= viz.contract.MAX_DELTAS_PER_BATCH
             client.apply_events(from_seq, to_seq, deltas.view_of())
             .Event
         }
@@ -132,6 +135,7 @@ fn ProtocolState.apply_response(
         }
         .Idle => {
             if !(req is .Next) { fail .OutOfOrder }
+            p.last_batch_full = false
             .Idle
         }
         .Usage(_) | .Connectors(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_)

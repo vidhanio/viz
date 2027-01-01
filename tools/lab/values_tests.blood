@@ -1044,3 +1044,267 @@ test "SyncSeq conformance catches dropped ephemeral delta and skipped sync_seq a
 
     verify.assert_all_break([v_drop, v_skip])
 }
+
+// --- Formal state-space model checking for ACP ConfigSyncState transitions ---
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CsVal { None, V1, V2 }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CsActionTag { None, SetModel(CsVal), SetEffort(CsVal), SendPrompt, RejectUnsupported, RejectRefused }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct CsRefState {
+    priv phase: viz.runtime.ConfigSyncPhase = .Idle
+    priv has_model_opt: bool = false
+    priv has_effort_opt: bool = false
+    priv want_model: CsVal = .None
+    priv want_effort: CsVal = .None
+    priv cur_model: CsVal = .None
+    priv cur_effort: CsVal = .None
+    priv attempts: u64 = 0u64
+    priv last_action: CsActionTag = .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CsAct {
+    Start { has_m: bool, has_e: bool, want_m: CsVal, want_e: CsVal }
+    ApplyExact
+    ApplyModelResetsEffort
+    ApplyWrongValue
+}
+
+priv fn cs_val_opt(v: CsVal) -> Option<str> {
+    match v {
+        .None => .None
+        .V1 => .Some("v1")
+        .V2 => .Some("v2")
+    }
+}
+
+priv fn cs_opt_val(v: Option<str>) -> CsVal {
+    match v {
+        .Some("v1") => .V1
+        .Some("v2") => .V2
+        _ => .None
+    }
+}
+
+priv fn cs_next_step(mut next: CsRefState) -> CsRefState {
+    if next.want_model != .None {
+        if !next.has_model_opt {
+            next.phase = .Failed
+            next.last_action = .RejectUnsupported
+            return next
+        }
+        if next.cur_model != next.want_model {
+            if next.attempts >= viz.runtime.MAX_CONFIG_SYNC_ATTEMPTS {
+                next.phase = .Failed
+                next.last_action = .RejectRefused
+                return next
+            }
+            next.attempts += 1u64
+            next.phase = .WaitingModel
+            next.last_action = .SetModel(next.want_model)
+            return next
+        }
+    }
+    if next.want_effort != .None {
+        if !next.has_effort_opt {
+            next.phase = .Failed
+            next.last_action = .RejectUnsupported
+            return next
+        }
+        if next.cur_effort != next.want_effort {
+            if next.attempts >= viz.runtime.MAX_CONFIG_SYNC_ATTEMPTS {
+                next.phase = .Failed
+                next.last_action = .RejectRefused
+                return next
+            }
+            next.attempts += 1u64
+            next.phase = .WaitingEffort
+            next.last_action = .SetEffort(next.want_effort)
+            return next
+        }
+    }
+    next.phase = .Ready
+    next.last_action = .SendPrompt
+    next
+}
+
+@derive(Copy)
+priv struct ConfigSyncModel {}
+
+impl verify.Named<CsAct> for ConfigSyncModel {
+    fn action_name(_m: Self, a: CsAct) -> str { std.text.show(a) }
+}
+
+impl verify.Model<CsRefState, CsAct> for ConfigSyncModel {
+    fn init(_m: Self, mut out: Vec<CsRefState>) {
+        out.push(CsRefState {})
+    }
+
+    fn actions(_m: Self, s: CsRefState, mut out: Vec<CsAct>) {
+        if s.phase == .Idle {
+            out.push(.Start { has_m: true, has_e: true, want_m: .V1, want_e: .V1 })
+            out.push(.Start { has_m: true, has_e: true, want_m: .V2, want_e: .V2 })
+            out.push(.Start { has_m: true, has_e: false, want_m: .V1, want_e: .V2 })
+            out.push(.Start { has_m: false, has_e: true, want_m: .V2, want_e: .None })
+        } else if s.phase == .WaitingModel {
+            out.push(.ApplyExact)
+            out.push(.ApplyModelResetsEffort)
+            out.push(.ApplyWrongValue)
+        } else if s.phase == .WaitingEffort {
+            out.push(.ApplyExact)
+            out.push(.ApplyWrongValue)
+        }
+    }
+
+    fn step(_m: Self, s: CsRefState, a: CsAct) -> Option<CsRefState> {
+        let next = s
+        match a {
+            .Start { has_m, has_e, want_m, want_e } => {
+                next.has_model_opt = has_m
+                next.has_effort_opt = has_e
+                next.want_model = want_m
+                next.want_effort = want_e
+                next.cur_model = if has_m { .V1 } else { .None }
+                next.cur_effort = if has_e { .V1 } else { .None }
+                next.attempts = 0u64
+                next = cs_next_step(mut next)
+            }
+            .ApplyExact => {
+                if s.phase == .WaitingModel {
+                    next.cur_model = s.want_model
+                } else if s.phase == .WaitingEffort {
+                    next.cur_effort = s.want_effort
+                }
+                next = cs_next_step(mut next)
+            }
+            .ApplyModelResetsEffort => {
+                next.cur_model = s.want_model
+                // Model switch resets effort back to V1 even if V2 was desired!
+                next.cur_effort = .V1
+                next = cs_next_step(mut next)
+            }
+            .ApplyWrongValue => {
+                // Agent acknowledges without applying requested value -> must fail closed!
+                next.phase = .Failed
+                next.last_action = .RejectRefused
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: CsRefState, mut broken: Vec<verify.FailureId>) {
+        if s.phase == .Ready {
+            let model_ok = s.want_model == .None || (s.has_model_opt && s.cur_model == s.want_model)
+            let effort_ok = s.want_effort == .None || (s.has_effort_opt && s.cur_effort == s.want_effort)
+            if !model_ok || !effort_ok {
+                broken.push(verify.FailureId.invariant("acp_config_sync", .Custom("ready-option-mismatch")))
+            }
+        }
+        if s.attempts > viz.runtime.MAX_CONFIG_SYNC_ATTEMPTS {
+            broken.push(verify.FailureId.invariant("acp_config_sync", .Custom("unbounded-attempts")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CsMutant { None, BypassMissingOption }
+
+priv struct ConfigSyncSut {
+    priv sync: viz.runtime.ConfigSyncState = viz.runtime.ConfigSyncState {}
+    priv last_action: CsActionTag = .None
+    priv mutant: CsMutant = .None
+}
+
+priv fn cs_tag(a: viz.runtime.ConfigSyncAction) -> CsActionTag {
+    match a {
+        .SetModel { value, .. } => .SetModel(cs_opt_val(.Some(value.clone())))
+        .SetEffort { value, .. } => .SetEffort(cs_opt_val(.Some(value.clone())))
+        .SendPrompt => .SendPrompt
+        .RejectUnsupported => .RejectUnsupported
+        .RejectRefused => .RejectRefused
+    }
+}
+
+impl verify.Sut<CsRefState, CsAct> for ConfigSyncSut {
+    fn reset(mut sut: Self) {
+        sut.sync = viz.runtime.ConfigSyncState {}
+        sut.last_action = .None
+    }
+
+    fn apply(mut sut: Self, a: CsAct) fails { verify.Refused } {
+        match a {
+            .Start { has_m, has_e, want_m, want_e } => {
+                sut.sync = viz.runtime.ConfigSyncState {}
+                sut.sync.begin_turn(cs_val_opt(want_m), cs_val_opt(want_e))
+                let m_id: Option<str> = if has_m { .Some("model") } else { .None }
+                let e_id: Option<str> = if has_e { .Some("effort") } else { .None }
+                let cur_m: Option<str> = if has_m { .Some("v1") } else { .None }
+                let cur_e: Option<str> = if has_e { .Some("v1") } else { .None }
+                sut.sync.observe_offers(m_id, e_id, cur_m, cur_e)
+                if sut.mutant == .BypassMissingOption && (!has_m || !has_e) {
+                    sut.sync.phase = .Ready
+                    sut.last_action = .SendPrompt
+                } else {
+                    sut.last_action = cs_tag(sut.sync.next_action())
+                }
+            }
+            .ApplyExact => {
+                let next_m = if sut.sync.phase == .WaitingModel { sut.sync.want_model.clone() } else { sut.sync.current_model.clone() }
+                let next_e = if sut.sync.phase == .WaitingEffort { sut.sync.want_effort.clone() } else { sut.sync.current_effort.clone() }
+                let act = sut.sync.on_configured(sut.sync.model_opt_id.clone(), sut.sync.effort_opt_id.clone(), next_m, next_e)
+                sut.last_action = cs_tag(act)
+            }
+            .ApplyModelResetsEffort => {
+                let act = sut.sync.on_configured(sut.sync.model_opt_id.clone(), sut.sync.effort_opt_id.clone(), sut.sync.want_model.clone(), .Some("v1"))
+                sut.last_action = cs_tag(act)
+            }
+            .ApplyWrongValue => {
+                let act = sut.sync.on_configured(sut.sync.model_opt_id.clone(), sut.sync.effort_opt_id.clone(), sut.sync.current_model.clone(), sut.sync.current_effort.clone())
+                sut.last_action = cs_tag(act)
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> CsRefState {
+        CsRefState {
+            phase: sut.sync.phase,
+            has_model_opt: sut.sync.model_opt_id.is_some(),
+            has_effort_opt: sut.sync.effort_opt_id.is_some(),
+            want_model: cs_opt_val(sut.sync.want_model),
+            want_effort: cs_opt_val(sut.sync.want_effort),
+            cur_model: cs_opt_val(sut.sync.current_model),
+            cur_effort: cs_opt_val(sut.sync.current_effort),
+            attempts: sut.sync.attempts,
+            last_action: sut.last_action,
+        }
+    }
+}
+
+test "ACP ConfigSyncState conforms to reference model and catches missing-option bypass mutant" {
+    let sp = verify.spec<ConfigSyncModel, CsRefState, CsAct>(ConfigSyncModel {})
+    let space = sp.explore(.{ name: "acp_config_sync", deadlock: false })
+    let sut = ConfigSyncSut {}
+    sp.conform(space, mut sut, .{ name: "acp_config_sync" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "direct_ready")
+    rt.expect(.Sometimes, "model_then_effort_ready")
+    rt.expect(.Sometimes, "missing_option_unsupported")
+    rt.expect(.Sometimes, "wrong_value_refused")
+    for i in 0..space.states_len() {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        let _ = rt.sometimes("direct_ready", st.phase == .Ready && st.attempts == 0u64)
+        let _ = rt.sometimes("model_then_effort_ready", st.phase == .Ready && st.attempts == 2u64)
+        let _ = rt.sometimes("missing_option_unsupported", st.last_action == .RejectUnsupported)
+        let _ = rt.sometimes("wrong_value_refused", st.last_action == .RejectRefused)
+    }
+    rt.assert_all()
+
+    let mutant = ConfigSyncSut { mutant: .BypassMissingOption }
+    let proof = sp.try_conform(space, mut mutant, .{ name: "acp_config_sync_mutant" })
+    verify.breaks("bypass_missing_option_mutant", proof, kind: .Some(.ConformDrift)).assert_caught()
+}

@@ -189,12 +189,21 @@ fn bot_command(
         }
         .Set { thread, instructions, discord } => {
             let t = c.locate(thread.as_key())?
-            let patch = match discord {
-                .Unchanged => viz.client.discord_binding_unchanged()
-                .Bind(profile) => viz.client.discord_binding_set(profile.value)
-                .Unbind => viz.client.discord_binding_clear()
+            let is_lead = for conv in c.snapshot().catalog.threads {
+                if conv.target == t { break conv.kind == .Lead }
+            } else {
+                false
             }
-            let cmd = c.update_bot(t, instructions, patch)
+            let cmd = if is_lead && discord is .Unchanged && instructions is .Some(instr) {
+                c.set_instructions(t, instr)
+            } else {
+                let patch = match discord {
+                    .Unchanged => viz.client.discord_binding_unchanged()
+                    .Bind(profile) => viz.client.discord_binding_set(profile.value)
+                    .Unbind => viz.client.discord_binding_clear()
+                }
+                c.update_bot(t, instructions, patch)
+            }
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             write_thread_json_or_id(c, t.project.value, t.thread.value, json, false)?
@@ -509,11 +518,31 @@ fn wait_command(
                 for i in 0u64..metas.len() {
                     if metas[i].output_truncated && metas[i].latest_rev > 0u64 {
                         let target = viz.client.destination(states[i].project, states[i].thread)
-                        if (try link.read(mut c, viz.client.page(target, .Turn, metas[i].latest_rev, 3))).is_ok() {
-                            let page = c.reading()
-                            if page.entries.len() == 3 && page.entries[1].kind == .Assistant {
-                                states[i].output = page.entries[1].text.clone()
+                        let query = viz.client.page(target, .Turn, metas[i].latest_rev, 3)
+                        match deadline {
+                            .Some(end_ns) => {
+                                let now = std.sys.Clock.now()
+                                if now >= end_ns {
+                                    write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: true }, move states)?
+                                    return 124
+                                }
+                                match (try link.read_within(mut c, query, end_ns - now)) {
+                                    .Ok(()) => {}
+                                    .Err(.TimedOut) => {
+                                        if std.sys.Clock.now() >= end_ns {
+                                            write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: true }, move states)?
+                                            return 124
+                                        }
+                                        fail .TimedOut
+                                    }
+                                    .Err(err) => fail err
+                                }
                             }
+                            .None => link.read(mut c, query)?
+                        }
+                        let page = c.reading()
+                        if page.entries.len() == 3 && page.entries[1].kind == .Assistant {
+                            states[i].output = page.entries[1].text.clone()
                         }
                     }
                 }

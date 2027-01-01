@@ -24,9 +24,15 @@ priv fn bg_id_raw(c: std.json.Cursor) -> str {
     std.text.from_utf8_slice(raw) ?? "null"
 }
 
+priv fn bg_config_options_json(cur_model: str) -> str {
+    let enc = std.json.encode(cur_model)
+    "[{\"id\":\"model\",\"category\":\"model\",\"name\":\"Model\",\"type\":\"select\",\"currentValue\":$enc,\"options\":[{\"value\":\"m1\",\"name\":\"M1\"},{\"value\":\"m2\",\"name\":\"M2\"}]}]"
+}
+
 priv fn run_bg_agent() -> u8 needs { std.sys.Stdio } {
     let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: acp.MAX_FRAME })
     let held = false
+    let cur_model = "m1"
     loop {
         let read: Option<Option<str>> = try input.next_line()
         let .Some(line) = read else { return 1 }
@@ -42,7 +48,18 @@ priv fn run_bg_agent() -> u8 needs { std.sys.Stdio } {
                     if !write_line("{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"bg\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}}") { return 1 }
                 }
                 "session/new" => {
-                    if !write_line("{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"sessionId\":\"s\",\"availableCommands\":[{\"type\":\"command\",\"name\":\"review\",\"description\":\"Review diff\"},{\"type\":\"command\",\"name\":\"help\",\"description\":\"Agent help\"}]}}") { return 1 }
+                    let cfg = bg_config_options_json(cur_model)
+                    if !write_line("{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"sessionId\":\"s\",\"configOptions\":$cfg,\"availableCommands\":[{\"type\":\"command\",\"name\":\"review\",\"description\":\"Review diff\"},{\"type\":\"command\",\"name\":\"help\",\"description\":\"Agent help\"}]}}") { return 1 }
+                }
+                "session/set_config_option" => {
+                    let val = try {
+                        cur.field("params")?.field("value")?.as_str()?
+                    } catch {
+                        std.json.Bad { .. } => return 1
+                    }
+                    cur_model = val
+                    let cfg = bg_config_options_json(cur_model)
+                    if !write_line("{\"jsonrpc\":\"2.0\",\"id\":$rid,\"result\":{\"configOptions\":$cfg}}") { return 1 }
                 }
                 "session/prompt" => {
                     let text = try {

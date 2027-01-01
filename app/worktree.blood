@@ -142,35 +142,6 @@ priv fn sanitize_branch_dir(branch: str) -> str {
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." { "worktree" } else { cleaned }
 }
 
-/// Linear ownership token for a freshly created linked worktree that has NOT yet
-/// been admitted to the server. Rollback is ONLY possible while holding this token;
-/// calling `commit` linearly consumes it before the worktree path or `Submit` can
-/// reach the server, making post-admission deletion statically impossible.
-priv linear struct UnadmittedWorktree {
-    priv repo_root: viz.runtime.RepoRoot
-    priv created: viz.runtime.CreatedWorktree
-}
-
-priv struct AdmittedWorktree {
-    priv path: str
-    priv branch: str
-}
-
-priv fn UnadmittedWorktree.rollback(move token: UnadmittedWorktree) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let UnadmittedWorktree { repo_root, created } = move token
-    if viz.runtime.cleanup_worktree_and_branch(repo_root, created.path.path, created.branch) is .Err(err) {
-        std.sys.Stdio.eprintln("warning: failed to roll back worktree '${created.path.path}' (branch '${created.branch.value}'): $err")
-    }
-}
-
-priv fn UnadmittedWorktree.commit(move token: UnadmittedWorktree) -> AdmittedWorktree {
-    let UnadmittedWorktree { created, .. } = move token
-    AdmittedWorktree {
-        path: created.path.path,
-        branch: created.branch.value,
-    }
-}
-
 priv fn repo_hash_dir(repo_root_path: str) -> str {
     let digest = std.hash.blake3(repo_root_path)
     let prefix: Vec<u8> = Vec.with_capacity(8u64)
@@ -367,31 +338,36 @@ fn run_in_worktree(
         }
     }
     let target_path = std.path.join(abs_base, sanitize_branch_dir(branch.value))
-    let created = match (try viz.runtime.create_worktree(repo_root.clone(), target_path, branch, .None, viz.runtime.WorktreeConfig.default())) {
-        .Ok(c) => c
+    let token = match (try viz.runtime.create_unadmitted_worktree(repo_root.clone(), target_path, branch, .None, viz.runtime.WorktreeConfig.default())) {
+        .Ok(tok) => move tok
         .Err(e) => {
             viz.cli.PreparedWorktreeRun.abort(move prepared)
             return report_worktree_error(e)
         }
     }
-    let token = UnadmittedWorktree { repo_root, created }
-    if prepared.allocate_thread() is .Err(code) {
-        UnadmittedWorktree.rollback(move token)
-        viz.cli.PreparedWorktreeRun.abort(move prepared)
-        return code
+    let allocated = match viz.cli.PreparedWorktreeRun.allocate_thread(move prepared) {
+        .Ok(alloc) => move alloc
+        .Err(code) => {
+            let wt_path = token.path().to_owned()
+            let wt_branch = token.branch().to_owned()
+            if viz.runtime.UnadmittedWorktree.rollback(move token) is .Err(err) {
+                std.sys.Stdio.eprintln("warning: failed to roll back worktree '$wt_path' (branch '$wt_branch'): $err")
+            }
+            return code
+        }
     }
     // Linear handoff: commit worktree ownership BEFORE Relocate or Submit can reach the server.
     // From this point on, `token` is consumed and rollback is statically impossible.
-    let admitted = UnadmittedWorktree.commit(move token)
-    let code = match (try viz.cli.PreparedWorktreeRun.finish_admitted(move prepared, admitted.path)) {
+    let admitted = viz.runtime.UnadmittedWorktree.commit(move token)
+    let code = match (try viz.cli.AllocatedWorktreeRun.finish_admitted(move allocated, admitted.path.path)) {
         .Ok(rc) => rc
         .Err(io_err) => {
-            std.sys.Stdio.eprintln("worktree preserved at ${admitted.path} (branch ${admitted.branch})")
+            std.sys.Stdio.eprintln("worktree preserved at ${admitted.path.path} (branch ${admitted.branch.value})")
             fail io_err
         }
     }
     if code != 0u8 {
-        std.sys.Stdio.eprintln("worktree preserved at ${admitted.path} (branch ${admitted.branch})")
+        std.sys.Stdio.eprintln("worktree preserved at ${admitted.path.path} (branch ${admitted.branch.value})")
     }
     code
 }

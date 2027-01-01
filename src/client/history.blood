@@ -57,8 +57,13 @@ fn Client.refresh_reading(mut c: Client) {
                         e.text = turn.output.clone()
                     }
                 }
-                .State(_) => {
-                    // Historical `.State(_)` entries are immutable once read.
+                .State(cur_status) => {
+                    // Keep updating live (non-terminal) turns on cached history pages, while
+                    // leaving already-terminal historical `.State(_)` entries immutable.
+                    if cur_status is .Accepted | .Running | .Stopping {
+                        e.kind = .State(turn.status)
+                        e.text = turn.diagnostic.clone()
+                    }
                 }
             }
         }

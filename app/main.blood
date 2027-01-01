@@ -7,13 +7,30 @@ priv struct MissingBaseDir {
     priv message: str
 }
 
-priv fn resolve_path(location: Location) -> str needs { std.sys.Env } fails { MissingBaseDir } {
+priv fn resolve_cwd() -> Option<str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.resolve(".")) {
+        .Ok(resolved) => if resolved.is_empty() { .None } else { .Some(resolved) }
+        .Err(_) => .None
+    }
+}
+
+priv fn resolve_path(location: Location) -> str needs { std.sys.Env, std.sys.Fs } fails { MissingBaseDir } {
     let (key, xdg, fallback, suffix, label) = match location {
         .State => ("VIZ_STATE", "XDG_STATE_HOME", ".local/state", "viz", "state directory")
         .Config => ("VIZ_CONFIG", "XDG_CONFIG_HOME", ".config", "viz/config.toml", "config path")
     }
     if std.sys.Env.var(key) is .Some(value) {
-        if !value.is_empty() { return value.clone() }
+        if !value.is_empty() {
+            if std.path.is_abs_in(.Posix, value) {
+                return std.path.normalize(value)
+            }
+            if resolve_cwd() is .Some(cwd) {
+                return std.path.normalize(std.path.join(cwd, value))
+            }
+            fail MissingBaseDir {
+                message: "cannot resolve relative $key without a working directory"
+            }
+        }
     }
     // Per XDG Base Directory Specification, ignore relative XDG_* values.
     if std.sys.Env.var(xdg) is .Some(base) {
@@ -31,13 +48,6 @@ priv fn resolve_path(location: Location) -> str needs { std.sys.Env } fails { Mi
     }
 }
 
-priv fn resolve_cwd() -> Option<str> needs { std.sys.Fs } {
-    match (try std.sys.Fs.resolve(".")) {
-        .Ok(resolved) => if resolved.is_empty() { .None } else { .Some(resolved) }
-        .Err(_) => .None
-    }
-}
-
 priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, MissingBaseDir } {
     let caller = viz.cli.CallerEnv.from_raw(std.sys.Env.var_non_empty("VIZ_THREAD"))
     let args = std.os.args()
@@ -52,19 +62,19 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
             } catch {
                 viz.runtime.ConfigLoadError { source, detail, .. } => {
                     std.sys.Stdio.eprintln("invalid config in $source: $detail")
-                    1
+                    78
                 }
                 viz.runtime.SystemdStartupError.Protocol(err) => {
                     std.sys.Stdio.eprintln("invalid systemd environment: ${std.text.show(err)}")
-                    1
+                    78
                 }
                 viz.runtime.SystemdStartupError.TooManyActivatedFds { count } => {
                     std.sys.Stdio.eprintln("invalid systemd socket activation: expected at most 1 LISTEN_FDS socket, got $count")
-                    1
+                    78
                 }
                 viz.runtime.SystemdStartupError.InvalidActivatedFd { fd } => {
                     std.sys.Stdio.eprintln("invalid systemd socket activation descriptor: $fd")
-                    1
+                    78
                 }
                 std.sys.IoError { kind, path: err_path } => fail std.sys.IoError { kind, path: err_path }
                 _ => {

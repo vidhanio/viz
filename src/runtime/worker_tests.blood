@@ -40,7 +40,7 @@ test "merge_worker_env enforces safe baseline allowlist, injects owning server r
         project: viz.contract.Project { value: 1 },
         thread: viz.contract.Thread { value: 42 },
     }
-    let routing = WorkerRoutingEnv.from_paths("/srv/a/state/viz", "/srv/a/cfg/viz/config.toml")
+    let routing = WorkerRoutingEnv.from_paths("/srv/a/state/viz", "/etc/viz.toml")
     let entries = merge_worker_env(
         [
             ("PATH", "/usr/bin"),
@@ -56,6 +56,8 @@ test "merge_worker_env enforces safe baseline allowlist, injects owning server r
             ("TMPDIR", "/tmp"),
             ("XDG_CACHE_HOME", "/home/alice/.cache"),
             ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("XDG_CONFIG_HOME", "/home/alice/.config"),
+            ("XDG_STATE_HOME", "relative/ignored"),
             ("SSL_CERT_FILE", "/etc/ssl/cert.pem"),
             ("NIX_SSL_CERT_FILE", "/nix/cert.pem"),
             ("VIZ_STATE", "/ambient/wrong-state"),
@@ -79,8 +81,6 @@ test "merge_worker_env enforces safe baseline allowlist, injects owning server r
             ("VIZ_THREAD", "777"),
             ("VIZ_STATE", "/hijack/state"),
             ("VIZ_CONFIG", "/hijack/config.toml"),
-            ("XDG_STATE_HOME", "/hijack/xdg-state"),
-            ("XDG_CONFIG_HOME", "/hijack/xdg-cfg"),
         ],
     )
     assert entries.contains("PATH=/usr/bin")
@@ -97,21 +97,20 @@ test "merge_worker_env enforces safe baseline allowlist, injects owning server r
     assert entries.contains("TMPDIR=/tmp")
     assert entries.contains("XDG_CACHE_HOME=/home/alice/.cache")
     assert entries.contains("XDG_RUNTIME_DIR=/run/user/1000")
+    assert entries.contains("XDG_CONFIG_HOME=/home/alice/.config")
+    assert !entries.contains("XDG_CONFIG_HOME=/etc")
+    assert !entries.contains("XDG_STATE_HOME=relative/ignored")
     assert entries.contains("SSL_CERT_FILE=/etc/ssl/cert.pem")
     assert entries.contains("NIX_SSL_CERT_FILE=/nix/cert.pem")
     assert entries.contains("HARNESS_TOKEN=explicit-ok")
     assert entries.contains("VIZ_THREAD=42")
     assert entries.contains("VIZ_STATE=/srv/a/state/viz")
-    assert entries.contains("VIZ_CONFIG=/srv/a/cfg/viz/config.toml")
-    assert entries.contains("XDG_STATE_HOME=/srv/a/state")
-    assert entries.contains("XDG_CONFIG_HOME=/srv/a/cfg")
+    assert entries.contains("VIZ_CONFIG=/etc/viz.toml")
 
     assert !entries.contains("VIZ_STATE=/ambient/wrong-state")
     assert !entries.contains("VIZ_STATE=/hijack/state")
     assert !entries.contains("VIZ_CONFIG=/ambient/wrong-config.toml")
     assert !entries.contains("VIZ_CONFIG=/hijack/config.toml")
-    assert !entries.contains("XDG_STATE_HOME=/hijack/xdg-state")
-    assert !entries.contains("XDG_CONFIG_HOME=/hijack/xdg-cfg")
     assert !entries.contains("NOTIFY_SOCKET=/run/systemd/notify")
     assert !entries.contains("LISTEN_PID=1234")
     assert !entries.contains("LISTEN_FDS=1")

@@ -113,6 +113,36 @@ pub fn verify_abs_path_no_symlinks(raw: str) needs { std.sys.Fs } fails { SafePa
     }
 }
 
+/// Walks every parent directory component of `rel` beneath `root` with `lstat`, ensuring
+/// every intermediate segment is a real directory (not a symlink or file).
+/// Returns `.Ok(true)` when all parents exist as real directories, or `.Ok(false)` when a
+/// parent directory is absent and `require_exists == false`.
+pub fn verify_parent_dirs_no_symlinks(
+    root: str,
+    rel: SafeRelPath,
+    require_exists: bool,
+) -> bool needs { std.sys.Fs } fails { SafePathError } {
+    let segs = rel.value.split("/")
+    if segs.is_empty() { fail .UnsafePath(rel.value.clone()) }
+    if segs.len() == 1u64 { return true }
+    let cur = root.clone()
+    let last_idx = segs.len() - 1u64
+    for i in 0u64..last_idx {
+        cur = std.path.join(cur, segs[i])
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => {
+                if !(st.kind is .Dir) { fail .NotADirectory(rel.value.clone()) }
+            }
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                if require_exists { fail .NotFound(cur) }
+                return false
+            }
+            .Err(e) => fail .Io(e)
+        }
+    }
+    true
+}
+
 /// Walks every path component of `rel` beneath `root` with `lstat`, ensuring every
 /// intermediate segment is a real directory and the leaf (if present) is a regular file.
 /// Returns `.Some(stat)` when the leaf exists as a regular file, or `.None` when absent
@@ -145,4 +175,46 @@ pub fn verify_rel_path_no_symlinks(
         }
     }
     .None
+}
+
+/// Root-anchored, component-wise no-symlink open and bounded read of a regular file.
+/// Verifies every intermediate directory and leaf via `lstat`, checks resolved containment
+/// beneath `root`, opens with `ReadNonBlockNoFollow` (`O_NOFOLLOW`), verifies `fstat` matches
+/// the verified `(dev, inode)` both before and after open, and reads bounded bytes from the fd.
+pub fn read_safe_rel_file_bounded(
+    root: str,
+    rel: SafeRelPath,
+    max_bytes: u64,
+) -> (std.sys.Stat, std.bytes.Bytes) needs { std.sys.Fs } fails { SafePathError } {
+    let resolved_root = std.sys.Fs.resolve(root) catch { e => fail .Io(e) }
+    let .Some(pre_st) = verify_rel_path_no_symlinks(resolved_root, rel, true)? else {
+        fail .NotFound(rel.value.clone())
+    }
+    let abs = rel.resolve_under(resolved_root)
+    let resolved_abs = std.sys.Fs.resolve(abs) catch { e => fail .Io(e) }
+    let root_prefix = if resolved_root.ends_with("/") { resolved_root.clone() } else { "$resolved_root/" }
+    if !resolved_abs.starts_with(root_prefix) {
+        fail .UnsafePath(rel.value.clone())
+    }
+    let fd = std.sys.Fs.open(abs, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound(abs)
+        std.sys.IoError { kind: .NotDir, .. } => fail .NotADirectory(rel.value.clone())
+        e => fail .Io(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fd_st = std.sys.Fs.stat_fd(fd) catch { e => fail .Io(e) }
+    if !(fd_st.kind is .File) {
+        fail .NotARegularFile(rel.value.clone())
+    }
+    if fd_st.dev != pre_st.dev || fd_st.inode != pre_st.inode {
+        fail .UnsafePath(rel.value.clone())
+    }
+    let .Some(post_st) = verify_rel_path_no_symlinks(resolved_root, rel, true)? else {
+        fail .NotFound(rel.value.clone())
+    }
+    if fd_st.dev != post_st.dev || fd_st.inode != post_st.inode {
+        fail .UnsafePath(rel.value.clone())
+    }
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, max_bytes) catch { e => fail .Io(e) }
+    (fd_st, move data)
 }

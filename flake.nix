@@ -153,11 +153,13 @@
                 assert hmService.NotifyAccess == "all";
                 assert
                   hmService.RestartPreventExitStatus == [
-                    1
                     2
+                    78
                   ];
                 pkgs.runCommand "viz-home-module-validate" { } ''
-                  ${pkgs.lib.getExe self'.packages.viz} server validate --config ${hmConfigFile} --json > "$out"
+                  mkdir -p cfg/viz
+                  ln -s ${hmConfigFile} cfg/viz/config.toml
+                  ${pkgs.lib.getExe self'.packages.viz} server validate --config "$PWD/cfg/viz/config.toml" --json > "$out"
                 '';
             };
 

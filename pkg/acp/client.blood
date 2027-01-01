@@ -511,4 +511,6 @@ pub fn Client.receive(mut c: Client, frame: str) -> Event fails { Error } {
     }
 }
 
+pub fn Client.is_idle(c: Client) -> bool { c.phase is .Idle }
+
 pub fn Client.new() -> Client { Client {} }

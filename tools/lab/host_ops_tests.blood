@@ -140,7 +140,7 @@ test "Phase 2k: startup-validated config and offline server validate" {
         assert(!bad_val_json.stderr.is_empty() && !bad_val_json.stderr.contains(broken_secret))
 
         let bad_srv = proc_cli_raw(cfg, ["server", "run"])?
-        assert(!bad_srv.timed_out && bad_srv.status == .Code { code: 1 })
+        assert(!bad_srv.timed_out && bad_srv.status == .Code { code: 78 })
         assert(bad_srv.stdout.is_empty())
         assert(bad_srv.stderr.contains("invalid config") && !bad_srv.stderr.contains(broken_secret))
 
@@ -365,7 +365,7 @@ test "Phase 2k: malformed systemd watchdog env fails server startup cleanly" {
         cmd.timeout_ns = std.time.seconds(10).ns.to_u64()
         let out = std.sys.Process.run_status(cmd)?
         assert(!out.timed_out)
-        assert(out.status == .Code { code: 1 })
+        assert(out.status == .Code { code: 78 })
         assert(out.stderr.contains("invalid systemd environment"))
     }
 }

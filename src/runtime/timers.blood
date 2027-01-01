@@ -113,7 +113,8 @@ pub fn load_timezone(mut zones: Map<str, time.TimeZone>, tz: str) -> Option<time
     .Some(loaded)
 }
 
-/// Loads `tz` with a bounded negative cache so invalid/missing zone names never hammer disk.
+/// Loads `tz` with a bounded negative cache so definitively missing/invalid zone names
+/// never hammer disk, while transient I/O errors are NOT cached.
 pub fn load_timezone_cached(
     mut zones: Map<str, time.TimeZone>,
     mut missing: Set<str>,
@@ -123,12 +124,23 @@ pub fn load_timezone_cached(
     if tz == "UTC" || tz == "Etc/UTC" { return .Some(time.TimeZone.utc()) }
     if zones.lookup(tz) is .Some(cached) { return .Some(cached) }
     if missing.contains(tz) { return .None }
-    let loaded_opt: Option<time.TimeZone> = try time.load_system(tz)
-    let .Some(loaded) = loaded_opt else {
-        if missing.len() < MAX_MISSING_TZ_CACHE {
-            let _ = missing.insert(tz.clone())
+    let loaded = time.load_system(tz) catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => {
+            if missing.len() < MAX_MISSING_TZ_CACHE {
+                let _ = missing.insert(tz.clone())
+            }
+            return .None
         }
-        return .None
+        time.TzError { .. } => {
+            if missing.len() < MAX_MISSING_TZ_CACHE {
+                let _ = missing.insert(tz.clone())
+            }
+            return .None
+        }
+        std.sys.IoError { .. } => {
+            // Transient I/O failure (e.g. EMFILE/EIO): do not poison the negative cache.
+            return .None
+        }
     }
     zones.insert(tz.clone(), loaded.clone())
     .Some(loaded)

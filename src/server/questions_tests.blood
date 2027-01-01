@@ -571,3 +571,279 @@ test "conformance check catches broken double-answer lock mutant" {
     let proof = sp.try_conform(space, mut mutant, .{ name: "question_book_mutant" })
     verify.breaks("broken_double_answer", proof, kind: .Some(.ConformDrift)).assert_caught()
 }
+
+// --- Formal state-space model checking for task cancellation-generation validation ---
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TcSlotState { Absent, RunningCancellable, RunningNonCancellable, Cancelling, Completed }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TcCancelOutcome { Accepted(u64), RefusedNotRunning, RefusedInvalid }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TcRefState {
+    priv gen1_t1: TcSlotState = .Absent
+    priv gen2_t1: TcSlotState = .Absent
+    priv gen2_t2_present: bool = false
+    priv last_outcome: Option<TcCancelOutcome> = .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TcAct {
+    RecordGen1(TcSlotState)
+    RecordGen2(TcSlotState)
+    RecordGen2Other
+    CancelT1
+}
+
+@derive(Copy)
+priv struct TaskCancelModel {}
+
+impl verify.Named<TcAct> for TaskCancelModel {
+    fn action_name(_m: Self, a: TcAct) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TcRefState, TcAct> for TaskCancelModel {
+    fn init(_m: Self, mut out: Vec<TcRefState>) {
+        out.push(TcRefState {})
+    }
+
+    fn actions(_m: Self, s: TcRefState, mut out: Vec<TcAct>) {
+        if s.gen1_t1 == .Absent {
+            out.push(.RecordGen1(.RunningCancellable))
+            out.push(.RecordGen1(.RunningNonCancellable))
+            out.push(.RecordGen1(.Completed))
+        }
+        if s.gen2_t1 == .Absent {
+            out.push(.RecordGen2(.RunningCancellable))
+            out.push(.RecordGen2(.RunningNonCancellable))
+            out.push(.RecordGen2(.Completed))
+        }
+        if !s.gen2_t2_present {
+            out.push(.RecordGen2Other)
+        }
+        out.push(.CancelT1)
+    }
+
+    fn step(_m: Self, s: TcRefState, a: TcAct) -> Option<TcRefState> {
+        let next = s
+        match a {
+            .RecordGen1(st) => { next.gen1_t1 = st; next.last_outcome = .None }
+            .RecordGen2(st) => { next.gen2_t1 = st; next.last_outcome = .None }
+            .RecordGen2Other => { next.gen2_t2_present = true; next.last_outcome = .None }
+            .CancelT1 => {
+                let latest_gen: u64 = if s.gen2_t1 != .Absent || s.gen2_t2_present {
+                    2u64
+                } else if s.gen1_t1 != .Absent {
+                    1u64
+                } else {
+                    0u64
+                }
+                if latest_gen == 2u64 {
+                    match s.gen2_t1 {
+                        .RunningCancellable => { next.gen2_t1 = .Cancelling; next.last_outcome = .Some(.Accepted(2u64)) }
+                        .RunningNonCancellable => { next.last_outcome = .Some(.RefusedInvalid) }
+                        .Absent | .Cancelling | .Completed => { next.last_outcome = .Some(.RefusedNotRunning) }
+                    }
+                } else if latest_gen == 1u64 {
+                    match s.gen1_t1 {
+                        .RunningCancellable => { next.gen1_t1 = .Cancelling; next.last_outcome = .Some(.Accepted(1u64)) }
+                        .RunningNonCancellable => { next.last_outcome = .Some(.RefusedInvalid) }
+                        .Absent | .Cancelling | .Completed => { next.last_outcome = .Some(.RefusedNotRunning) }
+                    }
+                } else {
+                    next.last_outcome = .Some(.RefusedNotRunning)
+                }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: TcRefState, mut broken: Vec<verify.FailureId>) {
+        let gen2_exists = s.gen2_t1 != .Absent || s.gen2_t2_present
+        if gen2_exists && s.last_outcome == .Some(.Accepted(1u64)) {
+            broken.push(verify.FailureId.invariant("task_cancel", .Custom("stale-generation-cancelled")))
+        }
+    }
+}
+
+priv struct TaskCancelSut {
+    priv state: State
+    priv seq: u64 = 1u64
+    priv last_outcome: Option<TcCancelOutcome> = .None
+    priv broken_stale_fallback: bool = false
+}
+
+priv fn tc_make_state() -> State {
+    let s = State.new(MODEL_MACHINE, "/work")
+    let cmd = viz.contract.Command {
+        id: q_op(99, 1)
+        machine: MODEL_MACHINE
+        target: MODEL_Q_TARGET
+        intent: .StartThread("TC", .None)
+    }
+    let _ = s.commit(s.decide(cmd, q_ts(1)))
+    s
+}
+
+priv fn tc_slot_to_status(st: TcSlotState) -> (viz.contract.TaskStatus, bool) {
+    match st {
+        .RunningCancellable => (.Running, true)
+        .RunningNonCancellable => (.Running, false)
+        .Cancelling => (.Cancelling, true)
+        .Completed | .Absent => (.Completed, false)
+    }
+}
+
+priv fn tc_status_to_slot(task: viz.contract.BackgroundTask) -> TcSlotState {
+    match task.status {
+        .Pending => .Absent
+        .Running => if task.cancellable { .RunningCancellable } else { .RunningNonCancellable }
+        .Cancelling => .Cancelling
+        .Completed | .Failed | .Cancelled => .Completed
+    }
+}
+
+impl verify.Sut<TcRefState, TcAct> for TaskCancelSut {
+    fn reset(mut sut: Self) {
+        sut.state = tc_make_state()
+        sut.seq = 10u64
+        sut.last_outcome = .None
+    }
+
+    fn apply(mut sut: Self, a: TcAct) fails { verify.Refused } {
+        match a {
+            .RecordGen1(st) => {
+                let (status, cancellable) = tc_slot_to_status(st)
+                sut.state.record_task(viz.contract.BackgroundTask {
+                    id: viz.contract.TaskId { value: "t1" },
+                    target: MODEL_Q_TARGET,
+                    kind: .Tool,
+                    title: "t1-g1",
+                    status,
+                    harness: "alpha",
+                    model: .None,
+                    session_gen: viz.contract.SessionGen { value: 1u64 },
+                    background: false,
+                    cancellable,
+                    updated_at: q_ts(2),
+                })
+                sut.last_outcome = .None
+            }
+            .RecordGen2(st) => {
+                let (status, cancellable) = tc_slot_to_status(st)
+                sut.state.record_task(viz.contract.BackgroundTask {
+                    id: viz.contract.TaskId { value: "t1" },
+                    target: MODEL_Q_TARGET,
+                    kind: .Tool,
+                    title: "t1-g2",
+                    status,
+                    harness: "alpha",
+                    model: .None,
+                    session_gen: viz.contract.SessionGen { value: 2u64 },
+                    background: false,
+                    cancellable,
+                    updated_at: q_ts(3),
+                })
+                sut.last_outcome = .None
+            }
+            .RecordGen2Other => {
+                sut.state.record_task(viz.contract.BackgroundTask {
+                    id: viz.contract.TaskId { value: "t2" },
+                    target: MODEL_Q_TARGET,
+                    kind: .Tool,
+                    title: "t2-g2",
+                    status: .Running,
+                    harness: "alpha",
+                    model: .None,
+                    session_gen: viz.contract.SessionGen { value: 2u64 },
+                    background: false,
+                    cancellable: true,
+                    updated_at: q_ts(3),
+                })
+                sut.last_outcome = .None
+            }
+            .CancelT1 => {
+                if sut.broken_stale_fallback {
+                    // Mutant simulating old bug: falls back to gen 1 running task even after gen 2 exists.
+                    let found_gen: Option<u64> = .None
+                    for task in sut.state.snapshot_view().tasks {
+                        if task.target == MODEL_Q_TARGET && task.id.value == "t1" && task.status == .Running && task.cancellable {
+                            found_gen = .Some(task.session_gen.value)
+                        }
+                    }
+                    if found_gen is .Some(g) {
+                        sut.last_outcome = .Some(.Accepted(g))
+                        return
+                    }
+                }
+                sut.seq += 1u64
+                let cmd = viz.contract.Command {
+                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: sut.seq },
+                    machine: MODEL_MACHINE,
+                    target: MODEL_Q_TARGET,
+                    intent: .CancelTask(viz.contract.TaskId { value: "t1" }),
+                }
+                let plan = sut.state.decide(cmd, q_ts(5))
+                let cancelled_gen: Option<u64> = match plan.cancelled_task() {
+                    .Some((_, _, gen)) => .Some(gen.value)
+                    .None => .None
+                }
+                let .Some(done) = sut.state.commit(move plan) else { fail verify.Refused {} }
+                match done.reply.result {
+                    .Accepted(_) => {
+                        let .Some(g) = cancelled_gen else { fail verify.Refused {} }
+                        sut.last_outcome = .Some(.Accepted(g))
+                    }
+                    .Refused(.NotRunning) => sut.last_outcome = .Some(.RefusedNotRunning)
+                    .Refused(.Invalid) => sut.last_outcome = .Some(.RefusedInvalid)
+                    .Refused(_) => fail verify.Refused {}
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> TcRefState {
+        let obs = TcRefState { last_outcome: sut.last_outcome }
+        for task in sut.state.snapshot_view().tasks {
+            if task.target != MODEL_Q_TARGET { continue }
+            if task.id.value == "t1" && task.session_gen.value == 1u64 {
+                obs.gen1_t1 = tc_status_to_slot(task)
+            } else if task.id.value == "t1" && task.session_gen.value == 2u64 {
+                obs.gen2_t1 = tc_status_to_slot(task)
+            } else if task.id.value == "t2" && task.session_gen.value == 2u64 {
+                obs.gen2_t2_present = true
+            }
+        }
+        obs
+    }
+}
+
+test "task cancellation validates against latest session generation via verify.Spec" {
+    let sp = verify.spec<TaskCancelModel, TcRefState, TcAct>(TaskCancelModel {})
+    let space = sp.explore(.{ name: "task_cancel_gen", deadlock: false })
+    let sut = TaskCancelSut { state: tc_make_state() }
+    sp.conform(space, mut sut, .{ name: "task_cancel_gen" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "gen1_cancelled")
+    rt.expect(.Sometimes, "gen2_cancelled_over_gen1_completed")
+    rt.expect(.Sometimes, "stale_gen1_blocked_by_gen2_completed")
+    rt.expect(.Sometimes, "stale_gen1_blocked_by_gen2_other_task")
+    rt.expect(.Sometimes, "non_cancellable_refused")
+    rt.expect(.Sometimes, "double_cancel_refused")
+    for i in 0..space.states_len() {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        let _ = rt.sometimes("gen1_cancelled", st.last_outcome == .Some(.Accepted(1u64)))
+        let _ = rt.sometimes("gen2_cancelled_over_gen1_completed", st.gen1_t1 == .Completed && st.last_outcome == .Some(.Accepted(2u64)))
+        let _ = rt.sometimes("stale_gen1_blocked_by_gen2_completed", st.gen1_t1 == .RunningCancellable && st.gen2_t1 == .Completed && st.last_outcome == .Some(.RefusedNotRunning))
+        let _ = rt.sometimes("stale_gen1_blocked_by_gen2_other_task", st.gen1_t1 == .RunningCancellable && st.gen2_t1 == .Absent && st.gen2_t2_present && st.last_outcome == .Some(.RefusedNotRunning))
+        let _ = rt.sometimes("non_cancellable_refused", st.last_outcome == .Some(.RefusedInvalid))
+        let _ = rt.sometimes("double_cancel_refused", (st.gen1_t1 == .Cancelling || st.gen2_t1 == .Cancelling) && st.last_outcome == .Some(.RefusedNotRunning))
+    }
+    rt.assert_all()
+
+    let mutant = TaskCancelSut { state: tc_make_state(), broken_stale_fallback: true }
+    let proof = sp.try_conform(space, mut mutant, .{ name: "task_cancel_gen_mutant" })
+    verify.breaks("stale_gen_cancel_mutant", proof, kind: .Some(.ConformDrift)).assert_caught()
+}

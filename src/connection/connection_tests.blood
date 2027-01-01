@@ -1,0 +1,59 @@
+namespace viz.connection
+
+test "ProtocolState tracks last_batch_full across split >64-delta same-revision batches" {
+    let client = viz.client.for_machine(viz.client.session(1u64), 1u64)
+    let proto = ProtocolState.hello(viz.transport.VERSION)
+    let machine = viz.contract.Machine { value: 1u64 }
+    let store_id = viz.contract.StoreId { value: 42u64 }
+
+    assert(proto.apply_response(.Hello(viz.transport.VERSION), .Welcome(machine, store_id), mut client)? == .Connected)
+    assert(proto.apply_response(.Subscribe, .Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 1u64 } }), mut client)? == .Snapshot)
+    assert(!proto.last_batch_full)
+
+    // Batch 1: 64 deltas (MAX_DELTAS_PER_BATCH) at the SAME revision (2).
+    // Even though revision already reached 2 on the first batch, last_batch_full MUST be true!
+    let target = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 1u64 } }
+    let batch1: Vec<viz.contract.Delta> = Vec.with_capacity(viz.contract.MAX_DELTAS_PER_BATCH)
+    for i in 1u64..=viz.contract.MAX_DELTAS_PER_BATCH {
+        batch1.push(.Notice(viz.contract.NoticeEntry {
+            target,
+            severity: .Info,
+            title: "n-$i",
+            harness: "alpha",
+            model: .None,
+            session_gen: viz.contract.SessionGen { value: 1u64 },
+            background: false,
+            created_at: viz.contract.Timestamp { value: 10u64 },
+        }))
+    }
+    proto.mark_waiting(.Next)
+    assert(proto.apply_response(.Next, .Events {
+        from_seq: viz.contract.SyncSeq { value: 0u64 },
+        to_seq: viz.contract.SyncSeq { value: 64u64 },
+        deltas: batch1,
+    }, mut client)? == .Event)
+    assert(proto.last_batch_full)
+
+    // Batch 2: remaining 6 deltas (< 64) at the same revision -> last_batch_full clears to false!
+    let batch2: Vec<viz.contract.Delta> = []
+    for i in 65u64..=70u64 {
+        batch2.push(.Notice(viz.contract.NoticeEntry {
+            target,
+            severity: .Info,
+            title: "n-$i",
+            harness: "alpha",
+            model: .None,
+            session_gen: viz.contract.SessionGen { value: 1u64 },
+            background: false,
+            created_at: viz.contract.Timestamp { value: 10u64 },
+        }))
+    }
+    proto.mark_waiting(.Next)
+    assert(proto.apply_response(.Next, .Events {
+        from_seq: viz.contract.SyncSeq { value: 64u64 },
+        to_seq: viz.contract.SyncSeq { value: 70u64 },
+        deltas: batch2,
+    }, mut client)? == .Event)
+    assert(!proto.last_batch_full)
+    assert(client.snapshot().notices.len() == 64u64 || client.snapshot().notices.len() == 70u64)
+}

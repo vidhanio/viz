@@ -443,7 +443,7 @@ priv fn persist_command_plan(s: Store, plan: viz.server.Plan) -> bool needs { sq
         if reply.result is .Accepted(_) {
             // 1. Apply catalog/entity mutations first (so FK parents exist before child rows, and Delete cascades cleanly).
             sync_catalog(mut tx, plan)?
-            if cmd.intent is .UpdateBot { instructions: .Some(_), .. } {
+            if cmd.intent is .UpdateBot { instructions: .Some(_), .. } | .SetInstructions(_) {
                 let bpid = cmd.target.project.value
                 let btid = cmd.target.thread.value
                 let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$bpid AND thread_id=$btid")?
@@ -731,7 +731,7 @@ priv fn submit(mut s: Store, move first: Proposal) -> viz.contract.Reply needs {
     submit_with_effects(mut s, move first)?.reply
 }
 
-priv fn compute_repeating_due_cached(
+priv fn compute_repeating_due(
     cmd: viz.contract.Command,
     now: viz.contract.Timestamp,
     mut zones: Map<str, time.TimeZone>,
@@ -744,15 +744,6 @@ priv fn compute_repeating_due_cached(
         }
         _ => .None
     }
-}
-
-priv fn compute_repeating_due(
-    cmd: viz.contract.Command,
-    now: viz.contract.Timestamp,
-    mut zones: Map<str, time.TimeZone>,
-) -> Option<viz.contract.Timestamp> needs { std.sys.Fs } {
-    let missing = Set.new<str>()
-    compute_repeating_due_cached(cmd, now, mut zones, mut missing)
 }
 
 fn Store.tick_timers(

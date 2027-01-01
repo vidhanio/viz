@@ -22,7 +22,9 @@ pub struct ConfigLoadError {
 }
 
 priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { ConfigLoadError } {
-    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_BYTES + 1u64) catch {
+    // Follow legitimate config symlinks (e.g. Home Manager ~/.config/viz/config.toml -> /nix/store/...),
+    // while still requiring a regular file and bounding the read size.
+    let raw_bytes = std.sys.Fs.read_regular_bounded(path, MAX_CONFIG_BYTES + 1u64) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .Invalid {
                 fail ConfigLoadError {

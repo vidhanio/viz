@@ -81,14 +81,6 @@ pub fn DiscordBridge.connect(mut b: DiscordBridge, secrets: SecretProvider, now_
     b.connector.connect(secrets, now_ns) catch { err => fail .Connector(err) }
 }
 
-pub fn DiscordBridge.check_secret(mut b: DiscordBridge, secrets: SecretProvider) -> bool {
-    b.secret_present = secrets.contains(b.config.token_env)
-    if !b.config.enabled { return b.secret_present }
-    let ok = b.connector.check_secret(secrets)
-    if !ok { b.secret_present = secrets.contains(b.config.token_env) }
-    ok
-}
-
 pub fn DiscordBridge.disconnect(mut b: DiscordBridge, reason: str = "manual disconnect") {
     b.connector.disconnect(reason)
 }
@@ -131,12 +123,11 @@ pub fn DiscordBridge.next_rest_request(mut b: DiscordBridge, secrets: SecretProv
     b.connector.next_rest_request(secrets, now_ns)
 }
 
-/// Multi-connector Discord runtime hub managing named `DiscordBridge` instances,
-/// secret revocation, and outbound Discord secret scrubbing.
+/// Multi-connector Discord runtime hub managing named `DiscordBridge` instances
+/// and startup-registered outbound Discord secret scrubbing.
 pub struct DiscordHub {
     priv bridges: Vec<DiscordBridge> = []
     priv index: Map<str, u64> = Map.new<str, u64>()
-    priv tracked_secrets: Vec<std.Redacted<str>> = []
     priv redactor: SecretRedactor = SecretRedactor.new()
 }
 
@@ -160,7 +151,7 @@ pub fn DiscordHub.new(
         hub.index.insert(bridge.config.name.clone(), idx)
         hub.bridges.push(move bridge)
     }
-    dr_sync_secrets(mut hub, secrets)
+    dr_register_startup_secrets(mut hub, secrets)
     hub
 }
 
@@ -197,7 +188,6 @@ pub fn DiscordHub.log_event(
 }
 
 pub fn DiscordHub.connect(mut h: DiscordHub, name: str, secrets: SecretProvider, now_ns: u64) fails { DiscordRuntimeError } {
-    dr_sync_secrets(mut h, secrets)
     let idx = dr_lookup_idx(h, name)?
     h.bridges[idx].connect(secrets, now_ns)?
 }
@@ -221,7 +211,6 @@ pub fn DiscordHub.receive_gateway_frame(
     now_ns: u64,
     rand_u64: u64,
 ) -> Option<ConnectorEvent> fails { DiscordRuntimeError } {
-    dr_sync_secrets(mut h, secrets)
     let idx = dr_lookup_idx(h, name)?
     h.bridges[idx].receive_gateway_frame(frame, secrets, now_ns, rand_u64)?
 }
@@ -232,7 +221,6 @@ pub fn DiscordHub.take_gateway_output(mut h: DiscordHub, name: str) -> Vec<std.R
 }
 
 pub fn DiscordHub.tick(mut h: DiscordHub, name: str, secrets: SecretProvider, now_ns: u64, rand_u64: u64) -> Option<ConnectorEvent> fails { DiscordRuntimeError } {
-    dr_sync_secrets(mut h, secrets)
     let idx = dr_lookup_idx(h, name)?
     h.bridges[idx].tick(secrets, now_ns, rand_u64)
 }
@@ -253,7 +241,6 @@ pub fn DiscordHub.enqueue_reply_to_inbound(mut h: DiscordHub, name: str, deliver
 }
 
 pub fn DiscordHub.next_rest_request(mut h: DiscordHub, name: str, secrets: SecretProvider, now_ns: u64) -> Option<OutboundDispatch> fails { DiscordRuntimeError } {
-    dr_sync_secrets(mut h, secrets)
     let idx = dr_lookup_idx(h, name)?
     h.bridges[idx].next_rest_request(secrets, now_ns)
 }
@@ -787,7 +774,6 @@ pub fn DiscordDriver.step(
         let should_connect = match phase {
             .Disconnected => true
             .Reconnecting { ready_at_ns, .. } => now_ns >= ready_at_ns
-            .Stopped(.SecretRemoved) => secrets.contains(cfg.token_env)
             _ => false
         }
         if should_connect && secrets.contains(cfg.token_env) {
@@ -897,23 +883,15 @@ priv fn dr_lookup_idx(h: DiscordHub, name: str) -> u64 fails { DiscordRuntimeErr
     idx
 }
 
-priv fn dr_sync_secrets(mut h: DiscordHub, secrets: SecretProvider) {
+priv fn dr_register_startup_secrets(mut h: DiscordHub, secrets: SecretProvider) {
     for i in 0u64..h.bridges.len() {
         let key = h.bridges[i].config.token_env.clone()
         h.bridges[i].secret_present = secrets.contains(key)
         if secrets.lookup(key) is .Some(val) {
             let raw = val.expose().to_owned()
             if raw.len() >= DISCORD_MIN_SECRET_LEN {
-                let seen = for existing in h.tracked_secrets {
-                    if existing.eq_str(raw) { break true }
-                } else {
-                    false
-                }
-                if !seen {
-                    h.tracked_secrets.push(std.Redacted.new<str>(raw.clone()))
-                    h.redactor.register("Bot $raw")
-                    h.redactor.register(raw)
-                }
+                h.redactor.register("Bot $raw")
+                h.redactor.register(raw)
             }
             h.bridges[i].connector.register_secret("Bot $raw")
             h.bridges[i].connector.register_secret(raw)

@@ -13,6 +13,16 @@ pub struct ServerOps {
     priv stopping_logged: bool = false
 }
 
+priv fn abs_routing_path(raw: str) -> str needs { std.sys.Fs } {
+    if raw.is_empty() { return "" }
+    if (try std.sys.Fs.resolve(raw)) is .Ok(resolved) { return resolved }
+    if std.path.is_abs_in(.Posix, raw) { return std.path.normalize(raw) }
+    match (try std.sys.Fs.resolve(".")) {
+        .Ok(cwd) => std.path.normalize(std.path.join(cwd, raw))
+        .Err(_) => std.path.normalize(raw)
+    }
+}
+
 pub fn ServerOps.from_file(
     state_dir: str,
     config_path: str,
@@ -20,12 +30,8 @@ pub fn ServerOps.from_file(
 ) -> ServerOps needs { std.sys.Fs } fails { ConfigLoadError } {
     let config = LoadedConfig.from_file(config_path)?
     let logs = ThreadLogStore.new(state_dir)
-    let resolved_state = (try std.sys.Fs.resolve(state_dir)).ok() ?? state_dir.clone()
-    let resolved_cfg = if config_path.is_empty() {
-        ""
-    } else {
-        (try std.sys.Fs.resolve(config_path)).ok() ?? config_path.clone()
-    }
+    let resolved_state = abs_routing_path(state_dir)
+    let resolved_cfg = abs_routing_path(config_path)
     ServerOps {
         state_dir: resolved_state,
         config_path: resolved_cfg,
@@ -546,9 +552,6 @@ priv fn Runtime.dispatch(
                     .SessionLost
                 }
                 wire_prompt = build_wire_prompt(item.target, item.revision, item.context_since, prompt, reason, from_harness, item.harness_name)
-                if !item.instructions.is_empty() {
-                    wire_prompt = compose_instructions(item.instructions, wire_prompt)
-                }
             }
             let gen = viz.contract.SessionGen { value: next_session_gen }
             next_session_gen += 1
@@ -935,6 +938,19 @@ priv fn Runtime.drive(
                 did_work = true
                 if workers[index].session_gen == cancel_gen {
                     if (try Worker.cancel_task(mut workers[index], task_id, kind)).is_err() {
+                        r.store.state.record_task(viz.contract.BackgroundTask {
+                            id: task_id.clone(),
+                            target: dest,
+                            kind,
+                            title: task_id.value.clone(),
+                            status: .Running,
+                            harness: workers[index].harness_name.clone(),
+                            model: workers[index].model_name.clone(),
+                            session_gen: cancel_gen,
+                            background: false,
+                            cancellable: workers[index].version == .V2,
+                            updated_at: wall_now,
+                        })
                         r.store.state.record_notice(viz.contract.NoticeEntry {
                             target: dest,
                             severity: .Warning,
@@ -946,6 +962,31 @@ priv fn Runtime.drive(
                             created_at: wall_now,
                         })
                     }
+                } else {
+                    // Explicitly resolve a stale-generation cancel so the task never remains stuck in `.Cancelling`.
+                    r.store.state.record_task(viz.contract.BackgroundTask {
+                        id: task_id.clone(),
+                        target: dest,
+                        kind,
+                        title: task_id.value.clone(),
+                        status: .Failed,
+                        harness: workers[index].harness_name.clone(),
+                        model: workers[index].model_name.clone(),
+                        session_gen: cancel_gen,
+                        background: false,
+                        cancellable: false,
+                        updated_at: wall_now,
+                    })
+                    r.store.state.record_notice(viz.contract.NoticeEntry {
+                        target: dest,
+                        severity: .Warning,
+                        title: "task ${task_id.value} belongs to superseded session ${cancel_gen.value}; cancel aborted",
+                        harness: workers[index].harness_name.clone(),
+                        model: workers[index].model_name.clone(),
+                        session_gen: workers[index].session_gen,
+                        background: false,
+                        created_at: wall_now,
+                    })
                 }
             }
         }
@@ -1024,10 +1065,8 @@ priv fn Runtime.drive(
             } else {
                 (viz.contract.EntryPos { value: 0 }, "")
             }
+            workers[index].instructions = conv_instr
             let wire_prompt = build_wire_prompt(dest, t.revision, ctx_since, t.prompt, .SessionLost, .Some(to_harness.clone()), to_harness)
-            if !conv_instr.is_empty() {
-                wire_prompt = compose_instructions(conv_instr, wire_prompt)
-            }
             let blob_bytes = if t.attachments.is_empty() {
                 Map.new<viz.contract.BlobDigest, Vec<u8>>()
             } else {
@@ -1052,8 +1091,18 @@ priv fn Runtime.drive(
             if change is .Started {
                 let .Some(binding) = workers[index].binding else { fail .Unavailable }
                 let discovered_ver = protocol_number(workers[index].version)
-                r.record_progress(job, change, .Some(binding.clone()), wall_now)?
-                r.record_discovered_version(workers[index].harness_name, discovered_ver, workers[index].caps_steering, workers[index].protocol.offers.config_options.view_of())
+                let current_instr = for conv in r.snapshot_view().catalog.threads {
+                    if conv.target == dest { break effective_conv_instructions(conv) }
+                } else {
+                    ""
+                }
+                let save_binding: Option<Binding> = if current_instr == workers[index].instructions {
+                    .Some(binding.clone())
+                } else {
+                    .None
+                }
+                r.record_progress(job, change, save_binding, wall_now)?
+                r.record_discovered_version(workers[index].harness_name, discovered_ver, workers[index].caps_steering, [])
                 ops.log_turn_started(dest, job.id, harness_tag)
             } else {
                 r.progress(job, change, wall_now)?
@@ -1066,16 +1115,30 @@ priv fn Runtime.drive(
             }
             if change is .Completed | .Cancelled {
                 workers[index].active = .None
+                let current_instr = for conv in r.snapshot_view().catalog.threads {
+                    if conv.target == dest { break effective_conv_instructions(conv) }
+                } else {
+                    ""
+                }
+                let instructions_stale = current_instr != workers[index].instructions
                 let has_unresolved_side = workers[index].steering.is_some()
                     || workers[index].cancelling_task.is_some()
                     || workers[index].protocol.has_side_pending()
-                    || !(workers[index].config_step is .None)
-                if !workers[index].ready || has_unresolved_side {
+                    || workers[index].config_sync.is_waiting()
+                    || workers[index].config_req.is_some()
+                if !workers[index].ready || has_unresolved_side || instructions_stale {
                     r.store.state.clear_commands(dest)
                     r.drop_pending_controls_for(dest)
                     let _ = pool.retire(dest, .Stopped)
                     let .Ok(stale) = try workers.swap_remove(index) else { fail .Unavailable }
-                    ops.log_worker_evicted(dest, if !stale.ready { "cancelled_unready" } else { "unresolved_side_rpc" })
+                    let evict_reason = if !stale.ready {
+                        "cancelled_unready"
+                    } else if instructions_stale {
+                        "instructions_changed"
+                    } else {
+                        "unresolved_side_rpc"
+                    }
+                    ops.log_worker_evicted(dest, evict_reason)
                     Worker.close(move stale)
                 } else {
                     for retired in pool.mark_idle(dest, now) { to_close.push(retired) }

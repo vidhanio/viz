@@ -45,9 +45,9 @@ priv fn read_prompt(prompt: PromptSource) -> str needs { std.sys.Stdio } fails {
     }
 }
 
-/// Loops `link.refresh` after `link.perform` until the client's snapshot revision
-/// catches up to the accepted revision of `outcome` (or the server reports `.Idle`),
-/// preventing stale CLI views when >64 concurrent deltas are queued.
+/// Loops `link.refresh` after `link.perform` until the server's delta batch is
+/// drained (`!link.has_more_deltas()` or `.Idle`) at or past `target_rev`, so split
+/// >64-delta batches at the same revision never leave stale CLI views.
 fn refresh_after_perform(
     mut link: viz.connection.PeerLink,
     mut c: viz.client.Client,
@@ -57,11 +57,16 @@ fn refresh_after_perform(
         .Accepted(rev) => rev.value
         _ => 0u64
     }
-    loop {
+    for _ in 0u64..128u64 {
         let delivery = link.refresh(mut c)?
         if delivery == .Idle { return }
-        if target_rev > 0u64 && c.snapshot().revision.value >= target_rev { return }
-        if target_rev == 0u64 { return }
+        if delivery == .Snapshot {
+            if target_rev == 0u64 || c.snapshot().revision.value >= target_rev { return }
+            continue
+        }
+        if delivery == .Event && !link.has_more_deltas() {
+            if target_rev == 0u64 || c.snapshot().revision.value >= target_rev { return }
+        }
     }
 }
 
@@ -259,7 +264,21 @@ pub linear struct PreparedWorktreeRun {
     priv batch: viz.client.AttachmentBatch
     priv detach: bool
     priv json: bool
-    priv allocated: Option<(u64, u64)>
+}
+
+/// Linear post-allocation session carrying the server-allocated `(project_id, thread_id)`.
+/// Only obtainable by consuming `PreparedWorktreeRun.allocate_thread`, eliminating any
+/// unallocated `Option` fallback inside `finish_admitted`.
+pub linear struct AllocatedWorktreeRun {
+    priv link: viz.connection.PeerLink
+    priv client: viz.client.Client
+    priv project_id: u64
+    priv thread_id: u64
+    priv prompt: str
+    priv selection: SelectionArgs
+    priv batch: viz.client.AttachmentBatch
+    priv detach: bool
+    priv json: bool
 }
 
 /// Returns the resolved `--project` directory when `--project` was explicitly specified.
@@ -339,7 +358,6 @@ pub fn prepare_worktree_run(
             batch,
             detach: args.detach,
             json,
-            allocated: .None,
         })
         .Err(code) => {
             viz.connection.PeerLink.close(move link, mut client)
@@ -348,37 +366,52 @@ pub fn prepare_worktree_run(
     }
 }
 
-/// Allocates the thread on the server prior to admitting worktree ownership.
-/// If this fails, the caller still holds `UnadmittedWorktree` and may roll back safely.
-pub fn PreparedWorktreeRun.allocate_thread(mut p: PreparedWorktreeRun) -> Result<(), u8> needs { std.sys.Stdio, std.sys.Net, std.sys.Clock } {
-    try {
-        let (project_id, thread_id) = commit_thread_target(p.planned, mut p.link, mut p.client)?
-        p.allocated = .Some((project_id, thread_id))
-        .Ok(())
+/// Consumes `PreparedWorktreeRun` to allocate the thread on the server prior to admitting
+/// worktree ownership. On failure, closes the connection and returns `.Err(code)` so the
+/// caller still holds `UnadmittedWorktree` and may roll back safely.
+pub fn PreparedWorktreeRun.allocate_thread(
+    move p: PreparedWorktreeRun,
+) -> Result<AllocatedWorktreeRun, u8> needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let PreparedWorktreeRun { link, client, prompt, planned, selection, batch, detach, json, .. } = move p
+    let alloc_res: Result<(u64, u64), u8> = try {
+        .Ok(commit_thread_target(planned, mut link, mut client)?)
     } catch {
-        viz.connection.Failure.Incompatible(reason) => .Err(report_connection_failure(.Incompatible(reason), p.link.recent_stderr(), ""))
-        viz.connection.Failure.TimedOut => .Err(report_connection_failure(.TimedOut, p.link.recent_stderr(), ""))
-        viz.connection.Failure.Lost => .Err(report_connection_failure(.Lost, p.link.recent_stderr(), ""))
-        viz.connection.Failure.Denied(reason) => .Err(report_connection_failure(.Denied(reason), p.link.recent_stderr(), ""))
-        viz.connection.Failure.Capacity => .Err(report_connection_failure(.Capacity, p.link.recent_stderr(), ""))
-        viz.connection.Failure.Refused => .Err(report_connection_failure(.Refused, p.link.recent_stderr(), ""))
+        viz.connection.Failure.Incompatible(reason) => .Err(report_connection_failure(.Incompatible(reason), link.recent_stderr(), ""))
+        viz.connection.Failure.TimedOut => .Err(report_connection_failure(.TimedOut, link.recent_stderr(), ""))
+        viz.connection.Failure.Lost => .Err(report_connection_failure(.Lost, link.recent_stderr(), ""))
+        viz.connection.Failure.Denied(reason) => .Err(report_connection_failure(.Denied(reason), link.recent_stderr(), ""))
+        viz.connection.Failure.Capacity => .Err(report_connection_failure(.Capacity, link.recent_stderr(), ""))
+        viz.connection.Failure.Refused => .Err(report_connection_failure(.Refused, link.recent_stderr(), ""))
+    }
+    match alloc_res {
+        .Ok((project_id, thread_id)) => .Ok(AllocatedWorktreeRun {
+            link: move link,
+            client: move client,
+            project_id,
+            thread_id,
+            prompt,
+            selection,
+            batch,
+            detach,
+            json,
+        })
+        .Err(code) => {
+            viz.connection.PeerLink.close(move link, mut client)
+            .Err(code)
+        }
     }
 }
 
-/// Consumes the prepared run after worktree ownership has been linearly admitted,
+/// Consumes `AllocatedWorktreeRun` after worktree ownership has been linearly admitted,
 /// relocating the thread to `worktree_path`, applying selection, submitting the prompt,
 /// and following the turn (unless `--detach`).
-pub fn PreparedWorktreeRun.finish_admitted(
-    move p: PreparedWorktreeRun,
+pub fn AllocatedWorktreeRun.finish_admitted(
+    move p: AllocatedWorktreeRun,
     worktree_path: str,
 ) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
-    let PreparedWorktreeRun { link, client, prompt, planned, selection, batch, detach, json, allocated, .. } = move p
+    let AllocatedWorktreeRun { link, client, project_id, thread_id, prompt, selection, batch, detach, json } = move p
     defer viz.connection.PeerLink.close(move link, mut client)
     try {
-        let (project_id, thread_id) = match allocated {
-            .Some(pair) => pair
-            .None => commit_thread_target(planned, mut link, mut client)?
-        }
         let created = viz.client.destination(project_id, thread_id)
         let move_cmd = client.relocate(created, worktree_path)
         link.perform(mut client, move_cmd)?
@@ -419,7 +452,18 @@ pub fn run_action(
     machine_id: u64 = 1u64,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let wait_meta = command_wait_deadline(command)
-    let link = match (try viz.connection.PeerLink.open_unix(socket)) {
+    let open_res = match wait_meta {
+        .Some((end_ns, mode, brief)) => {
+            let now = std.sys.Clock.now()
+            if now >= end_ns {
+                write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, [])?
+                return 124
+            }
+            try viz.connection.PeerLink.open_unix_within(socket, end_ns - now)
+        }
+        .None => try viz.connection.PeerLink.open_unix(socket)
+    }
+    let link = match move open_res {
         .Ok(opened) => move opened
         .Err(_) => {
             if wait_meta is .Some((end_ns, mode, brief)) && std.sys.Clock.now() >= end_ns {
