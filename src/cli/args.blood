@@ -83,7 +83,6 @@ pub struct RunArgs {
     pub cwd: Option<PathArg> = .None
     pub selection: SelectionArgs = SelectionArgs {}
     pub attachments: Vec<PathArg> = []
-    pub force_agent: bool = false
     pub detach: bool
 }
 
@@ -103,7 +102,7 @@ pub enum WaitMode { All, Any }
 /// Validated client command dispatched against a server peer.
 pub enum ClientCommand {
     Run(RunArgs)
-    Send { thread: TargetRef, prompt: PromptSource, attachments: Vec<PathArg>, queue: bool, force_agent: bool, detach: bool }
+    Send { thread: TargetRef, prompt: PromptSource, attachments: Vec<PathArg>, queue: bool, detach: bool }
     DiscordSend { place: DiscordPlace, profile: Option<DiscordProfileArg>, caller: Option<PositiveId>, reply: Option<PositiveId>, prompt: PromptSource, attachments: Vec<PathArg> }
     DiscordRead { place: DiscordPlace, profile: Option<DiscordProfileArg>, caller: Option<PositiveId>, limit: u64, before: Option<PositiveId> }
     DiscordReact { place: DiscordPlace, profile: Option<DiscordProfileArg>, caller: Option<PositiveId>, message: PositiveId, emoji: str }
@@ -184,10 +183,6 @@ pub enum Parsed {
     Client { machine: Option<MachineArg>, command: ClientCommand, json: bool }
     /// Run a multi-machine federated command (`viz machines`, `--all-machines`).
     Federated { command: FederatedCommand, json: bool }
-    /// Run a local Git inspection command.
-    Git { action: GitAction, json: bool }
-    /// Run a local Git worktree lifecycle command.
-    Worktree { action: WorktreeAction, json: bool }
     /// Create a fresh linked worktree and run a thread inside it.
     RunWorktree { repo: PathArg, branch: Option<BranchNameArg>, run: RunArgs, json: bool }
     /// Already produced output (help, completions, or usage error) and exit code.

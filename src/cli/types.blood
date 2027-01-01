@@ -380,31 +380,9 @@ impl cli.Value for BranchNameArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Non-empty Git revision or ref specifier (e.g. `HEAD`, `main`, `abc1234`, `HEAD~1`).
-@derive(Eq)
-pub struct GitRefArg { pub value: str }
-
-pub fn GitRefArg.parse(text: str) -> GitRefArg fails { cli.ValueError } {
-    let trimmed = text.trim()
-    if trimmed.is_empty() || trimmed.starts_with("-") || trimmed.contains("\0") {
-        fail cli.ValueError { text: text.clone(), expected: "a valid Git revision or ref", detail: "" }
-    }
-    let bytes: [u8] = trimmed
-    for i in 0u64..bytes.len() {
-        let b = bytes[i]
-        if b <= 32u8 || b == 127u8 {
-            fail cli.ValueError { text: text.clone(), expected: "a valid Git revision or ref", detail: "" }
-        }
-    }
-    GitRefArg { value: trimmed }
-}
-
-impl cli.Value for GitRefArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        GitRefArg.parse(last_text(move texts, "a valid Git revision or ref")?)?
-    }
-    fn choices() -> Vec<str> { [] }
+/// Encode a JSON value as a single newline-terminated line to stdout.
+fn write_json_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.json.encode(value)}\n")?
 }
 
 /// Validated external Discord channel target (`discord:<channel_id>`).

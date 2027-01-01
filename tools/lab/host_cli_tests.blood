@@ -18,7 +18,7 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         for sub in [
             "server", "run", "send", "stop", "show", "search", "list", "models", "usage",
             "project", "thread", "queue", "questions", "answer", "tasks",
-            "bot", "watch", "wait", "message", "git", "worktree", "completions",
+            "bot", "watch", "wait", "message", "completions",
         ] {
             assert(help.contains(sub))
         }
@@ -48,6 +48,9 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         cli_proc_assert_unavailable(cfg, ["run", "hello", "--id", "1"])?
         cli_proc_assert_unavailable(cfg, ["run", "--stdin"])?
         cli_proc_assert_unavailable(cfg, ["send", "1", "--stdin"])?
+        cli_proc_assert_unavailable(cfg, ["git", "diff"])?
+        cli_proc_assert_unavailable(cfg, ["worktree", "create", "/tmp/w", "--branch", "x"])?
+        cli_proc_assert_unavailable(cfg, ["send", "1", "/stop", "--command"])?
 
         // [P1-14] Offline exit 2 validation before touching daemon or state dir.
         cli_proc_assert_unavailable(cfg, ["search", ""])?
@@ -105,7 +108,7 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
 }
 
 @tag("process")
-test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, --command /stop, --queue, non-UTF-8 stdin, wait deleted" {
+test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slash prompts, --queue, non-UTF-8 stdin, wait deleted" {
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vc-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -158,24 +161,14 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, --command /s
             let gc_after_empty = proc_cli(cfg, ["blob", "gc", "--retention", "0s", "--json"])?
             assert(std.json.Cursor.new(gc_after_empty).field("removed")?.as_u64()? == 0)
 
-            // [P0-20] viz send THREAD "/stop" --command sends /stop to the agent; /help --json emits valid JSON; /stop --tree stops subtree.
+            // Prompts starting with '/' go straight to the agent literally (no CLI slash interpreter).
             let base_create = proc_cli(cfg, ["thread", "create", "Base", "--json"])?
             let base_tid = std.json.Cursor.new(base_create).field("thread")?.as_u64()?
-            assert(proc_cli(cfg, ["send", "$base_tid", "/stop", "--command"])? == "started /stop\n")
-
-            let slash_help_json = proc_cli(cfg, ["send", "$base_tid", "/help --json"])?
-            let sh_cur = std.json.Cursor.new(slash_help_json)
-            assert(sh_cur.field("help")?.as_str()?.contains("Usage: viz"))
-            assert(proc_json_count(sh_cur.field("commands")?)? >= 5u64)
-
-            let bad_stop_arg = proc_cli_raw(cfg, ["send", "$base_tid", "/stop bogus"])?
-            assert(!bad_stop_arg.timed_out && bad_stop_arg.status == .Code { code: 2 })
-            assert(bad_stop_arg.stdout.is_empty())
-
-            let stop_tree_json = proc_cli(cfg, ["send", "$base_tid", "/stop --tree", "--json"])?
-            let st_cur = std.json.Cursor.new(stop_tree_json)
-            assert(st_cur.field("tree")?.as_bool()?)
-            assert(st_cur.field("stopped")?.as_bool()?)
+            assert(proc_cli(cfg, ["send", "$base_tid", "/stop"])? == "started /stop\n")
+            assert(proc_cli(cfg, ["send", "$base_tid", "/help --json"])? == "started /help --json\n")
+            assert(proc_cli(cfg, ["send", "$base_tid", "//literal"])? == "started //literal\n")
+            let slash_run_json = proc_cli(cfg, ["run", "/custom-slash", "--json"])?
+            assert(std.json.Cursor.new(slash_run_json).field("output")?.as_str()? == "started /custom-slash")
 
             // [P0-19] viz send --queue never prints "steered".
             let _ = proc_cli(cfg, ["send", "$base_tid", "hold", "--detach"])?
@@ -242,5 +235,155 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, --command /s
             server
         }
         proc_shutdown_server(move done_srv, cfg, "")?
+    }
+}
+
+@tag("process")
+test "viz run --worktree --branch runs worker inside the created linked worktree" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vg-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_git_env(dir.path())?
+        let bash = proc_bash()?
+
+        // Harness records worker cwd to $HOME/worker_dirs before exec'ing scripted-agent.
+        let harness = std.path.join(cfg.root, "agent")
+        proc_write_exec(
+            harness,
+            "#!$bash\npwd >> \"$$HOME/worker_dirs\"\nexec \"${cfg.agent_bin}\"\n",
+        )?
+        let enc_harness = std.json.encode(harness)
+        std.sys.write_text(cfg.config, "harness = $enc_harness\nacp_version = 2\n")?
+
+        let repo = std.path.join(cfg.root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = proc_git(cfg, repo, ["init", "-b", "main"])?
+        std.sys.write_text(std.path.join(repo, "readme.txt"), "hello repo\n")?
+        let _ = proc_git(cfg, repo, ["add", "readme.txt"])?
+        let _ = proc_git(cfg, repo, ["commit", "-m", "init"])?
+
+        let server = {
+            let srv = proc_start_server(cfg)?
+            errdefer proc_abort_server(move srv)
+
+            let created = proc_cli(cfg, [
+                "run", "hello worktree",
+                "--worktree",
+                "--branch", "feat-test",
+                "--detach",
+                "--json",
+            ], repo)?
+            let thread_id = std.json.Cursor.new(created).field("thread")?.as_u64()?
+            proc_show_contains(cfg, "$thread_id", "started hello worktree\n[completed]")?
+
+            let expected_wt = proc_expected_worktree_path(cfg, repo, "feat-test")?
+            assert(std.sys.Fs.exists(std.path.join(expected_wt, "readme.txt"))?)
+
+            let t_json = proc_cli(cfg, ["thread", "show", "$thread_id", "--json"])?
+            assert(std.json.Cursor.new(t_json).field("cwd")?.as_str()? == expected_wt)
+
+            let wt_branch = proc_git(cfg, expected_wt, ["rev-parse", "--abbrev-ref", "HEAD"])?.trim()
+            assert(wt_branch == "feat-test")
+
+            let dirs = proc_read_lines(cfg.root, "worker_dirs")?
+            assert(!dirs.is_empty() && dirs[dirs.len() - 1] == expected_wt)
+
+            // --project resolves to that project's repo root from a non-repo CWD, and two repos
+            // using the same --branch name do not collide thanks to repo-hash namespacing.
+            let repo2 = std.path.join(cfg.root, "repo2")
+            std.sys.Fs.make_dir_all(repo2)?
+            let _ = proc_git(cfg, repo2, ["init", "-b", "main"])?
+            std.sys.write_text(std.path.join(repo2, "second.txt"), "repo two\n")?
+            let _ = proc_git(cfg, repo2, ["add", "second.txt"])?
+            let _ = proc_git(cfg, repo2, ["commit", "-m", "init2"])?
+
+            let _ = proc_cli(cfg, ["project", "create", "RepoA", "--dir", repo.clone(), "--json"])?
+            let _ = proc_cli(cfg, ["project", "create", "RepoB", "--dir", repo2.clone(), "--json"])?
+
+            let run_a = proc_cli(cfg, [
+                "run", "from proj a",
+                "--project", "RepoA",
+                "--worktree",
+                "--branch", "shared-br",
+                "--detach",
+                "--json",
+            ], cfg.root)?
+            let run_b = proc_cli(cfg, [
+                "run", "from proj b",
+                "--project", "RepoB",
+                "--worktree",
+                "--branch", "shared-br",
+                "--detach",
+                "--json",
+            ], cfg.root)?
+            let tid_a = std.json.Cursor.new(run_a).field("thread")?.as_u64()?
+            let tid_b = std.json.Cursor.new(run_b).field("thread")?.as_u64()?
+            proc_show_contains(cfg, "$tid_a", "started from proj a\n[completed]")?
+            proc_show_contains(cfg, "$tid_b", "started from proj b\n[completed]")?
+
+            let wt_a = proc_expected_worktree_path(cfg, repo, "shared-br")?
+            let wt_b = proc_expected_worktree_path(cfg, repo2, "shared-br")?
+            assert(wt_a != wt_b)
+            assert(std.sys.Fs.exists(std.path.join(wt_a, "readme.txt"))?)
+            assert(std.sys.Fs.exists(std.path.join(wt_b, "second.txt"))?)
+
+            // Post-admission exit 3 (pending question) preserves worktree & branch and prints path on stderr.
+            let q_out = proc_cli_raw(cfg, [
+                "run", "permission",
+                "--worktree",
+                "--branch", "wt-preserve-q",
+            ], repo)?
+            assert(!q_out.timed_out && q_out.status == .Code { code: 3 })
+            let wt_q = proc_expected_worktree_path(cfg, repo, "wt-preserve-q")?
+            assert(q_out.stderr.contains("worktree preserved at $wt_q"))
+            assert(std.sys.Fs.exists(std.path.join(wt_q, "readme.txt"))?)
+            let q_branches = proc_git(cfg, repo, ["branch", "--list", "wt-preserve-q"])?
+            assert(q_branches.contains("wt-preserve-q"))
+
+            // Post-admission exit 5 (cancelled via viz stop) preserves worktree & branch and prints path on stderr.
+            let cancel_cmd = proc_build_cmd(cfg, [
+                "run", "hold",
+                "--title", "CancelWtThread",
+                "--worktree",
+                "--branch", "wt-preserve-cancel",
+            ], repo)
+            cancel_cmd.timeout_ns = 0
+            let cancel_child = {
+                let child = std.sys.spawn_io(cancel_cmd, std.sys.SpawnOptions {
+                    stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+                })?
+                errdefer child.abort()
+                let buf = std.bytes.Bytes.new()
+                let deadline = std.sys.Clock.now() + std.time.seconds(10).ns.to_u64()
+                while buf.len() < 7u64 {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline { fail std.sys.io(.TimedOut, "waiting for cancel worktree start") }
+                    let n = child.read_stdout_within(mut buf, deadline - now)?
+                    if n == 0 { fail std.sys.io(.Other { code: 0 }, "unexpected EOF waiting for cancel worktree start") }
+                }
+                let list_json = proc_cli(cfg, ["list", "--json"])?
+                let lc = std.json.Cursor.new(list_json)
+                let cancel_tid: u64 = 0
+                while lc.next_elem()? is .Some(el) {
+                    if el.field("title")?.as_str()? == "CancelWtThread" {
+                        cancel_tid = el.field("thread")?.as_u64()?
+                    }
+                }
+                assert(cancel_tid > 0)
+                let _ = proc_cli(cfg, ["stop", "$cancel_tid"])?
+                let _ = child.wait_within(std.time.seconds(10).ns.to_u64())?
+                child
+            }
+            let cancel_out = cancel_child.close()?
+            assert(!cancel_out.timed_out && cancel_out.status == .Code { code: 5 })
+            let wt_c = proc_expected_worktree_path(cfg, repo, "wt-preserve-cancel")?
+            assert(cancel_out.stderr.contains("worktree preserved at $wt_c"))
+            assert(std.sys.Fs.exists(std.path.join(wt_c, "readme.txt"))?)
+            let c_branches = proc_git(cfg, repo, ["branch", "--list", "wt-preserve-cancel"])?
+            assert(c_branches.contains("wt-preserve-cancel"))
+
+            srv
+        }
+        proc_shutdown_server(move server, cfg, "")?
     }
 }

@@ -1,0 +1,146 @@
+namespace viz.runtime
+
+// Focused tests for lean `viz run --worktree` lifecycle: BranchName validation,
+// RepoRoot resolution (rejecting bare/non-repos), LFS/SSH `.git/config` compatibility,
+// and linear `UnadmittedWorktree.rollback` guards.
+
+test "BranchName.parse validates safe git branch names" {
+    assert (try BranchName.parse("feat/worktree-1")) == .Ok(BranchName { value: "feat/worktree-1" })
+    assert (try BranchName.parse("viz/wt-deadbeef")) == .Ok(BranchName { value: "viz/wt-deadbeef" })
+    assert (try BranchName.parse("release_2.0")) == .Ok(BranchName { value: "release_2.0" })
+
+    let bad_names: Vec<str> = [
+        "",
+        "   ",
+        "-leading-dash",
+        "bad..branch",
+        "bad~1",
+        "bad^2",
+        "bad:ref",
+        "bad?glob",
+        "bad*glob",
+        "bad[0]",
+        "bad\\slash",
+        "bad@{0}",
+        "@",
+        "trailing.",
+        "branch.lock",
+        "dir.lock/sub",
+        "dir/.hidden",
+        "/leading",
+        "trailing/",
+        "double//slash",
+        "has space",
+        "has\ttab",
+        "has\nnewline",
+    ]
+    for bad in bad_names {
+        assert (try BranchName.parse(bad)) is .Err(.InvalidBranch { .. })
+    }
+    let with_nul = std.text.from_utf8([97u8, 0u8, 98u8])?
+    assert (try BranchName.parse(with_nul)) is .Err(.InvalidBranch { .. })
+}
+
+priv fn wt_git_run(cwd: str, args: [str]) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    let path_val = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
+    cmd.env = .Some([
+        "PATH=$path_val",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Viz Test",
+        "GIT_AUTHOR_EMAIL=test@viz.local",
+        "GIT_COMMITTER_NAME=Viz Test",
+        "GIT_COMMITTER_EMAIL=test@viz.local",
+    ])
+    cmd.timeout_ns = std.time.seconds(10).ns.to_u64()
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn wt_git_must(cwd: str, args: [str]) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let out = wt_git_run(cwd, args)?
+    assert out.status == .Code { code: 0u8 }
+    out.stdout.trim()
+}
+
+@tag("host")
+test "worktree succeeds with LFS/SSH git config, resolves RepoRoot, and enforces rollback guards" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("viz-wt-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let repo = dir.join("repo")?
+        let sub = std.path.join(repo, "nested/sub")
+        let bare = dir.join("bare.git")?
+        let plain = dir.join("plain")?
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(bare)?
+        std.sys.Fs.make_dir_all(plain)?
+
+        let _ = wt_git_must(bare, ["init", "--bare"])?
+        let _ = wt_git_must(repo, ["init", "-b", "main"])?
+        // Configure repo-local LFS filter and custom SSH command: must NOT be refused!
+        let _ = wt_git_must(repo, ["config", "--local", "filter.lfs.smudge", "cat"])?
+        let _ = wt_git_must(repo, ["config", "--local", "filter.lfs.clean", "cat"])?
+        let _ = wt_git_must(repo, ["config", "--local", "core.sshCommand", "ssh -o BatchMode=yes"])?
+        std.sys.write_text(std.path.join(repo, ".gitattributes"), "*.lfs filter=lfs\n")?
+        std.sys.write_text(std.path.join(repo, "asset.lfs"), "lfs-payload\n")?
+        std.sys.write_text(std.path.join(sub, "file.txt"), "hello\n")?
+        let _ = wt_git_must(repo, ["add", "-A"])?
+        let _ = wt_git_must(repo, ["commit", "-m", "initial"])?
+
+        // 1. RepoRoot.parse resolves subdirectory to top-level and refuses bare / non-repos.
+        let root_from_sub = RepoRoot.parse(sub)?
+        let expected_root = std.sys.Fs.resolve(repo)?
+        assert root_from_sub.path == expected_root
+        assert (try RepoRoot.parse(bare)) is .Err(.BareRepo { .. })
+        assert (try RepoRoot.parse(plain)) is .Err(.NotARepo { .. })
+        assert (try RepoRoot.parse("   ")) is .Err(.NotARepo { .. })
+
+        // 2. create_unadmitted_worktree succeeds in LFS/SSH-configured repo and commits cleanly.
+        let wt_ok = dir.join("wt-lfs-ok")?
+        let tok_ok = create_unadmitted_worktree(root_from_sub, wt_ok, BranchName.parse("feat/lfs-ok")?)?
+        assert tok_ok.branch() == "feat/lfs-ok"
+        let created = UnadmittedWorktree.commit(move tok_ok)
+        assert created.branch.value == "feat/lfs-ok"
+        assert std.sys.Fs.read_text(std.path.join(wt_ok, "asset.lfs"))? == "lfs-payload\n"
+
+        // Existing path is refused with AlreadyExists.
+        match (try create_unadmitted_worktree(root_from_sub, wt_ok, BranchName.parse("feat/dup")?)) {
+            .Err(.AlreadyExists { .. }) => {}
+            .Err(_) => assert false
+            .Ok(tok) => {
+                let _ = UnadmittedWorktree.commit(move tok)
+                assert false
+            }
+        }
+
+        // 3. rollback removes worktree AND deletes branch when tip is unchanged.
+        let wt_rb = dir.join("wt-rollback")?
+        let tok_rb = create_unadmitted_worktree(root_from_sub, wt_rb, BranchName.parse("feat/rb")?)?
+        let existed_before_rb = (try std.sys.Fs.exists(std.path.join(wt_rb, "asset.lfs"))).ok() ?? false
+        UnadmittedWorktree.rollback(move tok_rb)?
+        assert existed_before_rb
+        assert !std.sys.Fs.exists(wt_rb)?
+        assert wt_git_run(repo, ["rev-parse", "--verify", "refs/heads/feat/rb"])?.status != .Code { code: 0u8 }
+
+        // 4. rollback refuses when a commit moved the branch tip, preserving worktree & branch.
+        let wt_moved = dir.join("wt-moved")?
+        let tok_moved = create_unadmitted_worktree(root_from_sub, wt_moved, BranchName.parse("feat/moved")?)?
+        let advanced = match (try {
+            std.sys.write_text(std.path.join(wt_moved, "work.txt"), "precious\n")?
+            let a = wt_git_run(wt_moved, ["add", "work.txt"])?
+            let c = wt_git_run(wt_moved, ["commit", "-m", "advance branch"])?
+            a.status == .Code { code: 0u8 } && c.status == .Code { code: 0u8 }
+        }) {
+            .Ok(ok) => ok
+            .Err(_) => false
+        }
+        let rb_res = try UnadmittedWorktree.rollback(move tok_moved)
+        assert advanced && rb_res is .Err(err) && err.message.contains("moved")
+        assert std.sys.Fs.exists(std.path.join(wt_moved, "work.txt"))?
+        assert wt_git_run(repo, ["rev-parse", "--verify", "refs/heads/feat/moved"])?.status == .Code { code: 0u8 }
+    }
+}

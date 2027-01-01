@@ -221,13 +221,10 @@ host = "remote.test"
                 assert(!std.sys.Fs.exists(local_attach_path)?)
 
                 // 3. Create linked worktree on Server 2, then delegate remote child over SSH with attachment + detach.
-                let wt2_path = std.path.join(std.path.join(cfg2.state, "worktrees"), "feat-remote-acc")
-                let _ = proc_cli(cfg2, [
-                    "worktree", "create", wt2_path.clone(),
-                    "--branch", "feat-remote-acc",
-                    "--repo", repo2.clone(),
-                    "--json",
-                ])?
+                let wt2_base = std.path.join(cfg2.state, "worktrees")
+                std.sys.Fs.make_dir_all(wt2_base)?
+                let wt2_path = std.path.join(wt2_base, "feat-remote-acc")
+                let _ = proc_git(cfg2, repo2, ["worktree", "add", "-b", "feat-remote-acc", "--", wt2_path.clone()])?
                 expected_wt2 = std.sys.Fs.resolve(wt2_path)?
 
                 let watcher_json = proc_cli(cfg1, [

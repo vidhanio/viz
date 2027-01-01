@@ -1,7 +1,7 @@
 namespace lab
 
 // Real-process tests for questions, deferral, background tasks, tool cancellation,
-// provenance tracking across session switches, and slash command resolution.
+// provenance tracking across session switches, and advertised agent commands.
 
 priv fn proc_wait_cancellable_tool(cfg: ProcEnv, thread: str, tool_id: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
     let ok = std.r#test.wait_until(std.time.seconds(5), std.time.millis(10)) {

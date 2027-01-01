@@ -418,29 +418,6 @@ fn list_command(args: ListArgs, json: bool, mut c: viz.core.client.Client) needs
     write_threads(c, scope, ThreadListViewOptions { tree: args.tree, include_archived: args.include_archived }, if json { .Json } else { .Plain })?
 }
 
-priv fn resolve_run_prompt(raw_prompt: str, force_agent: bool) -> Result<str, u8> needs { std.sys.Stdio } {
-    match viz.core.client.resolve_slash_input(raw_prompt, viz_slash_commands().view_of(), [], if force_agent { .ForceAgent } else { .Auto }) {
-        .LiteralText(text) => .Ok(text)
-        .AgentCommand { name, args: a } => .Ok(if a.is_empty() { "/$name" } else { "/$name $a" })
-        .UnknownSlash { name, args: a } => {
-            if force_agent {
-                .Ok(if a.is_empty() { "/$name" } else { "/$name $a" })
-            } else {
-                std.sys.Stdio.eprintln("unknown slash command '/$name' (prefix with '//' to send a literal slash or pass --command)")
-                .Err(EXIT_USAGE)
-            }
-        }
-        .VizCommand { name, .. } => {
-            if force_agent {
-                .Ok(raw_prompt.trim())
-            } else {
-                std.sys.Stdio.eprintln("viz command '/$name' cannot be used with viz run (prefix with '//' to send a literal slash or pass --command)")
-                .Err(EXIT_USAGE)
-            }
-        }
-    }
-}
-
 priv fn project_cwd_of(c: viz.core.client.Client, project_id: u64) -> Option<str> {
     for p in c.snapshot().catalog.projects {
         if p.id.value == project_id && !p.cwd.is_empty() {
@@ -451,7 +428,7 @@ priv fn project_cwd_of(c: viz.core.client.Client, project_id: u64) -> Option<str
 }
 
 fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
-    // Prompt was already read and slash-resolved once by `prevalidate_run_args`.
+    // Prompt was already read and validated by `prevalidate_run_args`.
     let prompt = match args.prompt {
         .Text(p) => p.clone()
         .Stdin => read_prompt(.Stdin)?

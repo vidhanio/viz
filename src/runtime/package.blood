@@ -7,8 +7,6 @@ Package {
     deps: [
         Dep { name: "acp" }
         Dep { name: "discord" }
-        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
-        Dep { name: "git.config", source: .Blood }
         Dep { name: "image", source: .Blood }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }

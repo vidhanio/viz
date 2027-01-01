@@ -151,17 +151,6 @@ pub fn Client.available_commands(c: Client, target: Option<viz.core.Target> = .N
     out
 }
 
-/// Converts advertised commands for `target` into `AgentCommand` entries for `resolve_slash_input`.
-pub fn Client.agent_commands_for(c: Client, target: viz.core.Target) -> Vec<AgentCommand> {
-    let out: Vec<AgentCommand> = []
-    for cmd in c.view.commands {
-        if cmd.target == target {
-            out.push(AgentCommand { name: cmd.name.clone(), description: cmd.description.clone() })
-        }
-    }
-    out
-}
-
 /// Returns tracked background/live tasks (optionally filtered to one thread).
 pub fn Client.background_tasks(c: Client, target: Option<viz.core.Target> = .None) -> Vec<viz.core.BackgroundTask> {
     let out: Vec<viz.core.BackgroundTask> = []

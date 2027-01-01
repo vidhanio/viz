@@ -55,20 +55,11 @@ priv fn read_prompt(prompt: PromptSource, allow_empty: bool = false) -> str need
     }
 }
 
-/// Validates and materializes `RunArgs.prompt` (reading stdin if `-` and resolving
-/// slash escapes once) BEFORE any network dial, attachment upload, worktree creation,
-/// or thread allocation occurs.
+/// Validates and materializes `RunArgs.prompt` (reading stdin if `-`) BEFORE any
+/// network dial, attachment upload, worktree creation, or thread allocation occurs.
 priv fn prevalidate_run_args(move args: RunArgs) -> RunArgs needs { std.sys.Stdio } fails { Exit, std.sys.IoError } {
-    let raw_prompt = read_prompt(args.prompt)?
-    let resolved = match resolve_run_prompt(raw_prompt, args.force_agent) {
-        .Ok(p) => p
-        .Err(code) => fail Exit { code }
-    }
-    if resolved.trim().is_empty() {
-        std.sys.Stdio.eprintln("prompt must be non-empty")
-        fail Exit { code: EXIT_USAGE }
-    }
-    args.prompt = .Text(move resolved)
+    let prompt_text = read_prompt(args.prompt)?
+    args.prompt = .Text(move prompt_text)
     move args
 }
 
@@ -127,10 +118,10 @@ priv fn execute(
     }
     match command {
         .Run(args) => return run_command(args, json, mut link, mut client)?
-        .Send { thread, prompt, attachments, queue, force_agent, detach } => {
+        .Send { thread, prompt, attachments, queue, detach } => {
             let text = read_prompt(prompt)?
             let mode: SubmitMode = if queue { .Queue } else { .Steer }
-            return follow(thread.as_key(), text, attachments.view_of(), FollowOptions { mode, force_agent, detach, json }, mut link, mut client)?
+            return follow(thread.as_key(), move text, attachments.view_of(), FollowOptions { mode, detach, json }, mut link, mut client)?
         }
         .DiscordSend { place, profile, caller, reply, prompt, attachments } => {
             return discord_send_command(place, profile, caller, reply, prompt, attachments.view_of(), json, mut link)?

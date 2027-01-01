@@ -106,8 +106,6 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
         }
         .Client { machine: .Some(machine), command, json } => run_on_machine(command, machine, json, resolve_path(.State)?, resolve_path(.Config)?)?
         .Federated { command, json } => run_federated_command(command, json, resolve_path(.State)?, resolve_path(.Config)?)?
-        .Git { action, json } => run_git_command(action, json)?
-        .Worktree { action, json } => run_worktree_command(move action, json)?
         .RunWorktree { repo, branch, run, json } => {
             let state = resolve_path(.State)?
             let config = resolve_path(.Config)?

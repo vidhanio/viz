@@ -14,7 +14,7 @@ test "help, completions, and removed/unknown commands" {
         let .Output { code: c, stdout: o, stderr: e } = parse(["completions", shell.clone()]) else { assert(false); return }
         assert(c == 0 && e.is_empty() && o.contains("viz"))
     }
-    let bad_cmds: Vec<Vec<str>> = [[], ["tui"], ["desktop"], ["unknown"], ["harnesses"], ["thread", "list"], ["completions", "powershell"], ["git", "status"], ["worktree", "preview", "/dst"]]
+    let bad_cmds: Vec<Vec<str>> = [[], ["tui"], ["desktop"], ["unknown"], ["harnesses"], ["thread", "list"], ["completions", "powershell"], ["git", "diff"], ["worktree", "create", "/dst", "--branch", "feat/x"]]
     for bad in bad_cmds {
         assert_usage_error(bad)
     }
@@ -59,14 +59,14 @@ test "core command parsing, flag conflicts, stdin dash, and offline validation" 
         assert_usage_error(bad_srv)
     }
 
-    // run & send: positional hyphenated prompts, '-' stdin, --attach order, --command, --queue, removed --id/--stdin
+    // run & send: positional hyphenated prompts, '-' stdin, --attach order, --queue, removed --command/--id/--stdin
     assert(parse(["run", "-leading-dash"]) is .Client { command: .Run(RunArgs { prompt: .Text("-leading-dash"), .. }), .. })
     assert(parse(["run", "-", "--detach"]) is .Client { command: .Run(RunArgs { prompt: .Stdin, detach: true, .. }), .. })
-    let .Client { command: .Send { thread: st, prompt: sp, attachments: satts, queue: sq, force_agent: sfa, .. }, .. } = parse([
-        "send", "3", "/review", "--attach", "a.png", "--attach", "b.log", "--attach", "a.png", "--queue", "--command",
+    let .Client { command: .Send { thread: st, prompt: sp, attachments: satts, queue: sq, .. }, .. } = parse([
+        "send", "3", "/review", "--attach", "a.png", "--attach", "b.log", "--attach", "a.png", "--queue",
     ]) else { assert(false); return }
-    assert(st == .Id(3) && sp == .Text("/review") && sq && sfa && satts == [PathArg { value: "a.png" }, PathArg { value: "b.log" }, PathArg { value: "a.png" }])
-    let bad_rss: Vec<Vec<str>> = [["run"], ["run", "   "], ["run", "hi", "--stdin"], ["run", "hi", "--id", "1"], ["run", "hi", "--parent", "1", "--root"], ["run", "hi", "--title", "  "], ["run", "hi", "--attach", ""], ["send", "0", "hi"], ["send", "1", "  "]]
+    assert(st == .Id(3) && sp == .Text("/review") && sq && satts == [PathArg { value: "a.png" }, PathArg { value: "b.log" }, PathArg { value: "a.png" }])
+    let bad_rss: Vec<Vec<str>> = [["run"], ["run", "   "], ["run", "hi", "--stdin"], ["run", "hi", "--id", "1"], ["run", "hi", "--command"], ["run", "hi", "--parent", "1", "--root"], ["run", "hi", "--title", "  "], ["run", "hi", "--attach", ""], ["send", "0", "hi"], ["send", "1", "  "], ["send", "1", "/stop", "--command"]]
     for bad_rs in bad_rss {
         assert_usage_error(bad_rs)
     }
@@ -80,11 +80,9 @@ test "core command parsing, flag conflicts, stdin dash, and offline validation" 
         assert_usage_error(bad_q)
     }
 
-    // project/thread/bot relative dir refusal vs local git/worktree relative dir acceptance
+    // project/thread/bot relative dir refusal
     assert(parse(["project", "create", "draft"], .Absent, .Some("/work/repo")) is .Client { command: .Project(.Create { name: "draft", dir: .Some(PathArg { value: "/work/repo" }) }), .. })
     assert(parse(["thread", "move", "1", "--inherit"]) is .Client { command: .Thread(.Move { thread: .Id(1), dir: .None, inherit: true }), .. })
-    assert(parse(["git", "diff", "--dir", "."]) is .Git { action: .Diff { dir: .Some(PathArg { value: "." }), .. }, .. })
-    assert(parse(["worktree", "create", "../wt", "--branch", "feat/rel"], .Absent, .Some("/work/repo")) is .Worktree { action: .Create { path: PathArg { value: "../wt" }, .. }, .. })
     let bad_dirs: Vec<Vec<str>> = [["project", "create", "d"], ["project", "create", "d", "--dir", "rel"], ["project", "move", "1", "--dir", "rel"], ["thread", "move", "1", "--dir", "rel"], ["thread", "move", "1", "--dir", "/tmp", "--inherit"], ["bot", "create", "Ops", "--dir", "rel"], ["bot", "create", "Ops", "--cwd", "/tmp"]]
     for bad_dir in bad_dirs {
         assert_usage_error(bad_dir)
@@ -118,11 +116,8 @@ test "core command parsing, flag conflicts, stdin dash, and offline validation" 
         ["watch", "3", "--all", "--any", "--from", "2"],
         ["wait", "3", "--all", "--any"],
         ["wait", "3", "--timeout", "0s"],
-        ["git", "diff", "--staged", "--unstaged"],
-        ["git", "diff", "--base", "main"],
-        ["git", "quote", "a.txt", "--start", "5", "--end", "2"],
-        ["worktree", "create", "/tmp/w", "--branch", "bad..name"],
         ["run", "x", "--branch", "feat/x"],
+        ["run", "x", "--worktree", "--branch", "bad..name"],
     ]
     for bad_sub in bad_subs {
         assert_usage_error(bad_sub)
@@ -195,7 +190,7 @@ test "Phase 2i: --machine, --all-machines, VIZ_THREAD remote isolation, and loca
     }
 
     // Offline/local-only commands reject --machine (both remote and local).
-    let local_onlys: Vec<Vec<str>> = [["server", "run"], ["server", "stdio"], ["server", "logs"], ["server", "validate"], ["completions", "bash"], ["git", "diff"], ["worktree", "remove", "/tmp/wt"], ["run", "hi", "--worktree"], ["machines"]]
+    let local_onlys: Vec<Vec<str>> = [["server", "run"], ["server", "stdio"], ["server", "logs"], ["server", "validate"], ["completions", "bash"], ["run", "hi", "--worktree"], ["machines"]]
     for local_only in local_onlys {
         let with_remote: Vec<str> = ["--machine", "remote"]
         let with_local: Vec<str> = ["--machine", "local"]
@@ -219,7 +214,6 @@ test "Discord target routing, flag isolation, queue edit, and terminal-safe huma
     let bad_discs: Vec<Vec<str>> = [
         ["send", "discord:123", "hi", "--queue"],
         ["send", "discord:123", "hi", "--detach"],
-        ["send", "discord:123", "hi", "--command"],
         ["send", "1", "hi", "--reply", "99"],
         ["send", "1", "hi", "--profile", "ops"],
         ["send", "discord:0", "hi"],
@@ -245,14 +239,7 @@ test "Discord target routing, flag isolation, queue edit, and terminal-safe huma
     assert(rendered.contains("\\x1b") && rendered.contains("\n    [msg:999] spoofed"))
 }
 
-test "slash dispatch, pre-mutation validation, wait deleted detection, stdin decoding, and exit codes" {
-    assert(decide_cli_slash("/stop", [], true) == .SendText("/stop"))
-    assert(decide_cli_slash("/stop --tree", [], false) == .LocalViz { name: "stop", args: "--tree" })
-    assert(decide_cli_slash("//stop", [], false) == .SendText("/stop"))
-    assert(decide_cli_slash("/unknown-cmd", [], false) == .Unknown("unknown-cmd"))
-    assert(parse_slash_stop_tree("--tree") == .Some(true) && parse_slash_stop_tree("bogus").is_none())
-    assert(parse_slash_help_json("--json", false) == .Some(true) && parse_slash_help_json("extra", false).is_none())
-
+test "pre-mutation validation, wait deleted detection, stdin decoding, literal slash prompts, and exit codes" {
     let client = viz.core.client.Client.new(viz.core.SessionId { value: 9 }, viz.core.Machine { value: 1 })
     assert(plan_thread_target(client, .None, .None, .None)? == PlannedThread { project_id: .None, parent_thread: .None, parent_cwd: .None, title: "" })
     let bad_proj: Option<PlannedThread> = try plan_thread_target(client, .Some(.Name("missing")), .None, .None)
@@ -300,8 +287,8 @@ test "slash dispatch, pre-mutation validation, wait deleted detection, stdin dec
         }
         assert(pre_code == EXIT_USAGE && std.sys.Stdio.Capture.stdout_text()?.is_empty())
 
-        // Escaped leading slashes unescape ONCE (not twice!).
-        assert(prevalidate_run_args(RunArgs { prompt: .Text("//stop"), project: .None, title: .None, parent: .None, detach: false })?.prompt == .Text("/stop"))
-        assert(prevalidate_run_args(RunArgs { prompt: .Text("///server/share"), project: .None, title: .None, parent: .None, detach: false })?.prompt == .Text("//server/share"))
+        // Leading slashes are preserved literally with zero CLI slash interpretation.
+        assert(prevalidate_run_args(RunArgs { prompt: .Text("/stop"), project: .None, title: .None, parent: .None, detach: false })?.prompt == .Text("/stop"))
+        assert(prevalidate_run_args(RunArgs { prompt: .Text("//stop"), project: .None, title: .None, parent: .None, detach: false })?.prompt == .Text("//stop"))
     }
 }

@@ -74,11 +74,9 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
             }
             assert(has_help_cmd)
 
-            // resolve-slash-input: literal //help, viz /help, and colliding agent /help --command.
-            assert(proc_cli(cfg, ["send", "2", "//help"])? == "started /help\n")
-            let slash_viz_help = proc_cli(cfg, ["send", "2", "/help"])?
-            assert(slash_viz_help.contains("Usage: viz") && !slash_viz_help.contains("started"))
-            assert(proc_cli(cfg, ["send", "2", "/help", "--command"])? == "started /help\n")
+            // Leading slashes are delivered literally straight to the agent (no CLI slash interpreter).
+            assert(proc_cli(cfg, ["send", "2", "/help"])? == "started /help\n")
+            assert(proc_cli(cfg, ["send", "2", "//help"])? == "started //help\n")
 
             // defer-a-question: permission exits 3 with runnable viz answer command;
             // ordinary send text cannot approve it; questions --next finds thread 2; answer completes turn.

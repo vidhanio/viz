@@ -43,9 +43,6 @@ Examples:
   viz watch cancel 1 --json
   viz wait 3 4 --any --brief --timeout 5m
   viz message 2 "Please verify release notes" --from 1 --json
-  viz git diff --staged
-  viz git quote src/main.blood --start 1 --end 20 --json
-  viz worktree create ../wt-feat --branch feat/demo --json
   viz run "Implement feature" --worktree --branch feat/demo
   viz server connectors --json
   viz server logs 1 --limit 50 --json
@@ -106,8 +103,6 @@ pub enum Action {
         branch: Option<BranchNameArg>
         @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt (repeatable, preserves order)")
         attach: Vec<PathArg>
-        @cli.Command(help: "Route a colliding /command to the agent instead of viz")
-        command: bool
         @cli.Command(help: "Print the new thread ID and exit after durable acceptance")
         detach: bool
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
@@ -119,8 +114,6 @@ pub enum Action {
         queue: bool
         @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt or Discord message (repeatable, preserves order)")
         attach: Vec<PathArg>
-        @cli.Command(help: "Route a colliding /command to the agent instead of viz (threads only)")
-        command: bool
         @cli.Command(help: "Exit silently after durable acceptance without waiting for completion (threads only)")
         detach: bool
         @cli.Command(value_name: "MESSAGE_ID", help: "Reply to a Discord message ID (discord:<channel_id> targets only)")
@@ -281,10 +274,6 @@ pub enum Action {
     }
     /// Inspect and maintain content-addressed blob storage.
     Blob { action: BlobAction }
-    /// Inspect local Git diffs and line quotes.
-    Git { action: GitAction }
-    /// Create and safely remove Git worktrees.
-    Worktree { action: WorktreeAction }
     /// Print a shell completion script.
     Completions {
         @cli.Command(positional: true, value_name: "SHELL", help: "Shell name")
@@ -595,64 +584,6 @@ pub enum WatchAction {
     Cancel {
         @cli.Command(positional: true, value_name: "ID", help: "Watch subscription ID")
         id: PositiveId
-    }
-}
-
-/// Local Git repository inspection subcommands.
-@derive(cli.Command)
-pub enum GitAction {
-    /// Compute a unified diff for the working tree, index, commit, or branch range.
-    Diff {
-        @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
-        dir: Option<PathArg>
-        @cli.Command(conflicts: "unstaged commit base head", help: "Diff staged index changes against HEAD")
-        staged: bool
-        @cli.Command(conflicts: "staged commit base head", help: "Diff unstaged working tree changes against index")
-        unstaged: bool
-        @cli.Command(value_name: "REV", conflicts: "staged unstaged base head", help: "Diff a single commit against its first parent")
-        commit: Option<GitRefArg>
-        @cli.Command(value_name: "REF", conflicts: "staged unstaged commit", help: "Base revision for a two-ref range diff (requires --head)")
-        base: Option<GitRefArg>
-        @cli.Command(value_name: "REF", conflicts: "staged unstaged commit", help: "Head revision for a two-ref range diff (requires --base)")
-        head: Option<GitRefArg>
-    }
-    /// Quote a 1-indexed line range from a file in the repository.
-    Quote {
-        @cli.Command(value_name: "LINE", help: "First 1-indexed line number to include")
-        start: PositiveId
-        @cli.Command(value_name: "LINE", help: "Last 1-indexed line number to include")
-        end: PositiveId
-        @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
-        dir: Option<PathArg>
-        @cli.Command(positional: true, value_name: "FILE", help: "File path relative to repository root (or inside it)")
-        file: PathArg
-    }
-}
-
-/// Safe Git worktree lifecycle subcommands.
-@derive(cli.Command)
-pub enum WorktreeAction {
-    /// Create a linked Git worktree on a new branch with optional viz setup command.
-    Create {
-        @cli.Command(value_name: "NAME", help: "New branch name for the linked worktree")
-        branch: BranchNameArg
-        @cli.Command(value_name: "DIR", help: "Source repository directory (defaults to current directory)")
-        repo: Option<PathArg>
-        @cli.Command(value_name: "REF", help: "Optional base commit or ref to branch from")
-        base: Option<GitRefArg>
-        @cli.Command(value_name: "CMD", help: "Optional viz-configured setup command to run in the new worktree")
-        setup: Option<str>
-        @cli.Command(value_name: "DURATION", help: "Setup command timeout (e.g. 30s, 2m; defaults to 60s)")
-        timeout: Option<DurationArg>
-        @cli.Command(positional: true, value_name: "PATH", help: "Destination path for the new linked worktree")
-        path: PathArg
-    }
-    /// Remove a linked worktree when safe, or forcibly with --force.
-    Remove {
-        @cli.Command(help: "Force removal even if uncommitted, untracked, or unmerged work exists")
-        force: bool
-        @cli.Command(positional: true, value_name: "PATH", help: "Linked worktree directory to remove")
-        path: PathArg
     }
 }
 

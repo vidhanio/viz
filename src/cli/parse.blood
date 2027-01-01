@@ -5,11 +5,6 @@ fn spec() -> cli.Spec {
     cli.describe<Cli>("viz")
 }
 
-/// Render help text for the root command.
-fn help_text(level: cli.HelpLevel = .Long) -> str {
-    cli.help(spec(), cli.ROOT_CMD, level)
-}
-
 /// Render a shell completion script from the single command definition.
 fn completion_script(shell: Shell) -> str {
     let target = match shell {
@@ -74,13 +69,10 @@ fn resolve_prompt(move prompt: str) -> PromptSource {
     if prompt == "-" { .Stdin } else { .Text(prompt) }
 }
 
-priv fn resolve_local_dir(move dir: Option<PathArg>, cwd: Option<str>) -> PathArg {
-    match move dir {
-        .Some(d) => d
-        .None => match cwd {
-            .Some(path) if !path.is_empty() => PathArg { value: path.clone() }
-            _ => PathArg { value: "." }
-        }
+priv fn resolve_local_dir(cwd: Option<str>) -> PathArg {
+    match cwd {
+        .Some(path) if !path.is_empty() => PathArg { value: path.clone() }
+        _ => PathArg { value: "." }
     }
 }
 
@@ -253,7 +245,7 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             check_local_only(s, cmd, machine)?
             .Output { code: EXIT_OK, stdout: completion_script(shell), stderr: "" }
         }
-        .Run { project, dir, title, parent, root, harness, model, effort, preset, worktree, branch, attach, command, detach, prompt } => {
+        .Run { project, dir, title, parent, root, harness, model, effort, preset, worktree, branch, attach, detach, prompt } => {
             if worktree && machine.is_some() { refuse(s, cmd, "--machine cannot be used with --worktree")? }
             if !worktree && branch.is_some() { refuse(s, cmd, "--branch requires --worktree")? }
             check_abs_opt_dir(s, cmd, dir)?
@@ -263,22 +255,21 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             let resolved_cwd = resolve_default_cwd(move dir, !worktree && !is_remote && project.is_none() && effective_parent.is_none(), cwd)
             let run_args = RunArgs {
                 prompt: resolve_prompt(move prompt), project, title, parent: effective_parent, cwd: resolved_cwd,
-                selection: SelectionArgs { harness, model, effort, preset }, attachments: attach, force_agent: command, detach,
+                selection: SelectionArgs { harness, model, effort, preset }, attachments: attach, detach,
             }
-            if worktree { .RunWorktree { repo: resolve_local_dir(.None, cwd), branch, run: run_args, json } }
+            if worktree { .RunWorktree { repo: resolve_local_dir(cwd), branch, run: run_args, json } }
             else { .Client { machine, command: .Run(run_args), json } }
         }
-        .Send { queue, attach, command, detach, reply, profile, target, prompt } => match move target {
+        .Send { queue, attach, detach, reply, profile, target, prompt } => match move target {
             .Thread(thread) => {
                 if reply.is_some() { refuse(s, cmd, "--reply can only be used with discord:<channel_id> targets")? }
                 if profile.is_some() { refuse(s, cmd, "--profile can only be used with discord:<channel_id> targets")? }
                 if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
-                .Client { machine, command: .Send { thread, prompt: resolve_prompt(move prompt), attachments: attach, queue, force_agent: command, detach }, json }
+                .Client { machine, command: .Send { thread, prompt: resolve_prompt(move prompt), attachments: attach, queue, detach }, json }
             }
             .Discord(place) => {
                 if queue { refuse(s, cmd, "--queue cannot be used with discord:<channel_id> targets")? }
                 if detach { refuse(s, cmd, "--detach cannot be used with discord:<channel_id> targets")? }
-                if command { refuse(s, cmd, "--command cannot be used with discord:<channel_id> targets")? }
                 if prompt.trim().is_empty() && attach.is_empty() { refuse(s, cmd, "TEXT must be non-empty (or supply --attach)")? }
                 let caller_id = resolve_caller_id(effective_caller)?
                 .Client { machine, command: .DiscordSend { place, profile, caller: caller_id, reply, prompt: resolve_prompt(move prompt), attachments: attach }, json }
@@ -412,32 +403,6 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             .Client { machine, command: .Message { from: resolved_from, to, text }, json }
         }
         .Blob { action } => .Client { machine, command: .Blob(move action), json }
-        .Git { action } => {
-            check_local_only(s, cmd, machine)?
-            let validated: GitAction = match move action {
-                .Diff { dir, staged, unstaged, commit, base, head } => {
-                    if base.is_some() && head.is_none() { refuse(s, cmd, "--base requires --head")? }
-                    if head.is_some() && base.is_none() { refuse(s, cmd, "--head requires --base")? }
-                    .Diff { dir: .Some(resolve_local_dir(move dir, cwd)), staged, unstaged, commit, base, head }
-                }
-                .Quote { start, end, dir, file } => {
-                    if end.value < start.value { refuse(s, cmd, "--end LINE must be greater than or equal to --start LINE")? }
-                    .Quote { start, end, dir: .Some(resolve_local_dir(move dir, cwd)), file }
-                }
-            }
-            .Git { action: validated, json }
-        }
-        .Worktree { action } => {
-            check_local_only(s, cmd, machine)?
-            let validated: WorktreeAction = match move action {
-                .Create { branch, repo, base, setup, timeout, path } => {
-                    if setup is .Some(t) && t.trim().is_empty() { refuse(s, cmd, "--setup CMD must be non-empty")? }
-                    .Create { branch, repo: .Some(resolve_local_dir(move repo, cwd)), base, setup, timeout, path }
-                }
-                .Remove { force, path } => .Remove { force, path }
-            }
-            .Worktree { action: validated, json }
-        }
     }
 }
 

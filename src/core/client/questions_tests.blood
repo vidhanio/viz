@@ -131,7 +131,6 @@ test "Client exposes pending_questions, next_blocked_thread, tasks, notices, com
     assert(c.background_tasks(.Some(t2)).len() == 1)
     assert(c.notices(.Some(t2)).len() == 1)
     assert(c.available_commands(.Some(t2)).len() == 1)
-    assert(c.agent_commands_for(t2) == [AgentCommand { name: "review", description: "Review diff" }])
 
     let cancel_cmd = c.issue(.CancelTask { thread: t2.thread, task: viz.core.TaskId { value: "tool-7" } })
     assert(cancel_cmd.intent == .CancelTask { thread: t2.thread, task: viz.core.TaskId { value: "tool-7" } })
