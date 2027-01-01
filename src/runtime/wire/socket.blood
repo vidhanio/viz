@@ -1,14 +1,11 @@
 namespace viz.runtime.wire
 
-priv fn poll_fd_ready(
-    fd: std.os.BorrowedFd,
-    interest: std.sys.Interest,
+priv fn wait_poller_once(
+    mut poller: std.sys.Poller,
+    mut ready: Vec<std.sys.PollEvent>,
     timeout_ns: u64,
 ) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
-    let poller = std.sys.Poll.open()?
-    defer { let _ = try std.sys.Poll.close(mut poller) }
-    std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest)?
-    let ready = Vec.with_capacity<std.sys.PollEvent>(1u64)
+    ready.clear()
     let count = std.sys.Poll.wait(mut poller, mut ready, .Some(timeout_ns)) catch {
         std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINTR => return false
         std.sys.IoError { kind: .WouldBlock | .TimedOut, .. } => return false
@@ -52,6 +49,13 @@ pub fn Stream.send_within(
     defer {
         let _ = try std.sys.Net.set_nonblocking(s.fd, false)
     }
+    let poller_opt: Option<std.sys.Poller> = .None
+    defer {
+        if move poller_opt is .Some(p) {
+            let _ = try std.sys.Poll.close(mut p)
+        }
+    }
+    let ready = Vec.with_capacity<std.sys.PollEvent>(1u64)
     let off: u64 = 0u64
     while off < frame.len() {
         let wrote = std.sys.Net.send_from(s.fd, frame, off) catch {
@@ -60,7 +64,17 @@ pub fn Stream.send_within(
                 if now >= deadline {
                     fail std.sys.io(.TimedOut, "socket send")
                 }
-                let _ = poll_fd_ready(s.fd.borrow(), std.sys.Interest.of(.Writable), deadline - now)?
+                if poller_opt.is_none() {
+                    let p = std.sys.Poll.open()?
+                    errdefer { let _ = try std.sys.Poll.close(mut p) }
+                    std.sys.Poll.register_fd(mut p, s.fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+                    poller_opt = .Some(move p)
+                }
+                if std.mem.take(mut poller_opt) is .Some(p) {
+                    let wait_res = try wait_poller_once(mut p, mut ready, deadline - now)
+                    poller_opt = .Some(move p)
+                    let _ = wait_res?
+                }
                 continue
             }
             e => fail e
@@ -104,6 +118,13 @@ pub fn Stream.receive_within(
     defer {
         let _ = try std.sys.Net.set_nonblocking(s.fd, false)
     }
+    let poller_opt: Option<std.sys.Poller> = .None
+    defer {
+        if move poller_opt is .Some(p) {
+            let _ = try std.sys.Poll.close(mut p)
+        }
+    }
+    let ready = Vec.with_capacity<std.sys.PollEvent>(1u64)
     loop {
         match s.read_frame_checked()? {
             .Some(.Answer(answer)) => {
@@ -121,7 +142,17 @@ pub fn Stream.receive_within(
                     // so callers must either retry `receive_within` or close the stream.
                     fail std.sys.io(.TimedOut, "socket receive")
                 }
-                let _ = poll_fd_ready(s.fd.borrow(), std.sys.Interest.of(.Readable), deadline - now)?
+                if poller_opt.is_none() {
+                    let p = std.sys.Poll.open()?
+                    errdefer { let _ = try std.sys.Poll.close(mut p) }
+                    std.sys.Poll.register_fd(mut p, s.fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                    poller_opt = .Some(move p)
+                }
+                if std.mem.take(mut poller_opt) is .Some(p) {
+                    let wait_res = try wait_poller_once(mut p, mut ready, deadline - now)
+                    poller_opt = .Some(move p)
+                    let _ = wait_res?
+                }
             }
         }
     }
@@ -134,6 +165,7 @@ pub struct PeerPollEntry {
     pub id: PeerId
     pub fd: i32
     pub want_write: bool
+    pub has_ready_frame: bool
 }
 
 pub linear struct Listener {
@@ -192,6 +224,7 @@ pub fn Listener.peer_poll_entries(l: Listener) -> Vec<PeerPollEntry> {
             id: peer.id,
             fd: peer.fd.borrow().raw_fd(),
             want_write: peer.output_offset < peer.output.len(),
+            has_ready_frame: peer.decoder.bytes_needed() == 0u64,
         })
     }
     entries

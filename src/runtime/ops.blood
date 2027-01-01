@@ -54,10 +54,15 @@ pub fn thread_log_path(state_dir: str, thread_id: Option<viz.core.Thread>) -> st
 pub struct ThreadLogStore {
     priv state_dir: str
     priv min_level: std.log.Level = .Trace
+    priv server_via_ambient_log: bool = false
 }
 
 pub fn ThreadLogStore.new(state_dir: str, min_level: std.log.Level = .Trace) -> ThreadLogStore {
     ThreadLogStore { state_dir: state_dir.clone(), min_level }
+}
+
+fn ThreadLogStore.use_ambient_server_log(mut store: ThreadLogStore) {
+    store.server_via_ambient_log = true
 }
 
 pub fn ThreadLogStore.log_path(store: ThreadLogStore, thread_id: Option<viz.core.Thread>) -> str {
@@ -120,6 +125,32 @@ pub fn ThreadLogStore.record(store: ThreadLogStore, event: LogEvent) needs { std
     owned.push(std.log.OwnedField.str("detail", event.detail))
     for extra in event.fields {
         if !ops_is_reserved_log_key(extra.key) { owned.push(extra.clone()) }
+    }
+    if store.server_via_ambient_log {
+        if event.thread_id.is_none() {
+            // Live server runs `log.File` targeting `<state_dir>/logs/server.jsonl` as the single
+            // coordinated writer for server-level events and direct `std.Log.*` diagnostics.
+            let wire_fields: Vec<std.log.Field> = Vec.with_capacity(owned.len())
+            for i in 0..owned.len() { wire_fields.push(ops_owned_as_field(owned[i])) }
+            std.Log.log(event.level, event.component, event.event, wire_fields)
+            return
+        }
+        let rec = std.log.Record {
+            kind: .Event,
+            level: event.level,
+            target: event.component.clone(),
+            ts_ns: std.sys.Clock.wall().ns,
+            ctx: .None,
+            parent_id: .None,
+            msg: event.event.clone(),
+            fields: owned,
+            duration_ns: 0u64,
+            status: .Ok,
+        }
+        let line = std.bytes.Bytes.with_capacity(192u64)
+        log.push_jsonl(mut line, rec)
+        ops_append_jsonl(thread_log_path(store.state_dir, event.thread_id), line.view_of())?
+        return
     }
     let rec = std.log.Record {
         kind: .Event,

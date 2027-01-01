@@ -94,6 +94,7 @@ priv enum LiveWsOutbound {
 }
 
 priv linear struct LiveWsOpenCmd {
+    priv connector: str
     priv url: str
     priv send_rx: std.sync.Channel<LiveWsOutbound>
     priv ev_tx: std.sync.Sink<GatewayPoll>
@@ -149,6 +150,31 @@ priv fn live_ws_table_clear(mut table: LiveWsHandleTable) {
     std.Vec.drain_with(move slots) { move slot => live_ws_slot_release(move slot) }
 }
 
+fn live_waker_slot_new() -> std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> {
+    std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+}
+
+fn live_waker_slot_release(move slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
+    std.sync.Shared.release_mutex_with(move slot) { move opt =>
+        if move opt is .Some(w) { std.sys.Waker.release(move w) }
+    }
+}
+
+fn live_waker_slot_set(slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>, move waker: Option<std.sys.Waker>) {
+    let prev: Option<std.sys.Waker> = slot.with_mutex { mut cur =>
+        std.mem.replace(mut cur, move waker)
+    }
+    if move prev is .Some(old) {
+        std.sys.Waker.release(move old)
+    }
+}
+
+fn live_waker_slot_wake(slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
+    slot.with_mutex { cur =>
+        if cur is .Some(w) { w.wake() }
+    }
+}
+
 /// Shared non-blocking channel endpoints owned by `with_live_discord_transport` and borrowed by
 /// `LiveDiscordTransport`.
 pub linear struct LiveDiscordBus {
@@ -156,11 +182,13 @@ pub linear struct LiveDiscordBus {
     priv rest_rx: std.sync.Channel<RestCompletion>
     priv ws_cmd_tx: std.sync.Sink<LiveWsOpenCmd>
     priv ws_handles: std.sync.Mutex<LiveWsHandleTable>
+    priv waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>
 }
 
 fn live_bus_close_all(bus: LiveDiscordBus) {
     std.sync.Sink.close(bus.rest_tx)
     std.sync.Sink.close(bus.ws_cmd_tx)
+    live_waker_slot_set(bus.waker, .None)
     bus.ws_handles.with { mut tbl =>
         live_ws_table_clear(mut tbl)
     }
@@ -168,10 +196,11 @@ fn live_bus_close_all(bus: LiveDiscordBus) {
 
 fn live_bus_close_and_release(move bus: LiveDiscordBus) {
     live_bus_close_all(bus)
-    let LiveDiscordBus { rest_tx, rest_rx, ws_cmd_tx, ws_handles } = move bus
+    let LiveDiscordBus { rest_tx, rest_rx, ws_cmd_tx, ws_handles, waker } = move bus
     std.sync.Sink.release(move rest_tx)
     std.sync.Channel.release(move rest_rx)
     std.sync.Sink.release(move ws_cmd_tx)
+    live_waker_slot_release(move waker)
     let tbl = std.sync.Mutex.into_inner<LiveWsHandleTable>(move ws_handles)
     let LiveWsHandleTable { slots, .. } = move tbl
     std.Vec.drain_with(move slots) { move slot => live_ws_slot_release(move slot) }
@@ -270,6 +299,7 @@ priv fn live_execute_rest_blocking(move req: discord.RestRequest) -> Result<disc
 fn live_rest_worker(
     rest_rx: std.sync.Channel<LiveRestJob>,
     rest_out_tx: std.sync.Sink<RestCompletion>,
+    waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
 ) needs { http.Client, std.sys.Clock } {
     loop {
         let job = rest_rx.recv() catch {
@@ -284,6 +314,7 @@ fn live_rest_worker(
             id: job.id,
             result,
         })
+        live_waker_slot_wake(waker)
     }
 }
 
@@ -336,14 +367,66 @@ priv fn live_ws_dial_with_cached_roots(
     }
 }
 
+priv fn live_format_ws_error(err: http.WsConnError) -> str {
+    match err {
+        .Protocol(.BadUrl { .. }) => "ws_protocol: bad URL"
+        .Protocol(.BadHeader { why }) => "ws_protocol: bad header ($why)"
+        .Protocol(.BadUpgrade { status, why }) => "ws_protocol: upgrade rejected (status=$status, $why)"
+        .Protocol(.BadAcceptKey) => "ws_protocol: bad Sec-WebSocket-Accept key"
+        .Protocol(.HeaderTooLarge { len, max }) => "ws_protocol: header too large ($len > $max)"
+        .Protocol(.MaskedServerFrame) => "ws_protocol: masked server frame"
+        .Protocol(.FragmentedControl) => "ws_protocol: fragmented control frame"
+        .Protocol(.ControlTooLarge { len }) => "ws_protocol: control frame too large ($len)"
+        .Protocol(.UnexpectedContinuation) => "ws_protocol: unexpected continuation frame"
+        .Protocol(.InterleavedDataFrame) => "ws_protocol: interleaved data frame"
+        .Protocol(.InvalidUtf8) => "ws_protocol: invalid UTF-8"
+        .Protocol(.TooLarge { len, max }) => "ws_protocol: frame too large ($len > $max)"
+        .Protocol(.MalformedFrame) => "ws_protocol: malformed frame"
+        .Protocol(.InvalidState) => "ws_protocol: invalid state"
+        .Transport(.BadUrl { .. }) => "ws_transport: bad URL"
+        .Transport(.Insecure { .. }) => "ws_transport: insecure scheme"
+        .Transport(.BadRedirect { why }) => "ws_transport: bad redirect ($why)"
+        .Transport(.NoAddress { host }) => "ws_dns: no address for $host"
+        .Transport(.BadAddress { addr }) => "ws_dns: bad address $addr"
+        .Transport(.PrivateAddress { host, .. }) => "ws_policy: private address rejected for $host"
+        .Transport(.Timeout) => "ws_transport: timed out"
+        .Transport(.Cancelled) => "ws_transport: cancelled"
+        .Transport(.Network { err: io_err }) => "ws_network: ${io_err.kind.message()}"
+        .Transport(.Tls { err: tls_err }) => "ws_tls: ${std.text.show(tls_err)}"
+        .Transport(.Reply { .. }) => "ws_reply: malformed HTTP upgrade reply"
+        .Transport(.TooLarge { .. }) => "ws_body: response body too large"
+        .Transport(.Short) => "ws_transport: unexpected EOF"
+    }
+}
+
+priv fn live_ws_log_error(connector: str, event: str, err: http.WsConnError) needs { std.Log } {
+    let component = "discord.$connector"
+    let detail = live_format_ws_error(err)
+    std.Log.log(.Warn, component, event, [
+        .Str("component", component),
+        .Str("event", event),
+        .Str("detail", detail),
+    ])
+}
+
+priv fn live_ws_send_poll(
+    ev_tx: std.sync.Sink<GatewayPoll>,
+    waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    move ev: GatewayPoll,
+) {
+    let _ = ev_tx.try_send(move ev)
+    live_waker_slot_wake(waker)
+}
+
 priv fn live_ws_conn_task(
     dispatch_ch: std.sync.Channel<LiveWsOpenCmd>,
     roots_cache: std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let cmd = dispatch_ch.recv() catch {
         std.sync.ChannelClosed {} => return
     }
-    let LiveWsOpenCmd { url, send_rx, ev_tx } = move cmd
+    let LiveWsOpenCmd { connector, url, send_rx, ev_tx } = move cmd
     defer std.sync.Channel.release(move send_rx)
     defer std.sync.Sink.release(move ev_tx)
     let roots_opt: Option<std.sync.Shared<tls.TrustStore>> = if url.starts_with("wss://") {
@@ -357,8 +440,9 @@ priv fn live_ws_conn_task(
     }
     let conn = match move dial_res {
         .Ok(c) => c
-        .Err(_) => {
-            let _ = ev_tx.try_send(.Closed(.None))
+        .Err(err) => {
+            live_ws_log_error(connector, "discord_gateway_dial_error", err)
+            live_ws_send_poll(ev_tx, waker, .Closed(.None))
             return
         }
     }
@@ -372,8 +456,9 @@ priv fn live_ws_conn_task(
             match send_rx.try_recv() {
                 .Ok(.Text(frame)) => {
                     let send_dl = std.u64.saturating_add(std.sys.Clock.now(), DISCORD_WS_SEND_NS)
-                    if (try conn.send_text(frame, send_dl)).is_err() {
-                        let _ = ev_tx.try_send(.Closed(.None))
+                    if (try conn.send_text(frame, send_dl)) is .Err(err) {
+                        live_ws_log_error(connector, "discord_gateway_send_error", err)
+                        live_ws_send_poll(ev_tx, waker, .Closed(.None))
                         conn.abort()
                         return
                     }
@@ -400,7 +485,7 @@ priv fn live_ws_conn_task(
             }
             match try conn.next_event(slice_dl) {
                 .Ok(.Some(.Message(.Text(text)))) => {
-                    let _ = ev_tx.try_send(.Frame(text))
+                    live_ws_send_poll(ev_tx, waker, .Frame(text))
                     break
                 }
                 .Ok(.Some(.Message(.Binary(_))))
@@ -411,20 +496,21 @@ priv fn live_ws_conn_task(
                     continue
                 }
                 .Ok(.Some(.Closed(.Clean(.Status { code, .. })))) => {
-                    let _ = ev_tx.try_send(.Closed(.Some(code)))
+                    live_ws_send_poll(ev_tx, waker, .Closed(.Some(code)))
                     conn.abort()
                     return
                 }
                 .Ok(.Some(.Closed(.Clean(.NoStatus))))
                 | .Ok(.Some(.Closed(.Abnormal)))
                 | .Ok(.None) => {
-                    let _ = ev_tx.try_send(.Closed(.None))
+                    live_ws_send_poll(ev_tx, waker, .Closed(.None))
                     conn.abort()
                     return
                 }
                 .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => break
-                .Err(_) => {
-                    let _ = ev_tx.try_send(.Closed(.None))
+                .Err(err) => {
+                    live_ws_log_error(connector, "discord_gateway_read_error", err)
+                    live_ws_send_poll(ev_tx, waker, .Closed(.None))
                     conn.abort()
                     return
                 }
@@ -450,7 +536,8 @@ priv fn live_ws_reap_finished(mut tasks: Vec<std.tasks.Task<(), std.tasks.NoErro
 
 fn live_ws_supervisor(
     ws_cmd_rx: std.sync.Channel<LiveWsOpenCmd>,
-) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+) needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let dispatch_ch = std.sync.Channel.unbounded<LiveWsOpenCmd>()
     defer std.sync.Channel.close_drain(move dispatch_ch) { move cmd => live_ws_open_cmd_release(move cmd) }
     let roots_cache = std.sync.Mutex.new<Option<std.sync.Shared<tls.TrustStore>>>(.None)
@@ -467,7 +554,7 @@ fn live_ws_supervisor(
             }
             match dispatch_ch.try_send(move cmd) {
                 .Ok(_) => {
-                    let job = fork { live_ws_conn_task(dispatch_ch, roots_cache) }
+                    let job = fork { live_ws_conn_task(dispatch_ch, roots_cache, waker) }
                     tasks.push_linear(move job)
                 }
                 .Err(.Full { item }) | .Err(.Closed { item }) => live_ws_open_cmd_release(move item)
@@ -498,7 +585,7 @@ pub layer LiveDiscordTransport(move bus: LiveDiscordBus): DiscordTransport {
         bus.rest_rx.try_recv().ok()
     }
 
-    fn ws_open(_name: str, url: str) -> GatewayHandle fails { DiscordTransportError } {
+    fn ws_open(name: str, url: str) -> GatewayHandle fails { DiscordTransportError } {
         let send_ch = std.sync.Channel.unbounded<LiveWsOutbound>()
         let send_tx = send_ch.sink()
         let ev_ch = std.sync.Channel.unbounded<GatewayPoll>()
@@ -510,6 +597,7 @@ pub layer LiveDiscordTransport(move bus: LiveDiscordBus): DiscordTransport {
             assigned
         }
         let send_res = bus.ws_cmd_tx.try_send(LiveWsOpenCmd {
+            connector: name.clone(),
             url: url.clone(),
             send_rx: send_ch,
             ev_tx,
@@ -583,6 +671,7 @@ linear struct LiveDiscordSetup {
     rest_in: std.sync.Channel<LiveRestJob>
     rest_out_tx: std.sync.Sink<RestCompletion>
     ws_cmd_in: std.sync.Channel<LiveWsOpenCmd>
+    waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>
 }
 
 fn live_discord_setup() -> LiveDiscordSetup {
@@ -592,11 +681,14 @@ fn live_discord_setup() -> LiveDiscordSetup {
     let rest_out_tx = rest_out.sink()
     let ws_cmd_in = std.sync.Channel.unbounded<LiveWsOpenCmd>()
     let ws_cmd_tx = ws_cmd_in.sink()
+    let waker = live_waker_slot_new()
+    let bus_waker = std.sync.Shared.share(waker)
     let bus = LiveDiscordBus {
         rest_tx,
         rest_rx: rest_out,
         ws_cmd_tx,
         ws_handles: std.sync.Mutex.new<LiveWsHandleTable>(live_ws_table_new()),
+        waker: bus_waker,
     }
-    LiveDiscordSetup { bus, rest_in, rest_out_tx, ws_cmd_in }
+    LiveDiscordSetup { bus, rest_in, rest_out_tx, ws_cmd_in, waker }
 }

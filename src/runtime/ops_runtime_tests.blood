@@ -596,7 +596,7 @@ models = ["b1"]
 
                 // 1. All 5 transient accept errors return Ok(false) without crashing the daemon.
                 for _ in 0..5 {
-                    assert(!(try_accept_peer(mut r)?))
+                    assert(try_accept_peer(mut r)?.is_none())
                 }
                 // Fatal EBADF fails Error.Unavailable.
                 assert((try try_accept_peer(mut r)) == .Err(.Unavailable))
@@ -809,6 +809,186 @@ test "systemd bridge: status sanitization, env validation, ready failure, and wa
             assert(bridge.notify_watchdog_if_due(13_000_000u64))
             assert(bridge.watchdog_ping_count() == 1u64)
             assert(!bridge.watchdog_due(15_000_000u64))
+        }
+    }
+}
+
+priv layer opsrt_NoopDiscordTransport(): DiscordTransport {
+    fn submit_rest(_connector: str, _id: DeliveryId, move _req: discord.RestRequest, _deadline_ns: u64) fails { DiscordTransportError } {
+        fail DiscordTransportError { detail: "unused" }
+    }
+    fn poll_rest() -> Option<RestCompletion> { .None }
+    fn ws_open(_name: str, _url: str) -> GatewayHandle fails { DiscordTransportError } {
+        fail DiscordTransportError { detail: "unused" }
+    }
+    fn ws_poll(_handle: GatewayHandle) -> GatewayPoll { .Empty }
+    fn ws_send(_handle: GatewayHandle, _frame: str) fails { DiscordTransportError } {
+        fail DiscordTransportError { detail: "unused" }
+    }
+    fn ws_close(_handle: GatewayHandle, _mode: WsCloseMode) {}
+}
+
+@tag("host")
+test "step_peer_checked distinguishes peer-local wire errors from Error.Storage without swallowing storage errors" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
+        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
+        defer std.sync.Shared.release_mutex(move sock)
+        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock), opsrt_NoopDiscordTransport() } {
+            let dir = std.r#test.TempDir.with_prefix("viz-err-dist-")?
+            defer std.r#test.TempDir.close(move dir)?
+            let state_dir = dir.join("state")?
+            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+            let db_path = std.path.join(state_dir, "viz.db")
+            let sock_path = std.path.join(state_dir, "viz.sock")
+            let blob_dir = std.path.join(state_dir, "blobs")
+            let config_path = dir.join("config.toml")?
+            std.sys.write_text(config_path, "harness = \"/bin/alpha\"\n")?
+
+            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
+                defer Runtime.close(move r)?
+                let discord = DiscordDriver.new(ops.config.discord.view_of())
+                defer DiscordDriver.close(move discord)
+
+                // Connect two peers: peer_bad sends OutOfOrder Subscribe before Hello; peer_good stays healthy.
+                let bad_stream = viz.runtime.wire.Stream.connect(sock_path)?
+                defer viz.runtime.wire.Stream.close(move bad_stream)
+                let peer_bad = r.accept(1_000u64)?
+
+                let good_stream = viz.runtime.wire.Stream.connect(sock_path)?
+                defer viz.runtime.wire.Stream.close(move good_stream)
+                let peer_good = r.accept(1_000u64)?
+
+                bad_stream.send(.Subscribe)?
+                assert(step_peer_checked(mut r, peer_bad, mut discord, ops, opsrt_ts(1), 2_000u64)?)
+                assert(!r.listener.is_peer_live(peer_bad))
+                assert(r.listener.is_peer_live(peer_good))
+
+                // peer_good completes Hello cleanly after peer_bad was dropped.
+                good_stream.send(.Hello(viz.runtime.wire.VERSION))?
+                assert(step_peer_checked(mut r, peer_good, mut discord, ops, opsrt_ts(2), 3_000u64)?)
+                assert(good_stream.receive()? is .Welcome(_, _))
+
+                // Induce a real SQLite storage error and verify step_peer_checked propagates Error.Storage!
+                sql"DROP TABLE head".exec()?
+                good_stream.send(.Submit(viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+                    machine: viz.core.Machine { value: 1 },
+                    intent: .StartThread { title: "MustFailStorage" },
+                }))?
+                let storage_res = try step_peer_checked(mut r, peer_good, mut discord, ops, opsrt_ts(3), 4_000u64)
+                assert(storage_res == .Err(Error.Storage))
+
+                let srv_logs = read_server_logs(state_dir, 20u64)?
+                let saw_peer_warn = false
+                let saw_storage_err = false
+                for rec in srv_logs {
+                    if rec.event == "peer_dropped" && rec.level == .Warn && rec.detail.contains("out of order") {
+                        saw_peer_warn = true
+                    }
+                    if rec.event == "peer_storage_error" && rec.level == .Error && rec.detail.contains("Storage") {
+                        saw_storage_err = true
+                    }
+                }
+                assert(saw_peer_warn)
+                assert(saw_storage_err)
+            }
+        }
+    }
+}
+
+@tag("host")
+test "evict_worker funnel clears pending answers, pending cancels, advertised commands, and wakes Poller via Waker" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Poll.Live } {
+        // 1. Verify live_waker_slot_wake delivers POLL_TOKEN_DISCORD cleanly to Poller.
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let slot = live_waker_slot_new()
+        defer live_waker_slot_release(move slot)
+        let w = poller.waker(std.sys.Token { raw: POLL_TOKEN_DISCORD })?
+        live_waker_slot_set(slot, .Some(move w))
+        live_waker_slot_wake(slot)
+        let ready = Vec.with_capacity<std.sys.PollEvent>(4u64)
+        let n = std.sys.Poll.wait(mut poller, mut ready, .Some(1_000_000_000u64))?
+        assert(n >= 1u64)
+        let woke_discord = for ev in ready {
+            if ev.token.raw == POLL_TOKEN_DISCORD { break true }
+        } else {
+            false
+        }
+        assert(woke_discord)
+        live_waker_slot_set(slot, .None)
+
+        // 2. Verify evict_worker clears pending answers, pending cancels, and advertised commands for target only.
+        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
+        defer std.sync.Shared.release_mutex(move sock)
+        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
+            let dir = std.r#test.TempDir.with_prefix("viz-evict-")?
+            defer std.r#test.TempDir.close(move dir)?
+            let state_dir = dir.join("state")?
+            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+            let db_path = std.path.join(state_dir, "viz.db")
+            let sock_path = std.path.join(state_dir, "viz.sock")
+            let blob_dir = std.path.join(state_dir, "blobs")
+            let config_path = dir.join("config.toml")?
+            std.sys.write_text(config_path, "harness = \"/bin/sh\"\n")?
+
+            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
+                defer Runtime.close(move r)?
+
+                let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+                let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+                let gen1 = viz.core.SessionGen { value: 1 }
+                let gen2 = viz.core.SessionGen { value: 2 }
+
+                r.store.state.set_commands(t1, "alpha", gen1, [("plan", "create plan"), ("review", "review code")])
+                r.store.state.set_commands(t2, "alpha", gen2, [("keep", "untouched")])
+                r.pending_answers.push((t1, viz.core.QuestionId { value: 10 }, .Decline))
+                r.pending_answers.push((t2, viz.core.QuestionId { value: 20 }, .Decline))
+                r.pending_cancels.push((t1, viz.core.TaskId { value: "task-1" }, .Tool, gen1))
+                r.pending_cancels.push((t2, viz.core.TaskId { value: "task-2" }, .Tool, gen2))
+
+                let job = DispatchJob {
+                    target: t1,
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+                    revision: viz.core.Revision { value: 1 },
+                    context_since: viz.core.EntryPos { value: 0 },
+                    cwd: dir.path(),
+                    program: "sh",
+                    args: ["-c", "sleep 30"],
+                    env: [],
+                    harness_name: "alpha",
+                    model_name: .None,
+                    effort_name: .None,
+                    instructions: "",
+                    pinned: .None,
+                }
+                let worker = Worker.launch(job, gen1, acp.Version.V2, .None, WorkerRoutingEnv {})?
+                let workers = Vec.new_linear<Worker>()
+                defer close_workers(move workers)
+                workers.push_linear(move worker)
+                let pool = WarmPool.new(60_000_000_000u64)
+                pool.mark_active(t1)
+
+                evict_worker(mut r, mut workers, mut pool, mut ops, 0u64, .Stopped, "test_evict")?
+                assert(workers.is_empty_linear())
+                assert(r.snapshot_view().commands.len() == 1u64)
+                assert(r.snapshot_view().commands[0].target == t2)
+                assert(r.snapshot_view().commands[0].name == "keep")
+                assert(r.pending_answers.len() == 1u64 && r.pending_answers[0].0 == t2)
+                assert(r.pending_cancels.len() == 1u64 && r.pending_cancels[0].0 == t2)
+
+                let t1_logs = read_thread_logs(state_dir, t1.thread, 10u64)?
+                assert(t1_logs.len() == 1u64)
+                assert(t1_logs[0].event == "worker_evicted" && t1_logs[0].detail.contains("reason=test_evict"))
+            }
         }
     }
 }

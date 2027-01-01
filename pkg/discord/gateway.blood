@@ -112,8 +112,10 @@ pub fn GatewaySession.can_resume(s: GatewaySession) -> bool {
     s.session_id.is_some() && s.seq.is_some()
 }
 
-/// Next monotonic timestamp (ns) when the caller should invoke `tick`, if active.
-pub fn GatewaySession.next_deadline_ns(s: GatewaySession) -> Option<u64> {
+/// Next monotonic timestamp (ns) when `GatewaySession.tick` needs to run
+/// (next heartbeat send deadline or heartbeat ACK timeout deadline), or `.None`
+/// when the session is not waiting on a timer.
+pub fn GatewaySession.next_tick_ns(s: GatewaySession) -> Option<u64> {
     match s.phase {
         .Connected | .Ready => .Some(s.next_heartbeat_ns)
         .Disconnected | .Stopped => .None

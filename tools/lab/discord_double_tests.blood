@@ -19,7 +19,7 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     let hello = ld_connect_gateway(mut server, 10_000)
     assert(gw.receive(hello, 0, 500)?.is_none())
     assert(gw.phase() == .Connected)
-    assert(gw.next_deadline_ns() == .Some(5_000 * 1_000_000u64))
+    assert(gw.next_tick_ns() == .Some(5_000 * 1_000_000u64))
 
     let out1 = gw.take_output()
     assert(out1.len() == 1)

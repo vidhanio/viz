@@ -387,16 +387,19 @@ fn Worker.diagnostic(mut w: Worker, reason: str) -> str {
 fn Worker.line(mut w: Worker) -> Option<str> fails { std.sys.IoError, acp.Error } {
     if w.frames.pop() is .Some(text) { return .Some(text) }
     let chunk = std.bytes.Bytes.new()
-    let count = w.child.read_stdout_within(mut chunk, 0) catch {
-        std.sys.IoError { kind: .TimedOut, .. } => return .None
-        _ => ?
+    loop {
+        chunk.clear()
+        let count = w.child.read_stdout_within(mut chunk, 0) catch {
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return .None
+            _ => ?
+        }
+        if count == 0 {
+            if w.frames.finish()? is .Some(text) { return .Some(text) }
+            fail acp.Error.Transport
+        }
+        w.frames.feed(chunk.view_of())?
+        if w.frames.pop() is .Some(text) { return .Some(text) }
     }
-    if count == 0 {
-        if w.frames.finish()? is .Some(text) { return .Some(text) }
-        fail acp.Error.Transport
-    }
-    w.frames.feed(chunk.view_of())?
-    w.frames.pop()
 }
 
 fn Worker.prompt(mut w: Worker, text: str) fails { acp.Error } {
@@ -677,7 +680,7 @@ priv fn Worker.step_once(
             return true
         }
     }
-    let .Some(line) = w.line()? else { return false }
+    let .Some(line) = w.line()? else { return true }
     let received = try {
         w.protocol.receive(line)?
     } catch {
@@ -853,7 +856,7 @@ fn Worker.drain_events(
             std.sys.IoError { .. } => { failure = "agent pipe failed"; true }
             e => { failure = "ACP ${std.text.show(e)}"; true }
         }
-        if stop || w.frames.is_empty() { break }
+        if stop { break }
     }
     if std.mem.take(mut w.pending_usage) is .Some(u) {
         w.events.push(.Usage(move u))

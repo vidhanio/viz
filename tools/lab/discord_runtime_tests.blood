@@ -594,3 +594,81 @@ allowed_channels = ["300"]
     }
     }
 }
+
+@tag("host")
+test "discord driver: idle Ready session has 41.25s heartbeat deadline (not 20ms) and zero work across 30s" {
+    let bot_uid = discord.UserId.new(100u64)
+    let ch_ops = discord.ChannelId.new(300u64)
+    let tok = discord.BotToken.parse("MTIzNDU2Nzg5.IDLE_HB_TOK.xyz")?
+    let local = ld_new()
+    ld_add_bot(mut local, bot_uid, "ops-bot", tok)
+    ld_add_channel(mut local, ch_ops, "ops")
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
+    defer std.sync.Shared.release_mutex(move net_shared)
+    let env_shared = drt_make_env([("OPS_TOKEN", tok.expose().to_owned())])
+    defer std.sync.Shared.release_mutex(move env_shared)
+
+    let cfg = """
+harness = "/bin/agent"
+[connectors.discord.ops]
+token_env = "OPS_TOKEN"
+allowed_channels = ["300"]
+"""
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let dir = std.r#test.TempDir.with_prefix("drt-idle-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let state_dir = dir.path()
+    let db_path = std.path.join(state_dir, "viz.db")
+    let sock_path = std.path.join(state_dir, "s")
+    let cfg_path = std.path.join(state_dir, "c.toml")
+    std.sys.write_text(cfg_path, cfg)?
+    let lock = viz.runtime.StoreLock.acquire(db_path)?
+    defer viz.runtime.StoreLock.release(move lock)
+    provide {
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        DrtEnvLayer(env_shared),
+        DrtLocalTransport(net_shared),
+        sql.sqlite.Open(db_path, .{}),
+    } {
+        let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 })?
+        defer { let _ = try viz.runtime.Runtime.close(move r) }
+        let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
+        let d = viz.runtime.DiscordDriver.new(ops.config.discord.view_of(), drt_fast_buckets())
+        defer viz.runtime.DiscordDriver.close(move d)
+
+        // Real Discord 41.25s heartbeat interval.
+        let hb_interval_ns: u64 = 41_250u64 * DRT_MS
+        net_shared.with_mutex { mut st => st.heartbeat_ms = 41_250u64 }
+
+        let now_ns: u64 = 1_000u64 * DRT_MS
+        drt_handshake(mut d, mut r, ops, mut now_ns)?
+        assert(d.connector_infos()[0].state == .Ready)
+
+        // Advance past the initial jittered first heartbeat + ACK so the full 41.25s cadence is armed.
+        let .Some(first_hb_ns) = d.next_deadline_ns(now_ns) else { assert(false); return }
+        now_ns = first_hb_ns
+        assert(d.step(mut r, ops, now_ns, drt_ts(60u64))?)
+        now_ns += 50u64 * DRT_MS
+        assert(d.step(mut r, ops, now_ns, drt_ts(60u64))?)
+
+        // Next deadline MUST be the exact 41.25s heartbeat deadline (NOT 20ms!).
+        let expected_hb_ns = first_hb_ns + hb_interval_ns
+        assert(d.next_deadline_ns(now_ns) == .Some(expected_hb_ns))
+        assert(expected_hb_ns - now_ns > 40_000u64 * DRT_MS)
+
+        // Stepping across 30s of idle virtual time with no inbound frames performs zero work.
+        for offset_sec in [1u64, 5u64, 10u64, 20u64, 30u64] {
+            let probe_ns = now_ns + offset_sec * 1_000u64 * DRT_MS
+            assert(d.next_deadline_ns(probe_ns) == .Some(expected_hb_ns))
+            assert(!(d.step(mut r, ops, probe_ns, drt_ts(60u64 + offset_sec))?))
+        }
+
+        // At the exact 41.25s deadline, step sends the scheduled heartbeat.
+        assert(d.step(mut r, ops, expected_hb_ns, drt_ts(102u64))?)
+    }
+    }
+}

@@ -1,7 +1,7 @@
 namespace viz.runtime.wire
 
 priv const SSH_STDERR_TAIL_BYTES: u64 = 16 * 1024
-priv const SSH_POLL_SLICE_NS: u64 = 10_000_000u64
+priv const SSH_WRITE_BACKPRESSURE_NS: u64 = 2_000_000u64
 priv const SSH_WRITE_TIMEOUT_NS: u64 = 10_000_000_000u64
 
 /// Validated non-empty SSH hostname, IPv4, or IPv6 literal that can never be parsed as an option.
@@ -258,6 +258,50 @@ priv fn SshStream.finish_eof(mut s: SshStream) -> Message fails { Error } {
     }
 }
 
+priv fn SshStream.wait_write_backpressure(mut s: SshStream, wait_ns: u64) fails { Error } {
+    if !s.stderr_eof {
+        let chunk = std.bytes.Bytes.new()
+        let count = try { s.child.read_stderr_within(mut chunk, wait_ns)? } catch {
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return
+            std.sys.IoError { .. } => {
+                s.stderr_eof = true
+                return
+            }
+        }
+        if count == 0u64 {
+            s.stderr_eof = true
+        } else {
+            s.stderr_tail.push(chunk.view_of())
+        }
+        return
+    }
+    if !s.decoder.is_eof() {
+        let chunk = std.bytes.Bytes.new()
+        let count = try { s.child.read_stdout_within(mut chunk, wait_ns)? } catch {
+            std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return
+            std.sys.IoError { kind: .BrokenPipe, .. } => {
+                s.decoder.mark_eof()
+                return
+            }
+            err => {
+                s.drain_stderr()
+                fail error_from_io(err)
+            }
+        }
+        if count == 0u64 {
+            s.decoder.mark_eof()
+        } else {
+            s.decoder.push_bytes(chunk.view_of())
+        }
+        return
+    }
+    match (try s.child.try_wait()) {
+        .Ok(.Some(_)) => fail s.fail_closed()
+        .Ok(.None) => {}
+        .Err(err) => fail error_from_io(err)
+    }
+}
+
 fn SshStream.write_message(
     mut s: SshStream,
     msg: Message,
@@ -277,20 +321,14 @@ fn SshStream.write_message(
         }
         let wrote = try { s.child.write_some(bytes[off..bytes.len])? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => {
-                s.drain_stderr()
                 let now = std.sys.Clock.now()
                 if now >= deadline {
                     fail .TimedOut
                 }
-                let slice = std.num.min(deadline - now, SSH_POLL_SLICE_NS)
-                // Wait via IoChild's internal Poller (draining stdout/stderr and waking on exit) — zero Clock.sleep!
-                match (try s.child.wait_within(slice)) {
-                    .Ok(.Some(_)) => fail s.fail_closed()
-                    .Ok(.None) => {}
-                    .Err(e) => {
-                        s.drain_stderr()
-                        fail error_from_io(e)
-                    }
+                let slice = std.num.min(deadline - now, SSH_WRITE_BACKPRESSURE_NS)
+                s.wait_write_backpressure(slice)?
+                if (try s.child.try_wait()) is .Ok(.Some(_)) {
+                    fail s.fail_closed()
                 }
                 continue
             }
@@ -312,7 +350,6 @@ fn SshStream.write_message(
 }
 
 fn SshStream.poll_message(mut s: SshStream, timeout_ns: u64 = 0) -> Option<Message> fails { Error } {
-    s.drain_stderr()
     if s.decoder.next_frame()? is .Some(msg) { return .Some(msg) }
     if s.decoder.is_eof() { fail s.fail_closed() }
 
@@ -330,7 +367,6 @@ fn SshStream.poll_message(mut s: SshStream, timeout_ns: u64 = 0) -> Option<Messa
             fail error_from_io(err)
         }
     }
-    s.drain_stderr()
     if count == 0 {
         return .Some(s.finish_eof()?)
     }
@@ -353,9 +389,10 @@ pub fn SshStream.poll_response(mut s: SshStream, timeout_ns: u64 = 0) -> Option<
     .Some(res)
 }
 
-/// Polls until a complete `Response` frame arrives, draining child stderr nonblockingly
-/// between poll slices. Resets the idle deadline whenever incoming bytes make forward
-/// progress so large active snapshots or blobs do not time out mid-stream.
+/// Waits for a complete `Response` frame using `IoChild.read_stdout_within` directly with the
+/// remaining timeout (`read_stdout_within` drains stderr internally while waiting to prevent
+/// deadlock). Resets the idle deadline whenever incoming bytes make forward progress so large
+/// active snapshots or blobs do not time out mid-stream.
 pub fn SshStream.receive_response(
     mut s: SshStream,
     timeout_ns: u64 = 10_000_000_000u64,
@@ -369,9 +406,9 @@ pub fn SshStream.receive_response(
             s.drain_stderr()
             fail .TimedOut
         }
-        let slice = std.num.min(deadline - now, SSH_POLL_SLICE_NS)
+        let remaining = deadline - now
         let prev_buffered = s.decoder.buffered_len()
-        if s.poll_response(slice)? is .Some(res) { return res }
+        if s.poll_response(remaining)? is .Some(res) { return res }
         if !absolute_deadline && s.decoder.buffered_len() > prev_buffered {
             deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
         }

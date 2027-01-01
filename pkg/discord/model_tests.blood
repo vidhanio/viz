@@ -306,7 +306,7 @@ impl verify.Sut<GwRefState, GwAct> for GwSut {
             }
             .Tick => {
                 let was_waiting = sut.session.awaiting_ack()
-                let target = sut.session.next_deadline_ns() ?? sut.now_ns
+                let target = sut.session.next_tick_ns() ?? sut.now_ns
                 sut.now_ns = std.num.max(sut.now_ns, target)
                 if sut.mutant == .BrokenZombie && was_waiting {
                     let _ = sut.session.receive("{\"op\":11}", sut.now_ns, 0) catch { _ => fail verify.Refused {} }
