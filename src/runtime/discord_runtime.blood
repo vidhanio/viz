@@ -202,19 +202,6 @@ pub fn DiscordHub.connect(mut h: DiscordHub, name: str, secrets: SecretProvider,
     h.bridges[idx].connect(secrets, now_ns)?
 }
 
-/// Checks every connector's secret, immediately disconnecting any whose secret was removed/rotated.
-pub fn DiscordHub.reconcile_secrets(mut h: DiscordHub, secrets: SecretProvider) -> Vec<str> {
-    dr_sync_secrets(mut h, secrets)
-    let disconnected: Vec<str> = []
-    for i in 0u64..h.bridges.len() {
-        let was_active = h.bridges[i].connector.phase() is .Connecting | .Ready | .Reconnecting { .. }
-        if !h.bridges[i].check_secret(secrets) && was_active {
-            disconnected.push(h.bridges[i].config.name.clone())
-        }
-    }
-    disconnected
-}
-
 pub fn DiscordHub.disconnect(mut h: DiscordHub, name: str, reason: str = "manual disconnect") fails { DiscordRuntimeError } {
     let idx = dr_lookup_idx(h, name)?
     h.bridges[idx].disconnect(reason)
@@ -350,81 +337,6 @@ pub fn DiscordHub.bind_dm_channel(
     h.bridges[idx].connector.bind_dm_channel(channel, recipient)
 }
 
-/// Reconciles `h` in place against `configs` by connector name:
-/// - Unchanged connectors continue running untouched.
-/// - Changed connectors update policy/config in place (preserving `dm_channels`, `seen_messages`,
-///   `deliveries`, `buckets`, and `redactor`), closing their WS handle only when disabled or `token_env` changed.
-/// - Removed connectors are disconnected and dropped; new connectors are added.
-/// Validates all incoming configs atomically before mutating `h`. Returns connector names whose
-/// open gateway handle should be closed.
-pub fn DiscordHub.reconcile_configs(
-    mut h: DiscordHub,
-    configs: [DiscordTomlConfig],
-    secrets: SecretProvider,
-    buckets: discord.BucketConfig = discord.BucketConfig {},
-) -> Vec<str> fails { DiscordRuntimeError } {
-    // 1. Validate all incoming configs up front so a bad config never leaves partial mutations.
-    let seen = Set.new<str>()
-    for cfg in configs {
-        if !seen.insert(cfg.name.clone()) {
-            fail .DuplicateConnector(cfg.name.clone())
-        }
-        dc_validate_config(cfg.to_connector_config(buckets)) catch {
-            err => fail .Connector(err)
-        }
-    }
-
-    // 2. Diff against existing bridges by name.
-    let incoming_by_name = Map.new<str, DiscordTomlConfig>()
-    for cfg in configs {
-        incoming_by_name.insert(cfg.name.clone(), cfg.clone())
-    }
-    let existing = std.mem.replace(mut h.bridges, [])
-    let existing_by_name = Map.new<str, DiscordBridge>()
-    let close_handles: Vec<str> = []
-    std.Vec.drain_with(move existing) { move bridge =>
-        let bname = bridge.config.name.clone()
-        if incoming_by_name.contains(bname) {
-            existing_by_name.insert(bname, move bridge)
-        } else {
-            bridge.disconnect("removed from config")
-            close_handles.push(bname)
-        }
-    }
-
-    let next_bridges: Vec<DiscordBridge> = []
-    let next_index = Map.new<str, u64>()
-    for cfg in configs {
-        let name = cfg.name.clone()
-        let bridge = match existing_by_name.remove(name) {
-            .Some(old_bridge) => {
-                if old_bridge.config != cfg {
-                    let token_changed = old_bridge.connector.update_config(cfg.to_connector_config(buckets)) catch {
-                        err => fail .Connector(err)
-                    }
-                    let was_enabled = old_bridge.config.enabled
-                    old_bridge.config = cfg.clone()
-                    if !cfg.enabled {
-                        if was_enabled { old_bridge.disconnect("disabled in config") }
-                        close_handles.push(name.clone())
-                    } else if token_changed {
-                        close_handles.push(name.clone())
-                    }
-                }
-                move old_bridge
-            }
-            .None => DiscordBridge.new(cfg, secrets, buckets)?
-        }
-        let idx = next_bridges.len()
-        next_index.insert(name, idx)
-        next_bridges.push(move bridge)
-    }
-    h.bridges = move next_bridges
-    h.index = move next_index
-    dr_sync_secrets(mut h, secrets)
-    close_handles
-}
-
 priv fn connector_phase_to_state(phase: ConnectorPhase) -> viz.contract.ConnectorState {
     match phase {
         .Disconnected => .Disconnected
@@ -458,7 +370,6 @@ pub fn DiscordHub.to_connector_infos(h: DiscordHub) -> Vec<viz.contract.Connecto
 // --- Cohesive Discord Runtime Driver (wired into serve.blood over non-blocking DiscordTransport) ---
 
 priv const DISCORD_RECONNECT_BACKOFF_NS: u64 = 5_000_000_000u64
-priv const DISCORD_SECRET_POLL_NS: u64 = 250_000_000u64
 priv const DISCORD_MAX_FRAMES_PER_TICK: u64 = 16u64
 priv const DISCORD_MAX_REST_PER_TICK: u64 = 8u64
 
@@ -470,18 +381,16 @@ priv struct DiscordReplyRoute {
     priv is_dm: bool
 }
 
-/// Drives `DiscordHub` against non-blocking `DiscordTransport`, reconciling live config reloads
-/// and secrets, routing authorized inbound Discord messages to bound `.Bot` threads, and posting
-/// chunked, secret-scrubbed replies back to Discord when those turns complete or fail.
+/// Drives `DiscordHub` against non-blocking `DiscordTransport` using the startup-loaded
+/// connector configs and secrets, routing authorized inbound Discord messages to bound `.Bot`
+/// threads and posting chunked, secret-scrubbed replies back to Discord.
 pub struct DiscordDriver {
     priv configs: Vec<DiscordTomlConfig>
     priv hub: DiscordHub
-    priv buckets: discord.BucketConfig
     priv handles: Map<str, GatewayHandle> = Map.new<str, GatewayHandle>()
     priv reply_routes: Map<(viz.contract.Target, viz.contract.Operation), DiscordReplyRoute> = Map.new<(viz.contract.Target, viz.contract.Operation), DiscordReplyRoute>()
     priv connect_retry_after: Map<str, u64> = Map.new<str, u64>()
-    priv last_secrets: SecretProvider = SecretProvider.new()
-    priv last_secret_poll_ns: u64 = 0u64
+    priv secrets: SecretProvider = SecretProvider.new()
     priv last_published_statuses: Vec<viz.contract.ConnectorInfo> = []
     priv next_delivery_id: u64 = 1u64
     priv op_session: viz.contract.SessionId
@@ -525,8 +434,7 @@ pub fn DiscordDriver.new(
     DiscordDriver {
         configs: configs.to_vec(),
         hub,
-        buckets,
-        last_secrets: secrets,
+        secrets,
         op_session: viz.contract.SessionId { value: dr_rand_u64() },
     }
 }
@@ -556,73 +464,6 @@ priv fn dr_close_all_handles(mut d: DiscordDriver) needs { DiscordTransport } {
 pub fn DiscordDriver.close(mut d: DiscordDriver) needs { DiscordTransport } {
     dr_close_all_handles(mut d)
     d.hub.disconnect_all("server shutting down")
-}
-
-/// Reconciles live `[connectors.discord.*]` configuration changes in place by connector name:
-/// leaves unchanged connectors running untouched, updates changed connectors in place (preserving
-/// `dm_channels`, `seen_messages`, `deliveries`, `buckets`, and `redactor`), tears down only
-/// removed/disabled/token-changed connectors, and never overwrites `d.configs` on validation error.
-pub fn DiscordDriver.reconcile_config(
-    mut d: DiscordDriver,
-    configs: [DiscordTomlConfig],
-    mut r: Runtime,
-    ops: ServerOps,
-) needs { DiscordTransport, std.sys.Env, std.Log, std.sys.Fs, std.sys.Clock } {
-    let next_configs = configs.to_vec()
-    if d.configs == next_configs {
-        dr_publish_statuses_if_changed(mut d, mut r)
-        return
-    }
-    let refs = dr_secret_refs(next_configs.view_of())
-    let secrets = SecretProvider.from_env(refs.view_of())
-    let close_names = match try d.hub.reconcile_configs(next_configs.view_of(), secrets, d.buckets) {
-        .Ok(names) => names
-        .Err(err) => {
-            let _ = ops.log_event(LogEvent {
-                level: .Warn,
-                thread_id: .None,
-                component: "discord",
-                event: "discord_config_reconcile_failed",
-                detail: "error=${std.text.show(err)}",
-            })
-            return
-        }
-    }
-    for name in close_names {
-        if d.handles.remove(name) is .Some(h) {
-            DiscordTransport.ws_close(h)
-        }
-        let _ = d.connect_retry_after.remove(name)
-    }
-    d.configs = next_configs
-    d.last_secrets = secrets
-    d.last_secret_poll_ns = 0u64
-
-    // Retain reply routes only for connectors that still exist and remain enabled.
-    let active_names = Set.new<str>()
-    for cfg in d.configs {
-        if cfg.enabled { let _ = active_names.insert(cfg.name.clone()) }
-    }
-    let stale_keys: Vec<(viz.contract.Target, viz.contract.Operation)> = []
-    for k in d.reply_routes.keys_view() {
-        if d.reply_routes.get_view(k) is .Some(route) {
-            if !active_names.contains(route.connector) {
-                stale_keys.push(k)
-            }
-        }
-    }
-    for k in stale_keys {
-        let _ = d.reply_routes.remove(k)
-    }
-    dr_publish_statuses_if_changed(mut d, mut r)
-    let _ = ops.log_event(LogEvent {
-        level: .Info,
-        thread_id: .None,
-        component: "discord",
-        event: "discord_config_reconciled",
-        detail: "connectors=${d.configs.len()}",
-        fields: [log.OwnedField.uint("connectors", d.configs.len())],
-    })
 }
 
 priv fn dr_log(
@@ -891,15 +732,6 @@ priv fn dr_collect_completed_replies(
     did_work
 }
 
-priv fn dr_poll_secrets_if_due(mut d: DiscordDriver, now_ns: u64) -> SecretProvider needs { std.sys.Env } {
-    if d.last_secret_poll_ns == 0u64 || std.u64.saturating_sub(now_ns, d.last_secret_poll_ns) >= DISCORD_SECRET_POLL_NS {
-        let refs = dr_secret_refs(d.configs.view_of())
-        d.last_secrets = SecretProvider.from_env(refs.view_of())
-        d.last_secret_poll_ns = if now_ns == 0u64 { 1u64 } else { now_ns }
-    }
-    d.last_secrets.clone()
-}
-
 /// Runs one non-blocking tick of Discord connector management, inbound message routing,
 /// completed-turn reply queueing, asynchronous REST completion draining & submission,
 /// and change-only live status publishing.
@@ -909,7 +741,7 @@ pub fn DiscordDriver.step(
     ops: ServerOps,
     now_ns: u64,
     wall_now: viz.contract.Timestamp,
-) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if d.configs.is_empty() { return false }
     let did_work = false
 
@@ -939,18 +771,8 @@ pub fn DiscordDriver.step(
         }
     }
 
-    // 2. Rate-limited env secret poll & revocation check.
-    let secrets = dr_poll_secrets_if_due(mut d, now_ns)
-    let revoked = d.hub.reconcile_secrets(secrets)
-    for name in revoked {
-        did_work = true
-        if d.handles.remove(name) is .Some(h) {
-            DiscordTransport.ws_close(h)
-        }
-        dr_log(d, ops, name, .Warn, "discord_secret_revoked", "disconnected after secret removal or rotation")
-    }
-
-    // 3. Connect, poll, and tick each configured connector without blocking.
+    // 2. Connect, poll, and tick each configured connector without blocking using startup secrets.
+    let secrets = d.secrets.clone()
     let cfg_list = d.configs.clone()
     for cfg in cfg_list {
         let name = cfg.name

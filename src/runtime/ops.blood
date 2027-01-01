@@ -1,172 +1,108 @@
 namespace viz.runtime
 
-// Phase 2k Core: live configuration reload, structured offline-readable per-thread
-// diagnostic logs built on `log` + `std.Log`, and deterministic graceful shutdown.
+// Phase 2k Core: startup-validated configuration loading, structured offline-readable
+// per-thread diagnostic logs built on `log` + `std.Log`, and deterministic graceful shutdown.
 
 priv const OPS_MAX_LOG_READ_BYTES: u64 = 4_194_304u64
 
 // ---------------------------------------------------------------------------
-// 1. Live Config Reloader
+// 1. Startup-Only Validated Configuration Loading
 // ---------------------------------------------------------------------------
 
-/// Monotonic generation counter incremented only on validated configuration swaps.
-@derive(Copy, Eq, Ord, Hash, Show)
-pub struct ConfigGeneration {
-    pub value: u64
-}
-
-pub fn ConfigGeneration.next(g: ConfigGeneration) -> ConfigGeneration {
-    ConfigGeneration { value: g.value + 1u64 }
-}
-
-/// Classification of a rejected live configuration reload attempt.
+/// Classification of a configuration loading/validation failure.
 @derive(Copy, Eq, Show)
-pub enum ReloadErrorKind { TooLarge, ReadFailed, InvalidToml, InvalidConfig }
+pub enum ConfigLoadErrorKind { TooLarge, ReadFailed, InvalidToml, InvalidConfig }
 
-/// Structured diagnostic describing why a configuration reload was rejected.
+/// Structured diagnostic describing why loading `config.toml` failed.
 @derive(Eq, Show)
-pub struct ReloadError {
-    pub kind: ReloadErrorKind
+pub struct ConfigLoadError {
+    pub kind: ConfigLoadErrorKind
     pub source: str
     pub detail: str
 }
 
-/// Outcome of attempting to reload the active runtime configuration.
-@derive(Eq, Show)
-pub enum ReloadOutcome {
-    Reloaded { generation: ConfigGeneration }
-    Rejected { generation: ConfigGeneration, error: ReloadError }
-}
-
-pub fn ReloadOutcome.is_reloaded(o: ReloadOutcome) -> bool { o is .Reloaded { .. } }
-
-pub fn ReloadOutcome.generation(o: ReloadOutcome) -> ConfigGeneration {
-    match o {
-        .Reloaded { generation } => generation
-        .Rejected { generation, .. } => generation
-    }
-}
-
-priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { ReloadError } {
+priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { ConfigLoadError } {
     let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_BYTES + 1u64) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .Invalid {
-                fail ReloadError {
+                fail ConfigLoadError {
                     kind: .TooLarge, source: path.clone(), detail: "configuration exceeds 65536-byte limit"
                 }
             }
-            fail ReloadError {
+            fail ConfigLoadError {
                 kind: .ReadFailed, source: path.clone(), detail: "unable to read configuration file"
             }
         }
     }
     if raw_bytes.len() > MAX_CONFIG_BYTES {
-        fail ReloadError {
+        fail ConfigLoadError {
             kind: .TooLarge, source: path.clone(), detail: "configuration exceeds 65536-byte limit"
         }
     }
     std.text.from_utf8(std.bytes.Bytes.into_vec(move raw_bytes)) catch {
-        std.Malformed { .. } => fail ReloadError {
+        std.Malformed { .. } => fail ConfigLoadError {
             kind: .InvalidToml, source: path.clone(), detail: "configuration file is not valid UTF-8"
         }
     }
 }
 
-priv fn ops_parse_settings(raw_toml: str, source_name: str) -> Settings fails { ReloadError } {
+priv fn ops_parse_settings(raw_toml: str, source_name: str) -> Settings fails { ConfigLoadError } {
     parse_settings_toml(raw_toml) catch {
-        ConfigError.TooLarge => fail ReloadError {
+        ConfigError.TooLarge => fail ConfigLoadError {
             kind: .TooLarge, source: source_name.clone(), detail: "configuration exceeds 65536-byte limit"
         }
-        ConfigError.InvalidToml(msg) => fail ReloadError {
+        ConfigError.InvalidToml(msg) => fail ConfigLoadError {
             kind: .InvalidToml, source: source_name.clone(), detail: msg
         }
-        err => fail ReloadError {
+        err => fail ConfigLoadError {
             kind: .InvalidConfig, source: source_name.clone(), detail: std.text.show(err)
         }
     }
 }
 
-/// Wraps active runtime `Settings` with a monotonic generation and atomic swap-on-valid reload.
-pub struct ConfigReloader {
-    priv active: Settings
-    priv generation: ConfigGeneration = ConfigGeneration { value: 1u64 }
+/// Immutable validated runtime `Settings` loaded once at startup (or offline by `viz server validate`).
+pub struct LoadedConfig {
+    priv settings: Settings
     priv source: str = "config.toml"
 }
 
-fn ConfigReloader.new(move settings: Settings, source_name: str = "config.toml") -> ConfigReloader {
-    ConfigReloader { active: move settings, generation: ConfigGeneration { value: 1u64 }, source: source_name.clone() }
-}
-
-pub fn ConfigReloader.from_toml(raw_toml: str, source_name: str = "config.toml") -> ConfigReloader fails { ReloadError } {
+pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -> LoadedConfig fails { ConfigLoadError } {
     let settings = ops_parse_settings(raw_toml, source_name)?
-    ConfigReloader.new(move settings, source_name)
+    LoadedConfig { settings: move settings, source: source_name.clone() }
 }
 
-pub fn ConfigReloader.from_file(path: str) -> ConfigReloader needs { std.sys.Fs } fails { ReloadError } {
-    ConfigReloader.from_toml(ops_read_config_file(path)?, path)?
+pub fn LoadedConfig.from_file(path: str) -> LoadedConfig needs { std.sys.Fs } fails { ConfigLoadError } {
+    LoadedConfig.from_toml(ops_read_config_file(path)?, path)?
 }
 
-fn ConfigReloader.settings_view(r: ConfigReloader) -> view Settings from { r } { r.active }
-pub fn ConfigReloader.generation(r: ConfigReloader) -> ConfigGeneration { r.generation }
-pub fn ConfigReloader.source(r: ConfigReloader) -> view str from { r } { r.source }
-pub fn ConfigReloader.machine(r: ConfigReloader) -> viz.contract.Machine { r.active.machine }
-pub fn ConfigReloader.program(r: ConfigReloader) -> view str from { r } { r.active.program }
-pub fn ConfigReloader.warm_limits(r: ConfigReloader) -> WarmLimits { r.active.warm }
-pub fn ConfigReloader.agents(r: ConfigReloader) -> view viz.contract.AgentCatalog from { r } { r.active.agents }
-pub fn ConfigReloader.discord(r: ConfigReloader) -> [DiscordTomlConfig] from { r } { r.active.discord.view_of() }
-pub fn ConfigReloader.machines(r: ConfigReloader) -> [RemoteMachineConfig] from { r } { r.active.machines.view_of() }
+fn LoadedConfig.settings_view(c: LoadedConfig) -> view Settings from { c } { c.settings }
+pub fn LoadedConfig.source(c: LoadedConfig) -> view str from { c } { c.source }
+pub fn LoadedConfig.machine(c: LoadedConfig) -> viz.contract.Machine { c.settings.machine }
+pub fn LoadedConfig.program(c: LoadedConfig) -> view str from { c } { c.settings.program }
+pub fn LoadedConfig.warm_limits(c: LoadedConfig) -> WarmLimits { c.settings.warm }
+pub fn LoadedConfig.agents(c: LoadedConfig) -> view viz.contract.AgentCatalog from { c } { c.settings.agents }
+pub fn LoadedConfig.discord(c: LoadedConfig) -> [DiscordTomlConfig] from { c } { c.settings.discord.view_of() }
+pub fn LoadedConfig.machines(c: LoadedConfig) -> [RemoteMachineConfig] from { c } { c.settings.machines.view_of() }
 
 /// Loads the configured local `Machine` ID and `[machines.*]` entries from `config_path`.
 /// Returns `(Machine { value: 1 }, [])` when `config_path` is empty or does not exist so
 /// zero-config local CLI invocations continue working seamlessly.
 pub fn load_configured_machines(
     config_path: str,
-) -> (viz.contract.Machine, Vec<RemoteMachineConfig>) needs { std.sys.Fs } fails { ReloadError } {
+) -> (viz.contract.Machine, Vec<RemoteMachineConfig>) needs { std.sys.Fs } fails { ConfigLoadError } {
     if config_path.is_empty() {
         return (viz.contract.Machine { value: 1u64 }, [])
     }
     let exists = std.sys.Fs.exists(config_path) catch {
-        std.sys.IoError { .. } => fail ReloadError {
+        std.sys.IoError { .. } => fail ConfigLoadError {
             kind: .ReadFailed, source: config_path.clone(), detail: "unable to stat configuration file"
         }
     }
     if !exists {
         return (viz.contract.Machine { value: 1u64 }, [])
     }
-    let reloader = ConfigReloader.from_file(config_path)?
-    (reloader.machine(), reloader.machines().to_vec())
-}
-
-/// Validates `raw_toml` via the existing runtime config rules; swaps active config and increments
-/// generation only on success, preserving the prior working config intact on any error.
-pub fn ConfigReloader.reload_from_toml(mut r: ConfigReloader, raw_toml: str, source_name: str = "config.toml") -> ReloadOutcome {
-    match (try ops_parse_settings(raw_toml, source_name)) {
-        .Ok(next_settings) => {
-            if next_settings.machine != r.active.machine {
-                return .Rejected {
-                    generation: r.generation,
-                    error: ReloadError {
-                        kind: .InvalidConfig,
-                        source: source_name.clone(),
-                        detail: "machine_id cannot be changed on live reload (restart with a matching store)",
-                    },
-                }
-            }
-            r.active = next_settings
-            r.generation = r.generation.next()
-            r.source = source_name.clone()
-            .Reloaded { generation: r.generation }
-        }
-        .Err(error) => .Rejected { generation: r.generation, error }
-    }
-}
-
-/// Reads `path` via `std.sys.Fs` and delegates validation and atomic swap to `reload_from_toml`.
-pub fn ConfigReloader.reload_from_file(mut r: ConfigReloader, path: str) -> ReloadOutcome needs { std.sys.Fs } {
-    match (try ops_read_config_file(path)) {
-        .Ok(raw) => r.reload_from_toml(raw, path)
-        .Err(error) => .Rejected { generation: r.generation, error }
-    }
+    let cfg = LoadedConfig.from_file(config_path)?
+    (cfg.machine(), cfg.machines().to_vec())
 }
 
 // ---------------------------------------------------------------------------

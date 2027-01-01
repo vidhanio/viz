@@ -1,40 +1,15 @@
 namespace viz.runtime
 
-priv const CONFIG_POLL_INTERVAL_NS: u64 = 250_000_000u64
 priv const MAX_WORKER_FRAMES_PER_TICK: u64 = 32u64
 
-@derive(Copy, Eq)
-priv struct ConfigStamp {
-    priv modified: std.time.Timestamp
-    priv changed: std.time.Timestamp
-    priv len: u64
-    priv inode: u64
-    priv dev: u64
-}
-
-priv fn stat_config_stamp(config_path: str) -> Option<ConfigStamp> needs { std.sys.Fs } {
-    if config_path.is_empty() { return .None }
-    let resolved = (try std.sys.Fs.resolve(config_path)).ok() ?? config_path.clone()
-    let .Ok(st) = try std.sys.Fs.stat(resolved) else { return .None }
-    .Some(ConfigStamp {
-        modified: st.modified,
-        changed: st.changed,
-        len: st.len,
-        inode: st.inode,
-        dev: st.dev,
-    })
-}
-
-/// Live server operational state tying together Phase 2k diagnostic logging,
-/// atomic live configuration reload, and systemd readiness/watchdog notifications.
+/// Live server operational state tying together startup-validated configuration,
+/// structured diagnostic logging, and systemd readiness/watchdog notifications.
 pub struct ServerOps {
     priv state_dir: str
     priv config_path: str
-    priv reloader: ConfigReloader
+    priv config: LoadedConfig
     priv logs: ThreadLogStore
     priv systemd: SystemdBridge
-    priv last_config_stamp: Option<ConfigStamp> = .None
-    priv last_config_check_ns: u64 = 0u64
     priv stopping_logged: bool = false
 }
 
@@ -42,10 +17,8 @@ pub fn ServerOps.from_file(
     state_dir: str,
     config_path: str,
     move systemd: SystemdBridge,
-) -> ServerOps needs { std.sys.Fs } fails { ReloadError } {
-    // Capture stamp BEFORE reading config so a concurrent edit during load is caught on next poll.
-    let stamp = stat_config_stamp(config_path)
-    let reloader = ConfigReloader.from_file(config_path)?
+) -> ServerOps needs { std.sys.Fs } fails { ConfigLoadError } {
+    let config = LoadedConfig.from_file(config_path)?
     let logs = ThreadLogStore.new(state_dir)
     let resolved_state = (try std.sys.Fs.resolve(state_dir)).ok() ?? state_dir.clone()
     let resolved_cfg = if config_path.is_empty() {
@@ -56,10 +29,9 @@ pub fn ServerOps.from_file(
     ServerOps {
         state_dir: resolved_state,
         config_path: resolved_cfg,
-        reloader: move reloader,
+        config: move config,
         logs: move logs,
         systemd: move systemd,
-        last_config_stamp: stamp,
     }
 }
 
@@ -67,13 +39,12 @@ priv fn ServerOps.routing_env(ops: ServerOps) -> WorkerRoutingEnv {
     WorkerRoutingEnv.from_paths(ops.state_dir, ops.config_path)
 }
 
-pub fn ServerOps.generation(ops: ServerOps) -> ConfigGeneration { ops.reloader.generation() }
-pub fn ServerOps.machine(ops: ServerOps) -> viz.contract.Machine { ops.reloader.machine() }
-pub fn ServerOps.program(ops: ServerOps) -> view str from { ops } { ops.reloader.program() }
-pub fn ServerOps.warm_limits(ops: ServerOps) -> WarmLimits { ops.reloader.warm_limits() }
-pub fn ServerOps.agents(ops: ServerOps) -> view viz.contract.AgentCatalog from { ops } { ops.reloader.agents() }
-pub fn ServerOps.discord(ops: ServerOps) -> [DiscordTomlConfig] from { ops } { ops.reloader.discord() }
-fn ServerOps.settings_view(ops: ServerOps) -> view Settings from { ops } { ops.reloader.settings_view() }
+pub fn ServerOps.machine(ops: ServerOps) -> viz.contract.Machine { ops.config.machine() }
+pub fn ServerOps.program(ops: ServerOps) -> view str from { ops } { ops.config.program() }
+pub fn ServerOps.warm_limits(ops: ServerOps) -> WarmLimits { ops.config.warm_limits() }
+pub fn ServerOps.agents(ops: ServerOps) -> view viz.contract.AgentCatalog from { ops } { ops.config.agents() }
+pub fn ServerOps.discord(ops: ServerOps) -> [DiscordTomlConfig] from { ops } { ops.config.discord() }
+fn ServerOps.settings_view(ops: ServerOps) -> view Settings from { ops } { ops.config.settings_view() }
 fn settings_view(ops: ServerOps) -> view Settings from { ops } { ops.settings_view() }
 
 pub fn ServerOps.log_event(ops: ServerOps, event: LogEvent) -> bool needs { std.Log, std.sys.Fs, std.sys.Clock } {
@@ -97,8 +68,7 @@ priv fn ops_log_systemd_err(ops: ServerOps, phase: str, err: systemd.Error) need
 }
 
 pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let gen = ops.reloader.generation().value
-    if (try ops.systemd.notify_ready(now_ns / 1_000u64, .Some("ready generation=$gen"))) is .Err(err) {
+    if (try ops.systemd.notify_ready(now_ns / 1_000u64, .Some("ready"))) is .Err(err) {
         ops_log_systemd_err(ops, "ready", err)
     }
     let _ = ops.log_event(LogEvent {
@@ -106,9 +76,8 @@ pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, 
         thread_id: .None,
         component: "server",
         event: "server_started",
-        detail: "ready generation=$gen systemd=${ops.systemd.is_notify_enabled()}",
+        detail: "ready systemd=${ops.systemd.is_notify_enabled()}",
         fields: [
-            log.OwnedField.uint("generation", gen),
             log.OwnedField.bool("systemd_notify", ops.systemd.is_notify_enabled()),
         ],
     })
@@ -233,94 +202,6 @@ pub fn ServerOps.log_wakeup_delivered(
     })
 }
 
-/// Reloads `ops.config_path` via `ConfigReloader`, notifies systemd begin/finish reload when
-/// ready, logs `config_reloaded` or `config_reload_failed`, and refreshes active runtime
-/// harness/session settings atomically while keeping prior settings untouched on any error.
-pub fn reload_server_config(
-    mut ops: ServerOps,
-    mut r: Runtime,
-    mut pool: WarmPool,
-    now_ns: u64,
-) -> (ReloadOutcome, Vec<Retired>) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let now_usec = now_ns / 1_000u64
-    let began_reload = false
-    if ops.systemd.session.phase() == .Ready {
-        if (try ops.systemd.notify_begin_reload(now_usec, .Some("reloading config"))) is .Err(err) {
-            ops_log_systemd_err(ops, "begin_reload", err)
-        }
-        began_reload = ops.systemd.session.phase() == .Reloading
-    }
-    let old_fps = ops.reloader.settings_view().endpoint_fingerprints()
-    let old_catalog = r.snapshot_view().agents.clone()
-    // Capture stamp BEFORE reading config so a concurrent edit during reload isn't missed.
-    let pre_stamp = stat_config_stamp(ops.config_path)
-    let outcome = ops.reloader.reload_from_file(ops.config_path)
-    ops.last_config_stamp = pre_stamp
-    ops.last_config_check_ns = now_ns
-    match outcome {
-        .Reloaded { generation } => {
-            let new_fps = ops.reloader.settings_view().endpoint_fingerprints()
-            let reconciled = reconcile_agent_catalog_on_reload(old_catalog, old_fps, ops.agents().to_owned(), new_fps)
-            r.set_agent_catalog(reconciled)
-            let retired = pool.set_limits(ops.warm_limits(), now_ns)
-            if began_reload {
-                if (try ops.systemd.notify_finish_reload(now_usec, .Some("ready generation=${generation.value}"))) is .Err(err) {
-                    ops_log_systemd_err(ops, "finish_reload", err)
-                }
-            }
-            let _ = ops.log_event(LogEvent {
-                level: .Info,
-                thread_id: .None,
-                component: "config",
-                event: "config_reloaded",
-                detail: "generation=${generation.value}",
-                fields: [
-                    log.OwnedField.uint("generation", generation.value),
-                    log.OwnedField.uint("retired_workers", retired.len()),
-                ],
-            })
-            (outcome, retired)
-        }
-        .Rejected { generation, error } => {
-            if began_reload {
-                if (try ops.systemd.notify_finish_reload(now_usec, .Some("ready generation=${generation.value}"))) is .Err(err) {
-                    ops_log_systemd_err(ops, "finish_reload", err)
-                }
-            }
-            let _ = ops.log_event(LogEvent {
-                level: .Warn,
-                thread_id: .None,
-                component: "config",
-                event: "config_reload_failed",
-                detail: "kind=${std.text.show(error.kind)} generation=${generation.value} detail=${error.detail}",
-                fields: [
-                    log.OwnedField.uint("generation", generation.value),
-                    log.OwnedField.str("error_kind", std.text.show(error.kind)),
-                ],
-            })
-            (outcome, [])
-        }
-    }
-}
-
-/// Periodically checks the config file metadata stamp and triggers `reload_server_config`
-/// whenever the file changes on disk.
-pub fn check_config_reload_if_due(
-    mut ops: ServerOps,
-    mut r: Runtime,
-    mut pool: WarmPool,
-    now_ns: u64,
-) -> Option<(ReloadOutcome, Vec<Retired>)> needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    if ops.config_path.is_empty() { return .None }
-    if ops.last_config_check_ns != 0u64 && std.u64.saturating_sub(now_ns, ops.last_config_check_ns) < CONFIG_POLL_INTERVAL_NS {
-        return .None
-    }
-    ops.last_config_check_ns = now_ns
-    let current = stat_config_stamp(ops.config_path)
-    if current == ops.last_config_stamp { return .None }
-    .Some(reload_server_config(mut ops, mut r, mut pool, now_ns))
-}
-
 /// Begins orderly server shutdown: logs `server_stopping`, notifies systemd stopping,
 /// and drops all live peer connections. Linear ownership of `Worker`, `Runtime`, `sql.sqlite.Open`,
 /// and `StoreLock` enforces the remaining teardown order at compile time.
@@ -339,9 +220,8 @@ pub fn begin_server_shutdown(
             thread_id: .None,
             component: "server",
             event: "server_stopping",
-            detail: "generation=${ops.generation().value} peers=${peers.len()}",
+            detail: "peers=${peers.len()}",
             fields: [
-                log.OwnedField.uint("generation", ops.generation().value),
                 log.OwnedField.uint("peers", peers.len()),
             ],
         })
@@ -443,10 +323,7 @@ priv struct DispatchJob {
     priv model_name: Option<str>
     priv effort_name: Option<str>
     priv instructions: str
-    priv endpoint_fingerprint: str
-    priv config_gen: u64
     priv pinned: Option<acp.Version>
-    priv endpoint_missing: bool = false
 }
 
 priv fn effective_conv_instructions(conv: view viz.contract.Conversation) -> str {
@@ -569,7 +446,6 @@ priv fn Runtime.dispatch(
     mut ops: ServerOps,
 ) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
     let ready: Vec<DispatchJob> = []
-    let cfg_gen = ops.generation().value
     {
         let s = r.snapshot_view()
         let settings = settings_view(ops)
@@ -583,29 +459,20 @@ priv fn Runtime.dispatch(
             }
             let sel = conv.next_selection.clone()
             let eff = s.agents.effective_selection(sel)
+            let ep = settings.resolve_endpoint(sel)?
+            let harness_name = match s.agents.effective_harness(sel) {
+                .Some(h) => h.value.clone()
+                .None => ep.program.clone()
+            }
             let instructions = effective_conv_instructions(conv)
             let model_name: Option<str> = eff.model.map { move m => m.value }
             let effort_name: Option<str> = eff.effort.map { move e => e.value }
-            match (try settings.resolve_effective_endpoint(sel)) {
-                .Ok((eff_hname, ep)) => {
-                    let fp = ep.fingerprint()
-                    ready.push(DispatchJob {
-                        target, id, revision, context_since: conv.context_since, cwd: s.catalog.directory(target),
-                        program: ep.program, args: ep.args, env: ep.env,
-                        harness_name: eff_hname.value, model_name, effort_name,
-                        instructions, endpoint_fingerprint: fp, config_gen: cfg_gen, pinned: ep.version,
-                    })
-                }
-                .Err(_) => {
-                    ready.push(DispatchJob {
-                        target, id, revision, context_since: conv.context_since, cwd: s.catalog.directory(target),
-                        program: "", args: [], env: [],
-                        harness_name: "", model_name, effort_name,
-                        instructions, endpoint_fingerprint: "", config_gen: cfg_gen, pinned: .None,
-                        endpoint_missing: true,
-                    })
-                }
-            }
+            ready.push(DispatchJob {
+                target, id, revision, context_since: conv.context_since, cwd: s.catalog.directory(target),
+                program: ep.program, args: ep.args, env: ep.env,
+                harness_name, model_name, effort_name,
+                instructions, pinned: ep.version,
+            })
         }
     }
     if ready.is_empty() { return false }
@@ -613,11 +480,6 @@ priv fn Runtime.dispatch(
     for item in ready {
         let work = r.attempt(item.id)?
         let job = viz.server.Finished { machine: work.machine, target: item.target, id: item.id }
-        if item.endpoint_missing {
-            r.progress(job, .Interrupted("configured harness is unavailable"), wall_now)?
-            ops.log_turn_finished(item.target, item.id, "interrupted")
-            continue
-        }
         let (prompt, attachments): (str, Vec<viz.contract.AttachmentSlot>) = match work.intent {
             .Send { prompt: p, attachments: atts } => (p, atts)
             _ => fail .Unavailable
@@ -634,7 +496,6 @@ priv fn Runtime.dispatch(
         let session_switched = false
         if index < workers.len_linear() {
             let version_mismatch = if item.pinned is .Some(pv) { workers[index].version != pv } else { false }
-            let endpoint_changed = workers[index].endpoint_fingerprint != item.endpoint_fingerprint
             let instructions_changed = workers[index].instructions != item.instructions
             let model_changed = workers[index].model_name != item.model_name
             let effort_changed = workers[index].effort_name != item.effort_name
@@ -643,7 +504,6 @@ priv fn Runtime.dispatch(
             if workers[index].harness_name != item.harness_name
                 || workers[index].program != item.program
                 || version_mismatch
-                || endpoint_changed
                 || instructions_changed
                 || model_cleared
                 || effort_cleared
@@ -699,8 +559,6 @@ priv fn Runtime.dispatch(
                 item.model_name,
                 item.effort_name,
                 item.instructions,
-                item.endpoint_fingerprint,
-                item.config_gen,
                 gen,
                 item.cwd,
                 offer,
@@ -863,14 +721,15 @@ priv fn Runtime.drive(
                     }
                     if expected_instructions != workers[index].instructions {
                         retire_reason = .Some(.Stopped)
-                    } else if (try settings.resolve_effective_endpoint(sel)) is .Ok((eff_hname, ep)) {
+                    } else if (try settings.resolve_endpoint(sel)) is .Ok(ep) {
+                        let expected_harness = match s.agents.effective_harness(sel) {
+                            .Some(h) => h.value.clone()
+                            .None => ep.program.clone()
+                        }
                         let version_mismatch = if ep.version is .Some(pv) { pv != workers[index].version } else { false }
-                        let fp_mismatch = ep.fingerprint() != workers[index].endpoint_fingerprint
-                        if eff_hname.value != workers[index].harness_name || ep.program != workers[index].program || version_mismatch || fp_mismatch {
+                        if expected_harness != workers[index].harness_name || ep.program != workers[index].program || version_mismatch {
                             retire_reason = .Some(.Stopped)
                         }
-                    } else {
-                        retire_reason = .Some(.Stopped)
                     }
                 }
             } else if active is .Some(job) {
@@ -960,17 +819,9 @@ priv fn Runtime.drive(
             did_work = true
             r.store.state.clear_commands(dest)
         }
-        let discovery_current = {
-            let cur_fps = settings_view(ops).endpoint_fingerprints()
-            let hkey = viz.contract.HarnessName { value: workers[index].harness_name.clone() }
-            workers[index].config_gen == ops.generation().value
-                || cur_fps.lookup(hkey) == .Some(workers[index].endpoint_fingerprint.clone())
-        }
         if Worker.take_discovered_caps(mut workers[index]) {
             did_work = true
-            if discovery_current {
-                r.record_discovered_version(workers[index].harness_name, protocol_number(workers[index].version), workers[index].caps_steering, [])
-            }
+            r.record_discovered_version(workers[index].harness_name, protocol_number(workers[index].version), workers[index].caps_steering, [])
         }
         let harness_tag = workers[index].harness_name.clone()
         let model_tag = workers[index].model_name.clone()
@@ -1135,9 +986,7 @@ priv fn Runtime.drive(
         }
         if Worker.take_config(mut workers[index]) is .Some(opts) {
             did_work = true
-            if discovery_current {
-                r.record_discovered_version(workers[index].harness_name, protocol_number(workers[index].version), workers[index].caps_steering, opts.view_of())
-            }
+            r.record_discovered_version(workers[index].harness_name, protocol_number(workers[index].version), workers[index].caps_steering, opts.view_of())
         }
         if Worker.take_usage(mut workers[index]) is .Some(u) {
             did_work = true
@@ -1204,9 +1053,7 @@ priv fn Runtime.drive(
                 let .Some(binding) = workers[index].binding else { fail .Unavailable }
                 let discovered_ver = protocol_number(workers[index].version)
                 r.record_progress(job, change, .Some(binding.clone()), wall_now)?
-                if discovery_current {
-                    r.record_discovered_version(workers[index].harness_name, discovered_ver, workers[index].caps_steering, workers[index].protocol.offers.config_options.view_of())
-                }
+                r.record_discovered_version(workers[index].harness_name, discovered_ver, workers[index].caps_steering, workers[index].protocol.offers.config_options.view_of())
                 ops.log_turn_started(dest, job.id, harness_tag)
             } else {
                 r.progress(job, change, wall_now)?
@@ -1304,19 +1151,6 @@ priv fn run_serve_loop(
         }
         let now = std.sys.Clock.now()
         let _ = ops.tick_watchdog(now)
-        if check_config_reload_if_due(mut ops, mut r, mut pool, now) is .Some((reload_outcome, retired_on_reload)) {
-            did_work = true
-            if reload_outcome.is_reloaded() {
-                discord.reconcile_config(ops.discord(), mut r, ops)
-            }
-            if !retired_on_reload.is_empty() {
-                for s in retired_on_reload {
-                    r.store.state.clear_commands(s.target)
-                    r.drop_pending_controls_for(s.target)
-                }
-                close_retired(mut workers, retired_on_reload.view_of(), mut ops)
-            }
-        }
         let swept = pool.sweep(now)
         if !swept.is_empty() {
             did_work = true
@@ -1422,7 +1256,7 @@ priv fn open_store_and_serve(
     }
 }
 
-pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ReloadError, SystemdStartupError, std.sys.IoError } {
+pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ConfigLoadError, SystemdStartupError, std.sys.IoError } {
     let systemd = SystemdBridge.from_current_process() catch {
         err => fail SystemdStartupError.Protocol(err)
     }

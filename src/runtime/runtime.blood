@@ -112,10 +112,6 @@ pub fn Runtime.open(
     Runtime { store, state_dir, blobs, listener, zones, missing_zones }
 }
 
-pub fn Runtime.set_agent_catalog(mut r: Runtime, catalog: viz.contract.AgentCatalog) {
-    r.store.state.set_agent_catalog(catalog)
-}
-
 pub fn Runtime.set_connector_statuses(mut r: Runtime, move statuses: Vec<viz.contract.ConnectorInfo>) {
     r.connector_statuses = move statuses
 }

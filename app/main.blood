@@ -50,7 +50,7 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
                 viz.runtime.serve(state, config)?
                 0
             } catch {
-                viz.runtime.ReloadError { source, detail, .. } => {
+                viz.runtime.ConfigLoadError { source, detail, .. } => {
                     std.sys.Stdio.eprintln("invalid config in $source: $detail")
                     1
                 }

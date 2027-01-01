@@ -141,8 +141,6 @@ priv linear struct Worker {
     priv applied_effort: Option<str> = .None
     priv config_step: PendingConfigStep = .None
     priv instructions: str = ""
-    priv endpoint_fingerprint: str = ""
-    priv config_gen: u64 = 0u64
     priv session_gen: viz.contract.SessionGen
     priv version: acp.Version
     priv binding: Option<Binding>
@@ -280,8 +278,6 @@ fn Worker.launch(
     model_name: Option<str>,
     effort_name: Option<str>,
     instructions: str,
-    endpoint_fingerprint: str,
-    config_gen: u64,
     session_gen: viz.contract.SessionGen,
     cwd: str,
     version: acp.Version,
@@ -306,8 +302,6 @@ fn Worker.launch(
         model_name: model_name.clone(),
         effort_name: effort_name.clone(),
         instructions: instructions.clone(),
-        endpoint_fingerprint: endpoint_fingerprint.clone(),
-        config_gen,
         session_gen,
         version,
         binding,

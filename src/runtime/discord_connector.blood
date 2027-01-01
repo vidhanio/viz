@@ -216,23 +216,6 @@ pub fn DiscordConnector.new(config: DiscordConnectorConfig) -> DiscordConnector 
     DiscordConnector { config: config.clone(), buckets, bot_chain }
 }
 
-/// Updates connector policy/config in place, preserving `dm_channels`, `seen_messages`,
-/// `deliveries`, `buckets`, and `redactor`. Returns `true` if `token_secret` changed
-/// (stopping the active session so the caller tears down and reconnects with the new secret).
-pub fn DiscordConnector.update_config(
-    mut c: DiscordConnector,
-    next: DiscordConnectorConfig,
-) -> bool fails { DiscordConnectorError } {
-    dc_validate_config(next)?
-    let token_changed = c.config.token_secret != next.token_secret
-    c.config = next.clone()
-    c.bot_chain.set_max_hops(next.policy.max_bot_hops)
-    if token_changed {
-        dc_stop_with_reason(mut c, .SecretRemoved, "token_env changed on config reload")
-    }
-    token_changed
-}
-
 pub fn DiscordConnector.phase(c: DiscordConnector) -> ConnectorPhase { c.phase }
 
 pub fn DiscordConnector.config(c: DiscordConnector) -> DiscordConnectorConfig { c.config.clone() }

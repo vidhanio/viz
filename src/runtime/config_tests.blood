@@ -1,10 +1,10 @@
 namespace viz.runtime
 
-test "ConfigReloader.from_file reads TOML file from MemFs and rejects invalid configs" {
+test "LoadedConfig.from_file reads TOML file from MemFs and rejects invalid configs" {
     provide { std.sys.MemFs } {
         std.sys.Fs.create_dir("/cfg")?
         std.sys.write_text("/cfg/ok.toml", "harness = \"/bin/agent\"\nacp_version = 2\n")?
-        let ok = ConfigReloader.from_file("/cfg/ok.toml")?
+        let ok = LoadedConfig.from_file("/cfg/ok.toml")?
         assert ok.program() == "/bin/agent"
         assert ok.settings_view().version == .Some(.V2)
         assert ok.settings_view().agents.default_harness == .Some(viz.contract.HarnessName { value: "default" })
@@ -15,15 +15,15 @@ test "ConfigReloader.from_file reads TOML file from MemFs and rejects invalid co
         assert auto.agents.harnesses[0].acp_version.is_none()
 
         std.sys.write_text("/cfg/empty.toml", "harness = \"\"\n")?
-        assert (try ConfigReloader.from_file("/cfg/empty.toml")).is_err()
+        assert (try LoadedConfig.from_file("/cfg/empty.toml")).is_err()
 
         std.sys.write_text("/cfg/long.toml", "harness = \"${std.text.repeat("a", 4097)}\"\n")?
-        assert (try ConfigReloader.from_file("/cfg/long.toml")).is_err()
+        assert (try LoadedConfig.from_file("/cfg/long.toml")).is_err()
 
         std.sys.write_text("/cfg/bad_ver.toml", "harness = \"/bin/agent\"\nacp_version = 3\n")?
-        assert (try ConfigReloader.from_file("/cfg/bad_ver.toml")).is_err()
+        assert (try LoadedConfig.from_file("/cfg/bad_ver.toml")).is_err()
 
-        assert (try ConfigReloader.from_file("/cfg/missing.toml")).is_err()
+        assert (try LoadedConfig.from_file("/cfg/missing.toml")).is_err()
         assert (try parse_settings_toml("harness = \"   \"\n")).is_err()
         assert (try parse_settings_toml("harness = \"/bin/a\\u0000b\"\n")).is_err()
         assert (try parse_settings_toml("[harnesses.a]\nprogram = \"\\t  \"\n")).is_err()

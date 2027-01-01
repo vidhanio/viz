@@ -355,20 +355,16 @@ allowed_channels = ["700"]
     let (dispatched_id, after_out) = drt_expect_pump(drt_pump_local_rest_one(mut hub, "alpha", mut server, secrets, t_disc + 3_000 * DRT_MS)?)?
     assert(dispatched_id == d_pending && after_out.is_delivered())
 
-    // 4. Secret revocation immediately disconnects alpha while beta remains Ready.
-    assert(secrets.remove(SecretRef.parse("ALPHA_BOT_TOKEN")?))
-    assert(hub.reconcile_secrets(secrets) == ["alpha"])
-
+    // 4. Status summaries & zero token leaks across Show, status_summaries, diagnostics, and ThreadLogStore JSONL logs.
     let summaries = hub.status_summaries()
     assert(summaries.len() == 3)
     let st_alpha = drt_must_status(summaries, "alpha")
     let st_beta = drt_must_status(summaries, "beta")
     let st_standby = drt_must_status(summaries, "standby")
-    assert(st_alpha.phase == .Stopped(.SecretRemoved) && !st_alpha.secret_present && st_alpha.unresolved_count == 1u64)
+    assert(st_alpha.phase == .Ready && st_alpha.secret_present && st_alpha.unresolved_count == 1u64)
     assert(st_beta.phase == .Ready && st_beta.secret_present && st_beta.bot_user_id == .Some(bot_b))
     assert(!st_standby.enabled && !st_standby.secret_present && st_standby.bot_user_id.is_none())
 
-    // 5. Zero token leaks across Show, status_summaries, diagnostics, and ThreadLogStore JSONL logs.
     let hub_shown = std.text.show(hub)
     let summaries_shown = std.text.show(summaries)
     assert(!hub_shown.contains(tok_a_raw) && !hub_shown.contains(tok_b_raw))
@@ -540,10 +536,9 @@ priv fn drt_fetch_connectors(mut r: Runtime, ts: viz.contract.Timestamp) -> Vec<
     items
 }
 
-test "Phase 2h end-to-end: Runtime + DiscordDriver + LocalDiscordTransport routes turns, chunks/scrubs replies, enforces auth/pause, and handles reload/revocation" {
+test "Phase 2h end-to-end: Runtime + DiscordDriver + LocalDiscordTransport routes turns, chunks/scrubs replies, and enforces auth/pause" {
     let bot_uid = discord.UserId.new(100u64)
     let owner_uid = discord.UserId.new(200u64)
-    let owner2_uid = discord.UserId.new(205u64)
     let stranger_uid = discord.UserId.new(299u64)
     let ch_allowed = discord.ChannelId.new(300u64)
     let ch_other = discord.ChannelId.new(301u64)
@@ -553,7 +548,6 @@ test "Phase 2h end-to-end: Runtime + DiscordDriver + LocalDiscordTransport route
     let local = discord.LocalDiscord.new()
     local.add_bot(bot_uid, "ops-bot", tok)
     local.add_user(owner_uid, "owner", .Some("Owner"))
-    local.add_user(owner2_uid, "owner2", .Some("OwnerTwo"))
     local.add_user(stranger_uid, "mallory", .Some("Mallory"))
     local.add_channel(ch_allowed, "ops")
     local.add_channel(ch_other, "random")
@@ -729,78 +723,26 @@ allowed_channels = ["300"]
         now_ns += 100u64 * DRT_MS
         let _ = driver.step(mut r, ops, now_ns, wall)?
         assert(r.snapshot_view().turns.len() == turns_before_paused + 1u64)
-
-        // 5. Live config reload changes global owners / allowed_channels in place -> active handle
-        //    stays open without disconnect, new policy applies immediately!
-        let cfg_v2 = """
-harness = "/bin/agent"
-
-[connectors.discord]
-owners = ["205"]
-
-[connectors.discord.ops]
-token_env = "OPS_DISCORD_TOKEN"
-allowed_channels = ["301"]
-"""
-        std.sys.write_text("/state/config.toml", cfg_v2)?
-        let pool = WarmPool.new(ops.warm_limits())
-        let (reload_res, _) = reload_server_config(mut ops, mut r, mut pool, now_ns)
-        assert(reload_res.is_reloaded())
-        let closed_before_reload = net_shared.with_mutex { st => st.closed_count }
-        driver.reconcile_config(ops.discord(), mut r, ops)
-        let closed_after_reload = net_shared.with_mutex { st => st.closed_count }
-        assert(closed_after_reload == closed_before_reload)
-
-        // Under v2 policy (still Ready without reconnect): old owner/channel 300 denied, new owner 205 in channel 301 allowed!
-        let turns_before_v2 = r.snapshot_view().turns.len()
-        let queue_before_v2 = r.snapshot_view().queue.len()
-        net_shared.with_mutex { mut st =>
-            let _ = try st.server.script_message(owner_uid, ch_allowed, "<@100> old policy denied")
-            let _ = try st.server.script_message(owner2_uid, ch_other, "<@100> new policy allowed")
-        }
-        now_ns += 100u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)?
-        // Only the new policy message was accepted (queued behind the running resume turn).
-        assert(r.snapshot_view().turns.len() == turns_before_v2)
-        assert(r.snapshot_view().queue.len() == queue_before_v2 + 1u64)
-        assert(r.snapshot_view().queue[r.snapshot_view().queue.len() - 1u64].prompt.contains("new policy allowed"))
-
-        // 6. Revoke secret in env -> after secret poll interval, connector disconnects and Request.Connectors updates!
-        env_shared.with_mutex { mut m =>
-            let _ = m.remove("OPS_DISCORD_TOKEN")
-        }
-        now_ns += DISCORD_SECRET_POLL_NS
-        assert(driver.step(mut r, ops, now_ns, wall)?)
-
-        let infos_revoked = drt_fetch_connectors(mut r, wall)
-        assert(infos_revoked.len() == 1u64)
-        assert(infos_revoked[0].name == "ops" && infos_revoked[0].state == .Stopped && !infos_revoked[0].secret_present)
-        let open_after_revoke = net_shared.with_mutex { st => st.open_handles.len() }
-        assert(open_after_revoke == 0u64)
     }
 }
 
-test "Phase 2h review fixes: in-place reload preserves DM reply & dedup, mid-turn unbind/pause suppresses reply, ws_open recovers, REST 401 closes WS" {
+test "Phase 2h review fixes: DM reply & dedup, mid-turn unbind/pause suppresses reply, ws_open recovers, REST 401 closes WS" {
     let bot_uid = discord.UserId.new(800u64)
     let owner_uid = discord.UserId.new(801u64)
     let ch_ops = discord.ChannelId.new(810u64)
-    let ch_extra = discord.ChannelId.new(811u64)
     let dm_ch = discord.ChannelId.new(812u64)
     let tok_raw = "MTIzNDU2Nzg5.REVIEW_FIXES_TOKEN.abc999"
-    let tok2_raw = "OTg3NjU0MzIx.ALERTS_CONNECTOR_TOKEN.def888"
 
     let local = discord.LocalDiscord.new()
     local.add_bot(bot_uid, "ops-bot", discord.BotToken.parse(tok_raw)?)
     local.add_user(owner_uid, "owner", .Some("Owner"))
     local.add_channel(ch_ops, "ops")
-    local.add_channel(ch_extra, "extra")
     local.add_direct_channel(dm_ch, owner_uid, bot_uid)
 
     let net_shared = std.sync.Shared.new<std.sync.Mutex<drt_LocalNet>>(std.sync.Mutex.new(drt_LocalNet.new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
     let env_map = Map.new<str, str>()
     env_map.insert("OPS_TOKEN", tok_raw.clone())
-    env_map.insert("ALERTS_TOKEN", tok2_raw.clone())
     let env_shared = std.sync.Shared.new<std.sync.Mutex<Map<str, str>>>(std.sync.Mutex.new(move env_map))
     defer std.sync.Shared.release_mutex(move env_shared)
 
@@ -866,7 +808,7 @@ allow_dm = true
         let infos_ready = drt_fetch_connectors(mut r, wall)
         assert(infos_ready[0].state == .Ready)
 
-        // 2. In-place reconcile_config preserves in-flight DM reply AND seen_messages dedup!
+        // 2. DM message creates a turn and seen_messages dedup drops duplicate replay!
         let dm_msg_id = net_shared.with_mutex { mut st =>
             (try st.server.script_message(owner_uid, dm_ch, "dm health check")).ok().unwrap_or(discord.MessageId.new(1u64))
         }
@@ -876,33 +818,7 @@ allow_dm = true
         assert(dm_turns.len() == 1u64)
         let dm_turn = dm_turns[0].clone()
 
-        // Reload config: add unrelated "alerts" connector AND update "ops" allowed_channels.
-        let cfg_v2 = """
-harness = "/bin/agent"
-
-[connectors.discord.ops]
-token_env = "OPS_TOKEN"
-owners = ["801"]
-allowed_channels = ["810", "811"]
-allow_dm = true
-
-[connectors.discord.alerts]
-enabled = false
-token_env = "ALERTS_TOKEN"
-owners = ["801"]
-allowed_channels = ["811"]
-"""
-        std.sys.write_text("/state/config.toml", cfg_v2)?
-        let pool = WarmPool.new(ops.warm_limits())
-        let (reload_res, _) = reload_server_config(mut ops, mut r, mut pool, now_ns)
-        assert(reload_res.is_reloaded())
-        let closed_before = net_shared.with_mutex { st => st.closed_count }
-        driver.reconcile_config(ops.discord(), mut r, ops)
-        let closed_after = net_shared.with_mutex { st => st.closed_count }
-        // "ops" stayed connected in place (zero handle closes)!
-        assert(closed_after == closed_before)
-
-        // Replay the exact same DM message_id over the gateway -> seen_messages dedup still drops it!
+        // Replay the exact same DM message_id over the gateway -> seen_messages dedup drops it!
         let replay_frame = """
 {"op":0,"s":999,"t":"MESSAGE_CREATE","d":{"id":"$dm_msg_id","channel_id":"$dm_ch","author":{"id":"$owner_uid","username":"owner","bot":false},"content":"dm health check"}}
 """

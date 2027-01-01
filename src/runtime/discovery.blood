@@ -119,46 +119,6 @@ priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, o
     .Some(next)
 }
 
-/// Preserves runtime-discovered capabilities (`steering`, `acp_version`, `models`, `efforts`,
-/// `default_model`, `default_effort`, and `ProbeGen`) across a live config reload for every
-/// harness whose effective endpoint `(program, args, env, version)` fingerprint did not change.
-fn reconcile_agent_catalog_on_reload(
-    old_catalog: viz.contract.AgentCatalog,
-    old_fps: Map<viz.contract.HarnessName, str>,
-    new_catalog: viz.contract.AgentCatalog,
-    new_fps: Map<viz.contract.HarnessName, str>,
-) -> viz.contract.AgentCatalog {
-    let out = new_catalog.clone()
-    for h in mut out.harnesses {
-        let .Some(old_fp) = old_fps.lookup(h.name) else { continue }
-        let .Some(new_fp) = new_fps.lookup(h.name) else { continue }
-        if old_fp != new_fp { continue }
-        let .Some(old_h) = old_catalog.find_harness(h.name) else { continue }
-        h.steering = old_h.steering
-        if h.acp_version.is_none() {
-            h.acp_version = old_h.acp_version
-        }
-        for m in old_h.models {
-            if !h.models.contains(m) && h.models.len() < viz.contract.MAX_MODELS {
-                h.models.push(m.clone())
-            }
-        }
-        for e in old_h.efforts {
-            if !h.efforts.contains(e) && h.efforts.len() < viz.contract.MAX_EFFORTS {
-                h.efforts.push(e.clone())
-            }
-        }
-        if h.default_model.is_none() && old_h.default_model is .Some(dm) && h.models.contains(dm) {
-            h.default_model = .Some(dm.clone())
-        }
-        if h.default_effort.is_none() && old_h.default_effort is .Some(de) && h.efforts.contains(de) {
-            h.default_effort = .Some(de.clone())
-        }
-        h.generation = old_h.generation
-    }
-    out
-}
-
 fn Runtime.record_discovered_version(mut r: Runtime, harness_name: str, version: u64, steering: bool, options: [std.json.Value]) {
     let updated: Option<viz.contract.HarnessSpec> = {
         let s = r.snapshot_view()

@@ -360,10 +360,6 @@ pub fn BotChainGuard.new(max_bot_hops: u64) -> BotChainGuard {
 
 pub fn BotChainGuard.max_hops(g: BotChainGuard) -> u64 { g.max_bot_hops }
 
-pub fn BotChainGuard.set_max_hops(mut g: BotChainGuard, max_bot_hops: u64) {
-    g.max_bot_hops = max_bot_hops
-}
-
 pub fn BotChainGuard.hops_in(g: BotChainGuard, channel: discord.ChannelId) -> u64 {
     g.consecutive.lookup(channel) ?? 0u64
 }

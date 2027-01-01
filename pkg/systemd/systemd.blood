@@ -23,12 +23,11 @@ pub const MAX_PID: u64 = 2_147_483_647
 /// Maximum byte length of a single `LISTEN_FDNAMES` entry.
 pub const MAX_FD_NAME_BYTES: u64 = 255
 
-/// Lifecycle phase of a `Type=notify` / `Type=notify-reload` systemd service.
+/// Lifecycle phase of a `Type=notify` systemd service.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum LifecyclePhase {
     Starting
     Ready
-    Reloading
     Stopping
 }
 
@@ -105,7 +104,6 @@ pub fn NotifyEndpoint.socket_name(ep: NotifyEndpoint) -> str {
 @derive(Eq, Ord, Hash, Show)
 pub enum NotifyEvent {
     Ready
-    Reloading { monotonic_usec: u64 }
     Stopping
     Watchdog
     Status(str)
@@ -166,7 +164,7 @@ pub fn sanitize_status(text: str) -> str {
 }
 
 /// Formats a batch of `NotifyEvent` values as a newline-separated systemd `sd_notify` payload,
-/// prioritizing control events (`READY`, `RELOADING`, `STOPPING`, `WATCHDOG`, `MAINPID`, `ERRNO`)
+/// prioritizing control events (`READY`, `STOPPING`, `WATCHDOG`, `MAINPID`, `ERRNO`)
 /// ahead of `STATUS` so long status lines can never evict critical lifecycle signals.
 /// Omits invalid zero or out-of-range `MAINPID`/`ERRNO` events and caps total output to `MAX_PAYLOAD_BYTES`.
 pub fn format_payload(events: Vec<NotifyEvent>) -> str {
@@ -182,7 +180,6 @@ pub fn format_payload(events: Vec<NotifyEvent>) -> str {
     for ev in ordered {
         let batch: Vec<str> = match ev {
             .Ready => ["READY=1"],
-            .Reloading { monotonic_usec } => ["RELOADING=1", "MONOTONIC_USEC=${monotonic_usec}"],
             .Stopping => ["STOPPING=1"],
             .Watchdog => ["WATCHDOG=1"],
             .Status(text) => ["STATUS=${sanitize_status(text)}"],
@@ -354,7 +351,7 @@ pub fn parse_watchdog(
     .Some(WatchdogSchedule { timeout_usec, heartbeat_usec })
 }
 
-/// Pure sans-I/O state machine tracking systemd service lifecycle (`Starting -> Ready -> Reloading -> Ready -> Stopping`)
+/// Pure sans-I/O state machine tracking systemd service lifecycle (`Starting -> Ready -> Stopping`)
 /// and watchdog heartbeat timing from explicit monotonic microsecond timestamps.
 @derive(Eq, Show)
 pub struct Session {
@@ -362,7 +359,6 @@ pub struct Session {
     priv endpoint: Option<NotifyEndpoint>
     priv watchdog: Option<WatchdogSchedule>
     priv last_watchdog_ping_usec: Option<u64>
-    priv reload_count: u64
     priv watchdog_ping_count: u64
     priv last_status: Option<str>
 }
@@ -377,7 +373,6 @@ pub fn Session.new(
         endpoint: endpoint.clone(),
         watchdog,
         last_watchdog_ping_usec: .None,
-        reload_count: 0,
         watchdog_ping_count: 0,
         last_status: .None,
     }
@@ -388,7 +383,6 @@ pub fn Session.endpoint(s: Session) -> Option<NotifyEndpoint> { s.endpoint.clone
 pub fn Session.is_notify_enabled(s: Session) -> bool { s.endpoint.is_some() }
 pub fn Session.watchdog(s: Session) -> Option<WatchdogSchedule> { s.watchdog }
 pub fn Session.last_watchdog_ping_usec(s: Session) -> Option<u64> { s.last_watchdog_ping_usec }
-pub fn Session.reload_count(s: Session) -> u64 { s.reload_count }
 pub fn Session.watchdog_ping_count(s: Session) -> u64 { s.watchdog_ping_count }
 pub fn Session.last_status(s: Session) -> Option<str> { s.last_status.clone() }
 
@@ -421,13 +415,13 @@ priv fn push_optional_status(mut s: Session, mut events: Vec<NotifyEvent>, statu
     }
 }
 
-/// Transitions `Starting -> Ready` or `Reloading -> Ready`, emitting `READY=1` (and optional `STATUS=...`).
+/// Transitions `Starting -> Ready`, emitting `READY=1` (and optional `STATUS=...`).
 pub fn Session.mark_ready(
     mut s: Session,
     now_usec: u64,
     status: Option<str> = .None,
 ) -> Vec<NotifyEvent> fails { Error } {
-    if s.phase != .Starting && s.phase != .Reloading {
+    if s.phase != .Starting {
         fail .InvalidTransition { from: s.phase, to: .Ready }
     }
     s.phase = .Ready
@@ -439,35 +433,7 @@ pub fn Session.mark_ready(
     events
 }
 
-/// Transitions `Ready -> Reloading`, emitting `RELOADING=1` + `MONOTONIC_USEC=...` (and optional `STATUS=...`).
-pub fn Session.begin_reload(
-    mut s: Session,
-    monotonic_usec: u64,
-    status: Option<str> = .None,
-) -> Vec<NotifyEvent> fails { Error } {
-    if s.phase != .Ready {
-        fail .InvalidTransition { from: s.phase, to: .Reloading }
-    }
-    s.phase = .Reloading
-    s.reload_count += 1
-    let events: Vec<NotifyEvent> = [.Reloading { monotonic_usec }]
-    push_optional_status(mut s, mut events, status)
-    events
-}
-
-/// Transitions `Reloading -> Ready`, emitting `READY=1` (and optional `STATUS=...`).
-pub fn Session.finish_reload(
-    mut s: Session,
-    now_usec: u64,
-    status: Option<str> = .None,
-) -> Vec<NotifyEvent> fails { Error } {
-    if s.phase != .Reloading {
-        fail .InvalidTransition { from: s.phase, to: .Ready }
-    }
-    s.mark_ready(now_usec, status)?
-}
-
-/// Transitions `Starting | Ready | Reloading -> Stopping`, emitting `STOPPING=1` (and optional `STATUS=...`).
+/// Transitions `Starting | Ready -> Stopping`, emitting `STOPPING=1` (and optional `STATUS=...`).
 pub fn Session.begin_stop(
     mut s: Session,
     status: Option<str> = .None,

@@ -2,7 +2,7 @@ namespace viz.runtime
 
 // Phase 2k host runtime integration tests:
 // - Structured redacted diagnostic logs written during live runtime operations and read offline
-// - Live ConfigReloader file update (valid reload + invalid TOML preservation) + SystemdBridge
+// - Startup-validated ServerOps config loading + SystemdBridge
 // - Orderly ShutdownCoordinator teardown with zero leaked workers, children, peers, store, socket, lock
 
 priv struct opsrt_SockState {
@@ -251,24 +251,6 @@ max_background = 2
 """
 }
 
-priv fn opsrt_config_v2(v2_secret: str) -> str {
-    """
-[harnesses.beta]
-program = "/bin/beta"
-acp_version = 2
-models = ["b1", "b2"]
-default_model = "b2"
-
-[harnesses.beta.env]
-API_KEY = "$v2_secret"
-
-[sessions]
-idle_timeout = "30s"
-max_idle = 1
-max_background = 1
-"""
-}
-
 priv fn opsrt_ts(seconds: u64) -> viz.contract.Timestamp {
     viz.contract.Timestamp { value: seconds * 1_000_000_000u64 }
 }
@@ -450,12 +432,12 @@ test "ops runtime: structured server and per-thread logs persist offline with ze
 }
 
 @tag("host")
-test "ops runtime: live ConfigReloader swaps valid TOML, rejects invalid TOML intact, and drives systemd lifecycle" {
+test "ops runtime: startup ServerOps validates config and drives systemd notify/watchdog lifecycle" {
     provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
         let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
         defer std.sync.Shared.release_mutex(move sock)
         provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
-            let dir = std.r#test.TempDir.with_prefix("viz-opsrt-reload-")?
+            let dir = std.r#test.TempDir.with_prefix("viz-opsrt-startup-")?
             defer std.r#test.TempDir.close(move dir)?
 
             let state_dir = dir.join("state")?
@@ -467,7 +449,6 @@ test "ops runtime: live ConfigReloader swaps valid TOML, rejects invalid TOML in
 
             let v1_secret = "sk-v1-initial-secret-101010"
             let v1_quota = "qt-v1-quota-secret-202020"
-            let v2_secret = "sk-v2-reloaded-secret-303030"
             std.sys.write_text(config_path, opsrt_config_v1(v1_secret, v1_quota))?
 
             let bridge = SystemdBridge {
@@ -478,19 +459,15 @@ test "ops runtime: live ConfigReloader swaps valid TOML, rejects invalid TOML in
                 activation: .None,
             }
             let ops = ServerOps.from_file(state_dir, config_path, move bridge)?
-            assert(ops.generation() == ConfigGeneration { value: 1u64 })
             assert(ops.program() == "/bin/alpha")
             assert(ops.warm_limits().max_idle == 4u64)
 
-            let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
-            let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
             {
                 let lock = StoreLock.acquire(db_path)?
                 defer StoreLock.release(move lock)
                 provide { sql.sqlite.Open(db_path, .{}) } {
                     let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
                     defer Runtime.close(move r)?
-                    let pool = WarmPool.new(ops.warm_limits())
 
                     let base_ns = 1_000_000_000u64
                     ops.notify_ready(base_ns)
@@ -503,67 +480,15 @@ test "ops runtime: live ConfigReloader swaps valid TOML, rejects invalid TOML in
                     assert(!ops.tick_watchdog(base_ns + 11_000_000_000u64))
                     assert(ops.systemd.session.watchdog_ping_count() == 0u64)
 
-                    let _ = pool.mark_idle(t1, base_ns + 100u64)
-                    let _ = pool.mark_idle(t2, base_ns + 200u64)
-                    assert(pool.idle_targets.len() == 2u64)
-
-                    assert(check_config_reload_if_due(mut ops, mut r, mut pool, base_ns + 500_000_000u64).is_none())
-
-                    std.sys.write_text(config_path, opsrt_config_v2(v2_secret))?
-                    let .Some((ok_outcome, retired)) = check_config_reload_if_due(mut ops, mut r, mut pool, base_ns + 900_000_000u64) else {
-                        assert(false)
-                        return
-                    }
-                    assert(ok_outcome == .Reloaded { generation: ConfigGeneration { value: 2u64 } })
-                    assert(retired.len() == 1u64)
-                    assert(ops.generation() == ConfigGeneration { value: 2u64 })
-                    assert(ops.program() == "/bin/beta")
-                    assert(ops.warm_limits().max_idle == 1u64)
-                    assert(pool.limits.max_idle == 1u64)
-                    assert(r.snapshot_view().agents.default_harness == .Some(viz.contract.HarnessName { value: "beta" }))
-                    assert(ops.systemd.session.phase() == .Ready)
-                    assert(ops.systemd.session.reload_count() == 1u64)
-
-                    // Invalid TOML syntax logs config_reload_failed and preserves active v2 Settings untouched.
-                    std.sys.write_text(config_path, "harness = \"$v2_secret\n")?
-                    let (bad_syntax, bad_retired) = reload_server_config(mut ops, mut r, mut pool, base_ns + 1_300_000_000u64)
-                    let .Rejected { generation: bad_gen, error: syntax_err } = bad_syntax else {
-                        assert(false)
-                        return
-                    }
-                    assert(bad_gen == ConfigGeneration { value: 2u64 })
-                    assert(syntax_err.kind == .InvalidToml)
-                    assert(bad_retired.is_empty())
-                    assert(ops.generation() == ConfigGeneration { value: 2u64 })
-                    assert(ops.program() == "/bin/beta")
-                    assert(ops.warm_limits().max_idle == 1u64)
-                    assert(r.snapshot_view().agents.default_harness == .Some(viz.contract.HarnessName { value: "beta" }))
-                    assert(ops.systemd.session.phase() == .Ready)
-
-                    // Semantically invalid config also preserves active v2 Settings untouched.
-                    std.sys.write_text(config_path, "harness = \"/bin/bad\"\nacp_version = 99\n")?
-                    let (bad_sem, _) = reload_server_config(mut ops, mut r, mut pool, base_ns + 1_700_000_000u64)
-                    let .Rejected { error: sem_err, .. } = bad_sem else {
-                        assert(false)
-                        return
-                    }
-                    assert(sem_err.kind == .InvalidConfig)
-                    assert(ops.generation() == ConfigGeneration { value: 2u64 })
-                    assert(ops.program() == "/bin/beta")
-
                     begin_server_shutdown(mut ops, mut r)
+                    assert(ops.systemd.session.phase() == .Stopping)
                 }
             }
 
             let srv_logs = read_server_logs(state_dir, 50u64)?
             assert(opsrt_has_event(srv_logs.view_of(), "server_started"))
-            assert(opsrt_has_event(srv_logs.view_of(), "config_reloaded"))
-            let fail_count: u64 = 0u64
-            for rec in srv_logs {
-                if rec.event == "config_reload_failed" { fail_count += 1u64 }
-            }
-            assert(fail_count == 2u64)
-            opsrt_assert_no_leaks_in_log_dir(state_dir, [v1_secret, v1_quota, v2_secret])?
+            assert(opsrt_has_event(srv_logs.view_of(), "server_stopping"))
+            opsrt_assert_no_leaks_in_log_dir(state_dir, [v1_secret, v1_quota])?
         }
     }
 }

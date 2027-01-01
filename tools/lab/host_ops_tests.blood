@@ -3,29 +3,8 @@ namespace lab
 // Phase 2k real-process operational tests:
 // - Clean SIGTERM server shutdown (exit 0, socket removed, zero leaked child processes)
 // - Offline `viz server logs` (server + per-thread, JSON + human, --limit) with strict secret/prompt/answer absence
-// - Live config reload (valid reload applies; invalid TOML fails `viz server validate` without echoing values
-//   while the running server preserves its working config and keeps serving prompts)
+// - Startup-only validated config and offline `viz server validate` without echoing secrets
 // - Offline `viz --help` and `viz completions bash|zsh|fish` without a running server
-
-priv fn hops_wait_server_log_event(cfg: ProcEnv, expected_event: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
-    loop {
-        let raw = proc_cli(cfg, ["server", "logs", "--json"])?
-        if proc_json_strs(std.json.Cursor.new(raw), "event")?.contains(expected_event) { return }
-        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "server log event $expected_event") }
-        std.sys.Clock.sleep(std.time.millis(50))
-    }
-}
-
-priv fn hops_wait_models_contains(cfg: ProcEnv, needle: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
-    loop {
-        let raw = proc_cli(cfg, ["models", "--json"])?
-        if raw.contains(needle) { return }
-        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "models contains $needle") }
-        std.sys.Clock.sleep(std.time.millis(50))
-    }
-}
 
 @tag("process")
 test "Phase 2k: clean SIGTERM shutdown and offline privacy-preserving diagnostic logs" {
@@ -110,7 +89,7 @@ test "Phase 2k: clean SIGTERM shutdown and offline privacy-preserving diagnostic
 }
 
 @tag("process")
-test "Phase 2k: live config reload, offline server validate, and preserved working config" {
+test "Phase 2k: startup-validated config and offline server validate" {
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vo-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -120,7 +99,7 @@ test "Phase 2k: live config reload, offline server validate, and preserved worki
         let initial_cfg = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
         std.sys.write_text(cfg.config, initial_cfg)?
 
-        // Validate offline BEFORE starting the server (default VIZ_CONFIG and explicit --config).
+        // 1. Validate offline BEFORE starting the server (default VIZ_CONFIG and explicit --config).
         let val_human = proc_cli(cfg, ["server", "validate"])?
         assert(val_human.contains("valid:") && val_human.contains("default_harness=alpha"))
 
@@ -129,69 +108,46 @@ test "Phase 2k: live config reload, offline server validate, and preserved worki
         assert(vc.field("valid")?.as_bool()?)
         assert(vc.field("default_harness")?.as_str()? == "alpha")
 
+        // 2. Server starts cleanly with valid startup config and serves prompts.
         let srv = {
             let server = proc_start_server(cfg)?
             errdefer proc_abort_server(move server)
 
-            let t1 = proc_cli(cfg, ["thread", "create", "ReloadThread", "--json"])?
+            let t1 = proc_cli(cfg, ["thread", "create", "StartupConfigThread", "--json"])?
             assert(std.json.Cursor.new(t1).field("thread")?.as_u64()? == 1u64)
-            assert(proc_cli(cfg, ["send", "1", "before reload"])? == "started before reload\n")
+            assert(proc_cli(cfg, ["send", "1", "hello startup"])? == "started hello startup\n")
 
-            let models_before = proc_cli(cfg, ["models", "--json"])?
-            assert(models_before.contains("m1") && !models_before.contains("m2"))
-
-            // 1. Valid live reload: add model "m2" and preset "fast" -> verify reload applies live!
-            let updated_cfg = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nmodels = [\"m1\", \"m2\"]\nefforts = [\"low\", \"high\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n\n[presets.fast]\nharness = \"alpha\"\nmodel = \"m2\"\neffort = \"low\"\n"
-            std.sys.write_text(cfg.config, updated_cfg)?
-            hops_wait_models_contains(cfg, "m2")?
-            hops_wait_server_log_event(cfg, "config_reloaded")?
-
-            let models_after = proc_cli(cfg, ["models", "--json"])?
-            assert(models_after.contains("m2") && models_after.contains("fast"))
-
-            let val_updated = proc_cli(cfg, ["server", "validate", "--json"])?
-            assert(std.json.Cursor.new(val_updated).field("valid")?.as_bool()?)
-            assert(val_updated.contains("fast"))
-
-            // 2. Invalid TOML reload: `viz server validate` fails cleanly (exit 1, no echoed config values),
-            //    while the running server preserves its last valid config and keeps serving prompts!
-            let broken_secret = "sk-broken-toml-secret-884422"
-            let broken_cfg = "api_key = \"$broken_secret\"\n[harnesses.alpha\nprogram = $enc_agent\nmodels = [\"broken\"\n"
-            std.sys.write_text(cfg.config, broken_cfg)?
-
-            let bad_val = proc_cli_raw(cfg, ["server", "validate"])?
-            assert(!bad_val.timed_out && bad_val.status == .Code { code: 1 })
-            assert(bad_val.stdout.is_empty())
-            assert(bad_val.stderr.contains("invalid config") && bad_val.stderr.contains("invalid_toml"))
-            assert(!bad_val.stderr.contains(broken_secret))
-
-            let bad_val_json = proc_cli_raw(cfg, ["server", "validate", "--json"])?
-            assert(!bad_val_json.timed_out && bad_val_json.status == .Code { code: 1 })
-            assert(bad_val_json.stdout.is_empty())
-            assert(!bad_val_json.stderr.is_empty() && !bad_val_json.stderr.contains(broken_secret))
-
-            // Wait for the running server's reload poll to observe and reject the invalid file.
-            hops_wait_server_log_event(cfg, "config_reload_failed")?
-
-            // Preserved working config remains active and prompts continue serving cleanly
-            // (implicit local CLI emits a concise stderr warning about malformed config.toml).
-            let models_preserved = proc_cli_raw(cfg, ["models", "--json"])?
-            assert(!models_preserved.timed_out && models_preserved.status == .Code { code: 0 })
-            assert(models_preserved.stdout.contains("m2") && models_preserved.stdout.contains("fast"))
-            assert(models_preserved.stderr.contains("warning:"))
-            let send_preserved = proc_cli_raw(cfg, ["send", "1", "after bad reload"])?
-            assert(!send_preserved.timed_out && send_preserved.status == .Code { code: 0 })
-            assert(send_preserved.stdout == "started after bad reload\n")
-            assert(send_preserved.stderr.contains("warning:"))
-
-            // Missing config path fails offline validation cleanly with exit 1.
-            let missing_val = proc_cli_raw(cfg, ["server", "validate", "--config", std.path.join(cfg.root, "missing.toml")])?
-            assert(!missing_val.timed_out && missing_val.status == .Code { code: 1 })
-            assert(missing_val.stdout.is_empty() && missing_val.stderr.contains("read_failed"))
-
+            let models_json = proc_cli(cfg, ["models", "--json"])?
+            assert(models_json.contains("m1"))
             server
         }
         proc_shutdown_server(move srv, cfg)?
+
+        // 3. Invalid TOML fails offline `viz server validate` AND fails `viz server run` fast at startup without echoing secrets.
+        let broken_secret = "sk-broken-toml-secret-884422"
+        let broken_cfg = "api_key = \"$broken_secret\"\n[harnesses.alpha\nprogram = $enc_agent\nmodels = [\"broken\"\n"
+        std.sys.write_text(cfg.config, broken_cfg)?
+
+        let bad_val = proc_cli_raw(cfg, ["server", "validate"])?
+        assert(!bad_val.timed_out && bad_val.status == .Code { code: 1 })
+        assert(bad_val.stdout.is_empty())
+        assert(bad_val.stderr.contains("invalid config") && bad_val.stderr.contains("invalid_toml"))
+        assert(!bad_val.stderr.contains(broken_secret))
+
+        let bad_val_json = proc_cli_raw(cfg, ["server", "validate", "--json"])?
+        assert(!bad_val_json.timed_out && bad_val_json.status == .Code { code: 1 })
+        assert(bad_val_json.stdout.is_empty())
+        assert(!bad_val_json.stderr.is_empty() && !bad_val_json.stderr.contains(broken_secret))
+
+        let bad_srv = proc_cli_raw(cfg, ["server", "run"])?
+        assert(!bad_srv.timed_out && bad_srv.status == .Code { code: 1 })
+        assert(bad_srv.stdout.is_empty())
+        assert(bad_srv.stderr.contains("invalid config") && !bad_srv.stderr.contains(broken_secret))
+
+        // 4. Missing config path fails offline validation cleanly with exit 1.
+        let missing_val = proc_cli_raw(cfg, ["server", "validate", "--config", std.path.join(cfg.root, "missing.toml")])?
+        assert(!missing_val.timed_out && missing_val.status == .Code { code: 1 })
+        assert(missing_val.stdout.is_empty() && missing_val.stderr.contains("read_failed"))
     }
 }
 

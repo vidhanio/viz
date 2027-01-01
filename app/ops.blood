@@ -28,7 +28,7 @@ priv struct ServerValidateJson {
     priv warm_max_background: u64
 }
 
-priv fn ops_reload_kind_str(kind: viz.runtime.ReloadErrorKind) -> str {
+priv fn ops_config_error_kind_str(kind: viz.runtime.ConfigLoadErrorKind) -> str {
     match kind {
         .TooLarge => "too_large"
         .ReadFailed => "read_failed"
@@ -113,22 +113,22 @@ fn run_server_validate(args: viz.cli.ServerValidateArgs, json: bool, default_con
         .Some(p) => p.value.clone()
         .None => default_config.clone()
     }
-    let reloader = match (try viz.runtime.ConfigReloader.from_file(config_path)) {
-        .Ok(r) => r
+    let loaded = match (try viz.runtime.LoadedConfig.from_file(config_path)) {
+        .Ok(cfg) => cfg
         .Err(err) => {
-            let kind = ops_reload_kind_str(err.kind)
+            let kind = ops_config_error_kind_str(err.kind)
             std.sys.Stdio.eprintln("invalid config ($kind) in ${err.source}: ${err.detail}")
             return 1
         }
     }
-    let agents = reloader.agents()
-    let warm = reloader.warm_limits()
+    let agents = loaded.agents()
+    let warm = loaded.warm_limits()
     let discord_connectors: Vec<str> = []
-    for d in reloader.discord() {
+    for d in loaded.discord() {
         discord_connectors.push(d.name.clone())
     }
     let machines: Vec<str> = []
-    for m in reloader.machines() {
+    for m in loaded.machines() {
         machines.push(m.name.clone())
     }
     let default_harness: Option<str> = match agents.default_harness {
@@ -143,7 +143,7 @@ fn run_server_validate(args: viz.cli.ServerValidateArgs, json: bool, default_con
     for p in agents.presets {
         presets.push(p.name.value.clone())
     }
-    let machine_id = reloader.machine().value
+    let machine_id = loaded.machine().value
     if json {
         write_json_line(ServerValidateJson {
             config: config_path,

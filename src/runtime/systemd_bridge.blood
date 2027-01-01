@@ -91,10 +91,6 @@ pub fn build_systemd_notify_command(events: Vec<systemd.NotifyEvent>) -> Option<
     for ev in events {
         match ev {
             .Ready => args.push("--ready"),
-            .Reloading { monotonic_usec } => {
-                args.push("--reloading")
-                args.push("MONOTONIC_USEC=${monotonic_usec}")
-            }
             .Stopping => args.push("--stopping"),
             .Watchdog => args.push("WATCHDOG=1"),
             .Status(text) => args.push("--status=${systemd.sanitize_status(text)}"),
@@ -121,16 +117,6 @@ priv fn dispatch_notify(b: SystemdBridge, events: Vec<systemd.NotifyEvent>) -> b
 
 pub fn SystemdBridge.notify_ready(mut b: SystemdBridge, now_usec: u64, status: Option<str> = .None) -> bool needs { std.sys.Process } fails { systemd.Error } {
     let events = b.session.mark_ready(now_usec, status)?
-    dispatch_notify(b, events)
-}
-
-pub fn SystemdBridge.notify_begin_reload(mut b: SystemdBridge, monotonic_usec: u64, status: Option<str> = .None) -> bool needs { std.sys.Process } fails { systemd.Error } {
-    let events = b.session.begin_reload(monotonic_usec, status)?
-    dispatch_notify(b, events)
-}
-
-pub fn SystemdBridge.notify_finish_reload(mut b: SystemdBridge, now_usec: u64, status: Option<str> = .None) -> bool needs { std.sys.Process } fails { systemd.Error } {
-    let events = b.session.finish_reload(now_usec, status)?
     dispatch_notify(b, events)
 }
 
