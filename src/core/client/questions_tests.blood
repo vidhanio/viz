@@ -261,7 +261,9 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
     assert(c.answer_tracker.is_pending(t1, q1))
     assert(c.answer_tracker.is_pending(t2, q2))
 
-    // Observe snapshot containing queued_cmd in snapshot.queue and q1 resolved (no longer pending).
+    // Observe snapshot with queued_cmd already in snapshot.queue and q1 resolved (no longer pending).
+    // Snapshot reconciliation prunes stale answer attempts without fabricating submission outcomes;
+    // queued_cmd stays retryable so receipt replay delivers its exact authoritative disposition.
     c.observe(viz.core.Snapshot {
         machine
         revision: viz.core.Revision { value: 2 }
@@ -279,7 +281,16 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
         ]
         questions: [pq2.clone()]
     })
+    assert(c.outcome(queued_cmd.id) == .Unknown)
+    assert(c.retry(queued_cmd.id)? == queued_cmd)
+    c.receive(viz.core.Reply {
+        id: queued_cmd.id,
+        command_hash: queued_cmd.hash(),
+        disposition: .Some(.Queued(viz.core.QueueId { value: 1 })),
+        result: .Accepted(viz.core.Revision { value: 2 }),
+    })
     assert(c.outcome(queued_cmd.id) == .Accepted(viz.core.Revision { value: 2 }))
+    assert(c.disposition(queued_cmd.id) == .Some(.Queued(viz.core.QueueId { value: 1 })))
     assert(!c.answer_tracker.is_pending(t1, q1))
     assert((try c.retry(ans1.id)).is_err())
     assert(c.answer_tracker.is_pending(t2, q2))

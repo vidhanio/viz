@@ -81,10 +81,6 @@ priv struct QuestionRow {
     priv prompt: str
     priv detail: str
     priv status: str
-    priv answer_kind: Option<str>
-    priv answer_option: Option<str>
-    priv answered_session: Option<str>
-    priv answered_sequence: Option<str>
     priv created_at: u64
 }
 
@@ -179,8 +175,6 @@ priv struct ThreadUsageRow {
 
 @derive(sql.Row)
 priv struct ReceiptRow {
-    priv session: str
-    priv sequence: str
     priv command_hash: Vec<u8>
     priv revision: Option<u64>
     priv refusal: Option<str>
@@ -196,8 +190,6 @@ priv struct ReceiptRow {
 @derive(sql.Row)
 priv struct ReceiptItemRow {
     priv id: u64
-    priv session: str
-    priv sequence: str
     priv kind: str
     priv group_ord: u64
     priv target_project: Option<u64>
@@ -357,7 +349,7 @@ priv fn decode_disposition(
 fn load_receipt(op: viz.core.Operation) -> Option<viz.core.server.StoredReceipt> needs { sql.Db } fails { sql.Error } {
     let session = "${op.session.value}"
     let sequence = "${op.sequence}"
-    let .Some(row) = sql"SELECT session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id FROM receipts WHERE session=$session AND sequence=$sequence".query_opt<ReceiptRow>()? else {
+    let .Some(row) = sql"SELECT command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id FROM receipts WHERE session=$session AND sequence=$sequence".query_opt<ReceiptRow>()? else {
         return .None
     }
     let .Some(command_hash) = viz.core.CommandHash.from_bytes(row.command_hash.view_of()) else { fail .Decode }
@@ -368,7 +360,7 @@ fn load_receipt(op: viz.core.Operation) -> Option<viz.core.server.StoredReceipt>
         (.None, .Some(reason)) => .Refused(refusal_from_str(reason)?)
         _ => fail .Decode
     }
-    let item_rows = sql"SELECT id, session, sequence, kind, group_ord, target_project, target_thread, queue_id, prompt FROM receipt_items WHERE session=$session AND sequence=$sequence ORDER BY kind ASC, group_ord ASC, item_ord ASC".query_as<ReceiptItemRow>()?
+    let item_rows = sql"SELECT id, kind, group_ord, target_project, target_thread, queue_id, prompt FROM receipt_items WHERE session=$session AND sequence=$sequence ORDER BY kind ASC, group_ord ASC, item_ord ASC".query_as<ReceiptItemRow>()?
     let atts_by_item = Map.new<u64, Vec<viz.core.AttachmentSlot>>()
     if !item_rows.is_empty() {
         let item_ids: Vec<u64> = Vec.with_capacity(item_rows.len())
@@ -414,7 +406,6 @@ fn load_receipt(op: viz.core.Operation) -> Option<viz.core.server.StoredReceipt>
     .Some(viz.core.server.StoredReceipt {
         id: op,
         command_hash,
-        sync_seq: viz.core.SyncSeq { value: 0 },
         allocated,
         disposition,
         taken,
@@ -589,7 +580,7 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
     }
 
     let questions: Vec<viz.core.PendingQuestion> = []
-    for row in (sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.status, q.answer_kind, q.answer_option, q.answered_session, q.answered_sequence, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' ORDER BY q.id ASC".query_as<QuestionRow>()?) {
+    for row in (sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.status, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' ORDER BY q.id ASC".query_as<QuestionRow>()?) {
         let qid = row.id
         let kind: viz.core.QuestionKind = match row.kind {
             "permission" => .Permission { title: row.prompt.clone(), options: choices_by_q.remove(qid) ?? [] }

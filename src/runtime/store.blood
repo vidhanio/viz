@@ -910,7 +910,8 @@ priv fn compute_wipe_next_entry_pos(cmd: viz.core.Command) -> Option<u64> needs 
 }
 
 priv fn lookup_existing_receipt(s: Store, id: viz.core.Operation) -> Option<viz.core.server.StoredReceipt> needs { sql.Db } fails { sql.Error } {
-    if id.session.value == 0 || id.sequence == 0 || s.state.receipt_cached(id) {
+    let _ = s
+    if id.session.value == 0 || id.sequence == 0 {
         return .None
     }
     load_receipt(id)?

@@ -460,6 +460,7 @@ fn AllocatedWorktreeRun.finish_admitted(
         let cmd = client.send_batch(created_thread, prompt, batch)
         link.perform(mut client, cmd)?
         if detach {
+            let _ = client.take_outcome(cmd.id)
             if json {
                 let encoded = std.json.encode(CreatedRef { project: project_id, thread: thread_id })
                 std.sys.Stdio.write_out("$encoded\n")?
@@ -468,13 +469,7 @@ fn AllocatedWorktreeRun.finish_admitted(
             }
             return EXIT_OK
         }
-        let .Some(resolved) = client.take_outcome(cmd.id) else { fail viz.runtime.wire.Failure.Lost }
-        let .Accepted(turn) = resolved.outcome else { fail viz.runtime.wire.Failure.Lost }
-        let started_op = match resolved.disposition {
-            .Some(.Started(op)) => op
-            _ => cmd.id
-        }
-        follow_sent(project_id, thread_id, started_op, turn.value, json, mut link, mut client)?
+        complete_submission(project_id, thread_id, cmd.id, json, mut link, mut client)?
     } catch {
         NotFound {} => {
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")

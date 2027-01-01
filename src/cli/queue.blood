@@ -18,6 +18,8 @@ priv struct QueueEntryJson {
     priv mode: str
     priv state: str
     priv prompt: str
+    priv prompt_bytes: u64
+    priv prompt_truncated: bool
     priv note: str
     priv halted: bool
     priv attachments: Vec<AttachmentSlotJson>
@@ -105,6 +107,8 @@ priv fn queue_entries(c: viz.core.client.Client, project_id: Option<u64>, thread
             mode: item.mode.as_str(),
             state: item.state.as_str(),
             prompt: item.prompt.clone(),
+            prompt_bytes: std.num.max(item.prompt_bytes, item.prompt.len()),
+            prompt_truncated: item.prompt_truncated,
             note: item.note.clone(),
             halted,
             attachments,
@@ -135,8 +139,9 @@ priv fn write_queue_list(entries: Vec<QueueEntryJson>, json: bool) needs { std.s
                 header_written = true
             }
             let note_tag = if e.note.is_empty() { "" } else { " (${e.note})" }
+            let trunc_tag = if e.prompt_truncated { "... [truncated, ${e.prompt_bytes} bytes]" } else { "" }
             let att_tag = format_slots_suffix(e.attachments.view_of())
-            out.write_str("  #${e.id}  [${e.mode}/${e.state}]  ${e.prompt}$att_tag$note_tag\n")?
+            out.write_str("  #${e.id}  [${e.mode}/${e.state}]  ${e.prompt}$trunc_tag$att_tag$note_tag\n")?
         }
     }
     out.finish()?

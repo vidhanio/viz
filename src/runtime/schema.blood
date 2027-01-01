@@ -203,15 +203,15 @@ CREATE TABLE receipts (
     CHECK ((revision IS NOT NULL) != (refusal IS NOT NULL)),
     CHECK (
         (allocated_kind IS NULL AND allocated_project IS NULL AND allocated_id IS NULL)
-        OR (allocated_kind = 'project' AND allocated_project IS NULL AND allocated_id IS NOT NULL)
-        OR (allocated_kind = 'thread' AND allocated_id IS NOT NULL)
-        OR (allocated_kind = 'timer' AND allocated_project IS NULL AND allocated_id IS NOT NULL)
-        OR (allocated_kind = 'watch' AND allocated_project IS NULL AND allocated_id IS NOT NULL)
+        OR (allocated_kind IS NOT NULL AND allocated_kind = 'project' AND allocated_project IS NULL AND allocated_id IS NOT NULL)
+        OR (allocated_kind IS NOT NULL AND allocated_kind = 'thread' AND allocated_id IS NOT NULL)
+        OR (allocated_kind IS NOT NULL AND allocated_kind = 'timer' AND allocated_project IS NULL AND allocated_id IS NOT NULL)
+        OR (allocated_kind IS NOT NULL AND allocated_kind = 'watch' AND allocated_project IS NULL AND allocated_id IS NOT NULL)
     ),
     CHECK (
         (disposition_kind IS NULL AND disposition_session IS NULL AND disposition_sequence IS NULL AND disposition_queue_id IS NULL)
-        OR (disposition_kind = 'started' AND disposition_session IS NOT NULL AND disposition_sequence IS NOT NULL AND disposition_queue_id IS NULL)
-        OR (disposition_kind IN ('queued','steering') AND disposition_session IS NULL AND disposition_sequence IS NULL AND disposition_queue_id IS NOT NULL)
+        OR (disposition_kind IS NOT NULL AND disposition_kind = 'started' AND disposition_session IS NOT NULL AND disposition_sequence IS NOT NULL AND disposition_queue_id IS NULL)
+        OR (disposition_kind IS NOT NULL AND disposition_kind IN ('queued','steering') AND disposition_session IS NULL AND disposition_sequence IS NULL AND disposition_queue_id IS NOT NULL)
     )
 ) STRICT;
 CREATE TABLE receipt_items (
@@ -268,7 +268,7 @@ CREATE TABLE receipt_item_attachments (
 ) STRICT;
 CREATE INDEX receipt_item_attachments_by_digest ON receipt_item_attachments(digest);
 CREATE TABLE entries (
-    cursor INTEGER PRIMARY KEY,
+    cursor INTEGER PRIMARY KEY AUTOINCREMENT,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     turn INTEGER NOT NULL,
     entry INTEGER NOT NULL,

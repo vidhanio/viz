@@ -301,7 +301,12 @@ host = "remote.test"
                 assert(r1a.result is .Accepted(_))
                 // Replay exact same Operation ID on a second fresh connection (simulates lost ack + retry).
                 let r1b = acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?
-                assert(r1b == r1a)
+                assert(r1b.sync_seq >= r1a.sync_seq)
+                let r1a_d = r1a.clone()
+                r1a_d.sync_seq = viz.core.SyncSeq { value: 0 }
+                let r1b_d = r1b.clone()
+                r1b_d.sync_seq = viz.core.SyncSeq { value: 0 }
+                assert(r1b_d == r1a_d)
                 answer_reply_1 = .Some(r1a)
 
                 answer_cmd_2 = viz.core.Command {
@@ -312,7 +317,12 @@ host = "remote.test"
                 let r2a = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
                 assert(r2a.result is .Accepted(_))
                 let r2b = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
-                assert(r2b == r2a)
+                assert(r2b.sync_seq >= r2a.sync_seq)
+                let r2a_d = r2a.clone()
+                r2a_d.sync_seq = viz.core.SyncSeq { value: 0 }
+                let r2b_d = r2b.clone()
+                r2b_d.sync_seq = viz.core.SyncSeq { value: 0 }
+                assert(r2b_d == r2a_d)
                 answer_reply_2 = .Some(r2a)
 
                 // 6. Verify both children complete and both question queues drain.

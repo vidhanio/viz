@@ -67,7 +67,8 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
                     c.reconnect()
                 }
                 3 => {
-                    // A snapshot with a newer or equal revision resolves matching turns and clears resync once caught up.
+                    // A snapshot clears resync without fabricating submission outcomes;
+                    // receipt replay (`receive`) remains the authoritative resolution path.
                     let before = c.outcome(cmd.id)
                     rev = std.num.max(rev, std.num.max(c.snapshot().revision.value, latest_seen) + 1)
                     latest_seen = rev
@@ -81,8 +82,16 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
                         turns: [viz.core.Turn { target, id: cmd.id, prompt: "hello", revision: rev_id, accepted_at: viz.core.Timestamp { value: rev } }]
                     }
                     c.observe(snap)
-                    let expected = if before == .Unknown { Outcome.Accepted(rev_id) } else { before }
-                    if c.needs_snapshot() || c.outcome(cmd.id) != expected { ok = false }
+                    if c.needs_snapshot() || c.outcome(cmd.id) != before { ok = false }
+                    if before == .Unknown {
+                        c.receive(viz.core.Reply {
+                            id: cmd.id,
+                            command_hash: cmd.hash(),
+                            disposition: .Some(.Started(cmd.id)),
+                            result: .Accepted(rev_id),
+                        })
+                        if c.outcome(cmd.id) != .Accepted(rev_id) { ok = false }
+                    }
                     let _ = rt.sometimes("snapshot_reconciles", before == .Unknown && !c.needs_snapshot() && c.outcome(cmd.id) == .Accepted(rev_id))
                 }
                 _ => {

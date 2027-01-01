@@ -1495,10 +1495,12 @@ test "Wave S6: slim Reply hash across blob canonicalization, lazy SQLite receipt
         let watch_reply = send_test_cmd(mut store, machine, 3, .AddWatch { subscriber: t1.thread, mode: .Any, targets: [t2.thread] })?
         assert(watch_reply.allocated == .Some(.Watch(viz.core.SubscriptionId { value: 1 })))
 
-        // Reopen from SQLite: historical receipts are NOT eagerly loaded into RAM, yet replay & conflict work via SQLite!
+        // Reopen from SQLite: historical receipts are NOT held in RAM, yet replay & conflict work via SQLite
+        // and replay consistently stamps the current runtime's sync_seq.
         let reopened = open_store(true, machine, "")?
-        assert(!reopened.state.receipt_cached(raw_cmd.id))
+        assert(reopened.state.in_memory_receipt_count() == 0)
         let replayed = submit(mut reopened, prepare(reopened, raw_cmd, viz.core.Timestamp { value: 10 })?)?
+        assert(replayed.sync_seq == reopened.state.sync_seq())
         assert(same_durable_reply(replayed, reply))
         let conflict_cmd = viz.core.Command {
             machine,
@@ -1507,7 +1509,8 @@ test "Wave S6: slim Reply hash across blob canonicalization, lazy SQLite receipt
         }
         assert(submit(mut reopened, prepare(reopened, conflict_cmd, viz.core.Timestamp { value: 11 })?)?.result == .Refused(.OperationConflict))
 
-        // Monotonic entries.cursor: first turn after 2 StartThread ops (rev=3) gets cursors 1, 2, 3 (NOT rev*3 == 9)!
+        // Monotonic entries.cursor: first turn after 2 StartThread ops (rev=3) gets cursors 1, 2, 3 (NOT rev*3 == 9),
+        // and deleting the highest-cursor thread NEVER reuses its deleted cursors!
         let page = read_history(
             reopened.state.snapshot_view(),
             viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 },
@@ -1517,9 +1520,36 @@ test "Wave S6: slim Reply hash across blob canonicalization, lazy SQLite receipt
         assert(page.entries[1].cursor.value == 2u64)
         assert(page.entries[2].cursor.value == 3u64)
 
-        // Schema v5 hygiene checks: head singleton CHECK, timers nullable kind CHECK, zero entries_fts.
+        let t2_send = send_test_cmd(mut reopened, machine, 10, .Send { thread: t2.thread, prompt: "t2 prompt" })?
+        assert(t2_send.result is .Accepted(_))
+        let t2_op = t2_send.id
+        let t2_job = viz.core.server.Finished { machine, target: t2, id: t2_op }
+        let t2_ap = reopened.state.plan_attempt(t2_op)?
+        assert(persist_delivery_plan(reopened, t2_ap)? && reopened.state.commit_delivery(move t2_ap))
+        let t2_sp = reopened.state.plan_advance(t2_job, .Started, viz.core.Timestamp { value: 12 })?
+        assert(persist_delivery_plan(reopened, t2_sp)? && reopened.state.commit_delivery(move t2_sp))
+        let t2_dp = reopened.state.plan_advance(t2_job, .Completed, viz.core.Timestamp { value: 13 })?
+        assert(persist_delivery_plan(reopened, t2_dp)? && reopened.state.commit_delivery(move t2_dp))
+        let t2_page = read_history(
+            reopened.state.snapshot_view(),
+            viz.core.Query { scope: .Thread(t2.thread), kind: .Page { direction: .Before }, limit: 10 },
+        )?
+        assert(t2_page.entries[2].cursor.value == 6u64)
+        let _ = send_test_cmd(mut reopened, machine, 11, .Delete { target: .Thread(t2.thread), seen: reopened.state.snapshot_view().revision })?
+        let t3_reply = send_test_cmd(mut reopened, machine, 12, .StartThread { project: .None, title: "t3" })?
+        let .Some(.Thread(t3)) = t3_reply.allocated else { assert false; return }
+        let _ = send_test_cmd(mut reopened, machine, 13, .Send { thread: t3.thread, prompt: "t3 prompt" })?
+        let t3_page = read_history(
+            reopened.state.snapshot_view(),
+            viz.core.Query { scope: .Thread(t3.thread), kind: .Page { direction: .Before }, limit: 10 },
+        )?
+        assert(t3_page.entries[0].cursor.value == 7u64)
+
+        // Schema v5 hygiene checks: head singleton CHECK, receipts NULL-discriminator CHECKs, timers nullable kind CHECK, zero entries_fts.
         assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE name='entries_fts'".scalar<u64>()? == 0)
-        assert((try sql"INSERT INTO head(singleton, format, version, revision, next_project, next_thread, next_queue, next_question, next_timer, next_watch, default_cwd) VALUES(2, 5, 0, 0, 1, 1, 1, 1, 1, 1, '.')".exec()).is_err())
+        assert((try sql"UPDATE head SET singleton = 2".exec()).is_err())
+        assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES('99', '1', zeroblob(32), 1, NULL, NULL, NULL, 3, NULL, NULL, NULL, NULL)".exec()).is_err())
+        assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES('99', '2', zeroblob(32), 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 7)".exec()).is_err())
         assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'once', 'illegal-name', NULL, NULL, 'p', 100, 100)".exec()).is_err())
         assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'repeating', 'ok', '0 * * * *', 'UTC', 'p', 100, 100)".exec()).is_err())
         assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'repeating', 'ok', NULL, 'UTC', 'p', NULL, 100)".exec()).is_err())

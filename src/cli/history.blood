@@ -161,7 +161,6 @@ priv struct TurnState {
     priv exit_code: Option<u8>
     priv output: str
     priv output_bytes: u64
-    priv output_truncated: bool
     priv diagnostic: str
 }
 
@@ -197,7 +196,6 @@ priv fn turn_state_from_page(page: view viz.core.Page) -> TurnState fails { viz.
         exit_code,
         output: move assistant_text,
         output_bytes: full_len,
-        output_truncated: false,
         diagnostic,
     }
 }
@@ -218,7 +216,6 @@ priv fn follow_state(c: viz.core.client.Client, project_id: Option<u64>, thread_
             exit_code,
             output: item.output.clone(),
             output_bytes: std.num.max(item.output_bytes, item.output.len()),
-            output_truncated: item.output_truncated,
             diagnostic: item.diagnostic.clone(),
         })
     }
@@ -289,6 +286,23 @@ priv fn emit_follow_slice(text: str, json: bool, mut full_output: str) needs { s
     }
 }
 
+priv fn recover_turn_output(
+    thread: viz.core.Thread,
+    turn: u64,
+    offset: u64,
+    json: bool,
+    mut full_output: str,
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) -> u64 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+    let page = link.read(mut c, viz.core.client.page(thread, .Turn, turn, DEFAULT_PAGE_LIMIT))?
+    if find_assistant_entry_text(page) is .Some(auth) && auth.len() > offset {
+        emit_follow_slice(auth[offset..auth.len()], json, mut full_output)?
+        return auth.len()
+    }
+    offset
+}
+
 fn follow_sent(
     project_id: Option<u64>,
     thread_id: u64,
@@ -336,11 +350,7 @@ fn follow_sent(
                     filled = true
                 }
                 if !filled {
-                    let page = link.read(mut c, viz.core.client.page(thread, .Turn, turn, DEFAULT_PAGE_LIMIT))?
-                    if find_assistant_entry_text(page) is .Some(auth) && auth.len() > offset {
-                        emit_follow_slice(auth[offset..auth.len()], json, mut full_output)?
-                        offset = auth.len()
-                    }
+                    offset = recover_turn_output(thread, turn, offset, json, mut full_output, mut link, mut c)?
                     let end = chunk.offset + chunk.text.len()
                     if end > offset && chunk.offset <= offset {
                         emit_follow_slice(chunk.text[(offset - chunk.offset)..chunk.text.len()], json, mut full_output)?
@@ -354,20 +364,16 @@ fn follow_sent(
                 emit_follow_slice(state.output[offset..state.output.len()], json, mut full_output)?
                 offset = state.output.len()
             }
-            if state.exit_code.is_none() {
-                let current_out = if json { full_output.clone() } else { state.output.clone() }
+            if state.output_bytes > offset {
+                offset = recover_turn_output(thread, turn, offset, json, mut full_output, mut link, mut c)?
+            }
+            if state.exit_code.is_none() && has_pending_question(c, project_id, thread_id) {
+                let current_out: view str = if json { full_output } else { state.output }
                 if check_pending_question_exit(c, project_id, thread_id, turn, current_out, json)? {
                     return EXIT_REFUSED
                 }
             }
             if state.exit_code is .Some(code) {
-                if state.output_bytes > offset {
-                    let page = link.read(mut c, viz.core.client.page(thread, .Turn, turn, DEFAULT_PAGE_LIMIT))?
-                    if find_assistant_entry_text(page) is .Some(auth) && auth.len() > offset {
-                        emit_follow_slice(auth[offset..auth.len()], json, mut full_output)?
-                        offset = auth.len()
-                    }
-                }
                 if json {
                     let encoded = std.json.encode(RunResult { project: project_id, thread: thread_id, turn, status: state.label, output: full_output, diagnostic: state.diagnostic.clone() })
                     std.sys.Stdio.write_out("$encoded\n")?
@@ -381,12 +387,38 @@ fn follow_sent(
                 }
                 return code
             }
-        } else if check_pending_question_exit(c, project_id, thread_id, turn, "", json)? {
+        } else if has_pending_question(c, project_id, thread_id) && check_pending_question_exit(c, project_id, thread_id, turn, "", json)? {
             return EXIT_REFUSED
         }
         if link.refresh(mut c)? == .Idle {
             std.sys.Clock.sleep(std.time.millis(10))
             continue
+        }
+    }
+}
+
+fn complete_submission(
+    project_id: Option<u64>,
+    thread_id: u64,
+    cmd_id: viz.core.Operation,
+    json: bool,
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+    let .Some(resolved) = c.take_outcome(cmd_id) else { fail .Lost }
+    let .Accepted(turn_rev) = resolved.outcome else { fail .Lost }
+    refresh_to_sync(mut link, mut c, resolved.sync_seq)?
+    let .Some(disp) = resolved.disposition else { fail .Lost }
+    match disp {
+        .Started(started_op) => follow_sent(project_id, thread_id, started_op, turn_rev.value, json, mut link, mut c)?
+        .Steering(_) | .Queued(_) => {
+            if json {
+                let encoded = format_disposition_json(c, project_id, thread_id, disp)
+                std.sys.Stdio.write_out("$encoded\n")?
+            } else {
+                std.sys.Stdio.write_out(format_disposition_text(c, disp))?
+            }
+            0
         }
     }
 }
@@ -414,26 +446,12 @@ fn follow(key: str, prompt: str, attachments: [PathArg], options: FollowOptions,
         .Queue => c.queue_batch(t.thread, text, batch)
     }
     link.perform(mut c, cmd)?
-    let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
     if options.detach {
+        let _ = c.take_outcome(cmd.id)
         if options.json {
             std.sys.Stdio.write_out("${format_send_detached_json(t.project_u64(), t.thread.value, options.mode)}\n")?
         }
         return 0
     }
-    let .Accepted(turn_rev) = resolved.outcome else { fail .Lost }
-    refresh_to_sync(mut link, mut c, resolved.sync_seq)?
-    let .Some(disp) = resolved.disposition else { fail .Lost }
-    match disp {
-        .Started(started_op) => follow_sent(t.project_u64(), t.thread.value, started_op, turn_rev.value, options.json, mut link, mut c)?
-        .Steering(_) | .Queued(_) => {
-            if options.json {
-                let encoded = format_disposition_json(c, t.project_u64(), t.thread.value, disp)
-                std.sys.Stdio.write_out("$encoded\n")?
-            } else {
-                std.sys.Stdio.write_out(format_disposition_text(c, disp))?
-            }
-            0
-        }
-    }
+    complete_submission(t.project_u64(), t.thread.value, cmd.id, options.json, mut link, mut c)?
 }

@@ -104,13 +104,12 @@ priv enum ThreadOutputMode {
 
 priv fn write_thread_output(
     c: viz.core.client.Client,
-    project_id: Option<u64>,
     thread_id: u64,
     mode: ThreadOutputMode,
 ) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     match mode {
         .Json => {
-            let items = thread_records(c, project_id, thread_id)
+            let items = thread_records(c, .Thread(viz.core.Thread { value: thread_id }))
             if items.is_empty() { fail .Lost }
             std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
         }
@@ -194,7 +193,7 @@ fn bot_command(
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
             let .Some(.Thread(created)) = resolved.allocated else { fail .Lost }
-            write_thread_output(c, created.project_u64(), created.thread.value, if json { .Json } else { .PlainId })?
+            write_thread_output(c, created.thread.value, if json { .Json } else { .PlainId })?
         }
         .Set { instructions, discord, no_discord, thread } => {
             let t = c.locate(thread.as_key())?
@@ -218,28 +217,28 @@ fn bot_command(
             }
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
-            write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
+            write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?
         }
         .Pause { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.pause(t.thread)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
-            write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
+            write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?
         }
         .Resume { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.resume(t.thread)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
-            write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
+            write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?
         }
         .Wipe { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.wipe(t.thread)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
-            write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
+            write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?
         }
     }
 }
@@ -486,6 +485,29 @@ fn write_wait_output(
     }
 }
 
+priv fn read_page_within(
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+    query: viz.core.Query,
+    deadline: Option<u64>,
+) -> Option<viz.core.Page> needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure } {
+    match deadline {
+        .Some(end_ns) => {
+            let now = std.sys.Clock.now()
+            if now >= end_ns { return .None }
+            match (try link.read_within(mut c, query, end_ns - now)) {
+                .Ok(page) => .Some(page.clone())
+                .Err(.TimedOut) => {
+                    if std.sys.Clock.now() >= end_ns { return .None }
+                    fail .TimedOut
+                }
+                .Err(err) => fail err
+            }
+        }
+        .None => .Some(link.read(mut c, query)?)
+    }
+}
+
 priv fn fetch_turn_output_within(
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
@@ -494,23 +516,39 @@ priv fn fetch_turn_output_within(
     deadline: Option<u64>,
 ) -> Option<Option<str>> needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure } {
     let query = viz.core.client.page(viz.core.Thread { value: thread_id }, .Turn, rev, viz.core.PAGE_SIZE)
-    match deadline {
-        .Some(end_ns) => {
-            let now = std.sys.Clock.now()
-            if now >= end_ns { return .None }
-            match (try link.read_within(mut c, query, end_ns - now)) {
-                .Ok(page) => .Some(find_assistant_entry_text(page))
-                .Err(.TimedOut) => {
-                    if std.sys.Clock.now() >= end_ns { return .None }
-                    fail .TimedOut
-                }
-                .Err(err) => fail err
-            }
+    match read_page_within(mut link, mut c, query, deadline)? {
+        .Some(page) => .Some(find_assistant_entry_text(page))
+        .None => .None
+    }
+}
+
+priv fn fetch_evicted_latest_turn_within(
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+    thread_id: u64,
+    deadline: Option<u64>,
+) -> Option<Option<(str, str, str)>> needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure } {
+    let thread = viz.core.Thread { value: thread_id }
+    let .Some(tail) = read_page_within(mut link, mut c, viz.core.client.page(thread, .Before, 0, 1), deadline)? else {
+        return .None
+    }
+    if tail.entries.is_empty() { return .Some(.None) }
+    let rev = tail.entries[0].turn.value
+    let .Some(page) = read_page_within(mut link, mut c, viz.core.client.page(thread, .Turn, rev, viz.core.PAGE_SIZE), deadline)? else {
+        return .None
+    }
+    let output = ""
+    let found_state: Option<(viz.core.Status, str)> = .None
+    for e in page.entries {
+        match e.kind {
+            .Assistant => output = e.text.clone()
+            .State(st) => found_state = .Some((st, e.text.clone()))
+            .Prompt => {}
         }
-        .None => {
-            let page = link.read(mut c, query)?
-            .Some(find_assistant_entry_text(page))
-        }
+    }
+    match found_state {
+        .Some((st, diag)) => .Some(.Some((st.as_str(), move output, move diag)))
+        .None => .Some(.None)
     }
 }
 
@@ -549,6 +587,19 @@ fn wait_command(
                                 return EXIT_TIMEOUT
                             }
                             .Some(.Some(full_text)) => states[i].output = full_text
+                            .Some(.None) => {}
+                        }
+                    } else if metas[i].latest_rev == 0u64 && states[i].status == "idle" {
+                        match fetch_evicted_latest_turn_within(mut link, mut c, states[i].thread, deadline)? {
+                            .None => {
+                                write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
+                                return EXIT_TIMEOUT
+                            }
+                            .Some(.Some((status, output, diag))) => {
+                                states[i].status = status
+                                states[i].output = output
+                                states[i].diagnostic = diag
+                            }
                             .Some(.None) => {}
                         }
                     }

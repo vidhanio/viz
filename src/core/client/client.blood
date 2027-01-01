@@ -29,8 +29,7 @@ pub struct Client {
     priv sequence: u64 = 0
     priv outstanding: Map<viz.core.Operation, viz.core.Command> = Map.new()
     priv resolved: Map<viz.core.Operation, ResolvedOutcome> = Map.new()
-    priv streamed_chunks: std.VecDeque<(viz.core.Operation, StreamedChunk)> = std.VecDeque.new()
-    priv streamed_chunk_bytes: u64 = 0
+    priv streamed_chunks: Map<viz.core.Operation, Vec<StreamedChunk>> = Map.new()
     priv answer_tracker: AnswerTracker = AnswerTracker.new()
     priv next_attempt: u64 = 1
     priv answer_attempts: Map<viz.core.Operation, (viz.core.Target, viz.core.QuestionId, AttemptId)> = Map.new()
@@ -65,7 +64,6 @@ pub fn Client.disconnect(mut c: Client) {
     c.connected = false
     c.resync = true
     c.streamed_chunks.clear()
-    c.streamed_chunk_bytes = 0
     for id in c.answer_attempts.keys_view() {
         let _ = c.outstanding.remove(id)
     }
@@ -132,46 +130,28 @@ pub fn Client.halted_by(c: Client, id: viz.core.Operation) -> Vec<viz.core.Halte
 }
 
 pub fn Client.take_streamed_chunks(mut c: Client, id: viz.core.Operation) -> Vec<StreamedChunk> {
-    let out: Vec<StreamedChunk> = []
-    let kept = std.VecDeque.new<(viz.core.Operation, StreamedChunk)>()
-    while c.streamed_chunks.pop_front() is .Some((op, chunk)) {
-        if op == id {
-            c.streamed_chunk_bytes = c.streamed_chunk_bytes.saturating_sub(chunk.text.len())
-            out.push(move chunk)
-        } else {
-            kept.push_back((op, move chunk))
-        }
-    }
-    c.streamed_chunks = move kept
-    out
+    c.streamed_chunks.remove(id) ?? []
 }
 
 pub fn Client.drain_streamed_chunks(mut c: Client) -> Vec<(viz.core.Operation, StreamedChunk)> {
-    let out: Vec<(viz.core.Operation, StreamedChunk)> = Vec.with_capacity(c.streamed_chunks.len())
-    while c.streamed_chunks.pop_front() is .Some(entry) {
-        out.push(move entry)
+    let out: Vec<(viz.core.Operation, StreamedChunk)> = []
+    let keys: Vec<viz.core.Operation> = []
+    for k in c.streamed_chunks.keys_view() { keys.push(k) }
+    for id in keys {
+        if c.streamed_chunks.remove(id) is .Some(chunks) {
+            for chunk in chunks {
+                out.push((id, chunk.clone()))
+            }
+        }
     }
-    c.streamed_chunk_bytes = 0
     out
 }
 
 priv fn Client.push_streamed_chunk(mut c: Client, id: viz.core.Operation, offset: u64, text: str) {
-    let len = text.len()
-    if len == 0 { return }
-    if len > viz.core.MAX_DELTA_RING_BYTES {
-        c.streamed_chunks.clear()
-        c.streamed_chunk_bytes = 0
-        return
-    }
-    while !c.streamed_chunks.is_empty() && c.streamed_chunk_bytes + len > viz.core.MAX_DELTA_RING_BYTES {
-        if c.streamed_chunks.pop_front() is .Some((_, old)) {
-            c.streamed_chunk_bytes = c.streamed_chunk_bytes.saturating_sub(old.text.len())
-        } else {
-            break
-        }
-    }
-    c.streamed_chunk_bytes += len
-    c.streamed_chunks.push_back((id, StreamedChunk { offset, text: text.clone() }))
+    if text.is_empty() { return }
+    let list = c.streamed_chunks.remove(id) ?? []
+    list.push(StreamedChunk { offset, text: text.clone() })
+    c.streamed_chunks.insert(id, move list)
 }
 
 priv fn Client.resolve(mut c: Client, id: viz.core.Operation, move resolved: ResolvedOutcome) {
@@ -206,51 +186,6 @@ pub fn Client.receive(mut c: Client, reply: viz.core.Reply) {
     }
 }
 
-priv fn turn_prompt_matches(sent: str, turn: viz.core.Turn) -> bool {
-    !turn.prompt_truncated && sent == turn.prompt
-}
-
-priv fn Client.confirm(mut c: Client, target: viz.core.Target, turn: viz.core.Turn) {
-    let .Some(command) = c.outstanding.lookup(turn.id) else { return }
-    let matched = match command.intent {
-        .Send { thread, prompt: p, attachments: atts } => {
-            thread == target.thread && turn_prompt_matches(p, turn) && atts == turn.attachments
-        }
-        .Queue { thread, prompt: p, attachments: atts } => {
-            thread == target.thread && turn_prompt_matches(p, turn) && atts == turn.attachments
-        }
-        _ => false
-    }
-    if matched {
-        c.resolve(turn.id, ResolvedOutcome {
-            outcome: .Accepted(turn.revision),
-            sync_seq: c.view.sync_seq,
-            disposition: .Some(.Started(turn.id)),
-        })
-    }
-}
-
-priv fn Client.confirm_queued(mut c: Client, item: viz.core.QueueItem, revision: viz.core.Revision) {
-    let .Some(command) = c.outstanding.lookup(item.operation) else { return }
-    let matched = match command.intent {
-        .Send { thread, prompt: p, attachments: atts } => {
-            thread == item.target.thread && !item.prompt_truncated && p == item.prompt && atts == item.attachments
-        }
-        .Queue { thread, prompt: p, attachments: atts } => {
-            thread == item.target.thread && !item.prompt_truncated && p == item.prompt && atts == item.attachments
-        }
-        _ => false
-    }
-    if matched {
-        let disp: viz.core.SubmissionDisposition = if item.state == .Steering { .Steering(item.id) } else { .Queued(item.id) }
-        c.resolve(item.operation, ResolvedOutcome {
-            outcome: .Accepted(revision),
-            sync_seq: c.view.sync_seq,
-            disposition: .Some(disp),
-        })
-    }
-}
-
 pub fn Client.snapshot(c: Client) -> view viz.core.Snapshot from { c } {
     c.view
 }
@@ -271,9 +206,6 @@ pub fn Client.observe(mut c: Client, snapshot: viz.core.Snapshot) {
     if !c.connected || snapshot.machine != c.view.machine || snapshot.revision < c.view.revision { return }
     if !c.resync && snapshot.revision == c.view.revision && snapshot.sync_seq < c.view.sync_seq { return }
     c.streamed_chunks.clear()
-    c.streamed_chunk_bytes = 0
-    for turn in snapshot.turns { c.confirm(turn.target, turn) }
-    for item in snapshot.queue { c.confirm_queued(item, snapshot.revision) }
     c.view = snapshot.clone()
     c.latest = std.num.max(c.latest, snapshot.revision)
     c.reconcile_answers_full()
@@ -299,7 +231,6 @@ priv fn Client.apply_delta(mut c: Client, delta: viz.core.Delta) {
         }
         .TurnUpsert { revision, turn, evicted } => {
             c.advance_revision(revision)
-            c.confirm(turn.target, turn)
             let replaced = false
             for item in mut c.view.turns {
                 if item.id == turn.id {
@@ -309,7 +240,10 @@ priv fn Client.apply_delta(mut c: Client, delta: viz.core.Delta) {
                 }
             }
             if !replaced {
-                if evicted is .Some(id) { c.view.turns = c.view.turns.filter { t => t.id != id } }
+                if evicted is .Some(id) {
+                    c.view.turns = c.view.turns.filter { t => t.id != id }
+                    let _ = c.streamed_chunks.remove(id)
+                }
                 c.view.turns.push(turn.clone())
             }
         }
@@ -351,7 +285,6 @@ priv fn Client.apply_delta(mut c: Client, delta: viz.core.Delta) {
         }
         .QueueSet { revision, target, items } => {
             c.advance_revision(revision)
-            for item in items { c.confirm_queued(item, revision) }
             c.view.replace_thread_queue(target, items.view_of())
         }
         .Questions { revision, questions } => {

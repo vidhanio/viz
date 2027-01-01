@@ -100,7 +100,9 @@ test "stop names the observed generation and a retired stream cannot add output"
     assert(a.snapshot() == s.snapshot())
     lab_advance(mut s, owner, .Cancelled)?
     assert((try lab_advance(mut s, owner, .Chunk("late"))).is_err())
-    assert(s.decide(stop, viz.core.Timestamp { value: 4 }).reply() == commit.reply)
+    let replayed = s.decide(stop, viz.core.Timestamp { value: 4 }).reply()
+    assert(replayed.id == commit.reply.id && replayed.command_hash == commit.reply.command_hash && replayed.result == commit.reply.result)
+    assert(replayed.sync_seq == s.sync_seq())
     assert(s.pending_count() == 0)
 }
 

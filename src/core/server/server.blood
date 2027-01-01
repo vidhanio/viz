@@ -1,12 +1,9 @@
 namespace viz.core.server
 
-priv const MAX_CACHED_RECEIPTS: u64 = 256u64
-
 @derive(Eq)
 pub struct StoredReceipt {
     pub id: viz.core.Operation
     pub command_hash: viz.core.CommandHash
-    pub sync_seq: viz.core.SyncSeq = viz.core.SyncSeq { value: 0 }
     pub allocated: Option<viz.core.AllocatedResource> = .None
     pub disposition: Option<viz.core.SubmissionDisposition> = .None
     pub taken: Vec<viz.core.TakenBackItem> = []
@@ -32,7 +29,6 @@ pub struct State {
     priv delta_ring: std.VecDeque<DeltaEntry> = std.VecDeque.new()
     priv delta_bytes: u64 = 0
     priv receipts: Map<viz.core.Operation, StoredReceipt> = Map.new()
-    priv receipt_order: std.VecDeque<viz.core.Operation> = std.VecDeque.new()
     priv external_receipts: bool = false
     priv queue_prompts: Map<viz.core.QueueId, str> = Map.new()
     priv timer_prompts: Map<viz.core.TimerId, str> = Map.new()
@@ -48,8 +44,8 @@ pub fn State.set_external_receipt_store(mut s: State, enabled: bool) {
     s.external_receipts = enabled
 }
 
-pub fn State.receipt_cached(s: State, id: viz.core.Operation) -> bool {
-    s.receipts.contains(id)
+pub fn State.in_memory_receipt_count(s: State) -> u64 {
+    s.receipts.len()
 }
 
 fn State.remember_queue_prompt(mut s: State, id: viz.core.QueueId, prompt: str) {
@@ -102,19 +98,9 @@ fn State.find_thread_cloned(s: State, target: viz.core.Target) -> Option<viz.cor
 }
 
 priv fn State.store_receipt(mut s: State, move rec: StoredReceipt) {
+    if s.external_receipts { return }
     let id = rec.id
-    let already = s.receipts.contains(id)
     s.receipts.insert(id, move rec)
-    if s.external_receipts && !already {
-        s.receipt_order.push_back(id)
-        while s.receipt_order.len() > MAX_CACHED_RECEIPTS {
-            if s.receipt_order.pop_front() is .Some(old) {
-                let _ = s.receipts.remove(old)
-            } else {
-                break
-            }
-        }
-    }
 }
 
 pub fn State.new(machine: viz.core.Machine, cwd: str = ".") -> State {
@@ -809,7 +795,7 @@ pub fn State.decide(
             let reply = viz.core.Reply {
                 id,
                 command_hash,
-                sync_seq: stored.sync_seq,
+                sync_seq: s.sync_seq,
                 allocated: stored.allocated,
                 disposition: stored.disposition,
                 taken: stored.taken.clone(),
@@ -1212,7 +1198,6 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
         s.store_receipt(StoredReceipt {
             id: plan.reply.id,
             command_hash: plan.command_hash,
-            sync_seq: to_seq,
             allocated: plan.reply.allocated,
             disposition: plan.reply.disposition,
             taken: plan.reply.taken.clone(),

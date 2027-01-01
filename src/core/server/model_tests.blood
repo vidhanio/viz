@@ -286,7 +286,9 @@ test "server admission and receipt deduplication conform to reference model" {
     assert state.commit(move real_create).is_some()
     let retry_plan = state.decide(early, viz.core.Timestamp { value: 4 })
     assert !retry_plan.records()
-    assert retry_plan.reply() == early_committed.reply
+    let replayed = retry_plan.reply()
+    assert replayed.id == early_committed.reply.id && replayed.command_hash == early_committed.reply.command_hash && replayed.result == early_committed.reply.result
+    assert replayed.sync_seq == state.sync_seq()
     assert state.receipts.contains(send_op)
 }
 

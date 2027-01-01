@@ -40,7 +40,7 @@ test "client attachment helpers build ordered SendAttached/QueueAttached and con
     let queue_cmd = c.queue_batch(t.thread, "queued img", batch)
     assert(queue_cmd.intent == .Queue { thread: t.thread, prompt: "queued img", attachments: expected_slots.clone() })
 
-    // Observing a turn with matching prompt & attachments confirms the pending command.
+    // Observing a snapshot keeps pending commands retryable; authoritative Reply resolves the outcome.
     let snap = viz.core.Snapshot {
         machine: viz.core.Machine { value: 1 },
         revision: viz.core.Revision { value: 2 },
@@ -54,5 +54,13 @@ test "client attachment helpers build ordered SendAttached/QueueAttached and con
         }],
     }
     c.observe(snap)
+    assert(c.outcome(send_cmd.id) == .Unknown)
+    assert(c.retry(send_cmd.id)? == send_cmd)
+    c.receive(viz.core.Reply {
+        id: send_cmd.id,
+        command_hash: send_cmd.hash(),
+        disposition: .Some(.Started(send_cmd.id)),
+        result: .Accepted(viz.core.Revision { value: 2 }),
+    })
     assert(c.outcome(send_cmd.id) == .Accepted(viz.core.Revision { value: 2 }))
 }

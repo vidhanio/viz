@@ -203,6 +203,12 @@ test "partitioning Machine 2 hides remote threads, reports missed machine in sea
         viz.core.SyncSeq { value: 1 },
         [viz.core.Delta.TurnUpsert { revision: viz.core.Revision { value: 2 }, turn: live_turn }],
     ))
+    assert(fc.receive(FED_M1, viz.core.Reply {
+        id: c1_after.id,
+        command_hash: c1_after.hash(),
+        disposition: .Some(.Started(c1_after.id)),
+        result: .Accepted(viz.core.Revision { value: 2 }),
+    }))
     assert(fc.outcome(FED_M1, c1_after.id) == .Accepted(viz.core.Revision { value: 2 }))
     let .Some(m2_peer) = fc.peer(FED_M2) else { assert(false); return }
     assert(m2_peer.revision == viz.core.Revision { value: 1 })
@@ -336,8 +342,15 @@ test "reconnecting Machine 2 restores authoritative remote state, catches up tur
     assert(report.new_turns.len() == 2)
     assert(report.notices == [notice])
 
-    // Partition cleared, pending op confirmed from authoritative snapshot, M2 visible again, M1 untouched.
+    // Partition cleared, M2 visible again, M1 untouched; pending op resolves via authoritative Reply replay.
     assert(fc.peer_status(FED_M2) == .Some(.Online))
+    assert(fc.outcome(FED_M2, pending_m2.id) == .Unknown)
+    assert(fc.receive(FED_M2, viz.core.Reply {
+        id: pending_m2.id,
+        command_hash: pending_m2.hash(),
+        disposition: .Some(.Started(pending_m2.id)),
+        result: .Accepted(viz.core.Revision { value: 2 }),
+    }))
     assert(fc.outcome(FED_M2, pending_m2.id) == .Accepted(viz.core.Revision { value: 2 }))
     assert(fc.outcome(FED_M1, local_cmd.id) == .Unknown)
     assert(fc.visible_threads().len() == 2)

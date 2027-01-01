@@ -140,11 +140,10 @@ fn ExpectedReply.from_request(req: Request) -> ExpectedReply {
 struct ProtocolState {
     ready: bool = false
     waiting: Option<ExpectedReply> = .None
-    last_batch_full: bool = false
 }
 
 fn ProtocolState.hello() -> ProtocolState {
-    ProtocolState { ready: false, waiting: .Some(.Hello), last_batch_full: false }
+    ProtocolState { ready: false, waiting: .Some(.Hello) }
 }
 
 fn ProtocolState.expect_ready(p: ProtocolState) fails { Error } {
@@ -235,19 +234,16 @@ fn ProtocolState.apply_response(
         }
         .Snapshot(snapshot) => {
             if !(expected is .Subscribe | .Next) { fail .OutOfOrder }
-            p.last_batch_full = false
             client.observe(snapshot)
             .Snapshot
         }
         .Events { from_seq, to_seq, deltas } => {
             if !(expected is .Next) { fail .OutOfOrder }
-            p.last_batch_full = deltas.len() >= viz.core.MAX_DELTAS_PER_BATCH
             client.apply_events(from_seq, to_seq, deltas.view_of())
             .Event
         }
         .Idle => {
             if !(expected is .Next) { fail .OutOfOrder }
-            p.last_batch_full = false
             .Idle
         }
         .Page(_) | .Usage(_) | .Connectors(_) | .DiscordSent { .. } | .DiscordMessages(_) | .DiscordReacted | .DiscordError(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
@@ -481,10 +477,6 @@ pub fn PeerLink.close(move link: PeerLink, mut client: viz.core.client.Client) n
 
 pub fn PeerLink.recent_stderr(link: PeerLink) -> str {
     link.transport.recent_stderr()
-}
-
-pub fn PeerLink.has_more_deltas(link: PeerLink) -> bool {
-    link.proto.last_batch_full
 }
 
 priv fn PeerLink.request(
