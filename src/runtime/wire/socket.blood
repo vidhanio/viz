@@ -266,6 +266,35 @@ pub fn Listener.drop_peer(mut l: Listener, id: PeerId) needs { std.sys.Net } {
     }
 }
 
+/// Probes a parked peer (long-poll `.Next` or in-flight Discord RPC) when the poller reports
+/// readiness: drains any unread input bytes into its frame buffer so level-triggered epoll stops
+/// spinning, and returns `false` if the peer has disconnected (`EOF` or socket error).
+pub fn Listener.probe_parked_peer(mut l: Listener, id: PeerId) -> bool needs { std.sys.Net } {
+    for i in 0..l.peers.len_linear() {
+        if l.peers[i].id != id { continue }
+        let dec = std.mem.replace(mut l.peers[i].decoder, FrameDecoder.new())
+        let alive = true
+        loop {
+            let chunk = std.bytes.Bytes.new()
+            let count = try { std.sys.Net.recv_upto(l.peers[i].fd, mut chunk, 4096u64)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => break
+                std.sys.IoError { .. } => {
+                    alive = false
+                    break
+                }
+            }
+            if count == 0u64 {
+                alive = false
+                break
+            }
+            dec.push_bytes(chunk.view_of())
+        }
+        l.peers[i].decoder = move dec
+        return alive
+    }
+    false
+}
+
 pub fn Listener.flush(mut l: Listener, id: PeerId) -> bool needs { std.sys.Net } fails { std.sys.IoError, Error } {
     for i in 0..l.peers.len_linear() {
         if l.peers[i].id != id { continue }

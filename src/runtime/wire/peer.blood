@@ -255,8 +255,9 @@ priv fn peer_send_ssh(
     move stream: SshStream,
     move req: Request,
     timeout_ns: u64,
+    absolute_deadline: bool = false,
 ) -> (SshStream, Result<(), Error>) needs { std.sys.Clock } {
-    let res: Result<(), Error> = try stream.send_request(move req, timeout_ns)
+    let res: Result<(), Error> = try stream.send_request(move req, timeout_ns, absolute_deadline)
     (move stream, res)
 }
 
@@ -282,8 +283,9 @@ priv fn peer_recv_unix(
 priv fn peer_recv_ssh(
     move stream: SshStream,
     timeout_ns: u64,
+    absolute_deadline: bool = false,
 ) -> (SshStream, Result<Response, Error>) needs { std.sys.Clock } {
-    let res: Result<Response, Error> = try stream.receive_response(timeout_ns)
+    let res: Result<Response, Error> = try stream.receive_response(timeout_ns, absolute_deadline)
     (move stream, move res)
 }
 
@@ -392,7 +394,7 @@ priv fn PeerLink.send_transport(
         .Ssh(ssh) => {
             let SshPeer { stream, timeout_ns } = move ssh
             let effective_timeout = timeout_override_ns ?? timeout_ns
-            let (s, r) = peer_send_ssh(move stream, move req, effective_timeout)
+            let (s, r) = peer_send_ssh(move stream, move req, effective_timeout, timeout_override_ns.is_some())
             link.transport.push_linear(.Ssh(SshPeer { stream: move s, timeout_ns }))
             r?
         }
@@ -413,7 +415,7 @@ priv fn PeerLink.recv_transport(
         .Ssh(ssh) => {
             let SshPeer { stream, timeout_ns } = move ssh
             let effective_timeout = timeout_override_ns ?? timeout_ns
-            let (s, r) = peer_recv_ssh(move stream, effective_timeout)
+            let (s, r) = peer_recv_ssh(move stream, effective_timeout, timeout_override_ns.is_some())
             link.transport.push_linear(.Ssh(SshPeer { stream: move s, timeout_ns }))
             return r?
         }

@@ -159,7 +159,7 @@ pub fn DiscordDriver.next_deadline_ns(d: DiscordDriver, now_ns: u64) -> Option<u
                 .Some(prev) => .Some(std.num.min(prev, dl))
                 .None => .Some(dl)
             }
-            if d.rpc_ops[i].next_attempt_ns > 0u64 {
+            if d.rpc_ops[i].permit.is_none() && d.rpc_ops[i].next_attempt_ns > 0u64 {
                 let na = d.rpc_ops[i].next_attempt_ns
                 earliest = match earliest {
                     .Some(prev) => .Some(std.num.min(prev, na))
@@ -1195,6 +1195,7 @@ pub fn DiscordDriver.step(
                 match (try DiscordTransport.submit_rest(name, req_id, move req, d.rpc_ops[i].deadline_ns)) {
                     .Ok(_) => {
                         d.rpc_ops[i].id = req_id
+                        d.rpc_ops[i].next_attempt_ns = 0u64
                         let prev = std.mem.replace(mut d.rpc_ops[i].permit, .Some(move permit))
                         if move prev is .Some(old_p) { d.bots[bot_idx].buckets.cancel(move old_p) }
                         d.rpc_ops[i].attempts += 1u64

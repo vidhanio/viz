@@ -6,7 +6,6 @@ Package {
     ]
     deps: [
         Dep { name: "acp" }
-        Dep { name: "cache", source: .Blood }
         Dep { name: "discord" }
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "git.config", source: .Blood }

@@ -860,31 +860,7 @@ priv fn Runtime.drive(
         if !events.is_empty() || !coalesced_chunk.is_empty() || !failure.is_empty() {
             did_work = true
         }
-        if !failure.is_empty() {
-            r.store.state.clear_commands(dest)
-            r.drop_pending_controls_for(dest)
-            let _ = pool.retire(dest, .Stopped)
-            let .Ok(dead) = try workers.swap_remove(index) else { fail .Unavailable }
-            ops.log_worker_evicted(dest, "failed")
-            defer Worker.close(move dead)
-            if active is .Some(job) {
-                if !coalesced_chunk.is_empty() {
-                    r.progress(job, .Chunk(coalesced_chunk), wall_now)?
-                }
-                let message = Worker.diagnostic(mut dead, failure)
-                let _ = ops.log_event(LogEvent {
-                    level: .Warn,
-                    thread_id: .Some(dest.thread),
-                    component: "worker",
-                    event: "worker_diagnostic",
-                    detail: message.clone(),
-                    fields: project_log_fields(dest, []),
-                })
-                r.progress(job, .Interrupted(message), wall_now)?
-                ops.log_turn_finished(dest, job.id, "interrupted")
-            }
-            continue
-        }
+        let failed = !failure.is_empty()
 
         let harness_tag = workers[index].harness_name.clone()
         let model_tag = workers[index].model_name.clone()
@@ -894,6 +870,8 @@ priv fn Runtime.drive(
         let final_event: Option<viz.core.server.Progress> = .None
         let bg_text = ""
 
+        // Apply already-decoded events BEFORE handling any terminal failure so steering
+        // acknowledgements, final token usage, notices, and task updates are never lost.
         for ev in move events {
             match move ev {
                 .SessionOpened => r.store.state.clear_commands(dest)
@@ -939,6 +917,7 @@ priv fn Runtime.drive(
                     }
                 }
                 .Inquiry(inq) => {
+                    if failed { continue }
                     match convert_inquiry(inq.question) {
                         .Some(kind) => match try r.ask_question(dest, kind, wall_now) {
                             .Ok(qid) => Worker.register_ticket(mut workers[index], qid, inq.ticket)
@@ -995,19 +974,46 @@ priv fn Runtime.drive(
                     }
                 }
                 .BackgroundOutput(text) => bg_text.push(text)
-                .SessionLost => session_lost = true
-                .Progress(change) => final_event = .Some(move change)
+                .SessionLost => { if !failed { session_lost = true } }
+                .Progress(change) => { if !failed { final_event = .Some(move change) } }
             }
+        }
+
+        if !bg_text.is_empty() {
+            pool.push_warm_output(dest, bg_text)
+            if active.is_none() && !failed {
+                for retired in pool.mark_background(dest, now) { to_close.push(retired) }
+            }
+        }
+
+        if failed {
+            r.store.state.clear_commands(dest)
+            r.drop_pending_controls_for(dest)
+            let _ = pool.retire(dest, .Stopped)
+            let .Ok(dead) = try workers.swap_remove(index) else { fail .Unavailable }
+            ops.log_worker_evicted(dest, "failed")
+            defer Worker.close(move dead)
+            if active is .Some(job) {
+                if !coalesced_chunk.is_empty() {
+                    r.progress(job, .Chunk(coalesced_chunk), wall_now)?
+                }
+                let message = Worker.diagnostic(mut dead, failure)
+                let _ = ops.log_event(LogEvent {
+                    level: .Warn,
+                    thread_id: .Some(dest.thread),
+                    component: "worker",
+                    event: "worker_diagnostic",
+                    detail: message.clone(),
+                    fields: project_log_fields(dest, []),
+                })
+                r.progress(job, .Interrupted(message), wall_now)?
+                ops.log_turn_finished(dest, job.id, "interrupted")
+            }
+            continue
         }
 
         if r.drive_worker_controls(mut workers[index], dest, active, now, wall_now)? {
             did_work = true
-        }
-        if !bg_text.is_empty() {
-            pool.push_warm_output(dest, bg_text)
-            if active.is_none() {
-                for retired in pool.mark_background(dest, now) { to_close.push(retired) }
-            }
         }
         if session_lost {
             let .Some(job) = active else { fail .Unavailable }
@@ -1147,11 +1153,29 @@ priv const POLL_TOKEN_SIGNAL: u64 = 1u64
 priv const POLL_TOKEN_PEER_BASE: u64 = 16u64
 priv const IDLE_POLL_CEILING_NS: u64 = 60_000_000_000u64
 priv const ACTIVE_WORKER_POLL_NS: u64 = 5_000_000u64
+priv const IDLE_WARM_WORKER_POLL_NS: u64 = 100_000_000u64
 priv const FLUSH_WORKER_POLL_NS: u64 = 1_000_000u64
+
+@derive(Copy, Eq)
+priv struct RegisteredPeerPoll {
+    priv id: viz.runtime.wire.PeerId
+    priv want_write: bool
+}
+
+priv fn deregister_poll_fd(mut poller: std.sys.Poller, fd: i32) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.deregister(mut poller, fd)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EBADF || code == std.os.ENOENT => true
+        std.sys.IoError { .. } => false
+    }
+}
 
 priv fn sync_poll_peers(
     mut poller: std.sys.Poller,
-    mut registered: Map<i32, bool>,
+    mut registered: Map<i32, RegisteredPeerPoll>,
     entries: [viz.runtime.wire.PeerPollEntry],
 ) needs { std.sys.Poll } {
     let live_fds = Set.new<i32>()
@@ -1163,15 +1187,32 @@ priv fn sync_poll_peers(
             std.sys.Interest.of(.Readable)
         }
         let token = std.sys.Token { raw: POLL_TOKEN_PEER_BASE + e.id.value }
+        let target_state = RegisteredPeerPoll { id: e.id, want_write: e.want_write }
         match registered.lookup(e.fd) {
             .None => {
                 if (try std.sys.Poll.register(mut poller, e.fd, token, interest)).is_ok() {
-                    registered.insert(e.fd, e.want_write)
+                    registered.insert(e.fd, target_state)
                 }
             }
-            .Some(prev_write) if prev_write != e.want_write => {
-                if (try std.sys.Poll.modify(mut poller, e.fd, token, interest)).is_ok() {
-                    registered.insert(e.fd, e.want_write)
+            .Some(prev) if prev.id != e.id => {
+                // Reused OS fd after peer close: Linux already removed the old epoll entry on close(),
+                // so deregister best-effort and register the new peer identity cleanly.
+                let _ = deregister_poll_fd(mut poller, e.fd)
+                if (try std.sys.Poll.register(mut poller, e.fd, token, interest)).is_ok() {
+                    registered.insert(e.fd, target_state)
+                } else {
+                    let _ = registered.remove(e.fd)
+                }
+            }
+            .Some(prev) if prev.want_write != e.want_write => {
+                let ok = match (try std.sys.Poll.modify(mut poller, e.fd, token, interest)) {
+                    .Ok(_) => true
+                    .Err(_) => (try std.sys.Poll.register(mut poller, e.fd, token, interest)).is_ok()
+                }
+                if ok {
+                    registered.insert(e.fd, target_state)
+                } else {
+                    let _ = registered.remove(e.fd)
                 }
             }
             .Some(_) => {}
@@ -1182,15 +1223,7 @@ priv fn sync_poll_peers(
         if !live_fds.contains(fd) { stale.push(fd) }
     }
     for fd in stale {
-        let ok = try {
-            std.sys.Poll.deregister(mut poller, fd)?
-            true
-        } catch {
-            std.sys.IoError { kind: .NotFound, .. } => true
-            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EBADF || code == std.os.ENOENT => true
-            std.sys.IoError { .. } => false
-        }
-        if ok { let _ = registered.remove(fd) }
+        if deregister_poll_fd(mut poller, fd) { let _ = registered.remove(fd) }
     }
 }
 
@@ -1223,12 +1256,21 @@ priv fn compute_poll_wait_ns(
     wait_ns = min_wait_from_deadline(wait_ns, discord.next_deadline_ns(now_ns), now_ns)
     wait_ns = min_wait_from_deadline(wait_ns, pool.next_expiry_ns(), now_ns)
     if !workers.is_empty_linear() {
-        let has_flush = for i in 0..workers.len_linear() {
-            if workers[i].has_pending_write() { break true }
-        } else {
-            false
+        let has_flush = false
+        let has_busy = false
+        for i in 0..workers.len_linear() {
+            if workers[i].has_pending_write() { has_flush = true }
+            if workers[i].active.is_some() || !workers[i].ready || workers[i].config_req.is_some() || workers[i].steering.is_some() {
+                has_busy = true
+            }
         }
-        let slice = if has_flush { FLUSH_WORKER_POLL_NS } else { ACTIVE_WORKER_POLL_NS }
+        let slice = if has_flush {
+            FLUSH_WORKER_POLL_NS
+        } else if has_busy {
+            ACTIVE_WORKER_POLL_NS
+        } else {
+            IDLE_WARM_WORKER_POLL_NS
+        }
         wait_ns = std.num.min(wait_ns, slice)
     }
     wait_ns
@@ -1255,7 +1297,7 @@ priv fn run_serve_loop(
         std.sys.Poll.register_fd(mut poller, sig_fd, std.sys.Token { raw: POLL_TOKEN_SIGNAL }, std.sys.Interest.of(.Readable))?
     }
     let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
-    let registered_peers = Map.new<i32, bool>()
+    let registered_peers = Map.new<i32, RegisteredPeerPoll>()
     let next_session_gen: u64 = 1
 
     while std.sys.Signals.try_recv(watch)?.is_none() {
@@ -1325,10 +1367,21 @@ priv fn run_serve_loop(
                 !entries.is_empty(), std.sys.Clock.now(), clamped_wall_now(),
             )
             if wait_ns > 0u64 {
+                ready.clear()
                 let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ns)) catch {
                     std.sys.IoError { kind: .WouldBlock | .TimedOut, .. } => 0u64
                     std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINTR => 0u64
                     e => fail e
+                }
+                // Retire disconnected parked peers (`.Next` long-poll or Discord RPC) immediately
+                // and drain any unread bytes so level-triggered epoll never busy-spins on EOF/HUP.
+                for ev in ready {
+                    if ev.token.raw < POLL_TOKEN_PEER_BASE { continue }
+                    let pid = viz.runtime.wire.PeerId { value: ev.token.raw - POLL_TOKEN_PEER_BASE }
+                    if !(r.has_pending_next(pid) || discord.has_pending_rpc_for_peer(pid)) { continue }
+                    if ev.hangup || ev.error || (ev.readable && !r.probe_parked_peer(pid)) {
+                        r.drop_peer(pid)
+                    }
                 }
             }
         }
@@ -1399,7 +1452,6 @@ priv fn open_store_and_serve(
 }
 
 pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ConfigError, SystemdStartupError, std.sys.IoError } {
-    std.sys.Process.ignore_sigpipe()
     let systemd = SystemdBridge.from_current_process()?
     let ops = ServerOps.from_file(state, config, move systemd)?
     let watch = std.sys.Signals.open([.Term, .Int])?

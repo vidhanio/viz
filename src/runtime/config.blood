@@ -21,13 +21,6 @@ pub fn ConfigError.kind_str(err: ConfigError) -> str {
     }
 }
 
-pub fn ConfigError.source_path(err: ConfigError) -> str {
-    match err {
-        .ReadFailed { source, .. } | .InvalidToml { source, .. } => source.clone()
-        _ => "config.toml"
-    }
-}
-
 impl std.Show for ConfigError {
     fn show(err: ConfigError, mut s: str) {
         match err {

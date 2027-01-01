@@ -243,11 +243,15 @@ pub fn Runtime.peer_poll_entries(r: Runtime) -> Vec<viz.runtime.wire.PeerPollEnt
     r.listener.peer_poll_entries()
 }
 
-priv fn Runtime.has_pending_next(r: Runtime, id: viz.runtime.wire.PeerId) -> bool {
+pub fn Runtime.has_pending_next(r: Runtime, id: viz.runtime.wire.PeerId) -> bool {
     for p in r.pending_next {
         if p.peer == id { return true }
     }
     false
+}
+
+pub fn Runtime.probe_parked_peer(mut r: Runtime, id: viz.runtime.wire.PeerId) -> bool needs { std.sys.Net } {
+    r.listener.probe_parked_peer(id)
 }
 
 priv fn Runtime.clear_pending_next(mut r: Runtime, id: viz.runtime.wire.PeerId) {

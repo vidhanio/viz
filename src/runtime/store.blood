@@ -979,7 +979,22 @@ priv fn compute_repeating_due(
 }
 
 fn Store.next_timer_due(s: Store) -> Option<viz.core.Timestamp> {
-    next_timer_due_in(s.state.snapshot_view().timers.view_of())
+    let earliest: Option<viz.core.Timestamp> = .None
+    for timer in s.state.snapshot_view().timers {
+        match timer.kind {
+            .Once { .. } => {
+                if s.state.thread_halted(timer.target) { continue }
+            }
+            .Repeating { tz, .. } => {
+                if s.missing_zones.contains(tz) { continue }
+            }
+        }
+        earliest = match earliest {
+            .Some(prev) => if timer.next_due.value < prev.value { .Some(timer.next_due) } else { .Some(prev) }
+            .None => .Some(timer.next_due)
+        }
+    }
+    earliest
 }
 
 fn Store.tick_timers(

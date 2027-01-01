@@ -345,7 +345,7 @@ pub fn SshStream.open(target: SshTarget) -> SshStream needs { std.sys.Process } 
 priv fn SshStream.drain_stderr(mut s: SshStream) {
     if s.stderr_eof { return }
     let chunk = std.bytes.Bytes.new()
-    for _ in 0u64..64 {
+    loop {
         chunk.clear()
         let count = try { s.child.read_stderr_within(mut chunk, 0)? } catch {
             std.sys.IoError { kind: .TimedOut | .WouldBlock, .. } => return
@@ -392,6 +392,7 @@ fn SshStream.write_message(
     mut s: SshStream,
     msg: Message,
     timeout_ns: u64 = SSH_WRITE_TIMEOUT_NS,
+    absolute_deadline: bool = false,
 ) needs { std.sys.Clock } fails { Error } {
     s.drain_stderr()
     let frame = encode(msg)?
@@ -399,7 +400,11 @@ fn SshStream.write_message(
     let off = 0u64
     let start = std.sys.Clock.now()
     let idle_deadline = std.u64.saturating_add(start, timeout_ns)
-    let hard_deadline = std.u64.saturating_add(start, timeout_ns.saturating_mul(6u64))
+    let hard_deadline = if absolute_deadline {
+        idle_deadline
+    } else {
+        std.u64.saturating_add(start, timeout_ns.saturating_mul(6u64))
+    }
     while off < bytes.len {
         s.drain_stderr()
         let iter_now = std.sys.Clock.now()
@@ -469,8 +474,13 @@ fn SshStream.poll_message(mut s: SshStream, timeout_ns: u64 = 0) -> Option<Messa
     s.decoder.next_frame()?
 }
 
-pub fn SshStream.send_request(mut s: SshStream, move req: Request, timeout_ns: u64 = SSH_WRITE_TIMEOUT_NS) needs { std.sys.Clock } fails { Error } {
-    s.write_message(.Ask(move req), timeout_ns)?
+pub fn SshStream.send_request(
+    mut s: SshStream,
+    move req: Request,
+    timeout_ns: u64 = SSH_WRITE_TIMEOUT_NS,
+    absolute_deadline: bool = false,
+) needs { std.sys.Clock } fails { Error } {
+    s.write_message(.Ask(move req), timeout_ns, absolute_deadline)?
 }
 
 pub fn SshStream.poll_response(mut s: SshStream, timeout_ns: u64 = 0) -> Option<Response> fails { Error } {
@@ -482,11 +492,19 @@ pub fn SshStream.poll_response(mut s: SshStream, timeout_ns: u64 = 0) -> Option<
 /// Polls until a complete `Response` frame arrives, draining child stderr nonblockingly
 /// between poll slices. Resets the idle deadline whenever incoming bytes make forward
 /// progress so large active snapshots or blobs do not time out mid-stream.
-pub fn SshStream.receive_response(mut s: SshStream, timeout_ns: u64 = 10_000_000_000u64) -> Response needs { std.sys.Clock } fails { Error } {
+pub fn SshStream.receive_response(
+    mut s: SshStream,
+    timeout_ns: u64 = 10_000_000_000u64,
+    absolute_deadline: bool = false,
+) -> Response needs { std.sys.Clock } fails { Error } {
     if s.poll_response(0u64)? is .Some(res) { return res }
     let start = std.sys.Clock.now()
     let idle_deadline = std.u64.saturating_add(start, timeout_ns)
-    let hard_deadline = std.u64.saturating_add(start, timeout_ns.saturating_mul(6u64))
+    let hard_deadline = if absolute_deadline {
+        idle_deadline
+    } else {
+        std.u64.saturating_add(start, timeout_ns.saturating_mul(6u64))
+    }
     loop {
         let now = std.sys.Clock.now()
         let effective_deadline = std.num.min(idle_deadline, hard_deadline)

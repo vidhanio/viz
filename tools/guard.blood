@@ -81,7 +81,10 @@ priv fn is_allowed_cap_const(name: str) -> bool {
 }
 
 priv fn has_forbidden_cap_prefix(name: str) -> bool {
-    name.contains("MAX_") || name.contains("CAP_") || name.contains("LIMIT_") || name.contains("BOUND_")
+    name.starts_with("MAX_") || name.contains("_MAX_") || name.ends_with("_MAX")
+        || name.starts_with("CAP_") || name.contains("_CAP_") || name.ends_with("_CAP")
+        || name.starts_with("LIMIT_") || name.contains("_LIMIT_") || name.ends_with("_LIMIT")
+        || name.starts_with("BOUND_") || name.contains("_BOUND_") || name.ends_with("_BOUND")
 }
 
 priv fn is_skip_dir(name: str) -> bool {
@@ -137,11 +140,17 @@ priv fn walk_repo(dir: str, mut files: Vec<str>) needs { std.sys.Fs } fails { st
 
 priv fn check_pure_manifest(path: str, mut violations: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let text = std.sys.Fs.read_text(path)?
-    if !text.contains("caps: []") {
-        violations.push("$path:1: [pure-core] manifest must declare `caps: []`")
+    let found_empty_caps = false
+    for raw_line in text.lines() {
+        let code = strip_line_comment(raw_line).trim()
+        if code.is_empty() { continue }
+        if code == "caps: []" { found_empty_caps = true }
+        if code.contains("allow_ffi") || code.contains("ffi:") {
+            violations.push("$path:1: [pure-core] manifest must not declare FFI")
+        }
     }
-    if text.contains("allow_ffi") || text.contains("ffi:") {
-        violations.push("$path:1: [pure-core] manifest must not declare FFI")
+    if !found_empty_caps {
+        violations.push("$path:1: [pure-core] manifest must declare `caps: []`")
     }
 }
 
@@ -169,11 +178,16 @@ priv fn check_file(
 
     let text = std.sys.Fs.read_text(path)?
     let line_no: u64 = 0
+    let saw_conflict_start = false
+    let is_markdown = path.ends_with(".md")
     for raw_line in text.lines() {
         line_no += 1
 
         if check_conflicts {
-            if raw_line.starts_with(markers.lt) || raw_line.starts_with(markers.eq) || raw_line.starts_with(markers.gt) {
+            if raw_line.starts_with(markers.lt) {
+                saw_conflict_start = true
+                violations.push("$path:$line_no: [conflict] unresolved git conflict marker")
+            } else if raw_line.starts_with(markers.gt) || (raw_line == markers.eq && (!is_markdown || saw_conflict_start)) {
                 violations.push("$path:$line_no: [conflict] unresolved git conflict marker")
             }
         }

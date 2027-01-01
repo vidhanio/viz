@@ -768,7 +768,6 @@ priv fn Worker.step_once(
             if status == .Accepted || w.request.is_none() { fail acp.Error.Mismatch }
             if !text.is_empty() {
                 coalesced_chunk.push(text)
-                if coalesced_chunk.len() >= 65_536u64 { barrier = true }
             }
         }
         .Ended(reason) => {

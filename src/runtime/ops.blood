@@ -203,45 +203,60 @@ priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, l
 
     let rev_records: Vec<LogRecord> = []
     let pos = st.len
-    let carry: Vec<u8> = []
+    // Store fragments of a single line split across 16 KiB chunks in reverse order (right-to-left)
+    // so very long lines assemble once in O(N) instead of recopying/rescanning on every chunk.
+    let pending_parts: Vec<Vec<u8>> = []
     while pos > 0u64 && rev_records.len() < limit {
         let take = std.num.min(pos, LOG_TAIL_CHUNK_BYTES)
         let start = pos - take
         let chunk = std.sys.Fs.read_exact_at(fd, start, take) catch { _ => fail .Io }
         pos = start
 
-        let buf: Vec<u8> = if carry.is_empty() {
-            move chunk
-        } else {
-            let combined = Vec.with_capacity<u8>(chunk.len() + carry.len())
-            for b in chunk { combined.push(b) }
-            for b in carry { combined.push(b) }
-            carry.clear()
-            combined
-        }
-
-        // Walk lines right-to-left within `buf`.
-        let end = buf.len()
-        let i = buf.len()
+        let end = chunk.len()
+        let i = chunk.len()
         while i > 0u64 && rev_records.len() < limit {
             i -= 1u64
-            if buf[i] == '\n' {
+            if chunk[i] == '\n' {
                 let line_start = i + 1u64
-                if line_start < end {
-                    if ops_try_parse_line(buf.view_of()[line_start..end], fallback_thread) is .Some(rec) {
+                if pending_parts.is_empty() {
+                    if line_start < end {
+                        if ops_try_parse_line(chunk.view_of()[line_start..end], fallback_thread) is .Some(rec) {
+                            rev_records.push(move rec)
+                        }
+                    }
+                } else {
+                    let total = end - line_start
+                    for p in pending_parts { total += p.len() }
+                    let assembled = Vec.with_capacity<u8>(total)
+                    for k in line_start..end { assembled.push(chunk[k]) }
+                    let pn = pending_parts.len()
+                    for k in 0u64..pn {
+                        for b in pending_parts[pn - 1u64 - k] { assembled.push(b) }
+                    }
+                    pending_parts.clear()
+                    if ops_try_parse_line(assembled.view_of(), fallback_thread) is .Some(rec) {
                         rev_records.push(move rec)
                     }
                 }
                 end = i
             }
         }
-        if rev_records.len() < limit && end > 0u64 {
-            if pos == 0u64 {
-                if ops_try_parse_line(buf.view_of()[0u64..end], fallback_thread) is .Some(rec) {
+        if rev_records.len() < limit {
+            if end > 0u64 {
+                pending_parts.push(chunk.slice(0u64, end))
+            }
+            if pos == 0u64 && !pending_parts.is_empty() {
+                let total = 0u64
+                for p in pending_parts { total += p.len() }
+                let assembled = Vec.with_capacity<u8>(total)
+                let pn = pending_parts.len()
+                for k in 0u64..pn {
+                    for b in pending_parts[pn - 1u64 - k] { assembled.push(b) }
+                }
+                pending_parts.clear()
+                if ops_try_parse_line(assembled.view_of(), fallback_thread) is .Some(rec) {
                     rev_records.push(move rec)
                 }
-            } else {
-                carry = buf.slice(0u64, end)
             }
         }
     }
