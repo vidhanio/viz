@@ -404,46 +404,82 @@ fn write_json_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sy
     std.sys.Stdio.write_out("${std.json.encode(value)}\n")?
 }
 
-/// Validated external connector channel target (`<kind>:<channel>`).
-@derive(Eq)
-pub struct ConnectorPlaceArg { pub inner: viz.core.ConnectorPlace }
+/// CLI `Value` adapter preserving a validated `viz.core.DiscordChannelId`.
+@derive(Copy, Eq)
+pub struct DiscordChannelArg { pub inner: viz.core.DiscordChannelId }
 
-pub fn ConnectorPlaceArg.parse(text: str) -> ConnectorPlaceArg fails { cli.ValueError } {
-    let expected = "<kind>:<channel> (e.g. discord:123456)"
-    let inner = viz.core.ConnectorPlace.parse(text) catch {
-        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected, detail: "invalid connector target" }
+pub fn DiscordChannelArg.parse(text: str) -> DiscordChannelArg fails { cli.ValueError } {
+    let expected = "a positive Discord channel ID snowflake"
+    let inner = viz.core.DiscordChannelId.from_str(text) catch {
+        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected, detail: "" }
     }
-    ConnectorPlaceArg { inner }
+    DiscordChannelArg { inner }
 }
 
-impl cli.Value for ConnectorPlaceArg {
+impl cli.Value for DiscordChannelArg {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        ConnectorPlaceArg.parse(last_text(move texts, "<kind>:<channel>")?)?
+        DiscordChannelArg.parse(last_text(move texts, "a positive Discord channel ID snowflake")?)?
     }
     fn choices() -> Vec<str> { [] }
 }
 
-/// Primary target for `viz send`: either a viz thread or `<kind>:<channel>`.
-@derive(Eq)
-pub enum SendTarget {
-    Thread(TargetRef)
-    Connector(ConnectorPlaceArg)
-}
+/// CLI `Value` adapter preserving a validated `viz.core.DiscordMessageId`.
+@derive(Copy, Eq)
+pub struct DiscordMessageArg { pub inner: viz.core.DiscordMessageId }
 
-pub fn SendTarget.parse(text: str) -> SendTarget fails { cli.ValueError } {
-    if (try text.find(":")) is .Ok(idx) {
-        if (try viz.core.ConnectorKind.parse(text[0..idx])) is .Ok(_) {
-            return .Connector(ConnectorPlaceArg.parse(text)?)
-        }
+pub fn DiscordMessageArg.parse(text: str) -> DiscordMessageArg fails { cli.ValueError } {
+    let expected = "a positive Discord message ID snowflake"
+    let inner = viz.core.DiscordMessageId.from_str(text) catch {
+        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected, detail: "" }
     }
-    .Thread(TargetRef.parse(text)?)
+    DiscordMessageArg { inner }
 }
 
-impl cli.Value for SendTarget {
+impl cli.Value for DiscordMessageArg {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        SendTarget.parse(last_text(move texts, "a thread ID/title or <kind>:<channel>")?)?
+        DiscordMessageArg.parse(last_text(move texts, "a positive Discord message ID snowflake")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// CLI `Value` adapter preserving a validated `viz.core.DiscordReadLimit` (`1..=100`).
+@derive(Copy, Eq)
+pub struct DiscordReadLimitArg { pub inner: viz.core.DiscordReadLimit }
+
+pub fn DiscordReadLimitArg.parse(text: str) -> DiscordReadLimitArg fails { cli.ValueError } {
+    let expected = "an integer between 1 and 100"
+    let inner = viz.core.DiscordReadLimit.from_str(text) catch {
+        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected, detail: "" }
+    }
+    DiscordReadLimitArg { inner }
+}
+
+impl cli.Value for DiscordReadLimitArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        DiscordReadLimitArg.parse(last_text(move texts, "an integer between 1 and 100")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// CLI `Value` adapter preserving a validated `viz.core.ReactionEmoji`.
+@derive(Eq)
+pub struct ReactionEmojiArg { pub inner: viz.core.ReactionEmoji }
+
+pub fn ReactionEmojiArg.parse(text: str) -> ReactionEmojiArg fails { cli.ValueError } {
+    let expected = "a Unicode emoji or custom name:id"
+    let inner = viz.core.ReactionEmoji.parse(text.trim()) catch {
+        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected, detail: "" }
+    }
+    ReactionEmojiArg { inner }
+}
+
+impl cli.Value for ReactionEmojiArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        ReactionEmojiArg.parse(last_text(move texts, "a Unicode emoji or custom name:id")?)?
     }
     fn choices() -> Vec<str> { [] }
 }

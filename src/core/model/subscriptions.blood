@@ -29,15 +29,351 @@ pub fn is_valid_connector_profile(raw: str) -> bool {
     true
 }
 
-/// Returns whether `raw` is a valid non-empty connector channel identifier with
-/// no ASCII whitespace, NUL, or control bytes (`< 0x20` or `0x7f`).
-pub fn is_valid_connector_channel(raw: str) -> bool {
-    if raw.is_empty() { return false }
+/// Parses a strictly positive ASCII decimal Discord snowflake string (`> 0`).
+priv fn parse_snowflake_u64(raw: str) -> u64 fails { std.Malformed } {
+    if raw.is_empty() { fail std.Malformed { at: 0 } }
+    for i in 0u64..raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) { fail std.Malformed { at: i } }
+    }
+    let val = std.num.parse_u64(raw) catch {
+        std.Overflow {} | std.Malformed { .. } => fail std.Malformed { at: 0 }
+    }
+    if val == 0u64 { fail std.Malformed { at: 0 } }
+    val
+}
+
+/// Validated non-empty external user identifier (no ASCII whitespace, NUL, or control bytes).
+@sealed
+@derive(Eq, Ord, Hash, Show)
+pub struct ExternalUserId { pub value: str }
+
+pub fn ExternalUserId.parse(raw: str) -> ExternalUserId fails { std.Malformed } {
+    if raw.is_empty() { fail std.Malformed { at: 0 } }
     for i in 0u64..raw.len() {
         let b = raw.byte(i)
-        if b <= 0x20u8 || b == 0x7fu8 { return false }
+        if b <= 0x20u8 || b == 0x7fu8 { fail std.Malformed { at: i } }
     }
-    true
+    ExternalUserId { value: raw.clone() }
+}
+
+impl bind.Pack for ExternalUserId {
+    fn pack(id: ExternalUserId, mut out: buf<u8>) {
+        bind.Pack.pack(id.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> ExternalUserId fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        ExternalUserId.parse(raw)?
+    }
+}
+
+impl std.Json for ExternalUserId {
+    fn to_json(x: ExternalUserId, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ExternalUserId fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ExternalUserId fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        ExternalUserId.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "external user ID", found: .Str }
+        }
+    }
+
+    fn absent() -> ExternalUserId fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "external user ID", found: .Missing }
+    }
+}
+
+/// Validated Discord channel snowflake identifier (strictly `> 0`).
+@sealed
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DiscordChannelId { pub value: u64 }
+
+pub fn DiscordChannelId.parse(raw: u64) -> DiscordChannelId fails { std.Malformed } {
+    if raw == 0u64 { fail std.Malformed { at: 0 } }
+    DiscordChannelId { value: raw }
+}
+
+pub fn DiscordChannelId.from_str(raw: str) -> DiscordChannelId fails { std.Malformed } {
+    DiscordChannelId { value: parse_snowflake_u64(raw)? }
+}
+
+impl bind.Pack for DiscordChannelId {
+    fn pack(id: DiscordChannelId, mut out: buf<u8>) {
+        bind.Pack.pack(id.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> DiscordChannelId fails { std.Malformed } {
+        let raw: u64 = bind.Pack.unpack(bytes, mut r)?
+        DiscordChannelId.parse(raw)?
+    }
+}
+
+impl std.Json for DiscordChannelId {
+    fn to_json(x: DiscordChannelId, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> DiscordChannelId fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DiscordChannelId fails { std.json.Bad } {
+        let start = at
+        let raw: u64 = std.Json.from_json_at(bytes, mut at, depth)?
+        DiscordChannelId.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "positive Discord channel ID", found: .Number }
+        }
+    }
+
+    fn absent() -> DiscordChannelId fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "positive Discord channel ID", found: .Missing }
+    }
+}
+
+/// Validated Discord message snowflake identifier (strictly `> 0`).
+@sealed
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DiscordMessageId { pub value: u64 }
+
+pub fn DiscordMessageId.parse(raw: u64) -> DiscordMessageId fails { std.Malformed } {
+    if raw == 0u64 { fail std.Malformed { at: 0 } }
+    DiscordMessageId { value: raw }
+}
+
+pub fn DiscordMessageId.from_str(raw: str) -> DiscordMessageId fails { std.Malformed } {
+    DiscordMessageId { value: parse_snowflake_u64(raw)? }
+}
+
+impl bind.Pack for DiscordMessageId {
+    fn pack(id: DiscordMessageId, mut out: buf<u8>) {
+        bind.Pack.pack(id.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> DiscordMessageId fails { std.Malformed } {
+        let raw: u64 = bind.Pack.unpack(bytes, mut r)?
+        DiscordMessageId.parse(raw)?
+    }
+}
+
+impl std.Json for DiscordMessageId {
+    fn to_json(x: DiscordMessageId, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> DiscordMessageId fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DiscordMessageId fails { std.json.Bad } {
+        let start = at
+        let raw: u64 = std.Json.from_json_at(bytes, mut at, depth)?
+        DiscordMessageId.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "positive Discord message ID", found: .Number }
+        }
+    }
+
+    fn absent() -> DiscordMessageId fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "positive Discord message ID", found: .Missing }
+    }
+}
+
+/// Validated Discord user snowflake identifier (strictly `> 0`).
+@sealed
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DiscordUserId { pub value: u64 }
+
+pub fn DiscordUserId.parse(raw: u64) -> DiscordUserId fails { std.Malformed } {
+    if raw == 0u64 { fail std.Malformed { at: 0 } }
+    DiscordUserId { value: raw }
+}
+
+pub fn DiscordUserId.from_str(raw: str) -> DiscordUserId fails { std.Malformed } {
+    DiscordUserId { value: parse_snowflake_u64(raw)? }
+}
+
+impl bind.Pack for DiscordUserId {
+    fn pack(id: DiscordUserId, mut out: buf<u8>) {
+        bind.Pack.pack(id.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> DiscordUserId fails { std.Malformed } {
+        let raw: u64 = bind.Pack.unpack(bytes, mut r)?
+        DiscordUserId.parse(raw)?
+    }
+}
+
+impl std.Json for DiscordUserId {
+    fn to_json(x: DiscordUserId, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> DiscordUserId fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DiscordUserId fails { std.json.Bad } {
+        let start = at
+        let raw: u64 = std.Json.from_json_at(bytes, mut at, depth)?
+        DiscordUserId.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "positive Discord user ID", found: .Number }
+        }
+    }
+
+    fn absent() -> DiscordUserId fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "positive Discord user ID", found: .Missing }
+    }
+}
+
+/// Validated Discord message history read limit (`1..=100`, matching Discord's API spec).
+@sealed
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DiscordReadLimit { pub value: u64 }
+
+pub fn DiscordReadLimit.parse(raw: u64) -> DiscordReadLimit fails { std.Malformed } {
+    if raw == 0u64 || raw > 100u64 { fail std.Malformed { at: 0 } }
+    DiscordReadLimit { value: raw }
+}
+
+pub fn DiscordReadLimit.from_str(raw: str) -> DiscordReadLimit fails { std.Malformed } {
+    let val = parse_snowflake_u64(raw)?
+    DiscordReadLimit.parse(val)?
+}
+
+pub fn DiscordReadLimit.default_page() -> DiscordReadLimit {
+    DiscordReadLimit { value: 20u64 }
+}
+
+impl bind.Pack for DiscordReadLimit {
+    fn pack(l: DiscordReadLimit, mut out: buf<u8>) {
+        bind.Pack.pack(l.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> DiscordReadLimit fails { std.Malformed } {
+        let raw: u64 = bind.Pack.unpack(bytes, mut r)?
+        DiscordReadLimit.parse(raw)?
+    }
+}
+
+impl std.Json for DiscordReadLimit {
+    fn to_json(x: DiscordReadLimit, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> DiscordReadLimit fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DiscordReadLimit fails { std.json.Bad } {
+        let start = at
+        let raw: u64 = std.Json.from_json_at(bytes, mut at, depth)?
+        DiscordReadLimit.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "Discord read limit (1..=100)", found: .Number }
+        }
+    }
+
+    fn absent() -> DiscordReadLimit fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "Discord read limit (1..=100)", found: .Missing }
+    }
+}
+
+/// Validated non-empty trimmed reaction emoji string (no NUL or control bytes).
+@sealed
+@derive(Eq, Ord, Hash, Show)
+pub struct ReactionEmoji { pub value: str }
+
+pub fn ReactionEmoji.parse(raw: str) -> ReactionEmoji fails { std.Malformed } {
+    if raw.is_empty() || raw.trim().len() != raw.len() { fail std.Malformed { at: 0 } }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { fail std.Malformed { at: i } }
+    }
+    ReactionEmoji { value: raw.clone() }
+}
+
+impl bind.Pack for ReactionEmoji {
+    fn pack(e: ReactionEmoji, mut out: buf<u8>) {
+        bind.Pack.pack(e.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> ReactionEmoji fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        ReactionEmoji.parse(raw)?
+    }
+}
+
+impl std.Json for ReactionEmoji {
+    fn to_json(x: ReactionEmoji, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ReactionEmoji fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ReactionEmoji fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        ReactionEmoji.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "reaction emoji", found: .Str }
+        }
+    }
+
+    fn absent() -> ReactionEmoji fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "reaction emoji", found: .Missing }
+    }
+}
+
+/// Validated safe single-segment upload filename (no path separators, control bytes, `.`, or `..`).
+@sealed
+@derive(Eq, Ord, Hash, Show)
+pub struct UploadFilename { pub value: str }
+
+pub fn UploadFilename.parse(raw: str) -> UploadFilename fails { std.Malformed } {
+    if raw.is_empty() || raw == "." || raw == ".." { fail std.Malformed { at: 0 } }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '/' || b == '\\' { fail std.Malformed { at: i } }
+    }
+    UploadFilename { value: raw.clone() }
+}
+
+impl bind.Pack for UploadFilename {
+    fn pack(f: UploadFilename, mut out: buf<u8>) {
+        bind.Pack.pack(f.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> UploadFilename fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        UploadFilename.parse(raw)?
+    }
+}
+
+impl std.Json for UploadFilename {
+    fn to_json(x: UploadFilename, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> UploadFilename fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> UploadFilename fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        UploadFilename.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "upload filename", found: .Str }
+        }
+    }
+
+    fn absent() -> UploadFilename fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "upload filename", found: .Missing }
+    }
 }
 
 /// Validated connector profile slug (non-empty ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
@@ -104,25 +440,6 @@ pub fn ConnectorRef.format(r: ConnectorRef) -> str {
     "${r.kind.as_str()}:${r.profile.value}"
 }
 
-/// Qualified external channel/destination address (`<kind>:<channel>`).
-@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
-pub struct ConnectorPlace {
-    pub kind: ConnectorKind
-    pub channel: str
-}
-
-pub fn ConnectorPlace.parse(raw: str) -> ConnectorPlace fails { std.Malformed } {
-    let idx = raw.find(":") catch { NotFound {} => fail std.Malformed { at: 0 } }
-    let kind = ConnectorKind.parse(raw[0..idx])?
-    let channel = raw[(idx + 1)..raw.len()].clone()
-    if !is_valid_connector_channel(channel) { fail std.Malformed { at: idx + 1 } }
-    ConnectorPlace { kind, channel }
-}
-
-pub fn ConnectorPlace.format(p: ConnectorPlace) -> str {
-    "${p.kind.as_str()}:${p.channel}"
-}
-
 /// Atomic connector binding update patch for `Intent.UpdateBot`.
 @derive(Eq, Show, bind.Pack)
 pub enum ConnectorBindingPatch {
@@ -157,25 +474,25 @@ pub fn ConnectorState.as_str(s: ConnectorState) -> str {
 @derive(Eq, bind.Pack, std.Json)
 pub struct ConnectorInfo {
     pub kind: ConnectorKind
-    pub name: str
+    pub name: ConnectorProfile
     pub enabled: bool
     pub state: ConnectorState
     pub secret_present: bool
     pub unresolved_count: u64
-    @std.Json(omit_empty) pub identity: Option<str> = .None
+    @std.Json(omit_empty) pub identity: Option<ExternalUserId> = .None
     @std.Json(omit_empty) pub bound_thread: Option<Target> = .None
 }
 
-/// Structured summary of one external channel message returned by `viz read <kind>:<channel>`.
+/// Structured summary of one Discord channel message returned by `viz discord read`.
 @derive(Eq, bind.Pack, std.Json)
-pub struct ExternalMessage {
-    pub id: str
-    pub channel_id: str
-    pub author_id: str
+pub struct DiscordMessage {
+    pub id: DiscordMessageId
+    pub channel_id: DiscordChannelId
+    pub author_id: DiscordUserId
     pub author_name: str
     pub timestamp: str = ""
     pub content: str
-    @std.Json(omit_empty) pub reply_to: Option<str> = .None
+    @std.Json(omit_empty) pub reply_to: Option<DiscordMessageId> = .None
     pub attachment_names: Vec<str> = []
 }
 

@@ -66,17 +66,25 @@ test "semantic flag conflicts, worktree/discord target rules, and relative dir r
         ["bot", "set", "2", "--connector", "discord:main", "--no-connector", "discord"],
         ["watch", "3", "--all", "--any", "--from", "2"],
         ["wait", "3", "--all", "--any"],
-        ["send", "discord:123", "hi", "--queue"],
         ["send", "1", "hi", "--reply", "99"],
-        ["read", "12345"],
-        ["read", "discord:bad channel"],
+        ["send", "1", "hi", "--profile", "ops"],
+        ["discord", "send", "123", "hi", "--queue"],
+        ["discord", "send", "123", "hi", "--detach"],
+        ["discord", "send", "0", "hi"],
+        ["discord", "read", "0"],
+        ["discord", "read", "123", "--limit", "0"],
+        ["discord", "read", "123", "--limit", "101"],
+        ["discord", "read", "not-a-snowflake"],
+        ["discord", "react", "123", "0", "✅"],
+        ["read", "discord:123"],
+        ["react", "discord:123", "1", "✅"],
     ]
     for bad in bad_args {
         assert_usage_error(bad)
     }
-    // Thread titles with unknown prefixes still parse as .Thread, while known connector kinds parse as .Connector.
+    // `viz send` is strictly thread-only; thread titles with colons parse directly as .Thread.
     assert(parse(["send", "fix: auth", "hi"]) is .Client { command: .Send { thread: .Name("fix: auth"), .. }, .. })
-    assert(parse(["read", "discord:123", "--limit", "101"]) is .Client { command: .ConnectorRead { limit: 101, .. }, .. })
+    assert(parse(["discord", "read", "123", "--limit", "100"]) is .Client { command: .DiscordRead { .. }, .. })
 }
 
 test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target, and isolates remote --machine" {
@@ -124,8 +132,10 @@ test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target,
 }
 
 test "Connector terminal-safe rendering, stdin decoding, literal slash prompts, wait deleted, and exit codes" {
-    let rendered = render_external_messages_human([viz.core.ExternalMessage {
-        id: "42", channel_id: "300", author_id: "200",
+    let rendered = render_discord_messages_human([viz.core.DiscordMessage {
+        id: viz.core.DiscordMessageId.parse(42u64)?,
+        channel_id: viz.core.DiscordChannelId.parse(300u64)?,
+        author_id: viz.core.DiscordUserId.parse(200u64)?,
         author_name: "Mallory\x1b[31m",
         timestamp: "2026-06-01T10:00:00Z",
         content: "line1\x1b]0;pwn\x07\n[msg:999] spoofed\u{009B}2J",

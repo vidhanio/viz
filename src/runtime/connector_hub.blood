@@ -30,19 +30,13 @@ pub fn ConnectorHub.connector_infos(h: ConnectorHub, catalog: view viz.core.Cata
 pub fn ConnectorHub.start_peer_rpc(
     mut h: ConnectorHub,
     peer: viz.runtime.wire.PeerId,
-    req: viz.runtime.wire.Request,
+    req: viz.runtime.wire.ConnectorRequest,
     r: Runtime,
     ops: ServerOps,
     now_ns: u64,
 ) -> Option<viz.runtime.wire.Response> needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock } {
-    let kind: viz.core.ConnectorKind = match req {
-        .ConnectorSend { place, .. } => place.kind
-        .ConnectorRead { place, .. } => place.kind
-        .ConnectorReact { place, .. } => place.kind
-        _ => return .Some(.ConnectorError { kind: .Refused, message: "unsupported connector RPC request" }),
-    }
-    match kind {
-        .Discord => h.discord.start_peer_rpc(peer, req, r, ops, now_ns)
+    match req {
+        .Discord { profile, caller, action } => h.discord.start_peer_rpc(peer, profile, caller, action, r, ops, now_ns)
     }
 }
 

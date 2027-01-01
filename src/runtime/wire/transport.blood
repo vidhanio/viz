@@ -7,7 +7,7 @@ pub struct PeerId { pub value: u64 }
 pub struct Version { pub value: u64 }
 
 pub const ENVELOPE_VERSION: u8 = 1u8
-pub const VERSION: Version = Version { value: 22 }
+pub const VERSION: Version = Version { value: 23 }
 
 /// Typed classification for external connector RPC rejections (eliminates English-prefix CLI matching).
 @derive(Copy, Eq, Show, bind.Pack)
@@ -109,13 +109,54 @@ pub fn StderrTail.text(t: StderrTail) -> str {
     std.text.from_utf8_lossy(raw[start..raw.len]).trim().clone()
 }
 
-/// Attachment descriptor for `Request.ConnectorSend`, preserving the caller's
+/// Attachment descriptor for `DiscordAction.Send`, preserving the caller's
 /// requested filename and optional MIME type even when blob bytes were deduplicated.
 @derive(Eq, bind.Pack)
 pub struct ConnectorUpload {
     pub digest: viz.core.BlobDigest
-    pub filename: str
+    pub filename: viz.core.UploadFilename
     pub mime: Option<str> = .None
+}
+
+@derive(Eq, bind.Pack)
+pub enum DiscordAction {
+    Send {
+        channel: viz.core.DiscordChannelId
+        reply_to: Option<viz.core.DiscordMessageId> = .None
+        content: str = ""
+        attachments: Vec<ConnectorUpload> = []
+    }
+    Read {
+        channel: viz.core.DiscordChannelId
+        limit: viz.core.DiscordReadLimit = viz.core.DiscordReadLimit.default_page()
+        before: Option<viz.core.DiscordMessageId> = .None
+    }
+    React {
+        channel: viz.core.DiscordChannelId
+        message: viz.core.DiscordMessageId
+        emoji: viz.core.ReactionEmoji
+    }
+}
+
+@derive(Eq, bind.Pack)
+pub enum ConnectorRequest {
+    Discord {
+        profile: Option<viz.core.ConnectorProfile> = .None
+        caller: Option<viz.core.Thread> = .None
+        action: DiscordAction
+    }
+}
+
+@derive(Eq, bind.Pack)
+pub enum DiscordReply {
+    Sent { message_ids: Vec<viz.core.DiscordMessageId> }
+    Messages(Vec<viz.core.DiscordMessage>)
+    Reacted
+}
+
+@derive(Eq, bind.Pack)
+pub enum ConnectorReply {
+    Discord(DiscordReply)
 }
 
 @derive(Eq, bind.Pack)
@@ -127,28 +168,7 @@ pub enum Request {
     Next { wait_ms: u64 = 0u64 }
     Usage(viz.core.Scope)
     Connectors
-    ConnectorSend {
-        place: viz.core.ConnectorPlace
-        profile: Option<viz.core.ConnectorProfile> = .None
-        caller: Option<viz.core.Thread> = .None
-        reply_to: Option<str> = .None
-        content: str = ""
-        attachments: Vec<ConnectorUpload> = []
-    }
-    ConnectorRead {
-        place: viz.core.ConnectorPlace
-        profile: Option<viz.core.ConnectorProfile> = .None
-        caller: Option<viz.core.Thread> = .None
-        limit: u64 = 20
-        before: Option<str> = .None
-    }
-    ConnectorReact {
-        place: viz.core.ConnectorPlace
-        profile: Option<viz.core.ConnectorProfile> = .None
-        caller: Option<viz.core.Thread> = .None
-        message_id: str
-        emoji: str
-    }
+    Connector(ConnectorRequest)
     PutBlob { bytes: Vec<u8>, filename: str, mime: Option<str> }
     GetBlob(viz.core.BlobDigest)
     CleanupBlobs { retention_ns: u64 }
@@ -165,9 +185,7 @@ pub enum Response {
     Page(viz.core.Page)
     Usage(viz.core.UsageSnapshot)
     Connectors(Vec<viz.core.ConnectorInfo>)
-    ConnectorSent { message_ids: Vec<str> }
-    ConnectorMessages(Vec<viz.core.ExternalMessage>)
-    ConnectorReacted
+    Connector(ConnectorReply)
     ConnectorError { kind: ConnectorErrorKind = .Refused, message: str }
     BlobStored(viz.core.BlobRef)
     BlobData { info: viz.core.BlobRef, bytes: Vec<u8> }

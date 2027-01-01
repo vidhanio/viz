@@ -225,29 +225,28 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             if worktree { .RunWorktree { repo: resolve_local_dir(cwd), branch, run: run_args, json } }
             else { .Client { machine, command: .Run(run_args), json } }
         }
-        .Send { queue, attach, detach, reply, profile, target, prompt } => match move target {
-            .Thread(thread) => {
-                if reply.is_some() { refuse(s, cmd, "--reply can only be used with connector targets (<kind>:<channel>)")? }
-                if profile.is_some() { refuse(s, cmd, "--profile can only be used with connector targets (<kind>:<channel>)")? }
-                if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
-                .Client { machine, command: .Send { thread, prompt: resolve_prompt(move prompt), attachments: attach, queue, detach }, json }
-            }
-            .Connector(place) => {
-                if queue { refuse(s, cmd, "--queue cannot be used with connector targets (<kind>:<channel>)")? }
-                if detach { refuse(s, cmd, "--detach cannot be used with connector targets (<kind>:<channel>)")? }
-                if prompt.trim().is_empty() && attach.is_empty() { refuse(s, cmd, "TEXT must be non-empty (or supply --attach)")? }
+        .Send { queue, attach, detach, thread, prompt } => {
+            if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
+            .Client { machine, command: .Send { thread, prompt: resolve_prompt(move prompt), attachments: attach, queue, detach }, json }
+        }
+        .Discord { action } => match move action {
+            .Send { reply, attach, profile, channel, text } => {
+                if text.trim().is_empty() && attach.is_empty() { refuse(s, cmd, "TEXT must be non-empty (or supply --attach)")? }
                 let caller_id = resolve_caller_id(effective_caller)?
-                .Client { machine, command: .ConnectorSend { place, profile, caller: caller_id, reply, prompt: resolve_prompt(move prompt), attachments: attach }, json }
+                .Client { machine, command: .DiscordSend { channel, profile, caller: caller_id, reply, prompt: resolve_prompt(move text), attachments: attach }, json }
             }
-        }
-        .Read { limit, before, profile, place } => {
-            let caller_id = resolve_caller_id(effective_caller)?
-            let effective_limit = if limit is .Some(n) { n.value } else { 20u64 }
-            .Client { machine, command: .ConnectorRead { place, profile, caller: caller_id, limit: effective_limit, before }, json }
-        }
-        .React { profile, place, message, emoji } => {
-            let caller_id = resolve_caller_id(effective_caller)?
-            .Client { machine, command: .ConnectorReact { place, profile, caller: caller_id, message, emoji: emoji.value }, json }
+            .Read { limit, before, profile, channel } => {
+                let caller_id = resolve_caller_id(effective_caller)?
+                let effective_limit = match limit {
+                    .Some(n) => n.inner
+                    .None => viz.core.DiscordReadLimit.default_page()
+                }
+                .Client { machine, command: .DiscordRead { channel, profile, caller: caller_id, limit: effective_limit, before }, json }
+            }
+            .React { profile, channel, message, emoji } => {
+                let caller_id = resolve_caller_id(effective_caller)?
+                .Client { machine, command: .DiscordReact { channel, profile, caller: caller_id, message, emoji }, json }
+            }
         }
         .Queue { action } => {
             if action is .Edit { attach, text, .. } && text.trim().is_empty() && attach.is_empty() {

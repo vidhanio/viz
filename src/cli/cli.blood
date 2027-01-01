@@ -110,7 +110,7 @@ priv fn execute(
         .Some(rem) => { let _ = link.exchange_within(mut client, rem)? }
         .None => { let _ = link.exchange(mut client)? }
     }
-    if !(command is .Blob(_) | .Connectors | .ConnectorSend { .. } | .ConnectorRead { .. } | .ConnectorReact { .. }) {
+    if !(command is .Blob(_) | .Connectors | .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. }) {
         match wait_deadline_remaining(deadline) {
             .Some(0u64) => fail .Transport(.TimedOut)
             .Some(rem) => { let _ = link.refresh_within(mut client, rem)? }
@@ -124,14 +124,14 @@ priv fn execute(
             let mode: SubmitMode = if queue { .Queue } else { .Steer }
             return follow(thread.as_key(), move text, attachments.view_of(), FollowOptions { mode, detach, json }, mut link, mut client, machine_label)?
         }
-        .ConnectorSend { place, profile, caller, reply, prompt, attachments } => {
-            return connector_send_command(place, profile, caller, reply, prompt, attachments.view_of(), json, mut link)?
+        .DiscordSend { channel, profile, caller, reply, prompt, attachments } => {
+            return discord_send_command(channel, profile, caller, reply, prompt, attachments.view_of(), json, mut link)?
         }
-        .ConnectorRead { place, profile, caller, limit, before } => {
-            return connector_read_command(place, profile, caller, limit, before, json, mut link)?
+        .DiscordRead { channel, profile, caller, limit, before } => {
+            return discord_read_command(channel, profile, caller, limit, before, json, mut link)?
         }
-        .ConnectorReact { place, profile, caller, message, emoji } => {
-            return connector_react_command(place, profile, caller, message, emoji, json, mut link)?
+        .DiscordReact { channel, profile, caller, message, emoji } => {
+            return discord_react_command(channel, profile, caller, message, emoji, json, mut link)?
         }
         .Queue(action) => queue_command(action, json, mut link, mut client)?
         .Questions { thread, next } => questions_command(thread, next, if json { .Json } else { .Plain }, mut client, machine_label)?

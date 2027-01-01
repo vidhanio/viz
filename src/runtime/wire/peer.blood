@@ -68,9 +68,7 @@ enum ExpectedReply {
     Read(viz.core.Query)
     Usage
     Connectors
-    ConnectorSend
-    ConnectorRead
-    ConnectorReact
+    Connector
     PutBlob
     GetBlob
     CleanupBlobs
@@ -85,9 +83,7 @@ fn ExpectedReply.from_request(req: Request) -> ExpectedReply {
         .Read(q) => .Read(q.clone())
         .Usage(_) => .Usage
         .Connectors => .Connectors
-        .ConnectorSend { .. } => .ConnectorSend
-        .ConnectorRead { .. } => .ConnectorRead
-        .ConnectorReact { .. } => .ConnectorReact
+        .Connector(_) => .Connector
         .PutBlob { .. } => .PutBlob
         .GetBlob(_) => .GetBlob
         .CleanupBlobs { .. } => .CleanupBlobs
@@ -137,17 +133,11 @@ fn ProtocolState.accept_wire_response(
         .Connectors(_) => {
             if !(expected is .Connectors) { fail .OutOfOrder }
         }
-        .ConnectorSent { .. } => {
-            if !(expected is .ConnectorSend) { fail .OutOfOrder }
-        }
-        .ConnectorMessages(_) => {
-            if !(expected is .ConnectorRead) { fail .OutOfOrder }
-        }
-        .ConnectorReacted => {
-            if !(expected is .ConnectorReact) { fail .OutOfOrder }
+        .Connector(_) => {
+            if !(expected is .Connector) { fail .OutOfOrder }
         }
         .ConnectorError { .. } => {
-            if !(expected is .ConnectorSend | .ConnectorRead | .ConnectorReact) { fail .OutOfOrder }
+            if !(expected is .Connector) { fail .OutOfOrder }
         }
         .BlobStored(_) => {
             if !(expected is .PutBlob) { fail .OutOfOrder }
@@ -200,7 +190,7 @@ fn ProtocolState.apply_response(
             if !(expected is .Next) { fail .OutOfOrder }
             .Idle
         }
-        .Page(_) | .Usage(_) | .Connectors(_) | .ConnectorSent { .. } | .ConnectorMessages(_) | .ConnectorReacted | .ConnectorError { .. } | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
+        .Page(_) | .Usage(_) | .Connectors(_) | .Connector(_) | .ConnectorError { .. } | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
     }
 }
 
@@ -606,70 +596,71 @@ priv fn PeerLink.connector_rpc(
     }
 }
 
-pub fn PeerLink.connector_send(
+pub fn PeerLink.connector(
     mut link: PeerLink,
-    place: viz.core.ConnectorPlace,
+    move req: ConnectorRequest,
+) -> ConnectorReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
+    let res = link.connector_rpc(.Connector(move req))?
+    match move res {
+        .Connector(reply) => reply
+        _ => fail .Transport(.OutOfOrder)
+    }
+}
+
+pub fn PeerLink.discord_send(
+    mut link: PeerLink,
+    channel: viz.core.DiscordChannelId,
     profile: Option<viz.core.ConnectorProfile>,
-    caller_thread: Option<u64>,
-    reply_to: Option<str>,
+    caller: Option<viz.core.Thread>,
+    reply_to: Option<viz.core.DiscordMessageId>,
     content: str,
     attachments: Vec<ConnectorUpload> = [],
-) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
-    let caller: Option<viz.core.Thread> = caller_thread.map { move t => viz.core.Thread { value: t } }
-    let res = link.connector_rpc(.ConnectorSend {
-        place: place.clone(),
+) -> Vec<viz.core.DiscordMessageId> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
+    let res = link.connector(.Discord {
         profile: profile.clone(),
         caller,
-        reply_to: reply_to.clone(),
-        content: content.clone(),
-        attachments: attachments.clone(),
+        action: .Send { channel, reply_to, content: content.clone(), attachments: attachments.clone() },
     })?
     match move res {
-        .ConnectorSent { message_ids } => message_ids
+        .Discord(.Sent { message_ids }) => message_ids
         _ => fail .Transport(.OutOfOrder)
     }
 }
 
-pub fn PeerLink.connector_read(
+pub fn PeerLink.discord_read(
     mut link: PeerLink,
-    place: viz.core.ConnectorPlace,
+    channel: viz.core.DiscordChannelId,
     profile: Option<viz.core.ConnectorProfile>,
-    caller_thread: Option<u64>,
-    limit: u64 = 20,
-    before: Option<str> = .None,
-) -> Vec<viz.core.ExternalMessage> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
-    let caller: Option<viz.core.Thread> = caller_thread.map { move t => viz.core.Thread { value: t } }
-    let res = link.connector_rpc(.ConnectorRead {
-        place: place.clone(),
+    caller: Option<viz.core.Thread>,
+    limit: viz.core.DiscordReadLimit = viz.core.DiscordReadLimit.default_page(),
+    before: Option<viz.core.DiscordMessageId> = .None,
+) -> Vec<viz.core.DiscordMessage> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
+    let res = link.connector(.Discord {
         profile: profile.clone(),
         caller,
-        limit,
-        before: before.clone(),
+        action: .Read { channel, limit, before },
     })?
     match move res {
-        .ConnectorMessages(items) => items
+        .Discord(.Messages(items)) => items
         _ => fail .Transport(.OutOfOrder)
     }
 }
 
-pub fn PeerLink.connector_react(
+pub fn PeerLink.discord_react(
     mut link: PeerLink,
-    place: viz.core.ConnectorPlace,
+    channel: viz.core.DiscordChannelId,
     profile: Option<viz.core.ConnectorProfile>,
-    caller_thread: Option<u64>,
-    message_id: str,
-    emoji: str,
+    caller: Option<viz.core.Thread>,
+    message: viz.core.DiscordMessageId,
+    emoji: viz.core.ReactionEmoji,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
-    let caller: Option<viz.core.Thread> = caller_thread.map { move t => viz.core.Thread { value: t } }
-    let res = link.connector_rpc(.ConnectorReact {
-        place: place.clone(),
+    let res = link.connector(.Discord {
         profile: profile.clone(),
         caller,
-        message_id: message_id.clone(),
-        emoji: emoji.clone(),
+        action: .React { channel, message, emoji: emoji.clone() },
     })?
     match move res {
-        .ConnectorReacted => {}
+        .Discord(.Reacted) => {}
         _ => fail .Transport(.OutOfOrder)
     }
 }

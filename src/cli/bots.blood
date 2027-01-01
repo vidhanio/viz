@@ -93,11 +93,11 @@ fn connectors_command(
             .None => "thread:unbound"
         }
         let id_str = match row.identity {
-            .Some(ident) => "  identity:$ident"
+            .Some(ident) => "  identity:${ident.value}"
             .None => ""
         }
         let unres_str = if row.unresolved_count > 0u64 { "  unresolved:${row.unresolved_count}" } else { "" }
-        out.write_str("${row.kind.as_str()}:${row.name}  ${row.state.as_str()}  $enabled_str  $secret_str  $thread_str$id_str$unres_str\n")?
+        out.write_str("${row.kind.as_str()}:${row.name.value}  ${row.state.as_str()}  $enabled_str  $secret_str  $thread_str$id_str$unres_str\n")?
     }
     out.finish()?
 }

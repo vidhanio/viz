@@ -9,9 +9,9 @@ Examples:
   viz run - --detach --json < prompt.txt
   viz send 1 "Follow up" --attach patch.diff
   viz send 1 "Write docs" --queue --json
-  viz send discord:123456 "Done!" --reply 789 --json
-  viz read discord:123456 --limit 10 --json
-  viz react discord:123456 789 ✅ --json
+  viz discord send 123456 "Done!" --reply 789 --json
+  viz discord read 123456 --limit 10 --json
+  viz discord react 123456 789 ✅ --json
   viz queue edit 1 2 "Updated follow-up" --json
   viz blob get <sha256> --out copy.png
   viz blob gc --retention 24h --json
@@ -108,45 +108,21 @@ pub enum Action {
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
         prompt: str
     }
-    /// Send a prompt to a thread (steers when busy) or post to `<kind>:<channel>`.
+    /// Send a prompt to a thread (steers when busy).
     Send {
-        @cli.Command(help: "Queue as a separate follow-up turn instead of steering an active turn (threads only)")
+        @cli.Command(help: "Queue as a separate follow-up turn instead of steering an active turn")
         queue: bool
-        @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt or connector message (repeatable, preserves order)")
+        @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt (repeatable, preserves order)")
         attach: Vec<PathArg>
-        @cli.Command(help: "Exit silently after durable acceptance without waiting for completion (threads only)")
+        @cli.Command(help: "Exit silently after durable acceptance without waiting for completion")
         detach: bool
-        @cli.Command(value_name: "MESSAGE_ID", help: "Reply to an external message ID (connector targets only)")
-        reply: Option<NonBlankArg>
-        @cli.Command(value_name: "NAME", help: "Connector profile slug (connector targets only)")
-        profile: Option<ConnectorProfileArg>
-        @cli.Command(positional: true, value_name: "TARGET", help: "Thread ID/title or <kind>:<channel>")
-        target: SendTarget
-        @cli.Command(positional: true, value_name: "TEXT", allow_hyphen_values: true, help: "Prompt or message text, or - to read from standard input")
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
+        @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
         prompt: str
     }
-    /// Read recent messages from an external connector channel (`<kind>:<channel>`).
-    Read {
-        @cli.Command(value_name: "N", help: "Maximum number of messages to read (default 20)")
-        limit: Option<PositiveId>
-        @cli.Command(value_name: "MESSAGE_ID", help: "Read messages strictly before MESSAGE_ID")
-        before: Option<NonBlankArg>
-        @cli.Command(value_name: "NAME", help: "Connector profile slug (auto-resolved for bound threads or single profile)")
-        profile: Option<ConnectorProfileArg>
-        @cli.Command(positional: true, value_name: "PLACE", help: "Connector channel target (<kind>:<channel>)")
-        place: ConnectorPlaceArg
-    }
-    /// Add an emoji reaction to an external message (`<kind>:<channel> <message_id> <emoji>`).
-    React {
-        @cli.Command(value_name: "NAME", help: "Connector profile slug (auto-resolved for bound threads or single profile)")
-        profile: Option<ConnectorProfileArg>
-        @cli.Command(positional: true, value_name: "PLACE", help: "Connector channel target (<kind>:<channel>)")
-        place: ConnectorPlaceArg
-        @cli.Command(positional: true, value_name: "MESSAGE_ID", help: "Target external message ID")
-        message: NonBlankArg
-        @cli.Command(positional: true, value_name: "EMOJI", help: "Unicode emoji or custom name:id")
-        emoji: NonBlankArg
-    }
+    /// Interact with Discord channels (send, read, react).
+    Discord { action: DiscordCliAction }
     /// Manage waiting, steering, and halted queued prompts.
     Queue { action: QueueAction }
     /// List pending agent questions or find the next blocked thread.
@@ -278,6 +254,46 @@ pub enum Action {
     Completions {
         @cli.Command(positional: true, value_name: "SHELL", help: "Shell name")
         shell: Shell
+    }
+}
+
+/// Discord subcommands.
+@derive(cli.Command)
+pub enum DiscordCliAction {
+    /// Post a message to a Discord channel.
+    Send {
+        @cli.Command(value_name: "MESSAGE_ID", help: "Reply to a Discord message ID")
+        reply: Option<DiscordMessageArg>
+        @cli.Command(value_name: "PATH", help: "Attach a local file to this message (repeatable, preserves order)")
+        attach: Vec<PathArg>
+        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound threads or single profile)")
+        profile: Option<ConnectorProfileArg>
+        @cli.Command(positional: true, value_name: "CHANNEL_ID", help: "Discord channel ID (positive snowflake)")
+        channel: DiscordChannelArg
+        @cli.Command(positional: true, value_name: "TEXT", allow_hyphen_values: true, help: "Message text, or - to read from standard input")
+        text: str
+    }
+    /// Read recent messages from a Discord channel.
+    Read {
+        @cli.Command(value_name: "N", help: "Maximum number of messages to read (1-100, default 20)")
+        limit: Option<DiscordReadLimitArg>
+        @cli.Command(value_name: "MESSAGE_ID", help: "Read messages strictly before MESSAGE_ID")
+        before: Option<DiscordMessageArg>
+        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound threads or single profile)")
+        profile: Option<ConnectorProfileArg>
+        @cli.Command(positional: true, value_name: "CHANNEL_ID", help: "Discord channel ID (positive snowflake)")
+        channel: DiscordChannelArg
+    }
+    /// Add an emoji reaction to a Discord message.
+    React {
+        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound threads or single profile)")
+        profile: Option<ConnectorProfileArg>
+        @cli.Command(positional: true, value_name: "CHANNEL_ID", help: "Discord channel ID (positive snowflake)")
+        channel: DiscordChannelArg
+        @cli.Command(positional: true, value_name: "MESSAGE_ID", help: "Target Discord message ID (positive snowflake)")
+        message: DiscordMessageArg
+        @cli.Command(positional: true, value_name: "EMOJI", help: "Unicode emoji or custom name:id")
+        emoji: ReactionEmojiArg
     }
 }
 

@@ -471,7 +471,7 @@ pub fn Runtime.handle_request(
         }
         .Usage(scope) => .Usage(r.store.state.usage_report(scope))
         .Connectors => .Connectors([])
-        .ConnectorSend { .. } | .ConnectorRead { .. } | .ConnectorReact { .. } => {
+        .Connector(_) => {
             .ConnectorError { kind: .Refused, message: "external connectors unavailable on this server" }
         }
         .PutBlob { bytes, filename, mime } => handle_put_blob(r.blobs, bytes.view_of(), filename, mime, now)?
@@ -522,8 +522,8 @@ pub fn Runtime.step(
     true
 }
 
-/// Pumps one peer request, routing explicit `ConnectorSend`/`ConnectorRead`/`ConnectorReact` RPCs
-/// asynchronously through `connectors` and sharing the exact `finish_peer_request` path for all other requests.
+/// Pumps one peer request, routing explicit `Request.Connector` RPCs asynchronously
+/// through `connectors` and sharing the exact `finish_peer_request` path for all other requests.
 pub fn Runtime.step_with_connectors(
     mut r: Runtime,
     id: viz.runtime.wire.PeerId,
@@ -539,8 +539,8 @@ pub fn Runtime.step_with_connectors(
         r.listener.write(id, .Connectors(connectors.connector_infos(r.snapshot_view().catalog)), mono_now_ns)?
         return true
     }
-    if req is .ConnectorSend { .. } | .ConnectorRead { .. } | .ConnectorReact { .. } {
-        if connectors.start_peer_rpc(id, req, r, ops, mono_now_ns) is .Some(immediate) {
+    if req is .Connector(creq) {
+        if connectors.start_peer_rpc(id, creq, r, ops, mono_now_ns) is .Some(immediate) {
             r.listener.write(id, move immediate, mono_now_ns)?
         }
         return true

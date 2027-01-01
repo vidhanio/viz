@@ -703,26 +703,27 @@ allowed_channels = ["300"]
                     let chunked_reply = "Header ${std.text.repeat("a", 1800u64)} Middle Footer ${std.text.repeat("b", 450u64)}"
                     let bot_sock = sock_path.clone()
                     let bot_tid = bot_target.thread.value
-                    let ch_id_raw = ch_ops.raw()
-                    let reply_id_raw = resume_msg_id.raw()
-                    let place = viz.core.ConnectorPlace { kind: .Discord, channel: "$ch_id_raw" }
+                    let ch_id = viz.core.DiscordChannelId.parse(ch_ops.raw())?
+                    let reply_id = viz.core.DiscordMessageId.parse(resume_msg_id.raw())?
+                    let react_emoji = viz.core.ReactionEmoji.parse("✅")?
+                    let read_limit = viz.core.DiscordReadLimit.parse(10u64)?
                     let bot_outcome = scope {
                         let bot_task = fork {
-                            let res: Option<(Vec<str>, Vec<viz.core.ExternalMessage>)> = try {
+                            let res: Option<(Vec<viz.core.DiscordMessageId>, Vec<viz.core.DiscordMessage>)> = try {
                                 let client = viz.core.client.Client.new(viz.core.SessionId { value: 77u64 }, machine)
                                 let link = viz.runtime.wire.PeerLink.open_unix(bot_sock)?
                                 defer viz.runtime.wire.PeerLink.close(move link, mut client)
                                 let _ = link.receive(mut client)?
-                                let sent = link.connector_send(
-                                    place.clone(),
+                                let sent = link.discord_send(
+                                    ch_id,
                                     .None,
-                                    .Some(bot_tid),
-                                    .Some("$reply_id_raw"),
+                                    .Some(viz.core.Thread { value: bot_tid }),
+                                    .Some(reply_id),
                                     chunked_reply.clone(),
                                     [],
                                 )?
-                                link.connector_react(place.clone(), .None, .Some(bot_tid), "$reply_id_raw", "✅")?
-                                let hist = link.connector_read(place.clone(), .None, .Some(bot_tid), 10u64, .None)?
+                                link.discord_react(ch_id, .None, .Some(viz.core.Thread { value: bot_tid }), reply_id, react_emoji.clone())?
+                                let hist = link.discord_read(ch_id, .None, .Some(viz.core.Thread { value: bot_tid }), read_limit, .None)?
                                 (sent, hist)
                             }
                             res
@@ -796,15 +797,17 @@ allowed_channels = ["300"]
                                 acc_write_all(fd, move hello_bytes)?
                                 let _ = acc_read_response(fd, mut rx_buf)?
 
-                                // Pipeline ConnectorSend + Connectors back-to-back in a single burst!
-                                let f1 = viz.runtime.wire.encode_request(.ConnectorSend {
-                                    place: place.clone(),
+                                // Pipeline Connector(.Discord(.Send)) + Connectors back-to-back in a single burst!
+                                let f1 = viz.runtime.wire.encode_request(.Connector(.Discord {
                                     profile: .None,
                                     caller: .Some(viz.core.Thread { value: bot_tid }),
-                                    reply_to: .None,
-                                    content: three_chunk_msg.clone(),
-                                    attachments: [],
-                                })?
+                                    action: .Send {
+                                        channel: ch_id,
+                                        reply_to: .None,
+                                        content: three_chunk_msg.clone(),
+                                        attachments: [],
+                                    },
+                                }))?
                                 let f2 = viz.runtime.wire.encode_request(.Connectors)?
                                 let burst = f1.clone()
                                 for b in f2 { burst.push(b) }

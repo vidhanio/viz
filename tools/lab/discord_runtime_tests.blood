@@ -295,7 +295,9 @@ allowed_channels = ["300"]
         assert(!infos[0].secret_present && infos[0].state == .Stopped && infos[0].unresolved_count == 0u64)
         let resp = d.start_peer_rpc(
             viz.runtime.wire.PeerId { value: 9u64 },
-            .ConnectorSend { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .Some(viz.core.ConnectorProfile.parse("ops")?), caller: .None, reply_to: .None, content: "hi", attachments: [] },
+            .Some(viz.core.ConnectorProfile.parse("ops")?),
+            .None,
+            .Send { channel: viz.core.DiscordChannelId.parse(300u64)?, reply_to: .None, content: "hi", attachments: [] },
             r,
             ops,
             now_ns,
@@ -374,7 +376,7 @@ allow_dm = true
         let now_ns: u64 = 1_000u64 * DRT_MS
         drt_handshake(mut d, mut r, ops, mut now_ns)?
         let infos = d.connector_infos(r.snapshot_view().catalog)
-        assert(infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].secret_present && infos[0].identity == .Some("100") && infos[0].bound_thread == .Some(bot_target))
+        assert(infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].secret_present && infos[0].identity == .Some(viz.core.ExternalUserId.parse("100")?) && infos[0].bound_thread == .Some(bot_target))
 
         // While paused: authorized msg is ignored (not queued).
         let _ = net_shared.with_mutex { mut st =>
@@ -552,13 +554,13 @@ allowed_channels = ["300"]
         sql"INSERT INTO blobs (digest, size, mime, filename, created_at) VALUES (${big_digest.value}, ${discord.MAX_FILE_BYTES + 1u64}, 'application/octet-stream', 'huge.bin', 1)".exec()?
         let too_big = d.start_peer_rpc(
             viz.runtime.wire.PeerId { value: 1u64 },
-            .ConnectorSend {
-                place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" },
-                profile: .None,
-                caller: .None,
+            .None,
+            .None,
+            .Send {
+                channel: viz.core.DiscordChannelId.parse(300u64)?,
                 reply_to: .None,
                 content: "big",
-                attachments: [viz.runtime.wire.ConnectorUpload { digest: big_digest, filename: "huge.bin", mime: .Some("application/octet-stream") }],
+                attachments: [viz.runtime.wire.ConnectorUpload { digest: big_digest, filename: viz.core.UploadFilename.parse("huge.bin")?, mime: .Some("application/octet-stream") }],
             },
             r,
             ops,
@@ -566,37 +568,15 @@ allowed_channels = ["300"]
         )
         assert(too_big is .Some(.ConnectorError { .. }))
 
-        // Discord boundary validation rejects non-snowflakes and limit > MAX_HISTORY_LIMIT with .Usage.
-        let bad_ch = d.start_peer_rpc(
+        // Invalid Discord emoji syntax is rejected at the Discord boundary with .Usage.
+        let bad_emoji = d.start_peer_rpc(
             viz.runtime.wire.PeerId { value: 1u64 },
-            .ConnectorSend { place: viz.core.ConnectorPlace { kind: .Discord, channel: "not-a-snowflake" }, profile: .None, caller: .None, reply_to: .None, content: "hi", attachments: [] },
+            .None,
+            .None,
+            .React { channel: viz.core.DiscordChannelId.parse(300u64)?, message: viz.core.DiscordMessageId.parse(123u64)?, emoji: viz.core.ReactionEmoji.parse("not an emoji")? },
             r, ops, now_ns,
         )
-        assert(bad_ch is .Some(.ConnectorError { kind: .Usage, .. }))
-        let bad_reply = d.start_peer_rpc(
-            viz.runtime.wire.PeerId { value: 1u64 },
-            .ConnectorSend { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .None, caller: .None, reply_to: .Some("abc"), content: "hi", attachments: [] },
-            r, ops, now_ns,
-        )
-        assert(bad_reply is .Some(.ConnectorError { kind: .Usage, .. }))
-        let bad_limit = d.start_peer_rpc(
-            viz.runtime.wire.PeerId { value: 1u64 },
-            .ConnectorRead { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .None, caller: .None, limit: discord.MAX_HISTORY_LIMIT + 1u64, before: .None },
-            r, ops, now_ns,
-        )
-        assert(bad_limit is .Some(.ConnectorError { kind: .Usage, .. }))
-        let bad_before = d.start_peer_rpc(
-            viz.runtime.wire.PeerId { value: 1u64 },
-            .ConnectorRead { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .None, caller: .None, limit: 10u64, before: .Some("0") },
-            r, ops, now_ns,
-        )
-        assert(bad_before is .Some(.ConnectorError { kind: .Usage, .. }))
-        let bad_msg_id = d.start_peer_rpc(
-            viz.runtime.wire.PeerId { value: 1u64 },
-            .ConnectorReact { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .None, caller: .None, message_id: "xyz", emoji: "👍" },
-            r, ops, now_ns,
-        )
-        assert(bad_msg_id is .Some(.ConnectorError { kind: .Usage, .. }))
+        assert(bad_emoji is .Some(.ConnectorError { kind: .Usage, .. }))
 
         // Connect a real Unix socket peer so `r.peer_ids()` treats the RPC caller as live.
         let client_fd = std.sys.Unix.connect(sock_path)?
@@ -612,15 +592,15 @@ allowed_channels = ["300"]
         net_shared.with_mutex { mut st => st.shared_429_remaining = 1u64 }
         let queued = d.start_peer_rpc(
             peer,
-            .ConnectorSend {
-                place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" },
-                profile: .None,
-                caller: .None,
+            .None,
+            .None,
+            .Send {
+                channel: viz.core.DiscordChannelId.parse(300u64)?,
                 reply_to: .None,
                 content: "with file",
                 attachments: [
-                    viz.runtime.wire.ConnectorUpload { digest: dup_ref.digest.clone(), filename: "second.txt", mime: .Some("text/plain") },
-                    viz.runtime.wire.ConnectorUpload { digest: dup_ref.digest, filename: "third.md", mime: .Some("text/markdown") },
+                    viz.runtime.wire.ConnectorUpload { digest: dup_ref.digest.clone(), filename: viz.core.UploadFilename.parse("second.txt")?, mime: .Some("text/plain") },
+                    viz.runtime.wire.ConnectorUpload { digest: dup_ref.digest, filename: viz.core.UploadFilename.parse("third.md")?, mime: .Some("text/markdown") },
                 ],
             },
             r,
@@ -814,10 +794,10 @@ allowed_channels = ["300"]
         let peer = r.accept(now_ns)?
         assert(d.start_peer_rpc(
             peer,
-            .ConnectorSend {
-                place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" },
-                profile: .None,
-                caller: .Some(lead.thread),
+            .None,
+            .Some(lead.thread),
+            .Send {
+                channel: viz.core.DiscordChannelId.parse(300u64)?,
                 reply_to: .None,
                 content: "reply from lead",
                 attachments: [],
@@ -891,7 +871,9 @@ allowed_channels = ["300"]
         net_shared.with_mutex { mut st => st.shared_429_remaining = 1u64 }
         assert(d.start_peer_rpc(
             peer,
-            .ConnectorSend { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .None, caller: .None, reply_to: .None, content: "retry me" },
+            .None,
+            .None,
+            .Send { channel: viz.core.DiscordChannelId.parse(300u64)?, reply_to: .None, content: "retry me" },
             r, ops, now_ns,
         ).is_none())
         let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?

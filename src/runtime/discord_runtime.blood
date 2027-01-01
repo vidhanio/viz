@@ -75,7 +75,7 @@ priv fn dr_drop_idle_op(move op: RpcOp, mut bots: Vec<DiscordBot>) {
 
 /// Drives configured Discord bot profiles directly against `pkg/discord` and non-blocking
 /// `DiscordTransport`, routing authorized inbound messages to bound `.Lead`/`.Bot` threads and
-/// servicing explicit autonomous CLI RPCs (`ConnectorSend`/`ConnectorRead`/`ConnectorReact`).
+/// servicing explicit autonomous CLI RPCs (`ConnectorRequest.Discord`).
 pub linear struct DiscordDriver {
     priv bots: Vec<DiscordBot> = []
     priv bot_index: Map<str, u64> = Map.new<str, u64>()
@@ -208,8 +208,9 @@ pub fn DiscordDriver.connector_infos(d: DiscordDriver, catalog: view viz.core.Ca
                 unresolved += 1u64
             }
         }
-        let identity: Option<str> = match bot.bot_user {
-            .Some(u) => .Some("${u.id.raw()}")
+        let .Ok(profile_name) = try viz.core.ConnectorProfile.parse(bot.config.name) else { continue }
+        let identity: Option<viz.core.ExternalUserId> = match bot.bot_user {
+            .Some(u) => (try viz.core.ExternalUserId.parse("${u.id.raw()}")).ok()
             .None => .None
         }
         let bound_thread: Option<viz.core.Target> = for t in catalog.threads {
@@ -221,7 +222,7 @@ pub fn DiscordDriver.connector_infos(d: DiscordDriver, catalog: view viz.core.Ca
         }
         out.push(viz.core.ConnectorInfo {
             kind: .Discord,
-            name: bot.config.name.clone(),
+            name: profile_name,
             enabled: bot.config.enabled,
             state: dr_bot_state(bot),
             secret_present: bot.token.is_some(),
@@ -490,13 +491,6 @@ priv fn dr_flush_gateway_output(
 ///
 /// Authority model: `viz.sock` is a local `0o600` owner-only socket granting socket-wide peer
 /// authority across threads/bots. Raw Discord bot tokens never cross the socket or enter worker envs.
-priv fn dr_parse_snowflake(raw: str, label: str) -> Result<u64, str> {
-    match (try discord.Snowflake.from_str(raw)) {
-        .Ok(sf) => .Ok(sf.raw())
-        .Err(_) => .Err("invalid Discord $label '$raw' (expected positive snowflake ID)")
-    }
-}
-
 priv fn dr_resolve_bot_idx(
     d: DiscordDriver,
     r: Runtime,
@@ -562,17 +556,17 @@ priv fn dr_clip_error(delivered_ids: [u64], raw_err: str) -> str {
     "$prefix$raw_err"
 }
 
-priv fn dr_message_to_view(msg: discord.Message) -> viz.core.ExternalMessage {
+priv fn dr_message_to_view(msg: discord.Message) -> viz.core.DiscordMessage fails { std.Malformed } {
     let author_name = sanitize_discord_display_name(msg.author.display_name())
-    let reply_to: Option<str> = match msg.reply_to {
-        .Some(ref_msg) => .Some("${ref_msg.id.raw()}")
+    let reply_to: Option<viz.core.DiscordMessageId> = match msg.reply_to {
+        .Some(ref_msg) => .Some(viz.core.DiscordMessageId.parse(ref_msg.id.raw())?)
         .None => .None
     }
     let attachment_names: Vec<str> = [sanitize_discord_display_name(a.filename) for a in msg.attachments]
-    viz.core.ExternalMessage {
-        id: "${msg.id.raw()}",
-        channel_id: "${msg.channel_id.raw()}",
-        author_id: "${msg.author.id.raw()}",
+    viz.core.DiscordMessage {
+        id: viz.core.DiscordMessageId.parse(msg.id.raw())?,
+        channel_id: viz.core.DiscordChannelId.parse(msg.channel_id.raw())?,
+        author_id: viz.core.DiscordUserId.parse(msg.author.id.raw())?,
         author_name,
         timestamp: msg.timestamp.clone(),
         content: msg.content.clone(),
@@ -588,41 +582,31 @@ priv fn dr_op_delivered_ids(kind: RpcOpKind) -> Vec<u64> {
     }
 }
 
-/// Starts servicing an explicit client `ConnectorSend` / `ConnectorRead` / `ConnectorReact` RPC
-/// targeting Discord. Returns `.Some(response)` on immediate validation/policy refusal, or `.None`
-/// once queued asynchronously for completion in `DiscordDriver.step`.
+/// Starts servicing an explicit client `DiscordAction` RPC. Returns `.Some(response)` on
+/// immediate policy/emoji refusal, or `.None` once queued asynchronously for completion in
+/// `DiscordDriver.step`.
 pub fn DiscordDriver.start_peer_rpc(
     mut d: DiscordDriver,
     peer: viz.runtime.wire.PeerId,
-    req: viz.runtime.wire.Request,
+    profile: Option<viz.core.ConnectorProfile>,
+    caller: Option<viz.core.Thread>,
+    action: viz.runtime.wire.DiscordAction,
     r: Runtime,
     ops: ServerOps,
     now_ns: u64,
 ) -> Option<viz.runtime.wire.Response> needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock } {
     let deadline_ns = std.u64.saturating_add(now_ns, DISCORD_RPC_TIMEOUT_NS)
-    match req {
-        .ConnectorSend { place, profile, caller, reply_to, content, attachments } => {
-            if place.kind != .Discord {
-                return .Some(.ConnectorError { kind: .Usage, message: "unsupported connector kind '${place.kind.as_str()}'" })
-            }
-            let channel_id = match dr_parse_snowflake(place.channel, "channel ID") {
-                .Ok(id) => id
-                .Err(message) => return .Some(.ConnectorError { kind: .Usage, message })
-            }
-            let reply_id: Option<discord.MessageId> = match reply_to {
-                .Some(raw) => match dr_parse_snowflake(raw, "reply message ID") {
-                    .Ok(id) => .Some(discord.MessageId.new(id))
-                    .Err(message) => return .Some(.ConnectorError { kind: .Usage, message })
-                }
-                .None => .None
-            }
-            let bot_idx = match dr_resolve_bot_idx(d, r, profile, caller) {
-                .Ok(i) => i
-                .Err((kind, message)) => return .Some(.ConnectorError { kind, message })
-            }
-            if dr_check_bot_ready(d.bots[bot_idx]) is .Err(message) {
-                return .Some(.ConnectorError { kind: .Refused, message })
-            }
+    let bot_idx = match dr_resolve_bot_idx(d, r, profile, caller) {
+        .Ok(i) => i
+        .Err((kind, message)) => return .Some(.ConnectorError { kind, message })
+    }
+    if dr_check_bot_ready(d.bots[bot_idx]) is .Err(message) {
+        return .Some(.ConnectorError { kind: .Refused, message })
+    }
+    match action {
+        .Send { channel, reply_to, content, attachments } => {
+            let channel_id = channel.value
+            let reply_id: Option<discord.MessageId> = reply_to.map { move rid => discord.MessageId.new(rid.value) }
             let ch = discord.ChannelId.new(channel_id)
             let dm_recipient = d.bots[bot_idx].dm_channels.lookup(ch)
             // 1. Validate channel/DM authorization BEFORE touching SQLite blob metadata or disk!
@@ -654,7 +638,7 @@ pub fn DiscordDriver.start_peer_rpc(
                 if total_bytes > discord.MAX_FILE_BYTES {
                     return .Some(.ConnectorError { kind: .Refused, message: "total attachment size exceeds ${discord.MAX_FILE_BYTES} bytes (25 MiB) Discord limit" })
                 }
-                let eff_name = if att.filename.trim().is_empty() { meta.filename.clone() } else { att.filename.clone() }
+                let eff_name = att.filename.value.clone()
                 let eff_mime: Option<str> = match att.mime {
                     .Some(m) if !m.trim().is_empty() => .Some(m.clone())
                     _ => if meta.mime.is_empty() { .None } else { .Some(meta.mime.clone()) }
@@ -715,31 +699,9 @@ pub fn DiscordDriver.start_peer_rpc(
             })
             .None
         }
-        .ConnectorRead { place, profile, caller, limit, before } => {
-            if place.kind != .Discord {
-                return .Some(.ConnectorError { kind: .Usage, message: "unsupported connector kind '${place.kind.as_str()}'" })
-            }
-            let channel_id = match dr_parse_snowflake(place.channel, "channel ID") {
-                .Ok(id) => id
-                .Err(message) => return .Some(.ConnectorError { kind: .Usage, message })
-            }
-            if limit == 0u64 || limit > discord.MAX_HISTORY_LIMIT {
-                return .Some(.ConnectorError { kind: .Usage, message: "Discord read limit must be between 1 and ${discord.MAX_HISTORY_LIMIT}" })
-            }
-            let cursor: Option<discord.HistoryCursor> = match before {
-                .Some(raw) => match dr_parse_snowflake(raw, "before message ID") {
-                    .Ok(id) => .Some(.Before(discord.MessageId.new(id)))
-                    .Err(message) => return .Some(.ConnectorError { kind: .Usage, message })
-                }
-                .None => .None
-            }
-            let bot_idx = match dr_resolve_bot_idx(d, r, profile, caller) {
-                .Ok(i) => i
-                .Err((kind, message)) => return .Some(.ConnectorError { kind, message })
-            }
-            if dr_check_bot_ready(d.bots[bot_idx]) is .Err(message) {
-                return .Some(.ConnectorError { kind: .Refused, message })
-            }
+        .Read { channel, limit, before } => {
+            let channel_id = channel.value
+            let cursor: Option<discord.HistoryCursor> = before.map { move bid => .Before(discord.MessageId.new(bid.value)) }
             let ch = discord.ChannelId.new(channel_id)
             let dm_recipient = d.bots[bot_idx].dm_channels.lookup(ch)
             match d.bots[bot_idx].policy.allows_outbound_channel(ch, dm_recipient) {
@@ -752,38 +714,22 @@ pub fn DiscordDriver.start_peer_rpc(
                 bot_idx,
                 channel_id: ch,
                 route: .ReadHistory(ch),
-                kind: .Read { channel_id, limit, cursor },
+                kind: .Read { channel_id, limit: limit.value, cursor },
                 deadline_ns,
             })
             .None
         }
-        .ConnectorReact { place, profile, caller, message_id, emoji } => {
-            if place.kind != .Discord {
-                return .Some(.ConnectorError { kind: .Usage, message: "unsupported connector kind '${place.kind.as_str()}'" })
-            }
-            let channel_id = match dr_parse_snowflake(place.channel, "channel ID") {
-                .Ok(id) => id
-                .Err(message) => return .Some(.ConnectorError { kind: .Usage, message })
-            }
-            let msg_id = match dr_parse_snowflake(message_id, "message ID") {
-                .Ok(id) => id
-                .Err(message) => return .Some(.ConnectorError { kind: .Usage, message })
-            }
-            let bot_idx = match dr_resolve_bot_idx(d, r, profile, caller) {
-                .Ok(i) => i
-                .Err((kind, message)) => return .Some(.ConnectorError { kind, message })
-            }
-            if dr_check_bot_ready(d.bots[bot_idx]) is .Err(message) {
-                return .Some(.ConnectorError { kind: .Refused, message })
-            }
+        .React { channel, message, emoji } => {
+            let channel_id = channel.value
+            let msg_id = message.value
             let ch = discord.ChannelId.new(channel_id)
             let dm_recipient = d.bots[bot_idx].dm_channels.lookup(ch)
             match d.bots[bot_idx].policy.allows_outbound_channel(ch, dm_recipient) {
                 .Allowed => {}
                 .Denied(denial) => return .Some(.ConnectorError { kind: .Refused, message: "channel policy refused outbound action: $denial" })
             }
-            let parsed_emoji = discord.Emoji.parse(emoji) catch {
-                discord.InvalidEmoji {} => return .Some(.ConnectorError { kind: .Usage, message: "invalid Discord emoji '$emoji' (expected single Unicode emoji or name:id)" })
+            let parsed_emoji = discord.Emoji.parse(emoji.value) catch {
+                discord.InvalidEmoji {} => return .Some(.ConnectorError { kind: .Usage, message: "invalid Discord emoji '${emoji.value}' (expected single Unicode emoji or name:id)" })
             }
             d.rpc_ops.push_linear(RpcOp {
                 id: DeliveryId { value: 0u64 },
@@ -796,7 +742,6 @@ pub fn DiscordDriver.start_peer_rpc(
             })
             .None
         }
-        _ => .Some(.ConnectorError { kind: .Refused, message: "unsupported Discord RPC request" })
     }
 }
 
@@ -984,8 +929,13 @@ priv fn dr_complete_rpc(
                     })
                 }
                 if !peer_gone {
-                    let msg_ids: Vec<str> = ["$id" for id in next_delivered]
-                    r.write_peer_response(peer, .ConnectorSent { message_ids: msg_ids }, now_ns)
+                    let msg_ids: Vec<viz.core.DiscordMessageId> = []
+                    for id in next_delivered {
+                        if (try viz.core.DiscordMessageId.parse(id)) is .Ok(mid) {
+                            msg_ids.push(mid)
+                        }
+                    }
+                    r.write_peer_response(peer, .Connector(.Discord(.Sent { message_ids: msg_ids })), now_ns)
                 }
                 .None
             }
@@ -998,17 +948,20 @@ priv fn dr_complete_rpc(
                 let peer_gone = op.peer_gone
                 dr_drop_idle_op(move op, mut d.bots)
                 if peer_gone { return .None }
-                let views: Vec<viz.core.ExternalMessage> = []
+                let views: Vec<viz.core.DiscordMessage> = []
                 let valid = for m in raw_msgs {
                     if m.channel_id.raw() != req_ch { break false }
-                    if views.len() < req_limit { views.push(dr_message_to_view(m)) }
+                    if views.len() < req_limit {
+                        let .Ok(view_msg) = try dr_message_to_view(m) else { break false }
+                        views.push(view_msg)
+                    }
                 } else {
                     true
                 }
                 if !valid {
                     dr_reply_err(ops, name, mut r, peer, peer_gone, [], "Discord history response contained message from unexpected channel", now_ns)
                 } else {
-                    r.write_peer_response(peer, .ConnectorMessages(views), now_ns)
+                    r.write_peer_response(peer, .Connector(.Discord(.Messages(views))), now_ns)
                 }
                 .None
             }
@@ -1020,7 +973,7 @@ priv fn dr_complete_rpc(
                 let peer = op.peer
                 let peer_gone = op.peer_gone
                 dr_drop_idle_op(move op, mut d.bots)
-                if !peer_gone { r.write_peer_response(peer, .ConnectorReacted, now_ns) }
+                if !peer_gone { r.write_peer_response(peer, .Connector(.Discord(.Reacted)), now_ns) }
                 .None
             }
             .Err(err) => dr_handle_rest_error(mut d, move op, move remaining_permit, err, mut r, ops, now_ns)
