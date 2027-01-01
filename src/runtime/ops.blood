@@ -126,30 +126,12 @@ pub fn ThreadLogStore.record(store: ThreadLogStore, event: LogEvent) needs { std
     for extra in event.fields {
         if !ops_is_reserved_log_key(extra.key) { owned.push(extra.clone()) }
     }
-    if store.server_via_ambient_log {
-        if event.thread_id.is_none() {
-            // Live server runs `log.File` targeting `<state_dir>/logs/server.jsonl` as the single
-            // coordinated writer for server-level events and direct `std.Log.*` diagnostics.
-            let wire_fields: Vec<std.log.Field> = Vec.with_capacity(owned.len())
-            for i in 0..owned.len() { wire_fields.push(ops_owned_as_field(owned[i])) }
-            std.Log.log(event.level, event.component, event.event, wire_fields)
-            return
-        }
-        let rec = std.log.Record {
-            kind: .Event,
-            level: event.level,
-            target: event.component.clone(),
-            ts_ns: std.sys.Clock.wall().ns,
-            ctx: .None,
-            parent_id: .None,
-            msg: event.event.clone(),
-            fields: owned,
-            duration_ns: 0u64,
-            status: .Ok,
-        }
-        let line = std.bytes.Bytes.with_capacity(192u64)
-        log.push_jsonl(mut line, rec)
-        ops_append_jsonl(thread_log_path(store.state_dir, event.thread_id), line.view_of())?
+    if store.server_via_ambient_log && event.thread_id.is_none() {
+        // Live server runs `log.File` targeting `<state_dir>/logs/server.jsonl` as the single
+        // coordinated writer for server-level events and direct `std.Log.*` diagnostics.
+        let wire_fields: Vec<std.log.Field> = Vec.with_capacity(owned.len())
+        for i in 0..owned.len() { wire_fields.push(ops_owned_as_field(owned[i])) }
+        std.Log.log(event.level, event.component, event.event, wire_fields)
         return
     }
     let rec = std.log.Record {
@@ -160,16 +142,18 @@ pub fn ThreadLogStore.record(store: ThreadLogStore, event: LogEvent) needs { std
         ctx: .None,
         parent_id: .None,
         msg: event.event.clone(),
-        fields: owned.clone(),
+        fields: move owned,
         duration_ns: 0u64,
         status: .Ok,
     }
     let line = std.bytes.Bytes.with_capacity(192u64)
     log.push_jsonl(mut line, rec)
     ops_append_jsonl(thread_log_path(store.state_dir, event.thread_id), line.view_of())?
-    let wire_fields: Vec<std.log.Field> = Vec.with_capacity(owned.len())
-    for i in 0..owned.len() { wire_fields.push(ops_owned_as_field(owned[i])) }
-    std.Log.log(event.level, event.component, event.event, wire_fields)
+    if !store.server_via_ambient_log {
+        let wire_fields: Vec<std.log.Field> = Vec.with_capacity(rec.fields.len())
+        for i in 0..rec.fields.len() { wire_fields.push(ops_owned_as_field(rec.fields[i])) }
+        std.Log.log(event.level, event.component, event.event, wire_fields)
+    }
 }
 
 priv fn ops_parse_level(raw: str) -> std.log.Level fails { LogError } {

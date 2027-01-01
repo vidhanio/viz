@@ -76,12 +76,17 @@ priv fn fed_warn_missed(missed: [str]) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("warning: unreachable machines omitted: $list")
 }
 
+priv fn fed_remaining_ns(deadline: u64) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { .None } else { .Some(deadline - now) }
+}
+
 priv fn fed_open_endpoint(
     endpoint: MachineEndpoint,
     timeout_ns: u64,
-) -> viz.runtime.wire.PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock } fails { viz.runtime.wire.Error } {
+) -> viz.runtime.wire.PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Error } {
     match endpoint {
-        .Local { socket } => viz.runtime.wire.PeerLink.open_unix(socket)?
+        .Local { socket } => viz.runtime.wire.PeerLink.open_unix_within(socket, timeout_ns)?
         .Remote { ssh_cmd, .. } => viz.runtime.wire.PeerLink.open_command(ssh_cmd, timeout_ns)?
     }
 }
@@ -128,6 +133,7 @@ priv fn fed_probe_query(
     mut tmp: viz.core.client.Client,
     machine_name: str,
     s_args: FederatedSearchArgs,
+    deadline: u64,
 ) -> ProbeResultTag needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let limit: u64 = if s_args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_SIZE }
     let scope: viz.core.Scope = match s_args.project {
@@ -145,13 +151,16 @@ priv fn fed_probe_query(
         .Ok(query) => query
         .Err(_) => return .Online(.Refused("invalid search query")),
     }
-    match (try link.read(mut tmp, q)) {
+    let .Some(rem) = fed_remaining_ns(deadline) else {
+        return .Partitioned("timed out")
+    }
+    match (try link.read_within(mut tmp, q, rem)) {
         .Ok(page) => .Online(.Matched(move page))
         .Err(.Transport(.Incompatible(reason))) => .Incompatible(reason.clone())
         .Err(.Transport(.Busy)) => .Online(.Refused("search request refused on '$machine_name'"))
-        .Err(.Transport(_)) => {
-            let diag = link.recent_stderr()
-            .Partitioned(if diag.is_empty() { "search read failed" } else { diag })
+        .Err(.Transport(err)) => {
+            let reason = fed_peer_reason(err, link.recent_stderr())
+            .Partitioned(if reason.is_empty() { "search read failed" } else { reason })
         }
         .Err(.Denied(reason)) => .Online(.Refused("search request refused on '$machine_name': ${std.text.show(reason)}"))
         .Err(.Blob(_) | .Discord { .. }) => .Online(.Refused("search request refused on '$machine_name'"))
@@ -164,7 +173,11 @@ priv fn fed_probe_one(
     timeout_ns: u64,
     search_opt: Option<FederatedSearchArgs>,
 ) -> PeerProbeOutcome needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll } {
-    let opened = try fed_open_endpoint(target.endpoint, timeout_ns)
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+    let .Some(open_rem) = fed_remaining_ns(deadline) else {
+        return .Partitioned("timed out")
+    }
+    let opened = try fed_open_endpoint(target.endpoint, open_rem)
     let link = match move opened {
         .Ok(l) => move l
         .Err(.Incompatible(reason)) => return .Incompatible(reason.clone())
@@ -174,12 +187,18 @@ priv fn fed_probe_one(
     let tag: ProbeResultTag = {
         defer viz.runtime.wire.PeerLink.close(move link, mut tmp)
 
-        // 1. Hello -> Welcome handshake.
-        let hello_step: ProbeStep = try {
-            .Ok(link.receive(mut tmp)?)
-        } catch {
-            viz.runtime.wire.Error.Incompatible(reason) => .Incompatible(reason)
-            err => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
+        // 1. Hello -> Welcome handshake (bounded by overall probe deadline).
+        let hello_step: ProbeStep = match fed_remaining_ns(deadline) {
+            .None => .Partitioned("timed out")
+            .Some(rem) => try {
+                .Ok(link.exchange_within(mut tmp, rem)?)
+            } catch {
+                viz.runtime.wire.Failure.Transport(.Incompatible(reason)) => .Incompatible(reason.clone())
+                viz.runtime.wire.Failure.Transport(err) => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
+                viz.runtime.wire.Failure.Denied(reason) => .Partitioned("handshake refused: ${std.text.show(reason)}")
+                viz.runtime.wire.Failure.Blob(err) => .Partitioned("handshake error: ${std.text.show(err)}")
+                viz.runtime.wire.Failure.Discord { message, .. } => .Partitioned(message.clone())
+            }
         }
         let hello_err: Option<ProbeResultTag> = match hello_step {
             .Ok(.Connected) => .None
@@ -190,13 +209,18 @@ priv fn fed_probe_one(
         if hello_err is .Some(early) {
             early
         } else {
-            // 2. Subscribe -> authoritative Snapshot.
-            let sub_step: ProbeStep = try {
-                link.subscribe()?
-                .Ok(link.receive(mut tmp)?)
-            } catch {
-                viz.runtime.wire.Error.Incompatible(reason) => .Incompatible(reason)
-                err => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
+            // 2. Subscribe -> authoritative Snapshot (bounded by remaining probe deadline).
+            let sub_step: ProbeStep = match fed_remaining_ns(deadline) {
+                .None => .Partitioned("timed out")
+                .Some(rem) => try {
+                    .Ok(link.refresh_within(mut tmp, rem)?)
+                } catch {
+                    viz.runtime.wire.Failure.Transport(.Incompatible(reason)) => .Incompatible(reason.clone())
+                    viz.runtime.wire.Failure.Transport(err) => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
+                    viz.runtime.wire.Failure.Denied(reason) => .Partitioned("subscribe refused: ${std.text.show(reason)}")
+                    viz.runtime.wire.Failure.Blob(err) => .Partitioned("subscribe error: ${std.text.show(err)}")
+                    viz.runtime.wire.Failure.Discord { message, .. } => .Partitioned(message.clone())
+                }
             }
             let sub_err: Option<ProbeResultTag> = match sub_step {
                 .Ok(.Snapshot) => .None
@@ -209,7 +233,7 @@ priv fn fed_probe_one(
             } else if tmp.store_id().is_none() {
                 .Partitioned("missing store ID after handshake")
             } else if search_opt is .Some(s_args) {
-                fed_probe_query(mut link, mut tmp, target.name.value, s_args)
+                fed_probe_query(mut link, mut tmp, target.name.value, s_args, deadline)
             } else {
                 .Online(.Skipped)
             }

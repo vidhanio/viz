@@ -87,8 +87,20 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
                     EXIT_CONFIG
                 }
                 std.sys.IoError { kind, path: err_path } => fail std.sys.IoError { kind, path: err_path }
-                _ => {
-                    std.sys.Stdio.eprintln("server failed, check harness in $config and store format or socket in $state. For incompatible data use a matching build or a fresh VIZ_STATE")
+                viz.runtime.Error.Locked => {
+                    std.sys.Stdio.eprintln("server already running or store locked in $state")
+                    EXIT_FAILURE
+                }
+                viz.runtime.Error.Stale => {
+                    std.sys.Stdio.eprintln("server state conflict (stale store version) in $state")
+                    EXIT_FAILURE
+                }
+                viz.runtime.Error.Storage => {
+                    std.sys.Stdio.eprintln("server storage error in $state: check store format or database permissions. For incompatible data use a matching build or a fresh VIZ_STATE")
+                    EXIT_FAILURE
+                }
+                viz.runtime.Error.Unavailable => {
+                    std.sys.Stdio.eprintln("server runtime unavailable: check harness in $config and socket in $state")
                     EXIT_FAILURE
                 }
             }

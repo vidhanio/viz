@@ -335,6 +335,22 @@ priv fn plan_thread_target(
     PlannedThread { project_id, parent_thread, parent_cwd, title: resolved_title }
 }
 
+priv fn perform_start_thread(
+    planned: PlannedThread,
+    cwd: Option<str>,
+    selection: Option<viz.core.AgentSelection>,
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) -> (Option<u64>, u64, viz.core.SyncSeq) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
+    let proj_opt = planned.project_id.map { move p => viz.core.Project { value: p } }
+    let parent_opt = planned.parent_thread.map { move pt => viz.core.Thread { value: pt } }
+    let cmd = c.issue(.StartThread { project: proj_opt, title: planned.title.clone(), parent: parent_opt, cwd: cwd.clone(), selection: selection.clone() })
+    link.perform(mut c, cmd)?
+    let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
+    let .Some(.Thread(created)) = resolved.allocated else { fail .Transport(.Closed("")) }
+    (created.project.map { move p => p.value }, created.thread.value, resolved.sync_seq)
+}
+
 priv fn commit_thread_target(
     planned: PlannedThread,
     cwd: Option<str>,
@@ -342,14 +358,9 @@ priv fn commit_thread_target(
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) -> (Option<u64>, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
-    let proj_opt = planned.project_id.map { move p => viz.core.Project { value: p } }
-    let parent_opt = planned.parent_thread.map { move pt => viz.core.Thread { value: pt } }
-    let cmd = c.issue(.StartThread { project: proj_opt, title: planned.title.clone(), parent: parent_opt, cwd: cwd.clone(), selection: selection.clone() })
-    link.perform(mut c, cmd)?
-    let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
-    refresh_to_sync(mut link, mut c, resolved.sync_seq)?
-    let .Some(.Thread(created)) = resolved.allocated else { fail .Transport(.Closed("")) }
-    (created.project.map { move p => p.value }, created.thread.value)
+    let (project_id, thread_id, sync_seq) = perform_start_thread(planned, cwd, selection, mut link, mut c)?
+    refresh_to_sync(mut link, mut c, sync_seq)?
+    (project_id, thread_id)
 }
 
 priv fn write_project_json(c: viz.core.client.Client, project_id: u64) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {

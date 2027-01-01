@@ -906,7 +906,7 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC retur
 }
 
 @tag("host")
-test "Wave S6: live subscriber streams 64 KiB past 32 KiB preview cap over Unix socket before turn completion" {
+test "live subscriber streams 64 KiB over Unix socket before turn completion" {
     provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?

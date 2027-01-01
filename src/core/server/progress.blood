@@ -33,7 +33,7 @@ pub struct DeliverWakeupAction {
 
 pub enum DeliveryAction {
     Attempt(viz.core.Operation, viz.core.Command)
-    Advance(Finished, Progress, viz.core.Status, Option<Vec<viz.core.QueueItem>>, bool, bool, Vec<viz.core.WatchInfo>)
+    Advance(Finished, Progress, viz.core.Status, Option<viz.core.AgentSelection>, Option<Vec<viz.core.QueueItem>>, bool, bool, Vec<viz.core.WatchInfo>)
     DispatchQueued(viz.core.Target, viz.core.QueueId, viz.core.Turn, Option<viz.core.Operation>, Vec<viz.core.QueueItem>)
     ResolveSteering(viz.core.Target, viz.core.QueueId, SteeringOutcome, Vec<viz.core.QueueItem>)
     AskQuestion(viz.core.PendingQuestion, u64, Vec<viz.core.WatchInfo>)
@@ -68,13 +68,6 @@ pub fn DeliveryPlan.command(p: DeliveryPlan) -> Option<viz.core.Command> {
     }
 }
 
-pub fn DeliveryPlan.dispatched_turn(p: DeliveryPlan) -> Option<(viz.core.QueueId, viz.core.Turn)> {
-    match p.action {
-        .DispatchQueued(_, qid, turn, _, _) => .Some((qid, turn.clone()))
-        _ => .None
-    }
-}
-
 pub fn DeliveryPlan.asked_question(p: DeliveryPlan) -> Option<viz.core.PendingQuestion> {
     match p.action {
         .AskQuestion(q, _, _) => .Some(q.clone())
@@ -83,10 +76,10 @@ pub fn DeliveryPlan.asked_question(p: DeliveryPlan) -> Option<viz.core.PendingQu
 }
 
 priv fn State.check_owner(s: State, owner: Finished) fails { NotFound } {
-    if !s.attempted.contains(owner.id) { fail NotFound {} }
     let .Some(work) = s.pending.get_view(owner.id) else { fail NotFound {} }
-    if work.machine != owner.machine { fail NotFound {} }
-    match work.intent {
+    if !work.attempted { fail NotFound {} }
+    if work.cmd.machine != owner.machine { fail NotFound {} }
+    match work.cmd.intent {
         .Send { thread, .. } => {
             if s.snapshot.catalog.resolve_thread(thread) != .Some(owner.target) { fail NotFound {} }
         }
@@ -95,9 +88,9 @@ priv fn State.check_owner(s: State, owner: Finished) fails { NotFound } {
 }
 
 pub fn State.plan_attempt(s: State, id: viz.core.Operation) -> DeliveryPlan fails { NotFound } {
-    let cmd = s.work(id)?
-    if s.attempted.contains(id) { fail NotFound {} }
-    DeliveryPlan { version: read_version(s), action: .Attempt(id, cmd) }
+    let .Some(work) = s.pending.get_view(id) else { fail NotFound {} }
+    if work.attempted { fail NotFound {} }
+    DeliveryPlan { version: read_version(s), action: .Attempt(id, work.cmd.clone()) }
 }
 
 priv fn terminal_wakeup_info(target: viz.core.Target, change: Progress) -> Option<(viz.core.WakeupTrigger, str)> {
@@ -116,7 +109,13 @@ priv fn terminal_wakeup_info(target: viz.core.Target, change: Progress) -> Optio
     }
 }
 
-pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.core.Timestamp = viz.core.Timestamp { value: 0 }) -> DeliveryPlan fails { NotFound } {
+pub fn State.plan_advance(
+    s: State,
+    owner: Finished,
+    change: Progress,
+    now: viz.core.Timestamp = viz.core.Timestamp { value: 0 },
+    active_selection: Option<viz.core.AgentSelection> = .None,
+) -> DeliveryPlan fails { NotFound } {
     s.check_owner(owner)?
     let resolved_status: viz.core.Status = for turn in s.snapshot.turns {
         if turn.id != owner.id { continue }
@@ -182,7 +181,7 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.
     }
     DeliveryPlan {
         version: read_version(s),
-        action: .Advance(owner, change.clone(), resolved_status, next_queue, halts, cancels_q, updated_watches),
+        action: .Advance(owner, change.clone(), resolved_status, active_selection.clone(), next_queue, halts, cancels_q, updated_watches),
         planned_wakeups,
     }
 }
@@ -258,7 +257,7 @@ priv fn State.commit_synthetic_dispatch(
             machine: s.snapshot.machine,
             intent: .Send { thread: turn.target.thread, prompt: turn.prompt.clone() },
         }
-        s.pending.insert(turn.id, work_cmd)
+        s.pending.insert(turn.id, PendingWork { cmd: move work_cmd })
         if evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
         s.snapshot.turns.push(turn.clone())
         new_turn_delta = .Some(.TurnUpsert { revision, turn: move turn, evicted })
@@ -329,10 +328,13 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
     let DeliveryPlan { action, planned_wakeups, .. } = move plan
     match move action {
         .Attempt(id, _) => {
-            let _ = s.attempted.insert(id)
+            if s.pending.remove(id) is .Some(work) {
+                work.attempted = true
+                s.pending.insert(id, move work)
+            }
             s.version += 1
         }
-        .Advance(owner, change, resolved_status, next_queue, halts, cancels_q, updated_watches) => {
+        .Advance(owner, change, resolved_status, active_selection, next_queue, halts, cancels_q, updated_watches) => {
             let started = false
             let catalog_changed = false
             let terminal = terminal_wakeup_info(owner.target, change).is_some()
@@ -373,7 +375,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 break
             }
             if started {
-                if s.set_active_selection(owner.target, true) { catalog_changed = true }
+                if s.set_active_selection(owner.target, true, active_selection) { catalog_changed = true }
             }
             let queue_delta: Option<viz.core.Delta> = .None
             if next_queue is .Some(q) {
@@ -439,7 +441,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 machine: s.snapshot.machine,
                 intent: .Send { thread: target.thread, prompt: turn.prompt.clone(), attachments: turn.attachments.clone() },
             }
-            s.pending.insert(turn.id, work_cmd)
+            s.pending.insert(turn.id, PendingWork { cmd: move work_cmd })
             if evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
             let rev = turn.revision
             s.snapshot.turns.push(turn.clone())

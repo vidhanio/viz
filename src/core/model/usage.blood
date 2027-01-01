@@ -60,27 +60,18 @@ priv fn add_decimal_saturating(a: decimal.Decimal, b: decimal.Decimal) -> decima
     }
 }
 
-/// Exact base-10 addition of two non-negative decimal strings via `decimal.Decimal`.
-/// Preserves the wider fractional precision (e.g. `"0.10" + "0.20" == "0.30"`)
-/// with zero binary floating-point drift.
-pub fn add_decimal_text(a: str, b: str) -> str {
-    let da = parse_non_negative_decimal(a) ?? decimal.Decimal.ZERO
-    let db = parse_non_negative_decimal(b) ?? decimal.Decimal.ZERO
-    add_decimal_saturating(da, db).to_str()
-}
-
 @derive(Copy)
 priv struct UsageCurrencyAcc {
     priv total: decimal.Decimal
     priv counted_threads: u64
 }
 
-priv fn summarize_usage_inner(
+/// Saturating shared usage aggregator for client snapshots and CLI display.
+pub fn summarize_usage(
     entries: [ThreadUsageView],
     catalog: view Catalog,
-    scope: Scope,
-    checked: bool,
-) -> UsageSummary fails { std.Overflow } {
+    scope: Scope = .All,
+) -> UsageSummary {
     let scoped_targets: Option<Set<Target>> = match scope {
         .All => .None
         _ => {
@@ -103,24 +94,12 @@ priv fn summarize_usage_inner(
             continue
         }
         threads.push(entry.clone())
-        input_tokens = if checked {
-            std.u64.checked_add(input_tokens, entry.input_tokens)?
-        } else {
-            std.u64.saturating_add(input_tokens, entry.input_tokens)
-        }
-        output_tokens = if checked {
-            std.u64.checked_add(output_tokens, entry.output_tokens)?
-        } else {
-            std.u64.saturating_add(output_tokens, entry.output_tokens)
-        }
+        input_tokens = std.u64.saturating_add(input_tokens, entry.input_tokens)
+        output_tokens = std.u64.saturating_add(output_tokens, entry.output_tokens)
         if entry.cost is .Some(cost) {
             if parse_non_negative_decimal(cost.amount) is .Some(parsed) {
                 if by_currency.get_view(cost.currency) is .Some(acc) {
-                    let next_total = if checked {
-                        acc.total.checked_add(parsed)?
-                    } else {
-                        add_decimal_saturating(acc.total, parsed)
-                    }
+                    let next_total = add_decimal_saturating(acc.total, parsed)
                     by_currency.insert(cost.currency.clone(), UsageCurrencyAcc {
                         total: next_total
                         counted_threads: std.u64.saturating_add(acc.counted_threads, 1u64)
@@ -155,26 +134,5 @@ priv fn summarize_usage_inner(
         missing_cost_threads
         input_tokens
         output_tokens
-    }
-}
-
-/// Checked shared usage aggregator for server cost ledgers: fails with `std.Overflow`
-/// on token or exact decimal overflow rather than silently saturating.
-pub fn summarize_usage_checked(
-    entries: [ThreadUsageView],
-    catalog: view Catalog,
-    scope: Scope = .All,
-) -> UsageSummary fails { std.Overflow } {
-    summarize_usage_inner(entries, catalog, scope, true)?
-}
-
-/// Saturating shared usage aggregator for client snapshots and CLI display.
-pub fn summarize_usage(
-    entries: [ThreadUsageView],
-    catalog: view Catalog,
-    scope: Scope = .All,
-) -> UsageSummary {
-    try { summarize_usage_inner(entries, catalog, scope, false)? } catch {
-        std.Overflow {} => UsageSummary {}
     }
 }

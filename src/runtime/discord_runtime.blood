@@ -161,7 +161,9 @@ pub fn DiscordDriver.next_deadline_ns(d: DiscordDriver, now_ns: u64) -> Option<u
     let earliest: Option<u64> = .None
     for i in 0u64..d.rpc_ops.len_linear() {
         earliest = dr_min_deadline(earliest, d.rpc_ops[i].deadline_ns)
-        if d.rpc_ops[i].permit.is_none() && d.rpc_ops[i].next_attempt_ns > 0u64 {
+        let bot = d.bots[d.rpc_ops[i].bot_idx]
+        let bot_actionable = bot.config.enabled && dr_bot_state(bot) == .Ready && bot.token.is_some()
+        if bot_actionable && !d.rpc_ops[i].peer_gone && d.rpc_ops[i].permit.is_none() && d.rpc_ops[i].next_attempt_ns > 0u64 {
             earliest = dr_min_deadline(earliest, d.rpc_ops[i].next_attempt_ns)
         }
     }

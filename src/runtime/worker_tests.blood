@@ -206,3 +206,77 @@ test "respond_ticket_into_buffer removes active_tickets only after protocol.resp
     assert tickets.is_empty()
     assert out.offset < out.output.len()
 }
+
+priv fn launch_dummy_usage_worker(cwd: str) -> Worker needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+    let job = DispatchJob {
+        target: t1,
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+        revision: viz.core.Revision { value: 1 },
+        context_since: viz.core.EntryPos { value: 0 },
+        cwd: cwd.clone(),
+        program: "sh",
+        args: ["-c", "sleep 30"],
+        env: [],
+        harness_name: "alpha",
+        model_name: .None,
+        effort_name: .None,
+        effective_selection: viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "alpha" }) },
+        instructions: "",
+        pinned: .None,
+    }
+    Worker.launch(job, viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, WorkerRoutingEnv {})?
+}
+
+@tag("host")
+test "usage fragmentation invariance: cost and token updates produce identical usage across single vs separate drains" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("viz-usage-frag-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let u_cost = acp.Usage { used: .Some(3), size: .Some(10), cost: .Some(acp.Cost { currency: "USD", amount: 0.42 }) }
+        let u_tok = acp.Tokens {
+            total_tokens: 150,
+            input_tokens: .Some(100),
+            output_tokens: .Some(50),
+            thought_tokens: .None,
+            cached_read_tokens: .None,
+            cached_write_tokens: .None,
+        }
+
+        // Scenario A: cost + tokens in a single drain.
+        let w_single = launch_dummy_usage_worker(dir.path())?
+        defer Worker.close(move w_single)
+        record_usage_update(mut w_single, u_cost)
+        record_tokens_update(mut w_single, u_tok)
+        let (evs_a, _, fail_a) = Worker.drain_events(mut w_single, .None, 0u64)
+        assert fail_a.is_empty() && evs_a.len() == 1
+        let .Usage(final_a) = evs_a[0] else { assert false; return }
+
+        // Scenario B: cost in drain 1, tokens in drain 2 -> MUST preserve cost AND tokens!
+        let w_ct = launch_dummy_usage_worker(dir.path())?
+        defer Worker.close(move w_ct)
+        record_usage_update(mut w_ct, u_cost)
+        let (evs_b1, _, _) = Worker.drain_events(mut w_ct, .None, 0u64)
+        assert evs_b1.len() == 1
+        record_tokens_update(mut w_ct, u_tok)
+        let (evs_b2, _, _) = Worker.drain_events(mut w_ct, .None, 0u64)
+        assert evs_b2.len() == 1
+        let .Usage(final_b) = evs_b2[0] else { assert false; return }
+
+        // Scenario C: tokens in drain 1, cost in drain 2 -> MUST preserve tokens AND cost!
+        let w_tc = launch_dummy_usage_worker(dir.path())?
+        defer Worker.close(move w_tc)
+        record_tokens_update(mut w_tc, u_tok)
+        let (evs_c1, _, _) = Worker.drain_events(mut w_tc, .None, 0u64)
+        assert evs_c1.len() == 1
+        record_usage_update(mut w_tc, u_cost)
+        let (evs_c2, _, _) = Worker.drain_events(mut w_tc, .None, 0u64)
+        assert evs_c2.len() == 1
+        let .Usage(final_c) = evs_c2[0] else { assert false; return }
+
+        assert final_a.input_tokens == 100 && final_a.output_tokens == 50 && final_a.cost == u_cost.cost
+        assert final_b.input_tokens == final_a.input_tokens && final_b.output_tokens == final_a.output_tokens && final_b.cost == final_a.cost
+        assert final_c.input_tokens == final_a.input_tokens && final_c.output_tokens == final_a.output_tokens && final_c.cost == final_a.cost
+    }
+}

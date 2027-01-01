@@ -313,10 +313,19 @@ linear struct AllocatedWorktreeRun {
     priv client: viz.core.client.Client
     priv project_id: Option<u64>
     priv thread_id: u64
+    priv start_sync_seq: viz.core.SyncSeq
     priv prompt: str
     priv attachments: Vec<viz.core.AttachmentSlot>
     priv detach: bool
     priv json: bool
+}
+
+/// Three-way admission outcome distinguishing definitive server refusal (safe to roll back)
+/// from confirmed admission and uncertain post-send transport drop (must preserve worktree).
+linear enum WorktreeAllocation {
+    Admitted(AllocatedWorktreeRun)
+    DefinitiveRefusal(u8)
+    Uncertain(u8)
 }
 
 /// Returns the resolved `--project` directory when `--project` was explicitly specified.
@@ -397,45 +406,52 @@ fn prepare_worktree_run(
 }
 
 /// Consumes `PreparedWorktreeRun` to atomically allocate the thread on the server with
-/// `worktree_path` and `selection` prior to admitting worktree ownership. On failure,
-/// closes the connection and returns `.Err(code)` so the caller still holds
-/// `UnadmittedWorktree` and may roll back safely.
+/// `worktree_path` and `selection` prior to admitting worktree ownership.
+/// - `.Admitted`: server returned `.Accepted`; caller MUST immediately consume
+///   `UnadmittedWorktree.commit` before any subsequent refresh or send.
+/// - `.DefinitiveRefusal`: server definitively refused `.StartThread` (`.Denied`); safe to roll back.
+/// - `.Uncertain`: transport dropped after sending `.StartThread`; server may have committed
+///   the thread, so caller MUST consume/preserve the worktree and NEVER roll it back.
 fn PreparedWorktreeRun.allocate_thread(
     move p: PreparedWorktreeRun,
     worktree_path: str,
-) -> Result<AllocatedWorktreeRun, u8> needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } {
+) -> WorktreeAllocation needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } {
     let PreparedWorktreeRun { link, client, prompt, planned, selection, attachments, detach, json, .. } = move p
-    let alloc_res: Result<(Option<u64>, u64), u8> = try {
-        .Ok(commit_thread_target(planned, .Some(worktree_path.clone()), selection, mut link, mut client)?)
-    } catch {
-        err => .Err(report_connection_failure(err, link.recent_stderr(), ""))
-    }
-    match alloc_res {
-        .Ok((project_id, thread_id)) => .Ok(AllocatedWorktreeRun {
+    match (try perform_start_thread(planned, .Some(worktree_path.clone()), selection, mut link, mut client)) {
+        .Ok((project_id, thread_id, start_sync_seq)) => .Admitted(AllocatedWorktreeRun {
             link: move link,
             client: move client,
             project_id,
             thread_id,
+            start_sync_seq,
             prompt,
             attachments,
             detach,
             json,
         })
-        .Err(code) => {
+        .Err(.Denied(reason)) => {
+            let code = report_connection_failure(.Denied(reason), link.recent_stderr(), "")
             viz.runtime.wire.PeerLink.close(move link, mut client)
-            .Err(code)
+            .DefinitiveRefusal(code)
+        }
+        .Err(err) => {
+            let code = report_connection_failure(err, link.recent_stderr(), "")
+            viz.runtime.wire.PeerLink.close(move link, mut client)
+            .Uncertain(code)
         }
     }
 }
 
 /// Consumes `AllocatedWorktreeRun` after worktree ownership has been linearly admitted,
-/// submitting the prompt and following the turn (unless `--detach`).
+/// refreshing to the thread's sync point, submitting the prompt, and following the turn
+/// (unless `--detach`).
 fn AllocatedWorktreeRun.finish_admitted(
     move p: AllocatedWorktreeRun,
 ) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
-    let AllocatedWorktreeRun { link, client, project_id, thread_id, prompt, attachments, detach, json } = move p
+    let AllocatedWorktreeRun { link, client, project_id, thread_id, start_sync_seq, prompt, attachments, detach, json } = move p
     defer viz.runtime.wire.PeerLink.close(move link, mut client)
     try {
+        refresh_to_sync(mut link, mut client, start_sync_seq)?
         let created_thread = viz.core.Thread { value: thread_id }
         let cmd = client.issue(.Send { thread: created_thread, prompt, attachments })
         link.perform(mut client, cmd)?

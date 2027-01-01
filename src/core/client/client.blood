@@ -203,10 +203,6 @@ pub fn Client.snapshot(c: Client) -> view viz.core.Snapshot from { c } {
     c.view
 }
 
-pub fn Client.snapshot_owned(c: Client) -> viz.core.Snapshot {
-    c.view.clone()
-}
-
 pub fn Client.store_id(c: Client) -> Option<viz.core.StoreId> {
     c.instance
 }

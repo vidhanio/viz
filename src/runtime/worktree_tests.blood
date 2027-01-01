@@ -162,5 +162,20 @@ test "worktree succeeds with LFS/SSH git config, resolves RepoRoot, and enforces
             }
         }
         assert !std.sys.Fs.exists(wt_unborn)?
+
+        // 6. Conflicting branch creation on a new path fails cleanly WITHOUT deleting the
+        //    existing winner's worktree or branch, and cleans up its own empty target dir.
+        let wt_loser = dir.join("wt-loser-race")?
+        match (try create_unadmitted_worktree(root_from_sub, wt_loser, BranchName.parse("feat/lfs-ok")?)) {
+            .Err(.GitCommandFailed { .. }) => {}
+            .Err(_) => assert false
+            .Ok(tok) => {
+                let _ = UnadmittedWorktree.commit(move tok)
+                assert false
+            }
+        }
+        assert !std.sys.Fs.exists(wt_loser)?
+        assert std.sys.Fs.exists(std.path.join(wt_ok, "asset.lfs"))?
+        assert wt_git_run(repo, ["rev-parse", "--verify", "refs/heads/feat/lfs-ok"])?.status == .Code { code: 0u8 }
     }
 }

@@ -62,7 +62,7 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
     assert(s.snapshot().catalog.threads[2].title == "Thread 3")
 }
 
-test "server-only IDs never reuse deleted IDs, replay deterministically, and enforce i64 capacity" {
+test "server-only IDs never reuse deleted IDs and replay deterministically" {
     let machine = viz.core.Machine { value: 1 }
     let log: Vec<viz.core.Command> = [
         // Auto project gets Project(1) with Lead Thread(1).
@@ -133,7 +133,7 @@ test "server-only IDs never reuse deleted IDs, replay deterministically, and enf
     assert(second.snapshot() == first.snapshot())
 }
 
-test "more than eight projects and threads are allowed without CATALOG_LIMIT" {
+test "creating many projects and threads succeeds without arbitrary catalog caps" {
     let machine = viz.core.Machine { value: 1 }
     let s = State.new(machine, "/root")
     let seq: u64 = 1

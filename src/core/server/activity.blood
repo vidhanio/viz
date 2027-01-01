@@ -20,6 +20,30 @@ pub fn State.record_task(mut s: State, move task: viz.core.BackgroundTask) {
     s.push_delta(.Task(stored))
 }
 
+/// Retires all non-terminal tasks belonging to `(target, session_gen)` when their owning
+/// worker is evicted so dead workers never leave actionable phantom tasks.
+pub fn State.retire_session_tasks(
+    mut s: State,
+    target: viz.core.Target,
+    session_gen: viz.core.SessionGen,
+    wall_now: viz.core.Timestamp,
+) {
+    let deltas: Vec<viz.core.Delta> = []
+    for task in mut s.snapshot.tasks {
+        if task.target != target || task.session_gen != session_gen { continue }
+        if task.status.is_terminal() && !task.cancellable { continue }
+        if !task.status.is_terminal() {
+            task.status = .Failed
+        }
+        task.cancellable = false
+        task.updated_at = wall_now
+        deltas.push(.Task(task.clone()))
+    }
+    for d in move deltas {
+        s.push_delta(move d)
+    }
+}
+
 /// Appends an agent notice or unsolicited background output attributed to its originating session.
 pub fn State.record_notice(mut s: State, move notice: viz.core.NoticeEntry) {
     if notice.title.is_empty() { return }

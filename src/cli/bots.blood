@@ -252,12 +252,7 @@ fn message_command(
     }
 }
 
-priv struct WaitThreadMeta {
-    priv row: WaitThreadJson
-    priv latest_rev: u64 = 0u64
-}
-
-priv fn wait_state_meta(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64) -> WaitThreadMeta {
+priv fn wait_state_row(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64) -> WaitThreadJson {
     let snap = c.snapshot()
     let exists = false
     let title = "$thread_id"
@@ -269,16 +264,14 @@ priv fn wait_state_meta(c: viz.core.client.Client, project_id: Option<u64>, thre
         }
     }
     if !exists {
-        return WaitThreadMeta {
-            row: WaitThreadJson {
-                project: project_id,
-                thread: thread_id,
-                title,
-                status: "deleted",
-                ready: true,
-                output: "",
-                diagnostic: "thread was deleted",
-            },
+        return WaitThreadJson {
+            project: project_id,
+            thread: thread_id,
+            title,
+            status: "deleted",
+            ready: true,
+            output: "",
+            diagnostic: "thread was deleted",
         }
     }
     for q in snap.questions {
@@ -288,16 +281,14 @@ priv fn wait_state_meta(c: viz.core.client.Client, project_id: Option<u64>, thre
                 .Form { message, .. } => message.clone()
                 .Url { message, .. } => message.clone()
             }
-            return WaitThreadMeta {
-                row: WaitThreadJson {
-                    project: project_id,
-                    thread: thread_id,
-                    title,
-                    status: "question",
-                    ready: true,
-                    output: prompt,
-                    diagnostic: "",
-                },
+            return WaitThreadJson {
+                project: project_id,
+                thread: thread_id,
+                title,
+                status: "question",
+                ready: true,
+                output: prompt,
+                diagnostic: "",
             }
         }
     }
@@ -328,17 +319,14 @@ priv fn wait_state_meta(c: viz.core.client.Client, project_id: Option<u64>, thre
         false
     }
     let ready = !has_active_turn && !has_pending_queue
-    WaitThreadMeta {
-        row: WaitThreadJson {
-            project: project_id,
-            thread: thread_id,
-            title,
-            status: latest_status,
-            ready,
-            output: latest_output,
-            diagnostic: latest_diag,
-        },
-        latest_rev,
+    WaitThreadJson {
+        project: project_id,
+        thread: thread_id,
+        title,
+        status: latest_status,
+        ready,
+        output: latest_output,
+        diagnostic: latest_diag,
     }
 }
 
@@ -405,59 +393,6 @@ fn write_wait_output(
     }
 }
 
-priv fn read_page_within(
-    mut link: viz.runtime.wire.PeerLink,
-    mut c: viz.core.client.Client,
-    query: viz.core.Query,
-    deadline: Option<u64>,
-) -> Option<viz.core.Page> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
-    match deadline {
-        .Some(end_ns) => {
-            let now = std.sys.Clock.now()
-            if now >= end_ns { return .None }
-            match (try link.read_within(mut c, query, end_ns - now)) {
-                .Ok(page) => .Some(page.clone())
-                .Err(.Transport(.TimedOut)) => {
-                    if std.sys.Clock.now() >= end_ns { return .None }
-                    fail .Transport(.TimedOut)
-                }
-                .Err(err) => fail err
-            }
-        }
-        .None => .Some(link.read(mut c, query)?)
-    }
-}
-
-priv fn fetch_evicted_latest_turn_within(
-    mut link: viz.runtime.wire.PeerLink,
-    mut c: viz.core.client.Client,
-    thread_id: u64,
-    deadline: Option<u64>,
-) -> Option<Option<(str, str, str)>> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
-    let thread = viz.core.Thread { value: thread_id }
-    let .Some(tail) = read_page_within(mut link, mut c, viz.core.client.page(thread, .Before, 0, 1), deadline)? else {
-        return .None
-    }
-    if tail.entries.is_empty() { return .Some(.None) }
-    let rev = tail.entries[0].turn.value
-    let .Some(page) = read_page_within(mut link, mut c, viz.core.client.page(thread, .Turn, rev, std.i64.MAX.to_u64()), deadline)? else {
-        return .None
-    }
-    let output = ""
-    let found_state: Option<(viz.core.Status, str)> = .None
-    for e in page.entries {
-        match e.kind {
-            .Assistant => output = e.text.clone()
-            .State(st) => found_state = .Some((st, e.text.clone()))
-            .Prompt => {}
-        }
-    }
-    match found_state {
-        .Some((st, diag)) => .Some(.Some((st.as_str(), move output, move diag)))
-        .None => .Some(.None)
-    }
-}
-
 priv const WAIT_LONG_POLL_MS: u64 = 5_000u64
 
 fn wait_command(
@@ -477,33 +412,12 @@ fn wait_command(
         if !resolved.contains(pair) { resolved.push(pair) }
     }
     loop {
-        let metas: Vec<WaitThreadMeta> = []
         let states: Vec<WaitThreadJson> = []
         for (pid, tid) in resolved {
-            let m = wait_state_meta(c, pid, tid)
-            states.push(m.row.clone())
-            metas.push(move m)
+            states.push(wait_state_row(c, pid, tid))
         }
         let has_deleted = wait_has_deleted(states.view_of())
         if has_deleted || wait_satisfied(mode, states.view_of()) {
-            if !brief {
-                for i in 0u64..metas.len() {
-                    if metas[i].latest_rev == 0u64 && states[i].status == "idle" {
-                        match fetch_evicted_latest_turn_within(mut link, mut c, states[i].thread, deadline)? {
-                            .None => {
-                                write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
-                                return EXIT_TIMEOUT
-                            }
-                            .Some(.Some((status, output, diag))) => {
-                                states[i].status = status
-                                states[i].output = output
-                                states[i].diagnostic = diag
-                            }
-                            .Some(.None) => {}
-                        }
-                    }
-                }
-            }
             for s in states {
                 if s.status == "deleted" {
                     std.sys.Stdio.eprintln("watched thread ${s.thread} was deleted")

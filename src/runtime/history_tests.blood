@@ -219,3 +219,54 @@ test "SQLite v5 substring search handles infix, emoji, symbols, quotes, operator
         assert(find_test_entries(store, .All, "AND OR")?.len() == 1)
     }
 }
+
+test "large transcript >500 prompt entries hydrates attachments cleanly in SQL_IN_CHUNK batches" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 79 }
+        let store = open_store(false, machine, "/work")?
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "BigHistory" })?.result is .Accepted(_))
+
+        let b1 = save_blob_metadata(viz.core.BlobRef {
+            digest: viz.core.BlobDigest.from_bytes(std.bytes.of_str("chunk-one-blob")),
+            size_bytes: 14,
+            mime: "text/plain",
+            filename: "first.txt",
+        }, viz.core.Timestamp { value: 1 })?
+        let b2 = save_blob_metadata(viz.core.BlobRef {
+            digest: viz.core.BlobDigest.from_bytes(std.bytes.of_str("chunk-two-blob")),
+            size_bytes: 14,
+            mime: "text/plain",
+            filename: "second.txt",
+        }, viz.core.Timestamp { value: 2 })?
+
+        // Insert 560 prompt entries (> SQL_IN_CHUNK = 500) directly via one transaction,
+        // attaching blobs at indices 0, 499 (end of chunk 1), 500 (start of chunk 2), and 559.
+        let total_prompts: u64 = 560u64
+        sql.tx_write(|mut tx: sql.Tx| {
+            for i in 0u64..total_prompts {
+                let rev = i + 10u64
+                let entry_pos = i + 1u64
+                let body = "prompt-$i"
+                let seq = "$rev"
+                let cursor = tx.scalar<u64>(sql"INSERT INTO entries(thread_id, turn, entry, kind, body, session, sequence) VALUES(1, $rev, $entry_pos, 'prompt', $body, '1', $seq) RETURNING cursor")?
+                if i == 0u64 || i == 499u64 {
+                    insert_attachments(mut tx, .Entry(cursor), [viz.core.AttachmentSlot { position: 0, blob: b1.clone() }])?
+                } else if i == 500u64 || i == 559u64 {
+                    insert_attachments(mut tx, .Entry(cursor), [viz.core.AttachmentSlot { position: 1, blob: b2.clone() }])?
+                }
+            }
+        })?
+
+        let page = read_history(
+            store.state.snapshot_view(),
+            viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 1000u64 },
+        )?
+        assert(page.entries.len() == total_prompts)
+        assert(page.entries[0].attachments.len() == 1 && page.entries[0].attachments[0].blob == b1)
+        assert(page.entries[499].attachments.len() == 1 && page.entries[499].attachments[0].blob == b1)
+        assert(page.entries[500].attachments.len() == 1 && page.entries[500].attachments[0].blob == b2)
+        assert(page.entries[559].attachments.len() == 1 && page.entries[559].attachments[0].blob == b2)
+        assert(page.entries[250].attachments.is_empty())
+    }
+}

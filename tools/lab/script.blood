@@ -141,6 +141,9 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
             if params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
             let config_id = params.field("configId")?.as_str()?
             let val = params.field("value")?.as_str()?
+            if config_id == "model" && val == "cancel-model" {
+                return [jsonrpc.encode_response(jsonrpc.Response.err(id, jsonrpc.RpcError.new(-32800, "config cancelled")))?]
+            }
             if config_id == "model" && !val.is_empty() && val != "refuse-model" {
                 a.model = val
                 let cfg = a.config_options_json()

@@ -24,7 +24,10 @@ priv fn b_advance(mut s: State, owner: Finished, change: Progress) fails { NotFo
 
 priv fn b_dispatch_queued(mut s: State, target: viz.core.Target, id: viz.core.QueueId, now: viz.core.Timestamp) -> viz.core.Turn fails { NotFound } {
     let plan = s.plan_dispatch_queued(target, id, now)?
-    let .Some((_, turn)) = plan.dispatched_turn() else { fail NotFound {} }
+    let turn = match plan.action_view() {
+        .DispatchQueued(_, _, t, _, _) => t.clone()
+        _ => fail NotFound {}
+    }
     let _ = s.commit_delivery(move plan)
     turn
 }

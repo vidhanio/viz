@@ -138,7 +138,7 @@ test "Discord terminal-safe rendering, stdin decoding, literal slash prompts, wa
     let bad_preset: Option<Option<viz.core.AgentSelection>> = try resolve_validated_selection(client, SelectionArgs { preset: .Some(NonBlankArg { value: "missing" }) })
     assert(bad_proj.is_none() && bad_preset.is_none())
 
-    let deleted = wait_state_meta(client, .None, 42).row
+    let deleted = wait_state_row(client, .None, 42)
     assert(deleted.status == "deleted" && deleted.ready && wait_has_deleted([deleted]))
 
     assert(decode_stdin_prompt(['h', 'i'])? == "hi")
@@ -165,5 +165,143 @@ test "Discord terminal-safe rendering, stdin decoding, literal slash prompts, wa
         // Leading slashes are preserved literally with zero CLI slash interpretation.
         assert(prevalidate_run_args(RunArgs { prompt: .Text("/stop"), project: .None, title: .None, parent: .None, detach: false })?.prompt == .Text("/stop"))
         assert(prevalidate_run_args(RunArgs { prompt: .Text("//stop"), project: .None, title: .None, parent: .None, detach: false })?.prompt == .Text("//stop"))
+    }
+}
+
+priv fn cli_wt_git_must(cwd: str, args: [str]) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    let path_val = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
+    cmd.env = .Some([
+        "PATH=$path_val",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Viz Test",
+        "GIT_AUTHOR_EMAIL=test@viz.local",
+        "GIT_COMMITTER_NAME=Viz Test",
+        "GIT_COMMITTER_EMAIL=test@viz.local",
+    ])
+    cmd.timeout_ns = std.time.seconds(10).ns.to_u64()
+    let out = std.sys.Process.run_status(cmd)?
+    assert(out.status == .Code { code: 0u8 })
+}
+
+@tag("host")
+test "uncertain worktree admission preserves worktree when server drops after StartThread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("viz-wt-uncertain-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let repo = dir.join("repo")?
+        let state = dir.join("state")?
+        let sock = dir.join("viz.sock")?
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(state)?
+        cli_wt_git_must(repo, ["init", "-b", "main"])?
+        std.sys.write_text(std.path.join(repo, "file.txt"), "hello\n")?
+        cli_wt_git_must(repo, ["add", "-A"])?
+        cli_wt_git_must(repo, ["commit", "-m", "init"])?
+
+        let srv_sock = sock.clone()
+        let cli_sock = sock.clone()
+        let branch_arg = BranchNameArg { inner: viz.runtime.BranchName.parse("feat/uncertain-drop")? }
+        let run_args = RunArgs {
+            prompt: .Text("do work"),
+            project: .None,
+            title: .Some("Uncertain"),
+            parent: .None,
+            detach: true,
+        }
+
+        let (code, stderr_out, saw_start_thread) = scope {
+            let srv = fork {
+                let listener = viz.runtime.wire.Listener.bind(srv_sock)?
+                defer {
+                    let close_res: Option<()> = try viz.runtime.wire.Listener.close(move listener)
+                    let _ = close_res
+                }
+                let pid = listener.accept(0u64)?
+                let poller = std.sys.Poll.open()?
+                defer {
+                    let pclose: Option<()> = try std.sys.Poll.close(mut poller)
+                    let _ = pclose
+                }
+                let entries = listener.peer_poll_entries()
+                if !entries.is_empty() {
+                    std.sys.Poll.register(mut poller, entries[0].fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                }
+                let ready = Vec.with_capacity<std.sys.PollEvent>(1u64)
+                let machine = viz.core.Machine { value: 1 }
+                let saw_start = false
+                for _ in 0u64..100u64 {
+                    let read_opt: Option<Option<viz.runtime.wire.Request>> = try listener.read(pid, 0u64)
+                    match read_opt {
+                        .Some(.Some(.Hello(_))) => {
+                            let ok: Option<()> = try listener.write(pid, .Welcome(machine, viz.core.StoreId { value: 1 }), 0u64)
+                            if ok.is_none() { break }
+                        }
+                        .Some(.Some(.Subscribe)) => {
+                            let ok: Option<()> = try listener.write(pid, .Snapshot(viz.core.Snapshot { machine }), 0u64)
+                            if ok.is_none() { break }
+                        }
+                        .Some(.Some(.Submit(cmd))) => {
+                            if cmd.intent is .StartThread { .. } {
+                                // Simulate durable StartThread reception followed by immediate
+                                // connection drop before Reply reaches the client!
+                                saw_start = true
+                                listener.drop_peer(pid)
+                                break
+                            }
+                        }
+                        .Some(.Some(_)) => {}
+                        .Some(.None) => {
+                            ready.clear()
+                            let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(std.time.seconds(5).ns.to_u64()))?
+                        }
+                        .None => break
+                    }
+                }
+                saw_start
+            }
+            assert(std.r#test.wait_until(std.time.seconds(5), std.time.millis(5)) {
+                (try std.sys.Fs.exists(cli_sock)).ok() ?? false
+            })
+            let run_res: Result<(u8, str), str> = provide { std.sys.Stdio.Capture } {
+                try {
+                    let c = run_in_worktree(
+                        PathArg { value: repo.clone() },
+                        .Some(branch_arg),
+                        run_args,
+                        false,
+                        state.clone(),
+                        cli_sock,
+                    )?
+                    let err_txt = std.sys.Stdio.Capture.stderr_text()?
+                    .Ok((c, err_txt))
+                } catch {
+                    std.sys.IoError { kind, path } => .Err("io ${kind.message()} $path")
+                    std.Malformed { at } => .Err("malformed utf-8 at $at")
+                }
+            }
+            let seen = std.tasks.Task.join(move srv)?
+            let (rc, err_txt) = match move run_res {
+                .Ok(pair) => pair
+                .Err(msg) => {
+                    assert(false)
+                    (EXIT_FAILURE, msg)
+                }
+            }
+            (rc, err_txt, seen)
+        }
+        assert(saw_start_thread)
+        assert(code == EXIT_CONNECTION)
+        assert(stderr_out.contains("worktree preserved at"))
+        assert(stderr_out.contains("feat/uncertain-drop"))
+
+        // Worktree directory and branch MUST still exist (never rolled back on uncertain admission!).
+        let wt_base = std.path.join(std.path.join(state, "worktrees"), repo_hash_dir(std.sys.Fs.resolve(repo)?))
+        let wt_dir = std.path.join(wt_base, "feat-uncertain-drop")
+        assert(std.sys.Fs.exists(std.path.join(wt_dir, "file.txt"))?)
     }
 }

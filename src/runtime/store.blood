@@ -2,19 +2,37 @@ namespace viz.runtime
 
 struct Store {
     priv instance: viz.core.StoreId
-    priv server_cwd: str
     priv state: viz.core.server.State
     priv timers: TimerBook
     priv missing_zones: Set<str> = Set.new<str>()
 }
 
 fn Store.thread_directory(s: Store, target: viz.core.Target) -> str {
-    let dir = s.state.snapshot_view().catalog.directory(target)
-    if !dir.is_empty() { dir } else { s.server_cwd.clone() }
+    s.state.snapshot_view().catalog.directory(target)
 }
 
 priv fn migrations() -> Vec<sql.Migration> {
     [sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }]
+}
+
+priv fn is_recoverable_empty_viz_db() -> bool needs { sql.Db } fails { sql.Error } {
+    let table_count = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'".scalar<u64>()?
+    if table_count == 0 { return true }
+    let has_head = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 1
+    let has_migs = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'".scalar<u64>()? == 1
+    if !has_head || !has_migs { return false }
+    let matched_mig = sql"SELECT COUNT(*) FROM schema_migrations WHERE name=$MIGRATION_NAME".scalar<u64>()?
+    if matched_mig != 1 { return false }
+    let total_rows = sql"""
+SELECT
+    (SELECT COUNT(*) FROM head)
+    + (SELECT COUNT(*) FROM projects)
+    + (SELECT COUNT(*) FROM threads)
+    + (SELECT COUNT(*) FROM turns)
+    + (SELECT COUNT(*) FROM receipts)
+    + (SELECT COUNT(*) FROM blobs)
+""".scalar<u64>()?
+    total_rows == 0
 }
 
 priv fn open_store(existed: bool, machine: viz.core.Machine, cwd: str, agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
@@ -24,12 +42,19 @@ priv fn open_store(existed: bool, machine: viz.core.Machine, cwd: str, agents: v
     if existed {
         // Probe head format and machine BEFORE setting journal_mode = WAL or running sql.migrate
         // so an existing unversioned, incompatible, or foreign database is never mutated on disk.
-        let .Some(head) = sql"SELECT machine, instance, version, revision, cwd, next_project, next_thread, next_queue, next_question, next_timer, next_watch FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".query_opt<Head>()? else { fail .Decode }
-        if unsigned(head.machine)? != machine.value { fail .Usage }
-        sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
-        sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
-        let _ = sql.migrate(migrations().view_of())?
-        return hydrate_store(head, machine, agents)?
+        let has_head = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 1
+        if has_head {
+            if sql"SELECT machine, instance, version, revision, cwd, next_project, next_thread, next_queue, next_question, next_timer, next_watch FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".query_opt<Head>()? is .Some(head) {
+                if unsigned(head.machine)? != machine.value { fail .Usage }
+                sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+                sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
+                let _ = sql.migrate(migrations().view_of())?
+                return hydrate_store(head, machine, agents)?
+            }
+        }
+        // Distinguish an interrupted first-start (0-byte file or migrated empty v6 schema
+        // with zero domain rows) from a foreign, corrupt, or incompatible database.
+        if !is_recoverable_empty_viz_db()? { fail .Decode }
     }
     let state = viz.core.server.State.new(machine, cwd)
     state.set_external_receipt_store(true)
@@ -46,7 +71,7 @@ priv fn open_store(existed: bool, machine: viz.core.Machine, cwd: str, agents: v
         let count = tx.scalar<u64>(sql"SELECT COUNT(*) FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT")?
         if count != 1 { fail .Decode }
     })?
-    Store { instance, server_cwd: cwd.clone(), state, timers: TimerBook.new() }
+    Store { instance, state, timers: TimerBook.new() }
 }
 
 @derive(sql.Row)
@@ -129,6 +154,13 @@ priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Opti
         out.push(viz.core.AttachmentSlot { position: slot.position, blob: canonical_blob })
     }
     .Some(out)
+}
+
+priv fn command_has_attachments(cmd: viz.core.Command) -> bool {
+    match cmd.intent {
+        .Send { attachments, .. } | .Queue { attachments, .. } | .EditQueue { attachments, .. } => !attachments.is_empty()
+        _ => false
+    }
 }
 
 priv fn canonicalize_command_blobs(cmd: viz.core.Command) -> (viz.core.Command, bool) needs { sql.Db } fails { sql.Error } {
@@ -220,7 +252,12 @@ fn insert_attachments(mut tx: sql.Tx, owner: AttachmentOwner, attachments: [viz.
             .Entry(owner_id) => tx.exec(sql"INSERT INTO entry_attachments(entry_cursor, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
             .Turn(owner_id) => tx.exec(sql"INSERT INTO turn_attachments(turn_revision, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
             .Queue(owner_id) => tx.exec(sql"INSERT INTO queue_attachments(queue_id, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
-            .ReceiptItem(owner_id) => tx.exec(sql"INSERT INTO receipt_item_attachments(receipt_item_id, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
+            .ReceiptItem(owner_id) => {
+                let sz = slot.blob.size_bytes
+                let m = slot.blob.mime
+                let fn_name = slot.blob.filename
+                tx.exec(sql"INSERT INTO receipt_item_attachments(receipt_item_id, ord, position, digest, size, mime, filename) VALUES($owner_id,$i,$pos,$d,$sz,$m,$fn_name)")?
+            }
         }
     }
 }
@@ -723,7 +760,7 @@ priv fn persist_delivery_plan(
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         let changed = match action {
             .Attempt(_, _) => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
-            .Advance(_, _, _, _, _, _, _) | .ResolveSteering(_, _, _, _) | .WithdrawQuestion(_, _) | .CancelAllPendingQuestions => {
+            .Advance(_, _, _, _, _, _, _, _) | .ResolveSteering(_, _, _, _) | .WithdrawQuestion(_, _) | .CancelAllPendingQuestions => {
                 tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND version=$version AND instance=$token")?
             }
             .DispatchQueued(_, _, turn, _, _) => {
@@ -752,7 +789,7 @@ priv fn persist_delivery_plan(
                 let n = tx.exec(sql"UPDATE turns SET attempted=1 WHERE session=$session AND sequence=$sequence")?
                 if n != 1 { fail .Decode }
             }
-            .Advance(owner, change, resolved_status, next_queue, halts_target, cancels_q, updated_watches) => {
+            .Advance(owner, change, resolved_status, _, next_queue, halts_target, cancels_q, updated_watches) => {
                 let session = "${owner.id.session.value}"
                 let sequence = "${owner.id.sequence}"
                 let updated: i64 = match change {
@@ -865,8 +902,7 @@ priv fn compute_wipe_next_entry_pos(cmd: viz.core.Command) -> Option<u64> needs 
     }
 }
 
-priv fn lookup_existing_receipt(s: Store, id: viz.core.Operation) -> Option<viz.core.server.StoredReceipt> needs { sql.Db } fails { sql.Error } {
-    let _ = s
+priv fn lookup_existing_receipt(id: viz.core.Operation) -> Option<viz.core.server.StoredReceipt> needs { sql.Db } fails { sql.Error } {
     if id.session.value == 0 || id.sequence == 0 {
         return .None
     }
@@ -892,7 +928,7 @@ priv fn submit_with_effects(
     command_hash: Option<viz.core.CommandHash> = .None,
 ) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error } {
     let next_entry_pos = compute_wipe_next_entry_pos(cmd)?
-    let existing_receipt = lookup_existing_receipt(s, cmd.id)?
+    let existing_receipt = lookup_existing_receipt(cmd.id)?
     let plan = s.state.decide(cmd, now, viz.core.server.DecideContext {
         directory_ok,
         repeating_next_due,

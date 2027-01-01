@@ -1154,3 +1154,28 @@ test "slim Reply stays compact, historical receipts resolve lazily from SQLite, 
         assert(t3_conv.next_selection.effort == .Some(viz.core.EffortLevel { value: "high" }))
     }
 }
+
+test "open_store recovers interrupted first-start DB while refusing foreign DBs without mutating them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // 1. Empty 0-table DB with existed=true recovers cleanly.
+        provide { sql.sqlite.Memory } {
+            let store = open_store(true, viz.core.Machine { value: 1 }, "/recovered")?
+            assert(store.state.snapshot_view().catalog.default_cwd == "/recovered")
+            assert(sql"SELECT COUNT(*) FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".scalar<u64>()? == 1)
+        }
+        // 2. Migrated empty v6 schema with 0 head rows recovers cleanly.
+        provide { sql.sqlite.Memory } {
+            let _ = sql.migrate(migrations().view_of())?
+            assert(sql"SELECT COUNT(*) FROM head".scalar<u64>()? == 0)
+            let store = open_store(true, viz.core.Machine { value: 2 }, "/recovered2")?
+            assert(store.state.snapshot_view().catalog.default_cwd == "/recovered2")
+            assert(sql"SELECT COUNT(*) FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".scalar<u64>()? == 1)
+        }
+        // 3. Foreign SQLite DB is refused cleanly without adding any viz tables.
+        provide { sql.sqlite.Memory } {
+            let _ = sql"CREATE TABLE foreign_app (id INTEGER PRIMARY KEY)".exec()?
+            assert((try open_store(true, viz.core.Machine { value: 1 }, "/nope")) is .Err(.Decode))
+            assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 0)
+        }
+    }
+}

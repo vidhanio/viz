@@ -1,7 +1,7 @@
 namespace lab
 
 // Real-process ACP v1 & v2 checks, multi-harness handoff/recovery/configOptions,
-// and warm-session LRU eviction.
+// and warm-session lifecycle.
 
 @derive(sql.Row)
 priv struct ProcSessionRow {
@@ -148,7 +148,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         let _ = proc_cli(cfg, ["stop", "1"])?
         proc_show_contains(cfg, "1", "started again\n[completed]\n> hold\nstarted\n[cancelled]")?
 
-        // 48 KiB prompt & 48 KiB live streaming reply prove live CLI streaming past the 32 KiB Snapshot preview cap!
+        // 48 KiB prompt & 48 KiB live streaming reply prove unbounded live CLI streaming.
         let big_bytes = std.bytes.Bytes.with_capacity(48 * 1024)
         for _ in 0u64..(48 * 1024) { big_bytes.push_byte(66u8) }
         let big = big_bytes.to_str()?
@@ -752,8 +752,7 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
             let server = proc_start_server(cfg)?
             errdefer proc_abort_server(move server)
 
-            // Regression (B2): a >32 KiB prompt MUST recover from SessionLost with its full prompt intact
-            // rather than silently truncating to the 32 KiB Snapshot.turns preview.
+            // Regression: a >32 KiB prompt recovers from SessionLost with its full prompt intact.
             let tail_marker = "SESSION-LOST-FULL-PROMPT-TAIL-40K"
             let big_prompt = "${std.text.repeat("a", 36_000)}-$tail_marker"
             let recovered = proc_cli(cfg, ["send", tid.clone(), big_prompt])?
@@ -768,5 +767,145 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
             server
         }
         proc_shutdown_server(move s2, cfg, "launches")?
+    }
+}
+
+@tag("process")
+test "streaming liveness, ACP config -32800 isolation, and removed harness isolation" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vs14-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+        let bash = proc_bash()?
+
+        // Continuous-streaming ACP v2 bash harness that floods chunks on "flood" until session/cancel.
+        let flooder = std.path.join(cfg.root, "flooder")
+        proc_write_exec(
+            flooder,
+            """
+#!$bash
+while IFS= read -r line; do
+  case "$$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"flooder","version":"1"},"capabilities":{"session":{}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"messageId":"m1"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update","state":"running"}}}'
+      i=0
+      while [ "$$i" -lt 2000 ]; do
+        printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"x"}}}}'
+        if IFS= read -r -t 0.001 ctrl; then
+          case "$$ctrl" in
+            *'"method":"session/cancel"'*)
+              printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}}}'
+              break
+              ;;
+          esac
+        fi
+        i=$$((i + 1))
+      done
+      ;;
+  esac
+done
+""",
+        )?
+
+        let alpha = std.path.join(cfg.root, "alpha")
+        let beta = std.path.join(cfg.root, "beta")
+        proc_write_exec(alpha, "#!$bash\necho \"alpha $$$$\" >> \"$$HOME/launches\"\nexec \"${cfg.agent_bin}\"\n")?
+        proc_write_exec(beta, "#!$bash\necho \"beta $$$$\" >> \"$$HOME/launches\"\nexec \"${cfg.agent_bin}\"\n")?
+
+        let enc_flood = std.json.encode(flooder)
+        let enc_alpha = std.json.encode(alpha)
+        let enc_beta = std.json.encode(beta)
+        std.sys.write_text(
+            cfg.config,
+            """
+default_harness = "alpha"
+
+[harnesses.alpha]
+program = $enc_alpha
+models = ["script-default", "cancel-model"]
+default_model = "script-default"
+
+[harnesses.beta]
+program = $enc_beta
+
+[harnesses.flooder]
+program = $enc_flood
+""",
+        )?
+
+        let s1 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            // 1. Streaming liveness: while flooder continuously streams chunks on thread 1,
+            //    a second peer connects, creates thread 2, queries show, and stops thread 1 cleanly!
+            let t_flood = proc_cli(cfg, ["thread", "create", "Flood", "--harness", "flooder"])?.trim()
+            let t_ok = proc_cli(cfg, ["thread", "create", "Healthy", "--harness", "alpha"])?.trim()
+            let _ = proc_cli(cfg, ["send", t_flood.clone(), "flood", "--detach"])?
+            // Wait until flooder is actively streaming chunks.
+            assert(std.r#test.wait_until(std.time.seconds(5), std.time.millis(20)) {
+                match (try proc_cli(cfg, ["show", t_flood.clone()])) {
+                    .Ok(txt) => txt.contains("[running]") && txt.contains("xxxx")
+                    .Err(_) => false
+                }
+            })
+            // While streaming continuously, another client connects, runs a turn on thread 2, and stops thread 1!
+            assert(proc_cli(cfg, ["send", t_ok.clone(), "alive"])? == "started alive\n")
+            let _ = proc_cli(cfg, ["stop", t_flood.clone()])?
+            proc_show_contains(cfg, t_flood.clone(), "[cancelled]")?
+
+            // 2. ACP config cancellation (-32800) isolation:
+            //    thread 3 requests model "cancel-model" which responds -32800 to session/set_config_option ->
+            //    ONLY thread 3 interrupts with diagnostic; server stays alive and thread 2 still completes!
+            let t_cfg = proc_cli(cfg, ["thread", "create", "CfgCancel", "--harness", "alpha", "--model", "cancel-model"])?.trim()
+            let cfg_res = proc_cli_raw(cfg, ["send", t_cfg.clone(), "hello"])?
+            assert(!cfg_res.timed_out && cfg_res.status == .Code { code: 6 })
+            proc_show_contains(cfg, t_cfg.clone(), "[interrupted]")?
+            assert(cfg_res.stderr.contains("Cancelled"))
+            assert(proc_cli(cfg, ["show", t_cfg.clone()])?.contains("Cancelled"))
+            assert(proc_cli(cfg, ["send", t_ok.clone(), "still-healthy"])? == "started still-healthy\n")
+
+            // Prepare thread 4 targeting beta before removing beta from config.
+            let t_beta = proc_cli(cfg, ["thread", "create", "BetaThread", "--harness", "beta"])?.trim()
+            assert(t_beta == "4")
+            server
+        }
+        proc_shutdown_server(move s1, cfg)?
+
+        // 3. Removed harness isolation: rewrite config.toml without [harnesses.beta] and restart.
+        let launches_before = proc_read_launches(cfg.root)?.len()
+        std.sys.write_text(
+            cfg.config,
+            """
+default_harness = "alpha"
+
+[harnesses.alpha]
+program = $enc_alpha
+models = ["script-default"]
+default_model = "script-default"
+""",
+        )?
+        let s2 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            let beta_res = proc_cli_raw(cfg, ["send", "4", "must-not-run-alpha"])?
+            assert(!beta_res.timed_out && beta_res.status == .Code { code: 6 })
+            let beta_show = proc_cli(cfg, ["show", "4"])?
+            assert(beta_show.contains("[interrupted]") && beta_show.contains("configured harness 'beta' is not available"))
+            // Default harness alpha was NOT launched for thread 4!
+            assert(proc_read_launches(cfg.root)?.len() == launches_before)
+            // Server is completely healthy and thread 2 (alpha) still executes normally!
+            assert(proc_cli(cfg, ["send", "2", "after-removed-harness"])? == "started after-removed-harness\n")
+            server
+        }
+        proc_shutdown_server(move s2, cfg)?
     }
 }

@@ -672,3 +672,83 @@ allowed_channels = ["300"]
     }
     }
 }
+
+@tag("host")
+test "discord driver: expired RPC retry while bot is disconnected does not busy-spin next_deadline_ns" {
+    let bot_uid = discord.UserId.new(100u64)
+    let ch_ops = discord.ChannelId.new(300u64)
+    let tok = discord.BotToken.parse("MTIzNDU2Nzg5.RETRY_DISC_TOK.abc")?
+    let local = ld_new()
+    ld_add_bot(mut local, bot_uid, "ops-bot", tok)
+    ld_add_channel(mut local, ch_ops, "ops")
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
+    defer std.sync.Shared.release_mutex(move net_shared)
+    let env_shared = drt_make_env([("OPS_TOKEN", tok.expose().to_owned())])
+    defer std.sync.Shared.release_mutex(move env_shared)
+
+    let cfg = """
+harness = "/bin/agent"
+[connectors.discord.ops]
+token_env = "OPS_TOKEN"
+allowed_channels = ["300"]
+"""
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let dir = std.r#test.TempDir.with_prefix("drt-retry-disc-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let state_dir = dir.path()
+    let db_path = std.path.join(state_dir, "viz.db")
+    let sock_path = std.path.join(state_dir, "s")
+    let cfg_path = std.path.join(state_dir, "c.toml")
+    std.sys.write_text(cfg_path, cfg)?
+    let lock = viz.runtime.StoreLock.acquire(db_path)?
+    defer viz.runtime.StoreLock.release(move lock)
+    provide {
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        DrtEnvLayer(env_shared),
+        DrtLocalTransport(net_shared),
+        sql.sqlite.Open(db_path, .{}),
+    } {
+        let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 })?
+        defer { let _ = try viz.runtime.Runtime.close(move r) }
+        let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
+        let d = viz.runtime.DiscordDriver.new(ops.config.discord.view_of(), drt_fast_buckets())
+        defer viz.runtime.DiscordDriver.close(move d)
+
+        let now_ns: u64 = 1_000u64 * DRT_MS
+        drt_handshake(mut d, mut r, ops, mut now_ns)?
+
+        let client_fd = std.sys.Unix.connect(sock_path)?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let peer = r.accept(now_ns)?
+
+        // Queue a send RPC and trigger one 429 retry so next_attempt_ns is scheduled ~50ms ahead.
+        net_shared.with_mutex { mut st => st.shared_429_remaining = 1u64 }
+        assert(d.start_peer_rpc(
+            peer,
+            .DiscordSend { profile: .None, caller: .None, channel_id: 300u64, reply_to: .None, content: "retry me" },
+            r, ops, now_ns,
+        ).is_none())
+        let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
+        now_ns += 10u64 * DRT_MS
+        let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
+        // Now drop the bot's WebSocket so it enters .Reconnecting with a reconnect backoff.
+        net_shared.with_mutex { mut st =>
+            for c in mut st.conns {
+                if c.open { c.open = false }
+            }
+        }
+        let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
+        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Reconnecting)
+
+        // Advance past the RPC's expired next_attempt_ns while still before reconnect_at_ns!
+        now_ns += 400u64 * DRT_MS
+        let .Some(dl) = d.next_deadline_ns(now_ns) else { assert(false); return }
+        assert(dl > now_ns)
+        assert(!(d.step(mut r, ops, now_ns, drt_ts(12u64))?))
+    }
+    }
+}

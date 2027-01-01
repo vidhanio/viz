@@ -5,13 +5,14 @@ test "LoadedConfig.from_file reads TOML file from MemFs and rejects invalid conf
         std.sys.Fs.create_dir("/cfg")?
         std.sys.write_text("/cfg/ok.toml", "harness = \"/bin/agent\"\nacp_version = 2\n")?
         let ok = LoadedConfig.from_file("/cfg/ok.toml")?
-        assert ok.program == "/bin/agent"
-        assert ok.version == .Some(.V2)
+        let ok_ep = ok.resolve_endpoint(viz.core.AgentSelection {})?
+        assert ok_ep.program == "/bin/agent"
+        assert ok_ep.version == .Some(.V2)
         assert ok.agents.default_harness == .Some(viz.core.HarnessName { value: "default" })
         assert ok.agents.harnesses[0].acp_version == .Some(2)
 
         let auto = LoadedConfig.from_toml("harness = \"/bin/single\"\n")?
-        assert auto.version.is_none()
+        assert auto.resolve_endpoint(viz.core.AgentSelection {})?.version.is_none()
         assert auto.agents.harnesses[0].acp_version.is_none()
 
         std.sys.write_text("/cfg/empty.toml", "harness = \"\"\n")?
@@ -72,8 +73,9 @@ harness = "beta"
 model = "b1"
 """
     let s = LoadedConfig.from_toml(toml)?
-    assert s.program == "/bin/alpha"
-    assert s.version.is_none()
+    let def_ep = s.resolve_endpoint(viz.core.AgentSelection {})?
+    assert def_ep.program == "/bin/alpha"
+    assert def_ep.version.is_none()
     assert s.agents.harnesses[0].acp_version.is_none()
     assert s.agents.default_harness == .Some(viz.core.HarnessName { value: "alpha" })
     assert s.agents.harnesses.len() == 2
@@ -83,6 +85,10 @@ model = "b1"
     })?
     assert beta_ep.program == "/bin/beta"
     assert beta_ep.version == .Some(.V1)
+    // Removed/missing explicit harness MUST fail Unavailable instead of routing to default!
+    assert (try s.resolve_endpoint(viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName { value: "removed-harness" })
+    })) is .Err(.Unavailable)
     let .Some(fast) = s.agents.find_preset(viz.core.PresetName { value: "fast" }) else {
         assert false
         return
@@ -258,7 +264,7 @@ user = "alice"
 port = 2222
 """
     let s = LoadedConfig.from_toml(full_toml)?
-    assert s.program == "/bin/alpha"
+    assert s.resolve_endpoint(viz.core.AgentSelection {})?.program == "/bin/alpha"
     assert s.idle_timeout_ns == 120_000_000_000u64
     assert s.agents.harnesses.len() == 1
     assert s.agents.presets.len() == 1

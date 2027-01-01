@@ -196,8 +196,6 @@ priv fn parse_sessions_idle_timeout(root: toml.Value) -> u64 fails { ConfigError
 pub struct LoadedConfig {
     pub source: str = "config.toml"
     pub machine: viz.core.Machine = viz.core.Machine { value: 1u64 }
-    pub program: str
-    priv version: Option<acp.Version>
     pub idle_timeout_ns: u64 = DEFAULT_IDLE_TIMEOUT_NS
     pub agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}
     priv endpoints: Map<viz.core.HarnessName, HarnessEndpoint> = Map.new()
@@ -206,20 +204,13 @@ pub struct LoadedConfig {
 }
 
 fn LoadedConfig.resolve_endpoint(c: LoadedConfig, sel: viz.core.AgentSelection) -> HarnessEndpoint fails { Error } {
-    if c.agents.effective_harness(sel) is .Some(name) {
-        if c.endpoints.lookup(name) is .Some(ep) {
-            return ep
-        }
+    if sel.harness is .Some(explicit) {
+        let .Some(ep) = c.endpoints.lookup(explicit) else { fail .Unavailable }
+        return ep
     }
-    if c.agents.default_harness is .Some(def_name) {
-        if c.endpoints.lookup(def_name) is .Some(def_ep) {
-            return def_ep
-        }
-    }
-    if !c.program.is_empty() {
-        return HarnessEndpoint { program: c.program.clone(), version: c.version }
-    }
-    fail .Unavailable
+    let .Some(def_name) = c.agents.default_harness else { fail .Unavailable }
+    let .Some(def_ep) = c.endpoints.lookup(def_name) else { fail .Unavailable }
+    def_ep
 }
 
 priv fn parse_acp_version(section: str, raw: u64) -> acp.Version fails { ConfigError } {
@@ -316,7 +307,7 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             harnesses: [spec]
             presets: []
         }
-        return LoadedConfig { source: source_name.clone(), machine, program, version, idle_timeout_ns, agents, endpoints, discord, machines }
+        return LoadedConfig { source: source_name.clone(), machine, idle_timeout_ns, agents, endpoints, discord, machines }
     }
     if root.get("harness").is_some() {
         fail .InvalidField { section: "root", field: "harness", detail: "cannot mix top-level harness with [harnesses.*]" }
@@ -443,10 +434,10 @@ pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -
             selection: sel
         })
     }
-    let .Some(default_ep) = endpoints.lookup(default_harness) else {
+    if !endpoints.contains(default_harness) {
         fail .InvalidField { section: "root", field: "default_harness", detail: "missing endpoint for default harness" }
     }
-    LoadedConfig { source: source_name.clone(), machine, program: default_ep.program, version: default_ep.version, idle_timeout_ns, agents, endpoints, discord, machines }
+    LoadedConfig { source: source_name.clone(), machine, idle_timeout_ns, agents, endpoints, discord, machines }
 }
 
 pub fn LoadedConfig.from_file(path: str) -> LoadedConfig needs { std.sys.Fs } fails { ConfigError } {

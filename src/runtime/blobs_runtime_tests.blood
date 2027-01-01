@@ -17,7 +17,7 @@ priv fn rt_blob_submit(
 }
 
 @tag("host")
-test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and restart survival" {
+test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart survival" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.with_prefix("viz-blobs-rt-")?
         defer std.r#test.TempDir.close(move dir)?
@@ -436,26 +436,48 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
         let .Some(take_cmd) = take_cmd_opt else { assert(false); return }
         let .Some(take_reply) = take_reply_opt else { assert(false); return }
 
-        // Boot 2: restart, replay TakeBack receipt, verify dispatched turn attachments & GC retention!
+        // Boot 2: restart, re-upload identical bytes under a new filename, replay TakeBack receipt,
+        // and verify immutable receipt attachments + dispatched turn attachments & GC retention!
         {
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
                 let store = open_store(lock.existed, machine, "")?
                 let blobs = BlobStore.new(blob_dir)
+                // Re-uploading the exact same bytes of GC'd b_pro under a different filename & mime
+                // MUST NOT mutate the already-committed TakeBack receipt!
+                let .BlobStored(reup) = handle_put_blob(
+                    blobs,
+                    std.bytes.of_str("promoted-blob"),
+                    "renamed-after-gc.bin",
+                    .Some("application/octet-stream"),
+                    rt_blob_ts(95),
+                )? else {
+                    assert(false)
+                    return
+                }
+                assert(reup.digest == b_pro.digest && reup.filename == "renamed-after-gc.bin")
+
                 let replayed = rt_blob_submit(mut store, take_cmd, rt_blob_ts(99))?
-                assert(replayed.result == take_reply.result)
-                assert(replayed.taken.len() == 1 && replayed.taken[0].id == take_reply.taken[0].id && replayed.taken[0].prompt == take_reply.taken[0].prompt)
-                assert(replayed.taken[0].attachments.is_empty())
+                assert(same_durable_reply(replayed, take_reply))
+                assert(replayed.taken.len() == 1 && replayed.taken[0].attachments == take_reply.taken[0].attachments)
+                assert(replayed.taken[0].attachments[0].blob == b_pro)
+                assert(replayed.taken[0].attachments[0].blob.filename == "pro.txt")
+                assert(replayed.taken[0].attachments[0].blob.mime == "text/plain")
                 assert(store.state.snapshot_view().turns.any({ t => t.prompt == "q3" && t.attachments.len() == 1 && t.attachments[0].blob == b_dsp }))
+                // GC collects the newly re-uploaded unreferenced blob while keeping b_dsp.
                 let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(store, blobs, 0u64, rt_blob_ts(100))? else {
                     assert(false)
                     return
                 }
-                assert(removed == 0u64 && retained == 1u64)
+                assert(removed == 1u64 && retained == 1u64)
                 assert(handle_get_blob(blobs, b_rep.digest)? == .Refused(.NotFound))
                 assert(handle_get_blob(blobs, b_clr.digest)? == .Refused(.NotFound))
                 assert(handle_get_blob(blobs, b_pro.digest)? == .Refused(.NotFound))
+                // Replaying TakeBack AGAIN after the second GC STILL returns the exact immutable attachments!
+                let replayed2 = rt_blob_submit(mut store, take_cmd, rt_blob_ts(101))?
+                assert(same_durable_reply(replayed2, take_reply))
+                assert(replayed2.taken[0].attachments == take_reply.taken[0].attachments)
             }
         }
     }

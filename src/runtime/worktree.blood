@@ -318,9 +318,27 @@ pub fn UnadmittedWorktree.rollback(move token: UnadmittedWorktree) needs { std.s
     rollback_worktree_inner(repo_root, created.path.path, created.branch, base_oid)?
 }
 
+priv fn cleanup_empty_claimed_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        .None
+    } catch {
+        std.sys.IoError { kind: .NotFound | .NotEmpty, .. } => .None
+        std.sys.IoError { kind, .. } => .Some("cleanup empty dir failed: ${kind.message()}")
+    }
+}
+
+priv fn stderr_indicates_existing_worktree(stderr: str) -> bool {
+    let lower = std.text.ascii_lower_str(stderr)
+    lower.contains("already exists")
+        || lower.contains("already used")
+        || lower.contains("already checked out")
+}
+
 /// Creates a linked git worktree wrapped in a linear `UnadmittedWorktree` token that
-/// captures the intended starting HEAD commit OID BEFORE creation and gates rollback
-/// strictly before admission.
+/// captures the intended starting HEAD commit OID BEFORE creation, atomically claims
+/// `worktree_path` via `mkdir` (`Fs.create_dir`) to eliminate concurrent creation races,
+/// and gates rollback strictly before admission.
 pub fn create_unadmitted_worktree(
     repo_root: RepoRoot,
     worktree_path: str,
@@ -348,18 +366,44 @@ pub fn create_unadmitted_worktree(
             stderr: "HEAD resolved to empty commit OID",
         }
     }
+    if (try std.path.parent(target_path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
+        }
+    }
+    // Atomically claim the destination directory via kernel mkdir(2): if a concurrent
+    // caller wins the race for `target_path`, we fail `AlreadyExists` without touching
+    // the winner's directory or branch.
+    std.sys.Fs.create_dir(target_path) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail .AlreadyExists { path: target_path }
+        std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
+    }
     let preexisting_branch = resolve_branch_tip(repo_root, branch).is_ok()
     let add_out = run_git_cmd([
         "-C", repo_root.path.clone(),
         "worktree", "add", "-b", branch.value.clone(), "--", target_path.clone(), base_oid.clone(),
-    ])?
+    ]) catch {
+        err => {
+            // Non-recursive remove cleans up our empty directory only if git left it empty.
+            let _ = cleanup_empty_claimed_dir(target_path)
+            fail err
+        }
+    }
     if !(add_out.status is .Code { code: 0u8 }) {
         let stderr = add_out.stderr.trim()
-        // Reconcile partial creation (e.g. failing post-checkout hook) only if we created the branch.
-        if !preexisting_branch && resolve_branch_tip(repo_root, branch).is_ok() {
+        // Only roll back if WE created `target_path`, `branch` did not exist before,
+        // stderr does not indicate a concurrent/existing branch or worktree conflict,
+        // AND git actually registered OUR `target_path` as a linked worktree on `branch`
+        // (e.g., failing post-checkout hook). Otherwise only remove our own empty dir.
+        let registered_ours = !preexisting_branch
+            && !stderr_indicates_existing_worktree(stderr)
+            && worktree_owned_by_repo(repo_root, target_path, branch) == .Ok(true)
+        if registered_ours {
             if (try rollback_worktree_inner(repo_root, target_path, branch, base_oid)) is .Err(rb_err) {
                 stderr = if stderr.is_empty() { rb_err.message } else { "$stderr (cleanup: ${rb_err.message})" }
             }
+        } else if cleanup_empty_claimed_dir(target_path) is .Some(note) {
+            stderr = if stderr.is_empty() { note } else { "$stderr ($note)" }
         }
         fail .GitCommandFailed {
             command: "git worktree add",

@@ -623,12 +623,11 @@ pub layer LiveDiscordTransport(move bus: LiveDiscordBus): DiscordTransport {
                 .Some(idx) => {
                     let received = tbl.slots[idx].ev_rx.try_recv()
                     match move received {
-                        .Ok(ev) => {
-                            if ev is .Closed(_) {
-                                live_ws_table_remove_at(mut tbl.slots, idx)
-                            }
-                            ev.clone()
+                        .Ok(.Closed(code)) => {
+                            live_ws_table_remove_at(mut tbl.slots, idx)
+                            .Closed(code)
                         }
+                        .Ok(ev) => ev
                         .Err(.Empty) => .Empty
                         .Err(.Closed) => {
                             live_ws_table_remove_at(mut tbl.slots, idx)

@@ -11,14 +11,13 @@ priv fn sec(n: i64) -> u64 {
     std.time.seconds(n).ns.to_u64()
 }
 
-test "warm pool expires idle sessions by idle_timeout without invented count caps" {
+test "warm pool expires idle sessions by idle_timeout and refreshes expiry on background output" {
     let t1 = warm_target(1, 1)
     let t2 = warm_target(1, 2)
     let t3 = warm_target(1, 3)
     let t4 = warm_target(1, 4)
     let b1 = warm_target(1, 10)
     let b2 = warm_target(1, 11)
-    let b3 = warm_target(1, 12)
     let act = warm_target(1, 20)
     let p2_t1 = warm_target(2, 1)
 
@@ -29,7 +28,7 @@ test "warm pool expires idle sessions by idle_timeout without invented count cap
     assert pool.active.contains(act)
     assert pool.active.len() == 1
 
-    // Many idle sessions coexist without LRU count eviction; refreshing extends expiry.
+    // Many idle sessions coexist without count caps; refreshing extends expiry.
     pool.mark_idle(t1, sec(1))
     pool.mark_idle(t2, sec(2))
     pool.mark_idle(t1, sec(3))
@@ -44,45 +43,45 @@ test "warm pool expires idle sessions by idle_timeout without invented count cap
     assert pool.take_warm_output(t1) == "background build finished; all checks green"
     assert pool.take_warm_output(t1) == ""
 
-    // Background sessions have no count ceiling and are not evicted by idle sweep.
-    pool.mark_background(b1)
-    pool.mark_background(b2)
-    pool.mark_background(b3)
-    assert pool.background.len() == 3
+    // Unsolicited background output refreshes idle expiry instead of leaking workers forever.
+    pool.mark_idle(b1, sec(2))
+    pool.mark_background(b1, sec(8))
+    pool.mark_background(b2, sec(9))
+    assert pool.idle.contains(b1) && pool.idle.contains(b2)
     assert pool.active.contains(act)
 
-    // Advance past fixed 10s idle deadline (t2 at 2s -> 12s, t1 refreshed at 3s -> 13s, t3 at 4s -> 14s).
+    // Advance past t2/t1/t3 deadlines; b1/b2 remain alive until their refreshed deadlines.
     assert pool.sweep(sec(11)).is_empty()
     assert pool.sweep(sec(12)) == [Retired { target: t2, reason: .IdleTimeout }]
     assert pool.sweep(sec(13)) == [Retired { target: t1, reason: .IdleTimeout }]
     assert pool.next_expiry_ns() == .Some(sec(14))
     assert pool.sweep(sec(14)) == [Retired { target: t3, reason: .IdleTimeout }]
+    assert pool.idle.contains(b1) && pool.idle.contains(b2)
+    assert pool.next_expiry_ns() == .Some(sec(18))
+
+    // Once quiet past their refreshed deadlines, background emitters expire cleanly!
+    assert pool.sweep(sec(18)) == [Retired { target: b1, reason: .IdleTimeout }]
+    assert pool.sweep(sec(19)) == [Retired { target: b2, reason: .IdleTimeout }]
     assert pool.idle.is_empty()
     assert pool.next_expiry_ns().is_none()
-    assert pool.background.len() == 3
 
-    // Moving or deleting a thread retires its session (active, idle, or background) and output.
-    pool.mark_idle(t4, sec(15))
+    // Moving or deleting a thread retires its session and buffered output.
+    pool.mark_idle(t4, sec(20))
     pool.push_warm_output(t4, "unsent")
     assert pool.retire(t4, .Moved) == .Some(Retired { target: t4, reason: .Moved })
     assert !pool.idle.contains(t4)
     assert pool.take_warm_output(t4) == ""
     assert pool.retire(t4, .Moved) is .None
 
-    pool.mark_idle(p2_t1, sec(16))
-    pool.push_warm_output(b3, "bg output")
+    pool.mark_idle(p2_t1, sec(21))
     pool.push_warm_output(p2_t1, "p2 output")
-    assert pool.retire(b3, .Deleted) == .Some(Retired { target: b3, reason: .Deleted })
     assert pool.retire(act, .Deleted) == .Some(Retired { target: act, reason: .Deleted })
     assert pool.active.is_empty()
-    assert !pool.background.contains(b3)
-    assert pool.background.contains(b1) && pool.background.contains(b2)
-    assert pool.take_warm_output(b3) == ""
     assert pool.idle.contains(p2_t1)
     assert pool.take_warm_output(p2_t1) == "p2 output"
 }
 
-test "warm pool simulation enforces TTI expiry cleanly with unbounded idle and background counts" {
+test "warm pool simulation enforces TTI expiry cleanly across active, idle, and background refresh" {
     let ttl_s = 10i64
     let pool = WarmPool.new(sec(ttl_s))
     let now_s = 0i64
@@ -100,8 +99,10 @@ test "warm pool simulation enforces TTI expiry cleanly with unbounded idle and b
             pool.mark_idle(t, sec(now_s))
             idle_since.insert(t, now_s)
         } else if action == 2 {
-            pool.mark_background(t)
-            let _ = idle_since.remove(t)
+            pool.mark_background(t, sec(now_s))
+            if !pool.active.contains(t) {
+                idle_since.insert(t, now_s)
+            }
         } else {
             let swept = pool.sweep(sec(now_s))
             for r in swept {
@@ -121,5 +122,4 @@ test "warm pool simulation enforces TTI expiry cleanly with unbounded idle and b
     }
     assert pool.active.is_empty()
     assert pool.idle.is_empty()
-    assert pool.background.is_empty()
 }

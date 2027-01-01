@@ -254,9 +254,11 @@ CREATE TABLE receipt_item_attachments (
     ord INTEGER NOT NULL,
     position INTEGER NOT NULL,
     digest TEXT NOT NULL,
+    size INTEGER NOT NULL CHECK (size > 0),
+    mime TEXT NOT NULL,
+    filename TEXT NOT NULL,
     PRIMARY KEY (receipt_item_id, ord)
 ) STRICT;
-CREATE INDEX receipt_item_attachments_by_digest ON receipt_item_attachments(digest);
 CREATE TABLE entries (
     cursor INTEGER PRIMARY KEY AUTOINCREMENT,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,

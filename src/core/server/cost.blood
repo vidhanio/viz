@@ -33,10 +33,6 @@ pub fn Currency.as_str(c: Currency) -> str {
     c.value.clone()
 }
 
-pub fn Currency.view_str(c: Currency) -> view str from { c } {
-    c.value
-}
-
 /// Non-negative exact monetary amount denominated in a single currency.
 @sealed
 @derive(Eq)

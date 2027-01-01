@@ -97,7 +97,7 @@ test "ops runtime: ServerOps lifecycle, begin_server_shutdown cleanup, and redac
             watchdog: .Some(WatchdogSchedule { timeout_usec: 20_000_000u64, heartbeat_usec: 10_000_000u64 }),
         }
         let ops = ServerOps.from_file(state_dir, config_path, move bridge)?
-        assert(ops.config.program == "/bin/alpha")
+        assert(ops.config.resolve_endpoint(viz.core.AgentSelection {})?.program == "/bin/alpha")
         assert(ops.config.idle_timeout_ns == 300_000_000_000u64)
 
         {
@@ -427,9 +427,32 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
             let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
             let gen1 = viz.core.SessionGen { value: 1 }
             let gen2 = viz.core.SessionGen { value: 2 }
+            let machine = viz.core.Machine { value: 1 }
+            assert(r.submit_internal(viz.core.Command {
+                id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 1 },
+                machine, intent: .StartThread { title: "Evict1" },
+            }, viz.core.Timestamp { value: 1 })?.result is .Accepted(_))
+            assert(r.submit_internal(viz.core.Command {
+                id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 2 },
+                machine, intent: .StartThread { title: "Evict2" },
+            }, viz.core.Timestamp { value: 2 })?.result is .Accepted(_))
 
             r.store.state.set_commands(t1, "alpha", gen1, [("plan", "create plan"), ("review", "review code")])
             r.store.state.set_commands(t2, "alpha", gen2, [("keep", "untouched")])
+            r.store.state.record_task(viz.core.BackgroundTask {
+                id: viz.core.TaskId { value: "task-active-1" },
+                target: t1, kind: .Tool, title: "Running job", status: .Running,
+                harness: "alpha", model: .None, session_gen: gen1,
+                background: true, cancellable: true, updated_at: viz.core.Timestamp { value: 10 },
+            })
+            r.store.state.record_task(viz.core.BackgroundTask {
+                id: viz.core.TaskId { value: "task-active-2" },
+                target: t2, kind: .Tool, title: "Other thread job", status: .Running,
+                harness: "alpha", model: .None, session_gen: gen2,
+                background: true, cancellable: true, updated_at: viz.core.Timestamp { value: 10 },
+            })
+            let q1 = r.ask_question(t1, .Url { message: "Idle OAuth", url: "https://example.invalid/auth" }, viz.core.Timestamp { value: 11 })?
+            let q2 = r.ask_question(t2, .Url { message: "Keep Q2", url: "https://example.invalid/keep" }, viz.core.Timestamp { value: 12 })?
             r.pending_answers.push((t1, viz.core.QuestionId { value: 10 }, .Decline))
             r.pending_answers.push((t2, viz.core.QuestionId { value: 20 }, .Decline))
             r.pending_cancels.push((t1, viz.core.TaskId { value: "task-1" }, .Tool, gen1))
@@ -447,21 +470,52 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
                 harness_name: "alpha",
                 model_name: .None,
                 effort_name: .None,
+                effective_selection: viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "alpha" }) },
                 instructions: "",
                 pinned: .None,
             }
+            // Simulate an idle pending question owned by this worker's ticket.
+            let dummy_client = acp.Client.new()
+            let _ = dummy_client.initialize(.V2)?
+            let _ = dummy_client.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}}")?
+            let _ = dummy_client.open("/work", .None)?
+            let _ = dummy_client.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
+            let .Asked(inq) = dummy_client.receive("{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s1\",\"mode\":\"url\",\"message\":\"Idle OAuth\",\"url\":\"https://example.invalid/auth\",\"elicitationId\":\"e1\"}}")? else {
+                assert(false)
+                return
+            }
             let worker = Worker.launch(job, gen1, acp.Version.V2, .None, WorkerRoutingEnv {})?
+            Worker.register_ticket(mut worker, q1, inq.ticket)
+
             let workers = Vec.new_linear<Worker>()
             defer close_workers(move workers)
             workers.push_linear(move worker)
             let pool = WarmPool.new(60_000_000_000u64)
             pool.mark_active(t1)
 
-            evict_worker(mut r, mut workers, mut pool, mut ops, 0u64, .Stopped, "test_evict")?
+            evict_worker(mut r, mut workers, mut pool, mut ops, 0u64, .Stopped, "test_evict", viz.core.Timestamp { value: 100 })?
             assert(workers.is_empty_linear())
             assert(r.snapshot_view().commands.len() == 1u64 && r.snapshot_view().commands[0].target == t2 && r.snapshot_view().commands[0].name == "keep")
             assert(r.pending_answers.len() == 1u64 && r.pending_answers[0].0 == t2)
             assert(r.pending_cancels.len() == 1u64 && r.pending_cancels[0].0 == t2)
+
+            // Evicted worker's active task MUST be retired (.Failed, non-cancellable) while t2's stays running & cancellable.
+            let retired_t1 = false
+            let running_t2 = false
+            for task in r.snapshot_view().tasks {
+                if task.id == (viz.core.TaskId { value: "task-active-1" }) {
+                    assert(task.status == .Failed && !task.cancellable)
+                    retired_t1 = true
+                } else if task.id == (viz.core.TaskId { value: "task-active-2" }) {
+                    assert(task.status == .Running && task.cancellable)
+                    running_t2 = true
+                }
+            }
+            assert(retired_t1 && running_t2)
+            // Orphaned idle pending question q1 MUST be withdrawn from State & SQLite while q2 remains pending!
+            assert(r.snapshot_view().questions.len() == 1u64 && r.snapshot_view().questions[0].id == q2)
+            let q1_id = q1.value
+            assert(sql"SELECT status FROM questions WHERE id=$q1_id".scalar<str>()? == "cancelled")
 
             let t1_logs = read_thread_logs(state_dir, t1.thread, 10u64)?
             assert(t1_logs.len() == 1u64)

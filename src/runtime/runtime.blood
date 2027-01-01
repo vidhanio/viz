@@ -30,7 +30,6 @@ priv struct PendingNext {
 
 pub linear struct Runtime {
     priv store: Store
-    priv state_dir: str
     priv blobs: BlobStore
     priv listener: viz.runtime.wire.Listener
     priv zones: Map<str, time.TimeZone>
@@ -76,12 +75,8 @@ pub fn Runtime.open(
     agents: viz.core.AgentCatalog = viz.core.AgentCatalog {},
     blob_dir: Option<str> = .None,
 ) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
-    let cwd = if lock.existed {
-        ""
-    } else {
-        let .Ok(resolved) = try std.sys.Fs.resolve(".") else { fail .Storage }
-        resolved
-    }
+    let cwd = (try std.sys.Fs.resolve(".")).ok() ?? ""
+    if !lock.existed && cwd.is_empty() { fail .Storage }
     let .Ok(store) = try open_store(lock.existed, machine, cwd, agents) else { fail .Storage }
     let state_dir = std.path.parent(socket) ?? "."
     let resolved_blob_dir = match blob_dir {
@@ -101,7 +96,7 @@ pub fn Runtime.open(
     }
     cleanup_stale_socket(socket)?
     let listener = viz.runtime.wire.Listener.bind(socket)?
-    Runtime { store, state_dir, blobs, listener, zones }
+    Runtime { store, blobs, listener, zones }
 }
 
 pub fn Runtime.find_bot_for_discord_profile(r: Runtime, profile: str) -> Option<(viz.core.Target, bool)> {
@@ -167,14 +162,24 @@ pub fn Runtime.submit_internal(
 ) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { Error } {
     let raw_hash = cmd.hash()
     let repeating_due = compute_repeating_due(cmd, now, mut r.zones, mut r.store.missing_zones)
-    let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd) catch { _ => fail Error.Storage }
-    let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
-    let dir_ok = valid_directory(canon_cmd)
-    let effects = try {
-        submit_with_effects(mut r.store, canon_cmd, now, dir_ok, repeating_due, blobs, .Some(raw_hash))?
-    } catch {
-        Error.Stale => fail Error.Stale
-        _ => fail Error.Storage
+    let effects = if command_has_attachments(cmd) {
+        let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd) catch { _ => fail Error.Storage }
+        let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
+        let dir_ok = valid_directory(canon_cmd)
+        try {
+            submit_with_effects(mut r.store, canon_cmd, now, dir_ok, repeating_due, blobs, .Some(raw_hash))?
+        } catch {
+            Error.Stale => fail Error.Stale
+            _ => fail Error.Storage
+        }
+    } else {
+        let dir_ok = valid_directory(cmd)
+        try {
+            submit_with_effects(mut r.store, cmd, now, dir_ok, repeating_due, .Available, .Some(raw_hash))?
+        } catch {
+            Error.Stale => fail Error.Stale
+            _ => fail Error.Storage
+        }
     }
     if effects.answered is .Some((target, qid, val)) {
         r.pending_answers.push((target, qid, val))
@@ -534,8 +539,15 @@ pub fn Runtime.step_with_discord(
     true
 }
 
-pub fn Runtime.progress(mut r: Runtime, owner: viz.core.server.Finished, change: viz.core.server.Progress, now: viz.core.Timestamp = viz.core.Timestamp { value: 0 }, binding: Option<Binding> = .None) needs { sql.Db } fails { Error } {
-    let .Ok(plan) = try r.store.state.plan_advance(owner, change, now) else { fail .Unavailable }
+pub fn Runtime.progress(
+    mut r: Runtime,
+    owner: viz.core.server.Finished,
+    change: viz.core.server.Progress,
+    now: viz.core.Timestamp = viz.core.Timestamp { value: 0 },
+    binding: Option<Binding> = .None,
+    active_selection: Option<viz.core.AgentSelection> = .None,
+) needs { sql.Db } fails { Error } {
+    let .Ok(plan) = try r.store.state.plan_advance(owner, change, now, active_selection) else { fail .Unavailable }
     r.commit_plan(move plan, binding)?
 }
 

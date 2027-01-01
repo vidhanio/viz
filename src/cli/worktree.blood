@@ -138,16 +138,23 @@ fn run_in_worktree(
     }
     let wt_path = token.path().to_owned()
     let allocated = match PreparedWorktreeRun.allocate_thread(move prepared, wt_path.clone()) {
-        .Ok(alloc) => move alloc
-        .Err(code) => {
+        .Admitted(alloc) => move alloc
+        .DefinitiveRefusal(code) => {
             let wt_branch = token.branch().to_owned()
             if (try viz.runtime.UnadmittedWorktree.rollback(move token)) is .Err(err) {
                 std.sys.Stdio.eprintln("warning: failed to roll back worktree '$wt_path' (branch '$wt_branch'): ${err.message}")
             }
             return code
         }
+        .Uncertain(code) => {
+            // Transport dropped after sending StartThread: server may have committed the thread,
+            // so linearly commit/preserve the worktree and NEVER roll it back.
+            let preserved = viz.runtime.UnadmittedWorktree.commit(move token)
+            std.sys.Stdio.eprintln("worktree preserved at ${preserved.path.path} (branch ${preserved.branch.value})")
+            return code
+        }
     }
-    // Linear handoff: commit worktree ownership BEFORE Submit can reach the server.
+    // Linear handoff: commit worktree ownership BEFORE refresh or Submit can touch the server.
     // From this point on, `token` is consumed and rollback is statically impossible.
     let admitted = viz.runtime.UnadmittedWorktree.commit(move token)
     let code = match (try AllocatedWorktreeRun.finish_admitted(move allocated)) {

@@ -17,7 +17,6 @@ pub struct WarmPool {
     priv idle_ttl_ns: u64
     priv active: Set<viz.core.Target> = Set.new<viz.core.Target>()
     priv idle: Map<viz.core.Target, u64> = Map.new<viz.core.Target, u64>()
-    priv background: Set<viz.core.Target> = Set.new<viz.core.Target>()
     priv outputs: Map<viz.core.Target, str> = Map.new<viz.core.Target, str>()
 }
 
@@ -72,28 +71,25 @@ pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64) -> Vec<Retired> {
 
 pub fn WarmPool.mark_active(mut p: WarmPool, target: viz.core.Target) {
     let _ = p.idle.remove(target)
-    let _ = p.background.remove(target)
     let _ = p.active.insert(target)
 }
 
 pub fn WarmPool.mark_idle(mut p: WarmPool, target: viz.core.Target, now_ns: u64) -> Vec<Retired> {
     let _ = p.active.remove(target)
-    let _ = p.background.remove(target)
     let retired = p.sweep(now_ns)
     p.idle.insert(target, now_ns)
     retired
 }
 
-pub fn WarmPool.mark_background(mut p: WarmPool, target: viz.core.Target) {
-    let _ = p.active.remove(target)
-    let _ = p.idle.remove(target)
-    let _ = p.background.insert(target)
+/// Refreshes the idle expiry timestamp when an idle worker emits unsolicited background output,
+/// keeping active background emitters alive without permanently leaking resident workers.
+pub fn WarmPool.mark_background(mut p: WarmPool, target: viz.core.Target, now_ns: u64) {
+    if p.active.contains(target) { return }
+    p.idle.insert(target, now_ns)
 }
 
 pub fn WarmPool.retire(mut p: WarmPool, target: viz.core.Target, reason: RetireReason) -> Option<Retired> {
-    let seen = p.active.remove(target)
-        || p.idle.remove(target).is_some()
-        || p.background.remove(target)
+    let seen = p.active.remove(target) || p.idle.remove(target).is_some()
     evict_target_output(mut p, target)
     if seen { .Some(Retired { target, reason }) } else { .None }
 }

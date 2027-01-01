@@ -438,7 +438,7 @@ fn decide_stop(
                     stopping_turns.push(turn.id)
                     any_work = true
                 } else if turn.status == .Accepted && s.pending.contains(turn.id) {
-                    if s.attempted.contains(turn.id) {
+                    if s.attempted(turn.id) {
                         stopping_turns.push(turn.id)
                     } else {
                         cancelled_turns.push(turn.id)
@@ -456,7 +456,7 @@ fn decide_stop(
                         stopping_turns.push(turn.id)
                         break
                     } else if turn.status == .Accepted && s.pending.contains(turn.id) {
-                        if s.attempted.contains(turn.id) {
+                        if s.attempted(turn.id) {
                             stopping_turns.push(turn.id)
                         } else {
                             cancelled_turns.push(turn.id)
@@ -529,7 +529,7 @@ fn decide_stop_tree(
         if turn.status == .Running {
             stopping_turns.push(turn.id)
         } else if turn.status == .Accepted && s.pending.contains(turn.id) {
-            if s.attempted.contains(turn.id) {
+            if s.attempted(turn.id) {
                 stopping_turns.push(turn.id)
             } else {
                 cancelled_turns.push(turn.id)

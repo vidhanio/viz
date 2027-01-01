@@ -16,6 +16,11 @@ priv struct DeltaEntry {
     priv delta: viz.core.Delta
 }
 
+priv struct PendingWork {
+    priv cmd: viz.core.Command
+    priv attempted: bool = false
+}
+
 pub struct State {
     // Includes receipt-only writes and work completions invisible to observers.
     priv next_project: u64 = 1
@@ -30,8 +35,7 @@ pub struct State {
     priv receipts: Map<viz.core.Operation, StoredReceipt> = Map.new()
     priv external_receipts: bool = false
     priv snapshot: viz.core.Snapshot
-    priv pending: Map<viz.core.Operation, viz.core.Command> = Map.new()
-    priv attempted: Set<viz.core.Operation> = Set.new()
+    priv pending: Map<viz.core.Operation, PendingWork> = Map.new()
     priv subscriptions: SubscriptionBook = SubscriptionBook.new()
     priv costs: CostLedger = CostLedger.new()
 }
@@ -155,10 +159,13 @@ pub fn State.hydrate(move data: PersistedState) -> State {
     }
     std.Vec.drain_with(move data.pending) { move pair =>
         let (id, cmd) = move pair
-        s.pending.insert(id, move cmd)
+        s.pending.insert(id, PendingWork { cmd: move cmd })
     }
     for id in data.attempted {
-        let _ = s.attempted.insert(id)
+        if s.pending.remove(id) is .Some(work) {
+            work.attempted = true
+            s.pending.insert(id, move work)
+        }
     }
     for rec in data.receipts {
         s.receipts.insert(rec.id, rec.clone())
@@ -223,7 +230,8 @@ pub fn State.pending_count(s: State) -> u64 {
 }
 
 pub fn State.work(s: State, id: viz.core.Operation) -> viz.core.Command fails { NotFound } {
-    s.pending.get(id)?
+    let .Some(work) = s.pending.get_view(id) else { fail NotFound {} }
+    work.cmd.clone()
 }
 
 @derive(Copy, Eq)
@@ -846,7 +854,7 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                     machine: s.snapshot.machine,
                     intent: .Send { thread: target.thread, prompt: turn.prompt.clone(), attachments: turn.attachments.clone() },
                 }
-                s.pending.insert(turn.id, work_cmd)
+                s.pending.insert(turn.id, PendingWork { cmd: move work_cmd })
                 if evicted is .Some(id) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != id } }
                 s.snapshot.turns.push(turn.clone())
                 s.push_delta(.TurnUpsert { revision, turn: move turn, evicted })
@@ -1067,15 +1075,17 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
     plan.reply.sync_seq = to_seq
     if plan.record {
         s.version += 1
-        s.store_receipt(StoredReceipt {
-            id: plan.reply.id,
-            command_hash: plan.command_hash,
-            allocated: plan.reply.allocated,
-            disposition: plan.reply.disposition,
-            taken: plan.reply.taken.clone(),
-            halted: plan.reply.halted.clone(),
-            result: plan.reply.result,
-        })
+        if !s.external_receipts {
+            s.store_receipt(StoredReceipt {
+                id: plan.reply.id,
+                command_hash: plan.command_hash,
+                allocated: plan.reply.allocated,
+                disposition: plan.reply.disposition,
+                taken: plan.reply.taken.clone(),
+                halted: plan.reply.halted.clone(),
+                result: plan.reply.result,
+            })
+        }
     }
     .Some(Committed { reply: plan.reply, from_seq, to_seq })
 }
@@ -1138,8 +1148,8 @@ pub fn State.referenced_blobs(s: State) -> Set<viz.core.BlobDigest> {
         }
     }
     for key in s.pending.keys_view() {
-        if s.pending.get_view(key) is .Some(cmd) {
-            if cmd.intent is .Send { attachments, .. } | .Queue { attachments, .. } {
+        if s.pending.get_view(key) is .Some(work) {
+            if work.cmd.intent is .Send { attachments, .. } | .Queue { attachments, .. } {
                 for slot in attachments {
                     let _ = refs.insert(slot.blob.digest.clone())
                 }
@@ -1154,7 +1164,7 @@ pub fn State.version(s: State) -> u64 {
 }
 
 pub fn State.attempted(s: State, id: viz.core.Operation) -> bool {
-    s.attempted.contains(id)
+    if s.pending.get_view(id) is .Some(work) { work.attempted } else { false }
 }
 
 pub fn Plan.version(p: Plan) -> u64 { p.version.number }
