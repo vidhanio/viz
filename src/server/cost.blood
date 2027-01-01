@@ -182,23 +182,17 @@ priv fn sort_usage_views(mut out: Vec<viz.contract.ThreadUsageView>) {
     out.sort_by { a, b => a.target.cmp(b.target) }
 }
 
-/// Projects stored per-thread usage reports into sorted, lightweight snapshot views
-/// capped at `MAX_THREAD_USAGE`.
+/// Projects stored per-thread usage reports into sorted snapshot views.
 pub fn CostLedger.to_views(l: CostLedger) -> Vec<viz.contract.ThreadUsageView> {
     let out: Vec<viz.contract.ThreadUsageView> = []
     l.reports.for_each { target, report =>
         out.push(build_usage_view(target, report))
     }
     sort_usage_views(mut out)
-    if out.len() > viz.contract.MAX_THREAD_USAGE {
-        out.slice(0, viz.contract.MAX_THREAD_USAGE)
-    } else {
-        out
-    }
+    out
 }
 
-/// Projects stored per-thread usage reports for an on-demand `Request.Usage(scope)` query,
-/// avoiding the 64-thread snapshot cap (bounded only by `MAX_USAGE_QUERY_THREADS`).
+/// Projects stored per-thread usage reports for an on-demand `Request.Usage(scope)` query.
 pub fn CostLedger.to_report_views(
     l: CostLedger,
     catalog: view viz.contract.Catalog,
@@ -221,11 +215,7 @@ pub fn CostLedger.to_report_views(
         out.push(build_usage_view(target, report))
     }
     sort_usage_views(mut out)
-    if out.len() > viz.contract.MAX_USAGE_QUERY_THREADS {
-        out.slice(0, viz.contract.MAX_USAGE_QUERY_THREADS)
-    } else {
-        out
-    }
+    out
 }
 
 priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { CostError } {

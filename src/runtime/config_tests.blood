@@ -17,9 +17,6 @@ test "LoadedConfig.from_file reads TOML file from MemFs and rejects invalid conf
         std.sys.write_text("/cfg/empty.toml", "harness = \"\"\n")?
         assert (try LoadedConfig.from_file("/cfg/empty.toml")).is_err()
 
-        std.sys.write_text("/cfg/long.toml", "harness = \"${std.text.repeat("a", 4097)}\"\n")?
-        assert (try LoadedConfig.from_file("/cfg/long.toml")).is_err()
-
         std.sys.write_text("/cfg/bad_ver.toml", "harness = \"/bin/agent\"\nacp_version = 3\n")?
         assert (try LoadedConfig.from_file("/cfg/bad_ver.toml")).is_err()
 
@@ -242,13 +239,6 @@ EMPTY_VAL = ""
     assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\nargs = \"--acp\"\n")).is_err()
     assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\nargs = [123]\n")).is_err()
     assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\nargs = [\"a\\u0000b\"]\n")).is_err()
-
-    let many_args = ""
-    for i in 0..65 {
-        if i > 0 { many_args.push(", ") }
-        many_args.push("\"$i\"")
-    }
-    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\nargs = [$many_args]\n")).is_err()
 
     assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"\" = \"v\"\n")).is_err()
     assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"A=B\" = \"v\"\n")).is_err()

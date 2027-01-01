@@ -1,14 +1,5 @@
 namespace viz.contract
 
-pub const MAX_QUESTIONS: u64 = 128
-pub const MAX_QUESTION_OPTIONS: u64 = 128
-pub const MAX_FORM_FIELDS: u64 = 64
-pub const MAX_QUESTION_TEXT: u64 = 4096
-pub const MAX_TASKS: u64 = 128
-pub const MAX_NOTICES: u64 = 128
-pub const MAX_COMMANDS: u64 = 128
-pub const MAX_ACTIVITY_TEXT: u64 = 512
-
 /// Monotonic server-assigned identifier for a pending or resolved question.
 @derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct QuestionId { pub value: u64 }
@@ -197,7 +188,7 @@ pub struct AgentCommandInfo {
     pub session_gen: SessionGen = SessionGen { value: 0 }
 }
 
-/// Inserts or updates a task in `s.tasks`, preserving the deterministic `MAX_TASKS` eviction rule.
+/// Inserts or updates a task in `s.tasks`.
 pub fn Snapshot.upsert_task(mut s: Snapshot, move task: BackgroundTask) -> BackgroundTask {
     for existing in mut s.tasks {
         if existing.target == task.target && existing.id == task.id && existing.session_gen == task.session_gen {
@@ -210,30 +201,13 @@ pub fn Snapshot.upsert_task(mut s: Snapshot, move task: BackgroundTask) -> Backg
             return existing.clone()
         }
     }
-    if s.tasks.len() >= MAX_TASKS {
-        let drop_idx: u64 = 0
-        for i in 0..s.tasks.len() {
-            if s.tasks[i].status.is_terminal() {
-                drop_idx = i
-                break
-            }
-        }
-        let next: Vec<BackgroundTask> = []
-        for i in 0..s.tasks.len() {
-            if i != drop_idx { next.push(s.tasks[i].clone()) }
-        }
-        s.tasks = next
-    }
     let stored = task.clone()
     s.tasks.push(move task)
     stored
 }
 
-/// Appends a notice entry to `s.notices` bounded by `MAX_NOTICES`.
+/// Appends a notice entry to `s.notices`.
 pub fn Snapshot.push_notice(mut s: Snapshot, move notice: NoticeEntry) {
-    if s.notices.len() >= MAX_NOTICES {
-        s.notices = s.notices.slice(1, s.notices.len())
-    }
     s.notices.push(move notice)
 }
 
@@ -244,7 +218,6 @@ pub fn Snapshot.replace_commands(mut s: Snapshot, target: Target, commands: [Age
         if existing.target != target { kept.push(existing.clone()) }
     }
     for cmd in commands {
-        if kept.len() >= MAX_COMMANDS { break }
         kept.push(cmd.clone())
     }
     s.commands = kept

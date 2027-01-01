@@ -26,9 +26,6 @@ priv fn remove_if_present(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv const BLOB_MAX_FILENAME_BYTES: u64 = 255u64
-priv const BLOB_MAX_MIME_BYTES: u64 = 255u64
-
 priv fn is_valid_mime_token_char(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
         || (b >= 'A' && b <= 'Z')
@@ -40,7 +37,6 @@ priv fn is_valid_mime_token_char(b: u8) -> bool {
 }
 
 priv fn validate_blob_filename(filename: str) -> str fails { viz.contract.BlobError } {
-    if filename.len() > BLOB_MAX_FILENAME_BYTES { fail .Io }
     if filename == "." || filename == ".." || filename.contains("..") { fail .Io }
     let bytes: [u8] = filename
     for b in bytes {
@@ -53,7 +49,7 @@ priv fn validate_blob_filename(filename: str) -> str fails { viz.contract.BlobEr
 
 priv fn validate_explicit_mime(raw: str) -> str fails { viz.contract.BlobError } {
     let cleaned = raw.trim()
-    if cleaned.is_empty() || cleaned.len() > BLOB_MAX_MIME_BYTES { fail .Io }
+    if cleaned.is_empty() { fail .Io }
     let slash_idx = std.text.find(cleaned, "/") catch { NotFound {} => fail .Io }
     if slash_idx == 0u64 || slash_idx + 1u64 >= cleaned.len() { fail .Io }
     let bytes: [u8] = cleaned

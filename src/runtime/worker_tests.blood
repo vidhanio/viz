@@ -124,26 +124,6 @@ test "merge_worker_env enforces safe baseline allowlist, injects owning server r
     assert !entries.contains("VIZ_THREAD=777")
 }
 
-test "format_unknown_steer_note truncates to MAX_QUEUE_NOTE on UTF-8 char boundary" {
-    let short_note = format_unknown_steer_note("deferred")
-    assert short_note == "steering returned unknown outcome (deferred)"
-    assert short_note.len() <= viz.contract.MAX_QUEUE_NOTE
-
-    let long_ascii = ""
-    for _ in 0..400 { long_ascii.push("x") }
-    let trunc_ascii = format_unknown_steer_note(long_ascii)
-    assert trunc_ascii.len() == viz.contract.MAX_QUEUE_NOTE
-
-    let long_utf8 = ""
-    for _ in 0..120 { long_utf8.push("é") }
-    let trunc_utf8 = format_unknown_steer_note(long_utf8)
-    assert trunc_utf8.len() <= viz.contract.MAX_QUEUE_NOTE
-    assert trunc_utf8.len() >= viz.contract.MAX_QUEUE_NOTE - 3
-    let chars: u64 = 0
-    for _ in trunc_utf8.chars() { chars += 1 }
-    assert chars > 0
-}
-
 test "append_rolling_tail_bytes preserves split UTF-8 codepoints and retains last 512 bytes" {
     let buf: Vec<u8> = []
     let banner = ""

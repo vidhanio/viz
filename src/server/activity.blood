@@ -1,22 +1,16 @@
 namespace viz.server
 
-priv fn trim_activity_text(text: str, limit: u64) -> str {
-    if text.len() <= limit { return text.clone() }
-    let end = text.floor_char_boundary(limit)
-    text[0..end].clone()
-}
-
 /// Records or updates a live tool/terminal task tagged with session provenance.
 pub fn State.record_task(mut s: State, move task: viz.contract.BackgroundTask) {
     if task.id.value.is_empty() { return }
     let clean = viz.contract.BackgroundTask {
-        id: viz.contract.TaskId { value: trim_activity_text(task.id.value, viz.contract.MAX_ACTIVITY_TEXT) },
+        id: task.id,
         target: task.target,
         kind: task.kind,
-        title: trim_activity_text(task.title, viz.contract.MAX_ACTIVITY_TEXT),
+        title: task.title,
         status: task.status,
-        harness: trim_activity_text(task.harness, viz.contract.MAX_AGENT_NAME),
-        model: task.model.map { move m => trim_activity_text(m, viz.contract.MAX_AGENT_NAME) },
+        harness: task.harness,
+        model: task.model,
         session_gen: task.session_gen,
         background: task.background,
         cancellable: task.cancellable && !task.status.is_terminal(),
@@ -32,9 +26,9 @@ pub fn State.record_notice(mut s: State, move notice: viz.contract.NoticeEntry) 
     let clean = viz.contract.NoticeEntry {
         target: notice.target,
         severity: notice.severity,
-        title: trim_activity_text(notice.title, viz.contract.MAX_QUESTION_TEXT),
-        harness: trim_activity_text(notice.harness, viz.contract.MAX_AGENT_NAME),
-        model: notice.model.map { move m => trim_activity_text(m, viz.contract.MAX_AGENT_NAME) },
+        title: notice.title,
+        harness: notice.harness,
+        model: notice.model,
         session_gen: notice.session_gen,
         background: notice.background,
         created_at: notice.created_at,
@@ -51,20 +45,14 @@ pub fn State.set_commands(
     session_gen: viz.contract.SessionGen,
     commands: [(str, str)],
 ) {
-    let other_count: u64 = 0
-    for existing in s.snapshot.commands {
-        if existing.target != target { other_count += 1 }
-    }
-    let clean_harness = trim_activity_text(harness, viz.contract.MAX_AGENT_NAME)
     let added: Vec<viz.contract.AgentCommandInfo> = []
     for (name, description) in commands {
         if name.trim().is_empty() { continue }
-        if other_count + added.len() >= viz.contract.MAX_COMMANDS { break }
         added.push(viz.contract.AgentCommandInfo {
             target,
-            name: trim_activity_text(name.trim(), viz.contract.MAX_AGENT_NAME),
-            description: trim_activity_text(description, viz.contract.MAX_ACTIVITY_TEXT),
-            harness: clean_harness.clone(),
+            name: name.trim().clone(),
+            description: description.clone(),
+            harness: harness.clone(),
             session_gen,
         })
     }
@@ -96,7 +84,7 @@ fn State.clear_activity_for_scope(mut s: State, scope: viz.contract.Target) {
 /// superseded generation can never be cancelled after a newer generation has taken over.
 fn State.validate_cancel_task(s: State, target: viz.contract.Target, task_id: viz.contract.TaskId) -> (viz.contract.TaskKind, viz.contract.SessionGen) fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(target) { fail .UnknownThread }
-    if task_id.value.is_empty() || task_id.value.len() > viz.contract.MAX_ACTIVITY_TEXT { fail .Invalid }
+    if task_id.value.is_empty() { fail .Invalid }
     let latest_gen: u64 = 0u64
     let has_any = false
     for task in s.snapshot.tasks {
@@ -125,7 +113,7 @@ pub fn State.plan_ask_question(
     now: viz.contract.Timestamp,
 ) -> DeliveryPlan fails { NotFound } {
     if !s.snapshot.catalog.has_thread(target) { fail NotFound {} }
-    if s.snapshot.questions.len() >= viz.contract.MAX_QUESTIONS || s.questions.next_id() == std.u64.MAX {
+    if s.questions.next_id() == std.u64.MAX {
         fail NotFound {}
     }
     let id = viz.contract.QuestionId { value: s.questions.next_id() }

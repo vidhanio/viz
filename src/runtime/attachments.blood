@@ -44,12 +44,6 @@ priv fn image_format_name(fmt: image.Format) -> str {
     }
 }
 
-/// Tight image decoding limits enforced before allocating pixel buffers.
-pub const MAX_IMAGE_INPUT_BYTES: u64 = 16_777_216u64
-pub const MAX_IMAGE_DIM: u32 = 8192u32
-pub const MAX_IMAGE_PIXELS: u64 = 16_777_216u64
-pub const MAX_IMAGE_CHUNKS: u64 = 4096u64
-
 priv fn canonical_web_image_mime(format: str) -> Option<str> {
     match format {
         "png" => .Some("image/png")
@@ -63,19 +57,19 @@ priv fn canonical_web_image_mime(format: str) -> Option<str> {
 /// Inspect and decode raw image bytes via Blood's `image` package, enforcing tight dimension,
 /// pixel, chunk, and byte bounds before decoding.
 pub fn inspect_image(bytes: [u8], mime: str) -> Option<ImageInfo> {
-    if bytes.len() == 0 || bytes.len() > MAX_IMAGE_INPUT_BYTES { return .None }
+    if bytes.len() == 0 || bytes.len() > 16_777_216u64 { return .None }
     if !mime.trim().is_empty() && !is_image_mime(mime) { return .None }
 
-    let caps = image.Caps { max_pixels: MAX_IMAGE_PIXELS, max_chunks: MAX_IMAGE_CHUNKS }
+    let caps = image.Caps { max_pixels: 16_777_216u64, max_chunks: 4096u64 }
     let .Some(header) = image.probe(bytes, caps) else { return .None }
-    if header.w == 0 || header.h == 0 || header.w > MAX_IMAGE_DIM || header.h > MAX_IMAGE_DIM {
+    if header.w == 0 || header.h == 0 || header.w > 8192u32 || header.h > 8192u32 {
         return .None
     }
-    if header.w.to_u64().saturating_mul(header.h.to_u64()) > MAX_IMAGE_PIXELS {
+    if header.w.to_u64().saturating_mul(header.h.to_u64()) > 16_777_216u64 {
         return .None
     }
     let .Ok(decoded) = try image.decode(bytes, caps) else { return .None }
-    if decoded.w == 0 || decoded.h == 0 || decoded.w > MAX_IMAGE_DIM || decoded.h > MAX_IMAGE_DIM {
+    if decoded.w == 0 || decoded.h == 0 || decoded.w > 8192u32 || decoded.h > 8192u32 {
         return .None
     }
 

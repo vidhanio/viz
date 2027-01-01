@@ -399,9 +399,6 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
             if dir is .Some(d) && !is_abs_dir(d) {
                 return refuse_cmd(matched.spec, active_cmd, "--dir PATH must be an absolute directory path")
             }
-            if attach.len() > viz.client.MAX_ATTACHMENTS {
-                return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_ATTACHMENTS} --attach flags are allowed")
-            }
             if prompt.trim().is_empty() {
                 return refuse_cmd(matched.spec, active_cmd, "PROMPT must be non-empty")
             }
@@ -443,9 +440,6 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
                     if profile.is_some() {
                         return refuse_cmd(matched.spec, active_cmd, "--profile can only be used with discord:<channel_id> targets")
                     }
-                    if attach.len() > viz.client.MAX_ATTACHMENTS {
-                        return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_ATTACHMENTS} --attach flags are allowed")
-                    }
                     if prompt.trim().is_empty() {
                         return refuse_cmd(matched.spec, active_cmd, "PROMPT must be non-empty")
                     }
@@ -461,9 +455,6 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
                     }
                     if command {
                         return refuse_cmd(matched.spec, active_cmd, "--command cannot be used with discord:<channel_id> targets")
-                    }
-                    if attach.len() > viz.client.MAX_DISCORD_ATTACHMENTS {
-                        return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_DISCORD_ATTACHMENTS} --attach flags are allowed for Discord")
                     }
                     if prompt.trim().is_empty() && attach.is_empty() {
                         return refuse_cmd(matched.spec, active_cmd, "TEXT must be non-empty (or supply --attach)")
@@ -505,7 +496,7 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
         }
         .React { profile, place, message, emoji } => {
             let trimmed = emoji.trim()
-            if trimmed.is_empty() || trimmed.len() > viz.client.MAX_DISCORD_EMOJI || trimmed.contains("\0") {
+            if trimmed.is_empty() || trimmed.contains("\0") {
                 return refuse_cmd(matched.spec, active_cmd, "EMOJI must be a valid non-empty Unicode emoji or custom name:id")
             }
             let caller_id: Option<PositiveId> = match effective_caller {
@@ -523,9 +514,6 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
         }
         .Queue { action } => match move action {
             .Edit { attach, thread, id, text } => {
-                if attach.len() > viz.client.MAX_ATTACHMENTS {
-                    return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_ATTACHMENTS} --attach flags are allowed")
-                }
                 if text.trim().is_empty() && attach.is_empty() {
                     return refuse_cmd(matched.spec, active_cmd, "TEXT must be non-empty")
                 }
@@ -643,8 +631,8 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
                     return refuse_cmd(matched.spec, active_cmd, "--dir PATH must be an absolute directory path")
                 }
                 let instr = instructions ?? ""
-                if instr.len() > viz.client.MAX_INSTRUCTIONS || instr.contains("\0") {
-                    return refuse_cmd(matched.spec, active_cmd, "--instructions exceeds maximum length or contains NUL")
+                if instr.contains("\0") {
+                    return refuse_cmd(matched.spec, active_cmd, "--instructions must not contain NUL bytes")
                 }
                 wrap_run(.Bot(.Create { title, dir, instructions: instr, discord, project }), move machine, json)
             }
@@ -653,8 +641,8 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
                     return refuse_cmd(matched.spec, active_cmd, "expected at least one of --instructions, --discord, or --no-discord")
                 }
                 if instructions is .Some(instr) {
-                    if instr.len() > viz.client.MAX_INSTRUCTIONS || instr.contains("\0") {
-                        return refuse_cmd(matched.spec, active_cmd, "--instructions exceeds maximum length or contains NUL")
+                    if instr.contains("\0") {
+                        return refuse_cmd(matched.spec, active_cmd, "--instructions must not contain NUL bytes")
                     }
                 }
                 let binding: DiscordBindingChange = if no_discord {
@@ -674,9 +662,6 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
             .Add { any, from, targets, .. } => {
                 if targets.is_empty() {
                     return refuse_cmd(matched.spec, active_cmd, "expected at least one THREAD to watch")
-                }
-                if targets.len() > viz.client.MAX_WATCH_TARGETS {
-                    return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_WATCH_TARGETS} target threads are allowed")
                 }
                 let resolved_opt = match resolve_thread_target(move from, effective_caller) {
                     .Resolved(t) => t
@@ -702,9 +687,6 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
         .Message { from, to, text } => {
             if text.trim().is_empty() {
                 return refuse_cmd(matched.spec, active_cmd, "TEXT must be non-empty")
-            }
-            if text.len() > viz.client.MAX_MESSAGE_BODY {
-                return refuse_cmd(matched.spec, active_cmd, "TEXT exceeds maximum message length")
             }
             let resolved_opt = match resolve_thread_target(move from, effective_caller) {
                 .Resolved(t) => t

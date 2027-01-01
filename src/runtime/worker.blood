@@ -231,9 +231,7 @@ priv fn decode_rolling_stderr(buf: [u8]) -> str {
 }
 
 priv fn format_unknown_steer_note(other: str) -> str {
-    let raw = "steering returned unknown outcome ($other)"
-    if raw.len() <= viz.contract.MAX_QUEUE_NOTE { return raw }
-    raw[0..raw.floor_char_boundary(viz.contract.MAX_QUEUE_NOTE)].clone()
+    "steering returned unknown outcome ($other)"
 }
 
 priv fn build_worker_env(target: viz.contract.Target, routing: WorkerRoutingEnv, overrides: [(str, str)] = []) -> Vec<str> needs { std.sys.Env } {

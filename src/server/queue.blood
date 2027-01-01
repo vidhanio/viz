@@ -164,11 +164,10 @@ fn oldest_evictable_turn(s: State) -> Option<viz.contract.Operation> {
 
 priv fn validate_attachments(attachments: [viz.contract.AttachmentSlot], blobs_ok: bool) fails { viz.contract.Refusal } {
     if attachments.is_empty() { return }
-    if !blobs_ok || attachments.len > viz.contract.MAX_ATTACHMENTS { fail .Invalid }
+    if !blobs_ok { fail .Invalid }
     for slot in attachments {
         if !slot.blob.digest.is_valid() { fail .Invalid }
         if slot.blob.size_bytes == 0 || slot.blob.size_bytes > viz.contract.MAX_BLOB_BYTES { fail .Invalid }
-        if slot.blob.mime.len() > viz.contract.MAX_BLOB_MIME || slot.blob.filename.len() > viz.contract.MAX_BLOB_FILENAME { fail .Invalid }
     }
 }
 
@@ -189,20 +188,6 @@ priv fn start_turn_decision(
     QueueDecision { new_turn: .Some(turn), evicted, catalog, halted_changes, next_queue: s.next_queue }
 }
 
-priv fn queue_payload_bytes(prompt: str, attachments: [viz.contract.AttachmentSlot]) -> u64 {
-    let base = prompt.len().saturating_add(256u64)
-    let att_bytes = attachments.len.saturating_mul(512u64)
-    base.saturating_add(att_bytes)
-}
-
-priv fn total_queue_payload_bytes(items: [viz.contract.QueueItem]) -> u64 {
-    let sum: u64 = 0u64
-    for item in items {
-        sum = sum.saturating_add(queue_payload_bytes(item.prompt, item.attachments.view_of()))
-    }
-    sum
-}
-
 priv fn append_queue_decision(
     s: State,
     target: viz.contract.Target,
@@ -215,9 +200,6 @@ priv fn append_queue_decision(
     now: viz.contract.Timestamp,
 ) -> QueueDecision fails { viz.contract.Refusal } {
     if s.snapshot.queue.len() >= viz.contract.MAX_QUEUE || s.next_queue == std.u64.MAX { fail .Capacity }
-    let next_bytes = total_queue_payload_bytes(s.snapshot.queue.view_of())
-        .saturating_add(queue_payload_bytes(prompt, attachments.view_of()))
-    if next_bytes > viz.contract.MAX_QUEUE_TOTAL_BYTES { fail .Capacity }
     let id = viz.contract.QueueId { value: s.next_queue }
     let next = s.snapshot.queue.clone()
     next.push(viz.contract.QueueItem {
@@ -346,7 +328,6 @@ fn decide_edit_queue(
         false
     }
     if !matched { fail .NotRunning }
-    if total_queue_payload_bytes(next.view_of()) > viz.contract.MAX_QUEUE_TOTAL_BYTES { fail .Capacity }
     QueueDecision { queue: .Some(next), edited_queue: .Some(id), next_queue: s.next_queue }
 }
 
@@ -624,7 +605,6 @@ pub fn State.plan_dispatch_queued(s: State, target: viz.contract.Target, id: viz
 }
 
 pub fn State.plan_resolve_steering(s: State, target: viz.contract.Target, id: viz.contract.QueueId, outcome: SteeringOutcome, note: str = "") -> DeliveryPlan fails { NotFound } {
-    if note.len() > viz.contract.MAX_QUEUE_NOTE { fail NotFound {} }
     let found: Option<viz.contract.QueueItem> = .None
     let others: Vec<viz.contract.QueueItem> = []
     for item in s.snapshot.queue {

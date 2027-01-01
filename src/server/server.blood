@@ -416,7 +416,7 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
         .AddWatch { mode, targets } => {
             if command.target.thread.value == 0 { fail .UnknownThread }
             state.check_thread_writable(command.target)?
-            if targets.is_empty() || targets.len() > viz.contract.MAX_WATCH_TARGETS { fail .Invalid }
+            if targets.is_empty() { fail .Invalid }
             let unique: Vec<viz.contract.Target> = []
             for t in targets {
                 if t.thread.value == 0 || !s.catalog.has_thread(t) { fail .UnknownThread }
@@ -424,7 +424,7 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
                 if !unique.contains(t) { unique.push(t) }
             }
             unique.sort()
-            if state.subscriptions.watch_count() >= viz.contract.MAX_WATCHES || nw == std.u64.MAX {
+            if nw == std.u64.MAX {
                 fail .Capacity
             }
             let watch = viz.contract.WatchInfo {
@@ -469,7 +469,7 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
             state.check_thread_writable(command.target)?
             if to.thread.value == 0 { fail .UnknownThread }
             state.check_thread_writable(to)?
-            if body.trim().is_empty() || body.len() > viz.contract.MAX_MESSAGE_BODY || body.contains("\0") { fail .Invalid }
+            if body.trim().is_empty() || body.contains("\0") { fail .Invalid }
             let planned_wakeups: Vec<WakeupItem> = []
             if state.subscriptions.plan_direct_wakeup(s.catalog, to, command.target, revision, .DirectMessage, body, now) is .Some(w) {
                 planned_wakeups.push(move w)

@@ -1,8 +1,6 @@
 namespace viz.client
 
-priv const MAX_MACHINE_NAME_BYTES: u64 = 64
-
-/// Validated non-empty machine slug/label (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`).
+/// Validated non-empty machine slug/label (`[A-Za-z0-9][A-Za-z0-9._-]*`).
 @derive(Eq, Ord, Hash)
 pub struct MachineName { pub value: str }
 
@@ -18,7 +16,7 @@ priv fn fed_is_name_char(b: u8) -> bool {
 pub fn MachineName.parse(raw: str) -> MachineName fails { std.Malformed } {
     let trimmed = raw.trim()
     let n = trimmed.len()
-    if n == 0 || n > MAX_MACHINE_NAME_BYTES || !fed_is_ascii_alnum(trimmed.byte(0)) {
+    if n == 0 || !fed_is_ascii_alnum(trimmed.byte(0)) {
         fail std.Malformed { at: 0 }
     }
     for i in 1u64..n {

@@ -29,7 +29,7 @@ fn decide_add_timer_once(
 ) -> TimerDecision fails { viz.contract.Refusal } {
     s.check_thread_writable(cmd.target)?
     if prompt.trim().is_empty() { fail .Invalid }
-    if s.snapshot.timers.len() >= viz.contract.MAX_TIMERS || s.next_timer == std.u64.MAX { fail .Capacity }
+    if s.next_timer == std.u64.MAX { fail .Capacity }
     let id = viz.contract.TimerId { value: s.next_timer }
     let entry = viz.contract.TimerInfo {
         id,
@@ -65,8 +65,8 @@ fn decide_set_repeating_timer(
     s.check_thread_writable(cmd.target)?
     if !viz.contract.is_valid_schedule_name(spec.name.value) { fail .Invalid }
     if spec.prompt.trim().is_empty() { fail .Invalid }
-    if spec.cron.trim().is_empty() || spec.cron.len() > viz.contract.MAX_TIMER_CRON { fail .Invalid }
-    if spec.tz.trim().is_empty() || spec.tz.len() > viz.contract.MAX_TIMER_TZ { fail .Invalid }
+    if spec.cron.trim().is_empty() { fail .Invalid }
+    if spec.tz.trim().is_empty() { fail .Invalid }
     let .Some(due) = next_due else { fail .Invalid }
 
     let replaced: Option<viz.contract.TimerId> = .None
@@ -80,7 +80,6 @@ fn decide_set_repeating_timer(
         }
         next_timers.push(item.clone())
     }
-    if replaced.is_none() && s.snapshot.timers.len() >= viz.contract.MAX_TIMERS { fail .Capacity }
     if s.next_timer == std.u64.MAX { fail .Capacity }
 
     let id = viz.contract.TimerId { value: s.next_timer }

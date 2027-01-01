@@ -812,17 +812,15 @@ priv fn Runtime.drive(
                     r.progress(job, .Chunk(coalesced_chunk), wall_now)?
                 }
                 let message = Worker.diagnostic(mut dead, failure)
-                let end = message.floor_char_boundary(std.num.min(message.len(), viz.contract.MAX_DIAGNOSTIC))
-                let bounded = message[0..end].clone()
                 let _ = ops.log_event(LogEvent {
                     level: .Warn,
                     thread_id: .Some(dest.thread),
                     component: "worker",
                     event: "worker_diagnostic",
-                    detail: bounded.clone(),
+                    detail: message.clone(),
                     fields: project_log_fields(dest, []),
                 })
-                r.progress(job, .Interrupted(bounded), wall_now)?
+                r.progress(job, .Interrupted(message), wall_now)?
                 ops.log_turn_finished(dest, job.id, "interrupted")
             }
             continue

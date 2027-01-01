@@ -1,6 +1,5 @@
 namespace viz.contract
 
-pub const MAX_DIAGNOSTIC: u64 = 4096
 pub const MAX_PROMPT_BYTES: u64 = 2_097_152u64
 pub const MAX_LIVE_TURN_PREVIEW: u64 = 32_768
 pub const MAX_DELTA_RING: u64 = 512

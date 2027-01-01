@@ -1,11 +1,6 @@
 namespace viz.client
 
-pub const MAX_INSTRUCTIONS: u64 = viz.contract.MAX_INSTRUCTIONS
-pub const MAX_WATCH_TARGETS: u64 = viz.contract.MAX_WATCH_TARGETS
-pub const MAX_MESSAGE_BODY: u64 = viz.contract.MAX_MESSAGE_BODY
 pub const MAX_DISCORD_MESSAGES: u64 = viz.contract.MAX_DISCORD_MESSAGES
-pub const MAX_DISCORD_ATTACHMENTS: u64 = viz.contract.MAX_DISCORD_ATTACHMENTS
-pub const MAX_DISCORD_EMOJI: u64 = viz.contract.MAX_DISCORD_EMOJI
 
 pub fn is_valid_discord_profile(raw: str) -> bool {
     viz.contract.is_valid_discord_profile(raw)

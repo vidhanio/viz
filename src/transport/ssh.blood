@@ -1,13 +1,8 @@
 namespace viz.transport
 
-priv const SSH_MAX_HOST: u64 = 255
-priv const SSH_MAX_USER: u64 = 128
-priv const SSH_MAX_OPTION_LEN: u64 = 512
-priv const SSH_MAX_REMOTE_ARG: u64 = 4096
 priv const SSH_STDERR_RING_CAP: u64 = 16 * 1024
 priv const SSH_POLL_SLICE_NS: u64 = 10_000_000u64
 priv const SSH_WRITE_TIMEOUT_NS: u64 = 10_000_000_000u64
-priv const SSH_MAX_TOTAL_TIMEOUT_NS: u64 = 120_000_000_000u64
 
 /// Errors produced by SSH target validation, command construction, framing, or stdio process I/O.
 @derive(Eq)
@@ -81,7 +76,7 @@ priv fn ssh_shell_token(arg: str) -> str {
 /// Parses and validates an ASCII hostname, IPv4, or IPv6 literal, rejecting leading `-`, whitespace, and control bytes.
 pub fn SshHost.parse(raw: str) -> SshHost fails { SshError } {
     let n = raw.len()
-    if n == 0 || n > SSH_MAX_HOST { fail .InvalidHost }
+    if n == 0 { fail .InvalidHost }
     let first = raw.byte(0)
     if first == '-' || first == '.' { fail .InvalidHost }
     let colons: u64 = 0
@@ -112,7 +107,7 @@ pub fn SshHost.parse(raw: str) -> SshHost fails { SshError } {
 /// Parses and validates an SSH username, rejecting leading `-`, whitespace, control bytes, and shell characters.
 pub fn SshUser.parse(raw: str) -> SshUser fails { SshError } {
     let n = raw.len()
-    if n == 0 || n > SSH_MAX_USER { fail .InvalidUser }
+    if n == 0 { fail .InvalidUser }
     let first = raw.byte(0)
     if !(ssh_is_ascii_alnum(first) || first == '_') { fail .InvalidUser }
     for i in 1u64..n {
@@ -183,7 +178,7 @@ priv fn ssh_is_valid_ipqos_token(tok: str) -> bool {
 }
 
 priv fn ssh_is_valid_known_hosts_path(value: str) -> bool {
-    if value.is_empty() || value.len() > SSH_MAX_OPTION_LEN { return false }
+    if value.is_empty() { return false }
     if value.byte(0) == '-' { return false }
     for i in 0u64..value.len() {
         let b = value.byte(i)
@@ -197,12 +192,12 @@ priv fn ssh_is_valid_known_hosts_path(value: str) -> bool {
 }
 
 priv fn ssh_validate_option(key: str, value: str) fails { SshError } {
-    if key.is_empty() || key.len() > SSH_MAX_OPTION_LEN { fail .InvalidOption }
+    if key.is_empty() { fail .InvalidOption }
     if !ssh_is_ascii_alpha(key.byte(0)) { fail .InvalidOption }
     for i in 1u64..key.len() {
         if !ssh_is_ascii_alnum(key.byte(i)) { fail .InvalidOption }
     }
-    if value.is_empty() || value.len() > SSH_MAX_OPTION_LEN { fail .InvalidOption }
+    if value.is_empty() { fail .InvalidOption }
     if value.byte(0) == '-' { fail .InvalidOption }
     for i in 0u64..value.len() {
         if ssh_is_ctrl(value.byte(i)) { fail .InvalidOption }
@@ -237,7 +232,7 @@ priv fn ssh_validate_option(key: str, value: str) fails { SshError } {
 }
 
 priv fn ssh_validate_identity(path: str) fails { SshError } {
-    if path.is_empty() || path.len() > SSH_MAX_REMOTE_ARG { fail .InvalidOption }
+    if path.is_empty() { fail .InvalidOption }
     if path.byte(0) == '-' { fail .InvalidOption }
     for i in 0u64..path.len() {
         if ssh_is_ctrl(path.byte(i)) { fail .InvalidOption }
@@ -245,7 +240,7 @@ priv fn ssh_validate_identity(path: str) fails { SshError } {
 }
 
 priv fn ssh_validate_remote_bin(bin: str) fails { SshError } {
-    if bin.is_empty() || bin.len() > SSH_MAX_REMOTE_ARG { fail .InvalidRemoteCommand }
+    if bin.is_empty() { fail .InvalidRemoteCommand }
     if bin.byte(0) == '-' { fail .InvalidRemoteCommand }
     for i in 0u64..bin.len() {
         let b = bin.byte(i)
@@ -256,7 +251,6 @@ priv fn ssh_validate_remote_bin(bin: str) fails { SshError } {
 }
 
 priv fn ssh_validate_remote_arg(arg: str) fails { SshError } {
-    if arg.len() > SSH_MAX_REMOTE_ARG { fail .InvalidRemoteCommand }
     for i in 0u64..arg.len() {
         if ssh_is_ctrl(arg.byte(i)) { fail .InvalidRemoteCommand }
     }
@@ -512,12 +506,7 @@ fn SshStream.write_message(
     let off = 0u64
     let start = std.sys.Clock.now()
     let idle_deadline = std.u64.saturating_add(start, timeout_ns)
-    let scaled_cap = if timeout_ns > SSH_MAX_TOTAL_TIMEOUT_NS / 6u64 {
-        SSH_MAX_TOTAL_TIMEOUT_NS
-    } else {
-        timeout_ns * 6u64
-    }
-    let hard_deadline = std.u64.saturating_add(start, std.num.max(timeout_ns, scaled_cap))
+    let hard_deadline = std.u64.saturating_add(start, timeout_ns.saturating_mul(6u64))
     while off < bytes.len {
         s.drain_stderr()
         let iter_now = std.sys.Clock.now()
@@ -597,13 +586,7 @@ pub fn SshStream.receive_response(mut s: SshStream, timeout_ns: u64 = 10_000_000
     if s.poll_response(0u64)? is .Some(res) { return res }
     let start = std.sys.Clock.now()
     let idle_deadline = std.u64.saturating_add(start, timeout_ns)
-    let scaled_cap = if timeout_ns > SSH_MAX_TOTAL_TIMEOUT_NS / 6u64 {
-        SSH_MAX_TOTAL_TIMEOUT_NS
-    } else {
-        timeout_ns * 6u64
-    }
-    let total_cap = std.num.max(timeout_ns, scaled_cap)
-    let hard_deadline = std.u64.saturating_add(start, total_cap)
+    let hard_deadline = std.u64.saturating_add(start, timeout_ns.saturating_mul(6u64))
     loop {
         let now = std.sys.Clock.now()
         let effective_deadline = std.num.min(idle_deadline, hard_deadline)

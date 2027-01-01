@@ -102,10 +102,10 @@ test "plan_attempt, plan_advance and plan_finish commit on matching version" {
     assert(s2.snapshot_view().revision == r_before.next())
     assert(s2.snapshot_view().turns[0].status == .Completed)
 
-    // Interrupted accepts diagnostic up to MAX_DIAGNOSTIC from Accepted state.
+    // Interrupted preserves diagnostic text from Accepted state.
     let (s3, send3, owner3) = setup_send()
     let _ = d_attempt(mut s3, send3.id)?
-    let diag = std.text.repeat("d", viz.contract.MAX_DIAGNOSTIC)
+    let diag = std.text.repeat("d", 5000)
     let intr = s3.plan_advance(owner3, .Interrupted(diag.clone()))?
     assert(s3.commit_delivery(move intr))
     assert(s3.pending_count() == 0)
@@ -176,9 +176,6 @@ test "invalid delivery transitions fail cleanly during planning" {
     assert((try state.plan_advance(owner, .Chunk("early"))).is_err())
     assert((try state.plan_advance(owner, .Completed)).is_err())
     assert((try state.plan_advance(owner, .Cancelled)).is_err())
-
-    // Oversized diagnostic fails.
-    assert((try state.plan_advance(owner, .Interrupted(std.text.repeat("x", viz.contract.MAX_DIAGNOSTIC + 1)))).is_err())
 
     // Advance to Running and check duplicate Started + empty Chunk + multi-KB Chunks.
     let start = state.plan_advance(owner, .Started)?

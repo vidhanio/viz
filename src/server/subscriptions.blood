@@ -328,14 +328,14 @@ pub fn SubscriptionBook.add_watch(
     targets: [viz.contract.Target],
 ) -> viz.contract.SubscriptionId fails { viz.contract.Refusal } {
     if !catalog.has_thread(subscriber) { fail .UnknownThread }
-    if targets.is_empty() || targets.len > viz.contract.MAX_WATCH_TARGETS { fail .Invalid }
+    if targets.is_empty() { fail .Invalid }
     let target_set = Set.new<viz.contract.Target>()
     for t in targets {
         if t.thread.value == 0 || !catalog.has_thread(t) { fail .UnknownThread }
         if t == subscriber { fail .Invalid }
         let _ = target_set.insert(t)
     }
-    if b.watches.len() >= viz.contract.MAX_WATCHES || b.next_watch_id == std.u64.MAX { fail .Capacity }
+    if b.next_watch_id == std.u64.MAX { fail .Capacity }
     let id = viz.contract.SubscriptionId { value: b.next_watch_id }
     b.next_watch_id += 1
     b.watches.insert(id, Watch {

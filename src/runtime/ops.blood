@@ -4,6 +4,7 @@ namespace viz.runtime
 // per-thread diagnostic logs built on `log` + `std.Log`, and deterministic graceful shutdown.
 
 priv const OPS_MAX_LOG_READ_BYTES: u64 = 4_194_304u64
+priv const MAX_CONFIG_BYTES: u64 = 1_048_576u64
 
 // ---------------------------------------------------------------------------
 // 1. Startup-Only Validated Configuration Loading
@@ -28,7 +29,7 @@ priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { Conf
         std.sys.IoError { kind, .. } => {
             if kind == .Invalid {
                 fail ConfigLoadError {
-                    kind: .TooLarge, source: path.clone(), detail: "configuration exceeds 65536-byte limit"
+                    kind: .TooLarge, source: path.clone(), detail: "configuration exceeds 1 MiB limit"
                 }
             }
             fail ConfigLoadError {
@@ -38,7 +39,7 @@ priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { Conf
     }
     if raw_bytes.len() > MAX_CONFIG_BYTES {
         fail ConfigLoadError {
-            kind: .TooLarge, source: path.clone(), detail: "configuration exceeds 65536-byte limit"
+            kind: .TooLarge, source: path.clone(), detail: "configuration exceeds 1 MiB limit"
         }
     }
     std.text.from_utf8(std.bytes.Bytes.into_vec(move raw_bytes)) catch {
@@ -50,9 +51,6 @@ priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { Conf
 
 priv fn ops_parse_settings(raw_toml: str, source_name: str) -> Settings fails { ConfigLoadError } {
     parse_settings_toml(raw_toml) catch {
-        ConfigError.TooLarge => fail ConfigLoadError {
-            kind: .TooLarge, source: source_name.clone(), detail: "configuration exceeds 65536-byte limit"
-        }
         ConfigError.InvalidToml(msg) => fail ConfigLoadError {
             kind: .InvalidToml, source: source_name.clone(), detail: msg
         }

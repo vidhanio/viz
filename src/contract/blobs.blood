@@ -9,15 +9,6 @@ pub const BLOB_RETENTION_NS: u64 = 604_800_000_000_000u64
 /// Expected length of a SHA-256 hex digest.
 pub const BLOB_DIGEST_HEX_LEN: u64 = 64u64
 
-/// Maximum allowed byte length of a stored blob filename.
-pub const MAX_BLOB_FILENAME: u64 = 256u64
-
-/// Maximum allowed byte length of a stored blob MIME type.
-pub const MAX_BLOB_MIME: u64 = 128u64
-
-/// Maximum number of ordered attachment slots per prompt.
-pub const MAX_ATTACHMENTS: u64 = 32u64
-
 /// Validated 64-character lowercase hexadecimal SHA-256 content digest.
 @derive(Eq, Ord, Hash, Show, bind.Pack)
 pub struct BlobDigest {

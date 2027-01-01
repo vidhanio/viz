@@ -1,17 +1,16 @@
 namespace viz.runtime
 
 priv fn valid_discovered_name(text: str) -> bool {
-    !text.trim().is_empty() && text.len() <= viz.contract.MAX_AGENT_NAME && !text.contains("\0")
+    !text.trim().is_empty() && !text.contains("\0")
 }
 
-priv fn push_option_values(opts_val: view std.json.Value, mut out: Vec<str>, limit: u64) {
+priv fn push_option_values(opts_val: view std.json.Value, mut out: Vec<str>) {
     if !opts_val.is_array() { return }
     for i in 0..opts_val.len() {
-        if out.len() >= limit { return }
         let .Some(entry) = opts_val.at_view(i) else { continue }
         if !entry.is_object() { continue }
         if entry.get_view("options") is .Some(nested) && nested.is_array() {
-            push_option_values(nested, mut out, limit)
+            push_option_values(nested, mut out)
             continue
         }
         let raw: Option<str> = match entry.get_view("value") {
@@ -47,9 +46,8 @@ priv fn extract_config_options(options: [std.json.Value]) -> Vec<DiscoveredOptio
         if !is_model && !is_effort { continue }
         let effective_id = if !id.is_empty() { id.clone() } else if is_model { "model" } else { "effort" }
         let values: Vec<str> = []
-        let limit = if is_model { viz.contract.MAX_MODELS } else { viz.contract.MAX_EFFORTS }
         if opt.get_view("options") is .Some(arr) {
-            push_option_values(arr, mut values, limit)
+            push_option_values(arr, mut values)
         }
         let current: Option<str> = if opt.get_view("currentValue") is .Some(v) { v.as_str() } else { .None }
         out.push(DiscoveredOption { id: effective_id, is_model, values, current })
@@ -213,7 +211,7 @@ priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, o
         if opt.is_model {
             for val in opt.values {
                 let mn = viz.contract.ModelName { value: val.clone() }
-                if !next.models.contains(mn) && next.models.len() < viz.contract.MAX_MODELS {
+                if !next.models.contains(mn) {
                     next.models.push(mn)
                     changed = true
                 }
@@ -228,7 +226,7 @@ priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, o
         } else {
             for val in opt.values {
                 let en = viz.contract.EffortLevel { value: val.clone() }
-                if !next.efforts.contains(en) && next.efforts.len() < viz.contract.MAX_EFFORTS {
+                if !next.efforts.contains(en) {
                     next.efforts.push(en)
                     changed = true
                 }

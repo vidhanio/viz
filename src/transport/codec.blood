@@ -1,443 +1,43 @@
 namespace viz.transport
 
 priv const MAGIC: [u8; 3] = b"VIZ"
-priv const MAX_NAME: u64 = 128
-priv const MAX_TERM: u64 = 256
-priv const MAX_PATH: u64 = 4096
-
-priv fn check_len(text: str, limit: u64) fails { Error } {
-    if text.len() > limit { fail .Limit }
-}
-
-priv fn validate_target(t: viz.contract.Target) fails { Error } {
-    if t.project is .Some(p) && p.value == 0 { fail .Malformed }
-}
 
 priv fn validate_blob_digest(digest: viz.contract.BlobDigest) fails { Error } {
     if !digest.is_valid() { fail .Malformed }
 }
 
-priv fn validate_blob_ref(info: viz.contract.BlobRef) fails { Error } {
-    validate_blob_digest(info.digest)?
-    if info.size_bytes == 0 || info.size_bytes > viz.contract.MAX_BLOB_BYTES { fail .Limit }
-    check_len(info.mime, viz.contract.MAX_BLOB_MIME)?
-    check_len(info.filename, viz.contract.MAX_BLOB_FILENAME)?
-}
-
-priv fn validate_attachments(items: [viz.contract.AttachmentSlot]) fails { Error } {
-    if items.len > viz.contract.MAX_ATTACHMENTS { fail .Limit }
-    for slot in items {
-        validate_blob_ref(slot.blob)?
-    }
-}
-
-priv fn validate_selection(sel: viz.contract.AgentSelection) fails { Error } {
-    if sel.harness is .Some(h) { check_len(h.value, viz.contract.MAX_AGENT_NAME)? }
-    if sel.model is .Some(m) { check_len(m.value, viz.contract.MAX_AGENT_NAME)? }
-    if sel.effort is .Some(e) { check_len(e.value, viz.contract.MAX_AGENT_NAME)? }
-}
-
-priv fn validate_agents(agents: viz.contract.AgentCatalog) fails { Error } {
-    if agents.default_harness is .Some(h) { check_len(h.value, viz.contract.MAX_AGENT_NAME)? }
-    if agents.harnesses.len() > viz.contract.MAX_HARNESSES || agents.presets.len() > viz.contract.MAX_PRESETS { fail .Limit }
-    for h in agents.harnesses {
-        check_len(h.name.value, viz.contract.MAX_AGENT_NAME)?
-        if h.acp_version is .Some(v) && v != 1 && v != 2 { fail .Malformed }
-        if h.models.len() > viz.contract.MAX_MODELS || h.efforts.len() > viz.contract.MAX_EFFORTS { fail .Limit }
-        for m in h.models { check_len(m.value, viz.contract.MAX_AGENT_NAME)? }
-        for e in h.efforts { check_len(e.value, viz.contract.MAX_AGENT_NAME)? }
-        if h.default_model is .Some(m) { check_len(m.value, viz.contract.MAX_AGENT_NAME)? }
-        if h.default_effort is .Some(e) { check_len(e.value, viz.contract.MAX_AGENT_NAME)? }
-    }
-    for p in agents.presets {
-        check_len(p.name.value, viz.contract.MAX_AGENT_NAME)?
-        validate_selection(p.selection)?
-    }
-}
-
-priv fn validate_answer_value(val: viz.contract.AnswerValue) fails { Error } {
-    match val {
-        .AllowOption(opt) => {
-            if opt.is_empty() { fail .Malformed }
-            check_len(opt, viz.contract.MAX_ACTIVITY_TEXT)?
-        }
-        .FormSubmit(fields) => {
-            if fields.len() > viz.contract.MAX_FORM_FIELDS { fail .Limit }
-            for (k, v) in fields {
-                check_len(k, viz.contract.MAX_ACTIVITY_TEXT)?
-                check_len(v, viz.contract.MAX_QUESTION_TEXT)?
-            }
-        }
-        .AcceptUrl | .Decline => {}
-    }
-}
-
-priv fn validate_question(q: viz.contract.PendingQuestion) fails { Error } {
-    if q.id.value == 0 { fail .Malformed }
-    match q.kind {
-        .Permission { title, options } => {
-            check_len(title, viz.contract.MAX_QUESTION_TEXT)?
-            if options.len() > viz.contract.MAX_QUESTION_OPTIONS { fail .Limit }
-            for opt in options {
-                if opt.id.is_empty() { fail .Malformed }
-                check_len(opt.id, viz.contract.MAX_ACTIVITY_TEXT)?
-                check_len(opt.label, viz.contract.MAX_ACTIVITY_TEXT)?
-            }
-        }
-        .Form { message, schema_summary } => {
-            check_len(message, viz.contract.MAX_QUESTION_TEXT)?
-            check_len(schema_summary, viz.contract.MAX_QUESTION_TEXT)?
-        }
-        .Url { message, url } => {
-            check_len(message, viz.contract.MAX_QUESTION_TEXT)?
-            check_len(url, viz.contract.MAX_QUESTION_TEXT)?
-        }
-    }
-    if q.answer is .Some(val) { validate_answer_value(val)? }
-}
-
-priv fn validate_questions(items: [viz.contract.PendingQuestion]) fails { Error } {
-    if items.len > viz.contract.MAX_QUESTIONS { fail .Limit }
-    for item in items { validate_question(item)? }
-}
-
-priv fn validate_task(item: viz.contract.BackgroundTask) fails { Error } {
-    if item.id.value.is_empty() { fail .Malformed }
-    check_len(item.id.value, viz.contract.MAX_ACTIVITY_TEXT)?
-    check_len(item.title, viz.contract.MAX_ACTIVITY_TEXT)?
-    check_len(item.harness, viz.contract.MAX_AGENT_NAME)?
-    if item.model is .Some(m) { check_len(m, viz.contract.MAX_AGENT_NAME)? }
-}
-
-priv fn validate_tasks(items: [viz.contract.BackgroundTask]) fails { Error } {
-    if items.len > viz.contract.MAX_TASKS { fail .Limit }
-    for item in items { validate_task(item)? }
-}
-
-priv fn validate_notice(item: viz.contract.NoticeEntry) fails { Error } {
-    check_len(item.title, viz.contract.MAX_QUESTION_TEXT)?
-    check_len(item.harness, viz.contract.MAX_AGENT_NAME)?
-    if item.model is .Some(m) { check_len(m, viz.contract.MAX_AGENT_NAME)? }
-}
-
-priv fn validate_notices(items: [viz.contract.NoticeEntry]) fails { Error } {
-    if items.len > viz.contract.MAX_NOTICES { fail .Limit }
-    for item in items { validate_notice(item)? }
-}
-
-priv fn validate_commands(items: [viz.contract.AgentCommandInfo]) fails { Error } {
-    if items.len > viz.contract.MAX_COMMANDS { fail .Limit }
-    for item in items {
-        if item.name.is_empty() { fail .Malformed }
-        check_len(item.name, viz.contract.MAX_AGENT_NAME)?
-        check_len(item.description, viz.contract.MAX_ACTIVITY_TEXT)?
-        check_len(item.harness, viz.contract.MAX_AGENT_NAME)?
-    }
-}
-
-priv fn validate_timers(items: [viz.contract.TimerInfo]) fails { Error } {
-    if items.len > viz.contract.MAX_TIMERS { fail .Limit }
-    for item in items {
-        if item.id.value == 0 { fail .Malformed }
-        if item.kind is .Repeating { name, cron, tz } {
-            if name.value.is_empty() || cron.is_empty() || tz.is_empty() { fail .Malformed }
-            check_len(name.value, viz.contract.MAX_TIMER_NAME)?
-            check_len(cron, viz.contract.MAX_TIMER_CRON)?
-            check_len(tz, viz.contract.MAX_TIMER_TZ)?
-        }
-    }
-}
-
-priv fn validate_watches(items: [viz.contract.WatchInfo]) fails { Error } {
-    if items.len > viz.contract.MAX_WATCHES { fail .Limit }
-    for w in items {
-        if w.id.value == 0 || w.targets.is_empty() { fail .Malformed }
-        if w.targets.len() > viz.contract.MAX_WATCH_TARGETS || w.observed.len() > viz.contract.MAX_WATCH_TARGETS {
-            fail .Limit
-        }
-    }
-}
-
-priv fn validate_discord_profile(profile: Option<viz.contract.DiscordProfile>) fails { Error } {
-    if profile is .Some(p) {
-        check_len(p.value, viz.contract.MAX_DISCORD_PROFILE)?
-        if !viz.contract.is_valid_discord_profile(p.value) { fail .Malformed }
-    }
-}
-
-priv fn validate_connectors(items: [viz.contract.ConnectorInfo]) fails { Error } {
-    if items.len > viz.contract.MAX_CONNECTORS { fail .Limit }
-    for item in items {
-        check_len(item.name, viz.contract.MAX_DISCORD_PROFILE)?
-        if !viz.contract.is_valid_discord_profile(item.name) { fail .Malformed }
-    }
-}
-
-priv fn validate_discord_messages(items: [viz.contract.DiscordMessageView]) fails { Error } {
-    if items.len > viz.contract.MAX_DISCORD_MESSAGES { fail .Limit }
-    for item in items {
-        if item.id == 0 || item.channel_id == 0 || item.author_id == 0 { fail .Malformed }
-        check_len(item.author_name, MAX_NAME)?
-        check_len(item.timestamp, MAX_NAME)?
-        check_len(item.content, viz.contract.MAX_DISCORD_SEND_CONTENT)?
-        if item.attachment_names.len() > viz.contract.MAX_DISCORD_ATTACHMENTS { fail .Limit }
-        for name in item.attachment_names {
-            check_len(name, viz.contract.MAX_BLOB_FILENAME)?
-        }
-    }
-}
-
-priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
-    if cmd.id.session.value == 0 || cmd.id.sequence == 0 { fail .Malformed }
-    validate_target(cmd.target)?
-    match cmd.intent {
-        .NewProject(name, cwd) => { check_len(name, MAX_NAME)?; check_len(cwd, MAX_PATH)? }
-        .StartThread(title, _) => check_len(title, MAX_NAME)?
-        .Rename(name) => check_len(name, MAX_NAME)?
-        .Move(cwd) => check_len(cwd, MAX_PATH)?
-        .Select(sel) => validate_selection(sel)?
-        .Answer(qid, val) => {
-            if qid.value == 0 { fail .Malformed }
-            validate_answer_value(val)?
-        }
-        .CancelTask(id) => {
-            if id.value.is_empty() { fail .Malformed }
-            check_len(id.value, viz.contract.MAX_ACTIVITY_TEXT)?
-        }
-        .AddTimerOnce { .. } => {}
-        .SetRepeatingTimer { name, cron, tz, .. } => {
-            check_len(name.value, viz.contract.MAX_TIMER_NAME)?
-            check_len(cron, viz.contract.MAX_TIMER_CRON)?
-            check_len(tz, viz.contract.MAX_TIMER_TZ)?
-        }
-        .CancelTimer(tid) => {
-            if tid.value == 0 { fail .Malformed }
-        }
-        .CancelNamedTimer(name) => {
-            if name.value.is_empty() { fail .Malformed }
-            check_len(name.value, viz.contract.MAX_TIMER_NAME)?
-        }
-        .Send { attachments, .. } | .Queue { attachments, .. } => {
-            validate_attachments(attachments.view_of())?
-        }
-        .EditQueue { id, prompt, attachments } => {
-            if id.value == 0 { fail .Malformed }
-            check_len(prompt, viz.contract.MAX_PROMPT_BYTES)?
-            validate_attachments(attachments.view_of())?
-        }
-        .Stop(.Some(op)) => {
-            if op.sequence == 0 { fail .Malformed }
-        }
-        .Stop(.None) => {}
-        .CreateBot { title, cwd, instructions, discord_profile } => {
-            check_len(title, MAX_NAME)?
-            check_len(cwd, MAX_PATH)?
-            check_len(instructions, viz.contract.MAX_INSTRUCTIONS)?
-            validate_discord_profile(discord_profile)?
-        }
-        .SetInstructions(text) => check_len(text, viz.contract.MAX_INSTRUCTIONS)?
-        .UpdateBot { instructions, discord_profile } => {
-            if instructions.is_none() && discord_profile == .Unchanged { fail .Malformed }
-            if instructions is .Some(text) { check_len(text, viz.contract.MAX_INSTRUCTIONS)? }
-            if discord_profile is .Set(p) { validate_discord_profile(.Some(p.clone()))? }
-        }
-        .AddWatch { targets, .. } => {
-            if targets.is_empty() { fail .Malformed }
-            if targets.len() > viz.contract.MAX_WATCH_TARGETS { fail .Limit }
-        }
-        .CancelWatch(sid) => {
-            if sid.value == 0 { fail .Malformed }
-        }
-        .RelayMessage { body, .. } => check_len(body, viz.contract.MAX_MESSAGE_BODY)?
-        .Pause | .Resume | .Wipe | .Archive | .Restore | .Delete(_) | .TakeBack(_) | .Promote(_) | .StopTree => {}
-    }
-}
-
-priv fn validate_queue(items: [viz.contract.QueueItem]) fails { Error } {
-    if items.len > viz.contract.MAX_QUEUE { fail .Limit }
-    for item in items {
-        if item.id.value == 0 { fail .Malformed }
-        check_len(item.note, viz.contract.MAX_QUEUE_NOTE)?
-        validate_attachments(item.attachments.view_of())?
-    }
-}
-
-priv fn validate_taken(items: [viz.contract.TakenBackItem]) fails { Error } {
-    if items.len > viz.contract.MAX_QUEUE { fail .Limit }
-    for item in items {
-        if item.id.value == 0 { fail .Malformed }
-        validate_attachments(item.attachments.view_of())?
-    }
-}
-
-priv fn validate_halted_groups(groups: [viz.contract.HaltedGroup]) fails { Error } {
-    if groups.len > viz.contract.MAX_QUEUE { fail .Limit }
-    for g in groups {
-        validate_target(g.target)?
-        validate_taken(g.items.view_of())?
-    }
-}
-
-priv fn validate_turn(t: viz.contract.Turn) fails { Error } {
-    check_len(t.output, viz.contract.MAX_LIVE_TURN_PREVIEW)?
-    if t.output_truncated && t.output_bytes < t.output.len() { fail .Malformed }
-    check_len(t.diagnostic, viz.contract.MAX_DIAGNOSTIC)?
-    validate_attachments(t.attachments.view_of())?
-}
-
-priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
-    for p in c.projects {
-        if p.id.value == 0 { fail .Malformed }
-        check_len(p.name, MAX_NAME)?
-        check_len(p.cwd, MAX_PATH)?
-    }
-    for t in c.threads {
-        validate_target(t.target)?
-        check_len(t.title, MAX_NAME)?
-        check_len(t.cwd, MAX_PATH)?
-        check_len(t.instructions, viz.contract.MAX_INSTRUCTIONS)?
-        validate_discord_profile(t.discord_profile)?
-        validate_selection(t.next_selection)?
-        if t.active_selection is .Some(sel) { validate_selection(sel)? }
-    }
-}
-
-priv fn validate_usage(usage: viz.contract.UsageSnapshot, max_threads: u64) fails { Error } {
-    if usage.threads.len() > max_threads { fail .Limit }
-    for t in usage.threads {
-        if t.cost is .Some(cost) {
-            if cost.currency.value.is_empty() || cost.amount.is_empty() { fail .Malformed }
-            check_len(cost.currency.value, viz.contract.MAX_USAGE_TEXT)?
-            check_len(cost.amount, viz.contract.MAX_USAGE_TEXT)?
-        }
-    }
-}
-
-priv fn validate_delta(d: viz.contract.Delta) fails { Error } {
-    match d {
-        .Revision(rev) => if rev.value == 0 { fail .Malformed }
-        .Catalog { revision, catalog } => {
-            if revision.value == 0 { fail .Malformed }
-            validate_catalog(catalog)?
-        }
-        .TurnUpsert { revision, turn, .. } => {
-            if revision.value == 0 { fail .Malformed }
-            validate_turn(turn)?
-        }
-        .TurnChunk { revision, text, .. } => {
-            if revision.value == 0 { fail .Malformed }
-            check_len(text, viz.contract.MAX_LIVE_TURN_PREVIEW)?
-        }
-        .TurnStatus { revision, diagnostic, .. } => {
-            if revision.value == 0 { fail .Malformed }
-            check_len(diagnostic, viz.contract.MAX_DIAGNOSTIC)?
-        }
-        .Queue { revision, queue } => {
-            if revision.value == 0 { fail .Malformed }
-            validate_queue(queue.view_of())?
-        }
-        .Questions { revision, questions } => {
-            if revision.value == 0 { fail .Malformed }
-            validate_questions(questions.view_of())?
-        }
-        .Timers { revision, timers } => {
-            if revision.value == 0 { fail .Malformed }
-            validate_timers(timers.view_of())?
-        }
-        .Watches { revision, watches } => {
-            if revision.value == 0 { fail .Malformed }
-            validate_watches(watches.view_of())?
-        }
-        .Agents(agents) => validate_agents(agents)?
-        .Task(task) => validate_task(task)?
-        .Notice(notice) => validate_notice(notice)?
-        .Commands { commands, .. } => validate_commands(commands.view_of())?
-        .Usage(usage) => validate_usage(usage, viz.contract.MAX_THREAD_USAGE)?
-    }
-}
-
 priv fn validate(msg: Message) fails { Error } {
     match msg {
-        .Ask(.Read(q)) => check_len(q.term, MAX_TERM)?
-        .Ask(.Submit(cmd)) => validate_command(cmd)?
-        .Ask(.PutBlob { filename, mime, .. }) => {
-            check_len(filename, viz.contract.MAX_BLOB_FILENAME)?
-            if mime is .Some(m) { check_len(m, viz.contract.MAX_BLOB_MIME)? }
+        .Ask(.Submit(cmd)) => {
+            if cmd.id.session.value == 0 || cmd.id.sequence == 0 { fail .Malformed }
         }
         .Ask(.GetBlob(digest)) => validate_blob_digest(digest)?
-        .Ask(.DiscordSend { profile, caller, channel_id, reply_to, content, attachments }) => {
-            validate_discord_profile(profile)?
-            if caller is .Some(t) && t.value == 0 { fail .Malformed }
+        .Ask(.DiscordSend { channel_id, content, attachments, .. }) => {
             if channel_id == 0 { fail .Malformed }
-            if reply_to == .Some(0u64) { fail .Malformed }
-            check_len(content, viz.contract.MAX_DISCORD_SEND_CONTENT)?
-            if attachments.len() > viz.contract.MAX_DISCORD_ATTACHMENTS { fail .Limit }
             for d in attachments { validate_blob_digest(d)? }
             if content.trim().is_empty() && attachments.is_empty() { fail .Malformed }
         }
-        .Ask(.DiscordRead { profile, caller, channel_id, limit, before }) => {
-            validate_discord_profile(profile)?
-            if caller is .Some(t) && t.value == 0 { fail .Malformed }
+        .Ask(.DiscordRead { channel_id, limit, .. }) => {
             if channel_id == 0 { fail .Malformed }
             if limit == 0 || limit > viz.contract.MAX_DISCORD_MESSAGES { fail .Limit }
-            if before == .Some(0u64) { fail .Malformed }
         }
-        .Ask(.DiscordReact { profile, caller, channel_id, message_id, emoji }) => {
-            validate_discord_profile(profile)?
-            if caller is .Some(t) && t.value == 0 { fail .Malformed }
-            if channel_id == 0 || message_id == 0 { fail .Malformed }
-            if emoji.trim().is_empty() { fail .Malformed }
-            check_len(emoji, viz.contract.MAX_DISCORD_EMOJI)?
+        .Ask(.DiscordReact { channel_id, message_id, emoji, .. }) => {
+            if channel_id == 0 || message_id == 0 || emoji.trim().is_empty() { fail .Malformed }
         }
-        .Answer(.Reply(reply)) => {
-            validate_command(reply.command)?
-            validate_taken(reply.taken.view_of())?
-            validate_halted_groups(reply.halted.view_of())?
+        .Answer(.BlobStored(info)) => {
+            validate_blob_digest(info.digest)?
+            if info.size_bytes == 0 || info.size_bytes > viz.contract.MAX_BLOB_BYTES { fail .Limit }
         }
-        .Answer(.BlobStored(info)) => validate_blob_ref(info)?
         .Answer(.BlobData { info, bytes }) => {
-            validate_blob_ref(info)?
+            validate_blob_digest(info.digest)?
+            if info.size_bytes == 0 || info.size_bytes > viz.contract.MAX_BLOB_BYTES { fail .Limit }
             if bytes.len() != info.size_bytes { fail .Malformed }
-        }
-        .Answer(.Page(page)) => {
-            if page.entries.len() > viz.contract.PAGE_SIZE { fail .Limit }
-            for e in page.entries {
-                check_len(e.project_name, MAX_NAME)?
-                check_len(e.title, MAX_NAME)?
-                validate_attachments(e.attachments.view_of())?
-            }
-        }
-        .Answer(.Snapshot(s)) => {
-            if s.turns.len() > MAX_TURNS { fail .Limit }
-            validate_catalog(s.catalog)?
-            validate_agents(s.agents)?
-            validate_usage(s.usage, viz.contract.MAX_THREAD_USAGE)?
-            for t in s.turns { validate_turn(t)? }
-            validate_queue(s.queue.view_of())?
-            validate_questions(s.questions.view_of())?
-            validate_tasks(s.tasks.view_of())?
-            validate_notices(s.notices.view_of())?
-            validate_commands(s.commands.view_of())?
-            validate_timers(s.timers.view_of())?
-            validate_watches(s.watches.view_of())?
         }
         .Answer(.Events { from_seq, to_seq, deltas }) => {
             if deltas.is_empty() { fail .Malformed }
             if deltas.len() > viz.contract.MAX_DELTAS_PER_BATCH { fail .Limit }
             if to_seq.value <= from_seq.value || to_seq.value - from_seq.value != deltas.len() { fail .Malformed }
-            for d in deltas { validate_delta(d)? }
         }
-        .Answer(.Usage(u)) => validate_usage(u, viz.contract.MAX_USAGE_QUERY_THREADS)?
-        .Answer(.Connectors(items)) => validate_connectors(items.view_of())?
-        .Answer(.DiscordSent { message_ids }) => {
-            if message_ids.is_empty() { fail .Malformed }
-            if message_ids.len() > 64 { fail .Limit }
-            for id in message_ids {
-                if id == 0 { fail .Malformed }
-            }
-        }
-        .Answer(.DiscordMessages(items)) => validate_discord_messages(items.view_of())?
-        .Answer(.DiscordError(err_msg)) => check_len(err_msg, viz.contract.MAX_DISCORD_ERROR)?
         _ => {}
     }
 }
@@ -474,7 +74,7 @@ pub fn decode_response(body: [u8]) -> Response fails { Error } {
     }
 }
 
-/// Preflights a reply against wire validation and `MAX_FRAME` before destructive commits.
+/// Preflights a reply against `MAX_FRAME` before destructive commits.
 pub fn check_reply_fits(reply: viz.contract.Reply) fails { Error } {
     let _ = encode(.Answer(.Reply(reply.clone())))?
 }

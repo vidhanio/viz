@@ -138,8 +138,7 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.
                 if !(turn.status is .Running | .Stopping) { fail NotFound {} }
                 break .Cancelled
             }
-            .Interrupted(reason) => {
-                if reason.len() > viz.contract.MAX_DIAGNOSTIC { fail NotFound {} }
+            .Interrupted(_) => {
                 break .Interrupted
             }
         }

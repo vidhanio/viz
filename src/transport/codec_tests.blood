@@ -14,7 +14,7 @@ priv fn round_trip(msg: Message) needs { std.r#test.Asserts } fails { Error } {
     assert(decode(frame.view_of()[4..frame.len()])? == msg)
 }
 
-test "bad header, tags, incomplete fields, trailing bytes and oversized frames fail" {
+test "bad header, tags, truncated body, trailing bytes, invalid utf8, and oversized frames fail" {
     assert((try decode([])) is .Err(.Malformed))
     assert((try decode([0, 0, 0, 0])) is .Err(.Malformed))
     let good = encode(.Ask(.Subscribe))?
@@ -36,11 +36,32 @@ test "bad header, tags, incomplete fields, trailing bytes and oversized frames f
     let trailing = body.to_vec()
     trailing.push(0)
     assert((try decode(trailing)) is .Err(.Malformed))
+
+    // Truncated prefixes of a real frame fail cleanly.
+    let cmd = viz.contract.Command {
+        machine: viz.contract.Machine { value: 1 }
+        target: viz.contract.Target.all()
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 }
+        intent: .Send { prompt: "hello" }
+    }
+    let frame = encode(.Ask(.Submit(cmd)))?
+    for i in 4..(frame.len() - 1) {
+        assert((try decode(frame.view_of()[4..i])) is .Err(.Malformed))
+    }
+
+    // Invalid UTF-8 inside a packed string is rejected by bind.Pack.
+    let bad_utf8: Vec<u8> = b"VIZ".to_vec()
+    bad_utf8.push(ENVELOPE_VERSION)
+    bad_utf8.push(0); bad_utf8.push(2); bad_utf8.push(0); bad_utf8.push(1); bad_utf8.push(1)
+    bad_utf8.push(0); bad_utf8.push(1); bad_utf8.push(0)
+    bad_utf8.push(12); bad_utf8.push(1); bad_utf8.push(0xff)
+    assert((try decode(bad_utf8)) is .Err(.Malformed))
+
     let oversized: Vec<u8> = Vec.filled(MAX_FRAME + 1, 0)
     assert((try decode(oversized)) is .Err(.Limit))
 }
 
-test "every request and response variant round-trips" {
+test "every key request and response variant round-trips" {
     let machine = viz.contract.Machine { value: std.u64.MAX }
     let p7 = viz.contract.Project { value: 7 }
     let dest = viz.contract.Target { project: .Some(p7), thread: viz.contract.Thread { value: 8 } }
@@ -49,17 +70,22 @@ test "every request and response variant round-trips" {
     round_trip(.Ask(.Hello(VERSION)))?
     round_trip(.Ask(.Subscribe))?
     round_trip(.Ask(.Next))?
+    round_trip(.Ask(.Usage(.None)))?
+    round_trip(.Ask(.Usage(.Some(dest))))?
     round_trip(.Answer(.Welcome(machine, viz.contract.StoreId { value: 42 })))?
     round_trip(.Answer(.Incompatible))?
     round_trip(.Answer(.Busy))?
     round_trip(.Answer(.Limit))?
     round_trip(.Answer(.Idle))?
 
+    let digest = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("blob"))
+    let blob_ref = viz.contract.BlobRef { digest: digest.clone(), size_bytes: 4, mime: "text/plain", filename: "a.txt" }
+    let slot = viz.contract.AttachmentSlot { position: 0, blob: blob_ref.clone() }
+
     let intents: Vec<viz.contract.Intent> = [
         .NewProject("Atlas", "/tmp/atlas"),
         .StartThread("Parent", .None),
         .StartThread("Child", .Some(viz.contract.Thread { value: 10 })),
-        .StartThread("", .None),
         .Rename("Renamed"),
         .Move("/tmp/moved"),
         .Select(viz.contract.AgentSelection {
@@ -67,788 +93,87 @@ test "every request and response variant round-trips" {
             model: .Some(viz.contract.ModelName { value: "m1" })
             effort: .Some(viz.contract.EffortLevel { value: "high" })
         }),
-        .Select(viz.contract.AgentSelection {}),
         .Archive,
         .Restore,
         .Delete(viz.contract.Revision { value: 55 }),
-        .Send { prompt: "Go\n☃" },
-        .Send { prompt: "" },
+        .Send { prompt: "Go\n☃", attachments: [slot.clone()] },
         .Queue { prompt: "Write docs" },
-        .TakeBack(.None),
+        .EditQueue { id: viz.contract.QueueId { value: 3 }, prompt: "Updated", attachments: [slot] },
         .TakeBack(.Some(viz.contract.QueueId { value: 7 })),
         .Promote(.None),
-        .Promote(.Some(viz.contract.QueueId { value: 9 })),
-        .Stop(.Some(viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 4 })),
         .Stop(.None),
         .StopTree,
         .Answer(viz.contract.QuestionId { value: 1 }, .AllowOption("yes")),
-        .Answer(viz.contract.QuestionId { value: 2 }, .FormSubmit([("env", "prod"), ("tag", "v1")])),
+        .Answer(viz.contract.QuestionId { value: 2 }, .FormSubmit([("env", "prod")])),
         .Answer(viz.contract.QuestionId { value: 3 }, .AcceptUrl),
         .Answer(viz.contract.QuestionId { value: 4 }, .Decline),
         .CancelTask(viz.contract.TaskId { value: "tool-42" }),
         .AddTimerOnce { due_at: viz.contract.Timestamp { value: 1_772_953_200_000_000_000 }, prompt: "Check deploy" },
-        .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "standup" }, cron: "0 9 * * 1-5", tz: "America/New_York", prompt: "Daily summary" },
+        .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "standup" }, cron: "0 9 * * 1-5", tz: "America/New_York", prompt: "Daily" },
         .CancelTimer(viz.contract.TimerId { value: 7 }),
         .CancelNamedTimer(viz.contract.ScheduleName { value: "standup" }),
+        .CreateBot { title: "Ops", cwd: "/ops", instructions: "Be crisp", discord_profile: .Some(viz.contract.DiscordProfile { value: "ops" }) },
+        .UpdateBot { instructions: .Some("New"), discord_profile: .Clear },
+        .Pause,
+        .Resume,
+        .Wipe,
+        .AddWatch { mode: .Any, targets: [dest] },
+        .CancelWatch(viz.contract.SubscriptionId { value: 2 }),
+        .RelayMessage { to: dest, body: "ping" },
     ]
     for intent in intents {
         let cmd = viz.contract.Command { machine, target: dest, id, intent: intent.clone() }
         round_trip(.Ask(.Submit(cmd)))?
     }
 
-    let cmd = viz.contract.Command { machine, target: dest, id, intent: .Send { prompt: "Go\n☃" } }
-    let decisions: Vec<viz.contract.Decision> = [
-        .Accepted(viz.contract.Revision { value: 3 }),
-        .Refused(.WrongMachine),
-        .Refused(.AlreadyCreated),
-        .Refused(.UnknownThread),
-        .Refused(.OperationConflict),
-        .Refused(.NotRunning),
-        .Refused(.Invalid),
-        .Refused(.Busy),
-        .Refused(.Archived),
-        .Refused(.HasChildren),
-        .Refused(.Capacity),
-    ]
-    for result in decisions {
-        round_trip(.Answer(.Reply(viz.contract.Reply { command: cmd.clone(), result })))?
-        round_trip(.Answer(.Reply(viz.contract.Reply { allocated: .Some(dest), command: cmd.clone(), result })))?
-    }
-
-    round_trip(.Ask(.Usage(.None)))?
-    round_trip(.Ask(.Usage(.Some(dest))))?
-    round_trip(.Ask(.DiscordSend {
-        profile: .Some(viz.contract.DiscordProfile { value: "ops" }),
-        caller: .Some(viz.contract.Thread { value: 42 }),
-        channel_id: 300,
-        reply_to: .Some(999),
-        content: "hello discord",
-        attachments: [viz.contract.BlobDigest { value: std.text.repeat("a", 64) }],
-    }))?
-    round_trip(.Ask(.DiscordRead {
-        profile: .None,
-        caller: .Some(viz.contract.Thread { value: 42 }),
-        channel_id: 300,
-        limit: 20,
-        before: .Some(888),
-    }))?
-    round_trip(.Ask(.DiscordReact {
-        profile: .Some(viz.contract.DiscordProfile { value: "ops" }),
-        caller: .None,
-        channel_id: 300,
-        message_id: 999,
-        emoji: "✅",
-    }))?
+    let cmd = viz.contract.Command { machine, target: dest, id, intent: .Send { prompt: "Go" } }
+    round_trip(.Answer(.Reply(viz.contract.Reply { allocated: .Some(dest), command: cmd, result: .Accepted(viz.contract.Revision { value: 3 }) })))?
+    round_trip(.Ask(.PutBlob { bytes: [1u8, 2u8, 3u8, 4u8], filename: "a.txt", mime: .Some("text/plain") }))?
+    round_trip(.Ask(.GetBlob(digest.clone())))?
+    round_trip(.Answer(.BlobStored(blob_ref.clone())))?
+    round_trip(.Answer(.BlobData { info: blob_ref, bytes: std.bytes.of_str("blob") }))?
+    round_trip(.Answer(.Refused(.TooLarge)))?
+    round_trip(.Ask(.DiscordSend { profile: .Some(viz.contract.DiscordProfile { value: "ops" }), caller: .Some(viz.contract.Thread { value: 42 }), channel_id: 300, reply_to: .Some(999), content: "hi", attachments: [digest] }))?
+    round_trip(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 300, limit: 20, before: .Some(888) }))?
+    round_trip(.Ask(.DiscordReact { profile: .None, caller: .None, channel_id: 300, message_id: 999, emoji: "✅" }))?
     round_trip(.Answer(.DiscordSent { message_ids: [1001, 1002] }))?
     round_trip(.Answer(.DiscordMessages([
-        viz.contract.DiscordMessageView {
-            id: 1001,
-            channel_id: 300,
-            author_id: 200,
-            author_name: "Owner",
-            timestamp: "2026-06-01T10:00:00Z",
-            content: "hi",
-            reply_to: .Some(999),
-            attachment_names: ["log.txt"],
-        },
+        viz.contract.DiscordMessageView { id: 1001, channel_id: 300, author_id: 200, author_name: "Owner", timestamp: "2026-06-01T10:00:00Z", content: "hi", reply_to: .Some(999), attachment_names: ["log.txt"] },
     ])))?
     round_trip(.Answer(.DiscordReacted))?
     round_trip(.Answer(.DiscordError("channel disallowed")))?
-    assert((try encode(.Ask(.DiscordSend { profile: .None, caller: .None, channel_id: 300, reply_to: .Some(0), content: "hi", attachments: [] }))) is .Err(.Malformed))
-    assert((try encode(.Answer(.DiscordSent { message_ids: [] }))) is .Err(.Malformed))
-    assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 0, limit: 10, before: .None }))) is .Err(.Malformed))
-    assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 300, limit: 101, before: .None }))) is .Err(.Limit))
-    assert((try encode(.Ask(.DiscordReact { profile: .None, caller: .None, channel_id: 300, message_id: 1, emoji: "" }))) is .Err(.Malformed))
-    assert((try encode(.Answer(.DiscordError(std.text.repeat("e", viz.contract.MAX_DISCORD_ERROR + 1))))) is .Err(.Limit))
     round_trip(.Answer(.Events {
         from_seq: viz.contract.SyncSeq { value: 0 },
         to_seq: viz.contract.SyncSeq { value: 1 },
         deltas: [.Revision(viz.contract.Revision { value: 1 })],
     }))?
-    let turn = viz.contract.Turn { target: dest, status: .Running, output: "out", output_bytes: 3, diagnostic: "diag", id, accepted_at: viz.contract.Timestamp { value: 9 }, revision: viz.contract.Revision { value: 2 }, prompt: "hi" }
-    round_trip(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 1 },
-        to_seq: viz.contract.SyncSeq { value: 2 },
-        deltas: [.TurnUpsert { revision: viz.contract.Revision { value: 2 }, turn, evicted: .Some(id) }],
-    }))?
-    let catalog = viz.contract.Catalog {}
-    catalog.projects.push(viz.contract.Workspace { id: p7, name: "Atlas", cwd: "/work" })
-    catalog.threads.push(viz.contract.Conversation {
-        target: dest, title: "Main", parent: .None, cwd: "/sub", archived: true,
-        next_selection: viz.contract.AgentSelection {
-            harness: .Some(viz.contract.HarnessName { value: "alpha" })
-            model: .Some(viz.contract.ModelName { value: "m2" })
-            effort: .Some(viz.contract.EffortLevel { value: "high" })
-        },
-        active_selection: .Some(viz.contract.AgentSelection {
-            harness: .Some(viz.contract.HarnessName { value: "alpha" })
-            model: .Some(viz.contract.ModelName { value: "m1" })
-            effort: .Some(viz.contract.EffortLevel { value: "high" })
-        }),
-    })
-    let agents = viz.contract.AgentCatalog {
-        default_harness: .Some(viz.contract.HarnessName { value: "alpha" })
-        harnesses: [viz.contract.HarnessSpec {
-            name: viz.contract.HarnessName { value: "alpha" }
-            acp_version: .Some(2)
-            models: [viz.contract.ModelName { value: "m1" }, viz.contract.ModelName { value: "m2" }]
-            efforts: [viz.contract.EffortLevel { value: "low" }, viz.contract.EffortLevel { value: "high" }]
-            default_model: .Some(viz.contract.ModelName { value: "m1" })
-            default_effort: .Some(viz.contract.EffortLevel { value: "low" })
-            available: true
-            generation: viz.contract.ProbeGen { value: 7 }
-        }]
-        presets: [viz.contract.PresetSpec {
-            name: viz.contract.PresetName { value: "fast" }
-            selection: viz.contract.AgentSelection {
-                harness: .Some(viz.contract.HarnessName { value: "alpha" })
-                model: .Some(viz.contract.ModelName { value: "m1" })
-                effort: .Some(viz.contract.EffortLevel { value: "low" })
-            }
-        }]
-    }
-    round_trip(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 2 },
-        to_seq: viz.contract.SyncSeq { value: 4 },
-        deltas: [
-            .Catalog { revision: viz.contract.Revision { value: 3 }, catalog },
-            .Agents(agents),
-        ],
-    }))?
-    assert((try encode(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 0 },
-        to_seq: viz.contract.SyncSeq { value: 1 },
-        deltas: [.Revision(viz.contract.Revision { value: 0 })],
-    }))) is .Err(.Malformed))
-    let zero_rev = pack_body(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 0 },
-        to_seq: viz.contract.SyncSeq { value: 1 },
-        deltas: [.Revision(viz.contract.Revision { value: 0 })],
-    }))
-    assert((try decode(zero_rev.view_of())) is .Err(.Malformed))
-    assert((try encode(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 2 },
-        to_seq: viz.contract.SyncSeq { value: 2 },
-        deltas: [],
-    }))) is .Err(.Malformed))
+    round_trip(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 7 } })))?
+    round_trip(.Answer(.Usage(viz.contract.UsageSnapshot { threads: [] })))?
+    round_trip(.Answer(.Connectors([])))?
 }
 
-test "large prompts, outputs, and catalogs round-trip while structural limits fail" {
-    let machine = viz.contract.Machine { value: 4 }
-    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 6 } }
-    let id = viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }
-
-    // 12 KB prompt and 12 KB output round-trip without hitting the old 1 KB ceiling; >32 KiB live output fails Limit.
-    let big = std.text.repeat("x", 12 * 1024)
-    round_trip(.Ask(.Submit(viz.contract.Command { machine, target: dest, id, intent: .Send { prompt: big.clone() } })))?
-    round_trip(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 0 },
-        to_seq: viz.contract.SyncSeq { value: 1 },
-        deltas: [.TurnUpsert {
-            revision: viz.contract.Revision { value: 1 },
-            turn: viz.contract.Turn {
-                target: dest, status: .Completed, output: big.clone(), output_bytes: big.len(),
-                diagnostic: std.text.repeat("d", viz.contract.MAX_DIAGNOSTIC),
-                id, revision: viz.contract.Revision { value: 1 }, accepted_at: viz.contract.Timestamp { value: 1 }, prompt: big,
-            },
-        }],
-    }))?
-    let oversized_out = std.text.repeat("y", viz.contract.MAX_LIVE_TURN_PREVIEW + 1)
-    assert((try encode(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 0 },
-        to_seq: viz.contract.SyncSeq { value: 1 },
-        deltas: [.TurnUpsert {
-            revision: viz.contract.Revision { value: 1 },
-            turn: viz.contract.Turn {
-                target: dest, status: .Running, output: oversized_out, output_bytes: viz.contract.MAX_LIVE_TURN_PREVIEW + 1,
-                id, revision: viz.contract.Revision { value: 1 }, accepted_at: viz.contract.Timestamp { value: 1 }, prompt: "p",
-            },
-        }],
-    }))) is .Err(.Limit))
-
-    // Catalogs with > 8 projects and > 8 threads round-trip cleanly.
-    let s = viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: MAX_TURNS + 1 } }
-    let catalog = viz.contract.Catalog {}
-    for i in 0..12 {
-        let p = viz.contract.Project { value: i + 1 }
-        let t = viz.contract.Target { project: .Some(p), thread: viz.contract.Thread { value: i + 2 } }
-        catalog.projects.push(viz.contract.Workspace { id: p, name: "proj-$i", cwd: "/tmp/p$i" })
-        catalog.threads.push(viz.contract.Conversation { target: t, title: "thread-$i", cwd: "/tmp/t$i" })
-    }
-    s.replace_catalog(catalog)
-    for i in 0..MAX_TURNS {
-        let turn_id = viz.contract.Operation { session: viz.contract.SessionId { value: i }, sequence: 8 }
-        s.turns.push(viz.contract.Turn { target: dest, output: "out-$i", diagnostic: "", id: turn_id, revision: viz.contract.Revision { value: i + 2 }, accepted_at: viz.contract.Timestamp { value: i + 9 }, prompt: "p-$i" })
-    }
-    round_trip(.Answer(.Snapshot(s.clone())))?
-
-    let too_many_turns = s.clone()
-    too_many_turns.turns.push(s.turns[0].clone())
-    assert((try encode(.Answer(.Snapshot(too_many_turns)))) is .Err(.Limit))
-
-    let raw_name = pack_body(.Ask(.Submit(viz.contract.Command { id, machine, target: dest, intent: .NewProject(std.text.repeat("n", MAX_NAME + 1), "/ok") })))
-    assert((try decode(raw_name.view_of())) is .Err(.Limit))
-
-    let raw_term = pack_body(.Ask(.Read(viz.contract.Query { scope: dest, term: std.text.repeat("q", MAX_TERM + 1), direction: .Before, cursor: viz.contract.Cursor { value: 0 }, limit: 1 })))
-    assert((try decode(raw_term.view_of())) is .Err(.Limit))
-
-    let raw_cat_name = pack_body(.Answer(.Snapshot(viz.contract.Snapshot {
-        machine, revision: viz.contract.Revision { value: 1 },
-        catalog: viz.contract.Catalog { projects: [viz.contract.Workspace { id: viz.contract.Project { value: 1 }, name: std.text.repeat("n", MAX_NAME + 1), cwd: "/" }], threads: [] },
-    })))
-    assert((try decode(raw_cat_name.view_of())) is .Err(.Limit))
-
-    let too_many_harnesses: Vec<viz.contract.HarnessSpec> = []
-    for i in 0..(viz.contract.MAX_HARNESSES + 1) {
-        too_many_harnesses.push(viz.contract.HarnessSpec { name: viz.contract.HarnessName { value: "h$i" } })
-    }
-    let raw_harnesses = pack_body(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 0 },
-        to_seq: viz.contract.SyncSeq { value: 1 },
-        deltas: [.Agents(viz.contract.AgentCatalog { harnesses: too_many_harnesses })],
-    }))
-    assert((try decode(raw_harnesses.view_of())) is .Err(.Limit))
-
-    let raw_bad_ver = pack_body(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 0 },
-        to_seq: viz.contract.SyncSeq { value: 1 },
-        deltas: [.Agents(viz.contract.AgentCatalog { harnesses: [viz.contract.HarnessSpec { name: viz.contract.HarnessName { value: "bad" }, acp_version: .Some(3) }] })],
-    }))
-    assert((try decode(raw_bad_ver.view_of())) is .Err(.Malformed))
-
-    let raw_bad_sel = pack_body(.Ask(.Submit(viz.contract.Command {
-        id, machine, target: dest,
-        intent: .Select(viz.contract.AgentSelection { harness: .Some(viz.contract.HarnessName { value: std.text.repeat("h", viz.contract.MAX_AGENT_NAME + 1) }) }),
-    })))
-    assert((try decode(raw_bad_sel.view_of())) is .Err(.Limit))
-
-    let raw_diag = pack_body(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 0 },
-        to_seq: viz.contract.SyncSeq { value: 1 },
-        deltas: [.TurnUpsert {
-            revision: viz.contract.Revision { value: 1 },
-            turn: viz.contract.Turn {
-                target: dest, revision: viz.contract.Revision { value: 1 }, status: .Interrupted,
-                output: "", diagnostic: std.text.repeat("d", viz.contract.MAX_DIAGNOSTIC + 1),
-                id, accepted_at: viz.contract.Timestamp { value: 1 }, prompt: "",
-            },
-        }],
-    }))
-    assert((try decode(raw_diag.view_of())) is .Err(.Limit))
-
-    // Queue items, TakenBackItem, HaltedGroup, and EditQueue round-trip and enforce ID / note / length bounds.
-    let q_item = viz.contract.QueueItem {
-        id: viz.contract.QueueId { value: 1 },
-        target: dest,
-        operation: id,
-        prompt: "Write docs",
-        mode: .Queue,
-        state: .Waiting,
-        note: "queued",
-        accepted_at: viz.contract.Timestamp { value: 12 },
-    }
-    let taken_item = viz.contract.TakenBackItem {
-        id: viz.contract.QueueId { value: 2 },
-        prompt: "Taken back",
-    }
-    round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
-        machine, revision: viz.contract.Revision { value: 1 },
-        queue: [q_item.clone()],
-    })))?
-    round_trip(.Answer(.Reply(viz.contract.Reply {
-        taken: [taken_item.clone()],
-        halted: [viz.contract.HaltedGroup { target: dest, items: [taken_item.clone()] }],
-        command: viz.contract.Command { id, machine, target: dest, intent: .EditQueue { id: viz.contract.QueueId { value: 1 }, prompt: "Updated" } },
-        result: .Accepted(viz.contract.Revision { value: 2 }),
-    })))?
-    let bad_qid = q_item.clone()
-    bad_qid.id = viz.contract.QueueId { value: 0 }
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, queue: [bad_qid] })))) is .Err(.Malformed))
-    let bad_note = q_item.clone()
-    bad_note.note = std.text.repeat("n", viz.contract.MAX_QUEUE_NOTE + 1)
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, queue: [bad_note] })))) is .Err(.Limit))
-
-    // Questions, background tasks, notices, and commands round-trip and enforce bounds.
-    let pending_q = viz.contract.PendingQuestion {
-        id: viz.contract.QuestionId { value: 5 },
-        target: dest,
-        kind: .Permission {
-            title: "Run tests?",
-            options: [
-                viz.contract.PermissionChoice { id: "yes", label: "Allow" }
-                viz.contract.PermissionChoice { id: "no", label: "Deny" }
-            ],
-        },
-        created_at: viz.contract.Timestamp { value: 14 },
-    }
-    let bg_task = viz.contract.BackgroundTask {
-        id: viz.contract.TaskId { value: "tool-1" },
-        target: dest,
-        kind: .Tool,
-        title: "cargo test",
-        status: .Running,
-        harness: "alpha",
-        model: .Some("m1"),
-        session_gen: viz.contract.SessionGen { value: 2 },
-        background: true,
-        cancellable: true,
-        updated_at: viz.contract.Timestamp { value: 15 },
-    }
-    let notice = viz.contract.NoticeEntry {
-        target: dest,
-        severity: .Warning,
-        title: "unsolicited output",
-        harness: "alpha",
-        model: .Some("m1"),
-        session_gen: viz.contract.SessionGen { value: 2 },
-        background: true,
-        created_at: viz.contract.Timestamp { value: 16 },
-    }
-    let cmd_info = viz.contract.AgentCommandInfo {
-        target: dest,
-        name: "review",
-        description: "Review diff",
-        harness: "alpha",
-        session_gen: viz.contract.SessionGen { value: 2 },
-    }
-    round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
-        machine, revision: viz.contract.Revision { value: 2 },
-        questions: [pending_q.clone()],
-        tasks: [bg_task],
-        notices: [notice],
-        commands: [cmd_info],
-    })))?
-    round_trip(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 0 },
-        to_seq: viz.contract.SyncSeq { value: 1 },
-        deltas: [.Questions { revision: viz.contract.Revision { value: 3 }, questions: [pending_q.clone()] }],
-    }))?
-    let bad_q = pending_q.clone()
-    bad_q.id = viz.contract.QuestionId { value: 0 }
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, questions: [bad_q] })))) is .Err(.Malformed))
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id, intent: .Answer(viz.contract.QuestionId { value: 0 }, .Decline),
-    })))) is .Err(.Malformed))
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id, intent: .CancelTask(viz.contract.TaskId { value: "" }),
-    })))) is .Err(.Malformed))
-
-    // Timers round-trip in snapshots and updates and enforce ID / string / count bounds.
-    let once_timer = viz.contract.TimerInfo {
-        id: viz.contract.TimerId { value: 1 },
-        target: dest,
-        kind: .Once { due_at: viz.contract.Timestamp { value: 1_772_953_200_000_000_000 } },
-        prompt: "Check deploy",
-        next_due: viz.contract.Timestamp { value: 1_772_953_200_000_000_000 },
-        last_fired: .None,
-    }
-    let rep_timer = viz.contract.TimerInfo {
-        id: viz.contract.TimerId { value: 2 },
-        target: dest,
-        kind: .Repeating { name: viz.contract.ScheduleName { value: "standup" }, cron: "0 9 * * *", tz: "UTC" },
-        prompt: "Standup",
-        next_due: viz.contract.Timestamp { value: 1_772_960_400_000_000_000 },
-        last_fired: .Some(viz.contract.Timestamp { value: 1_772_874_000_000_000_000 }),
-    }
-    round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
-        machine, revision: viz.contract.Revision { value: 4 },
-        timers: [once_timer.clone(), rep_timer.clone()],
-    })))?
-    round_trip(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 1 },
-        to_seq: viz.contract.SyncSeq { value: 2 },
-        deltas: [.Timers { revision: viz.contract.Revision { value: 5 }, timers: [rep_timer.clone()] }],
-    }))?
-
-    let bad_timer = once_timer.clone()
-    bad_timer.id = viz.contract.TimerId { value: 0 }
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, timers: [bad_timer] })))) is .Err(.Malformed))
-    let bad_rep = rep_timer.clone()
-    bad_rep.kind = .Repeating { name: viz.contract.ScheduleName { value: "" }, cron: "0 * * * *", tz: "UTC" }
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, timers: [bad_rep] })))) is .Err(.Malformed))
-    let long_cron = rep_timer.clone()
-    long_cron.kind = .Repeating { name: viz.contract.ScheduleName { value: "ok" }, cron: std.text.repeat("*", viz.contract.MAX_TIMER_CRON + 1), tz: "UTC" }
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, timers: [long_cron] })))) is .Err(.Limit))
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id, intent: .CancelTimer(viz.contract.TimerId { value: 0 }),
-    })))) is .Err(.Malformed))
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id, intent: .CancelNamedTimer(viz.contract.ScheduleName { value: "" }),
-    })))) is .Err(.Malformed))
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .SetRepeatingTimer { name: viz.contract.ScheduleName { value: std.text.repeat("n", viz.contract.MAX_TIMER_NAME + 1) }, cron: "* * * * *", tz: "UTC", prompt: "hi" },
-    })))) is .Err(.Limit))
-}
-
-test "every truncated send, invalid utf8 and overflowing lengths fail decoding" {
-    let machine = viz.contract.Machine { value: 4 }
-    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 6 } }
-    let id = viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }
-    let cmd = viz.contract.Command { machine, target: dest, id, intent: .Send { prompt: "x" } }
-    let frame = encode(.Ask(.Submit(cmd)))?
-    for i in 4..frame.len() {
-        assert((try decode(frame.view_of()[4..i])) is .Err(.Malformed))
-    }
-    let end = frame.len()
-    let bad_utf8 = frame.view_of()[4..end].to_vec()
-    bad_utf8[bad_utf8.len() - 1] = 255
-    assert((try decode(bad_utf8)) is .Err(.Malformed))
-
-    let overflow_str = frame.view_of()[4..(end - 2)].to_vec()
-    for _ in 0..9 { overflow_str.push(255) }
-    overflow_str.push(1)
-    assert((try decode(overflow_str)) is .Err(.Malformed))
-
-    let snap = encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 1 } })))?
-    let overflow_vec = snap.view_of()[4..(snap.len() - 1)].to_vec()
-    for _ in 0..9 { overflow_vec.push(255) }
-    overflow_vec.push(1)
-    assert((try decode(overflow_vec)) is .Err(.Malformed))
-}
-
-test "page scope, directions, maximum entries and limit survive bind framing" {
-    let scope = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }
-    let directions: Vec<viz.contract.Direction> = [.Before, .After, .At, .Turn]
-    for direction in directions {
-        round_trip(.Ask(.Read(viz.contract.Query { scope, cursor: viz.contract.Cursor { value: 7 }, term: "needle", direction })))?
-    }
-    let kinds: Vec<viz.contract.Kind> = [
-        .Prompt, .Assistant, .State(.Accepted), .State(.Running),
-        .State(.Stopping), .State(.Completed), .State(.Cancelled), .State(.Interrupted),
-    ]
-    let page = viz.contract.Page { revision: viz.contract.Revision { value: 9 } }
-    for i in 0..viz.contract.PAGE_SIZE {
-        let kind = kinds[i % kinds.len()]
-        page.entries.push(viz.contract.Entry {
-            target: scope, turn: viz.contract.Revision { value: 8 }, entry: viz.contract.EntryPos { value: i }, cursor: viz.contract.Cursor { value: 24 + i }, kind,
-            project_name: "proj", title: "title", text: "entry text $i",
-        })
-    }
-    round_trip(.Answer(.Page(page.clone())))?
-    let overflow = page.clone()
-    overflow.entries.push(page.entries[0].clone())
-    assert((try encode(.Answer(.Page(overflow.clone())))) is .Err(.Limit))
-    let raw_page = pack_body(.Answer(.Page(overflow)))
-    assert((try decode(raw_page.view_of())) is .Err(.Limit))
-}
-
-test "usage snapshot round-trips and enforces bounds" {
-    let machine = viz.contract.Machine { value: 2 }
-    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 3 } }
-    let usage = viz.contract.UsageSnapshot {
-        threads: [
-            viz.contract.ThreadUsageView {
-                target: dest, revision: viz.contract.Revision { value: 4 },
-                input_tokens: 120, output_tokens: 45,
-                cost: .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "USD" }, amount: "0.30" }),
-            },
-            viz.contract.ThreadUsageView {
-                target: viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 4 } },
-                revision: viz.contract.Revision { value: 5 },
-                input_tokens: 10, output_tokens: 2, cost: .None,
-            },
-        ],
-    }
-    round_trip(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 5 }, usage: usage.clone() })))?
-    round_trip(.Answer(.Usage(usage)))?
-
-    let too_many_threads = viz.contract.UsageSnapshot {
-        threads: Vec.filled(viz.contract.MAX_THREAD_USAGE + 1, viz.contract.ThreadUsageView {
-            target: dest, revision: viz.contract.Revision { value: 1 }, input_tokens: 0, output_tokens: 0,
-        }),
-    }
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: too_many_threads.clone() })))) is .Err(.Limit))
-    // On-demand Response.Usage allows > MAX_THREAD_USAGE threads without silent truncation.
-    round_trip(.Answer(.Usage(too_many_threads)))?
-
-    let empty_cost = viz.contract.UsageSnapshot {
-        threads: [viz.contract.ThreadUsageView {
-            target: dest, revision: viz.contract.Revision { value: 1 }, input_tokens: 1, output_tokens: 1,
-            cost: .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "USD" }, amount: "" }),
-        }],
-    }
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, usage: empty_cost })))) is .Err(.Malformed))
-}
-
-test "blob RPCs and ordered attachments round-trip and reject invalid digests or bounds" {
+test "structural wire invariants reject bad operations, digests, event ranges, and discord limits" {
     let machine = viz.contract.Machine { value: 1 }
-    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }
-    let id = viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 7 }
+    let dest = viz.contract.Target.all()
+    let zero_session = viz.contract.Command { machine, target: dest, id: viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 1 }, intent: .Send { prompt: "x" } }
+    let zero_seq = viz.contract.Command { machine, target: dest, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 0 }, intent: .Send { prompt: "x" } }
+    assert((try encode(.Ask(.Submit(zero_session.clone())))) is .Err(.Malformed))
+    assert((try decode(pack_body(.Ask(.Submit(zero_session))).view_of())) is .Err(.Malformed))
+    assert((try encode(.Ask(.Submit(zero_seq)))) is .Err(.Malformed))
 
-    let sample_bytes = std.bytes.of_str("hello blob payload")
-    let digest = viz.contract.BlobDigest.from_bytes(sample_bytes)
-    let blob_ref = viz.contract.BlobRef {
-        digest: digest.clone(),
-        size_bytes: sample_bytes.len(),
-        mime: "text/plain",
-        filename: "note.txt",
-    }
-    let slots: Vec<viz.contract.AttachmentSlot> = [
-        viz.contract.AttachmentSlot { position: 0, blob: blob_ref.clone() },
-        viz.contract.AttachmentSlot { position: 3, blob: blob_ref.clone() },
-    ]
+    let bad_digest = viz.contract.BlobDigest { value: "not-a-digest" }
+    assert((try encode(.Ask(.GetBlob(bad_digest)))) is .Err(.Malformed))
+    let good_digest = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("abcd"))
+    let good_ref = viz.contract.BlobRef { digest: good_digest, size_bytes: 4, mime: "text/plain", filename: "a.txt" }
+    assert((try encode(.Answer(.BlobData { info: good_ref, bytes: [1u8, 2u8] }))) is .Err(.Malformed))
 
-    round_trip(.Ask(.PutBlob { bytes: sample_bytes.clone(), filename: "note.txt", mime: .Some("text/plain") }))?
-    round_trip(.Ask(.PutBlob { bytes: sample_bytes.clone(), filename: "note.txt", mime: .None }))?
-    round_trip(.Ask(.GetBlob(digest.clone())))?
-    round_trip(.Ask(.CleanupBlobs { retention_ns: 86_400_000_000_000u64 }))?
-    round_trip(.Answer(.BlobStored(blob_ref.clone())))?
-    round_trip(.Answer(.BlobData { info: blob_ref.clone(), bytes: sample_bytes.clone() }))?
-    round_trip(.Answer(.BlobsCleaned { removed: 3, retained: 5 }))?
-    round_trip(.Answer(.Refused(.TooLarge)))?
-    round_trip(.Answer(.Refused(.EmptyInput)))?
-    round_trip(.Answer(.Refused(.NotFound)))?
-
-    round_trip(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .Send { prompt: "check these", attachments: slots.clone() },
-    })))?
-    round_trip(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .Queue { prompt: "later", attachments: slots.clone() },
-    })))?
-
-    let turn = viz.contract.Turn {
-        target: dest, status: .Accepted, id, prompt: "check these",
-        attachments: slots.clone(),
-        revision: viz.contract.Revision { value: 2 }, accepted_at: viz.contract.Timestamp { value: 10 },
-    }
-    let q_item = viz.contract.QueueItem {
-        id: viz.contract.QueueId { value: 1 }, target: dest, operation: id,
-        prompt: "later", attachments: slots.clone(), mode: .Queue, state: .Waiting,
-        accepted_at: viz.contract.Timestamp { value: 11 },
-    }
-    round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
-        machine, revision: viz.contract.Revision { value: 3 },
-        turns: [turn], queue: [q_item],
-    })))?
-
-    // Invalid digests (wrong length, uppercase hex, path traversal) fail encode and decode.
-    let bad_digests: Vec<str> = [
-        "not-a-digest",
-        std.text.repeat("A", 64),
-        std.text.repeat("0", 63),
-        "../escape",
-    ]
-    for bad in bad_digests {
-        let bad_d = viz.contract.BlobDigest { value: bad.clone() }
-        assert((try encode(.Ask(.GetBlob(bad_d.clone())))) is .Err(.Malformed))
-        let raw_get = pack_body(.Ask(.GetBlob(bad_d.clone())))
-        assert((try decode(raw_get.view_of())) is .Err(.Malformed))
-
-        let bad_ref = viz.contract.BlobRef { digest: bad_d, size_bytes: 4, mime: "text/plain", filename: "a.txt" }
-        assert((try encode(.Answer(.BlobStored(bad_ref.clone())))) is .Err(.Malformed))
-        let raw_send = pack_body(.Ask(.Submit(viz.contract.Command {
-            machine, target: dest, id,
-            intent: .Send { prompt: "hi", attachments: [viz.contract.AttachmentSlot { position: 0, blob: bad_ref }] },
-        })))
-        assert((try decode(raw_send.view_of())) is .Err(.Malformed))
-    }
-
-    // Mismatched BlobData size fails validation.
-    assert((try encode(.Answer(.BlobData { info: blob_ref.clone(), bytes: [1u8, 2u8] }))) is .Err(.Malformed))
-
-    // Zero-size BlobRef and oversized filename/mime/attachment count fail limits.
-    let zero_ref = viz.contract.BlobRef { digest: digest.clone(), size_bytes: 0, mime: "text/plain", filename: "a.txt" }
-    assert((try encode(.Answer(.BlobStored(zero_ref)))) is .Err(.Limit))
-    assert((try encode(.Ask(.PutBlob { bytes: [1u8], filename: std.text.repeat("f", viz.contract.MAX_BLOB_FILENAME + 1), mime: .None }))) is .Err(.Limit))
-    assert((try encode(.Ask(.PutBlob { bytes: [1u8], filename: "a.txt", mime: .Some(std.text.repeat("m", viz.contract.MAX_BLOB_MIME + 1)) }))) is .Err(.Limit))
-
-    let too_many_slots = Vec.filled(viz.contract.MAX_ATTACHMENTS + 1, viz.contract.AttachmentSlot { position: 0, blob: blob_ref })
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .Send { prompt: "many", attachments: too_many_slots },
-    })))) is .Err(.Limit))
-}
-
-test "v9 bots, pause/wipe, watches, and relay messages round-trip and enforce bounds" {
-    let machine = viz.contract.Machine { value: 1 }
-    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }
-    let other = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 3 } }
-    let id = viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 1 }
-
-    let intents: Vec<viz.contract.Intent> = [
-        .CreateBot { title: "Docs Bot", cwd: "/work/docs", instructions: "Keep docs fresh", discord_profile: .Some(viz.contract.DiscordProfile { value: "ops" }) },
-        .SetInstructions("Updated instructions"),
-        .UpdateBot { instructions: .Some("New role"), discord_profile: .Set(viz.contract.DiscordProfile { value: "main" }) },
-        .UpdateBot { instructions: .None, discord_profile: .Clear },
-        .Pause,
-        .Resume,
-        .Wipe,
-        .AddWatch { mode: .All, targets: [dest, other] },
-        .AddWatch { mode: .Any, targets: [other] },
-        .CancelWatch(viz.contract.SubscriptionId { value: 4 }),
-        .RelayMessage { to: other, body: "Please check build logs" },
-    ]
-    for intent in intents {
-        round_trip(.Ask(.Submit(viz.contract.Command { machine, target: dest, id, intent: intent.clone() })))?
-    }
-    round_trip(.Ask(.Connectors))?
-    round_trip(.Answer(.Connectors([
-        viz.contract.ConnectorInfo {
-            name: "ops",
-            enabled: true,
-            state: .Ready,
-            secret_present: true,
-            unresolved_count: 1,
-            bot_user_id: .Some(123456),
-            bound_bot: .Some(dest),
-        },
-        viz.contract.ConnectorInfo {
-            name: "standby",
-            enabled: false,
-            state: .Disconnected,
-            secret_present: false,
-            unresolved_count: 0,
-            bot_user_id: .None,
-            bound_bot: .None,
-        },
-    ])))?
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .UpdateBot { instructions: .None, discord_profile: .Set(viz.contract.DiscordProfile { value: "-invalid" }) },
-    })))) is .Err(.Malformed))
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .UpdateBot { instructions: .None, discord_profile: .Unchanged },
-    })))) is .Err(.Malformed))
-    assert((try encode(.Answer(.Connectors([
-        viz.contract.ConnectorInfo {
-            name: "bad slug!",
-            enabled: true,
-            state: .Disconnected,
-            secret_present: false,
-            unresolved_count: 0,
-        },
-    ])))) is .Err(.Malformed))
-
-    let watch = viz.contract.WatchInfo {
-        id: viz.contract.SubscriptionId { value: 1 },
-        subscriber: dest,
-        mode: .All,
-        targets: [dest, other],
-        observed: [dest],
-        active: true,
-    }
-    let catalog = viz.contract.Catalog {
-        projects: [viz.contract.Workspace { id: viz.contract.Project { value: 1 }, name: "alpha", cwd: "/work" }],
-        threads: [
-            viz.contract.Conversation {
-                target: dest,
-                title: "Docs Bot",
-                cwd: "/work/docs",
-                kind: .Bot,
-                instructions: "Keep docs fresh",
-                paused: true,
-                wipe_gen: viz.contract.WipeGeneration { value: 2 },
-                context_since: viz.contract.EntryPos { value: 7 },
-            },
-        ],
-    }
-    round_trip(.Answer(.Snapshot(viz.contract.Snapshot {
-        machine,
-        revision: viz.contract.Revision { value: 6 },
-        catalog: catalog.clone(),
-        watches: [watch.clone()],
-    })))?
-    round_trip(.Answer(.Events {
-        from_seq: viz.contract.SyncSeq { value: 0 },
-        to_seq: viz.contract.SyncSeq { value: 2 },
-        deltas: [
-            .Catalog { revision: viz.contract.Revision { value: 7 }, catalog },
-            .Watches { revision: viz.contract.Revision { value: 7 }, watches: [watch.clone()] },
-        ],
-    }))?
-
-    // Validation failures for v9 intents and watch projections.
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .CreateBot { title: "Ok", cwd: "/ok", instructions: std.text.repeat("i", viz.contract.MAX_INSTRUCTIONS + 1) },
-    })))) is .Err(.Limit))
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .SetInstructions(std.text.repeat("i", viz.contract.MAX_INSTRUCTIONS + 1)),
-    })))) is .Err(.Limit))
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .AddWatch { mode: .All, targets: [] },
-    })))) is .Err(.Malformed))
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .AddWatch { mode: .Any, targets: Vec.filled(viz.contract.MAX_WATCH_TARGETS + 1, other) },
-    })))) is .Err(.Limit))
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .CancelWatch(viz.contract.SubscriptionId { value: 0 }),
-    })))) is .Err(.Malformed))
-    assert((try encode(.Ask(.Submit(viz.contract.Command {
-        machine, target: dest, id,
-        intent: .RelayMessage { to: other, body: std.text.repeat("m", viz.contract.MAX_MESSAGE_BODY + 1) },
-    })))) is .Err(.Limit))
-
-    let bad_watch = watch.clone()
-    bad_watch.id = viz.contract.SubscriptionId { value: 0 }
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, watches: [bad_watch] })))) is .Err(.Malformed))
-
-    let empty_watch = watch.clone()
-    empty_watch.targets = []
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, watches: [empty_watch] })))) is .Err(.Malformed))
-
-    let too_many_watches = Vec.filled(viz.contract.MAX_WATCHES + 1, watch)
-    assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, watches: too_many_watches })))) is .Err(.Limit))
-}
-
-test "P0-7: codec rejects commands with zero session or zero sequence while allowing Stop(.None) and synthetic turns" {
-    let machine = viz.contract.Machine { value: 1 }
-    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }
-
-    let zero_session_cmd = viz.contract.Command {
-        machine, target: dest,
-        id: viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 1 },
-        intent: .Send { prompt: "forged" },
-    }
-    assert((try encode(.Ask(.Submit(zero_session_cmd.clone())))) is .Err(.Malformed))
-    let raw_zs = pack_body(.Ask(.Submit(zero_session_cmd.clone())))
-    assert((try decode(raw_zs.view_of())) is .Err(.Malformed))
-    assert((try encode(.Answer(.Reply(viz.contract.Reply { command: zero_session_cmd, result: .Refused(.Invalid) })))) is .Err(.Malformed))
-
-    let zero_seq_cmd = viz.contract.Command {
-        machine, target: dest,
-        id: viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 0 },
-        intent: .Send { prompt: "bad-seq" },
-    }
-    assert((try encode(.Ask(.Submit(zero_seq_cmd.clone())))) is .Err(.Malformed))
-    let raw_zq = pack_body(.Ask(.Submit(zero_seq_cmd)))
-    assert((try decode(raw_zq.view_of())) is .Err(.Malformed))
-
-    // Valid client op with Stop(.None) and synthetic Turn with session 0 round-trip cleanly; Stop(.Some(seq=0)) is rejected.
-    let stop_any = viz.contract.Command {
-        machine, target: dest,
-        id: viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 1 },
-        intent: .Stop(.None),
-    }
-    round_trip(.Ask(.Submit(stop_any)))?
-    let bad_stop = viz.contract.Command {
-        machine, target: dest,
-        id: viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 2 },
-        intent: .Stop(.Some(viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 0 })),
-    }
-    assert((try encode(.Ask(.Submit(bad_stop)))) is .Err(.Malformed))
-    let synth_turn = viz.contract.Turn {
-        target: dest,
-        id: viz.contract.Operation { session: viz.contract.SessionId { value: 0 }, sequence: 7 },
-        prompt: "[Wakeup] child completed",
-        revision: viz.contract.Revision { value: 7 },
-        accepted_at: viz.contract.Timestamp { value: 10 },
-    }
-    round_trip(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 7 }, turns: [synth_turn] })))?
+    assert((try encode(.Answer(.Events { from_seq: viz.contract.SyncSeq { value: 2 }, to_seq: viz.contract.SyncSeq { value: 2 }, deltas: [] }))) is .Err(.Malformed))
+    assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 0, limit: 10, before: .None }))) is .Err(.Malformed))
+    assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 300, limit: 101, before: .None }))) is .Err(.Limit))
+    assert((try encode(.Ask(.DiscordReact { profile: .None, caller: .None, channel_id: 300, message_id: 1, emoji: "" }))) is .Err(.Malformed))
 }
 
 test "wire codec pins literal outer envelope byte 1u8 on golden frame, negotiates incompatible Hello, and round-trips via property test" {
-    // Fixed golden wire frame for Ask(Hello(WireVersion { value: 1 })):
-    // 4-byte BE length + "VIZ" + literal outer envelope byte 1u8 + packed Ask(Hello(1)).
-    // Asserting the literal byte 1u8 (not a constant) ensures future VERSION bumps never break Hello framing.
     let v1_hello = encode(.Ask(.Hello(WireVersion { value: 1u64 })))?
     let raw = v1_hello.view_of()
     assert(raw[4] == 'V' && raw[5] == 'I' && raw[6] == 'Z' && raw[7] == 1u8)

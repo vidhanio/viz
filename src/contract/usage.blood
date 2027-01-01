@@ -1,9 +1,5 @@
 namespace viz.contract
 
-pub const MAX_THREAD_USAGE: u64 = 64
-pub const MAX_USAGE_QUERY_THREADS: u64 = 16_384
-pub const MAX_USAGE_TEXT: u64 = 64
-
 /// ISO-4217 currency code label (e.g. "USD", "EUR").
 @derive(Eq, Ord, Hash, Show, bind.Pack)
 pub struct CurrencyCode { pub value: str }

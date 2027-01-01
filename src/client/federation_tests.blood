@@ -78,7 +78,6 @@ test "MachineName parses valid slugs and rejects empty or malformed inputs" {
     assert((try MachineName.parse("bad host")).is_err())
     assert((try MachineName.parse("bad/host")).is_err())
     assert((try MachineName.parse("bad@host")).is_err())
-    assert((try MachineName.parse(std.text.repeat("a", 65))).is_err())
 }
 
 test "same-numbered threads on Machine 1 and Machine 2 stay strictly isolated" {

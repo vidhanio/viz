@@ -2,20 +2,10 @@ namespace viz.runtime
 
 /// Default remote binary invoked over SSH when not overridden in `[machines.<name>]`.
 priv const DEFAULT_REMOTE_BIN: str = "viz"
-/// Maximum number of configured remote machines in a single config file.
-pub const MAX_REMOTE_MACHINES: u64 = 128u64
-/// Maximum byte length of a validated machine name slug.
-pub const MAX_MACHINE_SLUG_BYTES: u64 = 64u64
-
-priv const MAX_MACHINES_TOML_BYTES: u64 = 65_536u64
-priv const MAX_REMOTE_ARGS: u64 = 64u64
-priv const MAX_SSH_OPTIONS: u64 = 64u64
 
 /// Typed validation and parsing failures for `[machines.*]` TOML configuration.
 @derive(Eq)
 pub enum MachinesConfigError {
-    TooLarge
-    TooManyMachines
     InvalidToml(str)
     InvalidSection(str)
     InvalidName(str)
@@ -47,8 +37,6 @@ priv fn mc_show_ssh_error(err: viz.transport.SshError) -> str {
 impl std.Show for MachinesConfigError {
     fn show(err: MachinesConfigError, mut s: str) {
         match err {
-            .TooLarge => s.push("machines config exceeds maximum size")
-            .TooManyMachines => s.push("too many configured remote machines")
             .InvalidToml(msg) => s.push("invalid machines TOML: $msg")
             .InvalidSection(sec) => s.push("invalid [$sec] section")
             .InvalidName(name) => s.push("invalid machine name '$name'")
@@ -92,10 +80,10 @@ priv fn mc_is_slug_char(b: u8) -> bool {
     mc_is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
 }
 
-/// Validates a non-empty machine slug (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`).
+/// Validates a non-empty machine slug (`[A-Za-z0-9][A-Za-z0-9._-]*`).
 pub fn validate_machine_slug(raw: str) -> str fails { MachinesConfigError } {
     let n = raw.len()
-    if n == 0 || n > MAX_MACHINE_SLUG_BYTES || !mc_is_ascii_alnum(raw.byte(0)) {
+    if n == 0 || !mc_is_ascii_alnum(raw.byte(0)) {
         fail .InvalidName(raw.clone())
     }
     for i in 1u64..n {
@@ -122,9 +110,6 @@ priv fn mc_parse_remote_args(name: str, val: toml.Value) -> Vec<str> fails { Mac
     let toml.Value.Array { items } = val else {
         fail .InvalidFieldType { name: name.clone(), field: "remote_args" }
     }
-    if items.len() > MAX_REMOTE_ARGS {
-        fail .InvalidSsh { name: name.clone(), error: .InvalidRemoteCommand }
-    }
     let out: Vec<str> = []
     for item in items {
         let toml.Value.Str { v } = item else {
@@ -138,9 +123,6 @@ priv fn mc_parse_remote_args(name: str, val: toml.Value) -> Vec<str> fails { Mac
 priv fn mc_parse_ssh_options(name: str, field: str, val: toml.Value) -> Vec<(str, str)> fails { MachinesConfigError } {
     let toml.Value.Table { entries } = val else {
         fail .InvalidFieldType { name: name.clone(), field: field.clone() }
-    }
-    if entries.len() > MAX_SSH_OPTIONS {
-        fail .InvalidSsh { name: name.clone(), error: .InvalidOption }
     }
     let out: Vec<(str, str)> = []
     for entry in entries {
@@ -250,7 +232,6 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
 /// Validates a collection of `RemoteMachineConfig` records for unique non-zero IDs,
 /// unique machine slugs, and injection-safe SSH target parameters.
 pub fn validate_machines(machines: [RemoteMachineConfig]) fails { MachinesConfigError } {
-    if machines.len() > MAX_REMOTE_MACHINES { fail .TooManyMachines }
     let seen_ids: Map<viz.contract.Machine, str> = Map.new()
     let seen_names: Set<str> = Set.new()
     for m in machines {
@@ -278,7 +259,6 @@ pub fn parse_machines_from_value(root: toml.Value) -> Vec<RemoteMachineConfig> f
     let toml.Value.Table { entries } = section else {
         fail .InvalidSection("machines")
     }
-    if entries.len() > MAX_REMOTE_MACHINES { fail .TooManyMachines }
     let out: Vec<RemoteMachineConfig> = []
     for entry in entries {
         out.push(mc_parse_entry(entry.key, entry.value)?)
@@ -290,7 +270,6 @@ pub fn parse_machines_from_value(root: toml.Value) -> Vec<RemoteMachineConfig> f
 
 /// Parses and validates `[machines.<name>]` sections from TOML text using Blood's `toml` package.
 pub fn parse_machines_toml(text: str) -> Vec<RemoteMachineConfig> fails { MachinesConfigError } {
-    if text.len() > MAX_MACHINES_TOML_BYTES { fail .TooLarge }
     let root = toml.parse(text) catch {
         err => fail .InvalidToml(std.text.show(err))
     }

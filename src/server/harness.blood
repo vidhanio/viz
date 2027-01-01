@@ -1,7 +1,7 @@
 namespace viz.server
 
 priv fn check_agent_name(text: str) fails { viz.contract.Refusal } {
-    if text.trim().is_empty() || text.len() > viz.contract.MAX_AGENT_NAME || text.contains("\0") {
+    if text.trim().is_empty() || text.contains("\0") {
         fail .Invalid
     }
 }
@@ -14,9 +14,6 @@ pub fn State.set_agent_catalog(mut s: State, catalog: viz.contract.AgentCatalog)
 
 priv fn upsert_harness(mut agents: viz.contract.AgentCatalog, spec: viz.contract.HarnessSpec) -> bool {
     if (try check_agent_name(spec.name.value)).is_err() { return false }
-    if spec.models.len() > viz.contract.MAX_MODELS || spec.efforts.len() > viz.contract.MAX_EFFORTS {
-        return false
-    }
     for h in mut agents.harnesses {
         if h.name == spec.name {
             if h.generation > spec.generation { return false }
@@ -24,7 +21,6 @@ priv fn upsert_harness(mut agents: viz.contract.AgentCatalog, spec: viz.contract
             return true
         }
     }
-    if agents.harnesses.len() >= viz.contract.MAX_HARNESSES { return false }
     agents.harnesses.push(spec.clone())
     true
 }

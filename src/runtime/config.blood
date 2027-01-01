@@ -4,7 +4,6 @@ namespace viz.runtime
 /// Never echoes raw credential or field values.
 @derive(Eq)
 pub enum ConfigError {
-    TooLarge
     InvalidToml(str)
     UnknownTopLevelKey(str)
     MissingField { section: str, field: str }
@@ -16,7 +15,6 @@ pub enum ConfigError {
 impl std.Show for ConfigError {
     fn show(err: ConfigError, mut s: str) {
         match err {
-            .TooLarge => s.push("configuration exceeds 65536-byte limit")
             .InvalidToml(msg) => s.push("invalid TOML: $msg")
             .UnknownTopLevelKey(key) => s.push("unknown top-level config key '$key'")
             .MissingField { section, field } => s.push("missing required field '$field' in [$section]")
@@ -34,13 +32,7 @@ struct HarnessEndpoint {
     priv version: Option<acp.Version>
 }
 
-priv const MAX_CONFIG_BYTES: u64 = 65_536u64
 priv const NS_PER_MS: u64 = 1_000_000u64
-priv const MAX_HARNESS_ARGS: u64 = 64u64
-priv const MAX_ARG_LEN: u64 = 4096u64
-priv const MAX_HARNESS_ENV: u64 = 64u64
-priv const MAX_ENV_KEY_LEN: u64 = 256u64
-priv const MAX_ENV_VAL_LEN: u64 = 4096u64
 
 priv fn default_warm_limits() -> WarmLimits {
     WarmLimits {
@@ -196,19 +188,16 @@ priv fn parse_acp_version(section: str, raw: u64) -> acp.Version fails { ConfigE
 }
 
 priv fn check_config_name(section: str, raw: str) -> str fails { ConfigError } {
-    if raw.trim().is_empty() || raw.len() > viz.contract.MAX_AGENT_NAME || raw.contains("\0") || raw.contains(".") {
+    if raw.trim().is_empty() || raw.contains("\0") || raw.contains(".") {
         fail .InvalidField { section: section.clone(), field: "name", detail: "invalid section entry name" }
     }
     raw.clone()
 }
 
-priv fn table_child_names(root: toml.Value, key: str, limit: u64) -> Vec<str> fails { ConfigError } {
+priv fn table_child_names(root: toml.Value, key: str) -> Vec<str> fails { ConfigError } {
     let .Some(val) = root.get(key) else { return [] }
     let toml.Value.Table { entries } = val else {
         fail .InvalidField { section: key.clone(), field: key.clone(), detail: "expected TOML table" }
-    }
-    if entries.len() > limit {
-        fail .InvalidField { section: key.clone(), field: key.clone(), detail: "exceeds maximum of $limit entries" }
     }
     let names: Vec<str> = Vec.with_capacity(entries.len())
     for entry in entries {
@@ -217,20 +206,17 @@ priv fn table_child_names(root: toml.Value, key: str, limit: u64) -> Vec<str> fa
     names
 }
 
-priv fn read_name_list(table: toml.Value, section: str, field: str, limit: u64) -> Vec<str> fails { ConfigError } {
+priv fn read_name_list(table: toml.Value, section: str, field: str) -> Vec<str> fails { ConfigError } {
     let .Some(val) = table.get(field) else { return [] }
     let toml.Value.Array { items } = val else {
         fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected array of strings" }
-    }
-    if items.len() > limit {
-        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "exceeds maximum of $limit entries" }
     }
     let out: Vec<str> = Vec.with_capacity(items.len())
     for item in items {
         let toml.Value.Str { v } = item else {
             fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected string entry" }
         }
-        if v.trim().is_empty() || v.len() > viz.contract.MAX_AGENT_NAME || v.contains("\0") {
+        if v.trim().is_empty() || v.contains("\0") {
             fail .InvalidField { section: section.clone(), field: field.clone(), detail: "invalid name entry" }
         }
         out.push(v.clone())
@@ -243,16 +229,13 @@ priv fn read_harness_args(table: toml.Value, section: str) -> Vec<str> fails { C
     let toml.Value.Array { items } = val else {
         fail .InvalidField { section: section.clone(), field: "args", detail: "expected array of strings" }
     }
-    if items.len() > MAX_HARNESS_ARGS {
-        fail .InvalidField { section: section.clone(), field: "args", detail: "exceeds maximum of $MAX_HARNESS_ARGS args" }
-    }
     let out: Vec<str> = Vec.with_capacity(items.len())
     for item in items {
         let toml.Value.Str { v } = item else {
             fail .InvalidField { section: section.clone(), field: "args", detail: "expected string argument" }
         }
-        if v.len() > MAX_ARG_LEN || v.contains("\0") {
-            fail .InvalidField { section: section.clone(), field: "args", detail: "invalid argument length or NUL byte" }
+        if v.contains("\0") {
+            fail .InvalidField { section: section.clone(), field: "args", detail: "argument must not contain NUL byte" }
         }
         out.push(v.clone())
     }
@@ -264,20 +247,17 @@ priv fn read_harness_env(table: toml.Value, section: str) -> Vec<(str, str)> fai
     let toml.Value.Table { entries } = val else {
         fail .InvalidField { section: section.clone(), field: "env", detail: "expected TOML table" }
     }
-    if entries.len() > MAX_HARNESS_ENV {
-        fail .InvalidField { section: section.clone(), field: "env", detail: "exceeds maximum of $MAX_HARNESS_ENV entries" }
-    }
     let out: Vec<(str, str)> = Vec.with_capacity(entries.len())
     for entry in entries {
         let key = entry.key
-        if key.is_empty() || key.len() > MAX_ENV_KEY_LEN || key.contains("=") || key.contains("\0") {
+        if key.is_empty() || key.contains("=") || key.contains("\0") {
             fail .InvalidField { section: section.clone(), field: "env", detail: "invalid environment variable key" }
         }
         let toml.Value.Str { v } = entry.value else {
             fail .InvalidField { section: section.clone(), field: "env", detail: "expected string value for '$key'" }
         }
-        if v.len() > MAX_ENV_VAL_LEN || v.contains("\0") {
-            fail .InvalidField { section: section.clone(), field: "env", detail: "invalid environment value length or NUL byte for '$key'" }
+        if v.contains("\0") {
+            fail .InvalidField { section: section.clone(), field: "env", detail: "environment value must not contain NUL byte for '$key'" }
         }
         out.push((key.clone(), v.clone()))
     }
@@ -289,15 +269,15 @@ priv fn parse_agent_string(table: toml.Value, section: str, field: str) -> Optio
     let toml.Value.Str { v } = val else {
         fail .InvalidField { section: section.clone(), field: field.clone(), detail: "expected string" }
     }
-    if v.trim().is_empty() || v.len() > viz.contract.MAX_AGENT_NAME || v.contains("\0") {
+    if v.trim().is_empty() || v.contains("\0") {
         fail .InvalidField { section: section.clone(), field: field.clone(), detail: "must be non-empty name without NUL" }
     }
     .Some(v.clone())
 }
 
 priv fn check_program_path(section: str, field: str, raw: str) -> str fails { ConfigError } {
-    if raw.trim().is_empty() || raw.len() > 4096 || raw.contains("\0") {
-        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "must be non-empty path up to 4096 bytes without NUL" }
+    if raw.trim().is_empty() || raw.contains("\0") {
+        fail .InvalidField { section: section.clone(), field: field.clone(), detail: "must be non-empty path without NUL" }
     }
     raw.clone()
 }
@@ -306,7 +286,6 @@ priv fn check_program_path(section: str, field: str, raw: str) -> str fails { Co
 /// producing the unified `Settings` tree (harnesses, presets, sessions, Discord connectors,
 /// and remote SSH machines).
 fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
-    if text.len() > MAX_CONFIG_BYTES { fail .TooLarge }
     let root = toml.parse(text) catch {
         err => fail .InvalidToml("line ${err.line}, col ${err.col}: ${err.msg}")
     }
@@ -342,8 +321,8 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             }
         }
     }
-    let harness_names = table_child_names(root, "harnesses", viz.contract.MAX_HARNESSES)?
-    let preset_names = table_child_names(root, "presets", viz.contract.MAX_PRESETS)?
+    let harness_names = table_child_names(root, "harnesses")?
+    let preset_names = table_child_names(root, "presets")?
     if harness_names.is_empty() {
         if !preset_names.is_empty() {
             fail .InvalidField { section: "presets", field: "presets", detail: "presets require at least one [harnesses.<name>] entry" }
@@ -417,11 +396,11 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             .None
         }
         let models: Vec<viz.contract.ModelName> = []
-        for m in read_name_list(h_tbl, section, "models", viz.contract.MAX_MODELS)? {
+        for m in read_name_list(h_tbl, section, "models")? {
             models.push(viz.contract.ModelName { value: m.clone() })
         }
         let efforts: Vec<viz.contract.EffortLevel> = []
-        for e in read_name_list(h_tbl, section, "efforts", viz.contract.MAX_EFFORTS)? {
+        for e in read_name_list(h_tbl, section, "efforts")? {
             efforts.push(viz.contract.EffortLevel { value: e.clone() })
         }
         let default_model: Option<viz.contract.ModelName> = match parse_agent_string(h_tbl, section, "default_model")? {

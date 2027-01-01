@@ -1,11 +1,5 @@
 namespace viz.contract
 
-pub const MAX_HARNESSES: u64 = 32
-pub const MAX_PRESETS: u64 = 32
-pub const MAX_MODELS: u64 = 32
-pub const MAX_EFFORTS: u64 = 32
-pub const MAX_AGENT_NAME: u64 = 128
-
 @derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
 pub struct HarnessName { pub value: str }
 

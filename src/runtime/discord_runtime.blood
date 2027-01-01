@@ -16,7 +16,6 @@ priv const DISCORD_RECONNECT_BACKOFF_NS: u64 = 5_000_000_000u64
 priv const DISCORD_MAX_FRAMES_PER_TICK: u64 = 16u64
 priv const DISCORD_MAX_REST_PER_TICK: u64 = 8u64
 priv const DISCORD_RPC_TIMEOUT_NS: u64 = 20_000_000_000u64
-priv const DISCORD_MAX_SEND_CHUNKS: u64 = 64u64
 
 /// Terminal stop reason for a configured Discord bot profile.
 @derive(Copy, Eq, Show)
@@ -545,12 +544,7 @@ priv fn dr_clip_error(delivered_ids: [u64], raw_err: str) -> str {
         let id_strs = ["$id" for id in delivered_ids]
         "partial send (delivered messages [${std.text.join(id_strs, ",")}]; remaining chunks cancelled): "
     }
-    let safe = "$prefix$raw_err"
-    if safe.len() > viz.contract.MAX_DISCORD_ERROR {
-        safe[0..safe.floor_char_boundary(viz.contract.MAX_DISCORD_ERROR)].clone()
-    } else {
-        safe
-    }
+    "$prefix$raw_err"
 }
 
 priv fn dr_message_to_view(msg: discord.Message) -> viz.contract.DiscordMessageView {
@@ -607,14 +601,11 @@ pub fn DiscordDriver.start_peer_rpc(
                 .Allowed => {}
                 .Denied(denial) => return .Some(.DiscordError("channel policy refused outbound action: $denial"))
             }
-            // 2. Check chunk count limit (<= 64) BEFORE reading blobs or queueing!
+            // 2. Split message content into Discord-sized chunks.
             let chunks: Vec<str> = if content.trim().is_empty() {
                 []
             } else {
                 discord.split_message(content)
-            }
-            if chunks.len() > DISCORD_MAX_SEND_CHUNKS {
-                return .Some(.DiscordError("Discord message splits into ${chunks.len()} chunks (maximum is $DISCORD_MAX_SEND_CHUNKS)"))
             }
             if chunks.is_empty() && attachments.is_empty() {
                 return .Some(.DiscordError("Discord message must contain text or at least one attachment"))

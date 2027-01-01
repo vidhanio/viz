@@ -1,18 +1,8 @@
 namespace viz.contract
 
-pub const MAX_INSTRUCTIONS: u64 = 4096
-pub const MAX_WATCHES: u64 = 256
-pub const MAX_WATCH_TARGETS: u64 = 64
-pub const MAX_MESSAGE_BODY: u64 = 16384
-pub const MAX_DISCORD_PROFILE: u64 = 64
-pub const MAX_CONNECTORS: u64 = 32
 pub const MAX_DISCORD_MESSAGES: u64 = 100
-pub const MAX_DISCORD_SEND_CONTENT: u64 = 65_536
-pub const MAX_DISCORD_EMOJI: u64 = 128
-pub const MAX_DISCORD_ERROR: u64 = 1024
-pub const MAX_DISCORD_ATTACHMENTS: u64 = 10
 
-/// Validated Discord connector profile slug (`1..=64` ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
+/// Validated Discord connector profile slug (non-empty ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
 @derive(Eq, Ord, Hash, Show, bind.Pack)
 pub struct DiscordProfile { pub value: str }
 
@@ -26,7 +16,7 @@ pub enum DiscordBindingPatch {
 
 /// Returns whether `raw` is a valid Discord connector profile slug matching `[connectors.discord.<profile>]`.
 pub fn is_valid_discord_profile(raw: str) -> bool {
-    if raw.is_empty() || raw.len() > MAX_DISCORD_PROFILE { return false }
+    if raw.is_empty() { return false }
     let first = raw.byte(0)
     let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
     if !first_ok { return false }

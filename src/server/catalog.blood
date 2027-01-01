@@ -11,7 +11,7 @@ priv fn check_path(path: str, valid: bool) fails { viz.contract.Refusal } {
 }
 
 priv fn check_instructions(text: str) fails { viz.contract.Refusal } {
-    if text.len() > viz.contract.MAX_INSTRUCTIONS || text.contains("\0") { fail .Invalid }
+    if text.contains("\0") { fail .Invalid }
 }
 
 priv fn check_discord_profile(profile: Option<viz.contract.DiscordProfile>) fails { viz.contract.Refusal } {

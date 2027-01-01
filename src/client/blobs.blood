@@ -2,7 +2,6 @@ namespace viz.client
 
 pub const MAX_BLOB_BYTES: u64 = viz.contract.MAX_BLOB_BYTES
 pub const BLOB_RETENTION_NS: u64 = viz.contract.BLOB_RETENTION_NS
-pub const MAX_ATTACHMENTS: u64 = viz.contract.MAX_ATTACHMENTS
 
 pub fn parse_blob_digest(raw: str) -> viz.contract.BlobDigest fails { viz.contract.BlobError } {
     viz.contract.BlobDigest.parse(raw)?

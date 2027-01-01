@@ -176,19 +176,6 @@ test "discover-available-agents fences late probes by generation" {
     assert(!state.sync_discovery(gamma_stale))
     assert(state.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "gamma" }) == .Some(gamma_probed))
 
-    // Generation cap ignores inserts past MAX_HARNESSES.
-    for i in 0..viz.contract.MAX_HARNESSES {
-        let _ = state.sync_discovery(viz.contract.HarnessSpec {
-            name: viz.contract.HarnessName { value: "extra-$i" }
-            generation: viz.contract.ProbeGen { value: 1 }
-        })
-    }
-    assert(state.snapshot_view().agents.harnesses.len() == viz.contract.MAX_HARNESSES)
-    assert(!state.sync_discovery(viz.contract.HarnessSpec {
-        name: viz.contract.HarnessName { value: "overflow" }
-        generation: viz.contract.ProbeGen { value: 99 }
-    }))
-
     rt.assert_all()
 }
 

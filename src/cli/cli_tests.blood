@@ -1236,7 +1236,6 @@ test "Phase 2i: --machine, viz machines, --all-machines, conflicts, local-only r
     assert((try MachineArg.parse("-bad")).is_err())
     assert((try MachineArg.parse("bad slug!")).is_err())
     assert((try MachineArg.parse("a/b")).is_err())
-    assert((try MachineArg.parse(std.text.repeat("a", 65))).is_err())
 
     // 2. Help text exposes --machine, machines, and --all-machines.
     let help = help_text()

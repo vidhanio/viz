@@ -758,7 +758,7 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC retur
             assert(pump(mut server, mut b, mut bob)? == .Snapshot)
             assert(bob.snapshot().sync_seq == viz.contract.SyncSeq { value: 0 })
 
-            // Create 70 threads and record usage on all 70 (> MAX_THREAD_USAGE = 64).
+            // Create 70 threads and record usage on all 70.
             for i in 1u64..=70u64 {
                 let target = local_target(i)
                 a.link.submit(alice.start(viz.contract.Target.all(), "T$i"))?
@@ -783,7 +783,7 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC retur
             b.link.next()?
             assert(pump(mut server, mut b, mut bob)? == .Snapshot)
             assert(bob.snapshot() == server.snapshot())
-            assert(bob.snapshot().usage.threads.len() == viz.contract.MAX_THREAD_USAGE)
+            assert(bob.snapshot().usage.threads.len() == 70)
 
             // After fallback, subsequent mutation streams as .Event delta!
             a.link.submit(alice.rename(t1, "T1-after-fallback"))?

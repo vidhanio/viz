@@ -768,8 +768,6 @@ test "SafeRelPath and verify_rel_path_no_symlinks reject traversal, NUL, drive p
     assert !git_rel_valid("sub/.Git/hooks/post-checkout")
     let with_nul = str.from_utf8([97u8, 0u8, 98u8])?
     assert !git_rel_valid(with_nul)
-    let too_long = std.text.repeat("a", MAX_SAFE_REL_PATH_BYTES + 1u64)
-    assert !git_rel_valid(too_long)
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/safe-root/sub")?

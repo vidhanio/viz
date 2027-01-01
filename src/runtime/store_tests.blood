@@ -1067,7 +1067,7 @@ test "Wave 2B-2: bounded 32 KiB live turn preview on wire while SQLite Read(Quer
     }
 }
 
-test "Wave 2B-2: untruncated Request.Usage returns >64 threads while Snapshot stays bounded" {
+test "Wave 2B-2: Request.Usage and Snapshot return all 80 threads untruncated" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.contract.Machine { value: 42 }
         let store = open_store(false, machine, "/work")?
@@ -1084,8 +1084,8 @@ test "Wave 2B-2: untruncated Request.Usage returns >64 threads while Snapshot st
             assert(store.state.record_usage(target, rep)?)
         }
 
-        // Snapshot.usage.threads stays lightweight at MAX_THREAD_USAGE (64).
-        assert(store.state.snapshot_view().usage.threads.len() == viz.contract.MAX_THREAD_USAGE)
+        // Snapshot.usage.threads returns all 80 threads without arbitrary truncation.
+        assert(store.state.snapshot_view().usage.threads.len() == total)
 
         // On-demand usage_report(.None) returns all 80 threads and encodes cleanly as Response.Usage!
         let full = store.state.usage_report(.None)
@@ -1148,7 +1148,7 @@ test "hydration rejects cross-project parent_id and project delete cascades FTS5
     }
 }
 
-test "receipt_items persist TakeBack and Stop payloads + attachments across restart, replay, and GC; preflight MAX_QUEUE_TOTAL_BYTES" {
+test "receipt_items persist TakeBack and Stop payloads + attachments across restart, replay, and GC" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.contract.Machine { value: 44 }
         let store = open_store(false, machine, "/work")?
@@ -1213,39 +1213,5 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
             viz.contract.Timestamp { value: 200 },
         )?
         assert(deleted_after.is_empty() && retained_after == 2u64)
-
-        // Aggregate MAX_QUEUE_TOTAL_BYTES preflight refuses queue growth before destructive replies could ever exceed MAX_FRAME!
-        assert(send_test_cmd(mut reopened, machine, 7, 0, 1, .Send { prompt: "active-2" })?.result is .Accepted(_))
-        let big_prompt = std.text.repeat("x", viz.contract.MAX_PROMPT_BYTES)
-        let queued_big = 0u64
-        let hit_limit = false
-        for seq in 8u64..20u64 {
-            let big_cmd = viz.contract.Command {
-                machine, target: t1,
-                id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: seq },
-                intent: .Queue { prompt: big_prompt.clone() },
-            }
-            let p = prepare(reopened, big_cmd, viz.contract.Timestamp { value: seq }) catch {
-                viz.transport.Error.Limit => {
-                    hit_limit = true
-                    break
-                }
-                _ => {
-                    assert(false)
-                    break
-                }
-            }
-            assert(submit(mut reopened, move p)?.result is .Accepted(_))
-            queued_big += 1u64
-        }
-        assert(queued_big >= 6u64 && hit_limit)
-        // Taking back the full bounded queue fits cleanly inside MAX_FRAME!
-        let tb_all_cmd = viz.contract.Command {
-            machine, target: t1,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 30 },
-            intent: .TakeBack(.None),
-        }
-        let tb_all_reply = submit(mut reopened, prepare(reopened, tb_all_cmd, viz.contract.Timestamp { value: 30 })?)?
-        assert(tb_all_reply.result is .Accepted(_) && tb_all_reply.taken.len() >= queued_big)
     }
 }
