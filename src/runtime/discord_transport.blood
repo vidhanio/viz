@@ -124,7 +124,7 @@ priv fn LiveWsHandleSlot.release(move slot: LiveWsHandleSlot) {
     std.sync.Channel.release(move ev_rx)
 }
 
-priv fn LiveWsOpenCmd.release(move cmd: LiveWsOpenCmd) {
+fn LiveWsOpenCmd.release(move cmd: LiveWsOpenCmd) {
     let LiveWsOpenCmd { send_rx, ev_tx, .. } = move cmd
     std.sync.Channel.release(move send_rx)
     std.sync.Sink.release(move ev_tx)
@@ -150,18 +150,22 @@ priv fn LiveWsHandleTable.clear(mut table: LiveWsHandleTable) {
     std.Vec.drain_with(move slots) { move slot => LiveWsHandleSlot.release(move slot) }
 }
 
-fn live_waker_slot_new() -> std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> {
-    std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+/// Thread-safe slot holding an optional `std.sys.Waker` shared across background Discord workers
+/// and the single-threaded serve poll loop.
+struct WakerSlot {
+    priv inner: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>
 }
 
-fn live_waker_slot_release(move slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
-    std.sync.Shared.release_mutex_with(move slot) { move opt =>
-        if move opt is .Some(w) { std.sys.Waker.release(move w) }
-    }
+fn WakerSlot.new() -> WakerSlot {
+    WakerSlot { inner: std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None) }
 }
 
-fn live_waker_slot_set(slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>, move waker: Option<std.sys.Waker>) {
-    let prev: Option<std.sys.Waker> = slot.with_mutex { mut cur =>
+fn WakerSlot.share(slot: WakerSlot) -> WakerSlot {
+    WakerSlot { inner: std.sync.Shared.share(slot.inner) }
+}
+
+fn WakerSlot.set(slot: WakerSlot, move waker: Option<std.sys.Waker>) {
+    let prev: Option<std.sys.Waker> = slot.inner.with_mutex { mut cur =>
         std.mem.replace(mut cur, move waker)
     }
     if move prev is .Some(old) {
@@ -169,9 +173,16 @@ fn live_waker_slot_set(slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker
     }
 }
 
-fn live_waker_slot_wake(slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
-    slot.with_mutex { cur =>
+fn WakerSlot.wake(slot: WakerSlot) {
+    slot.inner.with_mutex { cur =>
         if cur is .Some(w) { w.wake() }
+    }
+}
+
+fn WakerSlot.release(move slot: WakerSlot) {
+    let WakerSlot { inner } = move slot
+    std.sync.Shared.release_mutex_with(move inner) { move opt =>
+        if move opt is .Some(w) { std.sys.Waker.release(move w) }
     }
 }
 
@@ -182,13 +193,13 @@ pub linear struct LiveDiscordBus {
     priv rest_rx: std.sync.Channel<RestCompletion>
     priv ws_cmd_tx: std.sync.Sink<LiveWsOpenCmd>
     priv ws_handles: std.sync.Mutex<LiveWsHandleTable>
-    priv waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>
+    priv waker: WakerSlot
 }
 
 fn LiveDiscordBus.close_all(bus: LiveDiscordBus) {
     std.sync.Sink.close(bus.rest_tx)
     std.sync.Sink.close(bus.ws_cmd_tx)
-    live_waker_slot_set(bus.waker, .None)
+    bus.waker.set(.None)
     bus.ws_handles.with { mut tbl =>
         tbl.clear()
     }
@@ -200,14 +211,10 @@ fn LiveDiscordBus.close_and_release(move bus: LiveDiscordBus) {
     std.sync.Sink.release(move rest_tx)
     std.sync.Channel.release(move rest_rx)
     std.sync.Sink.release(move ws_cmd_tx)
-    live_waker_slot_release(move waker)
+    waker.release()
     let tbl = std.sync.Mutex.into_inner<LiveWsHandleTable>(move ws_handles)
     let LiveWsHandleTable { slots, .. } = move tbl
     std.Vec.drain_with(move slots) { move slot => LiveWsHandleSlot.release(move slot) }
-}
-
-fn live_ws_cmd_channel_release(move ch: std.sync.Channel<LiveWsOpenCmd>) {
-    std.sync.Channel.close_drain(move ch) { move cmd => LiveWsOpenCmd.release(move cmd) }
 }
 
 priv fn http_method(m: discord.HttpMethod) -> http.Method {
@@ -299,7 +306,7 @@ priv fn execute_rest_blocking(move req: discord.RestRequest) -> Result<discord.R
 fn live_rest_worker(
     rest_rx: std.sync.Channel<LiveRestJob>,
     rest_out_tx: std.sync.Sink<RestCompletion>,
-    waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    waker: WakerSlot,
 ) needs { http.Client, std.sys.Clock } {
     loop {
         let job = rest_rx.recv() catch {
@@ -314,7 +321,7 @@ fn live_rest_worker(
             id: job.id,
             result,
         })
-        live_waker_slot_wake(waker)
+        waker.wake()
     }
 }
 
@@ -401,17 +408,17 @@ priv fn format_ws_error(err: http.WsConnError) -> str {
 
 priv fn ws_send_poll(
     ev_tx: std.sync.Sink<GatewayPoll>,
-    waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    waker: WakerSlot,
     move ev: GatewayPoll,
 ) {
     let _ = ev_tx.try_send(move ev)
-    live_waker_slot_wake(waker)
+    waker.wake()
 }
 
 priv fn ws_conn_task(
     dispatch_ch: std.sync.Channel<LiveWsOpenCmd>,
     roots_cache: std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>,
-    waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    waker: WakerSlot,
 ) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let cmd = dispatch_ch.recv() catch {
         std.sync.ChannelClosed {} => return
@@ -532,7 +539,7 @@ priv fn reap_finished_ws_tasks(mut tasks: Vec<std.tasks.Task<(), std.tasks.NoErr
 
 fn live_ws_supervisor(
     ws_cmd_rx: std.sync.Channel<LiveWsOpenCmd>,
-    waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    waker: WakerSlot,
 ) needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let dispatch_ch = std.sync.Channel.unbounded<LiveWsOpenCmd>()
     defer std.sync.Channel.close_drain(move dispatch_ch) { move cmd => LiveWsOpenCmd.release(move cmd) }
@@ -666,7 +673,7 @@ linear struct LiveDiscordSetup {
     rest_in: std.sync.Channel<LiveRestJob>
     rest_out_tx: std.sync.Sink<RestCompletion>
     ws_cmd_in: std.sync.Channel<LiveWsOpenCmd>
-    waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>
+    waker: WakerSlot
 }
 
 fn live_discord_setup() -> LiveDiscordSetup {
@@ -676,8 +683,8 @@ fn live_discord_setup() -> LiveDiscordSetup {
     let rest_out_tx = rest_out.sink()
     let ws_cmd_in = std.sync.Channel.unbounded<LiveWsOpenCmd>()
     let ws_cmd_tx = ws_cmd_in.sink()
-    let waker = live_waker_slot_new()
-    let bus_waker = std.sync.Shared.share(waker)
+    let waker = WakerSlot.new()
+    let bus_waker = waker.share()
     let bus = LiveDiscordBus {
         rest_tx,
         rest_rx: rest_out,

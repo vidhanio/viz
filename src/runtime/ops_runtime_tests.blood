@@ -390,11 +390,11 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
     provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemProcess, std.sys.Poll.Live } {
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }
-        let slot = live_waker_slot_new()
-        defer live_waker_slot_release(move slot)
+        let slot = WakerSlot.new()
+        defer slot.release()
         let w = poller.waker(std.sys.Token { raw: POLL_TOKEN_CONNECTORS })?
-        live_waker_slot_set(slot, .Some(move w))
-        live_waker_slot_wake(slot)
+        slot.set(.Some(move w))
+        slot.wake()
         let ready = Vec.with_capacity<std.sys.PollEvent>(4u64)
         let n = std.sys.Poll.wait(mut poller, mut ready, .Some(1_000_000_000u64))?
         assert(n >= 1u64)
@@ -404,7 +404,7 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
             false
         }
         assert(woke_connectors)
-        live_waker_slot_set(slot, .None)
+        slot.set(.None)
 
         let dir = std.r#test.TempDir.with_prefix("vo-ev-")?
         defer std.r#test.TempDir.close(move dir)?

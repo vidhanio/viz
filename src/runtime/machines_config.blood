@@ -90,7 +90,7 @@ priv fn parse_machine_entry(raw_name: str, val: toml.Value) -> RemoteMachineConf
         remote_args: args_opt ?? ["server", "stdio"]
         options: opts
     }
-    let _ = viz.runtime.wire.build_ssh_command(ssh) catch {
+    let _ = ssh.build_command() catch {
         err => fail .InvalidSsh { section, error: err }
     }
 
