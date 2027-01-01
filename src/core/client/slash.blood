@@ -119,8 +119,9 @@ pub fn resolve_slash_input(
     if !trimmed.starts_with("/") {
         return .LiteralText(raw.clone())
     }
-    if trimmed.starts_with("//") {
-        return .LiteralText(trimmed[1..trimmed.len()].clone())
+    let ws = leading_ws_end(raw)
+    if ws + 1 < raw.len() && raw.byte(ws) == '/' && raw.byte(ws + 1) == '/' {
+        return .LiteralText("${raw[0..ws]}${raw[ws + 1..raw.len()]}")
     }
     let body = trimmed[1..trimmed.len()]
     let (name, args) = split_command(body)

@@ -368,12 +368,6 @@ test "huge forward wall-clock jump terminates cleanly and advances past now" {
     assert t_find(entries.view_of(), id).map { move e => e.next_due } == .Some(utc_ts("2028-01-01T00:01:00Z")?)
 }
 
-@overflow(wrap)
-priv fn sim_next(mut state: u64) -> u64 {
-    state = state * 6364136223846793005u64 + 1442695040888963407u64
-    state
-}
-
 test "deterministic simulation guarantees globally unique OccurrenceKeys across clock jumps and restarts" {
     let ny = build_us_eastern_tzif()?
     let zones = eastern_zones()?
@@ -382,7 +376,7 @@ test "deterministic simulation guarantees globally unique OccurrenceKeys across 
     let all_emitted = Set.new<OccurrenceKey>()
     let prev_next_due = Map.new<viz.core.TimerId, viz.core.Timestamp>()
 
-    let seed: u64 = 0x51a7_2f00_dead_beefu64
+    let rng = std.rand.seeded(0x51a7_2f00_dead_beefu64)
     let min_ns = utc_ts("2026-03-07T00:00:00Z")?.value
     let now_ns = utc_ts("2026-03-08T05:00:00Z")?.value
     let next_id: u64 = 0u64
@@ -392,21 +386,20 @@ test "deterministic simulation guarantees globally unique OccurrenceKeys across 
     let names: [str; 3] = ["alpha", "beta", "gamma"]
 
     for step in 0u64..220u64 {
-        let r = sim_next(mut seed)
-        let action = r % 10u64
-        let t = timer_target(1u64, (r >> 8u64) % 3u64 + 1u64)
+        let action = rng.below(10u64)
+        let t = timer_target(1u64, rng.below(3u64) + 1u64)
         let now = viz.core.Timestamp { value: now_ns }
 
         if action < 2u64 {
-            let offset_min = ((r >> 16u64) % 120u64)
+            let offset_min = rng.below(120u64)
             let due_at = viz.core.Timestamp { value: now_ns + offset_min * 60_000_000_000u64 }
             next_id += 1u64
             t_upsert(mut entries, mut book, t_once_info(next_id, t, due_at, "once"))
         } else if action < 4u64 {
-            let use_ny = ((r >> 12u64) & 1u64) == 1u64
+            let use_ny = rng.below(2u64) == 1u64
             let tz = if use_ny { "America/New_York" } else { "UTC" }
-            let cron_expr = crons[(r >> 16u64) % 4u64]
-            let sched_name = names[(r >> 20u64) % 3u64]
+            let cron_expr = crons[rng.below(4u64)]
+            let sched_name = names[rng.below(3u64)]
             next_id += 1u64
             let info = if use_ny {
                 t_rep_info(next_id, t, sched_name, cron_expr, tz, ny, "rep", now)?
@@ -423,10 +416,10 @@ test "deterministic simulation guarantees globally unique OccurrenceKeys across 
             let saved_fired = t_snapshot_fired(book)
             book = hydrate_timers(entries.view_of(), saved_fired)?
         } else if action == 6u64 {
-            let back_ns = (((r >> 16u64) % 360u64) + 1u64) * 60_000_000_000u64
+            let back_ns = (rng.below(360u64) + 1u64) * 60_000_000_000u64
             now_ns = if now_ns > min_ns + back_ns { now_ns - back_ns } else { min_ns }
         } else {
-            let fwd_ns = (((r >> 16u64) % 1080u64) + 15u64) * 60_000_000_000u64
+            let fwd_ns = (rng.below(1080u64) + 15u64) * 60_000_000_000u64
             now_ns += fwd_ns
         }
 

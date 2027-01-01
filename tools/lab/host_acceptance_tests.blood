@@ -31,34 +31,21 @@ priv fn acc_wait_pending_question(
     cfg: ProcEnv,
     args: [str],
 ) -> u64 needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
-    loop {
+    let found: Option<u64> = .None
+    let ok = std.r#test.wait_until(std.time.seconds(15), std.time.millis(10)) {
         let raw = proc_cli(cfg, args)?
         let cur = std.json.Cursor.new(raw)
         if cur.next_elem()? is .Some(first) {
-            return first.field("id")?.as_u64()?
+            found = .Some(first.field("id")?.as_u64()?)
+            return true
         }
-        if std.sys.Clock.now() > deadline {
-            fail std.sys.io(.TimedOut, "pending question")
-        }
-        std.sys.Clock.sleep(std.time.millis(10))
+        false
+    }?
+    let .Some(qid) = found else {
+        if !ok { fail std.sys.io(.TimedOut, "pending question") }
+        fail std.sys.io(.TimedOut, "pending question")
     }
-}
-
-priv fn acc_wait_show_contains(
-    cfg: ProcEnv,
-    args: [str],
-    needle: str,
-) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
-    loop {
-        let shown = proc_cli(cfg, args)?
-        if shown.contains(needle) { return }
-        if std.sys.Clock.now() > deadline {
-            fail std.sys.io(.TimedOut, "show contains $needle")
-        }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
+    qid
 }
 
 priv fn acc_submit_unix_cmd(
@@ -110,8 +97,7 @@ priv fn acc_wait_idle_turns(
     cfg: ProcEnv,
     args: [str],
 ) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
-    loop {
+    let ok = std.r#test.wait_until(std.time.seconds(15), std.time.millis(10)) {
         let raw = proc_cli(cfg, args)?
         let cur = std.json.Cursor.new(raw)
         let prompts: u64 = 0u64
@@ -124,12 +110,9 @@ priv fn acc_wait_idle_turns(
                 completed += 1u64
             }
         }
-        if prompts > 0u64 && completed >= prompts { return }
-        if std.sys.Clock.now() > deadline {
-            fail std.sys.io(.TimedOut, "thread turns idle")
-        }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
+        prompts > 0u64 && completed >= prompts
+    }?
+    if !ok { fail std.sys.io(.TimedOut, "thread turns idle") }
 }
 
 priv fn acc_binary_payload(label: str) -> Vec<u8> {
@@ -326,8 +309,8 @@ host = "remote.test"
                 answer_reply_2 = .Some(r2a)
 
                 // 6. Verify both children complete and both question queues drain.
-                acc_wait_show_contains(cfg1, ["show", "$local_child_id"], "started yes\n[completed]")?
-                acc_wait_show_contains(cfg1, ["--machine", "remote", "show", "$remote_child_id"], "started yes\n[completed]")?
+                proc_wait_cli_contains(cfg1, ["show", "$local_child_id"], "started yes\n[completed]")?
+                proc_wait_cli_contains(cfg1, ["--machine", "remote", "show", "$remote_child_id"], "started yes\n[completed]")?
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "questions", "--json"])?))? == 0u64)
 
@@ -335,9 +318,9 @@ host = "remote.test"
                 //    and Remote Watcher on Server 2 wakes EXACTLY ONCE for watched completion!
                 let local_done_needle = "Thread $local_child_id completed"
                 let remote_done_needle = "Thread $remote_child_id completed"
-                acc_wait_show_contains(cfg1, ["show", "$lead_id"], local_done_needle)?
+                proc_wait_cli_contains(cfg1, ["show", "$lead_id"], local_done_needle)?
                 acc_wait_idle_turns(cfg1, ["show", "$lead_id", "--json"])?
-                acc_wait_show_contains(cfg1, ["--machine", "remote", "show", "$remote_watcher_id"], remote_done_needle)?
+                proc_wait_cli_contains(cfg1, ["--machine", "remote", "show", "$remote_watcher_id"], remote_done_needle)?
                 acc_wait_idle_turns(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"])?
 
                 assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == 1u64)

@@ -103,13 +103,138 @@ test "message chunking respects 2000 code points, UTF-8 boundaries, and code fen
         assert(std.text.char_count(c) <= MAX_MESSAGE_CHARS)
     }
 
-    // Oversized whitespace-padded opening fence header must still stay <= MAX_MESSAGE_CHARS on every chunk.
-    let padded_fence = "```${std.text.repeat(" ", 1994)}\nabc\n```"
+    // Oversized whitespace-padded opening & closing fence headers stay <= MAX_MESSAGE_CHARS and balanced.
+    let padded_fence = "```${std.text.repeat(" ", 1994)}\nabc\n```${std.text.repeat(" ", 2005)}"
     let padded_chunks = split_message(padded_fence)
     assert(!padded_chunks.is_empty())
     for c in padded_chunks {
         assert(std.text.char_count(c) <= MAX_MESSAGE_CHARS)
+        assert(chunk_fences_balanced(c))
     }
+}
+
+priv fn chunk_fences_balanced(chunk: str) -> bool {
+    let open = false
+    for line in chunk.lines() {
+        if !line.starts_with("```") { continue }
+        let tail = line[3..line.len()].trim()
+        if open {
+            if tail.is_empty() { open = false }
+        } else {
+            open = true
+        }
+    }
+    !open
+}
+
+priv fn check_split_invariants(input: str, chunks: [str], balanced_input: bool) -> bool {
+    let has_non_ws = !input.trim_view().is_empty()
+    if has_non_ws && chunks.is_empty() { return false }
+    if !has_non_ws && !chunks.is_empty() { return false }
+    for c in chunks {
+        if c.trim_view().is_empty() { return false }
+        if std.text.char_count(c) > MAX_MESSAGE_CHARS { return false }
+        if (try std.bytes.validate_utf8(std.bytes.of_str(c).view_of())).is_err() { return false }
+        if balanced_input && !chunk_fences_balanced(c) { return false }
+    }
+    true
+}
+
+test "split_message verify.property: <=2000 chars, valid UTF-8, balanced fences, non-empty, and mutant gate" {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "multi_chunk")
+    rt.expect(.Sometimes, "emoji_split")
+    rt.expect(.Sometimes, "fenced_split")
+    rt.expect(.Sometimes, "long_unbroken_line")
+    rt.expect(.Sometimes, "padded_fence")
+
+    verify.property(.{ seed: 202608, trials: 180, name: "discord_split_message" }) { mut t =>
+        let segs = t.uint_span(1, 10)
+        let input = ""
+        let in_fence = false
+        let has_emoji = false
+        let has_fenced = false
+        let has_long_line = false
+        let has_padded = false
+
+        for _ in 0u64..segs {
+            let kind = t.uint_span(0, 6)
+            match kind {
+                0 => {
+                    // Normal ASCII lines
+                    let n = t.uint_span(1, 45)
+                    input.push(std.text.repeat("hello world 1234567890\n", n))
+                }
+                1 => {
+                    // Multi-byte UTF-8: 4-byte emoji + 3-byte CJK + 2-byte Latin
+                    let n = t.uint_span(50, 900)
+                    input.push(std.text.repeat("🚀漢é", n))
+                    input.push("\n")
+                    has_emoji = true
+                }
+                2 => {
+                    // Long unbroken line exceeding MAX_MESSAGE_CHARS
+                    let n = t.uint_span(2005, 2500)
+                    input.push(std.text.repeat(if t.bool() { "a" } else { "🔥" }, n))
+                    input.push("\n")
+                    has_long_line = true
+                }
+                3 => {
+                    // Balanced fenced code block (starts on its own line, possibly whitespace-padded)
+                    if !input.is_empty() && !input.ends_with("\n") { input.push("\n") }
+                    let lang = match t.uint_span(0, 3) {
+                        0 => "blood"
+                        1 => "rust"
+                        2 => ""
+                        _ => "sh"
+                    }
+                    let pad_open = if t.pick(4) == 0 {
+                        has_padded = true
+                        std.text.repeat(" ", t.uint_span(10, 2000))
+                    } else {
+                        ""
+                    }
+                    let pad_close = if t.pick(4) == 0 {
+                        has_padded = true
+                        std.text.repeat(" ", t.uint_span(10, 2000))
+                    } else {
+                        ""
+                    }
+                    let body_lines = t.uint_span(1, 240)
+                    input.push("```$lang$pad_open\n")
+                    input.push(std.text.repeat("let x = 42 // 🚀\n", body_lines))
+                    // Include an embedded triple-backtick-with-text line inside the block!
+                    if t.bool() { input.push("```not-a-closer\n") }
+                    input.push("```$pad_close\n")
+                    has_fenced = true
+                }
+                4 => {
+                    // Whitespace-only noise lines
+                    input.push(std.text.repeat("   \t\n", t.uint_span(1, 8)))
+                }
+                _ => {
+                    // Short text without trailing newline
+                    input.push("short-tail-✨")
+                }
+            }
+        }
+        let chunks = split_message(input)
+        assert(check_split_invariants(input, chunks.view_of(), !in_fence))
+        if chunks.len() > 1 { let _ = rt.sometimes("multi_chunk", true) }
+        if chunks.len() > 1 && has_emoji { let _ = rt.sometimes("emoji_split", true) }
+        if chunks.len() > 1 && has_fenced { let _ = rt.sometimes("fenced_split", true) }
+        if chunks.len() > 1 && has_long_line { let _ = rt.sometimes("long_unbroken_line", true) }
+        if has_padded { let _ = rt.sometimes("padded_fence", true) }
+        true
+    }
+    rt.assert_all()
+
+    // Mutation gate: a buggy splitter that forgets to close fences across splits MUST fail check_split_invariants!
+    let sample_fenced = "```blood\n${std.text.repeat("let y = 1\n", 260)}```"
+    let good = split_message(sample_fenced)
+    assert(check_split_invariants(sample_fenced, good.view_of(), true))
+    let bad_unclosed: Vec<str> = [sample_fenced[0..2000].clone(), sample_fenced[2000..sample_fenced.len()].clone()]
+    assert(!check_split_invariants(sample_fenced, bad_unclosed.view_of(), true))
 }
 
 test "mention and untrusted quote sanitization neutralizes pings and code fences" {

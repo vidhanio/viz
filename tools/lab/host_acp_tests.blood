@@ -512,17 +512,53 @@ priv fn proc_assert_future_store_refused(cfg: ProcEnv, db_path: str) needs { std
 }
 
 @tag("process")
-test "CLI and ACP v1 real-process checks" {
+test "ACP v1 handshake, streaming cancel, questions, and restart session/load" {
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("va1-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let cfg = proc_make_env(dir.path())?
-        proc_exercise_acp(cfg, 1)?
-        let db_path = std.path.join(cfg.state, "viz.db")
-        provide { sql.sqlite.Open(db_path, .{}) } {
-            let _ = sql"UPDATE head SET format=999".exec()?
+        let bash = proc_bash()?
+        let harness = std.path.join(cfg.root, "agent")
+        proc_write_exec(harness, "#!$bash\necho $$$$ >> \"$$HOME/children\"\nexec \"${cfg.agent_bin}\"\n")?
+        let enc_harness = std.json.encode(harness)
+        std.sys.write_text(cfg.config, "harness = $enc_harness\nacp_version = 1\n")?
+
+        let s1 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            assert(proc_cli(cfg, ["thread", "create"])? == "1\n")
+            assert(proc_cli(cfg, ["send", "1", "protocol"])? == "started v1 new\n")
+
+            // Streaming + cancel on v1
+            let held_done = {
+                let held = proc_follow(cfg, "1")?
+                errdefer proc_abort_stream(move held)
+                let _ = proc_cli(cfg, ["stop", "1"])?
+                held
+            }
+            proc_wait_stream_code(move held_done, 5)?
+            assert(proc_cli(cfg, ["show", "1"])?.contains("[cancelled]"))
+
+            // Deferred permission question on v1
+            let perm_res = proc_cli_raw(cfg, ["send", "1", "permission"])?
+            assert(!perm_res.timed_out && perm_res.status == .Code { code: 3 })
+            let qid = "${std.json.Cursor.new(proc_cli(cfg, ["questions", "1", "--json"])?).index(0)?.field("id")?.as_u64()?}"
+            let _ = proc_cli(cfg, ["answer", "1", qid, "--choose", "yes"])?
+            proc_show_contains(cfg, "1", "started yes\n[completed]")?
+            server
         }
-        proc_assert_future_store_refused(cfg, db_path)?
+        proc_shutdown_server(move s1, cfg)?
+
+        // Restart: v1 loads saved session via session/load and suppresses synthetic history replay.
+        let s2 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+            assert(proc_cli(cfg, ["send", "1", "protocol"])? == "started v1 load\n")
+            assert(!proc_cli(cfg, ["show", "1"])?.contains("history"))
+            server
+        }
+        proc_shutdown_server(move s2, cfg)?
     }
 }
 

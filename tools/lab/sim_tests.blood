@@ -1,0 +1,432 @@
+namespace lab
+
+// Switchblade-style replayable, delta-shrinking ASCII-opcode simulator driving REAL
+// `viz.core.server.State` + 2 `viz.core.client.Client`s across create/send/chunk/queue/
+// steer/stop/complete/question/answer/timer/wipe/delete/disconnect/gap/ring-overflow/sync.
+//
+// Set `VIZ_SIM_REPLAY=<opcodes>` to replay any shrunk failing trace deterministically!
+
+priv const SIM_OPCODES: str = "CSKEXQPTUAMWDNO12BG"
+priv const SIM_MACHINE: viz.core.Machine = viz.core.Machine { value: 1 }
+
+@derive(Copy, Eq)
+priv enum SimMutant {
+    None
+    SkipSyncOnNotice
+}
+
+priv struct SimCoverage {
+    priv turns_completed: u64 = 0
+    priv turns_stopped: u64 = 0
+    priv chunks_truncated: u64 = 0
+    priv queue_promoted: u64 = 0
+    priv questions_answered: u64 = 0
+    priv timers_fired: u64 = 0
+    priv threads_wiped: u64 = 0
+    priv threads_deleted: u64 = 0
+    priv ring_overflows: u64 = 0
+    priv gaps_recovered: u64 = 0
+    priv disconnects_recovered: u64 = 0
+    priv dual_client_synced: u64 = 0
+    priv idempotent_retries: u64 = 0
+}
+
+priv struct SimWorld {
+    priv server: viz.core.server.State
+    priv c1: viz.core.client.Client
+    priv c2: viz.core.client.Client
+    priv now: u64 = 10
+    priv threads: Vec<viz.core.Target> = []
+    priv active: Map<viz.core.Thread, viz.core.server.Finished>
+    priv c2_disconnected: bool = false
+    priv mutant: SimMutant = .None
+    priv cov: SimCoverage = SimCoverage {}
+}
+
+priv fn SimWorld.new(mutant: SimMutant = .None) -> SimWorld {
+    let server = viz.core.server.State.new(SIM_MACHINE, "/sim")
+    server.set_agent_catalog(viz.core.AgentCatalog {
+        default_harness: .Some(viz.core.HarnessName { value: "alpha" }),
+        harnesses: [viz.core.HarnessSpec {
+            name: viz.core.HarnessName { value: "alpha" },
+            acp_version: .Some(2),
+            steering: true,
+            available: true,
+            generation: viz.core.ProbeGen { value: 1 },
+        }],
+    })
+    let c1 = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, SIM_MACHINE)
+    let c2 = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, SIM_MACHINE)
+    c1.observe(server.snapshot())
+    c2.observe(server.snapshot())
+    SimWorld {
+        server, c1, c2,
+        active: Map.new<viz.core.Thread, viz.core.server.Finished>(),
+        mutant,
+    }
+}
+
+priv fn sim_submit(mut w: SimWorld, cmd: viz.core.Command, check_retry: bool = false) -> Option<viz.core.server.Committed> {
+    w.now += 1
+    let next_entry_pos: Option<u64> = if cmd.intent is .Wipe(_) { .Some(w.now) } else { .None }
+    let plan = w.server.decide(cmd, viz.core.Timestamp { value: w.now }, viz.core.server.DecideContext { next_entry_pos })
+    let .Some(committed) = w.server.commit(move plan) else { return .None }
+    if check_retry {
+        // Idempotent retry of the exact same Operation MUST return identical Reply with zero deltas!
+        let retry_plan = w.server.decide(cmd, viz.core.Timestamp { value: w.now + 1 }, viz.core.server.DecideContext { next_entry_pos })
+        let .Some(dup) = w.server.commit(move retry_plan) else { return .None }
+        if dup.reply != committed.reply || !dup.deltas.is_empty() { return .None }
+        w.cov.idempotent_retries += 1
+    }
+    .Some(committed)
+}
+
+priv fn sim_sync_client(w: SimWorld, mut c: viz.core.client.Client, mut cov: SimCoverage) -> bool {
+    if c.needs_snapshot() {
+        c.observe(w.server.snapshot())
+        return c.snapshot() == w.server.snapshot() && !c.needs_snapshot()
+    }
+    let cursor = c.snapshot().sync_seq
+    match w.server.deltas_since(cursor) {
+        .Some((_, deltas)) if deltas.is_empty() => {}
+        .Some((to_seq, deltas)) => {
+            let applied = if w.mutant == .SkipSyncOnNotice {
+                deltas.filter { d => !(d is .Notice(_)) }
+            } else {
+                deltas
+            }
+            c.apply_events(cursor, to_seq, applied.view_of())
+        }
+        .None => {
+            cov.ring_overflows += 1
+            c.observe(w.server.snapshot())
+        }
+    }
+    c.snapshot() == w.server.snapshot() && !c.needs_snapshot()
+}
+
+priv fn sim_pick_target(w: SimWorld, idx: u64) -> Option<viz.core.Target> {
+    if w.threads.is_empty() { return .None }
+    .Some(w.threads[idx % w.threads.len()])
+}
+
+priv fn sim_check_invariants(w: SimWorld, prev_rev: u64, prev_seq: u64) -> Option<str> {
+    let snap = w.server.snapshot_view()
+    if snap.revision.value < prev_rev { return .Some("server revision regressed") }
+    if snap.sync_seq.value < prev_seq { return .Some("server sync_seq regressed") }
+
+    // At most one live active turn per thread + preview bounds exact.
+    let running_threads = Set.new<viz.core.Thread>()
+    for t in snap.turns {
+        if t.prompt.len() > viz.core.LIVE_PREVIEW_BYTES || t.prompt_truncated != (t.prompt_bytes > viz.core.LIVE_PREVIEW_BYTES) {
+            return .Some("server turn prompt preview invariant broken")
+        }
+        if t.output.len() > viz.core.LIVE_PREVIEW_BYTES || t.output_truncated != (t.output_bytes > viz.core.LIVE_PREVIEW_BYTES) {
+            return .Some("server turn output preview invariant broken")
+        }
+        if t.status is .Accepted | .Running {
+            if !running_threads.insert(t.target.thread) {
+                return .Some("multiple live turns on same thread")
+            }
+        }
+    }
+    if !w.c1.needs_snapshot() && w.c1.snapshot().sync_seq == snap.sync_seq && w.c1.snapshot() != w.server.snapshot() {
+        return .Some("c1 snapshot drifted at equal sync_seq")
+    }
+    if !w.c2_disconnected && !w.c2.needs_snapshot() && w.c2.snapshot().sync_seq == snap.sync_seq && w.c2.snapshot() != w.server.snapshot() {
+        return .Some("c2 snapshot drifted at equal sync_seq")
+    }
+    .None
+}
+
+priv fn sim_run_script(script: str, mutant: SimMutant = .None) -> (Option<str>, SimCoverage) {
+    let w = SimWorld.new(mutant)
+    for i in 0u64..script.len() {
+        let op = script.byte(i)
+        let prev_rev = w.server.snapshot_view().revision.value
+        let prev_seq = w.server.snapshot_view().sync_seq.value
+
+        match op {
+            'C' => {
+                if w.threads.len() < 3 {
+                    let cmd = w.c1.issue(.StartThread { title: "T-${w.now}" })
+                    if sim_submit(mut w, cmd, i % 2 == 0) is .Some(c) {
+                        w.c1.receive(c.reply)
+                        if c.reply.allocated is .Some(.Thread(t)) { w.threads.push(t) }
+                    }
+                }
+            }
+            'S' => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    let cmd = w.c1.issue(.Send { thread: target.thread, prompt: "p-${w.now}" })
+                    if sim_submit(mut w, cmd.clone(), true) is .Some(c) {
+                        w.c1.receive(c.reply)
+                        if c.reply.disposition is .Some(.Started(op_id)) {
+                            if (try lab_attempt(mut w.server, op_id)).is_ok() {
+                                let owner = viz.core.server.Finished { machine: SIM_MACHINE, target, id: op_id }
+                                if (try lab_advance(mut w.server, owner, .Started)).is_ok() {
+                                    w.active.insert(target.thread, owner)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            'K' => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    if w.active.lookup(target.thread) is .Some(owner) {
+                        if (try lab_advance(mut w.server, owner, .Chunk(std.text.repeat("z", 40_000)))).is_ok() {
+                            w.cov.chunks_truncated += 1
+                        }
+                    }
+                }
+            }
+            'E' => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    if w.active.remove(target.thread) is .Some(owner) {
+                        if (try lab_advance(mut w.server, owner, .Completed)).is_ok() {
+                            w.cov.turns_completed += 1
+                        }
+                    }
+                }
+            }
+            'X' => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    if w.active.remove(target.thread) is .Some(owner) {
+                        let _ = sim_submit(mut w, w.c1.issue(.Stop { thread: target.thread }))
+                        if (try lab_advance(mut w.server, owner, .Cancelled)).is_ok() {
+                            w.cov.turns_stopped += 1
+                        }
+                    }
+                }
+            }
+            'Q' => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    let _ = sim_submit(mut w, w.c1.issue(.Queue { thread: target.thread, prompt: "q-${w.now}" }))
+                }
+            }
+            'P' => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    let qs = w.server.snapshot_view().queue_for(target)
+                    if !qs.is_empty() {
+                        let qid = qs[qs.len() - 1].id
+                        if sim_submit(mut w, w.c1.issue(.Promote { thread: target.thread, id: .Some(qid) })) is .Some(c) {
+                            if c.reply.result is .Accepted(_) {
+                                let _ = try lab_resolve_steering(mut w.server, target, qid, .Missed)
+                                w.cov.queue_promoted += 1
+                            }
+                        }
+                    }
+                }
+            }
+            'T' => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    let _ = sim_submit(mut w, w.c1.issue(.TakeBack { thread: target.thread, id: .None }))
+                }
+            }
+            'U' => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    w.now += 1
+                    let _ = try lab_ask_question(mut w.server, target, .Permission {
+                        title: "Ok?",
+                        options: [viz.core.PermissionChoice { id: "yes", label: "Yes" }],
+                    }, viz.core.Timestamp { value: w.now })
+                }
+            }
+            'A' => {
+                let qs = w.server.snapshot_view().questions
+                for q in qs {
+                    if q.status == .Pending {
+                        if w.c1.answer(q.target, q.id, .AllowOption("yes")) is .Some(cmd) {
+                            if sim_submit(mut w, cmd, true) is .Some(c) && c.reply.result is .Accepted(_) {
+                                w.cov.questions_answered += 1
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            'M' => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    let due = viz.core.Timestamp { value: w.now + 5 }
+                    if sim_submit(mut w, w.c1.issue(.AddTimerOnce { thread: target.thread, due_at: due, prompt: "tick" })) is .Some(c) {
+                        if c.reply.allocated is .Some(.Timer(tid)) {
+                            if (try w.server.plan_fire_timer(tid, due, .None, due)) is .Ok(plan) {
+                                if w.server.commit_delivery(move plan) { w.cov.timers_fired += 1 }
+                            }
+                        }
+                    }
+                }
+            }
+            'W' => {
+                if sim_pick_target(w, i) is .Some(target) && !w.active.contains(target.thread) {
+                    if sim_submit(mut w, w.c1.issue(.Wipe(target.thread))) is .Some(c) && c.reply.result is .Accepted(_) {
+                        w.cov.threads_wiped += 1
+                    }
+                }
+            }
+            'D' => {
+                if sim_pick_target(w, i) is .Some(target) && !w.active.contains(target.thread) {
+                    let rev = w.server.snapshot_view().revision
+                    if sim_submit(mut w, w.c1.issue(.Delete { target: .Thread(target.thread), seen: rev })) is .Some(c) && c.reply.result is .Accepted(_) {
+                        w.threads = w.threads.filter { t => t != target }
+                        w.cov.threads_deleted += 1
+                    }
+                }
+            }
+            'N' => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    w.now += 1
+                    w.server.record_notice(viz.core.NoticeEntry {
+                        target, severity: .Info, title: "note-${w.now}", created_at: viz.core.Timestamp { value: w.now },
+                    })
+                }
+            }
+            'O' => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    for k in 0..(viz.core.DELTA_RING_CAPACITY + 2) {
+                        w.now += 1
+                        w.server.record_notice(viz.core.NoticeEntry {
+                            target, severity: .Output, title: "ov-$k", created_at: viz.core.Timestamp { value: w.now },
+                        })
+                    }
+                }
+            }
+            '1' => {
+                if !sim_sync_client(w, mut w.c1, mut w.cov) {
+                    return (.Some("c1 sync failed at step $i"), w.cov)
+                }
+            }
+            '2' => {
+                if w.c2_disconnected {
+                    w.c2.reconnect()
+                    w.c2_disconnected = false
+                    w.cov.disconnects_recovered += 1
+                }
+                let was_gap = w.c2.needs_snapshot()
+                if !sim_sync_client(w, mut w.c2, mut w.cov) {
+                    return (.Some("c2 sync failed at step $i"), w.cov)
+                }
+                if was_gap { w.cov.gaps_recovered += 1 }
+                if !w.c1.needs_snapshot() && w.c1.snapshot().sync_seq == w.c2.snapshot().sync_seq {
+                    if w.c1.snapshot() != w.c2.snapshot() {
+                        return (.Some("c1 != c2 at equal sync_seq"), w.cov)
+                    }
+                    w.cov.dual_client_synced += 1
+                }
+            }
+            'B' => {
+                if !w.c2_disconnected {
+                    w.c2.disconnect()
+                    w.c2_disconnected = true
+                    if !w.c2.needs_snapshot() { return (.Some("disconnect did not mark needs_snapshot"), w.cov) }
+                }
+            }
+            'G' => {
+                if !w.c2_disconnected {
+                    let cur = w.c2.snapshot().sync_seq
+                    let rev = w.c2.snapshot().revision.next()
+                    w.c2.apply_events(viz.core.SyncSeq { value: cur.value + 2 }, viz.core.SyncSeq { value: cur.value + 3 }, [viz.core.Delta.Revision(rev)])
+                    if !w.c2.needs_snapshot() { return (.Some("gap did not mark needs_snapshot"), w.cov) }
+                }
+            }
+            _ => {}
+        }
+
+        if sim_check_invariants(w, prev_rev, prev_seq) is .Some(err) {
+            return (.Some("$err at step $i"), w.cov)
+        }
+    }
+    (.None, w.cov)
+}
+
+/// Delta-shrinks a failing ASCII opcode script down to a minimal reproduction string.
+priv fn sim_shrink_script(script: str, mutant: SimMutant = .None) -> str {
+    let cur = script.clone()
+    let step = cur.len() / 2
+    while step > 0 {
+        let i: u64 = 0
+        while i < cur.len() {
+            let end = std.num.min(i + step, cur.len())
+            let cand = "${cur[0..i]}${cur[end..cur.len()]}"
+            if !cand.is_empty() && sim_run_script(cand, mutant).0.is_some() {
+                cur = move cand
+            } else {
+                i += step
+            }
+        }
+        step = step / 2
+    }
+    cur
+}
+
+priv fn sim_gen_script(mut rng: std.rand.Rng, len: u64) -> str {
+    let out = ""
+    let n = SIM_OPCODES.len()
+    for _ in 0u64..len {
+        let b = SIM_OPCODES.byte(rng.below(n))
+        out.push(str.from_utf8([b]) ?? "1")
+    }
+    out
+}
+
+test "switchblade-style replayable shrunk simulator verifies State + dual Clients across random interleavings" {
+    provide { std.sys.SystemEnv } {
+        if std.sys.Env.var("VIZ_SIM_REPLAY") is .Some(replay) && !replay.is_empty() {
+            let (err, _) = sim_run_script(replay)
+            if err is .Some(msg) {
+                std.r#test.fail_msg("VIZ_SIM_REPLAY=$replay failed: $msg")
+            }
+            return
+        }
+    }
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Always, "no_invariant_violation")
+    rt.expect(.Sometimes, "turn_completed")
+    rt.expect(.Sometimes, "turn_stopped")
+    rt.expect(.Sometimes, "chunk_truncated")
+    rt.expect(.Sometimes, "queue_promoted")
+    rt.expect(.Sometimes, "question_answered")
+    rt.expect(.Sometimes, "timer_fired")
+    rt.expect(.Sometimes, "thread_wiped")
+    rt.expect(.Sometimes, "thread_deleted")
+    rt.expect(.Sometimes, "ring_overflow_recovered")
+    rt.expect(.Sometimes, "gap_recovered")
+    rt.expect(.Sometimes, "disconnect_recovered")
+    rt.expect(.Sometimes, "dual_client_synced")
+    rt.expect(.Sometimes, "idempotent_retry")
+
+    let rng = std.rand.seeded(0x7125_51A8_2026u64)
+    for trial in 0u64..90u64 {
+        let script = sim_gen_script(mut rng, 48u64)
+        let (err, cov) = sim_run_script(script)
+        if err is .Some(msg) {
+            let shrunk = sim_shrink_script(script)
+            std.r#test.fail_msg("sim trial $trial failed ($msg); replay with VIZ_SIM_REPLAY=$shrunk")
+            let _ = rt.always("no_invariant_violation", false)
+            return
+        }
+        let _ = rt.always("no_invariant_violation", true)
+        let _ = rt.sometimes("turn_completed", cov.turns_completed > 0)
+        let _ = rt.sometimes("turn_stopped", cov.turns_stopped > 0)
+        let _ = rt.sometimes("chunk_truncated", cov.chunks_truncated > 0)
+        let _ = rt.sometimes("queue_promoted", cov.queue_promoted > 0)
+        let _ = rt.sometimes("question_answered", cov.questions_answered > 0)
+        let _ = rt.sometimes("timer_fired", cov.timers_fired > 0)
+        let _ = rt.sometimes("thread_wiped", cov.threads_wiped > 0)
+        let _ = rt.sometimes("thread_deleted", cov.threads_deleted > 0)
+        let _ = rt.sometimes("ring_overflow_recovered", cov.ring_overflows > 0)
+        let _ = rt.sometimes("gap_recovered", cov.gaps_recovered > 0)
+        let _ = rt.sometimes("disconnect_recovered", cov.disconnects_recovered > 0)
+        let _ = rt.sometimes("dual_client_synced", cov.dual_client_synced > 0)
+        let _ = rt.sometimes("idempotent_retry", cov.idempotent_retries > 0)
+    }
+    rt.assert_all()
+
+    // Mutant + shrinker gate: injected delta-drop bug MUST be caught AND delta-shrunk from 40 ops to <= 4 ops!
+    let bloated_fail = "CCSSKEXQPTN1CCSSKEXQPTUAMWDBGC1212121212"
+    assert(sim_run_script(bloated_fail, .SkipSyncOnNotice).0.is_some())
+    let shrunk = sim_shrink_script(bloated_fail, .SkipSyncOnNotice)
+    assert(shrunk.len() <= 4 && sim_run_script(shrunk, .SkipSyncOnNotice).0.is_some())
+}

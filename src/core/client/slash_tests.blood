@@ -12,100 +12,114 @@ priv fn sample_agent_commands() -> Vec<AgentCommand> {
     ]
 }
 
-test "resolve-slash-input" {
+priv fn pick_ws(mut t: std.Tape) -> str {
+    match t.uint_span(0, 5) {
+        0 => ""
+        1 => "  "
+        2 => "\t"
+        3 => "\u{00A0}"
+        4 => "\u{3000}"
+        _ => "\x0c"
+    }
+}
+
+priv fn pick_name(mut t: std.Tape) -> str {
+    match t.uint_span(0, 4) {
+        0 => "stop"
+        1 => "review"
+        2 => "compact"
+        3 => "bogus"
+        _ => ""
+    }
+}
+
+test "resolve_slash_input precedence, escaping, and round-trip properties" {
     let viz_cmds = sample_viz_commands()
     let agent_cmds = sample_agent_commands()
 
-    // Ordinary text (including slashes not at the start) stays literal.
-    assert(resolve_slash_input("fix the parser", viz_cmds, agent_cmds) == .LiteralText("fix the parser"))
-    assert(resolve_slash_input("run /stop later", viz_cmds, agent_cmds) == .LiteralText("run /stop later"))
-    assert(resolve_slash_input("   keep spacing  ", viz_cmds, agent_cmds) == .LiteralText("   keep spacing  "))
-
-    // Double-slash escape preserves a literal leading slash.
-    assert(resolve_slash_input("//help", viz_cmds, agent_cmds) == .LiteralText("/help"))
-    assert(resolve_slash_input("//foo bar", viz_cmds, agent_cmds) == .LiteralText("/foo bar"))
-    assert(resolve_slash_input("///double", viz_cmds, agent_cmds) == .LiteralText("//double"))
-    assert(resolve_slash_input("  //help now  ", viz_cmds, agent_cmds) == .LiteralText("/help now"))
-
-    // Viz command resolution.
-    assert(resolve_slash_input("/stop", viz_cmds, agent_cmds) == .VizCommand { name: "stop", args: "" })
-    assert(resolve_slash_input("/stop tree", viz_cmds, agent_cmds) == .VizCommand { name: "stop", args: "tree" })
-
-    // Agent command resolution.
-    assert(resolve_slash_input("/review", viz_cmds, agent_cmds) == .AgentCommand { name: "review", args: "" })
-    assert(resolve_slash_input("/review src/client/slash.blood", viz_cmds, agent_cmds) == .AgentCommand { name: "review", args: "src/client/slash.blood" })
-
-    // Name collision ("compact" exists in both viz and agent catalogs):
-    // Auto prefers viz; ForceAgent routes to the explicitly chosen agent command.
+    // Direct preference & collision semantics (viz wins in Auto, agent wins in ForceAgent,
+    // ForceAgent still resolves viz-only commands, multiline handoff stays literal).
     assert(resolve_slash_input("/compact keep recent", viz_cmds, agent_cmds) == .VizCommand { name: "compact", args: "keep recent" })
     assert(resolve_slash_input("/compact keep recent", viz_cmds, agent_cmds, .ForceAgent) == .AgentCommand { name: "compact", args: "keep recent" })
-    // ForceAgent still falls back to viz if only viz defines the command.
     assert(resolve_slash_input("/stop now", viz_cmds, agent_cmds, .ForceAgent) == .VizCommand { name: "stop", args: "now" })
-
-    // Unknown slash command.
-    assert(resolve_slash_input("/bogus one two", viz_cmds, agent_cmds) == .UnknownSlash { name: "bogus", args: "one two" })
-    assert(resolve_slash_input("/bogus", viz_cmds, agent_cmds, .ForceAgent) == .UnknownSlash { name: "bogus", args: "" })
-
-    // Leading/trailing whitespace around slash commands.
-    assert(resolve_slash_input("   /stop   now   ", viz_cmds, agent_cmds) == .VizCommand { name: "stop", args: "now" })
-    assert(resolve_slash_input("\t/review\tfile.blood  ", viz_cmds, agent_cmds) == .AgentCommand { name: "review", args: "file.blood" })
-
-    // Bare slash stays literal text (never an empty command name).
-    assert(resolve_slash_input("/", viz_cmds, agent_cmds) == .LiteralText("/"))
-    assert(resolve_slash_input("   /   ", viz_cmds, agent_cmds) == .LiteralText("   /   "))
-
-    // Explicit escape helper and agent-command predicate.
-    assert(escape_literal_slash("/help") == "//help")
-    assert(escape_literal_slash("//help") == "///help")
-    assert(escape_literal_slash("plain text") == "plain text")
-    assert(escape_literal_slash("  /review") == "  //review")
-    assert(resolve_slash_input(escape_literal_slash("/stop"), viz_cmds, agent_cmds) == .LiteralText("/stop"))
-    assert(resolve_slash_input(escape_literal_slash("/review diff"), viz_cmds, agent_cmds) == .LiteralText("/review diff"))
-
-    // Handoff preambles containing a slash line must never be misclassified as agent slash commands.
+    assert(resolve_slash_input("/\u{00A0}literal", viz_cmds, agent_cmds) == .LiteralText("/\u{00A0}literal"))
     let handoff = "Context handoff from previous harness:\n/review src/client/slash.blood"
     assert(resolve_slash_input(handoff, viz_cmds, agent_cmds) == .LiteralText(handoff.clone()))
     assert(!is_agent_slash_command(handoff, viz_cmds, agent_cmds))
-    assert(!is_agent_slash_command("//review diff", viz_cmds, agent_cmds))
-    assert(!is_agent_slash_command("/compact", viz_cmds, agent_cmds))
-    assert(is_agent_slash_command("/compact", viz_cmds, agent_cmds, .ForceAgent))
-    assert(is_agent_slash_command("/review diff", viz_cmds, agent_cmds))
-}
 
-test "escape_literal_slash always resolves back to literal text" {
-    let viz_cmds = sample_viz_commands()
-    let agent_cmds = sample_agent_commands()
-    let samples = [
-        "/stop"
-        "/stop --tree"
-        "/help --json"
-        "/review diff"
-        "/compact"
-        "/bogus"
-        "//already"
-        "//server/share/path"
-        "///triple"
-        "/"
-        "hello"
-        "Context handoff:\n/review"
-    ]
-    for s in samples {
-        let escaped = escape_literal_slash(s)
-        let resolved = resolve_slash_input(escaped, viz_cmds, agent_cmds)
-        assert(resolved == .LiteralText(s.clone()))
-        assert(!is_agent_slash_command(escaped, viz_cmds, agent_cmds))
+    // Property: for arbitrary leading/trailing ASCII & Unicode whitespace, 0..3 slashes,
+    // known/colliding/unknown command names, and optional args/multiline bodies:
+    //   1. resolve_slash_input(escape_literal_slash(s), ..., pref) == .LiteralText(s) ALWAYS
+    //   2. is_agent_slash_command(escape_literal_slash(s), ...) is ALWAYS false
+    //   3. Single-slash dispatch agrees with Auto vs ForceAgent precedence rules.
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "escaped_with_leading_ws")
+    rt.expect(.Sometimes, "escaped_bare_slash")
+    rt.expect(.Sometimes, "escaped_multi_slash")
+    rt.expect(.Sometimes, "viz_resolved")
+    rt.expect(.Sometimes, "agent_resolved")
+    rt.expect(.Sometimes, "collision_force_agent")
+    rt.expect(.Sometimes, "unknown_slash")
+    rt.expect(.Sometimes, "literal_passthrough")
+
+    verify.property(.{ seed: 31337, trials: 200, name: "slash_roundtrip_and_dispatch" }) { mut t =>
+        let lead = pick_ws(mut t)
+        let trail = pick_ws(mut t)
+        let slashes = t.uint_span(0, 3)
+        let name = pick_name(mut t)
+        let sep = if t.bool() { pick_ws(mut t) } else { " " }
+        let arg = match t.uint_span(0, 3) {
+            0 => ""
+            1 => "--tree"
+            2 => "src/a.blood"
+            _ => "line1\n/review"
+        }
+
+        let raw = "$lead${std.text.repeat("/", slashes)}$name"
+        if !arg.is_empty() {
+            raw.push(sep)
+            raw.push(arg)
+        }
+        raw.push(trail)
+
+        let escaped = escape_literal_slash(raw)
+        let r_auto = resolve_slash_input(escaped, viz_cmds, agent_cmds, .Auto)
+        let r_force = resolve_slash_input(escaped, viz_cmds, agent_cmds, .ForceAgent)
+        assert(r_auto == .LiteralText(raw.clone()))
+        assert(r_force == .LiteralText(raw.clone()))
+        assert(!is_agent_slash_command(escaped, viz_cmds, agent_cmds, .Auto))
         assert(!is_agent_slash_command(escaped, viz_cmds, agent_cmds, .ForceAgent))
-    }
 
-    // Unicode and ASCII control whitespace (NBSP, ideographic space, form feed) are handled
-    // consistently across escape_literal_slash, split_command, and resolve_slash_input.
-    assert(escape_literal_slash("\u{00A0}/help") == "\u{00A0}//help")
-    assert(escape_literal_slash("\u{3000}//server/share") == "\u{3000}///server/share")
-    assert(escape_literal_slash("\x0c/stop") == "\x0c//stop")
-    assert(resolve_slash_input("\u{00A0}//help", viz_cmds, agent_cmds) == .LiteralText("/help"))
-    assert(resolve_slash_input("\u{3000}///server/share", viz_cmds, agent_cmds) == .LiteralText("//server/share"))
-    assert(resolve_slash_input("\x0c//stop", viz_cmds, agent_cmds) == .LiteralText("/stop"))
-    assert(resolve_slash_input("\u{00A0}/stop\u{00A0}--tree\u{3000}", viz_cmds, agent_cmds) == .VizCommand { name: "stop", args: "--tree" })
-    assert(resolve_slash_input("/help --json", viz_cmds, agent_cmds) == .VizCommand { name: "help", args: "--json" })
-    assert(resolve_slash_input("/\u{00A0}literal", viz_cmds, agent_cmds) == .LiteralText("/\u{00A0}literal"))
+        if !lead.is_empty() && slashes >= 1 { let _ = rt.sometimes("escaped_with_leading_ws", true) }
+        if slashes == 1 && name.is_empty() && arg.is_empty() { let _ = rt.sometimes("escaped_bare_slash", true) }
+        if slashes >= 2 { let _ = rt.sometimes("escaped_multi_slash", true) }
+
+        let d_auto = resolve_slash_input(raw, viz_cmds, agent_cmds, .Auto)
+        let d_force = resolve_slash_input(raw, viz_cmds, agent_cmds, .ForceAgent)
+        match d_auto {
+            .VizCommand { name: n, .. } => {
+                let _ = rt.sometimes("viz_resolved", true)
+                if n == "compact" {
+                    assert(d_force is .AgentCommand { name: "compact", .. })
+                    assert(is_agent_slash_command(raw, viz_cmds, agent_cmds, .ForceAgent))
+                    assert(!is_agent_slash_command(raw, viz_cmds, agent_cmds, .Auto))
+                    let _ = rt.sometimes("collision_force_agent", true)
+                }
+            }
+            .AgentCommand { .. } => {
+                assert(is_agent_slash_command(raw, viz_cmds, agent_cmds, .Auto))
+                let _ = rt.sometimes("agent_resolved", true)
+            }
+            .UnknownSlash { .. } => {
+                assert(d_force is .UnknownSlash { .. })
+                let _ = rt.sometimes("unknown_slash", true)
+            }
+            .LiteralText(_) => {
+                assert(d_force == d_auto)
+                let _ = rt.sometimes("literal_passthrough", true)
+            }
+        }
+        true
+    }
+    rt.assert_all()
 }

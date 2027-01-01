@@ -4,33 +4,31 @@ namespace lab
 // provenance tracking across session switches, and slash command resolution.
 
 priv fn proc_wait_cancellable_tool(cfg: ProcEnv, thread: str, tool_id: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
-    loop {
+    let ok = std.r#test.wait_until(std.time.seconds(5), std.time.millis(10)) {
         let snap = proc_cli(cfg, ["tasks", thread.clone(), "--json"])?
         let tc = std.json.Cursor.new(snap).field("tasks")?
         while tc.next_elem()? is .Some(el) {
             if el.field("id")?.as_str()? == tool_id && el.field("cancellable")?.as_bool()? {
-                return
+                return true
             }
         }
-        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "cancellable tool $tool_id") }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
+        false
+    }?
+    if !ok { fail std.sys.io(.TimedOut, "cancellable tool $tool_id") }
 }
 
 priv fn proc_wait_bg_notice(cfg: ProcEnv, thread: str, title: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
-    loop {
+    let ok = std.r#test.wait_until(std.time.seconds(5), std.time.millis(10)) {
         let snap = proc_cli(cfg, ["tasks", thread.clone(), "--json"])?
         let nc = std.json.Cursor.new(snap).field("notices")?
         while nc.next_elem()? is .Some(el) {
             if el.field("title")?.as_str()? == title && el.field("background")?.as_bool()? {
-                return
+                return true
             }
         }
-        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "background notice $title") }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
+        false
+    }?
+    if !ok { fail std.sys.io(.TimedOut, "background notice $title") }
 }
 
 @tag("process")

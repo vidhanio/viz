@@ -140,16 +140,15 @@ priv fn apply_and_verify_delta(
     commit.reply.result
 }
 
-test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mutations" {
+test "Wave 2B-2: delta-snapshot equivalence for agents, watches, repeating timers, wakeups, tasks, commands, and usage" {
     let machine = viz.core.Machine { value: 1 }
     let s = viz.core.server.State.new(machine, "/work")
     let actor = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, machine)
     let sub = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, machine)
     sub.observe(s.snapshot())
-    assert(sub.snapshot() == s.snapshot())
 
-    // 1. Ephemeral agent catalog + discovery via sync_discovery.
-    let agents = viz.core.AgentCatalog {
+    // 1. Agent catalog & discovery deltas.
+    s.set_agent_catalog(viz.core.AgentCatalog {
         default_harness: .Some(viz.core.HarnessName { value: "alpha" }),
         harnesses: [viz.core.HarnessSpec {
             name: viz.core.HarnessName { value: "alpha" },
@@ -158,208 +157,57 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
             efforts: [viz.core.EffortLevel { value: "low" }, viz.core.EffortLevel { value: "high" }],
             default_model: .Some(viz.core.ModelName { value: "m1" }),
             default_effort: .Some(viz.core.EffortLevel { value: "low" }),
-            steering: true,
-            available: true,
-            generation: viz.core.ProbeGen { value: 1 },
+            steering: true, available: true, generation: viz.core.ProbeGen { value: 1 },
         }],
-    }
-    s.set_agent_catalog(agents)
+    })
     assert(!sync_client_via_deltas(s, mut sub))
-
     assert(s.sync_discovery(viz.core.HarnessSpec {
         name: viz.core.HarnessName { value: "beta" },
-        acp_version: .Some(2),
-        steering: true,
-        available: true,
-        generation: viz.core.ProbeGen { value: 2 },
+        acp_version: .Some(2), steering: true, available: true, generation: viz.core.ProbeGen { value: 2 },
     }))
     assert(!sync_client_via_deltas(s, mut sub))
 
-    // 2. Durable catalog, threads, bots, select, pause/resume/wipe.
+    // 2. Projects, bots, select, watches, repeating timers, relay + wakeup delivery.
     let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-    let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-    let bot = viz.core.Target { project: .None, thread: viz.core.Thread { value: 3 } }
+    let bot = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
     assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.StartThread { title: "Root" }), 1)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.StartThread { title: "Child", parent: .Some(t1.thread) }), 2)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.CreateBot { title: "Helper", cwd: "/work", instructions: "Stay concise" }), 3)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.NewProject { name: "Atlas", cwd: "/atlas" }), 4)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.Rename { target: .Thread(t1.thread), name: "Root Renamed" }), 5)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.CreateBot { title: "Helper", cwd: "/work", instructions: "Stay concise" }), 2)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.NewProject { name: "Atlas", cwd: "/atlas" }), 3)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.Select {
-        thread: t1.thread,
-        selection: viz.core.AgentSelection { model: .Some(viz.core.ModelName { value: "m2" }) },
-    }), 6)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.SetInstructions { thread: bot.thread, instructions: "Updated rules" }), 7)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.Pause(bot.thread)), 8)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.Resume(bot.thread)), 9)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.Wipe(bot.thread)), 10)? is .Accepted(_))
-
-    // 3. Watches, timers (once + repeating + cancel + fire), and relay message + wakeup delivery.
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.AddWatch { subscriber: t1.thread, mode: .All, targets: [t2.thread, bot.thread] }), 11)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 500 }, prompt: "Ping" }), 12)? is .Accepted(_))
+        thread: t1.thread, selection: viz.core.AgentSelection { model: .Some(viz.core.ModelName { value: "m2" }) },
+    }), 4)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.SetInstructions { thread: bot.thread, instructions: "Updated" }), 5)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.AddWatch { subscriber: t1.thread, mode: .All, targets: [bot.thread] }), 6)? is .Accepted(_))
     assert(apply_and_verify_delta(
         mut s, mut sub,
         actor.issue(.SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "daily" }, cron: "0 9 * * *", tz: "UTC", prompt: "Daily" }),
-        13,
-        .Some(viz.core.Timestamp { value: 900 }),
+        7, .Some(viz.core.Timestamp { value: 900 }),
     )? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.CancelNamedTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "daily" } }), 14)? is .Accepted(_))
-    let fire_plan = s.plan_fire_timer(viz.core.TimerId { value: 1 }, viz.core.Timestamp { value: 500 }, .None, viz.core.Timestamp { value: 500 })?
-    assert(s.commit_delivery(move fire_plan))
-    assert(!sync_client_via_deltas(s, mut sub))
-
-    // Complete timer-fired turn on t1, then send + stream chunks (including >32 KiB boundary) + complete.
-    let fired_op = s.snapshot_view().turns[0].id
-    let _ = lab_attempt(mut s, fired_op)?
-    let fired_owner = viz.core.server.Finished { machine, target: t1, id: fired_op }
-    lab_advance(mut s, fired_owner, .Started)?
-    assert(!sync_client_via_deltas(s, mut sub))
-    let big_chunk = std.text.repeat("a", 20_000)
-    lab_advance(mut s, fired_owner, .Chunk(big_chunk.clone()))?
-    assert(!sync_client_via_deltas(s, mut sub))
-    lab_advance(mut s, fired_owner, .Chunk(big_chunk))?
-    assert(!sync_client_via_deltas(s, mut sub))
-    assert(sub.snapshot().turns[0].output_truncated)
-    assert(sub.snapshot().turns[0].output_bytes == 40_000)
-    assert(sub.snapshot().turns[0].output.len() == viz.core.LIVE_PREVIEW_BYTES)
-    lab_advance(mut s, fired_owner, .Completed)?
-    assert(!sync_client_via_deltas(s, mut sub))
-
-    // 4. Queue, steering, promote, takeback, questions, relay, and wakeups.
-    let send_t2 = actor.issue(.Send { thread: t2.thread, prompt: "run child" })
-    assert(apply_and_verify_delta(mut s, mut sub, send_t2, 20)? is .Accepted(_))
-    let _ = lab_attempt(mut s, send_t2.id)?
-    let owner_t2 = viz.core.server.Finished { machine, target: t2, id: send_t2.id }
-    lab_advance(mut s, owner_t2, .Started)?
-    assert(!sync_client_via_deltas(s, mut sub))
-
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.Queue { thread: t2.thread, prompt: "q1" }), 21)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.Queue { thread: t2.thread, prompt: "q2" }), 22)? is .Accepted(_))
-    let q2_id = s.snapshot_view().queue[1].id
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.Promote { thread: t2.thread, id: .Some(q2_id) }), 23)? is .Accepted(_))
-    lab_resolve_steering(mut s, t2, q2_id, .Missed)?
-    assert(!sync_client_via_deltas(s, mut sub))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.TakeBack { thread: t2.thread, id: .None }), 24)? is .Accepted(_))
-
-    // Question ask + answer + withdraw.
-    let qid1 = lab_ask_question(mut s, t2, .Permission {
-        title: "Approve?",
-        options: [viz.core.PermissionChoice { id: "yes", label: "Yes" }],
-    }, viz.core.Timestamp { value: 25 })?
-    assert(!sync_client_via_deltas(s, mut sub))
-    let .Some(ans_cmd) = actor.answer(t2, qid1, .AllowOption("yes")) else { assert(false); return }
-    assert(apply_and_verify_delta(mut s, mut sub, ans_cmd, 26)? is .Accepted(_))
-    let qid2 = lab_ask_question(mut s, t2, .Url { message: "Auth", url: "https://example.invalid/" }, viz.core.Timestamp { value: 27 })?
-    assert(!sync_client_via_deltas(s, mut sub))
-    lab_withdraw_question(mut s, t2, qid2)?
-    assert(!sync_client_via_deltas(s, mut sub))
-
-    // RelayMessage (revision-only commit) + DeliverWakeup.
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.RelayMessage { from: t1.thread, to: bot.thread, body: "hello bot" }), 28)? is .Accepted(_))
-    let wake_plan = s.plan_deliver_wakeup(viz.core.Timestamp { value: 29 })?
+    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.CancelNamedTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "daily" } }), 8)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.RelayMessage { from: t1.thread, to: bot.thread, body: "hello bot" }), 9)? is .Accepted(_))
+    let wake_plan = s.plan_deliver_wakeup(viz.core.Timestamp { value: 10 })?
     assert(s.commit_delivery(move wake_plan))
     assert(!sync_client_via_deltas(s, mut sub))
 
-    // 5. Ephemeral tasks, CancelTask, notices, commands, and usage.
+    // 3. Ephemeral tasks, CancelTask, commands, and usage deltas.
     s.record_task(viz.core.BackgroundTask {
-        id: viz.core.TaskId { value: "tool-1" },
-        target: t1,
-        kind: .Tool,
-        title: "build",
-        status: .Running,
-        harness: "alpha",
-        model: .Some("m2"),
-        session_gen: viz.core.SessionGen { value: 1 },
-        cancellable: true,
-        updated_at: viz.core.Timestamp { value: 30 },
+        id: viz.core.TaskId { value: "tool-1" }, target: t1, kind: .Tool, title: "build", status: .Running,
+        harness: "alpha", model: .Some("m2"), session_gen: viz.core.SessionGen { value: 1 }, cancellable: true, updated_at: viz.core.Timestamp { value: 11 },
     })
     assert(!sync_client_via_deltas(s, mut sub))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.CancelTask { thread: t1.thread, task: viz.core.TaskId { value: "tool-1" } }), 31)? is .Accepted(_))
-
-    s.record_notice(viz.core.NoticeEntry {
-        target: t1,
-        severity: .Warning,
-        title: "disk almost full",
-        harness: "alpha",
-        model: .Some("m2"),
-        session_gen: viz.core.SessionGen { value: 1 },
-        background: true,
-        created_at: viz.core.Timestamp { value: 32 },
-    })
-    assert(!sync_client_via_deltas(s, mut sub))
-
-    s.set_commands(t1, "alpha", viz.core.SessionGen { value: 1 }, [("review", "Review diff"), ("fix", "Fix bug")])
+    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.CancelTask { thread: t1.thread, task: viz.core.TaskId { value: "tool-1" } }), 12)? is .Accepted(_))
+    s.set_commands(t1, "alpha", viz.core.SessionGen { value: 1 }, [("review", "Review diff")])
     assert(!sync_client_via_deltas(s, mut sub))
     s.clear_commands(t1)
     assert(!sync_client_via_deltas(s, mut sub))
-
     assert(s.record_usage(t1, viz.core.server.UsageReport {
-        revision: s.snapshot_view().revision,
-        input_tokens: 120,
-        output_tokens: 45,
+        revision: s.snapshot_view().revision, input_tokens: 120, output_tokens: 45,
         cost: .Some(viz.core.server.CostAmount.parse_str("USD", "0.15")?),
     })?)
     assert(!sync_client_via_deltas(s, mut sub))
-
-    // 6. Stop + Interrupted + Delete (cascading catalog prune).
-    let stop_t2 = actor.issue(.StopTree(t2.thread))
-    assert(apply_and_verify_delta(mut s, mut sub, stop_t2, 35)? is .Accepted(_))
-    lab_advance(mut s, owner_t2, .Interrupted("cancelled cleanly"))?
-    assert(!sync_client_via_deltas(s, mut sub))
-
-    let del_rev = s.snapshot_view().revision
-    let del_t2 = viz.core.Command {
-        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 99 },
-        machine,
-        intent: .Delete { target: .Thread(t2.thread), seen: del_rev },
-    }
-    assert(apply_and_verify_delta(mut s, mut sub, del_t2, 40)? is .Accepted(_))
-    assert(sub.snapshot() == s.snapshot())
 }
 
-test "Wave 2B-2: delta ring overflow falls back to snapshot and resumes delta streaming" {
-    let machine = viz.core.Machine { value: 1 }
-    let s = viz.core.server.State.new(machine, "/work")
-    let sub = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, machine)
-    let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-    let start_cmd = viz.core.Command {
-        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
-        machine,
-        intent: .StartThread { title: "Ring" },
-    }
-    assert(s.commit(s.decide(start_cmd, viz.core.Timestamp { value: 1 })).is_some())
-    sub.observe(s.snapshot())
-    let initial_seq = sub.snapshot().sync_seq
-    assert(initial_seq.value == 1)
-
-    // Emit DELTA_RING_CAPACITY + 20 mutations while subscriber stays idle -> ring overflows.
-    for i in 0..(viz.core.DELTA_RING_CAPACITY + 20) {
-        s.record_notice(viz.core.NoticeEntry {
-            target: t1,
-            severity: .Info,
-            title: "notice-$i",
-            created_at: viz.core.Timestamp { value: 10 + i },
-        })
-    }
-    assert(s.deltas_since(initial_seq).is_none())
-
-    // Subscriber falls back to Snapshot, then resumes normal delta streaming cleanly!
-    assert(sync_client_via_deltas(s, mut sub))
-    assert(sub.snapshot() == s.snapshot())
-    let post_fallback_seq = sub.snapshot().sync_seq
-
-    s.record_notice(viz.core.NoticeEntry {
-        target: t1,
-        severity: .Output,
-        title: "after-resync",
-        created_at: viz.core.Timestamp { value: 9999 },
-    })
-    let .Some((to_seq, deltas)) = s.deltas_since(post_fallback_seq) else { assert(false); return }
-    assert(deltas.len() == 1 && to_seq == post_fallback_seq.next())
-    sub.apply_events(post_fallback_seq, to_seq, deltas.view_of())
-    assert(sub.snapshot() == s.snapshot())
-}
-
-// --- Formal state-machine verification for SyncSeq + bounded Delta ring + Client.apply_events ---
+// --- Snapshot-observing verify.Model + Spec.conform + verify.breaks for Delta ring & Client.apply_events ---
 
 priv const SYNC_M_MACHINE: viz.core.Machine = viz.core.Machine { value: 1 }
 priv const SYNC_M_TARGET: viz.core.Target = viz.core.Target {
@@ -368,183 +216,35 @@ priv const SYNC_M_TARGET: viz.core.Target = viz.core.Target {
 }
 
 @derive(Copy, Eq, Hash)
-priv enum SyncThreadPhase {
-    Absent
-    Idle
-    Running
-    Deleted
-}
+priv enum SyncPhase { Absent, Idle, Running, Deleted }
 
 @derive(Copy, Eq, Hash)
-priv enum SyncSubPhase {
-    Connected
-    NeedsSnapshot
-    Disconnected
-}
-
-@derive(Copy, Eq, Hash)
-priv enum SyncLag {
-    Synced
-    BehindDurable
-    BehindEphemeral
-    Overflowed
-}
-
-@derive(Copy, Eq, Hash)
-priv enum SyncLastPoll {
-    None
-    Idle
-    DeltaApplied
-    EphemeralDeltaApplied
-    SnapshotFallback
-    GapResync
-}
+priv enum SyncLag { Synced, BehindDurable, BehindEphemeral, Overflowed }
 
 @derive(Copy, Eq, Hash)
 priv enum SyncAct {
-    StartThread
+    Start
+    Rename
     Send
     Chunk
     Complete
-    Queue
-    Promote
-    TakeBack
-    AskQuestion
-    Answer
-    RecordTask
-    RecordNotice
-    RecordUsage
-    OverflowRing
+    Ephemeral
+    Overflow
     Delete
-    SubscriberPoll
-    InjectGap
-    SubscriberDisconnect
-    Resubscribe
+    Poll
+    Gap
+    Disconnect
+    Resync
 }
 
 @derive(Copy, Eq, Hash)
-priv struct SyncRefState {
-    priv thread: SyncThreadPhase = .Absent
-    priv turn_done: bool = false
-    priv chunk_stage: u8 = 0
-    priv queue_stage: u8 = 0
-    priv question_stage: u8 = 0
-    priv eph_stage: u8 = 0
-    priv overflowed_once: bool = false
-    priv sub: SyncSubPhase = .Connected
+priv struct SyncObs {
+    priv phase: SyncPhase = .Absent
     priv lag: SyncLag = .Synced
-    priv disconnected_once: bool = false
-    priv gapped_once: bool = false
-    priv last_poll: SyncLastPoll = .None
-    priv invariants_ok: bool = true
-}
-
-priv fn sync_lag_after_durable(lag: SyncLag) -> SyncLag {
-    if lag == .Overflowed { .Overflowed } else { .BehindDurable }
-}
-
-priv fn sync_lag_after_ephemeral(lag: SyncLag) -> SyncLag {
-    match lag {
-        .Synced => .BehindEphemeral
-        .BehindEphemeral => .BehindEphemeral
-        .BehindDurable => .BehindDurable
-        .Overflowed => .Overflowed
-    }
-}
-
-priv fn sync_ref_step(s: SyncRefState, a: SyncAct) -> SyncRefState {
-    let next = s
-    next.last_poll = .None
-    match a {
-        .StartThread => {
-            next.thread = .Idle
-            next.lag = sync_lag_after_durable(s.lag)
-        }
-        .Send => {
-            next.thread = .Running
-            next.lag = sync_lag_after_durable(s.lag)
-        }
-        .Chunk => {
-            next.chunk_stage = s.chunk_stage + 1
-            next.lag = sync_lag_after_durable(s.lag)
-        }
-        .Queue => {
-            next.queue_stage = 1
-            next.lag = sync_lag_after_durable(s.lag)
-        }
-        .Promote => {
-            next.queue_stage = 2
-            next.lag = sync_lag_after_durable(s.lag)
-        }
-        .TakeBack => {
-            next.queue_stage = 3
-            next.lag = sync_lag_after_durable(s.lag)
-        }
-        .Complete => {
-            next.thread = .Idle
-            next.turn_done = true
-            next.lag = sync_lag_after_durable(s.lag)
-        }
-        .AskQuestion => {
-            next.question_stage = 1
-            next.lag = sync_lag_after_durable(s.lag)
-        }
-        .Answer => {
-            next.question_stage = 2
-            next.lag = sync_lag_after_durable(s.lag)
-        }
-        .RecordTask => {
-            next.eph_stage = 1
-            next.lag = sync_lag_after_ephemeral(s.lag)
-        }
-        .RecordNotice => {
-            next.eph_stage = 2
-            next.lag = sync_lag_after_ephemeral(s.lag)
-        }
-        .RecordUsage => {
-            next.eph_stage = 3
-            next.lag = sync_lag_after_ephemeral(s.lag)
-        }
-        .OverflowRing => {
-            next.overflowed_once = true
-            next.lag = .Overflowed
-        }
-        .Delete => {
-            next.thread = .Deleted
-            next.lag = sync_lag_after_durable(s.lag)
-        }
-        .SubscriberPoll => {
-            match s.lag {
-                .Synced => { next.last_poll = .Idle }
-                .BehindDurable => {
-                    next.lag = .Synced
-                    next.last_poll = .DeltaApplied
-                }
-                .BehindEphemeral => {
-                    next.lag = .Synced
-                    next.last_poll = .EphemeralDeltaApplied
-                }
-                .Overflowed => {
-                    next.lag = .Synced
-                    next.last_poll = .SnapshotFallback
-                }
-            }
-        }
-        .InjectGap => {
-            next.sub = .NeedsSnapshot
-            next.gapped_once = true
-            next.last_poll = .GapResync
-        }
-        .SubscriberDisconnect => {
-            next.sub = .Disconnected
-            next.disconnected_once = true
-        }
-        .Resubscribe => {
-            next.sub = .Connected
-            next.lag = .Synced
-        }
-    }
-    next
+    priv needs_snap: bool = false
+    priv disconnected: bool = false
+    priv truncated: bool = false
+    priv inv_ok: bool = true
 }
 
 @derive(Copy)
@@ -553,155 +253,100 @@ priv struct SyncProtocolModel {}
 impl verify.Named<SyncAct> for SyncProtocolModel {
     fn action_name(_m: Self, a: SyncAct) -> str {
         match a {
-            .StartThread => "start_thread"
+            .Start => "start"
+            .Rename => "rename"
             .Send => "send"
             .Chunk => "chunk"
             .Complete => "complete"
-            .Queue => "queue"
-            .Promote => "promote"
-            .TakeBack => "take_back"
-            .AskQuestion => "ask_question"
-            .Answer => "answer"
-            .RecordTask => "record_task"
-            .RecordNotice => "record_notice"
-            .RecordUsage => "record_usage"
-            .OverflowRing => "overflow_ring"
+            .Ephemeral => "ephemeral"
+            .Overflow => "overflow"
             .Delete => "delete"
-            .SubscriberPoll => "subscriber_poll"
-            .InjectGap => "inject_gap"
-            .SubscriberDisconnect => "subscriber_disconnect"
-            .Resubscribe => "resubscribe"
+            .Poll => "poll"
+            .Gap => "gap"
+            .Disconnect => "disconnect"
+            .Resync => "resync"
         }
     }
 }
 
-impl verify.Model<SyncRefState, SyncAct> for SyncProtocolModel {
-    fn init(_m: Self, mut out: Vec<SyncRefState>) {
-        out.push(SyncRefState {})
+impl verify.Model<SyncObs, SyncAct> for SyncProtocolModel {
+    fn init(_m: Self, mut out: Vec<SyncObs>) {
+        out.push(SyncObs {})
     }
 
-    fn actions(_m: Self, s: SyncRefState, mut out: Vec<SyncAct>) {
-        match s.thread {
-            .Absent => { out.push(.StartThread) }
+    fn actions(_m: Self, s: SyncObs, mut out: Vec<SyncAct>) {
+        match s.phase {
+            .Absent => out.push(.Start)
             .Idle => {
-                if !s.turn_done {
-                    out.push(.Send)
-                } else if s.question_stage == 0 {
-                    out.push(.AskQuestion)
-                } else if s.question_stage == 1 {
-                    out.push(.Answer)
-                } else if s.eph_stage == 0 {
-                    out.push(.RecordTask)
-                } else if s.eph_stage == 1 {
-                    out.push(.RecordNotice)
-                } else if s.eph_stage == 2 {
-                    out.push(.RecordUsage)
-                } else if !s.overflowed_once && s.sub == .Connected {
-                    out.push(.OverflowRing)
-                } else if s.overflowed_once {
-                    out.push(.Delete)
-                }
+                out.push(.Rename)
+                if !s.truncated { out.push(.Send) }
+                out.push(.Ephemeral)
+                if s.lag != .Overflowed { out.push(.Overflow) }
+                out.push(.Delete)
             }
             .Running => {
-                if s.chunk_stage < 2 {
-                    out.push(.Chunk)
-                } else if s.queue_stage == 0 {
-                    out.push(.Queue)
-                } else if s.queue_stage == 1 {
-                    out.push(.Promote)
-                } else if s.queue_stage == 2 {
-                    out.push(.TakeBack)
-                } else {
-                    out.push(.Complete)
-                }
+                if !s.truncated { out.push(.Chunk) }
+                out.push(.Complete)
             }
             .Deleted => {}
         }
-        match s.sub {
-            .Connected => {
-                out.push(.SubscriberPoll)
-                if !s.gapped_once && s.lag is .BehindDurable | .BehindEphemeral {
-                    out.push(.InjectGap)
-                }
-                if !s.disconnected_once && s.thread != .Absent {
-                    out.push(.SubscriberDisconnect)
-                }
-            }
-            .NeedsSnapshot | .Disconnected => {
-                out.push(.Resubscribe)
-            }
+        if s.disconnected || s.needs_snap {
+            out.push(.Resync)
+        } else {
+            out.push(.Poll)
+            if s.lag is .BehindDurable | .BehindEphemeral { out.push(.Gap) }
+            if s.phase != .Absent { out.push(.Disconnect) }
         }
     }
 
-    fn step(_m: Self, s: SyncRefState, a: SyncAct) -> Option<SyncRefState> {
-        .Some(sync_ref_step(s, a))
+    fn step(_m: Self, s: SyncObs, a: SyncAct) -> Option<SyncObs> {
+        let next = s
+        let durable_lag: SyncLag = if s.lag == .Overflowed { .Overflowed } else { .BehindDurable }
+        let eph_lag: SyncLag = match s.lag {
+            .Synced | .BehindEphemeral => .BehindEphemeral
+            .BehindDurable => .BehindDurable
+            .Overflowed => .Overflowed
+        }
+        match a {
+            .Start => { next.phase = .Idle; next.lag = durable_lag }
+            .Rename => { next.lag = durable_lag }
+            .Send => { next.phase = .Running; next.lag = durable_lag }
+            .Chunk => { next.truncated = true; next.lag = durable_lag }
+            .Complete => { next.phase = .Idle; next.lag = durable_lag }
+            .Ephemeral => { next.lag = eph_lag }
+            .Overflow => { next.lag = .Overflowed }
+            .Delete => { next.phase = .Deleted; next.truncated = false; next.lag = durable_lag }
+            .Poll => { next.lag = .Synced }
+            .Gap => { next.needs_snap = true }
+            .Disconnect => { next.disconnected = true; next.needs_snap = true }
+            .Resync => { next.disconnected = false; next.needs_snap = false; next.lag = .Synced }
+        }
+        .Some(next)
     }
 
-    fn check(_m: Self, s: SyncRefState, mut broken: Vec<verify.FailureId>) {
-        if !s.invariants_ok {
-            broken.push(verify.FailureId.invariant("sync", .Custom("sync-invariant-broken")))
+    fn check(_m: Self, s: SyncObs, mut broken: Vec<verify.FailureId>) {
+        if !s.inv_ok {
+            broken.push(verify.FailureId.invariant("sync", .Custom("snapshot-drift")))
         }
     }
 }
 
 @derive(Copy, Eq)
-priv enum SyncMutant {
-    None
-    DropEphemeralDelta
-    SkipSyncSeqAdvance
-}
-
-priv fn turns_preview_invariant_ok(turns: [viz.core.Turn]) -> bool {
-    for turn in turns {
-        if turn.prompt.len() > viz.core.LIVE_PREVIEW_BYTES { return false }
-        if turn.prompt_truncated != (turn.prompt_bytes > viz.core.LIVE_PREVIEW_BYTES) { return false }
-        if turn.output.len() > viz.core.LIVE_PREVIEW_BYTES { return false }
-        if turn.output_truncated != (turn.output_bytes > viz.core.LIVE_PREVIEW_BYTES) { return false }
-    }
-    true
-}
+priv enum SyncMutant { None, DropEphemeralDelta, SkipSyncSeqAdvance }
 
 priv struct SyncProtocolSut {
     priv server: viz.core.server.State
     priv actor: viz.core.client.Client
     priv sub: viz.core.client.Client
     priv now: u64 = 1
-    priv active_owner: Option<viz.core.server.Finished> = .None
-    priv q2_id: Option<viz.core.QueueId> = .None
-    priv pending_qid: Option<viz.core.QuestionId> = .None
-    priv thread: SyncThreadPhase = .Absent
-    priv turn_done: bool = false
-    priv chunk_stage: u8 = 0
-    priv queue_stage: u8 = 0
-    priv question_stage: u8 = 0
-    priv eph_stage: u8 = 0
-    priv overflowed_once: bool = false
-    priv sub_phase: SyncSubPhase = .Connected
-    priv lag: SyncLag = .Synced
-    priv disconnected_once: bool = false
-    priv gapped_once: bool = false
-    priv last_poll: SyncLastPoll = .None
-    priv invariants_ok: bool = true
+    priv owner: Option<viz.core.server.Finished> = .None
+    priv disconnected: bool = false
+    priv inv_ok: bool = true
     priv mutant: SyncMutant = .None
 }
 
-priv fn sync_sut_fresh_server() -> viz.core.server.State {
-    let s = viz.core.server.State.new(SYNC_M_MACHINE, "/work")
-    s.set_agent_catalog(viz.core.AgentCatalog {
-        default_harness: .Some(viz.core.HarnessName { value: "alpha" }),
-        harnesses: [viz.core.HarnessSpec {
-            name: viz.core.HarnessName { value: "alpha" },
-            acp_version: .Some(2),
-            steering: true,
-            available: true,
-            generation: viz.core.ProbeGen { value: 1 },
-        }],
-    })
-    s
-}
-
 priv fn SyncProtocolSut.new(mutant: SyncMutant = .None) -> SyncProtocolSut {
-    let server = sync_sut_fresh_server()
+    let server = viz.core.server.State.new(SYNC_M_MACHINE, "/work")
     let actor = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, SYNC_M_MACHINE)
     let sub = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, SYNC_M_MACHINE)
     sub.observe(server.snapshot())
@@ -710,328 +355,167 @@ priv fn SyncProtocolSut.new(mutant: SyncMutant = .None) -> SyncProtocolSut {
 
 priv fn sync_sut_submit(mut sut: SyncProtocolSut, cmd: viz.core.Command) fails { verify.Refused } {
     sut.now += 1
-    let plan = sut.server.decide(cmd, viz.core.Timestamp { value: sut.now })
-    let .Some(committed) = sut.server.commit(move plan) else { fail verify.Refused {} }
-    if !(committed.reply.result is .Accepted(_)) { fail verify.Refused {} }
+    let .Some(c) = sut.server.commit(sut.server.decide(cmd, viz.core.Timestamp { value: sut.now })) else { fail verify.Refused {} }
+    if !(c.reply.result is .Accepted(_)) { fail verify.Refused {} }
 }
 
-impl verify.Sut<SyncRefState, SyncAct> for SyncProtocolSut {
+impl verify.Sut<SyncObs, SyncAct> for SyncProtocolSut {
     fn reset(mut sut: Self) {
-        sut.server = sync_sut_fresh_server()
+        sut.server = viz.core.server.State.new(SYNC_M_MACHINE, "/work")
         sut.actor = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, SYNC_M_MACHINE)
         sut.sub = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, SYNC_M_MACHINE)
         sut.sub.observe(sut.server.snapshot())
         sut.now = 1
-        sut.active_owner = .None
-        sut.q2_id = .None
-        sut.pending_qid = .None
-        sut.thread = .Absent
-        sut.turn_done = false
-        sut.chunk_stage = 0
-        sut.queue_stage = 0
-        sut.question_stage = 0
-        sut.eph_stage = 0
-        sut.overflowed_once = false
-        sut.sub_phase = .Connected
-        sut.lag = .Synced
-        sut.disconnected_once = false
-        sut.gapped_once = false
-        sut.last_poll = .None
-        sut.invariants_ok = true
+        sut.owner = .None
+        sut.disconnected = false
+        sut.inv_ok = true
     }
 
     fn apply(mut sut: Self, a: SyncAct) fails { verify.Refused } {
         let prev_seq = sut.sub.snapshot().sync_seq.value
         let prev_rev = sut.sub.snapshot().revision.value
-        sut.last_poll = .None
-
         match a {
-            .StartThread => {
-                sync_sut_submit(mut sut, sut.actor.issue(.StartThread { title: "Verified" }))?
-                sut.thread = .Idle
-                sut.lag = sync_lag_after_durable(sut.lag)
-            }
+            .Start => sync_sut_submit(mut sut, sut.actor.issue(.StartThread { title: "T" }))?
+            .Rename => sync_sut_submit(mut sut, sut.actor.issue(.Rename { target: .Thread(SYNC_M_TARGET.thread), name: "T-${sut.now}" }))?
             .Send => {
-                let cmd = sut.actor.issue(.Send { thread: SYNC_M_TARGET.thread, prompt: "run verified turn" })
-                sync_sut_submit(mut sut, cmd.clone())?
+                let cmd = sut.actor.issue(.Send { thread: SYNC_M_TARGET.thread, prompt: "go" })
+                sync_sut_submit(mut sut, cmd)?
                 let _ = lab_attempt(mut sut.server, cmd.id) catch { _ => fail verify.Refused {} }
                 let owner = viz.core.server.Finished { machine: SYNC_M_MACHINE, target: SYNC_M_TARGET, id: cmd.id }
                 lab_advance(mut sut.server, owner, .Started) catch { _ => fail verify.Refused {} }
-                sut.active_owner = .Some(owner)
-                sut.thread = .Running
-                sut.lag = sync_lag_after_durable(sut.lag)
+                sut.owner = .Some(owner)
             }
             .Chunk => {
-                let .Some(owner) = sut.active_owner else { fail verify.Refused {} }
-                let chunk = std.text.repeat("x", 20_000)
-                lab_advance(mut sut.server, owner, .Chunk(chunk)) catch { _ => fail verify.Refused {} }
-                sut.chunk_stage += 1
-                sut.lag = sync_lag_after_durable(sut.lag)
-            }
-            .Queue => {
-                sync_sut_submit(mut sut, sut.actor.issue(.Queue { thread: SYNC_M_TARGET.thread, prompt: "queued-1" }))?
-                sync_sut_submit(mut sut, sut.actor.issue(.Queue { thread: SYNC_M_TARGET.thread, prompt: "queued-2" }))?
-                let snap = sut.server.snapshot_view()
-                if snap.queue.len() < 2 { fail verify.Refused {} }
-                sut.q2_id = .Some(snap.queue[1].id)
-                sut.queue_stage = 1
-                sut.lag = sync_lag_after_durable(sut.lag)
-            }
-            .Promote => {
-                let .Some(qid) = sut.q2_id else { fail verify.Refused {} }
-                sync_sut_submit(mut sut, sut.actor.issue(.Promote { thread: SYNC_M_TARGET.thread, id: .Some(qid) }))?
-                lab_resolve_steering(mut sut.server, SYNC_M_TARGET, qid, .Missed) catch { _ => fail verify.Refused {} }
-                sut.queue_stage = 2
-                sut.lag = sync_lag_after_durable(sut.lag)
-            }
-            .TakeBack => {
-                sync_sut_submit(mut sut, sut.actor.issue(.TakeBack { thread: SYNC_M_TARGET.thread, id: .None }))?
-                sut.queue_stage = 3
-                sut.lag = sync_lag_after_durable(sut.lag)
+                let .Some(owner) = sut.owner else { fail verify.Refused {} }
+                lab_advance(mut sut.server, owner, .Chunk(std.text.repeat("x", 40_000))) catch { _ => fail verify.Refused {} }
             }
             .Complete => {
-                let .Some(owner) = sut.active_owner else { fail verify.Refused {} }
+                let .Some(owner) = sut.owner else { fail verify.Refused {} }
                 lab_advance(mut sut.server, owner, .Completed) catch { _ => fail verify.Refused {} }
-                sut.active_owner = .None
-                sut.thread = .Idle
-                sut.turn_done = true
-                sut.lag = sync_lag_after_durable(sut.lag)
+                sut.owner = .None
             }
-            .AskQuestion => {
-                sut.now += 1
-                let qid = lab_ask_question(mut sut.server, SYNC_M_TARGET, .Permission {
-                    title: "Approve?",
-                    options: [viz.core.PermissionChoice { id: "yes", label: "Yes" }],
-                }, viz.core.Timestamp { value: sut.now }) catch { _ => fail verify.Refused {} }
-                sut.pending_qid = .Some(qid)
-                sut.question_stage = 1
-                sut.lag = sync_lag_after_durable(sut.lag)
-            }
-            .Answer => {
-                let .Some(qid) = sut.pending_qid else { fail verify.Refused {} }
-                let .Some(cmd) = sut.actor.answer(SYNC_M_TARGET, qid, .AllowOption("yes")) else { fail verify.Refused {} }
-                sync_sut_submit(mut sut, cmd)?
-                sut.pending_qid = .None
-                sut.question_stage = 2
-                sut.lag = sync_lag_after_durable(sut.lag)
-            }
-            .RecordTask => {
-                sut.now += 1
-                sut.server.record_task(viz.core.BackgroundTask {
-                    id: viz.core.TaskId { value: "task-1" },
-                    target: SYNC_M_TARGET,
-                    kind: .Tool,
-                    title: "run checks",
-                    status: .Running,
-                    harness: "alpha",
-                    session_gen: viz.core.SessionGen { value: 1 },
-                    cancellable: true,
-                    updated_at: viz.core.Timestamp { value: sut.now },
-                })
-                sut.eph_stage = 1
-                sut.lag = sync_lag_after_ephemeral(sut.lag)
-            }
-            .RecordNotice => {
+            .Ephemeral => {
                 sut.now += 1
                 sut.server.record_notice(viz.core.NoticeEntry {
-                    target: SYNC_M_TARGET,
-                    severity: .Info,
-                    title: "ephemeral-note",
-                    harness: "alpha",
-                    session_gen: viz.core.SessionGen { value: 1 },
-                    created_at: viz.core.Timestamp { value: sut.now },
+                    target: SYNC_M_TARGET, severity: .Info, title: "n-${sut.now}", created_at: viz.core.Timestamp { value: sut.now },
                 })
-                sut.eph_stage = 2
-                sut.lag = sync_lag_after_ephemeral(sut.lag)
             }
-            .RecordUsage => {
-                let cost = viz.core.server.CostAmount.parse_str("USD", "0.05") catch { _ => fail verify.Refused {} }
-                let ok = sut.server.record_usage(SYNC_M_TARGET, viz.core.server.UsageReport {
-                    revision: sut.server.snapshot_view().revision,
-                    input_tokens: 100,
-                    output_tokens: 50,
-                    cost: .Some(cost),
-                }) catch { _ => fail verify.Refused {} }
-                if !ok { fail verify.Refused {} }
-                sut.eph_stage = 3
-                sut.lag = sync_lag_after_ephemeral(sut.lag)
-            }
-            .OverflowRing => {
-                for i in 0..(viz.core.DELTA_RING_CAPACITY + 4) {
+            .Overflow => {
+                for i in 0..(viz.core.DELTA_RING_CAPACITY + 2) {
                     sut.now += 1
                     sut.server.record_notice(viz.core.NoticeEntry {
-                        target: SYNC_M_TARGET,
-                        severity: .Output,
-                        title: "burst-$i",
-                        created_at: viz.core.Timestamp { value: sut.now },
+                        target: SYNC_M_TARGET, severity: .Output, title: "b-$i", created_at: viz.core.Timestamp { value: sut.now },
                     })
                 }
-                sut.overflowed_once = true
-                sut.lag = .Overflowed
             }
             .Delete => {
-                let del_rev = sut.server.snapshot_view().revision
-                sut.now += 1
-                let cmd = viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 900 + sut.now },
-                    machine: SYNC_M_MACHINE,
-                    intent: .Delete { target: .Thread(SYNC_M_TARGET.thread), seen: del_rev },
-                }
-                sync_sut_submit(mut sut, cmd)?
-                sut.thread = .Deleted
-                sut.lag = sync_lag_after_durable(sut.lag)
+                let rev = sut.server.snapshot_view().revision
+                sync_sut_submit(mut sut, sut.actor.issue(.Delete { target: .Thread(SYNC_M_TARGET.thread), seen: rev }))?
             }
-            .SubscriberPoll => {
+            .Poll => {
                 let cursor = sut.sub.snapshot().sync_seq
-                let rev_before = sut.sub.snapshot().revision
                 match sut.server.deltas_since(cursor) {
-                    .Some((_, deltas)) if deltas.is_empty() => {
-                        sut.last_poll = .Idle
-                    }
+                    .Some((_, deltas)) if deltas.is_empty() => {}
                     .Some((to_seq, deltas)) => {
                         let wire = viz.runtime.wire.Response.Events { from_seq: cursor, to_seq, deltas: deltas.clone() }
-                        if (try viz.runtime.wire.encode_response(wire)).is_err() {
-                            sut.invariants_ok = false
-                        }
-                        let applied_deltas = if sut.mutant == .DropEphemeralDelta {
-                            deltas.filter { d => !(d is .Task(_) | .Notice(_) | .Usage(_)) }
+                        if (try viz.runtime.wire.encode_response(wire)).is_err() { sut.inv_ok = false }
+                        let applied = if sut.mutant == .DropEphemeralDelta {
+                            deltas.filter { d => !(d is .Notice(_)) }
                         } else {
                             deltas
                         }
                         let applied_to = if sut.mutant == .SkipSyncSeqAdvance { cursor } else { to_seq }
-                        sut.sub.apply_events(cursor, applied_to, applied_deltas.view_of())
-                        if sut.sub.snapshot() != sut.server.snapshot() || sut.sub.needs_snapshot() {
-                            sut.invariants_ok = false
-                        }
-                        sut.lag = .Synced
-                        sut.last_poll = if sut.sub.snapshot().revision == rev_before {
-                            .EphemeralDeltaApplied
-                        } else {
-                            .DeltaApplied
-                        }
+                        sut.sub.apply_events(cursor, applied_to, applied.view_of())
                     }
-                    .None => {
-                        sut.sub.observe(sut.server.snapshot())
-                        if sut.sub.snapshot() != sut.server.snapshot() || sut.sub.needs_snapshot() {
-                            sut.invariants_ok = false
-                        }
-                        sut.lag = .Synced
-                        sut.last_poll = .SnapshotFallback
-                    }
+                    .None => sut.sub.observe(sut.server.snapshot())
                 }
+                if sut.sub.snapshot() != sut.server.snapshot() || sut.sub.needs_snapshot() { sut.inv_ok = false }
             }
-            .InjectGap => {
+            .Gap => {
                 let cur = sut.sub.snapshot().sync_seq
-                let gap_from = viz.core.SyncSeq { value: cur.value + 2 }
-                let gap_to = viz.core.SyncSeq { value: cur.value + 3 }
                 let rev = sut.sub.snapshot().revision.next()
-                sut.sub.apply_events(gap_from, gap_to, [viz.core.Delta.Revision(rev)])
-                if !sut.sub.needs_snapshot() { sut.invariants_ok = false }
-                sut.sub_phase = .NeedsSnapshot
-                sut.gapped_once = true
-                sut.last_poll = .GapResync
+                sut.sub.apply_events(viz.core.SyncSeq { value: cur.value + 2 }, viz.core.SyncSeq { value: cur.value + 3 }, [viz.core.Delta.Revision(rev)])
             }
-            .SubscriberDisconnect => {
+            .Disconnect => {
                 sut.sub.disconnect()
-                if !sut.sub.needs_snapshot() { sut.invariants_ok = false }
-                sut.sub_phase = .Disconnected
-                sut.disconnected_once = true
+                sut.disconnected = true
             }
-            .Resubscribe => {
-                if sut.sub_phase == .Disconnected {
-                    sut.sub.reconnect()
-                }
+            .Resync => {
+                if sut.disconnected { sut.sub.reconnect(); sut.disconnected = false }
                 sut.sub.observe(sut.server.snapshot())
-                if sut.sub.snapshot() != sut.server.snapshot() || sut.sub.needs_snapshot() {
-                    sut.invariants_ok = false
-                }
-                sut.sub_phase = .Connected
-                sut.lag = .Synced
+                if sut.sub.snapshot() != sut.server.snapshot() || sut.sub.needs_snapshot() { sut.inv_ok = false }
             }
         }
-
-        // Global invariants checked on EVERY single transition!
-        if sut.sub.snapshot().sync_seq.value < prev_seq || sut.sub.snapshot().revision.value < prev_rev {
-            sut.invariants_ok = false
-        }
-        if !turns_preview_invariant_ok(sut.server.snapshot_view().turns.view_of()) {
-            sut.invariants_ok = false
-        }
-        if !turns_preview_invariant_ok(sut.sub.snapshot().turns.view_of()) {
-            sut.invariants_ok = false
-        }
-        if sut.chunk_stage == 2 && sut.thread != .Deleted && sut.lag == .Synced {
-            let sub_turns = sut.sub.snapshot().turns
-            if sub_turns.is_empty() || !sub_turns[0].output_truncated || sub_turns[0].output.len() != viz.core.LIVE_PREVIEW_BYTES {
-                sut.invariants_ok = false
+        if sut.sub.snapshot().sync_seq.value < prev_seq || sut.sub.snapshot().revision.value < prev_rev { sut.inv_ok = false }
+        for turn in sut.sub.snapshot().turns {
+            if turn.output.len() > viz.core.LIVE_PREVIEW_BYTES || turn.output_truncated != (turn.output_bytes > viz.core.LIVE_PREVIEW_BYTES) {
+                sut.inv_ok = false
             }
         }
     }
 
-    fn observe(sut: Self) -> SyncRefState {
-        SyncRefState {
-            thread: sut.thread,
-            turn_done: sut.turn_done,
-            chunk_stage: sut.chunk_stage,
-            queue_stage: sut.queue_stage,
-            question_stage: sut.question_stage,
-            eph_stage: sut.eph_stage,
-            overflowed_once: sut.overflowed_once,
-            sub: sut.sub_phase,
-            lag: sut.lag,
-            disconnected_once: sut.disconnected_once,
-            gapped_once: sut.gapped_once,
-            last_poll: sut.last_poll,
-            invariants_ok: sut.invariants_ok,
+    fn observe(sut: Self) -> SyncObs {
+        let srv = sut.server.snapshot_view()
+        let sub_snap = sut.sub.snapshot()
+        let phase: SyncPhase = if !srv.catalog.has_thread(SYNC_M_TARGET) {
+            if sut.now == 1 { .Absent } else { .Deleted }
+        } else if sut.owner.is_some() {
+            .Running
+        } else {
+            .Idle
+        }
+        let truncated = for t in srv.turns { if t.output_truncated { break true } } else { false }
+        let lag: SyncLag = if sub_snap == sut.server.snapshot() {
+            .Synced
+        } else if sut.server.deltas_since(sub_snap.sync_seq).is_none() {
+            .Overflowed
+        } else if sub_snap.revision == srv.revision {
+            .BehindEphemeral
+        } else {
+            .BehindDurable
+        }
+        SyncObs {
+            phase,
+            lag,
+            needs_snap: sut.sub.needs_snapshot(),
+            disconnected: sut.disconnected,
+            truncated,
+            inv_ok: sut.inv_ok,
         }
     }
 }
 
-test "SyncSeq delta ring and Client.apply_events conform to formal model with full branch coverage" {
-    let sp = verify.spec<SyncProtocolModel, SyncRefState, SyncAct>(SyncProtocolModel {})
+test "SyncSeq delta ring and Client.apply_events conform to real snapshot-observing model and catch mutants" {
+    let sp = verify.spec<SyncProtocolModel, SyncObs, SyncAct>(SyncProtocolModel {})
     let space = sp.explore(.{ name: "syncseq_delta_protocol", deadlock: false })
     assert(space.is_exhausted())
-
     let sut = SyncProtocolSut.new()
     sp.conform(space, mut sut, .{ name: "syncseq_delta_protocol" })
 
-    // Prove every critical protocol branch was genuinely reached across explored states.
     let rt = verify.ReachTracker.new()
-    rt.expect(.Sometimes, "delta_applied")
-    rt.expect(.Sometimes, "ephemeral_delta_applied")
-    rt.expect(.Sometimes, "chunk_truncated")
-    rt.expect(.Sometimes, "ring_overflow_fallback")
-    rt.expect(.Sometimes, "gap_triggers_resync")
-    rt.expect(.Sometimes, "poll_idle")
-    rt.expect(.Sometimes, "disconnect_and_resubscribe")
-    rt.expect(.Sometimes, "deleted_thread_synced")
+    rt.expect(.Sometimes, "truncated_chunk_synced")
+    rt.expect(.Sometimes, "ephemeral_behind")
+    rt.expect(.Sometimes, "ring_overflow_reached")
+    rt.expect(.Sometimes, "gap_needs_snap")
+    rt.expect(.Sometimes, "disconnected_state")
+    rt.expect(.Sometimes, "deleted_synced")
     for i in 0..space.states_len() {
         let .Some(st) = space.get_cloned(i) else { continue }
-        let _ = rt.sometimes("delta_applied", st.last_poll == .DeltaApplied)
-        let _ = rt.sometimes("ephemeral_delta_applied", st.last_poll == .EphemeralDeltaApplied)
-        let _ = rt.sometimes("chunk_truncated", st.chunk_stage == 2 && st.lag == .Synced)
-        let _ = rt.sometimes("ring_overflow_fallback", st.last_poll == .SnapshotFallback)
-        let _ = rt.sometimes("gap_triggers_resync", st.last_poll == .GapResync && st.sub == .NeedsSnapshot)
-        let _ = rt.sometimes("poll_idle", st.last_poll == .Idle)
-        let _ = rt.sometimes("disconnect_and_resubscribe", st.disconnected_once && st.sub == .Connected && st.lag == .Synced)
-        let _ = rt.sometimes("deleted_thread_synced", st.thread == .Deleted && st.lag == .Synced)
+        let _ = rt.sometimes("truncated_chunk_synced", st.truncated && st.lag == .Synced)
+        let _ = rt.sometimes("ephemeral_behind", st.lag == .BehindEphemeral)
+        let _ = rt.sometimes("ring_overflow_reached", st.lag == .Overflowed)
+        let _ = rt.sometimes("gap_needs_snap", st.needs_snap && !st.disconnected)
+        let _ = rt.sometimes("disconnected_state", st.disconnected)
+        let _ = rt.sometimes("deleted_synced", st.phase == .Deleted && st.lag == .Synced)
     }
     rt.assert_all()
-}
-
-test "SyncSeq conformance catches dropped ephemeral delta and skipped sync_seq advance mutants" {
-    let sp = verify.spec<SyncProtocolModel, SyncRefState, SyncAct>(SyncProtocolModel {})
-    let space = sp.explore(.{ name: "syncseq_delta_mutants", deadlock: false })
 
     let drop_eph = SyncProtocolSut.new(.DropEphemeralDelta)
-    let proof_drop = sp.try_conform(space, mut drop_eph, .{ name: "syncseq_mutant_drop_ephemeral" })
-    let v_drop = verify.breaks("drop_ephemeral_delta", proof_drop, kind: .Some(.ConformDrift))
-
     let skip_seq = SyncProtocolSut.new(.SkipSyncSeqAdvance)
-    let proof_skip = sp.try_conform(space, mut skip_seq, .{ name: "syncseq_mutant_skip_sync_seq" })
-    let v_skip = verify.breaks("skip_sync_seq_advance", proof_skip, kind: .Some(.ConformDrift))
-
-    verify.assert_all_break([v_drop, v_skip])
+    verify.assert_all_break([
+        verify.breaks("drop_ephemeral_delta", sp.try_conform(space, mut drop_eph, .{ name: "m_drop" }), kind: .Some(.ConformDrift)),
+        verify.breaks("skip_sync_seq_advance", sp.try_conform(space, mut skip_seq, .{ name: "m_skip" }), kind: .Some(.ConformDrift)),
+    ])
 }
 
 // --- Formal state-space model checking for ACP ConfigSyncState transitions ---

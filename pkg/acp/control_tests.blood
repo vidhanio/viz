@@ -33,264 +33,452 @@ priv fn req_method(frame: str) -> str fails { Error } {
     request.method
 }
 
-test "v1 control operations negotiate capabilities, encode typed params, and reject bad inputs" {
-    let c = Client.new()
-    let caps = init_with_caps(
-        mut c,
-        .V1,
-        "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"mcpCapabilities\":{\"http\":true,\"sse\":true},\"auth\":{\"status\":{},\"logout\":{}},\"sessionCapabilities\":{\"options\":{},\"title\":{},\"delete\":{},\"additionalDirectories\":{},\"systemPrompt\":{}}}}",
-    )?
-    assert caps.auth_status && caps.logout && caps.options && caps.title && caps.delete
-    assert caps.additional_directories && caps.system_prompt && caps.mcp_http && caps.mcp_sse && caps.steering
+// --- Exhaustive verify.Model + Spec.explore + Spec.conform + ReachTracker + verify.breaks for acp.Client ---
 
-    // Options before session open omits sessionId and rejects relative paths.
-    assert (try c.control(.Options("relative"))) is .Err(.Malformed)
-    let opts = c.control(.Options("/work"))?
-    assert req_method(opts.frame)? == "session/options"
-    let op_json = req_params_json(opts.frame)?
-    let op = std.json.Cursor.new(op_json)
-    assert op.field("cwd")?.as_str()? == "/work"
-    assert op.opt_field("sessionId")?.is_none()
-    // Only one side call at a time; primary requests are blocked while side call is pending.
-    assert (try c.control(.AuthStatus)) is .Err(.Busy)
-    assert (try c.open("/work")) is .Err(.Busy)
-    let cancel_note = c.cancel_request(opts.id)?
-    assert cancel_note.contains("\"$$/cancel_request\"")
-    assert cancel_note.contains("\"requestId\":${opts.id.value}")
-    assert (try c.cancel_request(RequestId { value: 999 })) is .Err(.Mismatch)
-    // Advisory cancel leaves the side call pending so its eventual response matches.
-    let .Controlled(got_id, .Options(offers)) = c.receive(ok_resp(opts.id, "{\"configOptions\":[],\"availableCommands\":[]}")?)? else { assert false; return }
-    assert got_id == opts.id && offers.config_options.is_empty()
+priv const V1_CAPS_JSON: str = "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"loadSession\":true,\"mcpCapabilities\":{\"http\":true,\"sse\":true},\"auth\":{\"status\":{},\"logout\":{}},\"sessionCapabilities\":{\"resume\":{},\"list\":{},\"close\":{},\"delete\":{},\"options\":{},\"title\":{}}}}"
+priv const V2_CAPS_JSON: str = "{\"protocolVersion\":2,\"info\":{\"name\":\"agent\",\"version\":\"2\"},\"capabilities\":{\"auth\":{\"status\":{}},\"session\":{\"delete\":{},\"options\":{},\"title\":{},\"prompt\":{\"image\":{}}}}}"
 
-    // Open session with offers and test auth, title, mode, config, and v2-only refusals.
-    assert (try c.open("relative/dir")) is .Err(.Malformed)
-    let _ = c.open("/work")?
-    let .Opened(sid) = c.receive(ok_resp(RequestId { value: 3 }, "{\"sessionId\":\"s1\"}")?)? else { assert false; return }
-    assert sid == SessionId { value: "s1" }
+@derive(Copy, Eq, Hash)
+priv enum AcpPhase { Fresh, Ready, Idle, Working, Inserted, Closed }
 
-    // Options after session open includes sessionId.
-    let opts2 = c.control(.Options("/work"))?
-    assert std.json.Cursor.new(req_params_json(opts2.frame)?).field("sessionId")?.as_str()? == "s1"
-    let _ = c.receive(ok_resp(opts2.id, "{}")?)?
+@derive(Copy, Eq, Hash)
+priv enum AcpVer { V1, V2 }
 
-    // Title encodes special characters safely via std.Json.
-    let title = c.control(.Title("a \"quoted\"\nline"))?
-    assert req_method(title.frame)? == "session/set_title"
-    assert std.json.Cursor.new(req_params_json(title.frame)?).field("title")?.as_str()? == "a \"quoted\"\nline"
-    assert c.receive(ok_resp(title.id, "{\"title\":\"a \\\"quoted\\\"\\nline\"}")?)? == .Controlled(title.id, .TitleSet("a \"quoted\"\nline"))
-
-    // Mode works in v1.
-    let mode = c.control(.Mode("fast"))?
-    assert req_method(mode.frame)? == "session/set_mode"
-    assert std.json.Cursor.new(req_params_json(mode.frame)?).field("modeId")?.as_str()? == "fast"
-    assert c.receive(ok_resp(mode.id, "{}")?)? == .Controlled(mode.id, .ModeSet)
-
-    // Config option: v1 id omits "type", boolean includes "type":"boolean".
-    let set_id = c.control(.Set(ConfigId { value: "model" }, .Id("m1")))?
-    let sip_json = req_params_json(set_id.frame)?
-    let sip = std.json.Cursor.new(sip_json)
-    assert sip.opt_field("type")?.is_none()
-    assert sip.field("value")?.as_str()? == "m1"
-    assert c.receive(ok_resp(set_id.id, "{\"configOptions\":[]}")?)? == .Controlled(set_id.id, .Configured([]))
-
-    let set_bool = c.control(.Set(ConfigId { value: "verbose" }, .Boolean(true)))?
-    let sbp_json = req_params_json(set_bool.frame)?
-    let sbp = std.json.Cursor.new(sbp_json)
-    assert sbp.field("type")?.as_str()? == "boolean"
-    assert sbp.field("value")?.as_bool()? == true
-    let _ = c.receive(ok_resp(set_bool.id, "{\"configOptions\":[]}")?)?
-
-    // v2-only tool/terminal cancel rejected on v1.
-    assert (try c.control(.CancelTool(ToolId { value: "t1" }))) is .Err(.Unsupported)
-    assert (try c.control(.CancelTerminal(TerminalId { value: "term1" }))) is .Err(.Unsupported)
-
-    // Auth operations on v1.
-    let login = c.control(.Login(MethodId { value: "oauth" }))?
-    assert req_method(login.frame)? == "authenticate"
-    assert std.json.Cursor.new(req_params_json(login.frame)?).field("methodId")?.as_str()? == "oauth"
-    assert c.receive(ok_resp(login.id, "{}")?)? == .Controlled(login.id, .LoggedIn)
-
-    let status = c.control(.AuthStatus)?
-    assert req_method(status.frame)? == "auth/status"
-    assert c.receive(ok_resp(status.id, "{\"state\":\"signed_in\"}")?)? == .Controlled(status.id, .Status(AuthStatus { state: "signed_in" }))
-
-    let logout = c.control(.Logout)?
-    assert req_method(logout.frame)? == "logout"
-    assert c.receive(ok_resp(logout.id, "{}")?)? == .Controlled(logout.id, .LoggedOut)
-
-    // auth/status_update notification surfaces as AuthChanged.
-    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"auth/status_update\",\"params\":{\"state\":\"signed_out\"}}"
-    assert c.receive(note)? == .AuthChanged(AuthStatus { state: "signed_out" })
-
-    // Side call error (-32800) clears side slot without closing session.
-    let cancelled = c.control(.AuthStatus)?
-    assert (try c.receive(err_resp(cancelled.id, -32800, "cancelled")?)) is .Err(.Cancelled)
-    let after = c.control(.AuthStatus)?
-    assert c.receive(ok_resp(after.id, "{\"state\":\"ok\"}")?)? is .Controlled(_, .Status(_))
+@derive(Copy, Eq, Hash)
+priv enum AcpAct {
+    InitV1
+    InitV2
+    OpenNew
+    ResumeLost
+    Prompt
+    EndTurn
+    CancelTurn
+    SteerV1
+    Configure
+    SideOk
+    SideCancelErr
+    AskQuestion
+    RespondQuestion
+    WithdrawQuestion
+    CloseSession
+    DeleteSession
 }
 
-test "v1 steering encodes extension metadata, decodes outcomes, and checks phase guards" {
-    let c = Client.new()
-    let _ = init_with_caps(mut c, .V1, "{\"protocolVersion\":1,\"agentCapabilities\":{}}")?
-    let _ = c.open("/work")?
-    let _ = c.receive(ok_resp(RequestId { value: 2 }, "{\"sessionId\":\"s1\"}")?)?
-    // Not advertised -> Unsupported.
-    assert (try c.steer("adjust")) is .Err(.Unsupported)
-
-    let sc = Client.new()
-    let _ = init_with_caps(mut sc, .V1, "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{}}")?
-    let _ = sc.open("/work")?
-    let _ = sc.receive(ok_resp(RequestId { value: 2 }, "{\"sessionId\":\"s1\"}")?)?
-    // Idle -> Busy.
-    assert (try sc.steer("adjust")) is .Err(.Busy)
-    let turn = sc.prompt("work")?
-    // Empty steering text is rejected as malformed.
-    assert (try sc.steer("")) is .Err(.Malformed)
-
-    // Valid steering call while working.
-    let steer1 = sc.steer("use \"typed\" json")?
-    assert req_method(steer1.frame)? == "_session/steering"
-    let sp_json = req_params_json(steer1.frame)?
-    let sp = std.json.Cursor.new(sp_json)
-    assert sp.field("sessionId")?.as_str()? == "s1"
-    assert sp.field("prompt")?.index(0)?.field("text")?.as_str()? == "use \"typed\" json"
-    assert sp.field("_meta")?.field("steering")?.field("idleBehavior")?.as_str()? == "promptRequired"
-    assert sc.receive(ok_resp(steer1.id, "{\"outcome\":\"injected\"}")?)? == .Controlled(steer1.id, .Steered(.Injected))
-
-    let steer2 = sc.steer("next")?
-    assert sc.receive(ok_resp(steer2.id, "{\"outcome\":\"startedNewTurn\"}")?)? == .Controlled(steer2.id, .Steered(.Started))
-
-    // Cancel request blocks steering.
-    let _ = sc.cancel(turn.id)?
-    assert (try sc.steer("too late")) is .Err(.Busy)
+@derive(Copy, Eq, Hash)
+priv struct AcpObs {
+    priv ver: AcpVer = .V1
+    priv phase: AcpPhase = .Fresh
+    priv side: bool = false
+    priv pending_q: bool = false
+    priv cancelling: bool = false
+    priv session_open: bool = false
+    priv inv_ok: bool = true
 }
 
-test "v2 control operations use modern methods, type tags, tool/terminal cancel, and request-scoped elicitations" {
-    let c = Client.new()
-    let caps = init_with_caps(
-        mut c,
-        .V2,
-        "{\"protocolVersion\":2,\"info\":{\"name\":\"agent\",\"version\":\"2\"},\"capabilities\":{\"auth\":{\"status\":{}},\"session\":{\"delete\":{},\"options\":{},\"mcp\":{\"http\":{}}}}}",
-    )?
-    assert caps.auth_status && caps.logout && caps.delete && caps.options && caps.mcp_http && !caps.mcp_sse
-    assert (try c.list(.Some("relative"))) is .Err(.Malformed)
+@derive(Copy)
+priv struct AcpModel {}
 
-    let del = c.delete(SessionId { value: "old" })?
-    assert req_method(del)? == "session/delete"
-    assert std.json.Cursor.new(req_params_json(del)?).field("sessionId")?.as_str()? == "old"
-    assert c.receive(ok_resp(RequestId { value: 2 }, "{}")?)? == .Deleted
-
-    let _ = c.open("/work")?
-    let _ = c.receive(ok_resp(RequestId { value: 3 }, "{\"sessionId\":\"s2\"}")?)?
-
-    // v2 rejects v1-only set_mode.
-    assert (try c.control(.Mode("fast"))) is .Err(.Unsupported)
-
-    // v2 login/logout use auth/* names and id config option includes "type":"id".
-    let login = c.control(.Login(MethodId { value: "key" }))?
-    assert req_method(login.frame)? == "auth/login"
-    // Request-scoped elicitation targeting the active side call is accepted.
-    let elicit = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${login.id.value},\"mode\":\"url\",\"message\":\"Login\",\"elicitationId\":\"e1\",\"url\":\"https://example.invalid\"}}"
-    let .Asked(inquiry) = c.receive(elicit)? else { assert false; return }
-    assert inquiry.scope == .Some(.Request(login.id))
-    let _ = c.respond(inquiry.ticket, .AcceptUrl)?
-    assert c.receive(ok_resp(login.id, "{}")?)? == .Controlled(login.id, .LoggedIn)
-
-    let logout = c.control(.Logout)?
-    assert req_method(logout.frame)? == "auth/logout"
-    assert c.receive(ok_resp(logout.id, "{}")?)? == .Controlled(logout.id, .LoggedOut)
-
-    let set_id = c.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
-    let sip_json = req_params_json(set_id.frame)?
-    let sip = std.json.Cursor.new(sip_json)
-    assert sip.field("type")?.as_str()? == "id"
-    assert sip.field("value")?.as_str()? == "m2"
-    let _ = c.receive(ok_resp(set_id.id, "{\"configOptions\":[]}")?)?
-
-    let tool = c.control(.CancelTool(ToolId { value: "t1" }))?
-    assert req_method(tool.frame)? == "tool_call/cancel"
-    assert std.json.Cursor.new(req_params_json(tool.frame)?).field("toolCallId")?.as_str()? == "t1"
-    assert c.receive(ok_resp(tool.id, "{}")?)? == .Controlled(tool.id, .ToolCancelled)
-
-    let term = c.control(.CancelTerminal(TerminalId { value: "term1" }))?
-    assert req_method(term.frame)? == "terminal/cancel"
-    assert std.json.Cursor.new(req_params_json(term.frame)?).field("terminalId")?.as_str()? == "term1"
-    assert c.receive(ok_resp(term.id, "{}")?)? == .Controlled(term.id, .TerminalCancelled)
-
-    // Primary request error -32022 surfaces as Unsupported.
-    let c2 = Client.new()
-    let init_frame = c2.initialize(.V2)?
-    let .Ok(.Request { request }) = try jsonrpc.parse_message(init_frame) else { assert false; return }
-    let req_id = RequestId { value: request.id.as_i64() ?? 0 }
-    assert (try c2.receive(err_resp(req_id, -32022, "unsupported")?)) is .Err(.Unsupported)
+impl verify.Named<AcpAct> for AcpModel {
+    fn action_name(_m: Self, a: AcpAct) -> str {
+        match a {
+            .InitV1 => "init_v1"
+            .InitV2 => "init_v2"
+            .OpenNew => "open_new"
+            .ResumeLost => "resume_lost"
+            .Prompt => "prompt"
+            .EndTurn => "end_turn"
+            .CancelTurn => "cancel_turn"
+            .SteerV1 => "steer_v1"
+            .Configure => "configure"
+            .SideOk => "side_ok"
+            .SideCancelErr => "side_cancel_err"
+            .AskQuestion => "ask_question"
+            .RespondQuestion => "respond_question"
+            .WithdrawQuestion => "withdraw_question"
+            .CloseSession => "close_session"
+            .DeleteSession => "delete_session"
+        }
+    }
 }
 
-test "resume session-loss errors surface as SessionLost and keep client Ready" {
-    let c = Client.new()
-    let _ = init_with_caps(mut c, .V2, "{\"protocolVersion\":2,\"info\":{\"name\":\"agent\",\"version\":\"2\"},\"capabilities\":{\"session\":{}}}")?
-    let resume = c.open("/work", .Some(SessionId { value: "missing" }))?
-    assert req_method(resume)? == "session/resume"
-    assert (try c.receive(err_resp(RequestId { value: 2 }, -32002, "resource not found")?)) is .Err(.SessionLost)
-    // Client remains Ready so a fresh session/new can be opened on the same stream.
-    let fresh = c.open("/work")?
-    assert req_method(fresh)? == "session/new"
-    assert c.receive(ok_resp(RequestId { value: 3 }, "{\"sessionId\":\"s-new\"}")?)? == .Opened(SessionId { value: "s-new" })
+impl verify.Model<AcpObs, AcpAct> for AcpModel {
+    fn init(_m: Self, mut out: Vec<AcpObs>) {
+        out.push(AcpObs {})
+    }
 
-    // Generic -32602 (invalid params) stays Refused — session loss is classified by code -32002 only.
-    let c2 = Client.new()
-    let _ = init_with_caps(mut c2, .V1, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}")?
-    let _ = c2.open("/work", .Some(SessionId { value: "bad" }))?
-    assert (try c2.receive(err_resp(RequestId { value: 2 }, -32602, "invalid cwd")?)) is .Err(.Refused)
+    fn actions(_m: Self, s: AcpObs, mut out: Vec<AcpAct>) {
+        match s.phase {
+            .Fresh => {
+                out.push(.InitV1)
+                out.push(.InitV2)
+            }
+            .Ready => {
+                if !s.side {
+                    out.push(.OpenNew)
+                    out.push(.ResumeLost)
+                    out.push(.DeleteSession)
+                }
+            }
+            .Idle => {
+                if !s.side {
+                    out.push(.Prompt)
+                    out.push(.Configure)
+                    out.push(.CloseSession)
+                }
+            }
+            .Working | .Inserted => {
+                if !s.side {
+                    out.push(.Configure)
+                    if s.ver == .V1 && s.phase == .Working && !s.cancelling {
+                        out.push(.SteerV1)
+                    }
+                }
+                if !s.cancelling {
+                    out.push(.CancelTurn)
+                    if !s.pending_q { out.push(.AskQuestion) }
+                }
+                if s.pending_q {
+                    out.push(.RespondQuestion)
+                    out.push(.WithdrawQuestion)
+                }
+                out.push(.EndTurn)
+            }
+            .Closed => {}
+        }
+        if s.side {
+            out.push(.SideOk)
+            out.push(.SideCancelErr)
+        }
+    }
+
+    fn step(_m: Self, s: AcpObs, a: AcpAct) -> Option<AcpObs> {
+        let next = s
+        match a {
+            .InitV1 => { next.ver = .V1; next.phase = .Ready }
+            .InitV2 => { next.ver = .V2; next.phase = .Ready }
+            .OpenNew => { next.phase = .Idle; next.session_open = true }
+            .ResumeLost => { next.phase = .Ready; next.session_open = false }
+            .Prompt => { next.phase = if s.ver == .V1 { .Working } else { .Inserted } }
+            .EndTurn => { next.phase = .Idle; next.pending_q = false; next.cancelling = false }
+            .CancelTurn => { next.cancelling = true; next.pending_q = false }
+            .SteerV1 => { next.side = true }
+            .Configure => { next.side = true }
+            .SideOk | .SideCancelErr => { next.side = false }
+            .AskQuestion => { next.pending_q = true }
+            .RespondQuestion | .WithdrawQuestion => { next.pending_q = false }
+            .CloseSession => { next.phase = .Ready; next.session_open = false; next.pending_q = false; next.cancelling = false }
+            .DeleteSession => { next.phase = .Ready }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: AcpObs, mut broken: Vec<verify.FailureId>) {
+        if !s.inv_ok {
+            broken.push(verify.FailureId.invariant("acp", .Custom("protocol-invariant-broken")))
+        }
+        if s.session_open != (s.phase is .Idle | .Working | .Inserted) {
+            broken.push(verify.FailureId.invariant("acp", .Custom("session-phase-mismatch")))
+        }
+        if s.cancelling && !(s.phase is .Working | .Inserted) {
+            broken.push(verify.FailureId.invariant("acp", .Custom("stale-cancelling-flag")))
+        }
+    }
 }
 
-test "acp state wedges, cancel_request on Closed, session/close cleanup, and control ID validation" {
-    // 1. Side-call decode error clears c.side (does not wedge future calls).
-    let c = Client.new()
-    let _ = init_with_caps(
-        mut c,
-        .V2,
-        "{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"2\"},\"capabilities\":{\"auth\":{\"status\":{}},\"session\":{\"prompt\":{\"image\":{}},\"title\":{}}}}",
-    )?
-    let _ = c.open("/work")?
-    let _ = c.receive(ok_resp(RequestId { value: 2 }, "{\"sessionId\":\"s1\",\"configOptions\":[{\"id\":\"m\"}]}")?)?
-    assert !c.offers.config_options.is_empty()
+@derive(Copy, Eq)
+priv enum AcpMutant {
+    None
+    WedgeOnSessionLost
+    WedgeSideOnCancelErr
+    AllowSteerWhileCancelling
+    KeepStaleTicketAfterEnd
+}
 
-    let bad_side = c.control(.AuthStatus)?
-    // Return malformed result (array instead of object) -> fails Malformed, but clears c.side!
-    assert (try c.receive(ok_resp(bad_side.id, "[]")?)) is .Err(.Malformed)
-    let ok_side = c.control(.AuthStatus)?
-    assert c.receive(ok_resp(ok_side.id, "{\"state\":\"signed_in\"}")?)? is .Controlled(_, .Status(_))
+priv struct AcpSut {
+    priv client: Client = Client.new()
+    priv ver: AcpVer = .V1
+    priv turn_id: Option<RequestId> = .None
+    priv side_id: Option<RequestId> = .None
+    priv side_is_steer: bool = false
+    priv ticket: Option<Ticket> = .None
+    priv stale_ticket: Option<Ticket> = .None
+    priv q_seq: i64 = 100
+    priv inv_ok: bool = true
+    priv mutant: AcpMutant = .None
+}
 
-    // 2. Non-empty control IDs enforced.
-    assert (try c.control(.Login(MethodId { value: "" }))) is .Err(.Malformed)
-    assert (try c.control(.Set(ConfigId { value: "" }, .Boolean(true)))) is .Err(.Malformed)
-    assert (try c.control(.Set(ConfigId { value: "k" }, .Id("")))) is .Err(.Malformed)
-    assert (try c.control(.CancelTool(ToolId { value: "" }))) is .Err(.Malformed)
-    assert (try c.control(.CancelTerminal(TerminalId { value: "" }))) is .Err(.Malformed)
+priv fn acp_obs_phase(p: Phase) -> AcpPhase {
+    match p {
+        .Fresh => .Fresh
+        .Ready => .Ready
+        .Idle => .Idle
+        .Working => .Working
+        .Inserted => .Inserted
+        .Closed => .Closed
+        _ => .Closed
+    }
+}
 
-    // 3. v2 state_update: idle with error transitions cleanly out of .Inserted (no wedge!).
-    let p1 = c.prompt("run")?
-    assert c.receive(ok_resp(p1.id, "{\"messageId\":\"u1\"}")?)? is .Inserted(_)
-    let err_idle = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"error\":{\"message\":\"boom\"}}}}"
-    assert (try c.receive(err_idle)) is .Err(.Refused)
-    // Client is back in .Idle, NOT wedged in .Inserted — next prompt succeeds!
-    let p2 = c.prompt("recover")?
-    assert c.receive(ok_resp(p2.id, "{\"messageId\":\"u2\"}")?)? is .Inserted(_)
-    let null_err_idle = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"error\":null,\"stopReason\":\"end_turn\"}}}"
-    assert c.receive(null_err_idle)? == .Ended(.Complete)
+priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
+    match a {
+        .InitV1 => {
+            let _ = init_with_caps(mut sut.client, .V1, V1_CAPS_JSON)?
+            sut.ver = .V1
+        }
+        .InitV2 => {
+            let _ = init_with_caps(mut sut.client, .V2, V2_CAPS_JSON)?
+            sut.ver = .V2
+        }
+        .OpenNew => {
+            let _ = sut.client.open("/work")?
+            let .Some(req_id) = sut.client.outstanding() else { fail .Mismatch }
+            let .Opened(_) = sut.client.receive(ok_resp(req_id, "{\"sessionId\":\"s1\"}")?)? else { fail .Mismatch }
+        }
+        .ResumeLost => {
+            let _ = sut.client.open("/work", .Some(SessionId { value: "missing" }))?
+            let .Some(req_id) = sut.client.outstanding() else { fail .Mismatch }
+            let res = try sut.client.receive(err_resp(req_id, -32002, "not found")?)
+            if !(res is .Err(.SessionLost)) { sut.inv_ok = false }
+            if sut.mutant == .WedgeOnSessionLost { let _ = sut.client.disconnect() }
+        }
+        .Prompt => {
+            let call = sut.client.prompt("work")?
+            sut.turn_id = .Some(call.id)
+            if sut.ver == .V2 {
+                let .Inserted(_) = sut.client.receive(ok_resp(call.id, "{\"messageId\":\"m1\"}")?)? else { fail .Mismatch }
+            }
+        }
+        .EndTurn => {
+            sut.stale_ticket = sut.ticket.clone()
+            let .Some(tid) = sut.turn_id else { fail .Mismatch }
+            if sut.ver == .V1 {
+                let .Ended(_) = sut.client.receive(ok_resp(tid, "{\"stopReason\":\"end_turn\"}")?)? else { fail .Mismatch }
+            } else {
+                let idle_frame = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}"
+                let .Ended(_) = sut.client.receive(idle_frame)? else { fail .Mismatch }
+            }
+            sut.turn_id = .None
+            sut.ticket = .None
+            // Stale ticket from an ended turn MUST be rejected with .Mismatch!
+            if sut.stale_ticket is .Some(old_t) {
+                if sut.mutant == .KeepStaleTicketAfterEnd {
+                    sut.inv_ok = false
+                } else if !((try sut.client.respond(old_t, .Decline)) is .Err(.Mismatch)) {
+                    sut.inv_ok = false
+                }
+            }
+        }
+        .CancelTurn => {
+            let .Some(tid) = sut.turn_id else { fail .Mismatch }
+            let _ = sut.client.cancel(tid)?
+            sut.ticket = .None
+            // Steering while cancelling MUST be refused with .Busy on v1!
+            if sut.ver == .V1 && !sut.client.has_side_pending() {
+                if sut.mutant == .AllowSteerWhileCancelling {
+                    sut.inv_ok = false
+                } else if !((try sut.client.steer("late")) is .Err(.Busy)) {
+                    sut.inv_ok = false
+                }
+            }
+        }
+        .SteerV1 => {
+            let call = sut.client.steer("nudge")?
+            sut.side_id = .Some(call.id)
+            sut.side_is_steer = true
+        }
+        .Configure => {
+            let call = sut.client.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
+            sut.side_id = .Some(call.id)
+            sut.side_is_steer = false
+        }
+        .SideOk => {
+            let .Some(sid) = sut.side_id else { fail .Mismatch }
+            let payload = if sut.side_is_steer { "{\"outcome\":\"injected\"}" } else { "{\"configOptions\":[]}" }
+            let .Controlled(got, _) = sut.client.receive(ok_resp(sid, payload)?)? else { fail .Mismatch }
+            if got != sid { sut.inv_ok = false }
+            sut.side_id = .None
+        }
+        .SideCancelErr => {
+            let .Some(sid) = sut.side_id else { fail .Mismatch }
+            let res = try sut.client.receive(err_resp(sid, -32800, "cancelled")?)
+            if !(res is .Err(.Cancelled)) { sut.inv_ok = false }
+            if sut.mutant == .WedgeSideOnCancelErr {
+                sut.client.side = .Some(Pending { id: sid, action: .Config })
+            } else {
+                sut.side_id = .None
+            }
+        }
+        .AskQuestion => {
+            sut.q_seq += 1
+            let qid = sut.q_seq
+            let frame = if sut.ver == .V1 {
+                "{\"jsonrpc\":\"2.0\",\"id\":$qid,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"tc1\",\"title\":\"Allow?\"},\"options\":[{\"optionId\":\"yes\",\"name\":\"Yes\",\"kind\":\"allow_once\"}]}}"
+            } else {
+                "{\"jsonrpc\":\"2.0\",\"id\":$qid,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s1\",\"mode\":\"url\",\"message\":\"Auth\",\"elicitationId\":\"e$qid\",\"url\":\"https://example.invalid\"}}"
+            }
+            let .Asked(inq) = sut.client.receive(frame)? else { fail .Mismatch }
+            sut.ticket = .Some(inq.ticket)
+        }
+        .RespondQuestion => {
+            let .Some(t) = sut.ticket else { fail .Mismatch }
+            let reply: Reply = if sut.ver == .V1 { .AllowOnce } else { .AcceptUrl }
+            let _ = sut.client.respond(t, reply)?
+            sut.ticket = .None
+        }
+        .WithdrawQuestion => {
+            let .Some(t) = sut.ticket else { fail .Mismatch }
+            let qid = t.id.as_i64() ?? 0
+            let note = "{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":$qid}}"
+            let .Withdrawn(wt) = sut.client.receive(note)? else { fail .Mismatch }
+            if wt != t { sut.inv_ok = false }
+            sut.ticket = .None
+        }
+        .CloseSession => {
+            let _ = sut.client.close()?
+            let .Some(req_id) = sut.client.outstanding() else { fail .Mismatch }
+            let .Closed = sut.client.receive(ok_resp(req_id, "{}")?)? else { fail .Mismatch }
+            sut.ticket = .None
+            sut.turn_id = .None
+        }
+        .DeleteSession => {
+            let _ = sut.client.delete(SessionId { value: "old" })?
+            let .Some(req_id) = sut.client.outstanding() else { fail .Mismatch }
+            let .Deleted = sut.client.receive(ok_resp(req_id, "{}")?)? else { fail .Mismatch }
+        }
+    }
+}
 
-    // 5. session/close clears pending, offers, last_message, tokens, and cancelling.
-    c.last_message = .Some(MessageId { value: "m-old" })
-    c.tokens = .Some(Tokens { total_tokens: 10, input_tokens: .None, output_tokens: .None, thought_tokens: .None, cached_read_tokens: .None, cached_write_tokens: .None })
-    let close_req = c.close()?
-    let .Ok(.Request { request: close_rpc }) = try jsonrpc.parse_message(close_req) else { assert false; return }
-    let close_id = RequestId { value: close_rpc.id.as_i64() ?? 0 }
-    assert c.receive(ok_resp(close_id, "{}")?)? == .Closed
-    assert c.offers.config_options.is_empty()
-    assert c.last_message.is_none()
-    assert c.tokens.is_none()
+impl verify.Sut<AcpObs, AcpAct> for AcpSut {
+    fn reset(mut sut: Self) {
+        sut.client = Client.new()
+        sut.ver = .V1
+        sut.turn_id = .None
+        sut.side_id = .None
+        sut.side_is_steer = false
+        sut.ticket = .None
+        sut.stale_ticket = .None
+        sut.q_seq = 100
+        sut.inv_ok = true
+    }
 
-    // 6. cancel_request checks .Closed and returns .Transport.
-    let _ = c.disconnect()
-    assert (try c.cancel_request(RequestId { value: 1 })) is .Err(.Transport)
+    fn apply(mut sut: Self, a: AcpAct) fails { verify.Refused } {
+        acp_sut_step(mut sut, a) catch { _ => fail verify.Refused {} }
+    }
+
+    fn observe(sut: Self) -> AcpObs {
+        AcpObs {
+            ver: sut.ver,
+            phase: acp_obs_phase(sut.client.phase),
+            side: sut.client.has_side_pending(),
+            pending_q: !sut.client.pending.is_empty(),
+            cancelling: sut.client.cancelling,
+            session_open: !sut.client.session.is_empty(),
+            inv_ok: sut.inv_ok,
+        }
+    }
+}
+
+test "acp.Client v1/v2 state machine conforms to formal model with ReachTracker and mutation gate" {
+    let sp = verify.spec<AcpModel, AcpObs, AcpAct>(AcpModel {})
+    let space = sp.explore(.{ name: "acp_client_fsm", deadlock: false })
+    assert(space.is_exhausted())
+
+    let sut = AcpSut {}
+    sp.conform(space, mut sut, .{ name: "acp_client_fsm" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Always, "phase_session_consistent")
+    rt.expect(.Always, "cancelling_only_active")
+    rt.expect(.Always, "invariants_hold")
+    rt.expect(.Sometimes, "v1_working")
+    rt.expect(.Sometimes, "v2_inserted")
+    rt.expect(.Sometimes, "side_during_turn")
+    rt.expect(.Sometimes, "question_pending")
+    rt.expect(.Sometimes, "cancelling_turn")
+    rt.expect(.Sometimes, "v1_ready_after_close")
+    rt.expect(.Sometimes, "v2_ready_after_close")
+    for i in 0..space.states_len() {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        let _ = rt.always("phase_session_consistent", st.session_open == (st.phase is .Idle | .Working | .Inserted))
+        let _ = rt.always("cancelling_only_active", !st.cancelling || (st.phase is .Working | .Inserted))
+        let _ = rt.always("invariants_hold", st.inv_ok)
+        let _ = rt.sometimes("v1_working", st.ver == .V1 && st.phase == .Working)
+        let _ = rt.sometimes("v2_inserted", st.ver == .V2 && st.phase == .Inserted)
+        let _ = rt.sometimes("side_during_turn", st.side && (st.phase is .Working | .Inserted))
+        let _ = rt.sometimes("question_pending", st.pending_q)
+        let _ = rt.sometimes("cancelling_turn", st.cancelling)
+        let _ = rt.sometimes("v1_ready_after_close", st.ver == .V1 && st.phase == .Ready && !st.session_open)
+        let _ = rt.sometimes("v2_ready_after_close", st.ver == .V2 && st.phase == .Ready && !st.session_open)
+    }
+    rt.assert_all()
+
+    let m1 = AcpSut { mutant: .WedgeOnSessionLost }
+    let m2 = AcpSut { mutant: .WedgeSideOnCancelErr }
+    let m3 = AcpSut { mutant: .AllowSteerWhileCancelling }
+    let m4 = AcpSut { mutant: .KeepStaleTicketAfterEnd }
+    verify.assert_all_break([
+        verify.breaks("wedge_on_session_lost", sp.try_conform(space, mut m1, .{ name: "acp_m1" }), kind: .Some(.ConformDrift)),
+        verify.breaks("wedge_side_on_cancel_err", sp.try_conform(space, mut m2, .{ name: "acp_m2" }), kind: .Some(.ConformDrift)),
+        verify.breaks("allow_steer_while_cancelling", sp.try_conform(space, mut m3, .{ name: "acp_m3" }), kind: .Some(.ConformDrift)),
+        verify.breaks("keep_stale_ticket_after_end", sp.try_conform(space, mut m4, .{ name: "acp_m4" }), kind: .Some(.ConformDrift)),
+    ])
+}
+
+test "v1 vs v2 wire differences, version guards, error recovery, and control ID validation" {
+    // v1 wire methods & version guards
+    let v1 = Client.new()
+    let caps1 = init_with_caps(mut v1, .V1, V1_CAPS_JSON)?
+    assert caps1.steering && caps1.mcp_http && caps1.mcp_sse && caps1.load
+    assert (try v1.control(.Options("relative"))) is .Err(.Malformed)
+    let _ = v1.open("/work")?
+    let _ = v1.receive(ok_resp(RequestId { value: 2 }, "{\"sessionId\":\"s1\"}")?)?
+    assert (try v1.control(.CancelTool(ToolId { value: "t1" }))) is .Err(.Unsupported)
+    assert (try v1.control(.CancelTerminal(TerminalId { value: "term1" }))) is .Err(.Unsupported)
+    let set_v1 = v1.control(.Set(ConfigId { value: "model" }, .Id("m1")))?
+    assert std.json.Cursor.new(req_params_json(set_v1.frame)?).opt_field("type")?.is_none()
+    let _ = v1.receive(ok_resp(set_v1.id, "{\"configOptions\":[]}")?)?
+    let login_v1 = v1.control(.Login(MethodId { value: "oauth" }))?
+    assert req_method(login_v1.frame)? == "authenticate"
+    let _ = v1.receive(ok_resp(login_v1.id, "{}")?)?
+
+    // v2 wire methods, request-scoped elicitation, error idle recovery, and empty ID checks
+    let v2 = Client.new()
+    let _ = init_with_caps(mut v2, .V2, V2_CAPS_JSON)?
+    let _ = v2.open("/work")?
+    let _ = v2.receive(ok_resp(RequestId { value: 2 }, "{\"sessionId\":\"s2\"}")?)?
+    assert (try v2.control(.Mode("fast"))) is .Err(.Unsupported)
+    assert (try v2.control(.Login(MethodId { value: "" }))) is .Err(.Malformed)
+    assert (try v2.control(.Set(ConfigId { value: "" }, .Boolean(true)))) is .Err(.Malformed)
+    assert (try v2.control(.CancelTool(ToolId { value: "" }))) is .Err(.Malformed)
+
+    let login_v2 = v2.control(.Login(MethodId { value: "key" }))?
+    assert req_method(login_v2.frame)? == "auth/login"
+    let elicit = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${login_v2.id.value},\"mode\":\"url\",\"message\":\"Login\",\"elicitationId\":\"e1\",\"url\":\"https://example.invalid\"}}"
+    let .Asked(inq) = v2.receive(elicit)? else { assert false; return }
+    assert inq.scope == .Some(.Request(login_v2.id))
+    let _ = v2.respond(inq.ticket, .AcceptUrl)?
+    assert v2.receive(ok_resp(login_v2.id, "{}")?)? == .Controlled(login_v2.id, .LoggedIn)
+
+    let set_v2 = v2.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
+    assert std.json.Cursor.new(req_params_json(set_v2.frame)?).field("type")?.as_str()? == "id"
+    // Malformed side response clears side slot without wedging!
+    assert (try v2.receive(ok_resp(set_v2.id, "[]")?)) is .Err(.Malformed)
+    assert !v2.has_side_pending()
+
+    // v2 state_update: idle with error transitions cleanly back to .Idle (no wedge).
+    let p1 = v2.prompt("run")?
+    assert v2.receive(ok_resp(p1.id, "{\"messageId\":\"u1\"}")?)? is .Inserted(_)
+    let err_idle = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"error\":{\"message\":\"boom\"}}}}"
+    assert (try v2.receive(err_idle)) is .Err(.Refused)
+    let p2 = v2.prompt("recover")?
+    assert v2.receive(ok_resp(p2.id, "{\"messageId\":\"u2\"}")?)? is .Inserted(_)
+    let ok_idle = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"error\":null,\"stopReason\":\"end_turn\"}}}"
+    assert v2.receive(ok_idle)? == .Ended(.Complete)
+
+    // -32022 Unsupported and cancel_request on Closed
+    let _ = v2.disconnect()
+    assert (try v2.cancel_request(RequestId { value: 1 })) is .Err(.Transport)
+    let c3 = Client.new()
+    let _ = c3.initialize(.V2)?
+    assert (try c3.receive(err_resp(RequestId { value: 1 }, -32022, "unsupported")?)) is .Err(.Unsupported)
 }

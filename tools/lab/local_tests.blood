@@ -33,11 +33,6 @@ priv fn detach(move peer: Local, mut client: viz.core.client.Client) needs { std
     link.close(mut client)
 }
 
-priv layer LocalHost = {
-    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
-    std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live,
-}
-
 @derive(Copy, Eq)
 priv enum CrashPoint { BeforeCommit, AfterCommit, BeforeReply }
 
@@ -65,7 +60,7 @@ priv layer FailSendFrom: std.sys.Net needs { std.sys.Net } {
 
 @tag("host")
 test "retry-after-lost-reply over Unix and SQLite" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("store")?
@@ -161,7 +156,7 @@ test "retry-after-lost-reply over Unix and SQLite" {
 
 @tag("host")
 test "SQLite rollback, committed before publication and published before reply" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let faults: Vec<CrashPoint> = [.BeforeCommit, .AfterCommit, .BeforeReply]
         for fault in faults {
             let dir = std.r#test.TempDir.new()?
@@ -271,7 +266,7 @@ test "SQLite rollback, committed before publication and published before reply" 
 
 @tag("host")
 test "a vanished client cannot cancel, repeat or resurrect an external attempt" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("store")?
@@ -341,7 +336,7 @@ test "a vanished client cannot cancel, repeat or resurrect an external attempt" 
 
 @tag("host")
 test "one unread snapshot, bounded lag, then ordered catch-up across the snapshot boundary" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("db")?
@@ -401,7 +396,7 @@ test "one unread snapshot, bounded lag, then ordered catch-up across the snapsho
 
 @tag("host")
 test "incompatible handshake and replacement store cannot settle outstanding operations" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let socket = dir.join("socket")?
@@ -466,7 +461,7 @@ test "incompatible handshake and replacement store cannot settle outstanding ope
 
 @tag("host")
 test "writer exclusion precedes bind even for another live socket" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("store")?
@@ -527,7 +522,7 @@ test "writer exclusion precedes bind even for another live socket" {
 
 @tag("host")
 test "a full pending queue stays readable and retries still resolve" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("db")?
@@ -592,7 +587,7 @@ test "a full pending queue stays readable and retries still resolve" {
 
 @tag("host")
 test "find-an-old-turn beyond live projection during a stream over Unix and SQLite" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("db")?
@@ -653,7 +648,7 @@ test "find-an-old-turn beyond live projection during a stream over Unix and SQLi
 
 @tag("host")
 test "delete-with-clear-consequences survives lost reply and retires another reader's search page" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("db")?
@@ -741,7 +736,7 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
 
 @tag("host")
 test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC returns >64 threads" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("ring.db")?
@@ -822,7 +817,7 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC retur
 
 @tag("host")
 test "Wave S6: live subscriber streams 64 KiB past 32 KiB preview cap over Unix socket before turn completion" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("store")?
@@ -894,7 +889,7 @@ test "Wave S6: live subscriber streams 64 KiB past 32 KiB preview cap over Unix 
 
 @tag("host")
 test "Wave S7B: long-poll Request.Next holds until delta arrives or deadline expires" {
-    provide { LocalHost } {
+    provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("longpoll.db")?

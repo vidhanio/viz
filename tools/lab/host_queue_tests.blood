@@ -3,11 +3,10 @@ namespace lab
 // Real-process tests for steering, queueing, promote, takeback, and tree-stop.
 
 priv fn proc_wait_queue_len(cfg: ProcEnv, thread: str, expected: u64) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(5).ns.to_u64()
-    while proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", thread.clone(), "--json"])?))? != expected {
-        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "queue len $expected on $thread") }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
+    let ok = std.r#test.wait_until(std.time.seconds(5), std.time.millis(10)) {
+        proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", thread.clone(), "--json"])?))? == expected
+    }?
+    if !ok { fail std.sys.io(.TimedOut, "queue len $expected on $thread") }
 }
 
 @tag("process")

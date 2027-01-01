@@ -161,29 +161,26 @@ priv fn proc_cli_stdin(cfg: ProcEnv, args: [str], stdin_text: str) -> str needs 
 }
 
 priv fn proc_wait_sock(sock: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
-    while !std.sys.Fs.exists(sock)? {
-        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, sock) }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
+    let ok = std.r#test.wait_until(std.time.seconds(15), std.time.millis(10)) {
+        std.sys.Fs.exists(sock)?
+    }?
+    if !ok { fail std.sys.io(.TimedOut, sock) }
 }
 
 priv fn proc_wait_dead(pid: u64) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(10).ns.to_u64()
-    while proc_alive(pid) {
-        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "worker pid $pid") }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
+    let ok = std.r#test.wait_until(std.time.seconds(10), std.time.millis(10)) { !proc_alive(pid) }
+    if !ok { fail std.sys.io(.TimedOut, "worker pid $pid") }
+}
+
+priv fn proc_wait_cli_contains(cfg: ProcEnv, args: [str], needle: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let ok = std.r#test.wait_until(std.time.seconds(15), std.time.millis(10)) {
+        proc_cli(cfg, args)?.contains(needle)
+    }?
+    if !ok { fail std.sys.io(.TimedOut, "cli contains $needle") }
 }
 
 priv fn proc_show_contains(cfg: ProcEnv, thread: str, needle: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
-    loop {
-        let shown = proc_cli(cfg, ["show", thread.clone()])?
-        if shown.contains(needle) { return }
-        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "show $thread contains $needle") }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
+    proc_wait_cli_contains(cfg, ["show", thread.clone()], needle)?
 }
 
 priv fn proc_start_server(cfg: ProcEnv) -> ProcServer needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
