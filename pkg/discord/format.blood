@@ -13,127 +13,146 @@ pub const MAX_FILES_PER_MESSAGE: u64 = 10
 /// Maximum allowed attachment filename length in bytes.
 pub const MAX_FILENAME_BYTES: u64 = 255
 
-/// Maximum fence info-string byte length reopened across message splits.
-/// Longer info strings are left inline so every chunk makes guaranteed forward progress.
-pub const MAX_REOPEN_FENCE_LANG_BYTES: u64 = 64
-
 /// Zero-width space used to neutralize accidental or spoofed mentions.
 priv const ZWS: str = "\u{200B}"
 
-/// Splits `text` into chunks of at most `MAX_MESSAGE_CHARS` Unicode code points,
-/// respecting UTF-8 char boundaries and closing/reopening Markdown code fences across splits.
-pub fn split_message(text: str) -> Vec<str> {
-    [part.chunk() for part in split_parts(text) if !part.said.trim_view().is_empty()]
-}
-
-priv struct Part {
-    reopen: str
-    said: str
-    close: str
-}
-
-priv fn Part.chunk(p: Part) -> str ensures { r => std.text.char_count(r) <= MAX_MESSAGE_CHARS } {
-    "${p.reopen}${p.said}${p.close}"
-}
-
-priv struct Place {
-    at: u64
-    fence: Option<str>
-}
-
-priv fn split_parts(text: str) -> Vec<Part> {
-    let parts: Vec<Part> = []
-    let from = Place { at: 0, fence: .None }
-    while from.at < text.len() {
-        let reopen = if from.fence is .Some(language) { "```$language\n" } else { "" }
-        let room = MAX_MESSAGE_CHARS - std.text.char_count(reopen)
-        let to = from.reach(text, room)
-        parts.push(Part {
-            reopen
-            said: text[from.at..to.at].clone()
-            close: to.close(text).clone()
-        })
-        from = to
+priv fn take_chars_prefix(text: str, max_chars: u64) -> (str, str) {
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < text.len() && count < max_chars {
+        let dec = std.text.decode_char(text, at)
+        at += dec.len
+        count += 1u64
     }
-    parts
+    (text[0..at].clone(), text[at..text.len()].clone())
 }
 
-priv fn Place.reach(start: Place, text: str, room: u64) -> Place {
-    let at = start.at
-    let fence = start.fence.clone()
-    let line_end_at: Option<u64> = .None
-    let line_end_fence: Option<str> = .None
-    let used = 0u64
-    while at < text.len() {
-        if after_fence(at, fence, text) is .Some((na, nf)) {
-            let opened = fence.is_none() && nf.is_some()
-            let more = std.text.char_count(text[at..na])
-            let close_len = std.text.char_count(close_for(na, nf.is_some(), text))
-            if used + more + close_len > room {
-                if at > start.at {
-                    return match line_end_at {
-                        .Some(la) => Place { at: la, fence: line_end_fence }
-                        .None => Place { at, fence }
-                    }
-                }
-                let decoded = std.text.decode_char(text, at)
-                return Place { at: at + decoded.len, fence }
-            }
-            used += more
-            at = na
-            fence = nf
-            if text.byte(at - 1) == '\n' && !(opened && used == more) {
-                line_end_at = .Some(at)
-                line_end_fence = fence.clone()
-            }
+priv fn flush_chunk(mut out: Vec<str>, mut cur: str, mut cur_chars: u64, open_fence: Option<str>) {
+    if cur.is_empty() { return }
+    if open_fence.is_some() {
+        if cur.ends_with("\n") {
+            cur.push("```")
         } else {
-            let decoded = std.text.decode_char(text, at)
-            let na = at + decoded.len
-            let close_len = std.text.char_count(close_for(na, fence.is_some(), text))
-            if used + 1 + close_len > room {
-                if at > start.at {
-                    return match line_end_at {
-                        .Some(la) => Place { at: la, fence: line_end_fence }
-                        .None => Place { at, fence }
-                    }
-                }
-                return Place { at: na, fence }
-            }
-            used += 1
-            at = na
-            if text.byte(at - 1) == '\n' {
-                line_end_at = .Some(at)
-                line_end_fence = fence.clone()
-            }
+            cur.push("\n```")
         }
     }
-    Place { at, fence }
+    if !cur.trim_view().is_empty() {
+        out.push(move cur)
+    }
+    cur = ""
+    cur_chars = 0u64
 }
 
-priv fn after_fence(at: u64, fence: Option<str>, text: str) -> Option<(u64, Option<str>)> {
-    if (at > 0 && text.byte(at - 1) != '\n') || !std.text.matches_at(text, at, "```") {
+priv fn start_reopened(open_fence: Option<str>) -> (str, u64) {
+    if open_fence is .Some(lang) {
+        let s = "```$lang\n"
+        let n = std.text.char_count(s)
+        (move s, n)
+    } else {
+        ("", 0u64)
+    }
+}
+
+priv fn fence_transition(line: str, current: Option<str>) -> Option<str> {
+    if !line.starts_with("```") { return current.clone() }
+    if current.is_some() { return .None }
+    let lang = line[3..line.len()].trim()
+    // Only reopen a fence across chunks if its reopen header fits comfortably in MAX_MESSAGE_CHARS.
+    if std.text.char_count(lang) + 8u64 > MAX_MESSAGE_CHARS / 2u64 {
         return .None
     }
-    let end = std.text.find_from(text, "\n", at) catch { NotFound {} => text.len() }
-    let next_at = std.num.min(end + 1, text.len())
-    if fence is .Some(_) { return .Some((next_at, .None)) }
-    let language = std.text.trim(text[at + 3..end])
-    if language.len() > MAX_REOPEN_FENCE_LANG_BYTES { return .None }
-    .Some((next_at, .Some(language)))
+    .Some(lang)
 }
 
-priv fn close_for(at: u64, in_fence: bool, text: str) -> str {
-    if !in_fence || at == text.len() {
-        ""
-    } else if text.byte(at - 1) == '\n' {
-        "```"
-    } else {
-        "\n```"
+/// Splits `text` into chunks of at most `MAX_MESSAGE_CHARS` Unicode code points,
+/// preferring line boundaries, preserving UTF-8 char boundaries, and closing/reopening
+/// Markdown code fences across splits.
+pub fn split_message(text: str) -> Vec<str> {
+    if text.trim_view().is_empty() { return [] }
+    if std.text.char_count(text) <= MAX_MESSAGE_CHARS { return [text.clone()] }
+
+    let out: Vec<str> = []
+    let cur = ""
+    let cur_chars: u64 = 0u64
+    let open_fence: Option<str> = .None
+
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        let next_pos = match (try std.text.find_from(text, "\n", pos)) {
+            .Ok(nl) => nl + 1u64
+            .Err(_) => text.len()
+        }
+        let line = text[pos..next_pos].clone()
+        pos = next_pos
+        let is_last = pos == text.len()
+        let next_fence = fence_transition(line, open_fence)
+        let line_chars = std.text.char_count(line)
+        let close_reserve: u64 = if next_fence.is_some() && !is_last {
+            if line.ends_with("\n") { 3u64 } else { 4u64 }
+        } else {
+            0u64
+        }
+
+        if cur_chars + line_chars + close_reserve <= MAX_MESSAGE_CHARS {
+            cur.push(line)
+            cur_chars += line_chars
+            open_fence = move next_fence
+            continue
+        }
+
+        // Flush accumulated lines before handling this line (unless cur is only a reopen header).
+        let reopen_len: u64 = if open_fence is .Some(lang) { std.text.char_count(lang) + 4u64 } else { 0u64 }
+        if cur_chars > reopen_len {
+            flush_chunk(mut out, mut cur, mut cur_chars, open_fence)
+            let (reopened, rchars) = start_reopened(open_fence)
+            cur = move reopened
+            cur_chars = rchars
+            if cur_chars + line_chars + close_reserve <= MAX_MESSAGE_CHARS {
+                cur.push(line)
+                cur_chars += line_chars
+                open_fence = move next_fence
+                continue
+            }
+        }
+
+        // Single line exceeds remaining room: slice strictly on UTF-8 code-point boundaries.
+        let rest = move line
+        while !rest.is_empty() {
+            let close_cost: u64 = if open_fence.is_some() { 4u64 } else { 0u64 }
+            let room = if cur_chars + close_cost < MAX_MESSAGE_CHARS {
+                MAX_MESSAGE_CHARS - cur_chars - close_cost
+            } else {
+                0u64
+            }
+            if room == 0u64 {
+                flush_chunk(mut out, mut cur, mut cur_chars, open_fence)
+                let (reopened, rchars) = start_reopened(open_fence)
+                cur = move reopened
+                cur_chars = rchars
+                continue
+            }
+            let rem_chars = std.text.char_count(rest)
+            if rem_chars <= room {
+                cur.push(rest)
+                cur_chars += rem_chars
+                rest = ""
+            } else {
+                let (head, tail) = take_chars_prefix(rest, room)
+                cur.push(head)
+                cur_chars += room
+                flush_chunk(mut out, mut cur, mut cur_chars, open_fence)
+                let (reopened, rchars) = start_reopened(open_fence)
+                cur = move reopened
+                cur_chars = rchars
+                rest = move tail
+            }
+        }
+        open_fence = move next_fence
     }
-}
-
-priv fn Place.close(p: Place, text: str) -> str {
-    close_for(p.at, p.fence.is_some(), text)
+    if !cur.trim_view().is_empty() {
+        out.push(move cur)
+    }
+    out
 }
 
 /// Neutralizes `@everyone`, `@here`, and raw `<@...>` mentions so untrusted text cannot trigger pings.
@@ -171,17 +190,22 @@ pub struct ValidatedFile {
     pub bytes: Vec<u8>
 }
 
-/// Validates attachment filename, size limit, and resolves MIME type via `std.mime`.
-pub fn validate_file(upload: FileUpload, max_bytes: u64 = MAX_FILE_BYTES) -> ValidatedFile fails { Error } {
-    if upload.bytes.len() > max_bytes {
+/// Validates attachment filename, size limit, and resolves MIME type without copying file bytes.
+fn validate_file_meta(
+    filename: str,
+    content_type: Option<str>,
+    bytes: [u8],
+    max_bytes: u64 = MAX_FILE_BYTES,
+) -> (str, str) fails { Error } {
+    if bytes.len > max_bytes {
         fail .Limit("attachment exceeds maximum size of $max_bytes bytes")
     }
-    let name = upload.filename.trim()
+    let name = filename.trim()
     if name.is_empty() || name.len() > MAX_FILENAME_BYTES {
         fail .Malformed("invalid attachment filename")
     }
-    if name == "." || name == ".." || name.contains("..") {
-        fail .Malformed("attachment filename cannot contain path traversal")
+    if name == "." || name == ".." {
+        fail .Malformed("attachment filename cannot be '.' or '..'")
     }
     for i in 0..name.len() {
         let b = name.byte(i)
@@ -189,7 +213,7 @@ pub fn validate_file(upload: FileUpload, max_bytes: u64 = MAX_FILE_BYTES) -> Val
             fail .Malformed("attachment filename contains forbidden character")
         }
     }
-    let mime = match upload.content_type {
+    let mime = match content_type {
         .Some(ct) => {
             let trimmed = ct.trim()
             if trimmed.is_empty() || !is_ascii_content_type(trimmed) || !trimmed.contains("/") {
@@ -197,9 +221,15 @@ pub fn validate_file(upload: FileUpload, max_bytes: u64 = MAX_FILE_BYTES) -> Val
             }
             trimmed
         }
-        .None => std.mime.from_path(name) ?? std.mime.sniff(upload.bytes.view_of())
+        .None => std.mime.from_path(name) ?? std.mime.sniff(bytes)
     }
-    ValidatedFile { filename: name, content_type: mime, bytes: upload.bytes.clone() }
+    (name, mime)
+}
+
+/// Validates attachment filename, size limit, and resolves MIME type via `std.mime`.
+pub fn validate_file(upload: FileUpload, max_bytes: u64 = MAX_FILE_BYTES) -> ValidatedFile fails { Error } {
+    let (filename, content_type) = validate_file_meta(upload.filename, upload.content_type, upload.bytes.view_of(), max_bytes)?
+    ValidatedFile { filename, content_type, bytes: upload.bytes.clone() }
 }
 
 priv fn is_ascii_content_type(s: str) -> bool {

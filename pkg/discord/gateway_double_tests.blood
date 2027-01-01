@@ -277,7 +277,7 @@ test "LocalDiscord REST operations, multipart files, faults, and replayable scri
         token,
         EditRequest { channel_id: ch, message_id: m1.id, content: "first message (edited)" },
     )?))?
-    assert(edited.edited && edited.content == "first message (edited)")
+    assert(edited.is_edited() && edited.content == "first message (edited)")
 
     decode_empty_response(server.execute_rest(build_add_reaction(API_BASE, token, ch, m1.id, Emoji.parse("👍")?)?))?
     decode_empty_response(server.execute_rest(build_remove_reaction(API_BASE, token, ch, m1.id, Emoji.parse("👍")?)?))?
@@ -294,7 +294,7 @@ test "LocalDiscord REST operations, multipart files, faults, and replayable scri
 
     let dm_chan = decode_channel_response(server.execute_rest(build_get_channel(API_BASE, token, dm)?))?
     assert(dm_chan.kind == .Direct)
-    assert(dm_chan.recipients == [alice])
+    assert(dm_chan.recipient_ids() == [alice])
 
     let deeds = server.take_deeds()
     assert(deeds.len() == 6)

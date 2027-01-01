@@ -1,8 +1,5 @@
 namespace viz.core
 
-/// Maximum size for a single stored blob (20 MiB).
-pub const MAX_BLOB_BYTES: u64 = 20_971_520u64
-
 /// Retention window for unreferenced blobs (7 days in nanoseconds).
 pub const BLOB_RETENTION_NS: u64 = 604_800_000_000_000u64
 
@@ -31,17 +28,15 @@ pub struct AttachmentSlot {
     pub blob: BlobRef
 }
 
-/// Size and unreferenced retention bounds for blob storage.
+/// Unreferenced retention settings for blob storage.
 @derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
 pub struct BlobLimits {
-    pub max_blob_bytes: u64 = MAX_BLOB_BYTES
     pub retention_ns: u64 = BLOB_RETENTION_NS
 }
 
 /// Domain errors returned by content-addressed blob storage operations.
 @derive(Copy, Eq, Show, bind.Pack)
 pub enum BlobError {
-    TooLarge
     NotFound
     DigestMismatch
     InvalidDigest

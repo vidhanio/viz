@@ -177,14 +177,14 @@ max_idle = "lots"
 }
 
 test "sessions TOML supports human-readable idle_timeout and rejects invalid values" {
-    assert parse_duration_ms("500ms")? == 500
-    assert parse_duration_ms("30s")? == 30_000
-    assert parse_duration_ms("5m")? == 300_000
-    assert parse_duration_ms("1h")? == 3_600_000
-    assert parse_duration_ms(" 2m ")? == 120_000
+    assert viz.core.parse_duration_ns("500ms")? == 500_000_000u64
+    assert viz.core.parse_duration_ns("30s")? == 30_000_000_000u64
+    assert viz.core.parse_duration_ns("5m")? == 300_000_000_000u64
+    assert viz.core.parse_duration_ns("1h")? == 3_600_000_000_000u64
+    assert viz.core.parse_duration_ns(" 2m ")? == 120_000_000_000u64
 
-    for bad in ["", "0ms", "0s", "0m", "0h", "5", "5d", "-5s", "+5s", "5.5s", "ms", "abc", "5_0s", "9999999999999999999h"] {
-        assert (try parse_duration_ms(bad)).is_err()
+    for bad in ["", "0ms", "0s", "0m", "0h", "5", "-5s", "+5s", "5.5s", "ms", "abc", "5_0s", "9999999999999999999h"] {
+        assert (try viz.core.parse_duration_ns(bad)).is_err()
     }
 
     let s = parse_settings_toml("""

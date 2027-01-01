@@ -131,7 +131,6 @@ test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read 
         let path = "/state/logs/thread-5.jsonl"
         let line1 = "{\"ts\":\"2026-06-01T10:00:00Z\",\"level\":\"info\",\"target\":\"worker\",\"msg\":\"ev1\",\"fields\":{\"component\":\"worker\",\"event\":\"ev1\",\"detail\":\"first\"}}\n"
         let line2 = "{\"ts\":\"2026-06-01T10:00:01Z\",\"level\":\"warn\",\"target\":\"worker\",\"msg\":\"ev2\",\"fields\":{\"component\":\"worker\",\"event\":\"ev2\",\"detail\":\"second\"}}\n"
-        let line3 = "{\"ts\":\"2026-06-01T10:00:02Z\",\"level\":\"info\",\"target\":\"worker\",\"msg\":\"ev3\",\"fields\":{\"component\":\"worker\",\"event\":\"ev3\",\"detail\":\"third\"}}\n"
 
         // 1. Truncated partial JSON trailing line (no newline) is ignored cleanly.
         let truncated = "$line1$line2{\"ts\":\"2026-06-01T10:00:02Z\",\"level\":\"in"
@@ -155,13 +154,5 @@ test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read 
         assert recs3.len() == 2u64
         assert recs3[0].event == "ev1"
         assert recs3[1].event == "ev2"
-
-        // 4. Bounded tail read caps bytes read and drops partial head line cleanly.
-        std.sys.write_text(path, "$line1$line2$line3")?
-        let window_bytes = line2.len() + line3.len() + 10u64
-        let bounded = ops_read_log_file_bounded(path, .Some(viz.core.Thread { value: 5u64 }), 10u64, window_bytes)?
-        assert bounded.len() == 2u64
-        assert bounded[0].event == "ev2"
-        assert bounded[1].event == "ev3"
     }
 }

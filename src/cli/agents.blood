@@ -35,7 +35,7 @@ priv struct ModelsOutput {
     priv presets: Vec<PresetJson>
 }
 
-priv fn opt_arg_val(arg: Option<AgentNameArg>) -> Option<str> {
+priv fn opt_arg_val(arg: Option<NonBlankArg>) -> Option<str> {
     if arg is .Some(a) { .Some(a.value.clone()) } else { .None }
 }
 
@@ -120,12 +120,12 @@ fn apply_selection(
         opt_arg_val(args.model),
         opt_arg_val(args.effort),
     )?
-    let cmd = c.select(viz.core.Thread { value: thread_id }, sel)
+    let cmd = c.issue(.Select { thread: viz.core.Thread { value: thread_id }, selection: sel })
     link.perform(mut c, cmd)?
     refresh_after_perform(mut link, mut c, cmd.id)?
 }
 
-fn models_command(harness: Option<AgentNameArg>, json: bool, mut c: viz.core.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
+fn models_command(harness: Option<NonBlankArg>, json: bool, mut c: viz.core.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
     let filter = opt_arg_val(harness)
     let agents = c.snapshot().agents
     let default_name: Option<str> = if agents.default_harness is .Some(h) { .Some(h.value.clone()) } else { .None }

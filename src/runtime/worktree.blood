@@ -97,10 +97,10 @@ priv fn isolated_git_env() -> Vec<str> needs { std.sys.Env } {
         "GIT_ALLOW_PROTOCOL=",
         "GIT_TEMPLATE_DIR=",
     ]
-    let path_val = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let path_val = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
     env.push("PATH=$path_val")
-    if std.sys.Env.var("TMPDIR") is .Some(tmp) {
-        if !tmp.is_empty() { env.push("TMPDIR=$tmp") }
+    if std.sys.Env.var_non_empty("TMPDIR") is .Some(tmp) {
+        env.push("TMPDIR=$tmp")
     }
     env
 }

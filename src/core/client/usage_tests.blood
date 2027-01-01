@@ -1,13 +1,13 @@
 namespace viz.core.client
 
 test "add_decimal_text sums decimal strings exactly without float drift" {
-    assert(add_decimal_text("0.10", "0.20") == "0.30")
-    assert(add_decimal_text("1.5", "0.25") == "1.75")
-    assert(add_decimal_text("10", "2.5") == "12.5")
-    assert(add_decimal_text("9.99", "0.01") == "10.00")
-    assert(add_decimal_text("0", "0") == "0")
-    assert(add_decimal_text("000.05", "0.050") == "0.100")
-    assert(add_decimal_text("99999999999999999999.99", "0.01") == "100000000000000000000.00")
+    assert(viz.core.add_decimal_text("0.10", "0.20") == "0.30")
+    assert(viz.core.add_decimal_text("1.5", "0.25") == "1.75")
+    assert(viz.core.add_decimal_text("10", "2.5") == "12.5")
+    assert(viz.core.add_decimal_text("9.99", "0.01") == "10.00")
+    assert(viz.core.add_decimal_text("0", "0") == "0")
+    assert(viz.core.add_decimal_text("000.05", "0.050") == "0.100")
+    assert(viz.core.add_decimal_text("99999999999999999999.99", "0.01") == "100000000000000000000.00")
 }
 
 test "client usage_view and tree_usage aggregate subtrees, separate currencies, and skip missing costs" {

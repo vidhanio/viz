@@ -73,7 +73,7 @@ priv fn validate_elicitation_url(raw: str) -> str fails { Error } {
 }
 
 fn Client.ask(mut c: Client, request: jsonrpc.Request) -> Event fails { Error, std.json.Bad } {
-    if c.sequence == std.u64.MAX { fail .Limit }
+    if c.sequence == std.u64.MAX { fail .Transport }
     if request.id.is_null() { fail .Malformed }
     for old in c.pending { if old.ticket.id == request.id { fail .Mismatch } }
     let params = request.params.clone() ?? "{}"
@@ -191,7 +191,6 @@ priv fn response_frame(id: jsonrpc.Id, question: Question, reply: Reply) -> str 
             .Cancel => ActionReply { action: "cancel" }
             .AcceptUrl if question is .Url(_, _, _) => ActionReply { action: "accept" }
             .Submit(json) if question is .Form(_, _) => {
-                if json.len() > MAX_INPUT { fail .Limit }
                 let .Ok(value) = try std.json.decode<std.json.Value>(json) else { fail .Malformed }
                 if !(value is .Object { .. }) { fail .Malformed }
                 ActionReply { action: "accept", content: .Some(value) }
@@ -206,7 +205,6 @@ priv fn response_frame(id: jsonrpc.Id, question: Question, reply: Reply) -> str 
 
 priv fn decline(id: jsonrpc.Id) -> str fails { Error } {
     let .Ok(frame) = try jsonrpc.encode_response(jsonrpc.Response.err(id.clone(), jsonrpc.RpcError.method_not_found())) else { fail .Malformed }
-    if frame.len() > MAX_FRAME { fail .Limit }
     frame
 }
 
@@ -221,7 +219,6 @@ pub fn Client.respond(mut c: Client, ticket: Ticket, reply: Reply) -> str fails 
         } else {
             response_frame(ticket.id, q.question, reply)?
         }
-        if frame.len() > MAX_FRAME { fail .Limit }
         let .Ok(_) = try c.pending.swap_remove(i) else { fail .Mismatch }
         return frame
     }

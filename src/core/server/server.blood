@@ -13,7 +13,6 @@ pub struct StoredReceipt {
 
 priv struct DeltaEntry {
     priv seq: viz.core.SyncSeq
-    priv bytes: u64
     priv delta: viz.core.Delta
 }
 
@@ -27,7 +26,6 @@ pub struct State {
     priv usage_version: u64 = 0
     priv sync_seq: viz.core.SyncSeq = viz.core.SyncSeq { value: 0 }
     priv delta_ring: std.VecDeque<DeltaEntry> = std.VecDeque.new()
-    priv delta_bytes: u64 = 0
     priv receipts: Map<viz.core.Operation, StoredReceipt> = Map.new()
     priv external_receipts: bool = false
     priv queue_prompts: Map<viz.core.QueueId, str> = Map.new()
@@ -49,7 +47,7 @@ pub fn State.in_memory_receipt_count(s: State) -> u64 {
 }
 
 fn State.remember_queue_prompt(mut s: State, id: viz.core.QueueId, prompt: str) {
-    if prompt.len() > viz.core.MAX_LIVE_TURN_PREVIEW {
+    if prompt.len() > viz.core.LIVE_PREVIEW_BYTES {
         s.queue_prompts.insert(id, prompt.clone())
     } else {
         let _ = s.queue_prompts.remove(id)
@@ -65,7 +63,7 @@ fn State.full_queue_prompt(s: State, item: view viz.core.QueueItem) -> str {
 }
 
 fn State.remember_timer_prompt(mut s: State, id: viz.core.TimerId, prompt: str) {
-    if prompt.len() > viz.core.MAX_LIVE_TURN_PREVIEW {
+    if prompt.len() > viz.core.LIVE_PREVIEW_BYTES {
         s.timer_prompts.insert(id, prompt.clone())
     } else {
         let _ = s.timer_prompts.remove(id)
@@ -158,14 +156,14 @@ pub fn State.hydrate(move data: PersistedState) -> State {
     let queue_prompts = Map.new<viz.core.QueueId, str>()
     let bounded_queue = move data.queue
     for item in mut bounded_queue {
-        if item.prompt.len() > viz.core.MAX_LIVE_TURN_PREVIEW {
+        if item.prompt.len() > viz.core.LIVE_PREVIEW_BYTES {
             queue_prompts.insert(item.id, item.prompt.clone())
         }
         item.bound_preview()
     }
     let timer_prompts = Map.new<viz.core.TimerId, str>()
     for timer in mut sorted_timers {
-        if timer.prompt.len() > viz.core.MAX_LIVE_TURN_PREVIEW {
+        if timer.prompt.len() > viz.core.LIVE_PREVIEW_BYTES {
             timer_prompts.insert(timer.id, timer.prompt.clone())
         }
         timer.bound_preview()
@@ -249,36 +247,19 @@ pub fn State.delta_ring_len(s: State) -> u64 {
     s.delta_ring.len()
 }
 
-pub fn State.delta_ring_bytes(s: State) -> u64 {
-    s.delta_bytes
-}
-
 fn State.push_delta(mut s: State, move delta: viz.core.Delta) {
     let seq = s.sync_seq.next()
     s.sync_seq = seq
     s.snapshot.sync_seq = seq
-    let bytes = delta.packed_bytes()
-    if bytes > viz.core.MAX_DELTA_RING_BYTES {
-        s.delta_ring.clear()
-        s.delta_bytes = 0
-        return
+    while s.delta_ring.len() >= viz.core.DELTA_RING_CAPACITY {
+        let _ = s.delta_ring.pop_front()
     }
-    while !s.delta_ring.is_empty()
-        && (s.delta_ring.len() >= viz.core.MAX_DELTA_RING || s.delta_bytes + bytes > viz.core.MAX_DELTA_RING_BYTES)
-    {
-        if s.delta_ring.pop_front() is .Some(old) {
-            s.delta_bytes = s.delta_bytes.saturating_sub(old.bytes)
-        } else {
-            break
-        }
-    }
-    s.delta_bytes += bytes
-    s.delta_ring.push_back(DeltaEntry { seq, bytes, delta })
+    s.delta_ring.push_back(DeltaEntry { seq, delta })
 }
 
-/// Returns up to `MAX_DELTAS_PER_BATCH` deltas strictly after `since`.
+/// Returns all pending deltas strictly after `since` in one batch.
 /// Returns `.Some((since, []))` when already up to date, `.Some((to_seq, batch))` when
-/// all needed deltas remain in the bounded ring, or `.None` on ring overflow / ahead cursor.
+/// all needed deltas remain in the ring, or `.None` on ring overflow / ahead cursor.
 pub fn State.deltas_since(s: State, since: viz.core.SyncSeq) -> Option<(viz.core.SyncSeq, Vec<viz.core.Delta>)> {
     let current = s.sync_seq.value
     if since.value > current { return .None }
@@ -289,13 +270,12 @@ pub fn State.deltas_since(s: State, since: viz.core.SyncSeq) -> Option<(viz.core
     if needed_start < oldest_seq { return .None }
     let skip = needed_start - oldest_seq
     let available = current - since.value
-    let take = std.num.min(available, viz.core.MAX_DELTAS_PER_BATCH)
-    let out: Vec<viz.core.Delta> = Vec.with_capacity(take)
-    for i in 0..take {
+    let out: Vec<viz.core.Delta> = Vec.with_capacity(available)
+    for i in 0..available {
         let .Some(entry) = s.delta_ring.get(skip + i) else { return .None }
         out.push(entry.delta.clone())
     }
-    .Some((viz.core.SyncSeq { value: since.value + take }, out))
+    .Some((viz.core.SyncSeq { value: current }, out))
 }
 
 pub fn State.snapshot(s: State) -> viz.core.Snapshot {
@@ -752,7 +732,7 @@ priv fn validate(
             let .Some(to_target) = s.catalog.resolve_thread(to) else { fail .UnknownThread }
             state.check_thread_writable(to_target)?
             if from_target == to_target { fail .Invalid }
-            if body.trim().is_empty() || body.contains("\0") || body.len() > viz.core.MAX_PROMPT_BYTES { fail .Invalid }
+            if body.trim().is_empty() || body.contains("\0") { fail .Invalid }
             let planned_wakeups: Vec<WakeupItem> = []
             if state.subscriptions.plan_direct_wakeup(s.catalog, to_target, from_target, revision, .DirectMessage, body, now) is .Some(w) {
                 planned_wakeups.push(move w)

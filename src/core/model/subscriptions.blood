@@ -17,17 +17,10 @@ pub enum DiscordBindingPatch {
 /// Returns whether `raw` is a valid Discord connector profile slug matching `[connectors.discord.<profile>]`.
 pub fn is_valid_discord_profile(raw: str) -> bool {
     if raw.is_empty() { return false }
-    let first = raw.byte(0)
-    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
-    if !first_ok { return false }
+    if !std.text.is_ascii_alnum(raw.byte(0)) { return false }
     for i in 1u64..raw.len() {
         let b = raw.byte(i)
-        let ok = (b >= 'a' && b <= 'z')
-            || (b >= 'A' && b <= 'Z')
-            || (b >= '0' && b <= '9')
-            || b == '-'
-            || b == '_'
-        if !ok { return false }
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
     }
     true
 }

@@ -34,3 +34,115 @@ pub struct ThreadUsageView {
 pub struct UsageSnapshot {
     pub threads: Vec<ThreadUsageView> = []
 }
+
+/// Aggregated token totals and exact per-currency costs.
+@derive(Eq)
+pub struct UsageSummary {
+    pub threads: Vec<ThreadUsageView> = []
+    pub currencies: Vec<CurrencyTotalView> = []
+    pub missing_cost_threads: u64 = 0
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+}
+
+priv fn parse_non_negative_decimal(text: str) -> Option<decimal.Decimal> {
+    let parsed = try { decimal.Decimal.parse_exact(text.trim())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } | decimal.Inexact { .. } => return .None
+    }
+    if parsed.is_negative() { return .None }
+    .Some(parsed)
+}
+
+priv fn add_decimal_saturating(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal {
+    try { a.checked_add(b)? } catch {
+        std.Overflow {} => a.saturating_add(b)
+    }
+}
+
+/// Exact base-10 addition of two non-negative decimal strings via `decimal.Decimal`.
+/// Preserves the wider fractional precision (e.g. `"0.10" + "0.20" == "0.30"`)
+/// with zero binary floating-point drift.
+pub fn add_decimal_text(a: str, b: str) -> str {
+    let da = parse_non_negative_decimal(a) ?? decimal.Decimal.ZERO
+    let db = parse_non_negative_decimal(b) ?? decimal.Decimal.ZERO
+    add_decimal_saturating(da, db).to_str()
+}
+
+@derive(Copy)
+priv struct UsageCurrencyAcc {
+    priv total: decimal.Decimal
+    priv counted_threads: u64
+}
+
+/// Single shared usage aggregator for both server cost ledgers and client snapshots.
+/// Optionally scopes entries to a project or thread subtree using `catalog.subtree`,
+/// sums token counts with `std.u64.saturating_add`, keeps currencies strictly separate
+/// using exact `decimal.Decimal` arithmetic, and counts missing/invalid costs without guessing.
+pub fn summarize_usage(
+    entries: [ThreadUsageView],
+    catalog: view Catalog,
+    scope: Scope = .All,
+) -> UsageSummary {
+    let scoped_targets: Option<Set<Target>> = match scope {
+        .All => .None
+        _ => {
+            let allowed = Set.new<Target>()
+            for t in catalog.subtree(scope) {
+                let _ = allowed.insert(t)
+            }
+            .Some(allowed)
+        }
+    }
+
+    let threads: Vec<ThreadUsageView> = []
+    let by_currency = Map.new<CurrencyCode, UsageCurrencyAcc>()
+    let missing_cost_threads: u64 = 0
+    let input_tokens: u64 = 0
+    let output_tokens: u64 = 0
+
+    for entry in entries {
+        if scoped_targets is .Some(allowed) && !allowed.contains(entry.target) {
+            continue
+        }
+        threads.push(entry.clone())
+        input_tokens = std.u64.saturating_add(input_tokens, entry.input_tokens)
+        output_tokens = std.u64.saturating_add(output_tokens, entry.output_tokens)
+        if entry.cost is .Some(cost) {
+            if parse_non_negative_decimal(cost.amount) is .Some(parsed) {
+                if by_currency.get_view(cost.currency) is .Some(acc) {
+                    by_currency.insert(cost.currency.clone(), UsageCurrencyAcc {
+                        total: add_decimal_saturating(acc.total, parsed)
+                        counted_threads: std.u64.saturating_add(acc.counted_threads, 1u64)
+                    })
+                } else {
+                    by_currency.insert(cost.currency.clone(), UsageCurrencyAcc {
+                        total: parsed
+                        counted_threads: 1u64
+                    })
+                }
+            } else {
+                missing_cost_threads += 1u64
+            }
+        } else {
+            missing_cost_threads += 1u64
+        }
+    }
+
+    let currencies: Vec<CurrencyTotalView> = []
+    by_currency.for_each { currency, acc =>
+        currencies.push(CurrencyTotalView {
+            currency: currency.clone()
+            total: acc.total.to_str()
+            counted_threads: acc.counted_threads
+        })
+    }
+    currencies.sort_by { a, b => a.currency.cmp(b.currency) }
+
+    UsageSummary {
+        threads
+        currencies
+        missing_cost_threads
+        input_tokens
+        output_tokens
+    }
+}

@@ -8,35 +8,6 @@ pub fn destination(project: Option<u64>, thread: u64) -> viz.core.Target {
     viz.core.Target { project: proj, thread: viz.core.Thread { value: thread } }
 }
 
-pub fn Client.new_project(mut c: Client, name: str, cwd: str) -> viz.core.Command {
-    c.issue(.NewProject { name: name.clone(), cwd: cwd.clone() })
-}
-
-pub fn Client.start(
-    mut c: Client,
-    project: Option<viz.core.Project> = .None,
-    title: str = "",
-    parent: Option<viz.core.Thread> = .None,
-) -> viz.core.Command {
-    c.issue(.StartThread { project, title: title.clone(), parent })
-}
-
-pub fn Client.rename(mut c: Client, target: viz.core.CatalogTarget, name: str) -> viz.core.Command {
-    c.issue(.Rename { target, name: name.clone() })
-}
-
-pub fn Client.move_project(mut c: Client, project: viz.core.Project, cwd: str) -> viz.core.Command {
-    c.issue(.MoveProject { project, cwd: cwd.clone() })
-}
-
-pub fn Client.move_thread(mut c: Client, thread: viz.core.Thread, cwd: Option<str>) -> viz.core.Command {
-    c.issue(.MoveThread { thread, cwd: cwd.clone() })
-}
-
-pub fn Client.select(mut c: Client, thread: viz.core.Thread, selection: viz.core.AgentSelection) -> viz.core.Command {
-    c.issue(.Select { thread, selection: selection.clone() })
-}
-
 /// Build an `AgentSelection` by resolving an optional preset name against the
 /// observed catalog and applying explicit harness/model/effort overrides.
 pub fn Client.resolve_selection(
@@ -60,14 +31,6 @@ pub fn Client.resolve_selection(
         effort: if effort is .Some(e) { .Some(viz.core.EffortLevel { value: e.clone() }) } else { .None },
     }
     viz.core.AgentSelection.merge(base, over)
-}
-
-pub fn Client.archive(mut c: Client, thread: viz.core.Thread) -> viz.core.Command {
-    c.issue(.Archive(thread))
-}
-
-pub fn Client.restore(mut c: Client, thread: viz.core.Thread) -> viz.core.Command {
-    c.issue(.Restore(thread))
 }
 
 pub fn Client.remove(mut c: Client, target: viz.core.CatalogTarget) -> viz.core.Command {

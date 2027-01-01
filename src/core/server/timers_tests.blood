@@ -26,11 +26,8 @@ test "pure server admits, replaces, cancels, and cleans up timers with idempoten
     assert(t_apply(mut s, 1, .StartThread { title: "One" })?.reply.result is .Accepted(_))
     assert(t_apply(mut s, 2, .StartThread { title: "Two" })?.reply.result is .Accepted(_))
 
-    // Empty prompt and oversized (>MAX_PROMPT_BYTES) prompt refused.
+    // Empty/blank prompt refused.
     assert(t_apply(mut s, 3, .AddTimerOnce { thread: t1, due_at: viz.core.Timestamp { value: 500 }, prompt: "   " })?.reply.result == .Refused(.Invalid))
-    let huge = std.text.repeat("x", viz.core.MAX_PROMPT_BYTES + 1)
-    assert(t_apply(mut s, 30, .AddTimerOnce { thread: t1, due_at: viz.core.Timestamp { value: 500 }, prompt: huge.clone() })?.reply.result == .Refused(.Invalid))
-    assert(t_apply(mut s, 31, .SetRepeatingTimer { thread: t1, name: viz.core.ScheduleName { value: "big" }, cron: "0 9 * * *", tz: "UTC", prompt: huge }, 100, .Some(viz.core.Timestamp { value: 900 }))?.reply.result == .Refused(.Invalid))
 
     // Add one-shot timer on t1.
     let add_cmd = viz.core.Command {

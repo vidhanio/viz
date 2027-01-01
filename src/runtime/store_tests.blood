@@ -911,7 +911,7 @@ test "undrained pending_wakeups survive crash before drain and deliver once afte
     }
 }
 
-test "tick_store_timers skips queue-full blocked timer instead of starving other threads" {
+test "tick_store_timers skips halted blocked timer instead of starving other threads" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 26 }
         let store = open_store(false, machine, "/work")?
@@ -919,22 +919,16 @@ test "tick_store_timers skips queue-full blocked timer instead of starving other
         let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
         let zones = Map.new<str, time.TimeZone>()
 
-        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Busy" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Halted" })?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Idle" })?.result is .Accepted(_))
 
-        // Put a pending turn on t1 and fill the global queue to MAX_QUEUE so t1's timer cannot enqueue.
-        assert(send_test_cmd(mut store, machine, 3, .Send { thread: t1.thread, prompt: "busy" })?.result is .Accepted(_))
-        let seq: u64 = 4
-        for i in 0..viz.core.MAX_QUEUE {
-            assert(send_test_cmd(mut store, machine, seq, .Queue { thread: t1.thread, prompt: "q$i" })?.result is .Accepted(_))
-            seq += 1
-        }
-        assert(store.state.snapshot_view().queue.len() == viz.core.MAX_QUEUE)
+        // Halt t1 (Send + Stop) so its due one-shot timer is skipped and preserved rather than starving t2's timer.
+        assert(send_test_cmd(mut store, machine, 3, .Send { thread: t1.thread, prompt: "seed" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 4, .Stop { thread: t1.thread })?.result is .Accepted(_))
 
         // Schedule earlier timer on blocked t1 (due=100) and later timer on idle t2 (due=101).
-        assert(send_test_cmd(mut store, machine, seq, .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 100 }, prompt: "blocked timer" })?.result is .Accepted(_))
-        seq += 1
-        assert(send_test_cmd(mut store, machine, seq, .AddTimerOnce { thread: t2.thread, due_at: viz.core.Timestamp { value: 101 }, prompt: "ready timer" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 5, .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 100 }, prompt: "blocked timer" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 6, .AddTimerOnce { thread: t2.thread, due_at: viz.core.Timestamp { value: 101 }, prompt: "ready timer" })?.result is .Accepted(_))
 
         // Tick at t=200: t1's timer is skipped (preserved for retry) while t2's timer fires cleanly!
         let fired = store.tick_timers(viz.core.Timestamp { value: 200 }, mut zones)?.len()
@@ -1071,11 +1065,11 @@ test "Wave 2B-2: bounded 32 KiB live turn prompt & output preview on wire while 
         assert(snap.turns.len() == 1)
         let live_turn = snap.turns[0]
         assert(live_turn.prompt.len() == 32_766)
-        assert(live_turn.prompt.len() <= viz.core.MAX_LIVE_TURN_PREVIEW)
+        assert(live_turn.prompt.len() <= viz.core.LIVE_PREVIEW_BYTES)
         assert(live_turn.prompt_truncated)
         assert(live_turn.prompt_bytes == expected_prompt.len())
         assert(live_turn.output.len() == 32_766)
-        assert(live_turn.output.len() <= viz.core.MAX_LIVE_TURN_PREVIEW)
+        assert(live_turn.output.len() <= viz.core.LIVE_PREVIEW_BYTES)
         assert(live_turn.output_truncated)
         assert(live_turn.output_bytes == expected_full.len())
         let _encoded = viz.runtime.wire.encode_response(.Snapshot(snap.clone()))?
@@ -1391,7 +1385,7 @@ test "Wave S6: 15x large timers and queued items fit in lightweight Snapshot and
         // 15x 1.5 MiB timers (~22.5 MiB raw) fit comfortably inside ONE lightweight wire Snapshot (< 1 MiB)!
         assert(store.state.snapshot_view().timers.len() == 15)
         for timer in store.state.snapshot_view().timers {
-            assert(timer.prompt.len() == viz.core.MAX_LIVE_TURN_PREVIEW)
+            assert(timer.prompt.len() == viz.core.LIVE_PREVIEW_BYTES)
             assert(timer.prompt_truncated)
             assert(timer.prompt_bytes > 1_500_000)
         }

@@ -110,7 +110,6 @@ pub fn Client.list(mut c: Client, cwd: Option<str> = .None, cursor: Option<str> 
     if !(c.phase is .Ready) { fail .Busy }
     if !c.capabilities.list { fail .Unsupported }
     if cwd is .Some(path) && !std.path.is_abs_in(.Posix, path) { fail .Malformed }
-    if cursor is .Some(token) && token.len() > MAX_INPUT { fail .Limit }
     c.request("session/list", Filter { cwd: cwd.clone(), cursor: cursor.clone() }, .Listing)?
 }
 
@@ -123,6 +122,6 @@ pub fn Client.close(mut c: Client) -> str fails { Error } {
 pub fn Client.delete(mut c: Client, session: SessionId) -> str fails { Error } {
     if !(c.phase is .Ready) { fail .Busy }
     if !c.capabilities.delete { fail .Unsupported }
-    if session.value.is_empty() { fail .Limit }
+    if session.value.is_empty() { fail .Malformed }
     c.request("session/delete", SessionParams { session_id: session.value.clone() }, .Deleting)?
 }

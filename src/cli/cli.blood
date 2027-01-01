@@ -4,14 +4,12 @@ namespace viz
 priv enum PromptReadError {
     InvalidUtf8 { at: u64 }
     Empty
-    TooLarge
     ContainsNul
 }
 
 priv fn validate_prompt_text(text: str, allow_empty: bool = false) -> str fails { PromptReadError } {
     if text.contains("\0") { fail .ContainsNul }
     if !allow_empty && text.trim().is_empty() { fail .Empty }
-    if text.len() > viz.core.MAX_PROMPT_BYTES { fail .TooLarge }
     text.clone()
 }
 
@@ -25,13 +23,7 @@ priv fn decode_stdin_prompt(raw: [u8], allow_empty: bool = false) -> str fails {
 priv fn read_prompt(prompt: PromptSource, allow_empty: bool = false) -> str needs { std.sys.Stdio } fails { Exit, std.sys.IoError } {
     match prompt {
         .Stdin => {
-            let raw = std.sys.Stdio.read_all_bytes(viz.core.MAX_PROMPT_BYTES) catch {
-                std.sys.IoError { kind: .Invalid, .. } => {
-                    std.sys.Stdio.eprintln("prompt on stdin exceeds maximum size (${viz.core.MAX_PROMPT_BYTES} bytes)")
-                    fail Exit { code: EXIT_USAGE }
-                }
-                err => fail err
-            }
+            let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
             decode_stdin_prompt(raw.view_of(), allow_empty) catch {
                 PromptReadError.InvalidUtf8 { at } => {
                     std.sys.Stdio.eprintln("invalid UTF-8 in prompt on stdin at byte $at")
@@ -39,10 +31,6 @@ priv fn read_prompt(prompt: PromptSource, allow_empty: bool = false) -> str need
                 }
                 PromptReadError.Empty => {
                     std.sys.Stdio.eprintln("prompt on stdin must be non-empty")
-                    fail Exit { code: EXIT_USAGE }
-                }
-                PromptReadError.TooLarge => {
-                    std.sys.Stdio.eprintln("prompt on stdin exceeds maximum size (${viz.core.MAX_PROMPT_BYTES} bytes)")
                     fail Exit { code: EXIT_USAGE }
                 }
                 PromptReadError.ContainsNul => {
@@ -55,10 +43,6 @@ priv fn read_prompt(prompt: PromptSource, allow_empty: bool = false) -> str need
             validate_prompt_text(value, allow_empty) catch {
                 PromptReadError.Empty => {
                     std.sys.Stdio.eprintln("prompt must be non-empty")
-                    fail Exit { code: EXIT_USAGE }
-                }
-                PromptReadError.TooLarge => {
-                    std.sys.Stdio.eprintln("prompt exceeds maximum size (${viz.core.MAX_PROMPT_BYTES} bytes)")
                     fail Exit { code: EXIT_USAGE }
                 }
                 PromptReadError.ContainsNul => {
@@ -164,7 +148,7 @@ priv fn execute(
         .Stop { thread, tree } => {
             let t = client.locate(thread.as_key())?
             let cmd = if tree {
-                client.stop_tree(t.thread)
+                client.issue(.StopTree(t.thread))
             } else {
                 let .Ok(c) = try client.stop(t.thread) else { fail .Refused }
                 c
@@ -315,7 +299,7 @@ linear struct PreparedWorktreeRun {
     priv planned: PlannedThread
     priv project_cwd: Option<str>
     priv selection: SelectionArgs
-    priv batch: viz.core.client.AttachmentBatch
+    priv attachments: Vec<viz.core.AttachmentSlot>
     priv detach: bool
     priv json: bool
 }
@@ -330,7 +314,7 @@ linear struct AllocatedWorktreeRun {
     priv thread_id: u64
     priv prompt: str
     priv selection: SelectionArgs
-    priv batch: viz.core.client.AttachmentBatch
+    priv attachments: Vec<viz.core.AttachmentSlot>
     priv detach: bool
     priv json: bool
 }
@@ -374,17 +358,17 @@ fn prepare_worktree_run(
         return .Err(EXIT_FAILURE)
     }
     let client = viz.core.client.Client.new(viz.core.SessionId { value: std.bytes.load_u64_be(seed, 0) }, viz.core.Machine { value: machine_id })
-    let prep_res: Result<(PlannedThread, Option<str>, viz.core.client.AttachmentBatch), u8> = try {
+    let prep_res: Result<(PlannedThread, Option<str>, Vec<viz.core.AttachmentSlot>), u8> = try {
         let _ = link.exchange(mut client)?
         let _ = link.refresh(mut client)?
         let planned = plan_thread_target(client, ready_args.project, ready_args.title, ready_args.parent)?
         validate_selection(client, ready_args.selection)?
-        let batch = ingest_attachments(ready_args.attachments.view_of(), mut link)?
+        let attachments = ingest_attachments(ready_args.attachments.view_of(), mut link)?
         let project_cwd: Option<str> = match planned.project_id {
             .Some(pid) if ready_args.project.is_some() => project_cwd_of(client, pid)
             _ => .None
         }
-        .Ok((planned, project_cwd, batch))
+        .Ok((planned, project_cwd, attachments))
     } catch {
         Exit { code } => .Err(code)
         NotFound {} => {
@@ -394,14 +378,14 @@ fn prepare_worktree_run(
         err => .Err(report_connection_failure(err, link.recent_stderr(), ""))
     }
     match move prep_res {
-        .Ok((planned, project_cwd, batch)) => .Ok(PreparedWorktreeRun {
+        .Ok((planned, project_cwd, attachments)) => .Ok(PreparedWorktreeRun {
             link: move link,
             client: move client,
             prompt: prompt_text,
             planned,
             project_cwd,
             selection: ready_args.selection,
-            batch,
+            attachments,
             detach: ready_args.detach,
             json,
         })
@@ -418,7 +402,7 @@ fn prepare_worktree_run(
 fn PreparedWorktreeRun.allocate_thread(
     move p: PreparedWorktreeRun,
 ) -> Result<AllocatedWorktreeRun, u8> needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Process } {
-    let PreparedWorktreeRun { link, client, prompt, planned, selection, batch, detach, json, .. } = move p
+    let PreparedWorktreeRun { link, client, prompt, planned, selection, attachments, detach, json, .. } = move p
     let alloc_res: Result<(Option<u64>, u64), u8> = try {
         .Ok(commit_thread_target(planned, mut link, mut client)?)
     } catch {
@@ -432,7 +416,7 @@ fn PreparedWorktreeRun.allocate_thread(
             thread_id,
             prompt,
             selection,
-            batch,
+            attachments,
             detach,
             json,
         })
@@ -450,14 +434,14 @@ fn AllocatedWorktreeRun.finish_admitted(
     move p: AllocatedWorktreeRun,
     worktree_path: str,
 ) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
-    let AllocatedWorktreeRun { link, client, project_id, thread_id, prompt, selection, batch, detach, json } = move p
+    let AllocatedWorktreeRun { link, client, project_id, thread_id, prompt, selection, attachments, detach, json } = move p
     defer viz.runtime.wire.PeerLink.close(move link, mut client)
     try {
         let created_thread = viz.core.Thread { value: thread_id }
-        let move_cmd = client.move_thread(created_thread, .Some(worktree_path.clone()))
+        let move_cmd = client.issue(.MoveThread { thread: created_thread, cwd: .Some(worktree_path.clone()) })
         link.perform(mut client, move_cmd)?
         apply_selection(project_id, thread_id, selection, mut link, mut client)?
-        let cmd = client.send_batch(created_thread, prompt, batch)
+        let cmd = client.issue(.Send { thread: created_thread, prompt, attachments })
         link.perform(mut client, cmd)?
         if detach {
             let _ = client.take_outcome(cmd.id)

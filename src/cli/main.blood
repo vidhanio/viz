@@ -19,29 +19,23 @@ priv fn resolve_path(location: Location) -> str needs { std.sys.Env, std.sys.Fs 
         .State => ("VIZ_STATE", "XDG_STATE_HOME", ".local/state", "viz", "state directory")
         .Config => ("VIZ_CONFIG", "XDG_CONFIG_HOME", ".config", "viz/config.toml", "config path")
     }
-    if std.sys.Env.var(key) is .Some(value) {
-        if !value.is_empty() {
-            if std.path.is_abs_in(.Posix, value) {
-                return std.path.normalize(value)
-            }
-            if resolve_cwd() is .Some(cwd) {
-                return std.path.normalize(std.path.join(cwd, value))
-            }
-            fail MissingBaseDir {
-                message: "cannot resolve relative $key without a working directory"
-            }
+    if std.sys.Env.var_non_empty(key) is .Some(value) {
+        if std.path.is_abs_in(.Posix, value) {
+            return std.path.normalize(value)
+        }
+        if resolve_cwd() is .Some(cwd) {
+            return std.path.normalize(std.path.join(cwd, value))
+        }
+        fail MissingBaseDir {
+            message: "cannot resolve relative $key without a working directory"
         }
     }
     // Per XDG Base Directory Specification, ignore relative XDG_* values.
-    if std.sys.Env.var(xdg) is .Some(base) {
-        if !base.is_empty() && std.path.is_abs_in(.Posix, base) {
-            return std.path.join(base, suffix)
-        }
+    if std.sys.Env.var_non_empty(xdg) is .Some(base) && std.path.is_abs_in(.Posix, base) {
+        return std.path.join(base, suffix)
     }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.is_empty() && std.path.is_abs_in(.Posix, home) {
-            return std.path.join(std.path.join(home, fallback), suffix)
-        }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) && std.path.is_abs_in(.Posix, home) {
+        return std.path.join(std.path.join(home, fallback), suffix)
     }
     fail MissingBaseDir {
         message: "cannot resolve absolute $label: set $key, an absolute $xdg, or an absolute HOME"

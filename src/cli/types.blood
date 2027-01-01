@@ -136,43 +136,41 @@ impl cli.Value for ConfirmKey {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Non-empty directory path argument.
+/// Non-empty file or directory path argument (no NUL bytes).
 @derive(Eq)
-pub struct DirArg { pub value: str }
+pub struct PathArg { pub value: str }
 
-pub fn DirArg.parse(text: str) -> DirArg fails { cli.ValueError } {
-    if text.trim().is_empty() {
-        fail cli.ValueError { text: text.clone(), expected: "a non-empty directory path", detail: "" }
+pub fn PathArg.parse(text: str) -> PathArg fails { cli.ValueError } {
+    if text.trim().is_empty() || text.contains("\0") {
+        fail cli.ValueError { text: text.clone(), expected: "a non-empty path", detail: "" }
     }
-    if text.contains("\0") {
-        fail cli.ValueError { text: text.clone(), expected: "a non-empty directory path", detail: "path must not contain NUL bytes" }
-    }
-    DirArg { value: text.clone() }
+    PathArg { value: text.clone() }
 }
 
-impl cli.Value for DirArg {
+impl cli.Value for PathArg {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        DirArg.parse(last_text(move texts, "a non-empty directory path")?)?
+        PathArg.parse(last_text(move texts, "a non-empty path")?)?
     }
     fn choices() -> Vec<str> { [] }
 }
 
-/// Non-empty harness, preset, model, or effort identifier.
+/// Non-blank, NUL-free string argument (harness/preset/model/effort names, cron expressions).
 @derive(Eq)
-pub struct AgentNameArg { pub value: str }
+pub struct NonBlankArg { pub value: str }
 
-pub fn AgentNameArg.parse(text: str) -> AgentNameArg fails { cli.ValueError } {
-    if text.trim().is_empty() || text.contains("\0") {
-        fail cli.ValueError { text: text.clone(), expected: "a non-empty name", detail: "" }
+pub fn NonBlankArg.parse(text: str) -> NonBlankArg fails { cli.ValueError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || text.contains("\0") {
+        fail cli.ValueError { text: text.clone(), expected: "a non-empty value", detail: "" }
     }
-    AgentNameArg { value: text.clone() }
+    NonBlankArg { value: trimmed }
 }
 
-impl cli.Value for AgentNameArg {
+impl cli.Value for NonBlankArg {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        AgentNameArg.parse(last_text(move texts, "a non-empty name")?)?
+        NonBlankArg.parse(last_text(move texts, "a non-empty value")?)?
     }
     fn choices() -> Vec<str> { [] }
 }
@@ -204,9 +202,7 @@ impl cli.Value for FieldArg {
     fn choices() -> Vec<str> { [] }
 }
 
-priv const NS_PER_MS: u64 = 1_000_000u64
 priv const NS_PER_SEC: u64 = 1_000_000_000u64
-priv const MAX_EPOCH_SECS: u64 = 9_223_372_036u64
 
 /// Absolute timestamp argument: Unix epoch seconds or RFC 3339 / ISO-8601 timestamp.
 @derive(Copy, Eq)
@@ -220,14 +216,14 @@ pub fn TimestampArg.parse(text: str) -> TimestampArg fails { cli.ValueError } {
     let all_digits = true
     let bytes: [u8] = trimmed
     for i in 0u64..bytes.len() {
-        if bytes[i] < '0' || bytes[i] > '9' {
+        if !std.text.is_ascii_digit(bytes[i]) {
             all_digits = false
             break
         }
     }
     if all_digits {
         let secs = parse_unsigned(trimmed, "Unix epoch seconds or RFC 3339 timestamp")?
-        if secs > MAX_EPOCH_SECS {
+        if secs > std.i64.MAX.to_u64() / NS_PER_SEC {
             fail cli.ValueError { text: text.clone(), expected: "Unix epoch seconds or RFC 3339 timestamp", detail: "timestamp is too large" }
         }
         return TimestampArg { nanos: secs * NS_PER_SEC }
@@ -258,48 +254,14 @@ impl cli.Value for TimestampArg {
 pub struct DurationArg { pub nanos: u64 }
 
 pub fn DurationArg.parse(text: str) -> DurationArg fails { cli.ValueError } {
-    let trimmed = text.trim()
-    let expected = "a positive duration (e.g. 30s, 5m, 2h, 1d, 1h30m)"
-    if trimmed.is_empty() {
-        fail cli.ValueError { text: text.clone(), expected, detail: "" }
+    let nanos = viz.core.parse_duration_ns(text, false) catch {
+        std.Malformed { .. } => fail cli.ValueError {
+            text: text.clone(),
+            expected: "a positive duration (e.g. 30s, 5m, 2h, 1d, 1h30m)",
+            detail: "",
+        }
     }
-    let bytes: [u8] = trimmed
-    let i: u64 = 0
-    let total: u64 = 0
-    let segments: u64 = 0
-    let max_ns = std.i64.MAX.to_u64()
-    while i < bytes.len() {
-        let num_start = i
-        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
-        if i == num_start || i >= bytes.len() {
-            fail cli.ValueError { text: text.clone(), expected, detail: "" }
-        }
-        let amount = parse_unsigned(trimmed[num_start..i].clone(), expected)?
-        let unit_start = i
-        while i < bytes.len() && !(bytes[i] >= '0' && bytes[i] <= '9') { i += 1 }
-        let unit = trimmed[unit_start..i].clone()
-        let mult: u64 = match unit {
-            "ms" => NS_PER_MS
-            "s" => NS_PER_SEC
-            "m" => 60u64 * NS_PER_SEC
-            "h" => 3600u64 * NS_PER_SEC
-            "d" => 86400u64 * NS_PER_SEC
-            _ => fail cli.ValueError { text: text.clone(), expected, detail: "unsupported duration unit '$unit'" }
-        }
-        if amount > max_ns / mult {
-            fail cli.ValueError { text: text.clone(), expected, detail: "duration is too large" }
-        }
-        let part = amount * mult
-        if part > max_ns - total {
-            fail cli.ValueError { text: text.clone(), expected, detail: "duration is too large" }
-        }
-        total += part
-        segments += 1
-    }
-    if segments == 0 || total == 0 {
-        fail cli.ValueError { text: text.clone(), expected, detail: "duration must be greater than zero" }
-    }
-    DurationArg { nanos: total }
+    DurationArg { nanos }
 }
 
 impl cli.Value for DurationArg {
@@ -310,41 +272,25 @@ impl cli.Value for DurationArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Validated schedule name argument (non-empty, no leading/trailing whitespace or control bytes).
-@derive(Eq)
-pub struct TimerNameArg { pub value: str }
+/// Non-negative retention duration argument (e.g. `0s`, `30m`, `24h`, `7d`).
+@derive(Copy, Eq)
+pub struct RetentionArg { pub nanos: u64 }
 
-pub fn TimerNameArg.parse(text: str) -> TimerNameArg fails { cli.ValueError } {
-    if !viz.core.is_valid_schedule_name(text) {
-        fail cli.ValueError { text: text.clone(), expected: "a valid schedule name (non-empty printable bytes, no leading/trailing spaces)", detail: "" }
+pub fn RetentionArg.parse(text: str) -> RetentionArg fails { cli.ValueError } {
+    let nanos = viz.core.parse_duration_ns(text, true) catch {
+        std.Malformed { .. } => fail cli.ValueError {
+            text: text.clone(),
+            expected: "a non-negative duration (e.g. 0s, 30m, 24h, 7d)",
+            detail: "",
+        }
     }
-    TimerNameArg { value: text.clone() }
+    RetentionArg { nanos }
 }
 
-impl cli.Value for TimerNameArg {
+impl cli.Value for RetentionArg {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        TimerNameArg.parse(last_text(move texts, "a valid schedule name")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// Non-empty 5-field cron expression argument.
-@derive(Eq)
-pub struct CronArg { pub value: str }
-
-pub fn CronArg.parse(text: str) -> CronArg fails { cli.ValueError } {
-    let trimmed = text.trim()
-    if trimmed.is_empty() || trimmed.contains("\0") {
-        fail cli.ValueError { text: text.clone(), expected: "a non-empty 5-field cron expression", detail: "" }
-    }
-    CronArg { value: trimmed }
-}
-
-impl cli.Value for CronArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        CronArg.parse(last_text(move texts, "a non-empty 5-field cron expression")?)?
+        RetentionArg.parse(last_text(move texts, "a non-negative duration (e.g. 0s, 30m, 24h, 7d)")?)?
     }
     fn choices() -> Vec<str> { [] }
 }
@@ -369,39 +315,38 @@ impl cli.Value for TzArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Non-empty file path argument (e.g. `--attach`, `--out`, `--config`, `viz git quote`).
+/// CLI `Value` adapter preserving a validated `viz.core.ScheduleName`.
 @derive(Eq)
-pub struct PathArg { pub value: str }
+pub struct TimerNameArg { pub inner: viz.core.ScheduleName }
 
-pub fn PathArg.parse(text: str) -> PathArg fails { cli.ValueError } {
-    if text.trim().is_empty() || text.contains("\0") {
-        fail cli.ValueError { text: text.clone(), expected: "a non-empty file path", detail: "" }
+pub fn TimerNameArg.parse(text: str) -> TimerNameArg fails { cli.ValueError } {
+    if !viz.core.is_valid_schedule_name(text) {
+        fail cli.ValueError { text: text.clone(), expected: "a valid schedule name (non-empty printable bytes, no leading/trailing spaces)", detail: "" }
     }
-    PathArg { value: text.clone() }
+    TimerNameArg { inner: viz.core.ScheduleName { value: text.clone() } }
 }
 
-impl cli.Value for PathArg {
+impl cli.Value for TimerNameArg {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        PathArg.parse(last_text(move texts, "a non-empty file path")?)?
+        TimerNameArg.parse(last_text(move texts, "a valid schedule name")?)?
     }
     fn choices() -> Vec<str> { [] }
 }
 
-/// Validated 64-character lowercase SHA-256 hex digest argument.
+/// CLI `Value` adapter preserving a validated `viz.core.BlobDigest`.
 @derive(Eq)
-pub struct BlobDigestArg { pub value: str }
+pub struct BlobDigestArg { pub inner: viz.core.BlobDigest }
 
 pub fn BlobDigestArg.parse(text: str) -> BlobDigestArg fails { cli.ValueError } {
-    let trimmed = text.trim()
-    if (try viz.core.BlobDigest.parse(trimmed)).is_err() {
-        fail cli.ValueError {
+    let inner = viz.core.BlobDigest.parse(text.trim()) catch {
+        _ => fail cli.ValueError {
             text: text.clone(),
             expected: "a 64-character lowercase SHA-256 hex digest",
             detail: "",
         }
     }
-    BlobDigestArg { value: trimmed }
+    BlobDigestArg { inner }
 }
 
 impl cli.Value for BlobDigestArg {
@@ -412,44 +357,19 @@ impl cli.Value for BlobDigestArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Non-negative retention duration argument (e.g. `0s`, `30m`, `24h`, `7d`).
-@derive(Copy, Eq)
-pub struct RetentionArg { pub nanos: u64 }
-
-pub fn RetentionArg.parse(text: str) -> RetentionArg fails { cli.ValueError } {
-    let trimmed = text.trim()
-    let expected = "a non-negative duration (e.g. 0s, 30m, 24h, 7d)"
-    if trimmed.is_empty() {
-        fail cli.ValueError { text: text.clone(), expected, detail: "" }
-    }
-    if trimmed == "0" || trimmed == "0ms" || trimmed == "0s" || trimmed == "0m" || trimmed == "0h" || trimmed == "0d" {
-        return RetentionArg { nanos: 0u64 }
-    }
-    let dur = DurationArg.parse(trimmed)?
-    RetentionArg { nanos: dur.nanos }
-}
-
-impl cli.Value for RetentionArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        RetentionArg.parse(last_text(move texts, "a non-negative duration (e.g. 0s, 30m, 24h, 7d)")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// Validated Git branch name argument (non-empty, safe ref syntax).
+/// CLI `Value` adapter preserving a validated `viz.runtime.BranchName`.
 @derive(Eq)
-pub struct BranchNameArg { pub value: str }
+pub struct BranchNameArg { pub inner: viz.runtime.BranchName }
 
 pub fn BranchNameArg.parse(text: str) -> BranchNameArg fails { cli.ValueError } {
-    let parsed = viz.runtime.BranchName.parse(text) catch {
+    let inner = viz.runtime.BranchName.parse(text) catch {
         _ => fail cli.ValueError {
             text: text.clone(),
             expected: "a valid Git branch name (e.g. feat/worktree)",
             detail: "",
         }
     }
-    BranchNameArg { value: parsed.value }
+    BranchNameArg { inner }
 }
 
 impl cli.Value for BranchNameArg {
@@ -553,9 +473,9 @@ impl cli.Value for DiscordReadLimit {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Validated Discord connector profile slug (non-empty ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
+/// CLI `Value` adapter preserving a validated `viz.core.DiscordProfile`.
 @derive(Eq)
-pub struct DiscordProfileArg { pub value: str }
+pub struct DiscordProfileArg { pub inner: viz.core.DiscordProfile }
 
 pub fn DiscordProfileArg.parse(text: str) -> DiscordProfileArg fails { cli.ValueError } {
     let trimmed = text.trim()
@@ -566,7 +486,7 @@ pub fn DiscordProfileArg.parse(text: str) -> DiscordProfileArg fails { cli.Value
             detail: "",
         }
     }
-    DiscordProfileArg { value: trimmed }
+    DiscordProfileArg { inner: viz.core.DiscordProfile { value: trimmed } }
 }
 
 impl cli.Value for DiscordProfileArg {
@@ -577,19 +497,19 @@ impl cli.Value for DiscordProfileArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Validated machine name argument (`--machine NAME`, or `"local"`).
+/// CLI `Value` adapter preserving a validated `viz.core.client.MachineName`.
 @derive(Eq)
-pub struct MachineArg { pub value: str }
+pub struct MachineArg { pub inner: viz.core.client.MachineName }
 
 pub fn MachineArg.parse(text: str) -> MachineArg fails { cli.ValueError } {
-    let parsed = viz.core.client.MachineName.parse(text) catch {
+    let inner = viz.core.client.MachineName.parse(text) catch {
         std.Malformed { .. } => fail cli.ValueError {
             text: text.clone(),
             expected: "a valid machine name (ASCII [A-Za-z0-9][A-Za-z0-9._-]*)",
             detail: "",
         }
     }
-    MachineArg { value: parsed.value }
+    MachineArg { inner }
 }
 
 impl cli.Value for MachineArg {

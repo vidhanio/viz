@@ -117,7 +117,7 @@ fn timer_command(
                 }
                 _ => fail .Refused
             }
-            let cmd = c.add_timer_once(t.thread, viz.core.Timestamp { value: due_ns }, prompt)
+            let cmd = c.issue(.AddTimerOnce { thread: t.thread, due_at: viz.core.Timestamp { value: due_ns }, prompt: prompt.clone() })
             link.perform(mut c, cmd)?
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
@@ -137,8 +137,9 @@ fn timer_command(
         .Set { cron, tz, thread, name, prompt } => {
             let t = c.locate(thread.as_key())?
             let tz_name = if tz is .Some(z) { z.value.clone() } else { "UTC" }
-            let cmd = c.set_repeating_timer(t.thread, viz.core.client.RepeatingTimerSpec {
-                name: name.value.clone(),
+            let cmd = c.issue(.SetRepeatingTimer {
+                thread: t.thread,
+                name: name.inner.clone(),
                 cron: cron.value.clone(),
                 tz: tz_name,
                 prompt: prompt.clone(),
@@ -172,8 +173,8 @@ fn timer_command(
         .Cancel { id, name, thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = match (id, name) {
-                (.Some(tid), .None) => c.cancel_timer(t.thread, viz.core.TimerId { value: tid.value })
-                (.None, .Some(tname)) => c.cancel_named_timer(t.thread, tname.value)
+                (.Some(tid), .None) => c.issue(.CancelTimer { thread: t.thread, id: viz.core.TimerId { value: tid.value } })
+                (.None, .Some(tname)) => c.issue(.CancelNamedTimer { thread: t.thread, name: tname.inner.clone() })
                 _ => fail .Refused
             }
             link.perform(mut c, cmd)?

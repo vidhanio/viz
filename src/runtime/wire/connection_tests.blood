@@ -21,7 +21,7 @@ test "ProtocolState correlates Submit replies strictly by operation id and comma
     let store_id = viz.core.StoreId { value: 7u64 }
     assert(proto.apply_response(.Hello, .Welcome(machine, store_id), mut client)? == .Connected)
 
-    let cmd = client.create()
+    let cmd = client.issue(.StartThread { title: "" })
     let other_op = viz.core.Command {
         id: viz.core.Operation { session: cmd.id.session, sequence: cmd.id.sequence + 1 }
         machine

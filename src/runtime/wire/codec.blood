@@ -26,16 +26,15 @@ priv fn validate(msg: Message) fails { Error } {
         }
         .Answer(.BlobStored(info)) => {
             validate_blob_digest(info.digest)?
-            if info.size_bytes == 0 || info.size_bytes > viz.core.MAX_BLOB_BYTES { fail .Limit }
+            if info.size_bytes == 0 { fail .Malformed }
         }
         .Answer(.BlobData { info, bytes }) => {
             validate_blob_digest(info.digest)?
-            if info.size_bytes == 0 || info.size_bytes > viz.core.MAX_BLOB_BYTES { fail .Limit }
+            if info.size_bytes == 0 { fail .Malformed }
             if bytes.len() != info.size_bytes { fail .Malformed }
         }
         .Answer(.Events { from_seq, to_seq, deltas }) => {
             if deltas.is_empty() { fail .Malformed }
-            if deltas.len() > viz.core.MAX_DELTAS_PER_BATCH { fail .Limit }
             if to_seq.value <= from_seq.value || to_seq.value - from_seq.value != deltas.len() { fail .Malformed }
         }
         _ => {}
@@ -54,7 +53,7 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
     b.push_u32_be(0)
     pack_body_into(mut b, msg)
     let len = b.len() - 4
-    if len > MAX_FRAME { fail .Limit }
+    if len > std.u32.MAX.to_u64() { fail .Limit }
     b.put_u32_be(0, len.to_u32())
     b
 }
@@ -74,15 +73,9 @@ pub fn decode_response(body: [u8]) -> Response fails { Error } {
     }
 }
 
-/// Preflights a reply against `MAX_FRAME` before destructive commits.
-pub fn check_reply_fits(reply: viz.core.Reply) fails { Error } {
-    let _ = encode(.Answer(.Reply(reply.clone())))?
-}
-
 priv fn decode(bytes: [u8]) -> Message fails { Error } {
-    let r = try { bind.reader_with_limit(bytes, MAX_FRAME)? } catch {
-        bind.TooLarge { .. } => fail .Limit
-    }
+    let budget = std.num.max(bytes.len.saturating_mul(256u64), 1_048_576u64)
+    let r = bind.reader_with_budget(0u64, budget, 1_048_576u64)
     let msg = try {
         bind.expect_header(bytes, mut r, MAGIC, ENVELOPE_VERSION)?
         let decoded: Message = bind.Pack.unpack(bytes, mut r)?

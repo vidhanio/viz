@@ -365,7 +365,7 @@ fn tasks_command(thread: Option<TargetRef>, cancel: Option<str>, json: bool, mut
     if cancel is .Some(task_id) {
         let .Some(thread_ref) = thread else { fail NotFound {} }
         let t = c.locate(thread_ref.as_key())?
-        let cmd = c.cancel_task(t.thread, task_id)
+        let cmd = c.issue(.CancelTask { thread: t.thread, task: viz.core.TaskId { value: task_id.clone() } })
         link.perform(mut c, cmd)?
         refresh_after_perform(mut link, mut c, cmd.id)?
         if json {
@@ -488,7 +488,7 @@ fn resolve_cli_slash(
                         return .Handled(EXIT_USAGE)
                     }
                     let cmd = if tree {
-                        c.stop_tree(target.thread)
+                        c.issue(.StopTree(target.thread))
                     } else {
                         let .Ok(sc) = try c.stop(target.thread) else { fail .Refused }
                         sc

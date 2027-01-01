@@ -66,7 +66,7 @@ pub enum WsCloseMode {
 pub service DiscordTransport {
     /// Enqueues one Discord v10 REST request for asynchronous execution without blocking.
     /// `deadline_ns` is a monotonic deadline (0 = no deadline); expired queued jobs are skipped.
-    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest, deadline_ns: u64 = 0u64) fails { DiscordTransportError }
+    fn submit_rest(connector: str, id: DeliveryId, move req: discord.RestRequest, deadline_ns: u64 = 0u64) fails { DiscordTransportError }
     /// Non-blockingly drains the next completed REST response or error, if any.
     fn poll_rest() -> Option<RestCompletion>
     /// Initiates an asynchronous TLS WebSocket connection to `url` without blocking.
@@ -201,8 +201,10 @@ priv fn live_scrub_token(text: str, token: discord.BotToken) -> str {
     out
 }
 
-priv fn live_build_http_request(req: discord.RestRequest) -> http.ClientRequest fails { DiscordTransportError } {
+priv fn live_build_http_request(move req: discord.RestRequest) -> http.ClientRequest fails { DiscordTransportError } {
     let method = live_http_method(req.method)
+    let auth = req.authorization()
+    let token = req.token
     let http_req = http.ClientRequest.new(method, req.url)
         .with_timeout(http.ClientTimeout {
             connect_ms: DISCORD_REST_CONNECT_MS,
@@ -210,40 +212,39 @@ priv fn live_build_http_request(req: discord.RestRequest) -> http.ClientRequest 
             total_ms: DISCORD_REST_TOTAL_MS,
             idle_ms: DISCORD_REST_IDLE_MS,
         })
-        .with_max_response_bytes(discord.MAX_REST_BODY_BYTES)
     http_req = try {
         http_req.with_header("User-Agent", DISCORD_USER_AGENT)?
     } catch {
         err => fail DiscordTransportError { detail: "invalid User-Agent header: ${std.text.show(err)}" }
     }
-    let auth = req.authorization()
     http_req = try {
         http_req.with_header("Authorization", auth.expose().to_owned())?
     } catch {
-        err => fail DiscordTransportError { detail: live_scrub_token("invalid Authorization header: ${std.text.show(err)}", req.token) }
+        err => fail DiscordTransportError { detail: live_scrub_token("invalid Authorization header: ${std.text.show(err)}", token) }
     }
     for h in req.headers {
         http_req = try {
             http_req.with_header(h.name, h.value)?
         } catch {
-            err => fail DiscordTransportError { detail: live_scrub_token("invalid REST header '${h.name}': ${std.text.show(err)}", req.token) }
+            err => fail DiscordTransportError { detail: live_scrub_token("invalid REST header '${h.name}': ${std.text.show(err)}", token) }
         }
     }
-    match req.body {
+    match move req.body {
         .Empty => http_req
         .Json(data) => http_req.with_json_body(data)
-        .Multipart { bytes, .. } => http_req.with_bytes_body(bytes.clone())
+        .Multipart { bytes, .. } => http_req.with_bytes_body(move bytes)
     }
 }
 
-priv fn live_execute_rest_blocking(req: discord.RestRequest) -> Result<discord.RestResponse, str> needs { http.Client } {
-    let http_req = match try live_build_http_request(req) {
+priv fn live_execute_rest_blocking(move req: discord.RestRequest) -> Result<discord.RestResponse, str> needs { http.Client } {
+    let token = req.token.clone()
+    let http_req = match try live_build_http_request(move req) {
         .Ok(r) => r
         .Err(err) => return .Err(err.detail)
     }
     let resp = match try http.Client.execute(http_req) {
         .Ok(r) => r
-        .Err(err) => return .Err(live_scrub_token(std.text.show(err), req.token))
+        .Err(err) => return .Err(live_scrub_token(std.text.show(err), token))
     }
     let headers: Vec<discord.Header> = []
     for entry in resp.headers.entries() {
@@ -277,7 +278,7 @@ fn live_rest_worker(
         if job.deadline_ns > 0u64 && std.sys.Clock.now() >= job.deadline_ns {
             continue
         }
-        let result = live_execute_rest_blocking(job.req)
+        let result = live_execute_rest_blocking(move job.req)
         let _ = rest_out_tx.try_send(RestCompletion {
             connector: job.connector,
             id: job.id,
@@ -481,11 +482,11 @@ fn live_ws_supervisor(
 pub layer LiveDiscordTransport(move bus: LiveDiscordBus): DiscordTransport {
     defer live_bus_close_and_release(move bus)
 
-    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest, deadline_ns: u64) fails { DiscordTransportError } {
+    fn submit_rest(connector: str, id: DeliveryId, move req: discord.RestRequest, deadline_ns: u64) fails { DiscordTransportError } {
         let sent = bus.rest_tx.try_send(LiveRestJob {
             connector: connector.clone(),
             id,
-            req: req.clone(),
+            req: move req,
             deadline_ns,
         })
         if sent is .Err(_) {

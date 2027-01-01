@@ -1,10 +1,7 @@
 namespace viz.core
 
-pub const MAX_PROMPT_BYTES: u64 = 2_097_152u64
-pub const MAX_LIVE_TURN_PREVIEW: u64 = 32_768
-pub const MAX_DELTA_RING: u64 = 512
-pub const MAX_DELTA_RING_BYTES: u64 = 4_194_304u64
-pub const MAX_DELTAS_PER_BATCH: u64 = 64
+pub const LIVE_PREVIEW_BYTES: u64 = 32_768
+pub const DELTA_RING_CAPACITY: u64 = 512
 
 @derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct Machine { pub value: u64 }
@@ -256,26 +253,26 @@ pub struct Turn {
     pub accepted_at: Timestamp
 }
 
-/// Bounds a string to `MAX_LIVE_TURN_PREVIEW` on a valid UTF-8 boundary, returning
+/// Bounds a string to `LIVE_PREVIEW_BYTES` on a valid UTF-8 boundary, returning
 /// `(preview, full_byte_len, truncated)`.
 pub fn bound_turn_preview_str(text: str) -> (str, u64, bool) {
     let full_len = text.len()
-    if full_len > MAX_LIVE_TURN_PREVIEW {
-        let cut = text.floor_char_boundary(MAX_LIVE_TURN_PREVIEW)
+    if full_len > LIVE_PREVIEW_BYTES {
+        let cut = text.floor_char_boundary(LIVE_PREVIEW_BYTES)
         (text[0..cut].clone(), full_len, true)
     } else {
         (text.clone(), full_len, false)
     }
 }
 
-/// Appends a streaming text chunk into `t.output` bounded at `MAX_LIVE_TURN_PREVIEW`
+/// Appends a streaming text chunk into `t.output` bounded at `LIVE_PREVIEW_BYTES`
 /// on a valid UTF-8 boundary, tracking the full untruncated `output_bytes`.
 pub fn Turn.append_preview(mut t: Turn, chunk: str) {
     if chunk.is_empty() { return }
     t.output_bytes += chunk.len()
     if t.output_truncated { return }
-    let remaining = if t.output.len() < MAX_LIVE_TURN_PREVIEW {
-        MAX_LIVE_TURN_PREVIEW - t.output.len()
+    let remaining = if t.output.len() < LIVE_PREVIEW_BYTES {
+        LIVE_PREVIEW_BYTES - t.output.len()
     } else {
         0u64
     }
@@ -291,12 +288,12 @@ pub fn Turn.append_preview(mut t: Turn, chunk: str) {
 }
 
 /// Projects any full `t.prompt` and `t.output` (e.g. from commands or SQLite)
-/// into wire-safe bounded previews capped at `MAX_LIVE_TURN_PREVIEW`.
+/// into snapshot previews sized to `LIVE_PREVIEW_BYTES`.
 pub fn Turn.bound_preview(mut t: Turn) {
     let full_prompt = std.num.max(t.prompt_bytes, t.prompt.len())
     t.prompt_bytes = full_prompt
-    if t.prompt.len() > MAX_LIVE_TURN_PREVIEW {
-        let cut = t.prompt.floor_char_boundary(MAX_LIVE_TURN_PREVIEW)
+    if t.prompt.len() > LIVE_PREVIEW_BYTES {
+        let cut = t.prompt.floor_char_boundary(LIVE_PREVIEW_BYTES)
         t.prompt = t.prompt[0..cut].clone()
         t.prompt_truncated = true
     } else if full_prompt > t.prompt.len() {
@@ -304,8 +301,8 @@ pub fn Turn.bound_preview(mut t: Turn) {
     }
     let full_len = std.num.max(t.output_bytes, t.output.len())
     t.output_bytes = full_len
-    if t.output.len() > MAX_LIVE_TURN_PREVIEW {
-        let cut = t.output.floor_char_boundary(MAX_LIVE_TURN_PREVIEW)
+    if t.output.len() > LIVE_PREVIEW_BYTES {
+        let cut = t.output.floor_char_boundary(LIVE_PREVIEW_BYTES)
         t.output = t.output[0..cut].clone()
         t.output_truncated = true
     } else if full_len > t.output.len() {
@@ -441,11 +438,4 @@ pub enum Delta {
     Notice(NoticeEntry)
     Commands { target: Target, commands: Vec<AgentCommandInfo> }
     Usage(UsageSnapshot)
-}
-
-/// Exact packed wire byte size of a `Delta` used to bound the server's delta ring.
-pub fn Delta.packed_bytes(d: Delta) -> u64 {
-    let b = std.bytes.Bytes.new()
-    b.with_vec { mut v => bind.Pack.pack(d, mut v.items) }
-    b.len()
 }

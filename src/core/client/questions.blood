@@ -141,11 +141,6 @@ pub fn Client.next_blocked_thread(c: Client, after: Option<viz.core.Target> = .N
     .Some(blocked[0])
 }
 
-/// Issues a command to cancel a running background tool or terminal task.
-pub fn Client.cancel_task(mut c: Client, thread: viz.core.Thread, task_id: str) -> viz.core.Command {
-    c.issue(.CancelTask { thread, task: viz.core.TaskId { value: task_id.clone() } })
-}
-
 /// Returns live advertised agent commands (optionally filtered to one thread).
 pub fn Client.available_commands(c: Client, target: Option<viz.core.Target> = .None) -> Vec<viz.core.AgentCommandInfo> {
     let out: Vec<viz.core.AgentCommandInfo> = []

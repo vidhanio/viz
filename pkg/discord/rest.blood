@@ -4,9 +4,6 @@ namespace discord
 /// Discord v10 REST API base URL.
 pub const API_BASE: str = "https://discord.com/api/v10"
 
-/// Maximum accepted REST response body size (32 MiB).
-pub const MAX_REST_BODY_BYTES: u64 = 32 * 1024 * 1024
-
 /// HTTP methods used by Discord v10 REST endpoints.
 @derive(Copy, Eq, Show)
 pub enum HttpMethod {
@@ -102,12 +99,10 @@ priv fn parse_opt_u64(opt: Option<str>) -> Option<u64> {
     .Some(parsed)
 }
 
-priv const MAX_HEADER_DURATION_SECS: f64 = 86_400.0
-priv const MAX_HEADER_DURATION_MS: u64 = 86_400_000u64
-
 priv fn seconds_f64_to_ceil_ms(secs: f64) -> u64 {
     if !std.f64.is_finite(secs) || secs <= 0.0 { return 0u64 }
-    if secs >= MAX_HEADER_DURATION_SECS { return MAX_HEADER_DURATION_MS }
+    let cap_ms = (std.i64.MAX / 1_000_000i64).to_u64()
+    if secs >= cap_ms.to_f64() / 1000.0 { return cap_ms }
     let ms_f = secs * 1000.0
     let floor_ms = ms_f.to_u64()
     if ms_f > floor_ms.to_f64() { floor_ms.saturating_add(1u64) } else { floor_ms }
@@ -237,18 +232,18 @@ pub fn build_send_message(
             body: .Json(payload_json)
         }
     }
-    let validated_files: Vec<ValidatedFile> = []
+    let metas: Vec<(str, str)> = Vec.with_capacity(req.files.len())
     let total_bytes: u64 = 0u64
     for i in 0..req.files.len() {
-        let valid = validate_file(req.files[i])?
-        total_bytes = total_bytes.saturating_add(valid.bytes.len())
+        let meta = validate_file_meta(req.files[i].filename, req.files[i].content_type, req.files[i].bytes.view_of())?
+        total_bytes = total_bytes.saturating_add(req.files[i].bytes.len())
         if total_bytes > MAX_FILE_BYTES {
             fail .Limit("total attachments exceed maximum size of $MAX_FILE_BYTES bytes")
         }
-        validated_files.push(move valid)
+        metas.push(move meta)
     }
-    let safe_boundary = derive_safe_boundary("discord-blood-boundary", payload_json, validated_files)?
-    let mp = build_multipart(payload_json, validated_files, safe_boundary)
+    let safe_boundary = derive_safe_boundary("discord-blood-boundary", payload_json, req.files.view_of())?
+    let mp = build_multipart(payload_json, req.files.view_of(), metas.view_of(), safe_boundary)
     RestRequest {
         method: .Post
         url
@@ -275,7 +270,7 @@ priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
     false
 }
 
-priv fn boundary_collides(boundary: str, payload_json: str, files: Vec<ValidatedFile>) -> bool {
+priv fn boundary_collides(boundary: str, payload_json: str, files: [FileUpload]) -> bool {
     let needle: [u8] = boundary
     let payload_bytes: [u8] = payload_json
     if bytes_contains(payload_bytes, needle) { return true }
@@ -288,7 +283,7 @@ priv fn boundary_collides(boundary: str, payload_json: str, files: Vec<Validated
 priv fn derive_safe_boundary(
     requested: str,
     payload_json: str,
-    files: Vec<ValidatedFile>,
+    files: [FileUpload],
 ) -> str fails { Error } {
     if !boundary_collides(requested, payload_json, files) {
         return requested.clone()
@@ -314,19 +309,29 @@ priv fn derive_safe_boundary(
     fail .Malformed("could not derive collision-free multipart boundary")
 }
 
-priv fn build_multipart(payload_json: str, files: Vec<ValidatedFile>, boundary: str) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
+priv fn build_multipart(payload_json: str, files: [FileUpload], metas: [(str, str)], boundary: str) -> Vec<u8> {
+    let part_hdr_overhead = boundary.len() + 128u64
+    let exact_cap = payload_json.len().saturating_add(part_hdr_overhead).saturating_add(boundary.len()).saturating_add(16u64)
+    for i in 0..files.len {
+        let (fname, ct) = metas[i]
+        exact_cap = exact_cap
+            .saturating_add(part_hdr_overhead)
+            .saturating_add(fname.len())
+            .saturating_add(ct.len())
+            .saturating_add(files[i].bytes.len())
+    }
+    let out = std.bytes.Bytes.with_capacity(exact_cap)
     out.push_str("--$boundary\r\n")
     out.push_str("Content-Disposition: form-data; name=\"payload_json\"\r\n")
     out.push_str("Content-Type: application/json\r\n\r\n")
     out.push_str(payload_json)
     out.push_str("\r\n")
-    for i in 0..files.len() {
-        let valid = files[i]
+    for i in 0..files.len {
+        let (fname, ct) = metas[i]
         out.push_str("--$boundary\r\n")
-        out.push_str("Content-Disposition: form-data; name=\"files[$i]\"; filename=\"${valid.filename}\"\r\n")
-        out.push_str("Content-Type: ${valid.content_type}\r\n\r\n")
-        out.push_bytes(valid.bytes.view_of())
+        out.push_str("Content-Disposition: form-data; name=\"files[$i]\"; filename=\"$fname\"\r\n")
+        out.push_str("Content-Type: $ct\r\n\r\n")
+        out.push_bytes(files[i].bytes.view_of())
         out.push_str("\r\n")
     }
     out.push_str("--$boundary--\r\n")
@@ -469,9 +474,6 @@ priv struct WireRateLimitBody {
 
 /// Classifies a REST response into an ok body or a structured `Error` (omitting raw private payloads).
 pub fn classify_response(resp: RestResponse) -> str fails { Error } {
-    if resp.body.len() > MAX_REST_BODY_BYTES {
-        fail .Limit("REST response exceeds $MAX_REST_BODY_BYTES bytes")
-    }
     if resp.status >= 200 && resp.status < 300 {
         return resp.body.clone()
     }
@@ -507,19 +509,17 @@ pub fn classify_response(resp: RestResponse) -> str fails { Error } {
 /// Decodes a message response from send or edit endpoints.
 pub fn decode_message_response(resp: RestResponse) -> Message fails { Error } {
     let body = classify_response(resp)?
-    let wire = std.json.decode<WireMessage>(body) catch {
+    std.json.decode<Message>(body) catch {
         std.json.Bad { .. } => fail .Malformed("invalid message JSON")
     }
-    message_of_wire(wire)
 }
 
 /// Decodes a channel history response, returning messages oldest-first.
 pub fn decode_history_response(resp: RestResponse) -> Vec<Message> fails { Error } {
     let body = classify_response(resp)?
-    let wires = std.json.decode<Vec<WireMessage>>(body) catch {
+    let out = std.json.decode<Vec<Message>>(body) catch {
         std.json.Bad { .. } => fail .Malformed("invalid history JSON")
     }
-    let out = [message_of_wire(w) for w in wires]
     out.reverse()
     out
 }
@@ -527,10 +527,9 @@ pub fn decode_history_response(resp: RestResponse) -> Vec<Message> fails { Error
 /// Decodes a channel response from `GET /channels/{id}`.
 pub fn decode_channel_response(resp: RestResponse) -> Channel fails { Error } {
     let body = classify_response(resp)?
-    let wire = std.json.decode<WireChannel>(body) catch {
+    std.json.decode<Channel>(body) catch {
         std.json.Bad { .. } => fail .Malformed("invalid channel JSON")
     }
-    channel_of_wire(wire)
 }
 
 /// Validates a 2xx response whose body is ignored (such as reactions or typing indicators).

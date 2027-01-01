@@ -63,10 +63,10 @@ pub struct ListArgs {
 /// Optional harness/model/effort/preset selection flags.
 @derive(Eq)
 pub struct SelectionArgs {
-    pub harness: Option<AgentNameArg> = .None
-    pub model: Option<AgentNameArg> = .None
-    pub effort: Option<AgentNameArg> = .None
-    pub preset: Option<AgentNameArg> = .None
+    pub harness: Option<NonBlankArg> = .None
+    pub model: Option<NonBlankArg> = .None
+    pub effort: Option<NonBlankArg> = .None
+    pub preset: Option<NonBlankArg> = .None
 }
 
 pub fn SelectionArgs.is_empty(s: SelectionArgs) -> bool {
@@ -80,7 +80,7 @@ pub struct RunArgs {
     pub project: Option<TargetRef>
     pub title: Option<str>
     pub parent: Option<TargetRef>
-    pub cwd: Option<DirArg> = .None
+    pub cwd: Option<PathArg> = .None
     pub selection: SelectionArgs = SelectionArgs {}
     pub attachments: Vec<PathArg> = []
     pub force_agent: bool = false
@@ -115,7 +115,7 @@ pub enum ClientCommand {
     Show { thread: TargetRef, mode: ShowMode, limit: Option<PageLimit> }
     Search(SearchArgs)
     List(ListArgs)
-    Models { harness: Option<AgentNameArg> }
+    Models { harness: Option<NonBlankArg> }
     Usage { scope: TargetScope }
     Project(ProjectAction)
     Thread(ThreadAction)
@@ -189,7 +189,7 @@ pub enum Parsed {
     /// Run a local Git worktree lifecycle command.
     Worktree { action: WorktreeAction, json: bool }
     /// Create a fresh linked worktree and run a thread inside it.
-    RunWorktree { repo: DirArg, branch: Option<BranchNameArg>, run: RunArgs, json: bool }
+    RunWorktree { repo: PathArg, branch: Option<BranchNameArg>, run: RunArgs, json: bool }
     /// Already produced output (help, completions, or usage error) and exit code.
     Output { code: u8, stdout: str, stderr: str }
 }

@@ -407,7 +407,7 @@ priv fn independent_expected_wait_ns(raw_ms: i64, min_ns: u64, max_ns: u64) -> u
     if raw_ns < min_ns { min_ns } else if raw_ns > max_ns { max_ns } else { raw_ns }
 }
 
-test "BucketManager property: fixed-window reset, in-flight reservation, saturated conservative hold, independent retry oracle" {
+test "BucketManager property: fixed-window reset, in-flight reservation, independent retry oracle" {
     let rt = verify.ReachTracker.new()
     rt.expect(.Sometimes, "zero_or_neg_clamped")
     rt.expect(.Sometimes, "global_blocked")
@@ -416,43 +416,34 @@ test "BucketManager property: fixed-window reset, in-flight reservation, saturat
     rt.expect(.Sometimes, "allowed_after_window")
     rt.expect(.Sometimes, "backwards_clock_safe")
     rt.expect(.Sometimes, "fixed_window_reset")
+    let test_key = std.crypto.SipKey.from_bytes([7u8; 16])
+    let max_retry_ns = MAX_BACKOFF_MS * ratelimit.NS_PER_MS
 
     // 1. In-flight reservation accounting: 2 concurrent acquires + delayed response with remaining=1
     //    must subtract the 1 still-in-flight permit -> effective remaining=0, blocking 3rd acquire until reset!
     {
-        let mgr = BucketManager.new(BucketConfig { global_per_sec: 50, global_burst: 50, default_route_per_sec: 10, default_route_burst: 10 })
+        let mgr = BucketManager.new(test_key, BucketConfig { global_per_sec: 50, global_burst: 50, default_route_per_sec: 10, default_route_burst: 10 })
         let r = RouteKey.CreateMessage(ChannelId.new(55))
         let t0 = 1_000_000_000u64
-        assert(mgr.acquire(r, t0) == .Allowed)
-        assert(mgr.acquire(r, t0 + 1_000u64) == .Allowed)
+        let p1 = mgr.acquire(r, t0)?
+        let p2 = match (try mgr.acquire(r, t0 + 1_000u64)) {
+            .Ok(p) => move p
+            .Err(e) => { mgr.cancel(move p1); fail e }
+        }
         // Response for request #1 arrives reporting remaining=1 while request #2 is still in-flight!
-        mgr.record_response(r, BucketHeaders { bucket: .Some("inflight-b"), remaining: .Some(1), reset_after_ms: .Some(1_000) }, t0 + 5_000u64)
+        mgr.complete(move p1, BucketHeaders { bucket: .Some("inflight-b"), remaining: .Some(1), reset_after_ms: .Some(1_000) }, t0 + 5_000u64)
         // Effective remaining is 1 - 1 = 0 -> 3rd acquire MUST wait until reset_at_ns!
-        assert(mgr.acquire(r, t0 + 10_000u64) is .Wait { global: false, .. })
-        // Release request #2, advance past reset -> admitted!
-        mgr.release(r)
-        assert(mgr.acquire(r, t0 + 1_100_000_000u64) == .Allowed)
+        match (try mgr.acquire(r, t0 + 10_000u64)) {
+            .Ok(p) => { mgr.cancel(move p); mgr.cancel(move p2); assert(false); return }
+            .Err(w) => assert(!w.global)
+        }
+        // Cancel request #2, advance past reset -> admitted!
+        mgr.cancel(move p2)
+        let p3 = mgr.acquire(r, t0 + 1_100_000_000u64)?
+        mgr.cancel(move p3)
     }
 
-    // 2. Saturated active windows: never evict unexpired windows; conservatively hold unmapped traffic!
-    {
-        let mgr = BucketManager.new(BucketConfig { max_routes: 2 })
-        let t0 = 5_000_000_000u64
-        let r1 = RouteKey.CreateMessage(ChannelId.new(1))
-        let r2 = RouteKey.CreateMessage(ChannelId.new(2))
-        let r3 = RouteKey.CreateMessage(ChannelId.new(3))
-        mgr.record_response(r1, BucketHeaders { bucket: .Some("b1"), remaining: .Some(0), reset_after_ms: .Some(2_000) }, t0)
-        mgr.record_response(r2, BucketHeaders { bucket: .Some("b2"), remaining: .Some(0), reset_after_ms: .Some(2_000) }, t0)
-        mgr.record_response(r3, BucketHeaders { bucket: .Some("b3"), remaining: .Some(0), reset_after_ms: .Some(2_000) }, t0)
-        // Existing active windows r1 and r2 MUST STILL be blocked (never evicted while unexpired)!
-        assert(mgr.is_blocked(r1, t0 + 500_000_000u64))
-        assert(mgr.is_blocked(r2, t0 + 500_000_000u64))
-        // Unmapped saturated route r3 is ALSO conservatively held!
-        assert(mgr.acquire(r3, t0 + 500_000_000u64) is .Wait { global: false, .. })
-        assert(mgr.route_bucket_count() <= 2 && mgr.shared_bucket_count() <= 2)
-    }
-
-    // 3. 429 decoding preserves retry_after > 60s so custom BucketConfig.max_retry_ns is NOT preempted!
+    // 2. 429 decoding preserves retry_after > 60s so custom BucketConfig.max_retry_ns is NOT preempted!
     {
         let resp_120s = RestResponse {
             status: 429,
@@ -460,19 +451,19 @@ test "BucketManager property: fixed-window reset, in-flight reservation, saturat
             body: "{\"retry_after\": 120.0, \"global\": false}",
         }
         assert((try classify_response(resp_120s)) == .Err(.RateLimited { retry_after_ms: 120_000u64, global: false }))
-        let custom_mgr = BucketManager.new(BucketConfig { max_retry_ns: 180_000_000_000u64 })
-        let dec = custom_mgr.record_rate_limit(RouteKey.CreateMessage(ChannelId.new(7)), 120_000i64, .User, 0, 1_000_000u64)
+        let custom_mgr = BucketManager.new(test_key, BucketConfig { max_retry_ns: 180_000_000_000u64 })
+        let p = custom_mgr.acquire(RouteKey.CreateMessage(ChannelId.new(7)), 1_000_000u64)?
+        let dec = custom_mgr.rate_limited(move p, 120_000i64, .User, 0, 1_000_000u64)
         assert(dec == .RetryAfter { wait_ns: 120_000_000_000u64, next_attempt: 1, global: false })
     }
 
     verify.property(.{ seed: 707, trials: 120, name: "discord_buckets" }) { mut t =>
         let max_retries = t.uint_span(1, 5)
-        let mgr = BucketManager.new(BucketConfig {
+        let mgr = BucketManager.new(test_key, BucketConfig {
             global_per_sec: 40
             global_burst: 40
             default_route_per_sec: 3
             default_route_burst: 3
-            max_routes: 4
             max_retries
         })
         let ch_a = ChannelId.new(1)
@@ -483,23 +474,24 @@ test "BucketManager property: fixed-window reset, in-flight reservation, saturat
         let rem = t.uint_span(1, 4)
         let reset_ms = t.uint_span(300, 1_500)
         let fw_route = RouteKey.EditMessage(ChannelId.new(99))
-        mgr.record_response(fw_route, BucketHeaders {
+        let seed_p = mgr.acquire(fw_route, now_ns) catch { RateLimitWait { .. } => return false }
+        mgr.complete(move seed_p, BucketHeaders {
             bucket: .Some("fw-hash")
             limit: .Some(rem + 2)
             remaining: .Some(rem)
             reset_after_ms: .Some(reset_ms.to_i64())
         }, now_ns)
         for _ in 0u64..rem {
-            assert(mgr.acquire(fw_route, now_ns + 1_000_000u64) == .Allowed)
+            let p = mgr.acquire(fw_route, now_ns + 1_000_000u64) catch { RateLimitWait { .. } => return false }
+            mgr.cancel(move p)
         }
-        assert(mgr.acquire(fw_route, now_ns + 2_000_000u64) is .Wait { global: false, .. })
-        assert(mgr.acquire(fw_route, now_ns + reset_ms * ratelimit.NS_PER_MS) == .Allowed)
+        match (try mgr.acquire(fw_route, now_ns + 2_000_000u64)) {
+            .Ok(p) => { mgr.cancel(move p); assert(false) }
+            .Err(w) => assert(!w.global)
+        }
+        let after_p = mgr.acquire(fw_route, now_ns + reset_ms * ratelimit.NS_PER_MS) catch { RateLimitWait { .. } => return false }
+        mgr.cancel(move after_p)
         let _ = rt.sometimes("fixed_window_reset", true)
-
-        // Long bucket IDs are accepted while maps remain bounded <= max_routes.
-        let long_bucket = std.text.repeat("z", 256)
-        mgr.record_response(fw_route, BucketHeaders { bucket: .Some(long_bucket), remaining: .Some(0), reset_after_ms: .Some(500) }, now_ns)
-        assert(mgr.route_bucket_count() <= 4 && mgr.shared_bucket_count() <= 4)
 
         let attempts_a = 0u64
         let global_until = 0u64
@@ -512,47 +504,63 @@ test "BucketManager property: fixed-window reset, in-flight reservation, saturat
                 1 => {
                     let back = t.uint_span(1, 200) * ratelimit.NS_PER_MS
                     let past = std.u64.saturating_sub(now_ns, back)
-                    let dec = mgr.acquire(route, past)
-                    if past < global_until {
-                        assert(dec is .Wait { global: true, .. })
-                        let _ = rt.sometimes("backwards_clock_safe", true)
+                    match (try mgr.acquire(route, past)) {
+                        .Ok(p) => mgr.cancel(move p)
+                        .Err(w) => {
+                            if past < global_until {
+                                assert(w.global)
+                                let _ = rt.sometimes("backwards_clock_safe", true)
+                            }
+                        }
                     }
                 }
                 2 => {
-                    let raw_ms = t.int_span(-500, 120_000)
-                    let scope: RateLimitScope = match t.uint_span(0, 2) {
-                        0 => .User
-                        1 => .Global
-                        _ => .Shared
-                    }
-                    let dec = mgr.record_rate_limit(RouteKey.CreateMessage(ch_a), raw_ms, scope, attempts_a, now_ns)
-                    let expected_wait = independent_expected_wait_ns(raw_ms, MIN_RETRY_DELAY_NS, MAX_RETRY_DELAY_NS)
-                    assert(expected_wait >= MIN_RETRY_DELAY_NS && expected_wait <= MAX_RETRY_DELAY_NS)
-                    if raw_ms <= 0 { let _ = rt.sometimes("zero_or_neg_clamped", true) }
-                    match scope {
-                        .Global => global_until = std.num.max(global_until, now_ns.saturating_add(expected_wait))
-                        .User => route_a_until = std.num.max(route_a_until, now_ns.saturating_add(expected_wait))
-                        .Shared => {}
-                    }
-                    if attempts_a >= max_retries {
-                        assert(dec == .Exhausted)
-                        let _ = rt.sometimes("exhausted", true)
-                        attempts_a = 0
-                    } else {
-                        assert(dec == .RetryAfter { wait_ns: expected_wait, next_attempt: attempts_a + 1, global: scope == .Global })
-                        attempts_a += 1
+                    match (try mgr.acquire(RouteKey.CreateMessage(ch_a), now_ns)) {
+                        .Ok(p) => {
+                            let raw_ms = if t.pick(4) == 0 { t.int_span(-500, 0) } else { t.int_span(1, 120_000) }
+                            let scope: RateLimitScope = match t.uint_span(0, 2) {
+                                0 => .User
+                                1 => .Global
+                                _ => .Shared
+                            }
+                            let dec = mgr.rate_limited(move p, raw_ms, scope, attempts_a, now_ns)
+                            let expected_wait = independent_expected_wait_ns(raw_ms, MIN_RETRY_DELAY_NS, max_retry_ns)
+                            assert(expected_wait >= MIN_RETRY_DELAY_NS && expected_wait <= max_retry_ns)
+                            if raw_ms <= 0 { let _ = rt.sometimes("zero_or_neg_clamped", true) }
+                            match scope {
+                                .Global => global_until = std.num.max(global_until, now_ns.saturating_add(expected_wait))
+                                .User => route_a_until = std.num.max(route_a_until, now_ns.saturating_add(expected_wait))
+                                .Shared => {}
+                            }
+                            if attempts_a >= max_retries {
+                                assert(dec == .Exhausted)
+                                let _ = rt.sometimes("exhausted", true)
+                                attempts_a = 0
+                            } else {
+                                assert(dec == .RetryAfter { wait_ns: expected_wait, next_attempt: attempts_a + 1, global: scope == .Global })
+                                attempts_a += 1
+                            }
+                        }
+                        .Err(_) => {}
                     }
                 }
                 _ => {
-                    let dec = mgr.acquire(route, now_ns)
-                    if now_ns < global_until {
-                        assert(dec is .Wait { global: true, .. })
-                        let _ = rt.sometimes("global_blocked", true)
-                    } else if route == .CreateMessage(ch_a) && now_ns < route_a_until {
-                        assert(dec is .Wait { global: false, .. })
-                        let _ = rt.sometimes("route_blocked", true)
-                    } else if dec == .Allowed {
-                        let _ = rt.sometimes("allowed_after_window", global_until > 0 || route_a_until > 0)
+                    match (try mgr.acquire(route, now_ns)) {
+                        .Ok(p) => {
+                            assert(now_ns >= global_until)
+                            if route == .CreateMessage(ch_a) { assert(now_ns >= route_a_until) }
+                            mgr.cancel(move p)
+                            let _ = rt.sometimes("allowed_after_window", global_until > 0 || route_a_until > 0)
+                        }
+                        .Err(w) => {
+                            if now_ns < global_until {
+                                assert(w.global)
+                                let _ = rt.sometimes("global_blocked", true)
+                            } else if route == .CreateMessage(ch_a) && now_ns < route_a_until {
+                                assert(!w.global)
+                                let _ = rt.sometimes("route_blocked", true)
+                            }
+                        }
                     }
                 }
             }
@@ -605,5 +613,5 @@ test "deterministic Emoji, keycap #️⃣, build_api_url traversal, resume host 
     let r2 = RestResponse { status: 200, headers: [Header { name: "X-RateLimit-Reset-After", value: "120.0" }] }
     assert(r2.rate_limit_headers().reset_after_ms == .Some(120_000i64))
     let r_huge = RestResponse { status: 200, headers: [Header { name: "X-RateLimit-Reset-After", value: "1e30" }] }
-    assert(r_huge.rate_limit_headers().reset_after_ms == .Some(86_400_000i64))
+    assert(r_huge.rate_limit_headers().reset_after_ms == .Some(std.i64.MAX / 1_000_000i64))
 }

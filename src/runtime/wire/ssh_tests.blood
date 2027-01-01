@@ -254,18 +254,7 @@ test "StreamFramer handles partial headers, partial bodies, and coalesced multi-
     assert(framer.next_frame()?.is_none())
 }
 
-test "StreamFramer rejects oversized frames immediately and surfaces truncated EOF" {
-    // Oversized length prefix fails .Limit immediately without waiting for body bytes.
-    let over = StreamFramer.new()
-    let over_hdr = std.bytes.Bytes.new()
-    over_hdr.push_u32_be((MAX_FRAME + 1).to_u32())
-    over.push_bytes(over_hdr.view_of())
-    assert((try over.next_frame()) == .Err(.Limit))
-
-    let max_u32 = StreamFramer.new()
-    max_u32.push_bytes([255, 255, 255, 255])
-    assert((try max_u32.next_frame()) == .Err(.Limit))
-
+test "StreamFramer rejects empty body and surfaces truncated EOF" {
     // Zero-length body has no VIZ magic header and fails .Malformed.
     let empty_body = StreamFramer.new()
     empty_body.push_bytes([0, 0, 0, 0])
@@ -506,7 +495,7 @@ test "P0-6: SshStream drains >64 KiB child stderr without deadlocking and surfac
             }
         }
         assert(closed_diag.contains("sentinel-ssh-err"))
-        assert(closed_diag.len() <= SSH_STDERR_RING_CAP)
+        assert(closed_diag.len() <= SSH_STDERR_TAIL_BYTES)
         assert(stream.recent_stderr().contains("sentinel-ssh-err"))
     }
 }

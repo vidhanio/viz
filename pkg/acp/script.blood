@@ -80,7 +80,7 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
         "_session/steering" => {
             if !a.steering || params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
             let text = params.field("prompt")?.index(0)?.field("text")?.as_str()?
-            if text.len() > MAX_INPUT || text.is_empty() { fail NotFound {} }
+            if text.is_empty() { fail NotFound {} }
             if a.held.clone() is .Some(held_id) {
                 if text == "finish" {
                     a.held = .None
@@ -156,7 +156,7 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
         "session/prompt" => {
             if a.held.is_some() || params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
             let text = params.field("prompt")?.index(0)?.field("text")?.as_str()?
-            if text.len() > MAX_INPUT || text.is_empty() { fail NotFound {} }
+            if text.is_empty() { fail NotFound {} }
             let verb = match (try text.find("\n")) {
                 .Ok(pos) => text[0..pos].clone()
                 .Err(_) => text.clone()
@@ -238,10 +238,8 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
 }
 
 pub fn Script.reply(mut a: Script, frame: str) -> Vec<str> fails { Error } {
-    if frame.len() > MAX_FRAME { fail .Limit }
     let result: Option<Vec<str>> = try a.play(frame)
     let .Some(frames) = result else { fail .Malformed }
-    for line in frames { if line.len() > MAX_FRAME { fail .Limit } }
     frames
 }
 

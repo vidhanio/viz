@@ -14,7 +14,7 @@ priv fn round_trip(msg: Message) needs { std.r#test.Asserts } fails { Error } {
     assert(decode(frame.view_of()[4..frame.len()])? == msg)
 }
 
-test "bad header, tags, truncated body, trailing bytes, invalid utf8, and oversized frames fail" {
+test "bad header, tags, truncated body, trailing bytes, and invalid utf8 fail" {
     assert((try decode([])) is .Err(.Malformed))
     assert((try decode([0, 0, 0, 0])) is .Err(.Malformed))
     let good = encode(.Ask(.Subscribe))?
@@ -53,9 +53,6 @@ test "bad header, tags, truncated body, trailing bytes, invalid utf8, and oversi
     let bad_utf8 = bad_utf8_frame.view_of()[4..bad_utf8_frame.len()].to_vec()
     bad_utf8[bad_utf8.len() - 1] = 0xffu8
     assert((try decode(bad_utf8)) is .Err(.Malformed))
-
-    let oversized: Vec<u8> = Vec.filled(MAX_FRAME + 1, 0)
-    assert((try decode(oversized)) is .Err(.Limit))
 }
 
 test "every key request and response variant round-trips" {
@@ -148,7 +145,7 @@ test "every key request and response variant round-trips" {
     round_trip(.Ask(.GetBlob(digest.clone())))?
     round_trip(.Answer(.BlobStored(blob_ref.clone())))?
     round_trip(.Answer(.BlobData { info: blob_ref, bytes: std.bytes.of_str("blob") }))?
-    round_trip(.Answer(.Refused(.TooLarge)))?
+    round_trip(.Answer(.Refused(.EmptyInput)))?
     round_trip(.Ask(.DiscordSend { profile: .Some(viz.core.DiscordProfile { value: "ops" }), caller: .Some(viz.core.Thread { value: 42 }), channel_id: 300, reply_to: .Some(999), content: "hi", attachments: [digest] }))?
     round_trip(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 300, limit: 20, before: .Some(888) }))?
     round_trip(.Ask(.DiscordReact { profile: .None, caller: .None, channel_id: 300, message_id: 999, emoji: "✅" }))?

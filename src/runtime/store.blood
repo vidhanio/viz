@@ -937,11 +937,6 @@ priv fn prepare_with_blobs(
         command_hash,
     })
     if plan.reply_view().result == .Refused(.Capacity) { fail .Limit }
-    if plan.records() {
-        if !plan.reply_view().taken.is_empty() || !plan.reply_view().halted.is_empty() {
-            viz.runtime.wire.check_reply_fits(plan.reply())?
-        }
-    }
     Proposal { command: cmd.clone(), command_hash, plan, now, directory_ok, repeating_next_due, blobs }
 }
 

@@ -23,17 +23,15 @@ test "v2 insertion is not completion and stale cancellation cannot target a late
     assert(c.receive(frames[1])? == .Text("started"))
     assert(c.receive(frames[2])? == .Text(" hello"))
     assert(c.receive(frames[3])? == .Ended(.Complete))
-    assert((try c.prompt(std.text.repeat("x", MAX_INPUT + 1))) is .Err(.Limit))
     let _ = c.prompt("hold")?
     assert((try c.cancel(call.id)) is .Err(.Mismatch))
     assert((try c.receive(frames[0])) is .Err(.Mismatch))
 }
 
-test "malformed, excessive, refused and disconnected frames expose no payload in errors" {
+test "malformed, refused and disconnected frames expose no payload in errors" {
     let c = Client.new()
     let _ = c.initialize(.V2)?
     assert((try c.receive("bad")) is .Err(.Malformed))
-    assert((try c.receive(std.text.repeat("x", MAX_FRAME + 1))) is .Err(.Limit))
     let err = jsonrpc.RpcError.invalid_params("secret")
     let frame = jsonrpc.encode_response(jsonrpc.Response.err(jsonrpc.Id.int(1), move err))?
     assert((try c.receive(frame)) is .Err(.Refused))

@@ -6,13 +6,13 @@ test "client issues timer commands and projects snapshot and incremental timer u
     let t2 = destination(.Some(2), 5)
     let c = Client.new(viz.core.SessionId { value: 1 }, m)
 
-    let add_cmd = c.add_timer_once(t1.thread, viz.core.Timestamp { value: 500 }, "Remind me")
+    let add_cmd = c.issue(.AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 500 }, prompt: "Remind me" })
     assert(add_cmd.intent == .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 500 }, prompt: "Remind me" })
-    let set_cmd = c.set_repeating_timer(t1.thread, RepeatingTimerSpec { name: "standup", cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
+    let set_cmd = c.issue(.SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" }, cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
     assert(set_cmd.intent == .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" }, cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
-    let cancel_cmd = c.cancel_timer(t1.thread, viz.core.TimerId { value: 3 })
+    let cancel_cmd = c.issue(.CancelTimer { thread: t1.thread, id: viz.core.TimerId { value: 3 } })
     assert(cancel_cmd.intent == .CancelTimer { thread: t1.thread, id: viz.core.TimerId { value: 3 } })
-    let cancel_named_cmd = c.cancel_named_timer(t1.thread, "standup")
+    let cancel_named_cmd = c.issue(.CancelNamedTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" } })
     assert(cancel_named_cmd.intent == .CancelNamedTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" } })
 
     let entry1 = viz.core.TimerInfo {

@@ -144,9 +144,8 @@ test "v1 steering encodes extension metadata, decodes outcomes, and checks phase
     // Idle -> Busy.
     assert (try sc.steer("adjust")) is .Err(.Busy)
     let turn = sc.prompt("work")?
-    // Bounds checked.
-    assert (try sc.steer("")) is .Err(.Limit)
-    assert (try sc.steer(std.text.repeat("a", MAX_INPUT + 1))) is .Err(.Limit)
+    // Empty steering text is rejected as malformed.
+    assert (try sc.steer("")) is .Err(.Malformed)
 
     // Valid steering call while working.
     let steer1 = sc.steer("use \"typed\" json")?
@@ -237,16 +236,14 @@ test "resume session-loss errors surface as SessionLost and keep client Ready" {
     assert req_method(fresh)? == "session/new"
     assert c.receive(ok_resp(RequestId { value: 3 }, "{\"sessionId\":\"s-new\"}")?)? == .Opened(SessionId { value: "s-new" })
 
-    // Session-specific -32602 also maps to SessionLost, while generic -32602 stays Refused.
+    // Generic -32602 (invalid params) stays Refused — session loss is classified by code -32002 only.
     let c2 = Client.new()
     let _ = init_with_caps(mut c2, .V1, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}")?
-    let _ = c2.open("/work", .Some(SessionId { value: "expired" }))?
-    assert (try c2.receive(err_resp(RequestId { value: 2 }, -32602, "Unknown session id")?)) is .Err(.SessionLost)
     let _ = c2.open("/work", .Some(SessionId { value: "bad" }))?
-    assert (try c2.receive(err_resp(RequestId { value: 3 }, -32602, "invalid cwd")?)) is .Err(.Refused)
+    assert (try c2.receive(err_resp(RequestId { value: 2 }, -32602, "invalid cwd")?)) is .Err(.Refused)
 }
 
-test "acp state wedges, cancel_request on Closed, session/close cleanup, prompt_blocks caps, and control ID validation" {
+test "acp state wedges, cancel_request on Closed, session/close cleanup, and control ID validation" {
     // 1. Side-call decode error clears c.side (does not wedge future calls).
     let c = Client.new()
     let _ = init_with_caps(
@@ -271,16 +268,7 @@ test "acp state wedges, cancel_request on Closed, session/close cleanup, prompt_
     assert (try c.control(.CancelTool(ToolId { value: "" }))) is .Err(.Malformed)
     assert (try c.control(.CancelTerminal(TerminalId { value: "" }))) is .Err(.Malformed)
 
-    // 3. prompt_blocks caps block count and image payload size before encoding.
-    let too_many: Vec<PromptBlock> = []
-    for _ in 0u64..MAX_PROMPT_BLOCKS + 1u64 {
-        too_many.push(.Text("x"))
-    }
-    assert (try c.prompt_blocks(too_many.view_of())) is .Err(.Limit)
-    let huge_img = std.text.repeat("A", MAX_FRAME + 1u64)
-    assert (try c.prompt_blocks([.Image { data: huge_img, mime_type: "image/png" }])) is .Err(.Limit)
-
-    // 4. v2 state_update: idle with error transitions cleanly out of .Inserted (no wedge!).
+    // 3. v2 state_update: idle with error transitions cleanly out of .Inserted (no wedge!).
     let p1 = c.prompt("run")?
     assert c.receive(ok_resp(p1.id, "{\"messageId\":\"u1\"}")?)? is .Inserted(_)
     let err_idle = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"error\":{\"message\":\"boom\"}}}}"

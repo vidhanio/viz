@@ -20,7 +20,7 @@ fn completion_script(shell: Shell) -> str {
     cli.complete(spec(), target)
 }
 
-priv const DEFAULT_SERVER_LOG_LIMIT: u64 = 100u64
+priv const DEFAULT_SERVER_LOG_LINES: u64 = 100u64
 
 priv struct ParseError { priv output: Parsed }
 
@@ -47,13 +47,13 @@ priv fn check_non_blank(s: cli.Spec, cmd: cli.CmdId, text: str, label: str) fail
     }
 }
 
-priv fn check_abs_dir(s: cli.Spec, cmd: cli.CmdId, dir: DirArg) fails { ParseError } {
+priv fn check_abs_dir(s: cli.Spec, cmd: cli.CmdId, dir: PathArg) fails { ParseError } {
     if !std.path.is_abs_in(.Posix, dir.value) {
         refuse(s, cmd, "--dir PATH must be an absolute directory path")?
     }
 }
 
-priv fn check_abs_opt_dir(s: cli.Spec, cmd: cli.CmdId, dir: Option<DirArg>) fails { ParseError } {
+priv fn check_abs_opt_dir(s: cli.Spec, cmd: cli.CmdId, dir: Option<PathArg>) fails { ParseError } {
     if dir is .Some(d) { check_abs_dir(s, cmd, d)? }
 }
 
@@ -74,20 +74,20 @@ fn resolve_prompt(move prompt: str) -> PromptSource {
     if prompt == "-" { .Stdin } else { .Text(prompt) }
 }
 
-priv fn resolve_local_dir(move dir: Option<DirArg>, cwd: Option<str>) -> DirArg {
+priv fn resolve_local_dir(move dir: Option<PathArg>, cwd: Option<str>) -> PathArg {
     match move dir {
         .Some(d) => d
         .None => match cwd {
-            .Some(path) if !path.is_empty() => DirArg { value: path.clone() }
-            _ => DirArg { value: "." }
+            .Some(path) if !path.is_empty() => PathArg { value: path.clone() }
+            _ => PathArg { value: "." }
         }
     }
 }
 
-priv fn resolve_default_cwd(move dir: Option<DirArg>, inherit_local_cwd: bool, cwd: Option<str>) -> Option<DirArg> {
+priv fn resolve_default_cwd(move dir: Option<PathArg>, inherit_local_cwd: bool, cwd: Option<str>) -> Option<PathArg> {
     if dir is .Some(d) { return .Some(d) }
     if inherit_local_cwd && cwd is .Some(c) && std.path.is_abs_in(.Posix, c) {
-        return .Some(DirArg { value: c.clone() })
+        return .Some(PathArg { value: c.clone() })
     }
     .None
 }
@@ -139,7 +139,7 @@ priv fn resolve_scope(move thread: Option<TargetRef>, move project: Option<Targe
 
 priv fn is_remote_machine(machine: Option<MachineArg>) -> bool {
     match machine {
-        .Some(m) => std.text.ascii_lower_str(m.value) != "local"
+        .Some(m) => std.text.ascii_lower_str(m.inner.value) != "local"
         .None => false
     }
 }
@@ -159,7 +159,7 @@ priv fn validate_project(
         }
         .Create { dir, name } => {
             check_non_blank(s, cmd, name, "NAME")?
-            let resolved_dir: DirArg = match dir {
+            let resolved_dir: PathArg = match dir {
                 .Some(d) => d
                 .None => {
                     if is_remote_machine(machine) { refuse(s, cmd, "missing --dir PATH (required when targeting a remote --machine)")? }
@@ -167,7 +167,7 @@ priv fn validate_project(
                         refuse(s, cmd, "missing --dir PATH (current directory is unavailable)")?
                         return .Serve
                     }
-                    match (try DirArg.parse(path)) {
+                    match (try PathArg.parse(path)) {
                         .Ok(d) => d
                         .Err(_) => {
                             refuse(s, cmd, "missing --dir PATH (current directory is unavailable)")?
@@ -239,7 +239,7 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             .Stdio => { check_local_only(s, cmd, machine)?; .ServerStdio }
             .Logs { limit, thread } => {
                 check_local_only(s, cmd, machine)?
-                let effective_limit = if limit is .Some(n) { n.value } else { DEFAULT_SERVER_LOG_LIMIT }
+                let effective_limit = if limit is .Some(n) { n.value } else { DEFAULT_SERVER_LOG_LINES }
                 .ServerLogs { thread, limit: effective_limit, json }
             }
             .Validate { config } => {

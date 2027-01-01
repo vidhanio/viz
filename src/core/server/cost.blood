@@ -224,64 +224,27 @@ pub fn CostLedger.to_report_views(
     out
 }
 
-priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { CostError } {
-    if a > std.u64.MAX - b { fail .Overflow }
-    a + b
-}
-
-@derive(Copy)
-priv struct CurrencyAcc {
-    priv total: decimal.Decimal
-    priv counted_threads: u64
-}
-
-/// Sums the latest usage report for every thread in `scope`'s subtree.
-/// Walks `Conversation.parent` safely with cycle protection, keeps currencies
-/// strictly separate using exact `decimal.Decimal.checked_add`, skips missing
-/// costs while counting them in `missing_cost_threads`, and sorts `totals` by currency.
+/// Sums the latest usage report for every thread in `scope`'s subtree via the shared
+/// `viz.core.summarize_usage` aggregator.
 pub fn CostLedger.tree_totals(l: CostLedger, catalog: viz.core.Catalog, scope: viz.core.Scope) -> TreeCostSummary fails { CostError } {
-    let targets = catalog.subtree(scope)
-    let by_currency = Map.new<Currency, CurrencyAcc>()
-    let missing_cost_threads: u64 = 0
-    let total_input_tokens: u64 = 0
-    let total_output_tokens: u64 = 0
-
-    for target in targets {
-        let .Some(report) = l.reports.get_view(target) else { continue }
-        total_input_tokens = checked_add_u64(total_input_tokens, report.input_tokens)?
-        total_output_tokens = checked_add_u64(total_output_tokens, report.output_tokens)?
-        match report.cost {
-            .None => {
-                missing_cost_threads += 1
-            }
-            .Some(cost) => {
-                if cost.amount.is_negative() { fail .NegativeAmount }
-                let cur = cost.currency.clone()
-                if by_currency.get_view(cur) is .Some(acc) {
-                    let sum = decimal.Decimal.checked_add(acc.total, cost.amount) catch { std.Overflow {} => fail .Overflow }
-                    let counted = checked_add_u64(acc.counted_threads, 1)?
-                    by_currency.insert(move cur, CurrencyAcc { total: sum, counted_threads: counted })
-                } else {
-                    by_currency.insert(move cur, CurrencyAcc { total: cost.amount, counted_threads: 1 })
-                }
-            }
+    let views = l.to_report_views(catalog, scope)
+    let summary = viz.core.summarize_usage(views.view_of(), catalog, .All)
+    let totals: Vec<CurrencyTotal> = Vec.with_capacity(summary.currencies.len())
+    for cur in summary.currencies {
+        let currency = Currency.parse(cur.currency.value)?
+        let total = try { decimal.Decimal.parse_exact(cur.total)? } catch {
+            _ => fail .Overflow
         }
-    }
-
-    let totals: Vec<CurrencyTotal> = []
-    by_currency.for_each { currency, acc =>
         totals.push(CurrencyTotal {
-            currency: currency.clone()
-            total: acc.total
-            counted_threads: acc.counted_threads
+            currency
+            total
+            counted_threads: cur.counted_threads
         })
     }
-    totals.sort_by { a, b => a.currency.cmp(b.currency) }
-
     TreeCostSummary {
         totals
-        missing_cost_threads
-        total_input_tokens
-        total_output_tokens
+        missing_cost_threads: summary.missing_cost_threads
+        total_input_tokens: summary.input_tokens
+        total_output_tokens: summary.output_tokens
     }
 }

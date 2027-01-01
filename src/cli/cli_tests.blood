@@ -147,10 +147,10 @@ test "run supports prompt, stdin dash, flags, --detach, --json, and rejects remo
             title: .Some("Ask")
             parent: .Some(.Name("Root"))
             selection: SelectionArgs {
-                harness: .Some(AgentNameArg { value: "alpha" })
-                model: .Some(AgentNameArg { value: "m1" })
-                effort: .Some(AgentNameArg { value: "high" })
-                preset: .Some(AgentNameArg { value: "fast" })
+                harness: .Some(NonBlankArg { value: "alpha" })
+                model: .Some(NonBlankArg { value: "m1" })
+                effort: .Some(NonBlankArg { value: "high" })
+                preset: .Some(NonBlankArg { value: "fast" })
             }
             detach: true
             ..
@@ -232,8 +232,8 @@ test "list supports --project, --tree, --archived, and root or trailing --json" 
 }
 
 test "project and thread catalog subcommands use flags, cwd default, universal --json, and enforce conflicts" {
-    assert(parse(["project", "create", "draft"], .Absent, .Some("/work/repo")) is .Client { machine: .None, command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/work/repo" }) }), json: false })
-    assert(parse(["project", "create", "draft", "--dir", "/tmp", "--json"], .Absent, .Some("/work/repo")) is .Client { machine: .None, command: .Project(.Create { name: "draft", dir: .Some(DirArg { value: "/tmp" }) }), json: true })
+    assert(parse(["project", "create", "draft"], .Absent, .Some("/work/repo")) is .Client { machine: .None, command: .Project(.Create { name: "draft", dir: .Some(PathArg { value: "/work/repo" }) }), json: false })
+    assert(parse(["project", "create", "draft", "--dir", "/tmp", "--json"], .Absent, .Some("/work/repo")) is .Client { machine: .None, command: .Project(.Create { name: "draft", dir: .Some(PathArg { value: "/tmp" }) }), json: true })
     assert_usage_error(["project", "create", "draft"])
     assert_usage_error(["project", "create", "draft"], .Absent, .Some(""))
     assert_usage_error(["project", "create", "draft", "--dir", ""])
@@ -242,7 +242,7 @@ test "project and thread catalog subcommands use flags, cwd default, universal -
     assert(parse(["project", "list", "--json"]) is .Client { machine: .None, command: .Project(.List { all_machines: false }), json: true })
     assert(parse(["project", "show", "Atlas", "--json"]) is .Client { machine: .None, command: .Project(.Show { project: .Name("Atlas") }), json: true })
     assert(parse(["--json", "project", "rename", "draft", "Atlas"]) is .Client { machine: .None, command: .Project(.Rename { project: .Name("draft"), name: "Atlas" }), json: true })
-    assert(parse(["project", "move", "Atlas", "--dir", "/tmp/new", "--json"]) is .Client { machine: .None, command: .Project(.Move { project: .Name("Atlas"), dir: DirArg { value: "/tmp/new" } }), json: true })
+    assert(parse(["project", "move", "Atlas", "--dir", "/tmp/new", "--json"]) is .Client { machine: .None, command: .Project(.Move { project: .Name("Atlas"), dir: PathArg { value: "/tmp/new" } }), json: true })
     assert_usage_error(["project", "move", "Atlas"])
 
     assert(parse(["project", "delete", "2", "--confirm", "abc", "--json"]) is .Client { machine: .None, command: .Project(.Delete { project: .Id(2), confirm: .Some(ConfirmKey { value: "abc" }) }), json: true })
@@ -259,7 +259,7 @@ test "project and thread catalog subcommands use flags, cwd default, universal -
             harness: .None
             model: .None
             effort: .None
-            preset: .Some(AgentNameArg { value: "fast" })
+            preset: .Some(NonBlankArg { value: "fast" })
             ..
         }),
         json: true,
@@ -268,7 +268,7 @@ test "project and thread catalog subcommands use flags, cwd default, universal -
     assert_usage_error(["thread", "list", "--project", "Atlas"])
     assert(parse(["thread", "show", "Parent", "--json"]) is .Client { machine: .None, command: .Thread(.Show { thread: .Some(.Name("Parent")) }), json: true })
     assert(parse(["--json", "thread", "rename", "4", "Parent"]) is .Client { machine: .None, command: .Thread(.Rename { thread: .Id(4), title: "Parent" }), json: true })
-    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old", "--json"]) is .Client { machine: .None, command: .Thread(.Move { thread: .Name("Parent"), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false }), json: true })
+    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old", "--json"]) is .Client { machine: .None, command: .Thread(.Move { thread: .Name("Parent"), dir: .Some(PathArg { value: "/tmp/old" }), inherit: false }), json: true })
     assert(parse(["--json", "thread", "move", "Parent", "--inherit"]) is .Client { machine: .None, command: .Thread(.Move { thread: .Name("Parent"), dir: .None, inherit: true }), json: true })
     assert_usage_error(["thread", "move", "Parent"])
     assert_usage_error(["thread", "move", "Parent", "--dir", "/tmp/old", "--inherit"])
@@ -307,9 +307,7 @@ test "cli.Value parsers validate domain constraints" {
     assert(ConfirmKey.parse("abc")? == ConfirmKey { value: "abc" })
     assert((try ConfirmKey.parse("")).is_err())
 
-    assert(DirArg.parse("/tmp")? == DirArg { value: "/tmp" })
-    assert((try DirArg.parse("")).is_err())
-
+    assert(PathArg.parse("/tmp")? == PathArg { value: "/tmp" })
     assert(PathArg.parse("src/a.blood")? == PathArg { value: "src/a.blood" })
     assert((try PathArg.parse("")).is_err())
     assert((try PathArg.parse("   ")).is_err())
@@ -358,15 +356,15 @@ test "VIZ_THREAD sets safe defaults on run, thread create, and show while requir
 }
 
 test "models and thread set parse flags and enforce validation" {
-    assert(parse(["--json", "models", "--harness", "alpha"]) is .Client { machine: .None, command: .Models { harness: .Some(AgentNameArg { value: "alpha" }) }, json: true })
+    assert(parse(["--json", "models", "--harness", "alpha"]) is .Client { machine: .None, command: .Models { harness: .Some(NonBlankArg { value: "alpha" }) }, json: true })
     assert(parse(["thread", "set", "1", "--harness", "alpha", "--model", "m2", "--effort", "high", "--as", "fast", "--json"]) is .Client {
         machine: .None,
         command: .Thread(.Set {
             thread: .Id(1)
-            harness: .Some(AgentNameArg { value: "alpha" })
-            model: .Some(AgentNameArg { value: "m2" })
-            effort: .Some(AgentNameArg { value: "high" })
-            preset: .Some(AgentNameArg { value: "fast" })
+            harness: .Some(NonBlankArg { value: "alpha" })
+            model: .Some(NonBlankArg { value: "m2" })
+            effort: .Some(NonBlankArg { value: "high" })
+            preset: .Some(NonBlankArg { value: "fast" })
         }),
         json: true,
     })
@@ -525,7 +523,7 @@ test "timer add, set, list, and cancel parse flags, durations, timestamps, and e
     // Repeating named cron schedules with default UTC (None) and explicit --tz.
     assert(parse(["timer", "set", "Main", "standup", "Daily update", "--cron", "0 9 * * 1-5", "--tz", "America/New_York", "--json"]) is .Client {
         machine: .None,
-        command: .Timer(.Set { thread: .Name("Main"), name: TimerNameArg { value: "standup" }, prompt: "Daily update", cron: CronArg { value: "0 9 * * 1-5" }, tz: .Some(TzArg { value: "America/New_York" }) }),
+        command: .Timer(.Set { thread: .Name("Main"), name: TimerNameArg { inner: viz.core.ScheduleName { value: "standup" } }, prompt: "Daily update", cron: NonBlankArg { value: "0 9 * * 1-5" }, tz: .Some(TzArg { value: "America/New_York" }) }),
         json: true,
     })
 
@@ -545,7 +543,7 @@ test "timer add, set, list, and cancel parse flags, durations, timestamps, and e
     })
     assert(parse(["timer", "cancel", "Main", "--name", "standup", "--json"]) is .Client {
         machine: .None,
-        command: .Timer(.Cancel { thread: .Name("Main"), id: .None, name: .Some(TimerNameArg { value: "standup" }) }),
+        command: .Timer(.Cancel { thread: .Name("Main"), id: .None, name: .Some(TimerNameArg { inner: viz.core.ScheduleName { value: "standup" } }) }),
         json: true,
     })
 
@@ -591,9 +589,9 @@ test "run and send support repeatable --attach preserving order, and blob get/gc
     let valid_digest = std.text.repeat("a", 64)
     assert(parse(["blob", "get", valid_digest.clone(), "--out", "/tmp/out.png", "--json"]) is .Client {
         machine: .None,
-        command: .Blob(.Get { digest: BlobDigestArg { value: d2 }, out: .Some(PathArg { value: "/tmp/out.png" }) }),
+        command: .Blob(.Get { digest: BlobDigestArg { inner: d2 }, out: .Some(PathArg { value: "/tmp/out.png" }) }),
         json: true,
-    } && d2 == valid_digest)
+    } && d2.value == valid_digest)
 
     assert_usage_error(["blob", "get"])
     assert_usage_error(["blob", "get", "not-a-digest"])
@@ -630,9 +628,9 @@ test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and vali
         machine: .None,
         command: .Bot(.Create {
             title: "Docs Bot",
-            dir: .Some(DirArg { value: "/work/docs" }),
+            dir: .Some(PathArg { value: "/work/docs" }),
             instructions: .Some("Keep docs fresh"),
-            discord: .Some(DiscordProfileArg { value: "docs_bot-1" }),
+            discord: .Some(DiscordProfileArg { inner: viz.core.DiscordProfile { value: "docs_bot-1" } }),
             project: .Some(.Id(2)),
         }),
         json: true,
@@ -657,7 +655,7 @@ test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and vali
         command: .Bot(.Set {
             thread: .Id(2),
             instructions: .Some("New role"),
-            discord: .Some(DiscordProfileArg { value: "main" }),
+            discord: .Some(DiscordProfileArg { inner: viz.core.DiscordProfile { value: "main" } }),
             no_discord: false,
         }),
         json: true,
@@ -753,20 +751,20 @@ test "git subcommands parse flags, defaults, conflicts, and line ranges" {
 
     // git diff scopes
     assert(parse(["git", "diff"], .Absent, .Some("/work/repo")) is .Git {
-        action: .Diff { dir: .Some(DirArg { value: "/work/repo" }), staged: false, unstaged: false, commit: .None, base: .None, head: .None }, json: false,
+        action: .Diff { dir: .Some(PathArg { value: "/work/repo" }), staged: false, unstaged: false, commit: .None, base: .None, head: .None }, json: false,
     })
     assert(parse(["git", "diff", "--staged", "--json"], .Absent, .Some("/work/repo")) is .Git {
-        action: .Diff { dir: .Some(DirArg { value: "/work/repo" }), staged: true, unstaged: false, commit: .None, base: .None, head: .None }, json: true,
+        action: .Diff { dir: .Some(PathArg { value: "/work/repo" }), staged: true, unstaged: false, commit: .None, base: .None, head: .None }, json: true,
     })
     assert(parse(["git", "diff", "--unstaged", "--dir", "/r"]) is .Git {
-        action: .Diff { dir: .Some(DirArg { value: "/r" }), staged: false, unstaged: true, commit: .None, base: .None, head: .None }, json: false,
+        action: .Diff { dir: .Some(PathArg { value: "/r" }), staged: false, unstaged: true, commit: .None, base: .None, head: .None }, json: false,
     })
     assert(parse(["git", "diff", "--commit", "HEAD~1", "--json"]) is .Git {
-        action: .Diff { dir: .Some(DirArg { value: "." }), staged: false, unstaged: false, commit: .Some(GitRefArg { value: "HEAD~1" }), base: .None, head: .None }, json: true,
+        action: .Diff { dir: .Some(PathArg { value: "." }), staged: false, unstaged: false, commit: .Some(GitRefArg { value: "HEAD~1" }), base: .None, head: .None }, json: true,
     })
     assert(parse(["git", "diff", "--base", "main", "--head", "feat/x", "--dir", "/r"]) is .Git {
         action: .Diff {
-            dir: .Some(DirArg { value: "/r" }),
+            dir: .Some(PathArg { value: "/r" }),
             staged: false,
             unstaged: false,
             commit: .None,
@@ -788,7 +786,7 @@ test "git subcommands parse flags, defaults, conflicts, and line ranges" {
     // git quote
     assert(parse(["git", "quote", "src/a.blood", "--start", "2", "--end", "5", "--dir", "/r", "--json"]) is .Git {
         action: .Quote {
-            dir: .Some(DirArg { value: "/r" }),
+            dir: .Some(PathArg { value: "/r" }),
             file: PathArg { value: "src/a.blood" },
             start: PositiveId { value: 2 },
             end: PositiveId { value: 5 },
@@ -797,7 +795,7 @@ test "git subcommands parse flags, defaults, conflicts, and line ranges" {
     })
     assert(parse(["git", "quote", "a.txt", "--start", "3", "--end", "3"], .Absent, .Some("/work/repo")) is .Git {
         action: .Quote {
-            dir: .Some(DirArg { value: "/work/repo" }),
+            dir: .Some(PathArg { value: "/work/repo" }),
             file: PathArg { value: "a.txt" },
             start: PositiveId { value: 3 },
             end: PositiveId { value: 3 },
@@ -822,29 +820,29 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
     // worktree create
     assert(parse(["worktree", "create", "/tmp/wt1", "--branch", "feat/demo"], .Absent, .Some("/work/repo")) is .Worktree {
         action: .Create {
-            path: DirArg { value: "/tmp/wt1" },
-            branch: BranchNameArg { value: "feat/demo" },
-            repo: .Some(DirArg { value: "/work/repo" }),
+            path: PathArg { value: "/tmp/wt1" },
+            branch: BranchNameArg { inner: br1 },
+            repo: .Some(PathArg { value: "/work/repo" }),
             base: .None,
             setup: .None,
             timeout: .None,
         },
         json: false,
-    })
+    } && br1.value == "feat/demo")
     assert(parse([
         "worktree", "create", "/tmp/wt2", "--branch", "feat/setup",
         "--repo", "/src/repo", "--base", "main", "--setup", "echo ok", "--timeout", "30s", "--json",
     ]) is .Worktree {
         action: .Create {
-            path: DirArg { value: "/tmp/wt2" },
-            branch: BranchNameArg { value: "feat/setup" },
-            repo: .Some(DirArg { value: "/src/repo" }),
+            path: PathArg { value: "/tmp/wt2" },
+            branch: BranchNameArg { inner: br2 },
+            repo: .Some(PathArg { value: "/src/repo" }),
             base: .Some(GitRefArg { value: "main" }),
             setup: .Some("echo ok"),
             timeout: .Some(DurationArg { nanos: 30_000_000_000u64 }),
         },
         json: true,
-    })
+    } && br2.value == "feat/setup")
     assert_usage_error(["worktree", "create", "/tmp/wt1"])
     assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "bad..name"])
     assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "bad name"])
@@ -854,7 +852,7 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
 
     // worktree remove
     assert(parse(["worktree", "remove", "/dst", "--force", "--json"]) is .Worktree {
-        action: .Remove { path: DirArg { value: "/dst" }, force: true },
+        action: .Remove { path: PathArg { value: "/dst" }, force: true },
         json: true,
     })
     assert_usage_error(["worktree", "remove"])
@@ -862,8 +860,8 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
     // viz run --worktree [--branch NAME]
     let caller = CallerEnv.Valid(PositiveId { value: 9 })
     assert(parse(["run", "do work", "--worktree", "--branch", "feat/x", "--detach", "--json"], caller, .Some("/work/repo")) is .RunWorktree {
-        repo: DirArg { value: "/work/repo" },
-        branch: .Some(BranchNameArg { value: "feat/x" }),
+        repo: PathArg { value: "/work/repo" },
+        branch: .Some(BranchNameArg { inner: br3 }),
         run: RunArgs {
             prompt: .Text("do work"),
             parent: .Some(.Id(9)),
@@ -871,9 +869,9 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
             ..
         },
         json: true,
-    })
+    } && br3.value == "feat/x")
     assert(parse(["run", "auto branch", "--worktree"], .Absent, .Some("/work/repo")) is .RunWorktree {
-        repo: DirArg { value: "/work/repo" },
+        repo: PathArg { value: "/work/repo" },
         branch: .None,
         run: RunArgs { prompt: .Text("auto branch"), .. },
         json: false,
@@ -1009,9 +1007,9 @@ test "P1-9: plan_thread_target and validate_selection reject invalid targets and
 
     // Empty selection is allowed; unknown preset or unknown harness fails before any mutation.
     validate_selection(client, SelectionArgs {})?
-    let bad_preset: Option<()> = try validate_selection(client, SelectionArgs { preset: .Some(AgentNameArg { value: "missing-preset" }) })
+    let bad_preset: Option<()> = try validate_selection(client, SelectionArgs { preset: .Some(NonBlankArg { value: "missing-preset" }) })
     assert(bad_preset.is_none())
-    let bad_harness: Option<()> = try validate_selection(client, SelectionArgs { harness: .Some(AgentNameArg { value: "missing-harness" }) })
+    let bad_harness: Option<()> = try validate_selection(client, SelectionArgs { harness: .Some(NonBlankArg { value: "missing-harness" }) })
     assert(bad_harness.is_none())
 }
 
@@ -1099,18 +1097,17 @@ test "P1-14: offline exit 2 validation for empty query/prompt, blank names, NUL 
     assert_usage_error(["thread", "rename", "1", ""])
     assert_usage_error(["thread", "rename", "1", "   "])
 
-    // NUL bytes in FieldArg, DirArg, PathArg, and TargetRef.
+    // NUL bytes in FieldArg, PathArg, and TargetRef.
     assert((try FieldArg.parse("k=v\0bad")).is_err())
     assert((try FieldArg.parse("k\0bad=v")).is_err())
     assert(FieldArg.parse("k=v")? == FieldArg { key: "k", value: "v" })
-    assert((try DirArg.parse("/tmp/\0bad")).is_err())
-    assert((try DirArg.parse("   ")).is_err())
     assert((try PathArg.parse("/tmp/\0bad")).is_err())
+    assert((try PathArg.parse("   ")).is_err())
     assert((try TargetRef.parse("bad\0name")).is_err())
     assert_usage_error(["answer", "1", "1", "--field", "k=v\0bad"])
     assert_usage_error(["project", "create", "ok", "--dir", "/tmp/\0bad"])
 
-    // Relative DirArg rejected where schema specifies absolute directory.
+    // Relative PathArg rejected where schema specifies absolute directory.
     assert_usage_error(["project", "create", "demo", "--dir", "relative/dir"])
     assert_usage_error(["project", "create", "demo", "--dir", "."])
     assert_usage_error(["project", "create", "demo"], .Absent, .Some("relative/cwd"))
@@ -1120,13 +1117,13 @@ test "P1-14: offline exit 2 validation for empty query/prompt, blank names, NUL 
     assert_usage_error(["bot", "create", "Ops", "--cwd", "/tmp"])
 
     // Relative paths remain valid for local git and worktree commands.
-    assert(parse(["git", "diff", "--dir", "."]) is .Git { action: .Diff { dir: .Some(DirArg { value: "." }), staged: false, unstaged: false, commit: .None, base: .None, head: .None }, json: false })
+    assert(parse(["git", "diff", "--dir", "."]) is .Git { action: .Diff { dir: .Some(PathArg { value: "." }), staged: false, unstaged: false, commit: .None, base: .None, head: .None }, json: false })
     assert(parse(["worktree", "create", "../wt-rel", "--branch", "feat/rel"], .Absent, .Some("/work/repo")) is .Worktree {
-        action: .Create { path: DirArg { value: "../wt-rel" }, .. },
+        action: .Create { path: PathArg { value: "../wt-rel" }, .. },
         json: false,
     })
 
-    // Stdin UTF-8, empty, and oversize prompt decoding.
+    // Stdin UTF-8 and empty prompt decoding.
     let ok_bytes: Vec<u8> = ['h', 'e', 'l', 'l', 'o']
     assert(decode_stdin_prompt(ok_bytes.view_of())? == "hello")
     let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8]
@@ -1134,14 +1131,13 @@ test "P1-14: offline exit 2 validation for empty query/prompt, blank names, NUL 
     let blank_bytes: Vec<u8> = [' ', '\n', '\t']
     assert((try decode_stdin_prompt(blank_bytes.view_of())) == .Err(PromptReadError.Empty))
     assert((try validate_prompt_text("   ")) == .Err(PromptReadError.Empty))
-    assert((try validate_prompt_text(std.text.repeat("x", viz.core.MAX_PROMPT_BYTES + 1))) == .Err(PromptReadError.TooLarge))
 }
 
 test "Phase 2i: --machine, viz machines, --all-machines, conflicts, local-only rejections, and VIZ_THREAD safety" {
     // 1. MachineArg validation delegates to viz.core.client.MachineName.parse.
-    assert(MachineArg.parse("local")? == MachineArg { value: "local" })
-    assert(MachineArg.parse("remote")? == MachineArg { value: "remote" })
-    assert(MachineArg.parse("gpu-01.prod_box")? == MachineArg { value: "gpu-01.prod_box" })
+    assert(MachineArg.parse("local")?.inner.value == "local")
+    assert(MachineArg.parse("remote")?.inner.value == "remote")
+    assert(MachineArg.parse("gpu-01.prod_box")?.inner.value == "gpu-01.prod_box")
     assert((try MachineArg.parse("")).is_err())
     assert((try MachineArg.parse("   ")).is_err())
     assert((try MachineArg.parse("-bad")).is_err())
@@ -1166,60 +1162,60 @@ test "Phase 2i: --machine, viz machines, --all-machines, conflicts, local-only r
 
     // 4. --machine routes server-backed commands (before or after subcommand) and allows --machine local.
     assert(parse(["--machine", "remote", "run", "hello"]) is .Client {
-        machine: .Some(MachineArg { value: "remote" }),
+        machine: .Some(MachineArg { inner: m_r1 }),
         command: .Run(RunArgs { prompt: .Text("hello"), parent: .None, .. }),
         json: false,
-    })
+    } && m_r1.value == "remote")
     assert(parse(["run", "hello", "--machine", "remote", "--json"]) is .Client {
-        machine: .Some(MachineArg { value: "remote" }),
+        machine: .Some(MachineArg { inner: m_r2 }),
         command: .Run(RunArgs { prompt: .Text("hello"), parent: .None, .. }),
         json: true,
-    })
+    } && m_r2.value == "remote")
     assert(parse(["--machine", "local", "list", "--json"]) is .Client {
-        machine: .Some(MachineArg { value: "local" }),
+        machine: .Some(MachineArg { inner: m_l1 }),
         command: .List(ListArgs { project: .None, tree: false, include_archived: false }),
         json: true,
-    })
+    } && m_l1.value == "local")
     assert(parse(["--machine", "remote", "server", "connectors", "--json"]) is .Client {
-        machine: .Some(MachineArg { value: "remote" }),
+        machine: .Some(MachineArg { inner: m_r3 }),
         command: .Connectors,
         json: true,
-    })
+    } && m_r3.value == "remote")
 
     // 5. VIZ_THREAD safety: remote --machine never inherits local VIZ_THREAD; --machine local still does.
     let caller = CallerEnv.Valid(PositiveId { value: 42 })
     assert(parse(["--machine", "remote", "run", "child"], caller) is .Client {
-        machine: .Some(MachineArg { value: "remote" }),
+        machine: .Some(MachineArg { inner: m_r4 }),
         command: .Run(RunArgs { prompt: .Text("child"), parent: .None, .. }),
         json: false,
-    })
+    } && m_r4.value == "remote")
     assert(parse(["--machine", "remote", "thread", "create"], caller) is .Client {
-        machine: .Some(MachineArg { value: "remote" }),
+        machine: .Some(MachineArg { inner: m_r5 }),
         command: .Thread(.Create { parent: .None, .. }),
         json: false,
-    })
+    } && m_r5.value == "remote")
     assert_usage_error(["--machine", "remote", "show"], caller)
     assert_usage_error(["--machine", "remote", "thread", "show"], caller)
     assert_usage_error(["--machine", "remote", "watch", "1"], caller)
     assert_usage_error(["--machine", "remote", "message", "2", "hi"], caller)
 
     assert(parse(["--machine", "local", "run", "child"], caller) is .Client {
-        machine: .Some(MachineArg { value: "local" }),
+        machine: .Some(MachineArg { inner: m_l2 }),
         command: .Run(RunArgs { prompt: .Text("child"), parent: .Some(.Id(42)), .. }),
         json: false,
-    })
+    } && m_l2.value == "local")
     assert(parse(["--machine", "local", "show"], caller) is .Client {
-        machine: .Some(MachineArg { value: "local" }),
+        machine: .Some(MachineArg { inner: m_l3 }),
         command: .Show { thread: .Id(42), mode: .Full, .. },
         json: false,
-    })
+    } && m_l3.value == "local")
 
     let bad_caller = CallerEnv.from_raw(.Some("not-a-thread"))
     assert(parse(["--machine", "remote", "run", "ok"], bad_caller) is .Client {
-        machine: .Some(MachineArg { value: "remote" }),
+        machine: .Some(MachineArg { inner: m_r6 }),
         command: .Run(RunArgs { prompt: .Text("ok"), parent: .None, .. }),
         json: false,
-    })
+    } && m_r6.value == "remote")
 
     // 6. --all-machines parses on list, search, and project list.
     assert(parse(["list", "--all-machines"]) is .Federated {
@@ -1266,15 +1262,15 @@ test "Phase 2i: --machine, viz machines, --all-machines, conflicts, local-only r
     //     `--machine local project create` still defaults --dir from local cwd.
     assert_usage_error(["--machine", "remote", "project", "create", "RemoteProj"], .Absent, .Some("/local/cwd"))
     assert(parse(["--machine", "remote", "project", "create", "RemoteProj", "--dir", "/remote/work"], .Absent, .Some("/local/cwd")) is .Client {
-        machine: .Some(MachineArg { value: "remote" }),
-        command: .Project(.Create { name: "RemoteProj", dir: .Some(DirArg { value: "/remote/work" }) }),
+        machine: .Some(MachineArg { inner: m_rc }),
+        command: .Project(.Create { name: "RemoteProj", dir: .Some(PathArg { value: "/remote/work" }) }),
         json: false,
-    })
+    } && m_rc.value == "remote")
     assert(parse(["--machine", "local", "project", "create", "LocalProj"], .Absent, .Some("/local/cwd")) is .Client {
-        machine: .Some(MachineArg { value: "local" }),
-        command: .Project(.Create { name: "LocalProj", dir: .Some(DirArg { value: "/local/cwd" }) }),
+        machine: .Some(MachineArg { inner: m_lc }),
+        command: .Project(.Create { name: "LocalProj", dir: .Some(PathArg { value: "/local/cwd" }) }),
         json: false,
-    })
+    } && m_lc.value == "local")
 
     // 8. --machine is rejected cleanly with exit 2 on offline/local-only commands.
     let local_only_cmds: Vec<Vec<str>> = [
@@ -1303,7 +1299,7 @@ test "Phase 2i: --machine, viz machines, --all-machines, conflicts, local-only r
 test "viz thread move parses local --dir and --inherit and requires explicit THREAD" {
     assert(parse(["thread", "move", "1", "--dir", "/tmp/work"]) is .Client {
         machine: .None,
-        command: .Thread(.Move { dir: .Some(DirArg { value: "/tmp/work" }), inherit: false, thread: .Id(1) }),
+        command: .Thread(.Move { dir: .Some(PathArg { value: "/tmp/work" }), inherit: false, thread: .Id(1) }),
         json: false,
     })
     assert(parse(["thread", "move", "1", "--inherit"]) is .Client {
@@ -1344,7 +1340,7 @@ test "queue edit and autonomous CLI Discord (send/read/react) parse, validate fl
             place: DiscordPlace { channel_id: 12345 },
             prompt: .Text("Done!"),
             reply: .Some(PositiveId { value: 67890 }),
-            profile: .Some(DiscordProfileArg { value: "ops" }),
+            profile: .Some(DiscordProfileArg { inner: viz.core.DiscordProfile { value: "ops" } }),
             caller: .Some(PositiveId { value: 42 }),
             attachments: d_atts,
         },
@@ -1366,7 +1362,7 @@ test "queue edit and autonomous CLI Discord (send/read/react) parse, validate fl
             place: DiscordPlace { channel_id: 12345 },
             limit: 25,
             before: .Some(PositiveId { value: 999 }),
-            profile: .Some(DiscordProfileArg { value: "ops" }),
+            profile: .Some(DiscordProfileArg { inner: viz.core.DiscordProfile { value: "ops" } }),
             caller: .Some(PositiveId { value: 42 }),
         },
         json: true,
