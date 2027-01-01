@@ -69,6 +69,8 @@ test "each peer has one subscription slot and excess streams get Busy" {
         }
         let overflow = Stream.connect(path)?
         defer Stream.close(move overflow)
+        // Client sends Hello before server rejects as Busy; server must shut down write cleanly without RST.
+        overflow.send(.Hello(VERSION))?
         let busy = try {
             let _ = listener.accept()?
             false
@@ -77,8 +79,7 @@ test "each peer has one subscription slot and excess streams get Busy" {
             _ => ?
         }
         assert(busy)
-        let input = std.bytes.Bytes.new()
-        assert(read_frame(overflow.fd, mut input)? == .Some(.Answer(.Busy)))
+        assert(overflow.receive()? == .Busy)
         listener.drop_peer(PeerId { value: 1 })
         streams.push_linear(Stream.connect(path)?)
         assert(listener.accept()?.value > MAX_STREAMS)
@@ -197,5 +198,26 @@ test "P0-5: Listener.write rejects slow reader exceeding bounded outbound cap wi
             }
         }
         assert(limited)
+    }
+}
+
+@tag("host")
+test "H2: Stream.receive surfaces WouldBlock instead of Malformed and resets waiting state" {
+    provide { std.sys.Net.Live, std.sys.Unix.Live } {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move a)
+        let stream = Stream { fd: move b, input: std.bytes.Bytes.new(), waiting: true }
+        defer Stream.close(move stream)
+
+        let got_would_block = try {
+            let _ = stream.receive()?
+            false
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => true
+            std.sys.IoError { .. } => false
+            Error.Closed | Error.Busy | Error.Malformed | Error.Limit | Error.Truncated | Error.OutOfOrder | Error.Incompatible => false
+        }
+        assert(got_would_block)
+        assert(!stream.waiting)
     }
 }

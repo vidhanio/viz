@@ -3,7 +3,7 @@ namespace viz.cli
 @derive(std.Json)
 priv struct QueueEntryJson {
     priv id: u64
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv title: str
     priv mode: str
@@ -16,7 +16,7 @@ priv struct QueueEntryJson {
 @derive(std.Json)
 priv struct RecoveredJson {
     priv id: u64
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv prompt: str
     priv accepted_at: u64
@@ -24,21 +24,21 @@ priv struct RecoveredJson {
 
 @derive(std.Json)
 priv struct PromoteJson {
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv queue: Vec<QueueEntryJson>
 }
 
-priv fn thread_meta(c: viz.client.Client, project_id: u64, thread_id: u64) -> (str, bool) {
+priv fn thread_meta(c: viz.client.Client, project_id: Option<u64>, thread_id: u64) -> (str, bool) {
     for conv in c.snapshot().catalog.threads {
-        if conv.target.project.value == project_id && conv.target.thread.value == thread_id {
+        if conv.target.project_u64() == project_id && conv.target.thread.value == thread_id {
             return (conv.title.clone(), conv.halted)
         }
     }
     ("Thread $thread_id", false)
 }
 
-priv fn queue_entries(c: viz.client.Client, project_id: u64, thread_id: u64, filter_thread: bool) -> Vec<QueueEntryJson> {
+priv fn queue_entries(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, filter_thread: bool) -> Vec<QueueEntryJson> {
     let items = if filter_thread {
         c.queued_items(.Some(viz.client.destination(project_id, thread_id)))
     } else {
@@ -46,10 +46,10 @@ priv fn queue_entries(c: viz.client.Client, project_id: u64, thread_id: u64, fil
     }
     let out: Vec<QueueEntryJson> = []
     for item in items {
-        let (title, halted) = thread_meta(c, item.target.project.value, item.target.thread.value)
+        let (title, halted) = thread_meta(c, item.target.project_u64(), item.target.thread.value)
         out.push(QueueEntryJson {
             id: item.id.value,
-            project: item.target.project.value,
+            project: item.target.project_u64(),
             thread: item.target.thread.value,
             title,
             mode: item.mode.as_str(),
@@ -97,9 +97,9 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.PeerL
             let entries = match thread {
                 .Some(key) => {
                     let t = c.locate(key.as_key())?
-                    queue_entries(c, t.project.value, t.thread.value, true)
+                    queue_entries(c, t.project_u64(), t.thread.value, true)
                 }
-                .None => queue_entries(c, 0, 0, false)
+                .None => queue_entries(c, .None, 0, false)
             }
             write_queue_list(c, entries, json)?
         }
@@ -113,7 +113,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.PeerL
             for item in c.recovered_by(cmd.id) {
                 recovered.push(RecoveredJson {
                     id: item.id.value,
-                    project: item.target.project.value,
+                    project: item.target.project_u64(),
                     thread: item.target.thread.value,
                     prompt: item.prompt.clone(),
                     accepted_at: item.accepted_at.value,
@@ -136,8 +136,8 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.PeerL
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             if json {
-                let entries = queue_entries(c, t.project.value, t.thread.value, true)
-                let body = std.json.encode(PromoteJson { project: t.project.value, thread: t.thread.value, queue: entries })
+                let entries = queue_entries(c, t.project_u64(), t.thread.value, true)
+                let body = std.json.encode(PromoteJson { project: t.project_u64(), thread: t.thread.value, queue: entries })
                 std.sys.Stdio.write_out("$body\n")?
             }
         }

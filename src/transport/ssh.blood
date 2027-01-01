@@ -6,6 +6,7 @@ priv const SSH_MAX_OPTION_LEN: u64 = 512
 priv const SSH_MAX_REMOTE_ARG: u64 = 4096
 priv const SSH_STDERR_RING_CAP: u64 = 16 * 1024
 priv const SSH_POLL_SLICE_NS: u64 = 10_000_000u64
+priv const SSH_WRITE_TIMEOUT_NS: u64 = 10_000_000_000u64
 priv const SSH_MAX_TOTAL_TIMEOUT_NS: u64 = 120_000_000_000u64
 
 /// Errors produced by SSH target validation, command construction, framing, or stdio process I/O.
@@ -89,13 +90,6 @@ pub fn SshHost.parse(raw: str) -> SshHost fails { SshError } {
         if b < 0x21 || b >= 0x7f { fail .InvalidHost }
         if b == ':' { colons += 1 }
     }
-    if first == '[' {
-        if n < 4 || raw.byte(n - 1) != ']' || colons < 2 { fail .InvalidHost }
-        for i in 1u64..(n - 1) {
-            if !ssh_is_ipv6_char(raw.byte(i)) { fail .InvalidHost }
-        }
-        return SshHost { value: raw.clone() }
-    }
     if colons > 0 {
         if colons < 2 { fail .InvalidHost }
         for i in 0u64..n {
@@ -157,10 +151,18 @@ pub fn SshTarget.destination(target: SshTarget) -> str {
     }
 }
 
-priv fn ssh_is_blocked_option(key: str) -> bool {
+priv fn ssh_is_allowed_option(key: str) -> bool {
     let lower = std.text.ascii_lower_str(key)
     match lower {
-        "proxycommand" | "localcommand" | "permitlocalcommand" | "remotecommand" | "match" | "include" => true
+        "connecttimeout"
+        | "stricthostkeychecking"
+        | "userknownhostsfile"
+        | "identitiesonly"
+        | "compression"
+        | "addressfamily"
+        | "ipqos"
+        | "serveraliveinterval"
+        | "serveralivecountmax" => true
         _ => false
     }
 }
@@ -171,7 +173,7 @@ priv fn ssh_validate_option(key: str, value: str) fails { SshError } {
     for i in 1u64..key.len() {
         if !ssh_is_ascii_alnum(key.byte(i)) { fail .InvalidOption }
     }
-    if ssh_is_blocked_option(key) { fail .InvalidOption }
+    if !ssh_is_allowed_option(key) { fail .InvalidOption }
     if value.is_empty() || value.len() > SSH_MAX_OPTION_LEN { fail .InvalidOption }
     if value.byte(0) == '-' { fail .InvalidOption }
     for i in 0u64..value.len() {
@@ -419,17 +421,66 @@ priv fn ssh_pop_framed(mut framer: StreamFramer) -> Option<Message> fails { SshE
     }
 }
 
-fn SshStream.write_message(mut s: SshStream, msg: Message) fails { SshError } {
+priv fn SshStream.finish_eof(mut s: SshStream) -> Message fails { SshError } {
+    s.drain_stderr()
+    s.framer.mark_eof()
+    match (try s.framer.next_frame()) {
+        .Ok(.Some(msg)) => msg
+        .Ok(.None) => fail s.fail_closed()
+        .Err(.Truncated) => {
+            s.drain_stderr()
+            let diag = s.stderr_ring.text()
+            if !diag.is_empty() { fail .ClosedWithStderr(diag) }
+            fail .Transport(.Truncated)
+        }
+        .Err(err) => fail .Transport(err)
+    }
+}
+
+fn SshStream.write_message(
+    mut s: SshStream,
+    msg: Message,
+    timeout_ns: u64 = SSH_WRITE_TIMEOUT_NS,
+) needs { std.sys.Clock } fails { SshError } {
     s.drain_stderr()
     let frame = try { encode(msg)? } catch {
         err => fail .Transport(err)
     }
-    try { s.child.write_all(frame.view_of())? } catch {
-        std.sys.IoError { kind: .BrokenPipe, .. } => fail s.fail_closed()
-        err => {
-            s.drain_stderr()
-            fail .Io(err)
+    let bytes = frame.view_of()
+    let off = 0u64
+    let start = std.sys.Clock.now()
+    let idle_deadline = std.u64.saturating_add(start, timeout_ns)
+    let scaled_cap = if timeout_ns > SSH_MAX_TOTAL_TIMEOUT_NS / 6u64 {
+        SSH_MAX_TOTAL_TIMEOUT_NS
+    } else {
+        timeout_ns * 6u64
+    }
+    let hard_deadline = std.u64.saturating_add(start, std.num.max(timeout_ns, scaled_cap))
+    while off < bytes.len {
+        s.drain_stderr()
+        let wrote = try { s.child.write_some(bytes[off..bytes.len])? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                s.drain_stderr()
+                let now = std.sys.Clock.now()
+                let effective = std.num.min(idle_deadline, hard_deadline)
+                if now >= effective {
+                    fail .Io(std.sys.io(.TimedOut, "ssh write"))
+                }
+                let slice = std.num.min(effective - now, SSH_POLL_SLICE_NS)
+                std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+                continue
+            }
+            std.sys.IoError { kind: .BrokenPipe, .. } => fail s.fail_closed()
+            err => {
+                s.drain_stderr()
+                fail .Io(err)
+            }
         }
+        if wrote == 0u64 {
+            fail s.fail_closed()
+        }
+        off += wrote
+        idle_deadline = std.num.min(hard_deadline, std.u64.saturating_add(std.sys.Clock.now(), timeout_ns))
     }
     s.drain_stderr()
 }
@@ -446,9 +497,7 @@ fn SshStream.poll_message(mut s: SshStream, timeout_ns: u64 = 0) -> Option<Messa
             return .None
         }
         std.sys.IoError { kind: .BrokenPipe, .. } => {
-            s.framer.mark_eof()
-            if ssh_pop_framed(mut s.framer)? is .Some(msg) { return .Some(msg) }
-            fail s.fail_closed()
+            return .Some(s.finish_eof()?)
         }
         err => {
             s.drain_stderr()
@@ -457,16 +506,14 @@ fn SshStream.poll_message(mut s: SshStream, timeout_ns: u64 = 0) -> Option<Messa
     }
     s.drain_stderr()
     if count == 0 {
-        s.framer.mark_eof()
-        if ssh_pop_framed(mut s.framer)? is .Some(msg) { return .Some(msg) }
-        fail s.fail_closed()
+        return .Some(s.finish_eof()?)
     }
     s.framer.push_bytes(chunk.view_of())
     ssh_pop_framed(mut s.framer)?
 }
 
-pub fn SshStream.send_request(mut s: SshStream, move req: Request) fails { SshError } {
-    s.write_message(.Ask(move req))?
+pub fn SshStream.send_request(mut s: SshStream, move req: Request, timeout_ns: u64 = SSH_WRITE_TIMEOUT_NS) needs { std.sys.Clock } fails { SshError } {
+    s.write_message(.Ask(move req), timeout_ns)?
 }
 
 pub fn SshStream.poll_response(mut s: SshStream, timeout_ns: u64 = 0) -> Option<Response> fails { SshError } {
@@ -506,8 +553,8 @@ pub fn SshStream.receive_response(mut s: SshStream, timeout_ns: u64 = 10_000_000
     }
 }
 
-pub fn SshStream.send_response(mut s: SshStream, move res: Response) fails { SshError } {
-    s.write_message(.Answer(move res))?
+pub fn SshStream.send_response(mut s: SshStream, move res: Response, timeout_ns: u64 = SSH_WRITE_TIMEOUT_NS) needs { std.sys.Clock } fails { SshError } {
+    s.write_message(.Answer(move res), timeout_ns)?
 }
 
 pub fn SshStream.close(move s: SshStream) needs { std.sys.Process } {

@@ -222,6 +222,9 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         std.sys.Fs.make_dir_all(new_dir)?
         std.sys.write_text(source, "external")?
 
+        // Fresh server starts with zero projects (no fake bootstrap "local" project).
+        assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["project", "list", "--json"])?))? == 0)
+
         // Project creation defaults --dir to current working directory when omitted.
         let cwd_proj_dir = std.path.join(cfg.root, "cwd_proj")
         std.sys.Fs.make_dir_all(cwd_proj_dir)?
@@ -229,14 +232,14 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         let cwd_cur = std.json.Cursor.new(cwd_created)
         assert(cwd_cur.field("name")?.as_str()? == "cwd-demo")
         assert(cwd_cur.field("cwd")?.as_str()? == cwd_proj_dir)
-        assert(cwd_cur.field("project")?.as_u64()? == 2)
+        assert(cwd_cur.field("project")?.as_u64()? == 1)
         proc_confirm_delete(cfg, "project", "cwd-demo")?
 
-        // Auto-assigned project ID (gets 3 since 1=local and deleted 2 is never reused).
-        // Project 2 allocated lead thread 3 (retired on delete), so project 3 gets permanent lead thread 4.
+        // Auto-assigned project ID (gets 2 since deleted 1 is never reused).
+        // Project 1 allocated lead thread 3 (retired on delete), so project 2 gets permanent lead thread 4.
         let created_proj = proc_cli(cfg, ["project", "create", "draft", "--dir", old_dir.clone(), "--json"])?
         let cp_cur = std.json.Cursor.new(created_proj)
-        assert(cp_cur.field("project")?.as_u64()? == 3 && cp_cur.field("lead")?.as_u64()? == 4)
+        assert(cp_cur.field("project")?.as_u64()? == 2 && cp_cur.field("lead")?.as_u64()? == 4)
         assert(cp_cur.field("name")?.as_str()? == "draft" && cp_cur.field("cwd")?.as_str()? == old_dir)
         let _ = proc_cli(cfg, ["project", "rename", "draft", "Atlas"])?
         project_json = proc_cli(cfg, ["project", "show", "Atlas", "--json"])?
@@ -253,8 +256,10 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         let created_child = proc_cli(cfg, ["thread", "create", "Child", "--project", "Atlas", "--parent", "Parent", "--json"])?
         let cc_cur = std.json.Cursor.new(created_child)
         assert(cc_cur.field("thread")?.as_u64()? == 6 && cc_cur.field("parent")?.as_u64()? == 5)
-        let _ = proc_cli_expect(cfg, ["thread", "create", "wrong", "--project", "local", "--parent", "Parent"], 3)?
-        assert(proc_cli(cfg, ["thread", "create", "Child", "--project", "local"])? == "7\n")
+        let _ = proc_cli_expect(cfg, ["thread", "create", "wrong", "--project", "missing", "--parent", "Parent"], 3)?
+        assert(proc_cli(cfg, ["thread", "create", "Child"])? == "7\n")
+        let projectless_row = proc_cli(cfg, ["thread", "show", "7", "--json"])?
+        assert(std.json.Cursor.new(projectless_row).field("project")?.decode<Option<u64>>()?.is_none())
         let _ = proc_cli_expect(cfg, ["send", "Child", "ambiguous"], 3)?
         assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["search", "ambiguous", "--json"])?))? == 0)
         let _ = proc_cli(cfg, ["thread", "rename", "7", "Other"])?
@@ -271,10 +276,10 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         assert(dirs2[dirs2.len() - 1] == old_dir)
         before = proc_cli(cfg, ["show", "Child"])?
         let _ = proc_cli_expect(cfg, ["project", "move", "Atlas", "--dir", "relative"], 2)?
-        proc_assert_json_eq(proc_cli(cfg, ["project", "show", "3", "--json"])?, project_json)?
+        proc_assert_json_eq(proc_cli(cfg, ["project", "show", "2", "--json"])?, project_json)?
         for invalid in [source.clone(), std.path.join(cfg.root, "missing")] {
             let _ = proc_cli_expect(cfg, ["project", "move", "Atlas", "--dir", invalid.clone()], 3)?
-            proc_assert_json_eq(proc_cli(cfg, ["project", "show", "3", "--json"])?, project_json)?
+            proc_assert_json_eq(proc_cli(cfg, ["project", "show", "2", "--json"])?, project_json)?
         }
         let _ = proc_cli(cfg, ["project", "move", "Atlas", "--dir", new_dir.clone()])?
         proc_wait_dead(warm)?
@@ -326,9 +331,9 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         let refusal = proc_cli(cfg, ["show", "2"])?
         assert(refusal.contains("Refused") && !refusal.contains("secret"))
 
-        let current_proj = proc_cli(cfg, ["project", "show", "3", "--json"])?
+        let current_proj = proc_cli(cfg, ["project", "show", "2", "--json"])?
         let cur_p = std.json.Cursor.new(current_proj)
-        assert(cur_p.field("project")?.as_u64()? == 3 && cur_p.field("lead")?.as_u64()? == 4)
+        assert(cur_p.field("project")?.as_u64()? == 2 && cur_p.field("lead")?.as_u64()? == 4)
         assert(cur_p.field("name")?.as_str()? == "Atlas" && cur_p.field("cwd")?.as_str()? == new_dir)
 
         let atlas_tree = proc_cli(cfg, ["list", "--project", "Atlas", "--tree", "--json"])?
@@ -369,10 +374,10 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
 
         let env_child_json = proc_cli_expect(cfg, ["run", "child from env", "--detach", "--json"], 0, "", [("VIZ_THREAD", "6")])?
         let env_child_id = std.json.Cursor.new(env_child_json).field("thread")?.as_u64()?
-        assert(std.json.Cursor.new(env_child_json).field("project")?.as_u64()? == 3)
+        assert(std.json.Cursor.new(env_child_json).field("project")?.as_u64()? == 2)
         let env_child_row = proc_cli(cfg, ["thread", "show", "$env_child_id", "--json"])?
         assert(std.json.Cursor.new(env_child_row).field("parent")?.as_u64()? == 6)
-        assert(std.json.Cursor.new(env_child_row).field("project")?.as_u64()? == 3)
+        assert(std.json.Cursor.new(env_child_row).field("project")?.as_u64()? == 2)
         proc_show_contains(cfg, "$env_child_id", "started child from env\n[completed]")?
         let vt_child = proc_read_lines(cfg.root, "viz_threads")?
         assert(vt_child[vt_child.len() - 1] == "$env_child_id" || vt_child[vt_child.len() - 1] == "6")
@@ -380,10 +385,10 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
 
         let env_root_json = proc_cli_expect(cfg, ["run", "root from env", "--root", "--detach", "--json"], 0, "", [("VIZ_THREAD", "6")])?
         let env_root_id = std.json.Cursor.new(env_root_json).field("thread")?.as_u64()?
-        assert(std.json.Cursor.new(env_root_json).field("project")?.as_u64()? == 1)
+        assert(std.json.Cursor.new(env_root_json).field("project")?.decode<Option<u64>>()?.is_none())
         let env_root_row = proc_cli(cfg, ["thread", "show", "$env_root_id", "--json"])?
         assert(std.json.Cursor.new(env_root_row).field("parent")?.as_u64()? == 0)
-        assert(std.json.Cursor.new(env_root_row).field("project")?.as_u64()? == 1)
+        assert(std.json.Cursor.new(env_root_row).field("project")?.decode<Option<u64>>()?.is_none())
         proc_show_contains(cfg, "$env_root_id", "started root from env\n[completed]")?
         let vt_root = proc_read_lines(cfg.root, "viz_threads")?
         assert(vt_root[vt_root.len() - 1] == "$env_root_id")
@@ -413,9 +418,9 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["search", "' OR 1=1 --", "--json"])?))? == 0)
 
         // delete-with-clear-consequences: human preview includes confirm command.
-        let human_preview = proc_cli(cfg, ["project", "delete", "3"])?
-        assert(human_preview.contains("project 3 (Atlas)") && human_preview.contains("viz project delete 3 --confirm "))
-        let preview_raw = proc_cli(cfg, ["project", "delete", "3", "--json"])?
+        let human_preview = proc_cli(cfg, ["project", "delete", "2"])?
+        assert(human_preview.contains("project 2 (Atlas)") && human_preview.contains("viz project delete 2 --confirm "))
+        let preview_raw = proc_cli(cfg, ["project", "delete", "2", "--json"])?
         let prev_cur = std.json.Cursor.new(preview_raw)
         assert(proc_json_u64s(prev_cur.field("conversations")?, "thread")? == [4, 5, 6])
         assert(proc_json_count(prev_cur.field("projects")?)? == 1)
@@ -431,11 +436,11 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         proc_confirm_delete(cfg, "project", "Atlas", 3)?
         proc_confirm_delete(cfg, "thread", "6", 3)?
         let _ = proc_cli_expect(cfg, ["thread", "archive", "6"], 3)?
-        let _ = proc_cli_expect(cfg, ["project", "move", "3", "--dir", old_dir.clone()], 3)?
+        let _ = proc_cli_expect(cfg, ["project", "move", "2", "--dir", old_dir.clone()], 3)?
         let _ = proc_cli(cfg, ["stop", "6"])?
         proc_show_contains(cfg, "6", "[cancelled]")?
         let _ = proc_cli(cfg, ["wait", "Parent", "--brief", "--timeout", "10s"])?
-        let _ = proc_cli_expect(cfg, ["project", "delete", "3", "--confirm", stale_confirm], 3)?
+        let _ = proc_cli_expect(cfg, ["project", "delete", "2", "--confirm", stale_confirm], 3)?
         proc_confirm_delete(cfg, "thread", "6")?
         assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["search", "Atlas child", "--json"])?))? == 0)
         let remaining_atlas = proc_cli(cfg, ["list", "--project", "Atlas", "--tree", "--json"])?
@@ -459,16 +464,16 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         assert(proc_cli(cfg, ["show", "1"])? == surviving)
 
         run_id = next_auto + 1
-        // viz run creates an auto-assigned thread and sends in one step.
+        // viz run creates an auto-assigned projectless thread and sends in one step.
         let run_json = proc_cli(cfg, ["run", "one shot", "--json"])?
         let rj_cur = std.json.Cursor.new(run_json)
-        assert(rj_cur.field("project")?.as_u64()? == 1 && rj_cur.field("thread")?.as_u64()? == run_id)
+        assert(rj_cur.field("project")?.decode<Option<u64>>()?.is_none() && rj_cur.field("thread")?.as_u64()? == run_id)
         assert(rj_cur.field("status")?.as_str()? == "completed" && rj_cur.field("output")?.as_str()? == "started one shot")
 
         // viz run - --detach reads prompt from stdin and prints the new thread ID.
         let run_detach = proc_cli_stdin(cfg, ["run", "-", "--detach", "--json"], "from stdin")?
         let rd_cur = std.json.Cursor.new(run_detach)
-        assert(rd_cur.field("project")?.as_u64()? == 1 && rd_cur.field("thread")?.as_u64()? == run_id + 1)
+        assert(rd_cur.field("project")?.decode<Option<u64>>()?.is_none() && rd_cur.field("thread")?.as_u64()? == run_id + 1)
         proc_show_contains(cfg, "${run_id + 1}", "started from stdin\n[completed]")?
 
         // A child that exits during negotiation still owns a failure record with its real stderr.
@@ -488,10 +493,10 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
 
         assert(proc_cli(cfg, ["show", "1"])? == surviving)
         assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["search", "Atlas", "--json"])?))? == 0)
-        assert(proc_json_u64s(std.json.Cursor.new(proc_cli(cfg, ["project", "list", "--json"])?), "project")? == [1])
+        assert(proc_json_u64s(std.json.Cursor.new(proc_cli(cfg, ["project", "list", "--json"])?), "project")?.is_empty())
         assert(proc_json_u64s(std.json.Cursor.new(proc_cli(cfg, ["list", "--json"])?), "thread")? == [1, 2, 7, run_id, run_id + 1, run_id + 2])
-        // Deleted projects 2 and 3 are never reused.
-        assert(proc_cli(cfg, ["project", "create", "fresh", "--dir", old_dir.clone()])? == "4\n")
+        // Deleted projects 1 and 2 are never reused.
+        assert(proc_cli(cfg, ["project", "create", "fresh", "--dir", old_dir.clone()])? == "3\n")
         server
     }
     proc_shutdown_server(move s3, cfg)?

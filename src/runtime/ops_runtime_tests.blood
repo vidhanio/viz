@@ -260,7 +260,7 @@ priv fn opsrt_hello_via_socket(
     mut r: Runtime,
     peer: viz.transport.PeerId,
     now: viz.contract.Timestamp,
-) needs { sql.Db, std.sys.Net, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, viz.transport.Error } {
+) needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.transport.Error } {
     stream.send(.Hello(viz.transport.VERSION))?
     let handled = r.step(peer, now)?
     assert(handled)
@@ -273,7 +273,7 @@ priv fn opsrt_submit_via_socket(
     peer: viz.transport.PeerId,
     move cmd: viz.contract.Command,
     now: viz.contract.Timestamp,
-) -> viz.contract.Reply needs { sql.Db, std.sys.Net, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, viz.transport.Error } {
+) -> viz.contract.Reply needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.transport.Error } {
     stream.send(.Submit(move cmd))?
     let handled = r.step(peer, now)?
     assert(handled)
@@ -329,8 +329,8 @@ test "ops runtime: structured server and per-thread logs persist offline with ze
 
             let machine = viz.contract.Machine { value: 1 }
             let sess = viz.contract.SessionId { value: 42 }
-            let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
-            let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+            let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+            let t2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
             let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
 
             {
@@ -452,11 +452,7 @@ test "ops runtime: startup ServerOps validates config and drives systemd notify/
             std.sys.write_text(config_path, opsrt_config_v1(v1_secret, v1_quota))?
 
             let bridge = SystemdBridge {
-                session: systemd.Session.new(
-                    .None,
-                    .Some(systemd.WatchdogSchedule { timeout_usec: 20_000_000u64, heartbeat_usec: 10_000_000u64 }),
-                ),
-                activation: .None,
+                watchdog: .Some(WatchdogSchedule { timeout_usec: 20_000_000u64, heartbeat_usec: 10_000_000u64 }),
             }
             let ops = ServerOps.from_file(state_dir, config_path, move bridge)?
             assert(ops.program() == "/bin/alpha")
@@ -471,17 +467,17 @@ test "ops runtime: startup ServerOps validates config and drives systemd notify/
 
                     let base_ns = 1_000_000_000u64
                     ops.notify_ready(base_ns)
-                    assert(ops.systemd.session.phase() == .Ready)
+                    assert(ops.systemd.phase() == .Ready)
 
                     // With NOTIFY_SOCKET unset, watchdog_due detects overdue heartbeat without advancing sent count.
                     assert(!ops.tick_watchdog(base_ns + 5_000_000_000u64))
-                    assert(!ops.systemd.session.watchdog_overdue((base_ns + 5_000_000_000u64) / 1_000u64))
-                    assert(ops.systemd.session.watchdog_overdue((base_ns + 11_000_000_000u64) / 1_000u64))
+                    assert(!ops.systemd.watchdog_due((base_ns + 5_000_000_000u64) / 1_000u64))
+                    assert(ops.systemd.watchdog_due((base_ns + 11_000_000_000u64) / 1_000u64))
                     assert(!ops.tick_watchdog(base_ns + 11_000_000_000u64))
-                    assert(ops.systemd.session.watchdog_ping_count() == 0u64)
+                    assert(ops.systemd.watchdog_ping_count() == 0u64)
 
                     begin_server_shutdown(mut ops, mut r)
-                    assert(ops.systemd.session.phase() == .Stopping)
+                    assert(ops.systemd.phase() == .Stopping)
                 }
             }
 
@@ -526,7 +522,7 @@ test "ops runtime: begin_server_shutdown notifies systemd, drops peers, removes 
                     assert(r.peer_ids().len() == 1u64)
 
                     begin_server_shutdown(mut ops, mut r)
-                    assert(ops.systemd.session.phase() == .Stopping)
+                    assert(ops.systemd.phase() == .Stopping)
                     assert(r.peer_ids().is_empty())
                 }
             }
@@ -598,7 +594,7 @@ models = ["b1"]
                 assert((try try_accept_peer(mut r)) == .Err(.Unavailable))
 
                 // 2. Stale/already-resolved steering returns false cleanly instead of failing Error.Unavailable.
-                let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+                let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
                 assert(!(r.resolve_steering_if_active(t1, viz.contract.QueueId { value: 999 }, .Uncertain, "stale")?))
 
                 // 3. Discovery updates the worker's harness_name ("alpha"), NOT t.next_selection ("beta").

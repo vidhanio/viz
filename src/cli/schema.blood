@@ -79,8 +79,10 @@ pub enum Action {
     Server { action: ServerAction }
     /// Create a thread and send a prompt in one step.
     Run {
-        @cli.Command(value_name: "PROJECT", help: "Project ID or unique exact name (defaults to local)")
+        @cli.Command(value_name: "PROJECT", help: "Project ID or unique exact name (omit for projectless thread)")
         project: Option<TargetRef>
+        @cli.Command(long: "dir", value_name: "PATH", conflicts: "worktree", help: "Optional absolute working directory for this thread")
+        dir: Option<DirArg>
         @cli.Command(value_name: "TITLE", help: "Thread title (defaults to \"Thread <id>\")")
         title: Option<str>
         @cli.Command(value_name: "THREAD", help: "Optional parent thread ID or unique exact title")
@@ -354,10 +356,12 @@ pub enum ProjectAction {
 /// Thread subcommands.
 @derive(cli.Command)
 pub enum ThreadAction {
-    /// Create a thread in a project, optionally under a parent thread.
+    /// Create a thread, optionally attached to a project or under a parent thread.
     Create {
-        @cli.Command(value_name: "PROJECT", help: "Project ID or unique exact name (defaults to local)")
+        @cli.Command(value_name: "PROJECT", help: "Project ID or unique exact name (omit for projectless thread)")
         project: Option<TargetRef>
+        @cli.Command(long: "dir", value_name: "PATH", help: "Optional absolute working directory for this thread")
+        dir: Option<DirArg>
         @cli.Command(value_name: "THREAD", help: "Optional parent thread ID or unique exact title")
         parent: Option<TargetRef>
         @cli.Command(conflicts: "parent", help: "Create a root thread even when VIZ_THREAD is set")
@@ -385,24 +389,14 @@ pub enum ThreadAction {
         @cli.Command(positional: true, value_name: "TITLE", help: "New thread title")
         title: str
     }
-    /// Override a thread's working directory, return to the project directory, or move it to another machine.
+    /// Override a thread's working directory or return to the project directory.
     Move {
-        @cli.Command(long: "dir", value_name: "PATH", conflicts: "inherit to", help: "Existing absolute directory")
+        @cli.Command(long: "dir", value_name: "PATH", conflicts: "inherit", help: "Existing absolute directory")
         dir: Option<DirArg>
-        @cli.Command(conflicts: "dir to", help: "Inherit the project's working directory")
+        @cli.Command(conflicts: "dir", help: "Inherit the project's working directory")
         inherit: bool
-        @cli.Command(value_name: "MACHINE", conflicts: "dir inherit", help: "Move this thread to another configured machine")
-        to: Option<MachineArg>
-        @cli.Command(long: "transfer-id", value_name: "ID", help: "Explicit transfer ID for idempotent retry or abort (requires --to)")
-        transfer_id: Option<TransferIdArg>
-        @cli.Command(value_name: "PROJECT", help: "Destination project ID or unique exact name (defaults to local; requires --to)")
-        project: Option<TargetRef>
-        @cli.Command(long: "dest-dir", value_name: "PATH", help: "Optional empty absolute destination directory on the target machine (requires --to)")
-        dest_dir: Option<DirArg>
-        @cli.Command(help: "Abort an in-flight transfer before adoption (requires --to and --transfer-id)")
-        abort: bool
-        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title (defaults to VIZ_THREAD)")
-        thread: Option<TargetRef>
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
+        thread: TargetRef
     }
     /// Update a thread's next-turn harness, model, or effort.
     Set {
@@ -507,7 +501,7 @@ pub enum BotAction {
         instructions: Option<str>
         @cli.Command(value_name: "PROFILE", help: "Optional configured [connectors.discord.<profile>] slug to bind 1:1")
         discord: Option<DiscordProfileArg>
-        @cli.Command(value_name: "ID", help: "Project ID or unique exact name (defaults to local)")
+        @cli.Command(value_name: "ID", help: "Optional project ID or unique exact name (omit for projectless bot)")
         project: Option<TargetRef>
         @cli.Command(positional: true, value_name: "TITLE", help: "Bot title")
         title: str
@@ -567,21 +561,6 @@ pub enum WatchAction {
 /// Local Git repository inspection subcommands.
 @derive(cli.Command)
 pub enum GitAction {
-    /// Show repository status (branch, HEAD, staged/unstaged/untracked entries).
-    Status {
-        @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
-        dir: Option<DirArg>
-    }
-    /// List local branches and their HEAD commits.
-    Branches {
-        @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
-        dir: Option<DirArg>
-    }
-    /// List tracked, modified, and untracked repository files.
-    Files {
-        @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
-        dir: Option<DirArg>
-    }
     /// Compute a unified diff for the working tree, index, commit, or branch range.
     Diff {
         @cli.Command(long: "dir", value_name: "PATH", help: "Repository directory (defaults to current directory)")
@@ -626,18 +605,6 @@ pub enum WorktreeAction {
         @cli.Command(value_name: "DURATION", help: "Setup command timeout (e.g. 30s, 2m; defaults to 60s)")
         timeout: Option<DurationArg>
         @cli.Command(positional: true, value_name: "PATH", help: "Destination path for the new linked worktree")
-        path: DirArg
-    }
-    /// Copy uncommitted and untracked working-tree files between worktrees without touching index or stash.
-    Copy {
-        @cli.Command(positional: true, value_name: "SRC", help: "Source repository or worktree directory")
-        src: DirArg
-        @cli.Command(positional: true, value_name: "DST", help: "Destination worktree directory")
-        dst: DirArg
-    }
-    /// Preview uncommitted files, untracked files, and unmerged commits before removing a worktree.
-    Preview {
-        @cli.Command(positional: true, value_name: "PATH", help: "Linked worktree directory to inspect")
         path: DirArg
     }
     /// Remove a linked worktree when safe, or forcibly with --force.

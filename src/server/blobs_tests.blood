@@ -31,7 +31,7 @@ priv fn b_dispatch_queued(mut s: State, target: viz.contract.Target, id: viz.con
 
 test "ordered attachments survive send, queue, promote, dispatch, takeback, and referenced_blobs" {
     let machine = viz.contract.Machine { value: 1 }
-    let t = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+    let t = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
     let s = State.new(machine, "/work")
 
     let start_plan = s.decide(viz.contract.Command {

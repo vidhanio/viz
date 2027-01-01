@@ -29,10 +29,6 @@ fn ProtocolState.reset(mut p: ProtocolState) {
     p.ready = false
 }
 
-fn ProtocolState.can_blob_roundtrip(p: ProtocolState) -> bool {
-    p.ready && p.waiting.is_none()
-}
-
 fn ProtocolState.peek_waiting(p: ProtocolState) -> viz.transport.Request fails { viz.transport.Error } {
     let .Some(req) = p.waiting.clone() else { fail .OutOfOrder }
     req
@@ -73,24 +69,18 @@ fn ProtocolState.accept_wire_response(
         .Idle => {
             if !(req is .Next) { fail .OutOfOrder }
         }
-        .TransferState(_) => {
-            if !(req is .TransferStatus(_)) { fail .OutOfOrder }
+        .BlobStored(_) => {
+            if !(req is .PutBlob { .. }) { fail .OutOfOrder }
         }
-        .TransferStaged { .. } => {
-            if !(req is .TransferPrepare { .. }) { fail .OutOfOrder }
+        .BlobData { .. } => {
+            if !(req is .GetBlob(_)) { fail .OutOfOrder }
         }
-        .TransferDone(_) => {
-            if !(req is .TransferAdopt { .. } | .TransferArchiveSource { .. }) { fail .OutOfOrder }
+        .BlobsCleaned { .. } => {
+            if !(req is .CleanupBlobs { .. }) { fail .OutOfOrder }
         }
-        .TransferAborted { .. } => {
-            if !(req is .TransferAbort { .. }) { fail .OutOfOrder }
+        .Refused(_) => {
+            if !(req is .PutBlob { .. } | .GetBlob(_) | .CleanupBlobs { .. }) { fail .OutOfOrder }
         }
-        .TransferRefused(_) => {
-            if !(req is .TransferStatus(_) | .TransferPrepare { .. } | .TransferAdopt { .. } | .TransferArchiveSource { .. } | .TransferAbort { .. }) {
-                fail .OutOfOrder
-            }
-        }
-        .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
     }
 }
 
@@ -138,8 +128,7 @@ fn ProtocolState.apply_response(
             p.last_batch_full = false
             .Idle
         }
-        .Usage(_) | .Connectors(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_)
-        | .TransferState(_) | .TransferStaged { .. } | .TransferDone(_) | .TransferAborted { .. } | .TransferRefused(_) => fail .OutOfOrder
+        .Usage(_) | .Connectors(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_) => fail .OutOfOrder
     }
 }
 
@@ -348,24 +337,19 @@ fn decode_cleanup_blobs(move res: viz.transport.Response) -> BlobCleanupResult f
     }
 }
 
-priv fn Connection.blob_roundtrip(mut link: Connection, move req: viz.transport.Request) -> viz.transport.Response needs { std.sys.Net } fails { BlobFailure } {
-    if !link.proto.can_blob_roundtrip() { fail .Lost }
-    try {
-        link.stream.send(move req)?
-        link.stream.receive()?
-    } catch {
-        viz.transport.Error.Limit | viz.transport.Error.Busy => fail .Capacity
-        _ => fail .Lost
-    }
-}
-
 pub fn Connection.put_blob(
     mut link: Connection,
     move bytes: Vec<u8>,
     filename: str,
     mime: Option<str> = .None,
 ) -> viz.contract.BlobRef needs { std.sys.Net } fails { BlobFailure } {
-    let res = link.blob_roundtrip(.PutBlob { bytes: move bytes, filename: filename.clone(), mime: mime.clone() })?
+    let res = try {
+        link.request(.PutBlob { bytes: move bytes, filename: filename.clone(), mime: mime.clone() })?
+        link.receive_response()?
+    } catch {
+        viz.transport.Error.Limit | viz.transport.Error.Busy => fail .Capacity
+        _ => fail .Lost
+    }
     decode_put_blob(move res)?
 }
 
@@ -373,7 +357,13 @@ pub fn Connection.get_blob(
     mut link: Connection,
     digest: viz.contract.BlobDigest,
 ) -> BlobPayload needs { std.sys.Net } fails { BlobFailure } {
-    let res = link.blob_roundtrip(.GetBlob(digest.clone()))?
+    let res = try {
+        link.request(.GetBlob(digest.clone()))?
+        link.receive_response()?
+    } catch {
+        viz.transport.Error.Limit | viz.transport.Error.Busy => fail .Capacity
+        _ => fail .Lost
+    }
     decode_get_blob(move res)?
 }
 
@@ -381,6 +371,12 @@ pub fn Connection.cleanup_blobs(
     mut link: Connection,
     retention_ns: u64,
 ) -> BlobCleanupResult needs { std.sys.Net } fails { BlobFailure } {
-    let res = link.blob_roundtrip(.CleanupBlobs { retention_ns })?
+    let res = try {
+        link.request(.CleanupBlobs { retention_ns })?
+        link.receive_response()?
+    } catch {
+        viz.transport.Error.Limit | viz.transport.Error.Busy => fail .Capacity
+        _ => fail .Lost
+    }
     decode_cleanup_blobs(move res)?
 }

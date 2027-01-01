@@ -26,7 +26,6 @@ priv fn b_member_policies() -> Vec<MemberPolicy> {
     [
         MemberPolicy { name: "acp", path: "pkg/acp", pure: true, check_sources: true, local_sources_only: true, allowed_deps: ["jsonrpc"] },
         MemberPolicy { name: "discord", path: "pkg/discord", pure: true, check_sources: true, local_sources_only: true, allowed_deps: ["ratelimit"] },
-        MemberPolicy { name: "systemd", path: "pkg/systemd", pure: true, check_sources: true, local_sources_only: true, allowed_deps: [] },
         MemberPolicy { name: "viz.contract", path: "src/contract", pure: true, check_sources: true, local_sources_only: false, allowed_deps: [] },
         MemberPolicy { name: "viz.server", path: "src/server", pure: true, check_sources: true, local_sources_only: false, allowed_deps: ["decimal", "viz.contract"] },
         MemberPolicy { name: "viz.client", path: "src/client", pure: true, check_sources: true, local_sources_only: false, allowed_deps: ["decimal", "viz.contract"] },
@@ -37,7 +36,7 @@ priv fn b_member_policies() -> Vec<MemberPolicy> {
             pure: false,
             check_sources: false,
             local_sources_only: false,
-            allowed_deps: ["acp", "cache", "config", "discord", "git", "http", "image", "log", "schedule", "systemd", "tar", "time", "tls", "toml", "sql", "sql.sqlite", "viz.server", "viz.contract", "viz.transport"],
+            allowed_deps: ["acp", "cache", "config", "discord", "git", "http", "image", "log", "schedule", "time", "tls", "toml", "sql", "sql.sqlite", "viz.server", "viz.contract", "viz.transport"],
         },
         MemberPolicy { name: "viz.connection", path: "src/connection", pure: false, check_sources: false, local_sources_only: false, allowed_deps: ["viz.client", "viz.contract", "viz.transport"] },
         MemberPolicy { name: "viz.cli", path: "src/cli", pure: false, check_sources: false, local_sources_only: false, allowed_deps: ["viz.client", "viz.connection"] },
@@ -48,7 +47,7 @@ priv fn b_member_policies() -> Vec<MemberPolicy> {
             pure: false,
             check_sources: false,
             local_sources_only: false,
-            allowed_deps: ["acp", "discord", "systemd", "viz.contract", "viz.server", "viz.client", "viz.transport", "viz.runtime", "viz.connection", "viz.cli", "sql", "sql.sqlite"],
+            allowed_deps: ["acp", "discord", "viz.contract", "viz.server", "viz.client", "viz.transport", "viz.runtime", "viz.connection", "viz.cli", "sql", "sql.sqlite"],
         },
         MemberPolicy { name: "verify", path: "vendor/verify", pure: true, check_sources: false, local_sources_only: false, allowed_deps: [] },
     ]
@@ -72,7 +71,6 @@ priv fn b_pinned_policies() -> Vec<PinnedPolicy> {
         PinnedPolicy { name: "schedule", pure: false, deps: [] },
         PinnedPolicy { name: "sql", pure: false, deps: [] },
         PinnedPolicy { name: "sql.sqlite", pure: false, deps: ["sql", "bsqlite"] },
-        PinnedPolicy { name: "tar", pure: true, deps: [] },
         PinnedPolicy { name: "time", pure: false, deps: [] },
         PinnedPolicy { name: "tls", pure: false, deps: [] },
         PinnedPolicy { name: "tls.io", pure: false, deps: ["tls"] },

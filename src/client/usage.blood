@@ -49,7 +49,7 @@ pub fn summarize_usage_snapshot(
 ) -> UsageSummary {
     let scoped_targets: Option<Set<viz.contract.Target>> = match scope {
         .None => .None
-        .Some(target) if target.project.value == 0 => .None
+        .Some(target) if target.project.is_none() && target.thread.value == 0 => .None
         .Some(target) => {
             let allowed = Set.new<viz.contract.Target>()
             for t in catalog.subtree(target) {

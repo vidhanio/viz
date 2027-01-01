@@ -4,7 +4,7 @@ priv const Q_MACHINE: viz.contract.Machine = viz.contract.Machine { value: 1 }
 
 priv fn queue_target(thread: u64) -> viz.contract.Target {
     viz.contract.Target {
-        project: viz.contract.Project { value: 1 },
+        project: .None,
         thread: viz.contract.Thread { value: thread },
     }
 }

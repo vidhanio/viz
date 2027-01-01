@@ -18,7 +18,7 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
         let machine = viz.contract.Machine { value: 1 }
-        let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
         let t0 = utc_ts("2026-06-01T10:00:00Z")?
         let once_due = utc_ts("2026-06-01T10:15:00Z")?
         let rep_due = utc_ts("2026-06-01T11:00:00Z")?
@@ -60,7 +60,7 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(rt_submit(mut store, set_rep_cmd, t0, mut zones)?.result is .Accepted(_))
 
                 assert(store.state.snapshot_view().timers.len() == 2)
-                assert(sql"SELECT COUNT(*) FROM timers WHERE kind='once' AND project_id=1 AND thread_id=1".scalar<u64>()? == 1)
+                assert(sql"SELECT COUNT(*) FROM timers WHERE kind='once' AND project_id IS NULL AND thread_id=1".scalar<u64>()? == 1)
                 assert(sql"SELECT COUNT(*) FROM timers WHERE kind='repeating' AND name='hourly' AND cron='0 * * * *' AND tz='UTC'".scalar<u64>()? == 1)
                 assert(sql"SELECT next_timer FROM head WHERE singleton=1".scalar<u64>()? == 3)
             }
@@ -130,8 +130,8 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
         let machine = viz.contract.Machine { value: 1 }
-        let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
-        let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        let t2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
         let pre_dst = utc_ts("2026-03-07T12:00:00Z")?
         let dst_shifted = utc_ts("2026-03-08T07:00:00Z")?
 
@@ -171,7 +171,7 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].id == viz.contract.TimerId { value: 2 })
                 assert(store.state.snapshot_view().timers[0].prompt == "Replaced standup")
-                assert(sql"SELECT COUNT(*) FROM timers WHERE project_id=1 AND thread_id=1 AND name='standup'".scalar<u64>()? == 1)
+                assert(sql"SELECT COUNT(*) FROM timers WHERE project_id IS NULL AND thread_id=1 AND name='standup'".scalar<u64>()? == 1)
 
                 // Cancel-before-tick race: add two one-shots at same time, cancel first before tick.
                 let race_due = utc_ts("2026-03-07T13:00:00Z")?

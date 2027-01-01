@@ -76,13 +76,7 @@ priv fn drop_bg_target(mut p: WarmPool, target: viz.contract.Target) {
 }
 
 priv fn compare_targets(a: viz.contract.Target, b: viz.contract.Target) -> Ordering {
-    if a.project.value != b.project.value {
-        return if a.project.value < b.project.value { .Less } else { .Greater }
-    }
-    if a.thread.value != b.thread.value {
-        return if a.thread.value < b.thread.value { .Less } else { .Greater }
-    }
-    .Equal
+    a.cmp(b)
 }
 
 pub fn WarmPool.new(limits: WarmLimits) -> WarmPool {

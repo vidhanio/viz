@@ -527,7 +527,7 @@ priv fn drt_cmd(seq: u64, target: viz.contract.Target, move intent: viz.contract
     }
 }
 
-priv fn drt_fetch_connectors(mut r: Runtime, ts: viz.contract.Timestamp) -> Vec<viz.contract.ConnectorInfo> needs { sql.Db, std.sys.Fs, std.sys.Process } {
+priv fn drt_fetch_connectors(mut r: Runtime, ts: viz.contract.Timestamp) -> Vec<viz.contract.ConnectorInfo> needs { sql.Db, std.sys.Fs } {
     let resp_opt: Option<viz.transport.Response> = try r.handle_request(.Connectors, ts)
     let .Some(.Connectors(items)) = resp_opt else {
         assert(false)
@@ -599,7 +599,7 @@ allowed_channels = ["300"]
 
         // 1. Bind a bot thread to Discord profile "ops" and verify handshake + Request.Connectors!
         let create_reply = r.submit_internal(
-            drt_cmd(1u64, viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
+            drt_cmd(1u64, viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
                 title: "Ops Bot",
                 cwd: "",
                 instructions: "Handle Discord ops",
@@ -784,7 +784,7 @@ allow_dm = true
         let wall = viz.contract.Timestamp { value: 200u64 }
 
         let create_reply = r.submit_internal(
-            drt_cmd(1u64, viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
+            drt_cmd(1u64, viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
                 title: "Ops Bot",
                 cwd: "",
                 instructions: "Handle ops",
@@ -990,7 +990,7 @@ allowed_channels = ["910"]
         let now_ns: u64 = 1_000u64 * DRT_MS
         let wall = viz.contract.Timestamp { value: 300u64 }
         let create_reply = r.submit_internal(
-            drt_cmd(1u64, viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
+            drt_cmd(1u64, viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
                 title: "Ops Bot",
                 cwd: "",
                 instructions: "Handle ops",

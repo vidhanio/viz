@@ -70,7 +70,7 @@ pub fn Client.timers(c: Client, scope: viz.contract.TimerScope = .All) -> Vec<vi
     for t in c.view.timers {
         let include = match scope {
             .All => true
-            .Project(p) => t.target.project == p
+            .Project(p) => t.target.project == .Some(p)
             .Thread(target) => t.target == target
         }
         if include {

@@ -1,5 +1,0 @@
-Package {
-    name: "systemd"
-    caps: []
-    deps: []
-}

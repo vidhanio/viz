@@ -104,7 +104,7 @@ pub struct FederatedProject {
 pub fn FederatedProject.key(p: FederatedProject) -> RemoteKey {
     RemoteKey {
         machine: p.machine
-        target: viz.contract.Target { project: p.workspace.id, thread: viz.contract.Thread { value: 0 } }
+        target: viz.contract.Target.project_scope(p.workspace.id)
     }
 }
 

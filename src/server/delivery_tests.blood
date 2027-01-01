@@ -152,7 +152,7 @@ test "invalid delivery transitions fail cleanly during planning" {
     let wrong_machine = Finished { machine: viz.contract.Machine { value: 99 }, target: MODEL_TARGET, id: send.id }
     let wrong_target = Finished {
         machine: MODEL_MACHINE
-        target: viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 99 } }
+        target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 99 } }
         id: send.id
     }
 

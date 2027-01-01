@@ -174,86 +174,51 @@ priv fn validate_project(s: cli.Spec, cmd: cli.CmdId, move action: ProjectAction
     }
 }
 
-priv fn validate_thread(s: cli.Spec, cmd: cli.CmdId, move action: ThreadAction, move machine: Option<MachineArg>, caller: CallerEnv, json: bool) -> Parsed {
+priv fn validate_thread(
+    s: cli.Spec,
+    cmd: cli.CmdId,
+    move action: ThreadAction,
+    move machine: Option<MachineArg>,
+    is_remote_machine: bool,
+    cwd: Option<str>,
+    caller: CallerEnv,
+    json: bool,
+) -> Parsed {
     match move action {
-        .Move { dir, inherit, to, transfer_id, project, dest_dir, abort, thread } => {
-            if to is .Some(dest_m) {
-                let resolved_opt = match resolve_thread_target(move thread, caller) {
-                    .Resolved(t) => t
-                    .Invalid(out) => return out
-                }
-                let .Some(resolved_thread) = resolved_opt else {
-                    return refuse_cmd(s, cmd, "missing THREAD (or set VIZ_THREAD)")
-                }
-                if dir.is_some() || inherit {
-                    return refuse_cmd(s, cmd, "--to cannot be combined with --dir or --inherit")
-                }
-                if dest_dir is .Some(d) && !is_abs_dir(d) {
-                    return refuse_cmd(s, cmd, "--dest-dir PATH must be an absolute directory path")
-                }
-                if abort {
-                    if transfer_id.is_none() {
-                        return refuse_cmd(s, cmd, "--abort requires --transfer-id ID")
-                    }
-                    if project.is_some() || dest_dir.is_some() {
-                        return refuse_cmd(s, cmd, "--abort cannot be combined with --project or --dest-dir")
-                    }
-                }
-                let src_label = match machine {
-                    .Some(m) => std.text.ascii_lower_str(m.value)
-                    .None => "local"
-                }
-                if src_label == std.text.ascii_lower_str(dest_m.value) {
-                    return refuse_cmd(s, cmd, "source and destination machines must differ")
-                }
-                return .TransferMove {
-                    args: TransferMoveArgs {
-                        source_machine: move machine,
-                        dest_machine: move dest_m,
-                        thread: resolved_thread,
-                        transfer_id,
-                        dest_project: project,
-                        dest_dir,
-                        abort,
-                    },
-                    json,
-                }
-            }
-            if transfer_id.is_some() || project.is_some() || dest_dir.is_some() || abort {
-                return refuse_cmd(s, cmd, "--transfer-id, --project, --dest-dir, and --abort require --to MACHINE")
-            }
-            let .Some(explicit_thread) = thread else {
-                return refuse_cmd(s, cmd, "missing THREAD")
-            }
+        .Move { dir, inherit, thread } => {
             if dir.is_none() && !inherit {
-                return refuse_cmd(s, cmd, "expected either --dir PATH, --inherit, or --to MACHINE")
+                return refuse_cmd(s, cmd, "expected either --dir PATH or --inherit")
             }
             if dir is .Some(d) && !is_abs_dir(d) {
                 return refuse_cmd(s, cmd, "--dir PATH must be an absolute directory path")
             }
-            wrap_run(.Thread(.Move {
-                dir,
-                inherit,
-                to: .None,
-                transfer_id: .None,
-                project: .None,
-                dest_dir: .None,
-                abort: false,
-                thread: .Some(explicit_thread),
-            }), move machine, json)
+            wrap_run(.Thread(.Move { dir, inherit, thread }), move machine, json)
         }
         .Set { harness: .None, model: .None, effort: .None, preset: .None, .. } => {
             refuse_cmd(s, cmd, "expected at least one of --harness, --model, --effort, or --as")
         }
-        .Create { project, parent, root, harness, model, effort, preset, title } => {
+        .Create { project, dir, parent, root, harness, model, effort, preset, title } => {
             if title is .Some(t) && is_blank_or_nul(t) {
                 return refuse_cmd(s, cmd, "TITLE must be non-empty")
+            }
+            if dir is .Some(d) && !is_abs_dir(d) {
+                return refuse_cmd(s, cmd, "--dir PATH must be an absolute directory path")
             }
             let effective_parent = match apply_caller_parent(project.clone(), move parent, root, caller) {
                 .Resolved(p) => p
                 .Invalid(out) => return out
             }
-            wrap_run(.Thread(.Create { project, parent: effective_parent, root, harness, model, effort, preset, title }), move machine, json)
+            let resolved_dir: Option<DirArg> = if dir is .Some(d) {
+                .Some(d)
+            } else if !is_remote_machine && project.is_none() && effective_parent.is_none() {
+                match cwd {
+                    .Some(c) if std.path.is_abs_in(.Posix, c) => .Some(DirArg { value: c.clone() })
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+            wrap_run(.Thread(.Create { project, dir: resolved_dir, parent: effective_parent, root, harness, model, effort, preset, title }), move machine, json)
         }
         .Rename { thread, title } => {
             if is_blank_or_nul(title) {
@@ -314,9 +279,6 @@ priv fn validate_timer(s: cli.Spec, cmd: cli.CmdId, move action: TimerAction, mo
 
 priv fn validate_git(s: cli.Spec, cmd: cli.CmdId, move action: GitAction, cwd: Option<str>, json: bool) -> Parsed {
     match move action {
-        .Status { dir } => .Git { command: .Status { dir: resolve_local_dir(move dir, cwd) }, json }
-        .Branches { dir } => .Git { command: .Branches { dir: resolve_local_dir(move dir, cwd) }, json }
-        .Files { dir } => .Git { command: .Files { dir: resolve_local_dir(move dir, cwd) }, json }
         .Diff { dir, staged, unstaged, commit, base, head } => {
             let scope: GitDiffScope = if staged {
                 .Staged
@@ -367,8 +329,6 @@ priv fn validate_worktree(s: cli.Spec, cmd: cli.CmdId, move action: WorktreeActi
                 json,
             }
         }
-        .Copy { src, dst } => .Worktree { command: .Copy { src, dst }, json }
-        .Preview { path } => .Worktree { command: .Preview { path }, json }
         .Remove { force, path } => .Worktree { command: .Remove { path, force }, json }
     }
 }
@@ -424,12 +384,15 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
             if machine.is_some() { return refuse_machine_flag(matched.spec, active_cmd) }
             .Output { code: 0, stdout: completion_script(shell), stderr: "" }
         }
-        .Run { project, title, parent, root, harness, model, effort, preset, worktree, branch, attach, command, detach, prompt } => {
+        .Run { project, dir, title, parent, root, harness, model, effort, preset, worktree, branch, attach, command, detach, prompt } => {
             if worktree && machine.is_some() {
                 return refuse_cmd(matched.spec, active_cmd, "--machine cannot be used with --worktree")
             }
             if !worktree && branch.is_some() {
                 return refuse_cmd(matched.spec, active_cmd, "--branch requires --worktree")
+            }
+            if dir is .Some(d) && !is_abs_dir(d) {
+                return refuse_cmd(matched.spec, active_cmd, "--dir PATH must be an absolute directory path")
             }
             if attach.len() > viz.client.MAX_ATTACHMENTS {
                 return refuse_cmd(matched.spec, active_cmd, "at most ${viz.client.MAX_ATTACHMENTS} --attach flags are allowed")
@@ -445,8 +408,18 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
                 .Resolved(p) => p
                 .Invalid(out) => return out
             }
+            let resolved_cwd: Option<DirArg> = if dir is .Some(d) {
+                .Some(d)
+            } else if !worktree && !is_remote_machine && project.is_none() && effective_parent.is_none() {
+                match cwd {
+                    .Some(c) if std.path.is_abs_in(.Posix, c) => .Some(DirArg { value: c.clone() })
+                    _ => .None
+                }
+            } else {
+                .None
+            }
             let selection = SelectionArgs { harness, model, effort, preset }
-            let run_args = RunArgs { prompt: source, project, title, parent: effective_parent, selection, attachments: attach, force_agent: command, detach }
+            let run_args = RunArgs { prompt: source, project, title, parent: effective_parent, cwd: resolved_cwd, selection, attachments: attach, force_agent: command, detach }
             if worktree {
                 .RunWorktree {
                     args: RunWorktreeArgs { repo: resolve_local_dir(.None, cwd), branch, run: run_args },
@@ -566,7 +539,7 @@ pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .No
             wrap_run(.Usage(UsageArgs { scope }), move machine, json)
         }
         .Project { action } => validate_project(matched.spec, active_cmd, move action, move machine, is_remote_machine, cwd, json)
-        .Thread { action } => validate_thread(matched.spec, active_cmd, move action, move machine, effective_caller, json)
+        .Thread { action } => validate_thread(matched.spec, active_cmd, move action, move machine, is_remote_machine, cwd, effective_caller, json)
         .Timer { action } => validate_timer(matched.spec, active_cmd, move action, move machine, json)
         .Bot { action } => match move action {
             .Create { dir, instructions, discord, project, title } => {

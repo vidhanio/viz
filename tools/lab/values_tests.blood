@@ -182,8 +182,8 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
     let bot = viz.client.thread(3)
     assert(apply_and_verify_delta(mut s, mut sub, actor.start(t1, "Root"), 1)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.start(t2, "Child", .Some(t1.thread)), 2)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.create_bot(viz.client.destination(1, 0), "Helper", "/work", "Stay concise"), 3)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.new_project(2, "Atlas", "/atlas"), 4)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.create_bot(viz.client.destination(.None, 0), "Helper", "/work", "Stay concise"), 3)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.new_project(.Some(2), "Atlas", "/atlas"), 4)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.rename(t1, "Root Renamed"), 5)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.select(t1, viz.contract.AgentSelection {
         model: .Some(viz.contract.ModelName { value: "m2" }),
@@ -375,7 +375,7 @@ test "Wave 2B-2: delta ring overflow falls back to snapshot and resumes delta st
 
 priv const SYNC_M_MACHINE: viz.contract.Machine = viz.contract.Machine { value: 1 }
 priv const SYNC_M_TARGET: viz.contract.Target = viz.contract.Target {
-    project: viz.contract.Project { value: 1 }
+    project: .None
     thread: viz.contract.Thread { value: 1 }
 }
 

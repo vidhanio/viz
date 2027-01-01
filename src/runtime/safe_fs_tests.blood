@@ -1,0 +1,39 @@
+namespace viz.runtime
+
+test "verify_abs_path_no_symlinks rejects traversal after nonexistent prefixes and root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/existing")?
+        assert((try verify_abs_path_no_symlinks("/tmp/existing")).is_ok())
+        assert((try verify_abs_path_no_symlinks("/tmp/nonexistent/child")).is_ok())
+        assert((try verify_abs_path_no_symlinks("/")) == .Err(.UnsafePath("/")))
+        assert((try verify_abs_path_no_symlinks("///")) == .Err(.UnsafePath("///")))
+        assert((try verify_abs_path_no_symlinks("/tmp/nonexistent/../../etc/target")) == .Err(.UnsafePath("/tmp/nonexistent/../../etc/target")))
+        assert((try verify_abs_path_no_symlinks("/tmp/nonexistent/./sub")) == .Err(.UnsafePath("/tmp/nonexistent/./sub")))
+
+        // Property test over arbitrary path segments proving no path containing `.`, `..`,
+        // NUL, or empty-only root `/` can ever pass `verify_abs_path_no_symlinks`.
+        let vocab: Vec<str> = ["tmp", "nonexistent", "work", "sub", "dir-1", ".", "..", "", "bad\0seg"]
+        verify.property(.{ seed: 707, trials: 200, name: "verify_abs_path_no_symlinks" }) { mut t =>
+            let seg_count = t.uint_span(0, 6)
+            let path = ""
+            let has_bad = false
+            let has_real_seg = false
+            for _ in 0..seg_count {
+                let seg = vocab[t.pick(vocab.len())]
+                if seg == "." || seg == ".." || seg.contains("\0") {
+                    has_bad = true
+                } else if !seg.is_empty() {
+                    has_real_seg = true
+                }
+                path.push("/$seg")
+            }
+            if path.is_empty() { path = "/" }
+            let res = try verify_abs_path_no_symlinks(path)
+            if has_bad || !has_real_seg {
+                res == .Err(.UnsafePath(path))
+            } else {
+                res.is_ok()
+            }
+        }
+    }
+}

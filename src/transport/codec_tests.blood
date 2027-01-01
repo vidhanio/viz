@@ -3,7 +3,7 @@ namespace viz.transport
 priv fn pack_body(msg: Message) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_bytes(MAGIC)
-    b.push_byte(VERSION.value.to_u8())
+    b.push_byte(ENVELOPE_VERSION)
     b.with_vec { mut v => bind.Pack.pack(msg, mut v.items) }
     b
 }
@@ -23,14 +23,14 @@ test "bad header, tags, incomplete fields, trailing bytes and oversized frames f
     bad_magic[0] = 'X'
     assert((try decode(bad_magic)) is .Err(.Malformed))
     let bad_version = body.to_vec()
-    bad_version[3] = (VERSION.value + 1).to_u8()
+    bad_version[3] = ENVELOPE_VERSION + 1u8
     assert((try decode(bad_version)) is .Err(.Malformed))
     let bad_tag = b"VIZ".to_vec()
-    bad_tag.push(VERSION.value.to_u8())
+    bad_tag.push(ENVELOPE_VERSION)
     bad_tag.push(255)
     assert((try decode(bad_tag)) is .Err(.Malformed))
     let truncated_hello = b"VIZ".to_vec()
-    truncated_hello.push(VERSION.value.to_u8())
+    truncated_hello.push(ENVELOPE_VERSION)
     truncated_hello.push(0)
     assert((try decode(truncated_hello)) is .Err(.Malformed))
     let trailing = body.to_vec()
@@ -42,7 +42,8 @@ test "bad header, tags, incomplete fields, trailing bytes and oversized frames f
 
 test "every request and response variant round-trips" {
     let machine = viz.contract.Machine { value: std.u64.MAX }
-    let dest = viz.contract.Target { project: viz.contract.Project { value: 7 }, thread: viz.contract.Thread { value: 8 } }
+    let p7 = viz.contract.Project { value: 7 }
+    let dest = viz.contract.Target { project: .Some(p7), thread: viz.contract.Thread { value: 8 } }
     let id = viz.contract.Operation { session: viz.contract.SessionId { value: 12 }, sequence: 99 }
 
     round_trip(.Ask(.Hello(VERSION)))?
@@ -128,7 +129,7 @@ test "every request and response variant round-trips" {
         deltas: [.TurnUpsert { revision: viz.contract.Revision { value: 2 }, turn, evicted: .Some(id) }],
     }))?
     let catalog = viz.contract.Catalog {}
-    catalog.projects.push(viz.contract.Workspace { id: dest.project, name: "Atlas", cwd: "/work" })
+    catalog.projects.push(viz.contract.Workspace { id: p7, name: "Atlas", cwd: "/work" })
     catalog.threads.push(viz.contract.Conversation {
         target: dest, title: "Main", parent: .None, cwd: "/sub", archived: true,
         next_selection: viz.contract.AgentSelection {
@@ -191,7 +192,7 @@ test "every request and response variant round-trips" {
 
 test "large prompts, outputs, and catalogs round-trip while structural limits fail" {
     let machine = viz.contract.Machine { value: 4 }
-    let dest = viz.contract.Target { project: viz.contract.Project { value: 5 }, thread: viz.contract.Thread { value: 6 } }
+    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 6 } }
     let id = viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }
 
     // 12 KB prompt and 12 KB output round-trip without hitting the old 1 KB ceiling; >32 KiB live output fails Limit.
@@ -227,7 +228,7 @@ test "large prompts, outputs, and catalogs round-trip while structural limits fa
     let catalog = viz.contract.Catalog {}
     for i in 0..12 {
         let p = viz.contract.Project { value: i + 1 }
-        let t = viz.contract.Target { project: p, thread: viz.contract.Thread { value: i + 2 } }
+        let t = viz.contract.Target { project: .Some(p), thread: viz.contract.Thread { value: i + 2 } }
         catalog.projects.push(viz.contract.Workspace { id: p, name: "proj-$i", cwd: "/tmp/p$i" })
         catalog.threads.push(viz.contract.Conversation { target: t, title: "thread-$i", cwd: "/tmp/t$i" })
     }
@@ -437,7 +438,7 @@ test "large prompts, outputs, and catalogs round-trip while structural limits fa
 
 test "every truncated send, invalid utf8 and overflowing lengths fail decoding" {
     let machine = viz.contract.Machine { value: 4 }
-    let dest = viz.contract.Target { project: viz.contract.Project { value: 5 }, thread: viz.contract.Thread { value: 6 } }
+    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 6 } }
     let id = viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }
     let cmd = viz.contract.Command { machine, target: dest, id, intent: .Send { prompt: "x" } }
     let frame = encode(.Ask(.Submit(cmd)))?
@@ -462,7 +463,7 @@ test "every truncated send, invalid utf8 and overflowing lengths fail decoding" 
 }
 
 test "page scope, directions, maximum entries and limit survive bind framing" {
-    let scope = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+    let scope = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }
     let directions: Vec<viz.contract.Direction> = [.Before, .After, .At, .Turn]
     for direction in directions {
         round_trip(.Ask(.Read(viz.contract.Query { scope, cursor: viz.contract.Cursor { value: 7 }, term: "needle", direction })))?
@@ -489,7 +490,7 @@ test "page scope, directions, maximum entries and limit survive bind framing" {
 
 test "usage snapshot round-trips and enforces bounds" {
     let machine = viz.contract.Machine { value: 2 }
-    let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 3 } }
+    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 3 } }
     let usage = viz.contract.UsageSnapshot {
         threads: [
             viz.contract.ThreadUsageView {
@@ -498,7 +499,7 @@ test "usage snapshot round-trips and enforces bounds" {
                 cost: .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "USD" }, amount: "0.30" }),
             },
             viz.contract.ThreadUsageView {
-                target: viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 4 } },
+                target: viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 4 } },
                 revision: viz.contract.Revision { value: 5 },
                 input_tokens: 10, output_tokens: 2, cost: .None,
             },
@@ -569,7 +570,7 @@ test "usage snapshot round-trips and enforces bounds" {
 
 test "blob RPCs and ordered attachments round-trip and reject invalid digests or bounds" {
     let machine = viz.contract.Machine { value: 1 }
-    let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }
     let id = viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 7 }
 
     let sample_bytes = std.bytes.of_str("hello blob payload")
@@ -664,8 +665,8 @@ test "blob RPCs and ordered attachments round-trip and reject invalid digests or
 
 test "v9 bots, pause/wipe, watches, and relay messages round-trip and enforce bounds" {
     let machine = viz.contract.Machine { value: 1 }
-    let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
-    let other = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 3 } }
+    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }
+    let other = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 3 } }
     let id = viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 1 }
 
     let intents: Vec<viz.contract.Intent> = [
@@ -732,7 +733,7 @@ test "v9 bots, pause/wipe, watches, and relay messages round-trip and enforce bo
         active: true,
     }
     let catalog = viz.contract.Catalog {
-        projects: [viz.contract.Workspace { id: dest.project, name: "local", cwd: "/work" }],
+        projects: [viz.contract.Workspace { id: viz.contract.Project { value: 1 }, name: "alpha", cwd: "/work" }],
         threads: [
             viz.contract.Conversation {
                 target: dest,
@@ -799,115 +800,9 @@ test "v9 bots, pause/wipe, watches, and relay messages round-trip and enforce bo
     assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, watches: too_many_watches })))) is .Err(.Limit))
 }
 
-test "v12 transfer RPCs and Conversation.moved_to round-trip and enforce validation" {
-    let m1 = viz.contract.Machine { value: 1u64 }
-    let m2 = viz.contract.Machine { value: 2u64 }
-    let src_t = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 3u64 } }
-    let dst_t = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 9u64 } }
-    let tid = viz.contract.TransferId.parse("xfer-v12-001")?
-    let payload = std.bytes.of_str("bundle-tar-bytes")
-    let digest = viz.contract.BlobDigest.from_bytes(payload.view_of())
-    let rec = viz.contract.TransferRecord {
-        manifest: viz.contract.TransferManifest {
-            id: tid.clone(),
-            source: viz.contract.TransferLocation { machine: m1, target: src_t },
-            dest_machine: m2,
-            harness: "alpha",
-            payload_bytes: payload.len(),
-            dirty_files: ["a.txt"],
-            local_commits: ["deadbeef"],
-            timer_count: 1u64,
-        },
-        stage: .Adopted,
-        dest_target: .Some(dst_t),
-        created_at: viz.contract.Timestamp { value: 10u64 },
-        updated_at: viz.contract.Timestamp { value: 20u64 },
-    }
-
-    round_trip(.Ask(.TransferStatus(tid.clone())))?
-    round_trip(.Ask(.TransferPrepare {
-        id: tid.clone(),
-        source: src_t,
-        dest_machine: m2,
-        dest_harnesses: ["alpha", "beta"],
-        max_payload_bytes: viz.contract.DEFAULT_MAX_BLOB_BYTES,
-    }))?
-    round_trip(.Ask(.TransferAdopt {
-        id: tid.clone(),
-        dest_project: viz.contract.Project { value: 1u64 },
-        dest_dir: .Some("/work/adopted/xfer-v12-001"),
-        digest: digest.clone(),
-        bundle_bytes: payload.clone(),
-    }))?
-    round_trip(.Ask(.TransferArchiveSource { id: tid.clone(), dest_machine: m2, dest_target: dst_t }))?
-    round_trip(.Ask(.TransferAbort { id: tid.clone(), mode: .ExistingOnly }))?
-    round_trip(.Ask(.TransferAbort { id: tid.clone(), mode: .TombstoneIfUnknown }))?
-
-    round_trip(.Answer(.TransferState(.None)))?
-    round_trip(.Answer(.TransferState(.Some(rec.clone()))))?
-    round_trip(.Answer(.TransferStaged { record: rec.clone(), digest: digest.clone(), bundle_bytes: payload }))?
-    round_trip(.Answer(.TransferDone(rec.clone())))?
-    round_trip(.Answer(.TransferAborted { id: tid.clone(), record: .Some(rec) }))?
-    round_trip(.Answer(.TransferAborted { id: tid.clone(), record: .None }))?
-    round_trip(.Answer(.TransferRefused(.NotAdoptedYet)))?
-    round_trip(.Answer(.TransferRefused(.MissingHarness("alpha"))))?
-    round_trip(.Answer(.TransferRefused(.PayloadTooLarge { bytes: 99u64, limit: 10u64 })))?
-
-    // Oversized TransferRefusal strings and zero transfer request IDs are rejected by codec validation.
-    let huge_diag = ""
-    for _ in 0u64..viz.contract.MAX_DIAGNOSTIC + 5u64 { huge_diag.push("x") }
-    assert((try encode(.Answer(.TransferRefused(.BundleInvalid(huge_diag.clone()))))) is .Err(.Limit))
-    assert((try encode(.Answer(.TransferRefused(.InvalidDestDir(huge_diag))))) is .Err(.Limit))
-    assert((try encode(.Answer(.TransferRefused(.AlreadyOwnedByOther(viz.contract.Machine { value: 0u64 }))))) is .Err(.Malformed))
-    assert((try encode(.Ask(.TransferPrepare {
-        id: tid.clone(),
-        source: viz.contract.Target { project: viz.contract.Project { value: 0u64 }, thread: viz.contract.Thread { value: 1u64 } },
-        dest_machine: m2,
-        dest_harnesses: ["alpha"],
-        max_payload_bytes: 1024u64,
-    }))) is .Err(.Malformed))
-    assert((try encode(.Ask(.TransferAdopt {
-        id: tid.clone(),
-        dest_project: viz.contract.Project { value: 0u64 },
-        dest_dir: .None,
-        digest: digest.clone(),
-        bundle_bytes: [],
-    }))) is .Err(.Malformed))
-    assert((try encode(.Ask(.TransferArchiveSource {
-        id: tid.clone(),
-        dest_machine: viz.contract.Machine { value: 0u64 },
-        dest_target: dst_t,
-    }))) is .Err(.Malformed))
-
-    // Conversation.moved_to round-trips cleanly and rejects zero locations.
-    let fwd_snap = viz.contract.Snapshot {
-        machine: m1,
-        revision: viz.contract.Revision { value: 4u64 },
-        catalog: viz.contract.Catalog {
-            projects: [viz.contract.Workspace { id: src_t.project, name: "local", cwd: "/work" }],
-            threads: [viz.contract.Conversation {
-                target: src_t,
-                title: "Moved",
-                archived: true,
-                moved_to: .Some(viz.contract.TransferLocation { machine: m2, target: dst_t }),
-            }],
-        },
-    }
-    round_trip(.Answer(.Snapshot(fwd_snap)))?
-
-    assert((try encode(.Ask(.TransferStatus(viz.contract.TransferId { value: "-invalid" })))) is .Err(.Malformed))
-    assert((try encode(.Ask(.TransferAdopt {
-        id: tid,
-        dest_project: viz.contract.Project { value: 1u64 },
-        dest_dir: .None,
-        digest: viz.contract.BlobDigest { value: "not-a-digest" },
-        bundle_bytes: [1u8],
-    }))) is .Err(.Malformed))
-}
-
 test "P0-7: codec rejects commands with zero session or zero sequence while allowing Stop(.None) and synthetic turns" {
     let machine = viz.contract.Machine { value: 1 }
-    let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+    let dest = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }
 
     let zero_session_cmd = viz.contract.Command {
         machine, target: dest,
@@ -949,4 +844,37 @@ test "P0-7: codec rejects commands with zero session or zero sequence while allo
         accepted_at: viz.contract.Timestamp { value: 10 },
     }
     round_trip(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 7 }, turns: [synth_turn] })))?
+}
+
+test "H2: wire codec property test verifies round-trip stability and envelope version pinning" {
+    // Hello(WireVersion { value: 1 }) always encodes with ENVELOPE_VERSION=1 so older/newer
+    // peers decode Hello cleanly and negotiate compatibility via Response.Incompatible.
+    let v1_hello = encode(.Ask(.Hello(WireVersion { value: 1u64 })))?
+    assert(v1_hello.view_of()[7] == ENVELOPE_VERSION)
+    assert(decode(v1_hello.view_of()[4..v1_hello.len()])? == .Ask(.Hello(WireVersion { value: 1u64 })))
+
+    let prompts: Vec<str> = ["hello", "line1\nline2", "unicode ☃", ""]
+    verify.property(.{ seed: 909, trials: 180, name: "wire_codec_roundtrip" }) { mut t =>
+        let m = viz.contract.Machine { value: t.uint_span(1, 1000) }
+        let p_opt: Option<viz.contract.Project> = if t.bool() { .Some(viz.contract.Project { value: t.uint_span(1, 50) }) } else { .None }
+        let th = viz.contract.Thread { value: t.uint_span(1, 500) }
+        let target = viz.contract.Target { project: p_opt, thread: th }
+        let op = viz.contract.Operation {
+            session: viz.contract.SessionId { value: t.uint_span(1, 100) },
+            sequence: t.uint_span(1, 1000),
+        }
+        let text = prompts[t.pick(prompts.len())].clone()
+        let msg: Message = match t.pick(6) {
+            0 => .Ask(.Hello(WireVersion { value: t.uint_span(1, 20) }))
+            1 => .Ask(.Submit(viz.contract.Command { machine: m, target, id: op, intent: .Send { prompt: text } }))
+            2 => .Ask(.Submit(viz.contract.Command { machine: m, target, id: op, intent: .Queue { prompt: text } }))
+            3 => .Ask(.Subscribe)
+            4 => .Answer(.Welcome(m, viz.contract.StoreId { value: t.uint_span(1, 10000) }))
+            _ => .Answer(.Incompatible)
+        }
+        let .Ok(frame) = try encode(msg.clone()) else { return false }
+        if frame.view_of()[7] != ENVELOPE_VERSION { return false }
+        let .Ok(decoded) = try decode(frame.view_of()[4..frame.len()]) else { return false }
+        decoded == msg
+    }
 }

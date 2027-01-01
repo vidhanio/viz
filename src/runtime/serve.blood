@@ -62,7 +62,7 @@ pub fn ServerOps.log_event(ops: ServerOps, event: LogEvent) -> bool needs { std.
     }
 }
 
-priv fn ops_log_systemd_err(ops: ServerOps, phase: str, err: systemd.Error) needs { std.Log, std.sys.Fs, std.sys.Clock } {
+priv fn ops_log_systemd_err(ops: ServerOps, phase: str, err: SystemdStartupError) needs { std.Log, std.sys.Fs, std.sys.Clock } {
     let _ = ops.log_event(LogEvent {
         level: .Warn,
         thread_id: .None,
@@ -93,6 +93,24 @@ pub fn ServerOps.tick_watchdog(mut ops: ServerOps, now_ns: u64) -> bool needs { 
     ops.systemd.notify_watchdog_if_due(now_ns / 1_000u64)
 }
 
+priv fn project_log_label(target: viz.contract.Target) -> str {
+    match target.project {
+        .Some(p) => "${p.value}"
+        .None => "none"
+    }
+}
+
+priv fn project_log_fields(target: viz.contract.Target, move extra: Vec<log.OwnedField>) -> Vec<log.OwnedField> {
+    let fields: Vec<log.OwnedField> = Vec.with_capacity(extra.len() + 1)
+    if target.project is .Some(p) {
+        fields.push(log.OwnedField.uint("project_id", p.value))
+    }
+    for f in move extra {
+        fields.push(move f)
+    }
+    fields
+}
+
 pub fn ServerOps.log_turn_started(
     ops: ServerOps,
     target: viz.contract.Target,
@@ -104,12 +122,11 @@ pub fn ServerOps.log_turn_started(
         thread_id: .Some(target.thread),
         component: "worker",
         event: "turn_started",
-        detail: "project=${target.project.value} harness=$harness op_seq=${op.sequence}",
-        fields: [
-            log.OwnedField.uint("project_id", target.project.value),
+        detail: "project=${project_log_label(target)} harness=$harness op_seq=${op.sequence}",
+        fields: project_log_fields(target, [
             log.OwnedField.str("harness", harness),
             log.OwnedField.uint("op_seq", op.sequence),
-        ],
+        ]),
     })
 }
 
@@ -125,12 +142,11 @@ pub fn ServerOps.log_turn_finished(
         thread_id: .Some(target.thread),
         component: "worker",
         event: "turn_finished",
-        detail: "project=${target.project.value} outcome=$outcome op_seq=${op.sequence}",
-        fields: [
-            log.OwnedField.uint("project_id", target.project.value),
+        detail: "project=${project_log_label(target)} outcome=$outcome op_seq=${op.sequence}",
+        fields: project_log_fields(target, [
             log.OwnedField.str("outcome", outcome),
             log.OwnedField.uint("op_seq", op.sequence),
-        ],
+        ]),
     })
 }
 
@@ -146,13 +162,12 @@ pub fn ServerOps.log_worker_spawned(
         thread_id: .Some(target.thread),
         component: "worker",
         event: "worker_spawned",
-        detail: "project=${target.project.value} harness=$harness session_gen=$session_gen pid=$pid",
-        fields: [
-            log.OwnedField.uint("project_id", target.project.value),
+        detail: "project=${project_log_label(target)} harness=$harness session_gen=$session_gen pid=$pid",
+        fields: project_log_fields(target, [
             log.OwnedField.str("harness", harness),
             log.OwnedField.uint("session_gen", session_gen),
             log.OwnedField.uint("pid", pid.to_u64()),
-        ],
+        ]),
     })
 }
 
@@ -166,11 +181,10 @@ pub fn ServerOps.log_worker_evicted(
         thread_id: .Some(target.thread),
         component: "worker",
         event: "worker_evicted",
-        detail: "project=${target.project.value} reason=$reason",
-        fields: [
-            log.OwnedField.uint("project_id", target.project.value),
+        detail: "project=${project_log_label(target)} reason=$reason",
+        fields: project_log_fields(target, [
             log.OwnedField.str("reason", reason),
-        ],
+        ]),
     })
 }
 
@@ -184,11 +198,10 @@ pub fn ServerOps.log_timer_fired(
         thread_id: .Some(target.thread),
         component: "scheduler",
         event: "timer_fired",
-        detail: "project=${target.project.value} timer_id=${timer_id.value}",
-        fields: [
-            log.OwnedField.uint("project_id", target.project.value),
+        detail: "project=${project_log_label(target)} timer_id=${timer_id.value}",
+        fields: project_log_fields(target, [
             log.OwnedField.uint("timer_id", timer_id.value),
-        ],
+        ]),
     })
 }
 
@@ -201,10 +214,8 @@ pub fn ServerOps.log_wakeup_delivered(
         thread_id: .Some(target.thread),
         component: "subscriptions",
         event: "wakeup_delivered",
-        detail: "project=${target.project.value}",
-        fields: [
-            log.OwnedField.uint("project_id", target.project.value),
-        ],
+        detail: "project=${project_log_label(target)}",
+        fields: project_log_fields(target, []),
     })
 }
 
@@ -474,7 +485,7 @@ priv fn Runtime.dispatch(
             let model_name: Option<str> = eff.model.map { move m => m.value }
             let effort_name: Option<str> = eff.effort.map { move e => e.value }
             ready.push(DispatchJob {
-                target, id, revision, context_since: conv.context_since, cwd: s.catalog.directory(target),
+                target, id, revision, context_since: conv.context_since, cwd: r.store.thread_directory(target),
                 program: ep.program, args: ep.args, env: ep.env,
                 harness_name, model_name, effort_name,
                 instructions, pinned: ep.version,
@@ -543,14 +554,7 @@ priv fn Runtime.dispatch(
             }
             if saved.is_none() {
                 let from_harness: Option<str> = (try latest_session_harness(item.target, item.harness_name)).ok().unwrap_or(.None)
-                let has_local_turns = (try has_prior_local_turn_entries(item.target, item.revision)).ok() ?? true
-                let reason: HandoffReason = if r.store.state.is_adopted_thread(item.target) && item.context_since.value == 0u64 && !has_local_turns && from_harness.is_none() {
-                    .MachineTransfer
-                } else if from_harness.is_some() {
-                    .HarnessSwitch
-                } else {
-                    .SessionLost
-                }
+                let reason: HandoffReason = if from_harness.is_some() { .HarnessSwitch } else { .SessionLost }
                 wire_prompt = build_wire_prompt(item.target, item.revision, item.context_since, prompt, reason, from_harness, item.harness_name)
             }
             let gen = viz.contract.SessionGen { value: next_session_gen }
@@ -714,7 +718,7 @@ priv fn Runtime.drive(
             if active.is_none() {
                 if !s.catalog.has_thread(dest) {
                     retire_reason = .Some(.Deleted)
-                } else if s.catalog.directory(dest) != workers[index].cwd {
+                } else if r.store.thread_directory(dest) != workers[index].cwd {
                     retire_reason = .Some(.Moved)
                 } else {
                     let (sel, expected_instructions) = for t in s.catalog.threads {
@@ -811,7 +815,7 @@ priv fn Runtime.drive(
                     component: "worker",
                     event: "worker_diagnostic",
                     detail: bounded.clone(),
-                    fields: [log.OwnedField.uint("project_id", dest.project.value)],
+                    fields: project_log_fields(dest, []),
                 })
                 r.progress(job, .Interrupted(bounded), wall_now)?
                 ops.log_turn_finished(dest, job.id, "interrupted")
@@ -1320,9 +1324,7 @@ priv fn open_store_and_serve(
 }
 
 pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ConfigLoadError, SystemdStartupError, std.sys.IoError } {
-    let systemd = SystemdBridge.from_current_process() catch {
-        err => fail SystemdStartupError.Protocol(err)
-    }
+    let systemd = SystemdBridge.from_current_process()?
     let activated = systemd.take_activated_socket()?
     defer viz.transport.ActivatedSocket.close(move activated)
     let ops = ServerOps.from_file(state, config, move systemd)?

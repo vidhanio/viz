@@ -285,12 +285,12 @@ priv fn format_wakeup_prompt(pw: PendingWakeup) -> str {
     out.trim()
 }
 
-/// Plans atomic delivery of the next coalesced pending wakeup for a non-paused, non-archived,
-/// non-transfer-frozen subscriber.
+/// Plans atomic delivery of the next coalesced pending wakeup for a non-paused, non-archived
+/// subscriber.
 pub fn State.plan_deliver_wakeup(s: State, now: viz.contract.Timestamp) -> DeliveryPlan fails { NotFound } {
     let .Some(pw) = s.subscriptions.peek_next_wakeup_where(
         s.snapshot.catalog,
-        { sub => !s.is_transfer_frozen(sub) && !s.thread_archived(sub) },
+        { sub => !s.thread_archived(sub) },
     ) else {
         fail NotFound {}
     }

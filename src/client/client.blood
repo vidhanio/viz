@@ -298,7 +298,7 @@ pub fn local(session: viz.contract.SessionId) -> Client {
 }
 
 pub fn thread(number: u64) -> viz.contract.Target {
-    viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: number } }
+    viz.contract.Target { project: .None, thread: viz.contract.Thread { value: number } }
 }
 
 pub fn Client.stop(mut c: Client, target: viz.contract.Target) -> viz.contract.Command fails { NotFound } {

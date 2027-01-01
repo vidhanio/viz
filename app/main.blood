@@ -64,8 +64,8 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
                     std.sys.Stdio.eprintln("invalid config in $source: $detail")
                     78
                 }
-                viz.runtime.SystemdStartupError.Protocol(err) => {
-                    std.sys.Stdio.eprintln("invalid systemd environment: ${std.text.show(err)}")
+                viz.runtime.SystemdStartupError.Protocol(msg) => {
+                    std.sys.Stdio.eprintln("invalid systemd environment: $msg")
                     78
                 }
                 viz.runtime.SystemdStartupError.TooManyActivatedFds { count } => {
@@ -96,7 +96,6 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
         }
         .RunOn { machine, command, json } => run_on_machine(command, machine, json, resolve_path(.State)?, resolve_path(.Config)?)?
         .Federated { command, json } => run_federated_command(command, json, resolve_path(.State)?, resolve_path(.Config)?)?
-        .TransferMove { args: move_args, json } => run_transfer_move_command(move_args, json, resolve_path(.State)?, resolve_path(.Config)?)?
         .Git { command, json } => run_git_command(command, json)?
         .Worktree { command, json } => run_worktree_command(move command, json)?
         .RunWorktree { args: wt_run, json } => {

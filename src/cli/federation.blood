@@ -19,7 +19,7 @@ priv struct FederatedThreadJson {
     priv machine: str
     priv machine_id: u64
     priv is_local: bool
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv title: str
     priv kind: str
@@ -30,7 +30,6 @@ priv struct FederatedThreadJson {
     priv wipe_gen: u64
     priv context_since: u64
     priv archived: bool
-    @std.Json(omit_empty) priv moved_to: Option<TransferEndpointJson> = .None
     priv cwd: str
     priv inherits: bool
     priv next: SelectionJson
@@ -64,7 +63,7 @@ priv struct FederatedProjectListJson {
 priv struct FederatedSearchHitJson {
     priv machine: str
     priv machine_id: u64
-    priv project: u64
+    priv project: Option<u64>
     priv name: str
     priv thread: u64
     priv title: str
@@ -121,7 +120,7 @@ priv fn fed_warn_missed(missed: [str]) needs { std.sys.Stdio } {
 priv fn fed_open_endpoint(
     endpoint: MachineEndpoint,
     timeout_ns: u64,
-) -> viz.connection.PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Process } fails { viz.connection.PeerError } {
+) -> viz.connection.PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock } fails { viz.connection.PeerError } {
     match endpoint {
         .Local { socket } => viz.connection.PeerLink.open_unix(socket)?
         .Remote { ssh_cmd, .. } => viz.connection.PeerLink.open_command(ssh_cmd, timeout_ns)?
@@ -173,7 +172,7 @@ priv fn fed_probe_query(
 ) -> ProbeResultTag needs { std.sys.Net, std.sys.Clock } {
     let limit: u64 = if s_args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_LIMIT }
     let scope = match s_args.scope {
-        .All => viz.client.destination(0, 0)
+        .All => viz.client.destination(.None, 0)
         .Project(ref_key) => {
             let pname = ref_key.as_key()
             let matches = fed_count_named_projects(tmp, pname)
@@ -408,12 +407,13 @@ priv fn write_machines_output(
     out.finish()?
 }
 
-priv fn fed_peer_project_name(fed: viz.client.FederatedClient, machine_id: u64, project_id: u64) -> str {
-    let .Some(snap) = fed.peer_snapshot(viz.client.machine(machine_id)) else { return "$project_id" }
+priv fn fed_peer_project_name(fed: viz.client.FederatedClient, machine_id: u64, project_id: Option<u64>) -> str {
+    let .Some(pid) = project_id else { return "-" }
+    let .Some(snap) = fed.peer_snapshot(viz.client.machine(machine_id)) else { return "$pid" }
     for p in snap.catalog.projects {
-        if p.id.value == project_id { return p.name.clone() }
+        if p.id.value == pid { return p.name.clone() }
     }
-    "$project_id"
+    "$pid"
 }
 
 priv enum ProjectFilterCheck {
@@ -462,7 +462,7 @@ priv fn fed_collect_threads(
         let t = ft.conversation
         if project_filter is .Some(by_machine) {
             let .Some(want_pid) = by_machine.lookup(ft.machine.value) else { continue }
-            if t.target.project.value != want_pid { continue }
+            if t.target.project_u64() != .Some(want_pid) { continue }
         }
         let parent_num: u64 = if t.parent is .Some(p) { p.value } else { 0u64 }
         let next = SelectionJson {
@@ -484,19 +484,11 @@ priv fn fed_collect_threads(
         } else {
             t.cwd.clone()
         }
-        let moved_to: Option<TransferEndpointJson> = match t.moved_to {
-            .Some(loc) => .Some(TransferEndpointJson {
-                machine: loc.machine.value,
-                project: loc.target.project.value,
-                thread: loc.target.thread.value,
-            })
-            .None => .None
-        }
         out.push(FederatedThreadJson {
             machine: ft.machine_name.value.clone(),
             machine_id: ft.machine.value,
             is_local: ft.is_local,
-            project: t.target.project.value,
+            project: t.target.project_u64(),
             thread: t.target.thread.value,
             title: t.title.clone(),
             kind: t.kind.as_str(),
@@ -507,9 +499,8 @@ priv fn fed_collect_threads(
             wipe_gen: t.wipe_gen.value,
             context_since: t.context_since.value,
             archived: t.archived,
-            moved_to,
             cwd,
-            inherits: t.cwd.is_empty(),
+            inherits: t.cwd.is_empty() && t.target.project.is_some(),
             next,
             active,
         })
@@ -556,7 +547,6 @@ priv fn write_federated_list(
             discord_profile: t.discord_profile.clone(),
             paused: t.paused,
             archived: t.archived,
-            moved_to: t.moved_to,
             cwd: t.cwd.clone(),
             next: t.next.clone(),
             active: t.active.clone(),
@@ -623,7 +613,7 @@ priv fn write_federated_search(
         hits.push(FederatedSearchHitJson {
             machine: h.machine_name.value.clone(),
             machine_id: h.machine.value,
-            project: e.target.project.value,
+            project: e.target.project_u64(),
             name: e.project_name.clone(),
             thread: e.target.thread.value,
             title: e.title.clone(),
@@ -649,7 +639,8 @@ priv fn write_federated_search(
     }
     let out = std.io.StdoutWriter.new()
     for h in hits {
-        out.write_str("[${h.machine}] [${h.name}/${h.title} #${h.thread} e${h.entry} c${h.cursor} ${h.kind}] ${h.text}\n")?
+        let proj_label = if h.name.is_empty() { "-" } else { h.name }
+        out.write_str("[${h.machine}] [$proj_label/${h.title} #${h.thread} e${h.entry} c${h.cursor} ${h.kind}] ${h.text}\n")?
     }
     out.finish()?
     fed_warn_missed(missed.view_of())
@@ -680,7 +671,7 @@ pub fn run_federated(
             }
             .Search(args) => {
                 let limit = if args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_LIMIT }
-                if (try viz.client.search(viz.client.destination(0, 0), args.term, 0u64, limit)).is_err() {
+                if (try viz.client.search(viz.client.destination(.None, 0), args.term, 0u64, limit)).is_err() {
                     std.sys.Stdio.eprintln("invalid search query (check term length and limits)")
                     return 3u8
                 }

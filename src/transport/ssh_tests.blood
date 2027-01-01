@@ -18,8 +18,6 @@ test "SshHost rejects option injection, shell metacharacters, whitespace, and em
         "127.0.0.1",
         "::1",
         "2001:db8::1",
-        "[::1]",
-        "[2001:db8::42]",
     ]
     for raw in valid {
         assert(SshHost.parse(raw)?.value == raw)
@@ -27,6 +25,8 @@ test "SshHost rejects option injection, shell metacharacters, whitespace, and em
 
     let invalid: Vec<str> = [
         "",
+        "[::1]",
+        "[2001:db8::42]",
         "-oProxyCommand=id",
         "-Jjump",
         "--help",
@@ -291,10 +291,10 @@ test "peer incompatibility handshake detection over StreamFramer catches wrong W
     }
     assert((try check_welcome(reject_res, .None)) == .Err(.Incompatible))
 
-    // 2. Wire header version byte mismatch is rejected during frame decoding as .Malformed.
+    // 2. Outer wire envelope version byte mismatch is rejected during frame decoding as .Malformed.
     let bad_wire = encode(.Ask(.Hello(VERSION)))?
     let tampered = bad_wire.view_of().to_vec()
-    tampered[7] = (VERSION.value + 1).to_u8()
+    tampered[7] = ENVELOPE_VERSION + 1u8
     let bad_framer = StreamFramer.new()
     bad_framer.push_bytes(tampered)
     assert((try bad_framer.next_frame()) == .Err(.Malformed))
@@ -323,32 +323,57 @@ test "peer incompatibility handshake detection over StreamFramer catches wrong W
     assert((try check_welcome(welcome_res, .Some(s2))) == .Err(.Incompatible))
 }
 
-test "P1-9: ssh_validate_option blocks command-executing SSH options case-insensitively" {
-    let blocked: Vec<(str, str)> = [
-        ("ProxyCommand", "nc %h %p"),
-        ("proxycommand", "nc %h %p"),
-        ("PROXYCOMMAND", "nc %h %p"),
-        ("LocalCommand", "id"),
-        ("localcommand", "id"),
-        ("PermitLocalCommand", "yes"),
-        ("permitlocalcommand", "yes"),
-        ("RemoteCommand", "sh"),
-        ("remotecommand", "sh"),
-        ("Match", "all"),
-        ("match", "all"),
-        ("Include", "/etc/ssh/ssh_config"),
-        ("include", "/tmp/evil"),
+test "H2: ssh_validate_option enforces strict allowlist via property test" {
+    let allowed_pool: Vec<str> = [
+        "ConnectTimeout", "connecttimeout",
+        "StrictHostKeyChecking", "stricthostkeychecking",
+        "UserKnownHostsFile",
+        "IdentitiesOnly",
+        "Compression",
+        "AddressFamily",
+        "IPQoS",
+        "ServerAliveInterval",
+        "ServerAliveCountMax",
     ]
-    for opt in move blocked {
-        let t = SshTarget { host: SshHost.parse("box.local")?, extra_options: [move opt] }
-        assert((try build_ssh_command(t)) == .Err(.InvalidOption))
+    let dangerous_pool: Vec<str> = [
+        "KnownHostsCommand",
+        "PKCS11Provider",
+        "ProxyCommand",
+        "proxycommand",
+        "LocalCommand",
+        "PermitLocalCommand",
+        "RemoteCommand",
+        "LocalForward",
+        "RemoteForward",
+        "DynamicForward",
+        "ControlMaster",
+        "ControlPath",
+        "ControlPersist",
+        "SecurityKeyProvider",
+        "ProxyJump",
+        "Match",
+        "Include",
+        "SendEnv",
+        "SetEnv",
+        "ForwardAgent",
+        "UnknownCustomOption",
+    ]
+    let host = SshHost.parse("box.local")?
+    verify.property(.{ seed: 808, trials: 200, name: "ssh_option_allowlist" }) { mut t =>
+        let pick_allowed = t.bool()
+        let key = if pick_allowed {
+            allowed_pool[t.pick(allowed_pool.len())]
+        } else {
+            dangerous_pool[t.pick(dangerous_pool.len())]
+        }
+        let target = SshTarget { host: host.clone(), extra_options: [(key.clone(), "yes")] }
+        let res = try build_ssh_command(target)
+        if pick_allowed {
+            res.is_ok()
+        } else {
+            res == .Err(.InvalidOption)
+        }
     }
-    // Benign options remain allowed.
-    let ok_t = SshTarget {
-        host: SshHost.parse("box.local")?
-        extra_options: [("ConnectTimeout", "5"), ("ServerAliveInterval", "10")]
-    }
-    assert((try build_ssh_command(ok_t)).is_ok())
 }
 
 test "P0-6: StderrRing bounds retained bytes to trailing window" {
@@ -363,7 +388,7 @@ test "P0-6: StderrRing bounds retained bytes to trailing window" {
 
 @tag("host")
 test "P0-6: SshStream drains >64 KiB child stderr without deadlocking and surfaces recent stderr on close" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
         let m = viz.contract.Machine { value: 7 }
         let store = viz.contract.StoreId { value: 42 }
         let expected = Response.Welcome(m, store)
@@ -442,5 +467,30 @@ test "SshStream.receive_response drains stderr while waiting and fails on timeou
             .Err(.Io(std.sys.IoError { kind: .TimedOut, .. })) => {}
             _ => assert(false)
         }
+    }
+}
+
+@tag("host")
+test "H2: SshStream preserves captured stderr on mid-frame EOF and drains stderr during large writes" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        // 1. Mid-frame EOF: child writes partial frame header/body to stdout, diagnostic to stderr, and exits.
+        let trunc_cmd = std.sys.command("sh")
+        trunc_cmd.args = ["-c", "printf '\\000\\000\\000\\050VIZ'; printf 'ssh-midframe-abort\\n' >&2; exit 1"]
+        let trunc = SshStream.open_command(trunc_cmd)?
+        defer SshStream.close(move trunc)
+        let res = try trunc.receive_response(2_000_000_000u64)
+        match res {
+            .Err(.ClosedWithStderr(diag)) => assert(diag.contains("ssh-midframe-abort"))
+            _ => assert(false)
+        }
+
+        // 2. Bidirectional large write (> 128 KiB) while child emits > 96 KiB stderr before reading stdin.
+        let payload = Vec.filled(160 * 1024, 0x42u8)
+        let req = Request.PutBlob { bytes: payload, filename: "big.bin", mime: .None }
+        let big_cmd = std.sys.command("sh")
+        big_cmd.args = ["-c", "dd if=/dev/zero bs=1024 count=96 2>/dev/null | tr '\\0' 'w' >&2; cat >/dev/null"]
+        let big = SshStream.open_command(big_cmd)?
+        defer SshStream.close(move big)
+        big.send_request(move req, 5_000_000_000u64)?
     }
 }

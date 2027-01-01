@@ -8,13 +8,13 @@ priv enum StdinPromptError {
 
 @derive(Copy, std.Json)
 priv struct StopResultJson {
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv tree: bool
     priv stopped: bool
 }
 
-priv fn format_stop_json(project_id: u64, thread_id: u64, tree: bool) -> str {
+priv fn format_stop_json(project_id: Option<u64>, thread_id: u64, tree: bool) -> str {
     std.json.encode(StopResultJson { project: project_id, thread: thread_id, tree, stopped: true })
 }
 
@@ -116,7 +116,7 @@ priv fn execute(
                 link.perform(mut client, cmd)?
             }
             if json {
-                std.sys.Stdio.write_out("${format_stop_json(t.project.value, t.thread.value, tree)}\n")?
+                std.sys.Stdio.write_out("${format_stop_json(t.project_u64(), t.thread.value, tree)}\n")?
             }
         }
         .Show(args) => show_command(args, json, mut link, mut client)?
@@ -272,7 +272,7 @@ pub linear struct PreparedWorktreeRun {
 pub linear struct AllocatedWorktreeRun {
     priv link: viz.connection.PeerLink
     priv client: viz.client.Client
-    priv project_id: u64
+    priv project_id: Option<u64>
     priv thread_id: u64
     priv prompt: str
     priv selection: SelectionArgs
@@ -324,10 +324,9 @@ pub fn prepare_worktree_run(
         let planned = plan_thread_target(client, args.project, args.title, args.parent)?
         validate_selection(client, args.selection)?
         let batch = ingest_attachments(args.attachments.view_of(), mut link)?
-        let project_cwd: Option<str> = if args.project.is_some() {
-            project_cwd_of(client, planned.project_id)
-        } else {
-            .None
+        let project_cwd: Option<str> = match planned.project_id {
+            .Some(pid) if args.project.is_some() => project_cwd_of(client, pid)
+            _ => .None
         }
         .Ok((prompt, planned, project_cwd, batch))
     } catch {
@@ -373,7 +372,7 @@ pub fn PreparedWorktreeRun.allocate_thread(
     move p: PreparedWorktreeRun,
 ) -> Result<AllocatedWorktreeRun, u8> needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Process } {
     let PreparedWorktreeRun { link, client, prompt, planned, selection, batch, detach, json, .. } = move p
-    let alloc_res: Result<(u64, u64), u8> = try {
+    let alloc_res: Result<(Option<u64>, u64), u8> = try {
         .Ok(commit_thread_target(planned, mut link, mut client)?)
     } catch {
         viz.connection.Failure.Incompatible(reason) => .Err(report_connection_failure(.Incompatible(reason), link.recent_stderr(), ""))

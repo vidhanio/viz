@@ -22,7 +22,7 @@ pub fn Client.observe_page(mut c: Client, q: viz.contract.Query, page: viz.contr
     let previous: u64 = 0
     for e in page.entries {
         if e.entry.value == 0 || e.cursor.value == 0 || e.turn > page.revision { return false }
-        if q.scope.project.value != 0 && !q.scope.includes(e.target) { return false }
+        if !q.scope.includes(e.target) { return false }
         if q.term.is_empty() {
             match q.direction {
                 .Before => if q.cursor.value > 0 && e.entry.value >= q.cursor.value { return false }
@@ -67,8 +67,10 @@ fn Client.refresh_reading(mut c: Client) {
                 }
             }
         }
-        for p in c.view.catalog.projects {
-            if p.id == e.target.project { e.project_name = p.name.clone() }
+        if e.target.project is .Some(pid) {
+            for p in c.view.catalog.projects {
+                if p.id == pid { e.project_name = p.name.clone() }
+            }
         }
         for t in c.view.catalog.threads {
             if t.target == e.target { e.title = t.title.clone() }

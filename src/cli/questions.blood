@@ -9,7 +9,7 @@ priv struct ChoiceJson {
 @derive(std.Json)
 priv struct QuestionJson {
     priv id: u64
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv title: str
     priv kind: str
@@ -23,7 +23,7 @@ priv struct QuestionJson {
 
 @derive(std.Json)
 priv struct NextBlockedJson {
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv title: str
     priv questions: Vec<QuestionJson>
@@ -31,7 +31,7 @@ priv struct NextBlockedJson {
 
 @derive(std.Json)
 priv struct QuestionPendingRunJson {
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv turn: u64
     priv status: str
@@ -42,7 +42,7 @@ priv struct QuestionPendingRunJson {
 @derive(std.Json)
 priv struct TaskJson {
     priv id: str
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv kind: str
     priv title: str
@@ -57,7 +57,7 @@ priv struct TaskJson {
 
 @derive(std.Json)
 priv struct NoticeJson {
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv severity: str
     priv title: str
@@ -70,7 +70,7 @@ priv struct NoticeJson {
 
 @derive(std.Json)
 priv struct CommandJson {
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv name: str
     priv description: str
@@ -85,7 +85,7 @@ priv struct TasksOutputJson {
     priv commands: Vec<CommandJson>
 }
 
-priv fn collect_questions(c: viz.client.Client, project_id: u64, thread_id: u64, filter: bool) -> Vec<QuestionJson> {
+priv fn collect_questions(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, filter: bool) -> Vec<QuestionJson> {
     let raw = if filter {
         c.pending_questions(.Some(viz.client.destination(project_id, thread_id)))
     } else {
@@ -93,7 +93,7 @@ priv fn collect_questions(c: viz.client.Client, project_id: u64, thread_id: u64,
     }
     let items: Vec<QuestionJson> = []
     for q in raw {
-        let (thread_title, _) = thread_meta(c, q.target.project.value, q.target.thread.value)
+        let (thread_title, _) = thread_meta(c, q.target.project_u64(), q.target.thread.value)
         let (kind, prompt, detail, options): (str, str, str, Vec<ChoiceJson>) = match q.kind {
             .Permission { title, options: opts } => {
                 let list: Vec<ChoiceJson> = []
@@ -105,7 +105,7 @@ priv fn collect_questions(c: viz.client.Client, project_id: u64, thread_id: u64,
         }
         items.push(QuestionJson {
             id: q.id.value,
-            project: q.target.project.value,
+            project: q.target.project_u64(),
             thread: q.target.thread.value,
             title: thread_title,
             kind,
@@ -140,7 +140,7 @@ priv fn format_question_stderr(q: QuestionJson) -> str {
 
 fn check_pending_question_exit(
     c: viz.client.Client,
-    project_id: u64,
+    project_id: Option<u64>,
     thread_id: u64,
     turn: u64,
     output: str,
@@ -178,14 +178,14 @@ priv fn write_questions_human(items: [QuestionJson]) needs { std.sys.Stdio } fai
 
 @derive(std.Json)
 priv struct AnswerResultJson {
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv question: u64
     priv answered: bool
     priv kind: str
 }
 
-priv fn format_answer_json(project_id: u64, thread_id: u64, question_id: u64, choice: AnswerChoice) -> str {
+priv fn format_answer_json(project_id: Option<u64>, thread_id: u64, question_id: u64, choice: AnswerChoice) -> str {
     let kind = match choice {
         .Choose(_) => "choose"
         .Fields(_) => "form"
@@ -214,11 +214,11 @@ fn questions_command(args: QuestionsArgs, json: bool, mut c: viz.client.Client) 
             if json { std.sys.Stdio.write_out("null\n")? }
             return
         }
-        let qs = collect_questions(c, target.project.value, target.thread.value, true)
+        let qs = collect_questions(c, target.project_u64(), target.thread.value, true)
         if json {
-            let (title, _) = thread_meta(c, target.project.value, target.thread.value)
+            let (title, _) = thread_meta(c, target.project_u64(), target.thread.value)
             let body = std.json.encode(NextBlockedJson {
-                project: target.project.value,
+                project: target.project_u64(),
                 thread: target.thread.value,
                 title,
                 questions: qs,
@@ -232,9 +232,9 @@ fn questions_command(args: QuestionsArgs, json: bool, mut c: viz.client.Client) 
     let items = match args.thread {
         .Some(key) => {
             let t = c.locate(key.as_key())?
-            collect_questions(c, t.project.value, t.thread.value, true)
+            collect_questions(c, t.project_u64(), t.thread.value, true)
         }
-        .None => collect_questions(c, 0, 0, false)
+        .None => collect_questions(c, .None, 0, false)
     }
     if json {
         std.sys.Stdio.write_out("${std.json.encode(items)}\n")?
@@ -245,7 +245,7 @@ fn questions_command(args: QuestionsArgs, json: bool, mut c: viz.client.Client) 
 
 fn answer_command(args: AnswerArgs, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(args.thread.as_key())?
-    let pid = t.project.value
+    let pid = t.project_u64()
     let tid = t.thread.value
     let qid = args.question.value
     let submitted = match args.choice {
@@ -261,7 +261,7 @@ fn answer_command(args: AnswerArgs, json: bool, mut link: viz.connection.PeerLin
     }
 }
 
-priv fn collect_tasks_output(c: viz.client.Client, project_id: u64, thread_id: u64, filter: bool) -> TasksOutputJson {
+priv fn collect_tasks_output(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, filter: bool) -> TasksOutputJson {
     let raw_tasks = if filter {
         c.background_tasks(.Some(viz.client.destination(project_id, thread_id)))
     } else {
@@ -281,7 +281,7 @@ priv fn collect_tasks_output(c: viz.client.Client, project_id: u64, thread_id: u
     for t in raw_tasks {
         tasks.push(TaskJson {
             id: t.id.value.clone(),
-            project: t.target.project.value,
+            project: t.target.project_u64(),
             thread: t.target.thread.value,
             kind: t.kind.as_str(),
             title: t.title.clone(),
@@ -297,7 +297,7 @@ priv fn collect_tasks_output(c: viz.client.Client, project_id: u64, thread_id: u
     let notices: Vec<NoticeJson> = []
     for n in raw_notices {
         notices.push(NoticeJson {
-            project: n.target.project.value,
+            project: n.target.project_u64(),
             thread: n.target.thread.value,
             severity: n.severity.as_str(),
             title: n.title.clone(),
@@ -311,7 +311,7 @@ priv fn collect_tasks_output(c: viz.client.Client, project_id: u64, thread_id: u
     let commands: Vec<CommandJson> = []
     for cmd in raw_commands {
         commands.push(CommandJson {
-            project: cmd.target.project.value,
+            project: cmd.target.project_u64(),
             thread: cmd.target.thread.value,
             name: cmd.name.clone(),
             description: cmd.description.clone(),
@@ -358,7 +358,7 @@ fn tasks_command(args: TasksArgs, json: bool, mut link: viz.connection.PeerLink,
         link.perform(mut c, cmd)?
         refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
         if json {
-            let out = collect_tasks_output(c, t.project.value, t.thread.value, true)
+            let out = collect_tasks_output(c, t.project_u64(), t.thread.value, true)
             std.sys.Stdio.write_out("${std.json.encode(out)}\n")?
         }
         return
@@ -366,9 +366,9 @@ fn tasks_command(args: TasksArgs, json: bool, mut link: viz.connection.PeerLink,
     let data = match args.thread {
         .Some(key) => {
             let t = c.locate(key.as_key())?
-            collect_tasks_output(c, t.project.value, t.thread.value, true)
+            collect_tasks_output(c, t.project_u64(), t.thread.value, true)
         }
-        .None => collect_tasks_output(c, 0, 0, false)
+        .None => collect_tasks_output(c, .None, 0, false)
     }
     if json {
         std.sys.Stdio.write_out("${std.json.encode(data)}\n")?
@@ -420,7 +420,7 @@ priv fn decide_cli_slash(raw: str, agent_cmds: [viz.client.AgentCommand], force_
 }
 
 fn resolve_cli_slash(
-    project_id: u64,
+    project_id: Option<u64>,
     thread_id: u64,
     raw: str,
     options: FollowOptions,

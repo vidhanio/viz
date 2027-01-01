@@ -1,22 +1,20 @@
 namespace viz.runtime
 
-// Phase 2i + 2j runtime integration tests:
+// Phase 2i runtime integration tests:
 // - [machines.*] TOML config parsing, duplicate Machine ID/name rejection, SSH option-injection rejection
 // - Runtime.handle_request + StreamFramer protocol parity (Hello, Subscribe, Submit, Next, Read, Blobs)
 // - Multi-machine SQLite Runtime isolation (Machine 1 & Machine 2 both with Project 1 / Thread 1),
 //   partition handling (hide remote threads, missed_machines, no silent local fallback),
 //   authoritative reconnect catch-up, and incompatible WireVersion rejection
-// - Cross-machine move combining TransferCoordinator + pack_transfer_bundle / unpack_transfer_bundle
-//   with failure/retry at Prepared, PayloadStaged, and lost confirmation after Adopted
 
 priv const FEDRT_M1: viz.contract.Machine = viz.contract.Machine { value: 1u64 }
 priv const FEDRT_M2: viz.contract.Machine = viz.contract.Machine { value: 2u64 }
 priv const FEDRT_T1: viz.contract.Target = viz.contract.Target {
-    project: viz.contract.Project { value: 1u64 }
+    project: .None
     thread: viz.contract.Thread { value: 1u64 }
 }
 priv const FEDRT_P1: viz.contract.Target = viz.contract.Target {
-    project: viz.contract.Project { value: 1u64 }
+    project: .None
     thread: viz.contract.Thread { value: 0u64 }
 }
 
@@ -97,7 +95,7 @@ priv fn fedrt_Session.serve_bytes(
     mut rt: Runtime,
     bytes: [u8],
     now: viz.contract.Timestamp,
-) -> Vec<Vec<u8>> needs { sql.Db, std.sys.Fs, std.sys.Process } fails { Error, viz.transport.Error } {
+) -> Vec<Vec<u8>> needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
     if s.closed { fail viz.transport.Error.Closed }
     s.framer.push_bytes(bytes)
     let out: Vec<Vec<u8>> = []
@@ -136,7 +134,7 @@ priv fn fedrt_roundtrip(
     mut rt: Runtime,
     move req: viz.transport.Request,
     now: viz.contract.Timestamp,
-) -> viz.transport.Response needs { sql.Db, std.sys.Fs, std.sys.Process } fails { Error, viz.transport.Error } {
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
     let raw = viz.transport.encode_request(move req)?
     let out = bridge.serve_bytes(mut rt, raw.view_of(), now)?
     fedrt_decode_one(out)?
@@ -238,7 +236,7 @@ test "fedrt: [machines.*] TOML parses valid peers and rejects duplicate IDs, nam
     let valid_toml = """
 [machines.arm_node]
 id = 3
-host = "[::1]"
+host = "::1"
 port = 2222
 
 [machines.gpu-box]
@@ -562,156 +560,23 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
         }
         assert(fed.visible_threads().len() == 1 && fed.visible_threads()[0].0 == FEDRT_M1)
         assert(fed.route_send(FEDRT_M2, FEDRT_T1, "blocked-incompatible").is_none())
-    }
-}
 
-@tag("host")
-test "fedrt: cross-machine move retries safely across Prepared, PayloadStaged, and lost Adoption ack with single owner" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
-        let dir = std.r#test.TempDir.with_prefix("viz-fedxfer-")?
-        defer std.r#test.TempDir.close(move dir)?
-        let db1 = dir.join("m1.db")?
-        let sock1 = dir.join("m1.sock")?
-        let blobs1 = dir.join("b1")?
-        let db2 = dir.join("m2.db")?
-        let sock2 = dir.join("m2.sock")?
-        let blobs2 = dir.join("b2")?
-        let src_ws = dir.join("src-ws")?
-        let dst_ws = dir.join("dst-ws")?
+        // Bracketed IPv6 host `[::1]` is rejected cleanly.
+        assert((try parse_machines_toml("[machines.badv6]\nid = 9\nhost = \"[::1]\"\n")) == .Err(.InvalidSsh { name: "badv6", error: .InvalidHost }))
 
-        std.sys.Fs.make_dir_all("${src_ws}/src")?
-        let dirty_bytes = std.bytes.of_str("pub fn migrated() -> u64 { 2026 }\n")
-        std.sys.Fs.write("${src_ws}/src/migrated.blood", dirty_bytes)?
-
-        // Prepare source thread on Machine 1.
-        {
-            let lock1 = StoreLock.acquire(db1)?
-            defer StoreLock.release(move lock1)
-            provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
-                defer { let _ = try rt1.close() }
-                let b1 = fedrt_Session.new()
-                let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(1))?
-                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Move Me", .None))), fedrt_ts(2))?
-                let send_cmd = fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send { prompt: "work before move" })
-                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(send_cmd.clone()), fedrt_ts(3))?
-                // Complete the turn so source Thread 1 has finished history and is idle for safe move.
-                let _ = rt1.attempt(send_cmd.id)?
-                let owner = viz.server.Finished { machine: FEDRT_M1, target: FEDRT_T1, id: send_cmd.id }
-                rt1.progress(owner, .Started, fedrt_ts(4))?
-                rt1.progress(owner, .Chunk("done before move"), fedrt_ts(4))?
-                rt1.progress(owner, .Completed, fedrt_ts(5))?
-            }
+        // H2: Client sending Hello(WireVersion { value: 1 }) against live Runtime receives Response.Incompatible!
+        let v1_dir = std.r#test.TempDir.with_prefix("viz-v1neg-")?
+        defer std.r#test.TempDir.close(move v1_dir)?
+        let v1_db = v1_dir.join("v1.db")?
+        let v1_sock = v1_dir.join("v1.sock")?
+        let v1_lock = StoreLock.acquire(v1_db)?
+        defer StoreLock.release(move v1_lock)
+        provide { sql.sqlite.Open(v1_db, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
+            let rt_v1 = Runtime.open(v1_lock, v1_sock, FEDRT_M1, viz.contract.AgentCatalog {}, .None)?
+            defer { let _ = try rt_v1.close() }
+            let sess = fedrt_Session.new()
+            let res = fedrt_roundtrip(mut sess, mut rt_v1, .Hello(viz.transport.WireVersion { value: 1u64 }), fedrt_ts(100))?
+            assert(res == .Incompatible)
         }
-
-        let meta = BundleMetadata {
-            transfer_id: "xfer-m1-to-m2-001",
-            source_machine: FEDRT_M1.value,
-            source_project: 1u64,
-            source_thread: 1u64,
-            dest_machine: FEDRT_M2.value,
-            harness: "claude",
-            local_commits: ["abc1234"],
-            dirty_files: ["src/migrated.blood"],
-            timers: [viz.contract.TransferTimer {
-                id: 1u64, kind: .Once, name: "", cron: "", tz: "UTC",
-                prompt: "verify after move", due_at: 9_000_000_000u64, next_due: 9_000_000_000u64,
-            }],
-        }
-        let limits = BundleLimits.default()
-        let packed = pack_transfer_bundle(src_ws, meta, ["src/migrated.blood"], limits)?
-        // Oversized bundle rejected cleanly at pack time as well.
-        let tiny_limits = BundleLimits { max_total_bytes: 64u64, max_files: 8u64 }
-        assert((try pack_transfer_bundle(src_ws, meta, ["src/migrated.blood"], tiny_limits)) is .Err(.TooLarge { .. }))
-
-        let manifest = packed.to_transfer_manifest()?
-        let tid = manifest.id.clone()
-        let src_loc = manifest.source
-        let coord = viz.server.TransferCoordinator.new()
-
-        // Unsafe moves refused with zero coordinator state mutation (source intact).
-        assert((try coord.initiate_move(manifest.clone(), true, .Thread, ["claude"], limits.max_total_bytes, fedrt_ts(10))) == .Err(.ActiveWork))
-        assert((try coord.initiate_move(manifest.clone(), false, .Thread, ["codex"], limits.max_total_bytes, fedrt_ts(10))) == .Err(.MissingHarness("claude")))
-        assert((try coord.initiate_move(manifest.clone(), false, .Thread, ["claude"], 16u64, fedrt_ts(10))) is .Err(.PayloadTooLarge { .. }))
-        assert((try coord.initiate_move(manifest.clone(), false, .Lead, ["claude"], limits.max_total_bytes, fedrt_ts(10))) == .Err(.LeadProtected))
-        assert((try coord.initiate_move(manifest.clone(), false, .Bot, ["claude"], limits.max_total_bytes, fedrt_ts(10))) == .Err(.BotProtected))
-        assert(coord.transfer_count() == 0u64 && !coord.is_source_archived(src_loc))
-
-        // 1. Prepared + simulated crash/retry with same TransferId.
-        let r_prep = coord.initiate_move(manifest.clone(), false, .Thread, ["claude"], limits.max_total_bytes, fedrt_ts(11))?
-        assert(r_prep.stage == .Prepared)
-        assert(coord.initiate_move(manifest.clone(), false, .Thread, ["claude"], limits.max_total_bytes, fedrt_ts(12))? == r_prep)
-        assert((try coord.archive_source_after_adoption(tid, fedrt_ts(12))) == .Err(.NotAdoptedYet))
-
-        // 2. PayloadStaged + simulated crash/retry with same TransferId.
-        let r_staged = coord.mark_payload_staged(tid, fedrt_ts(13))?
-        assert(r_staged.stage == .PayloadStaged)
-        assert(coord.mark_payload_staged(tid, fedrt_ts(14))? == r_staged)
-        assert(coord.initiate_move(manifest.clone(), false, .Thread, ["claude"], limits.max_total_bytes, fedrt_ts(14))?.stage == .PayloadStaged)
-        assert((try coord.archive_source_after_adoption(tid, fedrt_ts(14))) == .Err(.NotAdoptedYet))
-
-        // 3. Unpack bundle on Machine 2 and adopt destination thread via StdioServerLoop.
-        let unpacked = unpack_transfer_bundle(packed.tar_bytes.view_of(), packed.digest, dst_ws, limits)?
-        assert(unpacked == packed.metadata)
-        assert(std.sys.Fs.read("${dst_ws}/src/migrated.blood")? == dirty_bytes)
-
-        let dest_target = FEDRT_T1
-        {
-            let lock2 = StoreLock.acquire(db2)?
-            defer StoreLock.release(move lock2)
-            provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2))?
-                defer { let _ = try rt2.close() }
-                let b2 = fedrt_Session.new()
-                let _ = fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(15))?
-                let .Reply(rep) = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 1u64, FEDRT_P1, .StartThread("Move Me", .None))), fedrt_ts(15))? else { assert(false); return }
-                assert(rep.result is .Accepted(_))
-                if rep.allocated is .Some(t) { dest_target = t }
-                assert(!rt2.snapshot_view().catalog.threads[0].archived)
-            }
-        }
-
-        let r_adopted = coord.adopt_at_destination(tid, FEDRT_M2, dest_target, fedrt_ts(16))?
-        assert(r_adopted.stage == .Adopted)
-        let dest_loc = viz.contract.TransferLocation { machine: FEDRT_M2, target: dest_target }
-        assert(coord.destination_owner(tid) == .Some(dest_loc))
-
-        // 4. Simulate lost confirmation after Adopted -> retries with same TransferId are idempotent,
-        //    rival target/machine adoption and abort are refused, and source is NOT archived yet.
-        assert(coord.initiate_move(manifest.clone(), false, .Thread, ["claude"], limits.max_total_bytes, fedrt_ts(17))?.stage == .Adopted)
-        assert(coord.mark_payload_staged(tid, fedrt_ts(17))?.stage == .Adopted)
-        assert(coord.adopt_at_destination(tid, FEDRT_M2, dest_target, fedrt_ts(17))? == r_adopted)
-        let rival_target = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 9u64 } }
-        assert((try coord.adopt_at_destination(tid, FEDRT_M2, rival_target, fedrt_ts(17))) == .Err(.AlreadyOwnedByOther(FEDRT_M2)))
-        assert((try coord.abort_before_adoption(tid, fedrt_ts(17))) == .Err(.AlreadyOwnedByOther(FEDRT_M2)))
-        assert(!coord.is_source_archived(src_loc))
-
-        // 5. Durable adoption confirmed -> archive source on Machine 1 and record forwarding pointer.
-        let r_done = coord.archive_source_after_adoption(tid, fedrt_ts(18))?
-        assert(r_done.stage == .SourceArchived)
-        assert(coord.archive_source_after_adoption(tid, fedrt_ts(19))? == r_done)
-        assert(coord.is_source_archived(src_loc))
-        assert(coord.lookup_forwarding(src_loc) == .Some(dest_loc))
-        assert(coord.destination_owner(tid) == .Some(dest_loc))
-
-        {
-            let lock1 = StoreLock.acquire(db1)?
-            defer StoreLock.release(move lock1)
-            provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1))?
-                defer { let _ = try rt1.close() }
-                let b1 = fedrt_Session.new()
-                let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(20))?
-                let .Reply(arch) = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 3u64, FEDRT_T1, .Archive)), fedrt_ts(20))? else { assert(false); return }
-                assert(arch.result is .Accepted(_))
-                assert(rt1.snapshot_view().catalog.threads[0].archived)
-            }
-        }
-
-        // Coordinator snapshot survives restart hydration with single owner + forwarding pointer intact.
-        let hydrated = viz.server.hydrate_transfers(coord.export())?
-        assert(hydrated.destination_owner(tid) == .Some(dest_loc))
-        assert(hydrated.lookup_forwarding(src_loc) == .Some(dest_loc))
-        assert(hydrated.is_source_archived(src_loc))
     }
 }

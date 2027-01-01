@@ -43,7 +43,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
         std.sys.Fs.write(src_png_path, png_bytes)?
 
         let machine = viz.contract.Machine { value: 1 }
-        let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
         let limits = viz.contract.BlobLimits {
             max_blob_bytes: 4096u64,
             retention_ns: 60u64 * 1_000_000_000u64,

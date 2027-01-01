@@ -15,7 +15,7 @@ priv struct DeltaEntry {
 
 pub struct State {
     // Includes receipt-only writes and work completions invisible to observers.
-    priv next_project: u64 = 2
+    priv next_project: u64 = 1
     priv next_thread: u64 = 1
     priv next_queue: u64 = 1
     priv next_timer: u64 = 1
@@ -33,13 +33,10 @@ pub struct State {
     priv entry_counts: Map<viz.contract.Target, u64> = Map.new()
     priv costs: CostLedger = CostLedger.new()
     priv quotas: QuotaTracker = QuotaTracker.new()
-    priv transfers: TransferCoordinator = TransferCoordinator.new()
 }
 
-pub fn State.new(machine: viz.contract.Machine, cwd: str = ".") -> State {
-    let s = State { snapshot: viz.contract.Snapshot { machine } }
-    s.snapshot.catalog.projects.push(viz.contract.Workspace { id: viz.contract.Project { value: 1 }, name: "local", cwd: cwd.clone() })
-    s
+pub fn State.new(machine: viz.contract.Machine, _cwd: str = ".") -> State {
+    State { snapshot: viz.contract.Snapshot { machine } }
 }
 
 /// Persisted server state loaded from storage to rehydrate an authoritative `State`.
@@ -48,7 +45,7 @@ pub struct PersistedState {
     pub version: u64 = 0
     pub revision: viz.contract.Revision = viz.contract.Revision { value: 0 }
     pub catalog: viz.contract.Catalog = viz.contract.Catalog {}
-    pub next_project: u64 = 2
+    pub next_project: u64 = 1
     pub next_thread: u64 = 1
     pub turns: Vec<viz.contract.Turn> = []
     pub pending: Vec<(viz.contract.Operation, viz.contract.Command)> = []
@@ -69,7 +66,6 @@ pub struct PersistedState {
     pub pending_wakeups: Vec<WakeupItem> = []
     pub entry_counts: Vec<(viz.contract.Target, u64)> = []
     pub usage_reports: Vec<(viz.contract.Target, UsageReport)> = []
-    pub transfers: TransferCoordinator = TransferCoordinator.new()
 }
 
 pub fn State.hydrate(move data: PersistedState) -> State {
@@ -89,27 +85,18 @@ pub fn State.hydrate(move data: PersistedState) -> State {
     for turn in mut bounded_turns {
         turn.bound_preview()
     }
-    let transfer_coord = move data.transfers
-    let hydrated_catalog = data.catalog
-    for conv in mut hydrated_catalog.threads {
-        let loc = viz.contract.TransferLocation { machine: data.machine, target: conv.target }
-        if transfer_coord.lookup_forwarding(loc) is .Some(moved) {
-            conv.moved_to = .Some(moved)
-        }
-    }
     let s = State {
-        next_project: std.num.max(2u64, data.next_project),
+        next_project: std.num.max(1u64, data.next_project),
         next_thread: std.num.max(1u64, data.next_thread),
         next_queue: std.num.max(1u64, data.next_queue),
         next_timer: std.num.max(1u64, data.next_timer),
         version: data.version,
         questions: book,
         subscriptions: sub_book,
-        transfers: transfer_coord,
         snapshot: viz.contract.Snapshot {
             machine: data.machine,
             revision: data.revision,
-            catalog: hydrated_catalog,
+            catalog: data.catalog,
             agents: data.agents,
             turns: bounded_turns,
             queue: data.queue,
@@ -283,7 +270,7 @@ pub struct Plan {
     priv added_recovered: Vec<viz.contract.RecoveredPrompt> = []
     priv confirmed_queue: Option<viz.contract.QueueId> = .None
     priv halted_changes: Vec<(viz.contract.Target, bool)> = []
-    priv next_project: u64 = 2
+    priv next_project: u64 = 1
     priv next_thread: u64 = 1
     priv next_queue: u64 = 1
     priv next_timer: u64 = 1
@@ -322,7 +309,7 @@ priv struct Validated {
     priv cancelled_task: Option<(viz.contract.TaskId, viz.contract.TaskKind, viz.contract.SessionGen)> = .None
     priv added_watch: Option<viz.contract.WatchInfo> = .None
     priv removed_watch: Option<viz.contract.SubscriptionId> = .None
-    priv next_project: u64 = 2
+    priv next_project: u64 = 1
     priv next_thread: u64 = 1
     priv next_watch: u64 = 1
     priv relayed_message: Option<RelayedMessage> = .None
@@ -349,7 +336,6 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
         .Select(sel) => {
             if command.target.thread.value == 0 { fail .Invalid }
             if !s.catalog.has_thread(command.target) { fail .UnknownThread }
-            if state.is_transfer_frozen(command.target) { fail .Busy }
             let existing: viz.contract.AgentSelection = for t in s.catalog.threads {
                 if t.target == command.target { break t.next_selection.clone() }
             } else {
@@ -391,7 +377,6 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
         }
         .Answer(qid, val) => {
             if !s.catalog.has_thread(command.target) { fail .UnknownThread }
-            if state.is_transfer_frozen(command.target) { fail .Busy }
             let next_status = try {
                 state.questions.validate_answer_plan(command.target, qid, val)?
             } catch {
@@ -409,7 +394,6 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
             }
         }
         .CancelTask(task_id) => {
-            if state.is_transfer_frozen(command.target) { fail .Busy }
             let (kind, session_gen) = state.validate_cancel_task(command.target, task_id)?
             return Validated {
                 target: command.target,
@@ -474,10 +458,9 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
             let .Some(existing) = state.subscriptions.watch_view(sid) else { fail .Invalid }
             if command.target.thread.value != 0 {
                 if existing.subscriber != command.target { fail .Invalid }
-            } else if existing.subscriber.project != command.target.project {
+            } else if command.target.project is .Some(p) && existing.subscriber.project != .Some(p) {
                 fail .Invalid
             }
-            if state.is_transfer_frozen(existing.subscriber) { fail .Busy }
             let next_watches = s.watches.filter { w => w.id != sid }
             return Validated {
                 target: existing.subscriber,
@@ -526,8 +509,8 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
             } else {
                 .None
             }
-            let next_p = if resolved.project.value < std.u64.MAX {
-                std.num.max(np, resolved.project.value + 1)
+            let next_p = if resolved.project is .Some(p) && p.value < std.u64.MAX {
+                std.num.max(np, p.value + 1)
             } else {
                 np
             }
@@ -945,7 +928,7 @@ pub fn State.thread_paused(s: State, target: viz.contract.Target) -> bool {
 
 pub fn State.project_lead(s: State, project: viz.contract.Project) -> Option<viz.contract.Target> {
     for t in s.snapshot.catalog.threads {
-        if t.target.project == project && t.kind == .Lead {
+        if t.target.project == .Some(project) && t.kind == .Lead {
             return .Some(t.target)
         }
     }

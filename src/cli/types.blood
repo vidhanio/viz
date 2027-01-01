@@ -563,27 +563,3 @@ impl cli.Value for MachineArg {
     }
     fn choices() -> Vec<str> { [] }
 }
-
-/// Validated cross-machine transfer ID argument (`--transfer-id ID`).
-@derive(Eq)
-pub struct TransferIdArg { pub value: str }
-
-pub fn TransferIdArg.parse(text: str) -> TransferIdArg fails { cli.ValueError } {
-    let trimmed = text.trim()
-    if !viz.client.is_valid_transfer_id(trimmed) {
-        fail cli.ValueError {
-            text: text.clone(),
-            expected: "a valid transfer ID (1-128 ASCII [A-Za-z0-9][A-Za-z0-9._-]*)",
-            detail: "",
-        }
-    }
-    TransferIdArg { value: trimmed }
-}
-
-impl cli.Value for TransferIdArg {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        TransferIdArg.parse(last_text(move texts, "a valid transfer ID")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}

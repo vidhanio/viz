@@ -2,8 +2,8 @@ namespace viz.client
 
 test "client issues timer commands and projects snapshot and incremental timer updates" {
     let m = viz.contract.Machine { value: 1 }
-    let t1 = destination(1, 1)
-    let t2 = destination(2, 5)
+    let t1 = destination(.Some(1), 1)
+    let t2 = destination(.Some(2), 5)
     let c = Client.new(session(1), m)
 
     let add_cmd = c.add_timer_once(t1, timestamp(500), "Remind me")

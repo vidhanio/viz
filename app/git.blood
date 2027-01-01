@@ -4,42 +4,6 @@ namespace viz
 // Keeps viz.cli decoupled from viz.runtime by composing both at the app/ root.
 
 @derive(std.Json)
-priv struct StatusEntryJson {
-    priv path: str
-    priv xy: str
-    priv index: str
-    priv worktree: str
-    priv conflict: str
-}
-
-@derive(std.Json)
-priv struct GitStatusJson {
-    priv root: str
-    priv branch: Option<str>
-    priv head: Option<str>
-    priv clean: bool
-    priv has_staged: bool
-    priv has_unstaged: bool
-    priv has_untracked: bool
-    priv has_conflicts: bool
-    priv entries: Vec<StatusEntryJson>
-}
-
-@derive(std.Json)
-priv struct BranchInfoJson {
-    priv name: str
-    priv head: Option<str>
-    priv current: bool
-}
-
-@derive(std.Json)
-priv struct RepoFilesJson {
-    priv tracked: Vec<str>
-    priv modified: Vec<str>
-    priv untracked: Vec<str>
-}
-
-@derive(std.Json)
 priv struct FilePatchJson {
     priv path: str
     priv kind: str
@@ -92,13 +56,6 @@ fn opt_branch_str(b: Option<viz.runtime.BranchName>) -> Option<str> {
     }
 }
 
-fn opt_oid_str(o: Option<viz.runtime.CommitOid>) -> Option<str> {
-    match o {
-        .Some(v) => .Some(v.value.clone())
-        .None => .None
-    }
-}
-
 fn report_git_error(err: viz.runtime.GitError) -> u8 needs { std.sys.Stdio } {
     match err {
         .NotARepo { path } => { std.sys.Stdio.eprintln("not a git repository: $path"); 1 }
@@ -129,145 +86,6 @@ fn write_json_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sy
 /// Dispatch local `viz git` inspection subcommands.
 fn run_git_command(cmd: viz.cli.GitCommand, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     match cmd {
-        .Status { dir } => {
-            let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
-                .Ok(r) => r
-                .Err(e) => return report_git_error(e)
-            }
-            let st = match (try viz.runtime.repo_status(root)) {
-                .Ok(s) => s
-                .Err(e) => return report_git_error(e)
-            }
-            if json {
-                let entries: Vec<StatusEntryJson> = []
-                for e in st.entries {
-                    let index_str = match e.index {
-                        .Unchanged => "unchanged"
-                        .Added => "added"
-                        .Modified => "modified"
-                        .Deleted => "deleted"
-                        .TypeChanged => "type_changed"
-                    }
-                    let worktree_str = match e.worktree {
-                        .Unchanged => "unchanged"
-                        .Added => "added"
-                        .Modified => "modified"
-                        .Deleted => "deleted"
-                        .TypeChanged => "type_changed"
-                        .Untracked => "untracked"
-                        .Ignored => "ignored"
-                    }
-                    let conflict_str = match e.conflict {
-                        .None => "none"
-                        .BothDeleted => "both_deleted"
-                        .AddedByUs => "added_by_us"
-                        .DeletedByThem => "deleted_by_them"
-                        .AddedByThem => "added_by_them"
-                        .DeletedByUs => "deleted_by_us"
-                        .BothAdded => "both_added"
-                        .BothModified => "both_modified"
-                    }
-                    entries.push(StatusEntryJson {
-                        path: e.path.clone(),
-                        xy: e.xy.clone(),
-                        index: index_str,
-                        worktree: worktree_str,
-                        conflict: conflict_str,
-                    })
-                }
-                write_json_line(GitStatusJson {
-                    root: st.root.path.clone(),
-                    branch: opt_branch_str(st.head_branch),
-                    head: opt_oid_str(st.head_oid),
-                    clean: st.is_clean(),
-                    has_staged: st.has_staged(),
-                    has_unstaged: st.has_unstaged(),
-                    has_untracked: st.has_untracked(),
-                    has_conflicts: st.has_conflicts(),
-                    entries: move entries,
-                })?
-                return 0
-            }
-            let out = std.io.StdoutWriter.new()
-            let branch_label = match st.head_branch {
-                .Some(b) => b.value
-                .None => "(detached)"
-            }
-            let head_label = match st.head_oid {
-                .Some(o) => "  ${o.short()}"
-                .None => ""
-            }
-            out.write_str("root: ${st.root.path}\nbranch: ${branch_label}${head_label}\n")?
-            if st.is_clean() {
-                out.write_str("clean\n")?
-            } else {
-                for e in st.entries {
-                    out.write_str("${e.xy} ${e.path}\n")?
-                }
-            }
-            out.finish()?
-            0
-        }
-        .Branches { dir } => {
-            let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
-                .Ok(r) => r
-                .Err(e) => return report_git_error(e)
-            }
-            let branches = match (try viz.runtime.list_branches(root)) {
-                .Ok(bs) => bs
-                .Err(e) => return report_git_error(e)
-            }
-            if json {
-                let rows: Vec<BranchInfoJson> = []
-                for b in branches {
-                    rows.push(BranchInfoJson {
-                        name: b.name.value.clone(),
-                        head: opt_oid_str(b.head),
-                        current: b.is_current,
-                    })
-                }
-                write_json_line(rows)?
-                return 0
-            }
-            let out = std.io.StdoutWriter.new()
-            for b in branches {
-                let marker = if b.is_current { "* " } else { "  " }
-                let head_s = match b.head {
-                    .Some(o) => "  ${o.short()}"
-                    .None => ""
-                }
-                out.write_str("${marker}${b.name.value}${head_s}\n")?
-            }
-            out.finish()?
-            0
-        }
-        .Files { dir } => {
-            let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
-                .Ok(r) => r
-                .Err(e) => return report_git_error(e)
-            }
-            let files = match (try viz.runtime.list_files(root)) {
-                .Ok(f) => f
-                .Err(e) => return report_git_error(e)
-            }
-            if json {
-                write_json_line(RepoFilesJson {
-                    tracked: files.tracked,
-                    modified: files.modified,
-                    untracked: files.untracked,
-                })?
-                return 0
-            }
-            let out = std.io.StdoutWriter.new()
-            out.write_str("tracked (${files.tracked.len()}):\n")?
-            for p in files.tracked { out.write_str("  $p\n")? }
-            out.write_str("modified (${files.modified.len()}):\n")?
-            for p in files.modified { out.write_str("  $p\n")? }
-            out.write_str("untracked (${files.untracked.len()}):\n")?
-            for p in files.untracked { out.write_str("  $p\n")? }
-            out.finish()?
-            0
-        }
         .Diff { dir, scope } => {
             let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
                 .Ok(r) => r

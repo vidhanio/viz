@@ -3,13 +3,13 @@ namespace lab
 // Wave H1 end-to-end real-process tests:
 // - ACP session/set_config_option for model & effort (apply, update, refuse)
 // - Bot & lead instructions delivery + live refresh on `viz bot set --instructions`
-// - Default local project lead is null (no fictitious project-ID fallback)
+// - Optional projects: fresh server has 0 projects, projectless run/bot emit project=null, first project gets ID 1 + lead
 // - Two isolated servers with colliding thread IDs: nested CLI routing + secret stripping
 // - >32 KiB (40 KiB) untruncated replies across `viz run`, `viz send`, and `viz wait`
 // - Queue promotion at LIVE_TURNS capacity (32 active turns) without crashing daemon
 
 @tag("process")
-test "H1: ACP model/effort set_config_option, bot instructions refresh, and null default local lead" {
+test "H1/H2: ACP model/effort set_config_option, bot instructions refresh, and projectless defaults" {
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vh1-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -33,15 +33,14 @@ default_effort = "medium"
             let server = proc_start_server(cfg)?
             errdefer proc_abort_server(move server)
 
-            // 1. Default local project 1 has no fictitious lead (lead == null in JSON).
+            // 1. Fresh server starts with zero projects (no fake bootstrap "local" project).
             let projects_json = proc_cli(cfg, ["project", "list", "--json"])?
-            let p0 = std.json.Cursor.new(projects_json).index(0)?
-            assert(p0.field("project")?.as_u64()? == 1)
-            assert(p0.field("lead")?.decode<Option<u64>>()?.is_none())
+            assert(proc_json_count(std.json.Cursor.new(projects_json))? == 0)
 
-            // 2. ACP session/set_config_option delivers model & effort to scripted-agent on fresh session.
+            // 2. ACP session/set_config_option delivers model & effort to scripted-agent on fresh projectless session.
             let run1 = proc_cli(cfg, ["run", "config", "--model", "script-fast", "--effort", "high", "--json"])?
             let r1 = std.json.Cursor.new(run1)
+            assert(r1.field("project")?.decode<Option<u64>>()?.is_none())
             let tid = r1.field("thread")?.as_u64()?
             assert(r1.field("status")?.as_str()? == "completed")
             assert(r1.field("output")?.as_str()? == "started model=script-fast effort=high")
@@ -63,7 +62,9 @@ default_effort = "medium"
                 "--instructions", "Rule Alpha",
                 "--json",
             ])?
-            let bot_tid = std.json.Cursor.new(bot_created).field("thread")?.as_u64()?
+            let bot_cur = std.json.Cursor.new(bot_created)
+            assert(bot_cur.field("project")?.decode<Option<u64>>()?.is_none())
+            let bot_tid = bot_cur.field("thread")?.as_u64()?
             let bot_reply1 = proc_cli(cfg, ["send", "$bot_tid", "check status"])?
             assert(bot_reply1.starts_with("started ## Instructions\nRule Alpha\n\n"))
             assert(bot_reply1.contains("check status"))
@@ -77,7 +78,9 @@ default_effort = "medium"
             let proj_dir = std.path.join(cfg.root, "lead-proj")
             std.sys.Fs.make_dir_all(proj_dir)?
             let proj_created = proc_cli(cfg, ["project", "create", "LeadProj", "--dir", proj_dir, "--json"])?
-            let lead_tid = std.json.Cursor.new(proj_created).field("lead")?.as_u64()?
+            let proj_cur = std.json.Cursor.new(proj_created)
+            assert(proj_cur.field("project")?.as_u64()? == 1)
+            let lead_tid = proj_cur.field("lead")?.as_u64()?
             let _ = proc_cli(cfg, ["bot", "set", "$lead_tid", "--instructions", "Lead Rule One", "--json"])?
             let lead_reply1 = proc_cli(cfg, ["send", "$lead_tid", "status report"])?
             assert(lead_reply1.starts_with("started ## Instructions\nLead Rule One\n\n"))

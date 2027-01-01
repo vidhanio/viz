@@ -248,9 +248,6 @@ pub enum GitDiffScope {
 /// Validated local Git inspection command.
 @derive(Eq)
 pub enum GitCommand {
-    Status { dir: DirArg }
-    Branches { dir: DirArg }
-    Files { dir: DirArg }
     Diff { dir: DirArg, scope: GitDiffScope }
     Quote { dir: DirArg, file: PathArg, start: PositiveId, end: PositiveId }
 }
@@ -266,8 +263,6 @@ pub enum WorktreeCommand {
         setup: Option<str>
         timeout_ms: Option<u64>
     }
-    Copy { src: DirArg, dst: DirArg }
-    Preview { path: DirArg }
     Remove { path: DirArg, force: bool }
 }
 
@@ -315,18 +310,6 @@ pub fn CallerEnv.from_raw(raw: Option<str>) -> CallerEnv {
     }
 }
 
-/// Validated cross-machine thread move request (`viz thread move THREAD --to MACHINE`).
-@derive(Eq)
-pub struct TransferMoveArgs {
-    pub source_machine: Option<MachineArg>
-    pub dest_machine: MachineArg
-    pub thread: TargetRef
-    pub transfer_id: Option<TransferIdArg>
-    pub dest_project: Option<TargetRef>
-    pub dest_dir: Option<DirArg>
-    pub abort: bool
-}
-
 /// Validated multi-machine federated CLI command.
 @derive(Eq)
 pub enum FederatedCommand {
@@ -365,8 +348,6 @@ pub enum Parsed {
     RunOn { machine: MachineArg, command: ClientCommand, json: bool }
     /// Run a multi-machine federated command (`viz machines`, `--all-machines`).
     Federated { command: FederatedCommand, json: bool }
-    /// Move a thread across machines (`viz thread move THREAD --to MACHINE`).
-    TransferMove { args: TransferMoveArgs, json: bool }
     /// Run a local Git inspection command.
     Git { command: GitCommand, json: bool }
     /// Run a local Git worktree lifecycle command.

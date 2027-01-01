@@ -2,9 +2,15 @@ namespace viz.runtime
 
 struct Store {
     priv instance: viz.contract.StoreId
+    priv server_cwd: str
     priv state: viz.server.State
     priv timers: TimerBook
     priv missing_zones: Set<str> = Set.new<str>()
+}
+
+fn Store.thread_directory(s: Store, target: viz.contract.Target) -> str {
+    let dir = s.state.snapshot_view().catalog.directory(target)
+    if !dir.is_empty() { dir } else { s.server_cwd.clone() }
 }
 
 priv fn migrations() -> Vec<sql.Migration> {
@@ -32,10 +38,9 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agent
     let owner = "${machine.value}"
     let token = "${instance.value}"
     sql.tx_write(|mut tx: sql.Tx| {
-        let _ = tx.exec(sql"INSERT INTO head(singleton, format, cwd, machine, instance, version, revision, next_project, next_thread, next_queue, next_question, next_timer, next_watch) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0, 0, 2, 1, 1, 1, 1, 1)")?
-        let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd) VALUES(1, 'local', $cwd)")?
+        let _ = tx.exec(sql"INSERT INTO head(singleton, format, cwd, machine, instance, version, revision, next_project, next_thread, next_queue, next_question, next_timer, next_watch) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0, 0, 1, 1, 1, 1, 1, 1)")?
     })?
-    Store { instance, state, timers: TimerBook.new() }
+    Store { instance, server_cwd: cwd.clone(), state, timers: TimerBook.new() }
 }
 
 @derive(sql.Row)
@@ -163,7 +168,7 @@ fn insert_attachment_refs(mut tx: sql.Tx, scope: str, owner_id: u64, attachments
 
 priv fn insert_turn_row(mut tx: sql.Tx, turn: view viz.contract.Turn) needs { sql.Db } fails { sql.Error } {
     let rev = turn.revision.value
-    let pid = turn.target.project.value
+    let pid = turn.target.project_u64()
     let tid = turn.target.thread.value
     let session = "${turn.id.session.value}"
     let sequence = "${turn.id.sequence}"
@@ -205,7 +210,7 @@ priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], confirm
         if existing.contains(id) {
             let _ = tx.exec(sql"UPDATE queue SET mode=$mode, state=$state, note=$note, position=$i WHERE id=$id")?
         } else {
-            let pid = item.target.project.value
+            let pid = item.target.project_u64()
             let tid = item.target.thread.value
             let session = "${item.operation.session.value}"
             let sequence = "${item.operation.sequence}"
@@ -229,7 +234,7 @@ priv fn insert_recovered_rows(mut tx: sql.Tx, items: [viz.contract.RecoveredProm
     for i in 0..items.len {
         let item = items[i]
         let id = item.id.value
-        let pid = item.target.project.value
+        let pid = item.target.project_u64()
         let tid = item.target.thread.value
         let session = "${item.operation.session.value}"
         let sequence = "${item.operation.sequence}"
@@ -249,16 +254,15 @@ priv fn insert_recovered_rows(mut tx: sql.Tx, items: [viz.contract.RecoveredProm
 
 priv fn apply_halted_changes(mut tx: sql.Tx, changes: [(viz.contract.Target, bool)]) needs { sql.Db } fails { sql.Error } {
     for (target, halted) in changes {
-        let pid = target.project.value
         let tid = target.thread.value
         let flag: u64 = if halted { 1 } else { 0 }
-        let _ = tx.exec(sql"UPDATE threads SET halted=$flag WHERE id=$tid AND project_id=$pid")?
+        let _ = tx.exec(sql"UPDATE threads SET halted=$flag WHERE id=$tid")?
     }
 }
 
 priv fn insert_question_row(mut tx: sql.Tx, q: view viz.contract.PendingQuestion) needs { sql.Db } fails { sql.Error } {
     let id = q.id.value
-    let pid = q.target.project.value
+    let pid = q.target.project_u64()
     let tid = q.target.thread.value
     let (kind_name, prompt, detail) = match q.kind {
         .Permission { title, .. } => ("permission", title.clone(), "")
@@ -303,7 +307,7 @@ priv fn persist_question_answer(
 
 priv fn insert_timer_row(mut tx: sql.Tx, timer: view viz.contract.TimerInfo) needs { sql.Db } fails { sql.Error } {
     let id = timer.id.value
-    let pid = timer.target.project.value
+    let pid = timer.target.project_u64()
     let tid = timer.target.thread.value
     let (kind, name, cron, tz, due_at): (str, str, str, str, u64) = match timer.kind {
         .Once { due_at } => ("once", "", "", "", due_at.value)
@@ -317,13 +321,13 @@ priv fn insert_timer_row(mut tx: sql.Tx, timer: view viz.contract.TimerInfo) nee
 
 priv fn insert_watch_row(mut tx: sql.Tx, w: view viz.contract.WatchInfo) needs { sql.Db } fails { sql.Error } {
     let wid = w.id.value
-    let sp = w.subscriber.project.value
+    let sp = w.subscriber.project_u64()
     let st = w.subscriber.thread.value
     let mode = w.mode.as_str()
     let active: u64 = if w.active { 1 } else { 0 }
     let _ = tx.exec(sql"INSERT INTO watches(id, subscriber_project, subscriber_thread, mode, active) VALUES($wid,$sp,$st,$mode,$active)")?
     for tgt in w.targets {
-        let tp = tgt.project.value
+        let tp = tgt.project_u64()
         let tt = tgt.thread.value
         let obs: u64 = if w.observed.contains(tgt) { 1 } else { 0 }
         let _ = tx.exec(sql"INSERT INTO watch_targets(watch_id, target_project, target_thread, observed) VALUES($wid,$tp,$tt,$obs)")?
@@ -337,18 +341,17 @@ priv fn sync_watch_observations(mut tx: sql.Tx, watches: [viz.contract.WatchInfo
         let active: u64 = if w.active { 1 } else { 0 }
         let _ = tx.exec(sql"UPDATE watches SET active=$active WHERE id=$wid")?
         for tgt in w.observed {
-            let tp = tgt.project.value
             let tt = tgt.thread.value
-            let _ = tx.exec(sql"UPDATE watch_targets SET observed=1 WHERE watch_id=$wid AND target_project=$tp AND target_thread=$tt")?
+            let _ = tx.exec(sql"UPDATE watch_targets SET observed=1 WHERE watch_id=$wid AND target_thread=$tt")?
         }
     }
 }
 
 priv fn insert_pending_wakeups(mut tx: sql.Tx, items: [viz.server.WakeupItem]) needs { sql.Db } fails { sql.Error } {
     for d in items {
-        let sp = d.key.subscriber.project.value
+        let sp = d.key.subscriber.project_u64()
         let st = d.key.subscriber.thread.value
-        let src_p = d.key.source.project.value
+        let src_p = d.key.source.project_u64()
         let src_t = d.key.source.thread.value
         let rev = d.key.revision.value
         let trig = d.key.trigger.as_str()
@@ -363,8 +366,8 @@ INSERT OR IGNORE INTO pending_wakeups(
 SELECT $sp, $st, $src_p, $src_t, $rev, $trig, $wid, $summary, $created_at
 WHERE NOT EXISTS (
     SELECT 1 FROM wakeup_deliveries
-    WHERE subscriber_project=$sp AND subscriber_thread=$st
-      AND source_project=$src_p AND source_thread=$src_t
+    WHERE subscriber_thread=$st
+      AND source_thread=$src_t
       AND revision=$rev AND trigger_kind=$trig
 )
 """)?
@@ -373,19 +376,19 @@ WHERE NOT EXISTS (
 
 priv fn mark_wakeups_delivered_tx(mut tx: sql.Tx, keys: [viz.server.WakeupKey]) needs { sql.Db } fails { sql.Error } {
     for key in keys {
-        let sp = key.subscriber.project.value
+        let sp = key.subscriber.project_u64()
         let st = key.subscriber.thread.value
-        let src_p = key.source.project.value
+        let src_p = key.source.project_u64()
         let src_t = key.source.thread.value
         let rev = key.revision.value
         let trig = key.trigger.as_str()
         let _ = tx.exec(sql"INSERT OR IGNORE INTO wakeup_deliveries(subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind) VALUES($sp,$st,$src_p,$src_t,$rev,$trig)")?
-        let _ = tx.exec(sql"DELETE FROM pending_wakeups WHERE subscriber_project=$sp AND subscriber_thread=$st AND source_project=$src_p AND source_thread=$src_t AND revision=$rev AND trigger_kind=$trig")?
+        let _ = tx.exec(sql"DELETE FROM pending_wakeups WHERE subscriber_thread=$st AND source_thread=$src_t AND revision=$rev AND trigger_kind=$trig")?
     }
 }
 
 priv fn persist_thread_usage(target: viz.contract.Target, report: viz.server.UsageReport) needs { sql.Db } fails { sql.Error } {
-    let pid = target.project.value
+    let pid = target.project_u64()
     let tid = target.thread.value
     let rev = report.revision.value
     let in_tok = report.input_tokens
@@ -398,7 +401,8 @@ priv fn persist_thread_usage(target: viz.contract.Target, report: viz.server.Usa
         let _ = tx.exec(sql"""
 INSERT INTO thread_usage(project_id, thread_id, revision, input_tokens, output_tokens, currency, amount)
 VALUES($pid, $tid, $rev, $in_tok, $out_tok, $currency, $amount)
-ON CONFLICT(project_id, thread_id) DO UPDATE SET
+ON CONFLICT(thread_id) DO UPDATE SET
+    project_id = excluded.project_id,
     revision = excluded.revision,
     input_tokens = excluded.input_tokens,
     output_tokens = excluded.output_tokens,
@@ -422,7 +426,7 @@ priv fn persist_command_plan(s: Store, plan: viz.server.Plan) -> bool needs { sq
         .Refused(r) => (.None, .Some(refusal_name(r)))
     }
     let (alloc_p, alloc_t): (Option<u64>, Option<u64>) = match reply.allocated {
-        .Some(t) => (.Some(t.project.value), .Some(t.thread.value))
+        .Some(t) => (t.project_u64(), .Some(t.thread.value))
         .None => (.None, .None)
     }
     sql.tx_write(|mut tx: sql.Tx| -> bool {
@@ -444,9 +448,8 @@ priv fn persist_command_plan(s: Store, plan: viz.server.Plan) -> bool needs { sq
             // 1. Apply catalog/entity mutations first (so FK parents exist before child rows, and Delete cascades cleanly).
             sync_catalog(mut tx, plan)?
             if cmd.intent is .UpdateBot { instructions: .Some(_), .. } | .SetInstructions(_) {
-                let bpid = cmd.target.project.value
                 let btid = cmd.target.thread.value
-                let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$bpid AND thread_id=$btid")?
+                let _ = tx.exec(sql"DELETE FROM sessions WHERE thread_id=$btid")?
             }
             // 2. Apply domain table mutations.
             if plan.new_turn_view() is .Some(turn) {
@@ -461,7 +464,7 @@ priv fn persist_command_plan(s: Store, plan: viz.server.Plan) -> bool needs { sq
             for op in plan.cancelled_turns_view() {
                 let stop_s = "${op.session.value}"
                 let stop_q = "${op.sequence}"
-                let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending' AND (project_id, thread_id) IN (SELECT project_id, thread_id FROM turns WHERE session=$stop_s AND sequence=$stop_q)")?
+                let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending' AND thread_id IN (SELECT thread_id FROM turns WHERE session=$stop_s AND sequence=$stop_q)")?
                 let n = tx.exec(sql"UPDATE turns SET status='cancelled', pending=0 WHERE session=$stop_s AND sequence=$stop_q")?
                 if n != 1 { fail .Decode }
             }
@@ -564,9 +567,8 @@ priv fn persist_delivery_plan(
                     apply_halted_changes(mut tx, [(owner.target, true)])?
                 }
                 if cancels_q {
-                    let pid = owner.target.project.value
                     let tid = owner.target.thread.value
-                    let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE project_id=$pid AND thread_id=$tid AND status='pending'")?
+                    let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE thread_id=$tid AND status='pending'")?
                 }
                 if updated_watches is .Some(ws) {
                     sync_watch_observations(mut tx, ws.view_of())?
@@ -593,9 +595,8 @@ priv fn persist_delivery_plan(
             }
             .WithdrawQuestion(target, qid) => {
                 let id = qid.value
-                let pid = target.project.value
                 let tid = target.thread.value
-                let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE id=$id AND project_id=$pid AND thread_id=$tid AND status='pending'")?
+                let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE id=$id AND thread_id=$tid AND status='pending'")?
             }
             .CancelAllPendingQuestions => {
                 let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending'")?
@@ -808,177 +809,3 @@ fn Store.drain_wakeups(mut s: Store, now: viz.contract.Timestamp) -> Vec<viz.con
     targets
 }
 
-@derive(Copy, sql.Row)
-priv struct CountRow {
-    priv n: u64
-}
-
-priv fn upsert_transfer_record_tx(
-    mut tx: sql.Tx,
-    record: view viz.contract.TransferRecord,
-) needs { sql.Db } fails { sql.Error } {
-    let id = record.manifest.id.value
-    let src_m = "${record.manifest.source.machine.value}"
-    let src_p = record.manifest.source.target.project.value
-    let src_t = record.manifest.source.target.thread.value
-    let dst_m = "${record.manifest.dest_machine.value}"
-    let (dst_p, dst_t): (Option<u64>, Option<u64>) = match record.dest_target {
-        .Some(t) => (.Some(t.project.value), .Some(t.thread.value))
-        .None => (.None, .None)
-    }
-    let harness = record.manifest.harness
-    let payload_bytes = record.manifest.payload_bytes
-    let timer_count = record.manifest.timer_count
-    let stage = record.stage.as_str()
-    let created_at = record.created_at.value
-    let updated_at = record.updated_at.value
-    let _ = tx.exec(sql"""
-INSERT INTO transfers(
-    id, source_machine, source_project, source_thread,
-    dest_machine, dest_project, dest_thread,
-    harness, payload_bytes, timer_count, stage, created_at, updated_at
-)
-VALUES($id, $src_m, $src_p, $src_t, $dst_m, $dst_p, $dst_t, $harness, $payload_bytes, $timer_count, $stage, $created_at, $updated_at)
-ON CONFLICT(id) DO UPDATE SET
-    dest_project = excluded.dest_project,
-    dest_thread = excluded.dest_thread,
-    stage = excluded.stage,
-    updated_at = excluded.updated_at
-""")?
-    // Transfer items (dirty_files, local_commits) are immutable once written for a TransferId.
-    let existing_items: u64 = match tx.query_opt<CountRow>(sql"SELECT COUNT(*) AS n FROM transfer_items WHERE transfer_id=$id")? {
-        .Some(row) => row.n
-        .None => 0u64
-    }
-    if existing_items == 0u64 {
-        for i in 0u64..record.manifest.dirty_files.len() {
-            let val = record.manifest.dirty_files[i]
-            let _ = tx.exec(sql"INSERT INTO transfer_items(transfer_id, kind, position, value) VALUES($id, 'dirty_file', $i, $val)")?
-        }
-        for i in 0u64..record.manifest.local_commits.len() {
-            let val = record.manifest.local_commits[i]
-            let _ = tx.exec(sql"INSERT INTO transfer_items(transfer_id, kind, position, value) VALUES($id, 'local_commit', $i, $val)")?
-        }
-    }
-}
-
-priv fn persist_transfer_plan(
-    s: Store,
-    plan: viz.server.TransferPlan,
-) -> bool needs { sql.Db } fails { sql.Error } {
-    let token = "${s.instance.value}"
-    let version = plan.version()
-    let action = plan.action_view()
-    sql.tx_write(|mut tx: sql.Tx| -> bool {
-        let changed = match action {
-            .Noop(_) | .NoopTombstone { .. } => return true
-            .StageSource { .. } | .AbortSource { .. } | .AbortTombstone { .. } => {
-                tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
-            }
-            .AdoptDestination(act) => {
-                let r = act.revision.value
-                let nt = act.next_thread
-                let ntm = act.next_timer
-                tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_thread=$nt, next_timer=$ntm WHERE singleton=1 AND version=$version AND instance=$token")?
-            }
-            .ArchiveSource(act) => {
-                let r = act.revision.value
-                tx.exec(sql"UPDATE head SET version=version+1, revision=$r WHERE singleton=1 AND version=$version AND instance=$token")?
-            }
-        }
-        if changed == 0 { return false }
-        match action {
-            .Noop(_) | .NoopTombstone { .. } => {}
-            .StageSource { record } => {
-                upsert_transfer_record_tx(mut tx, record)?
-            }
-            .AdoptDestination(act) => {
-                let conv = act.conversation
-                let tid = conv.target.thread.value
-                let pid = conv.target.project.value
-                let title = conv.title
-                let cwd_opt: Option<str> = if conv.cwd.is_empty() { .None } else { .Some(conv.cwd.clone()) }
-                let instr = conv.instructions
-                let h: Option<str> = if conv.next_selection.harness is .Some(v) { .Some(v.value.clone()) } else { .None }
-                let m: Option<str> = if conv.next_selection.model is .Some(v) { .Some(v.value.clone()) } else { .None }
-                let e: Option<str> = if conv.next_selection.effort is .Some(v) { .Some(v.value.clone()) } else { .None }
-                let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, harness, model, effort) VALUES($tid, $pid, $title, NULL, $cwd_opt, 'thread', $instr, $h, $m, $e)")?
-                for tm in act.timers {
-                    insert_timer_row(mut tx, tm)?
-                }
-                for i in 0u64..act.entries.len() {
-                    let ent = act.entries[i]
-                    let cursor = act.base_cursor + i
-                    let entry_pos = i + 1u64
-                    let mapped_turn = act.entry_turns[i]
-                    let kind = ent.kind.as_str()
-                    let body = ent.body
-                    let indexed: u64 = if !body.is_empty() && (ent.kind is .Prompt | .Assistant | .Interrupted) { 1u64 } else { 0u64 }
-                    let _ = tx.exec(sql"INSERT INTO entries(cursor, project_id, thread_id, turn, entry, kind, body, session, sequence, indexed) VALUES($cursor, $pid, $tid, $mapped_turn, $entry_pos, $kind, $body, '0', '0', $indexed)")?
-                    if indexed == 1u64 {
-                        let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $body)")?
-                    }
-                }
-                upsert_transfer_record_tx(mut tx, act.record)?
-            }
-            .ArchiveSource(act) => {
-                let src = act.forwarding.source
-                let dst = act.forwarding.moved_to
-                let pid = src.target.project.value
-                let tid = src.target.thread.value
-                let n = tx.exec(sql"UPDATE threads SET archived=1 WHERE id=$tid AND project_id=$pid")?
-                if n != 1 { fail .Decode }
-                let _ = tx.exec(sql"DELETE FROM timers WHERE project_id=$pid AND thread_id=$tid")?
-                upsert_transfer_record_tx(mut tx, act.record)?
-                let sm = "${src.machine.value}"
-                let sp = src.target.project.value
-                let st = src.target.thread.value
-                let dm = "${dst.machine.value}"
-                let dp = dst.target.project.value
-                let dt = dst.target.thread.value
-                let _ = tx.exec(sql"INSERT OR REPLACE INTO forwarding(source_machine, source_project, source_thread, dest_machine, dest_project, dest_thread) VALUES($sm, $sp, $st, $dm, $dp, $dt)")?
-            }
-            .AbortSource { record } => {
-                upsert_transfer_record_tx(mut tx, record)?
-            }
-            .AbortTombstone { id, at } => {
-                let tid = id.value
-                let at_val = at.value
-                let _ = tx.exec(sql"INSERT OR IGNORE INTO transfer_aborts(id, aborted_at) VALUES($tid, $at_val)")?
-            }
-        }
-        true
-    })?
-}
-
-fn Store.commit_transfer_plan(
-    mut s: Store,
-    move plan: viz.server.TransferPlan,
-    mut zones: Map<str, time.TimeZone>,
-) -> Option<viz.contract.TransferRecord> needs { sql.Db, std.sys.Fs } fails { Error } {
-    if plan.is_noop() {
-        let .Some(rec) = s.state.commit_transfer(move plan) else { fail .Stale }
-        return rec
-    }
-    let adopted_timers: Vec<viz.contract.TimerInfo> = match plan.action_view() {
-        .AdoptDestination(act) => act.timers.clone()
-        _ => []
-    }
-    let removed_timers: Vec<viz.contract.TimerId> = match plan.action_view() {
-        .ArchiveSource(act) => act.removed_timers.clone()
-        _ => []
-    }
-    let changed = persist_transfer_plan(s, plan) catch { _ => fail .Storage }
-    if !changed { fail .Stale }
-    let .Some(rec) = s.state.commit_transfer(move plan) else { fail .Stale }
-    for tid in removed_timers {
-        let _ = s.timers.cancel(tid)
-    }
-    for tm in adopted_timers {
-        if tm.kind is .Repeating { tz, .. } {
-            let _ = load_timezone(mut zones, tz)
-        }
-        s.timers.apply_upsert(tm) catch { _ => fail .Stale }
-    }
-    rec
-}

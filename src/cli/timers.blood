@@ -3,7 +3,7 @@ namespace viz.cli
 @derive(std.Json)
 priv struct TimerJson {
     priv id: u64
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv kind: str
     priv name: Option<str>
@@ -18,12 +18,12 @@ priv struct TimerJson {
 
 @derive(std.Json)
 priv struct TimerCancelJson {
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv timers: Vec<TimerJson>
 }
 
-priv fn collect_timers(c: viz.client.Client, project_id: u64, thread_id: u64, filter: bool) -> Vec<TimerJson> {
+priv fn collect_timers(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, filter: bool) -> Vec<TimerJson> {
     let scope = if filter {
         viz.client.timer_scope_thread(viz.client.destination(project_id, thread_id))
     } else {
@@ -45,7 +45,7 @@ priv fn collect_timers(c: viz.client.Client, project_id: u64, thread_id: u64, fi
         let last_fired: Option<str> = item.last_fired.map { move ts => format_unix_ns_rfc3339(ts.value) }
         out.push(TimerJson {
             id: item.id.value,
-            project: item.target.project.value,
+            project: item.target.project_u64(),
             thread: item.target.thread.value,
             kind,
             name,
@@ -115,7 +115,7 @@ fn timer_command(
             let cmd = c.add_timer_once(t, viz.client.timestamp(due_ns), prompt)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            let timers = collect_timers(c, t.project.value, t.thread.value, true)
+            let timers = collect_timers(c, t.project_u64(), t.thread.value, true)
             let created: Option<TimerJson> = .None
             for item in timers {
                 if item.kind == "once" && item.next_due_ns == due_ns && item.prompt == prompt {
@@ -142,7 +142,7 @@ fn timer_command(
             })
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            let timers = collect_timers(c, t.project.value, t.thread.value, true)
+            let timers = collect_timers(c, t.project_u64(), t.thread.value, true)
             let updated: Option<TimerJson> = .None
             for item in timers {
                 if item.kind == "repeating" && item.name == .Some(name.value.clone()) {
@@ -159,9 +159,9 @@ fn timer_command(
             let items = match thread {
                 .Some(key) => {
                     let t = c.locate(key.as_key())?
-                    collect_timers(c, t.project.value, t.thread.value, true)
+                    collect_timers(c, t.project_u64(), t.thread.value, true)
                 }
-                .None => collect_timers(c, 0, 0, false)
+                .None => collect_timers(c, .None, 0, false)
             }
             write_timers_list(items.view_of(), json)?
         }
@@ -174,9 +174,9 @@ fn timer_command(
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             if json {
-                let remaining = collect_timers(c, t.project.value, t.thread.value, true)
+                let remaining = collect_timers(c, t.project_u64(), t.thread.value, true)
                 let body = std.json.encode(TimerCancelJson {
-                    project: t.project.value,
+                    project: t.project_u64(),
                     thread: t.thread.value,
                     timers: remaining,
                 })

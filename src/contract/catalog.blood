@@ -22,7 +22,6 @@ pub struct Conversation {
     pub wipe_gen: WipeGeneration = WipeGeneration { value: 0 }
     pub context_since: EntryPos = EntryPos { value: 0 }
     pub archived: bool = false
-    pub moved_to: Option<TransferLocation> = .None
     pub halted: bool = false
     pub next_selection: AgentSelection = AgentSelection {}
     pub active_selection: Option<AgentSelection> = .None
@@ -45,26 +44,35 @@ pub fn Catalog.directory(c: Catalog, target: Target) -> str {
     for t in c.threads {
         if t.target == target && !t.cwd.is_empty() { return t.cwd.clone() }
     }
-    for p in c.projects {
-        if p.id == target.project { return p.cwd.clone() }
+    if target.project is .Some(pid) {
+        for p in c.projects {
+            if p.id == pid { return p.cwd.clone() }
+        }
     }
     ""
 }
 
 pub fn Target.includes(scope: Target, t: Target) -> bool {
-    scope.project == t.project && (scope.thread.value == 0 || scope == t)
+    if scope.thread.value != 0 {
+        return scope == t
+    }
+    match scope.project {
+        .None => true
+        .Some(p) => t.project == .Some(p)
+    }
 }
 
 /// Cycle-safe BFS returning all thread targets in `root`'s subtree.
-/// When `root.project.value == 0`, returns empty. When `root.thread.value == 0`,
-/// returns every thread belonging to `root.project`.
+/// When `root.thread.value == 0` and `root.project` is `.Some(p)`, returns every thread
+/// belonging to `p`. When both `root.project` is `.None` and `root.thread.value == 0`,
+/// returns empty.
 pub fn Catalog.subtree(c: Catalog, root: Target) -> Vec<Target> {
     let result: Vec<Target> = []
-    if root.project.value == 0 { return result }
     let visited = Set.new<Target>()
     if root.thread.value == 0 {
+        let .Some(pid) = root.project else { return result }
         for conv in c.threads {
-            if conv.target.project == root.project && visited.insert(conv.target) {
+            if conv.target.project == .Some(pid) && visited.insert(conv.target) {
                 result.push(conv.target)
             }
         }
@@ -78,7 +86,7 @@ pub fn Catalog.subtree(c: Catalog, root: Target) -> Vec<Target> {
         idx += 1
         result.push(current)
         for conv in c.threads {
-            if conv.target.project == root.project && conv.parent == .Some(current.thread) {
+            if conv.parent == .Some(current.thread) {
                 if visited.insert(conv.target) {
                     queue.push(conv.target)
                 }

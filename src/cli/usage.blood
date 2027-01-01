@@ -9,7 +9,7 @@ priv struct UsageCurrencyJson {
 
 @derive(std.Json)
 priv struct UsageThreadJson {
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv revision: u64
     priv input_tokens: u64
@@ -65,7 +65,7 @@ priv fn build_usage_output(summary: viz.client.UsageSummary) -> UsageOutputJson 
             .None => (.None, .None)
         }
         threads.push(UsageThreadJson {
-            project: t.target.project.value
+            project: t.target.project_u64()
             thread: t.target.thread.value
             revision: t.revision.value
             input_tokens: t.input_tokens

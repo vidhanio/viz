@@ -2,7 +2,7 @@ namespace viz.runtime
 
 priv fn timer_target(project: u64, thread: u64) -> viz.contract.Target {
     viz.contract.Target {
-        project: viz.contract.Project { value: project },
+        project: if project == 0 { .None } else { .Some(viz.contract.Project { value: project }) },
         thread: viz.contract.Thread { value: thread },
     }
 }

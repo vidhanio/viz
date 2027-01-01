@@ -2,9 +2,9 @@ namespace viz.contract
 
 test "P1-6: Snapshot.replace_catalog filters all per-thread collections and settles WatchMode.All" {
     let p1 = Project { value: 1 }
-    let t_keep = Target { project: p1, thread: Thread { value: 1 } }
-    let t_drop = Target { project: p1, thread: Thread { value: 2 } }
-    let t_sub = Target { project: p1, thread: Thread { value: 3 } }
+    let t_keep = Target { project: .Some(p1), thread: Thread { value: 1 } }
+    let t_drop = Target { project: .Some(p1), thread: Thread { value: 2 } }
+    let t_sub = Target { project: .None, thread: Thread { value: 3 } }
     let ts = Timestamp { value: 10 }
     let rev = Revision { value: 2 }
 
@@ -76,11 +76,13 @@ test "P1-6: Snapshot.replace_catalog filters all per-thread collections and sett
 test "Catalog.subtree traverses project, nested subtree, and cyclic parents safely" {
     let p1 = Project { value: 1 }
     let p2 = Project { value: 2 }
-    let t1 = Target { project: p1, thread: Thread { value: 1 } }
-    let t2 = Target { project: p1, thread: Thread { value: 2 } }
-    let t3 = Target { project: p1, thread: Thread { value: 3 } }
-    let t4 = Target { project: p1, thread: Thread { value: 4 } }
-    let other = Target { project: p2, thread: Thread { value: 1 } }
+    let t1 = Target { project: .Some(p1), thread: Thread { value: 1 } }
+    let t2 = Target { project: .Some(p1), thread: Thread { value: 2 } }
+    let t3 = Target { project: .Some(p1), thread: Thread { value: 3 } }
+    let t4 = Target { project: .Some(p1), thread: Thread { value: 4 } }
+    let other = Target { project: .Some(p2), thread: Thread { value: 5 } }
+    let lone = Target { project: .None, thread: Thread { value: 6 } }
+    let lone_child = Target { project: .None, thread: Thread { value: 7 } }
 
     let catalog = Catalog {
         projects: [
@@ -93,6 +95,8 @@ test "Catalog.subtree traverses project, nested subtree, and cyclic parents safe
             Conversation { target: t3, title: "grand", parent: .Some(t2.thread) }
             Conversation { target: t4, title: "sibling", parent: .None }
             Conversation { target: other, title: "other", parent: .None }
+            Conversation { target: lone, title: "lone", parent: .None }
+            Conversation { target: lone_child, title: "lone_child", parent: .Some(lone.thread) }
         ]
     }
 
@@ -100,10 +104,13 @@ test "Catalog.subtree traverses project, nested subtree, and cyclic parents safe
     let sub = catalog.subtree(t1)
     assert(sub == [t1, t2, t3])
 
+    // Projectless subtree traversal works identically.
+    assert(catalog.subtree(lone) == [lone, lone_child])
+
     // Project scope (thread 0) returns all threads in project 1 only.
-    let proj = catalog.subtree(Target { project: p1, thread: Thread { value: 0 } })
+    let proj = catalog.subtree(Target.project_scope(p1))
     assert(proj == [t1, t2, t3, t4])
 
-    // Zero project returns empty.
-    assert(catalog.subtree(Target { project: Project { value: 0 }, thread: Thread { value: 0 } }).is_empty())
+    // Unscoped root (project: .None, thread: 0) returns empty.
+    assert(catalog.subtree(Target.all()).is_empty())
 }

@@ -331,7 +331,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     let proj_sel = viz.contract.Command {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 12 }
         machine: MODEL_MACHINE
-        target: viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 0 } }
+        target: viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 0 } }
         intent: .Select(viz.contract.AgentSelection { model: .Some(viz.contract.ModelName { value: "b1" }) })
     }
     assert(state.decide(proj_sel, viz.contract.Timestamp { value: 12 }).reply().result == .Refused(.Invalid))
@@ -339,7 +339,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     let missing_sel = viz.contract.Command {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 13 }
         machine: MODEL_MACHINE
-        target: viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 99 } }
+        target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 99 } }
         intent: .Select(viz.contract.AgentSelection { model: .Some(viz.contract.ModelName { value: "b1" }) })
     }
     assert(state.decide(missing_sel, viz.contract.Timestamp { value: 13 }).reply().result == .Refused(.UnknownThread))

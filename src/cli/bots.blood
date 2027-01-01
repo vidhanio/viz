@@ -15,7 +15,7 @@ priv struct ConnectorJson {
 @derive(std.Json)
 priv struct WatchJson {
     priv id: u64
-    priv subscriber_project: u64
+    priv subscriber_project: Option<u64>
     priv subscriber_thread: u64
     priv mode: str
     priv targets: Vec<u64>
@@ -25,16 +25,16 @@ priv struct WatchJson {
 
 @derive(std.Json)
 priv struct MessageJson {
-    priv from_project: u64
+    priv from_project: Option<u64>
     priv from_thread: u64
-    priv to_project: u64
+    priv to_project: Option<u64>
     priv to_thread: u64
     priv body: str
 }
 
 @derive(std.Json)
 priv struct WaitThreadJson {
-    priv project: u64
+    priv project: Option<u64>
     priv thread: u64
     priv title: str
     priv status: str
@@ -59,7 +59,7 @@ priv fn collect_watches(c: viz.client.Client) -> Vec<WatchJson> {
         for o in w.observed { observed.push(o.thread.value) }
         out.push(WatchJson {
             id: w.id.value,
-            subscriber_project: w.subscriber.project.value,
+            subscriber_project: w.subscriber.project_u64(),
             subscriber_thread: w.subscriber.thread.value,
             mode: w.mode.as_str(),
             targets,
@@ -97,7 +97,7 @@ priv fn write_watches(items: [WatchJson], json: bool) needs { std.sys.Stdio } fa
 
 priv fn write_thread_json_or_id(
     c: viz.client.Client,
-    project_id: u64,
+    project_id: Option<u64>,
     thread_id: u64,
     json: bool,
     print_id_when_plain: bool,
@@ -119,7 +119,7 @@ fn connectors_command(
     let rows: Vec<ConnectorJson> = Vec.with_capacity(items.len())
     for item in items {
         let (bound_project, bound_bot): (Option<u64>, Option<u64>) = match item.bound_bot {
-            .Some(t) => (.Some(t.project.value), .Some(t.thread.value))
+            .Some(t) => (t.project_u64(), .Some(t.thread.value))
             .None => (.None, .None)
         }
         rows.push(ConnectorJson {
@@ -167,9 +167,9 @@ fn bot_command(
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match command {
         .Create { title, dir, instructions, discord, project } => {
-            let project_id: u64 = match project {
-                .Some(proj_ref) => c.locate(proj_ref.as_key(), true)?.project.value
-                .None => 1
+            let project_id: Option<u64> = match project {
+                .Some(proj_ref) => c.locate(proj_ref.as_key(), true)?.project_u64()
+                .None => .None
             }
             let bot_dir = match dir {
                 .Some(d) => d.value
@@ -185,7 +185,7 @@ fn bot_command(
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
-            write_thread_json_or_id(c, created.project.value, created.thread.value, json, true)?
+            write_thread_json_or_id(c, created.project_u64(), created.thread.value, json, true)?
         }
         .Set { thread, instructions, discord } => {
             let t = c.locate(thread.as_key())?
@@ -206,28 +206,28 @@ fn bot_command(
             }
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            write_thread_json_or_id(c, t.project.value, t.thread.value, json, false)?
+            write_thread_json_or_id(c, t.project_u64(), t.thread.value, json, false)?
         }
         .Pause { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.pause(t)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            write_thread_json_or_id(c, t.project.value, t.thread.value, json, false)?
+            write_thread_json_or_id(c, t.project_u64(), t.thread.value, json, false)?
         }
         .Resume { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.resume(t)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            write_thread_json_or_id(c, t.project.value, t.thread.value, json, false)?
+            write_thread_json_or_id(c, t.project_u64(), t.thread.value, json, false)?
         }
         .Wipe { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.wipe(t)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-            write_thread_json_or_id(c, t.project.value, t.thread.value, json, false)?
+            write_thread_json_or_id(c, t.project_u64(), t.thread.value, json, false)?
         }
     }
 }
@@ -259,7 +259,7 @@ fn watch_command(
             let all_watches = collect_watches(c)
             let created: Option<WatchJson> = .None
             for w in all_watches {
-                if w.id > before_max && w.subscriber_project == subscriber.project.value && w.subscriber_thread == subscriber.thread.value {
+                if w.id > before_max && w.subscriber_project == subscriber.project_u64() && w.subscriber_thread == subscriber.thread.value {
                     created = .Some(w.clone())
                 }
             }
@@ -278,7 +278,7 @@ fn watch_command(
             write_watches(items.view_of(), json)?
         }
         .Cancel { id } => {
-            let subscriber = viz.client.destination(0, 0)
+            let subscriber = viz.client.destination(.None, 0)
             for w in c.watches() {
                 if w.id.value == id.value {
                     subscriber = w.subscriber
@@ -309,9 +309,9 @@ fn message_command(
     refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
     if json {
         let payload = MessageJson {
-            from_project: from_target.project.value,
+            from_project: from_target.project_u64(),
             from_thread: from_target.thread.value,
-            to_project: to_target.project.value,
+            to_project: to_target.project_u64(),
             to_thread: to_target.thread.value,
             body: args.text.clone(),
         }
@@ -327,12 +327,12 @@ priv struct WaitThreadMeta {
     priv output_truncated: bool = false
 }
 
-priv fn wait_state_meta(c: viz.client.Client, project_id: u64, thread_id: u64) -> WaitThreadMeta {
+priv fn wait_state_meta(c: viz.client.Client, project_id: Option<u64>, thread_id: u64) -> WaitThreadMeta {
     let snap = c.snapshot()
     let exists = false
     let title = "$thread_id"
     for conv in snap.catalog.threads {
-        if conv.target.project.value == project_id && conv.target.thread.value == thread_id {
+        if conv.target.project_u64() == project_id && conv.target.thread.value == thread_id {
             title = conv.title.clone()
             exists = true
             break
@@ -353,7 +353,7 @@ priv fn wait_state_meta(c: viz.client.Client, project_id: u64, thread_id: u64) -
     }
     for q in snap.questions {
         if q.status != .Pending { continue }
-        if q.target.project.value == project_id && q.target.thread.value == thread_id {
+        if q.target.project_u64() == project_id && q.target.thread.value == thread_id {
             let prompt = match q.kind {
                 .Permission { title: qtitle, .. } => qtitle.clone()
                 .Form { message, .. } => message.clone()
@@ -379,7 +379,7 @@ priv fn wait_state_meta(c: viz.client.Client, project_id: u64, thread_id: u64) -
     let latest_diag = ""
     let latest_truncated = false
     for turn in snap.turns {
-        if turn.target.project.value != project_id || turn.target.thread.value != thread_id { continue }
+        if turn.target.project_u64() != project_id || turn.target.thread.value != thread_id { continue }
         if turn.status is .Accepted | .Running | .Stopping {
             has_active_turn = true
         }
@@ -392,7 +392,7 @@ priv fn wait_state_meta(c: viz.client.Client, project_id: u64, thread_id: u64) -
         }
     }
     let has_pending_queue = for item in snap.queue {
-        if item.target.project.value == project_id && item.target.thread.value == thread_id {
+        if item.target.project_u64() == project_id && item.target.thread.value == thread_id {
             if item.state is .Waiting | .Steering {
                 break true
             }
@@ -416,7 +416,7 @@ priv fn wait_state_meta(c: viz.client.Client, project_id: u64, thread_id: u64) -
     }
 }
 
-priv fn wait_state_for(c: viz.client.Client, project_id: u64, thread_id: u64) -> WaitThreadJson {
+priv fn wait_state_for(c: viz.client.Client, project_id: Option<u64>, thread_id: u64) -> WaitThreadJson {
     wait_state_meta(c, project_id, thread_id).row
 }
 
@@ -491,10 +491,10 @@ fn wait_command(
     mut link: viz.connection.PeerLink,
     mut c: viz.client.Client,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
-    let resolved: Vec<(u64, u64)> = []
+    let resolved: Vec<(Option<u64>, u64)> = []
     for key in args.targets {
         let t = c.locate(key.as_key())?
-        let pair = (t.project.value, t.thread.value)
+        let pair = (t.project_u64(), t.thread.value)
         if !resolved.contains(pair) { resolved.push(pair) }
     }
     let deadline: Option<u64> = match deadline_opt {

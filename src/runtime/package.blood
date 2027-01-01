@@ -1,6 +1,9 @@
 Package {
     name: "viz.runtime"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_deps: [
+        Dep { name: "verify" }
+    ]
     deps: [
         Dep { name: "acp" }
         Dep { name: "cache", source: .Blood }
@@ -10,8 +13,6 @@ Package {
         Dep { name: "image", source: .Blood }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
-        Dep { name: "systemd" }
-        Dep { name: "tar", source: .Blood }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
         Dep { name: "toml", source: .Blood }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

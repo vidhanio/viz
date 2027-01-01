@@ -21,8 +21,8 @@ priv fn t_apply(
 
 test "pure server admits, replaces, cancels, and cleans up timers with idempotent receipts" {
     let m = viz.contract.Machine { value: 1 }
-    let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
-    let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+    let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+    let t2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
     let s = State.new(m)
 
     assert(t_apply(mut s, 1, t1, .StartThread("One", .None))?.reply.result is .Accepted(_))
@@ -100,7 +100,7 @@ test "pure server admits, replaces, cancels, and cleans up timers with idempoten
 
 test "plan_fire_timer starts turn when idle, queues when busy, and refuses cancelled timer" {
     let m = viz.contract.Machine { value: 2 }
-    let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+    let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
     let s = State.new(m)
     assert(t_apply(mut s, 1, t1, .StartThread("Work", .None))?.reply.result is .Accepted(_))
     assert(t_apply(mut s, 2, t1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 500 }, prompt: "Wake up" })?.reply.result is .Accepted(_))
@@ -147,7 +147,7 @@ test "plan_fire_timer starts turn when idle, queues when busy, and refuses cance
 
 test "plan_fire_timer skips delivery on halted thread without clearing halted or queueing" {
     let m = viz.contract.Machine { value: 3 }
-    let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
+    let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
     let s = State.new(m)
     assert(t_apply(mut s, 1, t1, .StartThread("HaltedWork", .None))?.reply.result is .Accepted(_))
     assert(t_apply(mut s, 2, t1, .Send { prompt: "initial" })?.reply.result is .Accepted(_))

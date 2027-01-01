@@ -69,7 +69,7 @@ priv struct Trace {
 
 priv fn thread_target(t: Trace, thread: u64) -> viz.contract.Target {
     viz.contract.Target {
-        project: viz.contract.Project { value: t.project },
+        project: if t.project == 0 { .None } else { .Some(viz.contract.Project { value: t.project }) },
         thread: viz.contract.Thread { value: thread },
     }
 }

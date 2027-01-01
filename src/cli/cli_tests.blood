@@ -307,10 +307,10 @@ test "project and thread catalog subcommands use flags, cwd default, universal -
     assert(parse(["thread", "rename", "4", "Parent"]) is .Run { command: .Thread(.Rename { thread: .Id(4), title: "Parent" }), json: false })
     assert(parse(["thread", "rename", "4", "Parent", "--json"]) is .Run { command: .Thread(.Rename { thread: .Id(4), title: "Parent" }), json: true })
     assert(parse(["--json", "thread", "rename", "4", "Parent"]) is .Run { command: .Thread(.Rename { thread: .Id(4), title: "Parent" }), json: true })
-    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old"]) is .Run { command: .Thread(.Move { thread: .Some(.Name("Parent")), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false }), json: false })
-    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old", "--json"]) is .Run { command: .Thread(.Move { thread: .Some(.Name("Parent")), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false }), json: true })
-    assert(parse(["thread", "move", "Parent", "--inherit"]) is .Run { command: .Thread(.Move { thread: .Some(.Name("Parent")), dir: .None, inherit: true }), json: false })
-    assert(parse(["--json", "thread", "move", "Parent", "--inherit"]) is .Run { command: .Thread(.Move { thread: .Some(.Name("Parent")), dir: .None, inherit: true }), json: true })
+    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false }), json: false })
+    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old", "--json"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false }), json: true })
+    assert(parse(["thread", "move", "Parent", "--inherit"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .None, inherit: true }), json: false })
+    assert(parse(["--json", "thread", "move", "Parent", "--inherit"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .None, inherit: true }), json: true })
     assert_usage_error(["thread", "move", "Parent"])
     assert_usage_error(["thread", "move", "Parent", "--dir", "/tmp/old", "--inherit"])
     assert(parse(["thread", "archive", "Child"]) is .Run { command: .Thread(.Archive { thread: .Name("Child") }), json: false })
@@ -454,10 +454,10 @@ test "usage parses scope flags, enforces conflicts, and formats human and json o
 
     let sample = UsageOutputJson {
         threads: [
-            UsageThreadJson { project: 1, thread: 1, revision: 2, input_tokens: 100, output_tokens: 50, currency: .Some("USD"), amount: .Some("0.10") }
-            UsageThreadJson { project: 1, thread: 2, revision: 3, input_tokens: 200, output_tokens: 80, currency: .Some("USD"), amount: .Some("0.20") }
-            UsageThreadJson { project: 1, thread: 3, revision: 4, input_tokens: 40, output_tokens: 20, currency: .Some("EUR"), amount: .Some("1.50") }
-            UsageThreadJson { project: 1, thread: 4, revision: 5, input_tokens: 10, output_tokens: 5, currency: .None, amount: .None }
+            UsageThreadJson { project: .Some(1), thread: 1, revision: 2, input_tokens: 100, output_tokens: 50, currency: .Some("USD"), amount: .Some("0.10") }
+            UsageThreadJson { project: .Some(1), thread: 2, revision: 3, input_tokens: 200, output_tokens: 80, currency: .Some("USD"), amount: .Some("0.20") }
+            UsageThreadJson { project: .Some(1), thread: 3, revision: 4, input_tokens: 40, output_tokens: 20, currency: .Some("EUR"), amount: .Some("1.50") }
+            UsageThreadJson { project: .None, thread: 4, revision: 5, input_tokens: 10, output_tokens: 5, currency: .None, amount: .None }
         ]
         currencies: [
             UsageCurrencyJson { currency: "EUR", total: "1.50", counted_threads: 1 }
@@ -872,33 +872,14 @@ test "bot, watch, wait, and message commands parse, default VIZ_THREAD, and vali
 }
 
 test "git subcommands parse flags, defaults, conflicts, and line ranges" {
-    for sub in ["status", "branches", "files", "diff", "quote"] {
+    for sub in ["diff", "quote"] {
         let res = parse(["git", sub.clone(), "--help"])
         let .Output { code, stdout, stderr } = res else { assert(false); return }
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz git $sub"))
     }
-
-    assert(parse(["git", "status"]) is .Git { command: .Status { dir: DirArg { value: "." } }, json: false })
-    assert(parse(["git", "status", "--json"], .Absent, .Some("/work/repo")) is .Git {
-        command: .Status { dir: DirArg { value: "/work/repo" } }, json: true,
-    })
-    assert(parse(["--json", "git", "status", "--dir", "/other"], .Absent, .Some("/work/repo")) is .Git {
-        command: .Status { dir: DirArg { value: "/other" } }, json: true,
-    })
-
-    assert(parse(["git", "branches"], .Absent, .Some("/work/repo")) is .Git {
-        command: .Branches { dir: DirArg { value: "/work/repo" } }, json: false,
-    })
-    assert(parse(["git", "branches", "--dir", "/r", "--json"]) is .Git {
-        command: .Branches { dir: DirArg { value: "/r" } }, json: true,
-    })
-
-    assert(parse(["git", "files"], .Absent, .Some("/work/repo")) is .Git {
-        command: .Files { dir: DirArg { value: "/work/repo" } }, json: false,
-    })
-    assert(parse(["git", "files", "--dir", "/r", "--json"]) is .Git {
-        command: .Files { dir: DirArg { value: "/r" } }, json: true,
-    })
+    assert_usage_error(["git", "status"])
+    assert_usage_error(["git", "branches"])
+    assert_usage_error(["git", "files"])
 
     // git diff scopes
     assert(parse(["git", "diff"], .Absent, .Some("/work/repo")) is .Git {
@@ -956,11 +937,13 @@ test "git subcommands parse flags, defaults, conflicts, and line ranges" {
 }
 
 test "worktree subcommands and run --worktree parse flags, defaults, and validate" {
-    for sub in ["create", "copy", "preview", "remove"] {
+    for sub in ["create", "remove"] {
         let res = parse(["worktree", sub.clone(), "--help"])
         let .Output { code, stdout, stderr } = res else { assert(false); return }
         assert(code == 0 && stderr.is_empty() && stdout.contains("Usage: viz worktree $sub"))
     }
+    assert_usage_error(["worktree", "copy", "/src", "/dst"])
+    assert_usage_error(["worktree", "preview", "/dst"])
 
     // worktree create
     assert(parse(["worktree", "create", "/tmp/wt1", "--branch", "feat/demo"], .Absent, .Some("/work/repo")) is .Worktree {
@@ -995,15 +978,7 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
     assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "feat/x", "--setup", "   "])
     assert_usage_error(["worktree", "create", "/tmp/wt1", "--branch", "feat/x", "--timeout", "0s"])
 
-    // worktree copy, preview, remove
-    assert(parse(["worktree", "copy", "/src", "/dst", "--json"]) is .Worktree {
-        command: .Copy { src: DirArg { value: "/src" }, dst: DirArg { value: "/dst" } },
-        json: true,
-    })
-    assert(parse(["worktree", "preview", "/dst", "--json"]) is .Worktree {
-        command: .Preview { path: DirArg { value: "/dst" } },
-        json: true,
-    })
+    // worktree remove
     assert(parse(["worktree", "remove", "/dst"]) is .Worktree {
         command: .Remove { path: DirArg { value: "/dst" }, force: false },
         json: false,
@@ -1012,8 +987,6 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
         command: .Remove { path: DirArg { value: "/dst" }, force: true },
         json: true,
     })
-    assert_usage_error(["worktree", "copy", "/src"])
-    assert_usage_error(["worktree", "preview"])
     assert_usage_error(["worktree", "remove"])
 
     // viz run --worktree [--branch NAME]
@@ -1055,18 +1028,19 @@ test "Wave 1B: mutating command JSON formatters emit valid single-line JSON for 
     let client = viz.client.local(viz.client.session(7))
 
     // send queued / steered / detached JSON
-    let queued_json = format_follow_queue_json(client, 1, 2, 7, 1, .Queue)
+    let queued_json = format_follow_queue_json(client, .Some(1), 2, 7, 1, .Queue)
     assert(!queued_json.contains("\n"))
     let qc = std.json.Cursor.new(queued_json)
     assert(qc.field("project")?.as_u64()? == 1)
     assert(qc.field("thread")?.as_u64()? == 2)
     assert(qc.field("status")?.as_str()? == "queued")
 
-    let steered_json = format_follow_queue_json(client, 1, 2, 7, 1, .Steer)
+    let steered_json = format_follow_queue_json(client, .None, 2, 7, 1, .Steer)
     let sc = std.json.Cursor.new(steered_json)
+    assert(sc.field("project")?.decode<Option<u64>>()?.is_none())
     assert(sc.field("status")?.as_str()? == "steered")
 
-    let det_json = format_send_detached_json(1, 3, .Queue)
+    let det_json = format_send_detached_json(.Some(1), 3, .Queue)
     let dc = std.json.Cursor.new(det_json)
     assert(dc.field("project")?.as_u64()? == 1)
     assert(dc.field("thread")?.as_u64()? == 3)
@@ -1074,7 +1048,7 @@ test "Wave 1B: mutating command JSON formatters emit valid single-line JSON for 
     assert(dc.field("mode")?.as_str()? == "queue")
 
     // answer JSON across all 4 choice variants
-    let ans_choose = format_answer_json(1, 2, 9, .Choose("allow"))
+    let ans_choose = format_answer_json(.Some(1), 2, 9, .Choose("allow"))
     let ac = std.json.Cursor.new(ans_choose)
     assert(ac.field("project")?.as_u64()? == 1)
     assert(ac.field("thread")?.as_u64()? == 2)
@@ -1082,20 +1056,21 @@ test "Wave 1B: mutating command JSON formatters emit valid single-line JSON for 
     assert(ac.field("answered")?.as_bool()?)
     assert(ac.field("kind")?.as_str()? == "choose")
 
-    assert(std.json.Cursor.new(format_answer_json(1, 2, 9, .Fields([("k", "v")]))).field("kind")?.as_str()? == "form")
-    assert(std.json.Cursor.new(format_answer_json(1, 2, 9, .Accept)).field("kind")?.as_str()? == "accept")
-    assert(std.json.Cursor.new(format_answer_json(1, 2, 9, .Decline)).field("kind")?.as_str()? == "decline")
+    assert(std.json.Cursor.new(format_answer_json(.None, 2, 9, .Fields([("k", "v")]))).field("kind")?.as_str()? == "form")
+    assert(std.json.Cursor.new(format_answer_json(.Some(1), 2, 9, .Accept)).field("kind")?.as_str()? == "accept")
+    assert(std.json.Cursor.new(format_answer_json(.Some(1), 2, 9, .Decline)).field("kind")?.as_str()? == "decline")
 
     // stop JSON (single thread and --tree)
-    let stop_single = format_stop_json(1, 4, false)
+    let stop_single = format_stop_json(.Some(1), 4, false)
     let st1 = std.json.Cursor.new(stop_single)
     assert(st1.field("project")?.as_u64()? == 1)
     assert(st1.field("thread")?.as_u64()? == 4)
     assert(!st1.field("tree")?.as_bool()?)
     assert(st1.field("stopped")?.as_bool()?)
 
-    let stop_tree = format_stop_json(1, 4, true)
+    let stop_tree = format_stop_json(.None, 4, true)
     let st2 = std.json.Cursor.new(stop_tree)
+    assert(st2.field("project")?.decode<Option<u64>>()?.is_none())
     assert(st2.field("tree")?.as_bool()?)
     assert(st2.field("stopped")?.as_bool()?)
 }
@@ -1112,16 +1087,16 @@ test "P0-20: resolve_cli_slash honors --command for colliding viz slash commands
 }
 
 test "P1-8: confirmed delete --json emits valid structured JSON for project and thread" {
-    let proj_json = format_deleted_json(3, 0)
+    let proj_json = format_deleted_json(.Some(3), 0)
     let pc = std.json.Cursor.new(proj_json)
     assert(pc.field("deleted")?.as_bool()?)
     assert(pc.field("project")?.as_u64()? == 3)
     assert(pc.field("thread")?.as_u64()? == 0)
 
-    let thread_json = format_deleted_json(3, 6)
+    let thread_json = format_deleted_json(.None, 6)
     let tc = std.json.Cursor.new(thread_json)
     assert(tc.field("deleted")?.as_bool()?)
-    assert(tc.field("project")?.as_u64()? == 3)
+    assert(tc.field("project")?.decode<Option<u64>>()?.is_none())
     assert(tc.field("thread")?.as_u64()? == 6)
 
     assert(parse(["project", "delete", "3", "--confirm", "tok", "--json"]) is .Run {
@@ -1137,9 +1112,9 @@ test "P1-8: confirmed delete --json emits valid structured JSON for project and 
 test "P1-9: plan_thread_target and validate_selection reject invalid targets and selections before mutation" {
     let client = viz.client.local(viz.client.session(9))
 
-    // Default project succeeds with empty optional title.
+    // Default (no --project) plans a clean projectless thread with empty optional title.
     let planned = plan_thread_target(client, .None, .None, .None)?
-    assert(planned == PlannedThread { project_id: 1, parent_thread: .None, title: "" })
+    assert(planned == PlannedThread { project_id: .None, parent_thread: .None, parent_cwd: .None, title: "" })
 
     // Unknown --project or --parent fails NotFound before any mutation.
     let bad_proj: Option<PlannedThread> = try plan_thread_target(client, .Some(.Name("missing-proj")), .None, .None)
@@ -1173,8 +1148,8 @@ test "P1-11: invalid VIZ_THREAD does not break non-caller commands and fails exi
 
     assert(parse(["server", "run"], bad) is .Serve)
     assert(parse(["server", "stdio"], bad) is .ServerStdio)
-    assert(parse(["git", "status"], bad, .Some("/work/repo")) is .Git { command: .Status { .. }, .. })
-    assert(parse(["worktree", "preview", "/tmp/wt"], bad) is .Worktree { command: .Preview { .. }, .. })
+    assert(parse(["git", "diff"], bad, .Some("/work/repo")) is .Git { command: .Diff { .. }, .. })
+    assert(parse(["worktree", "remove", "/tmp/wt"], bad) is .Worktree { command: .Remove { .. }, .. })
     assert(parse(["list"], bad) is .Run { command: .List(_), .. })
     assert(parse(["show", "6"], bad) is .Run { command: .Show(ShowArgs { thread: .Id(6), .. }), .. })
     assert(parse(["thread", "show", "6"], bad) is .Run { command: .Thread(.Show { thread: .Some(.Id(6)) }), .. })
@@ -1205,14 +1180,14 @@ test "P1-11: invalid VIZ_THREAD does not break non-caller commands and fails exi
 
 test "P1-12: viz wait detects deleted threads instead of reporting idle" {
     let client = viz.client.local(viz.client.session(11))
-    let deleted = wait_state_for(client, 1, 42)
+    let deleted = wait_state_for(client, .None, 42)
     assert(deleted.status == "deleted")
     assert(deleted.ready)
     assert(deleted.diagnostic == "thread was deleted")
     assert(wait_has_deleted([deleted.clone()]))
 
-    let running = WaitThreadJson { project: 1, thread: 2, title: "T2", status: "running", ready: false, output: "", diagnostic: "" }
-    let done = WaitThreadJson { project: 1, thread: 3, title: "T3", status: "completed", ready: true, output: "ok", diagnostic: "" }
+    let running = WaitThreadJson { project: .Some(1), thread: 2, title: "T2", status: "running", ready: false, output: "", diagnostic: "" }
+    let done = WaitThreadJson { project: .None, thread: 3, title: "T3", status: "completed", ready: true, output: "ok", diagnostic: "" }
     assert(!wait_has_deleted([running.clone(), done.clone()]))
     assert(wait_has_deleted([running.clone(), deleted.clone()]))
     assert(!wait_satisfied(.All, [running.clone(), done.clone()]))
@@ -1262,7 +1237,7 @@ test "P1-14: offline exit 2 validation for empty query/prompt, blank names, NUL 
     assert_usage_error(["bot", "create", "Ops", "--cwd", "/tmp"])
 
     // Relative paths remain valid for local git and worktree commands.
-    assert(parse(["git", "status", "--dir", "."]) is .Git { command: .Status { dir: DirArg { value: "." } }, json: false })
+    assert(parse(["git", "diff", "--dir", "."]) is .Git { command: .Diff { dir: DirArg { value: "." }, scope: .WorkingTree }, json: false })
     assert(parse(["worktree", "create", "../wt-rel", "--branch", "feat/rel"], .Absent, .Some("/work/repo")) is .Worktree {
         command: .Create { path: DirArg { value: "../wt-rel" }, .. },
         json: false,
@@ -1451,8 +1426,8 @@ test "Phase 2i: --machine, viz machines, --all-machines, conflicts, local-only r
         ["server", "logs"],
         ["server", "validate"],
         ["completions", "bash"],
-        ["git", "status"],
-        ["worktree", "preview", "/tmp/wt"],
+        ["git", "diff"],
+        ["worktree", "remove", "/tmp/wt"],
         ["run", "hi", "--worktree"],
         ["machines"],
     ]
@@ -1468,105 +1443,16 @@ test "Phase 2i: --machine, viz machines, --all-machines, conflicts, local-only r
     }
 }
 
-test "Phase 2j: viz thread move --to parses cross-machine flags and rejects invalid combinations" {
-    // Valid cross-machine move variants.
-    assert(parse(["thread", "move", "1", "--to", "remote"]) is .TransferMove {
-        args: TransferMoveArgs {
-            source_machine: .None,
-            dest_machine: MachineArg { value: "remote" },
-            thread: .Id(1),
-            transfer_id: .None,
-            dest_project: .None,
-            dest_dir: .None,
-            abort: false,
-        },
-        json: false,
-    })
-    assert(parse([
-        "--machine", "boxA", "thread", "move", "MyThread",
-        "--to", "boxB", "--transfer-id", "xfer-123",
-        "--project", "Atlas", "--dest-dir", "/work/adopted", "--json",
-    ]) is .TransferMove {
-        args: TransferMoveArgs {
-            source_machine: .Some(MachineArg { value: "boxA" }),
-            dest_machine: MachineArg { value: "boxB" },
-            thread: .Name("MyThread"),
-            transfer_id: .Some(TransferIdArg { value: "xfer-123" }),
-            dest_project: .Some(.Name("Atlas")),
-            dest_dir: .Some(DirArg { value: "/work/adopted" }),
-            abort: false,
-        },
-        json: true,
-    })
-    assert(parse(["thread", "move", "2", "--to", "remote", "--transfer-id", "xfer-abort-1", "--abort", "--json"]) is .TransferMove {
-        args: TransferMoveArgs {
-            source_machine: .None,
-            dest_machine: MachineArg { value: "remote" },
-            thread: .Id(2),
-            transfer_id: .Some(TransferIdArg { value: "xfer-abort-1" }),
-            dest_project: .None,
-            dest_dir: .None,
-            abort: true,
-        },
-        json: true,
-    })
-
-    // Existing local --dir and --inherit still work cleanly.
+test "viz thread move parses local --dir and --inherit and requires explicit THREAD" {
     assert(parse(["thread", "move", "1", "--dir", "/tmp/work"]) is .Run {
-        command: .Thread(.Move { dir: .Some(DirArg { value: "/tmp/work" }), inherit: false, to: .None, .. }),
+        command: .Thread(.Move { dir: .Some(DirArg { value: "/tmp/work" }), inherit: false, thread: .Id(1) }),
         json: false,
     })
     assert(parse(["thread", "move", "1", "--inherit"]) is .Run {
-        command: .Thread(.Move { dir: .None, inherit: true, to: .None, .. }),
-        json: false,
-    })
-
-    // THREAD defaults to VIZ_THREAD on `viz thread move --to`, while local `--dir`/`--inherit` still require explicit THREAD.
-    assert(parse(["thread", "move", "--to", "remote"], .Valid(PositiveId { value: 7 })) is .TransferMove {
-        args: TransferMoveArgs {
-            source_machine: .None,
-            dest_machine: MachineArg { value: "remote" },
-            thread: .Id(7),
-            transfer_id: .None,
-            dest_project: .None,
-            dest_dir: .None,
-            abort: false,
-        },
+        command: .Thread(.Move { dir: .None, inherit: true, thread: .Id(1) }),
         json: false,
     })
     assert_usage_error(["thread", "move", "--dir", "/tmp/work"], .Valid(PositiveId { value: 7 }))
-    assert_usage_error(["thread", "move", "--to", "remote"])
-
-    // `--abort` cannot be combined with `--project` or `--dest-dir`.
-    assert_usage_error(["thread", "move", "1", "--to", "remote", "--transfer-id", "xfer-1", "--abort", "--project", "local"])
-    assert_usage_error(["thread", "move", "1", "--to", "remote", "--transfer-id", "xfer-1", "--abort", "--dest-dir", "/tmp/d"])
-
-    // Retry command shell-quotes arguments safely.
-    let quoted_retry = format_retry_command(TransferMoveArgs {
-        source_machine: .None,
-        dest_machine: MachineArg { value: "remote" },
-        thread: .Name("My Thread '1'"),
-        transfer_id: .None,
-        dest_project: .Some(.Name("Proj A")),
-        dest_dir: .Some(DirArg { value: "/tmp/my dir" }),
-        abort: false,
-    }, "xfer-q-1")
-    assert(quoted_retry.contains(std.os.shell_quote("My Thread '1'")))
-    assert(quoted_retry.contains(std.os.shell_quote("/tmp/my dir")))
-    assert(quoted_retry.contains(std.os.shell_quote("Proj A")))
-
-    // Invalid flag combinations rejected at parse time (exit 2).
     assert_usage_error(["thread", "move", "1"])
-    assert_usage_error(["thread", "move", "1", "--to", "remote", "--dir", "/tmp"])
-    assert_usage_error(["thread", "move", "1", "--to", "remote", "--inherit"])
-    assert_usage_error(["thread", "move", "1", "--dir", "/tmp", "--transfer-id", "xfer-1"])
-    assert_usage_error(["thread", "move", "1", "--dir", "/tmp", "--project", "local"])
-    assert_usage_error(["thread", "move", "1", "--dir", "/tmp", "--dest-dir", "/tmp/d"])
-    assert_usage_error(["thread", "move", "1", "--inherit", "--abort"])
-    assert_usage_error(["thread", "move", "1", "--to", "remote", "--abort"])
-    assert_usage_error(["thread", "move", "1", "--to", "local"])
-    assert_usage_error(["--machine", "remote", "thread", "move", "1", "--to", "remote"])
-    assert_usage_error(["thread", "move", "1", "--to", "remote", "--dest-dir", "relative/path"])
-    assert_usage_error(["thread", "move", "1", "--to", "remote", "--transfer-id", "-bad-id"])
-    assert_usage_error(["thread", "move", "1", "--to", "remote", "--transfer-id", "bad/slash"])
+    assert_usage_error(["thread", "move", "1", "--dir", "/tmp/work", "--inherit"])
 }

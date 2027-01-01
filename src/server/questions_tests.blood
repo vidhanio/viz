@@ -2,7 +2,7 @@ namespace viz.server
 
 priv fn q_target(project: u64, thread: u64) -> viz.contract.Target {
     viz.contract.Target {
-        project: viz.contract.Project { value: project }
+        project: if project == 0 { .None } else { .Some(viz.contract.Project { value: project }) }
         thread: viz.contract.Thread { value: thread }
     }
 }
@@ -111,7 +111,7 @@ test "defer-a-question" {
 
 test "race-two-answers" {
     let machine = viz.contract.Machine { value: 1 }
-    let target = q_target(1, 7)
+    let target = q_target(0, 7)
     let s = State.new(machine, "/work")
     let create = viz.contract.Command { id: q_op(9, 1), machine, target, intent: .StartThread("Seven", .None) }
     assert(s.commit(s.decide(create, q_ts(1))).is_some())
@@ -136,7 +136,7 @@ test "race-two-answers" {
     // Reusing client A's operation ID with a different answer, question, or target fails OperationConflict.
     let diff_val = viz.contract.Command { id: op_client_a, machine, target, intent: .Answer(qid, .Decline) }
     let diff_qid = viz.contract.Command { id: op_client_a, machine, target, intent: .Answer(viz.contract.QuestionId { value: 99 }, .AllowOption("allow-once")) }
-    let diff_tgt = viz.contract.Command { id: op_client_a, machine, target: q_target(1, 8), intent: .Answer(qid, .AllowOption("allow-once")) }
+    let diff_tgt = viz.contract.Command { id: op_client_a, machine, target: q_target(0, 8), intent: .Answer(qid, .AllowOption("allow-once")) }
     assert(s.decide(diff_val, q_ts(104)).reply().result == .Refused(.OperationConflict))
     assert(s.decide(diff_qid, q_ts(105)).reply().result == .Refused(.OperationConflict))
     assert(s.decide(diff_tgt, q_ts(106)).reply().result == .Refused(.OperationConflict))
@@ -150,8 +150,8 @@ test "race-two-answers" {
 test "State integrates QuestionBook, prevents plain-text approval, and tracks tasks/notices/commands" {
     let machine = viz.contract.Machine { value: 1 }
     let s = State.new(machine, "/work")
-    let t1 = q_target(1, 1)
-    let t2 = q_target(1, 2)
+    let t1 = q_target(0, 1)
+    let t2 = q_target(0, 2)
 
     let c1 = viz.contract.Command { id: q_op(1, 1), machine, target: t1, intent: .StartThread("One", .None) }
     assert(s.commit(s.decide(c1, q_ts(1))).is_some())
@@ -232,7 +232,7 @@ test "State integrates QuestionBook, prevents plain-text approval, and tracks ta
 // --- Formal state-machine model and conformance proof for QuestionBook ---
 
 priv const MODEL_Q_TARGET: viz.contract.Target = viz.contract.Target {
-    project: viz.contract.Project { value: 1 }
+    project: .None
     thread: viz.contract.Thread { value: 1 }
 }
 

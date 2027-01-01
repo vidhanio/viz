@@ -89,19 +89,19 @@ pub fn Client.answer(
     .Some(cmd)
 }
 
-pub fn Client.answer_choose(mut c: Client, project_id: u64, thread_id: u64, qid: u64, option: str) -> Option<viz.contract.Command> {
+pub fn Client.answer_choose(mut c: Client, project_id: Option<u64>, thread_id: u64, qid: u64, option: str) -> Option<viz.contract.Command> {
     c.answer(destination(project_id, thread_id), question_id(qid), .AllowOption(option.clone()))
 }
 
-pub fn Client.answer_form(mut c: Client, project_id: u64, thread_id: u64, qid: u64, fields: Vec<(str, str)>) -> Option<viz.contract.Command> {
+pub fn Client.answer_form(mut c: Client, project_id: Option<u64>, thread_id: u64, qid: u64, fields: Vec<(str, str)>) -> Option<viz.contract.Command> {
     c.answer(destination(project_id, thread_id), question_id(qid), .FormSubmit(fields.clone()))
 }
 
-pub fn Client.answer_accept(mut c: Client, project_id: u64, thread_id: u64, qid: u64) -> Option<viz.contract.Command> {
+pub fn Client.answer_accept(mut c: Client, project_id: Option<u64>, thread_id: u64, qid: u64) -> Option<viz.contract.Command> {
     c.answer(destination(project_id, thread_id), question_id(qid), .AcceptUrl)
 }
 
-pub fn Client.answer_decline(mut c: Client, project_id: u64, thread_id: u64, qid: u64) -> Option<viz.contract.Command> {
+pub fn Client.answer_decline(mut c: Client, project_id: Option<u64>, thread_id: u64, qid: u64) -> Option<viz.contract.Command> {
     c.answer(destination(project_id, thread_id), question_id(qid), .Decline)
 }
 

@@ -12,7 +12,7 @@ test "ProtocolState tracks last_batch_full across split >64-delta same-revision 
 
     // Batch 1: 64 deltas (MAX_DELTAS_PER_BATCH) at the SAME revision (2).
     // Even though revision already reached 2 on the first batch, last_batch_full MUST be true!
-    let target = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 1u64 } }
+    let target = viz.contract.Target { project: .Some(viz.contract.Project { value: 1u64 }), thread: viz.contract.Thread { value: 1u64 } }
     let batch1: Vec<viz.contract.Delta> = Vec.with_capacity(viz.contract.MAX_DELTAS_PER_BATCH)
     for i in 1u64..=viz.contract.MAX_DELTAS_PER_BATCH {
         batch1.push(.Notice(viz.contract.NoticeEntry {

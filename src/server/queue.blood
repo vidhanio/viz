@@ -83,7 +83,6 @@ fn State.check_thread_writable(s: State, target: viz.contract.Target) fails { vi
     for conv in s.snapshot.catalog.threads {
         if conv.target == target {
             if conv.archived { fail .Archived }
-            if s.is_transfer_frozen(target) { fail .Busy }
             return
         }
     }
@@ -283,7 +282,6 @@ fn decide_queue(
 
 fn decide_take_back(s: State, cmd: viz.contract.Command, chosen: Option<viz.contract.QueueId>) -> QueueDecision fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
-    if s.is_transfer_frozen(cmd.target) { fail .Busy }
     let remaining: Vec<viz.contract.QueueItem> = []
     let taken: Vec<viz.contract.RecoveredPrompt> = []
     match chosen {
@@ -449,7 +447,6 @@ priv fn preview_cancelled_effects(
 
 fn decide_stop(s: State, cmd: viz.contract.Command, stop_id: Option<viz.contract.Operation>, revision: viz.contract.Revision, now: viz.contract.Timestamp) -> QueueDecision fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
-    if s.is_transfer_frozen(cmd.target) { fail .Busy }
     let stopping_turns: Vec<viz.contract.Operation> = []
     let cancelled_turns: Vec<viz.contract.Operation> = []
     let cancelled_targets: Vec<viz.contract.Target> = []
@@ -524,7 +521,6 @@ fn decide_stop_tree(s: State, cmd: viz.contract.Command, revision: viz.contract.
     if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
     let subtree = Set.new<viz.contract.Target>()
     for target in s.snapshot.catalog.subtree(cmd.target) {
-        if s.is_transfer_frozen(target) { fail .Busy }
         let _ = subtree.insert(target)
     }
     let next_catalog = s.snapshot.catalog.clone()
@@ -599,7 +595,7 @@ pub fn State.next_queued_work(s: State, target: viz.contract.Target) -> Option<v
     } else {
         false
     }
-    if !eligible || s.is_transfer_frozen(target) { return .None }
+    if !eligible { return .None }
     if s.has_active_or_pending_turn(target) || s.has_steering_in_flight(target) || s.questions.has_pending(target) { return .None }
     for item in s.snapshot.queue {
         if item.target == target && item.state == .Waiting {

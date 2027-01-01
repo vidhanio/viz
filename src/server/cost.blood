@@ -179,13 +179,7 @@ priv fn build_usage_view(target: viz.contract.Target, report: view UsageReport) 
 }
 
 priv fn sort_usage_views(mut out: Vec<viz.contract.ThreadUsageView>) {
-    out.sort_by { a, b =>
-        if a.target.project.value != b.target.project.value {
-            a.target.project.value.cmp(b.target.project.value)
-        } else {
-            a.target.thread.value.cmp(b.target.thread.value)
-        }
-    }
+    out.sort_by { a, b => a.target.cmp(b.target) }
 }
 
 /// Projects stored per-thread usage reports into sorted, lightweight snapshot views
@@ -212,7 +206,7 @@ pub fn CostLedger.to_report_views(
 ) -> Vec<viz.contract.ThreadUsageView> {
     let allowed: Option<Set<viz.contract.Target>> = match scope {
         .None => .None
-        .Some(root) if root.project.value == 0 => .None
+        .Some(root) if root.project.is_none() && root.thread.value == 0 => .None
         .Some(root) => {
             let set = Set.new<viz.contract.Target>()
             for t in catalog.subtree(root) {

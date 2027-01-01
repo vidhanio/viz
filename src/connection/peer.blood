@@ -4,8 +4,6 @@ namespace viz.connection
 pub const SSH_PROBE_TIMEOUT_NS: u64 = 3_000_000_000u64
 /// Default bounded timeout for remote commands executed over SSH (`viz --machine <name>`).
 pub const SSH_COMMAND_TIMEOUT_NS: u64 = 10_000_000_000u64
-/// Bounded timeout for cross-machine transfer bundle RPCs over SSH (`viz thread move --to`).
-pub const SSH_TRANSFER_TIMEOUT_NS: u64 = 60_000_000_000u64
 
 /// Structured transport/handshake error surfaced by `PeerLink` without exposing `viz.transport`.
 @derive(Eq)
@@ -109,8 +107,12 @@ priv fn PeerTransport.send(
             res?
         }
         .Ssh { stream, timeout_ns } => {
+            let effective_timeout = match timeout_override_ns {
+                .Some(ov) => ov
+                .None => timeout_ns
+            }
             let res: Result<(), PeerError> = try {
-                stream.send_request(move req) catch { err => fail peer_from_ssh(move err) }
+                stream.send_request(move req, effective_timeout) catch { err => fail peer_from_ssh(move err) }
             }
             t = .Ssh { stream: move stream, timeout_ns }
             res?
@@ -209,9 +211,9 @@ pub fn PeerLink.from_ssh_stream(
     move stream: viz.transport.SshStream,
     timeout_ns: u64 = SSH_COMMAND_TIMEOUT_NS,
     version: viz.transport.WireVersion = viz.transport.VERSION,
-) -> PeerLink needs { std.sys.Process } fails { PeerError } {
+) -> PeerLink needs { std.sys.Process, std.sys.Clock } fails { PeerError } {
     errdefer viz.transport.SshStream.close(move stream)
-    stream.send_request(.Hello(version)) catch { err => fail peer_from_ssh(move err) }
+    stream.send_request(.Hello(version), timeout_ns) catch { err => fail peer_from_ssh(move err) }
     PeerLink { transport: .Ssh { stream: move stream, timeout_ns }, proto: ProtocolState.hello(version) }
 }
 
@@ -219,7 +221,7 @@ pub fn PeerLink.open_command(
     cmd: std.sys.Command,
     timeout_ns: u64 = SSH_COMMAND_TIMEOUT_NS,
     version: viz.transport.WireVersion = viz.transport.VERSION,
-) -> PeerLink needs { std.sys.Process } fails { PeerError } {
+) -> PeerLink needs { std.sys.Process, std.sys.Clock } fails { PeerError } {
     let stream = viz.transport.SshStream.open_command(cmd) catch { err => fail peer_from_ssh(move err) }
     PeerLink.from_ssh_stream(move stream, timeout_ns, version)?
 }
@@ -402,27 +404,19 @@ pub fn PeerLink.connectors(
     }
 }
 
-priv fn PeerLink.blob_roundtrip(
-    mut link: PeerLink,
-    move req: viz.transport.Request,
-) -> viz.transport.Response needs { std.sys.Net, std.sys.Clock } fails { BlobFailure } {
-    if !link.proto.can_blob_roundtrip() { fail .Lost }
-    try {
-        link.transport.send(move req)?
-        link.transport.recv()?
-    } catch {
-        PeerError.Limit | PeerError.Busy => fail .Capacity
-        _ => fail .Lost
-    }
-}
-
 pub fn PeerLink.put_blob(
     mut link: PeerLink,
     move bytes: Vec<u8>,
     filename: str,
     mime: Option<str> = .None,
 ) -> viz.contract.BlobRef needs { std.sys.Net, std.sys.Clock } fails { BlobFailure } {
-    let res = link.blob_roundtrip(.PutBlob { bytes: move bytes, filename: filename.clone(), mime: mime.clone() })?
+    let res = try {
+        link.request(.PutBlob { bytes: move bytes, filename: filename.clone(), mime: mime.clone() })?
+        link.receive_response()?
+    } catch {
+        PeerError.Limit | PeerError.Busy => fail .Capacity
+        _ => fail .Lost
+    }
     decode_put_blob(move res)?
 }
 
@@ -430,7 +424,13 @@ pub fn PeerLink.get_blob(
     mut link: PeerLink,
     digest: viz.contract.BlobDigest,
 ) -> BlobPayload needs { std.sys.Net, std.sys.Clock } fails { BlobFailure } {
-    let res = link.blob_roundtrip(.GetBlob(digest.clone()))?
+    let res = try {
+        link.request(.GetBlob(digest.clone()))?
+        link.receive_response()?
+    } catch {
+        PeerError.Limit | PeerError.Busy => fail .Capacity
+        _ => fail .Lost
+    }
     decode_get_blob(move res)?
 }
 
@@ -438,132 +438,12 @@ pub fn PeerLink.cleanup_blobs(
     mut link: PeerLink,
     retention_ns: u64,
 ) -> BlobCleanupResult needs { std.sys.Net, std.sys.Clock } fails { BlobFailure } {
-    let res = link.blob_roundtrip(.CleanupBlobs { retention_ns })?
-    decode_cleanup_blobs(move res)?
-}
-
-@derive(Eq)
-pub struct TransferStagedPayload {
-    pub record: viz.contract.TransferRecord
-    pub digest: viz.contract.BlobDigest
-    pub bundle_bytes: Vec<u8>
-}
-
-@derive(Eq, Show)
-pub enum TransferFailure {
-    Lost
-    TimedOut
-    Capacity
-    Incompatible(str)
-    Refused(viz.contract.TransferRefusal)
-}
-
-priv fn map_peer_transfer_failure(err: PeerError) -> TransferFailure {
-    match map_peer_failure(err) {
-        .Incompatible(msg) => .Incompatible(msg)
-        .Capacity => .Capacity
-        .TimedOut => .TimedOut
-        _ => .Lost
-    }
-}
-
-priv fn PeerLink.transfer_roundtrip(
-    mut link: PeerLink,
-    move req: viz.transport.Request,
-    timeout_override_ns: Option<u64> = .None,
-) -> viz.transport.Response needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
-    try {
-        link.request(move req)?
-        link.receive_response(timeout_override_ns)?
+    let res = try {
+        link.request(.CleanupBlobs { retention_ns })?
+        link.receive_response()?
     } catch {
-        err => fail map_peer_transfer_failure(err)
-    }
-}
-
-pub fn PeerLink.transfer_status(
-    mut link: PeerLink,
-    id: viz.contract.TransferId,
-) -> Option<viz.contract.TransferRecord> needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
-    let res = link.transfer_roundtrip(.TransferStatus(id.clone()))?
-    match move res {
-        .TransferState(opt) => opt
-        .TransferRefused(r) => fail .Refused(r)
+        PeerError.Limit | PeerError.Busy => fail .Capacity
         _ => fail .Lost
     }
-}
-
-pub fn PeerLink.transfer_prepare(
-    mut link: PeerLink,
-    id: viz.contract.TransferId,
-    source: viz.contract.Target,
-    dest_machine: viz.contract.Machine,
-    dest_harnesses: Vec<str>,
-    max_payload_bytes: u64,
-) -> TransferStagedPayload needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
-    let res = link.transfer_roundtrip(
-        .TransferPrepare { id: id.clone(), source, dest_machine, dest_harnesses: dest_harnesses.clone(), max_payload_bytes },
-        .Some(SSH_TRANSFER_TIMEOUT_NS),
-    )?
-    match move res {
-        .TransferStaged { record, digest, bundle_bytes } => TransferStagedPayload { record, digest, bundle_bytes }
-        .TransferRefused(r) => fail .Refused(r)
-        _ => fail .Lost
-    }
-}
-
-pub fn PeerLink.transfer_adopt(
-    mut link: PeerLink,
-    id: viz.contract.TransferId,
-    dest_project: viz.contract.Project,
-    dest_dir: Option<str>,
-    digest: viz.contract.BlobDigest,
-    move bundle_bytes: Vec<u8>,
-) -> viz.contract.TransferRecord needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
-    let res = link.transfer_roundtrip(
-        .TransferAdopt { id: id.clone(), dest_project, dest_dir: dest_dir.clone(), digest: digest.clone(), bundle_bytes: move bundle_bytes },
-        .Some(SSH_TRANSFER_TIMEOUT_NS),
-    )?
-    match move res {
-        .TransferDone(rec) => rec
-        .TransferRefused(r) => fail .Refused(r)
-        _ => fail .Lost
-    }
-}
-
-pub fn PeerLink.transfer_archive_source(
-    mut link: PeerLink,
-    id: viz.contract.TransferId,
-    dest_machine: viz.contract.Machine,
-    dest_target: viz.contract.Target,
-) -> viz.contract.TransferRecord needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
-    let res = link.transfer_roundtrip(.TransferArchiveSource { id: id.clone(), dest_machine, dest_target })?
-    match move res {
-        .TransferDone(rec) => rec
-        .TransferRefused(r) => fail .Refused(r)
-        _ => fail .Lost
-    }
-}
-
-pub fn PeerLink.transfer_abort_source(
-    mut link: PeerLink,
-    id: viz.contract.TransferId,
-) -> viz.contract.TransferRecord needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
-    let res = link.transfer_roundtrip(.TransferAbort { id: id.clone(), mode: .ExistingOnly })?
-    match move res {
-        .TransferAborted { record: .Some(rec), .. } => rec
-        .TransferRefused(r) => fail .Refused(r)
-        _ => fail .Lost
-    }
-}
-
-pub fn PeerLink.transfer_abort_destination(
-    mut link: PeerLink,
-    id: viz.contract.TransferId,
-) -> Option<viz.contract.TransferRecord> needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
-    let res = link.transfer_roundtrip(.TransferAbort { id: id.clone(), mode: .TombstoneIfUnknown })?
-    match move res {
-        .TransferAborted { record, .. } => record
-        .TransferRefused(r) => fail .Refused(r)
-        _ => fail .Lost
-    }
+    decode_cleanup_blobs(move res)?
 }

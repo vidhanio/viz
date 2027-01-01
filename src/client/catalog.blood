@@ -1,10 +1,14 @@
 namespace viz.client
 
-pub fn destination(project: u64, thread: u64) -> viz.contract.Target {
-    viz.contract.Target { project: viz.contract.Project { value: project }, thread: viz.contract.Thread { value: thread } }
+pub fn destination(project: Option<u64>, thread: u64) -> viz.contract.Target {
+    let proj: Option<viz.contract.Project> = match project {
+        .Some(p) => .Some(viz.contract.Project { value: p })
+        .None => .None
+    }
+    viz.contract.Target { project: proj, thread: viz.contract.Thread { value: thread } }
 }
 
-pub fn Client.new_project(mut c: Client, id: u64, name: str, cwd: str) -> viz.contract.Command {
+pub fn Client.new_project(mut c: Client, id: Option<u64>, name: str, cwd: str) -> viz.contract.Command {
     c.issue(destination(id, 0), .NewProject(name.clone(), cwd.clone()))
 }
 
@@ -64,41 +68,33 @@ pub fn Client.remove(mut c: Client, target: viz.contract.Target) -> viz.contract
 // Resolve once against an observed catalog, then address the stable identity.
 // Include archived conversations in the ambiguity check.
 pub fn Client.locate(c: Client, key: str, project: bool = false) -> viz.contract.Target fails { NotFound } {
-    let found = destination(0, 0)
+    let found: Option<viz.contract.Target> = .None
     if project {
         for p in c.view.catalog.projects {
             if key == "${p.id.value}" || key == p.name {
-                if found.project.value != 0 { fail NotFound {} }
-                found = destination(p.id.value, 0)
+                if found.is_some() { fail NotFound {} }
+                found = .Some(viz.contract.Target.project_scope(p.id))
             }
         }
     } else {
         for t in c.view.catalog.threads {
             if key == "${t.target.thread.value}" || key == t.title {
-                if found.project.value != 0 { fail NotFound {} }
-                found = t.target
+                if found.is_some() { fail NotFound {} }
+                found = .Some(t.target)
             }
         }
     }
-    if found.project.value == 0 { fail NotFound {} }
-    found
+    let .Some(target) = found else { fail NotFound {} }
+    target
 }
 
 pub fn Client.review_key(c: Client, target: viz.contract.Target) -> str {
     let instance: u64 = if c.instance is .Some(id) { id.value } else { 0 }
-    "$instance-${c.view.revision.value}-${target.project.value}-${target.thread.value}"
-}
-
-pub fn is_valid_transfer_id(raw: str) -> bool {
-    viz.contract.is_valid_transfer_id(raw)
-}
-
-pub fn parse_transfer_id(raw: str) -> viz.contract.TransferId fails { viz.contract.TransferRefusal } {
-    viz.contract.TransferId.parse(raw)?
-}
-
-pub fn transfer_id_from_uuid(u: std.Uuid) -> viz.contract.TransferId {
-    viz.contract.TransferId.from_uuid(u)
+    let proj_part = match target.project {
+        .Some(p) => "${p.value}"
+        .None => "none"
+    }
+    "$instance-${c.view.revision.value}-$proj_part-${target.thread.value}"
 }
 
 pub fn project_id(value: u64) -> viz.contract.Project {
@@ -107,7 +103,7 @@ pub fn project_id(value: u64) -> viz.contract.Project {
 
 fn catalog_lead_id(catalog: view viz.contract.Catalog, project_id: u64) -> Option<u64> {
     for t in catalog.threads {
-        if t.target.project.value == project_id && t.kind == .Lead {
+        if t.target.project == .Some(viz.contract.Project { value: project_id }) && t.kind == .Lead {
             return .Some(t.target.thread.value)
         }
     }

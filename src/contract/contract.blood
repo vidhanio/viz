@@ -1,6 +1,7 @@
 namespace viz.contract
 
 pub const MAX_DIAGNOSTIC: u64 = 4096
+pub const MAX_PROMPT_BYTES: u64 = 2_097_152u64
 pub const MAX_LIVE_TURN_PREVIEW: u64 = 32_768
 pub const MAX_DELTA_RING: u64 = 512
 pub const MAX_DELTAS_PER_BATCH: u64 = 64
@@ -45,8 +46,27 @@ pub struct Timestamp { pub value: u64 }
 
 @derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct Target {
-    pub project: Project
-    pub thread: Thread
+    pub project: Option<Project> = .None
+    pub thread: Thread = Thread { value: 0 }
+}
+
+pub fn Target.project_scope(id: Project) -> Target {
+    Target { project: .Some(id), thread: Thread { value: 0 } }
+}
+
+pub fn Target.thread_only(thread: Thread) -> Target {
+    Target { project: .None, thread }
+}
+
+pub fn Target.all() -> Target {
+    Target { project: .None, thread: Thread { value: 0 } }
+}
+
+pub fn Target.project_u64(t: Target) -> Option<u64> {
+    match t.project {
+        .Some(p) => .Some(p.value)
+        .None => .None
+    }
 }
 
 @derive(Copy, Eq, Hash, bind.Pack)

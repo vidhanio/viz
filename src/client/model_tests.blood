@@ -110,8 +110,8 @@ test "client records server-assigned target only on accepted matching replies" {
     assert(c.outcome(cmd.id) == .Accepted(viz.contract.Revision { value: 1 }))
     assert(c.allocated(cmd.id) == .Some(assigned))
 
-    let refused = c.new_project(0, "bad", "relative")
-    c.receive(viz.contract.Reply { allocated: .Some(destination(9, 0)), command: refused.clone(), result: .Refused(.Invalid) })
+    let refused = c.new_project(.None, "bad", "relative")
+    c.receive(viz.contract.Reply { allocated: .Some(destination(.Some(9), 0)), command: refused.clone(), result: .Refused(.Invalid) })
     assert(c.outcome(refused.id) == .Refused(.Invalid))
     assert(c.allocated(refused.id) == .None)
 }

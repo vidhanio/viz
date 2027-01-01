@@ -96,7 +96,7 @@ pub fn Client.add_watch(
 pub fn Client.cancel_watch(
     mut c: Client,
     id: viz.contract.SubscriptionId,
-    subscriber: viz.contract.Target = destination(0, 0),
+    subscriber: viz.contract.Target = viz.contract.Target.all(),
 ) -> viz.contract.Command {
     c.issue(subscriber, .CancelWatch(id))
 }

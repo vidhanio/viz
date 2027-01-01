@@ -18,23 +18,26 @@ priv struct EntryAttachmentRow {
 }
 
 priv fn delete_scope_tx(mut tx: sql.Tx, scope: viz.contract.Target) needs { sql.Db } fails { sql.Error } {
-    let pid = scope.project.value
     let tid = scope.thread.value
-    // 1. Clean FTS5 index for indexed entries in the deleted scope before cascade deletes `entries`.
-    let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE project_id=$pid AND ($tid=0 OR thread_id=$tid) AND indexed=1")?
-    // 2. Clean polymorphic attachment_refs for the deleted scope before cascade deletes owners.
-    let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='entry' AND owner_id IN (SELECT cursor FROM entries WHERE project_id=$pid AND ($tid=0 OR thread_id=$tid))")?
-    let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='turn' AND owner_id IN (SELECT revision FROM turns WHERE project_id=$pid AND ($tid=0 OR thread_id=$tid))")?
-    let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id IN (SELECT id FROM queue WHERE project_id=$pid AND ($tid=0 OR thread_id=$tid))")?
-    let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='recovered' AND owner_id IN (SELECT id FROM recovered WHERE project_id=$pid AND ($tid=0 OR thread_id=$tid))")?
-    // 3. Delete project or thread; SQLite ON DELETE CASCADE wipes all dependent child tables.
-    let n = if tid == 0 {
-        tx.exec(sql"DELETE FROM projects WHERE id=$pid")?
+    if tid != 0 {
+        let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE thread_id=$tid AND indexed=1")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='entry' AND owner_id IN (SELECT cursor FROM entries WHERE thread_id=$tid)")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='turn' AND owner_id IN (SELECT revision FROM turns WHERE thread_id=$tid)")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id IN (SELECT id FROM queue WHERE thread_id=$tid)")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='recovered' AND owner_id IN (SELECT id FROM recovered WHERE thread_id=$tid)")?
+        let n = tx.exec(sql"DELETE FROM threads WHERE id=$tid")?
+        if n != 1 { fail .Decode }
     } else {
-        tx.exec(sql"DELETE FROM threads WHERE project_id=$pid AND id=$tid")?
+        let .Some(pid) = scope.project_u64() else { fail .Decode }
+        let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE project_id=$pid AND indexed=1")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='entry' AND owner_id IN (SELECT cursor FROM entries WHERE project_id=$pid)")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='turn' AND owner_id IN (SELECT revision FROM turns WHERE project_id=$pid)")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id IN (SELECT id FROM queue WHERE project_id=$pid)")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='recovered' AND owner_id IN (SELECT id FROM recovered WHERE project_id=$pid)")?
+        let n = tx.exec(sql"DELETE FROM projects WHERE id=$pid")?
+        if n != 1 { fail .Decode }
     }
-    if n != 1 { fail .Decode }
-    // 4. Prune watches whose targets became empty, and settle WatchMode.All watches whose remaining targets are all observed.
+    // Prune watches whose targets became empty, and settle WatchMode.All watches whose remaining targets are all observed.
     let _ = tx.exec(sql"DELETE FROM watches WHERE NOT EXISTS (SELECT 1 FROM watch_targets WHERE watch_id=watches.id)")?
     let _ = tx.exec(sql"UPDATE watches SET active=0 WHERE mode='all' AND active=1 AND NOT EXISTS (SELECT 1 FROM watch_targets WHERE watch_id=watches.id AND observed=0)")?
 }
@@ -43,10 +46,11 @@ priv fn sync_catalog(mut tx: sql.Tx, plan: viz.server.Plan) needs { sql.Db } fai
     let reply = plan.reply_view()
     let cmd = reply.command
     let resolved = reply.allocated ?? cmd.target
-    let pid = resolved.project.value
+    let pid_opt = resolved.project_u64()
     let tid = resolved.thread.value
     match cmd.intent {
         .NewProject(name, cwd) => {
+            let .Some(pid) = pid_opt else { fail .Decode }
             let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd) VALUES($pid, $name, $cwd)")?
             if plan.created_lead_view() is .Some(lead) {
                 let lead_id = lead.target.thread.value
@@ -58,7 +62,7 @@ priv fn sync_catalog(mut tx: sql.Tx, plan: viz.server.Plan) needs { sql.Db } fai
         .StartThread(title, parent) => {
             let resolved_title = if title.is_empty() { "Thread $tid" } else { title.clone() }
             let parent_id: Option<u64> = parent.map { move p => p.value }
-            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions) VALUES($tid, $pid, $resolved_title, $parent_id, NULL, 'thread', '')")?
+            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions) VALUES($tid, $pid_opt, $resolved_title, $parent_id, NULL, 'thread', '')")?
         }
         .CreateBot { .. } => {
             let .Some(bot) = plan.created_bot_view() else { fail .Decode }
@@ -67,61 +71,63 @@ priv fn sync_catalog(mut tx: sql.Tx, plan: viz.server.Plan) needs { sql.Db } fai
             let bot_cwd: Option<str> = if bot.cwd.is_empty() { .None } else { .Some(bot.cwd.clone()) }
             let bot_instr = bot.instructions
             let bot_discord: Option<str> = bot.discord_profile.clone().map { move p => p.value }
-            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, discord_profile) VALUES($bot_id, $pid, $bot_title, NULL, $bot_cwd, 'bot', $bot_instr, $bot_discord)")?
+            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, discord_profile) VALUES($bot_id, $pid_opt, $bot_title, NULL, $bot_cwd, 'bot', $bot_instr, $bot_discord)")?
         }
         .SetInstructions(text) => {
-            let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid AND project_id=$pid")?
+            let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid")?
             if n != 1 { fail .Decode }
         }
         .UpdateBot { instructions, discord_profile } => {
             if instructions is .Some(text) {
-                let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid AND project_id=$pid")?
+                let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid")?
                 if n != 1 { fail .Decode }
             }
             match discord_profile {
                 .Unchanged => {}
                 .Set(p) => {
                     let dp = p.value.clone()
-                    let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid AND project_id=$pid")?
+                    let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid")?
                     if n != 1 { fail .Decode }
                 }
                 .Clear => {
                     let dp: Option<str> = .None
-                    let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid AND project_id=$pid")?
+                    let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid")?
                     if n != 1 { fail .Decode }
                 }
             }
         }
         .Pause => {
-            let n = tx.exec(sql"UPDATE threads SET paused=1 WHERE id=$tid AND project_id=$pid")?
+            let n = tx.exec(sql"UPDATE threads SET paused=1 WHERE id=$tid")?
             if n != 1 { fail .Decode }
         }
         .Resume => {
-            let n = tx.exec(sql"UPDATE threads SET paused=0 WHERE id=$tid AND project_id=$pid")?
+            let n = tx.exec(sql"UPDATE threads SET paused=0 WHERE id=$tid")?
             if n != 1 { fail .Decode }
         }
         .Wipe => {
             let .Some((_, wg, cs)) = plan.wiped_state() else { fail .Decode }
             let wg_val = wg.value
             let cs_val = cs.value
-            let n = tx.exec(sql"UPDATE threads SET wipe_gen=$wg_val, context_since=$cs_val WHERE id=$tid AND project_id=$pid")?
+            let n = tx.exec(sql"UPDATE threads SET wipe_gen=$wg_val, context_since=$cs_val WHERE id=$tid")?
             if n != 1 { fail .Decode }
-            let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$pid AND thread_id=$tid")?
+            let _ = tx.exec(sql"DELETE FROM sessions WHERE thread_id=$tid")?
         }
         .Rename(name) => {
             let n = if tid == 0 {
+                let .Some(pid) = pid_opt else { fail .Decode }
                 tx.exec(sql"UPDATE projects SET name=$name WHERE id=$pid")?
             } else {
-                tx.exec(sql"UPDATE threads SET title=$name WHERE id=$tid AND project_id=$pid")?
+                tx.exec(sql"UPDATE threads SET title=$name WHERE id=$tid")?
             }
             if n != 1 { fail .Decode }
         }
         .Move(cwd) => {
             let n = if tid == 0 {
+                let .Some(pid) = pid_opt else { fail .Decode }
                 tx.exec(sql"UPDATE projects SET cwd=$cwd WHERE id=$pid")?
             } else {
                 let new_cwd: Option<str> = if cwd.is_empty() { .None } else { .Some(cwd.clone()) }
-                tx.exec(sql"UPDATE threads SET cwd=$new_cwd WHERE id=$tid AND project_id=$pid")?
+                tx.exec(sql"UPDATE threads SET cwd=$new_cwd WHERE id=$tid")?
             }
             if n != 1 { fail .Decode }
         }
@@ -130,15 +136,15 @@ priv fn sync_catalog(mut tx: sql.Tx, plan: viz.server.Plan) needs { sql.Db } fai
             let h: Option<str> = if sel.harness is .Some(v) { .Some(v.value.clone()) } else { .None }
             let m: Option<str> = if sel.model is .Some(v) { .Some(v.value.clone()) } else { .None }
             let e: Option<str> = if sel.effort is .Some(v) { .Some(v.value.clone()) } else { .None }
-            let n = tx.exec(sql"UPDATE threads SET harness=$h, model=$m, effort=$e WHERE id=$tid AND project_id=$pid")?
+            let n = tx.exec(sql"UPDATE threads SET harness=$h, model=$m, effort=$e WHERE id=$tid")?
             if n != 1 { fail .Decode }
         }
         .Archive => {
-            let n = tx.exec(sql"UPDATE threads SET archived=1 WHERE id=$tid AND project_id=$pid")?
+            let n = tx.exec(sql"UPDATE threads SET archived=1 WHERE id=$tid")?
             if n != 1 { fail .Decode }
         }
         .Restore => {
-            let n = tx.exec(sql"UPDATE threads SET archived=0 WHERE id=$tid AND project_id=$pid")?
+            let n = tx.exec(sql"UPDATE threads SET archived=0 WHERE id=$tid")?
             if n != 1 { fail .Decode }
         }
         .Delete(_) => {
@@ -152,7 +158,7 @@ fn index_new_turn(mut tx: sql.Tx, turn: view viz.contract.Turn) needs { sql.Db }
     let rev = turn.revision.value
     let session = "${turn.id.session.value}"
     let sequence = "${turn.id.sequence}"
-    let pid = turn.target.project.value
+    let pid = turn.target.project_u64()
     let tid = turn.target.thread.value
     let text = turn.prompt
     let pos = rev * 3
@@ -173,7 +179,7 @@ fn index_relayed_message(mut tx: sql.Tx, op: viz.contract.Operation, msg: view v
     let rev = msg.revision.value
     let session = "${op.session.value}"
     let sequence = "${op.sequence}"
-    let pid = msg.to.project.value
+    let pid = msg.to.project_u64()
     let tid = msg.to.thread.value
     let text = "[from thread ${msg.from.thread.value}] ${msg.body}"
     let pos = rev * 3
@@ -258,7 +264,7 @@ fn index_progress(mut tx: sql.Tx, id: viz.contract.Operation, change: view viz.s
 
 @derive(sql.Row)
 priv struct Hit {
-    priv project_id: u64
+    priv project_id: Option<u64>
     priv thread_id: u64
     priv turn: u64
     priv entry: u64
@@ -356,26 +362,27 @@ priv fn Hit.entry_value(
     } else {
         []
     }
-    let target = viz.contract.Target {
-        project: viz.contract.Project { value: h.project_id },
-        thread: viz.contract.Thread { value: h.thread_id },
-    }
+    let target = target_from_cols(h.project_id, h.thread_id)
     for t in c.threads {
         if t.target != target { continue }
-        for p in c.projects {
-            if p.id == t.target.project {
-                return viz.contract.Entry {
-                    target,
-                    title: t.title.clone(),
-                    project_name: p.name.clone(),
-                    turn: viz.contract.Revision { value: h.turn },
-                    entry: viz.contract.EntryPos { value: h.entry },
-                    cursor: viz.contract.Cursor { value: h.cursor },
-                    kind,
-                    text: h.body.clone(),
-                    attachments,
-                }
+        let project_name = match t.target.project {
+            .Some(pid) => for p in c.projects {
+                if p.id == pid { break p.name.clone() }
+            } else {
+                fail .Decode
             }
+            .None => ""
+        }
+        return viz.contract.Entry {
+            target,
+            title: t.title.clone(),
+            project_name,
+            turn: viz.contract.Revision { value: h.turn },
+            entry: viz.contract.EntryPos { value: h.entry },
+            cursor: viz.contract.Cursor { value: h.cursor },
+            kind,
+            text: h.body.clone(),
+            attachments,
         }
     }
     fail .Decode
@@ -392,7 +399,7 @@ fn read_turn_assistant_text(op: viz.contract.Operation) -> Option<str> needs { s
 }
 
 fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract.Page needs { sql.Db } fails { sql.Error } {
-    let pid = q.scope.project.value
+    let pid = q.scope.project_u64()
     let tid = q.scope.thread.value
     let n = q.limit
     let pos = q.cursor.value
@@ -403,13 +410,13 @@ fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract
         let (fts_opt, needs_exact) = build_fts_query(term)
         match fts_opt {
             .Some(fts_q) if needs_exact => {
-                sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid=0 OR e.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR e.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
             }
             .Some(fts_q) => {
-                sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid=0 OR e.project_id=$pid) AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR e.project_id=$pid) AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
             }
             .None => {
-                sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE ($tid=0 OR thread_id=$tid) AND ($pid=0 OR project_id=$pid) AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+                sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE ($tid=0 OR thread_id=$tid) AND ($pid IS NULL OR project_id=$pid) AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
             }
         }
     } else {
@@ -426,56 +433,4 @@ fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract
         page.entries.push(hits[j].entry_value(s.catalog, atts_by_cursor)?)
     }
     page
-}
-
-@derive(sql.Row)
-priv struct TransferEntryRow {
-    priv turn: u64
-    priv kind: str
-    priv body: str
-}
-
-@derive(Copy, sql.Row)
-priv struct ExistsRow {
-    priv present: u64
-}
-
-/// Returns whether `target` already has any locally-originated transcript entries (`session <> '0'`)
-/// strictly prior to `exclude_rev` (used to limit `HandoffReason.MachineTransfer` to Turn 1 on Destination).
-fn has_prior_local_turn_entries(
-    target: viz.contract.Target,
-    exclude_rev: viz.contract.Revision,
-) -> bool needs { sql.Db } fails { sql.Error } {
-    let pid = target.project.value
-    let tid = target.thread.value
-    let exclude = exclude_rev.value
-    match sql"SELECT EXISTS(SELECT 1 FROM entries WHERE project_id=$pid AND thread_id=$tid AND turn < $exclude AND session <> '0') AS present".query_opt<ExistsRow>()? {
-        .Some(row) => row.present != 0u64
-        .None => false
-    }
-}
-
-/// Reads chronological transcript entries for `target` within active context (`entry >= context_since`)
-/// bounded to `MAX_TRANSFER_ENTRIES` so a cross-machine move carries conversation history cleanly.
-fn read_transfer_entries(
-    target: viz.contract.Target,
-    context_since: viz.contract.EntryPos,
-) -> Vec<viz.contract.TransferEntry> needs { sql.Db } fails { sql.Error } {
-    let pid = target.project.value
-    let tid = target.thread.value
-    let since = context_since.value
-    let limit = viz.contract.MAX_TRANSFER_ENTRIES
-    let rows = sql"SELECT turn, kind, body FROM entries WHERE project_id=$pid AND thread_id=$tid AND entry >= $since ORDER BY entry DESC LIMIT $limit".query_as<TransferEntryRow>()?
-    let out: Vec<viz.contract.TransferEntry> = Vec.with_capacity(rows.len())
-    let i = rows.len()
-    while i > 0 {
-        i -= 1
-        let .Some(kind) = viz.contract.TransferEntryKind.from_str(rows[i].kind) else { fail .Decode }
-        out.push(viz.contract.TransferEntry {
-            turn: rows[i].turn,
-            kind,
-            body: rows[i].body.clone(),
-        })
-    }
-    out
 }

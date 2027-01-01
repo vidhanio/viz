@@ -79,8 +79,8 @@ test "work finishes while disconnected and a retry cannot restart it" {
 test "external completion order is independent of acceptance order" {
     let machine = viz.contract.Machine { value: 1 }
     let s = viz.server.State.new(machine)
-    let t1 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 1 } }
-    let t2 = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }
+    let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+    let t2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
     let op_c1 = viz.contract.Operation { session: viz.contract.SessionId { value: 11 }, sequence: 1 }
     let op_c2 = viz.contract.Operation { session: viz.contract.SessionId { value: 11 }, sequence: 2 }
     let op_s1 = viz.contract.Operation { session: viz.contract.SessionId { value: 22 }, sequence: 1 }

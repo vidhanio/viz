@@ -81,9 +81,15 @@ pub fn Stream.send_within(mut s: Stream, move req: Request, timeout_ns: u64) nee
 
 pub fn Stream.receive(mut s: Stream) -> Response needs { std.sys.Net } fails { Error, std.sys.IoError } {
     if !s.waiting { fail .OutOfOrder }
-    let .Some(.Answer(answer)) = read_frame(s.fd, mut s.input)? else { fail .Malformed }
-    s.waiting = false
-    answer
+    errdefer s.waiting = false
+    match read_frame(s.fd, mut s.input)? {
+        .Some(.Answer(answer)) => {
+            s.waiting = false
+            answer
+        }
+        .Some(.Ask(_)) => fail .Malformed
+        .None => fail std.sys.io(.WouldBlock, "socket receive")
+    }
 }
 
 pub fn Stream.receive_within(mut s: Stream, timeout_ns: u64) -> Response needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
@@ -260,6 +266,20 @@ pub fn Listener.accept(mut l: Listener, now_ns: u64 = 0u64) -> PeerId needs { st
         let _ = try { std.sys.Net.send_from(fd, busy_frame, 0)? } catch {
             std.sys.IoError { kind: .WouldBlock | .BrokenPipe, .. } => 0u64
             err => fail err
+        }
+        let shut_ok = try {
+            std.sys.Net.shutdown_write(fd)?
+            true
+        } catch {
+            std.sys.IoError { kind: .BrokenPipe | .WouldBlock | .Other { .. }, .. } => false
+            err => fail err
+        }
+        if shut_ok {
+            let drain = std.bytes.Bytes.new()
+            let _ = try { std.sys.Net.recv_upto(fd, mut drain, 4096u64)? } catch {
+                std.sys.IoError { kind: .WouldBlock | .BrokenPipe | .Other { .. }, .. } => 0u64
+                err => fail err
+            }
         }
         fail .Busy
     }

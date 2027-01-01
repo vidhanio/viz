@@ -190,13 +190,13 @@ host = "remote.test"
         let answer_cmd_1 = viz.contract.Command {
             id: viz.contract.Operation { session: viz.contract.SessionId { value: 9101u64 }, sequence: 1u64 },
             machine: m1,
-            target: viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 1u64 } },
+            target: viz.contract.Target { project: .Some(viz.contract.Project { value: 1u64 }), thread: viz.contract.Thread { value: 1u64 } },
             intent: .Answer(viz.contract.QuestionId { value: 1u64 }, .AllowOption("yes")),
         }
         let answer_cmd_2 = viz.contract.Command {
             id: viz.contract.Operation { session: viz.contract.SessionId { value: 9202u64 }, sequence: 1u64 },
             machine: m2,
-            target: viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 1u64 } },
+            target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1u64 } },
             intent: .Answer(viz.contract.QuestionId { value: 1u64 }, .AllowOption("yes")),
         }
         let answer_reply_1: Option<viz.contract.Reply> = .None
@@ -218,7 +218,7 @@ host = "remote.test"
                 let pj = std.json.Cursor.new(proj_json)
                 core_proj_id = pj.field("project")?.as_u64()?
                 lead_id = pj.field("lead")?.as_u64()?
-                assert(core_proj_id >= 2u64 && lead_id >= 1u64)
+                assert(core_proj_id == 1u64 && lead_id == 1u64)
                 let _ = proc_cli(cfg1, ["bot", "pause", "$lead_id", "--json"])?
 
                 // 2. Delegate child on Server 1 under Project Lead with linked worktree + attachment + detach.
@@ -297,7 +297,7 @@ host = "remote.test"
                 answer_cmd_1 = viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 9101u64 }, sequence: 1u64 },
                     machine: m1,
-                    target: viz.contract.Target { project: viz.contract.Project { value: core_proj_id }, thread: viz.contract.Thread { value: local_child_id } },
+                    target: viz.contract.Target { project: .Some(viz.contract.Project { value: core_proj_id }), thread: viz.contract.Thread { value: local_child_id } },
                     intent: .Answer(viz.contract.QuestionId { value: local_qid }, .AllowOption("yes")),
                 }
                 let r1a = acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?
@@ -310,7 +310,7 @@ host = "remote.test"
                 answer_cmd_2 = viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 9202u64 }, sequence: 1u64 },
                     machine: m2,
-                    target: viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: remote_child_id } },
+                    target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: remote_child_id } },
                     intent: .Answer(viz.contract.QuestionId { value: remote_qid }, .AllowOption("yes")),
                 }
                 let r2a = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
@@ -582,7 +582,7 @@ priv fn acc_fast_buckets() -> discord.BucketConfig {
 priv fn acc_fetch_connectors(
     mut r: viz.runtime.Runtime,
     ts: viz.contract.Timestamp,
-) -> Vec<viz.contract.ConnectorInfo> needs { sql.Db, std.sys.Fs, std.sys.Process } {
+) -> Vec<viz.contract.ConnectorInfo> needs { sql.Db, std.sys.Fs } {
     let resp_opt: Option<viz.transport.Response> = try r.handle_request(.Connectors, ts)
     let .Some(.Connectors(items)) = resp_opt else {
         assert(false)
@@ -675,7 +675,7 @@ allowed_channels = ["300"]
         let cfg_path = std.path.join(state_dir, "c.toml")
         std.sys.write_text(cfg_path, cfg_toml)?
 
-        let bot_target = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 0u64 } }
+        let bot_target = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }
         let now_ns: u64 = 1_000u64 * ACC_MS
 
         provide {
@@ -705,7 +705,7 @@ allowed_channels = ["300"]
                     let create_reply = r.submit_internal(
                         acc_cmd(
                             1u64,
-                            viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 0u64 } },
+                            viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } },
                             .CreateBot {
                                 title: "Ops Bot",
                                 cwd: "",

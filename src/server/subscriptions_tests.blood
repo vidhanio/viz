@@ -2,7 +2,7 @@ namespace viz.server
 
 priv fn sub_target(project: u64, thread: u64) -> viz.contract.Target {
     viz.contract.Target {
-        project: viz.contract.Project { value: project }
+        project: if project == 0 { .None } else { .Some(viz.contract.Project { value: project }) }
         thread: viz.contract.Thread { value: thread }
     }
 }
@@ -99,7 +99,7 @@ test "keep-project-identities" {
     assert(sub_state_apply(mut s, m, 2, sub_target(3, 0), .NewProject("Beta", "/work/beta")).reply.result is .Accepted(_))
     let .Some(lead_p2) = s.project_lead(p2) else { assert false; return }
     let .Some(lead_p3) = s.project_lead(p3) else { assert false; return }
-    assert(lead_p2.project == p2 && lead_p3.project == p3)
+    assert(lead_p2.project == .Some(p2) && lead_p3.project == .Some(p3))
 
     // Create bots with distinct working folders and instructions.
     let b_docs = sub_state_apply(mut s, m, 3, sub_target(2, 0), .CreateBot {
@@ -277,7 +277,7 @@ test "stay-paused-across-restart" {
 test "wipe-bot-context" {
     let m = viz.contract.Machine { value: 1 }
     let s = State.new(m, "/work")
-    let .Some(bot) = sub_state_apply(mut s, m, 1, sub_target(1, 0), .CreateBot { title: "Research", cwd: "", instructions: "Deep research" }).reply.allocated else { assert false; return }
+    let .Some(bot) = sub_state_apply(mut s, m, 1, sub_target(0, 0), .CreateBot { title: "Research", cwd: "", instructions: "Deep research" }).reply.allocated else { assert false; return }
 
     // Complete 1 turn (3 entries), then wipe -> wipe_gen == 1, context_since == 4.
     assert(sub_state_apply(mut s, m, 2, bot, .Send { prompt: "alpha migration notes" }).reply.result is .Accepted(_))
@@ -305,32 +305,32 @@ test "wipe-bot-context" {
 // --- Formal state-machine model, conformance proof, and mutant checks ---
 
 priv const SUB_M_P0: viz.contract.Target = viz.contract.Target {
-    project: viz.contract.Project { value: 1 }
+    project: .Some(viz.contract.Project { value: 1 })
     thread: viz.contract.Thread { value: 1 }
 }
 
 priv const SUB_M_P1: viz.contract.Target = viz.contract.Target {
-    project: viz.contract.Project { value: 1 }
+    project: .Some(viz.contract.Project { value: 1 })
     thread: viz.contract.Thread { value: 2 }
 }
 
 priv const SUB_M_C0: viz.contract.Target = viz.contract.Target {
-    project: viz.contract.Project { value: 1 }
+    project: .Some(viz.contract.Project { value: 1 })
     thread: viz.contract.Thread { value: 3 }
 }
 
 priv const SUB_M_C1: viz.contract.Target = viz.contract.Target {
-    project: viz.contract.Project { value: 1 }
+    project: .Some(viz.contract.Project { value: 1 })
     thread: viz.contract.Thread { value: 4 }
 }
 
 priv const SUB_M_WALL: viz.contract.Target = viz.contract.Target {
-    project: viz.contract.Project { value: 1 }
+    project: .Some(viz.contract.Project { value: 1 })
     thread: viz.contract.Thread { value: 5 }
 }
 
 priv const SUB_M_WANY: viz.contract.Target = viz.contract.Target {
-    project: viz.contract.Project { value: 1 }
+    project: .Some(viz.contract.Project { value: 1 })
     thread: viz.contract.Thread { value: 6 }
 }
 
@@ -780,17 +780,18 @@ test "P1-9: watch and relay guards enforce writability, forbid self-watch, scope
 
     let p1 = viz.contract.Project { value: 1 }
     let p2 = viz.contract.Project { value: 2 }
-    let t_sub = viz.contract.Target { project: p1, thread: viz.contract.Thread { value: 10 } }
-    let t_a = viz.contract.Target { project: p1, thread: viz.contract.Thread { value: 11 } }
-    let t_b = viz.contract.Target { project: p1, thread: viz.contract.Thread { value: 12 } }
-    let t_arch = viz.contract.Target { project: p1, thread: viz.contract.Thread { value: 13 } }
+    assert(sub_state_apply(mut s, m, 90, viz.contract.Target { project: .Some(p1), thread: viz.contract.Thread { value: 0 } }, .NewProject("One", "/one")).reply.result is .Accepted(_))
+    let t_sub = viz.contract.Target { project: .Some(p1), thread: viz.contract.Thread { value: 10 } }
+    let t_a = viz.contract.Target { project: .Some(p1), thread: viz.contract.Thread { value: 11 } }
+    let t_b = viz.contract.Target { project: .Some(p1), thread: viz.contract.Thread { value: 12 } }
+    let t_arch = viz.contract.Target { project: .Some(p1), thread: viz.contract.Thread { value: 13 } }
 
     assert(sub_state_apply(mut s, m, 1, t_sub, .StartThread("Sub", .None)).reply.result is .Accepted(_))
     assert(sub_state_apply(mut s, m, 2, t_a, .StartThread("A", .None)).reply.result is .Accepted(_))
     assert(sub_state_apply(mut s, m, 3, t_b, .StartThread("B", .None)).reply.result is .Accepted(_))
     assert(sub_state_apply(mut s, m, 4, t_arch, .StartThread("Arch", .None)).reply.result is .Accepted(_))
     assert(sub_state_apply(mut s, m, 5, t_arch, .Archive).reply.result is .Accepted(_))
-    assert(sub_state_apply(mut s, m, 6, viz.contract.Target { project: p2, thread: viz.contract.Thread { value: 0 } }, .NewProject("Other", "/other")).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 6, viz.contract.Target { project: .Some(p2), thread: viz.contract.Thread { value: 0 } }, .NewProject("Other", "/other")).reply.result is .Accepted(_))
 
     // Archived thread refused on AddWatch and RelayMessage (both sender and receiver).
     assert(sub_state_apply(mut s, m, 7, t_arch, .AddWatch { mode: .Any, targets: [t_a] }).reply.result == .Refused(.Archived))
@@ -808,7 +809,7 @@ test "P1-9: watch and relay guards enforce writability, forbid self-watch, scope
     let wid = s.snapshot_view().watches[0].id
 
     // Project 2 with thread=0 MUST NOT cancel Project 1's watch!
-    assert(sub_state_apply(mut s, m, 13, viz.contract.Target { project: p2, thread: viz.contract.Thread { value: 0 } }, .CancelWatch(wid)).reply.result == .Refused(.Invalid))
+    assert(sub_state_apply(mut s, m, 13, viz.contract.Target { project: .Some(p2), thread: viz.contract.Thread { value: 0 } }, .CancelWatch(wid)).reply.result == .Refused(.Invalid))
     assert(s.snapshot_view().watches.len() == 1)
 
     // Observe t_a via a completed turn; watch remains active waiting for t_b.
@@ -836,7 +837,7 @@ test "P1-9: watch and relay guards enforce writability, forbid self-watch, scope
     assert(saw_cat)
 
     // Project 1 with thread=0 CAN cancel Project 1's watch cleanly.
-    assert(sub_state_apply(mut s, m, 16, viz.contract.Target { project: p1, thread: viz.contract.Thread { value: 0 } }, .CancelWatch(wid)).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 16, viz.contract.Target { project: .Some(p1), thread: viz.contract.Thread { value: 0 } }, .CancelWatch(wid)).reply.result is .Accepted(_))
     assert(s.snapshot_view().watches.is_empty())
 }
 
@@ -1437,7 +1438,7 @@ test "conformance check catches duplicate DiscordProfile binding mutant" {
 
 test "UpdateBot is atomic: duplicate DiscordProfile refusal never mutates instructions" {
     let sut = DpSut.new()
-    let root = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 0u64 } }
+    let root = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }
     let r1 = dp_apply_cmd(mut sut, root, .CreateBot {
         title: "Bot One"
         cwd: ""

@@ -2,7 +2,7 @@ namespace viz.server
 
 priv const MODEL_MACHINE: viz.contract.Machine = viz.contract.Machine { value: 1 }
 priv const MODEL_TARGET: viz.contract.Target = viz.contract.Target {
-    project: viz.contract.Project { value: 1 }
+    project: .None
     thread: viz.contract.Thread { value: 1 }
 }
 
