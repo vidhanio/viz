@@ -58,15 +58,9 @@ fn delete_session(target: viz.core.Target, harness: str) needs { sql.Db } fails 
     let _ = sql"DELETE FROM sessions WHERE thread_id=$tid AND harness=$harness".exec()?
 }
 
-@derive(sql.Row)
-priv struct SessionHarnessRow {
-    priv harness: str
-}
-
 fn latest_session_harness(target: viz.core.Target, exclude_harness: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
-    let .Some(row) = sql"SELECT harness FROM sessions WHERE thread_id=$tid AND harness<>$exclude_harness ORDER BY updated_version DESC LIMIT 1".query_opt<SessionHarnessRow>()? else { return .None }
-    .Some(row.harness.clone())
+    sql"SELECT harness FROM sessions WHERE thread_id=$tid AND harness<>$exclude_harness ORDER BY updated_version DESC LIMIT 1".scalar_opt<str>()?
 }
 
 fn protocol_number(version: acp.Version) -> u64 {

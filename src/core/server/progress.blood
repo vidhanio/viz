@@ -270,7 +270,6 @@ priv fn State.commit_synthetic_dispatch(
         }
         s.pending.insert(turn.id, work_cmd)
         if evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
-        s.bump_entries(turn.target, 3)
         let live_turn = move turn
         live_turn.bound_preview()
         s.snapshot.turns.push(live_turn.clone())
@@ -487,7 +486,6 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             let live_turn = move turn
             live_turn.bound_preview()
             s.snapshot.turns.push(live_turn.clone())
-            s.bump_entries(target, 3)
             s.snapshot.replace_thread_queue(target, thread_queue.view_of())
             s.snapshot.revision = live_turn.revision
             let rev = live_turn.revision

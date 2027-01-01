@@ -1,16 +1,12 @@
 namespace viz.runtime
 
-// Default bounds for warm-session residency when a caller has not loaded overrides.
-priv const DEFAULT_IDLE_TTL_NS: u64 = 300_000_000_000u64
-priv const DEFAULT_MAX_IDLE: u64 = 8u64
-priv const DEFAULT_MAX_BACKGROUND: u64 = 4u64
 pub const MAX_BG_OUTPUT: u64 = 65_536u64
 
 @derive(Copy, Eq, Show)
 pub struct WarmLimits {
-    pub idle_ttl_ns: u64 = DEFAULT_IDLE_TTL_NS
-    pub max_idle: u64 = DEFAULT_MAX_IDLE
-    pub max_background: u64 = DEFAULT_MAX_BACKGROUND
+    pub idle_ttl_ns: u64 = 300_000_000_000u64
+    pub max_idle: u64 = 8u64
+    pub max_background: u64 = 4u64
 }
 
 pub fn WarmLimits.validate(limits: WarmLimits) fails { cache.Error } {

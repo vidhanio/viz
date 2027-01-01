@@ -6,7 +6,6 @@ result-*
 # blood
 .blood/
 /viz
-/vendor/
 
 # local state
 .env

@@ -297,11 +297,17 @@ pub fn Snapshot.queue_for(s: Snapshot, target: Target) -> Vec<QueueItem> {
 /// Replaces all queued items for `target` while preserving other threads' items in order.
 pub fn Snapshot.replace_thread_queue(mut s: Snapshot, target: Target, items: [QueueItem]) {
     let next: Vec<QueueItem> = Vec.with_capacity(s.queue.len() + items.len)
+    let inserted = false
     for existing in s.queue {
-        if existing.target != target { next.push(existing.clone()) }
+        if existing.target == target { continue }
+        if !inserted && existing.target.thread.value > target.thread.value {
+            for item in items { next.push(item.clone()) }
+            inserted = true
+        }
+        next.push(existing.clone())
     }
-    for item in items {
-        next.push(item.clone())
+    if !inserted {
+        for item in items { next.push(item.clone()) }
     }
     s.queue = next
 }

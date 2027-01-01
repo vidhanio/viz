@@ -93,6 +93,7 @@ fn Client.reconcile_answers_full(mut c: Client) {
     }
     for op in stale_ops {
         let _ = c.answer_attempts.remove(op)
+        let _ = c.outstanding.remove(op)
     }
 }
 
@@ -107,6 +108,7 @@ fn Client.reconcile_answers_for_catalog(mut c: Client) {
     }
     for op in stale_ops {
         let _ = c.answer_attempts.remove(op)
+        let _ = c.outstanding.remove(op)
     }
 }
 

@@ -26,7 +26,7 @@ priv fn mc_parse_port(section: str, val: toml.Value) -> viz.runtime.wire.SshPort
     if v <= 0 || v > 65535 {
         fail .InvalidSsh { section: section.clone(), error: .InvalidPort }
     }
-    viz.runtime.wire.SshPort.parse("$v") catch {
+    viz.runtime.wire.SshPort.new(v.to_u16()) catch {
         err => fail .InvalidSsh { section: section.clone(), error: err }
     }
 }

@@ -32,7 +32,6 @@ pub struct State {
     priv attempted: Set<viz.core.Operation> = Set.new()
     priv questions: QuestionBook = QuestionBook.new()
     priv subscriptions: SubscriptionBook = SubscriptionBook.new()
-    priv entry_counts: Map<viz.core.Target, u64> = Map.new()
     priv costs: CostLedger = CostLedger.new()
 }
 
@@ -68,7 +67,6 @@ pub struct PersistedState {
     pub watches: Vec<viz.core.WatchInfo> = []
     pub delivered_wakeups: Vec<WakeupKey> = []
     pub pending_wakeups: Vec<WakeupItem> = []
-    pub entry_counts: Vec<(viz.core.Target, u64)> = []
     pub usage_reports: Vec<(viz.core.Target, UsageReport)> = []
 }
 
@@ -108,9 +106,6 @@ pub fn State.hydrate(move data: PersistedState) -> State {
             timers: sorted_timers,
             watches: watch_views,
         },
-    }
-    for (target, count) in data.entry_counts {
-        s.entry_counts.insert(target, count)
     }
     std.Vec.drain_with(move data.usage_reports) { move pair =>
         let (target, report) = move pair
@@ -455,6 +450,7 @@ pub struct DecideContext {
     pub directory_ok: bool = true
     pub repeating_next_due: Option<viz.core.Timestamp> = .None
     pub blobs: BlobCheck = .Available
+    pub next_entry_pos: Option<u64> = .None
 }
 
 priv struct ValidatedEffect {
@@ -608,7 +604,7 @@ priv fn validate(
             ValidatedEffect { effect: .Some(move effect) }
         }
         .Wipe(thread) => {
-            let effect = decide_wipe(state, thread, revision)?
+            let effect = decide_wipe(state, thread, ctx.next_entry_pos, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .AddWatch { subscriber, mode, targets } => {
@@ -807,11 +803,6 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 s.questions.delete_scope(scope)
                 s.clear_activity_for_scope(scope)
                 s.subscriptions.retain_catalog(s.snapshot.catalog)
-                let drop_ec: Vec<viz.core.Target> = []
-                for k in s.entry_counts.keys_view() {
-                    if scope.includes(k) { drop_ec.push(k) }
-                }
-                for k in drop_ec { let _ = s.entry_counts.remove(k) }
                 let _ = s.costs.retain_catalog(s.snapshot.catalog)
                 s.emit_delta(mut deltas, .Catalog { revision, catalog: s.snapshot.catalog.clone() })
             }
@@ -838,7 +829,6 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 }
                 s.pending.insert(turn.id, work_cmd)
                 if evicted is .Some(id) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != id } }
-                s.bump_entries(target, 3)
                 let live_turn = move turn
                 live_turn.bound_preview()
                 s.snapshot.turns.push(live_turn.clone())
@@ -1048,17 +1038,11 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 if !planned_wakeups.is_empty() {
                     let _ = s.subscriptions.apply_planned([], planned_wakeups.view_of())
                 }
-                s.bump_entries(message.to, 1)
                 s.emit_delta(mut deltas, .Revision(revision))
             }
         }
     }
     .Some(Committed { reply: plan.reply, from_seq, to_seq: s.sync_seq, deltas })
-}
-
-fn State.bump_entries(mut s: State, target: viz.core.Target, delta: u64) {
-    let cur = s.entry_counts.lookup(target) ?? 0u64
-    s.entry_counts.insert(target, cur + delta)
 }
 
 pub fn State.thread_paused(s: State, target: viz.core.Target) -> bool {

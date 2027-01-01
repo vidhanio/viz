@@ -12,6 +12,5 @@ Workspace {
         "src/core",
         "src/runtime",
         "tools/lab",
-        "vendor/verify",
     ]
 }

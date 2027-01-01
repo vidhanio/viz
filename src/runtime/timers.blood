@@ -5,8 +5,6 @@ namespace viz.runtime
 // take explicit UTC timestamps and loaded `time.TimeZone`s; never reads the
 // live wall clock directly.
 
-priv const MAX_MISSED_SCAN: u64 = 10_000u64
-
 @derive(Copy, Eq, Ord, Hash)
 pub struct OccurrenceKey {
     pub timer: viz.core.TimerId
@@ -25,9 +23,6 @@ pub enum TimerError {
 @derive(Eq)
 pub struct TimerFirePlan {
     pub key: OccurrenceKey
-    pub target: viz.core.Target
-    pub prompt: str
-    pub missed_count: u64
     pub should_fire: bool
     pub next_entry: Option<viz.core.TimerInfo>
 }
@@ -246,30 +241,31 @@ priv fn advance_repeating(
     zone: time.TimeZone,
     gap: schedule.GapPolicy,
     fold: schedule.FoldPolicy,
-) -> (viz.core.Timestamp, u64, Option<viz.core.Timestamp>) {
-    let last_due = first_due
-    let missed: u64 = 0u64
-    let next_after: Option<viz.core.Timestamp> = .None
-    let steps: u64 = 0u64
-    loop {
-        let cand = next_cron_due(cron, last_due, zone, gap, fold)
-        let .Some(ts) = cand else {
-            next_after = .None
-            break
-        }
-        if ts.value > now.value {
-            next_after = .Some(ts)
-            break
-        }
-        last_due = ts
-        missed += 1u64
-        steps += 1u64
-        if steps >= MAX_MISSED_SCAN {
-            next_after = next_cron_due(cron, now, zone, gap, fold)
-            break
+) -> (viz.core.Timestamp, Option<viz.core.Timestamp>) {
+    let first_after = next_cron_due(cron, first_due, zone, gap, fold)
+    let .Some(c1) = first_after else {
+        return (first_due, .None)
+    }
+    if c1.value > now.value {
+        return (first_due, .Some(c1))
+    }
+    let last_due = c1
+    let lo = c1.value
+    let hi = now.value
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match next_cron_due(cron, viz.core.Timestamp { value: mid }, zone, gap, fold) {
+            .Some(ts) if ts.value <= now.value => {
+                last_due = ts
+                lo = ts.value
+            }
+            _ => {
+                hi = mid
+            }
         }
     }
-    (last_due, missed, next_after)
+    let next_after = next_cron_due(cron, now, zone, gap, fold)
+    (last_due, next_after)
 }
 
 /// Computes the next due firing plan without mutating `b`. Call `commit_fire_plan`
@@ -303,16 +299,13 @@ pub fn TimerBook.next_fire_plan(
                 let should_fire = !b.fired.contains(key)
                 return .Some(TimerFirePlan {
                     key,
-                    target: entry.target,
-                    prompt: entry.prompt.clone(),
-                    missed_count: 0u64,
                     should_fire,
                     next_entry: .None,
                 })
             }
             .Repeating { name, cron, tz } => {
                 let .Some(parsed) = b.crons.lookup(id) else { continue }
-                let (last_due, missed, next_after) = match zones.get_view(tz) {
+                let (last_due, next_after) = match zones.get_view(tz) {
                     .Some(z) => advance_repeating(parsed, entry.next_due, now, z, b.gap_policy, b.fold_policy),
                     .None => if tz == "UTC" || tz == "Etc/UTC" {
                         advance_repeating(parsed, entry.next_due, now, utc, b.gap_policy, b.fold_policy)
@@ -335,9 +328,6 @@ pub fn TimerBook.next_fire_plan(
                 }
                 return .Some(TimerFirePlan {
                     key,
-                    target: entry.target,
-                    prompt: entry.prompt.clone(),
-                    missed_count: missed,
                     should_fire,
                     next_entry,
                 })

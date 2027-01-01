@@ -687,7 +687,8 @@ priv fn Runtime.drive(
         let active = workers[index].active
         let dest = workers[index].target
         let retire_reason: Option<RetireReason> = .None
-        let turn: Option<viz.core.Turn> = .None
+        let turn_status: Option<viz.core.Status> = .None
+        let turn_revision: Option<viz.core.Revision> = .None
         {
             let s = r.snapshot_view()
             let settings = ops.settings_view()
@@ -717,7 +718,11 @@ priv fn Runtime.drive(
                 }
             } else if active is .Some(job) {
                 for item in s.turns {
-                    if item.id == job.id { turn = .Some(item.clone()) }
+                    if item.id == job.id {
+                        turn_status = .Some(item.status)
+                        turn_revision = .Some(item.revision)
+                        break
+                    }
                 }
             }
         }
@@ -738,7 +743,7 @@ priv fn Runtime.drive(
         while frames_drained < MAX_WORKER_FRAMES_PER_TICK {
             let had_buffered = !workers[index].frames.is_empty()
             let polled = try {
-                Worker.poll(mut workers[index], turn, now)?
+                Worker.poll(mut workers[index], turn_status, now)?
             } catch {
                 std.sys.IoError { .. } => { failure = "agent pipe failed"; .None }
                 e => { failure = "ACP ${std.text.show(e)}"; .None }
@@ -1039,7 +1044,14 @@ priv fn Runtime.drive(
         if Worker.take_session_lost(mut workers[index]) {
             did_work = true
             let .Some(job) = active else { fail .Unavailable }
-            let .Some(t) = turn else { fail .Unavailable }
+            let .Some(rev) = turn_revision else { fail .Unavailable }
+            let (full_prompt, full_attachments): (str, Vec<viz.core.AttachmentSlot>) = match (try r.store.state.work(job.id)) {
+                .Ok(work) => match work.intent {
+                    .Send { prompt: p, attachments: atts, .. } => (p, atts)
+                    _ => fail .Unavailable
+                }
+                .Err(_) => fail .Unavailable
+            }
             if !coalesced_chunk.is_empty() {
                 r.progress(job, .Chunk(coalesced_chunk), wall_now)?
             }
@@ -1051,13 +1063,13 @@ priv fn Runtime.drive(
                 (viz.core.EntryPos { value: 0 }, "")
             }
             workers[index].instructions = conv_instr
-            let wire_prompt = build_wire_prompt(dest, t.revision, ctx_since, t.prompt, .SessionLost, .Some(to_harness.clone()), to_harness)
-            let blob_bytes = if t.attachments.is_empty() {
+            let wire_prompt = build_wire_prompt(dest, rev, ctx_since, full_prompt, .SessionLost, .Some(to_harness.clone()), to_harness)
+            let blob_bytes = if full_attachments.is_empty() {
                 Map.new<viz.core.BlobDigest, Vec<u8>>()
             } else {
-                load_attachment_bytes(r.blobs, t.attachments.view_of())
+                load_attachment_bytes(r.blobs, full_attachments.view_of())
             }
-            if (try Worker.reopen_fresh(mut workers[index], wire_prompt, now, t.attachments, blob_bytes)).is_err() {
+            if (try Worker.reopen_fresh(mut workers[index], wire_prompt, now, full_attachments, blob_bytes)).is_err() {
                 let _ = pool.retire(dest, .Stopped)
                 let .Ok(dead) = try workers.swap_remove(index) else { fail .Unavailable }
                 ops.log_worker_evicted(dest, "recovery_failed")

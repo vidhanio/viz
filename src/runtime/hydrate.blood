@@ -173,13 +173,6 @@ priv struct PendingWakeupRow {
     priv created_at: u64
 }
 
-@derive(Copy, sql.Row)
-priv struct EntryCountRow {
-    priv project_id: Option<u64>
-    priv thread_id: u64
-    priv max_entry: u64
-}
-
 @derive(sql.Row)
 priv struct ThreadUsageRow {
     priv project_id: Option<u64>
@@ -440,7 +433,7 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
     }
 
     let queue: Vec<viz.core.QueueItem> = []
-    for row in (sql"SELECT q.id, t.project_id, q.thread_id, q.session, q.sequence, q.prompt, q.mode, q.state, q.note, q.accepted_at FROM queue q JOIN threads t ON t.id = q.thread_id ORDER BY q.position ASC, q.id ASC".query_as<QueueRow>()?) {
+    for row in (sql"SELECT q.id, t.project_id, q.thread_id, q.session, q.sequence, q.prompt, q.mode, q.state, q.note, q.accepted_at FROM queue q JOIN threads t ON t.id = q.thread_id ORDER BY q.thread_id ASC, q.position ASC, q.id ASC".query_as<QueueRow>()?) {
         let qid = viz.core.QueueId { value: row.id }
         let state = delivery_state_from_str(row.state)?
         queue.push(viz.core.QueueItem {
@@ -582,11 +575,6 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
         })
     }
 
-    let entry_counts: Vec<(viz.core.Target, u64)> = []
-    for row in (sql"SELECT t.project_id, e.thread_id, COALESCE(MAX(e.entry), 0) AS max_entry FROM entries e JOIN threads t ON t.id = e.thread_id GROUP BY e.thread_id".query_as<EntryCountRow>()?) {
-        entry_counts.push((target_from_cols(row.project_id, row.thread_id), row.max_entry))
-    }
-
     let usage_reports: Vec<(viz.core.Target, viz.core.server.UsageReport)> = []
     for row in (sql"SELECT t.project_id, u.thread_id, u.revision, u.input_tokens, u.output_tokens, u.currency, u.amount FROM thread_usage u JOIN threads t ON t.id = u.thread_id".query_as<ThreadUsageRow>()?) {
         let cost: Option<viz.core.server.CostAmount> = match (row.currency, row.amount) {
@@ -691,7 +679,6 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
         watches,
         delivered_wakeups,
         pending_wakeups,
-        entry_counts,
         usage_reports: move usage_reports,
     })
     Store { instance: viz.core.StoreId { value: unsigned(head.instance)? }, server_cwd: head.cwd.clone(), state, timers: timer_book }

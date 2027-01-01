@@ -182,6 +182,33 @@ pub fn open_repo(path: str) -> (RepoRoot, git.Repo) needs { std.sys.Fs } fails {
 // Unified diff computation
 // -----------------------------------------------------------------------------
 
+priv fn summarize_file_patch(patch: str) -> (bool, u64, u64) {
+    let is_binary = false
+    let added: u64 = 0u64
+    let deleted: u64 = 0u64
+    let in_hunk = false
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false
+        } else if !in_hunk {
+            if line.starts_with("@@ ") {
+                in_hunk = true
+            } else if line.starts_with("Binary files ") {
+                is_binary = true
+            }
+        } else if line.starts_with("@@ ") {
+            in_hunk = true
+        } else if line.starts_with("+") {
+            added += 1u64
+        } else if line.starts_with("-") {
+            deleted += 1u64
+        } else if !line.starts_with(" ") && !line.starts_with("\\") {
+            in_hunk = false
+        }
+    }
+    (is_binary, added, deleted)
+}
+
 fn build_file_patch(
     path: str,
     kind: git.diff.DeltaKind,
@@ -193,15 +220,15 @@ fn build_file_patch(
     new_data: [u8],
     context: u64,
 ) -> FilePatch {
-    let blob_diff = git.diff.diff_blobs(old_data, new_data, context)
     let raw = git.diff.format_file_patch(path, old_mode, new_mode, old_oid, new_oid, old_data, new_data, context)
     let patch_text = std.text.from_utf8_lossy(raw.view_of())
+    let (is_binary, added_lines, deleted_lines) = summarize_file_patch(patch_text)
     FilePatch {
         path: path.clone(),
         kind,
-        is_binary: blob_diff.is_binary,
-        added_lines: blob_diff.stats.added,
-        deleted_lines: blob_diff.stats.deleted,
+        is_binary,
+        added_lines,
+        deleted_lines,
         patch: move patch_text,
     }
 }
@@ -311,29 +338,19 @@ priv fn read_repo_index(repo: git.Repo) -> git.index.Index needs { std.sys.Fs } 
 priv fn compute_working_tree_diff(
     repo: git.Repo,
     mut store: git.object.Store,
-    ix: git.index.Index,
     head_tree: Option<git.Oid>,
     context: u64,
 ) -> Vec<FilePatch> needs { std.sys.Fs } fails { GitError } {
-    let opts = git.diff.TreeDiffOptions.default()
-    let staged = git.diff.diff_tree_to_index(mut store, head_tree, ix, opts) catch {
-        std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
-        e => fail .Git { error: e }
-    }
-    let unstaged = git.diff.diff_index_to_worktree(repo, ix, opts) catch {
-        std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
-        e => fail .Git { error: e }
-    }
+    // One single `git.status.status` walk covers staged, unstaged, conflicted, and untracked paths.
     let entries = git.status.status(repo, git.status.Options.default()) catch {
         std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
         e => fail .Git { error: e }
     }
     let seen: Set<str> = Set.new<str>()
     let paths: Vec<str> = []
-    for fd in staged { if seen.insert(fd.path.clone()) { paths.push(fd.path.clone()) } }
-    for fd in unstaged { if seen.insert(fd.path.clone()) { paths.push(fd.path.clone()) } }
     for e in entries {
-        if e.worktree is .Untracked && seen.insert(e.path.clone()) {
+        if e.index == .Unchanged && e.worktree == .Ignored && e.conflict == .None { continue }
+        if seen.insert(e.path.clone()) {
             paths.push(e.path.clone())
         }
     }
@@ -437,8 +454,7 @@ pub fn compute_diff(root: RepoRoot, scope: DiffScope, context: u64 = 3u64) -> Di
         }
         .WorkingTree => {
             let head_tree = resolve_head_tree(repo, mut store)?
-            let ix = read_repo_index(repo)?
-            let patches = compute_working_tree_diff(repo, mut store, ix, head_tree, context)?
+            let patches = compute_working_tree_diff(repo, mut store, head_tree, context)?
             assemble_diff(scope, move patches)
         }
         .Commit(spec) => {

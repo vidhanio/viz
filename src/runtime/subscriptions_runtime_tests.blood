@@ -224,8 +224,10 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                 assert(sub_rt_submit(mut store, send1, t0, mut zones)?.result is .Accepted(_))
                 sub_rt_complete_turn(mut store, machine, bot, send1.id, "legacy baseline 42ms", t0)?
                 assert(previous(bot, "/bin/agent", "/work")?.is_some())
+                // Simulate an extra entry (e.g. notice/tool/extra prompt) beyond the old hardcoded +3 guess.
+                let _ = sql"INSERT INTO entries(cursor, thread_id, turn, entry, kind, body, session, sequence, indexed) VALUES(100, 1, 2, 4, 'prompt', 'extra pre-wipe prompt', '14', '99', 0)".exec()?
 
-                // Wipe context -> increments wipe_gen, advances context_since to 4, deletes saved ACP session.
+                // Wipe context -> increments wipe_gen, advances context_since to MAX(entry)+1 == 5, deletes saved ACP session.
                 assert(sub_rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: sess, sequence: 3 },
                     machine,
@@ -233,7 +235,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                 }, t0, mut zones)?.result is .Accepted(_))
                 assert(previous(bot, "/bin/agent", "/work")?.is_none())
                 assert(sql"SELECT wipe_gen FROM threads WHERE id=1".scalar<u64>()? == 1)
-                assert(sql"SELECT context_since FROM threads WHERE id=1".scalar<u64>()? == 4)
+                assert(sql"SELECT context_since FROM threads WHERE id=1".scalar<u64>()? == 5)
             }
         }
 
@@ -247,7 +249,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                 let zones = Map.new<str, time.TimeZone>()
                 let conv = store.state.snapshot_view().catalog.threads[0].clone()
                 assert(conv.wipe_gen == viz.core.WipeGeneration { value: 1 })
-                assert(conv.context_since == viz.core.EntryPos { value: 4 })
+                assert(conv.context_since == viz.core.EntryPos { value: 5 })
 
                 let send2 = viz.core.Command {
                     id: viz.core.Operation { session: sess, sequence: 4 },

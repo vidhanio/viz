@@ -256,7 +256,7 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
     // Issue a queued Send whose direct Reply is lost, plus two answer attempts.
     let queued_cmd = c.send(t1.thread, "queued-work")
     let .Some(ans1) = c.answer(t1, q1, .AcceptUrl) else { assert false; return }
-    let .Some(_ans2) = c.answer(t2, q2, .Decline) else { assert false; return }
+    let .Some(ans2) = c.answer(t2, q2, .Decline) else { assert false; return }
     assert(c.outcome(queued_cmd.id) == .Unknown)
     assert(c.answer_tracker.is_pending(t1, q1))
     assert(c.answer_tracker.is_pending(t2, q2))
@@ -281,6 +281,7 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
     })
     assert(c.outcome(queued_cmd.id) == .Accepted(viz.core.Revision { value: 2 }))
     assert(!c.answer_tracker.is_pending(t1, q1))
+    assert((try c.retry(ans1.id)).is_err())
     assert(c.answer_tracker.is_pending(t2, q2))
     // Late reply for ans1 still resolves outcome without re-triggering tracker.
     c.receive(viz.core.Reply { command: ans1, result: .Accepted(viz.core.Revision { value: 2 }) })
@@ -299,6 +300,7 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
         }],
     )
     assert(!c.answer_tracker.is_pending(t2, q2))
+    assert((try c.retry(ans2.id)).is_err())
     assert(c.answer(t2, q2, .Decline).is_some())
 }
 

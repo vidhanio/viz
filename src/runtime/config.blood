@@ -168,11 +168,7 @@ struct HarnessEndpoint {
 priv const NS_PER_MS: u64 = 1_000_000u64
 
 priv fn default_warm_limits() -> WarmLimits {
-    WarmLimits {
-        idle_ttl_ns: DEFAULT_IDLE_TTL_NS
-        max_idle: DEFAULT_MAX_IDLE
-        max_background: DEFAULT_MAX_BACKGROUND
-    }
+    WarmLimits {}
 }
 
 priv fn parse_local_machine_id(root: toml.Value) -> viz.core.Machine fails { ConfigError } {
@@ -222,6 +218,7 @@ priv fn parse_sessions_limits(root: toml.Value) -> WarmLimits fails { ConfigErro
     let section = "sessions"
     let entries = toml_expect_table(tbl, section, section)?
     toml_check_allowed_keys(entries, section, ["idle_timeout", "max_idle", "max_background"])?
+    let defaults = WarmLimits {}
     let idle_ttl_ns = match tbl.get("idle_timeout") {
         .Some(val) => {
             let v = toml_expect_str(val, section, "idle_timeout")?
@@ -231,14 +228,14 @@ priv fn parse_sessions_limits(root: toml.Value) -> WarmLimits fails { ConfigErro
             }
             ttl_ms * NS_PER_MS
         }
-        .None => DEFAULT_IDLE_TTL_NS
+        .None => defaults.idle_ttl_ns
     }
     let idle_opt = toml_opt_u64(tbl, section, "max_idle")?
     let bg_opt = toml_opt_u64(tbl, section, "max_background")?
     let limits = WarmLimits {
         idle_ttl_ns
-        max_idle: idle_opt ?? DEFAULT_MAX_IDLE
-        max_background: bg_opt ?? DEFAULT_MAX_BACKGROUND
+        max_idle: idle_opt ?? defaults.max_idle
+        max_background: bg_opt ?? defaults.max_background
     }
     let .Ok(_) = try limits.validate() else {
         fail .InvalidField { section, field: "sessions", detail: "warm session limits out of range" }

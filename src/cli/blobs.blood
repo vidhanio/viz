@@ -71,33 +71,28 @@ fn ingest_attachments(
     let batch = viz.core.client.AttachmentBatch.new()
     for i in 0..paths.len {
         let path = paths[i].value
-        let info = std.sys.Fs.stat(path) catch {
+        let raw = std.sys.Fs.read_regular_bounded(path, viz.core.MAX_BLOB_BYTES) catch {
             std.sys.IoError { kind: .NotFound, .. } => {
                 std.sys.Stdio.eprintln("cannot attach '$path': file not found")
                 fail Exit { code: EXIT_FAILURE }
             }
-            _ => {
-                std.sys.Stdio.eprintln("cannot attach '$path': failed to stat file")
+            std.sys.IoError { kind: .IsDir, .. } => {
+                std.sys.Stdio.eprintln("cannot attach '$path': not a regular file")
                 fail Exit { code: EXIT_FAILURE }
             }
-        }
-        if info.kind != .File {
-            std.sys.Stdio.eprintln("cannot attach '$path': not a regular file")
-            fail Exit { code: EXIT_FAILURE }
-        }
-        if info.len == 0 {
-            std.sys.Stdio.eprintln("cannot attach '$path': file is empty")
-            fail Exit { code: EXIT_REFUSED }
-        }
-        if info.len > viz.core.MAX_BLOB_BYTES {
-            std.sys.Stdio.eprintln("cannot attach '$path': file is ${info.len} bytes (exceeds ${viz.core.MAX_BLOB_BYTES} byte limit)")
-            fail Exit { code: EXIT_REFUSED }
-        }
-        let bytes = std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind: .Invalid, .. } => {
+                std.sys.Stdio.eprintln("cannot attach '$path': not a regular file or exceeds ${viz.core.MAX_BLOB_BYTES} byte limit")
+                fail Exit { code: EXIT_REFUSED }
+            }
             _ => {
                 std.sys.Stdio.eprintln("cannot attach '$path': failed to read file")
                 fail Exit { code: EXIT_FAILURE }
             }
+        }
+        let bytes = std.bytes.Bytes.into_vec(move raw)
+        if bytes.is_empty() {
+            std.sys.Stdio.eprintln("cannot attach '$path': file is empty")
+            fail Exit { code: EXIT_REFUSED }
         }
         let name = std.path.file_name(path) catch { NotFound => path.clone() }
         let stored = link.put_blob(move bytes, name, .None) catch {

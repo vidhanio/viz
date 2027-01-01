@@ -49,7 +49,6 @@ Enforced by Blood manifests and `blood check --frozen`:
 | `pkg/acp` (`acp`) | None | `[]` | Standalone ACP v1/v2 client protocol, streaming updates, permissions/forms/URLs, scripted agent double |
 | `pkg/discord` (`discord`) | None | `[]` | Standalone Discord v10 gateway & REST client, rate-limit buckets, typed models, local double |
 | `tools/lab` (`lab`) | `viz.core`, `viz.runtime`, `acp`, `discord` | Test/Host | Model/E2E/process acceptance tests and scripted agent |
-| `vendor/verify` (`verify`) | None | `[]` | Model-checking, property, conformance, and mutant-reach helpers |
 
 ### Standalone Libraries under `pkg/`
 

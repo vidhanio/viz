@@ -333,20 +333,6 @@ priv fn ops_read_log_file_bounded(
     }
 
     let first_idx: u64 = if truncated_head { 1u64 } else { 0u64 }
-    let last_nonempty: Option<u64> = .None
-    for i in first_idx..spans.len() {
-        let (a, b) = spans[i]
-        let has_non_ws = for k in a..b {
-            let ch = raw_bytes[k]
-            if ch != ' ' && ch != '\t' && ch != '\r' {
-                break true
-            }
-        } else {
-            false
-        }
-        if has_non_ws { last_nonempty = .Some(i) }
-    }
-
     let all: Vec<LogRecord> = []
     for i in first_idx..spans.len() {
         let (a, b) = spans[i]
@@ -361,7 +347,6 @@ priv fn ops_read_log_file_bounded(
             all.push(rec)
         }
     }
-    let _ = last_nonempty
     if all.len() <= limit { return all }
     all.slice(all.len() - limit, all.len())
 }

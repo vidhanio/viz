@@ -207,7 +207,9 @@ fn decide_send(
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
-    if prompt.len() > viz.core.MAX_PROMPT_BYTES { fail .Invalid }
+    if (prompt.trim().is_empty() && attachments.is_empty()) || prompt.len() > viz.core.MAX_PROMPT_BYTES || prompt.contains("\0") {
+        fail .Invalid
+    }
     validate_attachments(attachments.view_of(), blobs_ok)?
     if s.questions.has_pending(target) {
         return enqueue_effect(s, target, op, prompt, attachments, .Queue, .Waiting, NOTE_QUESTION_PENDING, revision, now)?
@@ -245,7 +247,9 @@ fn decide_queue(
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
-    if prompt.len() > viz.core.MAX_PROMPT_BYTES { fail .Invalid }
+    if (prompt.trim().is_empty() && attachments.is_empty()) || prompt.len() > viz.core.MAX_PROMPT_BYTES || prompt.contains("\0") {
+        fail .Invalid
+    }
     validate_attachments(attachments.view_of(), blobs_ok)?
     if s.pending_count() < viz.core.LIVE_TURNS
         && !s.has_active_or_pending_turn(target)

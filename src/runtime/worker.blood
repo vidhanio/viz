@@ -728,7 +728,7 @@ fn Worker.begin(
     }
 }
 
-fn Worker.poll(mut w: Worker, turn: Option<viz.core.Turn>, now: u64) -> Option<viz.core.server.Progress> fails { acp.Error, std.sys.IoError } {
+fn Worker.poll(mut w: Worker, turn_status: Option<viz.core.Status>, now: u64) -> Option<viz.core.server.Progress> fails { acp.Error, std.sys.IoError } {
     // Always pump stderr, stdin flush, and stdout together to prevent bidirectional
     // pipe deadlocks when writing large prompts while the child writes stdout/stderr.
     w.drain_errors()
@@ -737,8 +737,8 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.core.Turn>, now: u64) -> Option<v
         w.steering = .None
         w.pending_steer_result = .Some((qid, .Halted, "steering timed out; outcome unknown"))
     }
-    if turn is .Some(t) {
-        if t.status == .Stopping && begin_stopping_deadline(mut w.stopping, mut w.deadline, now) {
+    if turn_status is .Some(status) {
+        if status == .Stopping && begin_stopping_deadline(mut w.stopping, mut w.deadline, now) {
             if w.request.is_none() { return .Some(.Cancelled) }
         }
         if w.stopping && !w.cancel_sent && w.write.offset == w.write.output.len() {
@@ -748,8 +748,8 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.core.Turn>, now: u64) -> Option<v
             w.cancel_sent = true
             w.flush(now)?
         }
-        if (w.stopping || t.status == .Accepted) && now > w.deadline { fail acp.Error.Transport }
-        if t.status == .Accepted && w.request.is_some() && w.write.offset == w.write.output.len() {
+        if (w.stopping || status == .Accepted) && now > w.deadline { fail acp.Error.Transport }
+        if status == .Accepted && w.request.is_some() && w.write.offset == w.write.output.len() {
             return .Some(.Started)
         }
     }
@@ -775,7 +775,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.core.Turn>, now: u64) -> Option<v
                 w.pending_tasks.push(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Running, background: false })
                 return .None
             }
-            if turn.is_some() && w.ready && w.protocol.is_idle() {
+            if turn_status.is_some() && w.ready && w.protocol.is_idle() {
                 w.active_tickets.clear()
                 w.config_req = .None
                 return .Some(.Cancelled)
@@ -818,7 +818,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.core.Turn>, now: u64) -> Option<v
                 program: w.program.clone(), cwd: w.cwd.clone(),
                 version: protocol_number(w.version), session: session.clone(),
             })
-            if turn.is_none() { fail acp.Error.Mismatch }
+            if turn_status.is_none() { fail acp.Error.Mismatch }
             w.ready = true
             w.session_opened = true
             if !w.protocol.offers.available_commands.is_empty() {
@@ -840,8 +840,8 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.core.Turn>, now: u64) -> Option<v
             w.advance_config_or_prompt()?
         }
         .Text(text) => {
-            let .Some(t) = turn else { fail acp.Error.Mismatch }
-            if t.status == .Accepted || w.request.is_none() { fail acp.Error.Mismatch }
+            let .Some(status) = turn_status else { fail acp.Error.Mismatch }
+            if status == .Accepted || w.request.is_none() { fail acp.Error.Mismatch }
             if !text.is_empty() { return .Some(.Chunk(text.clone())) }
         }
         .Ended(reason) => {

@@ -717,9 +717,13 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
             let server = proc_start_server(cfg)?
             errdefer proc_abort_server(move server)
 
-            let recovered = proc_cli(cfg, ["send", tid.clone(), "after loss"])?
+            // Regression (B2): a >32 KiB prompt MUST recover from SessionLost with its full prompt intact
+            // rather than silently truncating to the 32 KiB Snapshot.turns preview.
+            let tail_marker = "SESSION-LOST-FULL-PROMPT-TAIL-40K"
+            let big_prompt = "${std.text.repeat("a", 36_000)}-$tail_marker"
+            let recovered = proc_cli(cfg, ["send", tid.clone(), big_prompt])?
             assert(recovered.contains("Reason: session lost") && recovered.contains("## Original Goal") && recovered.contains("hold"))
-            assert(recovered.contains("## Next Request\nafter loss"))
+            assert(recovered.contains(tail_marker))
             provide { sql.sqlite.Open(db_path, .{}) } {
                 let rows = sql"SELECT session_id FROM sessions WHERE thread_id=$tid_num AND program=$alpha".query_as<ProcSessionRow>()?
                 assert(rows.len() == 1 && rows[0].session_id == "s")

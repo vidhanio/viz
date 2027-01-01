@@ -270,7 +270,6 @@ priv fn sync_thread_queue_rows(
     edited: Option<viz.core.QueueId> = .None,
 ) needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
-    let base = tx.scalar<u64>(sql"SELECT COALESCE(MAX(position), 0) + 1 FROM queue WHERE thread_id!=$tid")?
     let existing = Set.new<u64>()
     for row in (tx.query_as<QueueIdRow>(sql"SELECT id FROM queue WHERE thread_id=$tid")?) {
         let _ = existing.insert(row.id)
@@ -280,7 +279,7 @@ priv fn sync_thread_queue_rows(
         let item = items[i]
         let id = item.id.value
         let _ = kept.insert(id)
-        let pos = base + i
+        let pos = i
         let mode = item.mode.as_str()
         let state = item.state.as_str()
         let note = item.note
@@ -883,6 +882,18 @@ priv struct Proposal {
     priv directory_ok: bool
     priv repeating_next_due: Option<viz.core.Timestamp> = .None
     priv blobs: viz.core.server.BlobCheck = .Available
+    priv next_entry_pos: Option<u64> = .None
+}
+
+priv fn compute_wipe_next_entry_pos(cmd: viz.core.Command) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    match cmd.intent {
+        .Wipe(thread) => {
+            let tid = thread.value
+            let max_entry = sql"SELECT COALESCE(MAX(entry), 0) FROM entries WHERE thread_id=$tid".scalar<u64>()?
+            .Some(if max_entry == 0u64 { 0u64 } else { max_entry + 1u64 })
+        }
+        _ => .None
+    }
 }
 
 priv fn current_queue_bytes(items: [viz.core.QueueItem], skip_id: Option<viz.core.QueueId> = .None) -> u64 {
@@ -901,8 +912,9 @@ priv fn prepare_with_blobs(
     directory_ok: bool,
     repeating_next_due: Option<viz.core.Timestamp>,
     blobs: viz.core.server.BlobCheck,
+    next_entry_pos: Option<u64> = .None,
 ) -> Proposal fails { viz.runtime.wire.Error } {
-    let plan = s.state.decide(cmd, now, viz.core.server.DecideContext { directory_ok, repeating_next_due, blobs })
+    let plan = s.state.decide(cmd, now, viz.core.server.DecideContext { directory_ok, repeating_next_due, blobs, next_entry_pos })
     if plan.reply_view().result == .Refused(.Capacity) { fail .Limit }
     if plan.records() {
         if !plan.reply_view().taken.is_empty() || !plan.reply_view().halted.is_empty() {
@@ -917,7 +929,7 @@ priv fn prepare_with_blobs(
             if queued_bytes > viz.runtime.wire.MAX_FRAME / 2u64 { fail .Limit }
         }
     }
-    Proposal { plan, now, directory_ok, repeating_next_due, blobs }
+    Proposal { plan, now, directory_ok, repeating_next_due, blobs, next_entry_pos }
 }
 
 priv struct SubmitEffects {
@@ -975,7 +987,8 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
         // A database mismatch with no intervening local commit is fatal.
         if version == s.state.version() { fail .Stale }
         let retry_cmd = proposal.plan.reply_view().command.clone()
-        proposal = prepare_with_blobs(s, retry_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, proposal.blobs)?
+        let next_entry_pos = compute_wipe_next_entry_pos(retry_cmd)?
+        proposal = prepare_with_blobs(s, retry_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, proposal.blobs, next_entry_pos)?
     }
 }
 

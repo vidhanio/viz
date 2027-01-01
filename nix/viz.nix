@@ -1,6 +1,5 @@
 {
   lib,
-  blood-src,
   buildBloodPackage,
   makeWrapper,
   git,
@@ -8,7 +7,6 @@
   systemd,
 }:
 let
-  blood-pkgs = import ./blood-pkgs.nix;
   runtimePath = lib.makeBinPath [
     git
     openssh
@@ -33,10 +31,6 @@ buildBloodPackage {
       ../tools/lab
     ];
   };
-
-  postUnpack = ''
-    ${blood-pkgs.stageCmd blood-src "$sourceRoot/vendor"}
-  '';
 
   postInstall = ''
     wrapProgram "$out/bin/viz" --prefix PATH : "${runtimePath}"

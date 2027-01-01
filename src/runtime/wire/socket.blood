@@ -109,6 +109,9 @@ pub fn Stream.receive(mut s: Stream) -> Response needs { std.sys.Net } fails { E
 
 pub fn Stream.receive_within(mut s: Stream, timeout_ns: u64) -> Response needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
     if !s.waiting { fail .OutOfOrder }
+    defer {
+        s.waiting = false
+    }
     let start = std.sys.Clock.now()
     let deadline = std.u64.saturating_add(start, timeout_ns)
     std.sys.Net.set_nonblocking(s.fd, true)?
@@ -117,10 +120,7 @@ pub fn Stream.receive_within(mut s: Stream, timeout_ns: u64) -> Response needs {
     }
     loop {
         match read_frame(s.fd, mut s.input)? {
-            .Some(.Answer(answer)) => {
-                s.waiting = false
-                return answer
-            }
+            .Some(.Answer(answer)) => return answer
             .Some(_) => fail .Malformed
             .None => {
                 let now = std.sys.Clock.now()

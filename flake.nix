@@ -37,13 +37,11 @@
         let
           blood = inputs.blood-nix.lib.${system};
           blood-src = inputs.blood-nix.packages.${system}.blood.source;
-          blood-pkgs = import ./nix/blood-pkgs.nix;
         in
         {
           packages = {
             viz = pkgs.callPackage ./nix/viz.nix {
               inherit (blood) buildBloodPackage;
-              inherit blood-src;
             };
             default = self'.packages.viz;
           };
@@ -177,11 +175,6 @@
                 export BLOOD_DB="''${XDG_CACHE_HOME:-$HOME/.cache}/viz-blood/$checkout-${
                   builtins.substring 0 8 (baseNameOf (toString blood-src))
                 }"
-              fi
-              # Stage matching upstream Blood packages into gitignored `vendor/*` (see nix/blood-pkgs.nix).
-              if [ ! -f vendor/.vendor-rev ] || [ "$(cat vendor/.vendor-rev)" != "${blood-src}:${blood-pkgs.rev}" ]; then
-                ${blood-pkgs.stageCmd blood-src "vendor"}
-                printf '%s:%s\n' "${blood-src}" "${blood-pkgs.rev}" > vendor/.vendor-rev
               fi
             '';
           };

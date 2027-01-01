@@ -84,13 +84,6 @@ priv fn catalog_thread(catalog: viz.core.Catalog, target: viz.core.Target) -> Op
     .None
 }
 
-priv fn catalog_is_paused(catalog: viz.core.Catalog, target: viz.core.Target) -> bool {
-    match catalog_thread(catalog, target) {
-        .Some(conv) => conv.paused
-        .None => true
-    }
-}
-
 priv fn catalog_suppresses_wakeup(catalog: viz.core.Catalog, target: viz.core.Target) -> bool {
     match catalog_thread(catalog, target) {
         .Some(conv) => conv.paused || conv.archived
@@ -475,7 +468,7 @@ pub fn SubscriptionBook.peek_next_wakeup_where(
 ) -> Option<PendingWakeup> {
     let best: Option<PendingWakeup> = .None
     for sub in b.pending.keys() {
-        if catalog_is_paused(catalog, sub) || !allow(sub) { continue }
+        if catalog_suppresses_wakeup(catalog, sub) || !allow(sub) { continue }
         let .Some(pw) = b.pending.get_cloned(sub) else { continue }
         let take = match best {
             .Some(prev) => pw.id.value < prev.id.value

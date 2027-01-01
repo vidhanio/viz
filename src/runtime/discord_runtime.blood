@@ -48,7 +48,6 @@ priv enum RpcOpKind {
         current_content: str
         remaining_chunks: Vec<str>
         reply_to: Option<discord.MessageId>
-        files: Vec<discord.FileUpload>
         delivered_ids: Vec<u64>
     }
     Read {
@@ -69,6 +68,7 @@ priv struct RpcOp {
     priv channel_id: discord.ChannelId
     priv route: discord.RouteKey
     priv kind: RpcOpKind
+    priv files: Vec<discord.FileUpload> = []
     priv in_flight: bool = false
     priv attempts: u64 = 0u64
     priv next_attempt_ns: u64 = 0u64
@@ -627,6 +627,11 @@ pub fn DiscordDriver.start_peer_rpc(
                 metas.push(move meta)
             }
             // 4. Read raw bytes once per distinct blob digest with bounded budget.
+            let counts = Map.new<viz.core.BlobDigest, u64>()
+            for meta in metas {
+                let n = counts.lookup(meta.digest) ?? 0u64
+                counts.insert(meta.digest.clone(), n + 1u64)
+            }
             let cache = Map.new<viz.core.BlobDigest, discord.FileUpload>()
             let files: Vec<discord.FileUpload> = Vec.with_capacity(metas.len())
             let remaining_budget = discord.MAX_FILE_BYTES
@@ -640,7 +645,9 @@ pub fn DiscordDriver.start_peer_rpc(
                     .Err(err) => return .Some(.DiscordError(err.message))
                 }
                 remaining_budget = remaining_budget.saturating_sub(upload.bytes.len())
-                cache.insert(meta.digest.clone(), upload.clone())
+                if (counts.lookup(meta.digest) ?? 0u64) > 1u64 {
+                    cache.insert(meta.digest.clone(), upload.clone())
+                }
                 files.push(move upload)
             }
             let current_content = if chunks.is_empty() { "" } else { chunks[0].clone() }
@@ -659,7 +666,8 @@ pub fn DiscordDriver.start_peer_rpc(
                 bot_idx,
                 channel_id: ch,
                 route: .CreateMessage(ch),
-                kind: .Send { current_content, remaining_chunks, reply_to: reply_id, files, delivered_ids: [] },
+                kind: .Send { current_content, remaining_chunks, reply_to: reply_id, delivered_ids: [] },
+                files,
                 deadline_ns,
             })
             .None
@@ -722,15 +730,22 @@ pub fn DiscordDriver.start_peer_rpc(
     }
 }
 
-priv fn dr_build_rpc_request(token: discord.BotToken, op: RpcOp) -> discord.RestRequest fails { discord.Error } {
+priv fn dr_build_rpc_request(token: discord.BotToken, mut op: RpcOp) -> discord.RestRequest fails { discord.Error } {
     match op.kind {
-        .Send { current_content, reply_to, files, .. } => {
-            discord.build_send_message(discord.API_BASE, token, discord.SendRequest {
+        .Send { current_content, reply_to, .. } => {
+            let files = std.mem.take(mut op.files)
+            let req = discord.SendRequest {
                 channel_id: op.channel_id,
                 content: current_content.clone(),
                 reply_to,
-                files: files.clone(),
-            })?
+                files: move files,
+            }
+            let res = try discord.build_send_message(discord.API_BASE, token, req)
+            op.files = move req.files
+            match res {
+                .Ok(built) => built
+                .Err(err) => fail err
+            }
         }
         .Read { limit, cursor, .. } => {
             discord.build_read_history(discord.API_BASE, token, discord.ReadHistoryRequest {
@@ -845,18 +860,21 @@ priv fn dr_complete_rpc(
         d.bots[bot_idx].buckets.record_response(op.route, resp.rate_limit_headers(), now_ns)
     }
     match op.kind {
-        .Send { remaining_chunks, delivered_ids, .. } => match (try discord.decode_message_response(resp)) {
+        .Send { .. } => match (try discord.decode_message_response(resp)) {
             .Ok(msg) => {
                 let _ = dr_remember_message(mut d.bots[bot_idx], msg.id)
-                let next_delivered = delivered_ids.clone()
+                let prev_kind = std.mem.replace(mut op.kind, .Read { channel_id: 0u64, limit: 0u64, cursor: .None })
+                let (next_chunks, next_delivered): (Vec<str>, Vec<u64>) = match move prev_kind {
+                    .Send { remaining_chunks, delivered_ids, .. } => (remaining_chunks, delivered_ids)
+                    _ => ([], [])
+                }
                 next_delivered.push(msg.id.raw())
-                let next_chunks = remaining_chunks.clone()
+                op.files.clear()
                 if !op.peer_gone && next_chunks.try_remove(0u64) is .Some(next_text) {
                     op.kind = .Send {
                         current_content: next_text,
                         remaining_chunks: next_chunks,
                         reply_to: .None,
-                        files: [],
                         delivered_ids: next_delivered,
                     }
                     op.attempts = 0u64
@@ -1043,43 +1061,46 @@ pub fn DiscordDriver.step(
         }
     }
 
-    // 3. Enforce peer-disconnect, bot-stopped, and RPC deadline cleanup before submitting new REST calls.
+    // 3. Enforce peer-disconnect, bot-stopped, and RPC deadline cleanup in place (zero clones).
     if !d.rpc_ops.is_empty() {
         let live = r.peer_ids()
-        let kept: Vec<RpcOp> = []
-        for op in d.rpc_ops {
-            let next_op = op.clone()
-            if !live.contains(next_op.peer) {
-                if !next_op.in_flight {
+        let idx: u64 = 0u64
+        while idx < d.rpc_ops.len() {
+            if !live.contains(d.rpc_ops[idx].peer) {
+                if !d.rpc_ops[idx].in_flight {
+                    let _ = d.rpc_ops.try_remove(idx)
                     did_work = true
                     continue
                 }
-                if !next_op.peer_gone {
-                    next_op.peer_gone = true
+                if !d.rpc_ops[idx].peer_gone {
+                    d.rpc_ops[idx].peer_gone = true
                     did_work = true
                 }
             }
-            let bot_name = d.bots[next_op.bot_idx].config.name.clone()
-            let bot_stopped = d.bots[next_op.bot_idx].stopped
+            let bot_idx = d.rpc_ops[idx].bot_idx
+            let bot_stopped = d.bots[bot_idx].stopped
             let fail_reason: Option<str> = if bot_stopped is .Some(reason) {
+                let bot_name = d.bots[bot_idx].config.name
                 .Some("Discord profile '$bot_name' stopped ($reason)")
-            } else if now_ns >= next_op.deadline_ns {
+            } else if now_ns >= d.rpc_ops[idx].deadline_ns {
                 .Some("Discord request timed out")
             } else {
                 .None
             }
             if fail_reason is .Some(err_text) {
                 did_work = true
-                if next_op.in_flight {
-                    d.bots[next_op.bot_idx].buckets.release(next_op.route)
+                if d.rpc_ops.try_remove(idx) is .Some(removed) {
+                    if removed.in_flight {
+                        d.bots[bot_idx].buckets.release(removed.route)
+                    }
+                    let bot_name = d.bots[bot_idx].config.name.clone()
+                    let delivered = dr_op_delivered_ids(removed.kind)
+                    dr_reply_err(ops, bot_name, mut r, removed.peer, removed.peer_gone, delivered.view_of(), err_text, now_ns)
                 }
-                let delivered = dr_op_delivered_ids(next_op.kind)
-                dr_reply_err(ops, bot_name, mut r, next_op.peer, next_op.peer_gone, delivered.view_of(), err_text, now_ns)
             } else {
-                kept.push(move next_op)
+                idx += 1u64
             }
         }
-        d.rpc_ops = move kept
     }
 
     // 4. Submit ready rate-limit-permitted REST requests asynchronously.
@@ -1108,7 +1129,7 @@ pub fn DiscordDriver.step(
             }
             .Allowed => {}
         }
-        let built = try dr_build_rpc_request(token, d.rpc_ops[i])
+        let built = try dr_build_rpc_request(token, mut d.rpc_ops[i])
         match built {
             .Ok(req) => {
                 let req_id = dr_alloc_req_id(mut d)

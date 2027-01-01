@@ -187,8 +187,6 @@ test "replace-a-schedule" {
     let fired_1015 = t_drain_due(mut book, once_due, zones)
     assert fired_1015.len() == 1u64
     assert fired_1015[0].key == OccurrenceKey { timer: once_id, scheduled_at: once_due }
-    assert fired_1015[0].prompt == "Check deploy"
-    assert fired_1015[0].missed_count == 0u64
     assert !book.cancel(once_id)
     assert book.entries.len() == 1u64
 
@@ -197,7 +195,7 @@ test "replace-a-schedule" {
     let fired_1030 = t_drain_due(mut book, t_1030, zones)
     assert fired_1030.len() == 1u64
     assert fired_1030[0].key == OccurrenceKey { timer: new_id, scheduled_at: t_1030 }
-    assert fired_1030[0].prompt == "New half-past summary"
+    assert book.get_view(new_id).map { move e => e.prompt.clone() } == .Some("New half-past summary")
 
     // Tick at 11:00Z (the old schedule's slot) -> nothing fires; only replacement remains.
     assert t_drain_due(mut book, utc_ts("2026-06-01T11:00:00Z")?, zones).is_empty()
@@ -232,11 +230,10 @@ test "cross-a-deadline" {
     book.apply_upsert(t_rep_info(1u64, t1, "spring-job", "30 2 * * *", "America/New_York", ny, "Run spring job", utc_ts("2026-03-07T12:00:00Z")?)?)?
     assert book.get_view(spring_id).map { move e => e.next_due } == .Some(utc_ts("2026-03-08T07:00:00Z")?)
 
-    // Jump wall time forward across 03-08T07:00Z, 03-09T06:30Z, and 03-10T06:30Z (3 due -> 2 missed).
+    // Jump wall time forward across 03-08T07:00Z, 03-09T06:30Z, and 03-10T06:30Z (coalesces to latest due).
     let spring_due = t_drain_due(mut book, utc_ts("2026-03-10T12:00:00Z")?, zones)
     assert spring_due.len() == 1u64
     assert spring_due[0].key == OccurrenceKey { timer: spring_id, scheduled_at: utc_ts("2026-03-10T06:30:00Z")? }
-    assert spring_due[0].missed_count == 2u64
     assert !seen.contains(spring_due[0].key)
     let _ = seen.insert(spring_due[0].key)
     assert book.get_view(spring_id).map { move e => e.next_due } == .Some(utc_ts("2026-03-11T06:30:00Z")?)
@@ -250,7 +247,6 @@ test "cross-a-deadline" {
     let fall_due = t_drain_due(mut book, utc_ts("2026-11-01T05:30:00Z")?, zones)
     assert fall_due.len() == 1u64
     assert fall_due[0].key == OccurrenceKey { timer: fall_id, scheduled_at: utc_ts("2026-11-01T05:30:00Z")? }
-    assert fall_due[0].missed_count == 0u64
     assert !seen.contains(fall_due[0].key)
     let _ = seen.insert(fall_due[0].key)
     // Next due skips the repeated 01:30 EST (06:30Z) and lands on 2026-11-02 01:30 EST (06:30Z).
@@ -264,18 +260,17 @@ test "cross-a-deadline" {
     assert t_drain_due(mut book, utc_ts("2026-03-08T07:00:00Z")?, zones).is_empty()
     assert book.get_view(fall_id).map { move e => e.next_due } == saved_next
 
-    // 4. Restart after missed deadlines: hydrate_timers + tick reports exact missed_count and fires once.
+    // 4. Restart after missed deadlines: hydrate_timers + tick coalesces to the latest due occurrence and fires once.
     // Even without an explicit fired list, hydrate_timers seeds dedup state from entry.last_fired.
     let saved_entries = t_snapshot_entries(book)
     let saved_fired = t_snapshot_fired(book)
     let hydrated_from_entries = hydrate_timers(saved_entries)?
     assert hydrated_from_entries.fired.contains(OccurrenceKey { timer: fall_id, scheduled_at: utc_ts("2026-11-01T05:30:00Z")? })
     let restarted = hydrate_timers(saved_entries, saved_fired)?
-    // Missed 2026-11-02, 2026-11-03, 2026-11-04; fires 2026-11-05T06:30Z with missed_count == 3.
+    // Missed 2026-11-02, 2026-11-03, 2026-11-04; fires 2026-11-05T06:30Z once.
     let restart_due = t_drain_due(mut restarted, utc_ts("2026-11-05T07:00:00Z")?, zones)
     assert restart_due.len() == 1u64
     assert restart_due[0].key == OccurrenceKey { timer: fall_id, scheduled_at: utc_ts("2026-11-05T06:30:00Z")? }
-    assert restart_due[0].missed_count == 3u64
     assert !seen.contains(restart_due[0].key)
     let _ = seen.insert(restart_due[0].key)
     assert restarted.get_view(fall_id).map { move e => e.next_due } == .Some(utc_ts("2026-11-06T06:30:00Z")?)
@@ -345,11 +340,12 @@ test "huge forward wall-clock jump terminates cleanly and advances past now" {
     let id = viz.core.TimerId { value: 1u64 }
     book.apply_upsert(t_rep_info(1u64, t, "every-minute", "* * * * *", "UTC", time.TimeZone.utc(), "Heartbeat", utc_ts("2026-01-01T00:00:00Z")?)?)?
 
-    // Jump 2 full years forward (> 1,000,000 minutes) in one tick.
+    // Jump 2 full years forward (> 1,000,000 minutes) in one tick:
+    // scheduled_at MUST be the exact latest due occurrence (2028-01-01T00:00:00Z), never stale!
     let jump_now = utc_ts("2028-01-01T00:00:30Z")?
     let due = t_drain_due(mut book, jump_now, zones)
     assert due.len() == 1u64
-    assert due[0].missed_count > 0u64
+    assert due[0].key == OccurrenceKey { timer: id, scheduled_at: utc_ts("2028-01-01T00:00:00Z")? }
     assert book.get_view(id).map { move e => e.next_due } == .Some(utc_ts("2028-01-01T00:01:00Z")?)
 }
 

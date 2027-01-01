@@ -36,13 +36,19 @@ priv fn sub_conv(
     }
 }
 
-priv fn sub_state_apply(mut st: State, m: viz.core.Machine, seq: u64, move intent: viz.core.Intent) -> Committed {
+priv fn sub_state_apply(
+    mut st: State,
+    m: viz.core.Machine,
+    seq: u64,
+    move intent: viz.core.Intent,
+    ctx: DecideContext = DecideContext {},
+) -> Committed {
     let cmd = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: seq }
         machine: m
         intent
     }
-    let plan = st.decide(cmd, viz.core.Timestamp { value: seq })
+    let plan = st.decide(cmd, viz.core.Timestamp { value: seq }, ctx)
     st.commit(move plan).unwrap_or(Committed {
         reply: viz.core.Reply { command: cmd, result: .Refused(.Invalid) },
         from_seq: st.sync_seq(),
@@ -286,12 +292,12 @@ test "wipe-bot-context" {
     sub_advance(mut s, owner, .Started)?
     sub_advance(mut s, owner, .Completed)?
 
-    assert(sub_state_apply(mut s, m, 3, .Wipe(bot.thread)).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 3, .Wipe(bot.thread), DecideContext { next_entry_pos: .Some(4) }).reply.result is .Accepted(_))
     let c1 = s.snapshot_view().catalog.threads[0].clone()
     assert(c1.wipe_gen == viz.core.WipeGeneration { value: 1 } && c1.context_since == sub_pos(4))
 
     // Second wipe without new entries advances wipe_gen monotonically without regressing context_since.
-    assert(sub_state_apply(mut s, m, 4, .Wipe(bot.thread)).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 4, .Wipe(bot.thread), DecideContext { next_entry_pos: .Some(4) }).reply.result is .Accepted(_))
     let c2 = s.snapshot_view().catalog.threads[0].clone()
     assert(c2.wipe_gen == viz.core.WipeGeneration { value: 2 } && c2.context_since == sub_pos(4))
 

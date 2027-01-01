@@ -4,6 +4,7 @@ namespace viz.core.server
 /// happens strictly before committing to in-memory `State`.
 @derive(Eq)
 pub struct UsagePlan {
+    priv version: Version
     priv target: viz.core.Target
     priv report: UsageReport
 }
@@ -21,13 +22,14 @@ pub fn UsagePlan.report_view(p: UsagePlan) -> view UsageReport from { p } {
 pub fn State.plan_usage(s: State, target: viz.core.Target, move report: UsageReport) -> Option<UsagePlan> fails { CostError } {
     if !s.snapshot.catalog.has_thread(target) { return .None }
     if !s.costs.can_record(target, report)? { return .None }
-    .Some(UsagePlan { target, report })
+    .Some(UsagePlan { version: read_version(s), target, report })
 }
 
 /// Commits a previously planned (and persisted) `UsagePlan` to in-memory `State`,
 /// refreshing `snapshot.usage.threads` and emitting a `.Usage` delta when changed.
 pub fn State.commit_usage(mut s: State, move plan: UsagePlan) -> bool {
-    let UsagePlan { target, report } = move plan
+    if read_version(s) != plan.version { return false }
+    let UsagePlan { target, report, .. } = move plan
     if !s.snapshot.catalog.has_thread(target) { return false }
     let applied = s.costs.record(target, move report) catch {
         CostError.InvalidCurrency | CostError.NegativeAmount | CostError.Overflow => return false

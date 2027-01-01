@@ -195,7 +195,8 @@ pub fn Runtime.submit_internal(
     let repeating_due = compute_repeating_due(cmd, now, mut r.zones, mut r.store.missing_zones)
     let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd) catch { _ => fail Error.Storage }
     let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
-    let proposal = prepare_with_blobs(r.store, canon_cmd, now, valid_directory(canon_cmd), repeating_due, blobs)?
+    let next_entry_pos = compute_wipe_next_entry_pos(canon_cmd) catch { _ => fail Error.Storage }
+    let proposal = prepare_with_blobs(r.store, canon_cmd, now, valid_directory(canon_cmd), repeating_due, blobs, next_entry_pos)?
     r.stopped = true
     let effects = try {
         submit_with_effects(mut r.store, move proposal)?
