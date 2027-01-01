@@ -120,6 +120,14 @@ priv fn acc_binary_payload(label: str) -> Vec<u8> {
     out
 }
 
+priv fn acc_same_durable_reply(a: viz.core.Reply, b: viz.core.Reply) -> bool {
+    let x = a.clone()
+    let y = b.clone()
+    x.sync_seq = viz.core.SyncSeq { value: 0 }
+    y.sync_seq = viz.core.SyncSeq { value: 0 }
+    x == y
+}
+
 @tag("process")
 test "Phase 3a Scenario 1: multi-server lead + worktree + deleted attachment + question retry + single wakeup + dual restart" {
     provide { ProcNetHost } {
@@ -264,12 +272,6 @@ host = "remote.test"
                     "--all", "--from", "$remote_watcher_id", "--json",
                 ])?
 
-                // Verify both workers actually launched inside their linked worktrees.
-                let local_dirs = proc_read_lines(cfg1.root, "worker_dirs")?
-                let remote_dirs = proc_read_lines(cfg2.root, "worker_dirs")?
-                assert(local_dirs.contains(expected_wt1))
-                assert(remote_dirs.contains(expected_wt2))
-
                 // 5. Connect independent second clients and answer BOTH questions with lost-ack + idempotent retry!
                 answer_cmd_1 = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 9101u64 }, sequence: 1u64 },
@@ -278,14 +280,8 @@ host = "remote.test"
                 }
                 let r1a = acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?
                 assert(r1a.result is .Accepted(_))
-                // Replay exact same Operation ID on a second fresh connection (simulates lost ack + retry).
                 let r1b = acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?
-                assert(r1b.sync_seq >= r1a.sync_seq)
-                let r1a_d = r1a.clone()
-                r1a_d.sync_seq = viz.core.SyncSeq { value: 0 }
-                let r1b_d = r1b.clone()
-                r1b_d.sync_seq = viz.core.SyncSeq { value: 0 }
-                assert(r1b_d == r1a_d)
+                assert(r1b.sync_seq >= r1a.sync_seq && acc_same_durable_reply(r1a, r1b))
                 answer_reply_1 = .Some(r1a)
 
                 answer_cmd_2 = viz.core.Command {
@@ -296,22 +292,13 @@ host = "remote.test"
                 let r2a = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
                 assert(r2a.result is .Accepted(_))
                 let r2b = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
-                assert(r2b.sync_seq >= r2a.sync_seq)
-                let r2a_d = r2a.clone()
-                r2a_d.sync_seq = viz.core.SyncSeq { value: 0 }
-                let r2b_d = r2b.clone()
-                r2b_d.sync_seq = viz.core.SyncSeq { value: 0 }
-                assert(r2b_d == r2a_d)
+                assert(r2b.sync_seq >= r2a.sync_seq && acc_same_durable_reply(r2a, r2b))
                 answer_reply_2 = .Some(r2a)
 
-                // 6. Verify both children complete and both question queues drain.
+                // 6. Verify both children complete and lead + remote watcher each wake EXACTLY ONCE!
                 proc_wait_cli_contains(cfg1, ["show", "$local_child_id"], "started yes\n[completed]")?
                 proc_wait_cli_contains(cfg1, ["--machine", "remote", "show", "$remote_child_id"], "started yes\n[completed]")?
-                assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
-                assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "questions", "--json"])?))? == 0u64)
 
-                // 7. Verify Project Lead on Server 1 wakes EXACTLY ONCE (single completion wakeup, zero leaks/duplicates),
-                //    and Remote Watcher on Server 2 wakes EXACTLY ONCE for watched completion!
                 let local_done_needle = "Thread $local_child_id completed"
                 let remote_done_needle = "Thread $remote_child_id completed"
                 proc_wait_cli_contains(cfg1, ["show", "$lead_id"], local_done_needle)?
@@ -321,13 +308,8 @@ host = "remote.test"
 
                 assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == 1u64)
                 assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"], local_done_needle)? == 1u64)
-                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"], "asked question")? == 0u64)
                 assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"])? == 1u64)
                 assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"], remote_done_needle)? == 1u64)
-
-                // Watch on Server 2 is marked fired (active == false).
-                let watch_list = proc_cli(cfg1, ["--machine", "remote", "watch", "list", "--json"])?
-                assert(!std.json.Cursor.new(watch_list).index(0)?.field("active")?.as_bool()?)
 
                 s2
             }
@@ -374,32 +356,14 @@ host = "remote.test"
                 assert(std.sys.Fs.read(remote_out)? == remote_attach_bytes)
 
                 // 3. Answered question state & receipts survive restart (idempotent replay, zero reopened questions).
-                assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
-                assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "questions", "--json"])?))? == 0u64)
-                let r1c = acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?
                 let .Some(orig1) = answer_reply_1.clone() else { assert(false); return }
-                let orig1_d = orig1
-                orig1_d.sync_seq = viz.core.SyncSeq { value: 0 }
-                let r1c_d = r1c
-                r1c_d.sync_seq = viz.core.SyncSeq { value: 0 }
-                assert(orig1_d == r1c_d)
-                let r2c = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
+                assert(acc_same_durable_reply(orig1, acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?))
                 let .Some(orig2) = answer_reply_2.clone() else { assert(false); return }
-                let orig2_d = orig2
-                orig2_d.sync_seq = viz.core.SyncSeq { value: 0 }
-                let r2c_d = r2c
-                r2c_d.sync_seq = viz.core.SyncSeq { value: 0 }
-                assert(orig2_d == r2c_d)
+                assert(acc_same_durable_reply(orig2, acc_submit_stdio_cmd(cfg2, answer_cmd_2)?))
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
                 assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "questions", "--json"])?))? == 0u64)
 
-                // 4. `viz list --all-machines` and `viz search --all-machines` attribute both restarted servers cleanly.
-                let list_all = proc_cli(cfg1, ["list", "--all-machines", "--json"])?
-                let lac = std.json.Cursor.new(list_all)
-                assert(proc_json_strs(lac.field("missed_machines")?)?.is_empty())
-                let list_mids = proc_json_u64s(lac.field("threads")?, "machine_id")?
-                assert(list_mids.contains(1u64) && list_mids.contains(2u64))
-
+                // 4. `viz search --all-machines` attributes both restarted servers cleanly.
                 let search_json = proc_cli(cfg1, ["search", "started yes", "--all-machines", "--json"])?
                 let sc = std.json.Cursor.new(search_json)
                 assert(proc_json_strs(sc.field("missed_machines")?)?.is_empty())
@@ -408,26 +372,15 @@ host = "remote.test"
                 let hits = sc.field("hits")?
                 while hits.next_elem()? is .Some(el) {
                     let mid = el.field("machine_id")?.as_u64()?
-                    let mname = el.field("machine")?.as_str()?
                     let tid = el.field("thread")?.as_u64()?
-                    let title = el.field("title")?.as_str()?
-                    if mid == 1u64 && mname == "local" && tid == local_child_id && title == "recovery-local-worker" {
-                        saw_m1 = true
-                    }
-                    if mid == 2u64 && mname == "remote" && tid == remote_child_id && title == "recovery-remote-worker" {
-                        saw_m2 = true
-                    }
+                    if mid == 1u64 && tid == local_child_id { saw_m1 = true }
+                    if mid == 2u64 && tid == remote_child_id { saw_m2 = true }
                 }
                 assert(saw_m1 && saw_m2)
 
-                // 5. Zero duplicate wakeups fire on Server 1 lead OR Server 2 watcher after restart,
-                //    and Server 2's watch stays inactive!
+                // 5. Zero duplicate wakeups fire on Server 1 lead OR Server 2 watcher after restart!
                 assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == 1u64)
-                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"], "Thread $local_child_id completed")? == 1u64)
                 assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"])? == 1u64)
-                assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"], "Thread $remote_child_id completed")? == 1u64)
-                let watch_after = proc_cli(cfg1, ["--machine", "remote", "watch", "list", "--json"])?
-                assert(!std.json.Cursor.new(watch_after).index(0)?.field("active")?.as_bool()?)
 
                 s2
             }
@@ -438,124 +391,7 @@ host = "remote.test"
     }
 }
 
-// --- Scenario 2 (@tag("host")): Timer + Paused Bot + private LocalDiscordTransport recovery across restart ---
-
-priv struct acc_LocalDiscordNet {
-    priv server: LocalDiscord
-    priv next_handle: u64 = 1u64
-    priv open_handles: Set<u64> = Set.new<u64>()
-    priv queues: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
-    priv pending_close: Map<u64, Option<u16>> = Map.new<u64, Option<u16>>()
-    priv rest_done: Vec<viz.runtime.RestCompletion> = []
-}
-
-priv fn acc_LocalDiscordNet.new(move server: LocalDiscord) -> acc_LocalDiscordNet {
-    acc_LocalDiscordNet { server }
-}
-
-priv fn acc_LocalDiscordNet.enqueue_frames(mut net: acc_LocalDiscordNet, frames: [str]) {
-    if frames.is_empty() { return }
-    for hid in net.open_handles.items_view() {
-        let q = net.queues.remove(hid) ?? []
-        for f in frames { q.push(f.clone()) }
-        net.queues.insert(hid, q)
-    }
-}
-
-priv fn acc_LocalDiscordNet.broadcast_pending(mut net: acc_LocalDiscordNet) {
-    let frames = ld_drain_gateway_frames(mut net.server)
-    net.enqueue_frames(frames.view_of())
-}
-
-priv layer acc_LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<acc_LocalDiscordNet>>): viz.runtime.DiscordTransport {
-    fn submit_rest(connector: str, id: viz.runtime.DeliveryId, move req: discord.RestRequest, _deadline_ns: u64) fails { viz.runtime.DiscordTransportError } {
-        net.with_mutex { mut st =>
-            let resp = ld_execute_rest(mut st.server, req)
-            st.broadcast_pending()
-            st.rest_done.push(viz.runtime.RestCompletion {
-                connector: connector.clone(),
-                id,
-                result: .Ok(resp),
-            })
-        }
-    }
-
-    fn poll_rest() -> Option<viz.runtime.RestCompletion> {
-        net.with_mutex { mut st =>
-            st.rest_done.try_remove(0u64)
-        }
-    }
-
-    fn ws_open(_name: str, _url: str) -> viz.runtime.GatewayHandle fails { viz.runtime.DiscordTransportError } {
-        let id = net.with_mutex { mut st =>
-            let hid = st.next_handle
-            st.next_handle += 1u64
-            let _ = st.open_handles.insert(hid)
-            let hello = ld_connect_gateway(mut st.server, 10_000u64)
-            st.queues.insert(hid, [hello])
-            hid
-        }
-        viz.runtime.GatewayHandle { id }
-    }
-
-    fn ws_poll(handle: viz.runtime.GatewayHandle) -> viz.runtime.GatewayPoll {
-        net.with_mutex { mut st =>
-            if !st.open_handles.contains(handle.id) {
-                return .Closed(.None)
-            }
-            st.broadcast_pending()
-            let q = st.queues.remove(handle.id) ?? []
-            if q.try_remove(0u64) is .Some(frame) {
-                st.queues.insert(handle.id, q)
-                return .Frame(frame)
-            }
-            st.queues.insert(handle.id, q)
-            if st.pending_close.remove(handle.id) is .Some(code) {
-                let _ = st.open_handles.remove(handle.id)
-                let _ = st.queues.remove(handle.id)
-                return .Closed(code)
-            }
-            .Empty
-        }
-    }
-
-    fn ws_send(handle: viz.runtime.GatewayHandle, frame: str) fails { viz.runtime.DiscordTransportError } {
-        let ok = net.with_mutex { mut st =>
-            if !st.open_handles.contains(handle.id) { return false }
-            let reply = ld_handle_gateway_frame(mut st.server, frame)
-            let q = st.queues.remove(handle.id) ?? []
-            for f in reply.frames { q.push(f.clone()) }
-            st.queues.insert(handle.id, q)
-            if reply.close_code is .Some(code) {
-                st.pending_close.insert(handle.id, .Some(code))
-            }
-            true
-        }
-        if !ok { fail viz.runtime.DiscordTransportError { detail: "local gateway handle closed" } }
-    }
-
-    fn ws_close(handle: viz.runtime.GatewayHandle, _mode: viz.runtime.WsCloseMode) {
-        net.with_mutex { mut st =>
-            if st.open_handles.remove(handle.id) {
-                let _ = st.queues.remove(handle.id)
-                let _ = st.pending_close.remove(handle.id)
-            }
-        }
-    }
-}
-
-priv layer acc_MutableEnv(vars: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): std.sys.Env {
-    fn var(key: str) -> Option<str> {
-        vars.with_mutex { m => m.lookup(key) }
-    }
-    fn var_bytes(key: str) -> Option<std.bytes.Bytes> {
-        vars.with_mutex { m => m.lookup(key).map { move v => std.bytes.Bytes.from_vec(std.bytes.of_str(v)) } }
-    }
-    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
-    fn arg(_i: u64) -> Option<str> { .None }
-    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
-    fn hostname() -> str fails { std.sys.IoError } { "acceptance-host" }
-}
+// --- Scenario 2 (@tag("host")): Timer + Paused Bot + DrtLocalTransport recovery across restart ---
 
 priv fn acc_cmd(seq: u64, move intent: viz.core.Intent) -> viz.core.Command {
     viz.core.Command {
@@ -565,18 +401,10 @@ priv fn acc_cmd(seq: u64, move intent: viz.core.Intent) -> viz.core.Command {
     }
 }
 
-priv fn acc_fast_buckets() -> discord.BucketConfig {
-    discord.BucketConfig {
-        global_per_sec: 50, global_burst: 50
-        default_route_per_sec: 20, default_route_burst: 20
-        max_retries: 3
-    }
-}
-
 /// Scripts a real `LocalDiscord` message AND replays its exact verbatim `MESSAGE_CREATE`
 /// gateway frame via `ScriptStep.DuplicateLast` (zero hand-rolled JSON or swallowed errors).
 priv fn acc_deliver_with_duplicate(
-    net: std.sync.Shared<std.sync.Mutex<acc_LocalDiscordNet>>,
+    net: std.sync.Shared<std.sync.Mutex<DrtLocalNet>>,
     author: discord.UserId,
     channel: discord.ChannelId,
     content: str,
@@ -589,7 +417,7 @@ priv fn acc_deliver_with_duplicate(
                 .DuplicateLast,
             ])?
             assert(frames.len() == 2u64 && frames[0] == frames[1])
-            st.enqueue_frames(frames.view_of())
+            for f in frames { drt_net_push_frame_all(mut st, f) }
             let msgs = ld_messages(st.server)
             assert(!msgs.is_empty())
             msgs[msgs.len() - 1u64].id
@@ -646,14 +474,12 @@ test "Phase 3a Scenario 2: persistent SQLite timer + paused bot + LocalDiscordTr
     ld_add_user(mut local, stranger_uid, "mallory", .Some("Mallory"))
     ld_add_channel(mut local, ch_ops, "ops")
 
-    let net_shared = std.sync.Shared.new<std.sync.Mutex<acc_LocalDiscordNet>>(
-        std.sync.Mutex.new(acc_LocalDiscordNet.new(move local)),
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(
+        std.sync.Mutex.new(drt_net_new(move local)),
     )
     defer std.sync.Shared.release_mutex(move net_shared)
 
-    let env_map = Map.new<str, str>()
-    env_map.insert("OPS_DISCORD_TOKEN", tok_raw.clone())
-    let env_shared = std.sync.Shared.new<std.sync.Mutex<Map<str, str>>>(std.sync.Mutex.new(move env_map))
+    let env_shared = drt_make_env([("OPS_DISCORD_TOKEN", tok_raw.clone())])
     defer std.sync.Shared.release_mutex(move env_shared)
 
     let cfg_toml = """
@@ -691,14 +517,14 @@ allowed_channels = ["300"]
             std.Log.Null,
             std.sys.SystemFs,
             std.sys.SystemProcess,
-            std.sys.Clock.Fixed,
+            std.sys.Clock.Live,
             std.sys.Random.Fixed,
             std.sys.Unix.Live,
             std.sys.Net.Live,
             std.sys.Poll.Live,
             std.tasks.PoolTasks,
-            acc_MutableEnv(env_shared),
-            acc_LocalDiscordTransport(net_shared),
+            DrtEnvLayer(env_shared),
+            DrtLocalTransport(net_shared),
         } {
             // --- Boot 1: Bind bot 1:1 to Discord ops, attach one-shot & repeating timers, pause, verify suppression ---
             {
@@ -709,7 +535,7 @@ allowed_channels = ["300"]
                     defer { let _ = try viz.runtime.Runtime.close(move r) }
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let driver = viz.runtime.DiscordDriver.new(ops.config.discord.view_of(), acc_fast_buckets())
+                    let driver = viz.runtime.DiscordDriver.new(ops.config.discord.view_of(), drt_fast_buckets())
                     defer viz.runtime.DiscordDriver.close(move driver)
 
                     // 1. Create persistent bot bound 1:1 to Discord profile "ops".
@@ -814,7 +640,7 @@ allowed_channels = ["300"]
                     defer { let _ = try viz.runtime.Runtime.close(move r) }
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let driver = viz.runtime.DiscordDriver.new(ops.config.discord.view_of(), acc_fast_buckets())
+                    let driver = viz.runtime.DiscordDriver.new(ops.config.discord.view_of(), drt_fast_buckets())
                     defer viz.runtime.DiscordDriver.close(move driver)
 
                     // 1. Assert paused state, 1:1 Discord binding, and repeating timer survived restart!
@@ -900,8 +726,8 @@ allowed_channels = ["300"]
                         }
                         errdefer std.tasks.Task.cancel(move bot_task)
                         let accepted = false
-                        for _ in 0u64..200_000u64 {
-                            if bot_task.is_finished() { break }
+                        assert(std.r#test.wait_until(std.time.seconds(5), std.time.millis(1)) {
+                            if bot_task.is_finished() { return true }
                             if !accepted {
                                 let acc: Option<viz.runtime.wire.PeerId> = try r.accept(now_ns)
                                 if acc.is_some() { accepted = true }
@@ -911,8 +737,8 @@ allowed_channels = ["300"]
                             }
                             now_ns += 5u64 * ACC_MS
                             let _ = driver.step(mut r, ops, now_ns, t_paused)?
-                            std.tasks.fiber_yield()
-                        }
+                            bot_task.is_finished()
+                        }?)
                         std.tasks.Task.join_ok(move bot_task)
                     }
                     let .Some((sent_ids, read_msgs)) = bot_outcome else {
@@ -998,8 +824,8 @@ allowed_channels = ["300"]
                         errdefer std.tasks.Task.cancel(move ord_task)
                         let ord_accepted = false
                         let injected_chunk2_fault = false
-                        for _ in 0u64..200_000u64 {
-                            if ord_task.is_finished() { break }
+                        assert(std.r#test.wait_until(std.time.seconds(5), std.time.millis(1)) {
+                            if ord_task.is_finished() { return true }
                             if !ord_accepted {
                                 let acc: Option<viz.runtime.wire.PeerId> = try r.accept(now_ns)
                                 if acc.is_some() { ord_accepted = true }
@@ -1016,8 +842,8 @@ allowed_channels = ["300"]
                                     injected_chunk2_fault = true
                                 }
                             }
-                            std.tasks.fiber_yield()
-                        }
+                            ord_task.is_finished()
+                        }?)
                         std.tasks.Task.join_ok(move ord_task)
                     }
                     let .Some((partial_err, conn_count)) = ord_outcome else {

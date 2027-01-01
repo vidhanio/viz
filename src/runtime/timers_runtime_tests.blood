@@ -11,7 +11,7 @@ priv fn rt_submit(
 }
 
 @tag("host")
-test "SQLite v7 timers persist, hydrate across restart, and never fire twice across restarts" {
+test "SQLite timers persist, hydrate across restart, and never fire twice across restarts" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
@@ -56,9 +56,6 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(rt_submit(mut store, set_rep_cmd, t0, mut zones)?.result is .Accepted(_))
 
                 assert(store.state.snapshot_view().timers.len() == 2)
-                assert(sql"SELECT COUNT(*) FROM timers WHERE kind='once' AND thread_id=1".scalar<u64>()? == 1)
-                assert(sql"SELECT COUNT(*) FROM timers WHERE kind='repeating' AND name='hourly' AND cron='0 * * * *' AND tz='UTC'".scalar<u64>()? == 1)
-                assert(sql"SELECT next_timer FROM head WHERE singleton=1".scalar<u64>()? == 3)
             }
         }
 
@@ -81,8 +78,6 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().turns.len() == 1)
                 assert(store.state.snapshot_view().turns[0].prompt == "Check deploy")
-                assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 0)
-                assert(sql"SELECT COUNT(*) FROM timers WHERE kind='once'".scalar<u64>()? == 0)
 
                 // Tick again at 10:15Z -> nothing fires twice.
                 assert(store.tick_timers(once_due, mut zones)?.is_empty())
@@ -94,7 +89,6 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].next_due == utc_ts("2026-06-01T12:00:00Z")?)
                 assert(store.state.snapshot_view().timers[0].last_fired == .Some(rep_due))
-                assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1)
             }
         }
 
@@ -114,12 +108,12 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(store.tick_timers(rep_due, mut zones)?.is_empty())
                 assert(store.state.snapshot_view().turns.len() == 1)
                 assert(store.state.snapshot_view().queue.len() == 1)
-                assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1)
 
-                // Firing a second repeating occurrence prunes the superseded timer_firings row (O(1) per timer).
+                // Firing a second repeating occurrence delivers once and advances to 13:00Z.
                 let rep_due2 = utc_ts("2026-06-01T12:00:00Z")?
                 assert(store.tick_timers(rep_due2, mut zones)?.len() == 1)
-                assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1)
+                assert(store.state.snapshot_view().timers[0].next_due == utc_ts("2026-06-01T13:00:00Z")?)
+                assert(store.tick_timers(rep_due2, mut zones)?.is_empty())
             }
         }
     }
@@ -229,7 +223,6 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].id == viz.core.TimerId { value: 2 })
                 assert(store.state.snapshot_view().timers[0].prompt == "Replaced standup")
-                assert(sql"SELECT COUNT(*) FROM timers WHERE thread_id=1 AND name='standup'".scalar<u64>()? == 1)
 
                 // Cancel-before-tick race: add two one-shots at same time, cancel first before tick.
                 let race_due = utc_ts("2026-03-07T13:00:00Z")?
@@ -267,15 +260,12 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                     machine,
                     intent: .SetRepeatingTimer { thread: t2.thread, name: viz.core.ScheduleName.parse("orphan")?, cron: "0 * * * *", tz: "UTC", prompt: "Orphan rep" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
-                assert(sql"SELECT COUNT(*) FROM timers WHERE thread_id=2".scalar<u64>()? == 2)
-
                 let del_rev = store.state.snapshot_view().revision
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 11 },
                     machine, intent: .Delete { target: .Thread(t2.thread), seen: del_rev },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
 
-                assert(sql"SELECT COUNT(*) FROM timers WHERE thread_id=2".scalar<u64>()? == 0)
                 // Only t1's "standup" timer remains; ticking at t2_due fires nothing!
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].target == t1)

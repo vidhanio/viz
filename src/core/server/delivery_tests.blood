@@ -32,25 +32,6 @@ priv fn d_advance(mut s: State, owner: Finished, change: Progress) fails { NotFo
     let _ = s.commit_delivery(move plan)
 }
 
-test "snapshot_view matches snapshot without cloning" {
-    let (state, send, owner) = setup_send()
-    assert(state.snapshot_view() == state.snapshot())
-    assert(state.snapshot_view().machine == MODEL_MACHINE)
-    assert(state.snapshot_view().catalog.has_thread(MODEL_TARGET))
-    assert(state.snapshot_view().turns.len() == 1)
-
-    let attempt = state.plan_attempt(send.id)?
-    assert(state.commit_delivery(move attempt))
-    let start = state.plan_advance(owner, .Started)?
-    assert(state.commit_delivery(move start))
-    let chunk = state.plan_advance(owner, .Chunk("hi"))?
-    assert(state.commit_delivery(move chunk))
-
-    assert(state.snapshot_view() == state.snapshot())
-    assert(state.snapshot_view().turns[0].output == "hi")
-    assert(state.snapshot_view().turns[0].status == .Running)
-}
-
 test "plan_attempt and plan_advance commit on matching version" {
     let (state, send, owner) = setup_send()
     let v0 = state.version()

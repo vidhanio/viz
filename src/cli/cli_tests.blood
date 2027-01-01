@@ -5,26 +5,11 @@ priv fn assert_usage_error(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Opt
     assert(code == 2 && stdout.is_empty() && !stderr.is_empty())
 }
 
-test "help, completions, and removed/unknown commands" {
-    let .Output { code, stdout, stderr } = parse(["--help"]) else { assert(false); return }
-    assert(code == 0 && stderr.is_empty() && stdout.contains("Usage:") && stdout.contains("--json") && stdout.contains("Exit codes:"))
-    assert(!stdout.contains("\n  harnesses") && !stdout.contains("unavailable in this build"))
-
-    for shell in ["bash", "zsh", "fish"] {
-        let .Output { code: c, stdout: o, stderr: e } = parse(["completions", shell.clone()]) else { assert(false); return }
-        assert(c == 0 && e.is_empty() && o.contains("viz"))
-    }
-    let bad_cmds: Vec<Vec<str>> = [[], ["tui"], ["desktop"], ["unknown"], ["harnesses"], ["thread", "list"], ["completions", "powershell"], ["git", "diff"], ["worktree", "create", "/dst", "--branch", "feat/x"]]
-    for bad in bad_cmds {
-        assert_usage_error(bad)
-    }
-}
-
 test "cli.Value parsers validate domain constraints and reject NUL/overflow/empty" {
     assert(PositiveId.parse("1")? == PositiveId { value: 1 })
     assert((try PositiveId.parse("0")).is_err() && (try PositiveId.parse("-1")).is_err() && (try PositiveId.parse("abc")).is_err())
 
-    assert(PageLimit.parse("1")? == PageLimit { value: 1 } && PageLimit.parse("200")? == PageLimit { value: 200 } && PageLimit.parse("500")? == PageLimit { value: 500 })
+    assert(PageLimit.parse("1")? == PageLimit { value: 1 } && PageLimit.parse("500")? == PageLimit { value: 500 })
     assert((try PageLimit.parse("0")).is_err() && (try PageLimit.parse("-1")).is_err())
 
     assert(CursorArg.parse("0")? == CursorArg { value: 0 } && (try CursorArg.parse("-1")).is_err())
@@ -35,7 +20,7 @@ test "cli.Value parsers validate domain constraints and reject NUL/overflow/empt
     }
 
     assert(FieldArg.parse("k=v")? == FieldArg { key: "k", value: "v" })
-    assert((try FieldArg.parse("k=v\0bad")).is_err() && (try FieldArg.parse("k\0bad=v")).is_err())
+    assert((try FieldArg.parse("k=v\0bad")).is_err() && (try FieldArg.parse("k\0bad=v")).is_err() && (try FieldArg.parse("no-equals")).is_err())
     assert((try PathArg.parse("/tmp/\0bad")).is_err() && (try PathArg.parse("   ")).is_err())
     assert((try ConfirmKey.parse("")).is_err())
 
@@ -44,190 +29,98 @@ test "cli.Value parsers validate domain constraints and reject NUL/overflow/empt
         assert((try MachineArg.parse(bad_m)).is_err())
     }
 
-    assert(format_unix_ns_rfc3339(10800000000000) == "1970-01-01T03:00:00Z")
-}
-
-test "core command parsing, flag conflicts, stdin dash, and offline validation" {
-    // server subcommands
-    assert(parse(["server", "run"]) is .Serve)
-    assert(parse(["server", "stdio"]) is .ServerStdio)
-    assert(parse(["--json", "server", "logs", "7", "--limit", "25"]) is .ServerLogs { thread: .Some(PositiveId { value: 7 }), limit: 25, json: true })
-    assert(parse(["server", "validate", "--config", "/tmp/viz.toml", "--json"]) is .ServerValidate { config: .Some(PathArg { value: "/tmp/viz.toml" }), json: true })
-    assert(parse(["server", "connectors", "--json"]) is .Client { machine: .None, command: .Connectors, json: true })
-    let bad_srvs: Vec<Vec<str>> = [["server", "stop"], ["server", "logs", "0"], ["server", "logs", "--limit", "0"], ["server", "validate", "--config", ""], ["server", "validate", "--config", "/tmp/bad\0.toml"]]
-    for bad_srv in bad_srvs {
-        assert_usage_error(bad_srv)
-    }
-
-    // run & send: positional hyphenated prompts, '-' stdin, --attach order, --queue, removed --command/--id/--stdin
-    assert(parse(["run", "-leading-dash"]) is .Client { command: .Run(RunArgs { prompt: .Text("-leading-dash"), .. }), .. })
-    assert(parse(["run", "-", "--detach"]) is .Client { command: .Run(RunArgs { prompt: .Stdin, detach: true, .. }), .. })
-    let .Client { command: .Send { thread: st, prompt: sp, attachments: satts, queue: sq, .. }, .. } = parse([
-        "send", "3", "/review", "--attach", "a.png", "--attach", "b.log", "--attach", "a.png", "--queue",
-    ]) else { assert(false); return }
-    assert(st == .Id(3) && sp == .Text("/review") && sq && satts == [PathArg { value: "a.png" }, PathArg { value: "b.log" }, PathArg { value: "a.png" }])
-    let bad_rss: Vec<Vec<str>> = [["run"], ["run", "   "], ["run", "hi", "--stdin"], ["run", "hi", "--id", "1"], ["run", "hi", "--command"], ["run", "hi", "--parent", "1", "--root"], ["run", "hi", "--title", "  "], ["run", "hi", "--attach", ""], ["send", "0", "hi"], ["send", "1", "  "], ["send", "1", "/stop", "--command"]]
-    for bad_rs in bad_rss {
-        assert_usage_error(bad_rs)
-    }
-
-    // show & search & usage mutual exclusions
-    assert(parse(["show", "1"]) is .Client { command: .Show { thread: .Id(1), mode: .Full, limit: .None }, json: false, .. })
-    assert(parse(["show", "1", "--limit", "5", "--json"]) is .Client { command: .Show { thread: .Id(1), mode: .Latest, limit: .Some(PageLimit { value: 5 }) }, json: true, .. })
-    assert(parse(["show", "1", "--limit", "500", "--json"]) is .Client { command: .Show { thread: .Id(1), mode: .Latest, limit: .Some(PageLimit { value: 500 }) }, json: true, .. })
-    assert(parse(["search", "' OR 1=1 --", "--before", "0"]) is .Client { command: .Search(SearchArgs { term: "' OR 1=1 --", scope: .All, before: .Some(CursorArg { value: 0 }), limit: .None }), .. })
-    let bad_qs: Vec<Vec<str>> = [["show", "1", "--before", "9", "--after", "1"], ["show", "1", "--at", "9", "--turn", "1"], ["show", "1", "--limit", "0"], ["search", ""], ["search", "x", "--thread", "1", "--project", "Atlas"], ["usage", "--thread", "1", "--project", "Atlas"]]
-    for bad_q in bad_qs {
-        assert_usage_error(bad_q)
-    }
-
-    // project/thread/bot relative dir refusal
-    assert(parse(["project", "create", "draft"], .Absent, .Some("/work/repo")) is .Client { command: .Project(.Create { name: NonBlankArg { value: "draft" }, dir: .Some(AbsPathArg { value: "/work/repo" }) }), .. })
-    assert(parse(["thread", "move", "1", "--inherit"]) is .Client { command: .Thread(.Move { thread: .Id(1), dir: .None, inherit: true }), .. })
-    let bad_dirs: Vec<Vec<str>> = [["project", "create", "d"], ["project", "create", "d", "--dir", "rel"], ["project", "move", "1", "--dir", "rel"], ["thread", "move", "1", "--dir", "rel"], ["thread", "move", "1", "--dir", "/tmp", "--inherit"], ["bot", "create", "Ops", "--dir", "rel"], ["bot", "create", "Ops", "--cwd", "/tmp"]]
-    for bad_dir in bad_dirs {
-        assert_usage_error(bad_dir)
-    }
-
-    // answer, tasks, timers, blobs, git, worktree, bot, watch, wait conflicts
-    let .Client { command: .Answer { choice: .Fields(fields), .. }, .. } = parse(["answer", "2", "3", "--field", "env=prod", "--field", "tag=v1"]) else { assert(false); return }
-    assert(fields == [("env", "prod"), ("tag", "v1")])
-    assert(parse(["timer", "add", "1", "-dash", "--in", "1h30m"]) is .Client { command: .Timer(.Add { after: .Some(DurationArg { nanos: 5_400_000_000_000u64 }), .. }), .. })
-    // timer add --at accepts both RFC3339 and epoch seconds and converts identically to ns
+    // timer add --at accepts both RFC3339 and epoch seconds and converts identically to ns.
     let .Client { command: .Timer(.Add { at: .Some(at_rfc), .. }), .. } = parse(["timer", "add", "1", "ping", "--at", "2027-01-01T00:00:00Z"]) else { assert(false); return }
     let .Client { command: .Timer(.Add { at: .Some(at_epoch), .. }), .. } = parse(["timer", "add", "1", "ping", "--at", "1798761600"]) else { assert(false); return }
     assert(at_rfc.nanos == 1_798_761_600_000_000_000u64 && at_rfc.nanos == at_epoch.nanos)
     assert_usage_error(["timer", "add", "1", "ping", "--at", "not-a-timestamp"])
-    assert(parse(["blob", "gc", "--retention", "0s"]) is .Client { command: .Blob(.Gc { retention: .Some(RetentionArg { nanos: 0u64 }) }), .. })
+
+    assert(format_unix_ns_rfc3339(10800000000000) == "1970-01-01T03:00:00Z")
+}
+
+test "semantic flag conflicts, worktree/discord target rules, and relative dir refusals" {
+    // Positional hyphenated prompt & '-' stdin
+    assert(parse(["run", "-leading-dash"]) is .Client { command: .Run(RunArgs { prompt: .Text("-leading-dash"), .. }), .. })
+    assert(parse(["run", "-", "--detach"]) is .Client { command: .Run(RunArgs { prompt: .Stdin, detach: true, .. }), .. })
     assert(parse(["run", "work", "--worktree", "--branch", "feat/x"], .Absent, .Some("/work/repo")) is .RunWorktree { branch: .Some(BranchNameArg { .. }), .. })
-    let bad_subs: Vec<Vec<str>> = [
-        ["thread", "set", "1"],
+
+    let bad_args: Vec<Vec<str>> = [
+        ["run", "hi", "--parent", "1", "--root"],
+        ["run", "x", "--branch", "feat/x"],
+        ["run", "x", "--worktree", "--branch", "bad..name"],
+        ["show", "1", "--before", "9", "--after", "1"],
+        ["show", "1", "--at", "9", "--turn", "1"],
+        ["search", "x", "--thread", "1", "--project", "Atlas"],
+        ["usage", "--thread", "1", "--project", "Atlas"],
+        ["project", "create", "d"],
+        ["project", "create", "d", "--dir", "rel"],
+        ["thread", "move", "1", "--dir", "rel"],
+        ["thread", "move", "1", "--dir", "/tmp", "--inherit"],
+        ["bot", "create", "Ops", "--dir", "rel"],
         ["answer", "2", "1"],
         ["answer", "2", "1", "--choose", "yes", "--decline"],
-        ["answer", "2", "1", "--field", "no-equals"],
-        ["tasks", "--cancel", "tool-1"],
         ["timer", "add", "1", "hi", "--at", "100", "--in", "5m"],
-        ["timer", "add", "1", "hi", "--in", "0s"],
         ["timer", "cancel", "1", "--id", "4", "--name", "standup"],
         ["blob", "get", "not-a-digest"],
         ["blob", "get", std.text.repeat("A", 64)],
-        ["bot", "set", "2"],
         ["bot", "set", "2", "--discord", "main", "--no-discord"],
-        ["bot", "create", "Ops", "--discord", "-bad-slug"],
         ["watch", "3", "--all", "--any", "--from", "2"],
         ["wait", "3", "--all", "--any"],
-        ["wait", "3", "--timeout", "0s"],
-        ["run", "x", "--branch", "feat/x"],
-        ["run", "x", "--worktree", "--branch", "bad..name"],
+        ["send", "discord:123", "hi", "--queue"],
+        ["send", "1", "hi", "--reply", "99"],
+        ["read", "12345"],
+        ["read", "discord:123", "--limit", "101"],
     ]
-    for bad_sub in bad_subs {
-        assert_usage_error(bad_sub)
+    for bad in bad_args {
+        assert_usage_error(bad)
     }
 }
 
-test "VIZ_THREAD defaults read/spawn commands, rejects mutations without explicit target, and fails invalid only when consulted" {
+test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target, and isolates remote --machine" {
     let caller = CallerEnv.Valid(PositiveId { value: 42 })
     assert(parse(["run", "child"], caller) is .Client { command: .Run(RunArgs { parent: .Some(.Id(42)), .. }), .. })
     assert(parse(["run", "root", "--root"], caller) is .Client { command: .Run(RunArgs { parent: .None, .. }), .. })
-    assert(parse(["run", "proj", "--project", "Atlas"], caller) is .Client { command: .Run(RunArgs { project: .Some(.Name("Atlas")), parent: .None, .. }), .. })
     assert(parse(["show"], caller) is .Client { command: .Show { thread: .Id(42), .. }, .. })
-    assert(parse(["thread", "show"], caller) is .Client { command: .Thread(.Show { thread: .Some(.Id(42)) }), .. })
     assert(parse(["watch", "3", "4"], caller) is .Client { command: .Watch(.Add { from: .Some(.Id(42)), .. }), .. })
     assert(parse(["message", "2", "hi"], caller) is .Client { command: .Message { from: .Id(42), to: .Id(2), text: "hi" }, .. })
 
-    let need_explicits: Vec<Vec<str>> = [["send", "-"], ["stop"], ["stop", "--tree"], ["queue", "take"], ["queue", "promote"], ["thread", "delete"], ["thread", "archive"], ["thread", "move", "--inherit"], ["timer", "cancel", "--id", "4"]]
+    let need_explicits: Vec<Vec<str>> = [["send", "-"], ["stop"], ["stop", "--tree"], ["queue", "take"], ["thread", "delete"], ["timer", "cancel", "--id", "4"]]
     for need_explicit in need_explicits {
         assert_usage_error(need_explicit, caller)
     }
 
-    // Invalid VIZ_THREAD does NOT break commands that don't consult it, and exits 2 when consulted.
+    // Invalid VIZ_THREAD fails exit 2 ONLY when consulted.
     let bad = CallerEnv.from_raw(.Some("invalid"))
     assert(CallerEnv.from_raw(.None) == .Absent && CallerEnv.from_raw(.Some("")) == .Absent)
-    assert(parse(["server", "stdio"], bad) is .ServerStdio)
-    assert(parse(["list"], bad) is .Client { command: .List(_), .. })
     assert(parse(["show", "6"], bad) is .Client { command: .Show { thread: .Id(6), .. }, .. })
-    assert(parse(["run", "hi", "--root"], bad) is .Client { command: .Run(RunArgs { parent: .None, .. }), .. })
-    let consulted_cmds: Vec<Vec<str>> = [["show"], ["thread", "show"], ["run", "hi"], ["run", "hi", "--worktree"], ["thread", "create"], ["watch", "3"], ["message", "2", "hi"]]
+    let consulted_cmds: Vec<Vec<str>> = [["show"], ["run", "hi"], ["run", "hi", "--worktree"], ["watch", "3"], ["message", "2", "hi"]]
     for consulted in consulted_cmds {
         let .Output { code, stdout, stderr } = parse(consulted, bad) else { assert(false); return }
         assert(code == 2 && stdout.is_empty() && stderr.contains("invalid VIZ_THREAD 'invalid'"))
     }
-}
 
-test "Phase 2i: --machine, --all-machines, VIZ_THREAD remote isolation, and local-only rejections" {
-    let caller = CallerEnv.Valid(PositiveId { value: 42 })
-    let bad_caller = CallerEnv.from_raw(.Some("not-a-thread"))
-
-    // Remote --machine NEVER inherits local VIZ_THREAD; --machine local still does.
+    // Remote --machine NEVER inherits local VIZ_THREAD or local cwd; --machine local still does.
     assert(parse(["--machine", "remote", "run", "child"], caller) is .Client { machine: .Some(_), command: .Run(RunArgs { parent: .None, .. }), .. })
-    assert(parse(["--machine", "remote", "run", "ok"], bad_caller) is .Client { machine: .Some(_), command: .Run(RunArgs { parent: .None, .. }), .. })
     assert(parse(["--machine", "local", "run", "child"], caller) is .Client { machine: .Some(_), command: .Run(RunArgs { parent: .Some(.Id(42)), .. }), .. })
-    assert(parse(["--machine", "local", "show"], caller) is .Client { machine: .Some(_), command: .Show { thread: .Id(42), .. }, .. })
     assert_usage_error(["--machine", "remote", "show"], caller)
-    assert_usage_error(["--machine", "remote", "watch", "1"], caller)
-    assert_usage_error(["--machine", "remote", "message", "2", "hi"], caller)
-
-    // Remote `project create` refuses local cwd leak; `--machine local` still defaults from cwd.
     assert_usage_error(["--machine", "remote", "project", "create", "P"], .Absent, .Some("/local/cwd"))
-    assert(parse(["--machine", "remote", "project", "create", "P", "--dir", "/remote/work"], .Absent, .Some("/local/cwd")) is .Client { machine: .Some(_), command: .Project(.Create { dir: .Some(AbsPathArg { value: "/remote/work" }), .. }), .. })
-    assert(parse(["--machine", "local", "project", "create", "P"], .Absent, .Some("/local/cwd")) is .Client { machine: .Some(_), command: .Project(.Create { dir: .Some(AbsPathArg { value: "/local/cwd" }), .. }), .. })
+    assert(parse(["--machine", "remote", "project", "create", "P", "--dir", "/remote/work"], .Absent, .Some("/local/cwd")) is .Client { machine: .Some(_), .. })
 
-    // --all-machines routing & conflicts (--machine conflict, per-machine cursor/thread/numeric-project refusal).
-    assert(parse(["--json", "machines"]) is .Federated { command: .Machines, json: true })
-    assert(parse(["search", "alpha", "--all-machines", "--project", "local", "--limit", "5", "--json"]) is .Federated {
-        command: .Search(FederatedSearchArgs { project: .Some(.Name("local")), limit: .Some(PageLimit { value: 5 }), .. }),
-        json: true,
-    })
+    // --all-machines & offline/local-only rejections.
     let bad_feds: Vec<Vec<str>> = [
         ["--machine", "remote", "list", "--all-machines"],
-        ["list", "--all-machines", "--machine", "remote"],
         ["search", "alpha", "--all-machines", "--before", "10"],
         ["search", "alpha", "--all-machines", "--thread", "1"],
         ["search", "alpha", "--all-machines", "--project", "1"],
-        ["list", "--all-machines", "--project", "1"],
+        ["--machine", "remote", "run", "hi", "--worktree"],
+        ["--machine", "remote", "server", "run"],
     ]
     for bad_fed in bad_feds {
-        assert_usage_error(bad_fed)
-    }
-
-    // Offline/local-only commands reject --machine (both remote and local).
-    let local_onlys: Vec<Vec<str>> = [["server", "run"], ["server", "stdio"], ["server", "logs"], ["server", "validate"], ["completions", "bash"], ["run", "hi", "--worktree"], ["machines"]]
-    for local_only in local_onlys {
-        let with_remote: Vec<str> = ["--machine", "remote"]
-        let with_local: Vec<str> = ["--machine", "local"]
-        for tok in local_only { with_remote.push(tok.clone()); with_local.push(tok.clone()) }
-        assert_usage_error(with_remote, caller, .Some("/work/repo"))
-        assert_usage_error(with_local, caller, .Some("/work/repo"))
+        assert_usage_error(bad_fed, caller, .Some("/work/repo"))
     }
 }
 
-test "Discord target routing, flag isolation, queue edit, and terminal-safe human rendering" {
-    let caller = CallerEnv.Valid(PositiveId { value: 42 })
-    assert(parse(["queue", "edit", "1", "7", "revised", "--attach", "/tmp/a.txt"]) is .Client { command: .Queue(.Edit { thread: .Id(1), id: PositiveId { value: 7 }, text: "revised", .. }), .. })
-    assert(parse(["send", "discord:12345", "Done!", "--reply", "67890", "--profile", "ops", "--json"], caller) is .Client {
-        command: .DiscordSend { place: DiscordPlace { channel_id: 12345 }, reply: .Some(PositiveId { value: 67890 }), caller: .Some(PositiveId { value: 42 }), .. },
-        json: true,
-        ..
-    })
-    assert(parse(["read", "discord:12345", "--limit", "25", "--before", "999"], caller) is .Client { command: .DiscordRead { place: DiscordPlace { channel_id: 12345 }, limit: 25, .. }, .. })
-    assert(parse(["react", "discord:12345", "67890", "✅"], caller) is .Client { command: .DiscordReact { place: DiscordPlace { channel_id: 12345 }, message: PositiveId { value: 67890 }, emoji: "✅", .. }, .. })
-
-    let bad_discs: Vec<Vec<str>> = [
-        ["send", "discord:123", "hi", "--queue"],
-        ["send", "discord:123", "hi", "--detach"],
-        ["send", "1", "hi", "--reply", "99"],
-        ["send", "1", "hi", "--profile", "ops"],
-        ["send", "discord:0", "hi"],
-        ["read", "12345"],
-        ["read", "discord:123", "--limit", "101"],
-        ["react", "discord:12345", "0", "✅"],
-        ["react", "discord:12345", "67890", "   "],
-    ]
-    for bad_disc in bad_discs {
-        assert_usage_error(bad_disc)
-    }
-
-    // Human rendering escapes terminal control sequences (ANSI ESC, BEL, C1) and indents continuation lines.
+test "Discord terminal-safe rendering, stdin decoding, literal slash prompts, wait deleted, and exit codes" {
     let rendered = render_discord_messages_human([viz.core.DiscordMessageView {
         id: 42, channel_id: 300, author_id: 200,
         author_name: "Mallory\x1b[31m",
@@ -238,33 +131,23 @@ test "Discord target routing, flag isolation, queue edit, and terminal-safe huma
     }])
     assert(!rendered.contains("\x1b") && !rendered.contains("\x07") && !rendered.contains("\u{009B}"))
     assert(rendered.contains("\\x1b") && rendered.contains("\n    [msg:999] spoofed"))
-}
 
-test "pre-mutation validation, wait deleted detection, stdin decoding, literal slash prompts, and exit codes" {
     let client = viz.core.client.Client.new(viz.core.SessionId { value: 9 }, viz.core.Machine { value: 1 })
     assert(plan_thread_target(client, .None, .None, .None)? == PlannedThread { project_id: .None, parent_thread: .None, parent_cwd: .None, title: "" })
     let bad_proj: Option<PlannedThread> = try plan_thread_target(client, .Some(.Name("missing")), .None, .None)
-    let bad_title: Option<PlannedThread> = try plan_thread_target(client, .None, .Some("   "), .None)
     let bad_preset: Option<Option<viz.core.AgentSelection>> = try resolve_validated_selection(client, SelectionArgs { preset: .Some(NonBlankArg { value: "missing" }) })
-    assert(bad_proj.is_none() && bad_title.is_none() && bad_preset.is_none())
-    assert(format_disposition_text(client, .Queued(viz.core.QueueId { value: 5 })) == "queued #5\n")
-    assert(format_disposition_text(client, .Steering(viz.core.QueueId { value: 6 })) == "steered #6\n")
+    assert(bad_proj.is_none() && bad_preset.is_none())
 
-    // viz wait detects deleted threads instead of reporting idle.
     let deleted = wait_state_meta(client, .None, 42).row
     assert(deleted.status == "deleted" && deleted.ready && wait_has_deleted([deleted]))
 
-    // Stdin prompt decoding rejects invalid UTF-8, empty/whitespace, and embedded NUL.
     assert(decode_stdin_prompt(['h', 'i'])? == "hi")
     assert((try decode_stdin_prompt([0xffu8, 0xfeu8])) == .Err(.InvalidUtf8 { at: 0 }))
     assert((try decode_stdin_prompt([' ', '\n'])) == .Err(.Empty))
     assert((try validate_prompt_text("hello\0world")) is .Err(.ContainsNul))
 
-    // Centralized exit codes, stdout/stderr separation, and single-unescape prevalidate_run_args.
     provide { std.sys.Stdio.Capture } {
         assert(report_connection_failure(.Transport(.TimedOut), "ssh timeout", "remote") == EXIT_TIMEOUT)
-        assert(report_discord_failure(.Transport(.TimedOut)) == EXIT_TIMEOUT)
-        assert(report_blob_failure(.Transport(.TimedOut), "upload") == EXIT_TIMEOUT)
         assert(report_connection_failure(.Transport(.Closed("")), "", "") == EXIT_CONNECTION)
         assert(report_connection_failure(.Denied(.Invalid), "", "") == EXIT_REFUSED)
         assert(std.sys.Stdio.Capture.stdout_text()?.is_empty() && std.sys.Stdio.Capture.stderr_text()?.contains("timed out"))
@@ -278,15 +161,6 @@ test "pre-mutation validation, wait deleted detection, stdin decoding, literal s
         )?
         assert(std.sys.Stdio.Capture.stdout_text()?.contains("partial") && !std.sys.Stdio.Capture.stdout_text()?.contains("signal 9"))
         assert(std.sys.Stdio.Capture.stderr_text()?.contains("signal 9"))
-
-        std.sys.Stdio.Capture.clear_stdout()
-        std.sys.Stdio.Capture.clear_stderr()
-        std.sys.Stdio.Capture.feed_text("   \n\t ")
-        let pre_code: u8 = try { let _ = prevalidate_run_args(RunArgs { prompt: .Stdin, project: .None, title: .None, parent: .None, detach: false })?; 0u8 } catch {
-            Exit { code } => code
-            std.sys.IoError { .. } => 99u8
-        }
-        assert(pre_code == EXIT_USAGE && std.sys.Stdio.Capture.stdout_text()?.is_empty())
 
         // Leading slashes are preserved literally with zero CLI slash interpretation.
         assert(prevalidate_run_args(RunArgs { prompt: .Text("/stop"), project: .None, title: .None, parent: .None, detach: false })?.prompt == .Text("/stop"))

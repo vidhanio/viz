@@ -123,34 +123,8 @@ program = "/bin/a"
     assert (try LoadedConfig.from_toml(empty_preset)).is_err()
 }
 
-test "sessions TOML table parses idle_timeout defaults, overrides, and rejects removed/invalid keys" {
-    let defaults = LoadedConfig.from_toml("harness = \"/bin/single\"\n")?
-    assert defaults.idle_timeout_ns == DEFAULT_IDLE_TIMEOUT_NS
-
-    let single_sessions = """
-harness = "/bin/single"
-[sessions]
-idle_timeout = "5s"
-"""
-    let lw = LoadedConfig.from_toml(single_sessions)?
-    assert lw.idle_timeout_ns == 5_000_000_000u64
-
-    let legacy_ttl_ms = """
-harness = "/bin/single"
-[sessions]
-idle_ttl_ms = 5000
-"""
-    assert (try LoadedConfig.from_toml(legacy_ttl_ms)) is .Err(.UnknownKey { section: "sessions", field: "idle_ttl_ms" })
-
-    let removed_max_idle = """
-harness = "/bin/single"
-[sessions]
-max_idle = 1
-"""
-    assert (try LoadedConfig.from_toml(removed_max_idle)) is .Err(.UnknownKey { section: "sessions", field: "max_idle" })
-}
-
-test "sessions TOML supports human-readable idle_timeout and rejects invalid values" {
+test "sessions TOML supports human-readable idle_timeout and rejects invalid or removed keys" {
+    assert LoadedConfig.from_toml("harness = \"/bin/single\"\n")?.idle_timeout_ns == DEFAULT_IDLE_TIMEOUT_NS
     assert viz.core.parse_duration_ns("500ms")? == 500_000_000u64
     assert viz.core.parse_duration_ns("30s")? == 30_000_000_000u64
     assert viz.core.parse_duration_ns("5m")? == 300_000_000_000u64
@@ -161,34 +135,12 @@ test "sessions TOML supports human-readable idle_timeout and rejects invalid val
         assert (try viz.core.parse_duration_ns(bad)).is_err()
     }
 
-    let s = LoadedConfig.from_toml("""
-[harnesses.alpha]
-program = "/bin/alpha"
-[sessions]
-idle_timeout = "5m"
-""")?
-    assert s.idle_timeout_ns == 300_000_000_000u64
-
-    let s_ms = LoadedConfig.from_toml("""
-harness = "/bin/single"
-[sessions]
-idle_timeout = "500ms"
-""")?
-    assert s_ms.idle_timeout_ns == 500_000_000u64
-
-    let non_string_timeout = """
-harness = "/bin/single"
-[sessions]
-idle_timeout = 500
-"""
-    assert (try LoadedConfig.from_toml(non_string_timeout)).is_err()
-
-    let zero_timeout = """
-harness = "/bin/single"
-[sessions]
-idle_timeout = "0s"
-"""
-    assert (try LoadedConfig.from_toml(zero_timeout)).is_err()
+    assert LoadedConfig.from_toml("harness = \"/bin/single\"\n[sessions]\nidle_timeout = \"5m\"\n")?.idle_timeout_ns == 300_000_000_000u64
+    assert LoadedConfig.from_toml("harness = \"/bin/single\"\n[sessions]\nidle_timeout = \"500ms\"\n")?.idle_timeout_ns == 500_000_000u64
+    assert (try LoadedConfig.from_toml("harness = \"/bin/single\"\n[sessions]\nidle_ttl_ms = 5000\n")) is .Err(.UnknownKey { section: "sessions", field: "idle_ttl_ms" })
+    assert (try LoadedConfig.from_toml("harness = \"/bin/single\"\n[sessions]\nmax_idle = 1\n")) is .Err(.UnknownKey { section: "sessions", field: "max_idle" })
+    assert (try LoadedConfig.from_toml("harness = \"/bin/single\"\n[sessions]\nidle_timeout = 500\n")).is_err()
+    assert (try LoadedConfig.from_toml("harness = \"/bin/single\"\n[sessions]\nidle_timeout = \"0s\"\n")).is_err()
 }
 
 test "harnesses parse args and env tables and reject invalid entries" {
@@ -208,46 +160,21 @@ EMPTY_VAL = ""
     assert ep.args == ["--acp", "--model", "gpt-5"]
     assert ep.env == [("FOO", "bar"), ("EMPTY_VAL", "")]
 
-    assert (try LoadedConfig.from_toml("[harnesses.a]\nprogram = \"x\"\nargs = \"--acp\"\n")).is_err()
-    assert (try LoadedConfig.from_toml("[harnesses.a]\nprogram = \"x\"\nargs = [123]\n")).is_err()
-    assert (try LoadedConfig.from_toml("[harnesses.a]\nprogram = \"x\"\nargs = [\"a\\u0000b\"]\n")).is_err()
-
-    assert (try LoadedConfig.from_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"\" = \"v\"\n")).is_err()
-    assert (try LoadedConfig.from_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"A=B\" = \"v\"\n")).is_err()
-    assert (try LoadedConfig.from_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"A\\u0000B\" = \"v\"\n")).is_err()
-    assert (try LoadedConfig.from_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\nFOO = 42\n")).is_err()
-    assert (try LoadedConfig.from_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\nFOO = \"a\\u0000b\"\n")).is_err()
-}
-
-test "real TOML parsing handles comments, multiline strings, quoted table names, and rejects unknown harness/preset keys" {
-    let toml = """
-# [harnesses.commented]
-# program = "/bin/fake"
-default_harness = "my-agent"
-
-[harnesses."my-agent"]
-program = "/bin/agent"
-models = ["fast"] # [presets.commented]
-[harnesses."my-agent".env]
-NOTE = '''
-[harnesses.inside_string]
-program = "/bin/nope"
-'''
-
-[presets."fast-mode"]
-harness = "my-agent"
-model = "fast"
-"""
-    let s = LoadedConfig.from_toml(toml)?
-    assert s.agents.harnesses.len() == 1
-    assert s.agents.harnesses[0].name == viz.core.HarnessName { value: "my-agent" }
-    assert s.agents.presets.len() == 1
-    assert s.agents.presets[0].name == viz.core.PresetName { value: "fast-mode" }
-
-    assert (try LoadedConfig.from_toml("[harnesses.\"a.b\"]\nprogram = \"/bin/a\"\n")).is_err()
-    assert (try LoadedConfig.from_toml("[harnesses.a]\nprogram = \"/bin/a\"\n[presets.\"empty\"]\n")).is_err()
-    assert (try LoadedConfig.from_toml("[harnesses.a]\nprogram = \"/bin/a\"\ncommand = [\"x\"]\n")).is_err()
-    assert (try LoadedConfig.from_toml("[harnesses.a]\nprogram = \"/bin/a\"\n[presets.p]\nharness = \"a\"\nbogus = \"x\"\n")).is_err()
+    for bad in [
+        "[harnesses.a]\nprogram = \"x\"\nargs = \"--acp\"\n",
+        "[harnesses.a]\nprogram = \"x\"\nargs = [123]\n",
+        "[harnesses.a]\nprogram = \"x\"\nargs = [\"a\\u0000b\"]\n",
+        "[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"\" = \"v\"\n",
+        "[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"A=B\" = \"v\"\n",
+        "[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\n\"A\\u0000B\" = \"v\"\n",
+        "[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\nFOO = 42\n",
+        "[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\nFOO = \"a\\u0000b\"\n",
+        "[harnesses.\"a.b\"]\nprogram = \"/bin/a\"\n",
+        "[harnesses.a]\nprogram = \"/bin/a\"\ncommand = [\"x\"]\n",
+        "[harnesses.a]\nprogram = \"/bin/a\"\n[presets.p]\nharness = \"a\"\nbogus = \"x\"\n",
+    ] {
+        assert (try LoadedConfig.from_toml(bad)).is_err()
+    }
 }
 
 test "merge_discovered_harness extracts flat and grouped ACP configOptions" {

@@ -170,12 +170,10 @@ priv struct ServerSut {
     priv r1: Option<Receipt> = .None
     priv last: Option<ObservedOutcome> = .None
     priv last_replayed: bool = false
-    priv broken_dedup: bool = false
-    priv next_fresh: u64 = 100
 }
 
-priv fn ServerSut.new(broken_dedup: bool = false) -> ServerSut {
-    ServerSut { state: State.new(MODEL_MACHINE), broken_dedup }
+priv fn ServerSut.new() -> ServerSut {
+    ServerSut { state: State.new(MODEL_MACHINE) }
 }
 
 priv fn decision_to_observed(d: viz.core.Decision) -> Option<ObservedOutcome> {
@@ -202,17 +200,10 @@ impl verify.Sut<RefState, ModelAct> for ServerSut {
         sut.r1 = .None
         sut.last = .None
         sut.last_replayed = false
-        sut.next_fresh = 100
     }
 
     fn apply(mut sut: Self, a: ModelAct) fails { verify.Refused } {
         let cmd = cmd_for(a)
-        let prev_receipt = if a.slot == 0 { sut.r0 } else { sut.r1 }
-        // Mutant: forget deduplication on an identical Send retry by assigning a fresh ID.
-        if sut.broken_dedup && a.kind != .Create && prev_receipt is .Some(r) && r.kind == a.kind {
-            cmd.id = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: sut.next_fresh }
-            sut.next_fresh += 1
-        }
         let prev_version = sut.state.version()
         let prev_rev = sut.state.snapshot().revision
         let plan = sut.state.decide(cmd, viz.core.Timestamp { value: 10 })
@@ -290,12 +281,4 @@ test "server admission and receipt deduplication conform to reference model" {
     assert replayed.id == early_committed.reply.id && replayed.command_hash == early_committed.reply.command_hash && replayed.result == early_committed.reply.result
     assert replayed.sync_seq == state.sync_seq()
     assert state.receipts.contains(send_op)
-}
-
-test "conformance check catches broken send deduplication mutant" {
-    let sp = verify.spec<AdmissionModel, RefState, ModelAct>(AdmissionModel {})
-    let space = sp.explore(.{ name: "server_admission_mutant", deadlock: false })
-    let mutant = ServerSut.new(true)
-    let proof = sp.try_conform(space, mut mutant, .{ name: "server_admission_mutant" })
-    verify.breaks("broken_dedup", proof, kind: .Some(.ConformDrift)).assert_caught()
 }

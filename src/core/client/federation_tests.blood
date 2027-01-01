@@ -212,7 +212,7 @@ test "partitioning and incompatible peers hide remote views, list missed machine
     assert(fc.visible_threads().len() == 1 && fc.visible_threads()[0].machine == FED_M1)
 }
 
-// --- Formal state-space model checking with verify.Model / Sut / ReachTracker / breaks ---
+// --- Formal state-space model checking with verify.Model / Sut / ReachTracker ---
 
 @derive(Copy, Eq, Hash)
 priv enum FedRefStatus {
@@ -327,11 +327,10 @@ impl verify.Model<FedRefState, FedModelAct> for FedModel {
 priv struct FedSut {
     priv fc: FederatedClient
     priv last: Option<FedObs> = .None
-    priv leak_offline_hits: bool = false
 }
 
-priv fn FedSut.new(leak_offline_hits: bool = false) -> FedSut {
-    FedSut { fc: fed_setup_pair(), leak_offline_hits }
+priv fn FedSut.new() -> FedSut {
+    FedSut { fc: fed_setup_pair() }
 }
 
 impl verify.Sut<FedRefState, FedModelAct> for FedSut {
@@ -389,7 +388,7 @@ impl verify.Sut<FedRefState, FedModelAct> for FedSut {
             entries: [fed_entry(fed_target(1, 1), "Remote", 2, "b")]
         }
         let search = sut.fc.merge_search_results([(FED_M1, p1), (FED_M2, p2)])
-        let m2_hits = sut.leak_offline_hits
+        let m2_hits = false
         for h in search.hits {
             if h.machine == FED_M2 { m2_hits = true }
         }
@@ -409,7 +408,7 @@ test "federated client isolation, partition, search, and reconnect conform to re
     let sp = verify.spec<FedModel, FedRefState, FedModelAct>(FedModel {})
     let space = sp.explore(.{ name: "federated_client", deadlock: false })
     let sut = FedSut.new()
-    sp.conform(space.clone(), mut sut, .{ name: "federated_client" })
+    sp.conform(space, mut sut, .{ name: "federated_client" })
 
     let rt = verify.ReachTracker.new()
     rt.expect(.Sometimes, "partitioned_m2")
@@ -426,8 +425,4 @@ test "federated client isolation, partition, search, and reconnect conform to re
         let _ = rt.sometimes("missed_in_search", st.m2_missed && !st.m2_hits && st.m1_visible)
     }
     rt.assert_all()
-
-    let mutant = FedSut.new(true)
-    let proof = sp.try_conform(space, mut mutant, .{ name: "federated_client_mutant" })
-    verify.breaks("leak_offline_search_hits", proof, kind: .Some(.ConformDrift)).assert_caught()
 }

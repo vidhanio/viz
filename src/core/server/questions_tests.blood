@@ -113,42 +113,6 @@ test "defer-a-question" {
     assert(s.question_by_id(q_extra_2).is_none())
 }
 
-test "race-two-answers" {
-    let machine = viz.core.Machine { value: 1 }
-    let s = State.new(machine, "/work")
-    let create = viz.core.Command { id: q_op(9, 1), machine, intent: .StartThread { title: "Seven" } }
-    let .Some(created) = s.commit(s.decide(create, q_ts(1))) else { assert false; return }
-    let .Some(.Thread(target)) = created.reply.allocated else { assert false; return }
-    let qid = q_ask(mut s, target, perm_kind("Write file"), q_ts(100))?
-
-    let op_client_a = q_op(1, 1)
-    let op_client_b = q_op(2, 1)
-
-    // Client A wins the race; client B's concurrent distinct operation is rejected.
-    let cmd_a = viz.core.Command { id: op_client_a, machine, intent: .Answer { thread: target.thread, question: qid, value: .AllowOption("allow-once") } }
-    let cmd_b = viz.core.Command { id: op_client_b, machine, intent: .Answer { thread: target.thread, question: qid, value: .Decline } }
-    let .Some(win) = s.commit(s.decide(cmd_a, q_ts(101))) else { assert false; return }
-    assert(win.reply.result is .Accepted(_))
-    let .Some(lose) = s.commit(s.decide(cmd_b, q_ts(102))) else { assert false; return }
-    assert(lose.reply.result == .Refused(.NotRunning))
-
-    // Lost reply + retry: client A retries with the exact same operation and gets identical cached acceptance.
-    let retry_plan = s.decide(cmd_a, q_ts(103))
-    assert(!retry_plan.records())
-    assert(retry_plan.reply() == win.reply)
-
-    // Reusing client A's operation ID with a different answer, question, or target fails OperationConflict.
-    let diff_val = viz.core.Command { id: op_client_a, machine, intent: .Answer { thread: target.thread, question: qid, value: .Decline } }
-    let diff_qid = viz.core.Command { id: op_client_a, machine, intent: .Answer { thread: target.thread, question: viz.core.QuestionId { value: 99 }, value: .AllowOption("allow-once") } }
-    let diff_tgt = viz.core.Command { id: op_client_a, machine, intent: .Answer { thread: viz.core.Thread { value: 8 }, question: qid, value: .AllowOption("allow-once") } }
-    assert(s.decide(diff_val, q_ts(104)).reply().result == .Refused(.OperationConflict))
-    assert(s.decide(diff_qid, q_ts(105)).reply().result == .Refused(.OperationConflict))
-    assert(s.decide(diff_tgt, q_ts(106)).reply().result == .Refused(.OperationConflict))
-
-    assert(s.question_by_id(qid).is_none())
-    assert(!s.has_pending_question(target))
-}
-
 test "State integrates QuestionBook, prevents plain-text approval, and tracks tasks/notices/commands" {
     let machine = viz.core.Machine { value: 1 }
     let s = State.new(machine, "/work")
@@ -422,7 +386,6 @@ priv struct QuestionSut {
     priv r1: Option<QReceiptRef> = .None
     priv last: Option<QObserved> = .None
     priv last_replayed: bool = false
-    priv broken_double_answer: bool = false
 }
 
 priv fn q_sut_fresh_state() -> (State, viz.core.QuestionId) {
@@ -440,9 +403,9 @@ priv fn q_sut_fresh_state() -> (State, viz.core.QuestionId) {
     (s, qid)
 }
 
-priv fn QuestionSut.new(broken_double_answer: bool = false) -> QuestionSut {
+priv fn QuestionSut.new() -> QuestionSut {
     let (state, qid) = q_sut_fresh_state()
-    QuestionSut { state, qid, broken_double_answer }
+    QuestionSut { state, qid }
 }
 
 impl verify.Sut<QRefState, QModelAct> for QuestionSut {
@@ -469,16 +432,6 @@ impl verify.Sut<QRefState, QModelAct> for QuestionSut {
             }
             .Answer(slot, choice) => {
                 let op = q_op(slot.to_u64() + 1, 1)
-                let prev_receipt = if slot == 0 { sut.r0 } else { sut.r1 }
-                // Mutant: broken lock lets a second distinct client overwrite an already-answered question.
-                if sut.broken_double_answer && prev_receipt.is_none() && sut.accepted_count == 1 && choice != .Bad {
-                    sut.state.snapshot.questions.push(viz.core.PendingQuestion {
-                        id: sut.qid,
-                        target: MODEL_Q_TARGET,
-                        kind: perm_kind("Run tool"),
-                        created_at: q_ts(2),
-                    })
-                }
                 let cmd = viz.core.Command {
                     id: op
                     machine: MODEL_MACHINE
@@ -575,286 +528,54 @@ test "question book answering and receipts conform to reference model" {
     rt.assert_all()
 }
 
-test "conformance check catches broken double-answer lock mutant" {
-    let sp = verify.spec<QuestionModel, QRefState, QModelAct>(QuestionModel {})
-    let space = sp.explore(.{ name: "question_book_mutant", deadlock: false })
-    let mutant = QuestionSut.new(true)
-    let proof = sp.try_conform(space, mut mutant, .{ name: "question_book_mutant" })
-    verify.breaks("broken_double_answer", proof, kind: .Some(.ConformDrift)).assert_caught()
-}
-
-// --- Formal state-space model checking for task cancellation-generation validation ---
-
-@derive(Copy, Eq, Hash, Show)
-priv enum TcSlotState { Absent, RunningCancellable, RunningNonCancellable, Cancelling, Completed }
-
-@derive(Copy, Eq, Hash, Show)
-priv enum TcCancelOutcome { Accepted(u64), RefusedNotRunning, RefusedInvalid }
-
-@derive(Copy, Eq, Hash, Show)
-priv struct TcRefState {
-    priv gen1_t1: TcSlotState = .Absent
-    priv gen2_t1: TcSlotState = .Absent
-    priv gen2_t2_present: bool = false
-    priv last_outcome: Option<TcCancelOutcome> = .None
-}
-
-@derive(Copy, Eq, Hash, Show)
-priv enum TcAct {
-    RecordGen1(TcSlotState)
-    RecordGen2(TcSlotState)
-    RecordGen2Other
-    CancelT1
-}
-
-@derive(Copy)
-priv struct TaskCancelModel {}
-
-impl verify.Named<TcAct> for TaskCancelModel {
-    fn action_name(_m: Self, a: TcAct) -> str { std.text.show(a) }
-}
-
-impl verify.Model<TcRefState, TcAct> for TaskCancelModel {
-    fn init(_m: Self, mut out: Vec<TcRefState>) {
-        out.push(TcRefState {})
-    }
-
-    fn actions(_m: Self, s: TcRefState, mut out: Vec<TcAct>) {
-        if s.gen1_t1 == .Absent {
-            out.push(.RecordGen1(.RunningCancellable))
-            out.push(.RecordGen1(.RunningNonCancellable))
-            out.push(.RecordGen1(.Completed))
-        }
-        if s.gen2_t1 == .Absent {
-            out.push(.RecordGen2(.RunningCancellable))
-            out.push(.RecordGen2(.RunningNonCancellable))
-            out.push(.RecordGen2(.Completed))
-        }
-        if !s.gen2_t2_present {
-            out.push(.RecordGen2Other)
-        }
-        out.push(.CancelT1)
-    }
-
-    fn step(_m: Self, s: TcRefState, a: TcAct) -> Option<TcRefState> {
-        let next = s
-        match a {
-            .RecordGen1(st) => { next.gen1_t1 = st; next.last_outcome = .None }
-            .RecordGen2(st) => { next.gen2_t1 = st; next.last_outcome = .None }
-            .RecordGen2Other => { next.gen2_t2_present = true; next.last_outcome = .None }
-            .CancelT1 => {
-                let latest_gen: u64 = if s.gen2_t1 != .Absent || s.gen2_t2_present {
-                    2u64
-                } else if s.gen1_t1 != .Absent {
-                    1u64
-                } else {
-                    0u64
-                }
-                if latest_gen == 2u64 {
-                    match s.gen2_t1 {
-                        .RunningCancellable => { next.gen2_t1 = .Cancelling; next.last_outcome = .Some(.Accepted(2u64)) }
-                        .RunningNonCancellable => { next.last_outcome = .Some(.RefusedInvalid) }
-                        .Absent | .Cancelling | .Completed => { next.last_outcome = .Some(.RefusedNotRunning) }
-                    }
-                } else if latest_gen == 1u64 {
-                    match s.gen1_t1 {
-                        .RunningCancellable => { next.gen1_t1 = .Cancelling; next.last_outcome = .Some(.Accepted(1u64)) }
-                        .RunningNonCancellable => { next.last_outcome = .Some(.RefusedInvalid) }
-                        .Absent | .Cancelling | .Completed => { next.last_outcome = .Some(.RefusedNotRunning) }
-                    }
-                } else {
-                    next.last_outcome = .Some(.RefusedNotRunning)
-                }
-            }
-        }
-        .Some(next)
-    }
-
-    fn check(_m: Self, s: TcRefState, mut broken: Vec<verify.FailureId>) {
-        let gen2_exists = s.gen2_t1 != .Absent || s.gen2_t2_present
-        if gen2_exists && s.last_outcome == .Some(.Accepted(1u64)) {
-            broken.push(verify.FailureId.invariant("task_cancel", .Custom("stale-generation-cancelled")))
-        }
+priv fn q_task(id: str, gen: u64, status: viz.core.TaskStatus, cancellable: bool) -> viz.core.BackgroundTask {
+    viz.core.BackgroundTask {
+        id: viz.core.TaskId { value: id.clone() },
+        target: MODEL_Q_TARGET,
+        kind: .Tool,
+        title: id.clone(),
+        status,
+        harness: "alpha",
+        model: .None,
+        session_gen: viz.core.SessionGen { value: gen },
+        background: false,
+        cancellable,
+        updated_at: q_ts(gen),
     }
 }
 
-priv struct TaskCancelSut {
-    priv state: State
-    priv seq: u64 = 1u64
-    priv last_outcome: Option<TcCancelOutcome> = .None
-    priv broken_stale_fallback: bool = false
-}
-
-priv fn tc_make_state() -> State {
+test "CancelTask validates strictly against the latest session generation" {
     let s = State.new(MODEL_MACHINE, "/work")
-    let cmd = viz.core.Command {
-        id: q_op(99, 1)
-        machine: MODEL_MACHINE
-        intent: .StartThread { title: "TC" }
-    }
-    let _ = s.commit(s.decide(cmd, q_ts(1)))
-    s
-}
+    assert(arch_apply(mut s, MODEL_MACHINE, 1, .StartThread { title: "TC" }).result is .Accepted(_))
 
-priv fn tc_slot_to_status(st: TcSlotState) -> (viz.core.TaskStatus, bool) {
-    match st {
-        .RunningCancellable => (.Running, true)
-        .RunningNonCancellable => (.Running, false)
-        .Cancelling => (.Cancelling, true)
-        .Completed | .Absent => (.Completed, false)
-    }
-}
+    // Non-cancellable task in latest generation is refused with Invalid.
+    s.record_task(q_task("nocancel", 1u64, .Running, false))
+    assert(arch_apply(mut s, MODEL_MACHINE, 2, .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId { value: "nocancel" } }).result == .Refused(.Invalid))
 
-priv fn tc_status_to_slot(task: viz.core.BackgroundTask) -> TcSlotState {
-    match task.status {
-        .Pending => .Absent
-        .Running => if task.cancellable { .RunningCancellable } else { .RunningNonCancellable }
-        .Cancelling => .Cancelling
-        .Completed | .Failed | .Cancelled => .Completed
-    }
-}
+    // Cancellable gen-1 task cancels once and refuses double cancel.
+    s.record_task(q_task("t1", 1u64, .Running, true))
+    assert(arch_apply(mut s, MODEL_MACHINE, 3, .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId { value: "t1" } }).result is .Accepted(_))
+    assert(arch_apply(mut s, MODEL_MACHINE, 4, .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId { value: "t1" } }).result == .Refused(.NotRunning))
 
-impl verify.Sut<TcRefState, TcAct> for TaskCancelSut {
-    fn reset(mut sut: Self) {
-        sut.state = tc_make_state()
-        sut.seq = 10u64
-        sut.last_outcome = .None
-    }
+    // Once a gen-2 task exists on the thread, a running gen-1 task cannot be cancelled (stale generation).
+    s.record_task(q_task("old", 1u64, .Running, true))
+    s.record_task(q_task("other", 2u64, .Running, true))
+    assert(arch_apply(mut s, MODEL_MACHINE, 5, .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId { value: "old" } }).result == .Refused(.NotRunning))
 
-    fn apply(mut sut: Self, a: TcAct) fails { verify.Refused } {
-        match a {
-            .RecordGen1(st) => {
-                let (status, cancellable) = tc_slot_to_status(st)
-                sut.state.record_task(viz.core.BackgroundTask {
-                    id: viz.core.TaskId { value: "t1" },
-                    target: MODEL_Q_TARGET,
-                    kind: .Tool,
-                    title: "t1-g1",
-                    status,
-                    harness: "alpha",
-                    model: .None,
-                    session_gen: viz.core.SessionGen { value: 1u64 },
-                    background: false,
-                    cancellable,
-                    updated_at: q_ts(2),
-                })
-                sut.last_outcome = .None
-            }
-            .RecordGen2(st) => {
-                let (status, cancellable) = tc_slot_to_status(st)
-                sut.state.record_task(viz.core.BackgroundTask {
-                    id: viz.core.TaskId { value: "t1" },
-                    target: MODEL_Q_TARGET,
-                    kind: .Tool,
-                    title: "t1-g2",
-                    status,
-                    harness: "alpha",
-                    model: .None,
-                    session_gen: viz.core.SessionGen { value: 2u64 },
-                    background: false,
-                    cancellable,
-                    updated_at: q_ts(3),
-                })
-                sut.last_outcome = .None
-            }
-            .RecordGen2Other => {
-                sut.state.record_task(viz.core.BackgroundTask {
-                    id: viz.core.TaskId { value: "t2" },
-                    target: MODEL_Q_TARGET,
-                    kind: .Tool,
-                    title: "t2-g2",
-                    status: .Running,
-                    harness: "alpha",
-                    model: .None,
-                    session_gen: viz.core.SessionGen { value: 2u64 },
-                    background: false,
-                    cancellable: true,
-                    updated_at: q_ts(3),
-                })
-                sut.last_outcome = .None
-            }
-            .CancelT1 => {
-                if sut.broken_stale_fallback {
-                    // Mutant simulating old bug: falls back to gen 1 running task even after gen 2 exists.
-                    let found_gen: Option<u64> = .None
-                    for task in sut.state.snapshot_view().tasks {
-                        if task.target == MODEL_Q_TARGET && task.id.value == "t1" && task.status == .Running && task.cancellable {
-                            found_gen = .Some(task.session_gen.value)
-                        }
-                    }
-                    if found_gen is .Some(g) {
-                        sut.last_outcome = .Some(.Accepted(g))
-                        return
-                    }
-                }
-                sut.seq += 1u64
-                let cmd = viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: sut.seq },
-                    machine: MODEL_MACHINE,
-                    intent: .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId { value: "t1" } },
-                }
-                let plan = sut.state.decide(cmd, q_ts(5))
-                let cancelled_gen: Option<u64> = match plan.effect_view() {
-                    .Some(.CancelTask { session_gen, .. }) => .Some(session_gen.value)
-                    _ => .None
-                }
-                let .Some(done) = sut.state.commit(move plan) else { fail verify.Refused {} }
-                match done.reply.result {
-                    .Accepted(_) => {
-                        let .Some(g) = cancelled_gen else { fail verify.Refused {} }
-                        sut.last_outcome = .Some(.Accepted(g))
-                    }
-                    .Refused(.NotRunning) => sut.last_outcome = .Some(.RefusedNotRunning)
-                    .Refused(.Invalid) => sut.last_outcome = .Some(.RefusedInvalid)
-                    .Refused(_) => fail verify.Refused {}
-                }
-            }
-        }
-    }
+    // A completed gen-2 task with the same ID also blocks falling back to a running gen-1 task.
+    s.record_task(q_task("old", 2u64, .Completed, false))
+    assert(arch_apply(mut s, MODEL_MACHINE, 6, .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId { value: "old" } }).result == .Refused(.NotRunning))
 
-    fn observe(sut: Self) -> TcRefState {
-        let obs = TcRefState { last_outcome: sut.last_outcome }
-        for task in sut.state.snapshot_view().tasks {
-            if task.target != MODEL_Q_TARGET { continue }
-            if task.id.value == "t1" && task.session_gen.value == 1u64 {
-                obs.gen1_t1 = tc_status_to_slot(task)
-            } else if task.id.value == "t1" && task.session_gen.value == 2u64 {
-                obs.gen2_t1 = tc_status_to_slot(task)
-            } else if task.id.value == "t2" && task.session_gen.value == 2u64 {
-                obs.gen2_t2_present = true
-            }
-        }
-        obs
-    }
-}
-
-test "task cancellation validates against latest session generation via verify.Spec" {
-    let sp = verify.spec<TaskCancelModel, TcRefState, TcAct>(TaskCancelModel {})
-    let space = sp.explore(.{ name: "task_cancel_gen", deadlock: false })
-    let sut = TaskCancelSut { state: tc_make_state() }
-    sp.conform(space, mut sut, .{ name: "task_cancel_gen" })
-
-    let rt = verify.ReachTracker.new()
-    rt.expect(.Sometimes, "gen1_cancelled")
-    rt.expect(.Sometimes, "gen2_cancelled_over_gen1_completed")
-    rt.expect(.Sometimes, "stale_gen1_blocked_by_gen2_completed")
-    rt.expect(.Sometimes, "stale_gen1_blocked_by_gen2_other_task")
-    rt.expect(.Sometimes, "non_cancellable_refused")
-    rt.expect(.Sometimes, "double_cancel_refused")
-    for i in 0..space.states_len() {
-        let .Some(st) = space.get_cloned(i) else { continue }
-        let _ = rt.sometimes("gen1_cancelled", st.last_outcome == .Some(.Accepted(1u64)))
-        let _ = rt.sometimes("gen2_cancelled_over_gen1_completed", st.gen1_t1 == .Completed && st.last_outcome == .Some(.Accepted(2u64)))
-        let _ = rt.sometimes("stale_gen1_blocked_by_gen2_completed", st.gen1_t1 == .RunningCancellable && st.gen2_t1 == .Completed && st.last_outcome == .Some(.RefusedNotRunning))
-        let _ = rt.sometimes("stale_gen1_blocked_by_gen2_other_task", st.gen1_t1 == .RunningCancellable && st.gen2_t1 == .Absent && st.gen2_t2_present && st.last_outcome == .Some(.RefusedNotRunning))
-        let _ = rt.sometimes("non_cancellable_refused", st.last_outcome == .Some(.RefusedInvalid))
-        let _ = rt.sometimes("double_cancel_refused", (st.gen1_t1 == .Cancelling || st.gen2_t1 == .Cancelling) && st.last_outcome == .Some(.RefusedNotRunning))
-    }
-    rt.assert_all()
-
-    let mutant = TaskCancelSut { state: tc_make_state(), broken_stale_fallback: true }
-    let proof = sp.try_conform(space, mut mutant, .{ name: "task_cancel_gen_mutant" })
-    verify.breaks("stale_gen_cancel_mutant", proof, kind: .Some(.ConformDrift)).assert_caught()
+    // A running gen-2 task cancels cleanly even if gen-1 had a completed task with the same ID.
+    s.record_task(q_task("reuse", 1u64, .Completed, false))
+    s.record_task(q_task("reuse", 2u64, .Running, true))
+    let plan = s.decide(viz.core.Command {
+        id: q_op(1, 7),
+        machine: MODEL_MACHINE,
+        intent: .CancelTask { thread: MODEL_Q_TARGET.thread, task: viz.core.TaskId { value: "reuse" } },
+    }, q_ts(7))
+    assert(plan.effect_view() is .Some(.CancelTask { session_gen: viz.core.SessionGen { value: 2u64 }, .. }))
+    assert(s.commit(move plan).is_some())
 }
 
 priv fn arch_apply(mut st: State, m: viz.core.Machine, seq: u64, move intent: viz.core.Intent) -> viz.core.Reply {

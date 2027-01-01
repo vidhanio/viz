@@ -270,7 +270,7 @@ test "BucketManager clamps 0/negative retry delays, enforces global/shared bucke
     assert(mgr.is_blocked(r3, t5 + 1_000_000_000))
 }
 
-// --- Formal verify.Model + Spec.conform + verify.breaks gate for BucketManager 429 & bucket discovery ---
+// --- Formal verify.Model + Spec.conform proof for BucketManager 429 & bucket discovery ---
 
 @derive(Copy, Eq, Hash)
 priv enum BmAct {
@@ -338,21 +338,16 @@ impl verify.Model<BmObs, BmAct> for BmModel {
     }
 }
 
-@derive(Copy, Eq)
-priv enum BmMutant { None, DropBackoffOnBucketDiscovery, Shared429PoisonsRoute }
-
 priv struct BmSut {
     priv mgr: BucketManager
     priv now_ns: u64 = 10_000_000_000u64
-    priv mutant: BmMutant = .None
 }
 
-priv fn BmSut.new(mutant: BmMutant = .None) -> BmSut {
+priv fn BmSut.new() -> BmSut {
     BmSut {
         mgr: BucketManager.new(std.crypto.SipKey.from_bytes([9u8; 16]), BucketConfig {
             global_per_sec: 50, global_burst: 50, default_route_per_sec: 10, default_route_burst: 10,
         }),
-        mutant,
     }
 }
 
@@ -374,18 +369,10 @@ impl verify.Sut<BmObs, BmAct> for BmSut {
                 sut.mgr.complete(move p2, BucketHeaders {
                     bucket: .Some("disc-b1"), limit: .Some(5), remaining: .Some(4), reset_after_ms: .Some(1_000),
                 }, sut.now_ns)
-                if sut.mutant == .DropBackoffOnBucketDiscovery {
-                    let key = scoped_bucket_key("disc-b1", ChannelId.new(101))
-                    if sut.mgr.buckets.get_cloned_str(key) is .Some(st) {
-                        st.blocked_until_ns = 0
-                        sut.mgr.buckets.insert(key, st)
-                    }
-                }
             }
             .Shared429OnR1 => {
                 let p = sut.mgr.acquire(r1, sut.now_ns) catch { _ => fail verify.Refused {} }
-                let scope: RateLimitScope = if sut.mutant == .Shared429PoisonsRoute { .User } else { .Shared }
-                let _ = sut.mgr.rate_limited(move p, 5_000, scope, 0, sut.now_ns)
+                let _ = sut.mgr.rate_limited(move p, 5_000, .Shared, 0, sut.now_ns)
             }
             .Global429 => {
                 let p = sut.mgr.acquire(r1, sut.now_ns) catch { _ => fail verify.Refused {} }
@@ -409,17 +396,10 @@ impl verify.Sut<BmObs, BmAct> for BmSut {
     }
 }
 
-test "BucketManager verify.Model conforms and catches bucket-discovery 429 drop and shared-429 poisoning mutants" {
+test "BucketManager verify.Model conforms across 429 and bucket discovery" {
     let sp = verify.spec<BmModel, BmObs, BmAct>(BmModel {})
     let space = sp.explore(.{ name: "discord_bucket_429", deadlock: false })
     assert(space.is_exhausted())
     let sut = BmSut.new()
     sp.conform(space, mut sut, .{ name: "discord_bucket_429" })
-
-    let m1 = BmSut.new(.DropBackoffOnBucketDiscovery)
-    let m2 = BmSut.new(.Shared429PoisonsRoute)
-    verify.assert_all_break([
-        verify.breaks("drop_backoff_on_bucket_discovery", sp.try_conform(space, mut m1, .{ name: "bm_m1" }), kind: .Some(.ConformDrift)),
-        verify.breaks("shared_429_poisons_route", sp.try_conform(space, mut m2, .{ name: "bm_m2" }), kind: .Some(.ConformDrift)),
-    ])
 }

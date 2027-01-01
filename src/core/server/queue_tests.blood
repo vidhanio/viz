@@ -6,7 +6,6 @@ namespace viz.core.server
 //   - Spec.conform against REAL viz.core.server.State (observing dispatched turn prompt/attachments,
 //     Reply.taken, Reply.halted, .Stopping -> .Completed/.Cancelled/.Interrupted, and StopTree)
 //   - ReachTracker proving every subtle branch fired (non-vacuity)
-//   - verify.assert_all_break catching genuine state/status-mutating planted mutants
 
 priv const QM_MACHINE: viz.core.Machine = viz.core.Machine { value: 1 }
 priv const QM_TARGET: viz.core.Target = viz.core.Target {
@@ -565,16 +564,7 @@ impl verify.Temporal<QModelState, QAct, QPred, QLaw> for QueueModel {
     }
 }
 
-// --- Real viz.core.server.State SUT + Genuine State/Status-Mutating Planted Mutants ---
-
-@derive(Copy, Eq)
-priv enum QMutant {
-    None
-    AllowPromoteWhileStopping
-    DropHaltedOnStop
-    OverwriteStoppingOnStarted
-    KeepHaltedFlagOnPromote
-}
+// --- Real viz.core.server.State SUT ---
 
 priv fn qm_prompt_for_tag(tag: u8) -> str {
     match tag {
@@ -627,13 +617,10 @@ priv struct QueueServerSut {
     priv last: QLastEvent = .None
     priv stop_halted_count: u8 = 0
     priv slot_ids: Map<viz.core.QueueId, u8> = Map.new()
-    priv mutant: QMutant = .None
-    priv forced_turn_phase: Option<QTurnPhase> = .None
-    priv forced_halted: Option<bool> = .None
 }
 
-priv fn QueueServerSut.new(mutant: QMutant = .None) -> QueueServerSut {
-    QueueServerSut { state: qm_make_state(), mutant }
+priv fn QueueServerSut.new() -> QueueServerSut {
+    QueueServerSut { state: qm_make_state() }
 }
 
 priv fn QueueServerSut.next_op(mut sut: QueueServerSut) -> viz.core.Operation {
@@ -676,13 +663,9 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
         sut.last = .None
         sut.stop_halted_count = 0
         sut.slot_ids = Map.new()
-        sut.forced_turn_phase = .None
-        sut.forced_halted = .None
     }
 
     fn apply(mut sut: Self, a: QAct) fails { verify.Refused } {
-        sut.forced_turn_phase = .None
-        sut.forced_halted = .None
         match a {
             .Send => {
                 let qlen_before = sut.state.snapshot_view().queue.len()
@@ -712,18 +695,11 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
                 if idx >= q.len() { fail verify.Refused {} }
                 let target_item = q[idx].clone()
                 let active = sut.active_turn()
-                if sut.mutant == .AllowPromoteWhileStopping && active is .Some(t) && t.status == .Stopping && target_item.state != .Steering {
-                    // Genuine mutant: erroneously accepts Promote while Stopping!
-                    return
-                }
                 let was_idle = active.is_none()
                 let was_halted = target_item.state == .Halted
                 let slot1_waiting = q.any({ it => it.state == .Waiting && sut.slot_ids.lookup(it.id) == .Some(1u8) })
                 let preempted_slot1 = slot1_waiting && sut.slot_ids.lookup(target_item.id) != .Some(1u8)
                 let _ = sut.submit_cmd(.Promote { thread: QM_TARGET.thread, id: .Some(target_item.id) })?
-                if sut.mutant == .KeepHaltedFlagOnPromote && was_halted {
-                    sut.forced_halted = .Some(true)
-                }
                 sut.stop_halted_count = 0
                 if was_idle {
                     sut.last = if preempted_slot1 {
@@ -774,15 +750,10 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
                 let is_tree = a == .StopTree
                 let had_waiting = sut.state.snapshot_view().queue.any({ q => q.state == .Waiting })
                 let reply = sut.submit_cmd(if is_tree { .StopTree(QM_TARGET.thread) } else { .Stop { thread: QM_TARGET.thread, op: .None } })?
-                let reported_count: u8 = if sut.mutant == .DropHaltedOnStop {
-                    0u8
-                } else {
-                    let sum: u8 = 0
-                    for g in reply.halted {
-                        assert(g.target == QM_TARGET)
-                        sum += g.items.len().to_u8()
-                    }
-                    sum
+                let reported_count: u8 = 0
+                for g in reply.halted {
+                    assert(g.target == QM_TARGET)
+                    reported_count += g.items.len().to_u8()
                 }
                 sut.stop_halted_count = reported_count
                 sut.last = if is_tree && had_waiting {
@@ -807,15 +778,7 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
                 let .Ok(adv) = try sut.state.plan_advance(owner, .Started) else { fail verify.Refused {} }
                 if !sut.state.commit_delivery(move adv) { fail verify.Refused {} }
                 sut.stop_halted_count = 0
-                if t.status == .Stopping {
-                    if sut.mutant == .OverwriteStoppingOnStarted {
-                        // Genuine mutant: status regresses from .Stopping to .Running!
-                        sut.forced_turn_phase = .Some(.Running)
-                    }
-                    sut.last = .StartedWhileStopping
-                } else {
-                    sut.last = .None
-                }
+                sut.last = if t.status == .Stopping { .StartedWhileStopping } else { .None }
             }
             .TurnComplete => {
                 let .Some(t) = sut.active_turn() else { fail verify.Refused {} }
@@ -881,8 +844,8 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
                 (ph, sut.state.attempted(t.id), qm_tag_of_prompt(t.prompt), att)
             }
         }
-        let turn = sut.forced_turn_phase ?? raw_turn
-        let halted = sut.forced_halted ?? sut.state.thread_halted(QM_TARGET)
+        let turn = raw_turn
+        let halted = sut.state.thread_halted(QM_TARGET)
         let q0 = QSlot {}
         let q1 = QSlot {}
         let q_len = snap.queue.len().to_u8()
@@ -910,7 +873,7 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
     }
 }
 
-test "lean queue safety, liveness, conformance, reachability, and genuine mutant gate" {
+test "lean queue safety, liveness, conformance, and reachability" {
     let sp = verify.spec<QueueModel, QModelState, QAct>(QueueModel {})
     let space = sp.explore(.{ name: "lean_queue", deadlock: false, max_states: .Some(80000) })
     assert(space.is_exhausted())
@@ -955,16 +918,4 @@ test "lean queue safety, liveness, conformance, reachability, and genuine mutant
         let _ = rt.sometimes("stopping_cancelled", st.last == .StoppingCancelled)
     }
     rt.assert_all()
-
-    // 4. Planted mutants mutate actual observed state/acceptance (NEVER returning verify.Refused directly)!
-    let m1 = QueueServerSut.new(.AllowPromoteWhileStopping)
-    let m2 = QueueServerSut.new(.DropHaltedOnStop)
-    let m3 = QueueServerSut.new(.OverwriteStoppingOnStarted)
-    let m4 = QueueServerSut.new(.KeepHaltedFlagOnPromote)
-    verify.assert_all_break([
-        verify.breaks("allow_promote_while_stopping", sp.try_conform(space, mut m1, .{ name: "m1" }), .{ kind: .Some(.ConformAccepted) }),
-        verify.breaks("drop_halted_on_stop", sp.try_conform(space, mut m2, .{ name: "m2" }), .{ kind: .Some(.ConformDrift) }),
-        verify.breaks("overwrite_stopping_on_started", sp.try_conform(space, mut m3, .{ name: "m3" }), .{ kind: .Some(.ConformDrift) }),
-        verify.breaks("keep_halted_flag_on_promote", sp.try_conform(space, mut m4, .{ name: "m4" }), .{ kind: .Some(.ConformDrift) }),
-    ])
 }

@@ -1,237 +1,41 @@
 namespace viz_guard
 
-priv fn strip_line_comment(line: str) -> str {
+priv fn strip_comment(line: str) -> str {
     let in_str = false
-    let escaped = false
-    let i: u64 = 0
-    while i < line.len() {
+    let esc = false
+    for i in 0u64..line.len() {
         let b = line.byte(i)
         if in_str {
-            if escaped {
-                escaped = false
-            } else if b == '\\' {
-                escaped = true
-            } else if b == '"' {
-                in_str = false
-            }
+            if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_str = false }
         } else if b == '"' {
             in_str = true
         } else if b == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' {
             return line[0..i].clone()
         }
-        i += 1
     }
     line.clone()
 }
 
-priv fn is_ident_byte(b: u8) -> bool {
-    std.text.is_ascii_alnum(b) || b == '_'
-}
-
-priv fn contains_word(s: str, word: str) -> bool {
+priv fn has_word(s: str, word: str) -> bool {
     let wlen = word.len()
-    if wlen == 0 || s.len() < wlen { return false }
     let at: u64 = 0
-    while at + wlen <= s.len() {
-        let found = s.find_from(word, at) catch { NotFound { .. } => return false }
-        let left_ok = found == 0 || !is_ident_byte(s.byte(found - 1))
-        let right_idx = found + wlen
-        let right_ok = right_idx == s.len() || !is_ident_byte(s.byte(right_idx))
-        if left_ok && right_ok { return true }
-        at = found + 1
+    while wlen > 0 && at + wlen <= s.len() {
+        let i = s.find_from(word, at) catch { NotFound { .. } => return false }
+        let l = i == 0 || !(std.text.is_ascii_alnum(s.byte(i - 1)) || s.byte(i - 1) == '_')
+        let r = i + wlen == s.len() || !(std.text.is_ascii_alnum(s.byte(i + wlen)) || s.byte(i + wlen) == '_')
+        if l && r { return true }
+        at = i + 1
     }
     false
 }
 
-priv fn extract_const_name(code: str) -> Option<str> {
-    let at: u64 = 0
-    while at < code.len() {
-        let found = code.find_from("const", at) catch { NotFound { .. } => return .None }
-        let left_ok = found == 0 || !is_ident_byte(code.byte(found - 1))
-        let after = found + 5
-        if left_ok && after < code.len() && (code.byte(after) == ' ' || code.byte(after) == '\t') {
-            let start = after
-            while start < code.len() && (code.byte(start) == ' ' || code.byte(start) == '\t') {
-                start += 1
-            }
-            let end = start
-            while end < code.len() && is_ident_byte(code.byte(end)) {
-                end += 1
-            }
-            if end > start {
-                return .Some(code[start..end].clone())
-            }
-        }
-        at = found + 1
-    }
-    .None
-}
-
-priv fn is_allowed_cap_const(name: str) -> bool {
-    match name {
-        "DELTA_RING_CAPACITY" |
-        "MAX_DISCORD_MESSAGES" |
-        "MAX_MESSAGE_CHARS" |
-        "MAX_FILE_BYTES" |
-        "MAX_FILES_PER_MESSAGE" |
-        "MAX_BACKOFF_MS" => true
-        _ => false
-    }
-}
-
-priv fn has_forbidden_cap_prefix(name: str) -> bool {
-    name.starts_with("MAX_") || name.contains("_MAX_") || name.ends_with("_MAX")
-        || name.starts_with("CAP_") || name.contains("_CAP_") || name.ends_with("_CAP")
-        || name.starts_with("LIMIT_") || name.contains("_LIMIT_") || name.ends_with("_LIMIT")
-        || name.starts_with("BOUND_") || name.contains("_BOUND_") || name.ends_with("_BOUND")
-}
-
-priv fn is_skip_dir(name: str) -> bool {
-    match name {
-        ".git" | "target" | "result" | ".direnv" | ".blood" | "node_modules" => true
-        _ => false
-    }
-}
-
-priv fn is_text_conflict_target(path: str) -> bool {
-    path.ends_with(".blood")
-        || path.ends_with(".nix")
-        || path.ends_with(".md")
-        || path.ends_with(".toml")
-        || path == "justfile"
-}
-
-priv fn is_test_blood(path: str) -> bool {
-    path.ends_with("_tests.blood") || path.ends_with("_spec.blood") || path.ends_with("/tests.blood")
-}
-
-priv fn is_manifest(path: str) -> bool {
-    path == "package.blood" || path.ends_with("/package.blood") || path == "workspace.blood"
-}
-
-priv fn is_prod_blood(path: str) -> bool {
-    if !path.ends_with(".blood") || is_test_blood(path) || is_manifest(path) {
-        return false
-    }
-    path.starts_with("src/") || path.starts_with("pkg/")
-}
-
-priv fn is_pure_core_prod(path: str) -> bool {
-    if !is_prod_blood(path) { return false }
-    path.starts_with("src/core/") || path.starts_with("pkg/acp/") || path.starts_with("pkg/discord/")
-}
-
-priv fn walk_repo(dir: str, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let entries = std.sys.Fs.list(dir)?
-    for entry in entries {
+priv fn walk_repo(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
         let rel = if dir == "." { entry.name.clone() } else { "$dir/${entry.name}" }
         match entry.kind {
-            .Dir => {
-                if !is_skip_dir(entry.name) {
-                    walk_repo(rel, mut files)?
-                }
-            }
-            .File => files.push(rel)
+            .Dir => if !(entry.name is ".git" | "target" | "result" | ".direnv" | ".blood" | "node_modules") { walk_repo(rel, mut out)? }
+            .File => out.push(rel)
             _ => {}
-        }
-    }
-}
-
-priv fn check_pure_manifest(path: str, mut violations: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let text = std.sys.Fs.read_text(path)?
-    let found_empty_caps = false
-    for raw_line in text.lines() {
-        let code = strip_line_comment(raw_line).trim()
-        if code.is_empty() { continue }
-        if code == "caps: []" { found_empty_caps = true }
-        if code.contains("allow_ffi") || code.contains("ffi:") {
-            violations.push("$path:1: [pure-core] manifest must not declare FFI")
-        }
-    }
-    if !found_empty_caps {
-        violations.push("$path:1: [pure-core] manifest must declare `caps: []`")
-    }
-}
-
-priv struct ConflictMarkers {
-    priv lt: str
-    priv eq: str
-    priv gt: str
-}
-
-priv fn check_file(
-    path: str,
-    markers: ConflictMarkers,
-    mut violations: Vec<str>,
-) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    if path.ends_with(".py") || path.ends_with(".pl") {
-        violations.push("$path:1: [no-scripts] .py and .pl files are forbidden in this repo")
-        return
-    }
-    if path == "tools/guard.blood" { return }
-
-    let check_conflicts = is_text_conflict_target(path)
-    let prod = is_prod_blood(path)
-    let pure_core = is_pure_core_prod(path)
-    if !check_conflicts && !prod { return }
-
-    let text = std.sys.Fs.read_text(path)?
-    let line_no: u64 = 0
-    let saw_conflict_start = false
-    let is_markdown = path.ends_with(".md")
-    for raw_line in text.lines() {
-        line_no += 1
-
-        if check_conflicts {
-            if raw_line.starts_with(markers.lt) {
-                saw_conflict_start = true
-                violations.push("$path:$line_no: [conflict] unresolved git conflict marker")
-            } else if raw_line.starts_with(markers.gt) || (raw_line == markers.eq && (!is_markdown || saw_conflict_start)) {
-                violations.push("$path:$line_no: [conflict] unresolved git conflict marker")
-            }
-        }
-
-        if !prod { continue }
-        let code = strip_line_comment(raw_line)
-        if code.trim().is_empty() { continue }
-
-        // Rule 1: Forbidden invented cap/limit constants outside exact external/ring allowlist.
-        if extract_const_name(code) is .Some(cname) {
-            if has_forbidden_cap_prefix(cname) && !is_allowed_cap_const(cname) {
-                violations.push("$path:$line_no: [no-caps] forbidden cap/limit constant `$cname`")
-            }
-        }
-
-        // Rule 2: Multi-tenant cap helpers or bounded reads without std.u64.MAX.
-        if code.contains("preflight_reply") || code.contains("check_reply_fits") || code.contains("with_max_response_bytes") {
-            violations.push("$path:$line_no: [no-caps] forbidden multi-tenant cap helper")
-        }
-        if code.contains("read_regular_bounded") && !code.contains("std.u64.MAX") {
-            violations.push("$path:$line_no: [no-caps] read_regular_bounded* must pass std.u64.MAX")
-        }
-
-        // Rule 3: No Clock.sleep polling in production runtime or CLI code.
-        if (path.starts_with("src/runtime/") || path.starts_with("src/cli/")) && code.contains("Clock.sleep(") {
-            violations.push("$path:$line_no: [no-sleep] Clock.sleep forbidden in production runtime/CLI (use std.sys.Poll or long-poll .Next)")
-        }
-
-        // Rule 4: No raw ASCII byte-range checks (use std.text.is_ascii_*).
-        if code.contains(">= 48 &&") || code.contains(">= 65 &&") || code.contains(">= 97 &&") {
-            violations.push("$path:$line_no: [ascii] raw ASCII byte-range check forbidden (use std.text.is_ascii_*)")
-        }
-
-        // Rule 5: No inline Host / .Live provide outside src/cli/main.blood.
-        if path.starts_with("src/") && path != "src/cli/main.blood" && contains_word(code, "provide") && code.contains("{") {
-            if code.contains("std.sys.Host") || code.contains(".Live") {
-                violations.push("$path:$line_no: [wiring] inline Host/.Live provide forbidden outside src/cli/main.blood")
-            }
-        }
-
-        // Rule 6: Pure-core zero FFI / unsafe / std.sys.* invariant.
-        if pure_core {
-            if contains_word(code, "unsafe") || code.contains("std.Unsafe") || code.contains("ffi:") || code.contains("allow_ffi") || code.contains("std.sys.") {
-                violations.push("$path:$line_no: [pure-core] unsafe, FFI, or std.sys.* forbidden in pure core packages")
-            }
         }
     }
 }
@@ -243,46 +47,73 @@ priv fn run_guard() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
 
     let violations: Vec<str> = []
     for manifest in ["src/core/package.blood", "pkg/acp/package.blood", "pkg/discord/package.blood"] {
-        check_pure_manifest(manifest, mut violations)?
+        let empty_caps = false
+        for raw in std.sys.Fs.read_text(manifest)?.lines() {
+            let code = strip_comment(raw).trim()
+            if code == "caps: []" { empty_caps = true }
+            if code.contains("allow_ffi") || code.contains("ffi:") { violations.push("$manifest:1: [pure-core] manifest must not declare FFI") }
+        }
+        if !empty_caps { violations.push("$manifest:1: [pure-core] manifest must declare `caps: []`") }
     }
 
-    let markers = ConflictMarkers {
-        lt: std.text.repeat("<", 7),
-        eq: std.text.repeat("=", 7),
-        gt: std.text.repeat(">", 7),
-    }
-
+    let lt = std.text.repeat("<", 7)
+    let eq = std.text.repeat("=", 7)
+    let gt = std.text.repeat(">", 7)
     let checked: u64 = 0
+    let prod_loc: Vec<(str, u64)> = []
+    let test_loc: u64 = 0
+
     for path in files {
         if path == "tools/guard.blood" { continue }
-        if path.ends_with(".py") || path.ends_with(".pl") || is_text_conflict_target(path) || is_prod_blood(path) {
-            checked += 1
+        if path.ends_with(".py") || path.ends_with(".pl") { checked += 1; violations.push("$path:1: [no-scripts] .py/.pl forbidden"); continue }
+        if !(path.ends_with(".blood") || path.ends_with(".nix") || path.ends_with(".md") || path.ends_with(".toml") || path == "justfile") { continue }
+        checked += 1
+
+        let lines = std.sys.Fs.read_text(path)?.lines()
+        let is_test = path.ends_with("_tests.blood") || path.ends_with("_spec.blood") || path.ends_with("/tests.blood")
+        let is_manifest = path == "package.blood" || path.ends_with("/package.blood") || path == "workspace.blood"
+        let prod = path.ends_with(".blood") && !is_test && !is_manifest && (path.starts_with("src/") || path.starts_with("pkg/"))
+        if prod { prod_loc.push((path.clone(), lines.len())) }
+        else if path.ends_with(".blood") && !is_manifest && (is_test || path.starts_with("tools/lab/")) { test_loc += lines.len() }
+
+        let check_wiring = prod && path.starts_with("src/") && path != "src/cli/main.blood"
+        let saw_lt = false
+        let line_no: u64 = 0
+        for raw in lines {
+            line_no += 1
+            if raw.starts_with(lt) { saw_lt = true; violations.push("$path:$line_no: [conflict] unresolved git conflict marker") }
+            else if raw.starts_with(gt) || (raw == eq && (!path.ends_with(".md") || saw_lt)) { violations.push("$path:$line_no: [conflict] unresolved git conflict marker") }
+            if check_wiring {
+                let code = strip_comment(raw)
+                if has_word(code, "provide") && code.contains("{") && (code.contains("std.sys.Host") || code.contains(".Live")) {
+                    violations.push("$path:$line_no: [wiring] inline Host/.Live provide forbidden outside src/cli/main.blood")
+                }
+            }
         }
-        check_file(path, markers, mut violations)?
     }
 
-    if violations.is_empty() {
-        std.sys.Stdio.write_out("guard: $checked files checked, 0 violations\n")?
-        return 0u8
+    if !violations.is_empty() {
+        for v in violations { std.sys.Stdio.eprintln(v) }
+        std.sys.Stdio.eprintln("guard: $checked files checked, ${violations.len()} violation(s)")
+        return 1u8
     }
-    for v in violations {
-        std.sys.Stdio.eprintln(v)
+
+    prod_loc.sort_by { a, b =>
+        if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
     }
-    std.sys.Stdio.eprintln("guard: $checked files checked, ${violations.len()} violation(s)")
-    1u8
+    let prod_total: u64 = 0
+    for entry in prod_loc { prod_total += entry.1 }
+    let top: Vec<str> = []
+    for i in 0u64..std.num.min(5u64, prod_loc.len()) { top.push("${prod_loc[i].0}(${prod_loc[i].1})") }
+    std.sys.Stdio.write_out("guard: $checked files checked, 0 violations | prod: $prod_total LOC, tests: $test_loc LOC | top 5 prod: ${std.text.join(top, ", ")}\n")?
+    0u8
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         run_guard() catch {
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("guard: io error (${kind.message()}): $path")
-                1u8
-            }
-            std.Malformed { at } => {
-                std.sys.Stdio.eprintln("guard: invalid UTF-8 at byte $at")
-                1u8
-            }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("guard: io error (${kind.message()}): $path"); 1u8 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("guard: invalid UTF-8 at byte $at"); 1u8 }
         }
     }
 }

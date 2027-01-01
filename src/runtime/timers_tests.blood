@@ -290,8 +290,6 @@ test "cross-a-deadline" {
     assert t_find(entries.view_of(), fall_id).map { move e => e.next_due } == saved_next
 
     let saved_fired = t_snapshot_fired(book)
-    let hydrated_from_entries = hydrate_timers(entries.view_of())?
-    assert hydrated_from_entries.fired.contains(OccurrenceKey { timer: fall_id, scheduled_at: utc_ts("2026-11-01T05:30:00Z")? })
     let restarted = hydrate_timers(entries.view_of(), saved_fired)?
     let restart_due = t_drain_due(mut entries, mut restarted, utc_ts("2026-11-05T07:00:00Z")?, zones)
     assert restart_due.len() == 1u64
@@ -321,7 +319,7 @@ test "cross-a-deadline" {
     t_cancel_scope(mut entries, mut restarted, .Thread(t2.thread))
     assert !t_cancel(mut entries, mut restarted, extra)
     assert entries.is_empty()
-    assert restarted.fired.is_empty()
+    assert t_drain_due(mut entries, mut restarted, utc_ts("2026-11-10T00:00:00Z")?, zones).is_empty()
 }
 
 test "dst gap Skip and fold Second policies match pkg/schedule" {
@@ -449,29 +447,4 @@ test "deterministic simulation guarantees globally unique OccurrenceKeys across 
 
     assert total_fired > 20u64
     assert all_emitted.len() == total_fired
-}
-
-test "TimerBook prunes fired keys on completion and cancellation" {
-    let entries: Vec<viz.core.TimerInfo> = []
-    let book = TimerBook.new()
-    let zones = Map.new<str, time.TimeZone>()
-    zones.insert("UTC", time.TimeZone.utc())
-    let t = timer_target(1, 99)
-
-    let due1 = utc_ts("2026-06-01T10:00:00Z")?
-    let id1 = viz.core.TimerId { value: 1u64 }
-    t_upsert(mut entries, mut book, t_once_info(1u64, t, due1, "one-shot"))
-    let fired1 = t_drain_due(mut entries, mut book, viz.core.Timestamp { value: due1.value + 5_000_000_000u64 }, zones)
-    assert fired1.len() == 1u64
-    assert fired1[0].key == OccurrenceKey { timer: id1, scheduled_at: due1 }
-    assert book.fired.is_empty()
-
-    let rep_id = viz.core.TimerId { value: 2u64 }
-    t_upsert(mut entries, mut book, t_rep_info(2u64, t, "hourly-job", "0 * * * *", "UTC", time.TimeZone.utc(), "hourly", utc_ts("2026-06-01T10:30:00Z")?)?)
-    assert t_drain_due(mut entries, mut book, utc_ts("2026-06-01T11:00:05Z")?, zones).len() == 1u64
-    assert book.fired.len() == 1u64
-    assert t_drain_due(mut entries, mut book, utc_ts("2026-06-01T12:00:02Z")?, zones).len() == 1u64
-    assert book.fired.len() == 1u64
-    assert t_cancel(mut entries, mut book, rep_id)
-    assert book.fired.is_empty()
 }

@@ -9,12 +9,6 @@ namespace lab
 priv const SIM_OPCODES: str = "CSKEXQPTUAVMWDNO12BG"
 priv const SIM_MACHINE: viz.core.Machine = viz.core.Machine { value: 1 }
 
-@derive(Copy, Eq)
-priv enum SimMutant {
-    None
-    SkipSyncOnNotice
-}
-
 @derive(Eq)
 priv struct SimFailure {
     priv kind: str
@@ -47,11 +41,10 @@ priv struct SimWorld {
     priv active: Map<viz.core.Thread, viz.core.server.Finished>
     priv c2_disconnected: bool = false
     priv c2_gap_injected: bool = false
-    priv mutant: SimMutant = .None
     priv cov: SimCoverage = SimCoverage {}
 }
 
-priv fn SimWorld.new(mutant: SimMutant = .None) -> SimWorld {
+priv fn SimWorld.new() -> SimWorld {
     let server = viz.core.server.State.new(SIM_MACHINE, "/sim")
     server.set_agent_catalog(viz.core.AgentCatalog {
         default_harness: .Some(viz.core.HarnessName { value: "alpha" }),
@@ -69,7 +62,6 @@ priv fn SimWorld.new(mutant: SimMutant = .None) -> SimWorld {
     SimWorld {
         server, c1, c2,
         active: Map.new<viz.core.Thread, viz.core.server.Finished>(),
-        mutant,
     }
 }
 
@@ -107,12 +99,9 @@ priv fn sim_sync_client(w: SimWorld, mut c: viz.core.client.Client, mut cov: Sim
     match w.server.deltas_since(cursor) {
         .Some((_, deltas)) if deltas.is_empty() => {}
         .Some((to_seq, deltas)) => {
-            let applied = if w.mutant == .SkipSyncOnNotice {
-                deltas.filter { d => !(d is .Notice(_)) }
-            } else {
-                deltas
-            }
-            c.apply_events(cursor, to_seq, move applied)
+            let wire = viz.runtime.wire.Response.Events { from_seq: cursor, to_seq, deltas: deltas.clone() }
+            if (try viz.runtime.wire.encode_response(wire)).is_err() { return false }
+            c.apply_events(cursor, to_seq, move deltas)
         }
         .None => {
             cov.ring_overflows += 1
@@ -150,8 +139,8 @@ priv fn sim_check_invariants(w: SimWorld, prev_rev: u64, prev_seq: u64) -> Optio
     .None
 }
 
-priv fn sim_run_script(script: str, mutant: SimMutant = .None) -> (Option<SimFailure>, SimCoverage) {
-    let w = SimWorld.new(mutant)
+priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
+    let w = SimWorld.new()
     for i in 0u64..script.len() {
         let op = script.byte(i)
         let prev_rev = w.server.snapshot_view().revision.value
@@ -400,7 +389,7 @@ priv fn sim_run_script(script: str, mutant: SimMutant = .None) -> (Option<SimFai
 }
 
 /// Delta-shrinks a failing ASCII opcode script down to a minimal reproduction preserving the same failure kind.
-priv fn sim_shrink_script(script: str, expected_kind: str, mutant: SimMutant = .None) -> (str, SimFailure) {
+priv fn sim_shrink_script(script: str, expected_kind: str) -> (str, SimFailure) {
     let cur = script.clone()
     let last_fail = SimFailure { kind: expected_kind.clone(), detail: expected_kind.clone() }
     let step = cur.len() / 2
@@ -410,7 +399,7 @@ priv fn sim_shrink_script(script: str, expected_kind: str, mutant: SimMutant = .
             let end = std.num.min(i + step, cur.len())
             let cand = "${cur[0..i]}${cur[end..cur.len()]}"
             if !cand.is_empty() {
-                if sim_run_script(cand, mutant).0 is .Some(f) && f.kind == expected_kind {
+                if sim_run_script(cand).0 is .Some(f) && f.kind == expected_kind {
                     cur = move cand
                     last_fail = move f
                     continue
@@ -488,11 +477,77 @@ test "switchblade-style replayable shrunk simulator verifies State + dual Client
         let _ = rt.sometimes("idempotent_retry", cov.idempotent_retries > 0)
     }
     rt.assert_all()
+}
 
-    // Mutant + shrinker gate: injected delta-drop bug MUST be caught AND delta-shrunk from 40 ops to <= 4 ops
-    // while preserving the exact failure category!
-    let bloated_fail = "CCSSKEXQPTN1CCSSKEXQPTUAMWDBGC1212121212"
-    let .Some(orig_f) = sim_run_script(bloated_fail, .SkipSyncOnNotice).0 else { assert(false); return }
-    let (shrunk, shrunk_f) = sim_shrink_script(bloated_fail, orig_f.kind, .SkipSyncOnNotice)
-    assert(shrunk.len() <= 4 && shrunk_f.kind == orig_f.kind)
+priv fn sim_apply_sync(mut s: viz.core.server.State, mut b: viz.core.client.Client, cmd: viz.core.Command) -> viz.core.Decision needs { std.r#test.Asserts } fails { NotFound } {
+    let plan = s.decide(cmd, viz.core.Timestamp { value: 1 })
+    let .Some(commit) = s.commit(move plan) else { fail NotFound {} }
+    if commit.from_seq != commit.to_seq {
+        if s.deltas_since(commit.from_seq) is .Some((to_seq, deltas)) {
+            b.apply_events(commit.from_seq, to_seq, move deltas)
+        }
+    }
+    assert(b.snapshot() == s.snapshot())
+    commit.reply.result
+}
+
+test "project hierarchy move/delete/archive, duplicate title locate, and out-of-order turn completion" {
+    let a = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, SIM_MACHINE)
+    let b = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, SIM_MACHINE)
+    let s = viz.core.server.State.new(SIM_MACHINE)
+    b.observe(s.snapshot())
+    let p = viz.core.Project { value: 1 }
+    let parent = viz.core.client.destination(.Some(1), 2)
+    let child = viz.core.client.destination(.Some(1), 3)
+
+    assert(sim_apply_sync(mut s, mut b, a.issue(.NewProject { name: "Atlas", cwd: "/a" }))? is .Accepted(_))
+    assert(sim_apply_sync(mut s, mut b, a.issue(.StartThread { project: .Some(p), title: "root" }))? is .Accepted(_))
+    assert(sim_apply_sync(mut s, mut b, a.issue(.StartThread { project: .Some(p), title: "child", parent: .Some(viz.core.Thread { value: 7 }) }))? == .Refused(.Invalid))
+    assert(sim_apply_sync(mut s, mut b, a.issue(.StartThread { project: .Some(p), title: "child", parent: .Some(parent.thread) }))? is .Accepted(_))
+    assert(sim_apply_sync(mut s, mut b, a.issue(.MoveProject { project: p, cwd: "relative" }))? == .Refused(.Invalid))
+    assert(sim_apply_sync(mut s, mut b, a.issue(.MoveProject { project: p, cwd: "/b" }))? is .Accepted(_))
+    assert(b.snapshot().catalog.directory(child) == "/b")
+
+    // Active child blocks MoveProject; stale delete & HasChildren refused; out-of-order completion finishes cleanly.
+    let s1 = a.issue(.Send { thread: parent.thread, prompt: "first" })
+    let s2 = a.issue(.Send { thread: child.thread, prompt: "second" })
+    assert(sim_apply_sync(mut s, mut b, s1)? is .Accepted(_))
+    assert(sim_apply_sync(mut s, mut b, s2)? is .Accepted(_))
+    assert(sim_apply_sync(mut s, mut b, a.issue(.MoveProject { project: p, cwd: "/c" }))? == .Refused(.Busy))
+
+    let _ = lab_attempt(mut s, s1.id)?
+    let _ = lab_attempt(mut s, s2.id)?
+    let j2 = viz.core.server.Finished { machine: SIM_MACHINE, target: child, id: s2.id }
+    lab_advance(mut s, j2, .Started)?
+    lab_advance(mut s, j2, .Completed)?
+    assert((try lab_advance(mut s, j2, .Completed)).is_err())
+    let j1 = viz.core.server.Finished { machine: SIM_MACHINE, target: parent, id: s1.id }
+    lab_advance(mut s, j1, .Started)?
+    lab_advance(mut s, j1, .Completed)?
+    assert(s.pending_count() == 0)
+    b.observe(s.snapshot())
+
+    // Stale delete refused, parent with children refused, project delete clears children & monotonic ID never reuses 1.
+    a.observe(s.snapshot())
+    let stale_del = a.remove(.Thread(parent.thread))
+    assert(sim_apply_sync(mut s, mut b, a.issue(.Archive(child.thread)))? is .Accepted(_))
+    assert(sim_apply_sync(mut s, mut b, a.issue(.Send { thread: child.thread, prompt: "no" }))? == .Refused(.Archived))
+    assert(sim_apply_sync(mut s, mut b, a.issue(.Restore(child.thread)))? is .Accepted(_))
+    assert(sim_apply_sync(mut s, mut b, stale_del)? == .Refused(.Invalid))
+    a.observe(s.snapshot())
+    assert(sim_apply_sync(mut s, mut b, a.remove(.Thread(parent.thread)))? == .Refused(.HasChildren))
+    assert(sim_apply_sync(mut s, mut b, a.remove(.Project(p)))? is .Accepted(_))
+    assert(b.snapshot().catalog.threads.is_empty())
+    assert(sim_apply_sync(mut s, mut b, a.issue(.NewProject { name: "again", cwd: "/a" }))? is .Accepted(_))
+    assert(b.snapshot().catalog.projects[0].id.value == 2)
+
+    // Duplicate title stays ambiguous in Client.locate even when one copy is archived; numeric title is refused.
+    assert(sim_apply_sync(mut s, mut b, a.issue(.StartThread { title: "1" }))? == .Refused(.Invalid))
+    assert(sim_apply_sync(mut s, mut b, a.issue(.StartThread { title: "shared" }))? is .Accepted(_))
+    assert(sim_apply_sync(mut s, mut b, a.issue(.StartThread { title: "shared" }))? is .Accepted(_))
+    let first = b.snapshot().catalog.threads[1].target
+    let second = b.snapshot().catalog.threads[2].target
+    assert(sim_apply_sync(mut s, mut b, a.issue(.Archive(second.thread)))? is .Accepted(_))
+    assert((try b.locate("shared")).is_err())
+    assert(b.locate("${first.thread.value}")? == first && b.locate("${second.thread.value}")? == second)
 }

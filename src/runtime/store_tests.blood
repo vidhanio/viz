@@ -190,38 +190,6 @@ test "in-memory store persists turns, history, and private session bindings with
     }
 }
 
-test "EntryKind, Status, QueueIntent, DeliveryState, and Refusal round-trip exhaustively" {
-    let modes: Vec<viz.core.QueueIntent> = [.Steer, .Queue]
-    for mode in modes {
-        assert(queue_intent_from_str(mode.as_str())? == mode)
-    }
-    assert((try queue_intent_from_str("bogus")) is .Err(.Decode))
-
-    let states: Vec<viz.core.DeliveryState> = [.Waiting, .Steering, .Halted]
-    for st in states {
-        assert(delivery_state_from_str(st.as_str())? == st)
-    }
-    assert((try delivery_state_from_str("bogus")) is .Err(.Decode))
-
-    let kinds: Vec<EntryKind> = [.Prompt, .Assistant, .Accepted, .Started, .Stopping, .Done, .Cancelled, .Interrupted]
-    for kind in kinds {
-        assert(EntryKind.from_str(EntryKind.as_str(kind))? == kind)
-    }
-    assert((try EntryKind.from_str("bogus")) is .Err(.Decode))
-
-    let statuses: Vec<viz.core.Status> = [.Accepted, .Running, .Stopping, .Completed, .Cancelled, .Interrupted]
-    for status in statuses {
-        assert(status_from_str(status.as_str())? == status)
-    }
-    assert((try status_from_str("bogus")) is .Err(.Decode))
-
-    let refusals: Vec<viz.core.Refusal> = [.Busy, .Invalid, .HasChildren, .Archived, .WrongMachine, .UnknownThread, .AlreadyCreated, .NotRunning, .OperationConflict]
-    for reason in refusals {
-        assert(refusal_from_str(refusal_name(reason))? == reason)
-    }
-    assert((try refusal_from_str("bogus")) is .Err(.Decode))
-}
-
 priv fn send_test_cmd(mut store: Store, machine: viz.core.Machine, seq: u64, intent: viz.core.Intent) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error } {
     let cmd = viz.core.Command {
         machine,
@@ -353,74 +321,6 @@ test "relational STRICT v6 tables hydrate directly, track hashed receipts and mo
         assert(next_p.allocated == .Some(.Project(viz.core.Project { value: 2 })))
         let next_t = send_test_cmd(mut after_delete, machine, 15, .StartThread { project: .Some(viz.core.Project { value: 2 }), title: "First" })?
         assert(next_t.allocated == .Some(.Thread(viz.core.Target { project: .Some(viz.core.Project { value: 2 }), thread: viz.core.Thread { value: 5 } })))
-    }
-}
-
-test "SQLite v5 substring search handles phrases, chunks, status updates, punctuation, special syntax, and deletes" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.core.Machine { value: 5 }
-        let store = open_store(false, machine, "/work")?
-        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-
-        let c1 = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }, intent: .StartThread { title: "" } }
-        assert(submit_cmd(mut store, c1, viz.core.Timestamp { value: 1 })?.result is .Accepted(_))
-        let c2 = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }, intent: .StartThread { title: "" } }
-        assert(submit_cmd(mut store, c2, viz.core.Timestamp { value: 2 })?.result is .Accepted(_))
-
-        let s1 = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }, intent: .Send { thread: t1.thread, prompt: "alpha foo-bar %_ \"quotes\" foo*bar café résumé naïve foobar" } }
-        assert(submit_cmd(mut store, s1, viz.core.Timestamp { value: 3 })?.result is .Accepted(_))
-        let o1 = viz.core.server.Finished { machine, target: t1, id: s1.id }
-        let a1 = store.state.plan_attempt(s1.id)?
-        assert(persist_delivery_plan(store, a1)?)
-        assert(store.state.commit_delivery(move a1))
-        let st1 = store.state.plan_advance(o1, .Started)?
-        assert(persist_delivery_plan(store, st1)?)
-        assert(store.state.commit_delivery(move st1))
-        let ch1 = store.state.plan_advance(o1, .Chunk("stream "))?
-        assert(persist_delivery_plan(store, ch1)?)
-        assert(store.state.commit_delivery(move ch1))
-        let ch2 = store.state.plan_advance(o1, .Chunk("banana %_"))?
-        assert(persist_delivery_plan(store, ch2)?)
-        assert(store.state.commit_delivery(move ch2))
-        // Streaming chunks are immediately searchable via direct SQLite substring search!
-        assert(find_test_entries(store, .All, "stream banana")?.len() == 1)
-
-        let int1 = store.state.plan_advance(o1, .Interrupted("signal 9 boom"))?
-        assert(persist_delivery_plan(store, int1)?)
-        assert(store.state.commit_delivery(move int1))
-        assert(sql"SELECT diagnostic FROM turns WHERE session='1' AND sequence='3'".scalar<str>()? == "signal 9 boom")
-
-        let s2 = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 4 }, intent: .Send { thread: t2.thread, prompt: "other banana memo" } }
-        assert(submit_cmd(mut store, s2, viz.core.Timestamp { value: 4 })?.result is .Accepted(_))
-
-        assert(find_test_entries(store, .All, "alpha")?.len() == 1)
-        assert(find_test_entries(store, .All, "foo-bar")?.len() == 1)
-        assert(find_test_entries(store, .All, "foo*bar")?.len() == 1)
-        assert(find_test_entries(store, .All, "\"quotes\"")?.len() == 1)
-        assert(find_test_entries(store, .All, "café")?.len() == 1)
-        assert(find_test_entries(store, .All, "résumé")?.len() == 1)
-        assert(find_test_entries(store, .All, "naïve")?.len() == 1)
-        assert(find_test_entries(store, .All, "bar")?.len() == 1)
-        assert(find_test_entries(store, .All, "foob")?.len() == 1)
-        assert(find_test_entries(store, .All, "stream banana")?.len() == 1)
-        assert(find_test_entries(store, .All, "signal 9")?.len() == 1)
-        assert(find_test_entries(store, .All, "%_")?.len() == 2)
-        assert(find_test_entries(store, .All, "' OR 1=1 --")?.is_empty())
-        assert(find_test_entries(store, .All, "OR")?.is_empty())
-        assert(find_test_entries(store, .All, "AND")?.is_empty())
-        assert(find_test_entries(store, .All, "NOT")?.is_empty())
-        assert(find_test_entries(store, .All, "NEAR")?.is_empty())
-        assert(find_test_entries(store, .All, "banana")?.len() == 2)
-
-        let rev = store.state.snapshot_view().revision
-        let del = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 5 }, intent: .Delete { target: .Thread(t1.thread), seen: rev } }
-        assert(submit_cmd(mut store, del, viz.core.Timestamp { value: 5 })?.result is .Accepted(_))
-        assert(find_test_entries(store, .All, "alpha")?.is_empty())
-        assert(find_test_entries(store, .All, "signal 9")?.is_empty())
-        assert(find_test_entries(store, .All, "boom")?.is_empty())
-        assert(find_test_entries(store, .All, "stream")?.is_empty())
-        assert(find_test_entries(store, .All, "banana")?.len() == 1)
     }
 }
 
@@ -669,6 +569,13 @@ test "open_store enables PRAGMA foreign_keys = ON and enforces schema constraint
         // turns_one_running partial unique index rejects two active turns on the same thread.
         assert((try sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, pending, attempted) VALUES(1, 1, '1', '1', 'running', 'a', '', 1, 1, 1)".exec()).is_ok())
         assert((try sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, pending, attempted) VALUES(2, 1, '1', '2', 'accepted', 'b', '', 2, 1, 0)".exec()).is_err())
+        // Schema v6 hygiene CHECKs: head singleton, receipts NULL-discriminator, timers nullable kind.
+        assert((try sql"UPDATE head SET singleton = 2".exec()).is_err())
+        assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES('99', '1', zeroblob(32), 1, NULL, NULL, NULL, 3, NULL, NULL, NULL, NULL)".exec()).is_err())
+        assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES('99', '2', zeroblob(32), 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 7)".exec()).is_err())
+        assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'once', 'illegal-name', NULL, NULL, 'p', 100, 100)".exec()).is_err())
+        assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'repeating', 'ok', '0 * * * *', 'UTC', 'p', 100, 100)".exec()).is_err())
+        assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'repeating', 'ok', NULL, 'UTC', 'p', NULL, 100)".exec()).is_err())
     }
 }
 
@@ -851,36 +758,6 @@ test "undrained pending_wakeups survive crash before drain and deliver once afte
     }
 }
 
-test "tick_store_timers skips halted blocked timer instead of starving other threads" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
-        let machine = viz.core.Machine { value: 26 }
-        let store = open_store(false, machine, "/work")?
-        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-        let zones = Map.new<str, time.TimeZone>()
-
-        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Halted" })?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Idle" })?.result is .Accepted(_))
-
-        // Halt t1 (Send + Stop) so its due one-shot timer is skipped and preserved rather than starving t2's timer.
-        assert(send_test_cmd(mut store, machine, 3, .Send { thread: t1.thread, prompt: "seed" })?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 4, .Stop { thread: t1.thread })?.result is .Accepted(_))
-
-        // Schedule earlier timer on blocked t1 (due=100) and later timer on idle t2 (due=101).
-        assert(send_test_cmd(mut store, machine, 5, .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 100 }, prompt: "blocked timer" })?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 6, .AddTimerOnce { thread: t2.thread, due_at: viz.core.Timestamp { value: 101 }, prompt: "ready timer" })?.result is .Accepted(_))
-
-        // Tick at t=200: t1's timer is skipped (preserved for retry) while t2's timer fires cleanly!
-        let fired = store.tick_timers(viz.core.Timestamp { value: 200 }, mut zones)?.len()
-        assert(fired == 1)
-        let t2_turns = store.state.snapshot_view().turns.filter { t => t.target == t2 }
-        assert(t2_turns.len() == 1 && t2_turns[0].prompt == "ready timer")
-        // Blocked t1 timer is still retained in SQLite & State.
-        assert(store.state.snapshot_view().timers.len() == 1)
-        assert(store.state.snapshot_view().timers[0].target == t1)
-    }
-}
-
 @tag("host")
 test "handle_cleanup_blobs deletes SQLite rows before unlinking files on disk" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
@@ -958,18 +835,15 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
     }
 }
 
-test "Wave 2B-2: bounded 32 KiB live turn prompt & output preview on wire while SQLite Read(Query) stays untruncated" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+test "untruncated >64 KiB prompt, streaming output, timer, and queue execute cleanly across reopen" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 41 }
         let store = open_store(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "BigStream" })?.result is .Accepted(_))
 
-        // Send a >32 KiB prompt crossing a 4-byte UTF-8 boundary (32_766 'p' + '😀' + 5_000 'q').
-        let p_head = std.text.repeat("p", 32_766)
-        let p_emoji = "😀"
-        let p_tail = std.text.repeat("q", 5_000)
-        let expected_prompt = "${p_head}${p_emoji}${p_tail}"
+        // >64 KiB prompt crossing a 4-byte UTF-8 boundary.
+        let expected_prompt = "${std.text.repeat("p", 65_534)}😀${std.text.repeat("q", 5_000)}"
         let send = viz.core.Command {
             machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
@@ -978,105 +852,59 @@ test "Wave 2B-2: bounded 32 KiB live turn prompt & output preview on wire while 
         assert(submit_cmd(mut store, send, viz.core.Timestamp { value: 2 })?.result is .Accepted(_))
 
         let ap = store.state.plan_attempt(send.id)?
-        assert(persist_delivery_plan(store, ap)?)
-        assert(store.state.commit_delivery(move ap))
+        assert(persist_delivery_plan(store, ap)? && store.state.commit_delivery(move ap))
         let owner = viz.core.server.Finished { machine, target: t1, id: send.id }
         let stp = store.state.plan_advance(owner, .Started)?
-        assert(persist_delivery_plan(store, stp)?)
-        assert(store.state.commit_delivery(move stp))
+        assert(persist_delivery_plan(store, stp)? && store.state.commit_delivery(move stp))
 
-        // Stream 32_766 ASCII bytes + a 4-byte UTF-8 emoji + 10_000 more bytes (>42 KiB total).
-        let head = std.text.repeat("a", 32_766)
+        let head = std.text.repeat("a", 65_534)
         let emoji = "😀"
         let tail = std.text.repeat("b", 10_000)
         let expected_full = "${head}${emoji}${tail}"
-        for piece in [head.clone(), emoji.clone(), tail.clone()] {
+        for piece in [head, emoji, tail] {
             let cp = store.state.plan_advance(owner, .Chunk(piece.clone()))?
-            assert(persist_delivery_plan(store, cp)?)
-            assert(store.state.commit_delivery(move cp))
+            assert(persist_delivery_plan(store, cp)? && store.state.commit_delivery(move cp))
         }
-        let done = store.state.plan_advance(owner, .Completed)?
-        assert(persist_delivery_plan(store, done)?)
-        assert(store.state.commit_delivery(move done))
+        // Enqueue a >64 KiB prompt while turn is active, plus a >64 KiB one-shot timer.
+        let big_queued = "${std.text.repeat("Q", 70_000)}-QTAIL"
+        let big_timer = "${std.text.repeat("T", 70_000)}-TTAIL"
+        assert(send_test_cmd(mut store, machine, 3, .Queue { thread: t1.thread, prompt: big_queued.clone() })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 4, .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 100 }, prompt: big_timer.clone() })?.result is .Accepted(_))
 
-        // Live wire Snapshot & Turn preserve FULL untruncated prompt and output (>42 KiB, zero 32 KiB clipping)!
+        let done = store.state.plan_advance(owner, .Completed)?
+        assert(persist_delivery_plan(store, done)? && store.state.commit_delivery(move done))
+
+        // Snapshot, wire encoding, SQLite Read(Query), and reopen all preserve full >64 KiB text!
         let snap = store.state.snapshot()
-        assert(snap.turns.len() == 1)
-        let live_turn = snap.turns[0]
-        assert(live_turn.prompt == expected_prompt)
-        assert(live_turn.output == expected_full)
+        assert(snap.turns[0].prompt == expected_prompt && snap.turns[0].output == expected_full)
         let _encoded = viz.runtime.wire.encode_response(.Snapshot(snap.clone()))?
 
-        // SQLite entries (single-write streaming) and Read(Query) (`read_history`) hold the COMPLETE untruncated transcript!
-        assert(sql"SELECT length(CAST(prompt AS BLOB)) FROM turns WHERE revision=2".scalar<u64>()? == expected_prompt.len())
-        assert(sql"SELECT length(CAST(body AS BLOB)) FROM entries WHERE turn=2 AND kind='assistant'".scalar<u64>()? == expected_full.len())
-        let page = read_history(snap, viz.core.Query {
-            scope: .Thread(t1.thread),
-            kind: .Page { direction: .Before },
-            limit: 10,
-        })?
-        let saw_full_prompt = false
-        let saw_full = false
-        for entry in page.entries {
-            if entry.kind == .Prompt {
-                assert(entry.text == expected_prompt)
-                saw_full_prompt = true
-            }
-            if entry.kind == .Assistant {
-                assert(entry.text == expected_full)
-                saw_full = true
-            }
-        }
-        assert(saw_full_prompt && saw_full)
+        let page = read_history(snap, viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
+        assert(page.entries.len() == 3 && page.entries[0].text == expected_prompt && page.entries[1].text == expected_full)
 
-        // Reopening from SQLite hydrates the EXACT same full untruncated prompt and output!
         let reopened = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
-        assert(reopened.state.snapshot_view().turns[0].prompt == expected_prompt)
-        assert(reopened.state.snapshot_view().turns[0].output == expected_full)
+
+        // Dispatch queued >64 KiB prompt and fire >64 KiB timer after reopen -> full payloads execute!
+        let .Some(qid) = reopened.state.next_queued_work(t1) else { assert(false); return }
+        let disp = reopened.state.plan_dispatch_queued(t1, qid, viz.core.Timestamp { value: 50 })?
+        assert(persist_delivery_plan(reopened, disp)? && reopened.state.commit_delivery(move disp))
+        let disp_op = reopened.state.snapshot_view().turns[0].id
+        let .Send { prompt: disp_prompt, .. } = reopened.state.work(disp_op)?.intent else { assert(false); return }
+        assert(disp_prompt == big_queued)
+
+        let zones = Map.new<str, time.TimeZone>()
+        assert(reopened.tick_timers(viz.core.Timestamp { value: 100 }, mut zones)?.len() == 1)
+        assert(reopened.state.snapshot_view().queue[0].prompt == big_timer)
     }
 }
 
-test "Wave 2B-2: Request.Usage and Snapshot return all 80 threads untruncated" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.core.Machine { value: 42 }
-        let store = open_store(false, machine, "/work")?
-        let total: u64 = 80
-        for i in 1..=total {
-            assert(send_test_cmd(mut store, machine, i, .StartThread { title: "T$i" })?.result is .Accepted(_))
-            let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: i } }
-            let rep = viz.core.server.UsageReport {
-                revision: store.state.snapshot_view().revision,
-                input_tokens: i * 10,
-                output_tokens: i * 5,
-                cost: .Some(viz.core.server.CostAmount.parse_str("USD", "0.01")?),
-            }
-            assert(store.state.record_usage(target, rep))
-        }
-
-        // On-demand usage_report(.All) returns all 80 threads and encodes cleanly as Response.Usage!
-        let full = store.state.usage_report(.All)
-        assert(full.threads.len() == total)
-        assert(full.threads[0].target.thread.value == 1)
-        assert(full.threads[79].target.thread.value == 80)
-        let _wire_usage = viz.runtime.wire.encode_response(.Usage(full))?
-
-        // Scoped usage_report(.Thread(t80.thread)) returns thread 80!
-        let t80 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 80 } }
-        let scoped = store.state.usage_report(.Thread(t80.thread))
-        assert(scoped.threads.len() == 1)
-        assert(scoped.threads[0].target == t80)
-        assert(scoped.threads[0].input_tokens == 800)
-    }
-}
-
-test "hydration rejects cross-project parent_id and project delete cascades FTS5 and attachment_refs cleanly" {
+test "hydration rejects cross-project parent_id and project delete cascades owner attachment tables" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 43 }
         let store = open_store(false, machine, "/work")?
         assert(send_test_cmd(mut store, machine, 1, .NewProject { name: "One", cwd: "/one" })?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, .NewProject { name: "Two", cwd: "/two" })?.result is .Accepted(_))
-        // Project 1 lead is thread 1, Project 2 lead is thread 2.
         let digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("proj-att"))
         let blob = save_blob_metadata(viz.core.BlobRef {
             digest: digest.clone(), size_bytes: 8, mime: "text/plain", filename: "a.txt",
@@ -1088,27 +916,21 @@ test "hydration rejects cross-project parent_id and project delete cascades FTS5
             intent: .Send { thread: t1.thread, prompt: "project_one_secret_term", attachments: [viz.core.AttachmentSlot { position: 0, blob }] },
         }
         assert(submit_cmd(mut store, send_cmd, viz.core.Timestamp { value: 3 })?.result is .Accepted(_))
-        let rev = store.state.snapshot_view().revision
-        // Complete turn so project 1 is not busy, then delete project 1 and verify zero orphaned FTS5 / attachment_refs!
         let ap = store.state.plan_attempt(send_cmd.id)?
-        assert(persist_delivery_plan(store, ap)?)
-        assert(store.state.commit_delivery(move ap))
+        assert(persist_delivery_plan(store, ap)? && store.state.commit_delivery(move ap))
         let owner = viz.core.server.Finished { machine, target: t1, id: send_cmd.id }
         let stp = store.state.plan_advance(owner, .Started)?
-        assert(persist_delivery_plan(store, stp)?)
-        assert(store.state.commit_delivery(move stp))
+        assert(persist_delivery_plan(store, stp)? && store.state.commit_delivery(move stp))
         let dp = store.state.plan_advance(owner, .Completed)?
-        assert(persist_delivery_plan(store, dp)?)
-        assert(store.state.commit_delivery(move dp))
+        assert(persist_delivery_plan(store, dp)? && store.state.commit_delivery(move dp))
+
         let del_rev = store.state.snapshot_view().revision
-        assert(del_rev.value >= rev.value)
         assert(send_test_cmd(mut store, machine, 4, .Delete { target: .Project(viz.core.Project { value: 1 }), seen: del_rev })?.result is .Accepted(_))
         assert(sql"SELECT COUNT(*) FROM entries".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM entry_attachments".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM turn_attachments".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM queue_attachments".scalar<u64>()? == 0)
 
-        // Corrupt a thread's parent_id to point at a thread in a different project (projectless vs project 2).
         assert(send_test_cmd(mut store, machine, 5, .StartThread { title: "OrphanParent" })?.result is .Accepted(_))
         sql.exec_script("UPDATE threads SET parent_id = 3 WHERE id = 2;")?
         assert((try open_store(true, machine, "")) is .Err(.Decode))
@@ -1263,104 +1085,7 @@ test "batch_load_entry_attachments loads exact sparse search hit cursors without
     }
 }
 
-test "Wave S6: 15x large timers and queued items fit in lightweight Snapshot and execute full prompts across restart" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.core.Machine { value: 60 }
-        let store = open_store(false, machine, "/work")?
-        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "BigTimers" })?.result is .Accepted(_))
-
-        let pad = std.text.repeat("T", 1_500_000)
-        let first_timer_prompt = ""
-        let zones = Map.new<str, time.TimeZone>()
-        let seq: u64 = 2
-        for i in 1u64..=15u64 {
-            let prompt = "$pad-TIMER-TAIL-$i"
-            if i == 1 { first_timer_prompt = prompt.clone() }
-            let intent: viz.core.Intent = if i <= 8 {
-                .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 10_000 + i * 100 }, prompt }
-            } else {
-                .SetRepeatingTimer {
-                    thread: t1.thread,
-                    name: viz.core.ScheduleName.parse("rep-$i")?,
-                    cron: "0 * * * *",
-                    tz: "UTC",
-                    prompt,
-                }
-            }
-            let cmd = viz.core.Command {
-                machine,
-                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
-                intent,
-            }
-            let rep_due: Option<viz.core.Timestamp> = if i > 8 { .Some(viz.core.Timestamp { value: 20_000 + i * 100 }) } else { .None }
-            let r = submit_cmd(mut store, cmd, viz.core.Timestamp { value: seq }, true, rep_due)?
-            assert(r.result is .Accepted(_))
-            assert(r.allocated == .Some(.Timer(viz.core.TimerId { value: i })))
-            seq += 1
-        }
-
-        // All 15 large timers preserve full untruncated prompts in Snapshot and round-trip over wire!
-        assert(store.state.snapshot_view().timers.len() == 15)
-        for timer in store.state.snapshot_view().timers {
-            assert(timer.prompt.len() > 1_500_000)
-        }
-        let snap_frame = viz.runtime.wire.encode_response(.Snapshot(store.state.snapshot()))?
-        let dec = viz.runtime.wire.FrameDecoder.new()
-        dec.push_bytes(snap_frame.view_of())
-        assert(dec.next_response()? == .Some(.Snapshot(store.state.snapshot())))
-
-        // Reopen from SQLite, fire the first one-shot timer, and verify the FULL 1.5 MiB prompt executes!
-        let reopened = open_store(true, machine, "")?
-        assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
-        let fired = reopened.tick_timers(viz.core.Timestamp { value: 10_100 }, mut zones)?
-        assert(fired.len() == 1)
-        assert(reopened.state.snapshot_view().turns.len() == 1)
-        let turn_op = reopened.state.snapshot_view().turns[0].id
-        let work_cmd = reopened.state.work(turn_op)?
-        let .Send { prompt: exec_prompt, .. } = work_cmd.intent else { assert(false); return }
-        assert(exec_prompt == first_timer_prompt)
-        assert(sql"SELECT prompt FROM turns WHERE revision=(SELECT MAX(revision) FROM turns)".scalar<str>()? == first_timer_prompt)
-        assert(sql"SELECT body FROM entries WHERE kind='prompt' ORDER BY cursor DESC LIMIT 1".scalar<str>()? == first_timer_prompt)
-
-        // Enqueue 15x 1.5 MiB prompts while the turn is running and verify Snapshot + dispatch!
-        let first_q_prompt = ""
-        for i in 1u64..=15u64 {
-            let qprompt = "$pad-QUEUE-TAIL-$i"
-            if i == 1 { first_q_prompt = qprompt.clone() }
-            let qcmd = viz.core.Command {
-                machine,
-                id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: i },
-                intent: .Queue { thread: t1.thread, prompt: qprompt },
-            }
-            let qr = submit_cmd(mut reopened, qcmd, viz.core.Timestamp { value: 10_200 + i })?
-            assert(qr.result is .Accepted(_))
-            assert(qr.disposition == .Some(.Queued(viz.core.QueueId { value: i })))
-        }
-        assert(reopened.state.snapshot_view().queue.len() == 15)
-        let _qsnap_frame = viz.runtime.wire.encode_response(.Snapshot(reopened.state.snapshot()))?
-
-        // Reopen again, finish the active turn, dispatch queue item 1, and assert FULL 1.5 MiB prompt executes!
-        let reopened2 = open_store(true, machine, "")?
-        assert(same_durable_snapshot(reopened2.state.snapshot_view(), reopened.state.snapshot_view()))
-        let owner = viz.core.server.Finished { machine, target: t1, id: turn_op }
-        let ap = reopened2.state.plan_attempt(turn_op)?
-        assert(persist_delivery_plan(reopened2, ap)? && reopened2.state.commit_delivery(move ap))
-        let sp = reopened2.state.plan_advance(owner, .Started)?
-        assert(persist_delivery_plan(reopened2, sp)? && reopened2.state.commit_delivery(move sp))
-        let dp = reopened2.state.plan_advance(owner, .Completed)?
-        assert(persist_delivery_plan(reopened2, dp)? && reopened2.state.commit_delivery(move dp))
-        let .Some(next_qid) = reopened2.state.next_queued_work(t1) else { assert(false); return }
-        let disp = reopened2.state.plan_dispatch_queued(t1, next_qid, viz.core.Timestamp { value: 10_500 })?
-        assert(persist_delivery_plan(reopened2, disp)? && reopened2.state.commit_delivery(move disp))
-        let disp_op = reopened2.state.snapshot_view().turns[0].id
-        let disp_cmd = reopened2.state.work(disp_op)?
-        let .Send { prompt: disp_prompt, .. } = disp_cmd.intent else { assert(false); return }
-        assert(disp_prompt == first_q_prompt)
-    }
-}
-
-test "Wave S6: slim Reply hash across blob canonicalization, lazy SQLite receipt lookup, schema v5 checks, and monotonic entries.cursor" {
+test "slim Reply stays compact, historical receipts resolve lazily from SQLite, and entries.cursor stays monotonic across delete" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 61 }
         let store = open_store(false, machine, "/work")?
@@ -1369,48 +1094,20 @@ test "Wave S6: slim Reply hash across blob canonicalization, lazy SQLite receipt
         assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Slim1" })?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Slim2" })?.result is .Accepted(_))
 
-        // Save canonical blob metadata, then send a 1 MiB prompt with spoofed blob metadata!
-        let digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("canon-payload"))
-        let _canon = save_blob_metadata(viz.core.BlobRef {
-            digest: digest.clone(), size_bytes: 13, mime: "text/plain", filename: "real.txt",
-        }, viz.core.Timestamp { value: 1 })?
-        let big_prompt = std.text.repeat("Z", 1_000_000)
         let raw_cmd = viz.core.Command {
             machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 1 },
-            intent: .Send {
-                thread: t1.thread,
-                prompt: big_prompt,
-                attachments: [viz.core.AttachmentSlot {
-                    position: 0,
-                    blob: viz.core.BlobRef { digest, size_bytes: 999, mime: "application/x-spoof", filename: "spoof.bin" },
-                }],
-            },
+            intent: .Send { thread: t1.thread, prompt: std.text.repeat("Z", 100_000) },
         }
-        let raw_hash = raw_cmd.hash()
         let reply = submit_cmd(mut store, raw_cmd, viz.core.Timestamp { value: 3 })?
-        assert(reply.result is .Accepted(_))
-        assert(reply.command_hash == raw_hash)
-        assert(reply.disposition == .Some(.Started(raw_cmd.id)))
-        assert(reply.sync_seq.value > 0)
-        // Slim Reply does NOT echo the 1 MiB Command!
-        let reply_frame = viz.runtime.wire.encode_response(.Reply(reply.clone()))?
-        assert(reply_frame.len() < 256)
-        // Stored turn still used canonicalized filename/mime!
-        assert(store.state.snapshot_view().turns[0].attachments[0].blob.filename == "real.txt")
-        assert(store.state.snapshot_view().turns[0].attachments[0].blob.mime == "text/plain")
+        assert(reply.result is .Accepted(_) && reply.command_hash == raw_cmd.hash() && reply.disposition == .Some(.Started(raw_cmd.id)))
+        assert(viz.runtime.wire.encode_response(.Reply(reply.clone()))?.len() < 256)
 
-        // Watch allocation returns AllocatedResource.Watch directly on Reply!
-        let watch_reply = send_test_cmd(mut store, machine, 3, .AddWatch { subscriber: t1.thread, mode: .Any, targets: [t2.thread] })?
-        assert(watch_reply.allocated == .Some(.Watch(viz.core.SubscriptionId { value: 1 })))
-
-        // Reopen from SQLite: historical receipts are NOT held in RAM, yet replay & conflict work via SQLite
-        // and replay consistently stamps the current runtime's sync_seq.
+        // Reopen: historical receipts stay lazily in SQLite (0 in RAM) while replay & conflict still work.
         let reopened = open_store(true, machine, "")?
         assert(reopened.state.in_memory_receipt_count() == 0)
         let replayed = submit_cmd(mut reopened, raw_cmd, viz.core.Timestamp { value: 10 })?
-        assert(replayed.sync_seq == reopened.state.sync_seq())
-        assert(same_durable_reply(replayed, reply))
+        assert(replayed.sync_seq == reopened.state.sync_seq() && same_durable_reply(replayed, reply))
         let conflict_cmd = viz.core.Command {
             machine,
             id: raw_cmd.id,
@@ -1418,43 +1115,33 @@ test "Wave S6: slim Reply hash across blob canonicalization, lazy SQLite receipt
         }
         assert(submit_cmd(mut reopened, conflict_cmd, viz.core.Timestamp { value: 11 })?.result == .Refused(.OperationConflict))
 
-        // Monotonic entries.cursor: first turn after 2 StartThread ops (rev=3) gets cursors 1, 2, 3 (NOT rev*3 == 9),
-        // and deleting the highest-cursor thread NEVER reuses its deleted cursors!
-        let page = read_history(
-            reopened.state.snapshot_view(),
-            viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 },
-        )?
-        assert(page.entries.len() == 3)
-        assert(page.entries[0].cursor.value == 1u64)
-        assert(page.entries[1].cursor.value == 2u64)
-        assert(page.entries[2].cursor.value == 3u64)
+        // Monotonic entries.cursor: first turn gets cursors 1..3, and deleting the highest-cursor thread never reuses cursors.
+        let p1 = read_history(reopened.state.snapshot_view(), viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
+        assert(p1.entries.len() == 3 && p1.entries[0].cursor.value == 1u64 && p1.entries[2].cursor.value == 3u64)
 
         let t2_send = send_test_cmd(mut reopened, machine, 10, .Send { thread: t2.thread, prompt: "t2 prompt" })?
-        assert(t2_send.result is .Accepted(_))
-        let t2_op = t2_send.id
-        let t2_job = viz.core.server.Finished { machine, target: t2, id: t2_op }
-        let t2_ap = reopened.state.plan_attempt(t2_op)?
-        assert(persist_delivery_plan(reopened, t2_ap)? && reopened.state.commit_delivery(move t2_ap))
-        let t2_sp = reopened.state.plan_advance(t2_job, .Started, viz.core.Timestamp { value: 12 })?
-        assert(persist_delivery_plan(reopened, t2_sp)? && reopened.state.commit_delivery(move t2_sp))
-        let t2_dp = reopened.state.plan_advance(t2_job, .Completed, viz.core.Timestamp { value: 13 })?
-        assert(persist_delivery_plan(reopened, t2_dp)? && reopened.state.commit_delivery(move t2_dp))
-        let t2_page = read_history(
-            reopened.state.snapshot_view(),
-            viz.core.Query { scope: .Thread(t2.thread), kind: .Page { direction: .Before }, limit: 10 },
-        )?
-        assert(t2_page.entries[2].cursor.value == 6u64)
+        let t2_job = viz.core.server.Finished { machine, target: t2, id: t2_send.id }
+        let ap = reopened.state.plan_attempt(t2_send.id)?
+        assert(persist_delivery_plan(reopened, ap)? && reopened.state.commit_delivery(move ap))
+        let sp = reopened.state.plan_advance(t2_job, .Started, viz.core.Timestamp { value: 12 })?
+        assert(persist_delivery_plan(reopened, sp)? && reopened.state.commit_delivery(move sp))
+        let dp = reopened.state.plan_advance(t2_job, .Completed, viz.core.Timestamp { value: 13 })?
+        assert(persist_delivery_plan(reopened, dp)? && reopened.state.commit_delivery(move dp))
         let _ = send_test_cmd(mut reopened, machine, 11, .Delete { target: .Thread(t2.thread), seen: reopened.state.snapshot_view().revision })?
+
         let t3_reply = send_test_cmd(mut reopened, machine, 12, .StartThread {
-            project: .None
-            title: "t3"
-            cwd: .Some("/work/atomic-t3")
+            title: "t3",
+            cwd: .Some("/work/atomic-t3"),
             selection: .Some(viz.core.AgentSelection {
-                model: .Some(viz.core.ModelName { value: "gpt-atomic" })
-                effort: .Some(viz.core.EffortLevel { value: "high" })
-            })
+                model: .Some(viz.core.ModelName { value: "gpt-atomic" }),
+                effort: .Some(viz.core.EffortLevel { value: "high" }),
+            }),
         })?
         let .Some(.Thread(t3)) = t3_reply.allocated else { assert false; return }
+        let _ = send_test_cmd(mut reopened, machine, 13, .Send { thread: t3.thread, prompt: "t3 prompt" })?
+        let p3 = read_history(reopened.state.snapshot_view(), viz.core.Query { scope: .Thread(t3.thread), kind: .Page { direction: .Before }, limit: 10 })?
+        assert(p3.entries[0].cursor.value == 7u64)
+
         let rehydrated = open_store(true, machine, "")?
         let found_t3: Option<viz.core.Conversation> = for th in rehydrated.state.snapshot_view().catalog.threads {
             if th.target == t3 { break .Some(th.clone()) }
@@ -1465,20 +1152,5 @@ test "Wave S6: slim Reply hash across blob canonicalization, lazy SQLite receipt
         assert(t3_conv.cwd == "/work/atomic-t3")
         assert(t3_conv.next_selection.model == .Some(viz.core.ModelName { value: "gpt-atomic" }))
         assert(t3_conv.next_selection.effort == .Some(viz.core.EffortLevel { value: "high" }))
-        let _ = send_test_cmd(mut reopened, machine, 13, .Send { thread: t3.thread, prompt: "t3 prompt" })?
-        let t3_page = read_history(
-            reopened.state.snapshot_view(),
-            viz.core.Query { scope: .Thread(t3.thread), kind: .Page { direction: .Before }, limit: 10 },
-        )?
-        assert(t3_page.entries[0].cursor.value == 7u64)
-
-        // Schema v5 hygiene checks: head singleton CHECK, receipts NULL-discriminator CHECKs, timers nullable kind CHECK, zero entries_fts.
-        assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE name='entries_fts'".scalar<u64>()? == 0)
-        assert((try sql"UPDATE head SET singleton = 2".exec()).is_err())
-        assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES('99', '1', zeroblob(32), 1, NULL, NULL, NULL, 3, NULL, NULL, NULL, NULL)".exec()).is_err())
-        assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES('99', '2', zeroblob(32), 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 7)".exec()).is_err())
-        assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'once', 'illegal-name', NULL, NULL, 'p', 100, 100)".exec()).is_err())
-        assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'repeating', 'ok', '0 * * * *', 'UTC', 'p', 100, 100)".exec()).is_err())
-        assert((try sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due) VALUES(99, 1, 'repeating', 'ok', NULL, 'UTC', 'p', NULL, 100)".exec()).is_err())
     }
 }

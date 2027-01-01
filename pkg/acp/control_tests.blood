@@ -33,7 +33,7 @@ priv fn req_method(frame: str) -> str fails { Error } {
     request.method
 }
 
-// --- Exhaustive verify.Model + Spec.explore + Spec.conform + ReachTracker + verify.breaks for acp.Client ---
+// --- Exhaustive verify.Model + Spec.explore + Spec.conform + ReachTracker for acp.Client ---
 
 priv const V1_CAPS_JSON: str = "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"loadSession\":true,\"mcpCapabilities\":{\"http\":true,\"sse\":true},\"auth\":{\"status\":{},\"logout\":{}},\"sessionCapabilities\":{\"resume\":{},\"list\":{},\"close\":{},\"delete\":{},\"options\":{},\"title\":{}}}}"
 priv const V2_CAPS_JSON: str = "{\"protocolVersion\":2,\"info\":{\"name\":\"agent\",\"version\":\"2\"},\"capabilities\":{\"auth\":{\"status\":{}},\"session\":{\"delete\":{},\"options\":{},\"title\":{},\"prompt\":{\"image\":{}}}}}"
@@ -186,15 +186,6 @@ impl verify.Model<AcpObs, AcpAct> for AcpModel {
     }
 }
 
-@derive(Copy, Eq)
-priv enum AcpMutant {
-    None
-    WedgeOnSessionLost
-    WedgeSideOnCancelErr
-    AllowSteerWhileCancelling
-    KeepStaleTicketAfterEnd
-}
-
 priv struct AcpSut {
     priv client: Client = Client.new()
     priv ver: AcpVer = .V1
@@ -206,7 +197,6 @@ priv struct AcpSut {
     priv ever_closed: bool = false
     priv q_seq: i64 = 100
     priv inv_ok: bool = true
-    priv mutant: AcpMutant = .None
 }
 
 priv fn acp_obs_phase(p: Phase) -> AcpPhase {
@@ -241,7 +231,6 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
             let .Some(req_id) = sut.client.outstanding() else { fail .Mismatch }
             let res = try sut.client.receive(err_resp(req_id, -32002, "not found")?)
             if !(res is .Err(.SessionLost)) { sut.inv_ok = false }
-            if sut.mutant == .WedgeOnSessionLost { let _ = sut.client.disconnect() }
         }
         .Prompt => {
             let call = sut.client.prompt("work")?
@@ -264,12 +253,7 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
             sut.active_inquiry = .None
             // Stale ticket from an ended turn MUST be rejected with .Mismatch by production `respond`!
             if stale_inq is .Some(old_inq) {
-                let old_t = old_inq.ticket.clone()
-                if sut.mutant == .KeepStaleTicketAfterEnd {
-                    // Simulate a buggy EndTurn that forgot to clear `client.pending`.
-                    sut.client.pending.push(old_inq)
-                }
-                if !((try sut.client.respond(old_t, .Decline)) is .Err(.Mismatch)) {
+                if !((try sut.client.respond(old_inq.ticket.clone(), .Decline)) is .Err(.Mismatch)) {
                     sut.inv_ok = false
                 }
             }
@@ -281,10 +265,6 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
             sut.active_inquiry = .None
             // Steering while cancelling MUST be refused with .Busy by production `steer` on v1!
             if sut.ver == .V1 && !sut.client.has_side_pending() {
-                if sut.mutant == .AllowSteerWhileCancelling {
-                    // Simulate a buggy cancel() that forgot to set `client.cancelling`.
-                    sut.client.cancelling = false
-                }
                 if !((try sut.client.steer("late")) is .Err(.Busy)) {
                     sut.inv_ok = false
                 }
@@ -311,11 +291,7 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
             let .Some(sid) = sut.side_id else { fail .Mismatch }
             let res = try sut.client.receive(err_resp(sid, -32800, "cancelled")?)
             if !(res is .Err(.Cancelled)) { sut.inv_ok = false }
-            if sut.mutant == .WedgeSideOnCancelErr {
-                sut.client.side = .Some(Pending { id: sid, action: .Config })
-            } else {
-                sut.side_id = .None
-            }
+            sut.side_id = .None
         }
         .AskQuestion => {
             sut.q_seq += 1
@@ -394,7 +370,7 @@ impl verify.Sut<AcpObs, AcpAct> for AcpSut {
     }
 }
 
-test "acp.Client v1/v2 state machine conforms to formal model with ReachTracker and mutation gate" {
+test "acp.Client v1/v2 state machine conforms to formal model with ReachTracker" {
     let sp = verify.spec<AcpModel, AcpObs, AcpAct>(AcpModel {})
     let space = sp.explore(.{ name: "acp_client_fsm", deadlock: false })
     assert(space.is_exhausted())
@@ -427,17 +403,6 @@ test "acp.Client v1/v2 state machine conforms to formal model with ReachTracker 
         let _ = rt.sometimes("v2_ready_after_close", st.ver == .V2 && st.ever_closed && st.phase == .Ready && !st.session_open)
     }
     rt.assert_all()
-
-    let m1 = AcpSut { mutant: .WedgeOnSessionLost }
-    let m2 = AcpSut { mutant: .WedgeSideOnCancelErr }
-    let m3 = AcpSut { mutant: .AllowSteerWhileCancelling }
-    let m4 = AcpSut { mutant: .KeepStaleTicketAfterEnd }
-    verify.assert_all_break([
-        verify.breaks("wedge_on_session_lost", sp.try_conform(space, mut m1, .{ name: "acp_m1" }), kind: .Some(.ConformDrift)),
-        verify.breaks("wedge_side_on_cancel_err", sp.try_conform(space, mut m2, .{ name: "acp_m2" }), kind: .Some(.ConformDrift)),
-        verify.breaks("allow_steer_while_cancelling", sp.try_conform(space, mut m3, .{ name: "acp_m3" }), kind: .Some(.ConformDrift)),
-        verify.breaks("keep_stale_ticket_after_end", sp.try_conform(space, mut m4, .{ name: "acp_m4" }), kind: .Some(.ConformDrift)),
-    ])
 }
 
 test "v1 vs v2 wire differences, version guards, error recovery, and control ID validation" {

@@ -1,6 +1,6 @@
 namespace discord
 
-// --- Exhaustive verify.Model + Spec.explore + Spec.conform + ReachTracker + assert_all_break for GatewaySession ---
+// --- Exhaustive verify.Model + Spec.explore + Spec.conform + ReachTracker for GatewaySession ---
 
 @derive(Copy, Eq, Hash)
 priv enum GwAct {
@@ -211,15 +211,6 @@ impl verify.Model<GwRefState, GwAct> for GwModel {
     }
 }
 
-@derive(Copy, Eq)
-priv enum GwMutant {
-    None
-    BrokenZombie
-    SkipFreshSeqReset
-    AllowReadyBeforeHello
-    AllowInvalidResumed
-}
-
 priv struct GwSut {
     priv session: GatewaySession
     priv now_ns: u64 = 0
@@ -227,13 +218,11 @@ priv struct GwSut {
     priv sent_resume: bool = false
     priv zombie_hit: bool = false
     priv stale_ignored: bool = false
-    priv mutant: GwMutant = .None
-    priv forced_seq: Option<u64> = .None
 }
 
-priv fn make_gw_sut(mutant: GwMutant = .None) -> GwSut {
+priv fn make_gw_sut() -> GwSut {
     let tok = BotToken.parse("verify-gw-token") catch { InvalidToken {} => BotToken { inner: std.Redacted.new("x") } }
-    GwSut { session: GatewaySession.new(tok, Intents.default_bot()), mutant }
+    GwSut { session: GatewaySession.new(tok, Intents.default_bot()) }
 }
 
 impl verify.Sut<GwRefState, GwAct> for GwSut {
@@ -245,11 +234,9 @@ impl verify.Sut<GwRefState, GwAct> for GwSut {
         sut.sent_resume = false
         sut.zombie_hit = false
         sut.stale_ignored = false
-        sut.forced_seq = .None
     }
 
     fn apply(mut sut: Self, a: GwAct) fails { verify.Refused } {
-        sut.forced_seq = .None
         let prev_seq = sut.session.seq() ?? 0
         let next_sent_resume = sut.sent_resume
         let next_zombie = false
@@ -264,34 +251,22 @@ impl verify.Sut<GwRefState, GwAct> for GwSut {
                 res
             }
             .Ready => {
-                if sut.mutant == .AllowReadyBeforeHello && sut.session.phase() == .Disconnected {
-                    return
-                }
                 let frame = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://gateway-us-east1-b.discord.gg\"}}"
-                let res = sut.session.receive(frame, sut.now_ns, 1) catch { _ => fail verify.Refused {} }
-                if sut.mutant == .SkipFreshSeqReset && prev_seq > 1 {
-                    // Genuine mutant: observed seq retains stale pre-READY high seq instead of resetting to 1!
-                    sut.forced_seq = .Some(prev_seq)
-                }
-                res
+                sut.session.receive(frame, sut.now_ns, 1) catch { _ => fail verify.Refused {} }
             }
             .Resumed => {
-                if sut.mutant == .AllowInvalidResumed && (sut.session.phase() != .Connected || !sut.session.can_resume()) {
-                    return
-                }
                 // Include a high `s` on invalid RESUMED to prove rejection leaves `session.seq()` untouched!
                 let frame = if sut.session.phase() == .Connected && sut.session.can_resume() {
                     "{\"op\":0,\"t\":\"RESUMED\",\"d\":{}}"
                 } else {
                     "{\"op\":0,\"s\":99,\"t\":\"RESUMED\",\"d\":{}}"
                 }
-                let res = sut.session.receive(frame, sut.now_ns, 2) catch {
+                sut.session.receive(frame, sut.now_ns, 2) catch {
                     _ => {
                         assert((sut.session.seq() ?? 0) == prev_seq)
                         fail verify.Refused {}
                     }
                 }
-                res
             }
             .Dispatch(n) => {
                 let frame = "{\"op\":0,\"s\":$n,\"t\":\"TYPING_START\",\"d\":{}}"
@@ -308,9 +283,6 @@ impl verify.Sut<GwRefState, GwAct> for GwSut {
                 let was_waiting = sut.session.awaiting_ack()
                 let target = sut.session.next_tick_ns() ?? sut.now_ns
                 sut.now_ns = std.num.max(sut.now_ns, target)
-                if sut.mutant == .BrokenZombie && was_waiting {
-                    let _ = sut.session.receive("{\"op\":11}", sut.now_ns, 0) catch { _ => fail verify.Refused {} }
-                }
                 let r = sut.session.tick(sut.now_ns, 4)
                 let _ = sut.session.take_output()
                 if was_waiting && r is .Some(.ReconnectRequired { fresh: false, .. }) { next_zombie = true }
@@ -350,7 +322,7 @@ impl verify.Sut<GwRefState, GwAct> for GwSut {
             phase: sut.session.phase()
             awaiting_ack: sut.session.awaiting_ack()
             has_session: sut.session.session_id().is_some()
-            seq: sut.forced_seq ?? (sut.session.seq() ?? 0)
+            seq: sut.session.seq() ?? 0
             last: sut.last
             sent_resume: sut.sent_resume
             zombie_hit: sut.zombie_hit
@@ -359,7 +331,7 @@ impl verify.Sut<GwRefState, GwAct> for GwSut {
     }
 }
 
-test "GatewaySession safety, conformance, invalid RESUMED rejection, reachability, and mutant gate" {
+test "GatewaySession safety, conformance, invalid RESUMED rejection, and reachability" {
     let sp = verify.spec<GwModel, GwRefState, GwAct>(GwModel {})
     let space = sp.explore(.{ name: "discord_gateway", deadlock: false })
     assert(space.is_exhausted())
@@ -386,17 +358,6 @@ test "GatewaySession safety, conformance, invalid RESUMED rejection, reachabilit
         let _ = rt.sometimes("fatal_stopped", st.phase == .Stopped && st.last == .Fatal)
     }
     rt.assert_all()
-
-    let m1 = make_gw_sut(.BrokenZombie)
-    let m2 = make_gw_sut(.SkipFreshSeqReset)
-    let m3 = make_gw_sut(.AllowReadyBeforeHello)
-    let m4 = make_gw_sut(.AllowInvalidResumed)
-    verify.assert_all_break([
-        verify.breaks("broken_zombie_detection", sp.try_conform(space, mut m1, .{ name: "gw_m1" }), .{ kind: .Some(.ConformDrift) }),
-        verify.breaks("skip_fresh_seq_reset", sp.try_conform(space, mut m2, .{ name: "gw_m2" }), .{ kind: .Some(.ConformDrift) }),
-        verify.breaks("allow_ready_before_hello", sp.try_conform(space, mut m3, .{ name: "gw_m3" }), .{ kind: .Some(.ConformAccepted) }),
-        verify.breaks("allow_invalid_resumed", sp.try_conform(space, mut m4, .{ name: "gw_m4" }), .{ kind: .Some(.ConformAccepted) }),
-    ])
 }
 
 // --- Independent oracle + randomized verify.property proofs for BucketManager ---

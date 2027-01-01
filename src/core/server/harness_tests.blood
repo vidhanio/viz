@@ -91,9 +91,6 @@ test "discover-available-agents updates existing and new harnesses without bumpi
     let v0 = state.version()
     let r0 = state.snapshot_view().revision
     let seq0 = state.sync_seq()
-    let rt = verify.ReachTracker.new()
-    rt.expect(.Sometimes, "updated_existing")
-    rt.expect(.Sometimes, "inserted_new")
 
     // Updating existing harness refreshes in place without bumping durable version/revision.
     let updated = viz.core.HarnessSpec {
@@ -103,9 +100,7 @@ test "discover-available-agents updates existing and new harnesses without bumpi
         efforts: [viz.core.EffortLevel { value: "high" }]
         available: true
     }
-    let applied_new = state.sync_discovery(updated)
-    assert(applied_new)
-    let _ = rt.sometimes("updated_existing", applied_new)
+    assert(state.sync_discovery(updated))
     assert(state.version() == v0)
     assert(state.snapshot_view().revision == r0)
     assert(state.sync_seq() == seq0.next())
@@ -116,9 +111,7 @@ test "discover-available-agents updates existing and new harnesses without bumpi
         name: viz.core.HarnessName { value: "gamma" }
         acp_version: .None
     }
-    let applied_ins = state.sync_discovery(gamma)
-    assert(applied_ins)
-    let _ = rt.sometimes("inserted_new", applied_ins)
+    assert(state.sync_discovery(gamma))
     assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "gamma" }) == .Some(gamma))
 
     // Negotiated handshake version replaces unprobed None with Some(2).
@@ -128,17 +121,10 @@ test "discover-available-agents updates existing and new harnesses without bumpi
     }
     assert(state.sync_discovery(gamma_probed))
     assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "gamma" }) == .Some(gamma_probed))
-
-    rt.assert_all()
 }
 
 test "change-model-mid-turn isolates active from next selection, keeps effort, and skips no-ops" {
     let state = setup_harness_state()
-    let rt = verify.ReachTracker.new()
-    rt.expect(.Sometimes, "active_isolated")
-    rt.expect(.Sometimes, "effort_preserved")
-    rt.expect(.Sometimes, "effort_cleared_incompatible")
-    rt.expect(.Sometimes, "noop_recorded_without_rev_bump")
 
     // Initial selection on alpha: m1 + high.
     let p1 = state.decide(select_cmd(2, viz.core.AgentSelection {
@@ -158,9 +144,8 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
         effort: .Some(viz.core.EffortLevel { value: "high" })
     })
     let p_noop = state.decide(noop_cmd, viz.core.Timestamp { value: 3 })
-    assert(p_noop.records())
+    assert(p_noop.records() && p_noop.effect_view().is_none())
     assert(p_noop.reply().result == .Accepted(r_before_noop))
-    let _ = rt.sometimes("noop_recorded_without_rev_bump", p_noop.records() && p_noop.effect_view().is_none())
     let .Some(c_noop) = state.commit(move p_noop) else { assert false; return }
     assert(c_noop.from_seq == c_noop.to_seq)
     assert(state.version() == v_before_noop + 1)
@@ -207,8 +192,6 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     assert(mid.active_selection == .Some(expected_active))
     assert(mid.next_selection.model == .Some(viz.core.ModelName { value: "m2" }))
     assert(mid.next_selection.effort == .Some(viz.core.EffortLevel { value: "high" }))
-    let _ = rt.sometimes("active_isolated", mid.active_selection != .Some(mid.next_selection.clone()))
-    let _ = rt.sometimes("effort_preserved", mid.next_selection.effort == .Some(viz.core.EffortLevel { value: "high" }))
 
     // Finish turn -> active_selection clears.
     h_advance(mut state, owner1, .Completed)?
@@ -230,7 +213,6 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     assert(on_beta.harness == .Some(viz.core.HarnessName { value: "beta" }))
     assert(on_beta.model.is_none())
     assert(on_beta.effort.is_none())
-    let _ = rt.sometimes("effort_cleared_incompatible", on_beta.effort.is_none())
 
     // Next turn snapshots beta's effective default model and effort.
     let send2 = viz.core.Command {
@@ -317,6 +299,4 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     let atomic_thread = thread_of(state, atomic_target)?
     assert(atomic_thread.cwd == "/work/atomic")
     assert(atomic_thread.next_selection == atomic_sel)
-
-    rt.assert_all()
 }

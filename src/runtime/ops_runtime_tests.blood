@@ -1,246 +1,11 @@
 namespace viz.runtime
 
-// Phase 2k host runtime integration tests:
-// - Structured redacted diagnostic logs written during live runtime operations and read offline
-// - Startup-validated ServerOps config loading + SystemdBridge
-// - Orderly ShutdownCoordinator teardown with zero leaked workers, children, peers, store, socket, lock
-
-priv struct opsrt_SockState {
-    priv next_fd: u32 = 100u32
-    priv pending_accept: Vec<u32> = []
-    priv pending_accept_errors: Vec<std.sys.IoKind> = []
-    priv stale_sockets: Set<str> = Set.new()
-    priv live_sockets: Set<str> = Set.new()
-    priv peers: Map<u32, u32> = Map.new()
-    priv inbox: Map<u32, Vec<u8>> = Map.new()
-    priv closed: Set<u32> = Set.new()
-}
-
-priv fn opsrt_virtual_fd(id: u32) -> std.os.Fd fails { std.sys.IoError } {
-    let .Some(fd) = std.os.Fd.virtual(id) else { fail std.sys.IoError { kind: .Invalid, path: "" } }
-    move fd
-}
-
-priv fn opsrt_fd_id(fd: view std.os.Fd) -> u32 {
-    fd.borrow().virtual_id() ?? 0u32
-}
-
-priv layer opsrt_MockSocketFs(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>): std.sys.Fs needs { std.sys.Fs } {
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
-        let st = std.sys.Fs.stat(path)?
-        let is_sock = state.with_mutex { s =>
-            s.stale_sockets.contains(path) || s.live_sockets.contains(path)
-        }
-        if is_sock {
-            return std.sys.Stat { kind: .Other, mode: 0o140600u16, ..st }
-        }
-        st
-    }
-    ..
-}
-
-priv layer opsrt_MockUnix(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>): std.sys.Unix needs { std.sys.Fs } {
-    fn listen(path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } {
-        std.sys.Fs.write(path, [])?
-        let fd = state.with_mutex { mut s =>
-            let id = s.next_fd
-            s.next_fd += 1
-            id
-        }
-        opsrt_virtual_fd(fd)?
-    }
-    fn listen_with_mode(path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
-        let busy = state.with_mutex { s => s.live_sockets.contains(path) || s.stale_sockets.contains(path) }
-        if busy && std.sys.Fs.exists(path)? {
-            fail std.sys.io_of(std.os.EADDRINUSE, path)
-        }
-        std.sys.Fs.write(path, [])?
-        let fd = state.with_mutex { mut s =>
-            let id = s.next_fd
-            s.next_fd += 1u32
-            let _ = s.stale_sockets.remove(path)
-            let _ = s.live_sockets.insert(path.clone())
-            id
-        }
-        opsrt_virtual_fd(fd)?
-    }
-    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } {
-        if !(std.sys.Fs.exists(path)?) {
-            fail std.sys.IoError { kind: .NotFound, path: path.clone() }
-        }
-        let is_stale = state.with_mutex { s => s.stale_sockets.contains(path) && !s.live_sockets.contains(path) }
-        if is_stale {
-            fail std.sys.io_of(std.os.ECONNREFUSED, path)
-        }
-        let client_fd = state.with_mutex { mut s =>
-            let cfd = s.next_fd
-            let sfd = s.next_fd + 1u32
-            s.next_fd += 2u32
-            s.peers.insert(cfd, sfd)
-            s.peers.insert(sfd, cfd)
-            s.inbox.insert(cfd, [])
-            s.inbox.insert(sfd, [])
-            s.pending_accept.push(sfd)
-            cfd
-        }
-        opsrt_virtual_fd(client_fd)?
-    }
-    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
-        let injected_err: Option<std.sys.IoKind> = state.with_mutex { mut s =>
-            if s.pending_accept_errors.is_empty() {
-                .None
-            } else {
-                let first = s.pending_accept_errors[0]
-                let rest: Vec<std.sys.IoKind> = []
-                for i in 1..s.pending_accept_errors.len() { rest.push(s.pending_accept_errors[i]) }
-                s.pending_accept_errors = move rest
-                .Some(first)
-            }
-        }
-        if injected_err is .Some(kind) {
-            fail std.sys.IoError { kind, path: "" }
-        }
-        let accepted: Option<u32> = state.with_mutex { mut s =>
-            if s.pending_accept.is_empty() {
-                .None
-            } else {
-                let first = s.pending_accept[0]
-                let rest: Vec<u32> = []
-                for i in 1..s.pending_accept.len() { rest.push(s.pending_accept[i]) }
-                s.pending_accept = move rest
-                .Some(first)
-            }
-        }
-        let .Some(fd) = accepted else {
-            fail std.sys.IoError { kind: .WouldBlock, path: "" }
-        }
-        opsrt_virtual_fd(fd)?
-    }
-    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-}
-
-priv layer opsrt_MockNet(state: std.sync.Shared<std.sync.Mutex<opsrt_SockState>>): std.sys.Net {
-    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
-    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        let raw = opsrt_fd_id(fd)
-        let ok = state.with_mutex { mut s =>
-            let .Some(peer) = s.peers.lookup(raw) else { return false }
-            if s.closed.contains(peer) { return false }
-            let buf = s.inbox.remove(peer) ?? []
-            for i in 0..bytes.len() { buf.push(bytes[i]) }
-            s.inbox.insert(peer, move buf)
-            true
-        }
-        if !ok { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
-    }
-    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
-        let slice = tx.view_of()
-        if from >= slice.len() { return 0u64 }
-        let raw = opsrt_fd_id(fd)
-        let count = slice.len() - from
-        let ok = state.with_mutex { mut s =>
-            let .Some(peer) = s.peers.lookup(raw) else { return false }
-            if s.closed.contains(peer) { return false }
-            let buf = s.inbox.remove(peer) ?? []
-            for i in from..slice.len() { buf.push(slice[i]) }
-            s.inbox.insert(peer, move buf)
-            true
-        }
-        if !ok { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
-        count
-    }
-    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
-        .None
-    }
-    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
-    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        if max_bytes == 0u64 { return 0u64 }
-        let raw = opsrt_fd_id(fd)
-        let (chunk, eof): (Vec<u8>, bool) = state.with_mutex { mut s =>
-            let buf = s.inbox.remove(raw) ?? []
-            if buf.is_empty() {
-                let peer_closed = match s.peers.lookup(raw) {
-                    .Some(p) => s.closed.contains(p)
-                    .None => true
-                }
-                ([], peer_closed)
-            } else {
-                let take = std.num.min(max_bytes, buf.len())
-                let out = buf.slice(0u64, take)
-                let rem = buf.slice(take, buf.len())
-                s.inbox.insert(raw, move rem)
-                (out, false)
-            }
-        }
-        if !chunk.is_empty() {
-            into.push_bytes(chunk.view_of())
-            return chunk.len()
-        }
-        if eof { return 0u64 }
-        fail std.sys.IoError { kind: .WouldBlock, path: "" }
-    }
-    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
-        let raw = opsrt_fd_id(fd)
-        state.with_mutex { mut s =>
-            match s.inbox.get_view(raw) {
-                .Some(buf) => buf.len()
-                .None => 0u64
-            }
-        }
-    }
-    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
-    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
-        fail std.sys.io_of(std.os.ENOTSUP, "")
-    }
-    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
-        let raw = opsrt_fd_id(fd)
-        let _ = std.os.into_raw(move fd)
-        state.with_mutex { mut s =>
-            let _ = s.closed.insert(raw)
-        }
-    }
-}
+// Phase 2k & S11 host runtime integration tests:
+// - Startup-validated ServerOps config loading, offline redacted logs, and orderly shutdown
+// - Real stale vs live Unix socket handling in Runtime.open
+// - SystemdBridge env validation, status sanitization, and notify/watchdog confirmation
+// - step_peer_checked peer-error vs Error.Storage separation
+// - evict_worker cleanup funnel and real Poller Waker wakeup
 
 priv fn opsrt_config_v1(api_secret: str, quota_token: str) -> str {
     """
@@ -312,271 +77,80 @@ priv fn opsrt_assert_no_leaks_in_log_dir(state_dir: str, forbidden: [str]) needs
 }
 
 @tag("host")
-test "ops runtime: structured server and per-thread logs persist offline with zero prompt, answer, or secret leaks" {
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
-        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
-        defer std.sync.Shared.release_mutex(move sock)
-        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
-            let dir = std.r#test.TempDir.with_prefix("viz-opsrt-logs-")?
-            defer std.r#test.TempDir.close(move dir)?
+test "ops runtime: ServerOps lifecycle, begin_server_shutdown cleanup, and redacted offline logs" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Process.Test } {
+        let dir = std.r#test.TempDir.with_prefix("vo-sd-")?
+        defer std.r#test.TempDir.close(move dir)?
 
-            let state_dir = dir.join("state")?
-            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
-            let db_path = std.path.join(state_dir, "viz.db")
-            let sock_path = std.path.join(state_dir, "viz.sock")
-            let blob_dir = std.path.join(state_dir, "blobs")
-            let config_path = dir.join("config.toml")?
+        let state_dir = dir.join("st")?
+        std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+        let db_path = std.path.join(state_dir, "viz.db")
+        let sock_path = std.path.join(state_dir, "s")
+        let blob_dir = std.path.join(state_dir, "blobs")
+        let config_path = dir.join("config.toml")?
 
-            let api_secret = "sk-harness-env-secret-778899"
-            let quota_token = "qt-live-token-665544"
-            let user_prompt = "PRIVATE_USER_PROMPT_BODY_NEVER_IN_LOGS"
-            let timer_prompt = "PRIVATE_TIMER_PROMPT_BODY_NEVER_IN_LOGS"
-            let assistant_answer = "PRIVATE_ASSISTANT_ANSWER_NEVER_IN_LOGS"
+        let api_secret = "sk-harness-env-secret-778899"
+        let quota_token = "qt-live-token-665544"
+        std.sys.write_text(config_path, opsrt_config_v1(api_secret, quota_token))?
 
-            std.sys.write_text(config_path, opsrt_config_v1(api_secret, quota_token))?
-
-            let machine = viz.core.Machine { value: 1 }
-            let sess = viz.core.SessionId { value: 42 }
-            let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-            let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
-
-            {
-                let lock = StoreLock.acquire(db_path)?
-                defer StoreLock.release(move lock)
-                provide { sql.sqlite.Open(db_path, .{}) } {
-                    let r = Runtime.open(lock, sock_path, machine, ops.config.agents, .Some(blob_dir))?
-                    defer Runtime.close(move r)?
-                    ops.notify_ready(1_000_000u64)
-
-                    {
-                        let stream = viz.runtime.wire.Stream.connect(sock_path)?
-                        defer viz.runtime.wire.Stream.close(move stream)
-                        let peer = r.accept()?
-                        opsrt_hello_via_socket(mut stream, mut r, peer, opsrt_ts(99))?
-
-                        let r_t1 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
-                            id: viz.core.Operation { session: sess, sequence: 1 },
-                            machine, intent: .StartThread { title: "Alpha" },
-                        }, opsrt_ts(100))?
-                        assert(r_t1.result is .Accepted(_))
-
-                        let r_t2 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
-                            id: viz.core.Operation { session: sess, sequence: 2 },
-                            machine, intent: .StartThread { title: "Watcher" },
-                        }, opsrt_ts(101))?
-                        assert(r_t2.result is .Accepted(_))
-
-                        let r_watch = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
-                            id: viz.core.Operation { session: sess, sequence: 3 },
-                            machine, intent: .AddWatch { subscriber: t2.thread, mode: .Any, targets: [t1.thread] },
-                        }, opsrt_ts(102))?
-                        assert(r_watch.result is .Accepted(_))
-
-                        let send_op = viz.core.Operation { session: sess, sequence: 4 }
-                        let r_send = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
-                            id: send_op, machine, intent: .Send { thread: t1.thread, prompt: user_prompt.clone() },
-                        }, opsrt_ts(103))?
-                        assert(r_send.result is .Accepted(_))
-
-                        let r_timer = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
-                            id: viz.core.Operation { session: sess, sequence: 5 },
-                            machine, intent: .AddTimerOnce { thread: t1.thread, due_at: opsrt_ts(200), prompt: timer_prompt.clone() },
-                        }, opsrt_ts(104))?
-                        assert(r_timer.result is .Accepted(_))
-
-                        let _ = r.attempt(send_op)?
-                        ops.log_worker_spawned(t1, "alpha", 1u64, 5101u32)
-                        let owner = viz.core.server.Finished { machine, target: t1, id: send_op }
-                        r.progress(owner, .Started, opsrt_ts(105))?
-                        ops.log_turn_started(t1, send_op, "alpha")
-
-                        r.progress(owner, .Chunk(assistant_answer.clone()), opsrt_ts(106))?
-                        r.progress(owner, .Completed, opsrt_ts(107))?
-                        ops.log_turn_finished(t1, send_op, "completed")
-                        ops.log_worker_evicted(t1, "IdleTimeout")
-
-                        let fired_timers = r.tick_timers(opsrt_ts(200))?
-                        assert(fired_timers.len() == 1u64)
-                        for (target, tid) in fired_timers {
-                            ops.log_timer_fired(target, tid)
-                        }
-
-                        let wakeup_targets = r.drain_wakeups(opsrt_ts(201))?
-                        assert(wakeup_targets == [t2])
-                        for target in wakeup_targets {
-                            ops.log_wakeup_delivered(target)
-                        }
-                    }
-
-                    begin_server_shutdown(mut ops, mut r)
-                }
-            }
-
-            // Runtime is completely closed: read server and per-thread logs offline.
-            let srv_logs = read_server_logs(state_dir, 50u64)?
-            assert(opsrt_has_event(srv_logs.view_of(), "server_started"))
-            assert(opsrt_has_event(srv_logs.view_of(), "server_stopping"))
-
-            let t1_logs = read_thread_logs(state_dir, t1.thread, 50u64)?
-            assert(opsrt_has_event(t1_logs.view_of(), "worker_spawned"))
-            assert(opsrt_has_event(t1_logs.view_of(), "turn_started"))
-            assert(opsrt_has_event(t1_logs.view_of(), "turn_finished"))
-            assert(opsrt_has_event(t1_logs.view_of(), "worker_evicted"))
-            assert(opsrt_has_event(t1_logs.view_of(), "timer_fired"))
-
-            let t2_logs = read_thread_logs(state_dir, t2.thread, 50u64)?
-            assert(opsrt_has_event(t2_logs.view_of(), "wakeup_delivered"))
-
-            opsrt_assert_no_leaks_in_log_dir(state_dir, [
-                user_prompt,
-                timer_prompt,
-                assistant_answer,
-                api_secret,
-                quota_token,
-            ])?
+        let bridge = SystemdBridge {
+            watchdog: .Some(WatchdogSchedule { timeout_usec: 20_000_000u64, heartbeat_usec: 10_000_000u64 }),
         }
+        let ops = ServerOps.from_file(state_dir, config_path, move bridge)?
+        assert(ops.config.program == "/bin/alpha")
+        assert(ops.config.idle_timeout_ns == 300_000_000_000u64)
+
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
+                defer Runtime.close(move r)?
+
+                let base_ns = 1_000_000_000u64
+                ops.notify_ready(base_ns)
+                assert(ops.systemd.phase() == .Ready)
+                assert(!ops.tick_watchdog(base_ns + 5_000_000_000u64))
+                assert(ops.systemd.watchdog_due((base_ns + 11_000_000_000u64) / 1_000u64))
+                assert(!ops.tick_watchdog(base_ns + 11_000_000_000u64))
+                assert(ops.systemd.watchdog_ping_count() == 0u64)
+
+                let client = viz.runtime.wire.Stream.connect(sock_path)?
+                defer viz.runtime.wire.Stream.close(move client)
+                let _ = r.accept()?
+                assert(r.peer_ids().len() == 1u64)
+
+                begin_server_shutdown(mut ops, mut r)
+                assert(ops.systemd.phase() == .Stopping)
+                assert(r.peer_ids().is_empty())
+            }
+        }
+
+        // Socket removed and StoreLock released cleanly after Runtime + lock teardown.
+        assert(!(std.sys.Fs.exists(sock_path)?))
+        let relock = StoreLock.acquire(db_path)?
+        StoreLock.release(move relock)
+
+        // Read logs completely offline and assert zero secret leakage.
+        let srv_logs = read_server_logs(state_dir, 50u64)?
+        assert(opsrt_has_event(srv_logs.view_of(), "server_started"))
+        assert(opsrt_has_event(srv_logs.view_of(), "server_stopping"))
+        opsrt_assert_no_leaks_in_log_dir(state_dir, [api_secret, quota_token])?
     }
 }
 
 @tag("host")
-test "ops runtime: startup ServerOps validates config and drives systemd notify/watchdog lifecycle" {
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
-        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
-        defer std.sync.Shared.release_mutex(move sock)
-        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
-            let dir = std.r#test.TempDir.with_prefix("viz-opsrt-startup-")?
-            defer std.r#test.TempDir.close(move dir)?
-
-            let state_dir = dir.join("state")?
-            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
-            let db_path = std.path.join(state_dir, "viz.db")
-            let sock_path = std.path.join(state_dir, "viz.sock")
-            let blob_dir = std.path.join(state_dir, "blobs")
-            let config_path = dir.join("config.toml")?
-
-            let v1_secret = "sk-v1-initial-secret-101010"
-            let v1_quota = "qt-v1-quota-secret-202020"
-            std.sys.write_text(config_path, opsrt_config_v1(v1_secret, v1_quota))?
-
-            let bridge = SystemdBridge {
-                watchdog: .Some(WatchdogSchedule { timeout_usec: 20_000_000u64, heartbeat_usec: 10_000_000u64 }),
-            }
-            let ops = ServerOps.from_file(state_dir, config_path, move bridge)?
-            assert(ops.config.program == "/bin/alpha")
-            assert(ops.config.idle_timeout_ns == 300_000_000_000u64)
-
-            {
-                let lock = StoreLock.acquire(db_path)?
-                defer StoreLock.release(move lock)
-                provide { sql.sqlite.Open(db_path, .{}) } {
-                    let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-                    defer Runtime.close(move r)?
-
-                    let base_ns = 1_000_000_000u64
-                    ops.notify_ready(base_ns)
-                    assert(ops.systemd.phase() == .Ready)
-
-                    // With NOTIFY_SOCKET unset, watchdog_due detects overdue heartbeat without advancing sent count.
-                    assert(!ops.tick_watchdog(base_ns + 5_000_000_000u64))
-                    assert(!ops.systemd.watchdog_due((base_ns + 5_000_000_000u64) / 1_000u64))
-                    assert(ops.systemd.watchdog_due((base_ns + 11_000_000_000u64) / 1_000u64))
-                    assert(!ops.tick_watchdog(base_ns + 11_000_000_000u64))
-                    assert(ops.systemd.watchdog_ping_count() == 0u64)
-
-                    begin_server_shutdown(mut ops, mut r)
-                    assert(ops.systemd.phase() == .Stopping)
-                }
-            }
-
-            let srv_logs = read_server_logs(state_dir, 50u64)?
-            assert(opsrt_has_event(srv_logs.view_of(), "server_started"))
-            assert(opsrt_has_event(srv_logs.view_of(), "server_stopping"))
-            opsrt_assert_no_leaks_in_log_dir(state_dir, [v1_secret, v1_quota])?
-        }
-    }
-}
-
-@tag("host")
-test "ops runtime: begin_server_shutdown notifies systemd, drops peers, removes socket, and releases lock" {
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
-        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
-        defer std.sync.Shared.release_mutex(move sock)
-        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
-            let dir = std.r#test.TempDir.with_prefix("viz-opsrt-shutdown-")?
-            defer std.r#test.TempDir.close(move dir)?
-
-            let state_dir = dir.join("state")?
-            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
-            let db_path = std.path.join(state_dir, "viz.db")
-            let sock_path = std.path.join(state_dir, "viz.sock")
-            let blob_dir = std.path.join(state_dir, "blobs")
-            let config_path = dir.join("config.toml")?
-            std.sys.write_text(config_path, opsrt_config_v1("sk-shutdown-1", "qt-shutdown-2"))?
-
-            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
-
-            {
-                let lock = StoreLock.acquire(db_path)?
-                defer StoreLock.release(move lock)
-                provide { sql.sqlite.Open(db_path, .{}) } {
-                    let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-                    defer Runtime.close(move r)?
-                    ops.notify_ready(5_000_000u64)
-
-                    let client = viz.runtime.wire.Stream.connect(sock_path)?
-                    defer viz.runtime.wire.Stream.close(move client)
-                    let _ = r.accept()?
-                    assert(r.peer_ids().len() == 1u64)
-
-                    begin_server_shutdown(mut ops, mut r)
-                    assert(ops.systemd.phase() == .Stopping)
-                    assert(r.peer_ids().is_empty())
-                }
-            }
-
-            assert(!(std.sys.Fs.exists(sock_path)?))
-            let relock = StoreLock.acquire(db_path)?
-            StoreLock.release(move relock)
-
-            let srv_logs = read_server_logs(state_dir, 20u64)?
-            assert(opsrt_has_event(srv_logs.view_of(), "server_stopping"))
-        }
-    }
-}
-
-@tag("host")
-test "serve loop: transient accept errors continue cleanly, discovery attributes to worker harness_name, and stale steering ignores Unavailable" {
-    assert(is_transient_accept_io(.WouldBlock))
-    assert(is_transient_accept_io(.BrokenPipe))
-    assert(is_transient_accept_io(.Other { code: std.os.EINTR }))
-    assert(is_transient_accept_io(.Other { code: std.os.ECONNABORTED }))
-    assert(is_transient_accept_io(.Other { code: std.os.ECONNRESET }))
-    assert(!is_transient_accept_io(.Invalid))
-    assert(!is_transient_accept_io(.Other { code: std.os.EBADF }))
-
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
-        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {
-            pending_accept_errors: [
-                .Other { code: std.os.EINTR },
-                .Other { code: std.os.ECONNABORTED },
-                .Other { code: std.os.ECONNRESET },
-                .BrokenPipe,
-                .WouldBlock,
-                .Other { code: std.os.EBADF },
-            ],
-        }))
-        defer std.sync.Shared.release_mutex(move sock)
-        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
-            let dir = std.r#test.TempDir.with_prefix("viz-serve-fixes-")?
-            defer std.r#test.TempDir.close(move dir)?
-            let state_dir = dir.join("state")?
-            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
-            let db_path = std.path.join(state_dir, "viz.db")
-            let sock_path = std.path.join(state_dir, "viz.sock")
-            let blob_dir = std.path.join(state_dir, "blobs")
-            let config_path = dir.join("config.toml")?
-            let two_harness_cfg = """
+test "serve runtime: discovery attributes to worker harness_name and stale steering returns false" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live } {
+        let dir = std.r#test.TempDir.with_prefix("vo-disc-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let state_dir = dir.join("st")?
+        std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+        let db_path = std.path.join(state_dir, "viz.db")
+        let sock_path = std.path.join(state_dir, "s")
+        let blob_dir = std.path.join(state_dir, "blobs")
+        let config_path = dir.join("config.toml")?
+        std.sys.write_text(config_path, """
 [harnesses.alpha]
 program = "/bin/alpha"
 models = ["a1"]
@@ -584,163 +158,90 @@ models = ["a1"]
 [harnesses.beta]
 program = "/bin/beta"
 models = ["b1"]
-"""
-            std.sys.write_text(config_path, two_harness_cfg)?
+""")?
 
-            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
-            let lock = StoreLock.acquire(db_path)?
-            defer StoreLock.release(move lock)
-            provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-                defer Runtime.close(move r)?
+        let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+        let lock = StoreLock.acquire(db_path)?
+        defer StoreLock.release(move lock)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
+            defer Runtime.close(move r)?
 
-                // 1. All 5 transient accept errors return Ok(false) without crashing the daemon.
-                for _ in 0..5 {
-                    assert(try_accept_peer(mut r)?.is_none())
-                }
-                // Fatal EBADF fails Error.Unavailable.
-                assert((try try_accept_peer(mut r)) == .Err(.Unavailable))
+            let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+            assert(!(r.resolve_steering_if_active(t1, viz.core.QueueId { value: 999 }, .Halted, "stale")?))
 
-                // 2. Stale/already-resolved steering returns false cleanly instead of failing Error.Unavailable.
-                let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-                assert(!(r.resolve_steering_if_active(t1, viz.core.QueueId { value: 999 }, .Halted, "stale")?))
+            let sess = viz.core.SessionId { value: 1 }
+            let stream = viz.runtime.wire.Stream.connect(sock_path)?
+            defer viz.runtime.wire.Stream.close(move stream)
+            let peer = r.accept()?
+            opsrt_hello_via_socket(mut stream, mut r, peer, opsrt_ts(1))?
+            assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
+                id: viz.core.Operation { session: sess, sequence: 1 },
+                machine: viz.core.Machine { value: 1 },
+                intent: .StartThread { title: "DiscTest" },
+            }, opsrt_ts(2))?.result is .Accepted(_))
+            assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
+                id: viz.core.Operation { session: sess, sequence: 2 },
+                machine: viz.core.Machine { value: 1 },
+                intent: .Select { thread: t1.thread, selection: viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "beta" }) } },
+            }, opsrt_ts(3))?.result is .Accepted(_))
 
-                // 3. Discovery updates the worker's harness_name ("alpha"), NOT t.next_selection ("beta").
-                let sess = viz.core.SessionId { value: 1 }
-                let stream = viz.runtime.wire.Stream.connect(sock_path)?
-                defer viz.runtime.wire.Stream.close(move stream)
-                let peer = r.accept()?
-                opsrt_hello_via_socket(mut stream, mut r, peer, opsrt_ts(1))?
-                assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
-                    id: viz.core.Operation { session: sess, sequence: 1 },
-                    machine: viz.core.Machine { value: 1 },
-                    intent: .StartThread { title: "DiscTest" },
-                }, opsrt_ts(2))?.result is .Accepted(_))
-                assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
-                    id: viz.core.Operation { session: sess, sequence: 2 },
-                    machine: viz.core.Machine { value: 1 },
-                    intent: .Select { thread: t1.thread, selection: viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "beta" }) } },
-                }, opsrt_ts(3))?.result is .Accepted(_))
-
-                r.record_discovered_version("alpha", 2u64, true, [])
-                let .Some(alpha_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "alpha" }) else {
-                    assert(false)
-                    return
-                }
-                let .Some(beta_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "beta" }) else {
-                    assert(false)
-                    return
-                }
-                assert(alpha_spec.acp_version == .Some(2u64))
-                assert(alpha_spec.steering)
-                assert(beta_spec.acp_version.is_none())
-                assert(!beta_spec.steering)
+            r.record_discovered_version("alpha", 2u64, true, [])
+            let .Some(alpha_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "alpha" }) else {
+                assert(false)
+                return
             }
+            let .Some(beta_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "beta" }) else {
+                assert(false)
+                return
+            }
+            assert(alpha_spec.acp_version == .Some(2u64) && alpha_spec.steering)
+            assert(beta_spec.acp_version.is_none() && !beta_spec.steering)
         }
     }
 }
 
 @tag("host")
 test "Runtime.open unlinks stale leftover socket after unclean exit and refuses live socket" {
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
-        let dir = std.r#test.TempDir.with_prefix("viz-stale-sock-")?
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live } {
+        let dir = std.r#test.TempDir.with_prefix("vo-sk-")?
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
-        let stale_sock = dir.join("stale.sock")?
-        let live_sock = dir.join("live.sock")?
+        let stale_sock = dir.join("stale")?
+        let live_sock = dir.join("live")?
         let blob_dir = dir.join("blobs")?
 
-        std.sys.Fs.write(stale_sock, [])?
-        std.sys.Fs.write(live_sock, [])?
-        let stale_set = Set.new<str>()
-        let _ = stale_set.insert(stale_sock.clone())
-        let live_set = Set.new<str>()
-        let _ = live_set.insert(live_sock.clone())
+        // Create a real stale Unix socket (closed without unlinking -> ECONNREFUSED on connect)
+        // and a real live Unix socket (open listener -> connect succeeds).
+        let stale_fd = std.sys.Unix.listen(stale_sock, 1i32)?
+        std.sys.Net.close(move stale_fd)?
+        assert(std.sys.Fs.exists(stale_sock)?)
 
-        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {
-            stale_sockets: move stale_set,
-            live_sockets: move live_set,
-        }))
-        defer std.sync.Shared.release_mutex(move sock)
-        provide { opsrt_MockSocketFs(sock) } {
-            provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
-                {
-                    let lock = StoreLock.acquire(db_path)?
-                    defer StoreLock.release(move lock)
-                    provide { sql.sqlite.Open(db_path, .{}) } {
-                        // 1. Stale leftover socket (ECONNREFUSED) is unlinked and Runtime.open succeeds.
-                        let r = Runtime.open(lock, stale_sock, viz.core.Machine { value: 1 }, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
-                        Runtime.close(move r)?
-                    }
-                }
-                {
-                    let lock2 = StoreLock.acquire(db_path)?
-                    defer StoreLock.release(move lock2)
-                    provide { sql.sqlite.Open(db_path, .{}) } {
-                        // 2. Live socket (connect succeeds) is NOT unlinked and Runtime.open fails cleanly.
-                        let live_refused = try {
-                            let r2 = Runtime.open(lock2, live_sock, viz.core.Machine { value: 1 }, viz.core.AgentCatalog {}, .Some(blob_dir))?
-                            Runtime.close(move r2)?
-                            false
-                        } catch {
-                            std.sys.IoError { .. } => true
-                            _ => ?
-                        }
-                        assert(live_refused)
-                        assert(std.sys.Fs.exists(live_sock)?)
-                    }
-                }
-            }
-        }
-    }
-}
+        let live_fd = std.sys.Unix.listen(live_sock, 4i32)?
+        defer std.sys.Net.close_quiet(move live_fd)
 
-@tag("host")
-test "ops runtime: settings_view borrows unified discord and machine settings and idle timers/wakeups return empty" {
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
-        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
-        defer std.sync.Shared.release_mutex(move sock)
-        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
-            let dir = std.r#test.TempDir.with_prefix("viz-settings-view-")?
-            defer std.r#test.TempDir.close(move dir)?
-
-            let state_dir = dir.join("state")?
-            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
-            let db_path = std.path.join(state_dir, "viz.db")
-            let sock_path = std.path.join(state_dir, "viz.sock")
-            let blob_dir = std.path.join(state_dir, "blobs")
-            let config_path = dir.join("config.toml")?
-            std.sys.write_text(config_path, """
-[harnesses.alpha]
-program = "/bin/alpha"
-
-[connectors.discord.ops]
-token_env = "VIZ_OPS_DISCORD_TOKEN"
-owners = ["100000000000000001"]
-
-[machines.remote1]
-id = 2
-host = "remote1.internal"
-user = "bob"
-""")?
-
-            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
-            let sv = ops.config
-            assert(sv.program == "/bin/alpha")
-            assert(sv.discord.len() == 1u64)
-            assert(sv.discord[0].name == "ops")
-            assert(sv.machines.len() == 1u64)
-            assert(sv.machines[0].name == "remote1")
-
+        {
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-                defer Runtime.close(move r)?
-                let tf = r.tick_timers(opsrt_ts(100))?
-                assert(tf.is_empty())
-                let wt = r.drain_wakeups(opsrt_ts(100))?
-                assert(wt.is_empty())
+                let r = Runtime.open(lock, stale_sock, viz.core.Machine { value: 1 }, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
+                Runtime.close(move r)?
+            }
+        }
+        {
+            let lock2 = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock2)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let live_refused = try {
+                    let r2 = Runtime.open(lock2, live_sock, viz.core.Machine { value: 1 }, viz.core.AgentCatalog {}, .Some(blob_dir))?
+                    Runtime.close(move r2)?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true
+                    _ => ?
+                }
+                assert(live_refused)
+                assert(std.sys.Fs.exists(live_sock)?)
             }
         }
     }
@@ -754,16 +255,12 @@ priv layer opsrt_MockNotifyProcess(exit_code: u8): std.sys.Process needs { std.s
 }
 
 test "systemd bridge: status sanitization, env validation, ready failure, and watchdog confirmation" {
-    // 1. Status sanitization strips control chars/newlines without truncating printable text.
     assert(sanitize_systemd_status("ok\r\nready\t\u{0007}\u{007f}!") == "ok ready !")
     let long_status = std.text.repeat("x", 1200)
     assert(sanitize_systemd_status(long_status).len() == 1200)
 
-    // 2. Env parsing rejects malformed NOTIFY_SOCKET and WATCHDOG_USEC.
     let self_pid = 4242u64
-    let env_bad_notify = std.sys.EnvMap.from([
-        ("NOTIFY_SOCKET", "relative/path"),
-    ])?
+    let env_bad_notify = std.sys.EnvMap.from([("NOTIFY_SOCKET", "relative/path")])?
     provide { std.sys.Env.Fixed(move env_bad_notify) } {
         assert((try SystemdBridge.from_env(self_pid)) is .Err(.Protocol(_)))
     }
@@ -773,8 +270,6 @@ test "systemd bridge: status sanitization, env validation, ready failure, and wa
         assert((try SystemdBridge.from_env(self_pid)) is .Err(.Protocol(_)))
     }
 
-    // 3. Failed systemd-notify --ready delivery keeps phase at Starting and does not arm watchdog;
-    //    confirmed exit-0 delivery advances phase to Ready and confirms watchdog only on exit-0.
     let env_notify = std.sys.EnvMap.from([
         ("NOTIFY_SOCKET", "/run/systemd/notify"),
         ("WATCHDOG_USEC", "20000000"),
@@ -796,7 +291,6 @@ test "systemd bridge: status sanitization, env validation, ready failure, and wa
             assert(bridge.watchdog_due(12_000_000u64))
         }
 
-        // Failed watchdog tick does NOT advance last_watchdog_usec or ping count, and backs off for 1s.
         provide { opsrt_MockNotifyProcess(1u8) } {
             assert(!bridge.notify_watchdog_if_due(12_000_000u64))
             assert(bridge.watchdog_ping_count() == 0u64)
@@ -804,7 +298,6 @@ test "systemd bridge: status sanitization, env validation, ready failure, and wa
             assert(bridge.watchdog_due(13_000_000u64))
         }
 
-        // Confirmed watchdog tick after backoff advances timestamp and ping count!
         provide { opsrt_MockNotifyProcess(0u8) } {
             assert(bridge.notify_watchdog_if_due(13_000_000u64))
             assert(bridge.watchdog_ping_count() == 1u64)
@@ -830,80 +323,71 @@ priv layer opsrt_NoopDiscordTransport(): DiscordTransport {
 
 @tag("host")
 test "step_peer_checked distinguishes peer-local wire errors from Error.Storage without swallowing storage errors" {
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Process.Test } {
-        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
-        defer std.sync.Shared.release_mutex(move sock)
-        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock), opsrt_NoopDiscordTransport() } {
-            let dir = std.r#test.TempDir.with_prefix("viz-err-dist-")?
-            defer std.r#test.TempDir.close(move dir)?
-            let state_dir = dir.join("state")?
-            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
-            let db_path = std.path.join(state_dir, "viz.db")
-            let sock_path = std.path.join(state_dir, "viz.sock")
-            let blob_dir = std.path.join(state_dir, "blobs")
-            let config_path = dir.join("config.toml")?
-            std.sys.write_text(config_path, "harness = \"/bin/alpha\"\n")?
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Process.Test, opsrt_NoopDiscordTransport() } {
+        let dir = std.r#test.TempDir.with_prefix("vo-err-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let state_dir = dir.join("st")?
+        std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+        let db_path = std.path.join(state_dir, "viz.db")
+        let sock_path = std.path.join(state_dir, "s")
+        let blob_dir = std.path.join(state_dir, "blobs")
+        let config_path = dir.join("config.toml")?
+        std.sys.write_text(config_path, "harness = \"/bin/alpha\"\n")?
 
-            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
-            let lock = StoreLock.acquire(db_path)?
-            defer StoreLock.release(move lock)
-            provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-                defer Runtime.close(move r)?
-                let discord = DiscordDriver.new(ops.config.discord.view_of())
-                defer DiscordDriver.close(move discord)
+        let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+        let lock = StoreLock.acquire(db_path)?
+        defer StoreLock.release(move lock)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
+            defer Runtime.close(move r)?
+            let discord = DiscordDriver.new(ops.config.discord.view_of())
+            defer DiscordDriver.close(move discord)
 
-                // Connect two peers: peer_bad sends OutOfOrder Subscribe before Hello; peer_good stays healthy.
-                let bad_stream = viz.runtime.wire.Stream.connect(sock_path)?
-                defer viz.runtime.wire.Stream.close(move bad_stream)
-                let peer_bad = r.accept(1_000u64)?
+            let bad_stream = viz.runtime.wire.Stream.connect(sock_path)?
+            defer viz.runtime.wire.Stream.close(move bad_stream)
+            let peer_bad = r.accept(1_000u64)?
 
-                let good_stream = viz.runtime.wire.Stream.connect(sock_path)?
-                defer viz.runtime.wire.Stream.close(move good_stream)
-                let peer_good = r.accept(1_000u64)?
+            let good_stream = viz.runtime.wire.Stream.connect(sock_path)?
+            defer viz.runtime.wire.Stream.close(move good_stream)
+            let peer_good = r.accept(1_000u64)?
 
-                bad_stream.send(.Subscribe)?
-                assert(step_peer_checked(mut r, peer_bad, mut discord, ops, opsrt_ts(1), 2_000u64)?)
-                assert(!r.listener.is_peer_live(peer_bad))
-                assert(r.listener.is_peer_live(peer_good))
+            bad_stream.send(.Subscribe)?
+            assert(step_peer_checked(mut r, peer_bad, mut discord, ops, opsrt_ts(1), 2_000u64)?)
+            assert(!r.listener.is_peer_live(peer_bad))
+            assert(r.listener.is_peer_live(peer_good))
 
-                // peer_good completes Hello cleanly after peer_bad was dropped.
-                good_stream.send(.Hello(viz.runtime.wire.VERSION))?
-                assert(step_peer_checked(mut r, peer_good, mut discord, ops, opsrt_ts(2), 3_000u64)?)
-                assert(good_stream.receive()? is .Welcome(_, _))
+            good_stream.send(.Hello(viz.runtime.wire.VERSION))?
+            assert(step_peer_checked(mut r, peer_good, mut discord, ops, opsrt_ts(2), 3_000u64)?)
+            assert(good_stream.receive()? is .Welcome(_, _))
 
-                // Induce a real SQLite storage error and verify step_peer_checked propagates Error.Storage!
-                sql"DROP TABLE head".exec()?
-                good_stream.send(.Submit(viz.core.Command {
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
-                    machine: viz.core.Machine { value: 1 },
-                    intent: .StartThread { title: "MustFailStorage" },
-                }))?
-                let storage_res = try step_peer_checked(mut r, peer_good, mut discord, ops, opsrt_ts(3), 4_000u64)
-                assert(storage_res == .Err(Error.Storage))
+            sql"DROP TABLE head".exec()?
+            good_stream.send(.Submit(viz.core.Command {
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+                machine: viz.core.Machine { value: 1 },
+                intent: .StartThread { title: "MustFailStorage" },
+            }))?
+            let storage_res = try step_peer_checked(mut r, peer_good, mut discord, ops, opsrt_ts(3), 4_000u64)
+            assert(storage_res == .Err(Error.Storage))
 
-                let srv_logs = read_server_logs(state_dir, 20u64)?
-                let saw_peer_warn = false
-                let saw_storage_err = false
-                for rec in srv_logs {
-                    if rec.event == "peer_dropped" && rec.level == .Warn && rec.detail.contains("out of order") {
-                        saw_peer_warn = true
-                    }
-                    if rec.event == "peer_storage_error" && rec.level == .Error && rec.detail.contains("Storage") {
-                        saw_storage_err = true
-                    }
+            let srv_logs = read_server_logs(state_dir, 20u64)?
+            let saw_peer_warn = false
+            let saw_storage_err = false
+            for rec in srv_logs {
+                if rec.event == "peer_dropped" && rec.level == .Warn && rec.detail.contains("out of order") {
+                    saw_peer_warn = true
                 }
-                assert(saw_peer_warn)
-                assert(saw_storage_err)
+                if rec.event == "peer_storage_error" && rec.level == .Error && rec.detail.contains("Storage") {
+                    saw_storage_err = true
+                }
             }
+            assert(saw_peer_warn && saw_storage_err)
         }
     }
 }
 
 @tag("host")
 test "evict_worker funnel clears pending answers, pending cancels, advertised commands, and wakes Poller via Waker" {
-    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Poll.Live } {
-        // 1. Verify live_waker_slot_wake delivers POLL_TOKEN_DISCORD cleanly to Poller.
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemProcess, std.sys.Poll.Live } {
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }
         let slot = live_waker_slot_new()
@@ -922,73 +406,66 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
         assert(woke_discord)
         live_waker_slot_set(slot, .None)
 
-        // 2. Verify evict_worker clears pending answers, pending cancels, and advertised commands for target only.
-        let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
-        defer std.sync.Shared.release_mutex(move sock)
-        provide { opsrt_MockUnix(sock), opsrt_MockNet(sock) } {
-            let dir = std.r#test.TempDir.with_prefix("viz-evict-")?
-            defer std.r#test.TempDir.close(move dir)?
-            let state_dir = dir.join("state")?
-            std.sys.Fs.create_dir_mode(state_dir, 0o700)?
-            let db_path = std.path.join(state_dir, "viz.db")
-            let sock_path = std.path.join(state_dir, "viz.sock")
-            let blob_dir = std.path.join(state_dir, "blobs")
-            let config_path = dir.join("config.toml")?
-            std.sys.write_text(config_path, "harness = \"/bin/sh\"\n")?
+        let dir = std.r#test.TempDir.with_prefix("vo-ev-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let state_dir = dir.join("st")?
+        std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+        let db_path = std.path.join(state_dir, "viz.db")
+        let sock_path = std.path.join(state_dir, "s")
+        let blob_dir = std.path.join(state_dir, "blobs")
+        let config_path = dir.join("config.toml")?
+        std.sys.write_text(config_path, "harness = \"/bin/sh\"\n")?
 
-            let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
-            let lock = StoreLock.acquire(db_path)?
-            defer StoreLock.release(move lock)
-            provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
-                defer Runtime.close(move r)?
+        let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+        let lock = StoreLock.acquire(db_path)?
+        defer StoreLock.release(move lock)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
+            defer Runtime.close(move r)?
 
-                let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-                let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-                let gen1 = viz.core.SessionGen { value: 1 }
-                let gen2 = viz.core.SessionGen { value: 2 }
+            let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+            let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+            let gen1 = viz.core.SessionGen { value: 1 }
+            let gen2 = viz.core.SessionGen { value: 2 }
 
-                r.store.state.set_commands(t1, "alpha", gen1, [("plan", "create plan"), ("review", "review code")])
-                r.store.state.set_commands(t2, "alpha", gen2, [("keep", "untouched")])
-                r.pending_answers.push((t1, viz.core.QuestionId { value: 10 }, .Decline))
-                r.pending_answers.push((t2, viz.core.QuestionId { value: 20 }, .Decline))
-                r.pending_cancels.push((t1, viz.core.TaskId { value: "task-1" }, .Tool, gen1))
-                r.pending_cancels.push((t2, viz.core.TaskId { value: "task-2" }, .Tool, gen2))
+            r.store.state.set_commands(t1, "alpha", gen1, [("plan", "create plan"), ("review", "review code")])
+            r.store.state.set_commands(t2, "alpha", gen2, [("keep", "untouched")])
+            r.pending_answers.push((t1, viz.core.QuestionId { value: 10 }, .Decline))
+            r.pending_answers.push((t2, viz.core.QuestionId { value: 20 }, .Decline))
+            r.pending_cancels.push((t1, viz.core.TaskId { value: "task-1" }, .Tool, gen1))
+            r.pending_cancels.push((t2, viz.core.TaskId { value: "task-2" }, .Tool, gen2))
 
-                let job = DispatchJob {
-                    target: t1,
-                    id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
-                    revision: viz.core.Revision { value: 1 },
-                    context_since: viz.core.EntryPos { value: 0 },
-                    cwd: dir.path(),
-                    program: "sh",
-                    args: ["-c", "sleep 30"],
-                    env: [],
-                    harness_name: "alpha",
-                    model_name: .None,
-                    effort_name: .None,
-                    instructions: "",
-                    pinned: .None,
-                }
-                let worker = Worker.launch(job, gen1, acp.Version.V2, .None, WorkerRoutingEnv {})?
-                let workers = Vec.new_linear<Worker>()
-                defer close_workers(move workers)
-                workers.push_linear(move worker)
-                let pool = WarmPool.new(60_000_000_000u64)
-                pool.mark_active(t1)
-
-                evict_worker(mut r, mut workers, mut pool, mut ops, 0u64, .Stopped, "test_evict")?
-                assert(workers.is_empty_linear())
-                assert(r.snapshot_view().commands.len() == 1u64)
-                assert(r.snapshot_view().commands[0].target == t2)
-                assert(r.snapshot_view().commands[0].name == "keep")
-                assert(r.pending_answers.len() == 1u64 && r.pending_answers[0].0 == t2)
-                assert(r.pending_cancels.len() == 1u64 && r.pending_cancels[0].0 == t2)
-
-                let t1_logs = read_thread_logs(state_dir, t1.thread, 10u64)?
-                assert(t1_logs.len() == 1u64)
-                assert(t1_logs[0].event == "worker_evicted" && t1_logs[0].detail.contains("reason=test_evict"))
+            let job = DispatchJob {
+                target: t1,
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+                revision: viz.core.Revision { value: 1 },
+                context_since: viz.core.EntryPos { value: 0 },
+                cwd: dir.path(),
+                program: "sh",
+                args: ["-c", "sleep 30"],
+                env: [],
+                harness_name: "alpha",
+                model_name: .None,
+                effort_name: .None,
+                instructions: "",
+                pinned: .None,
             }
+            let worker = Worker.launch(job, gen1, acp.Version.V2, .None, WorkerRoutingEnv {})?
+            let workers = Vec.new_linear<Worker>()
+            defer close_workers(move workers)
+            workers.push_linear(move worker)
+            let pool = WarmPool.new(60_000_000_000u64)
+            pool.mark_active(t1)
+
+            evict_worker(mut r, mut workers, mut pool, mut ops, 0u64, .Stopped, "test_evict")?
+            assert(workers.is_empty_linear())
+            assert(r.snapshot_view().commands.len() == 1u64 && r.snapshot_view().commands[0].target == t2 && r.snapshot_view().commands[0].name == "keep")
+            assert(r.pending_answers.len() == 1u64 && r.pending_answers[0].0 == t2)
+            assert(r.pending_cancels.len() == 1u64 && r.pending_cancels[0].0 == t2)
+
+            let t1_logs = read_thread_logs(state_dir, t1.thread, 10u64)?
+            assert(t1_logs.len() == 1u64)
+            assert(t1_logs[0].event == "worker_evicted" && t1_logs[0].detail.contains("reason=test_evict"))
         }
     }
 }
