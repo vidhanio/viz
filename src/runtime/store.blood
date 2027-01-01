@@ -19,26 +19,32 @@ priv fn migrations() -> Vec<sql.Migration> {
 
 priv fn open_store(existed: bool, machine: viz.core.Machine, cwd: str, agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
     if !existed && cwd.len() > 1024 { fail .Usage }
+    // Configure connection-local safety pragmas BEFORE probing or touching the database.
+    sql.sqlite.Sqlite.pragma_exec("busy_timeout = 5000")?
     sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
-    sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
-    sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
     if existed {
-        // Check head format and machine BEFORE calling sql.migrate so we never
-        // mutate an existing unversioned, incompatible, or foreign database.
+        // Probe head format and machine BEFORE setting journal_mode = WAL or running sql.migrate
+        // so an existing unversioned, incompatible, or foreign database is never mutated on disk.
         let .Some(head) = sql"SELECT machine, instance, version, revision, cwd, next_project, next_thread, next_queue, next_question, next_timer, next_watch FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".query_opt<Head>()? else { fail .Decode }
         if unsigned(head.machine)? != machine.value { fail .Usage }
+        sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+        sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
         let _ = sql.migrate(migrations().view_of())?
         return hydrate_store(head, machine, agents)?
     }
     let state = viz.core.server.State.new(machine, cwd)
     state.set_agent_catalog(agents)
-    let _ = sql.migrate(migrations().view_of())?
     let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail .Internal }
     let instance = viz.core.StoreId { value: std.bytes.load_u64_be(bytes, 0) }
     let owner = "${machine.value}"
     let token = "${instance.value}"
+    sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+    sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
+    let _ = sql.migrate(migrations().view_of())?
     sql.tx_write(|mut tx: sql.Tx| {
         let _ = tx.exec(sql"INSERT INTO head(singleton, format, cwd, machine, instance, version, revision, next_project, next_thread, next_queue, next_question, next_timer, next_watch) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0, 0, 1, 1, 1, 1, 1, 1)")?
+        let count = tx.scalar<u64>(sql"SELECT COUNT(*) FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT")?
+        if count != 1 { fail .Decode }
     })?
     Store { instance, server_cwd: cwd.clone(), state, timers: TimerBook.new() }
 }
@@ -90,20 +96,45 @@ priv fn load_blob_metadata(digest: viz.core.BlobDigest) -> Option<viz.core.BlobR
     })
 }
 
-priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Option<Vec<viz.core.AttachmentSlot>> needs { sql.Db } {
-    let out: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(attachments.len)
+priv const SQL_IN_CHUNK: u64 = 500u64
+
+priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Option<Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
+    if attachments.is_empty() { return .Some([]) }
+    let digests: Vec<str> = []
     for slot in attachments {
         if !slot.blob.digest.is_valid() { return .None }
-        let .Ok(meta_opt) = try load_blob_metadata(slot.blob.digest) else { return .None }
-        let .Some(canonical_blob) = meta_opt else { return .None }
+        if !digests.contains(slot.blob.digest.value) {
+            digests.push(slot.blob.digest.value.clone())
+        }
+    }
+    let by_digest = Map.new<str, viz.core.BlobRef>()
+    let off: u64 = 0
+    while off < digests.len() {
+        let end = std.num.min(off + SQL_IN_CHUNK, digests.len())
+        let chunk = digests.slice(off, end)
+        let in_digests = sql.list(chunk.view_of())
+        for row in (sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest IN $in_digests".query_as<BlobMetaRow>()?) {
+            let .Ok(parsed) = try viz.core.BlobDigest.parse(row.digest) else { fail .Decode }
+            by_digest.insert(row.digest.clone(), viz.core.BlobRef {
+                digest: parsed,
+                size_bytes: row.size,
+                mime: row.mime.clone(),
+                filename: row.filename.clone(),
+            })
+        }
+        off = end
+    }
+    let out: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(attachments.len)
+    for slot in attachments {
+        let .Some(canonical_blob) = by_digest.lookup(slot.blob.digest.value) else { return .None }
         out.push(viz.core.AttachmentSlot { position: slot.position, blob: canonical_blob })
     }
     .Some(out)
 }
 
-priv fn canonicalize_command_blobs(cmd: viz.core.Command) -> (viz.core.Command, bool) needs { sql.Db } {
+priv fn canonicalize_command_blobs(cmd: viz.core.Command) -> (viz.core.Command, bool) needs { sql.Db } fails { sql.Error } {
     match cmd.intent {
-        .Send { thread, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
+        .Send { thread, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of())? {
             .Some(canon) => (viz.core.Command {
                 id: cmd.id,
                 machine: cmd.machine,
@@ -111,7 +142,7 @@ priv fn canonicalize_command_blobs(cmd: viz.core.Command) -> (viz.core.Command, 
             }, true)
             .None => (cmd.clone(), false)
         }
-        .Queue { thread, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
+        .Queue { thread, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of())? {
             .Some(canon) => (viz.core.Command {
                 id: cmd.id,
                 machine: cmd.machine,
@@ -119,7 +150,7 @@ priv fn canonicalize_command_blobs(cmd: viz.core.Command) -> (viz.core.Command, 
             }, true)
             .None => (cmd.clone(), false)
         }
-        .EditQueue { thread, id, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
+        .EditQueue { thread, id, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of())? {
             .Some(canon) => (viz.core.Command {
                 id: cmd.id,
                 machine: cmd.machine,
@@ -141,7 +172,12 @@ priv fn delete_eligible_unreferenced_blobs(
 ) -> (Vec<viz.core.BlobDigest>, u64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> (Vec<viz.core.BlobDigest>, u64) {
         let referenced = in_mem_refs.clone()
-        for row in (tx.query_as<DigestRow>(sql"SELECT DISTINCT digest FROM attachment_refs")?) {
+        for row in (tx.query_as<DigestRow>(sql"""
+SELECT digest FROM entry_attachments
+UNION SELECT digest FROM turn_attachments
+UNION SELECT digest FROM queue_attachments
+UNION SELECT digest FROM receipt_item_attachments
+""")?) {
             if (try viz.core.BlobDigest.parse(row.digest)) is .Ok(d) {
                 let _ = referenced.insert(move d)
             }
@@ -154,7 +190,14 @@ priv fn delete_eligible_unreferenced_blobs(
             if now.value < row.created_at { continue }
             if now.value - row.created_at < retention_ns { continue }
             let dv = digest.value
-            let n = tx.exec(sql"DELETE FROM blobs WHERE digest=$dv AND NOT EXISTS (SELECT 1 FROM attachment_refs WHERE digest=$dv)")?
+            let n = tx.exec(sql"""
+DELETE FROM blobs
+WHERE digest=$dv
+  AND NOT EXISTS (SELECT 1 FROM entry_attachments WHERE digest=$dv)
+  AND NOT EXISTS (SELECT 1 FROM turn_attachments WHERE digest=$dv)
+  AND NOT EXISTS (SELECT 1 FROM queue_attachments WHERE digest=$dv)
+  AND NOT EXISTS (SELECT 1 FROM receipt_item_attachments WHERE digest=$dv)
+""")?
             if n > 0 { deleted.push(move digest) }
         }
         deleted.sort()
@@ -163,12 +206,39 @@ priv fn delete_eligible_unreferenced_blobs(
     })?
 }
 
-fn insert_attachment_refs(mut tx: sql.Tx, scope: str, owner_id: u64, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
+fn insert_entry_attachments(mut tx: sql.Tx, entry_cursor: u64, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
     for i in 0..attachments.len {
         let slot = attachments[i]
         let pos = slot.position
         let d = slot.blob.digest.value
-        let _ = tx.exec(sql"INSERT INTO attachment_refs(scope, owner_id, ord, position, digest) VALUES($scope,$owner_id,$i,$pos,$d)")?
+        let _ = tx.exec(sql"INSERT INTO entry_attachments(entry_cursor, ord, position, digest) VALUES($entry_cursor,$i,$pos,$d)")?
+    }
+}
+
+priv fn insert_turn_attachments(mut tx: sql.Tx, turn_revision: u64, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
+    for i in 0..attachments.len {
+        let slot = attachments[i]
+        let pos = slot.position
+        let d = slot.blob.digest.value
+        let _ = tx.exec(sql"INSERT INTO turn_attachments(turn_revision, ord, position, digest) VALUES($turn_revision,$i,$pos,$d)")?
+    }
+}
+
+priv fn insert_queue_attachments(mut tx: sql.Tx, queue_id: u64, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
+    for i in 0..attachments.len {
+        let slot = attachments[i]
+        let pos = slot.position
+        let d = slot.blob.digest.value
+        let _ = tx.exec(sql"INSERT INTO queue_attachments(queue_id, ord, position, digest) VALUES($queue_id,$i,$pos,$d)")?
+    }
+}
+
+priv fn insert_receipt_item_attachments(mut tx: sql.Tx, receipt_item_id: u64, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
+    for i in 0..attachments.len {
+        let slot = attachments[i]
+        let pos = slot.position
+        let d = slot.blob.digest.value
+        let _ = tx.exec(sql"INSERT INTO receipt_item_attachments(receipt_item_id, ord, position, digest) VALUES($receipt_item_id,$i,$pos,$d)")?
     }
 }
 
@@ -179,13 +249,12 @@ priv fn insert_turn_row(mut tx: sql.Tx, turn: view viz.core.Turn) needs { sql.Db
     let sequence = "${turn.id.sequence}"
     let prompt = turn.prompt
     let stamp = turn.accepted_at.value
-    let _ = tx.exec(sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, output, diagnostic, accepted_at, pending, attempted) VALUES($rev,$tid,$session,$sequence,'accepted',$prompt,'','',$stamp,1,0)")?
-    insert_attachment_refs(mut tx, "turn", rev, turn.attachments.view_of())?
+    let _ = tx.exec(sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, pending, attempted) VALUES($rev,$tid,$session,$sequence,'accepted',$prompt,'',$stamp,1,0)")?
+    insert_turn_attachments(mut tx, rev, turn.attachments.view_of())?
 }
 
 priv fn delete_queue_row(mut tx: sql.Tx, qid: viz.core.QueueId) needs { sql.Db } fails { sql.Error } {
     let id = qid.value
-    let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id=$id")?
     let _ = tx.exec(sql"DELETE FROM queue WHERE id=$id")?
 }
 
@@ -220,15 +289,15 @@ priv fn sync_thread_queue_rows(
         if existing.contains(id) {
             let _ = tx.exec(sql"UPDATE queue SET prompt=$prompt, mode=$mode, state=$state, note=$note, position=$pos WHERE id=$id")?
             if edited == .Some(item.id) {
-                let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id=$id")?
-                insert_attachment_refs(mut tx, "queue", id, item.attachments.view_of())?
+                let _ = tx.exec(sql"DELETE FROM queue_attachments WHERE queue_id=$id")?
+                insert_queue_attachments(mut tx, id, item.attachments.view_of())?
             }
         } else {
             let session = "${item.operation.session.value}"
             let sequence = "${item.operation.sequence}"
             let stamp = item.accepted_at.value
             let _ = tx.exec(sql"INSERT INTO queue(id, thread_id, session, sequence, prompt, mode, state, note, accepted_at, position) VALUES($id,$tid,$session,$sequence,$prompt,$mode,$state,$note,$stamp,$pos)")?
-            insert_attachment_refs(mut tx, "queue", id, item.attachments.view_of())?
+            insert_queue_attachments(mut tx, id, item.attachments.view_of())?
         }
     }
     for id in existing.items_view() {
@@ -377,7 +446,7 @@ priv fn mark_wakeups_delivered_tx(mut tx: sql.Tx, keys: [viz.core.server.WakeupK
     }
 }
 
-priv fn persist_thread_usage(target: viz.core.Target, report: viz.core.server.UsageReport) needs { sql.Db } fails { sql.Error } {
+priv fn persist_thread_usage(target: viz.core.Target, report: view viz.core.server.UsageReport) needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
     let rev = report.revision.value
     let in_tok = report.input_tokens
@@ -456,7 +525,7 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
             let qid = item.id.value
             let prompt = item.prompt
             let row_id = tx.scalar<u64>(sql"INSERT INTO receipt_items(session, sequence, kind, group_ord, item_ord, target_project, target_thread, queue_id, prompt) VALUES($session,$sequence,'taken',0,$item_ord,$tp,$tt,$qid,$prompt) RETURNING id")?
-            insert_attachment_refs(mut tx, "receipt_item", row_id, item.attachments.view_of())?
+            insert_receipt_item_attachments(mut tx, row_id, item.attachments.view_of())?
         }
         for group_ord in 0u64..reply.halted.len() {
             let grp = reply.halted[group_ord]
@@ -467,7 +536,7 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
                 let qid = item.id.value
                 let prompt = item.prompt
                 let row_id = tx.scalar<u64>(sql"INSERT INTO receipt_items(session, sequence, kind, group_ord, item_ord, target_project, target_thread, queue_id, prompt) VALUES($session,$sequence,'halted',$group_ord,$item_ord,$tp,$tt,$qid,$prompt) RETURNING id")?
-                insert_attachment_refs(mut tx, "receipt_item", row_id, item.attachments.view_of())?
+                insert_receipt_item_attachments(mut tx, row_id, item.attachments.view_of())?
             }
         }
         if effect_opt is .Some(eff) {
@@ -710,7 +779,7 @@ priv fn persist_delivery_plan(
             .Advance(owner, change, resolved_status, next_queue, halts_target, cancels_q, updated_watches) => {
                 let session = "${owner.id.session.value}"
                 let sequence = "${owner.id.sequence}"
-                let updated = match change {
+                let updated: i64 = match change {
                     .Started => {
                         if resolved_status == .Running {
                             tx.exec(sql"UPDATE turns SET status='running' WHERE session=$session AND sequence=$sequence AND status='accepted'")?
@@ -718,7 +787,8 @@ priv fn persist_delivery_plan(
                             tx.exec(sql"UPDATE turns SET status='stopping' WHERE session=$session AND sequence=$sequence AND status='stopping'")?
                         }
                     }
-                    .Chunk(text) => tx.exec(sql"UPDATE turns SET output=output || $text WHERE session=$session AND sequence=$sequence")?
+                    // Single-write streaming: assistant output lives authoritatively in `entries`.
+                    .Chunk(_) => 1i64
                     .Completed => tx.exec(sql"UPDATE turns SET status='completed', pending=0 WHERE session=$session AND sequence=$sequence")?
                     .Cancelled => tx.exec(sql"UPDATE turns SET status='cancelled', pending=0 WHERE session=$session AND sequence=$sequence")?
                     .Interrupted(reason) => tx.exec(sql"UPDATE turns SET status='interrupted', diagnostic=$reason, pending=0 WHERE session=$session AND sequence=$sequence")?
@@ -770,6 +840,7 @@ priv fn persist_delivery_plan(
                 if act.record_firing {
                     let inserted = tx.exec(sql"INSERT OR IGNORE INTO timer_firings(timer_id, scheduled_at) VALUES($tid, $sched)")?
                     if inserted != 1 { fail .Decode }
+                    let _ = tx.exec(sql"DELETE FROM timer_firings WHERE timer_id=$tid AND scheduled_at < $sched")?
                 }
                 match act.next_entry {
                     .Some(updated) => {
@@ -824,13 +895,13 @@ priv fn current_queue_bytes(items: [viz.core.QueueItem], skip_id: Option<viz.cor
     total
 }
 
-priv fn prepare(
+priv fn prepare_with_blobs(
     s: Store,
     cmd: viz.core.Command,
     now: viz.core.Timestamp,
-    directory_ok: bool = true,
-    repeating_next_due: Option<viz.core.Timestamp> = .None,
-    blobs: viz.core.server.BlobCheck = .Available,
+    directory_ok: bool,
+    repeating_next_due: Option<viz.core.Timestamp>,
+    blobs: viz.core.server.BlobCheck,
 ) -> Proposal fails { viz.runtime.wire.Error } {
     let plan = s.state.decide(cmd, now, viz.core.server.DecideContext { directory_ok, repeating_next_due, blobs })
     if plan.reply_view().result == .Refused(.Capacity) { fail .Limit }
@@ -850,6 +921,18 @@ priv fn prepare(
     Proposal { plan, now, directory_ok, repeating_next_due, blobs }
 }
 
+priv fn prepare(
+    s: Store,
+    cmd: viz.core.Command,
+    now: viz.core.Timestamp,
+    directory_ok: bool = true,
+    repeating_next_due: Option<viz.core.Timestamp> = .None,
+) -> Proposal needs { sql.Db } fails { sql.Error, viz.runtime.wire.Error } {
+    let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)?
+    let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
+    prepare_with_blobs(s, canon_cmd, now, directory_ok, repeating_next_due, blobs)?
+}
+
 priv struct SubmitEffects {
     priv reply: viz.core.Reply
     priv answered: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = .None
@@ -859,16 +942,6 @@ priv struct SubmitEffects {
 
 priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
     let proposal = move first
-    {
-        let first_cmd = proposal.plan.reply_view().command.clone()
-        if first_cmd.intent is .Send { attachments, .. } | .Queue { attachments, .. } | .EditQueue { attachments, .. } && !attachments.is_empty() {
-            let (canon_cmd, canon_ok) = canonicalize_command_blobs(first_cmd)
-            let canon_blobs: viz.core.server.BlobCheck = if canon_ok { .Available } else { .Missing }
-            if canon_cmd != first_cmd || canon_blobs != proposal.blobs {
-                proposal = prepare(s, canon_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, canon_blobs)?
-            }
-        }
-    }
     loop {
         let version = proposal.plan.version()
         if proposal.plan.records() {
@@ -915,7 +988,7 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
         // A database mismatch with no intervening local commit is fatal.
         if version == s.state.version() { fail .Stale }
         let retry_cmd = proposal.plan.reply_view().command.clone()
-        proposal = prepare(s, retry_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, proposal.blobs)?
+        proposal = prepare_with_blobs(s, retry_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, proposal.blobs)?
     }
 }
 

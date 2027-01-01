@@ -515,6 +515,7 @@ priv fn validate(
         }
         .Select { thread, selection } => {
             let .Some(target) = s.catalog.resolve_thread(thread) else { fail .UnknownThread }
+            state.check_thread_writable(target)?
             let existing: viz.core.AgentSelection = for t in s.catalog.threads {
                 if t.target == target { break t.next_selection.clone() }
             } else {
@@ -1081,7 +1082,10 @@ pub fn State.next_watch_id(s: State) -> u64 {
 }
 
 pub fn State.has_pending_wakeups(s: State) -> bool {
-    s.subscriptions.peek_next_wakeup(s.snapshot.catalog).is_some()
+    s.subscriptions.peek_next_wakeup_where(
+        s.snapshot.catalog,
+        { sub => !s.thread_archived(sub) && !s.thread_halted(sub) && s.can_accept_synthetic_dispatch(sub) },
+    ).is_some()
 }
 
 pub fn State.pending_wakeup_count(s: State) -> u64 {

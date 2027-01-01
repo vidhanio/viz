@@ -1080,12 +1080,13 @@ allowed_channels = ["300"]
                     assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
 
                     // Advancing to the next repeating deadline (12:00Z) fires ONCE, advances next_due to 13:00Z,
-                    // increments timer_firings to 2, and re-ticking 12:00Z is empty!
+                    // prunes the superseded timer_firings row so count stays O(1) (=1 at t_next_rep), and re-ticking 12:00Z is empty!
                     let fired2 = r.tick_timers(t_next_rep)?
                     assert(fired2.len() == 1u64)
                     assert(r.snapshot_view().timers.len() == 1u64)
                     assert(r.snapshot_view().timers[0].next_due == t_rep_13)
-                    assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 2u64)
+                    assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
+                    assert(sql"SELECT scheduled_at FROM timer_firings".scalar<u64>()? == t_next_rep.value)
                     assert(r.snapshot_view().queue.len() == 1u64)
                     assert(r.snapshot_view().queue[0].prompt == "Hourly ops check")
                     assert(r.tick_timers(t_next_rep)?.is_empty())

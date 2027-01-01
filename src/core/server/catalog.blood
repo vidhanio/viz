@@ -145,7 +145,10 @@ fn decide_rename(
 ) -> PlanEffect fails { viz.core.Refusal } {
     match target {
         .Project(pid) => if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
-        .Thread(tid) => if s.snapshot.catalog.resolve_thread(tid).is_none() { fail .UnknownThread }
+        .Thread(tid) => {
+            let .Some(t) = s.snapshot.catalog.resolve_thread(tid) else { fail .UnknownThread }
+            s.check_thread_writable(t)?
+        }
     }
     check_name(name)?
     .Rename { revision, target, name: name.clone() }
@@ -172,6 +175,7 @@ fn decide_move_thread(
     valid: bool,
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    s.check_thread_writable(target)?
     s.check_not_busy(target)?
     if cwd is .Some(dir) {
         check_path(dir, valid)?
@@ -229,6 +233,7 @@ fn decide_set_instructions(
     revision: viz.core.Revision,
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    s.check_thread_writable(target)?
     check_instructions(instructions)?
     .SetInstructions { revision, target, instructions: instructions.clone() }
 }
@@ -241,6 +246,7 @@ fn decide_update_bot(
     revision: viz.core.Revision,
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    s.check_thread_writable(target)?
     if instructions.is_none() && discord_profile == .Unchanged { fail .Invalid }
     let is_bot = for t in s.snapshot.catalog.threads {
         if t.target == target { break t.kind == .Bot }

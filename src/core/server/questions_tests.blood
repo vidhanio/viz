@@ -847,3 +847,54 @@ test "task cancellation validates against latest session generation via verify.S
     let proof = sp.try_conform(space, mut mutant, .{ name: "task_cancel_gen_mutant" })
     verify.breaks("stale_gen_cancel_mutant", proof, kind: .Some(.ConformDrift)).assert_caught()
 }
+
+priv fn arch_apply(mut st: State, m: viz.core.Machine, seq: u64, move intent: viz.core.Intent) -> viz.core.Reply {
+    let cmd = viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
+        machine: m,
+        intent,
+    }
+    let plan = st.decide(cmd, viz.core.Timestamp { value: seq })
+    let .Some(done) = st.commit(move plan) else { return viz.core.Reply { command: cmd, result: .Refused(.Invalid) } }
+    done.reply
+}
+
+test "archived threads refuse mutating commands and questions, while Restore/Delete and FormSubmit validation work" {
+    let m = viz.core.Machine { value: 11 }
+    let s = State.new(m, "/work")
+    let .Some(t1) = arch_apply(mut s, m, 1, .StartThread { title: "Regular" }).allocated else { assert false; return }
+    let .Some(bot) = arch_apply(mut s, m, 2, .CreateBot { title: "Bot", cwd: "", instructions: "hi" }).allocated else { assert false; return }
+    let .Some(other) = arch_apply(mut s, m, 3, .StartThread { title: "Other" }).allocated else { assert false; return }
+
+    // FormSubmit rejects empty, whitespace-only, or NUL-containing keys before archiving.
+    let qplan = s.plan_ask_question(t1, .Form { message: "config", schema_summary: "k=v" }, viz.core.Timestamp { value: 4 })?
+    let .Some(asked) = qplan.asked_question() else { assert false; return }
+    assert(s.commit_delivery(move qplan))
+    assert(arch_apply(mut s, m, 4, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("", "v")]) }).result == .Refused(.Invalid))
+    assert(arch_apply(mut s, m, 5, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("   ", "v")]) }).result == .Refused(.Invalid))
+    assert(arch_apply(mut s, m, 6, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("a\0b", "v")]) }).result == .Refused(.Invalid))
+    assert(arch_apply(mut s, m, 7, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("env", "prod")]) }).result is .Accepted(_))
+
+    // Archive both regular thread and bot.
+    assert(arch_apply(mut s, m, 8, .Archive(t1.thread)).result is .Accepted(_))
+    assert(arch_apply(mut s, m, 9, .Archive(bot.thread)).result is .Accepted(_))
+
+    // All mutating commands on archived threads are refused with .Archived.
+    assert(arch_apply(mut s, m, 10, .Rename { target: .Thread(t1.thread), name: "Nope" }).result == .Refused(.Archived))
+    assert(arch_apply(mut s, m, 11, .MoveThread { thread: t1.thread, cwd: .Some("/tmp") }).result == .Refused(.Archived))
+    assert(arch_apply(mut s, m, 12, .Select { thread: t1.thread, selection: viz.core.AgentSelection {} }).result == .Refused(.Archived))
+    assert(arch_apply(mut s, m, 13, .SetInstructions { thread: t1.thread, instructions: "new" }).result == .Refused(.Archived))
+    assert(arch_apply(mut s, m, 14, .UpdateBot { thread: bot.thread, instructions: .Some("new") }).result == .Refused(.Archived))
+    assert(arch_apply(mut s, m, 15, .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 500 }, prompt: "ping" }).result == .Refused(.Archived))
+    assert(arch_apply(mut s, m, 16, .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "r" }, cron: "0 * * * *", tz: "UTC", prompt: "ping" }).result == .Refused(.Archived))
+    assert(arch_apply(mut s, m, 17, .RelayMessage { from: t1.thread, to: other.thread, body: "hi" }).result == .Refused(.Archived))
+    assert(arch_apply(mut s, m, 18, .RelayMessage { from: other.thread, to: t1.thread, body: "hi" }).result == .Refused(.Archived))
+
+    // plan_ask_question rejects archived targets.
+    assert((try s.plan_ask_question(t1, .Url { message: "auth", url: "https://example.com" }, viz.core.Timestamp { value: 20 })).is_err())
+
+    // Restore and Delete still succeed on archived threads.
+    assert(arch_apply(mut s, m, 19, .Restore(t1.thread)).result is .Accepted(_))
+    let del_rev = s.snapshot_view().revision
+    assert(arch_apply(mut s, m, 20, .Delete { target: .Thread(bot.thread), seen: del_rev }).result is .Accepted(_))
+}

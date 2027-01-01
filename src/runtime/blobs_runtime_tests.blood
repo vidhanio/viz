@@ -22,9 +22,7 @@ priv fn rt_blob_submit(
     cmd: viz.core.Command,
     now: viz.core.Timestamp,
 ) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
-    let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)
-    let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
-    let proposal = prepare(store, canon_cmd, now, true, .None, blobs)?
+    let proposal = prepare(store, cmd, now, true, .None)?
     submit(mut store, move proposal)?
 }
 
@@ -154,12 +152,12 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 send_cmd_opt = .Some(send_cmd)
                 send_reply_opt = .Some(send_reply)
 
-                // Verify STRICT SQLite attachment_refs rows for turn and entry.
-                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='turn'".scalar<u64>()? == 3)
-                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='entry'".scalar<u64>()? == 3)
+                // Verify STRICT SQLite owner-specific FK attachment tables for turn and entry.
+                assert(sql"SELECT COUNT(*) FROM turn_attachments".scalar<u64>()? == 3)
+                assert(sql"SELECT COUNT(*) FROM entry_attachments".scalar<u64>()? == 3)
 
                 // Queue two attached prompts while turn 1 is pending: take back #1 (returns ordered slots in reply)
-                // and keep #2 queued so queue attachment_refs persist across restart!
+                // and keep #2 queued so queue_attachments persist across restart!
                 let q_slots: Vec<viz.core.AttachmentSlot> = [
                     viz.core.AttachmentSlot { position: 2, blob: doc_ref.clone() },
                     viz.core.AttachmentSlot { position: 5, blob: png_ref.clone() },
@@ -176,7 +174,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                     intent: .Queue { thread: t1.thread, prompt: "Keep queued", attachments: q_slots.clone() },
                 }
                 assert(rt_blob_submit(mut store, q_cmd2, rt_blob_ts(19))?.result is .Accepted(_))
-                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='queue'".scalar<u64>()? == 4)
+                assert(sql"SELECT COUNT(*) FROM queue_attachments".scalar<u64>()? == 4)
 
                 let q1_id = store.state.snapshot_view().queue[0].id
                 let tb_cmd = viz.core.Command {
@@ -186,7 +184,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 let tb_reply = rt_blob_submit(mut store, tb_cmd, rt_blob_ts(20))?
                 assert(tb_reply.result is .Accepted(_))
                 assert(tb_reply.taken.len() == 1 && tb_reply.taken[0].attachments == q_slots)
-                assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='queue'".scalar<u64>()? == 2)
+                assert(sql"SELECT COUNT(*) FROM queue_attachments".scalar<u64>()? == 2)
 
                 // Read transcript history and verify prompt entry preserves ordered attachments.
                 let page = read_history(store.state.snapshot_view(), viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?

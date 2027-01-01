@@ -97,3 +97,32 @@ test "P1-7: client usage summary saturates u64 token totals without overflow" {
     assert(summary.input_tokens == std.u64.MAX)
     assert(summary.output_tokens == std.u64.MAX)
 }
+
+test "client usage summary treats malformed or negative cost amounts as missing rather than zero" {
+    let machine = viz.core.Machine { value: 1 }
+    let t1 = destination(.Some(1), 1)
+    let t2 = destination(.Some(1), 2)
+    let t3 = destination(.Some(1), 3)
+    let catalog = viz.core.Catalog {
+        projects: [viz.core.Workspace { id: viz.core.Project { value: 1 }, name: "main", cwd: "/main" }]
+        threads: [
+            viz.core.Conversation { target: t1, title: "t1" }
+            viz.core.Conversation { target: t2, title: "t2" }
+            viz.core.Conversation { target: t3, title: "t3" }
+        ]
+    }
+    let usage = viz.core.UsageSnapshot {
+        threads: [
+            viz.core.ThreadUsageView { target: t1, revision: viz.core.Revision { value: 1 }, input_tokens: 10, output_tokens: 5, cost: .Some(viz.core.CostView { currency: viz.core.CurrencyCode { value: "USD" }, amount: "0.25" }) }
+            viz.core.ThreadUsageView { target: t2, revision: viz.core.Revision { value: 2 }, input_tokens: 20, output_tokens: 10, cost: .Some(viz.core.CostView { currency: viz.core.CurrencyCode { value: "USD" }, amount: "not-a-number" }) }
+            viz.core.ThreadUsageView { target: t3, revision: viz.core.Revision { value: 3 }, input_tokens: 30, output_tokens: 15, cost: .Some(viz.core.CostView { currency: viz.core.CurrencyCode { value: "USD" }, amount: "-1.00" }) }
+        ]
+    }
+    let c = Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
+    c.observe(viz.core.Snapshot { machine, revision: viz.core.Revision { value: 3 }, catalog, usage })
+    let summary = c.usage_view()
+    assert(summary.missing_cost_threads == 2)
+    assert(summary.currencies.len() == 1)
+    assert(summary.currencies[0].counted_threads == 1)
+    assert(summary.currencies[0].total == "0.25")
+}

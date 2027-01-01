@@ -145,9 +145,9 @@ test "in-memory store persists turns, history, and private session bindings with
         assert(persist_delivery_plan(store, start_plan, .Some(binding))?)
         assert(store.state.commit_delivery(move start_plan))
 
-        // Private session binding lives only in `sessions`, never in `turns`.
+        // Private session binding lives only in `sessions`, never in `turns`, and assistant output lives only in `entries`.
         assert(sql"SELECT status FROM turns WHERE revision=2".scalar<str>()? == "running")
-        assert(sql"SELECT output FROM turns WHERE revision=2".scalar<str>()? == "")
+        assert(sql"SELECT body FROM entries WHERE turn=2 AND kind='assistant'".scalar<str>()? == "")
         assert(sql"SELECT diagnostic FROM turns WHERE revision=2".scalar<str>()? == "")
         assert(sql"SELECT session_id FROM sessions WHERE thread_id=1 AND program='/bin/agent'".scalar<str>()? == secret_session)
 
@@ -157,7 +157,7 @@ test "in-memory store persists turns, history, and private session bindings with
         let chunk2 = store.state.plan_advance(owner, .Chunk("ld"))?
         assert(persist_delivery_plan(store, chunk2)?)
         assert(store.state.commit_delivery(move chunk2))
-        assert(sql"SELECT output FROM turns WHERE revision=2".scalar<str>()? == "world")
+        assert(sql"SELECT body FROM entries WHERE turn=2 AND kind='assistant'".scalar<str>()? == "world")
 
         // Mid-turn reopen restores running turn, output, pending, and attempted directly.
         let mid = open_store(true, machine, "")?
@@ -244,12 +244,13 @@ priv fn find_test_entries(store: Store, scope: viz.core.HistoryScope, term: str)
     read_history(store.state.snapshot_view(), viz.core.Query { scope, kind: .Search { term: term.clone() }, limit: 10 })?.entries
 }
 
-test "relational STRICT v3 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
+test "relational STRICT v4 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 4 }
         let store = open_store(false, machine, "/root")?
-        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 3)
+        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 4)
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
+        assert(sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000)
         assert(sql"SELECT COUNT(*) FROM projects".scalar<u64>()? == 0)
 
         let p1 = viz.core.Project { value: 1 }
@@ -689,10 +690,22 @@ test "open_store enables PRAGMA foreign_keys = ON and rejects oversized cwd befo
 
         let _store = open_store(false, machine, "/work")?
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
+        assert(sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000)
         // Foreign key enforcement rejects orphan thread referencing non-existent project.
         assert((try sql"INSERT INTO threads(id, project_id, title) VALUES(99, 99999, 'Orphan')".exec()).is_err())
-        // Foreign key enforcement rejects attachment_ref referencing missing blob digest.
-        assert((try sql"INSERT INTO attachment_refs(scope, owner_id, ord, position, digest) VALUES('turn', 1, 0, 0, '0000000000000000000000000000000000000000000000000000000000000000')".exec()).is_err())
+        // Foreign key enforcement rejects turn_attachments referencing missing turn or blob digest.
+        assert((try sql"INSERT INTO turn_attachments(turn_revision, ord, position, digest) VALUES(1, 0, 0, '0000000000000000000000000000000000000000000000000000000000000000')".exec()).is_err())
+        // Receipt XOR CHECK rejects both-NULL and both-non-NULL revision/refusal rows.
+        let zhash = Vec.filled<u8>(32, 0u8)
+        assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal) VALUES('9', '1', $zhash, NULL, NULL)".exec()).is_err())
+        assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal) VALUES('9', '2', $zhash, 1, 'invalid')".exec()).is_err())
+        // wakeup_deliveries FK and trigger_kind CHECK enforce relational integrity.
+        assert((try sql"INSERT INTO wakeup_deliveries(subscriber_thread, source_thread, revision, trigger_kind) VALUES(999, 1, 1, 'completed')".exec()).is_err())
+        assert((try sql"INSERT INTO threads(id, project_id, title) VALUES(1, NULL, 'T1')".exec()).is_ok())
+        assert((try sql"INSERT INTO wakeup_deliveries(subscriber_thread, source_thread, revision, trigger_kind) VALUES(1, 1, 1, 'bogus')".exec()).is_err())
+        // turns_one_running partial unique index rejects two active turns on the same thread.
+        assert((try sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, pending, attempted) VALUES(1, 1, '1', '1', 'running', 'a', '', 1, 1, 1)".exec()).is_ok())
+        assert((try sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, pending, attempted) VALUES(2, 1, '1', '2', 'accepted', 'b', '', 2, 1, 0)".exec()).is_err())
     }
 }
 
@@ -1047,9 +1060,9 @@ test "Wave 2B-2: bounded 32 KiB live turn prompt & output preview on wire while 
         assert(live_turn.output_bytes == expected_full.len())
         let _encoded = viz.runtime.wire.encode_response(.Snapshot(snap.clone()))?
 
-        // SQLite turns.{prompt,output} and Read(Query) (`read_history`) hold the COMPLETE untruncated transcript!
+        // SQLite entries (single-write streaming) and Read(Query) (`read_history`) hold the COMPLETE untruncated transcript!
         assert(sql"SELECT length(CAST(prompt AS BLOB)) FROM turns WHERE revision=2".scalar<u64>()? == expected_prompt.len())
-        assert(sql"SELECT length(CAST(output AS BLOB)) FROM turns WHERE revision=2".scalar<u64>()? == expected_full.len())
+        assert(sql"SELECT length(CAST(body AS BLOB)) FROM entries WHERE turn=2 AND kind='assistant'".scalar<u64>()? == expected_full.len())
         let page = read_history(snap, viz.core.Query {
             scope: .Thread(t1.thread),
             kind: .Page { direction: .Before },
@@ -1153,7 +1166,9 @@ test "hydration rejects cross-project parent_id and project delete cascades FTS5
         assert(send_test_cmd(mut store, machine, 4, .Delete { target: .Project(viz.core.Project { value: 1 }), seen: del_rev })?.result is .Accepted(_))
         assert(sql"SELECT COUNT(*) FROM entries".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM entries_fts".scalar<u64>()? == 0)
-        assert(sql"SELECT COUNT(*) FROM attachment_refs".scalar<u64>()? == 0)
+        assert(sql"SELECT COUNT(*) FROM entry_attachments".scalar<u64>()? == 0)
+        assert(sql"SELECT COUNT(*) FROM turn_attachments".scalar<u64>()? == 0)
+        assert(sql"SELECT COUNT(*) FROM queue_attachments".scalar<u64>()? == 0)
 
         // Corrupt a thread's parent_id to point at a thread in a different project (projectless vs project 2).
         assert(send_test_cmd(mut store, machine, 5, .StartThread { title: "OrphanParent" })?.result is .Accepted(_))
@@ -1220,12 +1235,83 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
         let replayed_stop = submit(mut reopened, prepare(reopened, stop_cmd, viz.core.Timestamp { value: 51 })?)?
         assert(replayed_stop == stop_reply)
 
-        // GC after restart STILL retains d1 via receipt_item attachment_refs and in-memory receipt refs!
+        // GC after restart STILL retains d1 via receipt_item_attachments and in-memory receipt refs!
         let (deleted_after, retained_after) = delete_eligible_unreferenced_blobs(
             reopened.state.referenced_blobs(),
             0u64,
             viz.core.Timestamp { value: 200 },
         )?
         assert(deleted_after.is_empty() && retained_after == 2u64)
+    }
+}
+
+test "two-phase plan_usage/persist_thread_usage/commit_usage keeps memory behind disk on SQLite failure" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 45 }
+        let store = open_store(false, machine, "/work")?
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "UsageTx" })?.result is .Accepted(_))
+
+        let rep = viz.core.server.UsageReport {
+            revision: store.state.snapshot_view().revision,
+            input_tokens: 50,
+            output_tokens: 25,
+            cost: .Some(viz.core.server.CostAmount.parse_str("USD", "0.10")?),
+        }
+        // Plan succeeds without mutating in-memory state yet.
+        let .Some(plan) = store.state.plan_usage(t1, rep.clone())? else { assert false; return }
+        assert(store.state.snapshot_view().usage.threads.is_empty())
+
+        // Simulate DB failure before commit (drop table): persist fails and in-memory State stays clean!
+        sql.exec_script("DROP TABLE thread_usage;")?
+        assert((try persist_thread_usage(plan.target(), plan.report_view())).is_err())
+        assert(store.state.snapshot_view().usage.threads.is_empty())
+    }
+}
+
+test "batch_load_entry_attachments loads exact sparse search hit cursors without over-fetching" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 46 }
+        let store = open_store(false, machine, "/work")?
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "SparseAtts" })?.result is .Accepted(_))
+
+        let d_a = viz.core.BlobDigest.from_bytes(std.bytes.of_str("att-a"))
+        let b_a = save_blob_metadata(viz.core.BlobRef { digest: d_a, size_bytes: 5, mime: "text/plain", filename: "a.txt" }, viz.core.Timestamp { value: 1 })?
+        let d_mid = viz.core.BlobDigest.from_bytes(std.bytes.of_str("att-mid"))
+        let b_mid = save_blob_metadata(viz.core.BlobRef { digest: d_mid, size_bytes: 7, mime: "text/plain", filename: "mid.txt" }, viz.core.Timestamp { value: 1 })?
+        let d_b = viz.core.BlobDigest.from_bytes(std.bytes.of_str("att-b"))
+        let b_b = save_blob_metadata(viz.core.BlobRef { digest: d_b, size_bytes: 5, mime: "text/plain", filename: "b.txt" }, viz.core.Timestamp { value: 1 })?
+
+        let prompts: Vec<(str, viz.core.BlobRef)> = [
+            ("needle alpha", b_a.clone()),
+            ("unrelated middle", b_mid.clone()),
+            ("needle beta", b_b.clone()),
+        ]
+        let seq: u64 = 2
+        for (text, blob) in prompts {
+            let cmd = viz.core.Command {
+                machine,
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
+                intent: .Send { thread: t1.thread, prompt: text.clone(), attachments: [viz.core.AttachmentSlot { position: 0, blob: blob.clone() }] },
+            }
+            assert(submit(mut store, prepare(store, cmd, viz.core.Timestamp { value: seq })?)?.result is .Accepted(_))
+            let owner = viz.core.server.Finished { machine, target: t1, id: cmd.id }
+            let ap = store.state.plan_attempt(cmd.id)?
+            assert(persist_delivery_plan(store, ap)?)
+            assert(store.state.commit_delivery(move ap))
+            let stp = store.state.plan_advance(owner, .Started)?
+            assert(persist_delivery_plan(store, stp)?)
+            assert(store.state.commit_delivery(move stp))
+            let dp = store.state.plan_advance(owner, .Completed)?
+            assert(persist_delivery_plan(store, dp)?)
+            assert(store.state.commit_delivery(move dp))
+            seq += 1
+        }
+
+        let hits = find_test_entries(store, .All, "needle")?
+        assert(hits.len() == 2)
+        assert(hits[0].text == "needle beta" && hits[0].attachments.len() == 1 && hits[0].attachments[0].blob == b_b)
+        assert(hits[1].text == "needle alpha" && hits[1].attachments.len() == 1 && hits[1].attachments[0].blob == b_a)
     }
 }

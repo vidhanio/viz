@@ -1,15 +1,15 @@
 namespace viz.runtime
 
-// Direct relational STRICT SQLite schema v3 (`viz_relational_v3`).
+// Direct relational STRICT SQLite schema v4 (`viz_relational_v4`).
 // Uniform INTEGER server-assigned IDs, optional projects (nullable threads.project_id),
 // normalized child tables deriving project ownership strictly via JOIN threads through
-// FOREIGN KEY ... ON DELETE CASCADE, 7-column hashed receipts, thread_usage persistence,
-// lean 3-state queue (no persisted recovered table or confirmed row retention),
-// and zero-amplification FTS5 entries.
+// FOREIGN KEY ... ON DELETE CASCADE, owner-specific FK attachment tables, single-write
+// streaming (entries is the authoritative assistant output store), partial unique active-turn
+// index, XOR receipt CHECK, thread_usage persistence, lean 3-state queue, and FTS5 entries.
 // Decimal TEXT is kept only for caller-supplied u64 IDs (machine, instance, session, sequence)
 // that can exceed i64::MAX.
-priv const SCHEMA_FORMAT: u64 = 3
-priv const MIGRATION_NAME: str = "viz_relational_v3"
+priv const SCHEMA_FORMAT: u64 = 4
+priv const MIGRATION_NAME: str = "viz_relational_v4"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -62,7 +62,6 @@ CREATE TABLE turns (
     sequence TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('accepted','running','stopping','completed','cancelled','interrupted')),
     prompt TEXT NOT NULL,
-    output TEXT NOT NULL,
     diagnostic TEXT NOT NULL,
     accepted_at INTEGER NOT NULL,
     pending INTEGER NOT NULL CHECK (pending IN (0, 1)),
@@ -71,6 +70,7 @@ CREATE TABLE turns (
 ) STRICT;
 CREATE INDEX turns_thread ON turns(thread_id, revision);
 CREATE INDEX turns_pending ON turns(revision) WHERE pending = 1;
+CREATE UNIQUE INDEX turns_one_running ON turns(thread_id) WHERE status IN ('accepted','running','stopping');
 CREATE TABLE queue (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -144,10 +144,10 @@ CREATE TABLE watch_targets (
     PRIMARY KEY (watch_id, target_thread)
 ) STRICT;
 CREATE TABLE wakeup_deliveries (
-    subscriber_thread INTEGER NOT NULL,
+    subscriber_thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     source_thread INTEGER NOT NULL,
     revision INTEGER NOT NULL,
-    trigger_kind TEXT NOT NULL,
+    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('completed','cancelled','interrupted','question','direct-message')),
     PRIMARY KEY (subscriber_thread, source_thread, revision, trigger_kind)
 ) STRICT;
 CREATE TABLE pending_wakeups (
@@ -189,7 +189,8 @@ CREATE TABLE receipts (
     refusal TEXT,
     allocated_project INTEGER,
     allocated_thread INTEGER,
-    PRIMARY KEY (session, sequence)
+    PRIMARY KEY (session, sequence),
+    CHECK ((revision IS NOT NULL) != (refusal IS NOT NULL))
 ) STRICT;
 CREATE TABLE receipt_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -212,15 +213,38 @@ CREATE TABLE blobs (
     filename TEXT NOT NULL,
     created_at INTEGER NOT NULL
 ) STRICT;
-CREATE TABLE attachment_refs (
-    scope TEXT NOT NULL CHECK (scope IN ('entry','turn','queue','receipt_item')),
-    owner_id INTEGER NOT NULL,
+CREATE TABLE entry_attachments (
+    entry_cursor INTEGER NOT NULL REFERENCES entries(cursor) ON DELETE CASCADE,
     ord INTEGER NOT NULL,
     position INTEGER NOT NULL,
     digest TEXT NOT NULL REFERENCES blobs(digest),
-    PRIMARY KEY (scope, owner_id, ord)
+    PRIMARY KEY (entry_cursor, ord)
 ) STRICT;
-CREATE INDEX attachment_refs_by_digest ON attachment_refs(digest);
+CREATE INDEX entry_attachments_by_digest ON entry_attachments(digest);
+CREATE TABLE turn_attachments (
+    turn_revision INTEGER NOT NULL REFERENCES turns(revision) ON DELETE CASCADE,
+    ord INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    digest TEXT NOT NULL REFERENCES blobs(digest),
+    PRIMARY KEY (turn_revision, ord)
+) STRICT;
+CREATE INDEX turn_attachments_by_digest ON turn_attachments(digest);
+CREATE TABLE queue_attachments (
+    queue_id INTEGER NOT NULL REFERENCES queue(id) ON DELETE CASCADE,
+    ord INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    digest TEXT NOT NULL REFERENCES blobs(digest),
+    PRIMARY KEY (queue_id, ord)
+) STRICT;
+CREATE INDEX queue_attachments_by_digest ON queue_attachments(digest);
+CREATE TABLE receipt_item_attachments (
+    receipt_item_id INTEGER NOT NULL REFERENCES receipt_items(id) ON DELETE CASCADE,
+    ord INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    digest TEXT NOT NULL REFERENCES blobs(digest),
+    PRIMARY KEY (receipt_item_id, ord)
+) STRICT;
+CREATE INDEX receipt_item_attachments_by_digest ON receipt_item_attachments(digest);
 CREATE TABLE entries (
     cursor INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,

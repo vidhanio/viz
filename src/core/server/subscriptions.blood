@@ -91,6 +91,20 @@ priv fn catalog_is_paused(catalog: viz.core.Catalog, target: viz.core.Target) ->
     }
 }
 
+priv fn catalog_is_archived(catalog: viz.core.Catalog, target: viz.core.Target) -> bool {
+    match catalog_thread(catalog, target) {
+        .Some(conv) => conv.archived
+        .None => true
+    }
+}
+
+priv fn catalog_suppresses_wakeup(catalog: viz.core.Catalog, target: viz.core.Target) -> bool {
+    match catalog_thread(catalog, target) {
+        .Some(conv) => conv.paused || conv.archived
+        .None => true
+    }
+}
+
 priv fn catalog_parent(catalog: viz.core.Catalog, target: viz.core.Target) -> Option<viz.core.Target> {
     let .Some(conv) = catalog_thread(catalog, target) else { return .None }
     match conv.parent {
@@ -176,7 +190,7 @@ pub fn SubscriptionBook.hydrate(
         if w.id.value > max_watch_id { max_watch_id = w.id.value }
         book.watches.insert(w.id, watch_from_info(w))
     }
-    let min_watch = max_watch_id + 1
+    let min_watch = if max_watch_id == std.u64.MAX { std.u64.MAX } else { max_watch_id + 1 }
     book.next_watch_id = if next_watch_id > min_watch { next_watch_id } else { min_watch }
     for item in pending {
         if !catalog.has_thread(item.key.subscriber) { continue }
@@ -253,14 +267,14 @@ pub fn SubscriptionBook.plan_child_events(
         if !catalog.has_thread(source) { continue }
         if !trigger.is_child_event() {
             let key = WakeupKey { subscriber: source, source, revision, trigger }
-            if !catalog_is_paused(catalog, source) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
+            if !catalog_suppresses_wakeup(catalog, source) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
                 planned.push(WakeupItem { key, watch_id: .None, summary: summary.clone(), at })
             }
             continue
         }
         if catalog_parent(catalog, source) is .Some(parent_target) {
             let key = WakeupKey { subscriber: parent_target, source, revision, trigger }
-            if !catalog_is_paused(catalog, parent_target) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
+            if !catalog_suppresses_wakeup(catalog, parent_target) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
                 planned.push(WakeupItem { key, watch_id: .None, summary: summary.clone(), at })
             }
         }
@@ -280,7 +294,7 @@ pub fn SubscriptionBook.plan_child_events(
                 watches[i].active = false
                 changed = true
                 let key = WakeupKey { subscriber: watches[i].subscriber, source, revision, trigger }
-                if !catalog_is_paused(catalog, watches[i].subscriber) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
+                if !catalog_suppresses_wakeup(catalog, watches[i].subscriber) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
                     planned.push(WakeupItem { key, watch_id: .Some(watches[i].id), summary: summary.clone(), at })
                 }
             }
@@ -318,7 +332,7 @@ pub fn SubscriptionBook.plan_direct_wakeup(
     summary: str,
     at: viz.core.Timestamp,
 ) -> Option<WakeupItem> {
-    if catalog_is_paused(catalog, subscriber) { return .None }
+    if catalog_suppresses_wakeup(catalog, subscriber) { return .None }
     let key = WakeupKey { subscriber, source, revision, trigger }
     if b.delivered.contains(key) || b.pending_keys.contains(key) { return .None }
     .Some(WakeupItem { key, watch_id: .None, summary: summary.clone(), at })
@@ -423,7 +437,7 @@ pub fn SubscriptionBook.enqueue_wakeup(
     summary: str,
     at: viz.core.Timestamp,
 ) -> bool {
-    if catalog_is_paused(catalog, key.subscriber) { return false }
+    if catalog_suppresses_wakeup(catalog, key.subscriber) { return false }
     b.insert_pending_item(key, watch_id, summary, at)
 }
 
@@ -488,7 +502,7 @@ pub fn SubscriptionBook.peek_next_wakeup(b: SubscriptionBook, catalog: viz.core.
 pub fn SubscriptionBook.drain_wakeups(mut b: SubscriptionBook, catalog: viz.core.Catalog) -> Vec<PendingWakeup> {
     let eligible: Vec<viz.core.Target> = []
     for sub in b.pending.keys() {
-        if !catalog_is_paused(catalog, sub) { eligible.push(sub) }
+        if !catalog_suppresses_wakeup(catalog, sub) { eligible.push(sub) }
     }
     let out: Vec<PendingWakeup> = []
     for sub in eligible {
@@ -503,9 +517,9 @@ pub fn SubscriptionBook.drain_wakeups(mut b: SubscriptionBook, catalog: viz.core
     out
 }
 
-/// Drains the pending wakeup batch for one non-paused `subscriber`, if present.
+/// Drains the pending wakeup batch for one non-paused, non-archived `subscriber`, if present.
 pub fn SubscriptionBook.drain_wakeups_for(mut b: SubscriptionBook, catalog: viz.core.Catalog, subscriber: viz.core.Target) -> Option<PendingWakeup> {
-    if catalog_is_paused(catalog, subscriber) { return .None }
+    if catalog_suppresses_wakeup(catalog, subscriber) { return .None }
     let .Some(pw) = b.pending.remove(subscriber) else { return .None }
     for item in pw.items {
         let _ = b.pending_keys.remove(item.key)

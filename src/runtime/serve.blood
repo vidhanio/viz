@@ -431,12 +431,13 @@ priv fn build_wire_prompt(
     reason: HandoffReason,
     from_harness: Option<str>,
     to_harness: str,
-) -> str needs { sql.Db } {
+) -> str needs { sql.Db, std.Log } {
     let overhead: u64 = 18
     if prompt.starts_with("/") || prompt.len() + overhead >= acp.MAX_INPUT {
         return prompt.clone()
     }
     let .Ok((original_goal, recent_turns)) = try load_turn_digests(target, revision, context_since) else {
+        std.Log.warn("failed to load handoff turn digests", [.Uint("thread", target.thread.value)])
         return prompt.clone()
     }
     if recent_turns.is_empty() { return prompt.clone() }

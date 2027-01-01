@@ -157,6 +157,8 @@ pub fn compose_instructions(instructions: str, prompt: str) -> str {
     "$header$body$sep$prompt"
 }
 
+priv const HANDOFF_RECENT_TURNS: u64 = 32u64
+
 @derive(sql.Row)
 priv struct TurnEntryRow {
     priv turn: u64
@@ -164,8 +166,12 @@ priv struct TurnEntryRow {
     priv body: str
 }
 
-priv fn flush_turn(mut digests: Vec<TurnDigest>, mut goal: str, rev: u64, prompt: str, reply: str, status: viz.core.Status) {
-    if goal.is_empty() && !prompt.is_empty() { goal = prompt.clone() }
+@derive(Copy, sql.Row)
+priv struct TurnRevRow {
+    priv turn: u64
+}
+
+priv fn flush_turn(mut digests: Vec<TurnDigest>, rev: u64, prompt: str, reply: str, status: viz.core.Status) {
     digests.push(TurnDigest {
         revision: viz.core.Revision { value: rev },
         prompt: prompt.clone(),
@@ -174,9 +180,9 @@ priv fn flush_turn(mut digests: Vec<TurnDigest>, mut goal: str, rev: u64, prompt
     })
 }
 
-// Reads prior turns for `target` strictly before `exclude_rev` and within active context
-// (`entry >= context_since`) from the relational `entries` table, returning
-// `(original_goal, recent_turns)` in chronological order.
+// Reads the initial prompt (`original_goal`) plus at most `HANDOFF_RECENT_TURNS` recent prior
+// turns for `target` strictly before `exclude_rev` and within active context (`entry >= context_since`)
+// via bounded SQL queries, returning `(original_goal, recent_turns)` in chronological order.
 fn load_turn_digests(
     target: viz.core.Target,
     exclude_rev: viz.core.Revision,
@@ -185,9 +191,15 @@ fn load_turn_digests(
     let tid = target.thread.value
     let exclude = exclude_rev.value
     let since = context_since.value
-    let rows = sql"SELECT turn, kind, body FROM entries WHERE thread_id=$tid AND turn < $exclude AND entry >= $since ORDER BY turn ASC, entry ASC".query_as<TurnEntryRow>()?
+    let prompt_k = EntryKind.as_str(.Prompt)
+    let original_goal = sql"SELECT body FROM entries WHERE thread_id=$tid AND turn < $exclude AND entry >= $since AND kind=$prompt_k AND body <> '' ORDER BY turn ASC, entry ASC LIMIT 1".scalar_opt<str>()? ?? ""
+    let recent_revs = sql"SELECT DISTINCT turn FROM entries WHERE thread_id=$tid AND turn < $exclude AND entry >= $since ORDER BY turn DESC LIMIT $HANDOFF_RECENT_TURNS".query_as<TurnRevRow>()?
+    if recent_revs.is_empty() {
+        return (original_goal, [])
+    }
+    let min_turn = recent_revs[recent_revs.len() - 1].turn
+    let rows = sql"SELECT turn, kind, body FROM entries WHERE thread_id=$tid AND turn >= $min_turn AND turn < $exclude AND entry >= $since ORDER BY turn ASC, entry ASC".query_as<TurnEntryRow>()?
     let digests: Vec<TurnDigest> = []
-    let original_goal = ""
     let has_cur = false
     let cur_rev: u64 = 0
     let cur_prompt = ""
@@ -195,7 +207,7 @@ fn load_turn_digests(
     let cur_status: viz.core.Status = .Accepted
     for row in rows {
         if !has_cur || row.turn != cur_rev {
-            if has_cur { flush_turn(mut digests, mut original_goal, cur_rev, cur_prompt, cur_reply, cur_status) }
+            if has_cur { flush_turn(mut digests, cur_rev, cur_prompt, cur_reply, cur_status) }
             has_cur = true
             cur_rev = row.turn
             cur_prompt = ""
@@ -208,6 +220,6 @@ fn load_turn_digests(
             kind => if EntryKind.to_contract(kind) is .State(st) { cur_status = st }
         }
     }
-    if has_cur { flush_turn(mut digests, mut original_goal, cur_rev, cur_prompt, cur_reply, cur_status) }
+    if has_cur { flush_turn(mut digests, cur_rev, cur_prompt, cur_reply, cur_status) }
     (original_goal, digests)
 }

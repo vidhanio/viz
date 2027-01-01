@@ -1,0 +1,228 @@
+namespace viz.runtime
+
+@derive(Eq, Show)
+priv struct FtsSearchCase {
+    priv docs: Vec<str>
+    priv query: str
+}
+
+priv const FTS_ATOMS: [str; 32] = [
+    "foo",
+    "bar",
+    "BAR",
+    "abc",
+    "C++",
+    "c++",
+    "foo::bar",
+    "a-b",
+    "foo*bar",
+    "\"quoted\"",
+    "café",
+    "CAFÉ",
+    "cafe",
+    "日本語",
+    "本語",
+    "✅",
+    "🚀",
+    "%_",
+    "*",
+    "^",
+    "(",
+    ")",
+    "::",
+    "AND",
+    "OR",
+    "NOT",
+    "NEAR",
+    "' OR 1=1 --",
+    "signal",
+    "9",
+    "hello",
+    "résumé",
+]
+
+priv const FTS_JOINS: [str; 8] = ["", " ", "-", "::", "+", "\"", "/", "✅"]
+
+priv fn gen_fts_string(mut t: std.Tape, min_parts: u64, max_parts: u64) -> str {
+    let parts = t.uint_span(min_parts, max_parts)
+    let out = ""
+    for i in 0..parts {
+        if i > 0 {
+            let j = t.uint_span(0u64, FTS_JOINS.len - 1)
+            out.push(FTS_JOINS[j])
+        }
+        if t.uint_span(0u64, 5u64) == 0u64 {
+            let raw = t.utf8(6u64)
+            if !raw.is_empty() && !raw.contains("\0") {
+                out.push(raw)
+                continue
+            }
+        }
+        let a = t.uint_span(0u64, FTS_ATOMS.len - 1)
+        out.push(FTS_ATOMS[a])
+    }
+    if out.is_empty() { "foo" } else { out }
+}
+
+priv fn gen_fts_case(mut t: std.Tape) -> FtsSearchCase {
+    let doc_count = t.uint_span(1u64, 6u64)
+    let docs: Vec<str> = Vec.with_capacity(doc_count)
+    for _ in 0..doc_count {
+        docs.push(gen_fts_string(mut t, 1u64, 4u64))
+    }
+    let query = gen_fts_string(mut t, 1u64, 3u64)
+    FtsSearchCase { docs, query }
+}
+
+priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, Error, viz.runtime.wire.Error, NotFound } {
+    let machine = viz.core.Machine { value: 77 }
+    let has_head = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 1
+    let store = if has_head {
+        open_store(true, machine, "")?
+    } else {
+        open_store(false, machine, "/work")?
+    }
+    let base_seq = store.state.snapshot_view().revision.value * 10 + 1
+    let start = viz.core.Command {
+        machine,
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: base_seq },
+        intent: .StartThread { title: "FtsDiff" },
+    }
+    let start_reply = submit(mut store, prepare(store, start, viz.core.Timestamp { value: base_seq })?)?
+    let .Some(t1) = start_reply.allocated else { fail .Storage }
+    let seq = base_seq + 1
+    for doc in c.docs {
+        let send = viz.core.Command {
+            machine,
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
+            intent: .Send { thread: t1.thread, prompt: doc.clone() },
+        }
+        let _ = submit(mut store, prepare(store, send, viz.core.Timestamp { value: seq })?)?
+        let owner = viz.core.server.Finished { machine, target: t1, id: send.id }
+        let ap = store.state.plan_attempt(send.id)?
+        let _ = persist_delivery_plan(store, ap)?
+        let _ = store.state.commit_delivery(move ap)
+        let stp = store.state.plan_advance(owner, .Started)?
+        let _ = persist_delivery_plan(store, stp)?
+        let _ = store.state.commit_delivery(move stp)
+        let dp = store.state.plan_advance(owner, .Completed)?
+        let _ = persist_delivery_plan(store, dp)?
+        let _ = store.state.commit_delivery(move dp)
+        seq += 1
+    }
+    let page = read_history(
+        store.state.snapshot_view(),
+        viz.core.Query {
+            scope: .Thread(t1.thread),
+            kind: .Search { term: c.query.clone() },
+            limit: 50,
+        },
+    )?
+    let out: Vec<str> = []
+    for e in page.entries {
+        out.push(e.text.clone())
+    }
+    let del_rev = store.state.snapshot_view().revision
+    let del = viz.core.Command {
+        machine,
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
+        intent: .Delete { target: .Thread(t1.thread), seen: del_rev },
+    }
+    let _ = submit(mut store, prepare(store, del, viz.core.Timestamp { value: seq })?)?
+    out
+}
+
+priv fn fts_eval_oracle(c: FtsSearchCase) -> Result<Vec<str>, str> {
+    let needle = std.text.ascii_lower_str(c.query)
+    let out: Vec<str> = []
+    let i = c.docs.len()
+    while i > 0 {
+        i -= 1
+        let doc = c.docs[i]
+        if !doc.is_empty() && std.text.ascii_lower_str(doc).contains(needle) {
+            out.push(doc.clone())
+        }
+    }
+    .Ok(out)
+}
+
+test "FTS5 search matches pure-Blood substring oracle across random UTF-8, symbols, emoji, and FTS5 keywords" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        verify.compare<FtsSearchCase, Result<Vec<str>, str>>(
+            .{ name: "fts5_search_oracle", trials: 120u64, seed: 0x52B0_F755u64 },
+            { mut t => gen_fts_case(mut t) },
+            { c =>
+                let res: Result<Vec<str>, str> = try {
+                    .Ok(fts_eval_sqlite_in_db(c)?)
+                } catch {
+                    _ => .Err("sql_or_runtime_error")
+                }
+                res
+            },
+            { c => fts_eval_oracle(c) },
+        )
+    }
+}
+
+test "FTS5 search handles infix, emoji, symbols, quotes, FTS5 operators, and Unicode without false negatives" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 78 }
+        let store = open_store(false, machine, "/work")?
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let _ = send_test_cmd(mut store, machine, 1, .StartThread { title: "EdgeSearch" })?
+
+        let docs: Vec<str> = [
+            "abc++ compiler barfoo",
+            "call foo::barbaz() and x-a-by",
+            "deploy ✅ 🚀 日本語 café \"quoted\" (*^)",
+            "boolean AND OR NOT NEAR literals",
+        ]
+        let seq: u64 = 2
+        for doc in docs {
+            let cmd = viz.core.Command {
+                machine,
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
+                intent: .Send { thread: t1.thread, prompt: doc.clone() },
+            }
+            let _ = submit(mut store, prepare(store, cmd, viz.core.Timestamp { value: seq })?)?
+            let owner = viz.core.server.Finished { machine, target: t1, id: cmd.id }
+            let ap = store.state.plan_attempt(cmd.id)?
+            assert(persist_delivery_plan(store, ap)?)
+            assert(store.state.commit_delivery(move ap))
+            let stp = store.state.plan_advance(owner, .Started)?
+            assert(persist_delivery_plan(store, stp)?)
+            assert(store.state.commit_delivery(move stp))
+            let dp = store.state.plan_advance(owner, .Completed)?
+            assert(persist_delivery_plan(store, dp)?)
+            assert(store.state.commit_delivery(move dp))
+            seq += 1
+        }
+
+        // Verify FTS5 pre-filter activates on separator-preceded ASCII tokens and stays safe on everything else.
+        assert(build_fts_query("foo::bar") == .Some("\"bar\"*"))
+        assert(build_fts_query("a-b") == .Some("\"b\"*"))
+        assert(build_fts_query("\"quoted\"") == .Some("\"quoted\"*"))
+        assert(build_fts_query("C++").is_none())
+        assert(build_fts_query("foo").is_none())
+        assert(build_fts_query("✅").is_none())
+        assert(build_fts_query("🚀").is_none())
+        assert(build_fts_query("日本語").is_none())
+
+        assert(find_test_entries(store, .All, "c++")?.len() == 1)
+        assert(find_test_entries(store, .All, "C++")?.len() == 1)
+        assert(find_test_entries(store, .All, "foo")?.len() == 2)
+        assert(find_test_entries(store, .All, "foo::bar")?.len() == 1)
+        assert(find_test_entries(store, .All, "a-b")?.len() == 1)
+        assert(find_test_entries(store, .All, "✅")?.len() == 1)
+        assert(find_test_entries(store, .All, "🚀")?.len() == 1)
+        assert(find_test_entries(store, .All, "本語")?.len() == 1)
+        assert(find_test_entries(store, .All, "café")?.len() == 1)
+        assert(find_test_entries(store, .All, "\"quoted\"")?.len() == 1)
+        assert(find_test_entries(store, .All, "(*^)")?.len() == 1)
+        assert(find_test_entries(store, .All, "OR")?.len() == 1)
+        assert(find_test_entries(store, .All, "AND")?.len() == 2)
+        assert(find_test_entries(store, .All, "NOT")?.len() == 1)
+        assert(find_test_entries(store, .All, "NEAR")?.len() == 1)
+        assert(find_test_entries(store, .All, "AND OR")?.len() == 1)
+    }
+}

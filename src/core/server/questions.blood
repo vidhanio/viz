@@ -124,7 +124,13 @@ priv fn validate_answer(kind: viz.core.QuestionKind, value: viz.core.AnswerValue
             }
             fail .InvalidChoice
         }
-        .Form { .. } => if value is .FormSubmit(_) { .Answered } else { fail .InvalidChoice }
+        .Form { .. } => {
+            let .FormSubmit(fields) = value else { fail .InvalidChoice }
+            for (k, _) in fields {
+                if k.trim().is_empty() || k.contains("\0") { fail .InvalidChoice }
+            }
+            .Answered
+        }
         .Url { .. } => if value is .AcceptUrl { .Answered } else { fail .InvalidChoice }
     }
 }

@@ -102,7 +102,7 @@ pub fn State.plan_ask_question(
     kind: viz.core.QuestionKind,
     now: viz.core.Timestamp,
 ) -> DeliveryPlan fails { NotFound } {
-    if !s.snapshot.catalog.has_thread(target) { fail NotFound {} }
+    if (try s.check_thread_writable(target)).is_err() { fail NotFound {} }
     if s.questions.next_id() == std.u64.MAX {
         fail NotFound {}
     }

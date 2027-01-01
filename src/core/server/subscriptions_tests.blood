@@ -1462,3 +1462,307 @@ test "UpdateBot is atomic: duplicate DiscordProfile refusal never mutates instru
     }
     assert(kept)
 }
+
+test "SubscriptionBook skips archived subscribers and guards hydrate against u64.MAX overflow" {
+    let m = viz.core.Machine { value: 1 }
+    let s = State.new(m, "/work")
+    let .Some(parent) = sub_state_apply(mut s, m, 1, .StartThread { title: "Parent" }).reply.allocated else { assert false; return }
+    let .Some(child) = sub_state_apply(mut s, m, 2, .StartThread { title: "Child", parent: .Some(parent.thread) }).reply.allocated else { assert false; return }
+    let .Some(watcher) = sub_state_apply(mut s, m, 3, .StartThread { title: "Watcher" }).reply.allocated else { assert false; return }
+
+    assert(sub_state_apply(mut s, m, 4, .AddWatch { subscriber: watcher.thread, mode: .Any, targets: [child.thread] }).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 5, .Archive(parent.thread)).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 6, .Archive(watcher.thread)).reply.result is .Accepted(_))
+
+    // Child completes while parent and watcher are archived -> zero dead pending wakeups accumulated!
+    assert(sub_state_apply(mut s, m, 7, .Send { thread: child.thread, prompt: "done" }).reply.result is .Accepted(_))
+    let op = viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 7 }
+    let _ = sub_attempt(mut s, op)?
+    let owner = Finished { machine: m, target: child, id: op }
+    sub_advance(mut s, owner, .Started)?
+    sub_advance(mut s, owner, .Completed)?
+    assert(s.pending_wakeup_count() == 0)
+    assert(!s.has_pending_wakeups())
+
+    // Direct wakeup to an archived subscriber is skipped cleanly.
+    let book = SubscriptionBook.new()
+    assert(book.plan_direct_wakeup(
+        s.snapshot_view().catalog,
+        parent,
+        child,
+        viz.core.Revision { value: 99 },
+        .DirectMessage,
+        "ignored",
+        viz.core.Timestamp { value: 99 },
+    ).is_none())
+
+    // Hydrating a watch with id == u64.MAX never overflows next_watch_id.
+    let max_watch = viz.core.WatchInfo {
+        id: viz.core.SubscriptionId { value: std.u64.MAX },
+        subscriber: child,
+        mode: .Any,
+        targets: [parent],
+        observed: [],
+        active: true,
+    }
+    let hydrated = SubscriptionBook.hydrate(s.snapshot_view().catalog, [max_watch], [], 1u64, [])
+    assert(hydrated.next_watch_id_value() == std.u64.MAX)
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum WakeSubMode {
+    Active
+    Halted
+    Archived
+    Paused
+    BusyQueueFull
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct WakeLiveState {
+    priv a_mode: WakeSubMode = .Active
+    priv a_pending: bool = false
+    priv b_pending: bool = false
+    priv a_older_than_b: bool = false
+    priv dropped: bool = false
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum WakeLiveAct {
+    WakeA
+    WakeB
+    SetAHalted
+    SetAArchived
+    SetAPaused
+    SetABusyFull
+    SetAActive
+    Deliver
+    Idle
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum WakeLivePred {
+    BPending
+    BDrained
+    ADeliverable
+    AUnavailableOrDrained
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum WakeLiveLaw {
+    Deliver
+}
+
+@derive(Copy)
+priv struct WakeLiveModel {
+    priv starve_on_blocked: bool = false
+    priv drop_on_blocked: bool = false
+}
+
+priv fn wake_a_can_accept(mode: WakeSubMode) -> bool {
+    mode == .Active
+}
+
+priv fn wake_a_can_enqueue_wakeup(mode: WakeSubMode) -> bool {
+    !(mode is .Archived | .Paused)
+}
+
+impl verify.Named<WakeLiveAct> for WakeLiveModel {
+    fn action_name(_m: Self, a: WakeLiveAct) -> str {
+        match a {
+            .WakeA => "wake_a"
+            .WakeB => "wake_b"
+            .SetAHalted => "set_a_halted"
+            .SetAArchived => "set_a_archived"
+            .SetAPaused => "set_a_paused"
+            .SetABusyFull => "set_a_busy_full"
+            .SetAActive => "set_a_active"
+            .Deliver => "deliver"
+            .Idle => "idle"
+        }
+    }
+}
+
+impl verify.Model<WakeLiveState, WakeLiveAct> for WakeLiveModel {
+    fn init(_m: Self, mut out: Vec<WakeLiveState>) {
+        out.push(WakeLiveState {})
+    }
+
+    fn actions(m: Self, s: WakeLiveState, mut out: Vec<WakeLiveAct>) {
+        if !s.a_pending && wake_a_can_enqueue_wakeup(s.a_mode) { out.push(.WakeA) }
+        if !s.b_pending { out.push(.WakeB) }
+        if s.a_mode != .Halted { out.push(.SetAHalted) }
+        if s.a_mode != .Archived { out.push(.SetAArchived) }
+        if s.a_mode != .Paused { out.push(.SetAPaused) }
+        if s.a_mode != .BusyQueueFull { out.push(.SetABusyFull) }
+        if s.a_mode != .Active { out.push(.SetAActive) }
+        let deliver_enabled = if m.drop_on_blocked {
+            (s.a_pending && !(s.a_mode is .Archived | .Paused)) || s.b_pending
+        } else if m.starve_on_blocked {
+            (s.a_pending && wake_a_can_accept(s.a_mode)) || (s.b_pending && !(s.a_pending && s.a_older_than_b))
+        } else {
+            (s.a_pending && wake_a_can_accept(s.a_mode)) || s.b_pending
+        }
+        if deliver_enabled { out.push(.Deliver) }
+        out.push(.Idle)
+    }
+
+    fn step(m: Self, s: WakeLiveState, a: WakeLiveAct) -> Option<WakeLiveState> {
+        let next = s
+        match a {
+            .WakeA => {
+                if s.a_pending || !wake_a_can_enqueue_wakeup(s.a_mode) { return .None }
+                next.a_pending = true
+                next.a_older_than_b = !s.b_pending
+            }
+            .WakeB => {
+                if s.b_pending { return .None }
+                next.b_pending = true
+                next.a_older_than_b = s.a_pending
+            }
+            .SetAHalted => { next.a_mode = .Halted }
+            .SetAArchived => { next.a_mode = .Archived }
+            .SetAPaused => { next.a_mode = .Paused }
+            .SetABusyFull => { next.a_mode = .BusyQueueFull }
+            .SetAActive => { next.a_mode = .Active }
+            .Deliver => {
+                if m.drop_on_blocked && s.a_pending && (s.a_mode == .Halted || s.a_mode == .BusyQueueFull) && (s.a_older_than_b || !s.b_pending) {
+                    next.a_pending = false
+                    next.a_older_than_b = false
+                    next.dropped = true
+                    return .Some(next)
+                }
+                let a_ok = s.a_pending && wake_a_can_accept(s.a_mode)
+                let b_ok = s.b_pending
+                if m.starve_on_blocked && s.a_pending && s.a_older_than_b && !a_ok {
+                    return .None
+                }
+                if a_ok && (!b_ok || s.a_older_than_b) {
+                    next.a_pending = false
+                    next.a_older_than_b = false
+                } else if b_ok {
+                    next.b_pending = false
+                    next.a_older_than_b = s.a_pending
+                } else {
+                    return .None
+                }
+            }
+            .Idle => {}
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: WakeLiveState, mut broken: Vec<verify.FailureId>) {
+        if s.dropped {
+            broken.push(verify.FailureId.invariant("wakeup_delivery", .Custom("wakeup-silently-dropped")))
+        }
+    }
+}
+
+impl verify.Temporal<WakeLiveState, WakeLiveAct, WakeLivePred, WakeLiveLaw> for WakeLiveModel {
+    fn law(_m: Self, a: WakeLiveAct) -> Option<WakeLiveLaw> {
+        match a {
+            .Deliver => .Some(.Deliver)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: Self, _law: WakeLiveLaw) -> u8 { 0u8 }
+
+    fn holds(_m: Self, p: WakeLivePred, s: WakeLiveState) -> bool {
+        match p {
+            .BPending => s.b_pending
+            .BDrained => !s.b_pending
+            .ADeliverable => s.a_pending && s.a_mode == .Active
+            .AUnavailableOrDrained => !s.a_pending || s.a_mode != .Active
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<WakeLivePred>>, mut fair: Vec<verify.Fairness<WakeLiveLaw>>) {
+        // Every pending wakeup on an unpaused, unhalted, non-archived thread with capacity
+        // is guaranteed to eventually be delivered (never starves behind a blocked subscriber).
+        props.push(verify.Property.LeadsTo { trigger: .BPending, response: .BDrained })
+        props.push(verify.Property.LeadsTo { trigger: .ADeliverable, response: .AUnavailableOrDrained })
+        fair.push(verify.Fairness.Weak { law: .Deliver })
+    }
+}
+
+test "verify.Spec.liveness proves pending wakeups never starve or drop behind halted, archived, paused, or full-queue subscribers" {
+    // 1. Formal temporal liveness proof on the exact reachable state space.
+    let model = WakeLiveModel {}
+    let sp = verify.spec<WakeLiveModel, WakeLiveState, WakeLiveAct>(model)
+    let space = sp.explore(.{ name: "wakeup_liveness", deadlock: false })
+    sp.liveness(space.clone(), .{ name: "wakeup_liveness" })
+
+    // 2. Mutant without skipping blocked subscribers MUST violate liveness with a concrete lasso!
+    let starve_model = WakeLiveModel { starve_on_blocked: true }
+    let starve_sp = verify.spec<WakeLiveModel, WakeLiveState, WakeLiveAct>(starve_model)
+    let starve_space = starve_sp.explore(.{ name: "wakeup_starve_mutant", deadlock: false })
+    let starve_proof = starve_sp.try_liveness(starve_space, .{ name: "wakeup_starve_mutant" })
+    verify.breaks("starve_on_blocked_mutant", starve_proof, kind: .Some(.Liveness)).assert_caught()
+
+    // 3. Mutant that silently drops wakeups on halted/full subscribers MUST fail safety invariant!
+    let drop_model = WakeLiveModel { drop_on_blocked: true }
+    let drop_sp = verify.spec<WakeLiveModel, WakeLiveState, WakeLiveAct>(drop_model)
+    let drop_found = drop_sp.try_explore(.{ name: "wakeup_drop_mutant", deadlock: false })
+    verify.breaks("drop_on_blocked_mutant", drop_found.verdict, kind: .Some(.Custom("wakeup-silently-dropped"))).assert_caught()
+
+    // 4. Concrete State verification: halted & queue-full subscriber A never drops its wakeup
+    //    and never starves active subscriber B; unhalting A delivers A's preserved wakeup!
+    let m = viz.core.Machine { value: 99 }
+    let s = State.new(m, "/work")
+    let .Some(sub_a) = sub_state_apply(mut s, m, 1, .StartThread { title: "SubA" }).reply.allocated else { assert false; return }
+    let .Some(sub_b) = sub_state_apply(mut s, m, 2, .StartThread { title: "SubB" }).reply.allocated else { assert false; return }
+    let .Some(sender) = sub_state_apply(mut s, m, 3, .StartThread { title: "Sender" }).reply.allocated else { assert false; return }
+
+    // Relay wakeups to A first (older WakeupId), then B.
+    assert(sub_state_apply(mut s, m, 4, .RelayMessage { from: sender.thread, to: sub_a.thread, body: "wake-a" }).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 5, .RelayMessage { from: sender.thread, to: sub_b.thread, body: "wake-b" }).reply.result is .Accepted(_))
+
+    // Halt A before draining wakeups.
+    assert(sub_state_apply(mut s, m, 6, .Send { thread: sub_a.thread, prompt: "seed" }).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 7, .Stop { thread: sub_a.thread }).reply.result is .Accepted(_))
+    assert(s.thread_halted(sub_a))
+
+    // Deliver skips halted A (does NOT drop A's wakeup!) and delivers B immediately!
+    let plan_b = s.plan_deliver_wakeup(viz.core.Timestamp { value: 100 })?
+    let .DeliverWakeup(act_b) = plan_b.action_view() else { assert false; return }
+    assert(act_b.subscriber == sub_b)
+    assert(act_b.new_turn.is_some())
+    assert(s.commit_delivery(move plan_b))
+
+    // A's wakeup is STILL pending (never dropped!), and plan_deliver_wakeup fails while A is halted.
+    assert(s.pending_wakeup_count() == 1)
+    assert(!s.has_pending_wakeups())
+    assert((try s.plan_deliver_wakeup(viz.core.Timestamp { value: 101 })).is_err())
+
+    // Fill the global queue to MAX_QUEUE and unhalt A (with an active turn on A so A needs a queue slot):
+    // A still cannot drop its wakeup when queue is full, while a third idle thread C IS still delivered!
+    let .Some(sub_c) = sub_state_apply(mut s, m, 8, .StartThread { title: "SubC" }).reply.allocated else { assert false; return }
+    assert(sub_state_apply(mut s, m, 9, .Send { thread: sub_a.thread, prompt: "unhalt-a" }).reply.result is .Accepted(_))
+    assert(!s.thread_halted(sub_a))
+    let q_seq: u64 = 10
+    while s.snapshot_view().queue.len() < viz.core.MAX_QUEUE {
+        assert(sub_state_apply(mut s, m, q_seq, .Queue { thread: sub_a.thread, prompt: "fill-$q_seq" }).reply.result is .Accepted(_))
+        q_seq += 1
+    }
+    // A is busy and global queue is full -> A's wakeup must NOT be dropped, and C (idle!) MUST still be delivered!
+    assert((try s.plan_deliver_wakeup(viz.core.Timestamp { value: 102 })).is_err())
+    assert(s.pending_wakeup_count() == 1)
+    assert(sub_state_apply(mut s, m, q_seq, .RelayMessage { from: sender.thread, to: sub_c.thread, body: "wake-c" }).reply.result is .Accepted(_))
+    q_seq += 1
+    let plan_c = s.plan_deliver_wakeup(viz.core.Timestamp { value: 103 })?
+    let .DeliverWakeup(act_c) = plan_c.action_view() else { assert false; return }
+    assert(act_c.subscriber == sub_c)
+    assert(act_c.new_turn.is_some())
+    assert(s.commit_delivery(move plan_c))
+
+    // Free one queue slot -> A's preserved wakeup is now delivered into the queue!
+    assert(sub_state_apply(mut s, m, q_seq, .TakeBack { thread: sub_a.thread, id: .Some(s.snapshot_view().queue[0].id) }).reply.result is .Accepted(_))
+    let plan_a = s.plan_deliver_wakeup(viz.core.Timestamp { value: 104 })?
+    let .DeliverWakeup(act_a) = plan_a.action_view() else { assert false; return }
+    assert(act_a.subscriber == sub_a)
+    assert(act_a.next_queue.is_some())
+    assert(s.commit_delivery(move plan_a))
+    assert(s.pending_wakeup_count() == 0)
+}

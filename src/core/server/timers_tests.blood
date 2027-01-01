@@ -145,7 +145,7 @@ test "plan_fire_timer starts turn when idle, queues when busy, and refuses cance
     )).is_err())
 }
 
-test "plan_fire_timer skips delivery on halted thread without clearing halted or queueing" {
+test "plan_fire_timer defers one-shot timer on halted thread until resumed without dropping or clearing halted" {
     let m = viz.core.Machine { value: 3 }
     let t1 = viz.core.Thread { value: 1 }
     let s = State.new(m)
@@ -154,20 +154,33 @@ test "plan_fire_timer skips delivery on halted thread without clearing halted or
     assert(t_apply(mut s, 3, .Stop { thread: t1 })?.reply.result is .Accepted(_))
     assert(s.snapshot_view().catalog.threads[0].halted)
 
-    assert(t_apply(mut s, 4, .AddTimerOnce { thread: t1, due_at: viz.core.Timestamp { value: 500 }, prompt: "Do not fire" })?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 4, .AddTimerOnce { thread: t1, due_at: viz.core.Timestamp { value: 500 }, prompt: "Deferred wake" })?.reply.result is .Accepted(_))
     let turns_before = s.snapshot_view().turns.len()
-    let plan = s.plan_fire_timer(
+    // While halted: plan_fire_timer fails NotFound so Store.tick_timers defers it in its skipped set.
+    assert((try s.plan_fire_timer(
         viz.core.TimerId { value: 1 },
         viz.core.Timestamp { value: 500 },
         .None,
         viz.core.Timestamp { value: 500 },
-    )?
-    let .FireTimer(eff) = plan.action_view() else { assert false; return }
-    assert(eff.new_turn.is_none())
-    assert(eff.next_queue.is_none())
-    assert(s.commit_delivery(move plan))
-    assert(s.snapshot_view().timers.is_empty())
+    )).is_err())
+    assert(s.snapshot_view().timers.len() == 1)
     assert(s.snapshot_view().turns.len() == turns_before)
     assert(s.snapshot_view().queue.is_empty())
     assert(s.snapshot_view().catalog.threads[0].halted)
+
+    // Once the thread resumes (Send clears halted), the deferred one-shot fires cleanly.
+    assert(t_apply(mut s, 5, .Send { thread: t1, prompt: "resume" })?.reply.result is .Accepted(_))
+    assert(!s.snapshot_view().catalog.threads[0].halted)
+    let plan = s.plan_fire_timer(
+        viz.core.TimerId { value: 1 },
+        viz.core.Timestamp { value: 500 },
+        .None,
+        viz.core.Timestamp { value: 510 },
+    )?
+    let .FireTimer(eff) = plan.action_view() else { assert false; return }
+    assert(eff.next_queue.is_some())
+    assert(s.commit_delivery(move plan))
+    assert(s.snapshot_view().timers.is_empty())
+    assert(s.snapshot_view().queue.len() == 1)
+    assert(s.snapshot_view().queue[0].prompt == "Deferred wake")
 }

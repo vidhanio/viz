@@ -1,9 +1,37 @@
 namespace viz.core.server
 
-/// Records or replaces `target`'s latest usage report and refreshes `snapshot.usage.threads`.
-/// Returns `false` if ignored as a stale older revision.
-pub fn State.record_usage(mut s: State, target: viz.core.Target, move report: UsageReport) -> bool fails { CostError } {
-    let applied = s.costs.record(target, move report)?
+/// Validated two-phase usage update plan returned by `State.plan_usage` so persistence
+/// happens strictly before committing to in-memory `State`.
+@derive(Eq)
+pub struct UsagePlan {
+    priv target: viz.core.Target
+    priv report: UsageReport
+}
+
+pub fn UsagePlan.target(p: UsagePlan) -> viz.core.Target {
+    p.target
+}
+
+pub fn UsagePlan.report_view(p: UsagePlan) -> view UsageReport from { p } {
+    p.report
+}
+
+/// Purely validates and plans recording `report` for `target` without mutating `s`.
+/// Returns `.None` if `target` does not exist or `report` is stale (older revision).
+pub fn State.plan_usage(s: State, target: viz.core.Target, move report: UsageReport) -> Option<UsagePlan> fails { CostError } {
+    if !s.snapshot.catalog.has_thread(target) { return .None }
+    if !s.costs.can_record(target, report)? { return .None }
+    .Some(UsagePlan { target, report })
+}
+
+/// Commits a previously planned (and persisted) `UsagePlan` to in-memory `State`,
+/// refreshing `snapshot.usage.threads` and emitting a `.Usage` delta when changed.
+pub fn State.commit_usage(mut s: State, move plan: UsagePlan) -> bool {
+    let UsagePlan { target, report } = move plan
+    if !s.snapshot.catalog.has_thread(target) { return false }
+    let applied = s.costs.record(target, move report) catch {
+        CostError.InvalidCurrency | CostError.NegativeAmount | CostError.Overflow => return false
+    }
     if applied {
         let next_threads = s.costs.to_views()
         if next_threads != s.snapshot.usage.threads {
@@ -12,6 +40,13 @@ pub fn State.record_usage(mut s: State, target: viz.core.Target, move report: Us
         }
     }
     applied
+}
+
+/// Records or replaces `target`'s latest usage report and refreshes `snapshot.usage.threads`.
+/// Returns `false` if the thread does not exist or the report is a stale older revision.
+pub fn State.record_usage(mut s: State, target: viz.core.Target, move report: UsageReport) -> bool fails { CostError } {
+    let .Some(plan) = s.plan_usage(target, move report)? else { return false }
+    s.commit_usage(move plan)
 }
 
 /// Returns an untruncated on-demand usage report (optionally scoped to a project or thread subtree).

@@ -150,6 +150,11 @@ pub fn State.plan_fire_timer(
     if next_entry is .Some(updated) {
         if updated.id != timer_id || updated.target != existing.target { fail NotFound {} }
     }
+    // Defer one-shot timers on halted (non-archived) threads instead of silently deleting them
+    // without dispatching; Store.tick_timers records them in its skipped set until the thread resumes.
+    if enqueue && existing.kind is .Once { .. } && !s.thread_archived(existing.target) && s.thread_halted(existing.target) {
+        fail NotFound {}
+    }
 
     let revision = s.snapshot.revision.next()
     let dispatch = if enqueue {

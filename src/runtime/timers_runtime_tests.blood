@@ -115,8 +115,69 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(store.state.snapshot_view().turns.len() == 1)
                 assert(store.state.snapshot_view().queue.len() == 1)
                 assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1)
+
+                // Firing a second repeating occurrence prunes the superseded timer_firings row (O(1) per timer).
+                let rep_due2 = utc_ts("2026-06-01T12:00:00Z")?
+                assert(store.tick_timers(rep_due2, mut zones)?.len() == 1)
+                assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1)
             }
         }
+    }
+}
+
+test "Store.tick_timers defers halted thread one-shot timer without starving another thread and fires on resume" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 19 }
+        let store = open_store(false, machine, "/work")?
+        let zones = Map.new<str, time.TimeZone>()
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+        let t0 = utc_ts("2026-06-01T10:00:00Z")?
+        let due1 = utc_ts("2026-06-01T10:05:00Z")?
+        let due2 = utc_ts("2026-06-01T10:06:00Z")?
+
+        assert(rt_submit(mut store, viz.core.Command {
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+            machine, intent: .StartThread { title: "Halted" },
+        }, t0, mut zones)?.result is .Accepted(_))
+        assert(rt_submit(mut store, viz.core.Command {
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
+            machine, intent: .StartThread { title: "Active" },
+        }, t0, mut zones)?.result is .Accepted(_))
+        assert(rt_submit(mut store, viz.core.Command {
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 },
+            machine, intent: .Send { thread: t1.thread, prompt: "seed" },
+        }, t0, mut zones)?.result is .Accepted(_))
+        assert(rt_submit(mut store, viz.core.Command {
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 4 },
+            machine, intent: .Stop { thread: t1.thread },
+        }, t0, mut zones)?.result is .Accepted(_))
+
+        assert(rt_submit(mut store, viz.core.Command {
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 5 },
+            machine, intent: .AddTimerOnce { thread: t1.thread, due_at: due1, prompt: "deferred-t1" },
+        }, t0, mut zones)?.result is .Accepted(_))
+        assert(rt_submit(mut store, viz.core.Command {
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 6 },
+            machine, intent: .AddTimerOnce { thread: t2.thread, due_at: due2, prompt: "ready-t2" },
+        }, t0, mut zones)?.result is .Accepted(_))
+
+        // Tick after both due: t1's one-shot is deferred (not deleted!), while t2's fires cleanly.
+        let fired = store.tick_timers(due2, mut zones)?
+        assert(fired.len() == 1 && fired[0].0 == t2)
+        assert(store.state.snapshot_view().timers.len() == 1)
+        assert(store.state.snapshot_view().timers[0].target == t1)
+
+        // Resume t1 via Send -> deferred one-shot now fires on next tick!
+        assert(rt_submit(mut store, viz.core.Command {
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 7 },
+            machine, intent: .Send { thread: t1.thread, prompt: "resume" },
+        }, due2, mut zones)?.result is .Accepted(_))
+        let fired2 = store.tick_timers(due2, mut zones)?
+        assert(fired2.len() == 1 && fired2[0].0 == t1)
+        assert(store.state.snapshot_view().timers.is_empty())
+        assert(store.state.snapshot_view().queue.len() == 1)
+        assert(store.state.snapshot_view().queue[0].prompt == "deferred-t1")
     }
 }
 

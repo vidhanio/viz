@@ -126,15 +126,22 @@ pub fn CostLedger.get_view(l: CostLedger, target: viz.core.Target) -> Option<vie
     l.reports.get_view(target)
 }
 
-/// Records or replaces `target`'s latest usage report.
-/// Returns `true` if applied, or `false` if ignored as a stale older revision.
-pub fn CostLedger.record(mut l: CostLedger, target: viz.core.Target, move report: UsageReport) -> bool fails { CostError } {
+/// Validates whether `report` can be recorded for `target` without mutating `l`.
+/// Returns `false` if `report` is stale (strictly older revision than stored).
+pub fn CostLedger.can_record(l: CostLedger, target: viz.core.Target, report: view UsageReport) -> bool fails { CostError } {
     if report.cost is .Some(cost) {
         if cost.amount.is_negative() { fail .NegativeAmount }
     }
     if l.reports.get_view(target) is .Some(prev) {
         if report.revision.value < prev.revision.value { return false }
     }
+    true
+}
+
+/// Records or replaces `target`'s latest usage report.
+/// Returns `true` if applied, or `false` if ignored as a stale older revision.
+pub fn CostLedger.record(mut l: CostLedger, target: viz.core.Target, move report: UsageReport) -> bool fails { CostError } {
+    if !l.can_record(target, report)? { return false }
     l.reports.insert(target, move report)
     true
 }

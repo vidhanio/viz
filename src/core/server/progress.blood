@@ -298,12 +298,21 @@ priv fn format_wakeup_prompt(pw: PendingWakeup) -> str {
     out.trim()
 }
 
-/// Plans atomic delivery of the next coalesced pending wakeup for a non-paused, non-archived
-/// subscriber.
+fn State.can_accept_synthetic_dispatch(s: State, target: viz.core.Target) -> bool {
+    if (try s.check_thread_writable(target)).is_err() { return false }
+    if s.thread_paused(target) || s.thread_halted(target) { return false }
+    if !s.has_active_or_pending_turn(target) && !s.has_waiting_queue(target) && !s.questions.has_pending(target) && s.pending_count() < viz.core.LIVE_TURNS {
+        return true
+    }
+    s.snapshot.queue.len() < viz.core.MAX_QUEUE && s.next_queue < std.u64.MAX
+}
+
+/// Plans atomic delivery of the next coalesced pending wakeup for a non-paused, non-archived,
+/// non-halted subscriber that can currently accept a turn or queued prompt without dropping it.
 pub fn State.plan_deliver_wakeup(s: State, now: viz.core.Timestamp) -> DeliveryPlan fails { NotFound } {
     let .Some(pw) = s.subscriptions.peek_next_wakeup_where(
         s.snapshot.catalog,
-        { sub => !s.thread_archived(sub) },
+        { sub => !s.thread_archived(sub) && !s.thread_halted(sub) && s.can_accept_synthetic_dispatch(sub) },
     ) else {
         fail NotFound {}
     }
@@ -312,7 +321,10 @@ pub fn State.plan_deliver_wakeup(s: State, now: viz.core.Timestamp) -> DeliveryP
     for item in pw.items { keys.push(item.key) }
     let prompt = format_wakeup_prompt(pw)
     let revision = s.snapshot.revision.next()
-    let dispatch = s.plan_synthetic_dispatch(subscriber, prompt, revision, now, false)?
+    let dispatch = s.plan_synthetic_dispatch(subscriber, prompt, revision, now, true)?
+    if dispatch.new_turn.is_none() && dispatch.next_queue.is_none() {
+        fail NotFound {}
+    }
 
     DeliveryPlan {
         version: read_version(s),

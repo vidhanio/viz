@@ -10,10 +10,12 @@ pub struct UsageSummary {
     pub output_tokens: u64 = 0
 }
 
-priv fn parse_decimal(text: str) -> decimal.Decimal {
-    try { decimal.Decimal.parse(text.trim())? } catch {
-        std.Malformed { .. } | std.Overflow { .. } => decimal.Decimal.ZERO
+priv fn parse_decimal(text: str) -> Option<decimal.Decimal> {
+    let parsed = try { decimal.Decimal.parse_exact(text.trim())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } | decimal.Inexact { .. } => return .None
     }
+    if parsed.is_negative() { return .None }
+    .Some(parsed)
 }
 
 priv fn add_decimal(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal {
@@ -26,11 +28,13 @@ priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
     if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
 }
 
-/// Exact base-10 addition of two decimal strings via `decimal.Decimal`.
+/// Exact base-10 addition of two non-negative decimal strings via `decimal.Decimal`.
 /// Preserves the wider fractional precision (e.g. `"0.10" + "0.20" == "0.30"`)
 /// with zero binary floating-point drift.
 pub fn add_decimal_text(a: str, b: str) -> str {
-    add_decimal(parse_decimal(a), parse_decimal(b)).to_str()
+    let da = parse_decimal(a) ?? decimal.Decimal.ZERO
+    let db = parse_decimal(b) ?? decimal.Decimal.ZERO
+    add_decimal(da, db).to_str()
 }
 
 @derive(Copy)
@@ -72,17 +76,20 @@ pub fn summarize_usage_snapshot(
         input_tokens = saturating_add_u64(input_tokens, entry.input_tokens)
         output_tokens = saturating_add_u64(output_tokens, entry.output_tokens)
         if entry.cost is .Some(cost) {
-            let parsed = parse_decimal(cost.amount)
-            if by_currency.get_view(cost.currency) is .Some(acc) {
-                by_currency.insert(cost.currency.clone(), CurrencyAcc {
-                    total: add_decimal(acc.total, parsed)
-                    counted_threads: acc.counted_threads + 1
-                })
+            if parse_decimal(cost.amount) is .Some(parsed) {
+                if by_currency.get_view(cost.currency) is .Some(acc) {
+                    by_currency.insert(cost.currency.clone(), CurrencyAcc {
+                        total: add_decimal(acc.total, parsed)
+                        counted_threads: acc.counted_threads + 1
+                    })
+                } else {
+                    by_currency.insert(cost.currency.clone(), CurrencyAcc {
+                        total: parsed
+                        counted_threads: 1
+                    })
+                }
             } else {
-                by_currency.insert(cost.currency.clone(), CurrencyAcc {
-                    total: parsed
-                    counted_threads: 1
-                })
+                missing_cost_threads += 1
             }
         } else {
             missing_cost_threads += 1
