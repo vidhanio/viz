@@ -359,31 +359,31 @@ test "ops runtime: structured server and per-thread logs persist offline with ze
 
                         let r_t1 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
                             id: viz.core.Operation { session: sess, sequence: 1 },
-                            machine, target: viz.core.Target.all(), intent: .StartThread("Alpha", .None),
+                            machine, intent: .StartThread { title: "Alpha" },
                         }, opsrt_ts(100))?
                         assert(r_t1.result is .Accepted(_))
 
                         let r_t2 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
                             id: viz.core.Operation { session: sess, sequence: 2 },
-                            machine, target: viz.core.Target.all(), intent: .StartThread("Watcher", .None),
+                            machine, intent: .StartThread { title: "Watcher" },
                         }, opsrt_ts(101))?
                         assert(r_t2.result is .Accepted(_))
 
                         let r_watch = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
                             id: viz.core.Operation { session: sess, sequence: 3 },
-                            machine, target: t2, intent: .AddWatch { mode: .Any, targets: [t1] },
+                            machine, intent: .AddWatch { subscriber: t2.thread, mode: .Any, targets: [t1.thread] },
                         }, opsrt_ts(102))?
                         assert(r_watch.result is .Accepted(_))
 
                         let send_op = viz.core.Operation { session: sess, sequence: 4 }
                         let r_send = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
-                            id: send_op, machine, target: t1, intent: .Send { prompt: user_prompt.clone() },
+                            id: send_op, machine, intent: .Send { thread: t1.thread, prompt: user_prompt.clone() },
                         }, opsrt_ts(103))?
                         assert(r_send.result is .Accepted(_))
 
                         let r_timer = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
                             id: viz.core.Operation { session: sess, sequence: 5 },
-                            machine, target: t1, intent: .AddTimerOnce { due_at: opsrt_ts(200), prompt: timer_prompt.clone() },
+                            machine, intent: .AddTimerOnce { thread: t1.thread, due_at: opsrt_ts(200), prompt: timer_prompt.clone() },
                         }, opsrt_ts(104))?
                         assert(r_timer.result is .Accepted(_))
 
@@ -615,13 +615,13 @@ models = ["b1"]
                 opsrt_hello_via_socket(mut stream, mut r, peer, opsrt_ts(1))?
                 assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
                     id: viz.core.Operation { session: sess, sequence: 1 },
-                    machine: viz.core.Machine { value: 1 }, target: viz.core.Target.all(),
-                    intent: .StartThread("DiscTest", .None),
+                    machine: viz.core.Machine { value: 1 },
+                    intent: .StartThread { title: "DiscTest" },
                 }, opsrt_ts(2))?.result is .Accepted(_))
                 assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
                     id: viz.core.Operation { session: sess, sequence: 2 },
-                    machine: viz.core.Machine { value: 1 }, target: t1,
-                    intent: .Select(viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "beta" }) }),
+                    machine: viz.core.Machine { value: 1 },
+                    intent: .Select { thread: t1.thread, selection: viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "beta" }) } },
                 }, opsrt_ts(3))?.result is .Accepted(_))
 
                 r.record_discovered_version("alpha", 2u64, true, [])

@@ -302,7 +302,14 @@ priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: Catalog
         return
     }
     if token.value != c.review_key(t) { fail .Refused }
-    let cmd = c.remove(t)
+    let catalog_target: viz.core.CatalogTarget = match kind {
+        .Project => {
+            let .Some(p) = t.project else { fail NotFound {} }
+            .Project(p)
+        }
+        .Thread => .Thread(t.thread)
+    }
+    let cmd = c.remove(catalog_target)
     link.perform(mut c, cmd)?
     if format == .Json {
         std.sys.Stdio.write_out("${format_deleted_json(pid, t.thread.value)}\n")?
@@ -354,11 +361,9 @@ priv fn commit_thread_target(
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) -> (Option<u64>, u64) needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure } {
-    let cmd = if planned.parent_thread is .Some(pt) {
-        c.start(viz.core.client.destination(planned.project_id, 0), planned.title, .Some(viz.core.client.destination(planned.project_id, pt).thread))
-    } else {
-        c.start(viz.core.client.destination(planned.project_id, 0), planned.title, .None)
-    }
+    let proj_opt = planned.project_id.map { move p => viz.core.Project { value: p } }
+    let parent_opt = planned.parent_thread.map { move pt => viz.core.Thread { value: pt } }
+    let cmd = c.start(proj_opt, planned.title, parent_opt)
     link.perform(mut c, cmd)?
     refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
     let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
@@ -434,13 +439,13 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
         .None
     }
     let (project_id, thread_id) = commit_thread_target(planned, mut link, mut c)?
-    let created = viz.core.client.destination(project_id, thread_id)
+    let created_thread = viz.core.Thread { value: thread_id }
     if effective_cwd is .Some(dir) {
-        let move_cmd = c.relocate(created, dir)
+        let move_cmd = c.move_thread(created_thread, .Some(dir))
         link.perform(mut c, move_cmd)?
     }
     apply_selection(project_id, thread_id, args.selection, mut link, mut c)?
-    let cmd = c.send_batch(created, prompt, batch)
+    let cmd = c.send_batch(created_thread, prompt, batch)
     link.perform(mut c, cmd)?
     if args.detach {
         if json {
@@ -471,7 +476,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire
         }
         .Create { dir, name } => {
             let .Some(resolved_dir) = dir else { fail .Refused }
-            let cmd = c.new_project(.None, name, resolved_dir.value)
+            let cmd = c.new_project(name, resolved_dir.value)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
@@ -485,22 +490,22 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire
         }
         .Rename { project, name } => {
             let t = c.locate(project.as_key(), true)?
-            let .Some(pid) = t.project.map { move p => p.value } else { fail NotFound {} }
-            let cmd = c.rename(t, name)
+            let .Some(proj) = t.project else { fail NotFound {} }
+            let cmd = c.rename(.Project(proj), name)
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-                write_project_json(c, pid)?
+                write_project_json(c, proj.value)?
             }
         }
         .Move { dir, project } => {
             let t = c.locate(project.as_key(), true)?
-            let .Some(pid) = t.project.map { move p => p.value } else { fail NotFound {} }
-            let cmd = c.relocate(t, dir.value)
+            let .Some(proj) = t.project else { fail NotFound {} }
+            let cmd = c.move_project(proj, dir.value)
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
-                write_project_json(c, pid)?
+                write_project_json(c, proj.value)?
             }
         }
         .Delete { project, confirm } => delete_target(project, confirm, .Project, if json { .Json } else { .Plain }, mut link, mut c)?
@@ -534,7 +539,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
             }
             let (project_id, thread_id) = commit_thread_target(planned, mut link, mut c)?
             if effective_cwd is .Some(path) {
-                let move_cmd = c.relocate(viz.core.client.destination(project_id, thread_id), path)
+                let move_cmd = c.move_thread(viz.core.Thread { value: thread_id }, .Some(path))
                 link.perform(mut c, move_cmd)?
                 refresh_after_perform(mut link, mut c, c.outcome(move_cmd.id))?
             }
@@ -556,7 +561,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
         .Rename { thread, title } => {
             let t = c.locate(thread.as_key())?
             let pid = t.project.map { move p => p.value }
-            let cmd = c.rename(t, title)
+            let cmd = c.rename(.Thread(t.thread), title)
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
@@ -566,8 +571,15 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
         .Move { dir, inherit, thread } => {
             let t = c.locate(thread.as_key())?
             let pid = t.project.map { move p => p.value }
-            let cwd = if inherit { "" } else { if dir is .Some(d) { d.value } else { "" } }
-            let cmd = c.relocate(t, cwd)
+            let cwd: Option<str> = if inherit {
+                .None
+            } else {
+                match dir {
+                    .Some(d) => .Some(d.value.clone())
+                    .None => .None
+                }
+            }
+            let cmd = c.move_thread(t.thread, cwd)
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
@@ -577,7 +589,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
         .Archive { thread } => {
             let t = c.locate(thread.as_key())?
             let pid = t.project.map { move p => p.value }
-            let cmd = c.archive(t)
+            let cmd = c.archive(t.thread)
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
@@ -587,7 +599,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
         .Restore { thread } => {
             let t = c.locate(thread.as_key())?
             let pid = t.project.map { move p => p.value }
-            let cmd = c.restore(t)
+            let cmd = c.restore(t.thread)
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?

@@ -40,9 +40,8 @@ test "bad header, tags, truncated body, trailing bytes, invalid utf8, and oversi
     // Truncated prefixes of a real frame fail cleanly.
     let cmd = viz.core.Command {
         machine: viz.core.Machine { value: 1 }
-        target: viz.core.Target.all()
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
-        intent: .Send { prompt: "hello" }
+        intent: .Send { thread: viz.core.Thread { value: 1 }, prompt: "hello" }
     }
     let frame = encode(.Ask(.Submit(cmd)))?
     for i in 4..(frame.len() - 1) {
@@ -50,11 +49,9 @@ test "bad header, tags, truncated body, trailing bytes, invalid utf8, and oversi
     }
 
     // Invalid UTF-8 inside a packed string is rejected by bind.Pack.
-    let bad_utf8: Vec<u8> = b"VIZ".to_vec()
-    bad_utf8.push(ENVELOPE_VERSION)
-    bad_utf8.push(0); bad_utf8.push(2); bad_utf8.push(0); bad_utf8.push(1); bad_utf8.push(1)
-    bad_utf8.push(0); bad_utf8.push(1); bad_utf8.push(0)
-    bad_utf8.push(12); bad_utf8.push(1); bad_utf8.push(0xff)
+    let bad_utf8_frame = encode(.Answer(.DiscordError("a")))?
+    let bad_utf8 = bad_utf8_frame.view_of()[4..bad_utf8_frame.len()].to_vec()
+    bad_utf8[bad_utf8.len() - 1] = 0xffu8
     assert((try decode(bad_utf8)) is .Err(.Malformed))
 
     let oversized: Vec<u8> = Vec.filled(MAX_FRAME + 1, 0)
@@ -64,7 +61,9 @@ test "bad header, tags, truncated body, trailing bytes, invalid utf8, and oversi
 test "every key request and response variant round-trips" {
     let machine = viz.core.Machine { value: std.u64.MAX }
     let p7 = viz.core.Project { value: 7 }
-    let dest = viz.core.Target { project: .Some(p7), thread: viz.core.Thread { value: 8 } }
+    let t8 = viz.core.Thread { value: 8 }
+    let t9 = viz.core.Thread { value: 9 }
+    let dest = viz.core.Target { project: .Some(p7), thread: t8 }
     let id = viz.core.Operation { session: viz.core.SessionId { value: 12 }, sequence: 99 }
 
     round_trip(.Ask(.Hello(VERSION)))?
@@ -72,6 +71,8 @@ test "every key request and response variant round-trips" {
     round_trip(.Ask(.Next))?
     round_trip(.Ask(.Usage(.None)))?
     round_trip(.Ask(.Usage(.Some(dest))))?
+    round_trip(.Ask(.Read(viz.core.Query { scope: .Thread(t8), kind: .Page { direction: .Before }, limit: 10 })))?
+    round_trip(.Ask(.Read(viz.core.Query { scope: .Project(p7), kind: .Search { term: "hi" }, limit: 24 })))?
     round_trip(.Answer(.Welcome(machine, viz.core.StoreId { value: 42 })))?
     round_trip(.Answer(.Incompatible))?
     round_trip(.Answer(.Busy))?
@@ -83,50 +84,57 @@ test "every key request and response variant round-trips" {
     let slot = viz.core.AttachmentSlot { position: 0, blob: blob_ref.clone() }
 
     let intents: Vec<viz.core.Intent> = [
-        .NewProject("Atlas", "/tmp/atlas"),
-        .StartThread("Parent", .None),
-        .StartThread("Child", .Some(viz.core.Thread { value: 10 })),
-        .Rename("Renamed"),
-        .Move("/tmp/moved"),
-        .Select(viz.core.AgentSelection {
-            harness: .Some(viz.core.HarnessName { value: "alpha" })
-            model: .Some(viz.core.ModelName { value: "m1" })
-            effort: .Some(viz.core.EffortLevel { value: "high" })
-        }),
-        .Archive,
-        .Restore,
-        .Delete(viz.core.Revision { value: 55 }),
-        .Send { prompt: "Go\n☃", attachments: [slot.clone()] },
-        .Queue { prompt: "Write docs" },
-        .EditQueue { id: viz.core.QueueId { value: 3 }, prompt: "Updated", attachments: [slot] },
-        .TakeBack(.Some(viz.core.QueueId { value: 7 })),
-        .Promote(.None),
-        .Stop(.None),
-        .StopTree,
-        .Answer(viz.core.QuestionId { value: 1 }, .AllowOption("yes")),
-        .Answer(viz.core.QuestionId { value: 2 }, .FormSubmit([("env", "prod")])),
-        .Answer(viz.core.QuestionId { value: 3 }, .AcceptUrl),
-        .Answer(viz.core.QuestionId { value: 4 }, .Decline),
-        .CancelTask(viz.core.TaskId { value: "tool-42" }),
-        .AddTimerOnce { due_at: viz.core.Timestamp { value: 1_772_953_200_000_000_000 }, prompt: "Check deploy" },
-        .SetRepeatingTimer { name: viz.core.ScheduleName { value: "standup" }, cron: "0 9 * * 1-5", tz: "America/New_York", prompt: "Daily" },
-        .CancelTimer(viz.core.TimerId { value: 7 }),
-        .CancelNamedTimer(viz.core.ScheduleName { value: "standup" }),
-        .CreateBot { title: "Ops", cwd: "/ops", instructions: "Be crisp", discord_profile: .Some(viz.core.DiscordProfile { value: "ops" }) },
-        .UpdateBot { instructions: .Some("New"), discord_profile: .Clear },
-        .Pause,
-        .Resume,
-        .Wipe,
-        .AddWatch { mode: .Any, targets: [dest] },
+        .NewProject { name: "Atlas", cwd: "/tmp/atlas" },
+        .StartThread { project: .None, title: "Parent", parent: .None },
+        .StartThread { project: .Some(p7), title: "Child", parent: .Some(viz.core.Thread { value: 10 }) },
+        .Rename { target: .Project(p7), name: "Renamed" },
+        .Rename { target: .Thread(t8), name: "RenamedThread" },
+        .MoveProject { project: p7, cwd: "/tmp/moved" },
+        .MoveThread { thread: t8, cwd: .Some("/tmp/moved") },
+        .MoveThread { thread: t8, cwd: .None },
+        .Select {
+            thread: t8,
+            selection: viz.core.AgentSelection {
+                harness: .Some(viz.core.HarnessName { value: "alpha" })
+                model: .Some(viz.core.ModelName { value: "m1" })
+                effort: .Some(viz.core.EffortLevel { value: "high" })
+            },
+        },
+        .Archive(t8),
+        .Restore(t8),
+        .Delete { target: .Thread(t8), seen: viz.core.Revision { value: 55 } },
+        .Send { thread: t8, prompt: "Go\n☃", attachments: [slot.clone()] },
+        .Queue { thread: t8, prompt: "Write docs" },
+        .EditQueue { thread: t8, id: viz.core.QueueId { value: 3 }, prompt: "Updated", attachments: [slot] },
+        .TakeBack { thread: t8, id: .Some(viz.core.QueueId { value: 7 }) },
+        .Promote { thread: t8, id: .None },
+        .Stop { thread: t8, op: .None },
+        .StopTree(t8),
+        .Answer { thread: t8, question: viz.core.QuestionId { value: 1 }, value: .AllowOption("yes") },
+        .Answer { thread: t8, question: viz.core.QuestionId { value: 2 }, value: .FormSubmit([("env", "prod")]) },
+        .Answer { thread: t8, question: viz.core.QuestionId { value: 3 }, value: .AcceptUrl },
+        .Answer { thread: t8, question: viz.core.QuestionId { value: 4 }, value: .Decline },
+        .CancelTask { thread: t8, task: viz.core.TaskId { value: "tool-42" } },
+        .AddTimerOnce { thread: t8, due_at: viz.core.Timestamp { value: 1_772_953_200_000_000_000 }, prompt: "Check deploy" },
+        .SetRepeatingTimer { thread: t8, name: viz.core.ScheduleName { value: "standup" }, cron: "0 9 * * 1-5", tz: "America/New_York", prompt: "Daily" },
+        .CancelTimer { thread: t8, id: viz.core.TimerId { value: 7 } },
+        .CancelNamedTimer { thread: t8, name: viz.core.ScheduleName { value: "standup" } },
+        .CreateBot { project: .Some(p7), title: "Ops", cwd: "/ops", instructions: "Be crisp", discord_profile: .Some(viz.core.DiscordProfile { value: "ops" }) },
+        .SetInstructions { thread: t8, instructions: "Be extra crisp" },
+        .UpdateBot { thread: t8, instructions: .Some("New"), discord_profile: .Clear },
+        .Pause(t8),
+        .Resume(t8),
+        .Wipe(t8),
+        .AddWatch { subscriber: t8, mode: .Any, targets: [t9] },
         .CancelWatch(viz.core.SubscriptionId { value: 2 }),
-        .RelayMessage { to: dest, body: "ping" },
+        .RelayMessage { from: t8, to: t9, body: "ping" },
     ]
     for intent in intents {
-        let cmd = viz.core.Command { machine, target: dest, id, intent: intent.clone() }
+        let cmd = viz.core.Command { machine, id, intent: intent.clone() }
         round_trip(.Ask(.Submit(cmd)))?
     }
 
-    let cmd = viz.core.Command { machine, target: dest, id, intent: .Send { prompt: "Go" } }
+    let cmd = viz.core.Command { machine, id, intent: .Send { thread: t8, prompt: "Go" } }
     round_trip(.Answer(.Reply(viz.core.Reply { allocated: .Some(dest), command: cmd, result: .Accepted(viz.core.Revision { value: 3 }) })))?
     round_trip(.Ask(.PutBlob { bytes: [1u8, 2u8, 3u8, 4u8], filename: "a.txt", mime: .Some("text/plain") }))?
     round_trip(.Ask(.GetBlob(digest.clone())))?
@@ -144,8 +152,13 @@ test "every key request and response variant round-trips" {
     round_trip(.Answer(.DiscordError("channel disallowed")))?
     round_trip(.Answer(.Events {
         from_seq: viz.core.SyncSeq { value: 0 },
-        to_seq: viz.core.SyncSeq { value: 1 },
-        deltas: [.Revision(viz.core.Revision { value: 1 })],
+        to_seq: viz.core.SyncSeq { value: 4 },
+        deltas: [
+            .Revision(viz.core.Revision { value: 1 }),
+            .QueueSet { revision: viz.core.Revision { value: 2 }, target: dest, items: [] },
+            .TimerRemove { revision: viz.core.Revision { value: 3 }, id: viz.core.TimerId { value: 7 } },
+            .WatchRemove { revision: viz.core.Revision { value: 4 }, id: viz.core.SubscriptionId { value: 2 } },
+        ],
     }))?
     round_trip(.Answer(.Snapshot(viz.core.Snapshot { machine, revision: viz.core.Revision { value: 7 } })))?
     round_trip(.Answer(.Usage(viz.core.UsageSnapshot { threads: [] })))?
@@ -154,9 +167,9 @@ test "every key request and response variant round-trips" {
 
 test "structural wire invariants reject bad operations, digests, event ranges, and discord limits" {
     let machine = viz.core.Machine { value: 1 }
-    let dest = viz.core.Target.all()
-    let zero_session = viz.core.Command { machine, target: dest, id: viz.core.Operation { session: viz.core.SessionId { value: 0 }, sequence: 1 }, intent: .Send { prompt: "x" } }
-    let zero_seq = viz.core.Command { machine, target: dest, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 0 }, intent: .Send { prompt: "x" } }
+    let t1 = viz.core.Thread { value: 1 }
+    let zero_session = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 0 }, sequence: 1 }, intent: .Send { thread: t1, prompt: "x" } }
+    let zero_seq = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 0 }, intent: .Send { thread: t1, prompt: "x" } }
     assert((try encode(.Ask(.Submit(zero_session.clone())))) is .Err(.Malformed))
     assert((try decode(pack_body(.Ask(.Submit(zero_session))).view_of())) is .Err(.Malformed))
     assert((try encode(.Ask(.Submit(zero_seq)))) is .Err(.Malformed))
@@ -187,9 +200,7 @@ test "wire codec pins literal outer envelope byte 1u8 on golden frame, negotiate
     let prompts: Vec<str> = ["hello", "line1\nline2", "unicode ☃", ""]
     verify.property(.{ seed: 909, trials: 180, name: "wire_codec_roundtrip" }) { mut t =>
         let m = viz.core.Machine { value: t.uint_span(1, 1000) }
-        let p_opt: Option<viz.core.Project> = if t.bool() { .Some(viz.core.Project { value: t.uint_span(1, 50) }) } else { .None }
         let th = viz.core.Thread { value: t.uint_span(1, 500) }
-        let target = viz.core.Target { project: p_opt, thread: th }
         let op = viz.core.Operation {
             session: viz.core.SessionId { value: t.uint_span(1, 100) },
             sequence: t.uint_span(1, 1000),
@@ -197,8 +208,8 @@ test "wire codec pins literal outer envelope byte 1u8 on golden frame, negotiate
         let text = prompts[t.pick(prompts.len())].clone()
         let msg: Message = match t.pick(6) {
             0 => .Ask(.Hello(Version { value: t.uint_span(1, 20) }))
-            1 => .Ask(.Submit(viz.core.Command { machine: m, target, id: op, intent: .Send { prompt: text } }))
-            2 => .Ask(.Submit(viz.core.Command { machine: m, target, id: op, intent: .Queue { prompt: text } }))
+            1 => .Ask(.Submit(viz.core.Command { machine: m, id: op, intent: .Send { thread: th, prompt: text } }))
+            2 => .Ask(.Submit(viz.core.Command { machine: m, id: op, intent: .Queue { thread: th, prompt: text } }))
             3 => .Ask(.Subscribe)
             4 => .Answer(.Welcome(m, viz.core.StoreId { value: t.uint_span(1, 10000) }))
             _ => .Answer(.Incompatible)

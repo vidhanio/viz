@@ -615,8 +615,7 @@ priv fn qm_make_state() -> State {
     let plan = s.decide(viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
         machine: QM_MACHINE,
-        target: viz.core.Target.all(),
-        intent: .StartThread("Q", .None),
+        intent: .StartThread { title: "Q" },
     }, viz.core.Timestamp { value: 1 })
     let _ = s.commit(move plan)
     s
@@ -663,7 +662,7 @@ priv fn QueueServerSut.free_slot_id(sut: QueueServerSut) -> u8 {
 
 priv fn QueueServerSut.submit_cmd(mut sut: QueueServerSut, move intent: viz.core.Intent) -> viz.core.Reply fails { verify.Refused } {
     let op = sut.next_op()
-    let cmd = viz.core.Command { id: op, machine: QM_MACHINE, target: QM_TARGET, intent }
+    let cmd = viz.core.Command { id: op, machine: QM_MACHINE, intent }
     let plan = sut.state.decide(cmd, viz.core.Timestamp { value: sut.seq })
     let .Some(committed) = sut.state.commit(move plan) else { fail verify.Refused {} }
     if !(committed.reply.result is .Accepted(_)) { fail verify.Refused {} }
@@ -688,7 +687,7 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
             .Send => {
                 let qlen_before = sut.state.snapshot_view().queue.len()
                 let free_sid = sut.free_slot_id()
-                let _ = sut.submit_cmd(.Send { prompt: qm_prompt_for_tag(1), attachments: qm_slot_att(free_sid) })?
+                let _ = sut.submit_cmd(.Send { thread: QM_TARGET.thread, prompt: qm_prompt_for_tag(1), attachments: qm_slot_att(free_sid) })?
                 if sut.state.snapshot_view().queue.len() > qlen_before {
                     let newest = sut.state.snapshot_view().queue[sut.state.snapshot_view().queue.len() - 1]
                     sut.slot_ids.insert(newest.id, free_sid)
@@ -699,7 +698,7 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
             .Queue => {
                 let qlen_before = sut.state.snapshot_view().queue.len()
                 let free_sid = sut.free_slot_id()
-                let _ = sut.submit_cmd(.Queue { prompt: qm_prompt_for_tag(2), attachments: qm_slot_att(free_sid) })?
+                let _ = sut.submit_cmd(.Queue { thread: QM_TARGET.thread, prompt: qm_prompt_for_tag(2), attachments: qm_slot_att(free_sid) })?
                 if sut.state.snapshot_view().queue.len() > qlen_before {
                     let newest = sut.state.snapshot_view().queue[sut.state.snapshot_view().queue.len() - 1]
                     sut.slot_ids.insert(newest.id, free_sid)
@@ -721,7 +720,7 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
                 let was_halted = target_item.state == .Halted
                 let slot1_waiting = q.any({ it => it.state == .Waiting && sut.slot_ids.lookup(it.id) == .Some(1u8) })
                 let preempted_slot1 = slot1_waiting && sut.slot_ids.lookup(target_item.id) != .Some(1u8)
-                let _ = sut.submit_cmd(.Promote(.Some(target_item.id)))?
+                let _ = sut.submit_cmd(.Promote { thread: QM_TARGET.thread, id: .Some(target_item.id) })?
                 if sut.mutant == .KeepHaltedFlagOnPromote && was_halted {
                     sut.forced_halted = .Some(true)
                 }
@@ -744,7 +743,7 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
                 let q = sut.state.snapshot_view().queue.clone()
                 if q.is_empty() { fail verify.Refused {} }
                 let expected = q[0]
-                let reply = sut.submit_cmd(.TakeBack(.Some(expected.id)))?
+                let reply = sut.submit_cmd(.TakeBack { thread: QM_TARGET.thread, id: .Some(expected.id) })?
                 assert(reply.taken.len() == 1)
                 assert(reply.taken[0].id == expected.id && reply.taken[0].prompt == expected.prompt && reply.taken[0].attachments == expected.attachments)
                 sut.last = .QueueResolved
@@ -752,7 +751,7 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
             }
             .TakeBackAll => {
                 let expected: Vec<viz.core.QueueItem> = sut.state.snapshot_view().queue.filter { q => q.state != .Steering }
-                let reply = sut.submit_cmd(.TakeBack(.None))?
+                let reply = sut.submit_cmd(.TakeBack { thread: QM_TARGET.thread, id: .None })?
                 assert(reply.taken.len() == expected.len())
                 for i in 0..expected.len() {
                     assert(reply.taken[i].id == expected[i].id && reply.taken[i].prompt == expected[i].prompt && reply.taken[i].attachments == expected[i].attachments)
@@ -765,7 +764,7 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
                 if q.is_empty() { fail verify.Refused {} }
                 let target_id = q[0].id
                 let new_atts = qm_slot_att(7)
-                let _ = sut.submit_cmd(.EditQueue { id: target_id, prompt: qm_prompt_for_tag(3), attachments: new_atts.clone() })?
+                let _ = sut.submit_cmd(.EditQueue { thread: QM_TARGET.thread, id: target_id, prompt: qm_prompt_for_tag(3), attachments: new_atts.clone() })?
                 let after = sut.state.snapshot_view().queue
                 assert(!after.is_empty() && after[0].id == target_id && after[0].attachments == new_atts)
                 sut.last = .Edited
@@ -774,7 +773,7 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
             .Stop | .StopTree => {
                 let is_tree = a == .StopTree
                 let had_waiting = sut.state.snapshot_view().queue.any({ q => q.state == .Waiting })
-                let reply = sut.submit_cmd(if is_tree { .StopTree } else { .Stop(.None) })?
+                let reply = sut.submit_cmd(if is_tree { .StopTree(QM_TARGET.thread) } else { .Stop { thread: QM_TARGET.thread, op: .None } })?
                 let reported_count: u8 = if sut.mutant == .DropHaltedOnStop {
                     0u8
                 } else {

@@ -69,12 +69,12 @@ priv fn op_for(slot: u8) -> viz.core.Operation {
 }
 
 priv fn cmd_for(a: ModelAct) -> viz.core.Command {
-    let (target, intent): (viz.core.Target, viz.core.Intent) = match a.kind {
-        .Create => (viz.core.Target.all(), .StartThread("", .None))
-        .SendA => (MODEL_TARGET, .Send { prompt: "alpha" })
-        .SendB => (MODEL_TARGET, .Send { prompt: "beta" })
+    let intent: viz.core.Intent = match a.kind {
+        .Create => .StartThread { title: "" }
+        .SendA => .Send { thread: MODEL_TARGET.thread, prompt: "alpha" }
+        .SendB => .Send { thread: MODEL_TARGET.thread, prompt: "beta" }
     }
-    viz.core.Command { id: op_for(a.slot), machine: MODEL_MACHINE, target, intent }
+    viz.core.Command { id: op_for(a.slot), machine: MODEL_MACHINE, intent }
 }
 
 priv fn ref_step(s: RefState, a: ModelAct) -> RefState {

@@ -9,14 +9,7 @@ namespace viz.runtime
 
 priv const FEDRT_M1: viz.core.Machine = viz.core.Machine { value: 1u64 }
 priv const FEDRT_M2: viz.core.Machine = viz.core.Machine { value: 2u64 }
-priv const FEDRT_T1: viz.core.Target = viz.core.Target {
-    project: .None
-    thread: viz.core.Thread { value: 1u64 }
-}
-priv const FEDRT_P1: viz.core.Target = viz.core.Target {
-    project: .None
-    thread: viz.core.Thread { value: 0u64 }
-}
+priv const FEDRT_T1: viz.core.Thread = viz.core.Thread { value: 1u64 }
 
 priv fn fedrt_ts(secs: u64) -> viz.core.Timestamp {
     viz.core.Timestamp { value: secs * 1_000_000_000u64 }
@@ -26,13 +19,11 @@ priv fn fedrt_cmd(
     machine: viz.core.Machine,
     session: u64,
     seq: u64,
-    target: viz.core.Target,
     intent: viz.core.Intent,
 ) -> viz.core.Command {
     viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: session }, sequence: seq }
         machine
-        target
         intent: intent.clone()
     }
 }
@@ -206,7 +197,7 @@ priv fn fedrt_FedView.visible_threads(v: fedrt_FedView) -> Vec<(viz.core.Machine
 priv fn fedrt_FedView.route_send(
     mut v: fedrt_FedView,
     machine: viz.core.Machine,
-    target: viz.core.Target,
+    thread: viz.core.Thread,
     prompt: str,
 ) -> Option<viz.core.Command> {
     let .Some(p) = v.peers.get_view(machine) else { return .None }
@@ -216,7 +207,7 @@ priv fn fedrt_FedView.route_send(
         seq = peer.next_seq
         peer.next_seq += 1u64
     }
-    .Some(fedrt_cmd(machine, 50u64 + machine.value, seq, target, .Send { prompt: prompt.clone() }))
+    .Some(fedrt_cmd(machine, 50u64 + machine.value, seq, .Send { thread, prompt: prompt.clone() }))
 }
 
 priv fn fedrt_FedView.merge_search(
@@ -362,8 +353,8 @@ test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Subm
             // Coalesced Subscribe + StartThread + Send in a single buffer.
             let coalesced: Vec<u8> = []
             for b in viz.runtime.wire.encode_request(.Subscribe)? { coalesced.push(b) }
-            for b in viz.runtime.wire.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Stdio One", .None))))? { coalesced.push(b) }
-            for b in viz.runtime.wire.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send { prompt: "hello over stdio" })))? { coalesced.push(b) }
+            for b in viz.runtime.wire.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, .StartThread { title: "Stdio One" })))? { coalesced.push(b) }
+            for b in viz.runtime.wire.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, .Send { thread: FEDRT_T1, prompt: "hello over stdio" })))? { coalesced.push(b) }
             let batch_out = bridge.serve_bytes(mut rt, coalesced.view_of(), fedrt_ts(11))?
             assert(batch_out.len() == 3)
             let rf = viz.runtime.wire.StreamFramer.new()
@@ -378,7 +369,7 @@ test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Subm
             assert(fedrt_roundtrip(mut bridge, mut rt, .Next, fedrt_ts(12))? == .Idle)
 
             // 4. Read (History/search) finds the submitted prompt.
-            let q = viz.core.Query { scope: FEDRT_T1, direction: .Before, cursor: viz.core.Cursor { value: 0u64 }, limit: 10u64, term: "stdio" }
+            let q = viz.core.Query { scope: .Thread(FEDRT_T1), kind: .Search { term: "stdio" }, limit: 10u64 }
             let .Page(page) = fedrt_roundtrip(mut bridge, mut rt, .Read(q), fedrt_ts(13))? else { assert(false); return }
             assert(!page.entries.is_empty() && page.entries[0].text.contains("hello over stdio"))
 
@@ -425,8 +416,8 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 let (m, s) = viz.runtime.wire.check_welcome(fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.runtime.wire.VERSION), fedrt_ts(1))?, .None)?
                 assert(m == FEDRT_M1)
                 store1 = s
-                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Local Thread One", .None))), fedrt_ts(2))?
-                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send { prompt: "shared-token local-m1" })), fedrt_ts(3))?
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, .StartThread { title: "Local Thread One" })), fedrt_ts(2))?
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, .Send { thread: FEDRT_T1, prompt: "shared-token local-m1" })), fedrt_ts(3))?
                 let .Snapshot(snap1) = fedrt_roundtrip(mut b1, mut rt1, .Subscribe, fedrt_ts(4))? else { assert(false); return }
                 m1_rev_before_remote = snap1.revision
                 let _ = fed.attach_and_observe(FEDRT_M1, store1, snap1)
@@ -442,11 +433,11 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 let (m, s) = viz.runtime.wire.check_welcome(fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.runtime.wire.VERSION), fedrt_ts(1))?, .None)?
                 assert(m == FEDRT_M2)
                 store2 = s
-                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 1u64, FEDRT_P1, .StartThread("Remote Thread One", .None))), fedrt_ts(2))?
-                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 2u64, FEDRT_T1, .Send { prompt: "shared-token remote-m2" })), fedrt_ts(3))?
+                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 1u64, .StartThread { title: "Remote Thread One" })), fedrt_ts(2))?
+                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 2u64, .Send { thread: FEDRT_T1, prompt: "shared-token remote-m2" })), fedrt_ts(3))?
                 // Route a remote command specifically to Machine 2 Thread 1.
                 let .Some(remote_cmd) = fed.route_send(FEDRT_M2, FEDRT_T1, "remote-only-command") else { assert(false); return }
-                assert(remote_cmd.machine == FEDRT_M2 && remote_cmd.target == FEDRT_T1)
+                assert(remote_cmd.machine == FEDRT_M2)
                 let .Reply(rep) = fedrt_roundtrip(mut b2, mut rt2, .Submit(remote_cmd), fedrt_ts(4))? else { assert(false); return }
                 assert(rep.result is .Accepted(_))
                 let .Snapshot(snap2) = fedrt_roundtrip(mut b2, mut rt2, .Subscribe, fedrt_ts(5))? else { assert(false); return }
@@ -468,7 +459,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 assert(rt1.snapshot_view().revision == m1_rev_before_remote)
                 let b1 = fedrt_Session.new()
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.runtime.wire.VERSION), fedrt_ts(6))?
-                let wrong = fedrt_cmd(FEDRT_M2, 99u64, 1u64, FEDRT_T1, .Send { prompt: "must-not-hit-m1" })
+                let wrong = fedrt_cmd(FEDRT_M2, 99u64, 1u64, .Send { thread: FEDRT_T1, prompt: "must-not-hit-m1" })
                 let .Reply(refused) = fedrt_roundtrip(mut b1, mut rt1, .Submit(wrong), fedrt_ts(6))? else { assert(false); return }
                 assert(refused.result == .Refused(.WrongMachine))
                 assert(rt1.snapshot_view().revision == m1_rev_before_remote)
@@ -493,7 +484,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 let .Some(local_cmd) = fed.route_send(FEDRT_M1, FEDRT_T1, "shared-token local-during-partition") else { assert(false); return }
                 let .Reply(ok_local) = fedrt_roundtrip(mut b1, mut rt1, .Submit(local_cmd), fedrt_ts(11))? else { assert(false); return }
                 assert(ok_local.result is .Accepted(_))
-                let q = viz.core.Query { scope: FEDRT_T1, direction: .Before, cursor: viz.core.Cursor { value: 0u64 }, limit: 10u64, term: "shared-token" }
+                let q = viz.core.Query { scope: .Thread(FEDRT_T1), kind: .Search { term: "shared-token" }, limit: 10u64 }
                 let .Page(p1) = fedrt_roundtrip(mut b1, mut rt1, .Read(q), fedrt_ts(12))? else { assert(false); return }
                 m1_search_page = p1
                 let .Snapshot(snap1) = fedrt_roundtrip(mut b1, mut rt1, .Subscribe, fedrt_ts(12))? else { assert(false); return }
@@ -514,7 +505,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 defer { let _ = try rt2.close() }
                 let b2 = fedrt_Session.new()
                 let _ = fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.runtime.wire.VERSION), fedrt_ts(15))?
-                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 77u64, 1u64, FEDRT_T1, .Send { prompt: "missed-rev-while-partitioned" })), fedrt_ts(16))?
+                let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 77u64, 1u64, .Send { thread: FEDRT_T1, prompt: "missed-rev-while-partitioned" })), fedrt_ts(16))?
                 assert(rt2.snapshot_view().revision.value > m2_rev_before_partition.value)
             }
         }

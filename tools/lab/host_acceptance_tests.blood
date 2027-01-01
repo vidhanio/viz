@@ -190,14 +190,12 @@ host = "remote.test"
         let answer_cmd_1 = viz.core.Command {
             id: viz.core.Operation { session: viz.core.SessionId { value: 9101u64 }, sequence: 1u64 },
             machine: m1,
-            target: viz.core.Target { project: .Some(viz.core.Project { value: 1u64 }), thread: viz.core.Thread { value: 1u64 } },
-            intent: .Answer(viz.core.QuestionId { value: 1u64 }, .AllowOption("yes")),
+            intent: .Answer { thread: viz.core.Thread { value: 1u64 }, question: viz.core.QuestionId { value: 1u64 }, value: .AllowOption("yes") },
         }
         let answer_cmd_2 = viz.core.Command {
             id: viz.core.Operation { session: viz.core.SessionId { value: 9202u64 }, sequence: 1u64 },
             machine: m2,
-            target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 1u64 } },
-            intent: .Answer(viz.core.QuestionId { value: 1u64 }, .AllowOption("yes")),
+            intent: .Answer { thread: viz.core.Thread { value: 1u64 }, question: viz.core.QuestionId { value: 1u64 }, value: .AllowOption("yes") },
         }
         let answer_reply_1: Option<viz.core.Reply> = .None
         let answer_reply_2: Option<viz.core.Reply> = .None
@@ -297,8 +295,7 @@ host = "remote.test"
                 answer_cmd_1 = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 9101u64 }, sequence: 1u64 },
                     machine: m1,
-                    target: viz.core.Target { project: .Some(viz.core.Project { value: core_proj_id }), thread: viz.core.Thread { value: local_child_id } },
-                    intent: .Answer(viz.core.QuestionId { value: local_qid }, .AllowOption("yes")),
+                    intent: .Answer { thread: viz.core.Thread { value: local_child_id }, question: viz.core.QuestionId { value: local_qid }, value: .AllowOption("yes") },
                 }
                 let r1a = acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?
                 assert(r1a.result is .Accepted(_))
@@ -310,8 +307,7 @@ host = "remote.test"
                 answer_cmd_2 = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 9202u64 }, sequence: 1u64 },
                     machine: m2,
-                    target: viz.core.Target { project: .None, thread: viz.core.Thread { value: remote_child_id } },
-                    intent: .Answer(viz.core.QuestionId { value: remote_qid }, .AllowOption("yes")),
+                    intent: .Answer { thread: viz.core.Thread { value: remote_child_id }, question: viz.core.QuestionId { value: remote_qid }, value: .AllowOption("yes") },
                 }
                 let r2a = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
                 assert(r2a.result is .Accepted(_))
@@ -562,11 +558,10 @@ priv layer acc_MutableEnv(vars: std.sync.Shared<std.sync.Mutex<Map<str, str>>>):
     fn hostname() -> str fails { std.sys.IoError } { "acceptance-host" }
 }
 
-priv fn acc_cmd(seq: u64, target: viz.core.Target, move intent: viz.core.Intent) -> viz.core.Command {
+priv fn acc_cmd(seq: u64, move intent: viz.core.Intent) -> viz.core.Command {
     viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 777u64 }, sequence: seq }
         machine: viz.core.Machine { value: 1u64 }
-        target
         intent
     }
 }
@@ -731,8 +726,8 @@ allowed_channels = ["300"]
                     let create_reply = r.submit_internal(
                         acc_cmd(
                             1u64,
-                            viz.core.Target { project: .None, thread: viz.core.Thread { value: 0u64 } },
                             .CreateBot {
+                                project: .None,
                                 title: "Ops Bot",
                                 cwd: "",
                                 instructions: "Handle ops alerts",
@@ -754,11 +749,12 @@ allowed_channels = ["300"]
 
                     // 2. Attach one-shot reminder timer AND named repeating cron schedule, then pause bot.
                     assert(r.submit_internal(
-                        acc_cmd(2u64, bot_target, .AddTimerOnce { due_at: t_once, prompt: "Paused one-shot check" }),
+                        acc_cmd(2u64, .AddTimerOnce { thread: bot_target.thread, due_at: t_once, prompt: "Paused one-shot check" }),
                         t0,
                     )?.result is .Accepted(_))
                     assert(r.submit_internal(
-                        acc_cmd(3u64, bot_target, .SetRepeatingTimer {
+                        acc_cmd(3u64, .SetRepeatingTimer {
+                            thread: bot_target.thread,
                             name: viz.core.ScheduleName { value: "hourly" },
                             cron: "0 * * * *",
                             tz: "UTC",
@@ -766,7 +762,7 @@ allowed_channels = ["300"]
                         }),
                         t0,
                     )?.result is .Accepted(_))
-                    assert(r.submit_internal(acc_cmd(4u64, bot_target, .Pause), t0)?.result is .Accepted(_))
+                    assert(r.submit_internal(acc_cmd(4u64, .Pause(bot_target.thread)), t0)?.result is .Accepted(_))
                     assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, true)))
 
                     // 3. Advance explicit time past the one-shot deadline while paused:
@@ -846,7 +842,7 @@ allowed_channels = ["300"]
                     assert(infos_b2.len() == 1u64 && infos_b2[0].state == .Ready && infos_b2[0].bound_bot == .Some(bot_target))
 
                     // 2. Resume bot and deliver authorized message (with untrusted quote + exact DuplicateLast replay).
-                    assert(r.submit_internal(acc_cmd(5u64, bot_target, .Resume), t_paused)?.result is .Accepted(_))
+                    assert(r.submit_internal(acc_cmd(5u64, .Resume(bot_target.thread)), t_paused)?.result is .Accepted(_))
                     assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, false)))
 
                     let quoted_res: Result<discord.MessageId, discord.Error> = net_shared.with_mutex { mut st =>

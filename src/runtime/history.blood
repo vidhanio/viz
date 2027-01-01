@@ -17,7 +17,7 @@ priv struct EntryAttachmentRow {
     priv filename: str
 }
 
-priv fn delete_scope_tx(mut tx: sql.Tx, scope: viz.core.Target) needs { sql.Db } fails { sql.Error } {
+fn delete_scope_tx(mut tx: sql.Tx, scope: viz.core.Target) needs { sql.Db } fails { sql.Error } {
     let tid = scope.thread.value
     if tid != 0 {
         let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE thread_id=$tid AND indexed=1")?
@@ -38,118 +38,6 @@ priv fn delete_scope_tx(mut tx: sql.Tx, scope: viz.core.Target) needs { sql.Db }
     // Prune watches whose targets became empty, and settle WatchMode.All watches whose remaining targets are all observed.
     let _ = tx.exec(sql"DELETE FROM watches WHERE NOT EXISTS (SELECT 1 FROM watch_targets WHERE watch_id=watches.id)")?
     let _ = tx.exec(sql"UPDATE watches SET active=0 WHERE mode='all' AND active=1 AND NOT EXISTS (SELECT 1 FROM watch_targets WHERE watch_id=watches.id AND observed=0)")?
-}
-
-priv fn sync_catalog(mut tx: sql.Tx, plan: viz.core.server.Plan) needs { sql.Db } fails { sql.Error } {
-    let reply = plan.reply_view()
-    let cmd = reply.command
-    let resolved = reply.allocated ?? cmd.target
-    let pid_opt = resolved.project_u64()
-    let tid = resolved.thread.value
-    match cmd.intent {
-        .NewProject(name, cwd) => {
-            let .Some(pid) = pid_opt else { fail .Decode }
-            let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd) VALUES($pid, $name, $cwd)")?
-            if plan.created_lead_view() is .Some(lead) {
-                let lead_id = lead.target.thread.value
-                let lead_title = lead.title
-                let lead_instr = lead.instructions
-                let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions) VALUES($lead_id, $pid, $lead_title, NULL, NULL, 'lead', $lead_instr)")?
-            }
-        }
-        .StartThread(title, parent) => {
-            let resolved_title = if title.is_empty() { "Thread $tid" } else { title.clone() }
-            let parent_id: Option<u64> = parent.map { move p => p.value }
-            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions) VALUES($tid, $pid_opt, $resolved_title, $parent_id, NULL, 'thread', '')")?
-        }
-        .CreateBot { .. } => {
-            let .Some(bot) = plan.created_bot_view() else { fail .Decode }
-            let bot_id = bot.target.thread.value
-            let bot_title = bot.title
-            let bot_cwd: Option<str> = if bot.cwd.is_empty() { .None } else { .Some(bot.cwd.clone()) }
-            let bot_instr = bot.instructions
-            let bot_discord: Option<str> = bot.discord_profile.clone().map { move p => p.value }
-            let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, discord_profile) VALUES($bot_id, $pid_opt, $bot_title, NULL, $bot_cwd, 'bot', $bot_instr, $bot_discord)")?
-        }
-        .SetInstructions(text) => {
-            let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid")?
-            if n != 1 { fail .Decode }
-        }
-        .UpdateBot { instructions, discord_profile } => {
-            if instructions is .Some(text) {
-                let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid")?
-                if n != 1 { fail .Decode }
-            }
-            match discord_profile {
-                .Unchanged => {}
-                .Set(p) => {
-                    let dp = p.value.clone()
-                    let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid")?
-                    if n != 1 { fail .Decode }
-                }
-                .Clear => {
-                    let dp: Option<str> = .None
-                    let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid")?
-                    if n != 1 { fail .Decode }
-                }
-            }
-        }
-        .Pause => {
-            let n = tx.exec(sql"UPDATE threads SET paused=1 WHERE id=$tid")?
-            if n != 1 { fail .Decode }
-        }
-        .Resume => {
-            let n = tx.exec(sql"UPDATE threads SET paused=0 WHERE id=$tid")?
-            if n != 1 { fail .Decode }
-        }
-        .Wipe => {
-            let .Some((_, wg, cs)) = plan.wiped_state() else { fail .Decode }
-            let wg_val = wg.value
-            let cs_val = cs.value
-            let n = tx.exec(sql"UPDATE threads SET wipe_gen=$wg_val, context_since=$cs_val WHERE id=$tid")?
-            if n != 1 { fail .Decode }
-            let _ = tx.exec(sql"DELETE FROM sessions WHERE thread_id=$tid")?
-        }
-        .Rename(name) => {
-            let n = if tid == 0 {
-                let .Some(pid) = pid_opt else { fail .Decode }
-                tx.exec(sql"UPDATE projects SET name=$name WHERE id=$pid")?
-            } else {
-                tx.exec(sql"UPDATE threads SET title=$name WHERE id=$tid")?
-            }
-            if n != 1 { fail .Decode }
-        }
-        .Move(cwd) => {
-            let n = if tid == 0 {
-                let .Some(pid) = pid_opt else { fail .Decode }
-                tx.exec(sql"UPDATE projects SET cwd=$cwd WHERE id=$pid")?
-            } else {
-                let new_cwd: Option<str> = if cwd.is_empty() { .None } else { .Some(cwd.clone()) }
-                tx.exec(sql"UPDATE threads SET cwd=$new_cwd WHERE id=$tid")?
-            }
-            if n != 1 { fail .Decode }
-        }
-        .Select(_) => {
-            let .Some(sel) = plan.selected() else { fail .Decode }
-            let h: Option<str> = if sel.harness is .Some(v) { .Some(v.value.clone()) } else { .None }
-            let m: Option<str> = if sel.model is .Some(v) { .Some(v.value.clone()) } else { .None }
-            let e: Option<str> = if sel.effort is .Some(v) { .Some(v.value.clone()) } else { .None }
-            let n = tx.exec(sql"UPDATE threads SET harness=$h, model=$m, effort=$e WHERE id=$tid")?
-            if n != 1 { fail .Decode }
-        }
-        .Archive => {
-            let n = tx.exec(sql"UPDATE threads SET archived=1 WHERE id=$tid")?
-            if n != 1 { fail .Decode }
-        }
-        .Restore => {
-            let n = tx.exec(sql"UPDATE threads SET archived=0 WHERE id=$tid")?
-            if n != 1 { fail .Decode }
-        }
-        .Delete(_) => {
-            delete_scope_tx(mut tx, resolved)?
-        }
-        _ => {}
-    }
 }
 
 fn index_new_turn(mut tx: sql.Tx, turn: view viz.core.Turn) needs { sql.Db } fails { sql.Error } {
@@ -184,7 +72,7 @@ fn index_relayed_message(mut tx: sql.Tx, op: viz.core.Operation, msg: view viz.c
     let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
 }
 
-priv fn finalize_assistant_fts(mut tx: sql.Tx, session: str, sequence: str) needs { sql.Db } fails { sql.Error } {
+fn finalize_assistant_fts(mut tx: sql.Tx, session: str, sequence: str) needs { sql.Db } fails { sql.Error } {
     let assistant_k = EntryKind.as_str(.Assistant)
     let .Some(row) = tx.query_opt<EntryBodyRow>(sql"SELECT cursor, body, indexed FROM entries WHERE session=$session AND sequence=$sequence AND kind=$assistant_k")? else { fail .Decode }
     if row.indexed == 0 && !row.body.is_empty() {
@@ -196,7 +84,7 @@ priv fn finalize_assistant_fts(mut tx: sql.Tx, session: str, sequence: str) need
     }
 }
 
-priv fn set_state_entry(mut tx: sql.Tx, session: str, sequence: str, kind: EntryKind, body: str) needs { sql.Db } fails { sql.Error } {
+fn set_state_entry(mut tx: sql.Tx, session: str, sequence: str, kind: EntryKind, body: str) needs { sql.Db } fails { sql.Error } {
     let stage = EntryKind.as_str(kind)
     let prompt_k = EntryKind.as_str(.Prompt)
     let assistant_k = EntryKind.as_str(.Assistant)
@@ -211,24 +99,6 @@ priv fn set_state_entry(mut tx: sql.Tx, session: str, sequence: str, kind: Entry
     if n != 1 { fail .Decode }
     if next_indexed == 1 {
         let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $body)")?
-    }
-}
-
-fn index_command_entries(mut tx: sql.Tx, plan: viz.core.server.Plan) needs { sql.Db } fails { sql.Error } {
-    if plan.new_turn_view() is .Some(turn) {
-        index_new_turn(mut tx, turn)?
-    }
-    if plan.relayed_message_view() is .Some(msg) {
-        index_relayed_message(mut tx, plan.reply_view().command.id, msg)?
-    }
-    for op in plan.stopping_turns_view() {
-        set_state_entry(mut tx, "${op.session.value}", "${op.sequence}", .Stopping, "")?
-    }
-    for op in plan.cancelled_turns_view() {
-        let session = "${op.session.value}"
-        let sequence = "${op.sequence}"
-        finalize_assistant_fts(mut tx, session, sequence)?
-        set_state_entry(mut tx, session, sequence, .Cancelled, "")?
     }
 }
 
@@ -399,37 +269,45 @@ fn read_turn_assistant_text(op: viz.core.Operation) -> Option<str> needs { sql.D
 }
 
 fn read_history(s: viz.core.Snapshot, q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { sql.Error } {
-    let pid = q.scope.project_u64()
-    let tid = q.scope.thread.value
+    let (pid, tid): (Option<u64>, u64) = match q.scope {
+        .All => (.None, 0u64)
+        .Project(p) => (.Some(p.value), 0u64)
+        .Thread(t) => (.None, t.value)
+    }
     let n = q.limit
-    let pos = q.cursor.value
-    let end: u64 = if pos == 0 { std.i64.MAX.to_u64() } else { pos }
-    let term = q.term
     let page = viz.core.Page { revision: s.revision }
-    let hits = if !term.is_empty() {
-        let (fts_opt, needs_exact) = build_fts_query(term)
-        match fts_opt {
-            .Some(fts_q) if needs_exact => {
-                sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid JOIN threads t ON t.id = e.thread_id WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+    let (hits, reverse) = match q.kind {
+        .Search { term, before } => {
+            let end: u64 = if before.value == 0 { std.i64.MAX.to_u64() } else { before.value }
+            let (fts_opt, needs_exact) = build_fts_query(term)
+            let rows = match fts_opt {
+                .Some(fts_q) if needs_exact => {
+                    sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid JOIN threads t ON t.id = e.thread_id WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                }
+                .Some(fts_q) => {
+                    sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid JOIN threads t ON t.id = e.thread_id WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                }
+                .None => {
+                    sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                }
             }
-            .Some(fts_q) => {
-                sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid JOIN threads t ON t.id = e.thread_id WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-            }
-            .None => {
-                sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
-            }
+            (rows, false)
         }
-    } else {
-        match q.direction {
-            .Before => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry<$end ORDER BY e.entry DESC LIMIT $n".query_as<Hit>()?
-            .After => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry>$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
-            .At => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry>=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
-            .Turn => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.turn=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
+        .Page { direction, cursor } => {
+            let pos = cursor.value
+            let end: u64 = if pos == 0 { std.i64.MAX.to_u64() } else { pos }
+            let rows = match direction {
+                .Before => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry<$end ORDER BY e.entry DESC LIMIT $n".query_as<Hit>()?
+                .After => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry>$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
+                .At => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry>=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
+                .Turn => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.turn=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
+            }
+            (rows, direction == .Before)
         }
     }
     let atts_by_cursor = batch_load_entry_attachments(hits.view_of())?
     for i in 0..hits.len() {
-        let j = if term.is_empty() && q.direction == .Before { hits.len() - i - 1 } else { i }
+        let j = if reverse { hits.len() - i - 1 } else { i }
         page.entries.push(hits[j].entry_value(s.catalog, atts_by_cursor)?)
     }
     page

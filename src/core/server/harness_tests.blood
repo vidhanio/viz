@@ -54,8 +54,7 @@ priv fn setup_harness_state() -> State {
     let create = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
         machine: MODEL_MACHINE
-        target: viz.core.Target.all()
-        intent: .StartThread("", .None)
+        intent: .StartThread { title: "" }
     }
     let plan = state.decide(create, viz.core.Timestamp { value: 1 })
     let _ = state.commit(move plan)
@@ -66,8 +65,7 @@ priv fn select_cmd(seq: u64, sel: viz.core.AgentSelection) -> viz.core.Command {
     viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq }
         machine: MODEL_MACHINE
-        target: MODEL_TARGET
-        intent: .Select(sel.clone())
+        intent: .Select { thread: MODEL_TARGET.thread, selection: sel.clone() }
     }
 }
 
@@ -207,7 +205,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     let p_noop = state.decide(noop_cmd, viz.core.Timestamp { value: 3 })
     assert(p_noop.records())
     assert(p_noop.reply().result == .Accepted(r_before_noop))
-    let _ = rt.sometimes("noop_recorded_without_rev_bump", p_noop.records() && p_noop.selected().is_some())
+    let _ = rt.sometimes("noop_recorded_without_rev_bump", p_noop.records() && p_noop.effect_view().is_none())
     let .Some(c_noop) = state.commit(move p_noop) else { assert false; return }
     assert(c_noop.deltas.is_empty())
     assert(state.version() == v_before_noop + 1)
@@ -228,8 +226,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     let send1 = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 4 }
         machine: MODEL_MACHINE
-        target: MODEL_TARGET
-        intent: .Send { prompt: "first" }
+        intent: .Send { thread: MODEL_TARGET.thread, prompt: "first" }
     }
     let ps1 = state.decide(send1, viz.core.Timestamp { value: 4 })
     assert(state.commit(move ps1).is_some())
@@ -284,8 +281,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     let send2 = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 8 }
         machine: MODEL_MACHINE
-        target: MODEL_TARGET
-        intent: .Send { prompt: "second" }
+        intent: .Send { thread: MODEL_TARGET.thread, prompt: "second" }
     }
     let ps2 = state.decide(send2, viz.core.Timestamp { value: 8 })
     assert(state.commit(move ps2).is_some())
@@ -314,20 +310,18 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     }), viz.core.Timestamp { value: 11 })
     assert(bad_effort.reply().result == .Refused(.Invalid))
 
-    // Selecting on a project target (thread 0) fails Invalid; missing thread fails UnknownThread.
-    let proj_sel = viz.core.Command {
+    // Selecting on thread 0 or missing thread fails UnknownThread.
+    let zero_sel = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 12 }
         machine: MODEL_MACHINE
-        target: viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 0 } }
-        intent: .Select(viz.core.AgentSelection { model: .Some(viz.core.ModelName { value: "b1" }) })
+        intent: .Select { thread: viz.core.Thread { value: 0 }, selection: viz.core.AgentSelection { model: .Some(viz.core.ModelName { value: "b1" }) } }
     }
-    assert(state.decide(proj_sel, viz.core.Timestamp { value: 12 }).reply().result == .Refused(.Invalid))
+    assert(state.decide(zero_sel, viz.core.Timestamp { value: 12 }).reply().result == .Refused(.UnknownThread))
 
     let missing_sel = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 13 }
         machine: MODEL_MACHINE
-        target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 99 } }
-        intent: .Select(viz.core.AgentSelection { model: .Some(viz.core.ModelName { value: "b1" }) })
+        intent: .Select { thread: viz.core.Thread { value: 99 }, selection: viz.core.AgentSelection { model: .Some(viz.core.ModelName { value: "b1" }) } }
     }
     assert(state.decide(missing_sel, viz.core.Timestamp { value: 13 }).reply().result == .Refused(.UnknownThread))
 

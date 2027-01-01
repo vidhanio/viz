@@ -11,7 +11,7 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
         let machine = viz.core.Machine { value: 1 }
         let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let c = Client.new(viz.core.SessionId { value: 1 }, machine)
-        let cmd = c.send(target, "hello")
+        let cmd = c.send(target.thread, "hello")
         let rev: u64 = 0
         let latest_seen: u64 = 0
         let ok = true
@@ -26,8 +26,7 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
                     let wrong = viz.core.Command {
                         id: cmd.id
                         machine
-                        target
-                        intent: .Send { prompt: "different" }
+                        intent: .Send { thread: target.thread, prompt: "different" }
                     }
                     c.receive(viz.core.Reply { command: wrong, result: .Accepted(viz.core.Revision { value: prev_rev + 1 }) })
                     if c.outcome(cmd.id) != before { ok = false }
@@ -103,14 +102,14 @@ test "client reconciliation ignores stale replies, resists duplicate updates, an
 
 test "client records server-assigned target only on accepted matching replies" {
     let c = Client.new(viz.core.SessionId { value: 7 }, viz.core.Machine { value: 1 })
-    let cmd = c.create(viz.core.Target.all())
+    let cmd = c.create()
     assert(c.allocated(cmd.id) == .None)
     let assigned = viz.core.Target { project: .None, thread: viz.core.Thread { value: 12 } }
     c.receive(viz.core.Reply { allocated: .Some(assigned), command: cmd.clone(), result: .Accepted(viz.core.Revision { value: 1 }) })
     assert(c.outcome(cmd.id) == .Accepted(viz.core.Revision { value: 1 }))
     assert(c.allocated(cmd.id) == .Some(assigned))
 
-    let refused = c.new_project(.None, "bad", "relative")
+    let refused = c.new_project("bad", "relative")
     c.receive(viz.core.Reply { allocated: .Some(destination(.Some(9), 0)), command: refused.clone(), result: .Refused(.Invalid) })
     assert(c.outcome(refused.id) == .Refused(.Invalid))
     assert(c.allocated(refused.id) == .None)

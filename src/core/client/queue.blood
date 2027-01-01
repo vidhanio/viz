@@ -1,39 +1,39 @@
 namespace viz.core.client
 
-pub fn Client.queue(mut c: Client, target: viz.core.Target, prompt: str) -> viz.core.Command {
-    c.issue(target, .Queue { prompt: prompt.clone() })
+pub fn Client.queue(mut c: Client, thread: viz.core.Thread, prompt: str) -> viz.core.Command {
+    c.issue(.Queue { thread, prompt: prompt.clone() })
 }
 
-pub fn Client.take_back(mut c: Client, target: viz.core.Target, id: Option<viz.core.QueueId> = .None) -> viz.core.Command {
-    c.issue(target, .TakeBack(id))
+pub fn Client.take_back(mut c: Client, thread: viz.core.Thread, id: Option<viz.core.QueueId> = .None) -> viz.core.Command {
+    c.issue(.TakeBack { thread, id })
 }
 
-pub fn Client.promote(mut c: Client, target: viz.core.Target, id: Option<viz.core.QueueId> = .None) -> viz.core.Command {
-    c.issue(target, .Promote(id))
+pub fn Client.promote(mut c: Client, thread: viz.core.Thread, id: Option<viz.core.QueueId> = .None) -> viz.core.Command {
+    c.issue(.Promote { thread, id })
 }
 
 pub fn Client.edit_queue(
     mut c: Client,
-    target: viz.core.Target,
+    thread: viz.core.Thread,
     id: viz.core.QueueId,
     prompt: str,
     attachments: Vec<viz.core.AttachmentSlot> = [],
 ) -> viz.core.Command {
-    c.issue(target, .EditQueue { id, prompt: prompt.clone(), attachments: attachments.clone() })
+    c.issue(.EditQueue { thread, id, prompt: prompt.clone(), attachments: attachments.clone() })
 }
 
 pub fn Client.edit_queue_batch(
     mut c: Client,
-    target: viz.core.Target,
+    thread: viz.core.Thread,
     id: viz.core.QueueId,
     prompt: str,
     batch: AttachmentBatch,
 ) -> viz.core.Command {
-    c.edit_queue(target, id, prompt, batch.slots)
+    c.edit_queue(thread, id, prompt, batch.slots)
 }
 
-pub fn Client.stop_tree(mut c: Client, target: viz.core.Target) -> viz.core.Command {
-    c.issue(target, .StopTree)
+pub fn Client.stop_tree(mut c: Client, thread: viz.core.Thread) -> viz.core.Command {
+    c.issue(.StopTree(thread))
 }
 
 pub fn Client.queued_items(c: Client, target: Option<viz.core.Target> = .None) -> Vec<viz.core.QueueItem> {

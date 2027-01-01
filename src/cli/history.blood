@@ -77,11 +77,11 @@ fn show_command(args: ShowArgs, json: bool, mut link: viz.runtime.wire.PeerLink,
     let default_limit: u64 = if args.mode is .Latest { DEFAULT_PAGE_LIMIT } else { 24 }
     let limit = if args.limit is .Some(parsed) { parsed.value } else { default_limit }
     let query = match args.mode {
-        .Full | .Latest => viz.core.client.page(t, .Before, 0, limit)
-        .Before(entry) => viz.core.client.page(t, .Before, entry.value, limit)
-        .After(entry) => viz.core.client.page(t, .After, entry.value, limit)
-        .At(entry) => viz.core.client.page(t, .At, entry.value, limit)
-        .Turn(rev) => viz.core.client.page(t, .Turn, rev.value, limit)
+        .Full | .Latest => viz.core.client.page(t.thread, .Before, 0, limit)
+        .Before(entry) => viz.core.client.page(t.thread, .Before, entry.value, limit)
+        .After(entry) => viz.core.client.page(t.thread, .After, entry.value, limit)
+        .At(entry) => viz.core.client.page(t.thread, .At, entry.value, limit)
+        .Turn(rev) => viz.core.client.page(t.thread, .Turn, rev.value, limit)
     }
     link.read(mut c, query)?
     if json {
@@ -94,10 +94,13 @@ fn show_command(args: ShowArgs, json: bool, mut link: viz.runtime.wire.PeerLink,
 }
 
 fn search_command(args: SearchArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
-    let scope = match args.scope {
-        .All => viz.core.client.destination(.None, 0)
-        .Thread(key) => c.locate(key.as_key())?
-        .Project(key) => c.locate(key.as_key(), true)?
+    let scope: viz.core.HistoryScope = match args.scope {
+        .All => .All
+        .Thread(key) => .Thread(c.locate(key.as_key())?.thread)
+        .Project(key) => {
+            let .Some(pid) = c.locate(key.as_key(), true)?.project else { fail NotFound {} }
+            .Project(pid)
+        }
     }
     let cursor: u64 = if args.before is .Some(parsed) { parsed.value } else { 0 }
     let limit: u64 = if args.limit is .Some(parsed) { parsed.value } else { 24 }
@@ -119,7 +122,7 @@ fn search_command(args: SearchArgs, json: bool, mut link: viz.runtime.wire.PeerL
 // extend a history invocation indefinitely.
 fn history(key: str, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let t = c.locate(key)?
-    link.read(mut c, viz.core.client.page(t, .Before, 0, 1))?
+    link.read(mut c, viz.core.client.page(t.thread, .Before, 0, 1))?
     if c.reading().entries.is_empty() {
         if json { std.sys.Stdio.write_out("[]\n")? }
         return
@@ -129,7 +132,7 @@ fn history(key: str, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz
         let all: Vec<Entry> = []
         let cursor: u64 = 0
         while cursor < last {
-            link.read(mut c, viz.core.client.page(t, .After, cursor, std.num.min(DEFAULT_PAGE_LIMIT, last - cursor)))?
+            link.read(mut c, viz.core.client.page(t.thread, .After, cursor, std.num.min(DEFAULT_PAGE_LIMIT, last - cursor)))?
             let page_entries = entries(c)
             if page_entries.is_empty() { fail .Lost }
             let next_cursor = cursor
@@ -146,7 +149,7 @@ fn history(key: str, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz
     let out = std.io.StdoutWriter.new()
     let cursor: u64 = 0
     while cursor < last {
-        link.read(mut c, viz.core.client.page(t, .After, cursor, std.num.min(DEFAULT_PAGE_LIMIT, last - cursor)))?
+        link.read(mut c, viz.core.client.page(t.thread, .After, cursor, std.num.min(DEFAULT_PAGE_LIMIT, last - cursor)))?
         if c.reading().entries.is_empty() { fail .Lost }
         let next_cursor = write_transcript(c, mut out)?
         if next_cursor <= cursor { fail .Lost }
@@ -259,14 +262,14 @@ priv fn format_send_detached_json(project_id: Option<u64>, thread_id: u64, mode:
 }
 
 fn follow_sent(project_id: Option<u64>, thread_id: u64, turn: u64, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.runtime.wire.Failure, std.sys.IoError } {
-    let t = viz.core.client.destination(project_id, thread_id)
+    let thread = viz.core.Thread { value: thread_id }
     let offset: u64 = 0
     loop {
         let maybe_state: Option<TurnState> = match follow_state(c, project_id, thread_id, turn) {
             .Some(live) => .Some(live)
             .None => {
                 if c.snapshot().revision.value >= turn {
-                    link.read(mut c, viz.core.client.page(t, .Turn, turn, 3))?
+                    link.read(mut c, viz.core.client.page(thread, .Turn, turn, 3))?
                     let page = c.reading()
                     if page.entries.len() != 3 { fail .Lost }
                     let .State(status) = page.entries[2].kind else { fail .Lost }
@@ -301,7 +304,7 @@ fn follow_sent(project_id: Option<u64>, thread_id: u64, turn: u64, json: bool, m
             if state.exit_code is .Some(code) {
                 let final_output = state.output.clone()
                 if state.output_truncated {
-                    link.read(mut c, viz.core.client.page(t, .Turn, turn, 3))?
+                    link.read(mut c, viz.core.client.page(thread, .Turn, turn, 3))?
                     let page = c.reading()
                     if page.entries.len() == 3 && page.entries[1].kind == .Assistant {
                         final_output = page.entries[1].text.clone()
@@ -353,8 +356,8 @@ fn follow(key: str, prompt: str, attachments: [PathArg], options: FollowOptions,
     }
     let batch = ingest_attachments(attachments, mut link)?
     let cmd = match options.mode {
-        .Steer => c.send_batch(t, text, batch)
-        .Queue => c.queue_batch(t, text, batch)
+        .Steer => c.send_batch(t.thread, text, batch)
+        .Queue => c.queue_batch(t.thread, text, batch)
     }
     link.perform(mut c, cmd)?
     if options.detach {

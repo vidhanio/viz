@@ -1,21 +1,22 @@
 namespace viz.core.server
 
-// Bound every read before asking storage for facts. Unscoped target (`project: .None, thread: 0`)
-// is reserved for cross-project search and zero cursor starts at the newest entry.
+// Bound every read before asking storage for facts.
 pub fn State.allows(s: State, q: viz.core.Query) -> bool {
-    if q.limit == 0 || q.limit > viz.core.PAGE_SIZE || q.cursor.value > std.i64.MAX.to_u64() { return false }
-    if q.scope.thread.value != 0 && !s.snapshot.catalog.has_thread(q.scope) { return false }
-    if q.scope.project is .Some(pid) {
-        let has_proj = for p in s.snapshot.catalog.projects {
-            if p.id == pid { break true }
-        } else {
-            false
+    if q.limit == 0 || q.limit > viz.core.PAGE_SIZE { return false }
+    let max_pos = std.i64.MAX.to_u64()
+    match q.scope {
+        .All => {}
+        .Project(pid) => if !s.snapshot.catalog.has_project(pid) { return false }
+        .Thread(tid) => if s.snapshot.catalog.resolve_thread(tid).is_none() { return false }
+    }
+    match q.kind {
+        .Page { direction, cursor } => {
+            if !(q.scope is .Thread(_)) || cursor.value > max_pos { return false }
+            cursor.value != 0 || direction is .Before | .After
         }
-        if !has_proj { return false }
+        .Search { term, before } => {
+            if term.is_empty() || term.len() > 256 || before.value > max_pos { return false }
+            true
+        }
     }
-    if !q.term.is_empty() {
-        return q.direction == .Before && q.term.len() <= 256
-    }
-    if q.scope.thread.value == 0 { return false }
-    q.cursor.value != 0 || q.direction is .Before | .After
 }

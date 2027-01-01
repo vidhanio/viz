@@ -16,7 +16,7 @@ priv fn upsert_harness(mut agents: viz.core.AgentCatalog, spec: viz.core.Harness
     if (try check_agent_name(spec.name.value)).is_err() { return false }
     for h in mut agents.harnesses {
         if h.name == spec.name {
-            if h.generation > spec.generation { return false }
+            if h.generation > spec.generation || h == spec { return false }
             h = spec.clone()
             return true
         }

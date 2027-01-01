@@ -171,19 +171,20 @@ priv fn fed_probe_query(
     s_args: SearchArgs,
 ) -> ProbeResultTag needs { std.sys.Net, std.sys.Clock } {
     let limit: u64 = if s_args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_LIMIT }
-    let scope = match s_args.scope {
-        .All => viz.core.client.destination(.None, 0)
+    let scope: viz.core.HistoryScope = match s_args.scope {
+        .All => .All
         .Project(ref_key) => {
             let pname = ref_key.as_key()
             let matches = fed_count_named_projects(tmp, pname)
             if matches == 0u64 { return .Online(.NoProject) }
             if matches > 1u64 { return .Online(.AmbiguousProject(pname)) }
             let .Ok(found) = try tmp.locate(pname, true) else { return .Online(.NoProject) }
-            found
+            let .Some(pid) = found.project else { return .Online(.NoProject) }
+            .Project(pid)
         }
         .Thread(ref_key) => {
             let .Ok(found) = try tmp.locate(ref_key.as_key()) else { return .Online(.NoProject) }
-            found
+            .Thread(found.thread)
         }
     }
     let q = match (try viz.core.client.search(scope, s_args.term, 0u64, limit)) {
@@ -671,7 +672,7 @@ fn run_federated(
             }
             .Search(args) => {
                 let limit = if args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_LIMIT }
-                if (try viz.core.client.search(viz.core.client.destination(.None, 0), args.term, 0u64, limit)).is_err() {
+                if (try viz.core.client.search(.All, args.term, 0u64, limit)).is_err() {
                     std.sys.Stdio.eprintln("invalid search query (check term length and limits)")
                     return 3u8
                 }

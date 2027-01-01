@@ -16,7 +16,7 @@ test "stale SQLite proposal rechecks a winning refusal and preserves its receipt
         let path = dir.join("test.db")?
         let machine = viz.core.Machine { value: 7 }
         let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        let cmd = viz.core.Command { machine, target, id: viz.core.Operation { session: viz.core.SessionId { value: std.u64.MAX }, sequence: 1 }, intent: .Send { prompt: "Go" } }
+        let cmd = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: std.u64.MAX }, sequence: 1 }, intent: .Send { thread: target.thread, prompt: "Go" } }
         let reply = provide { sql.sqlite.Open(path, .{}) } {
             let store = open_store(false, machine, ".")?
             let stale = prepare(store, cmd, viz.core.Timestamp { value: 9 })?
@@ -24,7 +24,7 @@ test "stale SQLite proposal rechecks a winning refusal and preserves its receipt
             let reply = submit(mut store, move winner)?
             assert(reply.result == .Refused(.UnknownThread))
             assert(submit(mut store, move stale)? == reply)
-            let create = viz.core.Command { machine, target: viz.core.Target.all(), id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }, intent: .StartThread("", .None) }
+            let create = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }, intent: .StartThread { title: "" } }
             let plan = prepare(store, create, viz.core.Timestamp { value: 11 })?
             assert(submit(mut store, move plan)?.result == .Accepted(viz.core.Revision { value: 1 }))
             reply
@@ -48,7 +48,6 @@ test "a stale create must be decided again against the durable winner" {
         let machine = viz.core.Machine { value: 7 }
         let cmd = viz.core.Command {
             machine,
-            target: viz.core.Target.all(),
             id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 1 },
             intent: .CreateBot { title: "Ops", cwd: "", instructions: "", discord_profile: .Some(viz.core.DiscordProfile { value: "ops" }) },
         }
@@ -118,11 +117,11 @@ test "in-memory store persists turns, history, and private session bindings with
         let store = open_store(false, machine, "/work")?
         assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='deliveries'".scalar<u64>()? == 0)
 
-        let create = viz.core.Command { machine, target: viz.core.Target.all(), id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }, intent: .StartThread("", .None) }
+        let create = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }, intent: .StartThread { title: "" } }
         let create_plan = prepare(store, create, viz.core.Timestamp { value: 1 })?
         assert(submit(mut store, move create_plan)?.result == .Accepted(viz.core.Revision { value: 1 }))
 
-        let send = viz.core.Command { machine, target, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }, intent: .Send { prompt: "hello" } }
+        let send = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }, intent: .Send { thread: target.thread, prompt: "hello" } }
         let send_plan = prepare(store, send, viz.core.Timestamp { value: 2 })?
         assert(submit(mut store, move send_plan)?.result == .Accepted(viz.core.Revision { value: 2 }))
         assert(sql"SELECT status FROM turns WHERE revision=2".scalar<str>()? == "accepted")
@@ -180,7 +179,7 @@ test "in-memory store persists turns, history, and private session bindings with
         assert(previous(target, "/bin/other", "/work")?.is_none())
         assert(previous(target, "/bin/agent", "/other")?.is_none())
 
-        let page = read_history(store.state.snapshot_view(), viz.core.Query { scope: target, limit: 10 })?
+        let page = read_history(store.state.snapshot_view(), viz.core.Query { scope: .Thread(target.thread), kind: .Page { direction: .Before }, limit: 10 })?
         assert(page.entries.len() == 3)
         assert(page.entries[0].kind == .Prompt)
         assert(page.entries[0].text == "hello")
@@ -231,13 +230,9 @@ test "EntryKind, Status, QueueIntent, DeliveryState, and Refusal round-trip exha
     assert((try refusal_from_str("bogus")) is .Err(.Decode))
 }
 
-priv fn send_test_cmd(mut store: Store, machine: viz.core.Machine, seq: u64, proj: u64, thread: u64, intent: viz.core.Intent) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
+priv fn send_test_cmd(mut store: Store, machine: viz.core.Machine, seq: u64, intent: viz.core.Intent) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
     let cmd = viz.core.Command {
         machine,
-        target: viz.core.Target {
-            project: if proj == 0 { .None } else { .Some(viz.core.Project { value: proj }) },
-            thread: viz.core.Thread { value: thread },
-        },
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
         intent: intent.clone(),
     }
@@ -245,8 +240,8 @@ priv fn send_test_cmd(mut store: Store, machine: viz.core.Machine, seq: u64, pro
     submit(mut store, move plan)?
 }
 
-priv fn find_test_entries(store: Store, scope: viz.core.Target, term: str) -> Vec<viz.core.Entry> needs { sql.Db } fails { sql.Error } {
-    read_history(store.state.snapshot_view(), viz.core.Query { scope, term: term.clone(), limit: 10 })?.entries
+priv fn find_test_entries(store: Store, scope: viz.core.HistoryScope, term: str) -> Vec<viz.core.Entry> needs { sql.Db } fails { sql.Error } {
+    read_history(store.state.snapshot_view(), viz.core.Query { scope, kind: .Search { term: term.clone() }, limit: 10 })?.entries
 }
 
 test "relational STRICT v3 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
@@ -257,50 +252,52 @@ test "relational STRICT v3 tables hydrate directly, track hashed receipts and mo
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
         assert(sql"SELECT COUNT(*) FROM projects".scalar<u64>()? == 0)
 
+        let p1 = viz.core.Project { value: 1 }
+        let t2 = viz.core.Thread { value: 2 }
+        let t3 = viz.core.Thread { value: 3 }
         let p_cmd = viz.core.Command {
             machine,
-            target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 0 } },
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
-            intent: .NewProject("Atlas", "/atlas"),
+            intent: .NewProject { name: "Atlas", cwd: "/atlas" },
         }
         let p_plan = prepare(store, p_cmd, viz.core.Timestamp { value: 1 })?
         let p_reply = submit(mut store, move p_plan)?
         assert(p_reply.result is .Accepted(_))
-        assert(p_reply.allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 0 } }))
+        assert(p_reply.allocated == .Some(viz.core.Target { project: .Some(p1), thread: viz.core.Thread { value: 0 } }))
         assert(sql"SELECT name FROM projects WHERE id=1 AND cwd='/atlas'".scalar<str>()? == "Atlas")
         assert(sql"SELECT kind FROM threads WHERE id=1 AND project_id=1".scalar<str>()? == "lead")
         assert(sql"SELECT allocated_project FROM receipts WHERE sequence='1'".scalar<u64>()? == 1)
         assert(sql"SELECT allocated_thread FROM receipts WHERE sequence='1'".scalar<u64>()? == 0)
 
-        assert(send_test_cmd(mut store, machine, 2, 1, 0, .Rename("Helios"))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 2, .Rename { target: .Project(p1), name: "Helios" })?.result is .Accepted(_))
         assert(sql"SELECT name FROM projects WHERE id=1".scalar<str>()? == "Helios")
 
-        let parent_reply = send_test_cmd(mut store, machine, 3, 1, 0, .StartThread("Parent", .None))?
+        let parent_reply = send_test_cmd(mut store, machine, 3, .StartThread { project: .Some(p1), title: "Parent" })?
         assert(parent_reply.result is .Accepted(_))
-        assert(parent_reply.allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 2 } }))
+        assert(parent_reply.allocated == .Some(viz.core.Target { project: .Some(p1), thread: t2 }))
         assert(sql"SELECT title FROM threads WHERE id=2 AND project_id=1 AND parent_id IS NULL AND cwd IS NULL AND archived=0".scalar<str>()? == "Parent")
 
-        let child_reply = send_test_cmd(mut store, machine, 4, 1, 0, .StartThread("Child", .Some(viz.core.Thread { value: 2 })))?
+        let child_reply = send_test_cmd(mut store, machine, 4, .StartThread { project: .Some(p1), title: "Child", parent: .Some(t2) })?
         assert(child_reply.result is .Accepted(_))
         assert(sql"SELECT parent_id FROM threads WHERE id=3 AND project_id=1".scalar<u64>()? == 2)
 
-        assert(send_test_cmd(mut store, machine, 5, 1, 3, .Move("/sub"))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 5, .MoveThread { thread: t3, cwd: .Some("/sub") })?.result is .Accepted(_))
         assert(sql"SELECT cwd FROM threads WHERE id=3".scalar<str>()? == "/sub")
 
-        assert(send_test_cmd(mut store, machine, 6, 1, 3, .Move(""))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 6, .MoveThread { thread: t3, cwd: .None })?.result is .Accepted(_))
         assert(sql"SELECT COUNT(*) FROM threads WHERE id=3 AND cwd IS NULL".scalar<u64>()? == 1)
 
-        assert(send_test_cmd(mut store, machine, 7, 1, 3, .Rename("Renamed"))?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 8, 1, 3, .Archive)?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 7, .Rename { target: .Thread(t3), name: "Renamed" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 8, .Archive(t3))?.result is .Accepted(_))
         assert(sql"SELECT archived FROM threads WHERE id=3".scalar<u64>()? == 1)
-        assert(send_test_cmd(mut store, machine, 9, 1, 3, .Restore)?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 9, .Restore(t3))?.result is .Accepted(_))
         assert(sql"SELECT archived FROM threads WHERE id=3".scalar<u64>()? == 0)
 
-        let child_target = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 3 } }
+        let child_target = viz.core.Target { project: .Some(p1), thread: t3 }
         let send = viz.core.Command {
-            machine, target: child_target,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 10 },
-            intent: .Send { prompt: "keep track" },
+            intent: .Send { thread: t3, prompt: "keep track" },
         }
         let sp = prepare(store, send, viz.core.Timestamp { value: 10 })?
         assert(submit(mut store, move sp)?.result is .Accepted(_))
@@ -315,9 +312,9 @@ test "relational STRICT v3 tables hydrate directly, track hashed receipts and mo
 
         // Stop updates turns.status to 'stopping' and survives reopen.
         let stop_cmd = viz.core.Command {
-            machine, target: child_target,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 11 },
-            intent: .Stop(.Some(send.id)),
+            intent: .Stop { thread: t3, op: .Some(send.id) },
         }
         let stop_plan = prepare(store, stop_cmd, viz.core.Timestamp { value: 11 })?
         let stop_reply = submit(mut store, move stop_plan)?
@@ -342,16 +339,15 @@ test "relational STRICT v3 tables hydrate directly, track hashed receipts and mo
         assert(submit(mut reopened, move retry_p)? == p_reply)
         let conflict_p = viz.core.Command {
             machine,
-            target: p_cmd.target,
             id: p_cmd.id,
-            intent: .NewProject("ConflictingName", "/atlas"),
+            intent: .NewProject { name: "ConflictingName", cwd: "/atlas" },
         }
         let conflict_plan = prepare(reopened, conflict_p, viz.core.Timestamp { value: 100 })?
         assert(submit(mut reopened, move conflict_plan)?.result == .Refused(.OperationConflict))
 
         // Delete child then project; verify real row deletion + ON DELETE CASCADE wipes turns & sessions.
         let rev = store.state.snapshot_view().revision
-        assert(send_test_cmd(mut store, machine, 12, 1, 3, .Delete(rev))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 12, .Delete { target: .Thread(t3), seen: rev })?.result is .Accepted(_))
         assert(sql"SELECT COUNT(*) FROM threads WHERE id=3".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM turns WHERE thread_id=3".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM sessions WHERE thread_id=3".scalar<u64>()? == 0)
@@ -359,16 +355,16 @@ test "relational STRICT v3 tables hydrate directly, track hashed receipts and mo
         assert(sql"SELECT COUNT(*) FROM entries_fts".scalar<u64>()? == 0)
 
         let rev2 = store.state.snapshot_view().revision
-        assert(send_test_cmd(mut store, machine, 13, 1, 0, .Delete(rev2))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 13, .Delete { target: .Project(p1), seen: rev2 })?.result is .Accepted(_))
         assert(sql"SELECT COUNT(*) FROM projects WHERE id=1".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM threads WHERE project_id=1".scalar<u64>()? == 0)
 
         // After reopen, monotonic next_project / next_thread never reuse deleted IDs 1 (project) or 1, 2, 3 (threads).
         let after_delete = open_store(true, machine, "")?
         assert(same_durable_snapshot(after_delete.state.snapshot_view(), store.state.snapshot_view()))
-        let next_p = send_test_cmd(mut after_delete, machine, 14, 0, 0, .NewProject("Nova", "/nova"))?
+        let next_p = send_test_cmd(mut after_delete, machine, 14, .NewProject { name: "Nova", cwd: "/nova" })?
         assert(next_p.allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 2 }), thread: viz.core.Thread { value: 0 } }))
-        let next_t = send_test_cmd(mut after_delete, machine, 15, 2, 0, .StartThread("First", .None))?
+        let next_t = send_test_cmd(mut after_delete, machine, 15, .StartThread { project: .Some(viz.core.Project { value: 2 }), title: "First" })?
         assert(next_t.allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 2 }), thread: viz.core.Thread { value: 5 } }))
     }
 }
@@ -379,16 +375,15 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
         let store = open_store(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-        let all = viz.core.Target { project: .None, thread: viz.core.Thread { value: 0 } }
 
-        let c1 = viz.core.Command { machine, target: all, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }, intent: .StartThread("", .None) }
+        let c1 = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }, intent: .StartThread { title: "" } }
         let p1 = prepare(store, c1, viz.core.Timestamp { value: 1 })?
         assert(submit(mut store, move p1)?.result is .Accepted(_))
-        let c2 = viz.core.Command { machine, target: all, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }, intent: .StartThread("", .None) }
+        let c2 = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }, intent: .StartThread { title: "" } }
         let p2 = prepare(store, c2, viz.core.Timestamp { value: 2 })?
         assert(submit(mut store, move p2)?.result is .Accepted(_))
 
-        let s1 = viz.core.Command { machine, target: t1, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }, intent: .Send { prompt: "alpha foo-bar %_ \"quotes\" foo*bar café résumé naïve foobar" } }
+        let s1 = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }, intent: .Send { thread: t1.thread, prompt: "alpha foo-bar %_ \"quotes\" foo*bar café résumé naïve foobar" } }
         let sp1 = prepare(store, s1, viz.core.Timestamp { value: 3 })?
         assert(submit(mut store, move sp1)?.result is .Accepted(_))
         let o1 = viz.core.server.Finished { machine, target: t1, id: s1.id }
@@ -415,38 +410,38 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
         assert(sql"SELECT indexed FROM entries WHERE session='1' AND sequence='3' AND kind='interrupted'".scalar<u64>()? == 1)
         assert(sql"SELECT diagnostic FROM turns WHERE session='1' AND sequence='3'".scalar<str>()? == "signal 9 boom")
 
-        let s2 = viz.core.Command { machine, target: t2, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 4 }, intent: .Send { prompt: "other banana memo" } }
+        let s2 = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 4 }, intent: .Send { thread: t2.thread, prompt: "other banana memo" } }
         let sp2 = prepare(store, s2, viz.core.Timestamp { value: 4 })?
         assert(submit(mut store, move sp2)?.result is .Accepted(_))
 
-        assert(find_test_entries(store, all, "alpha")?.len() == 1)
-        assert(find_test_entries(store, all, "foo-bar")?.len() == 1)
-        assert(find_test_entries(store, all, "foo*bar")?.len() == 1)
-        assert(find_test_entries(store, all, "\"quotes\"")?.len() == 1)
-        assert(find_test_entries(store, all, "café")?.len() == 1)
-        assert(find_test_entries(store, all, "résumé")?.len() == 1)
-        assert(find_test_entries(store, all, "naïve")?.len() == 1)
-        assert(find_test_entries(store, all, "bar")?.len() == 1)
-        assert(find_test_entries(store, all, "foob")?.len() == 1)
-        assert(find_test_entries(store, all, "stream banana")?.len() == 1)
-        assert(find_test_entries(store, all, "signal 9")?.len() == 1)
-        assert(find_test_entries(store, all, "%_")?.len() == 2)
-        assert(find_test_entries(store, all, "' OR 1=1 --")?.is_empty())
-        assert(find_test_entries(store, all, "OR")?.is_empty())
-        assert(find_test_entries(store, all, "AND")?.is_empty())
-        assert(find_test_entries(store, all, "NOT")?.is_empty())
-        assert(find_test_entries(store, all, "NEAR")?.is_empty())
-        assert(find_test_entries(store, all, "banana")?.len() == 2)
+        assert(find_test_entries(store, .All, "alpha")?.len() == 1)
+        assert(find_test_entries(store, .All, "foo-bar")?.len() == 1)
+        assert(find_test_entries(store, .All, "foo*bar")?.len() == 1)
+        assert(find_test_entries(store, .All, "\"quotes\"")?.len() == 1)
+        assert(find_test_entries(store, .All, "café")?.len() == 1)
+        assert(find_test_entries(store, .All, "résumé")?.len() == 1)
+        assert(find_test_entries(store, .All, "naïve")?.len() == 1)
+        assert(find_test_entries(store, .All, "bar")?.len() == 1)
+        assert(find_test_entries(store, .All, "foob")?.len() == 1)
+        assert(find_test_entries(store, .All, "stream banana")?.len() == 1)
+        assert(find_test_entries(store, .All, "signal 9")?.len() == 1)
+        assert(find_test_entries(store, .All, "%_")?.len() == 2)
+        assert(find_test_entries(store, .All, "' OR 1=1 --")?.is_empty())
+        assert(find_test_entries(store, .All, "OR")?.is_empty())
+        assert(find_test_entries(store, .All, "AND")?.is_empty())
+        assert(find_test_entries(store, .All, "NOT")?.is_empty())
+        assert(find_test_entries(store, .All, "NEAR")?.is_empty())
+        assert(find_test_entries(store, .All, "banana")?.len() == 2)
 
         let rev = store.state.snapshot_view().revision
-        let del = viz.core.Command { machine, target: t1, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 5 }, intent: .Delete(rev) }
+        let del = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 5 }, intent: .Delete { target: .Thread(t1.thread), seen: rev } }
         let dp = prepare(store, del, viz.core.Timestamp { value: 5 })?
         assert(submit(mut store, move dp)?.result is .Accepted(_))
-        assert(find_test_entries(store, all, "alpha")?.is_empty())
-        assert(find_test_entries(store, all, "signal 9")?.is_empty())
-        assert(find_test_entries(store, all, "boom")?.is_empty())
-        assert(find_test_entries(store, all, "stream")?.is_empty())
-        assert(find_test_entries(store, all, "banana")?.len() == 1)
+        assert(find_test_entries(store, .All, "alpha")?.is_empty())
+        assert(find_test_entries(store, .All, "signal 9")?.is_empty())
+        assert(find_test_entries(store, .All, "boom")?.is_empty())
+        assert(find_test_entries(store, .All, "stream")?.is_empty())
+        assert(find_test_entries(store, .All, "banana")?.len() == 1)
         assert(sql"SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH '\"alpha\"*'".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH '\"banana\"*'".scalar<u64>()? == 1)
     }
@@ -473,8 +468,8 @@ test "Intent.Select persists in relational columns on threads and receipts acros
             ]
         }
         let store = open_store(false, machine, "/work", agents.clone())?
-        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("", .None))?.result is .Accepted(_))
+        let t1 = viz.core.Thread { value: 1 }
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "" })?.result is .Accepted(_))
 
         let sel1 = viz.core.AgentSelection {
             harness: .Some(viz.core.HarnessName { value: "alpha" })
@@ -482,9 +477,9 @@ test "Intent.Select persists in relational columns on threads and receipts acros
             effort: .Some(viz.core.EffortLevel { value: "max" })
         }
         let sel_cmd = viz.core.Command {
-            machine, target: t1,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
-            intent: .Select(sel1.clone()),
+            intent: .Select { thread: t1, selection: sel1.clone() },
         }
         let sp = prepare(store, sel_cmd, viz.core.Timestamp { value: 2 })?
         let sel_reply = submit(mut store, move sp)?
@@ -498,7 +493,7 @@ test "Intent.Select persists in relational columns on threads and receipts acros
         let v_before = store.state.version()
         let r_before = store.state.snapshot_view().revision
         let count_before = sql"SELECT COUNT(*) FROM receipts".scalar<u64>()?
-        assert(send_test_cmd(mut store, machine, 3, 0, 1, .Select(sel1))?.result == .Accepted(r_before))
+        assert(send_test_cmd(mut store, machine, 3, .Select { thread: t1, selection: sel1 })?.result == .Accepted(r_before))
         assert(store.state.version() == v_before + 1)
         assert(store.state.snapshot_view().revision == r_before)
         assert(sql"SELECT COUNT(*) FROM receipts".scalar<u64>()? == count_before + 1)
@@ -507,7 +502,7 @@ test "Intent.Select persists in relational columns on threads and receipts acros
         let sel_beta = viz.core.AgentSelection {
             harness: .Some(viz.core.HarnessName { value: "beta" })
         }
-        assert(send_test_cmd(mut store, machine, 4, 0, 1, .Select(sel_beta))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 4, .Select { thread: t1, selection: sel_beta })?.result is .Accepted(_))
         assert(sql"SELECT harness FROM threads WHERE id=1".scalar<str>()? == "beta")
         assert(sql"SELECT COUNT(*) FROM threads WHERE id=1 AND model IS NULL AND effort IS NULL".scalar<u64>()? == 1)
 
@@ -524,13 +519,13 @@ test "direct hydration keeps older pending turn alongside latest live turns" {
         let store = open_store(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("", .None))?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 100, 0, 0, .StartThread("", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 100, .StartThread { title: "" })?.result is .Accepted(_))
 
         let old_send = viz.core.Command {
-            machine, target: t1,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
-            intent: .Send { prompt: "still pending" },
+            intent: .Send { thread: t1.thread, prompt: "still pending" },
         }
         let op = prepare(store, old_send, viz.core.Timestamp { value: 2 })?
         assert(submit(mut store, move op)?.result is .Accepted(_))
@@ -540,9 +535,9 @@ test "direct hydration keeps older pending turn alongside latest live turns" {
 
         for i in 3..60 {
             let cmd = viz.core.Command {
-                machine, target: t2,
+                machine,
                 id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: i },
-                intent: .Send { prompt: "turn $i" },
+                intent: .Send { thread: t2.thread, prompt: "turn $i" },
             }
             let p = prepare(store, cmd, viz.core.Timestamp { value: i })?
             assert(submit(mut store, move p)?.result is .Accepted(_))
@@ -572,11 +567,11 @@ test "STRICT queue, edit, takeback, and halted state persist and hydrate across 
         let machine = viz.core.Machine { value: 12 }
         let store = open_store(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("Parent", .None))?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 2, 0, 0, .StartThread("Child", .Some(t1.thread)))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Parent" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Child", parent: .Some(t1.thread) })?.result is .Accepted(_))
 
         // Start running turn on t1.
-        let s1 = viz.core.Command { machine, target: t1, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }, intent: .Send { prompt: "active" } }
+        let s1 = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }, intent: .Send { thread: t1.thread, prompt: "active" } }
         let sp1 = prepare(store, s1, viz.core.Timestamp { value: 3 })?
         assert(submit(mut store, move sp1)?.result is .Accepted(_))
         let ap1 = store.state.plan_attempt(s1.id)?
@@ -588,22 +583,22 @@ test "STRICT queue, edit, takeback, and halted state persist and hydrate across 
         assert(store.state.commit_delivery(move st1))
 
         // Queue three items on t1, edit #2 in place, promote #2 to front, take back #3.
-        assert(send_test_cmd(mut store, machine, 4, 0, 1, .Queue { prompt: "q1" })?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 5, 0, 1, .Queue { prompt: "q2" })?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 6, 0, 1, .Queue { prompt: "q3" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 4, .Queue { thread: t1.thread, prompt: "q1" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 5, .Queue { thread: t1.thread, prompt: "q2" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 6, .Queue { thread: t1.thread, prompt: "q3" })?.result is .Accepted(_))
         assert(sql"SELECT COUNT(*) FROM queue WHERE state='waiting'".scalar<u64>()? == 3)
 
         let q2_id = store.state.snapshot_view().queue[1].id
         let q3_id = store.state.snapshot_view().queue[2].id
-        assert(send_test_cmd(mut store, machine, 7, 0, 1, .EditQueue { id: q2_id, prompt: "q2-edited" })?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 8, 0, 1, .Promote(.Some(q2_id)))?.result is .Accepted(_))
-        let tb_reply = send_test_cmd(mut store, machine, 9, 0, 1, .TakeBack(.Some(q3_id)))?
+        assert(send_test_cmd(mut store, machine, 7, .EditQueue { thread: t1.thread, id: q2_id, prompt: "q2-edited" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 8, .Promote { thread: t1.thread, id: .Some(q2_id) })?.result is .Accepted(_))
+        let tb_reply = send_test_cmd(mut store, machine, 9, .TakeBack { thread: t1.thread, id: .Some(q3_id) })?
         assert(tb_reply.result is .Accepted(_))
         assert(tb_reply.taken.len() == 1 && tb_reply.taken[0].id == q3_id && tb_reply.taken[0].prompt == "q3")
         assert(sql"SELECT COUNT(*) FROM queue".scalar<u64>()? == 2)
 
         // StopTree halts parent + child, marks waiting items halted, and returns halted groups.
-        let stop_reply = send_test_cmd(mut store, machine, 10, 0, 1, .StopTree)?
+        let stop_reply = send_test_cmd(mut store, machine, 10, .StopTree(t1.thread))?
         assert(stop_reply.result is .Accepted(_))
         assert(stop_reply.halted.len() == 1 && stop_reply.halted[0].items.len() == 2)
         assert(sql"SELECT halted FROM threads WHERE id=1".scalar<u64>()? == 1)
@@ -626,7 +621,7 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
         let machine = viz.core.Machine { value: 13 }
         let store = open_store(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("Ask", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Ask" })?.result is .Accepted(_))
 
         let perm_plan = store.state.plan_ask_question(t1, .Permission {
             title: "Run tests?",
@@ -653,9 +648,9 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
 
         // Answer form question (q2) with structured fields -> zero JSON blobs!
         let ans_form_cmd = viz.core.Command {
-            machine, target: t1,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
-            intent: .Answer(q2_id, .FormSubmit([("env", "staging"), ("tag", "v2")])),
+            intent: .Answer { thread: t1.thread, question: q2_id, value: .FormSubmit([("env", "staging"), ("tag", "v2")]) },
         }
         let ans_form_plan = prepare(store, ans_form_cmd, viz.core.Timestamp { value: 40 })?
         let ans_form_reply = submit(mut store, move ans_form_plan)?
@@ -708,12 +703,12 @@ test "hydration orders projects and threads numerically by CAST(id AS INTEGER) A
         let seq: u64 = 1
         // Create 11 projectless threads (IDs 1..11 so '10' and '11' sort before '2' lexicographically).
         for i in 1..12 {
-            assert(send_test_cmd(mut store, machine, seq, 0, 0, .StartThread("T$i", .None))?.result is .Accepted(_))
+            assert(send_test_cmd(mut store, machine, seq, .StartThread { title: "T$i" })?.result is .Accepted(_))
             seq += 1
         }
         // Create 11 projects (IDs 1..11; each also creates a lead thread).
         for i in 1..12 {
-            assert(send_test_cmd(mut store, machine, seq, 0, 0, .NewProject("P$i", "/p$i"))?.result is .Accepted(_))
+            assert(send_test_cmd(mut store, machine, seq, .NewProject { name: "P$i", cwd: "/p$i" })?.result is .Accepted(_))
             seq += 1
         }
         let reopened = open_store(true, machine, "")?
@@ -739,7 +734,7 @@ test "sessions key by harness_name so harnesses sharing npx never hijack each ot
         let machine = viz.core.Machine { value: 23 }
         let store = open_store(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("SharedRunner", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "SharedRunner" })?.result is .Accepted(_))
 
         let b_claude = Binding {
             harness: "claude",
@@ -779,7 +774,7 @@ test "attachment slot metadata is canonicalized from SQLite blobs before persist
         let machine = viz.core.Machine { value: 24 }
         let store = open_store(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("BlobCanon", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "BlobCanon" })?.result is .Accepted(_))
 
         let digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("hello world!"))
         let canonical = save_blob_metadata(viz.core.BlobRef {
@@ -796,9 +791,10 @@ test "attachment slot metadata is canonicalized from SQLite blobs before persist
             filename: "spoofed.exe",
         }
         let send_cmd = viz.core.Command {
-            machine, target: t1,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 5 }, sequence: 2 },
             intent: .Send {
+                thread: t1.thread,
                 prompt: "check spoof",
                 attachments: [viz.core.AttachmentSlot { position: 0, blob: spoofed.clone() }],
             },
@@ -811,9 +807,10 @@ test "attachment slot metadata is canonicalized from SQLite blobs before persist
         assert(sql"SELECT length(command_hash) FROM receipts WHERE sequence='2'".scalar<u64>()? == 32)
 
         let q_cmd = viz.core.Command {
-            machine, target: t1,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 5 }, sequence: 3 },
             intent: .Queue {
+                thread: t1.thread,
                 prompt: "queued spoof",
                 attachments: [viz.core.AttachmentSlot { position: 3, blob: spoofed }],
             },
@@ -837,15 +834,15 @@ test "undrained pending_wakeups survive crash before drain and deliver once afte
         let watcher = viz.core.Target { project: .None, thread: viz.core.Thread { value: 3 } }
         let ts = viz.core.Timestamp { value: 500 }
 
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("Parent", .None))?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 2, 0, 0, .StartThread("Child", .Some(parent.thread)))?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 3, 0, 0, .StartThread("Watcher", .None))?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 4, 0, 3, .AddWatch { mode: .Any, targets: [child] })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Parent" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Child", parent: .Some(parent.thread) })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 3, .StartThread { title: "Watcher" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 4, .AddWatch { subscriber: watcher.thread, mode: .Any, targets: [child.thread] })?.result is .Accepted(_))
 
         let send_child = viz.core.Command {
-            machine, target: child,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 5 },
-            intent: .Send { prompt: "do work" },
+            intent: .Send { thread: child.thread, prompt: "do work" },
         }
         let sp = prepare(store, send_child, ts)?
         assert(submit(mut store, move sp)?.result is .Accepted(_))
@@ -889,22 +886,22 @@ test "tick_store_timers skips queue-full blocked timer instead of starving other
         let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
         let zones = Map.new<str, time.TimeZone>()
 
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("Busy", .None))?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 2, 0, 0, .StartThread("Idle", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Busy" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Idle" })?.result is .Accepted(_))
 
         // Put a pending turn on t1 and fill the global queue to MAX_QUEUE so t1's timer cannot enqueue.
-        assert(send_test_cmd(mut store, machine, 3, 0, 1, .Send { prompt: "busy" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 3, .Send { thread: t1.thread, prompt: "busy" })?.result is .Accepted(_))
         let seq: u64 = 4
         for i in 0..viz.core.MAX_QUEUE {
-            assert(send_test_cmd(mut store, machine, seq, 0, 1, .Queue { prompt: "q$i" })?.result is .Accepted(_))
+            assert(send_test_cmd(mut store, machine, seq, .Queue { thread: t1.thread, prompt: "q$i" })?.result is .Accepted(_))
             seq += 1
         }
         assert(store.state.snapshot_view().queue.len() == viz.core.MAX_QUEUE)
 
         // Schedule earlier timer on blocked t1 (due=100) and later timer on idle t2 (due=101).
-        assert(send_test_cmd(mut store, machine, seq, 0, 1, .AddTimerOnce { due_at: viz.core.Timestamp { value: 100 }, prompt: "blocked timer" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, seq, .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 100 }, prompt: "blocked timer" })?.result is .Accepted(_))
         seq += 1
-        assert(send_test_cmd(mut store, machine, seq, 0, 2, .AddTimerOnce { due_at: viz.core.Timestamp { value: 101 }, prompt: "ready timer" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, seq, .AddTimerOnce { thread: t2.thread, due_at: viz.core.Timestamp { value: 101 }, prompt: "ready timer" })?.result is .Accepted(_))
 
         // Tick at t=200: t1's timer is skipped (preserved for retry) while t2's timer fires cleanly!
         let fired = store.tick_timers(viz.core.Timestamp { value: 200 }, mut zones)?.len()
@@ -957,8 +954,8 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
         let store = open_store(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("One", .None))?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 2, 0, 0, .StartThread("Two", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "One" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 2, .StartThread { title: "Two" })?.result is .Accepted(_))
 
         let usd = viz.core.server.CostAmount.parse_str("USD", "0.42")?
         let rep1 = viz.core.server.UsageReport {
@@ -988,23 +985,28 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
 
         // Deleting t1 cascades to thread_usage automatically.
         let rev = reopened.state.snapshot_view().revision
-        assert(send_test_cmd(mut reopened, machine, 3, 0, 1, .Delete(rev))?.result is .Accepted(_))
+        assert(send_test_cmd(mut reopened, machine, 3, .Delete { target: .Thread(t1.thread), seen: rev })?.result is .Accepted(_))
         assert(sql"SELECT COUNT(*) FROM thread_usage".scalar<u64>()? == 1)
         assert(reopened.state.snapshot_view().usage.threads.len() == 1)
     }
 }
 
-test "Wave 2B-2: bounded 32 KiB live turn preview on wire while SQLite Read(Query) stays untruncated" {
+test "Wave 2B-2: bounded 32 KiB live turn prompt & output preview on wire while SQLite Read(Query) stays untruncated" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 41 }
         let store = open_store(false, machine, "/work")?
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("BigStream", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "BigStream" })?.result is .Accepted(_))
 
+        // Send a >32 KiB prompt crossing a 4-byte UTF-8 boundary (32_766 'p' + '😀' + 5_000 'q').
+        let p_head = std.text.repeat("p", 32_766)
+        let p_emoji = "😀"
+        let p_tail = std.text.repeat("q", 5_000)
+        let expected_prompt = "${p_head}${p_emoji}${p_tail}"
         let send = viz.core.Command {
-            machine, target: t1,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
-            intent: .Send { prompt: "generate huge output" },
+            intent: .Send { thread: t1.thread, prompt: expected_prompt.clone() },
         }
         let sp = prepare(store, send, viz.core.Timestamp { value: 2 })?
         assert(submit(mut store, move sp)?.result is .Accepted(_))
@@ -1031,36 +1033,48 @@ test "Wave 2B-2: bounded 32 KiB live turn preview on wire while SQLite Read(Quer
         assert(persist_delivery_plan(store, done)?)
         assert(store.state.commit_delivery(move done))
 
-        // Live wire Snapshot & Turn stay bounded at valid UTF-8 boundary <= 32 KiB and encode cleanly!
+        // Live wire Snapshot & Turn stay bounded at valid UTF-8 boundary <= 32 KiB for BOTH prompt and output!
         let snap = store.state.snapshot()
         assert(snap.turns.len() == 1)
         let live_turn = snap.turns[0]
+        assert(live_turn.prompt.len() == 32_766)
+        assert(live_turn.prompt.len() <= viz.core.MAX_LIVE_TURN_PREVIEW)
+        assert(live_turn.prompt_truncated)
+        assert(live_turn.prompt_bytes == expected_prompt.len())
         assert(live_turn.output.len() == 32_766)
         assert(live_turn.output.len() <= viz.core.MAX_LIVE_TURN_PREVIEW)
         assert(live_turn.output_truncated)
         assert(live_turn.output_bytes == expected_full.len())
         let _encoded = viz.runtime.wire.encode_response(.Snapshot(snap.clone()))?
 
-        // SQLite turns.output and Read(Query) (`read_history`) hold the COMPLETE untruncated transcript!
+        // SQLite turns.{prompt,output} and Read(Query) (`read_history`) hold the COMPLETE untruncated transcript!
+        assert(sql"SELECT length(CAST(prompt AS BLOB)) FROM turns WHERE revision=2".scalar<u64>()? == expected_prompt.len())
         assert(sql"SELECT length(CAST(output AS BLOB)) FROM turns WHERE revision=2".scalar<u64>()? == expected_full.len())
         let page = read_history(snap, viz.core.Query {
-            scope: t1,
-            direction: .Before,
-            cursor: viz.core.Cursor { value: 0 },
+            scope: .Thread(t1.thread),
+            kind: .Page { direction: .Before },
             limit: 10,
         })?
+        let saw_full_prompt = false
         let saw_full = false
         for entry in page.entries {
+            if entry.kind == .Prompt {
+                assert(entry.text == expected_prompt)
+                saw_full_prompt = true
+            }
             if entry.kind == .Assistant {
                 assert(entry.text == expected_full)
                 saw_full = true
             }
         }
-        assert(saw_full)
+        assert(saw_full_prompt && saw_full)
 
-        // Reopening from SQLite hydrates the EXACT same bounded UTF-8 preview & metadata!
+        // Reopening from SQLite hydrates the EXACT same bounded UTF-8 previews & metadata!
         let reopened = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
+        assert(reopened.state.snapshot_view().turns[0].prompt.len() == 32_766)
+        assert(reopened.state.snapshot_view().turns[0].prompt_truncated)
+        assert(reopened.state.snapshot_view().turns[0].prompt_bytes == expected_prompt.len())
         assert(reopened.state.snapshot_view().turns[0].output.len() == 32_766)
         assert(reopened.state.snapshot_view().turns[0].output_truncated)
         assert(reopened.state.snapshot_view().turns[0].output_bytes == expected_full.len())
@@ -1073,7 +1087,7 @@ test "Wave 2B-2: Request.Usage and Snapshot return all 80 threads untruncated" {
         let store = open_store(false, machine, "/work")?
         let total: u64 = 80
         for i in 1..=total {
-            assert(send_test_cmd(mut store, machine, i, 0, 0, .StartThread("T$i", .None))?.result is .Accepted(_))
+            assert(send_test_cmd(mut store, machine, i, .StartThread { title: "T$i" })?.result is .Accepted(_))
             let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: i } }
             let rep = viz.core.server.UsageReport {
                 revision: store.state.snapshot_view().revision,
@@ -1107,8 +1121,8 @@ test "hydration rejects cross-project parent_id and project delete cascades FTS5
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 43 }
         let store = open_store(false, machine, "/work")?
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .NewProject("One", "/one"))?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 2, 0, 0, .NewProject("Two", "/two"))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 1, .NewProject { name: "One", cwd: "/one" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 2, .NewProject { name: "Two", cwd: "/two" })?.result is .Accepted(_))
         // Project 1 lead is thread 1, Project 2 lead is thread 2.
         let digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("proj-att"))
         let blob = save_blob_metadata(viz.core.BlobRef {
@@ -1116,9 +1130,9 @@ test "hydration rejects cross-project parent_id and project delete cascades FTS5
         }, viz.core.Timestamp { value: 1 })?
         let t1 = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 1 } }
         let send_cmd = viz.core.Command {
-            machine, target: t1,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 },
-            intent: .Send { prompt: "project_one_secret_term", attachments: [viz.core.AttachmentSlot { position: 0, blob }] },
+            intent: .Send { thread: t1.thread, prompt: "project_one_secret_term", attachments: [viz.core.AttachmentSlot { position: 0, blob }] },
         }
         let sp = prepare(store, send_cmd, viz.core.Timestamp { value: 3 })?
         assert(submit(mut store, move sp)?.result is .Accepted(_))
@@ -1136,13 +1150,13 @@ test "hydration rejects cross-project parent_id and project delete cascades FTS5
         assert(store.state.commit_delivery(move dp))
         let del_rev = store.state.snapshot_view().revision
         assert(del_rev.value >= rev.value)
-        assert(send_test_cmd(mut store, machine, 4, 1, 0, .Delete(del_rev))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 4, .Delete { target: .Project(viz.core.Project { value: 1 }), seen: del_rev })?.result is .Accepted(_))
         assert(sql"SELECT COUNT(*) FROM entries".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM entries_fts".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM attachment_refs".scalar<u64>()? == 0)
 
         // Corrupt a thread's parent_id to point at a thread in a different project (projectless vs project 2).
-        assert(send_test_cmd(mut store, machine, 5, 0, 0, .StartThread("OrphanParent", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 5, .StartThread { title: "OrphanParent" })?.result is .Accepted(_))
         sql.exec_script("UPDATE threads SET parent_id = 3 WHERE id = 2;")?
         assert((try open_store(true, machine, "")) is .Err(.Decode))
     }
@@ -1152,8 +1166,8 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 44 }
         let store = open_store(false, machine, "/work")?
-        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("QPersist", .None))?.result is .Accepted(_))
+        let t1 = viz.core.Thread { value: 1 }
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "QPersist" })?.result is .Accepted(_))
 
         let d1 = viz.core.BlobDigest.from_bytes(std.bytes.of_str("takeback-blob"))
         let b1 = save_blob_metadata(viz.core.BlobRef {
@@ -1165,26 +1179,26 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
         }, viz.core.Timestamp { value: 1 })?
 
         // Start a turn so follow-ups queue cleanly.
-        assert(send_test_cmd(mut store, machine, 2, 0, 1, .Send { prompt: "holder" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 2, .Send { thread: t1, prompt: "holder" })?.result is .Accepted(_))
         let att1: Vec<viz.core.AttachmentSlot> = [viz.core.AttachmentSlot { position: 2, blob: b1.clone() }]
         let att2: Vec<viz.core.AttachmentSlot> = [viz.core.AttachmentSlot { position: 5, blob: b2.clone() }]
-        assert(send_test_cmd(mut store, machine, 3, 0, 1, .Queue { prompt: "take-me", attachments: att1.clone() })?.result is .Accepted(_))
-        assert(send_test_cmd(mut store, machine, 4, 0, 1, .Queue { prompt: "halt-me", attachments: att2.clone() })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 3, .Queue { thread: t1, prompt: "take-me", attachments: att1.clone() })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 4, .Queue { thread: t1, prompt: "halt-me", attachments: att2.clone() })?.result is .Accepted(_))
 
         let q0_id = store.state.snapshot_view().queue[0].id
         let take_cmd = viz.core.Command {
-            machine, target: t1,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 5 },
-            intent: .TakeBack(.Some(q0_id)),
+            intent: .TakeBack { thread: t1, id: .Some(q0_id) },
         }
         let take_reply = submit(mut store, prepare(store, take_cmd, viz.core.Timestamp { value: 5 })?)?
         assert(take_reply.result is .Accepted(_) && take_reply.taken.len() == 1)
         assert(take_reply.taken[0].prompt == "take-me" && take_reply.taken[0].attachments == att1)
 
         let stop_cmd = viz.core.Command {
-            machine, target: t1,
+            machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 6 },
-            intent: .Stop(.None),
+            intent: .Stop { thread: t1, op: .None },
         }
         let stop_reply = submit(mut store, prepare(store, stop_cmd, viz.core.Timestamp { value: 6 })?)?
         assert(stop_reply.result is .Accepted(_) && stop_reply.halted.len() == 1)

@@ -100,9 +100,9 @@ priv fn execute(
         .Stop { thread, tree } => {
             let t = client.locate(thread.as_key())?
             let cmd = if tree {
-                client.stop_tree(t)
+                client.stop_tree(t.thread)
             } else {
-                let .Ok(c) = try client.stop(t) else { fail .Refused }
+                let .Ok(c) = try client.stop(t.thread) else { fail .Refused }
                 c
             }
             link.perform(mut client, cmd)?
@@ -401,11 +401,11 @@ fn AllocatedWorktreeRun.finish_admitted(
     let AllocatedWorktreeRun { link, client, project_id, thread_id, prompt, selection, batch, detach, json } = move p
     defer viz.runtime.wire.PeerLink.close(move link, mut client)
     try {
-        let created = viz.core.client.destination(project_id, thread_id)
-        let move_cmd = client.relocate(created, worktree_path)
+        let created_thread = viz.core.Thread { value: thread_id }
+        let move_cmd = client.move_thread(created_thread, .Some(worktree_path.clone()))
         link.perform(mut client, move_cmd)?
         apply_selection(project_id, thread_id, selection, mut link, mut client)?
-        let cmd = client.send_batch(created, prompt, batch)
+        let cmd = client.send_batch(created_thread, prompt, batch)
         link.perform(mut client, cmd)?
         if detach {
             if json {

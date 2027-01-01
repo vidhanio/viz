@@ -119,7 +119,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 // 5. Create thread t1 and submit SendAttached with mixed ordered & repeated attachments.
                 let start_cmd = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 1 },
-                    machine, target: viz.core.Target.all(), intent: .StartThread("BlobThread", .None),
+                    machine, intent: .StartThread { title: "BlobThread" },
                 }
                 assert(rt_blob_submit(mut store, start_cmd, rt_blob_ts(15))?.result is .Accepted(_))
 
@@ -130,8 +130,9 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 }
                 let ghost_cmd = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 2 },
-                    machine, target: t1,
+                    machine,
                     intent: .Send {
+                        thread: t1.thread,
                         prompt: "missing",
                         attachments: [viz.core.AttachmentSlot { position: 0, blob: ghost_ref }],
                     },
@@ -145,8 +146,8 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 ]
                 let send_cmd = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 3 },
-                    machine, target: t1,
-                    intent: .Send { prompt: "Inspect these", attachments: turn_slots.clone() },
+                    machine,
+                    intent: .Send { thread: t1.thread, prompt: "Inspect these", attachments: turn_slots.clone() },
                 }
                 let send_reply = rt_blob_submit(mut store, send_cmd, rt_blob_ts(17))?
                 assert(send_reply.result is .Accepted(_))
@@ -165,14 +166,14 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 ]
                 let q_cmd = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 4 },
-                    machine, target: t1,
-                    intent: .Queue { prompt: "Queued follow-up", attachments: q_slots.clone() },
+                    machine,
+                    intent: .Queue { thread: t1.thread, prompt: "Queued follow-up", attachments: q_slots.clone() },
                 }
                 assert(rt_blob_submit(mut store, q_cmd, rt_blob_ts(18))?.result is .Accepted(_))
                 let q_cmd2 = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 5 },
-                    machine, target: t1,
-                    intent: .Queue { prompt: "Keep queued", attachments: q_slots.clone() },
+                    machine,
+                    intent: .Queue { thread: t1.thread, prompt: "Keep queued", attachments: q_slots.clone() },
                 }
                 assert(rt_blob_submit(mut store, q_cmd2, rt_blob_ts(19))?.result is .Accepted(_))
                 assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='queue'".scalar<u64>()? == 4)
@@ -180,7 +181,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 let q1_id = store.state.snapshot_view().queue[0].id
                 let tb_cmd = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 6 },
-                    machine, target: t1, intent: .TakeBack(.Some(q1_id)),
+                    machine, intent: .TakeBack { thread: t1.thread, id: .Some(q1_id) },
                 }
                 let tb_reply = rt_blob_submit(mut store, tb_cmd, rt_blob_ts(20))?
                 assert(tb_reply.result is .Accepted(_))
@@ -188,7 +189,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 assert(sql"SELECT COUNT(*) FROM attachment_refs WHERE scope='queue'".scalar<u64>()? == 2)
 
                 // Read transcript history and verify prompt entry preserves ordered attachments.
-                let page = read_history(store.state.snapshot_view(), viz.core.Query { scope: t1, limit: 10 })?
+                let page = read_history(store.state.snapshot_view(), viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
                 assert(page.entries.len() == 3)
                 assert(page.entries[0].kind == .Prompt)
                 assert(page.entries[0].attachments == turn_slots)
@@ -370,45 +371,45 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
                     viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: seq }
                 }
                 assert(rt_blob_submit(mut store, viz.core.Command {
-                    id: mk_op(1), machine, target: viz.core.Target.all(), intent: .StartThread("QBlobs", .None),
+                    id: mk_op(1), machine, intent: .StartThread { title: "QBlobs" },
                 }, rt_blob_ts(5))?.result is .Accepted(_))
 
                 // Active holder turn so subsequent items queue.
                 let holder_op = mk_op(2)
                 assert(rt_blob_submit(mut store, viz.core.Command {
-                    id: holder_op, machine, target, intent: .Send { prompt: "hold" },
+                    id: holder_op, machine, intent: .Send { thread: target.thread, prompt: "hold" },
                 }, rt_blob_ts(6))?.result is .Accepted(_))
 
                 // Queue item 1 with b_rep, then EditQueue replacing b_rep with b_pro!
                 assert(rt_blob_submit(mut store, viz.core.Command {
-                    id: mk_op(3), machine, target,
-                    intent: .Queue { prompt: "q1", attachments: [viz.core.AttachmentSlot { position: 0, blob: b_rep.clone() }] },
+                    id: mk_op(3), machine,
+                    intent: .Queue { thread: target.thread, prompt: "q1", attachments: [viz.core.AttachmentSlot { position: 0, blob: b_rep.clone() }] },
                 }, rt_blob_ts(7))?.result is .Accepted(_))
                 // Queue item 2 with b_clr, then EditQueue clearing attachments to []!
                 assert(rt_blob_submit(mut store, viz.core.Command {
-                    id: mk_op(4), machine, target,
-                    intent: .Queue { prompt: "q2", attachments: [viz.core.AttachmentSlot { position: 1, blob: b_clr.clone() }] },
+                    id: mk_op(4), machine,
+                    intent: .Queue { thread: target.thread, prompt: "q2", attachments: [viz.core.AttachmentSlot { position: 1, blob: b_clr.clone() }] },
                 }, rt_blob_ts(8))?.result is .Accepted(_))
                 // Queue item 3 with b_dsp (to be dispatched into a turn after holder completes).
                 assert(rt_blob_submit(mut store, viz.core.Command {
-                    id: mk_op(5), machine, target,
-                    intent: .Queue { prompt: "q3", attachments: [viz.core.AttachmentSlot { position: 3, blob: b_dsp.clone() }] },
+                    id: mk_op(5), machine,
+                    intent: .Queue { thread: target.thread, prompt: "q3", attachments: [viz.core.AttachmentSlot { position: 3, blob: b_dsp.clone() }] },
                 }, rt_blob_ts(9))?.result is .Accepted(_))
 
                 let q1_id = store.state.snapshot_view().queue[0].id
                 let q2_id = store.state.snapshot_view().queue[1].id
 
                 assert(rt_blob_submit(mut store, viz.core.Command {
-                    id: mk_op(6), machine, target,
-                    intent: .EditQueue { id: q1_id, prompt: "q1-edited", attachments: [viz.core.AttachmentSlot { position: 4, blob: b_pro.clone() }] },
+                    id: mk_op(6), machine,
+                    intent: .EditQueue { thread: target.thread, id: q1_id, prompt: "q1-edited", attachments: [viz.core.AttachmentSlot { position: 4, blob: b_pro.clone() }] },
                 }, rt_blob_ts(10))?.result is .Accepted(_))
                 assert(rt_blob_submit(mut store, viz.core.Command {
-                    id: mk_op(7), machine, target,
-                    intent: .EditQueue { id: q2_id, prompt: "q2-cleared", attachments: [] },
+                    id: mk_op(7), machine,
+                    intent: .EditQueue { thread: target.thread, id: q2_id, prompt: "q2-cleared", attachments: [] },
                 }, rt_blob_ts(11))?.result is .Accepted(_))
 
                 // Take back q1_id (receipt_items now retains b_pro!) and promote q3 to front.
-                let take_cmd = viz.core.Command { id: mk_op(8), machine, target, intent: .TakeBack(.Some(q1_id)) }
+                let take_cmd = viz.core.Command { id: mk_op(8), machine, intent: .TakeBack { thread: target.thread, id: .Some(q1_id) } }
                 let take_reply = rt_blob_submit(mut store, take_cmd.clone(), rt_blob_ts(12))?
                 assert(take_reply.result is .Accepted(_) && take_reply.taken.len() == 1 && take_reply.taken[0].attachments.len() == 1)
                 take_cmd_opt = .Some(take_cmd)
@@ -416,7 +417,7 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
 
                 let q3_id = store.state.snapshot_view().queue[1].id
                 assert(rt_blob_submit(mut store, viz.core.Command {
-                    id: mk_op(9), machine, target, intent: .Promote(.Some(q3_id)),
+                    id: mk_op(9), machine, intent: .Promote { thread: target.thread, id: .Some(q3_id) },
                 }, rt_blob_ts(13))?.result is .Accepted(_))
 
                 // Complete holder turn and dispatch promoted q3 (now front of queue!) into a turn!

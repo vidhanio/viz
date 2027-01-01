@@ -6,13 +6,32 @@ pub const LIVE_TURNS: u64 = 48
 @derive(Copy, Eq, bind.Pack)
 pub enum Direction { Before, After, At, Turn }
 
+@derive(Copy, Eq, Ord, Hash, bind.Pack)
+pub enum HistoryScope {
+    All
+    Project(Project)
+    Thread(Thread)
+}
+
+pub fn HistoryScope.includes(scope: HistoryScope, t: Target) -> bool {
+    match scope {
+        .All => true
+        .Project(p) => t.project == .Some(p)
+        .Thread(th) => t.thread == th
+    }
+}
+
+@derive(Eq, bind.Pack)
+pub enum QueryKind {
+    Page { direction: Direction, cursor: Cursor = Cursor { value: 0 } }
+    Search { term: str, before: Cursor = Cursor { value: 0 } }
+}
+
 @derive(Eq, bind.Pack)
 pub struct Query {
-    pub scope: Target
-    pub term: str = ""
-    pub cursor: Cursor = Cursor { value: 0 }
-    pub direction: Direction = .Before
-    pub limit: u64 = PAGE_SIZE
+    pub scope: HistoryScope = .All
+    pub kind: QueryKind
+    pub limit: u64 = 24
 }
 
 @derive(Copy, Eq, bind.Pack)

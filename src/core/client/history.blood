@@ -1,12 +1,20 @@
 namespace viz.core.client
 
-pub fn page(target: viz.core.Target, direction: viz.core.Direction, cursor: u64, limit: u64) -> viz.core.Query {
-    viz.core.Query { scope: target, direction, cursor: viz.core.Cursor { value: cursor }, limit }
+pub fn page(thread: viz.core.Thread, direction: viz.core.Direction, cursor: u64, limit: u64) -> viz.core.Query {
+    viz.core.Query {
+        scope: .Thread(thread),
+        kind: .Page { direction, cursor: viz.core.Cursor { value: cursor } },
+        limit,
+    }
 }
 
-pub fn search(scope: viz.core.Target, term: str, cursor: u64 = 0, limit: u64 = 24) -> viz.core.Query fails { NotFound } {
+pub fn search(scope: viz.core.HistoryScope, term: str, before: u64 = 0, limit: u64 = 24) -> viz.core.Query fails { NotFound } {
     if term.is_empty() { fail NotFound {} }
-    viz.core.Query { scope, term: term.clone(), cursor: viz.core.Cursor { value: cursor }, limit }
+    viz.core.Query {
+        scope,
+        kind: .Search { term: term.clone(), before: viz.core.Cursor { value: before } },
+        limit,
+    }
 }
 
 // Reading position is local to one client. A live snapshot never advances it.
@@ -20,19 +28,22 @@ pub fn Client.observe_page(mut c: Client, q: viz.core.Query, page: viz.core.Page
     for e in page.entries {
         if e.entry.value == 0 || e.cursor.value == 0 || e.turn > page.revision { return false }
         if !q.scope.includes(e.target) { return false }
-        if q.term.is_empty() {
-            match q.direction {
-                .Before => if q.cursor.value > 0 && e.entry.value >= q.cursor.value { return false }
-                .After => if previous == 0 && (e.entry.value == 0 || e.entry.value - 1 != q.cursor.value) { return false }
-                .At => if previous == 0 && e.entry.value != q.cursor.value { return false }
-                .Turn => if e.turn.value != q.cursor.value { return false }
+        match q.kind {
+            .Page { direction, cursor } => {
+                match direction {
+                    .Before => if cursor.value > 0 && e.entry.value >= cursor.value { return false }
+                    .After => if previous == 0 && (e.entry.value == 0 || e.entry.value - 1 != cursor.value) { return false }
+                    .At => if previous == 0 && e.entry.value != cursor.value { return false }
+                    .Turn => if e.turn.value != cursor.value { return false }
+                }
+                if previous != 0 && e.entry.value - 1 != previous { return false }
+                previous = e.entry.value
             }
-            if previous != 0 && e.entry.value - 1 != previous { return false }
-            previous = e.entry.value
-        } else {
-            if q.cursor.value != 0 && e.cursor.value >= q.cursor.value { return false }
-            if previous != 0 && e.cursor.value >= previous { return false }
-            previous = e.cursor.value
+            .Search { before, .. } => {
+                if before.value != 0 && e.cursor.value >= before.value { return false }
+                if previous != 0 && e.cursor.value >= previous { return false }
+                previous = e.cursor.value
+            }
         }
     }
     c.latest = page.revision

@@ -5,16 +5,14 @@ priv fn setup_send() -> (State, viz.core.Command, Finished) {
     let create = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
         machine: MODEL_MACHINE
-        target: viz.core.Target.all()
-        intent: .StartThread("", .None)
+        intent: .StartThread { title: "" }
     }
     let cp = state.decide(create, viz.core.Timestamp { value: 1 })
     let _ = state.commit(move cp)
     let send = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }
         machine: MODEL_MACHINE
-        target: MODEL_TARGET
-        intent: .Send { prompt: "hello" }
+        intent: .Send { thread: MODEL_TARGET.thread, prompt: "hello" }
     }
     let sp = state.decide(send, viz.core.Timestamp { value: 2 })
     let _ = state.commit(move sp)
@@ -129,8 +127,7 @@ test "stale DeliveryPlan is rejected with zero mutation" {
     let other_send = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }
         machine: MODEL_MACHINE
-        target: MODEL_TARGET
-        intent: .Send { prompt: "other" }
+        intent: .Send { thread: MODEL_TARGET.thread, prompt: "other" }
     }
     let op = state.decide(other_send, viz.core.Timestamp { value: 3 })
     assert(state.commit(move op).is_some())

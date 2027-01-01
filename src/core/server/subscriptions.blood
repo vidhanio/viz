@@ -236,15 +236,16 @@ pub fn SubscriptionBook.watch_infos(b: SubscriptionBook) -> Vec<viz.core.WatchIn
     out
 }
 
-/// Purely plans watch mutations and deduplicated pending wakeups for a batch of child events.
+/// Purely plans watch mutations (returning only modified watches) and deduplicated
+/// pending wakeups for a batch of child events.
 pub fn SubscriptionBook.plan_child_events(
     b: SubscriptionBook,
     catalog: viz.core.Catalog,
     events: [(viz.core.Target, viz.core.Revision, viz.core.WakeupTrigger, str, viz.core.Timestamp)],
-) -> (Option<Vec<viz.core.WatchInfo>>, Vec<WakeupItem>) {
-    if events.is_empty() { return (.None, []) }
+) -> (Vec<viz.core.WatchInfo>, Vec<WakeupItem>) {
+    if events.is_empty() { return ([], []) }
     let watches = b.watch_infos()
-    let watches_changed = false
+    let dirty: Vec<bool> = Vec.filled(watches.len(), false)
     let planned: Vec<WakeupItem> = []
     let seen = Set.new<WakeupKey>()
 
@@ -263,28 +264,31 @@ pub fn SubscriptionBook.plan_child_events(
                 planned.push(WakeupItem { key, watch_id: .None, summary: summary.clone(), at })
             }
         }
-        for w in mut watches {
-            if !w.active || !w.targets.contains(source) { continue }
-            watches_changed = true
-            if !w.observed.contains(source) {
-                w.observed.push(source)
-                w.observed.sort()
+        for i in 0..watches.len() {
+            if !watches[i].active || !watches[i].targets.contains(source) { continue }
+            dirty[i] = true
+            if !watches[i].observed.contains(source) {
+                watches[i].observed.push(source)
+                watches[i].observed.sort()
             }
-            let fires = match w.mode {
+            let fires = match watches[i].mode {
                 .Any => true
-                .All => w.observed.len() == w.targets.len()
+                .All => watches[i].observed.len() == watches[i].targets.len()
             }
             if fires {
-                w.active = false
-                let key = WakeupKey { subscriber: w.subscriber, source, revision, trigger }
-                if !catalog_is_paused(catalog, w.subscriber) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
-                    planned.push(WakeupItem { key, watch_id: .Some(w.id), summary: summary.clone(), at })
+                watches[i].active = false
+                let key = WakeupKey { subscriber: watches[i].subscriber, source, revision, trigger }
+                if !catalog_is_paused(catalog, watches[i].subscriber) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
+                    planned.push(WakeupItem { key, watch_id: .Some(watches[i].id), summary: summary.clone(), at })
                 }
             }
         }
     }
-    let updated_watches: Option<Vec<viz.core.WatchInfo>> = if watches_changed { .Some(watches) } else { .None }
-    (updated_watches, planned)
+    let changed_watches: Vec<viz.core.WatchInfo> = []
+    for i in 0..watches.len() {
+        if dirty[i] { changed_watches.push(watches[i].clone()) }
+    }
+    (changed_watches, planned)
 }
 
 /// Purely plans watch mutations and pending wakeups for a single child event.
@@ -296,7 +300,7 @@ pub fn SubscriptionBook.plan_child_event(
     trigger: viz.core.WakeupTrigger,
     summary: str,
     at: viz.core.Timestamp,
-) -> (Option<Vec<viz.core.WatchInfo>>, Vec<WakeupItem>) {
+) -> (Vec<viz.core.WatchInfo>, Vec<WakeupItem>) {
     b.plan_child_events(catalog, [(source, revision, trigger, summary.clone(), at)])
 }
 
@@ -423,11 +427,11 @@ pub fn SubscriptionBook.enqueue_wakeup(
 /// Applies pre-planned watch updates and wakeup items during two-phase commit.
 fn SubscriptionBook.apply_planned(
     mut b: SubscriptionBook,
-    updated_watches: Option<Vec<viz.core.WatchInfo>>,
+    changed_watches: [viz.core.WatchInfo],
     planned_wakeups: [WakeupItem],
 ) -> u64 {
-    if updated_watches is .Some(ws) {
-        b.replace_watches(ws.view_of())
+    for w in changed_watches {
+        b.watches.insert(w.id, watch_from_info(w))
     }
     let enqueued: u64 = 0
     for item in planned_wakeups {
@@ -448,8 +452,8 @@ pub fn SubscriptionBook.record_child_event(
     summary: str,
     at: viz.core.Timestamp,
 ) -> u64 {
-    let (updated_watches, planned) = b.plan_child_event(catalog, source, revision, trigger, summary, at)
-    b.apply_planned(updated_watches, planned.view_of())
+    let (changed_watches, planned) = b.plan_child_event(catalog, source, revision, trigger, summary, at)
+    b.apply_planned(changed_watches.view_of(), planned.view_of())
 }
 
 /// Peeks the next due coalesced pending wakeup for any non-paused subscriber matching `allow`

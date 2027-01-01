@@ -517,7 +517,7 @@ priv fn Runtime.dispatch(
         let work = r.attempt(item.id)?
         let job = viz.core.server.Finished { machine: work.machine, target: item.target, id: item.id }
         let (prompt, attachments): (str, Vec<viz.core.AttachmentSlot>) = match work.intent {
-            .Send { prompt: p, attachments: atts } => (p, atts)
+            .Send { prompt: p, attachments: atts, .. } => (p, atts)
             _ => fail .Unavailable
         }
         let blob_bytes = if attachments.is_empty() {

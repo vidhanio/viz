@@ -36,7 +36,7 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
 
     let start_plan = s.decide(viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
-        machine, target: viz.core.Target.all(), intent: .StartThread("Blobs", .None),
+        machine, intent: .StartThread { title: "Blobs" },
     }, viz.core.Timestamp { value: 1 })
     assert(s.commit(move start_plan).is_some())
 
@@ -52,8 +52,8 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     ]
     let op1 = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }
     let send_plan = s.decide(viz.core.Command {
-        id: op1, machine, target: t,
-        intent: .Send { prompt: "inspect", attachments: slots1.clone() },
+        id: op1, machine,
+        intent: .Send { thread: t.thread, prompt: "inspect", attachments: slots1.clone() },
     }, viz.core.Timestamp { value: 2 })
     assert(send_plan.reply().result is .Accepted(_))
     assert(s.commit(move send_plan).is_some())
@@ -61,7 +61,7 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     assert(s.snapshot_view().turns[0].attachments == slots1)
 
     let claimed = b_attempt(mut s, op1)?
-    assert(claimed.intent == .Send { prompt: "inspect", attachments: slots1.clone() })
+    assert(claimed.intent == .Send { thread: t.thread, prompt: "inspect", attachments: slots1.clone() })
     b_advance(mut s, Finished { machine, target: t, id: op1 }, .Started)?
 
     // 2. Queue two attached prompts while running.
@@ -76,13 +76,13 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     let op2 = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }
     let op3 = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 4 }
     let q1_plan = s.decide(viz.core.Command {
-        id: op2, machine, target: t,
-        intent: .Queue { prompt: "first-q", attachments: slots2.clone() },
+        id: op2, machine,
+        intent: .Queue { thread: t.thread, prompt: "first-q", attachments: slots2.clone() },
     }, viz.core.Timestamp { value: 3 })
     assert(s.commit(move q1_plan).is_some())
     let q2_plan = s.decide(viz.core.Command {
-        id: op3, machine, target: t,
-        intent: .Queue { prompt: "second-q", attachments: slots3.clone() },
+        id: op3, machine,
+        intent: .Queue { thread: t.thread, prompt: "second-q", attachments: slots3.clone() },
     }, viz.core.Timestamp { value: 4 })
     assert(s.commit(move q2_plan).is_some())
 
@@ -95,7 +95,7 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     let q1_id = s.snapshot_view().queue[0].id
     let prom_plan = s.decide(viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 5 },
-        machine, target: t, intent: .Promote(.Some(q2_id)),
+        machine, intent: .Promote { thread: t.thread, id: .Some(q2_id) },
     }, viz.core.Timestamp { value: 5 })
     assert(s.commit(move prom_plan).is_some())
     assert(s.snapshot_view().queue[0].id == q2_id)
@@ -104,7 +104,7 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     // 4. TakeBack q1 -> Reply.taken preserves exact attachments and positions with zero server recovered table!
     let tb_plan = s.decide(viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 6 },
-        machine, target: t, intent: .TakeBack(.Some(q1_id)),
+        machine, intent: .TakeBack { thread: t.thread, id: .Some(q1_id) },
     }, viz.core.Timestamp { value: 6 })
     let .Some(tb_done) = s.commit(move tb_plan) else { assert(false); return }
     assert(tb_done.reply.taken.len() == 1)
@@ -118,7 +118,7 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     let dispatched = b_dispatch_queued(mut s, t, q2_id, viz.core.Timestamp { value: 7 })?
     assert(dispatched.attachments == slots3)
     let work2 = s.work(dispatched.id)?
-    assert(work2.intent == .Send { prompt: "second-q", attachments: slots3.clone() })
+    assert(work2.intent == .Send { thread: t.thread, prompt: "second-q", attachments: slots3.clone() })
 
     // 6. Referenced digests include b1, b2, and b3 across live turns + pending work.
     let refs = s.referenced_blobs()
@@ -130,8 +130,8 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     // 7. Unknown blob (blobs_ok = false) or invalid digest is refused with .Invalid.
     let missing_plan = s.decide(viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 7 },
-        machine, target: t,
-        intent: .Queue { prompt: "missing", attachments: slots1.clone() },
+        machine,
+        intent: .Queue { thread: t.thread, prompt: "missing", attachments: slots1.clone() },
     }, viz.core.Timestamp { value: 8 }, DecideContext { blobs: .Missing })
     assert(missing_plan.reply().result == .Refused(.Invalid))
 
@@ -144,8 +144,8 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     }
     let bad_plan = s.decide(viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 8 },
-        machine, target: t,
-        intent: .Queue { prompt: "bad", attachments: [bad_slot] },
+        machine,
+        intent: .Queue { thread: t.thread, prompt: "bad", attachments: [bad_slot] },
     }, viz.core.Timestamp { value: 9 })
     assert(bad_plan.reply().result == .Refused(.Invalid))
 }

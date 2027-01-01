@@ -218,11 +218,11 @@ pub fn Runtime.submit_internal(
         Error.Stale => fail Error.Stale
         _ => fail Error.Storage
     }
-    if effects.answered is .Some((qid, val)) {
-        r.pending_answers.push((effects.reply.command.target, qid, val))
+    if effects.answered is .Some((target, qid, val)) {
+        r.pending_answers.push((target, qid, val))
     }
-    if effects.cancelled_task is .Some((task_id, kind, session_gen)) {
-        r.pending_cancels.push((effects.reply.command.target, task_id, kind, session_gen))
+    if effects.cancelled_task is .Some((target, task_id, kind, session_gen)) {
+        r.pending_cancels.push((target, task_id, kind, session_gen))
     }
     if effects.wiped_target is .Some(wt) {
         r.pending_wipes.push(wt)
@@ -515,8 +515,9 @@ pub fn Runtime.progress(mut r: Runtime, owner: viz.core.server.Finished, change:
 
 priv fn valid_directory(cmd: viz.core.Command) -> bool needs { std.sys.Fs } {
     let path = match cmd.intent {
-        .NewProject(_, cwd) => cwd.clone()
-        .Move(cwd) => cwd.clone()
+        .NewProject { cwd, .. } => cwd.clone()
+        .MoveProject { cwd, .. } => cwd.clone()
+        .MoveThread { cwd: .Some(cwd), .. } => cwd.clone()
         .CreateBot { cwd, .. } => cwd.clone()
         _ => return true
     }

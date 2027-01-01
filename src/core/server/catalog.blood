@@ -38,200 +38,262 @@ priv fn lead_title_for(name: str) -> str {
     if name.len() <= 120 { "$name lead" } else { name.clone() }
 }
 
-fn State.edit(s: State, target: viz.core.Target, intent: viz.core.Intent, valid: bool) -> (viz.core.Target, viz.core.Catalog) fails { viz.core.Refusal } {
-    let number = target.thread.value
-    let project = number == 0
-    if intent is .NewProject(name, cwd) {
-        if !project || target.project.is_some() { fail .Invalid }
-        if s.next_project >= MAX_SERVER_ID || s.next_thread >= MAX_SERVER_ID { fail .Capacity }
-        let id = viz.core.Project { value: s.next_project }
-        check_name(name)?
-        check_path(cwd, valid)?
-        let lead_thread = viz.core.Thread { value: s.next_thread }
-        let lead_target = viz.core.Target { project: .Some(id), thread: lead_thread }
-        let c = s.snapshot.catalog.clone()
-        c.projects.push(viz.core.Workspace { id, name: name.clone(), cwd: cwd.clone() })
-        c.threads.push(viz.core.Conversation {
-            target: lead_target,
-            title: lead_title_for(name),
-            kind: .Lead,
-        })
-        return (viz.core.Target.project_scope(id), c)
+priv fn State.check_not_busy(s: State, scope: viz.core.Target) fails { viz.core.Refusal } {
+    for turn in s.snapshot.turns {
+        if scope.includes(turn.target) && s.pending.contains(turn.id) { fail .Busy }
     }
-    if target.project is .Some(pid) {
-        if pid.value == 0 { fail .Invalid }
-        let exists = for p in s.snapshot.catalog.projects {
-            if p.id == pid { break true }
-        } else {
-            false
-        }
-        if !exists { fail .Invalid }
+    for item in s.snapshot.queue {
+        if scope.includes(item.target) && item.state == .Steering { fail .Busy }
     }
-    if intent is .StartThread(title, parent) {
-        if number != 0 { fail .Invalid }
-        if s.next_thread >= MAX_SERVER_ID { fail .Capacity }
-        let resolved_number = s.next_thread
-        let resolved = viz.core.Target { project: target.project, thread: viz.core.Thread { value: resolved_number } }
-        let resolved_title = if title.is_empty() { "Thread $resolved_number" } else { title.clone() }
-        check_name(resolved_title)?
-        if parent is .Some(parent_thread) {
-            if parent_thread.value == 0 { fail .Invalid }
-            let dest = viz.core.Target { project: target.project, thread: parent_thread }
-            if !s.snapshot.catalog.has_thread(dest) { fail .Invalid }
-        }
-        let c = s.snapshot.catalog.clone()
-        c.threads.push(viz.core.Conversation { target: resolved, title: resolved_title, parent })
-        return (resolved, c)
+}
+
+fn decide_new_project(
+    s: State,
+    name: str,
+    cwd: str,
+    revision: viz.core.Revision,
+    valid: bool,
+) -> (viz.core.Target, PlanEffect) fails { viz.core.Refusal } {
+    if s.next_project >= MAX_SERVER_ID || s.next_thread >= MAX_SERVER_ID { fail .Capacity }
+    check_name(name)?
+    check_path(cwd, valid)?
+    let id = viz.core.Project { value: s.next_project }
+    let lead_thread = viz.core.Thread { value: s.next_thread }
+    let lead = viz.core.Conversation {
+        target: viz.core.Target { project: .Some(id), thread: lead_thread },
+        title: lead_title_for(name),
+        kind: .Lead,
     }
-    if intent is .CreateBot { title, cwd, instructions, discord_profile } {
-        if number != 0 { fail .Invalid }
-        if s.next_thread >= MAX_SERVER_ID { fail .Capacity }
-        let resolved_number = s.next_thread
-        let resolved = viz.core.Target { project: target.project, thread: viz.core.Thread { value: resolved_number } }
-        let resolved_title = if title.is_empty() { "Bot $resolved_number" } else { title.clone() }
-        check_name(resolved_title)?
-        if !cwd.is_empty() { check_path(cwd, valid)? }
-        check_instructions(instructions)?
-        check_discord_profile(discord_profile)?
-        if discord_profile is .Some(p) {
-            check_discord_profile_unique(s.snapshot.catalog, p, .None)?
-        }
-        let c = s.snapshot.catalog.clone()
-        c.threads.push(viz.core.Conversation {
-            target: resolved,
-            title: resolved_title,
-            parent: .None,
-            cwd: cwd.clone(),
-            kind: .Bot,
-            instructions: instructions.clone(),
-            discord_profile: discord_profile.clone(),
-        })
-        return (resolved, c)
+    let project = viz.core.Workspace { id, name: name.clone(), cwd: cwd.clone() }
+    (
+        viz.core.Target.project_scope(id),
+        .NewProject {
+            revision,
+            project,
+            lead,
+            next_project: s.next_project + 1,
+            next_thread: s.next_thread + 1,
+        },
+    )
+}
+
+fn decide_start_thread(
+    s: State,
+    project: Option<viz.core.Project>,
+    title: str,
+    parent: Option<viz.core.Thread>,
+    revision: viz.core.Revision,
+) -> (viz.core.Target, PlanEffect) fails { viz.core.Refusal } {
+    if project is .Some(pid) {
+        if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
     }
-    if project && target.project.is_none() { fail .Invalid }
-    if !project && !s.snapshot.catalog.has_thread(target) { fail .UnknownThread }
-    if intent is .Delete(_) | .Move(_) | .Archive | .Wipe {
-        for turn in s.snapshot.turns {
-            if target.includes(turn.target) && s.pending.contains(turn.id) { fail .Busy }
+    if s.next_thread >= MAX_SERVER_ID { fail .Capacity }
+    let resolved_number = s.next_thread
+    let resolved = viz.core.Target { project, thread: viz.core.Thread { value: resolved_number } }
+    let resolved_title = if title.is_empty() { "Thread $resolved_number" } else { title.clone() }
+    check_name(resolved_title)?
+    if parent is .Some(parent_thread) {
+        if parent_thread.value == 0 { fail .Invalid }
+        let dest = viz.core.Target { project, thread: parent_thread }
+        if !s.snapshot.catalog.has_thread(dest) { fail .Invalid }
+    }
+    let thread = viz.core.Conversation { target: resolved, title: resolved_title, parent }
+    (resolved, .CreateThread { revision, thread, next_thread: s.next_thread + 1 })
+}
+
+fn decide_create_bot(
+    s: State,
+    project: Option<viz.core.Project>,
+    title: str,
+    cwd: str,
+    instructions: str,
+    discord_profile: Option<viz.core.DiscordProfile>,
+    revision: viz.core.Revision,
+    valid: bool,
+) -> (viz.core.Target, PlanEffect) fails { viz.core.Refusal } {
+    if project is .Some(pid) {
+        if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
+    }
+    if s.next_thread >= MAX_SERVER_ID { fail .Capacity }
+    let resolved_number = s.next_thread
+    let resolved = viz.core.Target { project, thread: viz.core.Thread { value: resolved_number } }
+    let resolved_title = if title.is_empty() { "Bot $resolved_number" } else { title.clone() }
+    check_name(resolved_title)?
+    if !cwd.is_empty() { check_path(cwd, valid)? }
+    check_instructions(instructions)?
+    check_discord_profile(discord_profile)?
+    if discord_profile is .Some(p) {
+        check_discord_profile_unique(s.snapshot.catalog, p, .None)?
+    }
+    let thread = viz.core.Conversation {
+        target: resolved,
+        title: resolved_title,
+        parent: .None,
+        cwd: cwd.clone(),
+        kind: .Bot,
+        instructions: instructions.clone(),
+        discord_profile: discord_profile.clone(),
+    }
+    (resolved, .CreateThread { revision, thread, next_thread: s.next_thread + 1 })
+}
+
+fn decide_rename(
+    s: State,
+    target: viz.core.CatalogTarget,
+    name: str,
+    revision: viz.core.Revision,
+) -> PlanEffect fails { viz.core.Refusal } {
+    match target {
+        .Project(pid) => if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
+        .Thread(tid) => if s.snapshot.catalog.resolve_thread(tid).is_none() { fail .UnknownThread }
+    }
+    check_name(name)?
+    .Rename { revision, target, name: name.clone() }
+}
+
+fn decide_move_project(
+    s: State,
+    project: viz.core.Project,
+    cwd: str,
+    revision: viz.core.Revision,
+    valid: bool,
+) -> PlanEffect fails { viz.core.Refusal } {
+    if !s.snapshot.catalog.has_project(project) { fail .Invalid }
+    s.check_not_busy(viz.core.Target.project_scope(project))?
+    check_path(cwd, valid)?
+    .MoveProject { revision, project, cwd: cwd.clone() }
+}
+
+fn decide_move_thread(
+    s: State,
+    thread: viz.core.Thread,
+    cwd: Option<str>,
+    revision: viz.core.Revision,
+    valid: bool,
+) -> PlanEffect fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    s.check_not_busy(target)?
+    if cwd is .Some(dir) {
+        check_path(dir, valid)?
+    }
+    .MoveThread { revision, target, cwd: cwd.clone() }
+}
+
+fn decide_set_archived(
+    s: State,
+    thread: viz.core.Thread,
+    archived: bool,
+    revision: viz.core.Revision,
+) -> PlanEffect fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    if archived {
+        s.check_not_busy(target)?
+    }
+    for t in s.snapshot.catalog.threads {
+        if t.target == target && t.archived == archived { fail .Invalid }
+    }
+    .SetArchived { revision, target, archived }
+}
+
+fn decide_delete(
+    s: State,
+    target: viz.core.CatalogTarget,
+    seen: viz.core.Revision,
+    revision: viz.core.Revision,
+) -> PlanEffect fails { viz.core.Refusal } {
+    let scope = match target {
+        .Project(pid) => {
+            if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
+            viz.core.Target.project_scope(pid)
         }
-        for item in s.snapshot.queue {
-            if target.includes(item.target) && item.state == .Steering { fail .Busy }
+        .Thread(tid) => {
+            let .Some(t) = s.snapshot.catalog.resolve_thread(tid) else { fail .UnknownThread }
+            t
         }
     }
-    // Validate intent preconditions on borrowed catalog before cloning.
-    match intent {
-        .Rename(name) => check_name(name)?
-        .Move(cwd) => if project || !cwd.is_empty() { check_path(cwd, valid)? }
-        .SetInstructions(text) => {
-            if project { fail .Invalid }
-            check_instructions(text)?
+    s.check_not_busy(scope)?
+    if seen != s.snapshot.revision { fail .Invalid }
+    if target is .Thread(tid) {
+        for t in s.snapshot.catalog.threads {
+            if t.target == scope && t.kind == .Lead { fail .Invalid }
+            if t.parent == .Some(tid) { fail .HasChildren }
         }
-        .UpdateBot { instructions, discord_profile } => {
-            if project { fail .Invalid }
-            if instructions.is_none() && discord_profile == .Unchanged { fail .Invalid }
-            let is_bot = for t in s.snapshot.catalog.threads {
-                if t.target == target { break t.kind == .Bot }
+    }
+    .Delete { revision, scope }
+}
+
+fn decide_set_instructions(
+    s: State,
+    thread: viz.core.Thread,
+    instructions: str,
+    revision: viz.core.Revision,
+) -> PlanEffect fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    check_instructions(instructions)?
+    .SetInstructions { revision, target, instructions: instructions.clone() }
+}
+
+fn decide_update_bot(
+    s: State,
+    thread: viz.core.Thread,
+    instructions: Option<str>,
+    discord_profile: viz.core.DiscordBindingPatch,
+    revision: viz.core.Revision,
+) -> PlanEffect fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    if instructions.is_none() && discord_profile == .Unchanged { fail .Invalid }
+    let is_bot = for t in s.snapshot.catalog.threads {
+        if t.target == target { break t.kind == .Bot }
+    } else {
+        false
+    }
+    if !is_bot { fail .Invalid }
+    if instructions is .Some(text) { check_instructions(text)? }
+    if discord_profile is .Set(p) {
+        check_discord_profile(.Some(p.clone()))?
+        check_discord_profile_unique(s.snapshot.catalog, p, .Some(target))?
+    }
+    .UpdateBot {
+        revision,
+        target,
+        instructions: instructions.clone(),
+        discord_profile: discord_profile.clone(),
+    }
+}
+
+fn decide_set_paused(
+    s: State,
+    thread: viz.core.Thread,
+    paused: bool,
+    revision: viz.core.Revision,
+) -> PlanEffect fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    for t in s.snapshot.catalog.threads {
+        if t.target == target && t.paused == paused { fail .Invalid }
+    }
+    .SetPaused { revision, target, paused }
+}
+
+fn decide_wipe(
+    s: State,
+    thread: viz.core.Thread,
+    revision: viz.core.Revision,
+) -> PlanEffect fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    s.check_not_busy(target)?
+    let count = s.entry_counts.lookup(target) ?? 0u64
+    let proposed = if count == 0u64 { 0u64 } else { count + 1u64 }
+    let (wipe_gen, context_since) = for t in s.snapshot.catalog.threads {
+        if t.target == target {
+            let cs = if proposed > t.context_since.value {
+                viz.core.EntryPos { value: proposed }
             } else {
-                false
+                t.context_since
             }
-            if !is_bot { fail .Invalid }
-            if instructions is .Some(text) { check_instructions(text)? }
-            if discord_profile is .Set(p) {
-                check_discord_profile(.Some(p.clone()))?
-                check_discord_profile_unique(s.snapshot.catalog, p, .Some(target))?
-            }
+            break (t.wipe_gen.next(), cs)
         }
-        .Pause | .Resume => {
-            if project { fail .Invalid }
-            for t in s.snapshot.catalog.threads {
-                if t.target == target && t.paused == (intent is .Pause) { fail .Invalid }
-            }
-        }
-        .Wipe => if project { fail .Invalid }
-        .Archive | .Restore => {
-            if project { fail .Invalid }
-            for t in s.snapshot.catalog.threads {
-                if t.target == target && t.archived == (intent is .Archive) { fail .Invalid }
-            }
-        }
-        .Delete(revision) => {
-            if revision != s.snapshot.revision { fail .Invalid }
-            if !project {
-                for t in s.snapshot.catalog.threads {
-                    if t.target == target && t.kind == .Lead { fail .Invalid }
-                    if t.parent == .Some(target.thread) { fail .HasChildren }
-                }
-            }
-        }
-        _ => fail .Invalid
+    } else {
+        fail .UnknownThread
     }
-    let c = s.snapshot.catalog.clone()
-    match intent {
-        .Rename(name) => {
-            if project {
-                if target.project is .Some(id) {
-                    for p in mut c.projects { if p.id == id { p.name = name.clone() } }
-                }
-            } else {
-                for t in mut c.threads { if t.target == target { t.title = name.clone() } }
-            }
-        }
-        .Move(cwd) => {
-            if project {
-                if target.project is .Some(id) {
-                    for p in mut c.projects { if p.id == id { p.cwd = cwd.clone() } }
-                }
-            } else {
-                for t in mut c.threads { if t.target == target { t.cwd = cwd.clone() } }
-            }
-        }
-        .SetInstructions(text) => {
-            for t in mut c.threads {
-                if t.target == target { t.instructions = text.clone() }
-            }
-        }
-        .UpdateBot { instructions, discord_profile } => {
-            for t in mut c.threads {
-                if t.target == target {
-                    if instructions is .Some(text) { t.instructions = text.clone() }
-                    match discord_profile {
-                        .Unchanged => {}
-                        .Set(p) => t.discord_profile = .Some(p.clone())
-                        .Clear => t.discord_profile = .None
-                    }
-                }
-            }
-        }
-        .Pause => {
-            for t in mut c.threads { if t.target == target { t.paused = true } }
-        }
-        .Resume => {
-            for t in mut c.threads { if t.target == target { t.paused = false } }
-        }
-        .Wipe => {
-            let count = s.entry_counts.lookup(target) ?? 0u64
-            let proposed = if count == 0u64 { 0u64 } else { count + 1u64 }
-            for t in mut c.threads {
-                if t.target == target {
-                    t.wipe_gen = t.wipe_gen.next()
-                    if proposed > t.context_since.value {
-                        t.context_since = viz.core.EntryPos { value: proposed }
-                    }
-                }
-            }
-        }
-        .Archive | .Restore => {
-            for t in mut c.threads { if t.target == target { t.archived = intent is .Archive } }
-        }
-        .Delete(_) => {
-            if project {
-                if target.project is .Some(id) {
-                    c.projects = c.projects.filter { p => p.id != id }
-                }
-            }
-            c.threads = c.threads.filter { t => !target.includes(t.target) }
-        }
-        _ => fail .Invalid
-    }
-    (target, c)
+    .WipeThread { revision, target, wipe_gen, context_since }
 }

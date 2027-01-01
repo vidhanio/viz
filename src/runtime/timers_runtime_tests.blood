@@ -26,8 +26,7 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
         let add_once_cmd = viz.core.Command {
             id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 2 },
             machine,
-            target: t1,
-            intent: .AddTimerOnce { due_at: once_due, prompt: "Check deploy" },
+            intent: .AddTimerOnce { thread: t1.thread, due_at: once_due, prompt: "Check deploy" },
         }
         let add_once_reply: Option<viz.core.Reply> = .None
 
@@ -42,8 +41,7 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 let start_cmd = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 1 },
                     machine,
-                    target: viz.core.Target.all(),
-                    intent: .StartThread("Deploy", .None),
+                    intent: .StartThread { title: "Deploy" },
                 }
                 assert(rt_submit(mut store, start_cmd, t0, mut zones)?.result is .Accepted(_))
 
@@ -54,8 +52,7 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 let set_rep_cmd = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 3 },
                     machine,
-                    target: t1,
-                    intent: .SetRepeatingTimer { name: viz.core.ScheduleName { value: "hourly" }, cron: "0 * * * *", tz: "UTC", prompt: "Hourly ping" },
+                    intent: .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "hourly" }, cron: "0 * * * *", tz: "UTC", prompt: "Hourly ping" },
                 }
                 assert(rt_submit(mut store, set_rep_cmd, t0, mut zones)?.result is .Accepted(_))
 
@@ -146,18 +143,18 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 // Create t1 and t2.
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 1 },
-                    machine, target: viz.core.Target.all(), intent: .StartThread("One", .None),
+                    machine, intent: .StartThread { title: "One" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 2 },
-                    machine, target: viz.core.Target.all(), intent: .StartThread("Two", .None),
+                    machine, intent: .StartThread { title: "Two" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
 
                 // Set named repeating timer across spring-forward DST gap in America/New_York.
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 3 },
-                    machine, target: t1,
-                    intent: .SetRepeatingTimer { name: viz.core.ScheduleName { value: "standup" }, cron: "30 2 * * *", tz: "America/New_York", prompt: "Spring DST" },
+                    machine,
+                    intent: .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" }, cron: "30 2 * * *", tz: "America/New_York", prompt: "Spring DST" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].next_due == dst_shifted)
@@ -165,8 +162,8 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 // Atomically replace named repeating timer "standup" on t1; partial unique index stays valid.
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 4 },
-                    machine, target: t1,
-                    intent: .SetRepeatingTimer { name: viz.core.ScheduleName { value: "standup" }, cron: "0 10 * * *", tz: "UTC", prompt: "Replaced standup" },
+                    machine,
+                    intent: .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" }, cron: "0 10 * * *", tz: "UTC", prompt: "Replaced standup" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].id == viz.core.TimerId { value: 2 })
@@ -177,16 +174,16 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 let race_due = utc_ts("2026-03-07T13:00:00Z")?
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 5 },
-                    machine, target: t1, intent: .AddTimerOnce { due_at: race_due, prompt: "Should NOT fire" },
+                    machine, intent: .AddTimerOnce { thread: t1.thread, due_at: race_due, prompt: "Should NOT fire" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 6 },
-                    machine, target: t1, intent: .AddTimerOnce { due_at: race_due, prompt: "Must fire once" },
+                    machine, intent: .AddTimerOnce { thread: t1.thread, due_at: race_due, prompt: "Must fire once" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 // Cancel timer #3 ("Should NOT fire") before tick.
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 7 },
-                    machine, target: t1, intent: .CancelTimer(viz.core.TimerId { value: 3 }),
+                    machine, intent: .CancelTimer { thread: t1.thread, id: viz.core.TimerId { value: 3 } },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
 
                 assert(store.tick_timers(race_due, mut zones)?.len() == 1)
@@ -195,26 +192,26 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 // Late cancel of already-fired timer #4 is refused cleanly.
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 8 },
-                    machine, target: t1, intent: .CancelTimer(viz.core.TimerId { value: 4 }),
+                    machine, intent: .CancelTimer { thread: t1.thread, id: viz.core.TimerId { value: 4 } },
                 }, race_due, mut zones)?.result == .Refused(.Invalid))
 
                 // Add timers on t2 (once + repeating), then delete t2 -> all t2 timers cleaned up in DB & state.
                 let t2_due = utc_ts("2026-03-07T14:00:00Z")?
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 9 },
-                    machine, target: t2, intent: .AddTimerOnce { due_at: t2_due, prompt: "Orphan once" },
+                    machine, intent: .AddTimerOnce { thread: t2.thread, due_at: t2_due, prompt: "Orphan once" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 10 },
-                    machine, target: t2,
-                    intent: .SetRepeatingTimer { name: viz.core.ScheduleName { value: "orphan" }, cron: "0 * * * *", tz: "UTC", prompt: "Orphan rep" },
+                    machine,
+                    intent: .SetRepeatingTimer { thread: t2.thread, name: viz.core.ScheduleName { value: "orphan" }, cron: "0 * * * *", tz: "UTC", prompt: "Orphan rep" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(sql"SELECT COUNT(*) FROM timers WHERE thread_id=2".scalar<u64>()? == 2)
 
                 let del_rev = store.state.snapshot_view().revision
                 assert(rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 11 },
-                    machine, target: t2, intent: .Delete(del_rev),
+                    machine, intent: .Delete { target: .Thread(t2.thread), seen: del_rev },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
 
                 assert(sql"SELECT COUNT(*) FROM timers WHERE thread_id=2".scalar<u64>()? == 0)

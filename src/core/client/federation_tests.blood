@@ -131,10 +131,10 @@ test "same-numbered threads on Machine 1 and Machine 2 stay strictly isolated" {
     // Commands routed to M1 T1 and M2 T1 carry their exact machine IDs and independent sequences.
     let c1 = fc.route_send(k1, "hello local")?
     let c2 = fc.route_send(k2, "hello remote")?
-    let c2_new = fc.route_create(fed_key(FED_M2, 1, 2), "Remote Child")?
-    assert(c1.machine == FED_M1 && c1.target == fed_target(1, 1) && c1.id.session == viz.core.SessionId { value: 1 })
-    assert(c2.machine == FED_M2 && c2.target == fed_target(1, 1) && c2.id.session == viz.core.SessionId { value: 2 })
-    assert(c2_new.machine == FED_M2 && c2_new.target == fed_target(1, 2))
+    let c2_new = fc.route_create(FED_M2, .Some(viz.core.Project { value: 1 }), "Remote Child")?
+    assert(c1.machine == FED_M1 && c1.intent == .Send { thread: viz.core.Thread { value: 1 }, prompt: "hello local" } && c1.id.session == viz.core.SessionId { value: 1 })
+    assert(c2.machine == FED_M2 && c2.intent == .Send { thread: viz.core.Thread { value: 1 }, prompt: "hello remote" } && c2.id.session == viz.core.SessionId { value: 2 })
+    assert(c2_new.machine == FED_M2 && c2_new.intent == .StartThread { project: .Some(viz.core.Project { value: 1 }), title: "Remote Child", parent: .None })
 
     // Reply for M2 resolves only M2's operation, never M1's.
     assert(fc.receive(viz.core.Reply { command: c2.clone(), result: .Accepted(viz.core.Revision { value: 2 }) }))

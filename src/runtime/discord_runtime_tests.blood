@@ -165,11 +165,10 @@ priv fn drt_ts(sec: u64) -> viz.core.Timestamp {
     viz.core.Timestamp { value: 1_700_000_000_000_000_000u64 + sec * 1_000_000_000u64 }
 }
 
-priv fn drt_cmd(seq: u64, target: viz.core.Target, move intent: viz.core.Intent) -> viz.core.Command {
+priv fn drt_cmd(seq: u64, move intent: viz.core.Intent) -> viz.core.Command {
     viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1u64 }, sequence: seq },
         machine: viz.core.Machine { value: 1u64 },
-        target,
         intent,
     }
 }
@@ -188,7 +187,8 @@ priv fn drt_handshake(mut d: DiscordDriver, mut r: Runtime, ops: ServerOps, mut 
 
 priv fn drt_bind_bot(mut r: Runtime, profile: str, paused: bool = false) -> viz.core.Target needs { sql.Db, std.sys.Fs } fails { Error, viz.runtime.wire.Error } {
     let reply = r.submit_internal(
-        drt_cmd(1u64, viz.core.Target { project: .None, thread: viz.core.Thread { value: 0u64 } }, .CreateBot {
+        drt_cmd(1u64, .CreateBot {
+            project: .None,
             title: "Ops Bot",
             cwd: "",
             instructions: "",
@@ -201,7 +201,7 @@ priv fn drt_bind_bot(mut r: Runtime, profile: str, paused: bool = false) -> viz.
         return viz.core.Target { project: .None, thread: viz.core.Thread { value: 0u64 } }
     }
     if paused {
-        assert(r.submit_internal(drt_cmd(2u64, target, .Pause), drt_ts(2u64))?.result is .Accepted(_))
+        assert(r.submit_internal(drt_cmd(2u64, .Pause(target.thread)), drt_ts(2u64))?.result is .Accepted(_))
     }
     target
 }
@@ -383,7 +383,7 @@ allow_dm = true
         assert(r.snapshot_view().turns.is_empty() && r.snapshot_view().queue.is_empty())
 
         // Resume bot and send owner, allowed user, stranger, wrong channel, self, owner DM, stranger DM, and untrusted quote.
-        assert(r.submit_internal(drt_cmd(3u64, bot_target, .Resume), drt_ts(12u64))?.result is .Accepted(_))
+        assert(r.submit_internal(drt_cmd(3u64, .Resume(bot_target.thread)), drt_ts(12u64))?.result is .Accepted(_))
         let _ = net_shared.with_mutex { mut st =>
             let prior = (try st.server.script_message(owner_uid, ch_ops, "quoted prior context")).ok().unwrap_or(discord.MessageId.new(1u64))
             let _ = try st.server.script_message(owner_uid, ch_ops, "<@100> hello owner", .Some(prior))

@@ -34,6 +34,22 @@ pub struct Catalog {
     pub threads: Vec<Conversation> = []
 }
 
+pub fn Catalog.has_project(c: Catalog, project: Project) -> bool {
+    if project.value == 0 { return false }
+    for p in c.projects {
+        if p.id == project { return true }
+    }
+    false
+}
+
+pub fn Catalog.resolve_thread(c: Catalog, thread: Thread) -> Option<Target> {
+    if thread.value == 0 { return .None }
+    for t in c.threads {
+        if t.target.thread == thread { return .Some(t.target) }
+    }
+    .None
+}
+
 pub fn Catalog.has_thread(c: Catalog, target: Target) -> bool {
     for t in c.threads {
         if t.target == target { return true }

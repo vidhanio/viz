@@ -79,18 +79,16 @@ test "ProtocolState correlates Submit replies strictly by operation id and comma
     let store_id = viz.core.StoreId { value: 7u64 }
     assert(proto.apply_response(.Hello, .Welcome(machine, store_id), mut client)? == .Connected)
 
-    let cmd = client.create(viz.core.Target.all())
+    let cmd = client.create()
     let other_op = viz.core.Command {
         id: viz.core.Operation { session: cmd.id.session, sequence: cmd.id.sequence + 1 }
         machine
-        target: cmd.target
         intent: cmd.intent.clone()
     }
     let tampered_hash = viz.core.Command {
         id: cmd.id
         machine
-        target: cmd.target
-        intent: .StartThread("tampered", .None)
+        intent: .StartThread { title: "tampered" }
     }
 
     let expected = ExpectedReply.from_request(.Submit(cmd.clone()))

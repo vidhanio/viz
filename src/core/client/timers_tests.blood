@@ -6,14 +6,14 @@ test "client issues timer commands and projects snapshot and incremental timer u
     let t2 = destination(.Some(2), 5)
     let c = Client.new(viz.core.SessionId { value: 1 }, m)
 
-    let add_cmd = c.add_timer_once(t1, viz.core.Timestamp { value: 500 }, "Remind me")
-    assert(add_cmd.intent == .AddTimerOnce { due_at: viz.core.Timestamp { value: 500 }, prompt: "Remind me" })
-    let set_cmd = c.set_repeating_timer(t1, RepeatingTimerSpec { name: "standup", cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
-    assert(set_cmd.intent == .SetRepeatingTimer { name: viz.core.ScheduleName { value: "standup" }, cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
-    let cancel_cmd = c.cancel_timer(t1, viz.core.TimerId { value: 3 })
-    assert(cancel_cmd.intent == .CancelTimer(viz.core.TimerId { value: 3 }))
-    let cancel_named_cmd = c.cancel_named_timer(t1, "standup")
-    assert(cancel_named_cmd.intent == .CancelNamedTimer(viz.core.ScheduleName { value: "standup" }))
+    let add_cmd = c.add_timer_once(t1.thread, viz.core.Timestamp { value: 500 }, "Remind me")
+    assert(add_cmd.intent == .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 500 }, prompt: "Remind me" })
+    let set_cmd = c.set_repeating_timer(t1.thread, RepeatingTimerSpec { name: "standup", cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
+    assert(set_cmd.intent == .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" }, cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
+    let cancel_cmd = c.cancel_timer(t1.thread, viz.core.TimerId { value: 3 })
+    assert(cancel_cmd.intent == .CancelTimer { thread: t1.thread, id: viz.core.TimerId { value: 3 } })
+    let cancel_named_cmd = c.cancel_named_timer(t1.thread, "standup")
+    assert(cancel_named_cmd.intent == .CancelNamedTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" } })
 
     let entry1 = viz.core.TimerInfo {
         id: viz.core.TimerId { value: 1 },
@@ -37,14 +37,14 @@ test "client issues timer commands and projects snapshot and incremental timer u
     assert(c.timers(.All).len() == 2)
     assert(c.timers(.Project(viz.core.Project { value: 1 })).len() == 1)
     assert(c.timers(.Project(viz.core.Project { value: 2 })).len() == 1)
-    assert(c.timers(.Thread(t1)) == [entry1])
+    assert(c.timers(.Thread(t1)) == [entry1.clone()])
     assert(c.timers(.Thread(t2)) == [entry2.clone()])
 
-    // Incremental delta replaces timers cleanly without triggering resync.
+    // Keyed timer delta removes timer 1 cleanly without triggering resync.
     c.apply_events(
         viz.core.SyncSeq { value: 0 },
         viz.core.SyncSeq { value: 1 },
-        [viz.core.Delta.Timers { revision: viz.core.Revision { value: 2 }, timers: [entry2.clone()] }],
+        [viz.core.Delta.TimerRemove { revision: viz.core.Revision { value: 2 }, id: entry1.id }],
     )
     assert(!c.needs_snapshot())
     assert(c.timers(.All) == [entry2])

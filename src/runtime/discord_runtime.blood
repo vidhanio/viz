@@ -355,8 +355,7 @@ priv fn dr_handle_message_create(
     let cmd = viz.core.Command {
         id: op,
         machine: r.snapshot_view().machine,
-        target: bot_target,
-        intent: .Queue { prompt },
+        intent: .Queue { thread: bot_target.thread, prompt },
     }
     let reply_opt: Option<viz.core.Reply> = try {
         .Some(r.submit_internal(cmd, wall_now)?)

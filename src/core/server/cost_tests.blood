@@ -286,14 +286,12 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
     assert(commit_cmd(mut s, viz.core.Command {
         id: viz.core.Operation { session: sid, sequence: 1 }
         machine
-        target: viz.core.Target.all()
-        intent: .StartThread("Parent", .None)
+        intent: .StartThread { title: "Parent" }
     }).is_some())
     assert(commit_cmd(mut s, viz.core.Command {
         id: viz.core.Operation { session: sid, sequence: 2 }
         machine
-        target: viz.core.Target.all()
-        intent: .StartThread("Child", .Some(t1.thread))
+        intent: .StartThread { title: "Child", parent: .Some(t1.thread) }
     }).is_some())
 
     let usd = Currency.parse("USD")?
@@ -329,8 +327,7 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
     assert(commit_cmd(mut s, viz.core.Command {
         id: viz.core.Operation { session: sid, sequence: 3 }
         machine
-        target: t2
-        intent: .Delete(del_rev)
+        intent: .Delete { target: .Thread(t2.thread), seen: del_rev }
     }).is_some())
 
     assert(s.snapshot().usage.threads.len() == 1)

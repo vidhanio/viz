@@ -7,7 +7,7 @@ pub struct PeerId { pub value: u64 }
 pub struct Version { pub value: u64 }
 
 pub const ENVELOPE_VERSION: u8 = 1u8
-pub const VERSION: Version = Version { value: 15 }
+pub const VERSION: Version = Version { value: 16 }
 pub const MAX_FRAME: u64 = viz.core.MAX_BLOB_BYTES + 1_048_576
 pub const MAX_STREAMS: u64 = 8
 

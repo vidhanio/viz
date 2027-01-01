@@ -175,8 +175,8 @@ fn bot_command(
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match command {
         .Create { title, dir, instructions, discord, project } => {
-            let project_id: Option<u64> = match project {
-                .Some(proj_ref) => c.locate(proj_ref.as_key(), true)?.project_u64()
+            let project_opt: Option<viz.core.Project> = match project {
+                .Some(proj_ref) => c.locate(proj_ref.as_key(), true)?.project
                 .None => .None
             }
             let bot_dir = match dir {
@@ -184,7 +184,7 @@ fn bot_command(
                 .None => ""
             }
             let cmd = c.create_bot(
-                viz.core.client.destination(project_id, 0),
+                project_opt,
                 title,
                 bot_dir,
                 instructions,
@@ -203,14 +203,14 @@ fn bot_command(
                 false
             }
             let cmd = if is_lead && discord is .Unchanged && instructions is .Some(instr) {
-                c.set_instructions(t, instr)
+                c.set_instructions(t.thread, instr)
             } else {
                 let patch: viz.core.DiscordBindingPatch = match discord {
                     .Unchanged => .Unchanged
                     .Bind(profile) => .Set(viz.core.DiscordProfile { value: profile.value.clone() })
                     .Unbind => .Clear
                 }
-                c.update_bot(t, instructions, patch)
+                c.update_bot(t.thread, instructions, patch)
             }
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
@@ -218,21 +218,21 @@ fn bot_command(
         }
         .Pause { thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.pause(t)
+            let cmd = c.pause(t.thread)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
         }
         .Resume { thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.resume(t)
+            let cmd = c.resume(t.thread)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
         }
         .Wipe { thread } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.wipe(t)
+            let cmd = c.wipe(t.thread)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             write_thread_output(c, t.project_u64(), t.thread.value, if json { .Json } else { .Silent })?
@@ -249,9 +249,9 @@ fn watch_command(
     match command {
         .Add { from, mode, targets } => {
             let subscriber = c.locate(from.as_key())?
-            let resolved_targets = []
+            let resolved_targets: Vec<viz.core.Thread> = []
             for key in targets {
-                resolved_targets.push(c.locate(key.as_key())?)
+                resolved_targets.push(c.locate(key.as_key())?.thread)
             }
             let wire_mode: viz.core.WatchMode = match mode {
                 .All => .All
@@ -261,7 +261,7 @@ fn watch_command(
             for w in c.watches() {
                 if w.id.value > before_max { before_max = w.id.value }
             }
-            let cmd = c.add_watch(subscriber, wire_mode, resolved_targets)
+            let cmd = c.add_watch(subscriber.thread, wire_mode, resolved_targets)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let all_watches = collect_watches(c)
@@ -286,14 +286,7 @@ fn watch_command(
             write_watches(items.view_of(), json)?
         }
         .Cancel { id } => {
-            let subscriber = viz.core.client.destination(.None, 0)
-            for w in c.watches() {
-                if w.id.value == id.value {
-                    subscriber = w.subscriber
-                    break
-                }
-            }
-            let cmd = c.cancel_watch(viz.core.SubscriptionId { value: id.value }, subscriber)
+            let cmd = c.cancel_watch(viz.core.SubscriptionId { value: id.value })
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             if json {
@@ -312,7 +305,7 @@ fn message_command(
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let from_target = c.locate(args.from.as_key())?
     let to_target = c.locate(args.to.as_key())?
-    let cmd = c.relay_message(from_target, to_target, args.text)
+    let cmd = c.relay_message(from_target.thread, to_target.thread, args.text)
     link.perform(mut c, cmd)?
     refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
     if json {
@@ -525,8 +518,7 @@ fn wait_command(
             if !args.brief {
                 for i in 0u64..metas.len() {
                     if metas[i].output_truncated && metas[i].latest_rev > 0u64 {
-                        let target = viz.core.client.destination(states[i].project, states[i].thread)
-                        let query = viz.core.client.page(target, .Turn, metas[i].latest_rev, 3)
+                        let query = viz.core.client.page(viz.core.Thread { value: states[i].thread }, .Turn, metas[i].latest_rev, 3)
                         match deadline {
                             .Some(end_ns) => {
                                 let now = std.sys.Clock.now()

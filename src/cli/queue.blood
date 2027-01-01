@@ -216,7 +216,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.wire.Pee
         .Take { thread, id } => {
             let t = c.locate(thread.as_key())?
             let qid = id.map { move p => viz.core.QueueId { value: p.value } }
-            let cmd = c.take_back(t, qid)
+            let cmd = c.take_back(t.thread, qid)
             link.perform(mut c, cmd)?
             let taken: Vec<TakenBackJson> = []
             for item in c.taken_by(cmd.id) {
@@ -252,7 +252,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.wire.Pee
         .Promote { thread, id } => {
             let t = c.locate(thread.as_key())?
             let qid = id.map { move p => viz.core.QueueId { value: p.value } }
-            let cmd = c.promote(t, qid)
+            let cmd = c.promote(t.thread, qid)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             if json {
@@ -265,7 +265,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.wire.Pee
             let t = c.locate(thread.as_key())?
             let prompt = read_prompt(resolve_prompt(text.clone()))?
             let batch = ingest_attachments(attach.view_of(), mut link)?
-            let cmd = c.edit_queue_batch(t, viz.core.QueueId { value: id.value }, prompt, batch)
+            let cmd = c.edit_queue_batch(t.thread, viz.core.QueueId { value: id.value }, prompt, batch)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             if json {

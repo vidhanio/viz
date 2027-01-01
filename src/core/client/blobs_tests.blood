@@ -19,10 +19,10 @@ test "client attachment helpers build ordered SendAttached/QueueAttached and con
     // Empty batch falls back cleanly to Send / Queue with empty attachments.
     let empty_batch = AttachmentBatch.new()
     assert(empty_batch.is_empty())
-    let plain_send = c.send_batch(t, "plain", empty_batch)
-    assert(plain_send.intent == .Send { prompt: "plain" })
-    let plain_q = c.queue_batch(t, "plain-q", empty_batch)
-    assert(plain_q.intent == .Queue { prompt: "plain-q" })
+    let plain_send = c.send_batch(t.thread, "plain", empty_batch)
+    assert(plain_send.intent == .Send { thread: t.thread, prompt: "plain" })
+    let plain_q = c.queue_batch(t.thread, "plain-q", empty_batch)
+    assert(plain_q.intent == .Queue { thread: t.thread, prompt: "plain-q" })
 
     // Non-empty batch preserves order and positions.
     let batch = AttachmentBatch.new()
@@ -30,15 +30,15 @@ test "client attachment helpers build ordered SendAttached/QueueAttached and con
     batch.push(3, blob)
     assert(batch.len() == 2)
 
-    let send_cmd = c.send_batch(t, "with img", batch)
+    let send_cmd = c.send_batch(t.thread, "with img", batch)
     let expected_slots: Vec<viz.core.AttachmentSlot> = [
         viz.core.AttachmentSlot { position: 0, blob: blob.clone() },
         viz.core.AttachmentSlot { position: 3, blob: blob.clone() },
     ]
-    assert(send_cmd.intent == .Send { prompt: "with img", attachments: expected_slots.clone() })
+    assert(send_cmd.intent == .Send { thread: t.thread, prompt: "with img", attachments: expected_slots.clone() })
 
-    let queue_cmd = c.queue_batch(t, "queued img", batch)
-    assert(queue_cmd.intent == .Queue { prompt: "queued img", attachments: expected_slots.clone() })
+    let queue_cmd = c.queue_batch(t.thread, "queued img", batch)
+    assert(queue_cmd.intent == .Queue { thread: t.thread, prompt: "queued img", attachments: expected_slots.clone() })
 
     // Observing a turn with matching prompt & attachments confirms the pending command.
     let snap = viz.core.Snapshot {

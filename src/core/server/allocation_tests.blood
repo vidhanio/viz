@@ -15,8 +15,7 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
     let new_proj = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
         machine
-        target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 0 } }
-        intent: .NewProject("Atlas", "/atlas")
+        intent: .NewProject { name: "Atlas", cwd: "/atlas" }
     }
     let proj_reply = apply(mut s, new_proj, 1)?
     let expected_proj = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 0 } }
@@ -33,12 +32,11 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
     assert(!retry_plan.records())
     assert(retry_plan.reply() == proj_reply)
 
-    // Projectless StartThread with thread == 0 and empty title allocates thread 2 ("Thread 2"), never "Thread 0".
+    // Projectless StartThread with empty title allocates thread 2 ("Thread 2"), never "Thread 0".
     let create_cmd = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }
         machine
-        target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 0 } }
-        intent: .StartThread("", .None)
+        intent: .StartThread { project: .None, title: "", parent: .None }
     }
     let create_reply = apply(mut s, create_cmd, 3)?
     let expected_t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
@@ -51,12 +49,11 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
     assert(!retry_create.records())
     assert(retry_create.reply() == create_reply)
 
-    // Start with thread == 0 and empty title in project 1 allocates global thread 3 with title "Thread 3".
+    // Start in project 1 with empty title allocates global thread 3 with title "Thread 3".
     let start_cmd = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }
         machine
-        target: viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 0 } }
-        intent: .StartThread("", .None)
+        intent: .StartThread { project: .Some(viz.core.Project { value: 1 }), title: "", parent: .None }
     }
     let start_reply = apply(mut s, start_cmd, 5)?
     let expected_t2 = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 3 } }
@@ -66,85 +63,50 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
     assert(s.snapshot().catalog.threads[2].title == "Thread 3")
 }
 
-test "server-only IDs reject caller-supplied creation IDs, never reuse deleted IDs, and enforce i64 capacity" {
+test "server-only IDs never reuse deleted IDs, replay deterministically, and enforce i64 capacity" {
     let machine = viz.core.Machine { value: 1 }
     let log: Vec<viz.core.Command> = [
-        // Explicit project ID is refused without advancing next_project or next_thread.
+        // Auto project gets Project(1) with Lead Thread(1).
         viz.core.Command {
             id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 1 }
             machine
-            target: viz.core.Target { project: .Some(viz.core.Project { value: 5 }), thread: viz.core.Thread { value: 0 } }
-            intent: .NewProject("Five", "/five")
-        },
-        // Explicit thread ID on NewProject is also refused.
-        viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 2 }
-            machine
-            target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 7 } }
-            intent: .NewProject("BadLead", "/bad")
-        },
-        // Auto project gets Project(1) with Lead Thread(1).
-        viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 3 }
-            machine
-            target: viz.core.Target.all()
-            intent: .NewProject("One", "/one")
-        },
-        // Explicit thread ID on StartThread is refused.
-        viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 4 }
-            machine
-            target: viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 10 } }
-            intent: .StartThread("Ten", .None)
-        },
-        // Explicit thread ID on CreateBot is refused.
-        viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 5 }
-            machine
-            target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 10 } }
-            intent: .CreateBot { title: "BotTen", cwd: "/bot", instructions: "" }
+            intent: .NewProject { name: "One", cwd: "/one" }
         },
         // Auto thread in project 1 gets Thread(2).
         viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 6 }
+            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 2 }
             machine
-            target: viz.core.Target.project_scope(viz.core.Project { value: 1 })
-            intent: .StartThread("Two", .None)
+            intent: .StartThread { project: .Some(viz.core.Project { value: 1 }), title: "Two", parent: .None }
         },
         // Delete thread 2 at revision 2.
         viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 7 }
+            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 3 }
             machine
-            target: viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 2 } }
-            intent: .Delete(viz.core.Revision { value: 2 })
+            intent: .Delete { target: .Thread(viz.core.Thread { value: 2 }), seen: viz.core.Revision { value: 2 } }
         },
         // Auto thread after deletion gets Thread(3), never reusing Thread(2).
         viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 8 }
+            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 4 }
             machine
-            target: viz.core.Target.project_scope(viz.core.Project { value: 1 })
-            intent: .StartThread("Three", .None)
+            intent: .StartThread { project: .Some(viz.core.Project { value: 1 }), title: "Three", parent: .None }
         },
         // Auto project 2 gets Project(2) with Lead Thread(4).
         viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 9 }
+            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 5 }
             machine
-            target: viz.core.Target.all()
-            intent: .NewProject("Two", "/two")
+            intent: .NewProject { name: "Two", cwd: "/two" }
         },
         // Delete project 2 at revision 5.
         viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 10 }
+            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 6 }
             machine
-            target: viz.core.Target.project_scope(viz.core.Project { value: 2 })
-            intent: .Delete(viz.core.Revision { value: 5 })
+            intent: .Delete { target: .Project(viz.core.Project { value: 2 }), seen: viz.core.Revision { value: 5 } }
         },
         // Auto project after deletion gets Project(3), never reusing Project(2).
         viz.core.Command {
-            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 11 }
+            id: viz.core.Operation { session: viz.core.SessionId { value: 2 }, sequence: 7 }
             machine
-            target: viz.core.Target.all()
-            intent: .NewProject("Three", "/three")
+            intent: .NewProject { name: "Three", cwd: "/three" }
         },
     ]
 
@@ -154,17 +116,13 @@ test "server-only IDs reject caller-supplied creation IDs, never reuse deleted I
         first_replies.push(apply(mut first, log[i].clone(), i + 1)?)
     }
 
-    assert(first_replies[0].result == .Refused(.Invalid) && first_replies[0].allocated == .None)
-    assert(first_replies[1].result == .Refused(.Invalid) && first_replies[1].allocated == .None)
-    assert(first_replies[2].allocated == .Some(viz.core.Target.project_scope(viz.core.Project { value: 1 })))
-    assert(first_replies[3].result == .Refused(.Invalid) && first_replies[3].allocated == .None)
-    assert(first_replies[4].result == .Refused(.Invalid) && first_replies[4].allocated == .None)
-    assert(first_replies[5].allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 2 } }))
-    assert(first_replies[6].allocated == .None)
-    assert(first_replies[7].allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 3 } }))
-    assert(first_replies[8].allocated == .Some(viz.core.Target.project_scope(viz.core.Project { value: 2 })))
-    assert(first_replies[9].allocated == .None)
-    assert(first_replies[10].allocated == .Some(viz.core.Target.project_scope(viz.core.Project { value: 3 })))
+    assert(first_replies[0].allocated == .Some(viz.core.Target.project_scope(viz.core.Project { value: 1 })))
+    assert(first_replies[1].allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 2 } }))
+    assert(first_replies[2].allocated == .None)
+    assert(first_replies[3].allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 3 } }))
+    assert(first_replies[4].allocated == .Some(viz.core.Target.project_scope(viz.core.Project { value: 2 })))
+    assert(first_replies[5].allocated == .None)
+    assert(first_replies[6].allocated == .Some(viz.core.Target.project_scope(viz.core.Project { value: 3 })))
 
     // Deterministic replay produces identical replies and snapshots.
     let second = State.new(machine, "/root")
@@ -179,21 +137,21 @@ test "server-only IDs reject caller-supplied creation IDs, never reuse deleted I
     let capped_proj = State.hydrate(PersistedState { machine, next_project: MAX_SERVER_ID, next_thread: 1 })
     assert(apply(mut capped_proj, viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 1 },
-        machine, target: viz.core.Target.all(), intent: .NewProject("Cap", "/cap"),
+        machine, intent: .NewProject { name: "Cap", cwd: "/cap" },
     }, 1)?.result == .Refused(.Capacity))
 
     let capped_thread = State.hydrate(PersistedState { machine, next_project: 1, next_thread: MAX_SERVER_ID })
     assert(apply(mut capped_thread, viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 1 },
-        machine, target: viz.core.Target.all(), intent: .NewProject("CapLead", "/cap"),
+        machine, intent: .NewProject { name: "CapLead", cwd: "/cap" },
     }, 1)?.result == .Refused(.Capacity))
     assert(apply(mut capped_thread, viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 2 },
-        machine, target: viz.core.Target.all(), intent: .StartThread("CapT", .None),
+        machine, intent: .StartThread { project: .None, title: "CapT", parent: .None },
     }, 2)?.result == .Refused(.Capacity))
     assert(apply(mut capped_thread, viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 3 },
-        machine, target: viz.core.Target.all(), intent: .CreateBot { title: "CapB", cwd: "", instructions: "" },
+        machine, intent: .CreateBot { project: .None, title: "CapB", cwd: "", instructions: "" },
     }, 3)?.result == .Refused(.Capacity))
 }
 
@@ -205,8 +163,7 @@ test "more than eight projects and threads are allowed without CATALOG_LIMIT" {
         let cmd = viz.core.Command {
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq }
             machine
-            target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 0 } }
-            intent: .NewProject("proj-$i", "/p$i")
+            intent: .NewProject { name: "proj-$i", cwd: "/p$i" }
         }
         seq += 1
         assert(apply(mut s, cmd, seq)?.result is .Accepted(_))
@@ -215,8 +172,7 @@ test "more than eight projects and threads are allowed without CATALOG_LIMIT" {
         let cmd = viz.core.Command {
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq }
             machine
-            target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 0 } }
-            intent: .StartThread("thread-$i", .None)
+            intent: .StartThread { project: .None, title: "thread-$i", parent: .None }
         }
         seq += 1
         assert(apply(mut s, cmd, seq)?.result is .Accepted(_))

@@ -334,8 +334,8 @@ priv fn push_turn(
     let revision = viz.core.Revision { value: row.revision }
     let attachments = turn_atts.remove(row.revision) ?? []
     if row.pending == 1 {
-        let intent = viz.core.Intent.Send { prompt: row.prompt.clone(), attachments: attachments.clone() }
-        pending.push((id, viz.core.Command { id, machine, target, intent }))
+        let intent = viz.core.Intent.Send { thread: target.thread, prompt: row.prompt.clone(), attachments: attachments.clone() }
+        pending.push((id, viz.core.Command { id, machine, intent }))
     }
     if row.attempted == 1 {
         attempted.push(id)

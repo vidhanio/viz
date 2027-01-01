@@ -54,10 +54,6 @@ fn State.has_steering_in_flight(s: State, target: viz.core.Target) -> bool {
     s.snapshot.queue.any({ q => q.target == target && q.state == .Steering })
 }
 
-fn State.has_any_queue_item(s: State, target: viz.core.Target) -> bool {
-    s.snapshot.queue.any({ q => q.target == target })
-}
-
 fn State.thread_archived(s: State, target: viz.core.Target) -> bool {
     for conv in s.snapshot.catalog.threads {
         if conv.target == target { return conv.archived }
@@ -93,11 +89,11 @@ pub fn State.harness_supports_steering(s: State, target: viz.core.Target) -> boo
     false
 }
 
-priv fn place_at_thread_front(items: Vec<viz.core.QueueItem>, target: viz.core.Target, move promoted: viz.core.QueueItem, before_steering: bool) -> Vec<viz.core.QueueItem> {
-    let out: Vec<viz.core.QueueItem> = Vec.with_capacity(items.len() + 1)
+priv fn place_at_front(items: [viz.core.QueueItem], move promoted: viz.core.QueueItem, before_steering: bool) -> Vec<viz.core.QueueItem> {
+    let out: Vec<viz.core.QueueItem> = Vec.with_capacity(items.len + 1)
     let inserted = false
     for item in items {
-        if !inserted && item.target == target && (before_steering || item.state != .Steering) {
+        if !inserted && (before_steering || item.state != .Steering) {
             out.push(promoted.clone())
             inserted = true
         }
@@ -105,17 +101,6 @@ priv fn place_at_thread_front(items: Vec<viz.core.QueueItem>, target: viz.core.T
     }
     if !inserted { out.push(promoted) }
     out
-}
-
-priv fn set_halted_on_catalog(catalog: view viz.core.Catalog, target: viz.core.Target, halted: bool) -> Option<viz.core.Catalog> {
-    for conv in catalog.threads {
-        if conv.target == target && conv.halted == halted { return .None }
-    }
-    let next = catalog.to_owned()
-    for conv in mut next.threads {
-        if conv.target == target { conv.halted = halted }
-    }
-    .Some(next)
 }
 
 priv fn collect_halted_groups(items: [viz.core.QueueItem], targets: Set<viz.core.Target>) -> Vec<viz.core.HaltedGroup> {
@@ -137,23 +122,6 @@ priv fn collect_halted_groups(items: [viz.core.QueueItem], targets: Set<viz.core
     groups
 }
 
-priv struct QueueDecision {
-    priv new_turn: Option<viz.core.Turn> = .None
-    priv evicted: Option<viz.core.Operation> = .None
-    priv stopping_turns: Vec<viz.core.Operation> = []
-    priv cancelled_turns: Vec<viz.core.Operation> = []
-    priv catalog: Option<viz.core.Catalog> = .None
-    priv queue: Option<Vec<viz.core.QueueItem>> = .None
-    priv updated_questions: Option<Vec<viz.core.PendingQuestion>> = .None
-    priv updated_watches: Option<Vec<viz.core.WatchInfo>> = .None
-    priv planned_wakeups: Vec<WakeupItem> = []
-    priv taken: Vec<viz.core.TakenBackItem> = []
-    priv halted: Vec<viz.core.HaltedGroup> = []
-    priv edited_queue: Option<viz.core.QueueId> = .None
-    priv halted_changes: Vec<(viz.core.Target, bool)> = []
-    priv next_queue: u64 = 1
-}
-
 fn oldest_evictable_turn(s: State) -> Option<viz.core.Operation> {
     if s.snapshot.turns.len() < viz.core.LIVE_TURNS { return .None }
     for item in s.snapshot.turns {
@@ -171,7 +139,7 @@ priv fn validate_attachments(attachments: [viz.core.AttachmentSlot], blobs_ok: b
     }
 }
 
-priv fn start_turn_decision(
+priv fn start_turn_effect(
     s: State,
     target: viz.core.Target,
     op: viz.core.Operation,
@@ -179,16 +147,28 @@ priv fn start_turn_decision(
     attachments: Vec<viz.core.AttachmentSlot>,
     revision: viz.core.Revision,
     accepted_at: viz.core.Timestamp,
-) -> QueueDecision fails { viz.core.Refusal } {
+    removed_queue: Option<viz.core.QueueId> = .None,
+) -> PlanEffect fails { viz.core.Refusal } {
     if s.pending_count() >= viz.core.LIVE_TURNS { fail .Capacity }
-    let turn = viz.core.Turn { target, id: op, prompt: prompt.clone(), attachments: attachments.clone(), revision, accepted_at }
-    let evicted = oldest_evictable_turn(s)
-    let catalog = set_halted_on_catalog(s.snapshot.catalog, target, false)
-    let halted_changes: Vec<(viz.core.Target, bool)> = if catalog.is_some() { [(target, false)] } else { [] }
-    QueueDecision { new_turn: .Some(turn), evicted, catalog, halted_changes, next_queue: s.next_queue }
+    let turn = viz.core.Turn {
+        target,
+        id: op,
+        prompt: prompt.clone(),
+        prompt_bytes: prompt.len(),
+        attachments: attachments.clone(),
+        revision,
+        accepted_at,
+    }
+    .StartTurn {
+        revision,
+        turn,
+        evicted: oldest_evictable_turn(s),
+        clear_halted: s.thread_halted(target),
+        removed_queue,
+    }
 }
 
-priv fn append_queue_decision(
+priv fn enqueue_effect(
     s: State,
     target: viz.core.Target,
     op: viz.core.Operation,
@@ -197,79 +177,96 @@ priv fn append_queue_decision(
     mode: viz.core.QueueIntent,
     state: viz.core.DeliveryState,
     note: str,
+    revision: viz.core.Revision,
     now: viz.core.Timestamp,
-) -> QueueDecision fails { viz.core.Refusal } {
+) -> PlanEffect fails { viz.core.Refusal } {
     if s.snapshot.queue.len() >= viz.core.MAX_QUEUE || s.next_queue == std.u64.MAX { fail .Capacity }
-    let id = viz.core.QueueId { value: s.next_queue }
-    let next = s.snapshot.queue.clone()
-    next.push(viz.core.QueueItem {
-        id, target, operation: op, prompt: prompt.clone(), attachments: attachments.clone(),
-        mode, state, note: note.clone(), accepted_at: now,
-    })
-    QueueDecision { queue: .Some(next), next_queue: s.next_queue + 1 }
+    let item = viz.core.QueueItem {
+        id: viz.core.QueueId { value: s.next_queue },
+        target,
+        operation: op,
+        prompt: prompt.clone(),
+        attachments: attachments.clone(),
+        mode,
+        state,
+        note: note.clone(),
+        accepted_at: now,
+    }
+    .Enqueue { revision, item, next_queue: s.next_queue + 1 }
 }
 
 fn decide_send(
     s: State,
-    cmd: viz.core.Command,
+    op: viz.core.Operation,
+    thread: viz.core.Thread,
     prompt: str,
     attachments: Vec<viz.core.AttachmentSlot>,
     revision: viz.core.Revision,
     now: viz.core.Timestamp,
     blobs_ok: bool,
-) -> QueueDecision fails { viz.core.Refusal } {
-    s.check_thread_writable(cmd.target)?
+) -> PlanEffect fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    s.check_thread_writable(target)?
+    if prompt.len() > viz.core.MAX_PROMPT_BYTES { fail .Invalid }
     validate_attachments(attachments.view_of(), blobs_ok)?
-    if s.questions.has_pending(cmd.target) {
-        return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Queue, .Waiting, NOTE_QUESTION_PENDING, now)?
+    if s.questions.has_pending(target) {
+        return enqueue_effect(s, target, op, prompt, attachments, .Queue, .Waiting, NOTE_QUESTION_PENDING, revision, now)?
     }
-    if s.has_running_turn(cmd.target) {
-        if s.harness_supports_steering(cmd.target) {
-            if !s.has_steering_in_flight(cmd.target) {
-                return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Steer, .Steering, "", now)?
+    if s.has_running_turn(target) {
+        if s.harness_supports_steering(target) {
+            if !s.has_steering_in_flight(target) {
+                return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Steering, "", revision, now)?
             }
-            return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_BUSY, now)?
+            return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_BUSY, revision, now)?
         }
-        return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_UNAVAILABLE, now)?
+        return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_UNAVAILABLE, revision, now)?
     }
-    if s.has_stopping_turn(cmd.target) {
-        return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Steer, .Waiting, NOTE_STOPPING, now)?
+    if s.has_stopping_turn(target) {
+        return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Waiting, NOTE_STOPPING, revision, now)?
     }
-    if s.has_active_or_pending_turn(cmd.target) {
-        return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Steer, .Waiting, "", now)?
+    if s.has_active_or_pending_turn(target) {
+        return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)?
     }
-    if s.has_waiting_queue(cmd.target) && !s.thread_halted(cmd.target) {
-        return append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Steer, .Waiting, "", now)?
+    if s.has_waiting_queue(target) && !s.thread_halted(target) {
+        return enqueue_effect(s, target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)?
     }
-    start_turn_decision(s, cmd.target, cmd.id, prompt, attachments, revision, now)?
+    start_turn_effect(s, target, op, prompt, attachments, revision, now)?
 }
 
 fn decide_queue(
     s: State,
-    cmd: viz.core.Command,
+    op: viz.core.Operation,
+    thread: viz.core.Thread,
     prompt: str,
     attachments: Vec<viz.core.AttachmentSlot>,
     revision: viz.core.Revision,
     now: viz.core.Timestamp,
     blobs_ok: bool,
-) -> QueueDecision fails { viz.core.Refusal } {
-    s.check_thread_writable(cmd.target)?
+) -> PlanEffect fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    s.check_thread_writable(target)?
+    if prompt.len() > viz.core.MAX_PROMPT_BYTES { fail .Invalid }
     validate_attachments(attachments.view_of(), blobs_ok)?
     if s.pending_count() < viz.core.LIVE_TURNS
-        && !s.has_active_or_pending_turn(cmd.target)
-        && !s.has_waiting_queue(cmd.target)
-        && !s.questions.has_pending(cmd.target)
-        && !s.has_steering_in_flight(cmd.target)
+        && !s.has_active_or_pending_turn(target)
+        && !s.has_waiting_queue(target)
+        && !s.questions.has_pending(target)
+        && !s.has_steering_in_flight(target)
     {
-        return start_turn_decision(s, cmd.target, cmd.id, prompt, attachments, revision, now)?
+        return start_turn_effect(s, target, op, prompt, attachments, revision, now)?
     }
-    let note = if s.questions.has_pending(cmd.target) { NOTE_QUESTION_PENDING } else { "" }
-    append_queue_decision(s, cmd.target, cmd.id, prompt, attachments, .Queue, .Waiting, note, now)?
+    let note = if s.questions.has_pending(target) { NOTE_QUESTION_PENDING } else { "" }
+    enqueue_effect(s, target, op, prompt, attachments, .Queue, .Waiting, note, revision, now)?
 }
 
-fn decide_take_back(s: State, cmd: viz.core.Command, chosen: Option<viz.core.QueueId>) -> QueueDecision fails { viz.core.Refusal } {
-    if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
-    let remaining: Vec<viz.core.QueueItem> = []
+fn decide_take_back(
+    s: State,
+    thread: viz.core.Thread,
+    chosen: Option<viz.core.QueueId>,
+    revision: viz.core.Revision,
+) -> (PlanEffect, Vec<viz.core.TakenBackItem>) fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    let removed: Vec<viz.core.QueueId> = []
     let taken: Vec<viz.core.TakenBackItem> = []
     match chosen {
         .Some(qid) => {
@@ -277,69 +274,73 @@ fn decide_take_back(s: State, cmd: viz.core.Command, chosen: Option<viz.core.Que
             let matched = false
             for item in s.snapshot.queue {
                 if item.id == qid {
-                    if item.target != cmd.target { fail .Invalid }
+                    if item.target != target { fail .Invalid }
                     if !is_editable_state(item.state) { fail .NotRunning }
                     matched = true
+                    removed.push(qid)
                     taken.push(to_taken_item(item))
-                } else {
-                    remaining.push(item.clone())
+                    break
                 }
             }
             if !matched { fail .NotRunning }
         }
         .None => {
             for item in s.snapshot.queue {
-                if item.target == cmd.target && is_editable_state(item.state) {
+                if item.target == target && is_editable_state(item.state) {
+                    removed.push(item.id)
                     taken.push(to_taken_item(item))
-                } else {
-                    remaining.push(item.clone())
                 }
             }
             if taken.is_empty() { fail .NotRunning }
         }
     }
-    QueueDecision { queue: .Some(remaining), taken, next_queue: s.next_queue }
+    (.TakeBack { revision, target, removed }, taken)
 }
 
 fn decide_edit_queue(
     s: State,
-    cmd: viz.core.Command,
+    thread: viz.core.Thread,
     id: viz.core.QueueId,
     prompt: str,
     attachments: Vec<viz.core.AttachmentSlot>,
+    revision: viz.core.Revision,
     blobs_ok: bool,
-) -> QueueDecision fails { viz.core.Refusal } {
-    s.check_thread_writable(cmd.target)?
+) -> PlanEffect fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    s.check_thread_writable(target)?
     if id.value == 0 { fail .Invalid }
     if (prompt.trim().is_empty() && attachments.is_empty()) || prompt.len() > viz.core.MAX_PROMPT_BYTES || prompt.contains("\0") {
         fail .Invalid
     }
     validate_attachments(attachments.view_of(), blobs_ok)?
-    let next = s.snapshot.queue.clone()
-    let matched = for item in mut next {
+    let matched = for item in s.snapshot.queue {
         if item.id == id {
-            if item.target != cmd.target { fail .Invalid }
+            if item.target != target { fail .Invalid }
             if !is_editable_state(item.state) { fail .NotRunning }
-            item.prompt = prompt.clone()
-            item.attachments = attachments.clone()
             break true
         }
     } else {
         false
     }
     if !matched { fail .NotRunning }
-    QueueDecision { queue: .Some(next), edited_queue: .Some(id), next_queue: s.next_queue }
+    .EditQueue { revision, target, id, prompt: prompt.clone(), attachments: attachments.clone() }
 }
 
-fn decide_promote(s: State, cmd: viz.core.Command, chosen: Option<viz.core.QueueId>, revision: viz.core.Revision) -> QueueDecision fails { viz.core.Refusal } {
-    s.check_thread_writable(cmd.target)?
-    if s.has_stopping_turn(cmd.target) { fail .Busy }
+fn decide_promote(
+    s: State,
+    thread: viz.core.Thread,
+    chosen: Option<viz.core.QueueId>,
+    revision: viz.core.Revision,
+) -> PlanEffect fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    s.check_thread_writable(target)?
+    if s.has_stopping_turn(target) { fail .Busy }
     let chosen_id: viz.core.QueueId = match chosen {
         .Some(qid) => {
             if qid.value == 0 { fail .Invalid }
             let found = for item in s.snapshot.queue {
                 if item.id == qid {
-                    if item.target != cmd.target { fail .Invalid }
+                    if item.target != target { fail .Invalid }
                     if !is_editable_state(item.state) { fail .NotRunning }
                     break true
                 }
@@ -352,7 +353,7 @@ fn decide_promote(s: State, cmd: viz.core.Command, chosen: Option<viz.core.Queue
         .None => {
             let oldest: Option<viz.core.QueueId> = .None
             for item in s.snapshot.queue {
-                if item.target == cmd.target && is_editable_state(item.state) {
+                if item.target == target && is_editable_state(item.state) {
                     if oldest is .Some(prev) {
                         if item.id.value < prev.value { oldest = .Some(item.id) }
                     } else {
@@ -368,7 +369,8 @@ fn decide_promote(s: State, cmd: viz.core.Command, chosen: Option<viz.core.Queue
     let picked: Option<viz.core.QueueItem> = .None
     let others: Vec<viz.core.QueueItem> = []
     for item in s.snapshot.queue {
-        if item.id == chosen_id && item.target == cmd.target {
+        if item.target != target { continue }
+        if item.id == chosen_id {
             picked = .Some(item.clone())
         } else {
             others.push(item.clone())
@@ -376,35 +378,31 @@ fn decide_promote(s: State, cmd: viz.core.Command, chosen: Option<viz.core.Queue
     }
     let .Some(item) = picked else { fail .NotRunning }
 
-    if !s.has_active_or_pending_turn(cmd.target) && !s.questions.has_pending(cmd.target) && !s.has_steering_in_flight(cmd.target) {
-        let dec = start_turn_decision(s, cmd.target, item.operation, item.prompt, item.attachments, revision, item.accepted_at)?
-        dec.queue = .Some(others)
-        return dec
+    if !s.has_active_or_pending_turn(target) && !s.questions.has_pending(target) && !s.has_steering_in_flight(target) {
+        return start_turn_effect(s, target, item.operation, item.prompt, item.attachments, revision, item.accepted_at, .Some(chosen_id))?
     }
 
-    let catalog = set_halted_on_catalog(s.snapshot.catalog, cmd.target, false)
-    let halted_changes: Vec<(viz.core.Target, bool)> = if catalog.is_some() { [(cmd.target, false)] } else { [] }
-
-    if s.has_running_turn(cmd.target) && s.harness_supports_steering(cmd.target) && !s.has_steering_in_flight(cmd.target) && !s.questions.has_pending(cmd.target) {
+    let clear_halted = s.thread_halted(target)
+    if s.has_running_turn(target) && s.harness_supports_steering(target) && !s.has_steering_in_flight(target) && !s.questions.has_pending(target) {
         let steered = item.clone()
         steered.mode = .Steer
         steered.state = .Steering
         steered.note = ""
-        let reordered = place_at_thread_front(others, cmd.target, move steered, true)
-        return QueueDecision { catalog, queue: .Some(reordered), halted_changes, next_queue: s.next_queue }
+        let thread_queue = place_at_front(others.view_of(), move steered, true)
+        return .PromoteQueue { revision, target, thread_queue, clear_halted }
     }
 
     let promoted = item.clone()
     promoted.state = .Waiting
-    promoted.note = if s.questions.has_pending(cmd.target) {
+    promoted.note = if s.questions.has_pending(target) {
         NOTE_QUESTION_PENDING
-    } else if !s.harness_supports_steering(cmd.target) {
+    } else if !s.harness_supports_steering(target) {
         NOTE_PROMOTED_NO_STEER
     } else {
         NOTE_PROMOTED_NEXT
     }
-    let reordered = place_at_thread_front(others, cmd.target, move promoted, false)
-    QueueDecision { catalog, queue: .Some(reordered), halted_changes, next_queue: s.next_queue }
+    let thread_queue = place_at_front(others.view_of(), move promoted, false)
+    .PromoteQueue { revision, target, thread_queue, clear_halted }
 }
 
 priv fn preview_cancelled_effects(
@@ -412,28 +410,23 @@ priv fn preview_cancelled_effects(
     cancelled_targets: [viz.core.Target],
     revision: viz.core.Revision,
     now: viz.core.Timestamp,
-) -> (Option<Vec<viz.core.PendingQuestion>>, Option<Vec<viz.core.WatchInfo>>, Vec<WakeupItem>) {
-    if cancelled_targets.is_empty() { return (.None, .None, []) }
+) -> (Vec<viz.core.WatchInfo>, Vec<WakeupItem>) {
+    if cancelled_targets.is_empty() { return ([], []) }
     let events: Vec<(viz.core.Target, viz.core.Revision, viz.core.WakeupTrigger, str, viz.core.Timestamp)> = []
     for t in cancelled_targets {
         events.push((t, revision, .Cancelled, "Thread ${t.thread.value} cancelled", now))
     }
-    let (updated_watches, planned_wakeups) = s.subscriptions.plan_child_events(s.snapshot.catalog, events.view_of())
-    let cancels_q = for t in cancelled_targets {
-        if s.questions.has_pending(t) { break true }
-    } else {
-        false
-    }
-    let updated_questions: Option<Vec<viz.core.PendingQuestion>> = if cancels_q {
-        .Some(s.snapshot.questions.filter { q => !cancelled_targets.any({ t => t == q.target }) })
-    } else {
-        .None
-    }
-    (updated_questions, updated_watches, planned_wakeups)
+    s.subscriptions.plan_child_events(s.snapshot.catalog, events.view_of())
 }
 
-fn decide_stop(s: State, cmd: viz.core.Command, stop_id: Option<viz.core.Operation>, revision: viz.core.Revision, now: viz.core.Timestamp) -> QueueDecision fails { viz.core.Refusal } {
-    if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
+fn decide_stop(
+    s: State,
+    thread: viz.core.Thread,
+    stop_id: Option<viz.core.Operation>,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+) -> (PlanEffect, Vec<viz.core.HaltedGroup>) fails { viz.core.Refusal } {
+    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     let stopping_turns: Vec<viz.core.Operation> = []
     let cancelled_turns: Vec<viz.core.Operation> = []
     let cancelled_targets: Vec<viz.core.Target> = []
@@ -442,7 +435,7 @@ fn decide_stop(s: State, cmd: viz.core.Command, stop_id: Option<viz.core.Operati
         .None => {
             let any_work = false
             for turn in s.snapshot.turns {
-                if turn.target != cmd.target { continue }
+                if turn.target != target { continue }
                 if turn.status == .Running {
                     stopping_turns.push(turn.id)
                     any_work = true
@@ -456,11 +449,11 @@ fn decide_stop(s: State, cmd: viz.core.Command, stop_id: Option<viz.core.Operati
                     any_work = true
                 }
             }
-            if !any_work && !s.has_waiting_queue(cmd.target) { fail .NotRunning }
+            if !any_work && !s.has_waiting_queue(target) { fail .NotRunning }
         }
         .Some(target_op) => {
             for turn in s.snapshot.turns {
-                if turn.id == target_op && turn.target == cmd.target {
+                if turn.id == target_op && turn.target == target {
                     if turn.status == .Running {
                         stopping_turns.push(turn.id)
                         break
@@ -480,40 +473,54 @@ fn decide_stop(s: State, cmd: viz.core.Command, stop_id: Option<viz.core.Operati
         }
     }
 
-    let next_queue = s.snapshot.queue.clone()
+    let thread_queue = s.snapshot.queue_for(target)
     let queue_changed = false
-    for item in mut next_queue {
-        if item.target == cmd.target && item.state == .Waiting {
+    for item in mut thread_queue {
+        if item.state == .Waiting {
             item.state = .Halted
             queue_changed = true
         }
     }
     let affected = Set.new<viz.core.Target>()
-    let _ = affected.insert(cmd.target)
-    let halted = collect_halted_groups(next_queue.view_of(), affected)
-    let catalog = set_halted_on_catalog(s.snapshot.catalog, cmd.target, true)
-    let halted_changes: Vec<(viz.core.Target, bool)> = if catalog.is_some() { [(cmd.target, true)] } else { [] }
-    let (updated_questions, updated_watches, planned_wakeups) = preview_cancelled_effects(s, cancelled_targets.view_of(), revision, now)
-    QueueDecision {
-        stopping_turns, cancelled_turns, catalog,
-        queue: if queue_changed { .Some(next_queue) } else { .None },
-        updated_questions, updated_watches, planned_wakeups,
-        halted, halted_changes, next_queue: s.next_queue,
+    let _ = affected.insert(target)
+    let halted = collect_halted_groups(thread_queue.view_of(), affected)
+    let updated_queues: Vec<(viz.core.Target, Vec<viz.core.QueueItem>)> = if queue_changed {
+        [(target, move thread_queue)]
+    } else {
+        []
     }
+    let halted_targets: Vec<viz.core.Target> = if !s.thread_halted(target) { [target] } else { [] }
+    let (updated_watches, planned_wakeups) = preview_cancelled_effects(s, cancelled_targets.view_of(), revision, now)
+    (
+        .StopTurns {
+            revision,
+            stopping_turns,
+            cancelled_turns,
+            halted_targets,
+            updated_queues,
+            updated_watches,
+            planned_wakeups,
+        },
+        halted,
+    )
 }
 
-fn decide_stop_tree(s: State, cmd: viz.core.Command, revision: viz.core.Revision, now: viz.core.Timestamp) -> QueueDecision fails { viz.core.Refusal } {
-    if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
+fn decide_stop_tree(
+    s: State,
+    thread: viz.core.Thread,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+) -> (PlanEffect, Vec<viz.core.HaltedGroup>) fails { viz.core.Refusal } {
+    let .Some(root) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    let subtree_list = s.snapshot.catalog.subtree(root)
     let subtree = Set.new<viz.core.Target>()
-    for target in s.snapshot.catalog.subtree(cmd.target) {
+    for target in subtree_list {
         let _ = subtree.insert(target)
     }
-    let next_catalog = s.snapshot.catalog.clone()
-    let halted_changes: Vec<(viz.core.Target, bool)> = []
-    for conv in mut next_catalog.threads {
+    let halted_targets: Vec<viz.core.Target> = []
+    for conv in s.snapshot.catalog.threads {
         if subtree.contains(conv.target) && !conv.halted {
-            conv.halted = true
-            halted_changes.push((conv.target, true))
+            halted_targets.push(conv.target)
         }
     }
     let stopping_turns: Vec<viz.core.Operation> = []
@@ -532,23 +539,40 @@ fn decide_stop_tree(s: State, cmd: viz.core.Command, revision: viz.core.Revision
             }
         }
     }
-    let next_queue = s.snapshot.queue.clone()
-    let queue_changed = false
-    for item in mut next_queue {
-        if subtree.contains(item.target) && item.state == .Waiting {
-            item.state = .Halted
-            queue_changed = true
+    let updated_queues: Vec<(viz.core.Target, Vec<viz.core.QueueItem>)> = []
+    let halted_all: Vec<viz.core.QueueItem> = []
+    let sorted_subtree = subtree_list.clone()
+    sorted_subtree.sort()
+    for target in sorted_subtree {
+        let tq = s.snapshot.queue_for(target)
+        let changed = false
+        for item in mut tq {
+            if item.state == .Waiting {
+                item.state = .Halted
+                changed = true
+            }
+            if item.state == .Halted {
+                halted_all.push(item.clone())
+            }
+        }
+        if changed {
+            updated_queues.push((target, move tq))
         }
     }
-    let halted = collect_halted_groups(next_queue.view_of(), subtree)
-    let (updated_questions, updated_watches, planned_wakeups) = preview_cancelled_effects(s, cancelled_targets.view_of(), revision, now)
-    QueueDecision {
-        stopping_turns, cancelled_turns,
-        catalog: if !halted_changes.is_empty() { .Some(next_catalog) } else { .None },
-        queue: if queue_changed { .Some(next_queue) } else { .None },
-        updated_questions, updated_watches, planned_wakeups,
-        halted, halted_changes, next_queue: s.next_queue,
-    }
+    let halted = collect_halted_groups(halted_all.view_of(), subtree)
+    let (updated_watches, planned_wakeups) = preview_cancelled_effects(s, cancelled_targets.view_of(), revision, now)
+    (
+        .StopTurns {
+            revision,
+            stopping_turns,
+            cancelled_turns,
+            halted_targets,
+            updated_queues,
+            updated_watches,
+            planned_wakeups,
+        },
+        halted,
+    )
 }
 
 /// Returns the first in-flight steering item on `target`, if any.
@@ -584,59 +608,67 @@ pub fn State.next_queued_work(s: State, target: viz.core.Target) -> Option<viz.c
 pub fn State.plan_dispatch_queued(s: State, target: viz.core.Target, id: viz.core.QueueId, _now: viz.core.Timestamp) -> DeliveryPlan fails { NotFound } {
     if s.next_queued_work(target) != .Some(id) { fail NotFound {} }
     let picked: Option<viz.core.QueueItem> = .None
-    let next_queue: Vec<viz.core.QueueItem> = []
+    let thread_queue: Vec<viz.core.QueueItem> = []
     for item in s.snapshot.queue {
-        if item.id == id && item.target == target && item.state == .Waiting {
+        if item.target != target { continue }
+        if item.id == id && item.state == .Waiting {
             picked = .Some(item.clone())
         } else {
-            next_queue.push(item.clone())
+            thread_queue.push(item.clone())
         }
     }
     let .Some(item) = picked else { fail NotFound {} }
     let revision = s.snapshot.revision.next()
     let turn = viz.core.Turn {
-        target, id: item.operation, prompt: item.prompt.clone(),
-        attachments: item.attachments.clone(), revision, accepted_at: item.accepted_at,
+        target,
+        id: item.operation,
+        prompt: item.prompt.clone(),
+        prompt_bytes: item.prompt.len(),
+        attachments: item.attachments.clone(),
+        revision,
+        accepted_at: item.accepted_at,
     }
     DeliveryPlan {
         version: read_version(s),
-        action: .DispatchQueued(target, id, turn, oldest_evictable_turn(s), next_queue),
+        action: .DispatchQueued(target, id, turn, oldest_evictable_turn(s), thread_queue),
     }
 }
 
 pub fn State.plan_resolve_steering(s: State, target: viz.core.Target, id: viz.core.QueueId, outcome: SteeringOutcome, note: str = "") -> DeliveryPlan fails { NotFound } {
     let found: Option<viz.core.QueueItem> = .None
     let others: Vec<viz.core.QueueItem> = []
+    let all_thread: Vec<viz.core.QueueItem> = []
     for item in s.snapshot.queue {
-        if item.id == id && item.target == target && item.state == .Steering {
+        if item.target != target { continue }
+        all_thread.push(item.clone())
+        if item.id == id && item.state == .Steering {
             found = .Some(item.clone())
         } else {
             others.push(item.clone())
         }
     }
     let .Some(item) = found else { fail NotFound {} }
-    let next_queue = match outcome {
+    let thread_queue = match outcome {
         .Confirmed => others
         .Missed => {
             let missed = item.clone()
             missed.state = if s.thread_halted(target) { .Halted } else { .Waiting }
             missed.note = if note.is_empty() { NOTE_MISSED } else { note.clone() }
-            place_at_thread_front(others, target, move missed, false)
+            place_at_front(others.view_of(), move missed, false)
         }
         .Halted => {
-            let updated = s.snapshot.queue.clone()
-            for q in mut updated {
-                if q.id == id && q.target == target {
+            for q in mut all_thread {
+                if q.id == id {
                     q.state = .Halted
                     q.note = if note.is_empty() { NOTE_STEER_FINISHED } else { note.clone() }
                 }
             }
-            updated
+            all_thread
         }
     }
     DeliveryPlan {
         version: read_version(s),
-        action: .ResolveSteering(target, id, outcome, next_queue),
+        action: .ResolveSteering(target, id, outcome, thread_queue),
     }
 }
 

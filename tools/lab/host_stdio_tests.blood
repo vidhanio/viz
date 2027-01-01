@@ -217,14 +217,14 @@ test "Phase 2i: viz server stdio proxy over PeerLink against live daemon" {
             assert(client.snapshot().catalog.projects.is_empty())
 
             // 3. Submit: create projectless Thread 1 and send a prompt.
-            let create_cmd = client.start(viz.core.client.destination(.None, 0u64), "Stdio Thread")
+            let create_cmd = client.start(.None, "Stdio Thread")
             link.perform(mut client, create_cmd)?
             let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1u64 } }
             assert(client.allocated(create_cmd.id) == .Some(t1))
 
             let prompt_text = "hello over stdio proxy"
             let expected_reply = "started $prompt_text"
-            let send_cmd = client.send(t1, prompt_text)
+            let send_cmd = client.send(t1.thread, prompt_text)
             link.perform(mut client, send_cmd)?
 
             // 4. Next: observe progress to completion, then verify Idle once caught up.
@@ -232,7 +232,7 @@ test "Phase 2i: viz server stdio proxy over PeerLink against live daemon" {
             assert(link.refresh(mut client)? == .Idle)
 
             // 5. Read history over stdio frames.
-            let hist_q = viz.core.client.page(t1, .Before, 0u64, 24u64)
+            let hist_q = viz.core.client.page(t1.thread, .Before, 0u64, 24u64)
             link.read(mut client, hist_q)?
             let saw_prompt = false
             let saw_assistant = false
@@ -267,7 +267,6 @@ priv fn hstd_run_federation_scenario(
 ) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.Malformed, NotFound, viz.runtime.wire.Error, viz.runtime.wire.SshError, viz.core.client.RouteError } {
     let m1 = viz.core.Machine { value: 1u64 }
     let m2 = viz.core.Machine { value: 2u64 }
-    let p1 = viz.core.client.destination(.None, 0u64)
     let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1u64 } }
     let k1 = viz.core.client.RemoteKey.new(m1, t1)
     let k2 = viz.core.client.RemoteKey.new(m2, t1)
@@ -296,7 +295,7 @@ priv fn hstd_run_federation_scenario(
         let _ = fed.reconnect(m2, store2, hstd_remap_snapshot(snap2, m2))?
 
         // Create and run Thread 1 on Machine 1 (Unix).
-        let c1 = fed.route_create(viz.core.client.RemoteKey.new(m1, p1), "Local Thread One")?
+        let c1 = fed.route_create(m1, .None, "Local Thread One")?
         let r1 = hstd_unix_submit(mut link1, mut fed, c1)?
         assert(r1.allocated == .Some(t1))
         let s1_cmd = fed.route_send(k1, "fedtoken local-alpha")?
@@ -305,7 +304,7 @@ priv fn hstd_run_federation_scenario(
         hstd_unix_wait_fed_turn(mut link1, mut fed, k1, "started fedtoken local-alpha")?
 
         // Create and run Thread 1 on Machine 2 (stdio).
-        let c2 = fed.route_create(viz.core.client.RemoteKey.new(m2, p1), "Remote Thread One")?
+        let c2 = fed.route_create(m2, .None, "Remote Thread One")?
         let r2 = hstd_stdio_submit(mut link2, mut fed, m2, w_m2, c2)?
         assert(r2.allocated == .Some(t1))
         let s2_cmd = fed.route_send(k2, "fedtoken remote-beta")?
@@ -334,7 +333,7 @@ priv fn hstd_run_federation_scenario(
         assert(fed.resolve_key(.Some(m2), t1)? == k2)
 
         // Unified search across both live servers returns hits from both with no missed machines.
-        let search_q = viz.core.client.search(viz.core.client.destination(.None, 0u64), "fedtoken")?
+        let search_q = viz.core.client.search(.All, "fedtoken")?
         let page1 = hstd_unix_read(mut link1, search_q)?
         let page2 = hstd_stdio_read(mut link2, search_q)?
         let merged = fed.merge_search_results([(m1, page1), (m2, page2)])
@@ -369,7 +368,7 @@ priv fn hstd_run_federation_scenario(
     assert(r_local_during.result is .Accepted(_))
     hstd_unix_wait_fed_turn(mut link1, mut fed, k1, "started fedtoken local-during-partition")?
 
-    let search_part_q = viz.core.client.search(viz.core.client.destination(.None, 0u64), "fedtoken")?
+    let search_part_q = viz.core.client.search(.All, "fedtoken")?
     let page1_part = hstd_unix_read(mut link1, search_part_q)?
     let merged_part = fed.merge_search_results([(m1, page1_part)])
     assert(merged_part.missed_machines == [m2])
@@ -403,7 +402,7 @@ priv fn hstd_run_federation_scenario(
         hstd_stdio_wait_fed_turn(mut link2_re, mut fed, k2, "started fedtoken remote-after-reconnect")?
 
         // Unified search across both restored servers sees all local + missed remote + post-reconnect hits.
-        let search_all_q = viz.core.client.search(viz.core.client.destination(.None, 0u64), "fedtoken")?
+        let search_all_q = viz.core.client.search(.All, "fedtoken")?
         let p1_all = hstd_unix_read(mut link1, search_all_q)?
         let p2_all = hstd_stdio_read(mut link2_re, search_all_q)?
         let merged_all = fed.merge_search_results([(m1, p1_all), (m2, p2_all)])

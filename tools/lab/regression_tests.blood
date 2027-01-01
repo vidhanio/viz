@@ -10,10 +10,10 @@ test "external completion order is independent of acceptance order" {
     let op_s1 = viz.core.Operation { session: viz.core.SessionId { value: 22 }, sequence: 1 }
     let op_s2 = viz.core.Operation { session: viz.core.SessionId { value: 11 }, sequence: 3 }
 
-    assert(s.commit(s.decide(viz.core.Command { id: op_c1, machine, target: viz.core.Target.all(), intent: .StartThread("", .None) }, viz.core.Timestamp { value: 9 })).is_some())
-    assert(s.commit(s.decide(viz.core.Command { id: op_c2, machine, target: viz.core.Target.all(), intent: .StartThread("", .None) }, viz.core.Timestamp { value: 9 })).is_some())
-    assert(s.commit(s.decide(viz.core.Command { id: op_s1, machine, target: t1, intent: .Send { prompt: "First" } }, viz.core.Timestamp { value: 9 })).is_some())
-    assert(s.commit(s.decide(viz.core.Command { id: op_s2, machine, target: t2, intent: .Send { prompt: "Second" } }, viz.core.Timestamp { value: 9 })).is_some())
+    assert(s.commit(s.decide(viz.core.Command { id: op_c1, machine, intent: .StartThread { title: "" } }, viz.core.Timestamp { value: 9 })).is_some())
+    assert(s.commit(s.decide(viz.core.Command { id: op_c2, machine, intent: .StartThread { title: "" } }, viz.core.Timestamp { value: 9 })).is_some())
+    assert(s.commit(s.decide(viz.core.Command { id: op_s1, machine, intent: .Send { thread: t1.thread, prompt: "First" } }, viz.core.Timestamp { value: 9 })).is_some())
+    assert(s.commit(s.decide(viz.core.Command { id: op_s2, machine, intent: .Send { thread: t2.thread, prompt: "Second" } }, viz.core.Timestamp { value: 9 })).is_some())
 
     assert(s.pending_count() == 2)
     let p1 = s.plan_attempt(op_s1)?

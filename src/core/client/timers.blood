@@ -2,11 +2,11 @@ namespace viz.core.client
 
 pub fn Client.add_timer_once(
     mut c: Client,
-    target: viz.core.Target,
+    thread: viz.core.Thread,
     due_at: viz.core.Timestamp,
     prompt: str,
 ) -> viz.core.Command {
-    c.issue(target, .AddTimerOnce { due_at, prompt: prompt.clone() })
+    c.issue(.AddTimerOnce { thread, due_at, prompt: prompt.clone() })
 }
 
 pub struct RepeatingTimerSpec {
@@ -18,10 +18,11 @@ pub struct RepeatingTimerSpec {
 
 pub fn Client.set_repeating_timer(
     mut c: Client,
-    target: viz.core.Target,
+    thread: viz.core.Thread,
     spec: RepeatingTimerSpec,
 ) -> viz.core.Command {
-    c.issue(target, .SetRepeatingTimer {
+    c.issue(.SetRepeatingTimer {
+        thread,
         name: viz.core.ScheduleName { value: spec.name.clone() },
         cron: spec.cron.clone(),
         tz: spec.tz.clone(),
@@ -31,18 +32,18 @@ pub fn Client.set_repeating_timer(
 
 pub fn Client.cancel_timer(
     mut c: Client,
-    target: viz.core.Target,
+    thread: viz.core.Thread,
     id: viz.core.TimerId,
 ) -> viz.core.Command {
-    c.issue(target, .CancelTimer(id))
+    c.issue(.CancelTimer { thread, id })
 }
 
 pub fn Client.cancel_named_timer(
     mut c: Client,
-    target: viz.core.Target,
+    thread: viz.core.Thread,
     name: str,
 ) -> viz.core.Command {
-    c.issue(target, .CancelNamedTimer(viz.core.ScheduleName { value: name.clone() }))
+    c.issue(.CancelNamedTimer { thread, name: viz.core.ScheduleName { value: name.clone() } })
 }
 
 pub fn Client.timers(c: Client, scope: viz.core.TimerScope = .All) -> Vec<viz.core.TimerInfo> {

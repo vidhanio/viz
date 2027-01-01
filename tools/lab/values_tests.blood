@@ -41,12 +41,12 @@ test "retry-after-lost-reply with only client and server values" {
     let a = viz.core.client.Client.new(viz.core.SessionId { value: 11 }, machine)
     let b = viz.core.client.Client.new(viz.core.SessionId { value: 22 }, machine)
     let s = viz.core.server.State.new(machine)
-    let create = s.decide(a.create(viz.core.Target.all()), viz.core.Timestamp { value: 9 })
+    let create = s.decide(a.create(), viz.core.Timestamp { value: 9 })
     let .Some(created) = s.commit(move create) else { fail NotFound {} }
     a.receive(created.reply)
     a.observe(s.snapshot())
     b.observe(s.snapshot())
-    let cmd = a.send(target, "Go")
+    let cmd = a.send(target.thread, "Go")
     let first = s.decide(cmd, viz.core.Timestamp { value: 9 })
     let .Some(lost) = s.commit(move first) else { fail NotFound {} }
     a.disconnect()
@@ -66,7 +66,7 @@ test "retry-after-lost-reply with only client and server values" {
     assert(!s.attempted(cmd.id))
     assert(lab_attempt(mut s, cmd.id)? == cmd)
     lab_finish(mut s, viz.core.server.Finished { machine, target, id: cmd.id })
-    let second = a.send(target, "Go")
+    let second = a.send(target.thread, "Go")
     assert(second.id != cmd.id)
     let plan = s.decide(second, viz.core.Timestamp { value: 14 })
     assert(s.commit(move plan).is_some())
@@ -81,9 +81,9 @@ test "stop names the observed generation and a retired stream cannot add output"
     let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
     let machine = a.snapshot().machine
     let s = viz.core.server.State.new(machine)
-    let create = s.decide(a.create(viz.core.Target.all()), viz.core.Timestamp { value: 1 })
+    let create = s.decide(a.create(), viz.core.Timestamp { value: 1 })
     assert(s.commit(move create).is_some())
-    let send = a.send(target, "go")
+    let send = a.send(target.thread, "go")
     let plan = s.decide(send, viz.core.Timestamp { value: 2 })
     assert(s.commit(move plan).is_some())
     assert(s.snapshot().turns[0].status == .Accepted)
@@ -92,7 +92,7 @@ test "stop names the observed generation and a retired stream cannot add output"
     let _ = lab_attempt(mut s, send.id)?
     lab_advance(mut s, owner, .Started)?
     a.observe(s.snapshot())
-    let stop = a.stop(target)?
+    let stop = a.stop(target.thread)?
     let proposal = s.decide(stop, viz.core.Timestamp { value: 3 })
     let .Some(commit) = s.commit(move proposal) else { fail NotFound {} }
     assert(!commit.deltas.is_empty())
@@ -180,29 +180,29 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
     let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
     let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
     let bot = viz.core.Target { project: .None, thread: viz.core.Thread { value: 3 } }
-    assert(apply_and_verify_delta(mut s, mut sub, actor.start(viz.core.Target.all(), "Root"), 1)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.start(viz.core.Target.all(), "Child", .Some(t1.thread)), 2)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.create_bot(viz.core.client.destination(.None, 0), "Helper", "/work", "Stay concise"), 3)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.new_project(.None, "Atlas", "/atlas"), 4)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.rename(t1, "Root Renamed"), 5)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.select(t1, viz.core.AgentSelection {
+    assert(apply_and_verify_delta(mut s, mut sub, actor.start(.None, "Root"), 1)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.start(.None, "Child", .Some(t1.thread)), 2)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.create_bot(.None, "Helper", "/work", "Stay concise"), 3)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.new_project("Atlas", "/atlas"), 4)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.rename(.Thread(t1.thread), "Root Renamed"), 5)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.select(t1.thread, viz.core.AgentSelection {
         model: .Some(viz.core.ModelName { value: "m2" }),
     }), 6)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.set_instructions(bot, "Updated rules"), 7)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.pause(bot), 8)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.resume(bot), 9)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.wipe(bot), 10)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.set_instructions(bot.thread, "Updated rules"), 7)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.pause(bot.thread), 8)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.resume(bot.thread), 9)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.wipe(bot.thread), 10)? is .Accepted(_))
 
     // 3. Watches, timers (once + repeating + cancel + fire), and relay message + wakeup delivery.
-    assert(apply_and_verify_delta(mut s, mut sub, actor.add_watch(t1, .All, [t2, bot]), 11)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.add_timer_once(t1, viz.core.Timestamp { value: 500 }, "Ping"), 12)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.add_watch(t1.thread, .All, [t2.thread, bot.thread]), 11)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.add_timer_once(t1.thread, viz.core.Timestamp { value: 500 }, "Ping"), 12)? is .Accepted(_))
     assert(apply_and_verify_delta(
         mut s, mut sub,
-        actor.set_repeating_timer(t1, viz.core.client.RepeatingTimerSpec { name: "daily", cron: "0 9 * * *", tz: "UTC", prompt: "Daily" }),
+        actor.set_repeating_timer(t1.thread, viz.core.client.RepeatingTimerSpec { name: "daily", cron: "0 9 * * *", tz: "UTC", prompt: "Daily" }),
         13,
         .Some(viz.core.Timestamp { value: 900 }),
     )? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.cancel_named_timer(t1, "daily"), 14)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.cancel_named_timer(t1.thread, "daily"), 14)? is .Accepted(_))
     let fire_plan = s.plan_fire_timer(viz.core.TimerId { value: 1 }, viz.core.Timestamp { value: 500 }, .None, viz.core.Timestamp { value: 500 })?
     assert(s.commit_delivery(move fire_plan))
     assert(!sync_client_via_deltas(s, mut sub))
@@ -225,20 +225,20 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
     assert(!sync_client_via_deltas(s, mut sub))
 
     // 4. Queue, steering, promote, takeback, questions, relay, and wakeups.
-    let send_t2 = actor.send(t2, "run child")
+    let send_t2 = actor.send(t2.thread, "run child")
     assert(apply_and_verify_delta(mut s, mut sub, send_t2, 20)? is .Accepted(_))
     let _ = lab_attempt(mut s, send_t2.id)?
     let owner_t2 = viz.core.server.Finished { machine, target: t2, id: send_t2.id }
     lab_advance(mut s, owner_t2, .Started)?
     assert(!sync_client_via_deltas(s, mut sub))
 
-    assert(apply_and_verify_delta(mut s, mut sub, actor.queue(t2, "q1"), 21)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.queue(t2, "q2"), 22)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.queue(t2.thread, "q1"), 21)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.queue(t2.thread, "q2"), 22)? is .Accepted(_))
     let q2_id = s.snapshot_view().queue[1].id
-    assert(apply_and_verify_delta(mut s, mut sub, actor.promote(t2, .Some(q2_id)), 23)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.promote(t2.thread, .Some(q2_id)), 23)? is .Accepted(_))
     lab_resolve_steering(mut s, t2, q2_id, .Missed)?
     assert(!sync_client_via_deltas(s, mut sub))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.take_back(t2, .None), 24)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.take_back(t2.thread, .None), 24)? is .Accepted(_))
 
     // Question ask + answer + withdraw.
     let qid1 = lab_ask_question(mut s, t2, .Permission {
@@ -254,7 +254,7 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
     assert(!sync_client_via_deltas(s, mut sub))
 
     // RelayMessage (revision-only commit) + DeliverWakeup.
-    assert(apply_and_verify_delta(mut s, mut sub, actor.relay_message(t1, bot, "hello bot"), 28)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.relay_message(t1.thread, bot.thread, "hello bot"), 28)? is .Accepted(_))
     let wake_plan = s.plan_deliver_wakeup(viz.core.Timestamp { value: 29 })?
     assert(s.commit_delivery(move wake_plan))
     assert(!sync_client_via_deltas(s, mut sub))
@@ -273,7 +273,7 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
         updated_at: viz.core.Timestamp { value: 30 },
     })
     assert(!sync_client_via_deltas(s, mut sub))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.cancel_task(t1, "tool-1"), 31)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.cancel_task(t1.thread, "tool-1"), 31)? is .Accepted(_))
 
     s.record_notice(viz.core.NoticeEntry {
         target: t1,
@@ -301,7 +301,7 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
     assert(!sync_client_via_deltas(s, mut sub))
 
     // 6. Stop + Interrupted + Delete (cascading catalog prune).
-    let stop_t2 = actor.stop_tree(t2)
+    let stop_t2 = actor.stop_tree(t2.thread)
     assert(apply_and_verify_delta(mut s, mut sub, stop_t2, 35)? is .Accepted(_))
     lab_advance(mut s, owner_t2, .Interrupted("cancelled cleanly"))?
     assert(!sync_client_via_deltas(s, mut sub))
@@ -310,8 +310,7 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
     let del_t2 = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 99 },
         machine,
-        target: t2,
-        intent: .Delete(del_rev),
+        intent: .Delete { target: .Thread(t2.thread), seen: del_rev },
     }
     assert(apply_and_verify_delta(mut s, mut sub, del_t2, 40)? is .Accepted(_))
     assert(sub.snapshot() == s.snapshot())
@@ -325,8 +324,7 @@ test "Wave 2B-2: delta ring overflow falls back to snapshot and resumes delta st
     let start_cmd = viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
         machine,
-        target: viz.core.Target.all(),
-        intent: .StartThread("Ring", .None),
+        intent: .StartThread { title: "Ring" },
     }
     assert(s.commit(s.decide(start_cmd, viz.core.Timestamp { value: 1 })).is_some())
     sub.observe(s.snapshot())
@@ -655,6 +653,8 @@ priv enum SyncMutant {
 
 priv fn turns_preview_invariant_ok(turns: [viz.core.Turn]) -> bool {
     for turn in turns {
+        if turn.prompt.len() > viz.core.MAX_LIVE_TURN_PREVIEW { return false }
+        if turn.prompt_truncated != (turn.prompt_bytes > viz.core.MAX_LIVE_TURN_PREVIEW) { return false }
         if turn.output.len() > viz.core.MAX_LIVE_TURN_PREVIEW { return false }
         if turn.output_truncated != (turn.output_bytes > viz.core.MAX_LIVE_TURN_PREVIEW) { return false }
     }
@@ -747,12 +747,12 @@ impl verify.Sut<SyncRefState, SyncAct> for SyncProtocolSut {
 
         match a {
             .StartThread => {
-                sync_sut_submit(mut sut, sut.actor.start(viz.core.Target.all(), "Verified"))?
+                sync_sut_submit(mut sut, sut.actor.start(.None, "Verified"))?
                 sut.thread = .Idle
                 sut.lag = sync_lag_after_durable(sut.lag)
             }
             .Send => {
-                let cmd = sut.actor.send(SYNC_M_TARGET, "run verified turn")
+                let cmd = sut.actor.send(SYNC_M_TARGET.thread, "run verified turn")
                 sync_sut_submit(mut sut, cmd.clone())?
                 let _ = lab_attempt(mut sut.server, cmd.id) catch { _ => fail verify.Refused {} }
                 let owner = viz.core.server.Finished { machine: SYNC_M_MACHINE, target: SYNC_M_TARGET, id: cmd.id }
@@ -769,8 +769,8 @@ impl verify.Sut<SyncRefState, SyncAct> for SyncProtocolSut {
                 sut.lag = sync_lag_after_durable(sut.lag)
             }
             .Queue => {
-                sync_sut_submit(mut sut, sut.actor.queue(SYNC_M_TARGET, "queued-1"))?
-                sync_sut_submit(mut sut, sut.actor.queue(SYNC_M_TARGET, "queued-2"))?
+                sync_sut_submit(mut sut, sut.actor.queue(SYNC_M_TARGET.thread, "queued-1"))?
+                sync_sut_submit(mut sut, sut.actor.queue(SYNC_M_TARGET.thread, "queued-2"))?
                 let snap = sut.server.snapshot_view()
                 if snap.queue.len() < 2 { fail verify.Refused {} }
                 sut.q2_id = .Some(snap.queue[1].id)
@@ -779,13 +779,13 @@ impl verify.Sut<SyncRefState, SyncAct> for SyncProtocolSut {
             }
             .Promote => {
                 let .Some(qid) = sut.q2_id else { fail verify.Refused {} }
-                sync_sut_submit(mut sut, sut.actor.promote(SYNC_M_TARGET, .Some(qid)))?
+                sync_sut_submit(mut sut, sut.actor.promote(SYNC_M_TARGET.thread, .Some(qid)))?
                 lab_resolve_steering(mut sut.server, SYNC_M_TARGET, qid, .Missed) catch { _ => fail verify.Refused {} }
                 sut.queue_stage = 2
                 sut.lag = sync_lag_after_durable(sut.lag)
             }
             .TakeBack => {
-                sync_sut_submit(mut sut, sut.actor.take_back(SYNC_M_TARGET, .None))?
+                sync_sut_submit(mut sut, sut.actor.take_back(SYNC_M_TARGET.thread, .None))?
                 sut.queue_stage = 3
                 sut.lag = sync_lag_after_durable(sut.lag)
             }
@@ -875,8 +875,7 @@ impl verify.Sut<SyncRefState, SyncAct> for SyncProtocolSut {
                 let cmd = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 900 + sut.now },
                     machine: SYNC_M_MACHINE,
-                    target: SYNC_M_TARGET,
-                    intent: .Delete(del_rev),
+                    intent: .Delete { target: .Thread(SYNC_M_TARGET.thread), seen: del_rev },
                 }
                 sync_sut_submit(mut sut, cmd)?
                 sut.thread = .Deleted
@@ -1297,4 +1296,85 @@ test "ACP ConfigSyncState conforms to reference model and catches missing-option
     let mutant = ConfigSyncSut { mutant: .BypassMissingOption }
     let proof = sp.try_conform(space, mut mutant, .{ name: "acp_config_sync_mutant" })
     verify.breaks("bypass_missing_option_mutant", proof, kind: .Some(.ConformDrift)).assert_caught()
+}
+
+test "Wave S2A: bounded prompt preview, byte-bounded delta ring, unchanged catalog skip, and typed intent guards" {
+    let machine = viz.core.Machine { value: 1 }
+    let s = viz.core.server.State.new(machine, "/work")
+    let actor = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, machine)
+    let sub = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, machine)
+    sub.observe(s.snapshot())
+
+    // 1. set_agent_catalog skips emitting Delta.Agents when catalog is unchanged.
+    let catalog = viz.core.AgentCatalog {
+        default_harness: .Some(viz.core.HarnessName { value: "alpha" }),
+        harnesses: [viz.core.HarnessSpec {
+            name: viz.core.HarnessName { value: "alpha" },
+            acp_version: .Some(2),
+            available: true,
+            generation: viz.core.ProbeGen { value: 1 },
+        }],
+    }
+    s.set_agent_catalog(catalog)
+    let seq_after_first = s.snapshot_view().sync_seq
+    s.set_agent_catalog(catalog)
+    assert(s.snapshot_view().sync_seq == seq_after_first)
+    assert(!sync_client_via_deltas(s, mut sub))
+
+    // 2. Typed intent guards: MAX_PROMPT_BYTES, MoveThread inherit vs empty Some(""), self-relay refusal.
+    let t1 = viz.core.Thread { value: 1 }
+    assert(apply_and_verify_delta(mut s, mut sub, actor.start(.None, "One"), 1)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.move_thread(t1, .Some("")), 2)? == .Refused(.Invalid))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.move_thread(t1, .Some("/tmp/sub")), 3)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.move_thread(t1, .None), 4)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.relay_message(t1, t1, "self"), 5)? == .Refused(.Invalid))
+
+    let huge_prompt = std.text.repeat("x", viz.core.MAX_PROMPT_BYTES + 1)
+    assert(apply_and_verify_delta(mut s, mut sub, actor.send(t1, huge_prompt.clone()), 6)? == .Refused(.Invalid))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.add_timer_once(t1, viz.core.Timestamp { value: 999 }, huge_prompt.clone()), 7)? == .Refused(.Invalid))
+    assert(apply_and_verify_delta(
+        mut s, mut sub,
+        actor.set_repeating_timer(t1, viz.core.client.RepeatingTimerSpec { name: "big", cron: "0 * * * *", tz: "UTC", prompt: huge_prompt.clone() }),
+        8,
+        .Some(viz.core.Timestamp { value: 1000 }),
+    )? == .Refused(.Invalid))
+
+    // 3. Turn.prompt >32 KiB is truncated in Snapshot & Delta while s.work keeps full prompt and Client.confirm still settles!
+    let long_prompt = std.text.repeat("p", 40_000)
+    let send_big = actor.send(t1, long_prompt)
+    assert(apply_and_verify_delta(mut s, mut sub, send_big, 9)? is .Accepted(_))
+    assert(s.snapshot_view().turns[0].prompt.len() == viz.core.MAX_LIVE_TURN_PREVIEW)
+    assert(s.snapshot_view().turns[0].prompt_truncated)
+    assert(s.snapshot_view().turns[0].prompt_bytes == 40_000)
+    assert(sub.snapshot().turns[0].prompt.len() == viz.core.MAX_LIVE_TURN_PREVIEW)
+    assert(sub.snapshot().turns[0].prompt_truncated)
+    assert(s.work(send_big.id)? == send_big)
+    // Client.confirm matches truncated snapshot prompt against client's full pending command!
+    actor.observe(s.snapshot())
+    assert(actor.outcome(send_big.id) is .Accepted(_))
+
+    // Queue and EditQueue also enforce MAX_PROMPT_BYTES while thread is busy.
+    assert(apply_and_verify_delta(mut s, mut sub, actor.queue(t1, huge_prompt.clone()), 10)? == .Refused(.Invalid))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.queue(t1, "valid queued"), 11)? is .Accepted(_))
+    let qid = s.snapshot_view().queue[0].id
+    assert(apply_and_verify_delta(mut s, mut sub, actor.edit_queue(t1, qid, huge_prompt), 12)? == .Refused(.Invalid))
+
+    // 4. Byte-bounded delta_ring evicts oldest entries BEFORE hitting 512 slots when large ~32 KiB deltas accumulate!
+    let lagging = viz.core.client.Client.new(viz.core.SessionId { value: 3 }, machine)
+    lagging.observe(s.snapshot())
+    let lag_start = lagging.snapshot().sync_seq
+    let big_notice = std.text.repeat("n", 32_000)
+    for i in 0u64..180u64 {
+        s.record_notice(viz.core.NoticeEntry {
+            target: viz.core.Target { project: .None, thread: t1 },
+            severity: .Info,
+            title: big_notice.clone(),
+            created_at: viz.core.Timestamp { value: 100 + i },
+        })
+        assert(s.delta_ring_bytes() <= viz.core.MAX_DELTA_RING_BYTES)
+    }
+    assert(s.delta_ring_len() < viz.core.MAX_DELTA_RING)
+    assert(s.deltas_since(lag_start).is_none())
+    assert(sync_client_via_deltas(s, mut lagging))
+    assert(lagging.snapshot() == s.snapshot())
 }

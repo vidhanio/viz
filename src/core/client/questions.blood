@@ -71,7 +71,7 @@ pub fn Client.answer(
     let attempt = AttemptId { value: c.next_attempt }
     if !c.answer_tracker.submit(target, id, attempt) { return .None }
     c.next_attempt += 1
-    let cmd = c.issue(target, .Answer(id, value.clone()))
+    let cmd = c.issue(.Answer { thread: target.thread, question: id, value: value.clone() })
     c.answer_attempts.insert(cmd.id, (target, id, attempt))
     .Some(cmd)
 }
@@ -140,8 +140,8 @@ pub fn Client.next_blocked_thread(c: Client, after: Option<viz.core.Target> = .N
 }
 
 /// Issues a command to cancel a running background tool or terminal task.
-pub fn Client.cancel_task(mut c: Client, target: viz.core.Target, task_id: str) -> viz.core.Command {
-    c.issue(target, .CancelTask(viz.core.TaskId { value: task_id.clone() }))
+pub fn Client.cancel_task(mut c: Client, thread: viz.core.Thread, task_id: str) -> viz.core.Command {
+    c.issue(.CancelTask { thread, task: viz.core.TaskId { value: task_id.clone() } })
 }
 
 /// Returns live advertised agent commands (optionally filtered to one thread).

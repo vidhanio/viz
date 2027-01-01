@@ -31,20 +31,20 @@ pub fn Client.new(session: viz.core.SessionId, machine: viz.core.Machine) -> Cli
     Client { session, view: viz.core.Snapshot { machine } }
 }
 
-fn Client.issue(mut c: Client, target: viz.core.Target, move intent: viz.core.Intent) -> viz.core.Command {
+fn Client.issue(mut c: Client, move intent: viz.core.Intent) -> viz.core.Command {
     c.sequence += 1
     let id = viz.core.Operation { session: c.session, sequence: c.sequence }
-    let command = viz.core.Command { id, machine: c.view.machine, target, intent }
+    let command = viz.core.Command { id, machine: c.view.machine, intent }
     c.outstanding.insert(id, command.clone())
     command
 }
 
-pub fn Client.create(mut c: Client, target: viz.core.Target) -> viz.core.Command {
-    c.issue(target, .StartThread("", .None))
+pub fn Client.create(mut c: Client, project: Option<viz.core.Project> = .None) -> viz.core.Command {
+    c.issue(.StartThread { project, title: "", parent: .None })
 }
 
-pub fn Client.send(mut c: Client, target: viz.core.Target, prompt: str) -> viz.core.Command {
-    c.issue(target, .Send { prompt: prompt.clone() })
+pub fn Client.send(mut c: Client, thread: viz.core.Thread, prompt: str) -> viz.core.Command {
+    c.issue(.Send { thread, prompt: prompt.clone() })
 }
 
 pub fn Client.disconnect(mut c: Client) {
@@ -107,12 +107,24 @@ pub fn Client.receive(mut c: Client, reply: viz.core.Reply) {
     }
 }
 
+priv fn turn_prompt_matches(sent: str, turn: viz.core.Turn) -> bool {
+    if turn.prompt_truncated {
+        let (preview, full_len, _) = viz.core.bound_turn_preview_str(sent)
+        preview == turn.prompt && (turn.prompt_bytes == 0 || turn.prompt_bytes == full_len)
+    } else {
+        sent == turn.prompt
+    }
+}
+
 priv fn Client.confirm(mut c: Client, target: viz.core.Target, turn: viz.core.Turn) {
     let .Some(command) = c.outstanding.lookup(turn.id) else { return }
-    if command.target != target { return }
     let matched = match command.intent {
-        .Send { prompt: p, attachments: atts } => p == turn.prompt && atts == turn.attachments
-        .Queue { prompt: p, attachments: atts } => p == turn.prompt && atts == turn.attachments
+        .Send { thread, prompt: p, attachments: atts } => {
+            thread == target.thread && turn_prompt_matches(p, turn) && atts == turn.attachments
+        }
+        .Queue { thread, prompt: p, attachments: atts } => {
+            thread == target.thread && turn_prompt_matches(p, turn) && atts == turn.attachments
+        }
         _ => false
     }
     if matched {
@@ -122,10 +134,13 @@ priv fn Client.confirm(mut c: Client, target: viz.core.Target, turn: viz.core.Tu
 
 priv fn Client.confirm_queued(mut c: Client, item: viz.core.QueueItem, revision: viz.core.Revision) {
     let .Some(command) = c.outstanding.lookup(item.operation) else { return }
-    if command.target != item.target { return }
     let matched = match command.intent {
-        .Send { prompt: p, attachments: atts } => p == item.prompt && atts == item.attachments
-        .Queue { prompt: p, attachments: atts } => p == item.prompt && atts == item.attachments
+        .Send { thread, prompt: p, attachments: atts } => {
+            thread == item.target.thread && p == item.prompt && atts == item.attachments
+        }
+        .Queue { thread, prompt: p, attachments: atts } => {
+            thread == item.target.thread && p == item.prompt && atts == item.attachments
+        }
         _ => false
     }
     if matched {
@@ -228,23 +243,31 @@ priv fn Client.apply_delta(mut c: Client, delta: viz.core.Delta) {
             }
             if matched { c.refresh_reading() }
         }
-        .Queue { revision, queue } => {
+        .QueueSet { revision, target, items } => {
             c.advance_revision(revision)
-            for item in queue { c.confirm_queued(item, revision) }
-            c.view.queue = queue.clone()
+            for item in items { c.confirm_queued(item, revision) }
+            c.view.replace_thread_queue(target, items.view_of())
         }
         .Questions { revision, questions } => {
             c.advance_revision(revision)
             c.view.questions = questions.clone()
             c.reconcile_answers_full()
         }
-        .Timers { revision, timers } => {
+        .TimerUpsert { revision, timer } => {
             c.advance_revision(revision)
-            c.view.timers = timers.clone()
+            c.view.upsert_timer(timer.clone())
         }
-        .Watches { revision, watches } => {
+        .TimerRemove { revision, id } => {
             c.advance_revision(revision)
-            c.view.watches = watches.clone()
+            c.view.remove_timer(id)
+        }
+        .WatchUpsert { revision, watch } => {
+            c.advance_revision(revision)
+            c.view.upsert_watch(watch.clone())
+        }
+        .WatchRemove { revision, id } => {
+            c.advance_revision(revision)
+            c.view.remove_watch(id)
         }
         .Agents(agents) => {
             c.view.agents = agents.clone()
@@ -294,21 +317,21 @@ pub fn Client.attach(mut c: Client, machine: viz.core.Machine, instance: viz.cor
     true
 }
 
-pub fn Client.stop(mut c: Client, target: viz.core.Target) -> viz.core.Command fails { NotFound } {
+pub fn Client.stop(mut c: Client, thread: viz.core.Thread) -> viz.core.Command fails { NotFound } {
     for turn in c.view.turns {
-        if turn.target == target && turn.status == .Running {
+        if turn.target.thread == thread && turn.status == .Running {
             let id = turn.id
-            return c.issue(target, .Stop(.Some(id)))
+            return c.issue(.Stop { thread, op: .Some(id) })
         }
     }
     for item in c.view.queue {
-        if item.target == target && item.state == .Waiting {
-            return c.issue(target, .Stop(.None))
+        if item.target.thread == thread && item.state == .Waiting {
+            return c.issue(.Stop { thread, op: .None })
         }
     }
     for turn in c.view.turns {
-        if turn.target == target && turn.status == .Accepted {
-            return c.issue(target, .Stop(.None))
+        if turn.target.thread == thread && turn.status == .Accepted {
+            return c.issue(.Stop { thread, op: .None })
         }
     }
     fail NotFound {}

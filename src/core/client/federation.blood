@@ -346,26 +346,30 @@ pub fn FederatedClient.outcome(f: FederatedClient, machine: viz.core.Machine, id
     peer.client.outcome(id)
 }
 
-/// Strictly routes a command to `key.machine` and `key.target`, refusing offline,
-/// incompatible, or unknown peers without ever falling back to another machine.
+/// Strictly routes a command to `machine`, refusing offline, incompatible,
+/// or unknown peers without ever falling back to another machine.
 pub fn FederatedClient.route_command(
-    mut f: FederatedClient, key: RemoteKey, intent: viz.core.Intent,
+    mut f: FederatedClient, machine: viz.core.Machine, intent: viz.core.Intent,
 ) -> viz.core.Command fails { RouteError } {
-    fed_require_online(f, key.machine)?
+    fed_require_online(f, machine)?
     let issued: Option<viz.core.Command> = .None
-    let _ = f.peers.modify(key.machine) { mut peer => issued = .Some(peer.client.issue(key.target, intent.clone())) }
+    let _ = f.peers.modify(machine) { mut peer => issued = .Some(peer.client.issue(intent.clone())) }
     let .Some(cmd) = issued else { fail RouteError.UnknownMachine }
     cmd
 }
 
 pub fn FederatedClient.route_send(mut f: FederatedClient, key: RemoteKey, prompt: str) -> viz.core.Command fails { RouteError } {
-    f.route_command(key, .Send { prompt: prompt.clone() })?
+    f.route_command(key.machine, .Send { thread: key.target.thread, prompt: prompt.clone() })?
 }
 
 pub fn FederatedClient.route_create(
-    mut f: FederatedClient, key: RemoteKey, title: str = "", parent: Option<viz.core.Thread> = .None,
+    mut f: FederatedClient,
+    machine: viz.core.Machine,
+    project: Option<viz.core.Project> = .None,
+    title: str = "",
+    parent: Option<viz.core.Thread> = .None,
 ) -> viz.core.Command fails { RouteError } {
-    f.route_command(key, .StartThread(title.clone(), parent))?
+    f.route_command(machine, .StartThread { project, title: title.clone(), parent })?
 }
 
 /// Resolves an optional machine + local target against online peers; fails

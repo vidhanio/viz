@@ -120,7 +120,7 @@ fn apply_selection(
         opt_arg_val(args.model),
         opt_arg_val(args.effort),
     )?
-    let cmd = c.select(viz.core.client.destination(project_id, thread_id), sel)
+    let cmd = c.select(viz.core.Thread { value: thread_id }, sel)
     link.perform(mut c, cmd)?
     refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
 }

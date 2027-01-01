@@ -133,8 +133,8 @@ test "Client exposes pending_questions, next_blocked_thread, tasks, notices, com
     assert(c.available_commands(.Some(t2)).len() == 1)
     assert(c.agent_commands_for(t2) == [AgentCommand { name: "review", description: "Review diff" }])
 
-    let cancel_cmd = c.cancel_task(t2, "tool-7")
-    assert(cancel_cmd.intent == .CancelTask(viz.core.TaskId { value: "tool-7" }))
+    let cancel_cmd = c.cancel_task(t2.thread, "tool-7")
+    assert(cancel_cmd.intent == .CancelTask { thread: t2.thread, task: viz.core.TaskId { value: "tool-7" } })
 }
 
 test "answer tracker preserves unrelated questions and newer attempts under random interleavings" {
@@ -254,7 +254,7 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
     })
 
     // Issue a queued Send whose direct Reply is lost, plus two answer attempts.
-    let queued_cmd = c.send(t1, "queued-work")
+    let queued_cmd = c.send(t1.thread, "queued-work")
     let .Some(ans1) = c.answer(t1, q1, .AcceptUrl) else { assert false; return }
     let .Some(_ans2) = c.answer(t2, q2, .Decline) else { assert false; return }
     assert(c.outcome(queued_cmd.id) == .Unknown)

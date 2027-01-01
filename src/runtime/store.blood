@@ -103,30 +103,27 @@ priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Opti
 
 priv fn canonicalize_command_blobs(cmd: viz.core.Command) -> (viz.core.Command, bool) needs { sql.Db } {
     match cmd.intent {
-        .Send { prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
+        .Send { thread, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
             .Some(canon) => (viz.core.Command {
                 id: cmd.id,
                 machine: cmd.machine,
-                target: cmd.target,
-                intent: .Send { prompt: prompt.clone(), attachments: canon },
+                intent: .Send { thread, prompt: prompt.clone(), attachments: canon },
             }, true)
             .None => (cmd.clone(), false)
         }
-        .Queue { prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
+        .Queue { thread, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
             .Some(canon) => (viz.core.Command {
                 id: cmd.id,
                 machine: cmd.machine,
-                target: cmd.target,
-                intent: .Queue { prompt: prompt.clone(), attachments: canon },
+                intent: .Queue { thread, prompt: prompt.clone(), attachments: canon },
             }, true)
             .None => (cmd.clone(), false)
         }
-        .EditQueue { id, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
+        .EditQueue { thread, id, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
             .Some(canon) => (viz.core.Command {
                 id: cmd.id,
                 machine: cmd.machine,
-                target: cmd.target,
-                intent: .EditQueue { id, prompt: prompt.clone(), attachments: canon },
+                intent: .EditQueue { thread, id, prompt: prompt.clone(), attachments: canon },
             }, true)
             .None => (cmd.clone(), false)
         }
@@ -197,10 +194,17 @@ priv struct QueueIdRow {
     priv id: u64
 }
 
-// Reconciles active queue rows in-place (insert new, update changed, delete removed).
-priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.core.QueueItem], edited: Option<viz.core.QueueId>) needs { sql.Db } fails { sql.Error } {
+// Reconciles active queue rows for a single thread in-place, preserving canonical order.
+priv fn sync_thread_queue_rows(
+    mut tx: sql.Tx,
+    target: viz.core.Target,
+    items: [viz.core.QueueItem],
+    edited: Option<viz.core.QueueId> = .None,
+) needs { sql.Db } fails { sql.Error } {
+    let tid = target.thread.value
+    let base = tx.scalar<u64>(sql"SELECT COALESCE(MAX(position), 0) + 1 FROM queue WHERE thread_id!=$tid")?
     let existing = Set.new<u64>()
-    for row in (tx.query_as<QueueIdRow>(sql"SELECT id FROM queue")?) {
+    for row in (tx.query_as<QueueIdRow>(sql"SELECT id FROM queue WHERE thread_id=$tid")?) {
         let _ = existing.insert(row.id)
     }
     let kept = Set.new<u64>()
@@ -208,22 +212,22 @@ priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.core.QueueItem], edited: Opt
         let item = items[i]
         let id = item.id.value
         let _ = kept.insert(id)
+        let pos = base + i
         let mode = item.mode.as_str()
         let state = item.state.as_str()
         let note = item.note
         let prompt = item.prompt
         if existing.contains(id) {
-            let _ = tx.exec(sql"UPDATE queue SET prompt=$prompt, mode=$mode, state=$state, note=$note, position=$i WHERE id=$id")?
+            let _ = tx.exec(sql"UPDATE queue SET prompt=$prompt, mode=$mode, state=$state, note=$note, position=$pos WHERE id=$id")?
             if edited == .Some(item.id) {
                 let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id=$id")?
                 insert_attachment_refs(mut tx, "queue", id, item.attachments.view_of())?
             }
         } else {
-            let tid = item.target.thread.value
             let session = "${item.operation.session.value}"
             let sequence = "${item.operation.sequence}"
             let stamp = item.accepted_at.value
-            let _ = tx.exec(sql"INSERT INTO queue(id, thread_id, session, sequence, prompt, mode, state, note, accepted_at, position) VALUES($id,$tid,$session,$sequence,$prompt,$mode,$state,$note,$stamp,$i)")?
+            let _ = tx.exec(sql"INSERT INTO queue(id, thread_id, session, sequence, prompt, mode, state, note, accepted_at, position) VALUES($id,$tid,$session,$sequence,$prompt,$mode,$state,$note,$stamp,$pos)")?
             insert_attachment_refs(mut tx, "queue", id, item.attachments.view_of())?
         }
     }
@@ -232,6 +236,18 @@ priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.core.QueueItem], edited: Opt
             delete_queue_row(mut tx, viz.core.QueueId { value: id })?
         }
     }
+}
+
+priv fn insert_thread_row(mut tx: sql.Tx, conv: view viz.core.Conversation) needs { sql.Db } fails { sql.Error } {
+    let tid = conv.target.thread.value
+    let pid_opt = conv.target.project_u64()
+    let title = conv.title
+    let parent_id: Option<u64> = conv.parent.map { move p => p.value }
+    let cwd: Option<str> = if conv.cwd.is_empty() { .None } else { .Some(conv.cwd.clone()) }
+    let kind = conv.kind.as_str()
+    let instr = conv.instructions
+    let discord: Option<str> = conv.discord_profile.clone().map { move p => p.value }
+    let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, discord_profile) VALUES($tid, $pid_opt, $title, $parent_id, $cwd, $kind, $instr, $discord)")?
 }
 
 priv fn apply_halted_changes(mut tx: sql.Tx, changes: [(viz.core.Target, bool)]) needs { sql.Db } fails { sql.Error } {
@@ -393,6 +409,7 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
     let session = "${cmd.id.session.value}"
     let sequence = "${cmd.id.sequence}"
     let hash_bytes = plan.command_hash().to_vec()
+    let effect_opt = plan.effect_view()
     let (rev_opt, refusal_opt): (Option<u64>, Option<str>) = match reply.result {
         .Accepted(n) => (.Some(n.value), .None)
         .Refused(r) => (.None, .Some(refusal_name(r)))
@@ -401,25 +418,41 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
         .Some(t) => (t.project_u64(), .Some(t.thread.value))
         .None => (.None, .None)
     }
+    let taken_target = if effect_opt is .Some(.TakeBack { target, .. }) { target } else { viz.core.Target.all() }
     sql.tx_write(|mut tx: sql.Tx| -> bool {
-        let changed = match reply.result {
-            .Accepted(rev) => {
-                let r = rev.value
-                let np = plan.next_project()
-                let nt = plan.next_thread()
-                let nq = plan.next_queue()
-                let ntm = plan.next_timer()
-                let nw = plan.next_watch_id()
-                tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_project=$np, next_thread=$nt, next_queue=$nq, next_timer=$ntm, next_watch=$nw WHERE singleton=1 AND version=$version AND instance=$token")?
+        let changed = match effect_opt {
+            .Some(.NewProject { revision, next_project, next_thread, .. }) => {
+                let r = revision.value
+                tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_project=$next_project, next_thread=$next_thread WHERE singleton=1 AND version=$version AND instance=$token")?
             }
-            .Refused(_) => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
+            .Some(.CreateThread { revision, next_thread, .. }) => {
+                let r = revision.value
+                tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_thread=$next_thread WHERE singleton=1 AND version=$version AND instance=$token")?
+            }
+            .Some(.Enqueue { revision, next_queue, .. }) => {
+                let r = revision.value
+                tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_queue=$next_queue WHERE singleton=1 AND version=$version AND instance=$token")?
+            }
+            .Some(.UpsertTimer { revision, next_timer, .. }) => {
+                let r = revision.value
+                tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_timer=$next_timer WHERE singleton=1 AND version=$version AND instance=$token")?
+            }
+            .Some(.AddWatch { revision, next_watch, .. }) => {
+                let r = revision.value
+                tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_watch=$next_watch WHERE singleton=1 AND version=$version AND instance=$token")?
+            }
+            .Some(eff) => {
+                let r = eff.revision().value
+                tx.exec(sql"UPDATE head SET version=version+1, revision=$r WHERE singleton=1 AND version=$version AND instance=$token")?
+            }
+            .None => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
         }
         if changed == 0 { return false }
         let _ = tx.exec(sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_project, allocated_thread) VALUES($session,$sequence,$hash_bytes,$rev_opt,$refusal_opt,$alloc_p,$alloc_t)")?
         for item_ord in 0u64..reply.taken.len() {
             let item = reply.taken[item_ord]
-            let tp = cmd.target.project_u64()
-            let tt = cmd.target.thread.value
+            let tp = taken_target.project_u64()
+            let tt = taken_target.thread.value
             let qid = item.id.value
             let prompt = item.prompt
             let row_id = tx.scalar<u64>(sql"INSERT INTO receipt_items(session, sequence, kind, group_ord, item_ord, target_project, target_thread, queue_id, prompt) VALUES($session,$sequence,'taken',0,$item_ord,$tp,$tt,$qid,$prompt) RETURNING id")?
@@ -437,55 +470,191 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
                 insert_attachment_refs(mut tx, "receipt_item", row_id, item.attachments.view_of())?
             }
         }
-        if reply.result is .Accepted(_) {
-            // 1. Apply catalog/entity mutations first (so FK parents exist before child rows, and Delete cascades cleanly).
-            sync_catalog(mut tx, plan)?
-            if cmd.intent is .UpdateBot { instructions: .Some(_), .. } | .SetInstructions(_) {
-                let btid = cmd.target.thread.value
-                let _ = tx.exec(sql"DELETE FROM sessions WHERE thread_id=$btid")?
+        if effect_opt is .Some(eff) {
+            match eff {
+                .NewProject { project, lead, .. } => {
+                    let pid = project.id.value
+                    let name = project.name
+                    let cwd = project.cwd
+                    let _ = tx.exec(sql"INSERT INTO projects(id, name, cwd) VALUES($pid, $name, $cwd)")?
+                    insert_thread_row(mut tx, lead)?
+                }
+                .CreateThread { thread, .. } => {
+                    insert_thread_row(mut tx, thread)?
+                }
+                .Rename { target, name, .. } => {
+                    let n = match target {
+                        .Project(p) => {
+                            let pid = p.value
+                            tx.exec(sql"UPDATE projects SET name=$name WHERE id=$pid")?
+                        }
+                        .Thread(t) => {
+                            let tid = t.value
+                            tx.exec(sql"UPDATE threads SET title=$name WHERE id=$tid")?
+                        }
+                    }
+                    if n != 1 { fail .Decode }
+                }
+                .MoveProject { project, cwd, .. } => {
+                    let pid = project.value
+                    let n = tx.exec(sql"UPDATE projects SET cwd=$cwd WHERE id=$pid")?
+                    if n != 1 { fail .Decode }
+                }
+                .MoveThread { target, cwd, .. } => {
+                    let tid = target.thread.value
+                    let new_cwd: Option<str> = cwd.clone()
+                    let n = tx.exec(sql"UPDATE threads SET cwd=$new_cwd WHERE id=$tid")?
+                    if n != 1 { fail .Decode }
+                }
+                .SetArchived { target, archived, .. } => {
+                    let tid = target.thread.value
+                    let flag: u64 = if archived { 1 } else { 0 }
+                    let n = tx.exec(sql"UPDATE threads SET archived=$flag WHERE id=$tid")?
+                    if n != 1 { fail .Decode }
+                }
+                .Delete { scope, .. } => {
+                    delete_scope_tx(mut tx, scope)?
+                }
+                .Select { target, selection, .. } => {
+                    let tid = target.thread.value
+                    let h: Option<str> = selection.harness.clone().map { move v => v.value }
+                    let m: Option<str> = selection.model.clone().map { move v => v.value }
+                    let e: Option<str> = selection.effort.clone().map { move v => v.value }
+                    let n = tx.exec(sql"UPDATE threads SET harness=$h, model=$m, effort=$e WHERE id=$tid")?
+                    if n != 1 { fail .Decode }
+                }
+                .StartTurn { turn, clear_halted, removed_queue, .. } => {
+                    if clear_halted {
+                        apply_halted_changes(mut tx, [(turn.target, false)])?
+                    }
+                    insert_turn_row(mut tx, turn)?
+                    if removed_queue is .Some(qid) {
+                        let remaining = s.state.snapshot_view().queue_for(turn.target).filter { q => q.id != qid }
+                        sync_thread_queue_rows(mut tx, turn.target, remaining.view_of())?
+                    }
+                    index_new_turn(mut tx, turn)?
+                }
+                .Enqueue { item, .. } => {
+                    let tq = s.state.snapshot_view().queue_for(item.target)
+                    tq.push(item.clone())
+                    sync_thread_queue_rows(mut tx, item.target, tq.view_of())?
+                }
+                .TakeBack { target, removed, .. } => {
+                    let remaining = s.state.snapshot_view().queue_for(target).filter { q => !removed.contains(q.id) }
+                    sync_thread_queue_rows(mut tx, target, remaining.view_of())?
+                }
+                .EditQueue { target, id, prompt, attachments, .. } => {
+                    let tq = s.state.snapshot_view().queue_for(target)
+                    for item in mut tq {
+                        if item.id == id {
+                            item.prompt = prompt.clone()
+                            item.attachments = attachments.clone()
+                        }
+                    }
+                    sync_thread_queue_rows(mut tx, target, tq.view_of(), .Some(id))?
+                }
+                .PromoteQueue { target, thread_queue, clear_halted, .. } => {
+                    if clear_halted {
+                        apply_halted_changes(mut tx, [(target, false)])?
+                    }
+                    sync_thread_queue_rows(mut tx, target, thread_queue.view_of())?
+                }
+                .StopTurns { stopping_turns, cancelled_turns, halted_targets, updated_queues, updated_watches, planned_wakeups, .. } => {
+                    for op in stopping_turns {
+                        let stop_s = "${op.session.value}"
+                        let stop_q = "${op.sequence}"
+                        let n = tx.exec(sql"UPDATE turns SET status='stopping' WHERE session=$stop_s AND sequence=$stop_q")?
+                        if n != 1 { fail .Decode }
+                        set_state_entry(mut tx, stop_s, stop_q, .Stopping, "")?
+                    }
+                    for op in cancelled_turns {
+                        let stop_s = "${op.session.value}"
+                        let stop_q = "${op.sequence}"
+                        let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending' AND thread_id IN (SELECT thread_id FROM turns WHERE session=$stop_s AND sequence=$stop_q)")?
+                        let n = tx.exec(sql"UPDATE turns SET status='cancelled', pending=0 WHERE session=$stop_s AND sequence=$stop_q")?
+                        if n != 1 { fail .Decode }
+                        finalize_assistant_fts(mut tx, stop_s, stop_q)?
+                        set_state_entry(mut tx, stop_s, stop_q, .Cancelled, "")?
+                    }
+                    for target in halted_targets {
+                        apply_halted_changes(mut tx, [(target, true)])?
+                    }
+                    for (target, items) in updated_queues {
+                        sync_thread_queue_rows(mut tx, target, items.view_of())?
+                    }
+                    if !updated_watches.is_empty() {
+                        sync_watch_observations(mut tx, updated_watches.view_of())?
+                    }
+                    insert_pending_wakeups(mut tx, planned_wakeups.view_of())?
+                }
+                .AnswerQuestion { question, status, value, .. } => {
+                    persist_question_answer(mut tx, cmd.id, question, status, value)?
+                }
+                .CancelTask { .. } => {}
+                .UpsertTimer { timer, replaced, .. } => {
+                    if replaced is .Some(old_id) {
+                        let oid = old_id.value
+                        let _ = tx.exec(sql"DELETE FROM timers WHERE id=$oid")?
+                    }
+                    insert_timer_row(mut tx, timer)?
+                }
+                .CancelTimer { id, .. } => {
+                    let oid = id.value
+                    let _ = tx.exec(sql"DELETE FROM timers WHERE id=$oid")?
+                }
+                .SetInstructions { target, instructions, .. } => {
+                    let tid = target.thread.value
+                    let n = tx.exec(sql"UPDATE threads SET instructions=$instructions WHERE id=$tid")?
+                    if n != 1 { fail .Decode }
+                    let _ = tx.exec(sql"DELETE FROM sessions WHERE thread_id=$tid")?
+                }
+                .UpdateBot { target, instructions, discord_profile, .. } => {
+                    let tid = target.thread.value
+                    if instructions is .Some(text) {
+                        let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid")?
+                        if n != 1 { fail .Decode }
+                        let _ = tx.exec(sql"DELETE FROM sessions WHERE thread_id=$tid")?
+                    }
+                    match discord_profile {
+                        .Unchanged => {}
+                        .Set(p) => {
+                            let dp = p.value.clone()
+                            let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid")?
+                            if n != 1 { fail .Decode }
+                        }
+                        .Clear => {
+                            let dp: Option<str> = .None
+                            let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid")?
+                            if n != 1 { fail .Decode }
+                        }
+                    }
+                }
+                .SetPaused { target, paused, .. } => {
+                    let tid = target.thread.value
+                    let flag: u64 = if paused { 1 } else { 0 }
+                    let n = tx.exec(sql"UPDATE threads SET paused=$flag WHERE id=$tid")?
+                    if n != 1 { fail .Decode }
+                }
+                .WipeThread { target, wipe_gen, context_since, .. } => {
+                    let tid = target.thread.value
+                    let wg_val = wipe_gen.value
+                    let cs_val = context_since.value
+                    let n = tx.exec(sql"UPDATE threads SET wipe_gen=$wg_val, context_since=$cs_val WHERE id=$tid")?
+                    if n != 1 { fail .Decode }
+                    let _ = tx.exec(sql"DELETE FROM sessions WHERE thread_id=$tid")?
+                }
+                .AddWatch { watch, .. } => {
+                    insert_watch_row(mut tx, watch)?
+                }
+                .CancelWatch { id, .. } => {
+                    let wid = id.value
+                    let _ = tx.exec(sql"DELETE FROM watches WHERE id=$wid")?
+                }
+                .RelayMessage { message, planned_wakeups } => {
+                    index_relayed_message(mut tx, cmd.id, message)?
+                    insert_pending_wakeups(mut tx, planned_wakeups.view_of())?
+                }
             }
-            // 2. Apply domain table mutations.
-            if plan.new_turn_view() is .Some(turn) {
-                insert_turn_row(mut tx, turn)?
-            }
-            for op in plan.stopping_turns_view() {
-                let stop_s = "${op.session.value}"
-                let stop_q = "${op.sequence}"
-                let n = tx.exec(sql"UPDATE turns SET status='stopping' WHERE session=$stop_s AND sequence=$stop_q")?
-                if n != 1 { fail .Decode }
-            }
-            for op in plan.cancelled_turns_view() {
-                let stop_s = "${op.session.value}"
-                let stop_q = "${op.sequence}"
-                let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending' AND thread_id IN (SELECT thread_id FROM turns WHERE session=$stop_s AND sequence=$stop_q)")?
-                let n = tx.exec(sql"UPDATE turns SET status='cancelled', pending=0 WHERE session=$stop_s AND sequence=$stop_q")?
-                if n != 1 { fail .Decode }
-            }
-            if plan.answered_question_view() is .Some(ans) {
-                persist_question_answer(mut tx, cmd.id, ans.0, ans.1, ans.2)?
-            }
-            if plan.removed_timer() is .Some(old_id) {
-                let oid = old_id.value
-                let _ = tx.exec(sql"DELETE FROM timers WHERE id=$oid")?
-            }
-            if plan.added_timer_view() is .Some(timer) {
-                insert_timer_row(mut tx, timer)?
-            }
-            if plan.added_watch_view() is .Some(w) {
-                insert_watch_row(mut tx, w)?
-            } else if plan.removed_watch() is .Some(sid) {
-                let wid = sid.value
-                let _ = tx.exec(sql"DELETE FROM watches WHERE id=$wid")?
-            } else if !(cmd.intent is .Delete(_)) && plan.updated_watches_view() is .Some(ws) {
-                sync_watch_observations(mut tx, ws)?
-            }
-            apply_halted_changes(mut tx, plan.halted_changes_view())?
-            if plan.queue_snapshot_view() is .Some(q) {
-                sync_queue_rows(mut tx, q, plan.edited_queue())?
-            }
-            // 3. Synchronize transcript entries and planned wakeups.
-            index_command_entries(mut tx, plan)?
-            insert_pending_wakeups(mut tx, plan.planned_wakeups_view())?
         }
         true
     })?
@@ -559,7 +728,7 @@ priv fn persist_delivery_plan(
                     save_session(mut tx, owner.target, b, next_version)?
                 }
                 if next_queue is .Some(q) {
-                    sync_queue_rows(mut tx, q.view_of(), .None)?
+                    sync_thread_queue_rows(mut tx, owner.target, q.view_of())?
                 }
                 if halts_target {
                     apply_halted_changes(mut tx, [(owner.target, true)])?
@@ -568,27 +737,23 @@ priv fn persist_delivery_plan(
                     let tid = owner.target.thread.value
                     let _ = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE thread_id=$tid AND status='pending'")?
                 }
-                if updated_watches is .Some(ws) {
-                    sync_watch_observations(mut tx, ws.view_of())?
+                if !updated_watches.is_empty() {
+                    sync_watch_observations(mut tx, updated_watches.view_of())?
                 }
                 index_progress(mut tx, owner.id, change, resolved_status)?
             }
-            .DispatchQueued(_, qid, turn, _, _) => {
+            .DispatchQueued(target, _, turn, _, thread_queue) => {
                 insert_turn_row(mut tx, turn)?
-                delete_queue_row(mut tx, qid)?
+                sync_thread_queue_rows(mut tx, target, thread_queue.view_of())?
                 index_new_turn(mut tx, turn)?
             }
-            .ResolveSteering(_, qid, outcome, next_queue) => {
-                if outcome == .Confirmed {
-                    delete_queue_row(mut tx, qid)?
-                } else {
-                    sync_queue_rows(mut tx, next_queue.view_of(), .None)?
-                }
+            .ResolveSteering(target, _, _, thread_queue) => {
+                sync_thread_queue_rows(mut tx, target, thread_queue.view_of())?
             }
             .AskQuestion(q, _, updated_watches) => {
                 insert_question_row(mut tx, q)?
-                if updated_watches is .Some(ws) {
-                    sync_watch_observations(mut tx, ws.view_of())?
+                if !updated_watches.is_empty() {
+                    sync_watch_observations(mut tx, updated_watches.view_of())?
                 }
             }
             .WithdrawQuestion(target, qid) => {
@@ -623,7 +788,7 @@ priv fn persist_delivery_plan(
                     index_new_turn(mut tx, turn)?
                 }
                 if act.next_queue is .Some(q) {
-                    sync_queue_rows(mut tx, q.view_of(), .None)?
+                    sync_thread_queue_rows(mut tx, act.target, q.view_of())?
                 }
             }
             .DeliverWakeup(act) => {
@@ -633,7 +798,7 @@ priv fn persist_delivery_plan(
                     index_new_turn(mut tx, turn)?
                 }
                 if act.next_queue is .Some(q) {
-                    sync_queue_rows(mut tx, q.view_of(), .None)?
+                    sync_thread_queue_rows(mut tx, act.subscriber, q.view_of())?
                 }
             }
         }
@@ -650,6 +815,15 @@ priv struct Proposal {
     priv blobs: viz.core.server.BlobCheck = .Available
 }
 
+priv fn current_queue_bytes(items: [viz.core.QueueItem], skip_id: Option<viz.core.QueueId> = .None) -> u64 {
+    let total: u64 = 0u64
+    for item in items {
+        if skip_id == .Some(item.id) { continue }
+        total = total.saturating_add(item.prompt.len())
+    }
+    total
+}
+
 priv fn prepare(
     s: Store,
     cmd: viz.core.Command,
@@ -664,10 +838,11 @@ priv fn prepare(
         if !plan.reply_view().taken.is_empty() || !plan.reply_view().halted.is_empty() {
             viz.runtime.wire.check_reply_fits(plan.reply())?
         }
-        if plan.queue_snapshot_view() is .Some(q) {
-            let queued_bytes: u64 = 0u64
-            for item in q {
-                queued_bytes = queued_bytes.saturating_add(item.prompt.len())
+        if plan.effect_view() is .Some(eff) {
+            let queued_bytes: u64 = match eff {
+                .Enqueue { item, .. } => current_queue_bytes(s.state.snapshot_view().queue.view_of()).saturating_add(item.prompt.len())
+                .EditQueue { id, prompt, .. } => current_queue_bytes(s.state.snapshot_view().queue.view_of(), .Some(id)).saturating_add(prompt.len())
+                _ => 0u64
             }
             if queued_bytes > viz.runtime.wire.MAX_FRAME / 2u64 { fail .Limit }
         }
@@ -677,8 +852,8 @@ priv fn prepare(
 
 priv struct SubmitEffects {
     priv reply: viz.core.Reply
-    priv answered: Option<(viz.core.QuestionId, viz.core.AnswerValue)> = .None
-    priv cancelled_task: Option<(viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = .None
+    priv answered: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = .None
+    priv cancelled_task: Option<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = .None
     priv wiped_target: Option<viz.core.Target> = .None
 }
 
@@ -697,25 +872,31 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
     loop {
         let version = proposal.plan.version()
         if proposal.plan.records() {
-            let added_timer: Option<viz.core.TimerInfo> = match proposal.plan.added_timer_view() {
-                .Some(t) => .Some(t.to_owned())
-                .None => .None
-            }
-            let removed_timer = proposal.plan.removed_timer()
-            let answered: Option<(viz.core.QuestionId, viz.core.AnswerValue)> = match proposal.plan.answered_question_view() {
-                .Some(ans) => .Some((ans.0, ans.2.clone()))
-                .None => .None
-            }
-            let cancelled_task = proposal.plan.cancelled_task()
-            let wiped_target: Option<viz.core.Target> = match proposal.plan.wiped_state() {
-                .Some((t, _, _)) => .Some(t)
-                .None => .None
+            let deleted_scope: Option<viz.core.Target> = .None
+            let added_timer: Option<viz.core.TimerInfo> = .None
+            let removed_timer: Option<viz.core.TimerId> = .None
+            let answered: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = .None
+            let cancelled_task: Option<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = .None
+            let wiped_target: Option<viz.core.Target> = .None
+            if proposal.plan.effect_view() is .Some(eff) {
+                match eff {
+                    .Delete { scope, .. } => deleted_scope = .Some(scope)
+                    .UpsertTimer { timer, replaced, .. } => {
+                        added_timer = .Some(timer.clone())
+                        removed_timer = replaced
+                    }
+                    .CancelTimer { id, .. } => removed_timer = .Some(id)
+                    .AnswerQuestion { target, question, value, .. } => answered = .Some((target, question, value.clone()))
+                    .CancelTask { target, task, kind, session_gen, .. } => cancelled_task = .Some((target, task.clone(), kind, session_gen))
+                    .WipeThread { target, .. } => wiped_target = .Some(target)
+                    _ => {}
+                }
             }
             if persist_command_plan(s, proposal.plan)? {
                 let .Some(commit) = s.state.commit(move proposal.plan) else { fail .Stale }
                 if commit.reply.result is .Accepted(_) {
-                    if commit.reply.command.intent is .Delete(_) {
-                        s.timers.cancel_scope(commit.reply.command.target)
+                    if deleted_scope is .Some(scope) {
+                        s.timers.cancel_scope(scope)
                     }
                     if removed_timer is .Some(old_id) {
                         let _ = s.timers.cancel(old_id)
