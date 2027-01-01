@@ -531,7 +531,7 @@ priv fn drt_cmd(seq: u64, target: viz.contract.Target, move intent: viz.contract
     }
 }
 
-priv fn drt_fetch_connectors(mut r: Runtime, ts: viz.contract.Timestamp) -> Vec<viz.contract.ConnectorInfo> needs { sql.Db, std.sys.Fs } {
+priv fn drt_fetch_connectors(mut r: Runtime, ts: viz.contract.Timestamp) -> Vec<viz.contract.ConnectorInfo> needs { sql.Db, std.sys.Fs, std.sys.Process } {
     let resp_opt: Option<viz.transport.Response> = try r.handle_request(.Connectors, ts)
     let .Some(.Connectors(items)) = resp_opt else {
         assert(false)

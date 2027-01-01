@@ -799,6 +799,83 @@ test "v9 bots, pause/wipe, watches, and relay messages round-trip and enforce bo
     assert((try encode(.Answer(.Snapshot(viz.contract.Snapshot { machine, watches: too_many_watches })))) is .Err(.Limit))
 }
 
+test "v12 transfer RPCs and Conversation.moved_to round-trip and enforce validation" {
+    let m1 = viz.contract.Machine { value: 1u64 }
+    let m2 = viz.contract.Machine { value: 2u64 }
+    let src_t = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 3u64 } }
+    let dst_t = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 9u64 } }
+    let tid = viz.contract.TransferId.parse("xfer-v12-001")?
+    let payload = std.bytes.of_str("bundle-tar-bytes")
+    let digest = viz.contract.BlobDigest.from_bytes(payload.view_of())
+    let rec = viz.contract.TransferRecord {
+        manifest: viz.contract.TransferManifest {
+            id: tid.clone(),
+            source: viz.contract.TransferLocation { machine: m1, target: src_t },
+            dest_machine: m2,
+            harness: "alpha",
+            payload_bytes: payload.len(),
+            dirty_files: ["a.txt"],
+            local_commits: ["deadbeef"],
+            timer_count: 1u64,
+        },
+        stage: .Adopted,
+        dest_target: .Some(dst_t),
+        created_at: viz.contract.Timestamp { value: 10u64 },
+        updated_at: viz.contract.Timestamp { value: 20u64 },
+    }
+
+    round_trip(.Ask(.TransferStatus(tid.clone())))?
+    round_trip(.Ask(.TransferPrepare {
+        id: tid.clone(),
+        source: src_t,
+        dest_machine: m2,
+        dest_harnesses: ["alpha", "beta"],
+        max_payload_bytes: viz.contract.DEFAULT_MAX_BLOB_BYTES,
+    }))?
+    round_trip(.Ask(.TransferAdopt {
+        id: tid.clone(),
+        dest_project: viz.contract.Project { value: 1u64 },
+        dest_dir: .Some("/work/adopted/xfer-v12-001"),
+        digest: digest.clone(),
+        bundle_bytes: payload.clone(),
+    }))?
+    round_trip(.Ask(.TransferArchiveSource { id: tid.clone(), dest_machine: m2, dest_target: dst_t }))?
+    round_trip(.Ask(.TransferAbort { id: tid.clone() }))?
+
+    round_trip(.Answer(.TransferState(.None)))?
+    round_trip(.Answer(.TransferState(.Some(rec.clone()))))?
+    round_trip(.Answer(.TransferStaged { record: rec.clone(), digest: digest.clone(), bundle_bytes: payload }))?
+    round_trip(.Answer(.TransferDone(rec)))?
+    round_trip(.Answer(.TransferRefused(.NotAdoptedYet)))?
+    round_trip(.Answer(.TransferRefused(.MissingHarness("alpha"))))?
+    round_trip(.Answer(.TransferRefused(.PayloadTooLarge { bytes: 99u64, limit: 10u64 })))?
+
+    // Conversation.moved_to round-trips cleanly and rejects zero locations.
+    let fwd_snap = viz.contract.Snapshot {
+        machine: m1,
+        revision: viz.contract.Revision { value: 4u64 },
+        catalog: viz.contract.Catalog {
+            projects: [viz.contract.Workspace { id: src_t.project, name: "local", cwd: "/work" }],
+            threads: [viz.contract.Conversation {
+                target: src_t,
+                title: "Moved",
+                archived: true,
+                moved_to: .Some(viz.contract.TransferLocation { machine: m2, target: dst_t }),
+            }],
+        },
+    }
+    round_trip(.Answer(.Snapshot(fwd_snap)))?
+
+    assert((try encode(.Ask(.TransferStatus(viz.contract.TransferId { value: "-invalid" })))) is .Err(.Malformed))
+    assert((try encode(.Ask(.TransferAdopt {
+        id: tid,
+        dest_project: viz.contract.Project { value: 1u64 },
+        dest_dir: .None,
+        digest: viz.contract.BlobDigest { value: "not-a-digest" },
+        bundle_bytes: [1u8],
+    }))) is .Err(.Malformed))
+}
+
 test "P0-7: codec rejects commands with zero session or zero sequence while allowing Stop(.None) and synthetic turns" {
     let machine = viz.contract.Machine { value: 1 }
     let dest = viz.contract.Target { project: viz.contract.Project { value: 1 }, thread: viz.contract.Thread { value: 2 } }

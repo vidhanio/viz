@@ -88,3 +88,19 @@ pub fn Client.review_key(c: Client, target: viz.contract.Target) -> str {
     let instance: u64 = if c.instance is .Some(id) { id.value } else { 0 }
     "$instance-${c.view.revision.value}-${target.project.value}-${target.thread.value}"
 }
+
+pub fn is_valid_transfer_id(raw: str) -> bool {
+    viz.contract.is_valid_transfer_id(raw)
+}
+
+pub fn parse_transfer_id(raw: str) -> viz.contract.TransferId fails { viz.contract.TransferRefusal } {
+    viz.contract.TransferId.parse(raw)?
+}
+
+pub fn transfer_id_from_uuid(u: std.Uuid) -> viz.contract.TransferId {
+    viz.contract.TransferId.from_uuid(u)
+}
+
+pub fn project_id(value: u64) -> viz.contract.Project {
+    viz.contract.Project { value }
+}

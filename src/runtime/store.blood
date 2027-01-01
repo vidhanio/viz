@@ -805,3 +805,160 @@ fn Store.drain_wakeups(mut s: Store, now: viz.contract.Timestamp) -> Vec<viz.con
     }
     targets
 }
+
+priv fn upsert_transfer_record_tx(
+    mut tx: sql.Tx,
+    record: view viz.contract.TransferRecord,
+) needs { sql.Db } fails { sql.Error } {
+    let id = record.manifest.id.value
+    let src_m = "${record.manifest.source.machine.value}"
+    let src_p = record.manifest.source.target.project.value
+    let src_t = record.manifest.source.target.thread.value
+    let dst_m = "${record.manifest.dest_machine.value}"
+    let (dst_p, dst_t): (Option<u64>, Option<u64>) = match record.dest_target {
+        .Some(t) => (.Some(t.project.value), .Some(t.thread.value))
+        .None => (.None, .None)
+    }
+    let harness = record.manifest.harness
+    let payload_bytes = record.manifest.payload_bytes
+    let timer_count = record.manifest.timer_count
+    let stage = record.stage.as_str()
+    let created_at = record.created_at.value
+    let updated_at = record.updated_at.value
+    let _ = tx.exec(sql"""
+INSERT INTO transfers(
+    id, source_machine, source_project, source_thread,
+    dest_machine, dest_project, dest_thread,
+    harness, payload_bytes, timer_count, stage, created_at, updated_at
+)
+VALUES($id, $src_m, $src_p, $src_t, $dst_m, $dst_p, $dst_t, $harness, $payload_bytes, $timer_count, $stage, $created_at, $updated_at)
+ON CONFLICT(id) DO UPDATE SET
+    dest_project = excluded.dest_project,
+    dest_thread = excluded.dest_thread,
+    stage = excluded.stage,
+    updated_at = excluded.updated_at
+""")?
+    let _ = tx.exec(sql"DELETE FROM transfer_items WHERE transfer_id=$id")?
+    for i in 0u64..record.manifest.dirty_files.len() {
+        let val = record.manifest.dirty_files[i]
+        let _ = tx.exec(sql"INSERT INTO transfer_items(transfer_id, kind, position, value) VALUES($id, 'dirty_file', $i, $val)")?
+    }
+    for i in 0u64..record.manifest.local_commits.len() {
+        let val = record.manifest.local_commits[i]
+        let _ = tx.exec(sql"INSERT INTO transfer_items(transfer_id, kind, position, value) VALUES($id, 'local_commit', $i, $val)")?
+    }
+}
+
+priv fn persist_transfer_plan(
+    s: Store,
+    plan: viz.server.TransferPlan,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let token = "${s.instance.value}"
+    let version = plan.version()
+    let action = plan.action_view()
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let changed = match action {
+            .StageSource { .. } | .AbortSource { .. } => {
+                tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
+            }
+            .AdoptDestination(act) => {
+                let r = act.revision.value
+                let nt = act.next_thread
+                let ntm = act.next_timer
+                tx.exec(sql"UPDATE head SET version=version+1, revision=$r, next_thread=$nt, next_timer=$ntm WHERE singleton=1 AND version=$version AND instance=$token")?
+            }
+            .ArchiveSource(act) => {
+                let r = act.revision.value
+                tx.exec(sql"UPDATE head SET version=version+1, revision=$r WHERE singleton=1 AND version=$version AND instance=$token")?
+            }
+        }
+        if changed == 0 { return false }
+        match action {
+            .StageSource { record } => {
+                upsert_transfer_record_tx(mut tx, record)?
+            }
+            .AdoptDestination(act) => {
+                let conv = act.conversation
+                let tid = conv.target.thread.value
+                let pid = conv.target.project.value
+                let title = conv.title
+                let cwd_opt: Option<str> = if conv.cwd.is_empty() { .None } else { .Some(conv.cwd.clone()) }
+                let instr = conv.instructions
+                let h: Option<str> = if conv.next_selection.harness is .Some(v) { .Some(v.value.clone()) } else { .None }
+                let m: Option<str> = if conv.next_selection.model is .Some(v) { .Some(v.value.clone()) } else { .None }
+                let e: Option<str> = if conv.next_selection.effort is .Some(v) { .Some(v.value.clone()) } else { .None }
+                let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, harness, model, effort) VALUES($tid, $pid, $title, NULL, $cwd_opt, 'thread', $instr, $h, $m, $e)")?
+                for tm in act.timers {
+                    insert_timer_row(mut tx, tm)?
+                }
+                for i in 0u64..act.entries.len() {
+                    let ent = act.entries[i]
+                    let cursor = act.base_cursor + i
+                    let entry_pos = i + 1u64
+                    let mapped_turn = act.entry_turns[i]
+                    let kind = ent.kind
+                    let body = ent.body
+                    let indexed: u64 = if !body.is_empty() && (kind == "prompt" || kind == "assistant" || kind == "interrupted") { 1u64 } else { 0u64 }
+                    let _ = tx.exec(sql"INSERT INTO entries(cursor, project_id, thread_id, turn, entry, kind, body, session, sequence, indexed) VALUES($cursor, $pid, $tid, $mapped_turn, $entry_pos, $kind, $body, '0', '0', $indexed)")?
+                    if indexed == 1u64 {
+                        let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $body)")?
+                    }
+                }
+                upsert_transfer_record_tx(mut tx, act.record)?
+            }
+            .ArchiveSource(act) => {
+                let src = act.forwarding.source
+                let dst = act.forwarding.moved_to
+                let pid = src.target.project.value
+                let tid = src.target.thread.value
+                let n = tx.exec(sql"UPDATE threads SET archived=1 WHERE id=$tid AND project_id=$pid")?
+                if n != 1 { fail .Decode }
+                let _ = tx.exec(sql"DELETE FROM timers WHERE project_id=$pid AND thread_id=$tid")?
+                upsert_transfer_record_tx(mut tx, act.record)?
+                let sm = "${src.machine.value}"
+                let sp = src.target.project.value
+                let st = src.target.thread.value
+                let dm = "${dst.machine.value}"
+                let dp = dst.target.project.value
+                let dt = dst.target.thread.value
+                let _ = tx.exec(sql"INSERT OR REPLACE INTO forwarding(source_machine, source_project, source_thread, dest_machine, dest_project, dest_thread) VALUES($sm, $sp, $st, $dm, $dp, $dt)")?
+            }
+            .AbortSource { record } => {
+                upsert_transfer_record_tx(mut tx, record)?
+            }
+        }
+        true
+    })?
+}
+
+fn Store.commit_transfer_plan(
+    mut s: Store,
+    move plan: viz.server.TransferPlan,
+    mut zones: Map<str, time.TimeZone>,
+) -> viz.contract.TransferRecord needs { sql.Db, std.sys.Fs } fails { Error } {
+    if plan.is_noop() {
+        let .Some(rec) = s.state.commit_transfer(move plan) else { fail .Stale }
+        return rec
+    }
+    let adopted_timers: Vec<viz.contract.TimerInfo> = match plan.action_view() {
+        .AdoptDestination(act) => act.timers.clone()
+        _ => []
+    }
+    let removed_timers: Vec<viz.contract.TimerId> = match plan.action_view() {
+        .ArchiveSource(act) => act.removed_timers.clone()
+        _ => []
+    }
+    let changed = persist_transfer_plan(s, plan) catch { _ => fail .Storage }
+    if !changed { fail .Stale }
+    let .Some(rec) = s.state.commit_transfer(move plan) else { fail .Stale }
+    for tid in removed_timers {
+        let _ = s.timers.cancel(tid)
+    }
+    for tm in adopted_timers {
+        if tm.kind is .Repeating { tz, .. } {
+            let _ = load_timezone(mut zones, tz)
+        }
+        s.timers.apply_upsert(tm) catch { _ => fail .Stale }
+    }
+    rec
+}

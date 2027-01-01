@@ -176,14 +176,56 @@ priv fn validate_project(s: cli.Spec, cmd: cli.CmdId, move action: ProjectAction
 
 priv fn validate_thread(s: cli.Spec, cmd: cli.CmdId, move action: ThreadAction, move machine: Option<MachineArg>, caller: CallerEnv, json: bool) -> Parsed {
     match move action {
-        .Move { dir: .None, inherit: false, .. } => {
-            refuse_cmd(s, cmd, "expected either --dir PATH or --inherit")
-        }
-        .Move { dir: .Some(d), inherit: false, thread } => {
-            if !is_abs_dir(d) {
+        .Move { dir, inherit, to, transfer_id, project, dest_dir, abort, thread } => {
+            if to is .Some(dest_m) {
+                if dir.is_some() || inherit {
+                    return refuse_cmd(s, cmd, "--to cannot be combined with --dir or --inherit")
+                }
+                if dest_dir is .Some(d) && !is_abs_dir(d) {
+                    return refuse_cmd(s, cmd, "--dest-dir PATH must be an absolute directory path")
+                }
+                if abort && transfer_id.is_none() {
+                    return refuse_cmd(s, cmd, "--abort requires --transfer-id ID")
+                }
+                let src_label = match machine {
+                    .Some(m) => std.text.ascii_lower_str(m.value)
+                    .None => "local"
+                }
+                if src_label == std.text.ascii_lower_str(dest_m.value) {
+                    return refuse_cmd(s, cmd, "source and destination machines must differ")
+                }
+                return .TransferMove {
+                    args: TransferMoveArgs {
+                        source_machine: move machine,
+                        dest_machine: move dest_m,
+                        thread,
+                        transfer_id,
+                        dest_project: project,
+                        dest_dir,
+                        abort,
+                    },
+                    json,
+                }
+            }
+            if transfer_id.is_some() || project.is_some() || dest_dir.is_some() || abort {
+                return refuse_cmd(s, cmd, "--transfer-id, --project, --dest-dir, and --abort require --to MACHINE")
+            }
+            if dir.is_none() && !inherit {
+                return refuse_cmd(s, cmd, "expected either --dir PATH, --inherit, or --to MACHINE")
+            }
+            if dir is .Some(d) && !is_abs_dir(d) {
                 return refuse_cmd(s, cmd, "--dir PATH must be an absolute directory path")
             }
-            wrap_run(.Thread(.Move { dir: .Some(d), inherit: false, thread }), move machine, json)
+            wrap_run(.Thread(.Move {
+                dir,
+                inherit,
+                to: .None,
+                transfer_id: .None,
+                project: .None,
+                dest_dir: .None,
+                abort: false,
+                thread,
+            }), move machine, json)
         }
         .Set { harness: .None, model: .None, effort: .None, preset: .None, .. } => {
             refuse_cmd(s, cmd, "expected at least one of --harness, --model, --effort, or --as")

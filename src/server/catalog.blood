@@ -124,6 +124,11 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
         return (resolved, c)
     }
     if !project && !s.snapshot.catalog.has_thread(target) { fail .UnknownThread }
+    if intent is .Delete(_) | .Move(_) | .Archive | .Restore | .Wipe | .Rename(_) | .Pause | .Resume | .SetInstructions(_) | .UpdateBot { .. } {
+        for conv in s.snapshot.catalog.threads {
+            if target.includes(conv.target) && s.is_transfer_frozen(conv.target) { fail .Busy }
+        }
+    }
     if intent is .Delete(_) | .Move(_) | .Archive | .Wipe {
         for turn in s.snapshot.turns {
             if target.includes(turn.target) && s.pending.contains(turn.id) { fail .Busy }

@@ -1467,3 +1467,72 @@ test "Phase 2i: --machine, viz machines, --all-machines, conflicts, local-only r
         assert_usage_error(with_local, caller, .Some("/work/repo"))
     }
 }
+
+test "Phase 2j: viz thread move --to parses cross-machine flags and rejects invalid combinations" {
+    // Valid cross-machine move variants.
+    assert(parse(["thread", "move", "1", "--to", "remote"]) is .TransferMove {
+        args: TransferMoveArgs {
+            source_machine: .None,
+            dest_machine: MachineArg { value: "remote" },
+            thread: .Id(1),
+            transfer_id: .None,
+            dest_project: .None,
+            dest_dir: .None,
+            abort: false,
+        },
+        json: false,
+    })
+    assert(parse([
+        "--machine", "boxA", "thread", "move", "MyThread",
+        "--to", "boxB", "--transfer-id", "xfer-123",
+        "--project", "Atlas", "--dest-dir", "/work/adopted", "--json",
+    ]) is .TransferMove {
+        args: TransferMoveArgs {
+            source_machine: .Some(MachineArg { value: "boxA" }),
+            dest_machine: MachineArg { value: "boxB" },
+            thread: .Name("MyThread"),
+            transfer_id: .Some(TransferIdArg { value: "xfer-123" }),
+            dest_project: .Some(.Name("Atlas")),
+            dest_dir: .Some(DirArg { value: "/work/adopted" }),
+            abort: false,
+        },
+        json: true,
+    })
+    assert(parse(["thread", "move", "2", "--to", "remote", "--transfer-id", "xfer-abort-1", "--abort", "--json"]) is .TransferMove {
+        args: TransferMoveArgs {
+            source_machine: .None,
+            dest_machine: MachineArg { value: "remote" },
+            thread: .Id(2),
+            transfer_id: .Some(TransferIdArg { value: "xfer-abort-1" }),
+            dest_project: .None,
+            dest_dir: .None,
+            abort: true,
+        },
+        json: true,
+    })
+
+    // Existing local --dir and --inherit still work cleanly.
+    assert(parse(["thread", "move", "1", "--dir", "/tmp/work"]) is .Run {
+        command: .Thread(.Move { dir: .Some(DirArg { value: "/tmp/work" }), inherit: false, to: .None, .. }),
+        json: false,
+    })
+    assert(parse(["thread", "move", "1", "--inherit"]) is .Run {
+        command: .Thread(.Move { dir: .None, inherit: true, to: .None, .. }),
+        json: false,
+    })
+
+    // Invalid flag combinations rejected at parse time (exit 2).
+    assert_usage_error(["thread", "move", "1"])
+    assert_usage_error(["thread", "move", "1", "--to", "remote", "--dir", "/tmp"])
+    assert_usage_error(["thread", "move", "1", "--to", "remote", "--inherit"])
+    assert_usage_error(["thread", "move", "1", "--dir", "/tmp", "--transfer-id", "xfer-1"])
+    assert_usage_error(["thread", "move", "1", "--dir", "/tmp", "--project", "local"])
+    assert_usage_error(["thread", "move", "1", "--dir", "/tmp", "--dest-dir", "/tmp/d"])
+    assert_usage_error(["thread", "move", "1", "--inherit", "--abort"])
+    assert_usage_error(["thread", "move", "1", "--to", "remote", "--abort"])
+    assert_usage_error(["thread", "move", "1", "--to", "local"])
+    assert_usage_error(["--machine", "remote", "thread", "move", "1", "--to", "remote"])
+    assert_usage_error(["thread", "move", "1", "--to", "remote", "--dest-dir", "relative/path"])
+    assert_usage_error(["thread", "move", "1", "--to", "remote", "--transfer-id", "-bad-id"])
+    assert_usage_error(["thread", "move", "1", "--to", "remote", "--transfer-id", "bad/slash"])
+}

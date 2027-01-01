@@ -331,3 +331,62 @@ allowed_channels = ["300"]
         proc_shutdown_server(move srv, cfg)?
     }
 }
+
+@tag("host")
+test "Phase 2k: systemd socket activation accepts real Unix client and preserves socket path on close" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Random.Live } {
+        // Reject raw_fd < 3 cleanly with IoError.Invalid.
+        for bad_fd in [-1i32, 0i32, 1i32, 2i32] {
+            let err = try {
+                let l = viz.transport.Listener.from_activated_fd(bad_fd)?
+                l.close()?
+                false
+            } catch {
+                std.sys.IoError { kind: .Invalid, .. } => true
+                std.sys.IoError { .. } => false
+            }
+            assert(err)
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("vsa-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("viz.db")?
+        let sock_path = dir.join("activated.sock")?
+        let blob_dir = dir.join("blobs")?
+
+        // Pre-bind a Unix listening socket simulating systemd LISTEN_FDS=1 (fd >= 3).
+        let prebound = std.sys.Unix.listen_with_mode(sock_path, 8, 0o600)?
+        let raw_fd = std.os.into_raw(move prebound)
+        assert(raw_fd >= 3)
+
+        let lock = viz.runtime.StoreLock.acquire(db_path)?
+        defer viz.runtime.StoreLock.release(move lock)
+
+        let machine = viz.contract.Machine { value: 7u64 }
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let rt = viz.runtime.Runtime.open(
+                lock,
+                sock_path,
+                machine,
+                viz.contract.AgentCatalog {},
+                .Some(blob_dir),
+                viz.contract.BlobLimits {},
+                .Some(raw_fd),
+            )?
+            defer viz.runtime.Runtime.close(move rt)?
+
+            // Connect a real Unix client to the pre-bound socket and complete Hello -> Welcome.
+            let client = viz.transport.Stream.connect(sock_path)?
+            defer viz.transport.Stream.close(move client)
+            let peer = rt.accept()?
+            client.send(.Hello(viz.transport.VERSION))?
+            assert(rt.step(peer, viz.contract.Timestamp { value: 1u64 })?)
+            let .Welcome(got_machine, _) = client.receive()? else { assert(false); return }
+            assert(got_machine == machine)
+        }
+
+        // Runtime.close MUST NOT unlink a systemd-activated socket path.
+        assert(std.sys.Fs.exists(sock_path)?)
+        std.sys.Fs.remove(sock_path)?
+    }
+}

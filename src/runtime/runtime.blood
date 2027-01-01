@@ -25,6 +25,7 @@ pub fn StoreLock.release(move lock: StoreLock) needs { std.sys.Fs } {
 
 pub linear struct Runtime {
     priv store: Store
+    priv state_dir: str
     priv blobs: BlobStore
     priv listener: viz.transport.Listener
     priv zones: Map<str, time.TimeZone>
@@ -71,6 +72,7 @@ pub fn Runtime.open(
     agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {},
     blob_dir: Option<str> = .None,
     blob_limits: viz.contract.BlobLimits = viz.contract.BlobLimits {},
+    activated_fd: Option<i32> = .None,
 ) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
     let cwd = if lock.existed {
         ""
@@ -79,9 +81,10 @@ pub fn Runtime.open(
         resolved
     }
     let .Ok(store) = try open_store(lock.existed, machine, cwd, agents) else { fail .Storage }
+    let state_dir = std.path.parent(socket) ?? "."
     let resolved_blob_dir = match blob_dir {
         .Some(dir) => dir.clone()
-        .None => std.path.join(std.path.parent(socket) ?? ".", "blobs")
+        .None => std.path.join(state_dir, "blobs")
     }
     let blobs = BlobStore.new(resolved_blob_dir, blob_limits)
     let zones = Map.new<str, time.TimeZone>()
@@ -94,9 +97,14 @@ pub fn Runtime.open(
     for tz in init_tzs {
         let _ = load_timezone(mut zones, tz)
     }
-    cleanup_stale_socket(socket)?
-    let listener = viz.transport.Listener.bind(socket)?
-    Runtime { store, blobs, listener, zones }
+    let listener = match activated_fd {
+        .Some(raw_fd) => viz.transport.Listener.from_activated_fd(raw_fd)?
+        .None => {
+            cleanup_stale_socket(socket)?
+            viz.transport.Listener.bind(socket)?
+        }
+    }
+    Runtime { store, state_dir, blobs, listener, zones }
 }
 
 pub fn Runtime.set_agent_catalog(mut r: Runtime, catalog: viz.contract.AgentCatalog) {
@@ -369,7 +377,7 @@ pub fn Runtime.handle_request(
     req: viz.transport.Request,
     now: viz.contract.Timestamp,
     cursor: Option<viz.contract.SyncSeq> = .None,
-) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs, std.sys.Process } fails { Error, viz.transport.Error } {
     if r.stopped { fail Error.Interrupted }
     match req {
         .Hello(version) => {
@@ -395,6 +403,19 @@ pub fn Runtime.handle_request(
         .PutBlob { bytes, filename, mime } => handle_put_blob(r.blobs, bytes.view_of(), filename, mime, now)?
         .GetBlob(digest) => handle_get_blob(r.blobs, digest)?
         .CleanupBlobs { retention_ns } => handle_cleanup_blobs(r.store, r.blobs, retention_ns, now)?
+        .TransferStatus(id) => handle_transfer_status(r, id)
+        .TransferPrepare { id, source, dest_machine, dest_harnesses, max_payload_bytes } => {
+            handle_transfer_prepare(mut r, id, source, dest_machine, dest_harnesses, max_payload_bytes, now)?
+        }
+        .TransferAdopt { id, dest_project, dest_dir, digest, bundle_bytes } => {
+            handle_transfer_adopt(mut r, id, dest_project, dest_dir, digest, bundle_bytes.view_of(), now)?
+        }
+        .TransferArchiveSource { id, dest_machine, dest_target } => {
+            handle_transfer_archive_source(mut r, id, dest_machine, dest_target, now)?
+        }
+        .TransferAbort { id } => {
+            handle_transfer_abort(mut r, id, now)?
+        }
         .Submit(cmd) => {
             try {
                 .Reply(r.submit_internal(cmd, now)?)
@@ -408,7 +429,7 @@ pub fn Runtime.handle_request(
 
 // Pump a single peer without waiting for input or buffering output.
 // Any framing or write failure retires that peer only.
-pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.Timestamp) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.transport.Error } {
+pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.Timestamp) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error, viz.transport.Error } {
     if r.stopped { fail .Interrupted }
     errdefer r.listener.drop_peer(id)
     let .Some(req) = r.listener.read(id)? else { return false }

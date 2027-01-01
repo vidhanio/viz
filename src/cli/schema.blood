@@ -385,12 +385,22 @@ pub enum ThreadAction {
         @cli.Command(positional: true, value_name: "TITLE", help: "New thread title")
         title: str
     }
-    /// Override a thread's working directory or return to the project directory.
+    /// Override a thread's working directory, return to the project directory, or move it to another machine.
     Move {
-        @cli.Command(long: "dir", value_name: "PATH", conflicts: "inherit", help: "Existing absolute directory")
+        @cli.Command(long: "dir", value_name: "PATH", conflicts: "inherit to", help: "Existing absolute directory")
         dir: Option<DirArg>
-        @cli.Command(conflicts: "dir", help: "Inherit the project's working directory")
+        @cli.Command(conflicts: "dir to", help: "Inherit the project's working directory")
         inherit: bool
+        @cli.Command(value_name: "MACHINE", conflicts: "dir inherit", help: "Move this thread to another configured machine")
+        to: Option<MachineArg>
+        @cli.Command(long: "transfer-id", value_name: "ID", help: "Explicit transfer ID for idempotent retry or abort (requires --to)")
+        transfer_id: Option<TransferIdArg>
+        @cli.Command(value_name: "PROJECT", help: "Destination project ID or unique exact name (defaults to local; requires --to)")
+        project: Option<TargetRef>
+        @cli.Command(long: "dest-dir", value_name: "PATH", help: "Optional empty absolute destination directory on the target machine (requires --to)")
+        dest_dir: Option<DirArg>
+        @cli.Command(help: "Abort an in-flight transfer before adoption (requires --to and --transfer-id)")
+        abort: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
     }

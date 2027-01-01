@@ -289,6 +289,7 @@ priv fn format_wakeup_prompt(pw: PendingWakeup) -> str {
 pub fn State.plan_deliver_wakeup(s: State, now: viz.contract.Timestamp) -> DeliveryPlan fails { NotFound } {
     let .Some(pw) = s.subscriptions.peek_next_wakeup(s.snapshot.catalog) else { fail NotFound {} }
     let subscriber = pw.subscriber
+    if s.is_transfer_frozen(subscriber) { fail NotFound {} }
     let keys: Vec<WakeupKey> = []
     for item in pw.items { keys.push(item.key) }
     let prompt = format_wakeup_prompt(pw)

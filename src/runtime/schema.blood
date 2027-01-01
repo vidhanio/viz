@@ -257,6 +257,39 @@ CREATE INDEX by_thread ON entries(thread_id, cursor);
 CREATE INDEX by_turn ON entries(turn);
 CREATE INDEX by_project ON entries(project_id, cursor);
 CREATE VIRTUAL TABLE entries_fts USING fts5(body, content='entries', content_rowid='cursor');
+CREATE TABLE transfers (
+    id TEXT PRIMARY KEY CHECK (id <> ''),
+    source_machine TEXT NOT NULL,
+    source_project INTEGER NOT NULL,
+    source_thread INTEGER NOT NULL,
+    dest_machine TEXT NOT NULL,
+    dest_project INTEGER,
+    dest_thread INTEGER,
+    harness TEXT NOT NULL,
+    payload_bytes INTEGER NOT NULL,
+    timer_count INTEGER NOT NULL DEFAULT 0,
+    stage TEXT NOT NULL CHECK (stage IN ('prepared','payload_staged','adopted','source_archived','aborted')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CHECK ((stage IN ('adopted','source_archived')) = (dest_project IS NOT NULL AND dest_thread IS NOT NULL))
+) STRICT;
+CREATE INDEX transfers_by_source ON transfers(source_machine, source_project, source_thread);
+CREATE TABLE transfer_items (
+    transfer_id TEXT NOT NULL REFERENCES transfers(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('dirty_file','local_commit')),
+    position INTEGER NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (transfer_id, kind, position)
+) STRICT;
+CREATE TABLE forwarding (
+    source_machine TEXT NOT NULL,
+    source_project INTEGER NOT NULL,
+    source_thread INTEGER NOT NULL,
+    dest_machine TEXT NOT NULL,
+    dest_project INTEGER NOT NULL,
+    dest_thread INTEGER NOT NULL,
+    PRIMARY KEY (source_machine, source_project, source_thread)
+) STRICT;
 """
 
 fn status_from_str(text: str) -> viz.contract.Status fails { sql.Error } {
@@ -324,6 +357,17 @@ fn wakeup_trigger_from_str(text: str) -> viz.contract.WakeupTrigger fails { sql.
         "interrupted" => .Interrupted
         "question" => .Question
         "direct-message" => .DirectMessage
+        _ => fail .Decode
+    }
+}
+
+fn transfer_stage_from_str(text: str) -> viz.contract.TransferStage fails { sql.Error } {
+    match text {
+        "prepared" => .Prepared
+        "payload_staged" => .PayloadStaged
+        "adopted" => .Adopted
+        "source_archived" => .SourceArchived
+        "aborted" => .Aborted
         _ => fail .Decode
     }
 }

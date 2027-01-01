@@ -1,170 +1,19 @@
 namespace viz.server
 
-/// Maximum allowed byte length for a `TransferId`.
-pub const MAX_TRANSFER_ID_BYTES: u64 = 128
-
-/// Validated non-empty UUID or transfer identifier used for idempotent cross-machine moves.
-@derive(Eq, Ord, Hash)
-pub struct TransferId {
-    pub value: str
-}
-
-impl std.Show for TransferId {
-    fn show(id: TransferId, mut s: str) {
-        s.push(id.value)
-    }
-}
-
-priv fn xfer_is_id_alnum(b: u8) -> bool {
-    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
-}
-
-priv fn xfer_is_id_char(b: u8) -> bool {
-    xfer_is_id_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8
-}
-
-priv fn xfer_valid_id(raw: str) -> bool {
-    let bytes: [u8] = raw
-    if bytes.is_empty() || bytes.len() > MAX_TRANSFER_ID_BYTES { return false }
-    if !xfer_is_id_alnum(bytes[0]) { return false }
-    for b in bytes {
-        if !xfer_is_id_char(b) { return false }
-    }
-    true
-}
-
-/// Parses and validates a `TransferId`.
-/// Accepts canonical UUID strings as well as ASCII identifier tokens (`[A-Za-z0-9][A-Za-z0-9._-]*`).
-pub fn TransferId.parse(raw: str) -> TransferId fails { TransferRefusal } {
-    if !xfer_valid_id(raw) { fail .InvalidId }
-    TransferId { value: raw.clone() }
-}
-
-/// Constructs a `TransferId` from a canonical `std.Uuid`.
-pub fn TransferId.from_uuid(u: std.Uuid) -> TransferId {
-    TransferId { value: u.text() }
-}
-
-/// Returns whether this `TransferId` parses as a valid RFC 9562 UUID.
-pub fn TransferId.is_uuid(id: TransferId) -> bool {
-    (try std.Uuid.parse(id.value)).is_ok()
-}
-
-/// Borrows the underlying identifier string.
-pub fn TransferId.view_str(id: TransferId) -> view str from { id } {
-    id.value
-}
-
-/// Durable lifecycle stage of a cross-machine move.
-@derive(Copy, Eq, Ord, Hash, Show)
-pub enum TransferStage { Prepared, PayloadStaged, Adopted, SourceArchived, Aborted }
-
-/// Returns whether this stage is terminal (`SourceArchived` or `Aborted`).
-pub fn TransferStage.is_terminal(s: TransferStage) -> bool { s is .SourceArchived | .Aborted }
-
-/// Returns whether destination ownership has been durably established.
-pub fn TransferStage.is_adopted(s: TransferStage) -> bool { s is .Adopted | .SourceArchived }
-
-/// Typed refusal reasons for cross-machine transfer validation, adoption, and archival.
-@derive(Eq)
-pub enum TransferRefusal {
-    InvalidId
-    SameMachine
-    UnknownSource
-    ActiveWork
-    LeadProtected
-    BotProtected
-    MissingHarness(str)
-    PayloadTooLarge { bytes: u64, limit: u64 }
-    AlreadyOwnedByOther(viz.contract.Machine)
-    ConflictingTransferId
-    NotAdoptedYet
-}
-
-impl std.Show for TransferRefusal {
-    fn show(r: TransferRefusal, mut s: str) {
-        match r {
-            .InvalidId => s.push("InvalidId")
-            .SameMachine => s.push("SameMachine")
-            .UnknownSource => s.push("UnknownSource")
-            .ActiveWork => s.push("ActiveWork")
-            .LeadProtected => s.push("LeadProtected")
-            .BotProtected => s.push("BotProtected")
-            .MissingHarness(h) => s.push("MissingHarness(${h})")
-            .PayloadTooLarge { bytes, limit } => s.push("PayloadTooLarge(bytes=${bytes}, limit=${limit})")
-            .AlreadyOwnedByOther(m) => s.push("AlreadyOwnedByOther(machine=${m.value})")
-            .ConflictingTransferId => s.push("ConflictingTransferId")
-            .NotAdoptedYet => s.push("NotAdoptedYet")
-        }
-    }
-}
-
-/// Composite `(Machine, Target)` address identifying a thread on a specific machine.
-@derive(Copy, Eq, Ord, Hash)
-pub struct RemoteLocation {
-    pub machine: viz.contract.Machine
-    pub target: viz.contract.Target
-}
-
-/// Immutable transfer plan describing what is moved from source to destination.
-@derive(Eq)
-pub struct TransferManifest {
-    pub id: TransferId
-    pub source: RemoteLocation
-    pub dest_machine: viz.contract.Machine
-    pub harness: str
-    pub payload_bytes: u64
-    pub dirty_files: Vec<str> = []
-    pub local_commits: Vec<str> = []
-    pub timer_count: u64 = 0
-}
-
-/// Durable coordinator record for one cross-machine transfer.
-@derive(Eq)
-pub struct TransferRecord {
-    pub manifest: TransferManifest
-    pub stage: TransferStage
-    pub dest_target: Option<viz.contract.Target> = .None
-    pub created_at: viz.contract.Timestamp
-    pub updated_at: viz.contract.Timestamp
-}
-
-/// Returns the adopted destination `RemoteLocation` once destination ownership is recorded.
-pub fn TransferRecord.destination(r: TransferRecord) -> Option<RemoteLocation> {
-    match r.dest_target {
-        .Some(target) => .Some(RemoteLocation { machine: r.manifest.dest_machine, target })
-        .None => .None
-    }
-}
-
-/// Persisted forwarding entry mapping an archived source thread to its adopted destination.
-@derive(Copy, Eq, Ord, Hash)
-pub struct ForwardingEntry {
-    pub source: RemoteLocation
-    pub moved_to: RemoteLocation
-}
-
-/// Deterministic serializable snapshot of all transfer records and forwarding pointers.
-@derive(Eq)
-pub struct TransferSnapshot {
-    pub records: Vec<TransferRecord> = []
-    pub forwarding: Vec<ForwardingEntry> = []
-}
-
 /// Pure two-phase coordinator governing cross-machine moves, durable adoption, and source archival.
 pub struct TransferCoordinator {
-    priv records: Map<TransferId, TransferRecord>
-    priv active_by_source: Map<RemoteLocation, TransferId>
-    priv adopted_dest: Map<RemoteLocation, TransferId>
-    priv forwarding: Map<RemoteLocation, RemoteLocation>
+    priv records: Map<viz.contract.TransferId, viz.contract.TransferRecord>
+    priv active_by_source: Map<viz.contract.TransferLocation, viz.contract.TransferId>
+    priv adopted_dest: Map<viz.contract.TransferLocation, viz.contract.TransferId>
+    priv forwarding: Map<viz.contract.TransferLocation, viz.contract.TransferLocation>
 }
 
 pub fn TransferCoordinator.new() -> TransferCoordinator {
     TransferCoordinator {
-        records: Map.new<TransferId, TransferRecord>()
-        active_by_source: Map.new<RemoteLocation, TransferId>()
-        adopted_dest: Map.new<RemoteLocation, TransferId>()
-        forwarding: Map.new<RemoteLocation, RemoteLocation>()
+        records: Map.new<viz.contract.TransferId, viz.contract.TransferRecord>()
+        active_by_source: Map.new<viz.contract.TransferLocation, viz.contract.TransferId>()
+        adopted_dest: Map.new<viz.contract.TransferLocation, viz.contract.TransferId>()
+        forwarding: Map.new<viz.contract.TransferLocation, viz.contract.TransferLocation>()
     }
 }
 
@@ -181,36 +30,41 @@ priv fn xfer_has_harness(harnesses: [str], wanted: str) -> bool {
 }
 
 /// Borrows the transfer record for `id`, if known.
-pub fn TransferCoordinator.get_view(c: TransferCoordinator, id: TransferId) -> Option<view TransferRecord> from { c } {
+pub fn TransferCoordinator.get_view(c: TransferCoordinator, id: viz.contract.TransferId) -> Option<view viz.contract.TransferRecord> from { c } {
     c.records.get_view(id)
 }
 
 /// Borrows the currently active (in-flight or adopted-unarchived) transfer for `source`.
 pub fn TransferCoordinator.active_transfer_for(
     c: TransferCoordinator,
-    source: RemoteLocation,
-) -> Option<view TransferRecord> from { c } {
+    source: viz.contract.TransferLocation,
+) -> Option<view viz.contract.TransferRecord> from { c } {
     let .Some(id) = c.active_by_source.get_view(source) else { return .None }
     c.records.get_view(id)
 }
 
+/// Returns whether `loc` was adopted as the destination of a cross-machine transfer.
+pub fn TransferCoordinator.is_adopted_destination(c: TransferCoordinator, loc: viz.contract.TransferLocation) -> bool {
+    c.adopted_dest.contains(loc)
+}
+
 /// Returns whether `source` has been durably archived with a forwarding pointer.
-pub fn TransferCoordinator.is_source_archived(c: TransferCoordinator, source: RemoteLocation) -> bool {
+pub fn TransferCoordinator.is_source_archived(c: TransferCoordinator, source: viz.contract.TransferLocation) -> bool {
     c.forwarding.contains(source)
 }
 
 /// Returns the single adopted destination owner for `id`, if durable adoption has occurred.
-pub fn TransferCoordinator.destination_owner(c: TransferCoordinator, id: TransferId) -> Option<RemoteLocation> {
+pub fn TransferCoordinator.destination_owner(c: TransferCoordinator, id: viz.contract.TransferId) -> Option<viz.contract.TransferLocation> {
     let .Some(rec) = c.records.get_view(id) else { return .None }
     if !rec.stage.is_adopted() { return .None }
     match rec.dest_target {
-        .Some(target) => .Some(RemoteLocation { machine: rec.manifest.dest_machine, target })
+        .Some(target) => .Some(viz.contract.TransferLocation { machine: rec.manifest.dest_machine, target })
         .None => .None
     }
 }
 
 /// Resolves the forwarding pointer for an archived source location (following chained moves safely).
-pub fn TransferCoordinator.lookup_forwarding(c: TransferCoordinator, source: RemoteLocation) -> Option<RemoteLocation> {
+pub fn TransferCoordinator.lookup_forwarding(c: TransferCoordinator, source: viz.contract.TransferLocation) -> Option<viz.contract.TransferLocation> {
     let .Some(first) = c.forwarding.get_cloned(source) else { return .None }
     let cur = first
     let max_hops = c.forwarding.len()
@@ -236,14 +90,14 @@ pub fn TransferCoordinator.forwarding_count(c: TransferCoordinator) -> u64 { c.f
 /// Unsafe moves are refused cleanly with zero state mutation.
 pub fn TransferCoordinator.initiate_move(
     mut c: TransferCoordinator,
-    move manifest: TransferManifest,
+    move manifest: viz.contract.TransferManifest,
     source_is_busy: bool,
     source_kind: viz.contract.ThreadKind,
     dest_harnesses: [str],
     max_payload_bytes: u64,
     now: viz.contract.Timestamp,
-) -> TransferRecord fails { TransferRefusal } {
-    if !xfer_valid_id(manifest.id.value) { fail .InvalidId }
+) -> viz.contract.TransferRecord fails { viz.contract.TransferRefusal } {
+    if !viz.contract.is_valid_transfer_id(manifest.id.value) { fail .InvalidId }
 
     // Idempotent retry / conflict check by TransferId takes precedence over transient source state.
     if c.records.get_view(manifest.id) is .Some(existing) {
@@ -284,7 +138,7 @@ pub fn TransferCoordinator.initiate_move(
 
     let id = manifest.id.clone()
     let source = manifest.source
-    let rec = TransferRecord {
+    let rec = viz.contract.TransferRecord {
         manifest: move manifest
         stage: .Prepared
         dest_target: .None
@@ -300,9 +154,9 @@ pub fn TransferCoordinator.initiate_move(
 /// Idempotent on retries in `PayloadStaged`, `Adopted`, or `SourceArchived` without regressing stage.
 pub fn TransferCoordinator.mark_payload_staged(
     mut c: TransferCoordinator,
-    id: TransferId,
+    id: viz.contract.TransferId,
     now: viz.contract.Timestamp,
-) -> TransferRecord fails { TransferRefusal } {
+) -> viz.contract.TransferRecord fails { viz.contract.TransferRefusal } {
     let .Some(existing) = c.records.get_view(id) else { fail .UnknownSource }
     match existing.stage {
         .Prepared => {
@@ -317,16 +171,16 @@ pub fn TransferCoordinator.mark_payload_staged(
     }
 }
 
-/// Durably adopts the transfer at the destination machine and target.
+/// Durably adopts the transfer at the destination machine and target (single-coordinator transition).
 /// Guarantees a single owner: retries with the same `TransferId` and destination are idempotent,
 /// while any rival destination machine or target fails `AlreadyOwnedByOther`.
 pub fn TransferCoordinator.adopt_at_destination(
     mut c: TransferCoordinator,
-    id: TransferId,
+    id: viz.contract.TransferId,
     dest_machine: viz.contract.Machine,
     dest_target: viz.contract.Target,
     now: viz.contract.Timestamp,
-) -> TransferRecord fails { TransferRefusal } {
+) -> viz.contract.TransferRecord fails { viz.contract.TransferRefusal } {
     let .Some(existing) = c.records.get_view(id) else { fail .UnknownSource }
     if existing.stage == .Aborted { fail .ConflictingTransferId }
     if !xfer_valid_target(dest_target) { fail .UnknownSource }
@@ -347,7 +201,7 @@ pub fn TransferCoordinator.adopt_at_destination(
         fail .AlreadyOwnedByOther(existing.manifest.dest_machine)
     }
 
-    let dest_loc = RemoteLocation { machine: dest_machine, target: dest_target }
+    let dest_loc = viz.contract.TransferLocation { machine: dest_machine, target: dest_target }
     if c.adopted_dest.get_view(dest_loc) is .Some(owner_id) {
         if owner_id != id {
             fail .AlreadyOwnedByOther(dest_machine)
@@ -363,20 +217,60 @@ pub fn TransferCoordinator.adopt_at_destination(
     updated
 }
 
+/// Records durable adoption directly on an independent destination server that has not seen
+/// the source-side `Prepared`/`PayloadStaged` steps. Idempotent on retry by `TransferId`.
+pub fn TransferCoordinator.record_destination_adoption(
+    mut c: TransferCoordinator,
+    move manifest: viz.contract.TransferManifest,
+    dest_target: viz.contract.Target,
+    now: viz.contract.Timestamp,
+) -> viz.contract.TransferRecord fails { viz.contract.TransferRefusal } {
+    if !viz.contract.is_valid_transfer_id(manifest.id.value) { fail .InvalidId }
+    if !xfer_valid_target(manifest.source.target) || !xfer_valid_target(dest_target) { fail .UnknownSource }
+    if manifest.source.machine == manifest.dest_machine { fail .SameMachine }
+
+    if c.records.get_view(manifest.id) is .Some(existing) {
+        if existing.stage.is_adopted() {
+            if existing.manifest.source == manifest.source && existing.manifest.dest_machine == manifest.dest_machine {
+                return existing.to_owned()
+            }
+            fail .ConflictingTransferId
+        }
+        fail .ConflictingTransferId
+    }
+
+    let dest_loc = viz.contract.TransferLocation { machine: manifest.dest_machine, target: dest_target }
+    if c.adopted_dest.contains(dest_loc) {
+        fail .AlreadyOwnedByOther(manifest.dest_machine)
+    }
+
+    let id = manifest.id.clone()
+    let rec = viz.contract.TransferRecord {
+        manifest: move manifest
+        stage: .Adopted
+        dest_target: .Some(dest_target)
+        created_at: now
+        updated_at: now
+    }
+    c.records.insert(id.clone(), rec.clone())
+    c.adopted_dest.insert(dest_loc, id)
+    rec
+}
+
 /// Archives the source thread and records its durable forwarding pointer.
 /// Enforces the ironclad invariant: source can NEVER be archived before `Adopted` (`NotAdoptedYet`).
 /// Idempotent on retry once `SourceArchived`.
 pub fn TransferCoordinator.archive_source_after_adoption(
     mut c: TransferCoordinator,
-    id: TransferId,
+    id: viz.contract.TransferId,
     now: viz.contract.Timestamp,
-) -> TransferRecord fails { TransferRefusal } {
+) -> viz.contract.TransferRecord fails { viz.contract.TransferRefusal } {
     let .Some(existing) = c.records.get_view(id) else { fail .UnknownSource }
     match existing.stage {
         .SourceArchived => existing.to_owned()
         .Adopted => {
             let .Some(dest_target) = existing.dest_target else { fail .NotAdoptedYet }
-            let moved_to = RemoteLocation { machine: existing.manifest.dest_machine, target: dest_target }
+            let moved_to = viz.contract.TransferLocation { machine: existing.manifest.dest_machine, target: dest_target }
             let source = existing.manifest.source
             let updated = existing.to_owned()
             updated.stage = .SourceArchived
@@ -394,9 +288,9 @@ pub fn TransferCoordinator.archive_source_after_adoption(
 /// Refuses to abort once destination adoption has succeeded (`AlreadyOwnedByOther`).
 pub fn TransferCoordinator.abort_before_adoption(
     mut c: TransferCoordinator,
-    id: TransferId,
+    id: viz.contract.TransferId,
     now: viz.contract.Timestamp,
-) -> TransferRecord fails { TransferRefusal } {
+) -> viz.contract.TransferRecord fails { viz.contract.TransferRefusal } {
     let .Some(existing) = c.records.get_view(id) else { fail .UnknownSource }
     match existing.stage {
         .Prepared | .PayloadStaged => {
@@ -414,31 +308,31 @@ pub fn TransferCoordinator.abort_before_adoption(
 }
 
 /// Exports deterministic coordinator state for persistence or restart hydration.
-pub fn TransferCoordinator.export(c: TransferCoordinator) -> TransferSnapshot {
-    let records: Vec<TransferRecord> = []
+pub fn TransferCoordinator.export(c: TransferCoordinator) -> viz.contract.TransferSnapshot {
+    let records: Vec<viz.contract.TransferRecord> = []
     for k in c.records.keys_view() {
         if c.records.get_cloned(k) is .Some(rec) {
             records.push(move rec)
         }
     }
     records.sort_by { a, b => a.manifest.id.cmp(b.manifest.id) }
-    let forwarding: Vec<ForwardingEntry> = []
+    let forwarding: Vec<viz.contract.ForwardingEntry> = []
     for src in c.forwarding.keys_view() {
         if c.forwarding.get_cloned(src) is .Some(moved_to) {
-            forwarding.push(ForwardingEntry { source: src, moved_to })
+            forwarding.push(viz.contract.ForwardingEntry { source: src, moved_to })
         }
     }
     forwarding.sort()
-    TransferSnapshot { records, forwarding }
+    viz.contract.TransferSnapshot { records, forwarding }
 }
 
 /// Deterministically rebuilds a `TransferCoordinator` from a persisted `TransferSnapshot`.
 /// Validates every stage, ownership, and forwarding invariant during restart recovery.
-pub fn hydrate_transfers(snapshot: TransferSnapshot) -> TransferCoordinator fails { TransferRefusal } {
+pub fn hydrate_transfers(snapshot: viz.contract.TransferSnapshot) -> TransferCoordinator fails { viz.contract.TransferRefusal } {
     let c = TransferCoordinator.new()
 
     for rec in snapshot.records {
-        if !xfer_valid_id(rec.manifest.id.value) { fail .InvalidId }
+        if !viz.contract.is_valid_transfer_id(rec.manifest.id.value) { fail .InvalidId }
         if !xfer_valid_target(rec.manifest.source.target) { fail .UnknownSource }
         if rec.manifest.source.machine == rec.manifest.dest_machine { fail .SameMachine }
 
@@ -464,7 +358,7 @@ pub fn hydrate_transfers(snapshot: TransferSnapshot) -> TransferCoordinator fail
             .Adopted | .SourceArchived => {
                 let .Some(dt) = rec.dest_target else { fail .NotAdoptedYet }
                 if !xfer_valid_target(dt) { fail .UnknownSource }
-                let dest_loc = RemoteLocation { machine: rec.manifest.dest_machine, target: dt }
+                let dest_loc = viz.contract.TransferLocation { machine: rec.manifest.dest_machine, target: dt }
                 if c.adopted_dest.contains(dest_loc) { fail .AlreadyOwnedByOther(dest_loc.machine) }
                 if c.active_by_source.contains(src) { fail .AlreadyOwnedByOther(dest_loc.machine) }
                 if c.forwarding.get_cloned(src) is .Some(prev_dest) {
@@ -497,4 +391,585 @@ pub fn hydrate_transfers(snapshot: TransferSnapshot) -> TransferCoordinator fail
     }
 
     c
+}
+
+// ---------------------------------------------------------------------------
+// Two-phase pure State integration for cross-machine moves & adoption
+// ---------------------------------------------------------------------------
+
+pub struct TransferAdoptAction {
+    pub record: viz.contract.TransferRecord
+    pub conversation: viz.contract.Conversation
+    pub timers: Vec<viz.contract.TimerInfo>
+    pub entries: Vec<viz.contract.TransferEntry>
+    pub base_cursor: u64
+    pub entry_turns: Vec<u64>
+    pub revision: viz.contract.Revision
+    pub next_thread: u64
+    pub next_timer: u64
+}
+
+pub struct TransferArchiveAction {
+    pub record: viz.contract.TransferRecord
+    pub forwarding: viz.contract.ForwardingEntry
+    pub removed_timers: Vec<viz.contract.TimerId>
+    pub revision: viz.contract.Revision
+}
+
+pub enum TransferAction {
+    StageSource { record: viz.contract.TransferRecord }
+    AdoptDestination(TransferAdoptAction)
+    ArchiveSource(TransferArchiveAction)
+    AbortSource { record: viz.contract.TransferRecord }
+}
+
+pub struct TransferPlan {
+    priv version: Version
+    priv noop: bool = false
+    priv action: TransferAction
+}
+
+pub fn TransferPlan.version(p: TransferPlan) -> u64 { p.version.number }
+pub fn TransferPlan.is_noop(p: TransferPlan) -> bool { p.noop }
+pub fn TransferPlan.action_view(p: TransferPlan) -> view TransferAction from { p } { p.action }
+
+pub fn TransferPlan.record(p: TransferPlan) -> viz.contract.TransferRecord {
+    match p.action {
+        .StageSource { record } => record.clone()
+        .AdoptDestination(act) => act.record.clone()
+        .ArchiveSource(act) => act.record.clone()
+        .AbortSource { record } => record.clone()
+    }
+}
+
+/// Returns whether `target` currently has an active in-flight transfer on this machine,
+/// freezing mutations and timer/wakeup dispatch to uphold single-owner safety.
+pub fn State.is_transfer_frozen(s: State, target: viz.contract.Target) -> bool {
+    let loc = viz.contract.TransferLocation { machine: s.snapshot.machine, target }
+    s.transfers.active_transfer_for(loc).is_some()
+}
+
+/// Returns whether `target` on this machine was adopted from another machine.
+pub fn State.is_adopted_thread(s: State, target: viz.contract.Target) -> bool {
+    let loc = viz.contract.TransferLocation { machine: s.snapshot.machine, target }
+    s.transfers.is_adopted_destination(loc)
+}
+
+/// Returns the durable `TransferRecord` for `id`, if known on this machine.
+pub fn State.transfer_record(s: State, id: viz.contract.TransferId) -> Option<viz.contract.TransferRecord> {
+    match s.transfers.get_view(id) {
+        .Some(rec) => .Some(rec.to_owned())
+        .None => .None
+    }
+}
+
+/// Exports the coordinator's `TransferSnapshot`.
+pub fn State.transfers_export(s: State) -> viz.contract.TransferSnapshot {
+    s.transfers.export()
+}
+
+priv fn State.effective_thread_harness(s: State, conv: viz.contract.Conversation) -> str {
+    let sel = conv.active_selection.clone() ?? s.snapshot.agents.effective_selection(conv.next_selection)
+    match s.snapshot.agents.effective_harness(sel) {
+        .Some(h) => h.value.clone()
+        .None => match conv.next_selection.harness {
+            .Some(h) => h.value.clone()
+            .None => ""
+        }
+    }
+}
+
+priv fn State.source_is_busy_for_transfer(s: State, target: viz.contract.Target) -> bool {
+    s.has_active_or_pending_turn(target) || s.has_steering_in_flight(target) || s.questions.has_pending(target)
+}
+
+/// Fast pure pre-check on Source before performing Git/bundle I/O.
+/// Returns `(conversation, effective_harness)` or refuses cleanly with zero mutation.
+pub fn State.validate_transfer_source(
+    s: State,
+    id: viz.contract.TransferId,
+    source: viz.contract.Target,
+    dest_machine: viz.contract.Machine,
+    dest_harnesses: [str],
+) -> (viz.contract.Conversation, str) fails { viz.contract.TransferRefusal } {
+    if !viz.contract.is_valid_transfer_id(id.value) { fail .InvalidId }
+    if !xfer_valid_target(source) { fail .UnknownSource }
+    let src_loc = viz.contract.TransferLocation { machine: s.snapshot.machine, target: source }
+    if s.snapshot.machine == dest_machine { fail .SameMachine }
+
+    let conv = for t in s.snapshot.catalog.threads {
+        if t.target == source { break t.clone() }
+    } else {
+        fail .UnknownSource
+    }
+
+    if s.transfers.get_view(id) is .Some(existing) {
+        if existing.stage == .Aborted { fail .ConflictingTransferId }
+        if existing.manifest.source != src_loc || existing.manifest.dest_machine != dest_machine {
+            fail .ConflictingTransferId
+        }
+        return (conv, existing.manifest.harness.clone())
+    }
+
+    match conv.kind {
+        .Lead => fail .LeadProtected
+        .Bot => fail .BotProtected
+        .Thread => {}
+    }
+    if conv.archived {
+        if s.transfers.lookup_forwarding(src_loc) is .Some(moved) {
+            fail .AlreadyOwnedByOther(moved.machine)
+        }
+        fail .ArchivedSource
+    }
+    if s.transfers.forwarding.get_cloned(src_loc) is .Some(moved) {
+        fail .AlreadyOwnedByOther(moved.machine)
+    }
+    if s.transfers.active_by_source.get_cloned(src_loc) is .Some(other_id) {
+        if s.transfers.records.get_view(other_id) is .Some(other_rec) && other_rec.stage.is_adopted() {
+            fail .AlreadyOwnedByOther(other_rec.manifest.dest_machine)
+        }
+        fail .ActiveWork
+    }
+    if s.source_is_busy_for_transfer(source) { fail .ActiveWork }
+
+    let harness = s.effective_thread_harness(conv)
+    if !xfer_has_harness(dest_harnesses, harness) {
+        fail .MissingHarness(harness)
+    }
+    (conv, harness)
+}
+
+/// Pure two-phase plan transitioning Source into `PayloadStaged` (freezing the source thread).
+/// Idempotent on retries with the same `TransferId` and matching manifest.
+pub fn State.plan_transfer_stage(
+    s: State,
+    move manifest: viz.contract.TransferManifest,
+    dest_harnesses: [str],
+    max_payload_bytes: u64,
+    now: viz.contract.Timestamp,
+) -> TransferPlan fails { viz.contract.TransferRefusal } {
+    if !viz.contract.is_valid_transfer_id(manifest.id.value) { fail .InvalidId }
+    if manifest.source.machine != s.snapshot.machine { fail .UnknownSource }
+
+    if s.transfers.get_view(manifest.id) is .Some(existing) {
+        if existing.stage == .Aborted { fail .ConflictingTransferId }
+        if existing.manifest.source != manifest.source || existing.manifest.dest_machine != manifest.dest_machine || existing.manifest.harness != manifest.harness {
+            fail .ConflictingTransferId
+        }
+        if existing.stage is .PayloadStaged | .Adopted | .SourceArchived {
+            return TransferPlan {
+                version: read_version(s),
+                noop: true,
+                action: .StageSource { record: existing.to_owned() },
+            }
+        }
+        let dry = s.transfers.clone()
+        let staged = dry.mark_payload_staged(manifest.id, now)?
+        return TransferPlan {
+            version: read_version(s),
+            noop: false,
+            action: .StageSource { record: staged },
+        }
+    }
+
+    let conv = for t in s.snapshot.catalog.threads {
+        if t.target == manifest.source.target { break t.clone() }
+    } else {
+        fail .UnknownSource
+    }
+    if conv.archived {
+        if s.transfers.lookup_forwarding(manifest.source) is .Some(moved) {
+            fail .AlreadyOwnedByOther(moved.machine)
+        }
+        fail .ArchivedSource
+    }
+
+    let dry = s.transfers.clone()
+    let id = manifest.id.clone()
+    let _ = dry.initiate_move(
+        move manifest,
+        s.source_is_busy_for_transfer(conv.target),
+        conv.kind,
+        dest_harnesses,
+        max_payload_bytes,
+        now,
+    )?
+    let staged = dry.mark_payload_staged(id, now)?
+    TransferPlan {
+        version: read_version(s),
+        noop: false,
+        action: .StageSource { record: staged },
+    }
+}
+
+/// Fast pure pre-check on Destination before unpacking any bundle to disk.
+/// Returns `.Some(existing)` if already durably adopted for `id` (idempotent retry),
+/// or `.None` if fresh adoption is allowed.
+pub fn State.check_transfer_adopt(
+    s: State,
+    id: viz.contract.TransferId,
+    dest_project: viz.contract.Project,
+    harness: str,
+) -> Option<viz.contract.TransferRecord> fails { viz.contract.TransferRefusal } {
+    if !viz.contract.is_valid_transfer_id(id.value) { fail .InvalidId }
+    if s.transfers.get_view(id) is .Some(existing) {
+        if existing.stage.is_adopted() {
+            return .Some(existing.to_owned())
+        }
+        fail .ConflictingTransferId
+    }
+    let has_proj = for p in s.snapshot.catalog.projects {
+        if p.id == dest_project { break true }
+    } else {
+        false
+    }
+    if !has_proj { fail .UnknownDestProject }
+    if !s.snapshot.agents.harnesses.is_empty() {
+        let wanted = viz.contract.HarnessName { value: harness.clone() }
+        if s.snapshot.agents.find_harness(wanted).is_none() {
+            fail .MissingHarness(harness.clone())
+        }
+    }
+    .None
+}
+
+priv fn build_adopted_timers(
+    dest_target: viz.contract.Target,
+    raw_timers: [viz.contract.TransferTimer],
+    start_timer_id: u64,
+    existing_count: u64,
+) -> (Vec<viz.contract.TimerInfo>, u64) {
+    let out: Vec<viz.contract.TimerInfo> = []
+    let next_id = start_timer_id
+    let seen_names = Set.new<str>()
+    for t in raw_timers {
+        if existing_count + out.len() >= viz.contract.MAX_TIMERS || next_id == std.u64.MAX { break }
+        if t.prompt.trim().is_empty() { continue }
+        let kind: viz.contract.TimerKind = match t.kind {
+            "once" => .Once { due_at: viz.contract.Timestamp { value: t.due_at } }
+            "repeating" | "cron" => {
+                if !viz.contract.is_valid_schedule_name(t.name) || t.cron.trim().is_empty() || t.tz.trim().is_empty() {
+                    continue
+                }
+                if !seen_names.insert(t.name.clone()) { continue }
+                .Repeating {
+                    name: viz.contract.ScheduleName { value: t.name.clone() },
+                    cron: t.cron.clone(),
+                    tz: t.tz.clone(),
+                }
+            }
+            _ => continue
+        }
+        out.push(viz.contract.TimerInfo {
+            id: viz.contract.TimerId { value: next_id },
+            target: dest_target,
+            kind,
+            prompt: t.prompt.clone(),
+            next_due: viz.contract.Timestamp { value: t.next_due },
+            last_fired: .None,
+        })
+        next_id += 1
+    }
+    (out, next_id)
+}
+
+/// Pure two-phase plan for durable Destination adoption.
+/// Idempotent on retry by `TransferId`: never allocates a second thread on retry.
+pub fn State.plan_transfer_adopt(
+    s: State,
+    move manifest: viz.contract.TransferManifest,
+    dest_project: viz.contract.Project,
+    title: str,
+    cwd: str,
+    instructions: str,
+    selection: viz.contract.AgentSelection,
+    timers: Vec<viz.contract.TransferTimer>,
+    entries: Vec<viz.contract.TransferEntry>,
+    now: viz.contract.Timestamp,
+) -> TransferPlan fails { viz.contract.TransferRefusal } {
+    if !viz.contract.is_valid_transfer_id(manifest.id.value) { fail .InvalidId }
+    if manifest.dest_machine != s.snapshot.machine { fail .AlreadyOwnedByOther(manifest.dest_machine) }
+    if manifest.source.machine == s.snapshot.machine { fail .SameMachine }
+
+    if s.transfers.get_view(manifest.id) is .Some(existing) {
+        if existing.stage.is_adopted() {
+            if existing.manifest.source != manifest.source || existing.manifest.dest_machine != s.snapshot.machine {
+                fail .ConflictingTransferId
+            }
+            let existing_rec = existing.to_owned()
+            let existing_target = existing_rec.dest_target ?? viz.contract.Target { project: dest_project, thread: viz.contract.Thread { value: 1 } }
+            return TransferPlan {
+                version: read_version(s),
+                noop: true,
+                action: .AdoptDestination(TransferAdoptAction {
+                    record: existing_rec,
+                    conversation: viz.contract.Conversation { target: existing_target, title: title.clone(), cwd: cwd.clone() },
+                    timers: [],
+                    entries: [],
+                    base_cursor: 0u64,
+                    entry_turns: [],
+                    revision: s.snapshot.revision,
+                    next_thread: s.next_thread,
+                    next_timer: s.next_timer,
+                }),
+            }
+        }
+        fail .ConflictingTransferId
+    }
+
+    let _ = s.check_transfer_adopt(manifest.id, dest_project, manifest.harness)?
+
+    if s.next_thread == std.u64.MAX { fail .ConflictingTransferId }
+    let dest_thread = viz.contract.Thread { value: s.next_thread }
+    let dest_target = viz.contract.Target { project: dest_project, thread: dest_thread }
+    let next_thread = s.next_thread + 1
+
+    let resolved_title = if title.trim().is_empty() || title.len() > 128 || title.contains("\0") {
+        "Thread ${dest_thread.value}"
+    } else {
+        title.clone()
+    }
+    let safe_instr = if instructions.len() > viz.contract.MAX_INSTRUCTIONS || instructions.contains("\0") {
+        ""
+    } else {
+        instructions.clone()
+    }
+    let conversation = viz.contract.Conversation {
+        target: dest_target,
+        title: resolved_title,
+        parent: .None,
+        cwd: cwd.clone(),
+        kind: .Thread,
+        instructions: safe_instr,
+        next_selection: selection.clone(),
+    }
+
+    let (adopted_timers, next_timer) = build_adopted_timers(
+        dest_target,
+        timers.view_of(),
+        s.next_timer,
+        s.snapshot.timers.len(),
+    )
+
+    let trimmed_entries: Vec<viz.contract.TransferEntry> = []
+    let entry_turns: Vec<u64> = []
+    let base_rev = s.snapshot.revision.value + 1u64
+    let base_cursor = base_rev * 3u64
+    let turn_map = Map.new<u64, u64>()
+    let next_mapped_turn = base_rev
+    let max_mapped_turn = base_rev
+    for e in entries {
+        if trimmed_entries.len() >= viz.contract.MAX_TRANSFER_ENTRIES { break }
+        let mapped = match turn_map.lookup(e.turn) {
+            .Some(v) => v
+            .None => {
+                let assigned = next_mapped_turn
+                turn_map.insert(e.turn, assigned)
+                next_mapped_turn += 1u64
+                if assigned > max_mapped_turn { max_mapped_turn = assigned }
+                assigned
+            }
+        }
+        entry_turns.push(mapped)
+        trimmed_entries.push(e.clone())
+    }
+    let cursor_rev = if trimmed_entries.is_empty() {
+        base_rev
+    } else {
+        let last_cursor = base_cursor + trimmed_entries.len() - 1u64
+        (last_cursor / 3u64) + 1u64
+    }
+    let new_rev = viz.contract.Revision { value: std.num.max(max_mapped_turn, cursor_rev) }
+
+    let dry = s.transfers.clone()
+    let rec = dry.record_destination_adoption(move manifest, dest_target, now)?
+
+    TransferPlan {
+        version: read_version(s),
+        noop: false,
+        action: .AdoptDestination(TransferAdoptAction {
+            record: rec,
+            conversation,
+            timers: adopted_timers,
+            entries: trimmed_entries,
+            base_cursor,
+            entry_turns,
+            revision: new_rev,
+            next_thread,
+            next_timer,
+        }),
+    }
+}
+
+/// Pure two-phase plan for archiving the source thread AFTER durable destination adoption.
+/// Enforces the ironclad `NotAdoptedYet` refusal if destination target is missing/invalid.
+/// Idempotent on retry once `SourceArchived`.
+pub fn State.plan_transfer_archive_source(
+    s: State,
+    id: viz.contract.TransferId,
+    dest_machine: viz.contract.Machine,
+    dest_target: viz.contract.Target,
+    now: viz.contract.Timestamp,
+) -> TransferPlan fails { viz.contract.TransferRefusal } {
+    if !viz.contract.is_valid_transfer_id(id.value) { fail .InvalidId }
+    let .Some(existing) = s.transfers.get_view(id) else { fail .UnknownSource }
+    if existing.stage == .Aborted { fail .NotAdoptedYet }
+    if !xfer_valid_target(dest_target) { fail .NotAdoptedYet }
+    if dest_machine != existing.manifest.dest_machine {
+        fail .AlreadyOwnedByOther(existing.manifest.dest_machine)
+    }
+
+    let moved_to = viz.contract.TransferLocation { machine: dest_machine, target: dest_target }
+    let forwarding = viz.contract.ForwardingEntry { source: existing.manifest.source, moved_to }
+
+    if existing.stage == .SourceArchived {
+        if existing.dest_target != .Some(dest_target) {
+            fail .AlreadyOwnedByOther(existing.manifest.dest_machine)
+        }
+        return TransferPlan {
+            version: read_version(s),
+            noop: true,
+            action: .ArchiveSource(TransferArchiveAction {
+                record: existing.to_owned(),
+                forwarding,
+                removed_timers: [],
+                revision: s.snapshot.revision,
+            }),
+        }
+    }
+
+    if !(existing.stage is .PayloadStaged | .Adopted) {
+        fail .NotAdoptedYet
+    }
+
+    let dry = s.transfers.clone()
+    let _ = dry.adopt_at_destination(id, dest_machine, dest_target, now)?
+    let archived = dry.archive_source_after_adoption(id, now)?
+
+    let removed_timers: Vec<viz.contract.TimerId> = []
+    for t in s.snapshot.timers {
+        if t.target == archived.manifest.source.target {
+            removed_timers.push(t.id)
+        }
+    }
+
+    TransferPlan {
+        version: read_version(s),
+        noop: false,
+        action: .ArchiveSource(TransferArchiveAction {
+            record: archived,
+            forwarding,
+            removed_timers,
+            revision: s.snapshot.revision.next(),
+        }),
+    }
+}
+
+/// Pure two-phase plan for aborting an un-adopted transfer on Source, unfreezing the thread.
+/// Refuses `AlreadyOwnedByOther` once adopted/archived.
+pub fn State.plan_transfer_abort(
+    s: State,
+    id: viz.contract.TransferId,
+    now: viz.contract.Timestamp,
+) -> TransferPlan fails { viz.contract.TransferRefusal } {
+    if !viz.contract.is_valid_transfer_id(id.value) { fail .InvalidId }
+    let .Some(existing) = s.transfers.get_view(id) else { fail .UnknownSource }
+    if existing.stage == .Aborted {
+        return TransferPlan {
+            version: read_version(s),
+            noop: true,
+            action: .AbortSource { record: existing.to_owned() },
+        }
+    }
+    let dry = s.transfers.clone()
+    let aborted = dry.abort_before_adoption(id, now)?
+    TransferPlan {
+        version: read_version(s),
+        noop: false,
+        action: .AbortSource { record: aborted },
+    }
+}
+
+/// Commits a version-checked `TransferPlan` in place after durable SQLite persistence.
+pub fn State.commit_transfer(mut s: State, move plan: TransferPlan) -> Option<viz.contract.TransferRecord> {
+    if read_version(s) != plan.version { return .None }
+    let TransferPlan { noop, action, .. } = move plan
+    if noop {
+        return match move action {
+            .StageSource { record } => .Some(record)
+            .AdoptDestination(act) => .Some(act.record)
+            .ArchiveSource(act) => .Some(act.record)
+            .AbortSource { record } => .Some(record)
+        }
+    }
+    s.version += 1
+    match move action {
+        .StageSource { record } => {
+            let id = record.manifest.id.clone()
+            let src = record.manifest.source
+            s.transfers.records.insert(id.clone(), record.clone())
+            s.transfers.active_by_source.insert(src, id)
+            .Some(record)
+        }
+        .AdoptDestination(act) => {
+            let id = act.record.manifest.id.clone()
+            let dest_target = act.conversation.target
+            let dest_loc = viz.contract.TransferLocation { machine: s.snapshot.machine, target: dest_target }
+            s.transfers.records.insert(id.clone(), act.record.clone())
+            s.transfers.adopted_dest.insert(dest_loc, id)
+            s.snapshot.catalog.threads.push(act.conversation.clone())
+            s.next_thread = std.num.max(s.next_thread, act.next_thread)
+            s.next_timer = std.num.max(s.next_timer, act.next_timer)
+            let timers_changed = !act.timers.is_empty()
+            for tm in act.timers {
+                s.snapshot.timers.push(tm.clone())
+            }
+            if timers_changed {
+                sort_timers(mut s.snapshot.timers)
+            }
+            if !act.entries.is_empty() {
+                s.bump_entries(dest_target, act.entries.len())
+            }
+            s.snapshot.revision = act.revision
+            s.push_delta(.Catalog { revision: act.revision, catalog: s.snapshot.catalog.clone() })
+            if timers_changed {
+                s.push_delta(.Timers { revision: act.revision, timers: s.snapshot.timers.clone() })
+            }
+            .Some(act.record)
+        }
+        .ArchiveSource(act) => {
+            let id = act.record.manifest.id.clone()
+            let src = act.forwarding.source
+            let moved_to = act.forwarding.moved_to
+            s.transfers.records.insert(id.clone(), act.record.clone())
+            let _ = s.transfers.active_by_source.remove(src)
+            s.transfers.adopted_dest.insert(moved_to, id)
+            s.transfers.forwarding.insert(src, moved_to)
+            for conv in mut s.snapshot.catalog.threads {
+                if conv.target == src.target {
+                    conv.archived = true
+                    conv.moved_to = .Some(moved_to)
+                    break
+                }
+            }
+            let timers_changed = !act.removed_timers.is_empty()
+            if timers_changed {
+                s.snapshot.timers = s.snapshot.timers.filter { t => t.target != src.target }
+            }
+            s.snapshot.revision = act.revision
+            s.push_delta(.Catalog { revision: act.revision, catalog: s.snapshot.catalog.clone() })
+            if timers_changed {
+                s.push_delta(.Timers { revision: act.revision, timers: s.snapshot.timers.clone() })
+            }
+            .Some(act.record)
+        }
+        .AbortSource { record } => {
+            let id = record.manifest.id.clone()
+            let src = record.manifest.source
+            s.transfers.records.insert(id, record.clone())
+            let _ = s.transfers.active_by_source.remove(src)
+            .Some(record)
+        }
+    }
 }

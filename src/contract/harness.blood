@@ -6,16 +6,16 @@ pub const MAX_MODELS: u64 = 32
 pub const MAX_EFFORTS: u64 = 32
 pub const MAX_AGENT_NAME: u64 = 128
 
-@derive(Eq, Ord, Hash, bind.Pack)
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
 pub struct HarnessName { pub value: str }
 
-@derive(Eq, Ord, Hash, bind.Pack)
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
 pub struct PresetName { pub value: str }
 
-@derive(Eq, Ord, Hash, bind.Pack)
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
 pub struct ModelName { pub value: str }
 
-@derive(Eq, Ord, Hash, bind.Pack)
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
 pub struct EffortLevel { pub value: str }
 
 /// Monotonic generation token used to fence out late or duplicate probe results.
@@ -26,7 +26,7 @@ pub fn ProbeGen.next(g: ProbeGen) -> ProbeGen {
     ProbeGen { value: g.value + 1 }
 }
 
-@derive(Eq, bind.Pack)
+@derive(Eq, Show, bind.Pack, std.Json)
 pub struct AgentSelection {
     pub harness: Option<HarnessName> = .None
     pub model: Option<ModelName> = .None

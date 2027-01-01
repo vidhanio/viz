@@ -57,6 +57,7 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
         }
         .RunOn { machine, command, json } => run_on_machine(command, machine, json, path(.State), path(.Config))?
         .Federated { command, json } => run_federated_command(command, json, path(.State), path(.Config))?
+        .TransferMove { args: move_args, json } => run_transfer_move_command(move_args, json, path(.State), path(.Config))?
         .Git { command, json } => run_git_command(command, json)?
         .Worktree { command, json } => run_worktree_command(move command, json)?
         .RunWorktree { args: wt_run, json } => {

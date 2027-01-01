@@ -181,6 +181,7 @@ pub fn State.plan_fire_timer(
         }
     }
     let .Some(existing) = found else { fail NotFound {} }
+    if s.is_transfer_frozen(existing.target) { fail NotFound {} }
     if next_entry is .Some(updated) {
         if updated.id != timer_id || updated.target != existing.target { fail NotFound {} }
         next_timers.push(updated.clone())

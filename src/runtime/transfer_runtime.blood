@@ -1,0 +1,518 @@
+namespace viz.runtime
+
+// Phase 2j runtime handlers for cross-machine thread moves and durable adoption:
+// - Source packing: Git bundle creation (`git bundle create`), local commits, dirty & deleted files,
+//   timers, and transcript entries -> SHA-256 verified tar archive + durable `PayloadStaged` freeze.
+// - Destination adoption: idempotent retry check, in-memory digest/bundle validation, Git restore +
+//   dirty overlay + deletions, and single atomic SQLite commit of thread + timers + entries + transfer.
+
+priv const XFER_GIT_TIMEOUT_NS: u64 = 30_000_000_000u64
+priv const XFER_MAX_COMMITS: u64 = 256u64
+
+priv struct TransferGitError {
+    priv message: str
+}
+
+priv fn run_transfer_git(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { TransferGitError } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.timeout_ns = XFER_GIT_TIMEOUT_NS
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail TransferGitError { message: "failed running git: ${e}" }
+    }
+    if out.timed_out { fail TransferGitError { message: "git command timed out" } }
+    match out.status {
+        .Code { code: 0u8 } => out
+        .Code { code } => fail TransferGitError { message: "git exited ${code}: ${out.stderr.trim()}" }
+        .Signal { number } => fail TransferGitError { message: "git killed by signal ${number}" }
+        .Unknown => fail TransferGitError { message: "git ended with unknown status" }
+    }
+}
+
+priv struct SourceGitData {
+    priv pack_root: str
+    priv base_branch: Option<str> = .None
+    priv head_oid: Option<str> = .None
+    priv local_commits: Vec<str> = []
+    priv dirty_files: Vec<str> = []
+    priv deleted_files: Vec<str> = []
+    priv repo_bundle: Option<Vec<u8>> = .None
+}
+
+priv fn collect_head_commits_inner(repo: git.Repo, head_oid: git.Oid) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, git.Error } {
+    let store = git.object.Store.open(repo)?
+    let walk = git.rev.Walk.new(git.rev.WalkOptions { max_count: XFER_MAX_COMMITS })
+    walk.push(head_oid)
+    let entries = walk.walk(mut store)?
+    let out: Vec<str> = []
+    for entry in entries {
+        out.push(entry.oid.to_hex())
+    }
+    out
+}
+
+priv fn collect_head_commits(repo: git.Repo, head_oid: git.Oid) -> Vec<str> needs { std.sys.Fs } {
+    let walked: Option<Vec<str>> = try collect_head_commits_inner(repo, head_oid)
+    walked ?? [head_oid.to_hex()]
+}
+
+priv fn collect_source_git(
+    cwd: str,
+    state_dir: str,
+    transfer_id: viz.contract.TransferId,
+    max_payload_bytes: u64,
+) -> SourceGitData needs { std.sys.Fs, std.sys.Process } fails { viz.contract.TransferRefusal } {
+    if cwd.is_empty() {
+        return SourceGitData { pack_root: "." }
+    }
+    let opened = try open_repo(cwd)
+    let (repo_root, repo) = match move opened {
+        .Ok(pair) => pair
+        .Err(.NotARepo { .. } | .BareRepo { .. }) => return SourceGitData { pack_root: cwd.clone() }
+        .Err(err) => fail .BundleInvalid("failed inspecting git repository: ${err}")
+    }
+    let has_head_file = std.sys.Fs.exists(std.path.join(repo.git_dir, "HEAD")) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !has_head_file {
+        return SourceGitData { pack_root: cwd.clone() }
+    }
+
+    let status = repo_status_with_repo(repo_root, repo) catch {
+        err => fail .BundleInvalid("failed reading git status: ${err}")
+    }
+    let base_branch: Option<str> = status.head_branch.map { move b => b.value }
+    let head_oid_str: Option<str> = status.head_oid.map { move o => o.value }
+
+    let local_commits: Vec<str> = []
+    let repo_bundle: Option<Vec<u8>> = .None
+    let head_git_oid_outer: Option<Option<git.Oid>> = try git.refs.resolve_head(repo)
+    let head_git_oid: Option<git.Oid> = head_git_oid_outer ?? .None
+    if head_git_oid is .Some(oid) {
+        local_commits = collect_head_commits(repo, oid)
+        let tmp_dir = std.path.join(state_dir, "adopted")
+        std.sys.Fs.make_dir_all(tmp_dir) catch {
+            e => fail .BundleInvalid("failed creating temp bundle dir: ${e}")
+        }
+        let tmp_bundle = std.path.join(tmp_dir, ".tmp-pack-${transfer_id.value}.bundle")
+        defer { let _ = try std.sys.Fs.remove(tmp_bundle) }
+
+        let _ = run_transfer_git([
+            "-C", repo_root.path.clone(),
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false",
+            "bundle", "create", tmp_bundle.clone(), "HEAD",
+        ]) catch {
+            err => fail .BundleInvalid("git bundle create failed: ${err.message}")
+        }
+        let st = std.sys.Fs.lstat(tmp_bundle) catch {
+            e => fail .BundleInvalid("failed stating git bundle: ${e}")
+        }
+        if st.len > max_payload_bytes {
+            fail .PayloadTooLarge { bytes: st.len, limit: max_payload_bytes }
+        }
+        let buf = std.sys.Fs.read_regular_bounded_nofollow(tmp_bundle, max_payload_bytes) catch {
+            e => fail .BundleInvalid("failed reading git bundle: ${e}")
+        }
+        repo_bundle = .Some(std.bytes.Bytes.into_vec(move buf))
+    }
+
+    let seen = Set.new<str>()
+    let dirty_files: Vec<str> = []
+    let deleted_files: Vec<str> = []
+    for entry in status.entries {
+        if !seen.insert(entry.path.clone()) { continue }
+        let safe = SafeRelPath.parse(entry.path) catch {
+            e => fail .BundleInvalid("unsafe dirty path '${entry.path}': ${e}")
+        }
+        let exists_opt = verify_rel_path_no_symlinks(repo_root.path, safe, false) catch {
+            e => fail .BundleInvalid("unsafe working tree path '${safe.value}': ${e}")
+        }
+        if exists_opt.is_some() {
+            dirty_files.push(safe.value.clone())
+        } else {
+            deleted_files.push(safe.value.clone())
+        }
+    }
+    dirty_files.sort()
+    deleted_files.sort()
+
+    SourceGitData {
+        pack_root: repo_root.path.clone(),
+        base_branch,
+        head_oid: head_oid_str,
+        local_commits,
+        dirty_files,
+        deleted_files,
+        repo_bundle,
+    }
+}
+
+priv fn collect_thread_transfer_timers(
+    timers: [viz.contract.TimerInfo],
+    target: viz.contract.Target,
+) -> Vec<viz.contract.TransferTimer> {
+    let out: Vec<viz.contract.TransferTimer> = []
+    for t in timers {
+        if t.target != target { continue }
+        match t.kind {
+            .Once { due_at } => out.push(viz.contract.TransferTimer {
+                id: t.id.value,
+                kind: "once",
+                name: "",
+                cron: "",
+                tz: "UTC",
+                prompt: t.prompt.clone(),
+                due_at: due_at.value,
+                next_due: t.next_due.value,
+            })
+            .Repeating { name, cron, tz } => out.push(viz.contract.TransferTimer {
+                id: t.id.value,
+                kind: "repeating",
+                name: name.value.clone(),
+                cron: cron.clone(),
+                tz: tz.clone(),
+                prompt: t.prompt.clone(),
+                due_at: 0u64,
+                next_due: t.next_due.value,
+            })
+        }
+    }
+    out
+}
+
+priv fn map_bundle_err_to_refusal(err: BundleError) -> viz.contract.TransferRefusal {
+    match err {
+        .TooLarge { bytes, limit } => .PayloadTooLarge { bytes, limit }
+        other => .BundleInvalid(std.text.show(other))
+    }
+}
+
+priv fn resolve_adopt_dest_dir(
+    state_dir: str,
+    transfer_id: viz.contract.TransferId,
+    explicit_dir: Option<str>,
+) -> (str, bool) needs { std.sys.Fs } fails { viz.contract.TransferRefusal } {
+    match explicit_dir {
+        .Some(raw) => {
+            if raw.trim().is_empty() || raw.len() > 1024 || raw.contains("\0") || !std.path.is_abs_in(.Posix, raw) {
+                fail .InvalidDestDir("destination directory must be an absolute POSIX path (<= 1024 bytes)")
+            }
+            verify_dir_no_symlinks(raw, false) catch {
+                e => fail .InvalidDestDir("unsafe destination directory: ${e}")
+            }
+            let existed = std.sys.Fs.exists(raw) catch {
+                e => fail .InvalidDestDir("cannot stat destination directory: ${e}")
+            }
+            if existed {
+                let items = std.sys.Fs.list(raw) catch {
+                    e => fail .InvalidDestDir("cannot list destination directory: ${e}")
+                }
+                if !items.is_empty() {
+                    fail .InvalidDestDir("destination directory '${raw}' is not empty")
+                }
+            }
+            (raw.clone(), !existed)
+        }
+        .None => {
+            let adopted_root = std.path.join(state_dir, "adopted")
+            let dir = std.path.join(adopted_root, transfer_id.value)
+            verify_dir_no_symlinks(dir, false) catch {
+                e => fail .InvalidDestDir("unsafe adopted directory: ${e}")
+            }
+            let existed = std.sys.Fs.exists(dir) catch {
+                e => fail .InvalidDestDir("cannot stat adopted directory: ${e}")
+            }
+            if existed {
+                // Clean any partial uncommitted unpack left behind by an earlier crash before DB commit.
+                std.sys.Fs.remove_tree(dir) catch {
+                    e => fail .InvalidDestDir("cannot clean prior uncommitted adopt dir: ${e}")
+                }
+            }
+            (dir, true)
+        }
+    }
+}
+
+priv fn restore_transfer_workspace(
+    staged: StagedTransferBundle,
+    dest_dir: str,
+    state_dir: str,
+    transfer_id: viz.contract.TransferId,
+) needs { std.sys.Fs, std.sys.Process } fails { viz.contract.TransferRefusal } {
+    if staged.repo_bundle is .Some(repo_bytes) {
+        let tmp_dir = std.path.join(state_dir, "adopted")
+        std.sys.Fs.make_dir_all(tmp_dir) catch {
+            e => fail .BundleInvalid("failed creating temp dir: ${e}")
+        }
+        let tmp_bundle = std.path.join(tmp_dir, ".tmp-adopt-${transfer_id.value}.bundle")
+        std.sys.Fs.write(tmp_bundle, repo_bytes) catch {
+            e => fail .BundleInvalid("failed writing temp repo.bundle: ${e}")
+        }
+        defer { let _ = try std.sys.Fs.remove(tmp_bundle) }
+
+        std.sys.Fs.make_dir_all(dest_dir) catch {
+            e => fail .BundleInvalid("failed creating destination dir: ${e}")
+        }
+        let _ = run_transfer_git([
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "core.fsmonitor=false",
+            "init", "--quiet", "--", dest_dir.clone(),
+        ]) catch {
+            err => fail .BundleInvalid("git init failed: ${err.message}")
+        }
+        let checkout_branch: Option<str> = match staged.metadata.base_branch {
+            .Some(b) if git.refs.is_safe_ref_name(b) && !b.starts_with("-") => .Some(b.clone())
+            _ => .None
+        }
+        match checkout_branch {
+            .Some(branch) => {
+                let _ = run_transfer_git([
+                    "-C", dest_dir.clone(),
+                    "-c", "core.hooksPath=/dev/null",
+                    "-c", "core.fsmonitor=false",
+                    "fetch", "--quiet", tmp_bundle.clone(), "HEAD:refs/heads/${branch}",
+                ]) catch {
+                    err => fail .BundleInvalid("git fetch bundle failed: ${err.message}")
+                }
+                let _ = run_transfer_git([
+                    "-C", dest_dir.clone(),
+                    "-c", "core.hooksPath=/dev/null",
+                    "-c", "core.fsmonitor=false",
+                    "checkout", "--quiet", "-f", branch,
+                ]) catch {
+                    err => fail .BundleInvalid("git checkout failed: ${err.message}")
+                }
+            }
+            .None => {
+                let _ = run_transfer_git([
+                    "-C", dest_dir.clone(),
+                    "-c", "core.hooksPath=/dev/null",
+                    "-c", "core.fsmonitor=false",
+                    "fetch", "--quiet", tmp_bundle.clone(), "HEAD",
+                ]) catch {
+                    err => fail .BundleInvalid("git fetch bundle failed: ${err.message}")
+                }
+                let _ = run_transfer_git([
+                    "-C", dest_dir.clone(),
+                    "-c", "core.hooksPath=/dev/null",
+                    "-c", "core.fsmonitor=false",
+                    "checkout", "--quiet", "-f", "FETCH_HEAD",
+                ]) catch {
+                    err => fail .BundleInvalid("git checkout FETCH_HEAD failed: ${err.message}")
+                }
+            }
+        }
+    } else {
+        std.sys.Fs.make_dir_all(dest_dir) catch {
+            e => fail .BundleInvalid("failed creating destination dir: ${e}")
+        }
+    }
+
+    apply_staged_files(staged.files.view_of(), staged.deleted_files.view_of(), dest_dir) catch {
+        err => fail map_bundle_err_to_refusal(err)
+    }
+}
+
+fn handle_transfer_status(r: Runtime, id: viz.contract.TransferId) -> viz.transport.Response {
+    if !viz.contract.is_valid_transfer_id(id.value) {
+        return .TransferRefused(.InvalidId)
+    }
+    .TransferState(r.store.state.transfer_record(id))
+}
+
+fn handle_transfer_prepare(
+    mut r: Runtime,
+    id: viz.contract.TransferId,
+    source: viz.contract.Target,
+    dest_machine: viz.contract.Machine,
+    dest_harnesses: Vec<str>,
+    max_payload_bytes: u64,
+    now: viz.contract.Timestamp,
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs, std.sys.Process } fails { Error } {
+    let effective_limit = std.num.min(DEFAULT_BUNDLE_MAX_BYTES, max_payload_bytes)
+    let (conv, harness) = match (try r.store.state.validate_transfer_source(id, source, dest_machine, dest_harnesses.view_of())) {
+        .Ok(pair) => pair
+        .Err(refusal) => return .TransferRefused(refusal)
+    }
+    let cwd = r.store.state.snapshot_view().catalog.directory(source)
+    let src_machine = r.store.state.snapshot_view().machine
+    let timers = collect_thread_transfer_timers(r.store.state.snapshot_view().timers.view_of(), source)
+    let entries = read_transfer_entries(source, conv.context_since) catch { _ => fail Error.Storage }
+
+    let git_data = match (try collect_source_git(cwd, r.state_dir, id, effective_limit)) {
+        .Ok(gd) => move gd
+        .Err(refusal) => return .TransferRefused(refusal)
+    }
+
+    let meta = BundleMetadata {
+        transfer_id: id.value.clone(),
+        source_machine: src_machine.value,
+        source_project: source.project.value,
+        source_thread: source.thread.value,
+        dest_machine: dest_machine.value,
+        harness: harness.clone(),
+        base_branch: git_data.base_branch,
+        head_oid: git_data.head_oid,
+        title: conv.title.clone(),
+        instructions: conv.instructions.clone(),
+        selection: conv.next_selection.clone(),
+        local_commits: git_data.local_commits,
+        dirty_files: git_data.dirty_files.clone(),
+        deleted_files: git_data.deleted_files,
+        timers,
+        entries,
+    }
+    let limits = BundleLimits { max_total_bytes: effective_limit, max_files: DEFAULT_BUNDLE_MAX_FILES }
+    let packed = match (try pack_transfer_bundle(git_data.pack_root, meta, git_data.dirty_files, limits, git_data.repo_bundle)) {
+        .Ok(p) => move p
+        .Err(err) => return .TransferRefused(map_bundle_err_to_refusal(err))
+    }
+    let manifest = match (try packed.to_transfer_manifest()) {
+        .Ok(m) => move m
+        .Err(refusal) => return .TransferRefused(refusal)
+    }
+    let plan = match (try r.store.state.plan_transfer_stage(move manifest, dest_harnesses.view_of(), effective_limit, now)) {
+        .Ok(p) => move p
+        .Err(refusal) => return .TransferRefused(refusal)
+    }
+    r.stopped = true
+    let rec = r.store.commit_transfer_plan(move plan, mut r.zones)?
+    r.stopped = false
+    .TransferStaged {
+        record: rec,
+        digest: packed.digest,
+        bundle_bytes: packed.tar_bytes,
+    }
+}
+
+priv fn remove_adopt_dir_if_created(dir: str, created_new_dir: bool) -> bool needs { std.sys.Fs } {
+    if !created_new_dir { return false }
+    try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn handle_transfer_adopt(
+    mut r: Runtime,
+    id: viz.contract.TransferId,
+    dest_project: viz.contract.Project,
+    dest_dir: Option<str>,
+    digest: viz.contract.BlobDigest,
+    bundle_bytes: [u8],
+    now: viz.contract.Timestamp,
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !viz.contract.is_valid_transfer_id(id.value) {
+        return .TransferRefused(.InvalidId)
+    }
+    // 1. Idempotent retry check BEFORE touching disk or creating any second thread.
+    if r.store.state.transfer_record(id) is .Some(existing) {
+        if existing.stage.is_adopted() {
+            return .TransferDone(existing)
+        }
+        return .TransferRefused(.ConflictingTransferId)
+    }
+
+    // 2. Verify size, SHA-256 digest, tar structure, and metadata completely in memory.
+    let limits = BundleLimits.default()
+    let bundle_len = bundle_bytes.len
+    let staged = match (try stage_transfer_bundle(bundle_bytes, digest, limits)) {
+        .Ok(s) => move s
+        .Err(err) => return .TransferRefused(map_bundle_err_to_refusal(err))
+    }
+    if staged.metadata.transfer_id != id.value {
+        return .TransferRefused(.ConflictingTransferId)
+    }
+    let meta = staged.metadata.clone()
+    let manifest = viz.contract.TransferManifest {
+        id: id.clone(),
+        source: viz.contract.TransferLocation {
+            machine: viz.contract.Machine { value: meta.source_machine },
+            target: viz.contract.Target {
+                project: viz.contract.Project { value: meta.source_project },
+                thread: viz.contract.Thread { value: meta.source_thread },
+            },
+        },
+        dest_machine: viz.contract.Machine { value: meta.dest_machine },
+        harness: meta.harness.clone(),
+        payload_bytes: bundle_len,
+        dirty_files: meta.dirty_files.clone(),
+        local_commits: meta.local_commits.clone(),
+        timer_count: meta.timers.len(),
+    }
+
+    // 3. Validate destination project & harness BEFORE touching disk.
+    match (try r.store.state.check_transfer_adopt(id, dest_project, manifest.harness)) {
+        .Ok(.Some(existing)) => return .TransferDone(existing)
+        .Ok(.None) => {}
+        .Err(refusal) => return .TransferRefused(refusal)
+    }
+
+    // 4. Validate/prepare destination directory and unpack repo + dirty work + deletions.
+    let (resolved_dir, created_new_dir) = match (try resolve_adopt_dest_dir(r.state_dir, id, dest_dir)) {
+        .Ok(pair) => pair
+        .Err(refusal) => return .TransferRefused(refusal)
+    }
+    if (try restore_transfer_workspace(staged, resolved_dir, r.state_dir, id)) is .Err(refusal) {
+        let _cleaned = remove_adopt_dir_if_created(resolved_dir, created_new_dir)
+        return .TransferRefused(refusal)
+    }
+
+    // 5. Atomically plan, persist in ONE SQLite tx, and commit in-memory State + timers.
+    let plan = match (try r.store.state.plan_transfer_adopt(
+        move manifest,
+        dest_project,
+        meta.title,
+        resolved_dir.clone(),
+        meta.instructions,
+        meta.selection,
+        meta.timers,
+        meta.entries,
+        now,
+    )) {
+        .Ok(p) => move p
+        .Err(refusal) => {
+            let _cleaned = remove_adopt_dir_if_created(resolved_dir, created_new_dir)
+            return .TransferRefused(refusal)
+        }
+    }
+    r.stopped = true
+    let rec = r.store.commit_transfer_plan(move plan, mut r.zones)?
+    r.stopped = false
+    .TransferDone(rec)
+}
+
+fn handle_transfer_archive_source(
+    mut r: Runtime,
+    id: viz.contract.TransferId,
+    dest_machine: viz.contract.Machine,
+    dest_target: viz.contract.Target,
+    now: viz.contract.Timestamp,
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error } {
+    let plan = match (try r.store.state.plan_transfer_archive_source(id, dest_machine, dest_target, now)) {
+        .Ok(p) => move p
+        .Err(refusal) => return .TransferRefused(refusal)
+    }
+    r.stopped = true
+    let rec = r.store.commit_transfer_plan(move plan, mut r.zones)?
+    r.stopped = false
+    .TransferDone(rec)
+}
+
+fn handle_transfer_abort(
+    mut r: Runtime,
+    id: viz.contract.TransferId,
+    now: viz.contract.Timestamp,
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error } {
+    let plan = match (try r.store.state.plan_transfer_abort(id, now)) {
+        .Ok(p) => move p
+        .Err(refusal) => return .TransferRefused(refusal)
+    }
+    r.stopped = true
+    let rec = r.store.commit_transfer_plan(move plan, mut r.zones)?
+    r.stopped = false
+    .TransferDone(rec)
+}

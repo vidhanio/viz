@@ -59,8 +59,7 @@ pub const MAX_PEER_OUTBOUND: u64 = MAX_FRAME + 1_048_576
 
 pub linear struct Listener {
     priv fd: std.os.Fd
-    priv path: str
-    priv identity: std.sys.FileId
+    priv owned_path: Option<(str, std.sys.FileId)>
     priv peers: Vec<Peer>
     priv serial: u64 = 0
 }
@@ -81,13 +80,24 @@ pub fn Listener.bind(path: str) -> Listener needs { std.sys.Unix, std.sys.Net, s
     let .Some(identity) = std.sys.Fs.lstat(path)?.file_id() else {
         fail std.sys.IoError { kind: .Invalid, path: path.clone() }
     }
-    Listener { fd, path: path.clone(), identity, peers: Vec.new_linear<Peer>() }
+    Listener { fd, owned_path: .Some((path.clone(), identity)), peers: Vec.new_linear<Peer>() }
+}
+
+pub fn Listener.from_activated_fd(raw_fd: i32) -> Listener needs { std.sys.Net } fails { std.sys.IoError } {
+    if raw_fd < 3 {
+        fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+    let fd = std.os.from_raw(raw_fd)
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, false)?
+    Listener { fd, owned_path: .None, peers: Vec.new_linear<Peer>() }
 }
 
 pub fn Listener.close(move l: Listener) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
-    let Listener { fd, path, identity, peers, .. } = move l
+    let Listener { fd, owned_path, peers, .. } = move l
     std.Vec.drain_with(move peers) { move peer => peer.close() }
     std.sys.Net.close_quiet(move fd)
+    let .Some((path, identity)) = owned_path else { return }
     let st = std.sys.Fs.lstat(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => return
         _ => ?

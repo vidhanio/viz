@@ -8,6 +8,13 @@ priv struct Project {
     priv cwd: str
 }
 
+@derive(Copy, std.Json)
+priv struct MovedToJson {
+    priv machine: u64
+    priv project: u64
+    priv thread: u64
+}
+
 @derive(std.Json)
 priv struct Thread {
     priv project: u64
@@ -21,6 +28,7 @@ priv struct Thread {
     priv wipe_gen: u64
     priv context_since: u64
     priv archived: bool
+    @std.Json(omit_empty) priv moved_to: Option<MovedToJson> = .None
     priv cwd: str
     priv inherits: bool
     priv next: SelectionJson
@@ -91,6 +99,14 @@ priv fn thread_records(c: viz.client.Client, project_id: u64, thread_id: u64) ->
         } else {
             .None
         }
+        let moved_to: Option<MovedToJson> = match t.moved_to {
+            .Some(loc) => .Some(MovedToJson {
+                machine: loc.machine.value,
+                project: loc.target.project.value,
+                thread: loc.target.thread.value,
+            })
+            .None => .None
+        }
         threads.push(Thread {
             project: t.target.project.value,
             thread: t.target.thread.value,
@@ -103,6 +119,7 @@ priv fn thread_records(c: viz.client.Client, project_id: u64, thread_id: u64) ->
             wipe_gen: t.wipe_gen.value,
             context_since: t.context_since.value,
             archived: t.archived,
+            moved_to,
             cwd: catalog.directory(t.target),
             inherits: t.cwd.is_empty(),
             next,
@@ -156,6 +173,7 @@ priv struct ThreadRowView {
     discord_profile: Option<str>
     paused: bool
     archived: bool
+    moved_to: Option<MovedToJson>
     cwd: str
     next: SelectionJson
     active: Option<SelectionJson>
@@ -185,8 +203,12 @@ priv fn write_thread_row_view(mut out: std.io.StdoutWriter, row: ThreadRowView, 
     } else {
         " [next: ${format_selection(row.next)}]"
     }
+    let moved_tag = match row.moved_to {
+        .Some(loc) => " [moved -> machine ${loc.machine} #${loc.thread}]"
+        .None => ""
+    }
     let prefix = if row.machine_prefix.is_empty() { "" } else { "[${row.machine_prefix}]  " }
-    out.write_str("$prefix${row.thread}  ${row.title}  (${row.project_name})  ${row.cwd}$kind_tag$discord_tag$paused_tag$active_tag$next_tag$state\n")?
+    out.write_str("$prefix${row.thread}  ${row.title}  (${row.project_name})  ${row.cwd}$kind_tag$discord_tag$paused_tag$active_tag$next_tag$moved_tag$state\n")?
 }
 
 priv fn write_tree_branch_views(
@@ -254,6 +276,7 @@ priv fn write_threads(c: viz.client.Client, project_id: u64, thread_id: u64, tre
             discord_profile: t.discord_profile.clone(),
             paused: t.paused,
             archived: t.archived,
+            moved_to: t.moved_to,
             cwd: t.cwd.clone(),
             next: t.next.clone(),
             active: t.active.clone(),
@@ -511,7 +534,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.connection.Pee
                 write_thread_json(c, t.project.value, t.thread.value)?
             }
         }
-        .Move { dir, inherit, thread } => {
+        .Move { dir, inherit, thread, .. } => {
             let t = c.locate(thread.as_key())?
             let cwd = if inherit { "" } else { if dir is .Some(d) { d.value } else { "" } }
             let cmd = c.relocate(t, cwd)

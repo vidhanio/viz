@@ -5,12 +5,12 @@ priv linear struct Local {
     priv id: viz.transport.PeerId
 }
 
-priv fn pump(mut server: viz.runtime.Runtime, mut peer: Local, mut client: viz.client.Client, now: u64 = 9) -> viz.connection.Delivery needs { sql.Db, std.sys.Fs, std.sys.Net } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.Replaced } {
+priv fn pump(mut server: viz.runtime.Runtime, mut peer: Local, mut client: viz.client.Client, now: u64 = 9) -> viz.connection.Delivery needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.Replaced } {
     if !server.step(peer.id, viz.contract.Timestamp { value: now })? { fail .OutOfOrder }
     peer.link.receive(mut client)?
 }
 
-priv fn connect(mut server: viz.runtime.Runtime, socket: str, mut client: viz.client.Client) -> Local needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.Replaced } {
+priv fn connect(mut server: viz.runtime.Runtime, socket: str, mut client: viz.client.Client) -> Local needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process } fails { std.sys.IoError, viz.runtime.Error, viz.transport.Error, viz.connection.Replaced } {
     let link = viz.connection.Connection.open(socket)?
     errdefer viz.connection.Connection.close(move link, mut client)
     let id = server.accept()?
@@ -25,7 +25,7 @@ priv fn detach(move peer: Local, mut client: viz.client.Client) needs { std.sys.
 }
 
 priv layer LocalHost = {
-    std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live,
+    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
     std.sys.Net.Live, std.sys.Unix.Live,
 }
 

@@ -51,7 +51,7 @@ fn State.has_waiting_queue(s: State, target: viz.contract.Target) -> bool {
     false
 }
 
-priv fn State.has_steering_in_flight(s: State, target: viz.contract.Target) -> bool {
+fn State.has_steering_in_flight(s: State, target: viz.contract.Target) -> bool {
     for item in s.snapshot.queue {
         if item.target == target && item.state == .Steering { return true }
     }
@@ -69,6 +69,7 @@ fn State.check_thread_writable(s: State, target: viz.contract.Target) fails { vi
     for conv in s.snapshot.catalog.threads {
         if conv.target == target {
             if conv.archived { fail .Archived }
+            if s.is_transfer_frozen(target) { fail .Busy }
             return
         }
     }
@@ -574,7 +575,7 @@ pub fn State.next_queued_work(s: State, target: viz.contract.Target) -> Option<v
     } else {
         false
     }
-    if !eligible { return .None }
+    if !eligible || s.is_transfer_frozen(target) { return .None }
     if s.has_active_or_pending_turn(target) || s.has_steering_in_flight(target) || s.questions.has_pending(target) { return .None }
     if s.pending_count() >= viz.contract.LIVE_TURNS { return .None }
     for item in s.snapshot.queue {

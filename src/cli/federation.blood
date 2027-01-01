@@ -30,6 +30,7 @@ priv struct FederatedThreadJson {
     priv wipe_gen: u64
     priv context_since: u64
     priv archived: bool
+    @std.Json(omit_empty) priv moved_to: Option<MovedToJson> = .None
     priv cwd: str
     priv inherits: bool
     priv next: SelectionJson
@@ -493,6 +494,14 @@ priv fn fed_collect_threads(
         } else {
             t.cwd.clone()
         }
+        let moved_to: Option<MovedToJson> = match t.moved_to {
+            .Some(loc) => .Some(MovedToJson {
+                machine: loc.machine.value,
+                project: loc.target.project.value,
+                thread: loc.target.thread.value,
+            })
+            .None => .None
+        }
         out.push(FederatedThreadJson {
             machine: ft.machine_name.value.clone(),
             machine_id: ft.machine.value,
@@ -508,6 +517,7 @@ priv fn fed_collect_threads(
             wipe_gen: t.wipe_gen.value,
             context_since: t.context_since.value,
             archived: t.archived,
+            moved_to,
             cwd,
             inherits: t.cwd.is_empty(),
             next,
@@ -556,6 +566,7 @@ priv fn write_federated_list(
             discord_profile: t.discord_profile.clone(),
             paused: t.paused,
             archived: t.archived,
+            moved_to: t.moved_to,
             cwd: t.cwd.clone(),
             next: t.next.clone(),
             active: t.active.clone(),

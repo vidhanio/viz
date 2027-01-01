@@ -33,6 +33,7 @@ pub struct State {
     priv entry_counts: Map<viz.contract.Target, u64> = Map.new()
     priv costs: CostLedger = CostLedger.new()
     priv quotas: QuotaTracker = QuotaTracker.new()
+    priv transfers: TransferCoordinator = TransferCoordinator.new()
 }
 
 pub fn State.new(machine: viz.contract.Machine, cwd: str = ".") -> State {
@@ -68,6 +69,7 @@ pub struct PersistedState {
     pub pending_wakeups: Vec<WakeupItem> = []
     pub entry_counts: Vec<(viz.contract.Target, u64)> = []
     pub usage_reports: Vec<(viz.contract.Target, UsageReport)> = []
+    pub transfers: viz.contract.TransferSnapshot = viz.contract.TransferSnapshot {}
 }
 
 pub fn State.hydrate(move data: PersistedState) -> State {
@@ -87,6 +89,14 @@ pub fn State.hydrate(move data: PersistedState) -> State {
     for turn in mut bounded_turns {
         turn.bound_preview()
     }
+    let transfer_coord = (try hydrate_transfers(data.transfers)).ok() ?? TransferCoordinator.new()
+    let hydrated_catalog = data.catalog
+    for conv in mut hydrated_catalog.threads {
+        let loc = viz.contract.TransferLocation { machine: data.machine, target: conv.target }
+        if transfer_coord.lookup_forwarding(loc) is .Some(moved) {
+            conv.moved_to = .Some(moved)
+        }
+    }
     let s = State {
         next_project: std.num.max(2u64, data.next_project),
         next_thread: std.num.max(1u64, data.next_thread),
@@ -95,10 +105,11 @@ pub fn State.hydrate(move data: PersistedState) -> State {
         version: data.version,
         questions: book,
         subscriptions: sub_book,
+        transfers: transfer_coord,
         snapshot: viz.contract.Snapshot {
             machine: data.machine,
             revision: data.revision,
-            catalog: data.catalog,
+            catalog: hydrated_catalog,
             agents: data.agents,
             turns: bounded_turns,
             queue: data.queue,
@@ -338,6 +349,7 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
         .Select(sel) => {
             if command.target.thread.value == 0 { fail .Invalid }
             if !s.catalog.has_thread(command.target) { fail .UnknownThread }
+            if state.is_transfer_frozen(command.target) { fail .Busy }
             let existing: viz.contract.AgentSelection = for t in s.catalog.threads {
                 if t.target == command.target { break t.next_selection.clone() }
             } else {

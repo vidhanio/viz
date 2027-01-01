@@ -11,29 +11,29 @@ priv fn xfer_target(project: u64, thread: u64) -> viz.contract.Target {
     }
 }
 
-priv fn xfer_loc(machine: viz.contract.Machine, project: u64, thread: u64) -> RemoteLocation {
-    RemoteLocation { machine, target: xfer_target(project, thread) }
+priv fn xfer_loc(machine: viz.contract.Machine, project: u64, thread: u64) -> viz.contract.TransferLocation {
+    viz.contract.TransferLocation { machine, target: xfer_target(project, thread) }
 }
 
 priv fn xfer_ts(v: u64) -> viz.contract.Timestamp {
     viz.contract.Timestamp { value: v }
 }
 
-priv fn xfer_id(raw: str) -> TransferId {
-    TransferId.parse(raw) ?? TransferId { value: "fallback-id" }
+priv fn xfer_id(raw: str) -> viz.contract.TransferId {
+    viz.contract.TransferId.parse(raw) ?? viz.contract.TransferId { value: "fallback-id" }
 }
 
 priv fn xfer_manifest(
     id: str,
-    source: RemoteLocation,
+    source: viz.contract.TransferLocation,
     dest_machine: viz.contract.Machine,
     harness: str = "claude",
     payload_bytes: u64 = 4096,
     dirty_files: Vec<str> = ["src/main.blood"],
     local_commits: Vec<str> = ["abc1234"],
     timer_count: u64 = 2,
-) -> TransferManifest {
-    TransferManifest {
+) -> viz.contract.TransferManifest {
+    viz.contract.TransferManifest {
         id: xfer_id(id)
         source
         dest_machine
@@ -46,36 +46,36 @@ priv fn xfer_manifest(
 }
 
 test "transfer id parsing validates uuid and identifier syntax" {
-    let valid_uuid = TransferId.parse("550e8400-e29b-41d4-a716-446655440000")?
+    let valid_uuid = viz.contract.TransferId.parse("550e8400-e29b-41d4-a716-446655440000")?
     assert(valid_uuid.is_uuid())
     assert(valid_uuid.view_str() == "550e8400-e29b-41d4-a716-446655440000")
 
-    let from_u = TransferId.from_uuid(std.Uuid.v7_from(1700000000000, 1, 2))
+    let from_u = viz.contract.TransferId.from_uuid(std.Uuid.v7_from(1700000000000, 1, 2))
     assert(from_u.is_uuid())
-    assert(TransferId.parse(from_u.value)? == from_u)
+    assert(viz.contract.TransferId.parse(from_u.value)? == from_u)
 
-    let named = TransferId.parse("xfer_move-42.v1")?
+    let named = viz.contract.TransferId.parse("xfer_move-42.v1")?
     assert(!named.is_uuid())
     assert(std.text.show(named) == "xfer_move-42.v1")
 
-    assert((try TransferId.parse("")) == .Err(.InvalidId))
-    assert((try TransferId.parse("   ")) == .Err(.InvalidId))
-    assert((try TransferId.parse(" xfer-1")) == .Err(.InvalidId))
-    assert((try TransferId.parse("xfer-1 ")) == .Err(.InvalidId))
-    assert((try TransferId.parse("-leading-dash")) == .Err(.InvalidId))
-    assert((try TransferId.parse("bad/slash")) == .Err(.InvalidId))
-    assert((try TransferId.parse("bad space")) == .Err(.InvalidId))
+    assert((try viz.contract.TransferId.parse("")) == .Err(.InvalidId))
+    assert((try viz.contract.TransferId.parse("   ")) == .Err(.InvalidId))
+    assert((try viz.contract.TransferId.parse(" xfer-1")) == .Err(.InvalidId))
+    assert((try viz.contract.TransferId.parse("xfer-1 ")) == .Err(.InvalidId))
+    assert((try viz.contract.TransferId.parse("-leading-dash")) == .Err(.InvalidId))
+    assert((try viz.contract.TransferId.parse("bad/slash")) == .Err(.InvalidId))
+    assert((try viz.contract.TransferId.parse("bad space")) == .Err(.InvalidId))
 
     let long_s = ""
     for _i in 0..129 { long_s.push("a") }
-    assert((try TransferId.parse(long_s)) == .Err(.InvalidId))
+    assert((try viz.contract.TransferId.parse(long_s)) == .Err(.InvalidId))
 }
 
 test "cross-machine move happy path and multi-hop forwarding resolution" {
     let c = TransferCoordinator.new()
     let src = xfer_loc(XFER_M1, 1, 7)
     let dest_t = xfer_target(3, 19)
-    let dest_loc = RemoteLocation { machine: XFER_M2, target: dest_t }
+    let dest_loc = viz.contract.TransferLocation { machine: XFER_M2, target: dest_t }
     let m = xfer_manifest("xfer-happy-1", src, XFER_M2, "claude", 8192, ["a.blood", "b.blood"], ["c1", "c2"], 3)
 
     let r1 = c.initiate_move(m.clone(), false, .Thread, ["claude", "codex"], 65536, xfer_ts(10))?
@@ -105,7 +105,7 @@ test "cross-machine move happy path and multi-hop forwarding resolution" {
 
     // Move the thread a second time (M2 -> M3) and verify forwarding resolves M1 -> M3 cleanly.
     let final_t = xfer_target(5, 42)
-    let final_loc = RemoteLocation { machine: XFER_M3, target: final_t }
+    let final_loc = viz.contract.TransferLocation { machine: XFER_M3, target: final_t }
     let m2 = xfer_manifest("xfer-happy-2", dest_loc, XFER_M3, "codex", 1024, [], ["c3"], 1)
     let _ = c.initiate_move(m2.clone(), false, .Thread, ["codex"], 65536, xfer_ts(50))?
     let _ = c.mark_payload_staged(m2.id, xfer_ts(60))?
@@ -127,7 +127,7 @@ test "break and retry at every step including restart yields single owner and sa
     let src = xfer_loc(XFER_M1, 1, 12)
     let dest_t = xfer_target(2, 55)
     let rival_t = xfer_target(2, 99)
-    let dest_loc = RemoteLocation { machine: XFER_M2, target: dest_t }
+    let dest_loc = viz.contract.TransferLocation { machine: XFER_M2, target: dest_t }
     let m = xfer_manifest("550e8400-e29b-41d4-a716-446655440001", src, XFER_M2)
 
     // Step 1: Prepare, crash/restart, retry initiate_move idempotently, refuse premature archive.
@@ -181,8 +181,8 @@ test "unsafe moves and conflicting transfer ids fail cleanly without mutating so
     let base = xfer_manifest("xfer-guard-1", src, XFER_M2, "claude", 2048)
 
     // Invalid direct TransferId struct literal.
-    let bad_id_m = TransferManifest {
-        id: TransferId { value: "" }
+    let bad_id_m = viz.contract.TransferManifest {
+        id: viz.contract.TransferId { value: "" }
         source: src
         dest_machine: XFER_M2
         harness: "claude"
@@ -267,7 +267,7 @@ test "abort before adoption leaves source intact and allows subsequent move" {
     let dest_t = xfer_target(9, 1)
     let _ = restarted.adopt_at_destination(m2.id, XFER_M3, dest_t, xfer_ts(60))?
     let _ = restarted.archive_source_after_adoption(m2.id, xfer_ts(70))?
-    assert(restarted.lookup_forwarding(src) == .Some(RemoteLocation { machine: XFER_M3, target: dest_t }))
+    assert(restarted.lookup_forwarding(src) == .Some(viz.contract.TransferLocation { machine: XFER_M3, target: dest_t }))
 }
 
 test "hydrate transfers rejects corrupted snapshot invariants" {
@@ -275,9 +275,9 @@ test "hydrate transfers rejects corrupted snapshot invariants" {
     let m = xfer_manifest("xfer-corrupt-1", src, XFER_M2)
 
     // SourceArchived without destination target must be refused.
-    let bad_archived = TransferSnapshot {
+    let bad_archived = viz.contract.TransferSnapshot {
         records: [
-            TransferRecord {
+            viz.contract.TransferRecord {
                 manifest: m.clone()
                 stage: .SourceArchived
                 dest_target: .None
@@ -289,9 +289,9 @@ test "hydrate transfers rejects corrupted snapshot invariants" {
     assert((try hydrate_transfers(bad_archived)) is .Err(.NotAdoptedYet))
 
     // Prepared with unexpected destination target must be refused.
-    let bad_prep = TransferSnapshot {
+    let bad_prep = viz.contract.TransferSnapshot {
         records: [
-            TransferRecord {
+            viz.contract.TransferRecord {
                 manifest: m.clone()
                 stage: .Prepared
                 dest_target: .Some(xfer_target(2, 1))
@@ -303,9 +303,9 @@ test "hydrate transfers rejects corrupted snapshot invariants" {
     assert((try hydrate_transfers(bad_prep)) is .Err(.ConflictingTransferId))
 
     // Forwarding entry for an active un-adopted source must be refused.
-    let bad_fwd = TransferSnapshot {
+    let bad_fwd = viz.contract.TransferSnapshot {
         records: [
-            TransferRecord {
+            viz.contract.TransferRecord {
                 manifest: m.clone()
                 stage: .PayloadStaged
                 dest_target: .None
@@ -314,7 +314,7 @@ test "hydrate transfers rejects corrupted snapshot invariants" {
             },
         ]
         forwarding: [
-            ForwardingEntry { source: src, moved_to: xfer_loc(XFER_M2, 2, 1) },
+            viz.contract.ForwardingEntry { source: src, moved_to: xfer_loc(XFER_M2, 2, 1) },
         ]
     }
     assert((try hydrate_transfers(bad_fwd)) is .Err(.NotAdoptedYet))
@@ -324,7 +324,7 @@ test "hydrate transfers rejects corrupted snapshot invariants" {
 // Formal state-machine model, SUT conformance, ReachTracker & mutation proofs
 // ---------------------------------------------------------------------------
 
-priv const XFER_M_SRC: RemoteLocation = RemoteLocation {
+priv const XFER_M_SRC: viz.contract.TransferLocation = viz.contract.TransferLocation {
     machine: XFER_M1
     target: viz.contract.Target {
         project: viz.contract.Project { value: 1 }
@@ -590,10 +590,10 @@ priv enum XferMutant {
 
 priv struct XferSut {
     priv coord: TransferCoordinator
-    priv primary: TransferManifest
-    priv conflict: TransferManifest
-    priv unsafe_m: TransferManifest
-    priv owners: Set<RemoteLocation>
+    priv primary: viz.contract.TransferManifest
+    priv conflict: viz.contract.TransferManifest
+    priv unsafe_m: viz.contract.TransferManifest
+    priv owners: Set<viz.contract.TransferLocation>
     priv premature_archive: bool = false
     priv last: XferLastEvent = .Init
     priv mutant: XferMutant = .None
@@ -605,12 +605,12 @@ priv fn XferSut.new(mutant: XferMutant = .None) -> XferSut {
         primary: xfer_manifest("xfer-model-primary", XFER_M_SRC, XFER_M2)
         conflict: xfer_manifest("xfer-model-primary", XFER_M_SRC, XFER_M3)
         unsafe_m: xfer_manifest("xfer-model-unsafe", XFER_M_SRC, XFER_M2)
-        owners: Set.new<RemoteLocation>()
+        owners: Set.new<viz.contract.TransferLocation>()
         mutant
     }
 }
 
-priv fn xfer_stage_to_model(rec: Option<view TransferRecord>) -> XferModelStage {
+priv fn xfer_stage_to_model(rec: Option<view viz.contract.TransferRecord>) -> XferModelStage {
     let .Some(r) = rec else { return .None }
     match r.stage {
         .Prepared => .Prepared
@@ -624,7 +624,7 @@ priv fn xfer_stage_to_model(rec: Option<view TransferRecord>) -> XferModelStage 
 impl verify.Sut<XferRefState, XferModelAct> for XferSut {
     fn reset(mut sut: Self) {
         sut.coord = TransferCoordinator.new()
-        sut.owners = Set.new<RemoteLocation>()
+        sut.owners = Set.new<viz.contract.TransferLocation>()
         sut.premature_archive = false
         sut.last = .Init
     }
@@ -662,7 +662,7 @@ impl verify.Sut<XferRefState, XferModelAct> for XferSut {
                 let before = xfer_stage_to_model(sut.coord.get_view(sut.primary.id))
                 match try sut.coord.adopt_at_destination(sut.primary.id, XFER_M2, XFER_M_DEST_A, xfer_ts(30)) {
                     .Ok(_) => {
-                        let _ = sut.owners.insert(RemoteLocation { machine: XFER_M2, target: XFER_M_DEST_A })
+                        let _ = sut.owners.insert(viz.contract.TransferLocation { machine: XFER_M2, target: XFER_M_DEST_A })
                         sut.last = if before is .Prepared | .PayloadStaged { .Adopted } else { .IdempotentRetry }
                     }
                     .Err(.ConflictingTransferId) => sut.last = .ConflictRefused
@@ -672,7 +672,7 @@ impl verify.Sut<XferRefState, XferModelAct> for XferSut {
             .AdoptDestB => {
                 // Mutant: allows a rival destination machine to also claim ownership after adoption.
                 if sut.mutant == .DualOwner && sut.coord.destination_owner(sut.primary.id).is_some() {
-                    let _ = sut.owners.insert(RemoteLocation { machine: XFER_M3, target: XFER_M_DEST_RIVAL })
+                    let _ = sut.owners.insert(viz.contract.TransferLocation { machine: XFER_M3, target: XFER_M_DEST_RIVAL })
                     sut.last = .Adopted
                     return
                 }
@@ -841,4 +841,132 @@ test "adopt_at_destination requires PayloadStaged and export sorts deterministic
     assert(exp1.records[0].manifest.id == ma.id && exp1.records[1].manifest.id == mb.id)
     assert(exp1.forwarding.len() == 2)
     assert(exp1.forwarding[0].source == src_a && exp1.forwarding[1].source == src_b)
+}
+
+priv fn xfer_cmd(machine: viz.contract.Machine, seq: u64, target: viz.contract.Target, move intent: viz.contract.Intent) -> viz.contract.Command {
+    viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 99u64 }, sequence: seq }
+        machine
+        target
+        intent
+    }
+}
+
+priv fn xfer_apply_cmd(mut s: State, cmd: viz.contract.Command, now: u64 = 10u64) -> viz.contract.Reply {
+    let plan = s.decide(cmd, xfer_ts(now), DecideContext { directory_ok: true, repeating_next_due: .Some(xfer_ts(now + 100u64)) })
+    let .Some(c) = s.commit(move plan) else { assert(false); return viz.contract.Reply { command: cmd, result: .Refused(.Invalid) } }
+    c.reply
+}
+
+test "State single-owner transfer freeze blocks mutations and timer firing until abort or archive" {
+    let src_state = State.new(XFER_M1, "/src")
+    let dst_state = State.new(XFER_M2, "/dst")
+    let agents = viz.contract.AgentCatalog {
+        default_harness: .Some(viz.contract.HarnessName { value: "claude" }),
+        harnesses: [viz.contract.HarnessSpec { name: viz.contract.HarnessName { value: "claude" } }],
+    }
+    src_state.set_agent_catalog(agents)
+    dst_state.set_agent_catalog(agents)
+
+    // Create thread #1 and schedule a one-shot timer on it.
+    let r_create = xfer_apply_cmd(mut src_state, xfer_cmd(XFER_M1, 1u64, xfer_target(1u64, 0u64), .StartThread("MoveMe", .None)))
+    assert(r_create.allocated == .Some(xfer_target(1u64, 1u64)))
+    let t1 = xfer_target(1u64, 1u64)
+    let r_timer = xfer_apply_cmd(mut src_state, xfer_cmd(XFER_M1, 2u64, t1, .AddTimerOnce { due_at: xfer_ts(50u64), prompt: "ping" }))
+    assert(r_timer.result is .Accepted(_))
+    assert(src_state.snapshot_view().timers.len() == 1u64)
+    let timer_id = src_state.snapshot_view().timers[0].id
+
+    // Stage transfer on Source -> thread #1 becomes frozen.
+    let m = xfer_manifest("xfer-state-freeze-1", xfer_loc(XFER_M1, 1u64, 1u64), XFER_M2, "claude", 1024u64, ["a.txt"], ["deadbeef"], 1u64)
+    let stage_plan = src_state.plan_transfer_stage(m.clone(), ["claude"], 65536u64, xfer_ts(20u64))?
+    let .Some(staged_rec) = src_state.commit_transfer(move stage_plan) else { assert(false); return }
+    assert(staged_rec.stage == .PayloadStaged)
+    assert(src_state.is_transfer_frozen(t1))
+
+    // Every mutating command on frozen thread #1 is refused with .Busy!
+    assert(xfer_apply_cmd(mut src_state, xfer_cmd(XFER_M1, 3u64, t1, .Send { prompt: "blocked" })).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut src_state, xfer_cmd(XFER_M1, 4u64, t1, .Queue { prompt: "blocked" })).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut src_state, xfer_cmd(XFER_M1, 5u64, t1, .Archive)).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut src_state, xfer_cmd(XFER_M1, 6u64, t1, .Move("/other"))).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut src_state, xfer_cmd(XFER_M1, 7u64, t1, .Wipe)).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut src_state, xfer_cmd(XFER_M1, 8u64, t1, .AddTimerOnce { due_at: xfer_ts(90u64), prompt: "blocked" })).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut src_state, xfer_cmd(XFER_M1, 9u64, t1, .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "s" }, cron: "0 * * * *", tz: "UTC", prompt: "blocked" })).result == .Refused(.Busy))
+    let cur_rev = src_state.snapshot_view().revision
+    assert(xfer_apply_cmd(mut src_state, xfer_cmd(XFER_M1, 10u64, t1, .Delete(cur_rev))).result == .Refused(.Busy))
+
+    // Timer firing MUST NOT fire while thread #1 is frozen.
+    assert((try src_state.plan_fire_timer(timer_id, xfer_ts(50u64), .None, xfer_ts(50u64), true)).is_err())
+
+    // Premature archive with invalid zero target fails NotAdoptedYet.
+    assert((try src_state.plan_transfer_archive_source(m.id, XFER_M2, xfer_target(0u64, 0u64), xfer_ts(25u64))) is .Err(.NotAdoptedYet))
+
+    // Abort releases the freeze and leaves source unarchived and writable again.
+    let abort_plan = src_state.plan_transfer_abort(m.id, xfer_ts(30u64))?
+    let .Some(aborted_rec) = src_state.commit_transfer(move abort_plan) else { assert(false); return }
+    assert(aborted_rec.stage == .Aborted)
+    assert(!src_state.is_transfer_frozen(t1))
+    assert(!src_state.snapshot_view().catalog.threads[0].archived)
+    assert((try src_state.plan_fire_timer(timer_id, xfer_ts(50u64), .None, xfer_ts(50u64), true)).is_ok())
+
+    // Start a fresh transfer, adopt durably on Destination (idempotent retry never allocates a 2nd thread),
+    // then archive Source and verify moved_to + zero source timers + destination thread & timer.
+    let m2 = xfer_manifest("xfer-state-adopt-2", xfer_loc(XFER_M1, 1u64, 1u64), XFER_M2, "claude", 1024u64, ["a.txt"], ["deadbeef"], 1u64)
+    let st2 = src_state.plan_transfer_stage(m2.clone(), ["claude"], 65536u64, xfer_ts(40u64))?
+    let _ = src_state.commit_transfer(move st2)
+    assert(src_state.is_transfer_frozen(t1))
+
+    let xfer_timers: Vec<viz.contract.TransferTimer> = [
+        viz.contract.TransferTimer { id: 1u64, kind: "once", name: "", cron: "", tz: "UTC", prompt: "ping", due_at: 50u64, next_due: 50u64 },
+    ]
+    let xfer_entries: Vec<viz.contract.TransferEntry> = [
+        viz.contract.TransferEntry { turn: 1u64, kind: "prompt", body: "hello" },
+        viz.contract.TransferEntry { turn: 1u64, kind: "assistant", body: "world" },
+    ]
+    let adopt_plan = dst_state.plan_transfer_adopt(
+        m2.clone(),
+        viz.contract.Project { value: 1u64 },
+        "MoveMe",
+        "/dst/adopted/xfer-state-adopt-2",
+        "be careful",
+        viz.contract.AgentSelection {},
+        xfer_timers,
+        xfer_entries,
+        xfer_ts(45u64),
+    )?
+    let .Some(adopted_rec) = dst_state.commit_transfer(move adopt_plan) else { assert(false); return }
+    assert(adopted_rec.stage == .Adopted)
+    let .Some(dest_t) = adopted_rec.dest_target else { assert(false); return }
+    assert(dst_state.snapshot_view().catalog.threads.len() == 1u64)
+    assert(dst_state.snapshot_view().timers.len() == 1u64)
+    assert(dst_state.is_adopted_thread(dest_t))
+
+    // Idempotent retry on Destination returns same record and NEVER allocates a second thread!
+    let adopt_retry = dst_state.plan_transfer_adopt(
+        m2.clone(),
+        viz.contract.Project { value: 1u64 },
+        "MoveMe",
+        "/dst/adopted/xfer-state-adopt-2",
+        "be careful",
+        viz.contract.AgentSelection {},
+        xfer_timers,
+        xfer_entries,
+        xfer_ts(46u64),
+    )?
+    assert(adopt_retry.is_noop())
+    let .Some(retry_rec) = dst_state.commit_transfer(move adopt_retry) else { assert(false); return }
+    assert(retry_rec == adopted_rec)
+    assert(dst_state.snapshot_view().catalog.threads.len() == 1u64)
+
+    // Archive Source AFTER adoption -> source archived, moved_to populated, source timers cleared.
+    let arch_plan = src_state.plan_transfer_archive_source(m2.id, XFER_M2, dest_t, xfer_ts(50u64))?
+    let .Some(arch_rec) = src_state.commit_transfer(move arch_plan) else { assert(false); return }
+    assert(arch_rec.stage == .SourceArchived)
+    assert(!src_state.is_transfer_frozen(t1))
+    assert(src_state.snapshot_view().catalog.threads[0].archived)
+    assert(src_state.snapshot_view().catalog.threads[0].moved_to == .Some(viz.contract.TransferLocation { machine: XFER_M2, target: dest_t }))
+    assert(src_state.snapshot_view().timers.is_empty())
+
+    // Abort after archival is refused cleanly with AlreadyOwnedByOther.
+    assert((try src_state.plan_transfer_abort(m2.id, xfer_ts(55u64))) is .Err(.AlreadyOwnedByOther(_)))
 }

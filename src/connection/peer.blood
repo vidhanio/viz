@@ -4,6 +4,8 @@ namespace viz.connection
 pub const SSH_PROBE_TIMEOUT_NS: u64 = 3_000_000_000u64
 /// Default bounded timeout for remote commands executed over SSH (`viz --machine <name>`).
 pub const SSH_COMMAND_TIMEOUT_NS: u64 = 10_000_000_000u64
+/// Bounded timeout for cross-machine transfer bundle RPCs over SSH (`viz thread move --to`).
+pub const SSH_TRANSFER_TIMEOUT_NS: u64 = 60_000_000_000u64
 
 /// Structured transport/handshake error surfaced by `PeerLink` without exposing `viz.transport`.
 @derive(Eq)
@@ -378,4 +380,102 @@ pub fn PeerLink.cleanup_blobs(
 ) -> BlobCleanupResult needs { std.sys.Net, std.sys.Clock } fails { BlobFailure } {
     let res = link.blob_roundtrip(.CleanupBlobs { retention_ns })?
     decode_cleanup_blobs(move res)?
+}
+
+priv fn map_peer_transfer_failure(err: PeerError) -> TransferFailure {
+    match err {
+        .Incompatible => .Incompatible("protocol version incompatible")
+        .Busy | .Limit => .Capacity
+        .TimedOut => .TimedOut
+        _ => .Lost
+    }
+}
+
+priv fn PeerLink.transfer_roundtrip(
+    mut link: PeerLink,
+    move req: viz.transport.Request,
+    timeout_override_ns: Option<u64> = .None,
+) -> viz.transport.Response needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
+    try {
+        link.request(move req)?
+        link.receive_response(timeout_override_ns)?
+    } catch {
+        err => fail map_peer_transfer_failure(err)
+    }
+}
+
+pub fn PeerLink.transfer_status(
+    mut link: PeerLink,
+    id: viz.contract.TransferId,
+) -> Option<viz.contract.TransferRecord> needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
+    let res = link.transfer_roundtrip(.TransferStatus(id.clone()))?
+    match move res {
+        .TransferState(opt) => opt
+        .TransferRefused(r) => fail .Refused(r)
+        _ => fail .Lost
+    }
+}
+
+pub fn PeerLink.transfer_prepare(
+    mut link: PeerLink,
+    id: viz.contract.TransferId,
+    source: viz.contract.Target,
+    dest_machine: viz.contract.Machine,
+    dest_harnesses: Vec<str>,
+    max_payload_bytes: u64,
+) -> TransferStagedPayload needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
+    let res = link.transfer_roundtrip(
+        .TransferPrepare { id: id.clone(), source, dest_machine, dest_harnesses: dest_harnesses.clone(), max_payload_bytes },
+        .Some(SSH_TRANSFER_TIMEOUT_NS),
+    )?
+    match move res {
+        .TransferStaged { record, digest, bundle_bytes } => TransferStagedPayload { record, digest, bundle_bytes }
+        .TransferRefused(r) => fail .Refused(r)
+        _ => fail .Lost
+    }
+}
+
+pub fn PeerLink.transfer_adopt(
+    mut link: PeerLink,
+    id: viz.contract.TransferId,
+    dest_project: viz.contract.Project,
+    dest_dir: Option<str>,
+    digest: viz.contract.BlobDigest,
+    move bundle_bytes: Vec<u8>,
+) -> viz.contract.TransferRecord needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
+    let res = link.transfer_roundtrip(
+        .TransferAdopt { id: id.clone(), dest_project, dest_dir: dest_dir.clone(), digest: digest.clone(), bundle_bytes: move bundle_bytes },
+        .Some(SSH_TRANSFER_TIMEOUT_NS),
+    )?
+    match move res {
+        .TransferDone(rec) => rec
+        .TransferRefused(r) => fail .Refused(r)
+        _ => fail .Lost
+    }
+}
+
+pub fn PeerLink.transfer_archive_source(
+    mut link: PeerLink,
+    id: viz.contract.TransferId,
+    dest_machine: viz.contract.Machine,
+    dest_target: viz.contract.Target,
+) -> viz.contract.TransferRecord needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
+    let res = link.transfer_roundtrip(.TransferArchiveSource { id: id.clone(), dest_machine, dest_target })?
+    match move res {
+        .TransferDone(rec) => rec
+        .TransferRefused(r) => fail .Refused(r)
+        _ => fail .Lost
+    }
+}
+
+pub fn PeerLink.transfer_abort(
+    mut link: PeerLink,
+    id: viz.contract.TransferId,
+) -> viz.contract.TransferRecord needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
+    let res = link.transfer_roundtrip(.TransferAbort { id: id.clone() })?
+    match move res {
+        .TransferDone(rec) => rec
+        .TransferRefused(r) => fail .Refused(r)
+        _ => fail .Lost
+    }
 }

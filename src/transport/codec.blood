@@ -253,6 +253,30 @@ priv fn validate_turn(t: viz.contract.Turn) fails { Error } {
     validate_attachments(t.attachments.view_of())?
 }
 
+priv fn validate_transfer_id(id: viz.contract.TransferId) fails { Error } {
+    if !viz.contract.is_valid_transfer_id(id.value) { fail .Malformed }
+}
+
+priv fn validate_transfer_location(loc: viz.contract.TransferLocation) fails { Error } {
+    if loc.machine.value == 0 || loc.target.project.value == 0 || loc.target.thread.value == 0 {
+        fail .Malformed
+    }
+}
+
+priv fn validate_transfer_record(rec: viz.contract.TransferRecord) fails { Error } {
+    validate_transfer_id(rec.manifest.id)?
+    validate_transfer_location(rec.manifest.source)?
+    if rec.manifest.dest_machine.value == 0 { fail .Malformed }
+    check_len(rec.manifest.harness, viz.contract.MAX_AGENT_NAME)?
+    if rec.manifest.dirty_files.len() > viz.contract.MAX_TRANSFER_DIRTY_FILES { fail .Limit }
+    if rec.manifest.local_commits.len() > viz.contract.MAX_TRANSFER_COMMITS { fail .Limit }
+    for p in rec.manifest.dirty_files { check_len(p, MAX_PATH)? }
+    for c in rec.manifest.local_commits { check_len(c, MAX_NAME)? }
+    if rec.dest_target is .Some(dt) {
+        if dt.project.value == 0 || dt.thread.value == 0 { fail .Malformed }
+    }
+}
+
 priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
     for p in c.projects { check_len(p.name, MAX_NAME)?; check_len(p.cwd, MAX_PATH)? }
     for t in c.threads {
@@ -262,6 +286,7 @@ priv fn validate_catalog(c: viz.contract.Catalog) fails { Error } {
         validate_discord_profile(t.discord_profile)?
         validate_selection(t.next_selection)?
         if t.active_selection is .Some(sel) { validate_selection(sel)? }
+        if t.moved_to is .Some(loc) { validate_transfer_location(loc)? }
     }
 }
 
@@ -339,12 +364,36 @@ priv fn validate(msg: Message) fails { Error } {
             if mime is .Some(m) { check_len(m, viz.contract.MAX_BLOB_MIME)? }
         }
         .Ask(.GetBlob(digest)) => validate_blob_digest(digest)?
+        .Ask(.TransferStatus(id)) => validate_transfer_id(id)?
+        .Ask(.TransferPrepare { id, dest_harnesses, .. }) => {
+            validate_transfer_id(id)?
+            if dest_harnesses.len() > viz.contract.MAX_HARNESSES { fail .Limit }
+            for h in dest_harnesses { check_len(h, viz.contract.MAX_AGENT_NAME)? }
+        }
+        .Ask(.TransferAdopt { id, dest_dir, digest, bundle_bytes, .. }) => {
+            validate_transfer_id(id)?
+            if dest_dir is .Some(d) { check_len(d, MAX_PATH)? }
+            validate_blob_digest(digest)?
+            if bundle_bytes.len() > viz.contract.DEFAULT_MAX_BLOB_BYTES { fail .Limit }
+        }
+        .Ask(.TransferArchiveSource { id, .. }) => validate_transfer_id(id)?
+        .Ask(.TransferAbort { id }) => validate_transfer_id(id)?
         .Answer(.Reply(reply)) => validate_command(reply.command)?
         .Answer(.BlobStored(info)) => validate_blob_ref(info)?
         .Answer(.BlobData { info, bytes }) => {
             validate_blob_ref(info)?
             if bytes.len() != info.size_bytes { fail .Malformed }
         }
+        .Answer(.TransferState(opt)) => {
+            if opt is .Some(rec) { validate_transfer_record(rec)? }
+        }
+        .Answer(.TransferStaged { record, digest, bundle_bytes }) => {
+            validate_transfer_record(record)?
+            validate_blob_digest(digest)?
+            if bundle_bytes.len() > viz.contract.DEFAULT_MAX_BLOB_BYTES { fail .Limit }
+        }
+        .Answer(.TransferDone(record)) => validate_transfer_record(record)?
+        .Answer(.TransferRefused(_)) => {}
         .Answer(.Page(page)) => {
             if page.entries.len() > viz.contract.PAGE_SIZE { fail .Limit }
             for e in page.entries {

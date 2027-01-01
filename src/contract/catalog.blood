@@ -22,6 +22,7 @@ pub struct Conversation {
     pub wipe_gen: WipeGeneration = WipeGeneration { value: 0 }
     pub context_since: EntryPos = EntryPos { value: 0 }
     pub archived: bool = false
+    pub moved_to: Option<TransferLocation> = .None
     pub halted: bool = false
     pub next_selection: AgentSelection = AgentSelection {}
     pub active_selection: Option<AgentSelection> = .None

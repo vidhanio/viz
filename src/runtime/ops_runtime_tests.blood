@@ -278,7 +278,7 @@ priv fn opsrt_hello_via_socket(
     mut r: Runtime,
     peer: viz.transport.PeerId,
     now: viz.contract.Timestamp,
-) needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.transport.Error } {
+) needs { sql.Db, std.sys.Net, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, viz.transport.Error } {
     stream.send(.Hello(viz.transport.VERSION))?
     let handled = r.step(peer, now)?
     assert(handled)
@@ -291,7 +291,7 @@ priv fn opsrt_submit_via_socket(
     peer: viz.transport.PeerId,
     move cmd: viz.contract.Command,
     now: viz.contract.Timestamp,
-) -> viz.contract.Reply needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.transport.Error } {
+) -> viz.contract.Reply needs { sql.Db, std.sys.Net, std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, viz.transport.Error } {
     stream.send(.Submit(move cmd))?
     let handled = r.step(peer, now)?
     assert(handled)

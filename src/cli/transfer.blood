@@ -1,0 +1,398 @@
+namespace viz.cli
+
+@derive(Copy, std.Json)
+priv struct TransferEndpointJson {
+    priv machine: u64
+    priv project: u64
+    priv thread: u64
+}
+
+@derive(std.Json)
+priv struct TransferMoveResultJson {
+    priv transfer_id: str
+    priv stage: str
+    priv source: TransferEndpointJson
+    @std.Json(omit_empty) priv destination: Option<TransferEndpointJson> = .None
+    @std.Json(omit_empty) priv dest_dir: Option<str> = .None
+    priv local_commits: Vec<str> = []
+    priv dirty_files: Vec<str> = []
+    priv timers_moved: u64 = 0
+}
+
+@derive(std.Json)
+priv struct TransferRetryHintJson {
+    priv transfer_id: str
+    priv stage: str
+    priv error: str
+    priv retry_command: str
+}
+
+priv linear enum TransferPeerOpen {
+    Ok { link: viz.connection.PeerLink, client: viz.client.Client }
+    Err(str)
+}
+
+priv fn transfer_open_peer(
+    target: MachineTarget,
+    sess_id: u64,
+) -> TransferPeerOpen needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let link = match target.endpoint {
+        .Local { socket } => match (try viz.connection.PeerLink.open_unix(socket)) {
+            .Ok(l) => move l
+            .Err(err) => return .Err("cannot connect to machine '${target.name.value}': ${std.text.show(err)}")
+        }
+        .Remote { ssh_cmd, .. } => match (try viz.connection.PeerLink.open_command(ssh_cmd, viz.connection.SSH_TRANSFER_TIMEOUT_NS)) {
+            .Ok(l) => move l
+            .Err(err) => return .Err("cannot connect to remote machine '${target.name.value}': ${std.text.show(err)}")
+        }
+    }
+    let client = viz.client.for_machine(viz.client.session(sess_id), target.id)
+    if (try link.exchange(mut client)) is .Err(err) {
+        viz.connection.PeerLink.close(move link, mut client)
+        return .Err("handshake failed with machine '${target.name.value}': ${std.text.show(err)}")
+    }
+    if (try link.refresh(mut client)) is .Err(err) {
+        viz.connection.PeerLink.close(move link, mut client)
+        return .Err("snapshot failed from machine '${target.name.value}': ${std.text.show(err)}")
+    }
+    .Ok { link: move link, client: move client }
+}
+
+priv fn format_retry_command(
+    args: TransferMoveArgs,
+    transfer_id: str,
+) -> str {
+    let out = "viz"
+    if args.source_machine is .Some(src_m) {
+        out.push(" --machine ${src_m.value}")
+    }
+    out.push(" thread move ${args.thread.as_key()} --to ${args.dest_machine.value} --transfer-id ${transfer_id}")
+    if args.dest_project is .Some(p) {
+        out.push(" --project ${p.as_key()}")
+    }
+    if args.dest_dir is .Some(d) {
+        out.push(" --dest-dir ${d.value}")
+    }
+    out
+}
+
+priv fn emit_ambiguous_failure(
+    args: TransferMoveArgs,
+    transfer_id: str,
+    stage: str,
+    error_detail: str,
+    json: bool,
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let retry_cmd = format_retry_command(args, transfer_id)
+    std.sys.Stdio.eprintln("transfer '${transfer_id}' interrupted (${error_detail}); source remains frozen to prevent split-brain. Retry with: ${retry_cmd}")
+    if json {
+        let body = std.json.encode(TransferRetryHintJson {
+            transfer_id: transfer_id.clone(),
+            stage: stage.clone(),
+            error: error_detail.clone(),
+            retry_command: retry_cmd,
+        })
+        std.sys.Stdio.write_out("$body\n")?
+    }
+    4u8
+}
+
+priv fn emit_transfer_refusal(
+    transfer_id: str,
+    where_label: str,
+    detail: str,
+) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("transfer '${transfer_id}' refused by ${where_label}: ${detail}")
+    3u8
+}
+
+priv fn write_transfer_result(
+    transfer_id: str,
+    stage: str,
+    src_m: u64,
+    src_p: u64,
+    src_t: u64,
+    dest_opt: Option<(u64, u64, u64)>,
+    dest_dir: Option<str>,
+    local_commits: Vec<str>,
+    dirty_files: Vec<str>,
+    timers_moved: u64,
+    json: bool,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        let dest_json: Option<TransferEndpointJson> = match dest_opt {
+            .Some((dm, dp, dt)) => .Some(TransferEndpointJson { machine: dm, project: dp, thread: dt })
+            .None => .None
+        }
+        let body = std.json.encode(TransferMoveResultJson {
+            transfer_id: transfer_id.clone(),
+            stage: stage.clone(),
+            source: TransferEndpointJson { machine: src_m, project: src_p, thread: src_t },
+            destination: dest_json,
+            dest_dir: dest_dir.clone(),
+            local_commits: local_commits.clone(),
+            dirty_files: dirty_files.clone(),
+            timers_moved,
+        })
+        std.sys.Stdio.write_out("$body\n")?
+        return
+    }
+    match dest_opt {
+        .Some((dm, _, dt)) => {
+            let dir_suffix = match dest_dir {
+                .Some(d) if !d.is_empty() => "  dir=$d"
+                _ => ""
+            }
+            std.sys.Stdio.write_out("moved thread #$src_t (machine $src_m) -> thread #$dt (machine $dm)  transfer=$transfer_id  stage=$stage  commits=${local_commits.len()}  dirty=${dirty_files.len()}  timers=$timers_moved$dir_suffix\n")?
+        }
+        .None => {
+            std.sys.Stdio.write_out("transfer $transfer_id  stage=$stage  thread=#$src_t (machine $src_m)\n")?
+        }
+    }
+}
+
+priv fn available_dest_harnesses(c: viz.client.Client) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in c.snapshot().agents.harnesses {
+        if h.available { out.push(h.name.value.clone()) }
+    }
+    out
+}
+
+/// Orchestrates an idempotent, single-owner cross-machine thread move or `--abort`.
+/// Retrying with the same `--transfer-id` resumes from the exact durable stage without
+/// duplicating destination threads or prematurely archiving the source.
+pub fn run_transfer_move(
+    args: TransferMoveArgs,
+    source: MachineTarget,
+    dest: MachineTarget,
+    json: bool = false,
+) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    if source.id == dest.id {
+        std.sys.Stdio.eprintln("cannot move thread to the same machine (machine_id=${source.id})")
+        return 3u8
+    }
+
+    // Step 1: Resolve or generate canonical TransferId.
+    let transfer_id = match args.transfer_id {
+        .Some(arg) => match (try viz.client.parse_transfer_id(arg.value)) {
+            .Ok(parsed) => parsed
+            .Err(_) => {
+                std.sys.Stdio.eprintln("invalid transfer ID '${arg.value}'")
+                return 2u8
+            }
+        }
+        .None => match (try std.Uuid.v4()) {
+            .Ok(u) => viz.client.transfer_id_from_uuid(u)
+            .Err(_) => {
+                std.sys.Stdio.eprintln("failed generating random UUID for transfer ID")
+                return 1u8
+            }
+        }
+    }
+
+    let seed: u64 = match (try std.sys.Random.bytes(8)) {
+        .Ok(b) => std.bytes.load_u64_be(b, 0)
+        .Err(_) => 1u64
+    }
+
+    // Step 2: Connect to Source and Destination servers.
+    let (src_link, src_client) = match transfer_open_peer(source, seed ^ 1u64) {
+        .Ok { link, client } => (move link, move client)
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 4u8
+        }
+    }
+    defer viz.connection.PeerLink.close(move src_link, mut src_client)
+
+    let (dst_link, dst_client) = match transfer_open_peer(dest, seed ^ 2u64) {
+        .Ok { link, client } => (move link, move client)
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 4u8
+        }
+    }
+    defer viz.connection.PeerLink.close(move dst_link, mut dst_client)
+
+    let src_target = match (try src_client.locate(args.thread.as_key())) {
+        .Ok(t) => t
+        .Err(_) => {
+            std.sys.Stdio.eprintln("unknown or ambiguous source thread '${args.thread.as_key()}' on machine '${source.name.value}'")
+            return 3u8
+        }
+    }
+
+    let dst_project = match args.dest_project {
+        .Some(proj_ref) => match (try dst_client.locate(proj_ref.as_key(), true)) {
+            .Ok(t) => t.project
+            .Err(_) => {
+                std.sys.Stdio.eprintln("unknown or ambiguous destination project '${proj_ref.as_key()}' on machine '${dest.name.value}'")
+                return 3u8
+            }
+        }
+        .None => viz.client.project_id(1u64)
+    }
+
+    // Step 3: Explicit `--abort` path — verify destination has NOT adopted before aborting source.
+    if args.abort {
+        match (try dst_link.transfer_status(transfer_id)) {
+            .Ok(.Some(dst_rec)) if dst_rec.stage.is_adopted() => {
+                let dt_str = match dst_rec.dest_target {
+                    .Some(dt) => "#${dt.thread.value}"
+                    .None => "(unknown)"
+                }
+                std.sys.Stdio.eprintln("cannot abort transfer '${transfer_id.value}': already durably adopted on '${dest.name.value}' as thread $dt_str — retry without --abort to finish source archival")
+                return 3u8
+            }
+            .Ok(_) => {}
+            .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, dest.name.value, std.text.show(r))
+            .Err(err) => {
+                std.sys.Stdio.eprintln("cannot verify adoption state on '${dest.name.value}' before aborting (${std.text.show(err)}); refusing to abort blindly")
+                return 4u8
+            }
+        }
+        match (try src_link.transfer_abort(transfer_id)) {
+            .Ok(rec) => {
+                write_transfer_result(
+                    rec.manifest.id.value,
+                    rec.stage.as_str(),
+                    rec.manifest.source.machine.value,
+                    rec.manifest.source.target.project.value,
+                    rec.manifest.source.target.thread.value,
+                    .None,
+                    .None,
+                    rec.manifest.local_commits,
+                    rec.manifest.dirty_files,
+                    rec.manifest.timer_count,
+                    json,
+                )?
+                return 0u8
+            }
+            .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, source.name.value, std.text.show(r))
+            .Err(err) => {
+                std.sys.Stdio.eprintln("failed aborting transfer '${transfer_id.value}' on '${source.name.value}': ${std.text.show(err)}")
+                return 4u8
+            }
+        }
+    }
+
+    // Step 4: Query durable transfer status on Source and Destination for idempotent resumption.
+    let src_status = match (try src_link.transfer_status(transfer_id)) {
+        .Ok(opt) => opt
+        .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, source.name.value, std.text.show(r))
+        .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, "status", std.text.show(err), json)?
+    }
+    if src_status is .Some(src_rec) && src_rec.stage == .SourceArchived {
+        let dest_opt: Option<(u64, u64, u64)> = src_rec.dest_target.map { move dt =>
+            (src_rec.manifest.dest_machine.value, dt.project.value, dt.thread.value)
+        }
+        let dest_dir: Option<str> = match src_rec.dest_target {
+            .Some(dt) => {
+                let d = dst_client.snapshot().catalog.directory(dt)
+                if d.is_empty() { .None } else { .Some(d) }
+            }
+            .None => .None
+        }
+        write_transfer_result(
+            src_rec.manifest.id.value,
+            src_rec.stage.as_str(),
+            src_rec.manifest.source.machine.value,
+            src_rec.manifest.source.target.project.value,
+            src_rec.manifest.source.target.thread.value,
+            dest_opt,
+            dest_dir,
+            src_rec.manifest.local_commits,
+            src_rec.manifest.dirty_files,
+            src_rec.manifest.timer_count,
+            json,
+        )?
+        return 0u8
+    }
+
+    let dst_status = match (try dst_link.transfer_status(transfer_id)) {
+        .Ok(opt) => opt
+        .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, dest.name.value, std.text.show(r))
+        .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, "status", std.text.show(err), json)?
+    }
+
+    // If Destination has ALREADY durably adopted this TransferId, skip staging/adoption and finish Source archival!
+    let adopted_record = if dst_status is .Some(dst_rec) && dst_rec.stage.is_adopted() {
+        move dst_rec
+    } else {
+        // Step 5: Stage bundle on Source (freezes source thread durably).
+        let dest_harnesses = available_dest_harnesses(dst_client)
+        let staged = match (try src_link.transfer_prepare(
+            transfer_id,
+            src_target,
+            viz.client.machine(dest.id),
+            dest_harnesses,
+            viz.client.DEFAULT_MAX_BLOB_BYTES,
+        )) {
+            .Ok(payload) => move payload
+            .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, source.name.value, std.text.show(r))
+            .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, "prepare", std.text.show(err), json)?
+        }
+
+        // Step 6: Durably adopt bundle on Destination.
+        let explicit_dir: Option<str> = args.dest_dir.clone().map { move d => d.value }
+        match (try dst_link.transfer_adopt(
+            transfer_id,
+            dst_project,
+            explicit_dir,
+            staged.digest,
+            move staged.bundle_bytes,
+        )) {
+            .Ok(rec) => move rec
+            .Err(.Refused(r)) => {
+                // Definite refusal from Destination -> cleanly unfreeze Source via TransferAbort!
+                if (try src_link.transfer_abort(transfer_id)) is .Err(abort_err) {
+                    std.sys.Stdio.eprintln("warning: failed to auto-abort transfer '${transfer_id.value}' on '${source.name.value}': ${std.text.show(abort_err)}")
+                }
+                return emit_transfer_refusal(transfer_id.value, dest.name.value, std.text.show(r))
+            }
+            .Err(err) => {
+                // Ambiguous transport drop/timeout -> NEVER abort Source! Emit transfer_id + retry command.
+                return emit_ambiguous_failure(args, transfer_id.value, "adopt", std.text.show(err), json)?
+            }
+        }
+    }
+
+    let .Some(dest_target) = adopted_record.dest_target else {
+        return emit_ambiguous_failure(args, transfer_id.value, "adopt", "destination returned no target", json)?
+    }
+
+    // Step 7: ONLY after durable Destination adoption, archive Source and record forwarding pointer!
+    let archived = match (try src_link.transfer_archive_source(
+        transfer_id,
+        viz.client.machine(dest.id),
+        dest_target,
+    )) {
+        .Ok(rec) => move rec
+        .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, source.name.value, std.text.show(r))
+        .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, "archive_source", std.text.show(err), json)?
+    }
+
+    // Step 8: Refresh Destination snapshot to read restored directory and emit final summary/JSON.
+    let dest_dir_opt: Option<str> = match (try dst_link.refresh(mut dst_client)) {
+        .Ok(_) => {
+            let restored_dir = dst_client.snapshot().catalog.directory(dest_target)
+            if restored_dir.is_empty() { .None } else { .Some(restored_dir) }
+        }
+        .Err(_) => .None
+    }
+    write_transfer_result(
+        archived.manifest.id.value,
+        archived.stage.as_str(),
+        archived.manifest.source.machine.value,
+        archived.manifest.source.target.project.value,
+        archived.manifest.source.target.thread.value,
+        .Some((dest.id, dest_target.project.value, dest_target.thread.value)),
+        dest_dir_opt,
+        archived.manifest.local_commits,
+        archived.manifest.dirty_files,
+        archived.manifest.timer_count,
+        json,
+    )?
+    0u8
+}

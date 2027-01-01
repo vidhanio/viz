@@ -1,0 +1,483 @@
+namespace lab
+
+// Phase 2j real-process two-server cross-machine move & adoption tests (`@tag("process")`):
+// 1. Full end-to-end `viz thread move <id> --to remote --json` on a real Git repo with local
+//    commits, modified tracked file, untracked file, deleted tracked file, prior conversation
+//    turns, and active timers -> verifies destination repo, commits, dirty/deleted files,
+//    migrated transcript, active timers, fresh destination turn with handoff context, and
+//    source archival + forwarding pointer + zero source timers.
+// 2. Refusal tests (busy turn, lead, bot, same machine, missing harness on destination) ->
+//    source stays active/unarchived and destination untouched.
+// 3. Abort-before-adoption (`--abort` after staging) -> source returns active/unarchived and
+//    destination untouched.
+// 4. Lost-confirmation & restart recovery: stage on Server 1, adopt durably on Server 2,
+//    simulate lost ack (no archive), restart BOTH Server 1 and Server 2, verify source stays
+//    unarchived & refuses new turns while transfer is in-flight, verify `--abort` is refused
+//    once adopted, retry `viz thread move <id> --to remote --transfer-id <ID>` -> idempotent
+//    success with EXACTLY ONE thread on Server 2, source archived with forwarding pointer,
+//    and duplicate retry after `SourceArchived` is idempotent.
+
+priv layer hxfer_Host = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+    std.sys.Clock.Live, std.sys.Random.Live,
+    std.sys.Net.Live, std.sys.Unix.Live,
+}
+
+priv fn hxfer_git(cwd: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = cwd.clone()
+    cmd.args = [
+        "-c", "user.name=Viz Test",
+        "-c", "user.email=viz-test@example.invalid",
+        "-c", "core.hooksPath=/dev/null",
+    ]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = std.time.seconds(15).ns.to_u64()
+    let out = std.sys.Process.run_status(cmd)?
+    assert(!out.timed_out)
+    assert(out.status == .Code { code: 0 })
+    out.stdout.trim()
+}
+
+priv fn hxfer_write_config(
+    cfg: ProcEnv,
+    machine_id: u64,
+    extra_harness: str = "",
+    remote_section: str = "",
+) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let bash = proc_bash()?
+    let harness = std.path.join(cfg.root, "agent")
+    proc_write_exec(
+        harness,
+        "#!$bash\necho $$$$ >> \"$$HOME/children\"\nexec \"${cfg.agent_bin}\"\n",
+    )?
+    let enc_harness = std.json.encode(harness)
+    let cfg_text = "machine_id = $machine_id\ndefault_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
+    if !extra_harness.is_empty() {
+        cfg_text.push("\n[harnesses.${extra_harness}]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n")
+    }
+    if !remote_section.is_empty() {
+        cfg_text.push("\n")
+        cfg_text.push(remote_section)
+    }
+    std.sys.write_text(cfg.config, cfg_text)?
+}
+
+priv fn hxfer_prepend_path(cfg: ProcEnv, bin_dir: str) -> ProcEnv {
+    let out = cfg.clone()
+    let updated: Vec<str> = []
+    let found = false
+    for entry in cfg.env {
+        if (try std.text.strip_prefix(entry, "PATH=")) is .Ok(rest) {
+            updated.push("PATH=$bin_dir:$rest")
+            found = true
+        } else {
+            updated.push(entry.clone())
+        }
+    }
+    if !found { updated.push("PATH=$bin_dir") }
+    out.env = updated
+    out
+}
+
+priv fn hxfer_install_ssh_shim(shim_dir: str, remote_cfg: ProcEnv) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(shim_dir)?
+    let bash = proc_bash()?
+    let shim_path = std.path.join(shim_dir, "ssh")
+    let script = """
+#!$bash
+set -eu
+export VIZ_STATE="${remote_cfg.state}"
+export VIZ_CONFIG="${remote_cfg.config}"
+exec "${remote_cfg.viz_bin}" server stdio
+"""
+    proc_write_exec(shim_path, script)?
+}
+
+priv fn hxfer_setup_two_servers(
+    root1: str,
+    root2: str,
+    src_extra_harness: str = "",
+) -> (ProcEnv, ProcEnv) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let cfg1_base = proc_make_env(root1)?
+    let cfg2 = proc_make_env(root2)?
+    let shim_dir = std.path.join(root1, "ssh-bin")
+    hxfer_install_ssh_shim(shim_dir, cfg2)?
+    let cfg1 = hxfer_prepend_path(cfg1_base, shim_dir)
+
+    let remote_toml = """
+[machines.remote]
+id = 2
+host = "remote.test"
+"""
+    hxfer_write_config(cfg1, 1u64, src_extra_harness, remote_toml)?
+    hxfer_write_config(cfg2, 2u64)?
+    (cfg1, cfg2)
+}
+
+@tag("process")
+test "Phase 2j: full cross-machine move transfers real Git commits, dirty & deleted files, transcript, timers, and destination handoff" {
+    provide { hxfer_Host } {
+        let dir1 = std.r#test.TempDir.with_prefix("vx1-")?
+        defer std.r#test.TempDir.close_quiet(move dir1)
+        let dir2 = std.r#test.TempDir.with_prefix("vx2-")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+
+        let (cfg1, cfg2) = hxfer_setup_two_servers(dir1.path(), dir2.path())?
+
+        // Create a real Git repo with 2 commits on branch `feat/move`, a modified tracked file,
+        // an untracked file, and a deleted tracked file.
+        let repo = std.path.join(dir1.path(), "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = hxfer_git(repo, ["init", "-b", "feat/move"])?
+        std.sys.write_text(std.path.join(repo, "keep.txt"), "base line\n")?
+        std.sys.write_text(std.path.join(repo, "remove-me.txt"), "to be deleted\n")?
+        let _ = hxfer_git(repo, ["add", "."])?
+        let _ = hxfer_git(repo, ["commit", "-m", "initial commit"])?
+        let commit1 = hxfer_git(repo, ["rev-parse", "HEAD"])?
+
+        std.sys.write_text(std.path.join(repo, "commit2.txt"), "second commit file\n")?
+        let _ = hxfer_git(repo, ["add", "commit2.txt"])?
+        let _ = hxfer_git(repo, ["commit", "-m", "second local commit"])?
+        let commit2 = hxfer_git(repo, ["rev-parse", "HEAD"])?
+        assert(commit1 != commit2)
+
+        // Dirty working tree: modify keep.txt, create untracked notes/todo.txt, delete remove-me.txt.
+        std.sys.write_text(std.path.join(repo, "keep.txt"), "modified dirty line\n")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "notes"))?
+        std.sys.write_text(std.path.join(repo, "notes/todo.txt"), "untracked work in progress\n")?
+        std.sys.Fs.remove(std.path.join(repo, "remove-me.txt"))?
+
+        let srv1 = {
+            let s1 = proc_start_server(cfg1)?
+            errdefer proc_abort_server(move s1)
+
+            let s2 = {
+                let server2 = proc_start_server(cfg2)?
+                errdefer proc_abort_server(move server2)
+
+                // Create thread pointing at `repo`, run a prior turn, and schedule 2 active timers.
+                let created = proc_cli(cfg1, ["thread", "create", "MoveRepo", "--json"])?
+                let src_tid = std.json.Cursor.new(created).field("thread")?.as_u64()?
+                let _ = proc_cli(cfg1, ["thread", "move", "$src_tid", "--dir", repo.clone()])?
+                assert(proc_cli(cfg1, ["send", "$src_tid", "prior context phrase alpha"])? == "started prior context phrase alpha\n")
+
+                let _ = proc_cli(cfg1, ["timer", "add", "$src_tid", "check build later", "--in", "2h", "--json"])?
+                let _ = proc_cli(cfg1, ["timer", "set", "$src_tid", "daily-check", "run status", "--cron", "0 9 * * *", "--tz", "UTC", "--json"])?
+                let src_timers_before = proc_cli(cfg1, ["timer", "list", "$src_tid", "--json"])?
+                assert(proc_json_count(std.json.Cursor.new(src_timers_before))? == 2u64)
+
+                // Execute real cross-machine move!
+                let move_json = proc_cli(cfg1, ["thread", "move", "$src_tid", "--to", "remote", "--json"])?
+                let mc = std.json.Cursor.new(move_json)
+                assert(mc.field("stage")?.as_str()? == "source_archived")
+                assert(mc.field("source")?.field("machine")?.as_u64()? == 1u64)
+                assert(mc.field("source")?.field("thread")?.as_u64()? == src_tid)
+                let dest_tid = mc.field("destination")?.field("thread")?.as_u64()?
+                assert(mc.field("destination")?.field("machine")?.as_u64()? == 2u64)
+                let dest_dir = mc.field("dest_dir")?.as_str()?
+                assert(!dest_dir.is_empty() && std.sys.Fs.exists(dest_dir)?)
+                assert(mc.field("timers_moved")?.as_u64()? == 2u64)
+
+                let commits = proc_json_strs(mc.field("local_commits")?)?
+                assert(commits.contains(commit1) && commits.contains(commit2))
+                let dirty = proc_json_strs(mc.field("dirty_files")?)?
+                assert(dirty.contains("keep.txt") && dirty.contains("notes/todo.txt"))
+
+                // 1. Verify destination Git repo has exact branch, commits, dirty files, and deleted file removed!
+                assert(hxfer_git(dest_dir, ["rev-parse", "--abbrev-ref", "HEAD"])? == "feat/move")
+                let dest_log = hxfer_git(dest_dir, ["log", "--format=%H"])?
+                assert(dest_log.contains(commit1) && dest_log.contains(commit2))
+                assert(std.sys.Fs.read_text(std.path.join(dest_dir, "keep.txt"))? == "modified dirty line\n")
+                assert(std.sys.Fs.read_text(std.path.join(dest_dir, "notes/todo.txt"))? == "untracked work in progress\n")
+                assert(std.sys.Fs.read_text(std.path.join(dest_dir, "commit2.txt"))? == "second commit file\n")
+                assert(!(std.sys.Fs.exists(std.path.join(dest_dir, "remove-me.txt"))?))
+
+                // 2. Verify migrated transcript & active timers on Destination!
+                let remote_show = proc_cli(cfg1, ["--machine", "remote", "show", "$dest_tid"])?
+                assert(remote_show.contains("prior context phrase alpha"))
+                let remote_timers = proc_cli(cfg1, ["--machine", "remote", "timer", "list", "$dest_tid", "--json"])?
+                assert(proc_json_count(std.json.Cursor.new(remote_timers))? == 2u64)
+                assert(remote_timers.contains("check build later") && remote_timers.contains("daily-check"))
+
+                // 3. Run a fresh turn on Destination -> verifies working ACP session + handoff context!
+                let remote_reply = proc_cli(cfg1, ["--machine", "remote", "send", "$dest_tid", "continue on remote"])?
+                assert(remote_reply.contains("## Handoff"))
+                assert(remote_reply.contains("machine transfer"))
+                assert(remote_reply.contains("prior context phrase alpha"))
+                assert(remote_reply.contains("continue on remote"))
+
+                // 4. Verify Source thread is archived with forwarding pointer and ZERO remaining timers!
+                let src_after_json = proc_cli(cfg1, ["thread", "show", "$src_tid", "--json"])?
+                let sac = std.json.Cursor.new(src_after_json)
+                assert(sac.field("archived")?.as_bool()?)
+                assert(sac.field("moved_to")?.field("machine")?.as_u64()? == 2u64)
+                assert(sac.field("moved_to")?.field("thread")?.as_u64()? == dest_tid)
+                let src_after_human = proc_cli(cfg1, ["thread", "show", "$src_tid"])?
+                assert(src_after_human.contains("[moved -> machine 2 #$dest_tid]"))
+
+                let src_timers_after = proc_cli(cfg1, ["timer", "list", "$src_tid", "--json"])?
+                assert(proc_json_count(std.json.Cursor.new(src_timers_after))? == 0u64)
+
+                server2
+            }
+            proc_shutdown_server(move s2, cfg2)?
+            s1
+        }
+        proc_shutdown_server(move srv1, cfg1)?
+    }
+}
+
+@tag("process")
+test "Phase 2j: unsafe moves (busy, lead, bot, same machine, missing harness) refuse cleanly leaving source active and destination untouched" {
+    provide { hxfer_Host } {
+        let dir1 = std.r#test.TempDir.with_prefix("vr1-")?
+        defer std.r#test.TempDir.close_quiet(move dir1)
+        let dir2 = std.r#test.TempDir.with_prefix("vr2-")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+
+        // Server 1 has harnesses `alpha` and `beta`; Server 2 only has `alpha`.
+        let (cfg1, cfg2) = hxfer_setup_two_servers(dir1.path(), dir2.path(), "beta")?
+
+        let srv1 = {
+            let s1 = proc_start_server(cfg1)?
+            errdefer proc_abort_server(move s1)
+
+            let s2 = {
+                let server2 = proc_start_server(cfg2)?
+                errdefer proc_abort_server(move server2)
+
+                // Create normal thread (id=1), project + lead, bot, and beta-harness thread.
+                let t1_json = proc_cli(cfg1, ["thread", "create", "BusyThread", "--json"])?
+                let t1 = std.json.Cursor.new(t1_json).field("thread")?.as_u64()?
+
+                let proj_dir = std.path.join(dir1.path(), "proj-lead")
+                std.sys.Fs.make_dir_all(proj_dir)?
+                let p_json = proc_cli(cfg1, ["project", "create", "LeadProj", "--dir", proj_dir, "--json"])?
+                let lead_tid = std.json.Cursor.new(p_json).field("lead")?.as_u64()?
+
+                let bot_json = proc_cli(cfg1, ["bot", "create", "OpsBot", "--json"])?
+                let bot_tid = std.json.Cursor.new(bot_json).field("thread")?.as_u64()?
+
+                let beta_json = proc_cli(cfg1, ["thread", "create", "BetaThread", "--harness", "beta", "--json"])?
+                let beta_tid = std.json.Cursor.new(beta_json).field("thread")?.as_u64()?
+
+                // 1. Same machine refused at parse time (exit 2).
+                let _ = proc_cli_expect(cfg1, ["thread", "move", "$t1", "--to", "local"], 2)?
+
+                // 2. Lead protected (exit 3).
+                let _ = proc_cli_expect(cfg1, ["thread", "move", "$lead_tid", "--to", "remote"], 3)?
+
+                // 3. Bot protected (exit 3).
+                let _ = proc_cli_expect(cfg1, ["thread", "move", "$bot_tid", "--to", "remote"], 3)?
+
+                // 4. Missing harness on destination (exit 3).
+                let _ = proc_cli_expect(cfg1, ["thread", "move", "$beta_tid", "--to", "remote"], 3)?
+
+                // 5. Busy active turn on thread t1 refused (exit 3).
+                let held = {
+                    let stream = proc_follow(cfg1, "$t1", "hold", "started")?
+                    errdefer proc_abort_stream(move stream)
+                    let _ = proc_cli_expect(cfg1, ["thread", "move", "$t1", "--to", "remote"], 3)?
+                    let _ = proc_cli(cfg1, ["stop", "$t1"])?
+                    stream
+                }
+                proc_wait_stream_code(move held, 5)?
+
+                // Source threads remain unarchived and Destination remains completely untouched (0 threads).
+                assert(!std.json.Cursor.new(proc_cli(cfg1, ["thread", "show", "$t1", "--json"])?).field("archived")?.as_bool()?)
+                assert(!std.json.Cursor.new(proc_cli(cfg1, ["thread", "show", "$beta_tid", "--json"])?).field("archived")?.as_bool()?)
+                let remote_list = proc_cli(cfg1, ["--machine", "remote", "list", "--json"])?
+                assert(proc_json_count(std.json.Cursor.new(remote_list))? == 0u64)
+
+                server2
+            }
+            proc_shutdown_server(move s2, cfg2)?
+            s1
+        }
+        proc_shutdown_server(move srv1, cfg1)?
+    }
+}
+
+@tag("process")
+test "Phase 2j: abort before adoption unfreezes source and leaves destination untouched" {
+    provide { hxfer_Host } {
+        let dir1 = std.r#test.TempDir.with_prefix("va1-")?
+        defer std.r#test.TempDir.close_quiet(move dir1)
+        let dir2 = std.r#test.TempDir.with_prefix("va2-")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+
+        let (cfg1, cfg2) = hxfer_setup_two_servers(dir1.path(), dir2.path())?
+
+        let srv1 = {
+            let s1 = proc_start_server(cfg1)?
+            errdefer proc_abort_server(move s1)
+
+            let s2 = {
+                let server2 = proc_start_server(cfg2)?
+                errdefer proc_abort_server(move server2)
+
+                assert(proc_cli(cfg1, ["run", "before stage"])? == "started before stage\n")
+                let xfer_id = viz.contract.TransferId.parse("xfer-abort-proc-1")?
+
+                // Stage on Server 1 directly via PeerLink without adopting on Server 2.
+                {
+                    let c1 = viz.client.for_machine(viz.client.session(901u64), 1u64)
+                    let link1 = viz.connection.PeerLink.open_unix(cfg1.sock)?
+                    defer viz.connection.PeerLink.close(move link1, mut c1)
+                    assert(link1.receive(mut c1)? == .Connected)
+                    let staged = link1.transfer_prepare(
+                        xfer_id,
+                        viz.client.thread(1u64),
+                        viz.contract.Machine { value: 2u64 },
+                        ["alpha"],
+                        viz.contract.DEFAULT_MAX_BLOB_BYTES,
+                    )?
+                    assert(staged.record.stage == .PayloadStaged)
+                }
+
+                // While staged, Server 1 refuses new turns (exit 3).
+                let _ = proc_cli_expect(cfg1, ["send", "1", "blocked while staged"], 3)?
+
+                // Abort cleanly via CLI `--abort`.
+                let abort_json = proc_cli(cfg1, ["thread", "move", "1", "--to", "remote", "--transfer-id", "xfer-abort-proc-1", "--abort", "--json"])?
+                assert(std.json.Cursor.new(abort_json).field("stage")?.as_str()? == "aborted")
+
+                // Source is active, unarchived, and accepts new turns; Destination still has 0 threads.
+                assert(!std.json.Cursor.new(proc_cli(cfg1, ["thread", "show", "1", "--json"])?).field("archived")?.as_bool()?)
+                assert(proc_cli(cfg1, ["send", "1", "after abort works"])? == "started after abort works\n")
+                assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "list", "--json"])?))? == 0u64)
+
+                server2
+            }
+            proc_shutdown_server(move s2, cfg2)?
+            s1
+        }
+        proc_shutdown_server(move srv1, cfg1)?
+    }
+}
+
+@tag("process")
+test "Phase 2j: lost confirmation and dual-server restart recovery completes idempotently with single owner" {
+    provide { hxfer_Host } {
+        let dir1 = std.r#test.TempDir.with_prefix("vl1-")?
+        defer std.r#test.TempDir.close_quiet(move dir1)
+        let dir2 = std.r#test.TempDir.with_prefix("vl2-")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+
+        let (cfg1, cfg2) = hxfer_setup_two_servers(dir1.path(), dir2.path())?
+        let xfer_id = viz.contract.TransferId.parse("xfer-lost-ack-recovery-1")?
+        let adopted_dest_tid: u64 = 0u64
+
+        // Phase 1: Stage on Server 1, adopt durably on Server 2, then LOSE confirmation (do NOT archive Server 1),
+        // and shut down BOTH Server 1 and Server 2.
+        {
+            let srv1 = {
+                let s1 = proc_start_server(cfg1)?
+                errdefer proc_abort_server(move s1)
+
+                let s2 = {
+                    let server2 = proc_start_server(cfg2)?
+                    errdefer proc_abort_server(move server2)
+
+                    assert(proc_cli(cfg1, ["run", "lost ack payload"])? == "started lost ack payload\n")
+
+                    let c1 = viz.client.for_machine(viz.client.session(911u64), 1u64)
+                    let link1 = viz.connection.PeerLink.open_unix(cfg1.sock)?
+                    defer viz.connection.PeerLink.close(move link1, mut c1)
+                    assert(link1.receive(mut c1)? == .Connected)
+
+                    let staged = link1.transfer_prepare(
+                        xfer_id,
+                        viz.client.thread(1u64),
+                        viz.contract.Machine { value: 2u64 },
+                        ["alpha"],
+                        viz.contract.DEFAULT_MAX_BLOB_BYTES,
+                    )?
+                    assert(staged.record.stage == .PayloadStaged)
+
+                    let c2 = viz.client.for_machine(viz.client.session(912u64), 2u64)
+                    let link2 = viz.connection.PeerLink.open_unix(cfg2.sock)?
+                    defer viz.connection.PeerLink.close(move link2, mut c2)
+                    assert(link2.receive(mut c2)? == .Connected)
+
+                    let adopted = link2.transfer_adopt(
+                        xfer_id,
+                        viz.contract.Project { value: 1u64 },
+                        .None,
+                        staged.digest,
+                        move staged.bundle_bytes,
+                    )?
+                    assert(adopted.stage == .Adopted)
+                    let .Some(dt) = adopted.dest_target else { assert(false); return }
+                    adopted_dest_tid = dt.thread.value
+
+                    // Intentionally do NOT call transfer_archive_source on Server 1!
+                    server2
+                }
+                proc_shutdown_server(move s2, cfg2)?
+                s1
+            }
+            proc_shutdown_server(move srv1, cfg1)?
+        }
+
+        // Phase 2: Restart BOTH Server 1 and Server 2 and verify single-owner recovery invariants!
+        let srv1_re = {
+            let s1 = proc_start_server(cfg1)?
+            errdefer proc_abort_server(move s1)
+
+            let s2_re = {
+                let server2 = proc_start_server(cfg2)?
+                errdefer proc_abort_server(move server2)
+
+                // Server 1 source is NOT archived yet, yet refuses new turns while transfer is in-flight!
+                let src_before = proc_cli(cfg1, ["thread", "show", "1", "--json"])?
+                assert(!std.json.Cursor.new(src_before).field("archived")?.as_bool()?)
+                let _ = proc_cli_expect(cfg1, ["send", "1", "split brain attempt"], 3)?
+
+                // `--abort` MUST be refused (exit 3) because Server 2 already durably adopted the transfer!
+                let _ = proc_cli_expect(
+                    cfg1,
+                    ["thread", "move", "1", "--to", "remote", "--transfer-id", "xfer-lost-ack-recovery-1", "--abort"],
+                    3,
+                )?
+
+                // Retry `viz thread move 1 --to remote --transfer-id <ID> --json` -> skips re-adoption, finishes archival!
+                let retry_json = proc_cli(
+                    cfg1,
+                    ["thread", "move", "1", "--to", "remote", "--transfer-id", "xfer-lost-ack-recovery-1", "--json"],
+                )?
+                let rc = std.json.Cursor.new(retry_json)
+                assert(rc.field("stage")?.as_str()? == "source_archived")
+                assert(rc.field("destination")?.field("thread")?.as_u64()? == adopted_dest_tid)
+
+                // Server 2 MUST have EXACTLY ONE thread (zero duplicates)!
+                let remote_threads = proc_cli(cfg1, ["--machine", "remote", "list", "--json"])?
+                assert(proc_json_u64s(std.json.Cursor.new(remote_threads), "thread")? == [adopted_dest_tid])
+
+                // Server 1 thread is now archived with forwarding pointer!
+                let src_after = proc_cli(cfg1, ["thread", "show", "1", "--json"])?
+                let sac = std.json.Cursor.new(src_after)
+                assert(sac.field("archived")?.as_bool()?)
+                assert(sac.field("moved_to")?.field("machine")?.as_u64()? == 2u64)
+                assert(sac.field("moved_to")?.field("thread")?.as_u64()? == adopted_dest_tid)
+
+                // Duplicate retry AFTER SourceArchived is completely idempotent (exit 0, still 1 thread on Server 2)!
+                let dup_json = proc_cli(
+                    cfg1,
+                    ["thread", "move", "1", "--to", "remote", "--transfer-id", "xfer-lost-ack-recovery-1", "--json"],
+                )?
+                let dc = std.json.Cursor.new(dup_json)
+                assert(dc.field("stage")?.as_str()? == "source_archived")
+                assert(dc.field("destination")?.field("thread")?.as_u64()? == adopted_dest_tid)
+                let remote_threads_after = proc_cli(cfg1, ["--machine", "remote", "list", "--json"])?
+                assert(proc_json_u64s(std.json.Cursor.new(remote_threads_after), "thread")? == [adopted_dest_tid])
+
+                server2
+            }
+            proc_shutdown_server(move s2_re, cfg2)?
+            s1
+        }
+        proc_shutdown_server(move srv1_re, cfg1)?
+    }
+}

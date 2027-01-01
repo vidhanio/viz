@@ -1,13 +1,13 @@
 namespace viz.runtime
 
-/// Default maximum total archive / unpacked payload size (64 MiB).
-pub const DEFAULT_BUNDLE_MAX_BYTES: u64 = 67_108_864u64
+/// Default maximum total archive / unpacked payload size (20 MiB, fitting inside `viz.transport.MAX_FRAME`).
+pub const DEFAULT_BUNDLE_MAX_BYTES: u64 = viz.contract.DEFAULT_MAX_BLOB_BYTES
 /// Default maximum number of dirty files permitted in a transfer bundle.
-pub const DEFAULT_BUNDLE_MAX_FILES: u64 = 4096u64
-/// Expected length of a lowercase hex-encoded SHA-256 digest.
-pub const BUNDLE_DIGEST_HEX_LEN: u64 = 64u64
+pub const DEFAULT_BUNDLE_MAX_FILES: u64 = viz.contract.MAX_TRANSFER_DIRTY_FILES
 /// Archive entry name for the serialized `BundleMetadata` JSON document.
 pub const BUNDLE_METADATA_ENTRY: str = "viz-transfer.json"
+/// Optional archive entry name for the self-contained Git bundle (`git bundle create`).
+pub const BUNDLE_REPO_ENTRY: str = "repo.bundle"
 /// Archive directory prefix under which all dirty workspace files are stored.
 pub const BUNDLE_FILES_PREFIX: str = "files/"
 
@@ -20,33 +20,8 @@ pub struct BundleLimits {
 
 pub fn BundleLimits.default() -> BundleLimits { BundleLimits {} }
 
-/// Validated 64-character lowercase hexadecimal SHA-256 digest over transfer archive bytes.
-@derive(Eq, Ord, Hash, Show)
-pub struct BundleDigest {
-    pub hex: str
-}
-
-/// Serializable timer state transported with a cross-machine thread move.
-@derive(Eq, std.Json)
-pub struct BundleTimerRecord {
-    pub id: u64
-    pub kind: str
-    pub name: str
-    pub cron: str
-    pub tz: str
-    pub prompt: str
-    pub due_at: u64
-    pub next_due: u64
-}
-
-impl std.Show for BundleTimerRecord {
-    fn show(r: BundleTimerRecord, mut s: str) {
-        s.push("BundleTimerRecord { id: ${r.id}, kind: ${r.kind}, name: ${r.name}, cron: ${r.cron}, tz: ${r.tz}, prompt: <redacted ${r.prompt.len()} bytes>, due_at: ${r.due_at}, next_due: ${r.next_due} }")
-    }
-}
-
 /// Structured manifest stored as `viz-transfer.json` inside every transfer bundle.
-@derive(Eq, Show, std.Json)
+@derive(Eq, std.Json)
 pub struct BundleMetadata {
     pub transfer_id: str
     pub source_machine: u64
@@ -54,9 +29,22 @@ pub struct BundleMetadata {
     pub source_thread: u64
     pub dest_machine: u64
     pub harness: str
+    pub base_branch: Option<str> = .None
+    pub head_oid: Option<str> = .None
+    pub title: str = ""
+    pub instructions: str = ""
+    pub selection: viz.contract.AgentSelection = viz.contract.AgentSelection {}
     pub local_commits: Vec<str> = []
     pub dirty_files: Vec<str> = []
-    pub timers: Vec<BundleTimerRecord> = []
+    pub deleted_files: Vec<str> = []
+    pub timers: Vec<viz.contract.TransferTimer> = []
+    pub entries: Vec<viz.contract.TransferEntry> = []
+}
+
+impl std.Show for BundleMetadata {
+    fn show(m: BundleMetadata, mut s: str) {
+        s.push("BundleMetadata { transfer_id: ${m.transfer_id}, source: (${m.source_machine}, ${m.source_project}, ${m.source_thread}), dest_machine: ${m.dest_machine}, harness: ${m.harness}, base_branch: ${m.base_branch}, head_oid: ${m.head_oid}, title: ${m.title}, instructions: <redacted ${m.instructions.len()} bytes>, commits: ${m.local_commits.len()}, dirty_files: ${m.dirty_files.len()}, deleted_files: ${m.deleted_files.len()}, timers: ${m.timers}, entries: ${m.entries.len()} }")
+    }
 }
 
 /// Typed failures for transfer bundle validation, packing, verification, and unpacking.
@@ -85,11 +73,11 @@ impl std.Show for BundleError {
     }
 }
 
-/// Complete packed transfer archive with its SHA-256 digest and normalized metadata.
+/// Complete packed transfer archive with its SHA-256 `BlobDigest` and normalized metadata.
 @derive(Eq)
 pub struct PackedBundle {
     pub tar_bytes: Vec<u8>
-    pub digest: BundleDigest
+    pub digest: viz.contract.BlobDigest
     pub metadata: BundleMetadata
 }
 
@@ -99,37 +87,25 @@ impl std.Show for PackedBundle {
     }
 }
 
-priv struct BundleStagedFile {
-    priv rel_path: SafeRelPath
-    priv bytes: Vec<u8>
+struct BundleStagedFile {
+    rel_path: SafeRelPath
+    bytes: Vec<u8>
+}
+
+/// In-memory verified transfer archive staged before any disk mutations.
+struct StagedTransferBundle {
+    metadata: BundleMetadata
+    repo_bundle: Option<Vec<u8>>
+    files: Vec<BundleStagedFile>
+    deleted_files: Vec<SafeRelPath>
 }
 
 priv enum BundleEntryTarget {
     None
     Metadata
+    RepoBundle
     File(SafeRelPath)
     IgnoredDir
-}
-
-/// Returns whether `d.hex` is a valid 64-character lowercase SHA-256 hex digest.
-pub fn BundleDigest.is_valid(d: BundleDigest) -> bool {
-    d.hex.len() == BUNDLE_DIGEST_HEX_LEN && std.enc.is_lower_hex(d.hex)
-}
-
-/// Parses and validates a 64-character lowercase SHA-256 hex digest.
-pub fn BundleDigest.parse(raw: str) -> BundleDigest fails { BundleError } {
-    if raw.len() != BUNDLE_DIGEST_HEX_LEN || !std.enc.is_lower_hex(raw) { fail .DigestMismatch }
-    BundleDigest { hex: raw.clone() }
-}
-
-/// Computes the lowercase SHA-256 `BundleDigest` over `data`.
-pub fn BundleDigest.from_bytes(data: [u8]) -> BundleDigest {
-    BundleDigest { hex: std.enc.hex_32(std.crypto.sha256(data)) }
-}
-
-/// Verifies that `expected` is well-formed and matches the SHA-256 digest of `data`.
-pub fn BundleDigest.verify(expected: BundleDigest, data: [u8]) fails { BundleError } {
-    if !expected.is_valid() || BundleDigest.from_bytes(data) != expected { fail .DigestMismatch }
 }
 
 priv fn bundle_map_safe_path_error(err: SafePathError) -> BundleError {
@@ -148,15 +124,15 @@ pub fn validate_safe_rel_path(raw: str) -> SafeRelPath fails { BundleError } {
 /// Returns the tar archive entry path (`files/<rel_path>`) for this validated path.
 pub fn SafeRelPath.archive_path(p: SafeRelPath) -> str { "${BUNDLE_FILES_PREFIX}${p.value}" }
 
-/// Constructs a pure `viz.server.TransferManifest` directly from a `PackedBundle`
+/// Constructs a pure `viz.contract.TransferManifest` directly from a `PackedBundle`
 /// so `TransferCoordinator` and `transfer_bundle` compose seamlessly.
 pub fn PackedBundle.to_transfer_manifest(
     bundle: PackedBundle,
-) -> viz.server.TransferManifest fails { viz.server.TransferRefusal } {
-    let id = viz.server.TransferId.parse(bundle.metadata.transfer_id)?
-    viz.server.TransferManifest {
+) -> viz.contract.TransferManifest fails { viz.contract.TransferRefusal } {
+    let id = viz.contract.TransferId.parse(bundle.metadata.transfer_id)?
+    viz.contract.TransferManifest {
         id,
-        source: viz.server.RemoteLocation {
+        source: viz.contract.TransferLocation {
             machine: viz.contract.Machine { value: bundle.metadata.source_machine },
             target: viz.contract.Target {
                 project: viz.contract.Project { value: bundle.metadata.source_project },
@@ -207,15 +183,18 @@ priv fn bundle_check_budget(current: u64, added: u64, limit: u64) -> u64 fails {
     current + added
 }
 
-/// Packs `meta` as `viz-transfer.json` plus each dirty file under `files/<rel_path>`
-/// into a real USTAR/PAX tar archive, enforcing `limits` and computing its SHA-256 `BundleDigest`.
+/// Packs `meta` as `viz-transfer.json`, optional `repo.bundle`, and each dirty file under
+/// `files/<rel_path>` into a real USTAR/PAX tar archive, enforcing `limits` and computing
+/// its SHA-256 `viz.contract.BlobDigest`.
 pub fn pack_transfer_bundle(
     src_dir: str,
     meta: BundleMetadata,
     dirty_rel_paths: Vec<str>,
     limits: BundleLimits,
+    repo_bundle_bytes: Option<Vec<u8>> = .None,
 ) -> PackedBundle needs { std.sys.Fs } fails { BundleError } {
     if dirty_rel_paths.len() > limits.max_files { fail .TooManyFiles }
+    if meta.deleted_files.len() > limits.max_files { fail .TooManyFiles }
 
     let safe_paths: Vec<SafeRelPath> = []
     let seen: Set<str> = Set.new<str>()
@@ -228,12 +207,28 @@ pub fn pack_transfer_bundle(
         }
     }
 
+    let seen_deleted: Set<str> = Set.new<str>()
+    let deleted_names: Vec<str> = []
+    for raw_del in meta.deleted_files {
+        let safe = validate_safe_rel_path(raw_del)?
+        if seen.contains(safe.value) {
+            fail .CorruptArchive("path cannot appear in both dirty_files and deleted_files: ${safe.value}")
+        }
+        if seen_deleted.insert(safe.value.clone()) {
+            deleted_names.push(safe.value.clone())
+        }
+    }
+
     if !safe_paths.is_empty() {
         verify_dir_no_symlinks(src_dir, true) catch { e => fail bundle_map_safe_path_error(e) }
     }
 
-    let staged: Vec<BundleStagedFile> = []
     let payload_bytes: u64 = 0
+    if repo_bundle_bytes is .Some(rb) {
+        payload_bytes = bundle_check_budget(payload_bytes, rb.len(), limits.max_total_bytes)?
+    }
+
+    let staged: Vec<BundleStagedFile> = []
     for safe in safe_paths {
         let info_opt = verify_rel_path_no_symlinks(src_dir, safe, true) catch { e => fail bundle_map_safe_path_error(e) }
         let .Some(info) = info_opt else { fail .UnsafePath(safe.value.clone()) }
@@ -257,9 +252,16 @@ pub fn pack_transfer_bundle(
         source_thread: meta.source_thread,
         dest_machine: meta.dest_machine,
         harness: meta.harness.clone(),
+        base_branch: meta.base_branch.clone(),
+        head_oid: meta.head_oid.clone(),
+        title: meta.title.clone(),
+        instructions: meta.instructions.clone(),
+        selection: meta.selection.clone(),
         local_commits: meta.local_commits.clone(),
         dirty_files: move dirty_names,
+        deleted_files: move deleted_names,
         timers: meta.timers.clone(),
+        entries: meta.entries.clone(),
     }
 
     let meta_bytes = std.bytes.of_str(std.json.encode(packed_meta))
@@ -271,6 +273,14 @@ pub fn pack_transfer_bundle(
     writer.write_entry(meta_hdr, meta_bytes.view_of(), mut out) catch { e => fail bundle_map_tar_error(e) }
     if out.len() > limits.max_total_bytes {
         fail .TooLarge { bytes: out.len(), limit: limits.max_total_bytes }
+    }
+
+    if repo_bundle_bytes is .Some(rb) {
+        let repo_hdr = tar.Header.file(BUNDLE_REPO_ENTRY, rb.len())
+        writer.write_entry(repo_hdr, rb.view_of(), mut out) catch { e => fail bundle_map_tar_error(e) }
+        if out.len() > limits.max_total_bytes {
+            fail .TooLarge { bytes: out.len(), limit: limits.max_total_bytes }
+        }
     }
 
     for file in staged {
@@ -286,14 +296,22 @@ pub fn pack_transfer_bundle(
         fail .TooLarge { bytes: out.len(), limit: limits.max_total_bytes }
     }
 
-    let digest = BundleDigest.from_bytes(out.view_of())
+    let digest = viz.contract.BlobDigest.from_bytes(out.view_of())
     PackedBundle { tar_bytes: move out, digest, metadata: move packed_meta }
 }
 
-priv fn bundle_parse_and_stage(
+/// Verifies archive size, SHA-256 `BlobDigest`, tar framing, metadata, optional `repo.bundle`,
+/// and every relative path completely in memory with zero disk mutations.
+fn stage_transfer_bundle(
     bundle_bytes: [u8],
+    expected_digest: viz.contract.BlobDigest,
     limits: BundleLimits,
-) -> (BundleMetadata, Vec<BundleStagedFile>) fails { BundleError } {
+) -> StagedTransferBundle fails { BundleError } {
+    if bundle_bytes.len() > limits.max_total_bytes {
+        fail .TooLarge { bytes: bundle_bytes.len(), limit: limits.max_total_bytes }
+    }
+    expected_digest.verify(bundle_bytes) catch { _ => fail .DigestMismatch }
+
     let reader = tar.Reader.with_options(bundle_tar_options(limits))
     reader.push(bundle_bytes)
     reader.finish()
@@ -301,6 +319,7 @@ priv fn bundle_parse_and_stage(
     let max_dir_entries = limits.max_files.saturating_mul(4u64).saturating_add(16u64)
     let dir_entries: u64 = 0u64
     let staged_meta_bytes: Option<Vec<u8>> = .None
+    let staged_repo_bundle: Option<Vec<u8>> = .None
     let staged_files: Vec<BundleStagedFile> = []
     let seen_files: Set<str> = Set.new<str>()
     let total_unpacked: u64 = 0
@@ -330,6 +349,11 @@ priv fn bundle_parse_and_stage(
                             entry_target = .Metadata
                             entry_expected_size = header.size
                             entry_buf = []
+                        } else if header.path == BUNDLE_REPO_ENTRY {
+                            if staged_repo_bundle is .Some(_) { fail .CorruptArchive("duplicate repo.bundle entry") }
+                            entry_target = .RepoBundle
+                            entry_expected_size = header.size
+                            entry_buf = []
                         } else if header.path.starts_with(BUNDLE_FILES_PREFIX) {
                             let rel_raw = header.path[BUNDLE_FILES_PREFIX.len()..header.path.len()].clone()
                             let safe = validate_safe_rel_path(rel_raw)?
@@ -349,7 +373,7 @@ priv fn bundle_parse_and_stage(
             .Data { at, len } => {
                 let chunk = reader.buffer()[at..at + len]
                 match entry_target {
-                    .Metadata | .File(_) => {
+                    .Metadata | .RepoBundle | .File(_) => {
                         actual_unpacked = bundle_check_budget(actual_unpacked, len, limits.max_total_bytes)?
                         if entry_buf.len() + len > entry_expected_size {
                             fail .CorruptArchive("tar entry payload exceeds header size")
@@ -365,6 +389,7 @@ priv fn bundle_parse_and_stage(
                 let data = std.mem.replace(mut entry_buf, [])
                 match move target {
                     .Metadata => staged_meta_bytes = .Some(move data)
+                    .RepoBundle => staged_repo_bundle = .Some(move data)
                     .File(rel_path) => staged_files.push(BundleStagedFile { rel_path: move rel_path, bytes: move data })
                     .IgnoredDir => {}
                     .None => fail .CorruptArchive("unexpected entry end")
@@ -382,6 +407,8 @@ priv fn bundle_parse_and_stage(
         e => fail .CorruptArchive("invalid metadata json: ${e}")
     }
     if meta.dirty_files.len() > limits.max_files { fail .TooManyFiles }
+    if meta.deleted_files.len() > limits.max_files { fail .TooManyFiles }
+
     let meta_files: Set<str> = Set.new<str>()
     for dirty_path in meta.dirty_files {
         let safe = validate_safe_rel_path(dirty_path)?
@@ -396,34 +423,45 @@ priv fn bundle_parse_and_stage(
         fail .CorruptArchive("archive contains file entries not listed in metadata dirty_files")
     }
 
-    (move meta, move staged_files)
+    let deleted_safe: Vec<SafeRelPath> = []
+    let seen_del: Set<str> = Set.new<str>()
+    for del_path in meta.deleted_files {
+        let safe = validate_safe_rel_path(del_path)?
+        if meta_files.contains(safe.value) {
+            fail .CorruptArchive("path listed in both dirty_files and deleted_files: ${safe.value}")
+        }
+        if !seen_del.insert(safe.value.clone()) {
+            fail .CorruptArchive("duplicate deleted_files entry: ${safe.value}")
+        }
+        deleted_safe.push(move safe)
+    }
+
+    StagedTransferBundle {
+        metadata: move meta,
+        repo_bundle: move staged_repo_bundle,
+        files: move staged_files,
+        deleted_files: move deleted_safe,
+    }
 }
 
-/// Verifies archive size and SHA-256 digest before touching disk, then performs an atomic
-/// two-phase tar unpack: every entry path, size, and metadata record is validated in memory
-/// before creating `dest_dir` or writing any file.
-pub fn unpack_transfer_bundle(
-    bundle_bytes: [u8],
-    expected_digest: BundleDigest,
+/// Applies staged dirty files and validated deletions into `dest_dir`.
+/// Performs one pre-flight symlink check across `dest_dir` and all target paths before mutating
+/// disk, then verifies each file path once right before writing after `make_dir_all`.
+fn apply_staged_files(
+    staged_files: [BundleStagedFile],
+    deleted_files: [SafeRelPath],
     dest_dir: str,
-    limits: BundleLimits,
-) -> BundleMetadata needs { std.sys.Fs } fails { BundleError } {
-    if bundle_bytes.len() > limits.max_total_bytes {
-        fail .TooLarge { bytes: bundle_bytes.len(), limit: limits.max_total_bytes }
-    }
-    expected_digest.verify(bundle_bytes)?
-
-    let (meta, staged_files) = bundle_parse_and_stage(bundle_bytes, limits)?
-
-    // Pre-flight symlink check on dest_dir and every target path before mutating disk.
+) needs { std.sys.Fs } fails { BundleError } {
     verify_dir_no_symlinks(dest_dir, false) catch { e => fail bundle_map_safe_path_error(e) }
     for file in staged_files {
         let _ = verify_rel_path_no_symlinks(dest_dir, file.rel_path, false) catch { e => fail bundle_map_safe_path_error(e) }
     }
+    for rel in deleted_files {
+        let _ = verify_rel_path_no_symlinks(dest_dir, rel, false) catch { e => fail bundle_map_safe_path_error(e) }
+    }
 
     std.sys.Fs.make_dir_all(dest_dir) catch { e => fail .Io(e) }
     for file in staged_files {
-        let _ = verify_rel_path_no_symlinks(dest_dir, file.rel_path, false) catch { e => fail bundle_map_safe_path_error(e) }
         let target_path = file.rel_path.resolve_under(dest_dir)
         if (try std.path.parent(target_path)) is .Ok(parent_dir) {
             if !parent_dir.is_empty() {
@@ -434,5 +472,29 @@ pub fn unpack_transfer_bundle(
         std.sys.Fs.write(target_path, file.bytes) catch { e => fail .Io(e) }
     }
 
-    move meta
+    for rel in deleted_files {
+        let target_path = rel.resolve_under(dest_dir)
+        if (verify_rel_path_no_symlinks(dest_dir, rel, false) catch { e => fail bundle_map_safe_path_error(e) }).is_some() {
+            let _removed: bool = try {
+                std.sys.Fs.remove(target_path)?
+                true
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => false
+                e => fail .Io(e)
+            }
+        }
+    }
+}
+
+/// Verifies archive size and SHA-256 `BlobDigest` before touching disk, then performs an atomic
+/// two-phase tar unpack into `dest_dir` and applies any validated `deleted_files`.
+pub fn unpack_transfer_bundle(
+    bundle_bytes: [u8],
+    expected_digest: viz.contract.BlobDigest,
+    dest_dir: str,
+    limits: BundleLimits,
+) -> BundleMetadata needs { std.sys.Fs } fails { BundleError } {
+    let staged = stage_transfer_bundle(bundle_bytes, expected_digest, limits)?
+    apply_staged_files(staged.files.view_of(), staged.deleted_files.view_of(), dest_dir)?
+    move staged.metadata
 }

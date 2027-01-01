@@ -97,7 +97,7 @@ priv fn fedrt_Session.serve_bytes(
     mut rt: Runtime,
     bytes: [u8],
     now: viz.contract.Timestamp,
-) -> Vec<Vec<u8>> needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
+) -> Vec<Vec<u8>> needs { sql.Db, std.sys.Fs, std.sys.Process } fails { Error, viz.transport.Error } {
     if s.closed { fail viz.transport.Error.Closed }
     s.framer.push_bytes(bytes)
     let out: Vec<Vec<u8>> = []
@@ -136,7 +136,7 @@ priv fn fedrt_roundtrip(
     mut rt: Runtime,
     move req: viz.transport.Request,
     now: viz.contract.Timestamp,
-) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
+) -> viz.transport.Response needs { sql.Db, std.sys.Fs, std.sys.Process } fails { Error, viz.transport.Error } {
     let raw = viz.transport.encode_request(move req)?
     let out = bridge.serve_bytes(mut rt, raw.view_of(), now)?
     fedrt_decode_one(out)?
@@ -319,7 +319,7 @@ host = "b.example.com"
 
 @tag("host")
 test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Submit, Next, History, Blobs, and partial/coalesced frames" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.with_prefix("viz-fedstdio-")?
         defer std.r#test.TempDir.close(move dir)?
         let db = dir.join("m1.db")?
@@ -392,7 +392,7 @@ test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Subm
 
 @tag("host")
 test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive partition, catch up, and reject bad WireVersion" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.with_prefix("viz-fed2m-")?
         defer std.r#test.TempDir.close(move dir)?
         let db1 = dir.join("m1.db")?
@@ -567,7 +567,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
 
 @tag("host")
 test "fedrt: cross-machine move retries safely across Prepared, PayloadStaged, and lost Adoption ack with single owner" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.with_prefix("viz-fedxfer-")?
         defer std.r#test.TempDir.close(move dir)?
         let db1 = dir.join("m1.db")?
@@ -613,7 +613,7 @@ test "fedrt: cross-machine move retries safely across Prepared, PayloadStaged, a
             harness: "claude",
             local_commits: ["abc1234"],
             dirty_files: ["src/migrated.blood"],
-            timers: [BundleTimerRecord {
+            timers: [viz.contract.TransferTimer {
                 id: 1u64, kind: "once", name: "", cron: "", tz: "UTC",
                 prompt: "verify after move", due_at: 9_000_000_000u64, next_due: 9_000_000_000u64,
             }],
@@ -673,7 +673,7 @@ test "fedrt: cross-machine move retries safely across Prepared, PayloadStaged, a
 
         let r_adopted = coord.adopt_at_destination(tid, FEDRT_M2, dest_target, fedrt_ts(16))?
         assert(r_adopted.stage == .Adopted)
-        let dest_loc = viz.server.RemoteLocation { machine: FEDRT_M2, target: dest_target }
+        let dest_loc = viz.contract.TransferLocation { machine: FEDRT_M2, target: dest_target }
         assert(coord.destination_owner(tid) == .Some(dest_loc))
 
         // 4. Simulate lost confirmation after Adopted -> retries with same TransferId are idempotent,

@@ -1077,3 +1077,143 @@ test "Wave 2B-2: untruncated Request.Usage returns >64 threads while Snapshot st
         assert(scoped.threads[0].input_tokens == 800)
     }
 }
+
+test "STRICT transfer tables persist and hydrate PayloadStaged, Adopted, SourceArchived, and Aborted across reopen" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let m1 = viz.contract.Machine { value: 51u64 }
+        let m2 = viz.contract.Machine { value: 52u64 }
+        let zones = Map.new<str, time.TimeZone>()
+
+        // Source SQLite lifecycle: Stage -> Reopen (freeze survives!) -> Abort -> Reopen -> Stage -> Archive -> Reopen (moved_to & zero timers!)
+        let src_store = open_store(false, m1, "/src")?
+        let t1 = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 1u64 } }
+        assert(send_test_cmd(mut src_store, m1, 1u64, 1u64, 1u64, .StartThread("SourceThread", .None))?.result is .Accepted(_))
+        assert(send_test_cmd(mut src_store, m1, 2u64, 1u64, 1u64, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 500u64 }, prompt: "check" })?.result is .Accepted(_))
+
+        let id1 = viz.contract.TransferId.parse("xfer-sql-abort-1")?
+        let man1 = viz.contract.TransferManifest {
+            id: id1.clone(),
+            source: viz.contract.TransferLocation { machine: m1, target: t1 },
+            dest_machine: m2,
+            harness: "alpha",
+            payload_bytes: 2048u64,
+            dirty_files: ["a.txt", "b.txt"],
+            local_commits: ["1111", "2222"],
+            timer_count: 1u64,
+        }
+        let stage1 = src_store.state.plan_transfer_stage(man1.clone(), ["alpha"], 65536u64, viz.contract.Timestamp { value: 10u64 })?
+        let rec1 = src_store.commit_transfer_plan(move stage1, mut zones)?
+        assert(rec1.stage == .PayloadStaged)
+        assert(sql"SELECT COUNT(*) FROM transfers WHERE id='xfer-sql-abort-1' AND stage='payload_staged'".scalar<u64>()? == 1u64)
+        assert(sql"SELECT COUNT(*) FROM transfer_items WHERE transfer_id='xfer-sql-abort-1'".scalar<u64>()? == 4u64)
+
+        // Reopen from SQLite: transfer record + items + freeze invariant survive restart!
+        let src_re1 = open_store(true, m1, "")?
+        assert(src_re1.state.is_transfer_frozen(t1))
+        assert(src_re1.state.transfer_record(id1) == .Some(rec1))
+        assert(send_test_cmd(mut src_re1, m1, 3u64, 1u64, 1u64, .Send { prompt: "blocked" })?.result == .Refused(.Busy))
+
+        // Abort before adoption -> persists 'aborted' and unfreezes on reopen.
+        let abort1 = src_re1.state.plan_transfer_abort(id1, viz.contract.Timestamp { value: 20u64 })?
+        let ab_rec = src_re1.commit_transfer_plan(move abort1, mut zones)?
+        assert(ab_rec.stage == .Aborted)
+        let src_re2 = open_store(true, m1, "")?
+        assert(!src_re2.state.is_transfer_frozen(t1))
+        assert(src_re2.state.transfer_record(id1) == .Some(ab_rec))
+
+        // Stage second transfer and archive after destination adoption -> persists forwarding + removes source timers!
+        let id2 = viz.contract.TransferId.parse("xfer-sql-arch-2")?
+        let man2 = viz.contract.TransferManifest {
+            id: id2.clone(),
+            source: viz.contract.TransferLocation { machine: m1, target: t1 },
+            dest_machine: m2,
+            harness: "alpha",
+            payload_bytes: 4096u64,
+            dirty_files: ["c.txt"],
+            local_commits: ["3333"],
+            timer_count: 1u64,
+        }
+        let stage2 = src_re2.state.plan_transfer_stage(man2, ["alpha"], 65536u64, viz.contract.Timestamp { value: 30u64 })?
+        let _ = src_re2.commit_transfer_plan(move stage2, mut zones)?
+        let dest_t = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 7u64 } }
+        let arch2 = src_re2.state.plan_transfer_archive_source(id2, m2, dest_t, viz.contract.Timestamp { value: 40u64 })?
+        let arch_rec = src_re2.commit_transfer_plan(move arch2, mut zones)?
+        assert(arch_rec.stage == .SourceArchived)
+        assert(sql"SELECT COUNT(*) FROM forwarding".scalar<u64>()? == 1u64)
+        assert(sql"SELECT COUNT(*) FROM timers".scalar<u64>()? == 0u64)
+
+        let src_re3 = open_store(true, m1, "")?
+        assert(!src_re3.state.is_transfer_frozen(t1))
+        assert(src_re3.state.snapshot_view().catalog.threads[0].archived)
+        assert(src_re3.state.snapshot_view().catalog.threads[0].moved_to == .Some(viz.contract.TransferLocation { machine: m2, target: dest_t }))
+        assert(src_re3.state.snapshot_view().timers.is_empty())
+    }
+
+    // Independent Destination SQLite lifecycle: AdoptDestination persists thread + timers + entries + FTS5 + transfer atomically!
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let m1 = viz.contract.Machine { value: 51u64 }
+        let m2 = viz.contract.Machine { value: 52u64 }
+        let zones = Map.new<str, time.TimeZone>()
+        let dst_store = open_store(false, m2, "/dst")?
+        let id = viz.contract.TransferId.parse("xfer-sql-dst-3")?
+        let man = viz.contract.TransferManifest {
+            id: id.clone(),
+            source: viz.contract.TransferLocation {
+                machine: m1,
+                target: viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 4u64 } },
+            },
+            dest_machine: m2,
+            harness: "alpha",
+            payload_bytes: 1024u64,
+            dirty_files: ["d.txt"],
+            local_commits: ["4444"],
+            timer_count: 1u64,
+        }
+        let timers: Vec<viz.contract.TransferTimer> = [
+            viz.contract.TransferTimer { id: 9u64, kind: "once", name: "", cron: "", tz: "UTC", prompt: "adopted timer", due_at: 999u64, next_due: 999u64 },
+        ]
+        let entries: Vec<viz.contract.TransferEntry> = [
+            viz.contract.TransferEntry { turn: 50u64, kind: "prompt", body: "migrated needle prompt" },
+            viz.contract.TransferEntry { turn: 50u64, kind: "assistant", body: "migrated needle reply" },
+        ]
+        let adopt_plan = dst_store.state.plan_transfer_adopt(
+            man,
+            viz.contract.Project { value: 1u64 },
+            "Adopted Thread",
+            "/dst/adopted/xfer-sql-dst-3",
+            "stay focused",
+            viz.contract.AgentSelection {},
+            timers,
+            entries,
+            viz.contract.Timestamp { value: 60u64 },
+        )?
+        let adopted_rec = dst_store.commit_transfer_plan(move adopt_plan, mut zones)?
+        assert(adopted_rec.stage == .Adopted)
+        let .Some(dest_t) = adopted_rec.dest_target else { assert(false); return }
+        assert(dest_t.thread.value == 1u64)
+
+        // Reopen Destination from SQLite: adopted thread, timer, FTS5-searchable entries, and Adopted record all hydrated!
+        let dst_re = open_store(true, m2, "")?
+        assert(dst_re.state.transfer_record(id) == .Some(adopted_rec))
+        assert(dst_re.state.is_adopted_thread(dest_t))
+        assert(dst_re.state.snapshot_view().catalog.threads.len() == 1u64)
+        assert(dst_re.state.snapshot_view().catalog.threads[0].cwd == "/dst/adopted/xfer-sql-dst-3")
+        assert(dst_re.state.snapshot_view().timers.len() == 1u64)
+
+        let page = read_history(dst_re.state.snapshot(), viz.contract.Query {
+            scope: dest_t,
+            term: "needle",
+            direction: .Before,
+            cursor: viz.contract.Cursor { value: 0u64 },
+            limit: 10u64,
+        })?
+        assert(page.entries.len() == 2u64)
+
+        // Handoff digest loader sees migrated entries strictly before the next destination turn revision!
+        let next_rev = dst_re.state.snapshot_view().revision.next()
+        let (goal, digests) = load_turn_digests(dest_t, next_rev)?
+        assert(goal == "migrated needle prompt")
+        assert(digests.len() == 1u64)
+        assert(digests[0].reply == "migrated needle reply")
+    }
+}

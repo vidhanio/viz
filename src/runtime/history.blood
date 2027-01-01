@@ -427,3 +427,34 @@ fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract
     }
     page
 }
+
+@derive(sql.Row)
+priv struct TransferEntryRow {
+    priv turn: u64
+    priv kind: str
+    priv body: str
+}
+
+/// Reads chronological transcript entries for `target` within active context (`entry >= context_since`)
+/// bounded to `MAX_TRANSFER_ENTRIES` so a cross-machine move carries conversation history cleanly.
+fn read_transfer_entries(
+    target: viz.contract.Target,
+    context_since: viz.contract.EntryPos,
+) -> Vec<viz.contract.TransferEntry> needs { sql.Db } fails { sql.Error } {
+    let pid = target.project.value
+    let tid = target.thread.value
+    let since = context_since.value
+    let limit = viz.contract.MAX_TRANSFER_ENTRIES
+    let rows = sql"SELECT turn, kind, body FROM entries WHERE project_id=$pid AND thread_id=$tid AND entry >= $since ORDER BY entry DESC LIMIT $limit".query_as<TransferEntryRow>()?
+    let out: Vec<viz.contract.TransferEntry> = Vec.with_capacity(rows.len())
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        out.push(viz.contract.TransferEntry {
+            turn: rows[i].turn,
+            kind: rows[i].kind.clone(),
+            body: rows[i].body.clone(),
+        })
+    }
+    out
+}
