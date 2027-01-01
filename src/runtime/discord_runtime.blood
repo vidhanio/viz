@@ -298,7 +298,6 @@ priv fn dr_handle_message_create(
     ops: ServerOps,
     wall_now: viz.core.Timestamp,
 ) needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
-    if !dr_remember_message(mut d.bots[bot_idx], msg.id) { return }
     if d.bots[bot_idx].bot_user is .Some(me) && msg.author.id == me.id { return }
 
     let name = d.bots[bot_idx].config.name.clone()
@@ -313,6 +312,7 @@ priv fn dr_handle_message_create(
         dr_bind_dm_channel(mut d.bots[bot_idx], msg.channel_id, msg.author.id)
     }
     if !is_for_bot { return }
+    if !dr_remember_message(mut d.bots[bot_idx], msg.id) { return }
 
     let .Some((bot_target, paused)) = r.find_bot_for_discord_profile(name) else {
         dr_log(ops, name, .Info, "discord_inbound_ignored", "reason=unbound channel=${msg.channel_id}")
@@ -378,6 +378,7 @@ priv fn dr_handle_gateway_event(
         .Ready(ready) => {
             d.bots[bot_idx].ws_connecting_since_ns = .None
             d.bots[bot_idx].bot_user = .Some(ready.user.clone())
+            d.bots[bot_idx].seen_messages.clear()
             dr_log(ops, name, .Info, "discord_ready", "user_id=${ready.user.id}")
         }
         .Resumed => {
@@ -770,79 +771,59 @@ priv fn dr_handle_rest_error(
     let name = d.bots[bot_idx].config.name.clone()
     let delivered = dr_op_delivered_ids(op.kind)
     let is_mutation = !(op.kind is .Read { .. })
-    match err {
-        .RateLimited { retry_after_ms, scope, .. } => {
-            let attempt = if op.attempts > 0u64 { op.attempts - 1u64 } else { 0u64 }
-            let decision = match move permit_opt {
-                .Some(permit) => d.bots[bot_idx].buckets.rate_limited(move permit, retry_after_ms.to_i64(), scope, attempt, now_ns)
-                .None => discord.RetryDecision.Exhausted
-            }
-            match decision {
-                .RetryAfter { wait_ns, .. } => {
-                    op.next_attempt_ns = now_ns.saturating_add(wait_ns)
-                    if op.peer_gone {
-                        dr_drop_idle_op(move op, mut d.bots)
-                        return .None
-                    }
-                    return .Some(move op)
-                }
-                .Exhausted => {
-                    let peer = op.peer
-                    let peer_gone = op.peer_gone
+    if err is .RateLimited { retry_after_ms, scope, .. } {
+        let attempt = if op.attempts > 0u64 { op.attempts - 1u64 } else { 0u64 }
+        let decision = match move permit_opt {
+            .Some(permit) => d.bots[bot_idx].buckets.rate_limited(move permit, retry_after_ms.to_i64(), scope, attempt, now_ns)
+            .None => discord.RetryDecision.Exhausted
+        }
+        match decision {
+            .RetryAfter { wait_ns, .. } => {
+                op.next_attempt_ns = now_ns.saturating_add(wait_ns)
+                if op.peer_gone {
                     dr_drop_idle_op(move op, mut d.bots)
-                    dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "rate limit retries exhausted", now_ns)
                     return .None
                 }
+                return .Some(move op)
+            }
+            .Exhausted => {
+                let peer = op.peer
+                let peer_gone = op.peer_gone
+                dr_drop_idle_op(move op, mut d.bots)
+                dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "rate limit retries exhausted", now_ns)
+                return .None
             }
         }
+    }
+    if move permit_opt is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
+    let peer = op.peer
+    let peer_gone = op.peer_gone
+    dr_drop_idle_op(move op, mut d.bots)
+    match err {
         .Unauthorized => {
-            if move permit_opt is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
-            let peer = op.peer
-            let peer_gone = op.peer_gone
-            dr_drop_idle_op(move op, mut d.bots)
-            let reason = "Discord rejected credentials (401 Unauthorized)"
             dr_stop_bot(mut d.bots[bot_idx], .InvalidToken)
-            dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), reason, now_ns)
-            .None
+            dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "Discord rejected credentials (401 Unauthorized)", now_ns)
         }
         .Forbidden { code } => {
-            if move permit_opt is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
-            let peer = op.peer
-            let peer_gone = op.peer_gone
-            dr_drop_idle_op(move op, mut d.bots)
             dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "Discord refused action (403 Forbidden, code=$code)", now_ns)
-            .None
         }
         .NotFound { code } => {
-            if move permit_opt is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
-            let peer = op.peer
-            let peer_gone = op.peer_gone
-            dr_drop_idle_op(move op, mut d.bots)
             dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "Discord target not found (404, code=$code)", now_ns)
-            .None
         }
         .Refused { status, code } => {
-            if move permit_opt is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
-            let peer = op.peer
-            let peer_gone = op.peer_gone
-            dr_drop_idle_op(move op, mut d.bots)
             let msg = if status >= 500u16 && is_mutation {
                 "Discord upstream error ($status, code=$code); delivery outcome uncertain"
             } else {
                 "Discord refused request ($status, code=$code)"
             }
             dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), msg, now_ns)
-            .None
         }
         .Malformed(detail) | .Limit(detail) => {
-            if move permit_opt is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
-            let peer = op.peer
-            let peer_gone = op.peer_gone
-            dr_drop_idle_op(move op, mut d.bots)
             dr_reply_err(ops, name, mut r, peer, peer_gone, delivered.view_of(), "rejected request/response: $detail", now_ns)
-            .None
         }
+        .RateLimited { .. } => {}
     }
+    .None
 }
 
 priv fn dr_complete_rpc(

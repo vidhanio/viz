@@ -74,8 +74,9 @@ pub fn decode_response(body: [u8]) -> Response fails { Error } {
 }
 
 priv fn decode(bytes: [u8]) -> Message fails { Error } {
-    let budget = std.num.max(bytes.len.saturating_mul(256u64), 1_048_576u64)
-    let r = bind.reader_with_budget(0u64, budget, 1_048_576u64)
+    let r = bind.reader_with_limit(bytes, std.u64.MAX) catch {
+        bind.TooLarge {} => fail .Limit
+    }
     let msg = try {
         bind.expect_header(bytes, mut r, MAGIC, ENVELOPE_VERSION)?
         let decoded: Message = bind.Pack.unpack(bytes, mut r)?

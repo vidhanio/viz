@@ -225,10 +225,12 @@ pub fn CostLedger.to_report_views(
 }
 
 /// Sums the latest usage report for every thread in `scope`'s subtree via the shared
-/// `viz.core.summarize_usage` aggregator.
+/// checked `viz.core.summarize_usage_checked` aggregator.
 pub fn CostLedger.tree_totals(l: CostLedger, catalog: viz.core.Catalog, scope: viz.core.Scope) -> TreeCostSummary fails { CostError } {
     let views = l.to_report_views(catalog, scope)
-    let summary = viz.core.summarize_usage(views.view_of(), catalog, .All)
+    let summary = viz.core.summarize_usage_checked(views.view_of(), catalog, .All) catch {
+        std.Overflow {} => fail .Overflow
+    }
     let totals: Vec<CurrencyTotal> = Vec.with_capacity(summary.currencies.len())
     for cur in summary.currencies {
         let currency = Currency.parse(cur.currency.value)?

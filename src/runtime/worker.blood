@@ -1,9 +1,5 @@
 namespace viz.runtime
 
-priv fn framer_error(_reason: std.json.FramerError) -> acp.Error {
-    .Malformed
-}
-
 struct FrameQueue {
     priv framer: std.json.Framer
     priv pending: Vec<str> = []
@@ -42,7 +38,7 @@ fn FrameQueue.feed(mut q: FrameQueue, chunk: [u8]) fails { acp.Error } {
                 rest = rest[consumed..rest.len]
             }
             .NeedMore | .Eof => return
-            .Invalid { reason, .. } => fail framer_error(reason)
+            .Invalid { .. } => fail acp.Error.Malformed
         }
     }
 }
@@ -55,7 +51,7 @@ fn FrameQueue.finish(mut q: FrameQueue) -> Option<str> fails { acp.Error } {
             .Some(text)
         }
         .Eof | .NeedMore => .None
-        .Invalid { reason, .. } => fail framer_error(reason)
+        .Invalid { .. } => fail acp.Error.Malformed
     }
 }
 

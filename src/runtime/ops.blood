@@ -20,13 +20,16 @@ pub struct ConfigLoadError {
 }
 
 priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { ConfigLoadError } {
-    // Follow legitimate config symlinks (e.g. Home Manager ~/.config/viz/config.toml -> /nix/store/...).
-    std.sys.Fs.read_text(path) catch {
-        std.Malformed { .. } => fail ConfigLoadError {
-            kind: .InvalidToml, source: path.clone(), detail: "configuration file is not valid UTF-8"
-        }
+    // Follow legitimate config symlinks (e.g. Home Manager ~/.config/viz/config.toml -> /nix/store/...),
+    // while atomically rejecting FIFOs/devices via `read_regular_bounded` with no artificial size ceiling.
+    let raw = std.sys.Fs.read_regular_bounded(path, std.u64.MAX) catch {
         std.sys.IoError { .. } => fail ConfigLoadError {
             kind: .ReadFailed, source: path.clone(), detail: "unable to read configuration file"
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(raw)) catch {
+        std.Malformed { .. } => fail ConfigLoadError {
+            kind: .InvalidToml, source: path.clone(), detail: "configuration file is not valid UTF-8"
         }
     }
 }

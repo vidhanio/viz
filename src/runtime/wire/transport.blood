@@ -7,7 +7,7 @@ pub struct PeerId { pub value: u64 }
 pub struct Version { pub value: u64 }
 
 pub const ENVELOPE_VERSION: u8 = 1u8
-pub const VERSION: Version = Version { value: 17 }
+pub const VERSION: Version = Version { value: 18 }
 
 @derive(Copy, Eq, Show)
 pub enum Error { Malformed, Limit, Truncated, Closed, Incompatible, Busy, OutOfOrder }

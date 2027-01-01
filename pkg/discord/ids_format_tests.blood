@@ -102,6 +102,14 @@ test "message chunking respects 2000 code points, UTF-8 boundaries, and code fen
     for c in fenced {
         assert(std.text.char_count(c) <= MAX_MESSAGE_CHARS)
     }
+
+    // Oversized whitespace-padded opening fence header must still stay <= MAX_MESSAGE_CHARS on every chunk.
+    let padded_fence = "```${std.text.repeat(" ", 1994)}\nabc\n```"
+    let padded_chunks = split_message(padded_fence)
+    assert(!padded_chunks.is_empty())
+    for c in padded_chunks {
+        assert(std.text.char_count(c) <= MAX_MESSAGE_CHARS)
+    }
 }
 
 test "mention and untrusted quote sanitization neutralizes pings and code fences" {

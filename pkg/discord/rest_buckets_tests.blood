@@ -260,4 +260,17 @@ test "BucketManager clamps 0/negative retry delays, enforces global/shared bucke
     // Idle pruning cleans expired windows.
     let pruned = mgr.prune_idle(t4 + 10_000_000_000)
     assert(pruned >= 1)
+
+    // Discovering a bucket hash on a sibling in-flight request must NOT erase an active route 429 backoff.
+    let ch3 = ChannelId.new(333)
+    let r3 = RouteKey.CreateMessage(ch3)
+    let t5 = t4 + 20_000_000_000
+    let a = mgr.acquire(r3, t5)?
+    let b = match (try mgr.acquire(r3, t5)) {
+        .Ok(p) => move p
+        .Err(e) => { mgr.cancel(move a); fail e }
+    }
+    let _ = mgr.rate_limited(move a, 5_000, .User, 0, t5)
+    mgr.complete(move b, BucketHeaders { bucket: .Some("discovered-b"), limit: .Some(5), remaining: .Some(4), reset_after_ms: .Some(1000) }, t5)
+    assert(mgr.is_blocked(r3, t5 + 1_000_000_000))
 }

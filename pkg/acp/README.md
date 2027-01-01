@@ -21,8 +21,8 @@ test "cancel a streaming prompt" {
 
 - `initialize(.V2)` offers v2 and accepts v1. Check the negotiated `Capabilities`
   in `Ready`. Pass an optional `SessionId` to `open` to load or resume when supported.
-  Missing or unresumable sessions (`-32002`, or session-specific `-32602`) fail
-  with `Error.SessionLost` and leave the client `Ready` so a fresh `open` can retry.
+  Missing or unresumable sessions (`-32002`) fail with `Error.SessionLost` and leave
+  the client `Ready` so a fresh `open` can retry.
 - `prompt` returns a `Call` with a request ID. Only one prompt can be outstanding.
   V1 ends with a stop reason. V2 reports `Inserted` first and ends on idle.
   Cancellation targets the current call and waits for a terminal event.
@@ -33,7 +33,6 @@ test "cancel a streaming prompt" {
 - `Asked` distinguishes permission, form and extension requests. Use `decline` to
   return a method error. Approval, form submission and vendor methods are outside
   this first subset. Unknown notifications and updates preserve their payload.
-- Limits are 4,194,304 bytes (4 MiB) per frame, 2,097,152 (2 MiB) per prompt, 4,096 per absolute working
-  directory and 512 per session ID. No retry or reconnect queue is maintained.
+- No arbitrary local frame/prompt size caps or retry/reconnect queues are maintained.
   On transport failure call `disconnect` and use a new client for a new stream.
   Errors omit payloads. Treat raw frames, IDs and event bodies as private.

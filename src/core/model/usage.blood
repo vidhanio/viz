@@ -74,15 +74,12 @@ priv struct UsageCurrencyAcc {
     priv counted_threads: u64
 }
 
-/// Single shared usage aggregator for both server cost ledgers and client snapshots.
-/// Optionally scopes entries to a project or thread subtree using `catalog.subtree`,
-/// sums token counts with `std.u64.saturating_add`, keeps currencies strictly separate
-/// using exact `decimal.Decimal` arithmetic, and counts missing/invalid costs without guessing.
-pub fn summarize_usage(
+priv fn summarize_usage_inner(
     entries: [ThreadUsageView],
     catalog: view Catalog,
-    scope: Scope = .All,
-) -> UsageSummary {
+    scope: Scope,
+    checked: bool,
+) -> UsageSummary fails { std.Overflow } {
     let scoped_targets: Option<Set<Target>> = match scope {
         .All => .None
         _ => {
@@ -105,13 +102,26 @@ pub fn summarize_usage(
             continue
         }
         threads.push(entry.clone())
-        input_tokens = std.u64.saturating_add(input_tokens, entry.input_tokens)
-        output_tokens = std.u64.saturating_add(output_tokens, entry.output_tokens)
+        input_tokens = if checked {
+            std.u64.checked_add(input_tokens, entry.input_tokens)?
+        } else {
+            std.u64.saturating_add(input_tokens, entry.input_tokens)
+        }
+        output_tokens = if checked {
+            std.u64.checked_add(output_tokens, entry.output_tokens)?
+        } else {
+            std.u64.saturating_add(output_tokens, entry.output_tokens)
+        }
         if entry.cost is .Some(cost) {
             if parse_non_negative_decimal(cost.amount) is .Some(parsed) {
                 if by_currency.get_view(cost.currency) is .Some(acc) {
+                    let next_total = if checked {
+                        acc.total.checked_add(parsed)?
+                    } else {
+                        add_decimal_saturating(acc.total, parsed)
+                    }
                     by_currency.insert(cost.currency.clone(), UsageCurrencyAcc {
-                        total: add_decimal_saturating(acc.total, parsed)
+                        total: next_total
                         counted_threads: std.u64.saturating_add(acc.counted_threads, 1u64)
                     })
                 } else {
@@ -144,5 +154,26 @@ pub fn summarize_usage(
         missing_cost_threads
         input_tokens
         output_tokens
+    }
+}
+
+/// Checked shared usage aggregator for server cost ledgers: fails with `std.Overflow`
+/// on token or exact decimal overflow rather than silently saturating.
+pub fn summarize_usage_checked(
+    entries: [ThreadUsageView],
+    catalog: view Catalog,
+    scope: Scope = .All,
+) -> UsageSummary fails { std.Overflow } {
+    summarize_usage_inner(entries, catalog, scope, true)?
+}
+
+/// Saturating shared usage aggregator for client snapshots and CLI display.
+pub fn summarize_usage(
+    entries: [ThreadUsageView],
+    catalog: view Catalog,
+    scope: Scope = .All,
+) -> UsageSummary {
+    try { summarize_usage_inner(entries, catalog, scope, false)? } catch {
+        std.Overflow {} => UsageSummary {}
     }
 }

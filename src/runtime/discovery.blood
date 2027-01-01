@@ -172,6 +172,11 @@ pub fn ConfigSyncState.on_configured(
                 s.phase = .Failed
                 return .RejectRefused
             }
+            // Reject effort updates that undo an already-requested model (prevents SetModel/SetEffort oscillation).
+            if s.want_model is .Some(want_m) && s.current_model != .Some(want_m.clone()) {
+                s.phase = .Failed
+                return .RejectRefused
+            }
         }
         _ => {}
     }

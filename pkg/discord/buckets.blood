@@ -285,9 +285,22 @@ pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers
 
     if headers.bucket is .Some(bucket) && !bucket.is_empty() {
         let target_key = scoped_bucket_key(bucket, route.channel_id())
+        let prev_blocked_until: u64 = if bucket_key != target_key {
+            match m.buckets.get_view_str(bucket_key) {
+                .Some(prev) => prev.blocked_until_ns
+                .None => 0u64
+            }
+        } else {
+            0u64
+        }
         m.route_buckets.insert(route, bucket.clone())
+        let st = m.buckets.get_cloned_str(target_key) ?? BucketState {}
+        let changed = false
+        if prev_blocked_until > st.blocked_until_ns {
+            st.blocked_until_ns = prev_blocked_until
+            changed = true
+        }
         if headers.remaining is .Some(rem) {
-            let st = m.buckets.get_cloned_str(target_key) ?? BucketState {}
             let rem_u32 = std.num.min(rem, std.u32.MAX.to_u64()).to_u32()
             let in_flight = std.num.max(remaining_in_flight, st.in_flight)
             let effective_rem = rem_u32.saturating_sub(in_flight)
@@ -306,6 +319,9 @@ pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers
             if effective_rem == 0u32 {
                 st.blocked_until_ns = std.num.max(st.blocked_until_ns, reset_at_ns)
             }
+            changed = true
+        }
+        if changed {
             m.buckets.insert(target_key, st)
         }
     } else if headers.remaining is .Some(0) {
