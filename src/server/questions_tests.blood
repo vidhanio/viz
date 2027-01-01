@@ -111,10 +111,10 @@ test "defer-a-question" {
 
 test "race-two-answers" {
     let machine = viz.contract.Machine { value: 1 }
-    let target = q_target(0, 7)
     let s = State.new(machine, "/work")
-    let create = viz.contract.Command { id: q_op(9, 1), machine, target, intent: .StartThread("Seven", .None) }
-    assert(s.commit(s.decide(create, q_ts(1))).is_some())
+    let create = viz.contract.Command { id: q_op(9, 1), machine, target: viz.contract.Target.all(), intent: .StartThread("Seven", .None) }
+    let .Some(created) = s.commit(s.decide(create, q_ts(1))) else { assert false; return }
+    let .Some(target) = created.reply.allocated else { assert false; return }
     let qid = q_ask(mut s, target, perm_kind("Write file"), q_ts(100))?
 
     let op_client_a = q_op(1, 1)
@@ -153,9 +153,9 @@ test "State integrates QuestionBook, prevents plain-text approval, and tracks ta
     let t1 = q_target(0, 1)
     let t2 = q_target(0, 2)
 
-    let c1 = viz.contract.Command { id: q_op(1, 1), machine, target: t1, intent: .StartThread("One", .None) }
+    let c1 = viz.contract.Command { id: q_op(1, 1), machine, target: viz.contract.Target.all(), intent: .StartThread("One", .None) }
     assert(s.commit(s.decide(c1, q_ts(1))).is_some())
-    let c2 = viz.contract.Command { id: q_op(1, 2), machine, target: t2, intent: .StartThread("Two", .None) }
+    let c2 = viz.contract.Command { id: q_op(1, 2), machine, target: viz.contract.Target.all(), intent: .StartThread("Two", .None) }
     assert(s.commit(s.decide(c2, q_ts(2))).is_some())
 
     // Ask a question on t2 and verify snapshot projection + next_blocked_thread.
@@ -423,7 +423,7 @@ priv fn q_sut_fresh_state() -> (State, viz.contract.QuestionId) {
     let create = viz.contract.Command {
         id: q_op(99, 1)
         machine: MODEL_MACHINE
-        target: MODEL_Q_TARGET
+        target: viz.contract.Target.all()
         intent: .StartThread("One", .None)
     }
     let _ = s.commit(s.decide(create, q_ts(1)))
@@ -679,7 +679,7 @@ priv fn tc_make_state() -> State {
     let cmd = viz.contract.Command {
         id: q_op(99, 1)
         machine: MODEL_MACHINE
-        target: MODEL_Q_TARGET
+        target: viz.contract.Target.all()
         intent: .StartThread("TC", .None)
     }
     let _ = s.commit(s.decide(cmd, q_ts(1)))

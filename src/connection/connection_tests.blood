@@ -57,3 +57,46 @@ test "ProtocolState tracks last_batch_full across split >64-delta same-revision 
     assert(!proto.last_batch_full)
     assert(client.snapshot().notices.len() == 64u64 || client.snapshot().notices.len() == 70u64)
 }
+
+test "ProtocolState.expect_ready refuses unready and in-flight requests" {
+    let client = viz.client.for_machine(viz.client.session(1u64), 1u64)
+    let proto = ProtocolState.hello(viz.transport.VERSION)
+    assert((try proto.expect_ready()) == .Err(.OutOfOrder))
+
+    let machine = viz.contract.Machine { value: 1u64 }
+    let store_id = viz.contract.StoreId { value: 7u64 }
+    assert(proto.apply_response(.Hello(viz.transport.VERSION), .Welcome(machine, store_id), mut client)? == .Connected)
+    assert((try proto.expect_ready()).is_ok())
+
+    proto.mark_waiting(.Subscribe)
+    assert((try proto.expect_ready()) == .Err(.Busy))
+}
+
+test "decode_get_blob verifies digest, size, and payload SHA-256 integrity" {
+    let good_bytes = std.bytes.of_str("authentic payload bytes")
+    let good_digest = viz.contract.BlobDigest.from_bytes(good_bytes.view_of())
+    let other_digest = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("other bytes"))
+    let good_ref = viz.contract.BlobRef {
+        digest: good_digest.clone(),
+        size_bytes: good_bytes.len(),
+        mime: "text/plain",
+        filename: "good.txt",
+    }
+
+    // Authentic response succeeds.
+    let got = decode_get_blob(good_digest, .BlobData { info: good_ref.clone(), bytes: good_bytes.clone() })?
+    assert(got.info == good_ref && got.bytes == good_bytes)
+
+    // Wrong metadata digest fails DigestMismatch.
+    let wrong_meta = viz.contract.BlobRef { digest: other_digest.clone(), ..good_ref.clone() }
+    assert((try decode_get_blob(good_digest, .BlobData { info: wrong_meta, bytes: good_bytes.clone() })) is .Err(.DigestMismatch))
+
+    // Wrong metadata size_bytes fails DigestMismatch.
+    let wrong_size = viz.contract.BlobRef { size_bytes: good_bytes.len() + 1u64, ..good_ref.clone() }
+    assert((try decode_get_blob(good_digest, .BlobData { info: wrong_size, bytes: good_bytes.clone() })) is .Err(.DigestMismatch))
+
+    // Tampered payload bytes with matching length and claimed digest fail DigestMismatch!
+    let tampered = std.bytes.of_str("TAMPERED! payload bytes")
+    assert(tampered.len() == good_bytes.len())
+    assert((try decode_get_blob(good_digest, .BlobData { info: good_ref, bytes: tampered })) is .Err(.DigestMismatch))
+}

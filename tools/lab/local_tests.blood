@@ -74,7 +74,7 @@ test "retry-after-lost-reply over Unix and SQLite" {
                 defer viz.runtime.Runtime.close(move server)?
                 let b = connect(mut server, socket, mut bob)?
                 defer detach(move b, mut bob)
-                let create = alice.create(target)
+                let create = alice.create(viz.contract.Target.all())
                 let first = alice.send(target, "Go")
                 let _ = {
                     let a = connect(mut server, socket, mut alice)?
@@ -161,9 +161,9 @@ test "SQLite rollback, committed before publication and published before reply" 
             let path = dir.join("store")?
             let socket = dir.join("socket")?
             let machine = viz.contract.Machine { value: 4 }
-            let target = thread_target(atlas("crash", []), 3)
+            let target = thread_target(atlas("crash", []), 1)
             let alice = viz.client.Client.new(viz.contract.SessionId { value: 101 }, machine)
-            let create = alice.create(target)
+            let create = alice.create(viz.contract.Target.all())
             let cmd = alice.send(target, "Go")
             let _ = {
                 let lock = viz.runtime.StoreLock.acquire(path)?
@@ -238,7 +238,7 @@ test "SQLite rollback, committed before publication and published before reply" 
                 let fresh = viz.client.Client.new(viz.contract.SessionId { value: 101 }, machine)
                 let b = connect(mut server, socket, mut fresh)?
                 defer detach(move b, mut fresh)
-                let _ = fresh.create(target)
+                let _ = fresh.create(viz.contract.Target.all())
                 let changed = fresh.send(target, "Stop")
                 assert(changed.id == cmd.id)
                 b.link.submit(changed)?
@@ -269,9 +269,9 @@ test "a vanished client cannot cancel, repeat or resurrect an external attempt" 
         let path = dir.join("store")?
         let socket = dir.join("socket")?
         let machine = viz.contract.Machine { value: 5 }
-        let target = thread_target(atlas("vanish", []), 4)
+        let target = thread_target(atlas("vanish", []), 1)
         let alice = viz.client.Client.new(viz.contract.SessionId { value: 11 }, machine)
-        let create = alice.create(target)
+        let create = alice.create(viz.contract.Target.all())
         let cmd = alice.send(target, "Go")
         let _ = {
             let lock = viz.runtime.StoreLock.acquire(path)?
@@ -363,13 +363,13 @@ test "one unread snapshot, bounded lag, then ordered catch-up across the snapsho
             let count: u64 = 4
             for i in 0..count {
                 let t_i = thread_target(atlas("lag", []), i + 1)
-                a.link.submit(alice.create(t_i))?
+                a.link.submit(alice.create(viz.contract.Target.all()))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
                 a.link.submit(alice.send(t_i, "message $i"))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
             }
             let extra_target = thread_target(atlas("lag", []), count + 1)
-            a.link.submit(alice.create(extra_target))?
+            a.link.submit(alice.create(viz.contract.Target.all()))?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
             assert(b.link.receive(mut bob)? == .Snapshot)
             assert(bob.snapshot().revision == viz.contract.Revision { value: 0 })
@@ -399,7 +399,7 @@ test "incompatible handshake and replacement store cannot settle outstanding ope
         let socket = dir.join("socket")?
         let machine = viz.contract.Machine { value: 1 }
         let alice = viz.client.Client.new(viz.contract.SessionId { value: 1 }, machine)
-        let cmd = alice.create(thread_target(atlas("replacement", []), 1))
+        let cmd = alice.create(viz.contract.Target.all())
         let _ = {
             let orig_path = dir.join("original")?
             let lock = viz.runtime.StoreLock.acquire(orig_path)?
@@ -491,7 +491,7 @@ test "writer exclusion precedes bind even for another live socket" {
                 let alice = viz.client.Client.new(viz.contract.SessionId { value: 11 }, machine)
                 let a = connect(mut server, socket, mut alice)?
                 defer detach(move a, mut alice)
-                a.link.submit(alice.create(thread_target(atlas("lock", []), 1)))?
+                a.link.submit(alice.create(viz.contract.Target.all()))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
                 assert(server.snapshot().revision == viz.contract.Revision { value: 1 })
             }
@@ -532,7 +532,7 @@ test "a full pending queue stays readable and retries still resolve" {
             defer viz.runtime.Runtime.close(move server)?
             let target = thread_target(atlas("full", []), 1)
             let alice = viz.client.Client.new(viz.contract.SessionId { value: 5 }, machine)
-            let create = alice.create(target)
+            let create = alice.create(viz.contract.Target.all())
             let a = connect(mut server, socket, mut alice)?
             defer detach(move a, mut alice)
             a.link.submit(create)?
@@ -540,7 +540,7 @@ test "a full pending queue stays readable and retries still resolve" {
             for i in 0..viz.transport.MAX_TURNS {
                 let t_i = if i == 0 { target } else {
                     let next_t = thread_target(atlas("full", []), i + 1)
-                    a.link.submit(alice.create(next_t))?
+                    a.link.submit(alice.create(viz.contract.Target.all()))?
                     assert(pump(mut server, mut a, mut alice)? == .Reply)
                     next_t
                 }
@@ -548,7 +548,7 @@ test "a full pending queue stays readable and retries still resolve" {
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
             }
             let extra_t = thread_target(atlas("full", []), viz.transport.MAX_TURNS + 1)
-            a.link.submit(alice.create(extra_t))?
+            a.link.submit(alice.create(viz.contract.Target.all()))?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
             let overflow = alice.send(extra_t, "one too many")
             a.link.submit(overflow)?
@@ -571,7 +571,7 @@ test "a full pending queue stays readable and retries still resolve" {
             let fresh = viz.client.Client.new(viz.contract.SessionId { value: 5 }, machine)
             let b = connect(mut server, socket, mut fresh)?
             defer detach(move b, mut fresh)
-            b.link.submit(fresh.create(target))?
+            b.link.submit(fresh.create(viz.contract.Target.all()))?
             assert(pump(mut server, mut b, mut fresh)? == .Reply)
             assert(fresh.outcome(create.id) == .Accepted(viz.contract.Revision { value: 1 }))
             b.link.subscribe()?
@@ -599,7 +599,7 @@ test "find-an-old-turn beyond live projection during a stream over Unix and SQLi
             let a = viz.client.local(viz.contract.SessionId { value: 5 })
             let peer = connect(mut server, socket, mut a)?
             defer detach(move peer, mut a)
-            peer.link.submit(a.create(t))?
+            peer.link.submit(a.create(viz.contract.Target.all()))?
             assert(pump(mut server, mut peer, mut a)? == .Reply)
             for i in 0..70 {
                 let cmd = a.send(t, "message $i")
@@ -652,8 +652,8 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
         let machine = viz.contract.Machine { value: 1 }
         let alice = viz.client.local(viz.contract.SessionId { value: 2 })
         let bob = viz.client.local(viz.contract.SessionId { value: 3 })
-        let target = viz.client.destination(.Some(2), 4)
-        let scope = viz.client.destination(.Some(2), 0)
+        let target = viz.client.destination(.Some(1), 2)
+        let scope = viz.client.destination(.Some(1), 0)
         let search = viz.client.search(viz.client.destination(.None, 0), "match")?
         let deletion = {
             let lock = viz.runtime.StoreLock.acquire(path)?
@@ -669,9 +669,9 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
                 assert(pump(mut server, mut b, mut bob)? == .Snapshot)
                 let cwd = dir.join("workspace")?
                 std.sys.Fs.make_dir_all(cwd)?
-                a.link.submit(alice.new_project(.Some(2), "Atlas", cwd))?
+                a.link.submit(alice.new_project(.None, "Atlas", cwd))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
-                a.link.submit(alice.start(target, "first"))?
+                a.link.submit(alice.start(scope, "first"))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
                 let send = alice.send(target, "match")
                 a.link.submit(send)?
@@ -758,7 +758,7 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Connection.usag
             // Create 70 threads and record usage on all 70 (> MAX_THREAD_USAGE = 64).
             for i in 1u64..=70u64 {
                 let target = thread_target(atlas("ring", []), i)
-                a.link.submit(alice.start(target, "T$i"))?
+                a.link.submit(alice.start(viz.contract.Target.all(), "T$i"))?
                 assert(pump(mut server, mut a, mut alice, i)? == .Reply)
                 assert(server.record_usage(target, viz.server.UsageReport {
                     revision: server.snapshot_view().revision,

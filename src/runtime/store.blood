@@ -168,13 +168,12 @@ fn insert_attachment_refs(mut tx: sql.Tx, scope: str, owner_id: u64, attachments
 
 priv fn insert_turn_row(mut tx: sql.Tx, turn: view viz.contract.Turn) needs { sql.Db } fails { sql.Error } {
     let rev = turn.revision.value
-    let pid = turn.target.project_u64()
     let tid = turn.target.thread.value
     let session = "${turn.id.session.value}"
     let sequence = "${turn.id.sequence}"
     let prompt = turn.prompt
     let stamp = turn.accepted_at.value
-    let _ = tx.exec(sql"INSERT INTO turns(revision, project_id, thread_id, session, sequence, status, prompt, output, diagnostic, accepted_at, pending, attempted) VALUES($rev,$pid,$tid,$session,$sequence,'accepted',$prompt,'','',$stamp,1,0)")?
+    let _ = tx.exec(sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, output, diagnostic, accepted_at, pending, attempted) VALUES($rev,$tid,$session,$sequence,'accepted',$prompt,'','',$stamp,1,0)")?
     insert_attachment_refs(mut tx, "turn", rev, turn.attachments.view_of())?
 }
 
@@ -210,13 +209,12 @@ priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], confirm
         if existing.contains(id) {
             let _ = tx.exec(sql"UPDATE queue SET mode=$mode, state=$state, note=$note, position=$i WHERE id=$id")?
         } else {
-            let pid = item.target.project_u64()
             let tid = item.target.thread.value
             let session = "${item.operation.session.value}"
             let sequence = "${item.operation.sequence}"
             let prompt = item.prompt
             let stamp = item.accepted_at.value
-            let _ = tx.exec(sql"INSERT INTO queue(id, project_id, thread_id, session, sequence, prompt, mode, state, note, accepted_at, position) VALUES($id,$pid,$tid,$session,$sequence,$prompt,$mode,$state,$note,$stamp,$i)")?
+            let _ = tx.exec(sql"INSERT INTO queue(id, thread_id, session, sequence, prompt, mode, state, note, accepted_at, position) VALUES($id,$tid,$session,$sequence,$prompt,$mode,$state,$note,$stamp,$i)")?
             insert_attachment_refs(mut tx, "queue", id, item.attachments.view_of())?
         }
     }
@@ -234,14 +232,13 @@ priv fn insert_recovered_rows(mut tx: sql.Tx, items: [viz.contract.RecoveredProm
     for i in 0..items.len {
         let item = items[i]
         let id = item.id.value
-        let pid = item.target.project_u64()
         let tid = item.target.thread.value
         let session = "${item.operation.session.value}"
         let sequence = "${item.operation.sequence}"
         let prompt = item.prompt
         let stamp = item.accepted_at.value
         let pos = base + i + 1
-        let _ = tx.exec(sql"INSERT INTO recovered(id, project_id, thread_id, takeback_session, takeback_sequence, prompt, accepted_at, position) VALUES($id,$pid,$tid,$session,$sequence,$prompt,$stamp,$pos)")?
+        let _ = tx.exec(sql"INSERT INTO recovered(id, thread_id, takeback_session, takeback_sequence, prompt, accepted_at, position) VALUES($id,$tid,$session,$sequence,$prompt,$stamp,$pos)")?
         insert_attachment_refs(mut tx, "recovered", id, item.attachments.view_of())?
     }
     let count = tx.scalar<u64>(sql"SELECT COUNT(*) FROM recovered")?
@@ -262,7 +259,6 @@ priv fn apply_halted_changes(mut tx: sql.Tx, changes: [(viz.contract.Target, boo
 
 priv fn insert_question_row(mut tx: sql.Tx, q: view viz.contract.PendingQuestion) needs { sql.Db } fails { sql.Error } {
     let id = q.id.value
-    let pid = q.target.project_u64()
     let tid = q.target.thread.value
     let (kind_name, prompt, detail) = match q.kind {
         .Permission { title, .. } => ("permission", title.clone(), "")
@@ -271,7 +267,7 @@ priv fn insert_question_row(mut tx: sql.Tx, q: view viz.contract.PendingQuestion
     }
     let status = q.status.as_str()
     let stamp = q.created_at.value
-    let _ = tx.exec(sql"INSERT INTO questions(id, project_id, thread_id, kind, prompt, detail, status, answer_kind, answer_option, answered_session, answered_sequence, created_at) VALUES($id,$pid,$tid,$kind_name,$prompt,$detail,$status,NULL,NULL,NULL,NULL,$stamp)")?
+    let _ = tx.exec(sql"INSERT INTO questions(id, thread_id, kind, prompt, detail, status, answer_kind, answer_option, answered_session, answered_sequence, created_at) VALUES($id,$tid,$kind_name,$prompt,$detail,$status,NULL,NULL,NULL,NULL,$stamp)")?
     if q.kind is .Permission { options, .. } {
         for i in 0..options.len() {
             let cid = options[i].id
@@ -307,7 +303,6 @@ priv fn persist_question_answer(
 
 priv fn insert_timer_row(mut tx: sql.Tx, timer: view viz.contract.TimerInfo) needs { sql.Db } fails { sql.Error } {
     let id = timer.id.value
-    let pid = timer.target.project_u64()
     let tid = timer.target.thread.value
     let (kind, name, cron, tz, due_at): (str, str, str, str, u64) = match timer.kind {
         .Once { due_at } => ("once", "", "", "", due_at.value)
@@ -316,21 +311,19 @@ priv fn insert_timer_row(mut tx: sql.Tx, timer: view viz.contract.TimerInfo) nee
     let prompt = timer.prompt
     let next_due = timer.next_due.value
     let last_fired: Option<u64> = timer.last_fired.map { move ts => ts.value }
-    let _ = tx.exec(sql"INSERT INTO timers(id, project_id, thread_id, kind, name, cron, tz, prompt, due_at, next_due, last_fired) VALUES($id,$pid,$tid,$kind,$name,$cron,$tz,$prompt,$due_at,$next_due,$last_fired)")?
+    let _ = tx.exec(sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due, last_fired) VALUES($id,$tid,$kind,$name,$cron,$tz,$prompt,$due_at,$next_due,$last_fired)")?
 }
 
 priv fn insert_watch_row(mut tx: sql.Tx, w: view viz.contract.WatchInfo) needs { sql.Db } fails { sql.Error } {
     let wid = w.id.value
-    let sp = w.subscriber.project_u64()
     let st = w.subscriber.thread.value
     let mode = w.mode.as_str()
     let active: u64 = if w.active { 1 } else { 0 }
-    let _ = tx.exec(sql"INSERT INTO watches(id, subscriber_project, subscriber_thread, mode, active) VALUES($wid,$sp,$st,$mode,$active)")?
+    let _ = tx.exec(sql"INSERT INTO watches(id, subscriber_thread, mode, active) VALUES($wid,$st,$mode,$active)")?
     for tgt in w.targets {
-        let tp = tgt.project_u64()
         let tt = tgt.thread.value
         let obs: u64 = if w.observed.contains(tgt) { 1 } else { 0 }
-        let _ = tx.exec(sql"INSERT INTO watch_targets(watch_id, target_project, target_thread, observed) VALUES($wid,$tp,$tt,$obs)")?
+        let _ = tx.exec(sql"INSERT INTO watch_targets(watch_id, target_thread, observed) VALUES($wid,$tt,$obs)")?
     }
 }
 
@@ -349,9 +342,7 @@ priv fn sync_watch_observations(mut tx: sql.Tx, watches: [viz.contract.WatchInfo
 
 priv fn insert_pending_wakeups(mut tx: sql.Tx, items: [viz.server.WakeupItem]) needs { sql.Db } fails { sql.Error } {
     for d in items {
-        let sp = d.key.subscriber.project_u64()
         let st = d.key.subscriber.thread.value
-        let src_p = d.key.source.project_u64()
         let src_t = d.key.source.thread.value
         let rev = d.key.revision.value
         let trig = d.key.trigger.as_str()
@@ -360,10 +351,10 @@ priv fn insert_pending_wakeups(mut tx: sql.Tx, items: [viz.server.WakeupItem]) n
         let created_at = d.at.value
         let _ = tx.exec(sql"""
 INSERT OR IGNORE INTO pending_wakeups(
-    subscriber_project, subscriber_thread, source_project, source_thread,
+    subscriber_thread, source_thread,
     revision, trigger_kind, watch_id, summary, created_at
 )
-SELECT $sp, $st, $src_p, $src_t, $rev, $trig, $wid, $summary, $created_at
+SELECT $st, $src_t, $rev, $trig, $wid, $summary, $created_at
 WHERE NOT EXISTS (
     SELECT 1 FROM wakeup_deliveries
     WHERE subscriber_thread=$st
@@ -376,19 +367,16 @@ WHERE NOT EXISTS (
 
 priv fn mark_wakeups_delivered_tx(mut tx: sql.Tx, keys: [viz.server.WakeupKey]) needs { sql.Db } fails { sql.Error } {
     for key in keys {
-        let sp = key.subscriber.project_u64()
         let st = key.subscriber.thread.value
-        let src_p = key.source.project_u64()
         let src_t = key.source.thread.value
         let rev = key.revision.value
         let trig = key.trigger.as_str()
-        let _ = tx.exec(sql"INSERT OR IGNORE INTO wakeup_deliveries(subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind) VALUES($sp,$st,$src_p,$src_t,$rev,$trig)")?
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO wakeup_deliveries(subscriber_thread, source_thread, revision, trigger_kind) VALUES($st,$src_t,$rev,$trig)")?
         let _ = tx.exec(sql"DELETE FROM pending_wakeups WHERE subscriber_thread=$st AND source_thread=$src_t AND revision=$rev AND trigger_kind=$trig")?
     }
 }
 
 priv fn persist_thread_usage(target: viz.contract.Target, report: viz.server.UsageReport) needs { sql.Db } fails { sql.Error } {
-    let pid = target.project_u64()
     let tid = target.thread.value
     let rev = report.revision.value
     let in_tok = report.input_tokens
@@ -399,10 +387,9 @@ priv fn persist_thread_usage(target: viz.contract.Target, report: viz.server.Usa
     }
     sql.tx_write(|mut tx: sql.Tx| {
         let _ = tx.exec(sql"""
-INSERT INTO thread_usage(project_id, thread_id, revision, input_tokens, output_tokens, currency, amount)
-VALUES($pid, $tid, $rev, $in_tok, $out_tok, $currency, $amount)
+INSERT INTO thread_usage(thread_id, revision, input_tokens, output_tokens, currency, amount)
+VALUES($tid, $rev, $in_tok, $out_tok, $currency, $amount)
 ON CONFLICT(thread_id) DO UPDATE SET
-    project_id = excluded.project_id,
     revision = excluded.revision,
     input_tokens = excluded.input_tokens,
     output_tokens = excluded.output_tokens,
@@ -808,4 +795,3 @@ fn Store.drain_wakeups(mut s: Store, now: viz.contract.Timestamp) -> Vec<viz.con
     }
     targets
 }
-

@@ -118,7 +118,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 // 5. Create thread t1 and submit SendAttached with mixed ordered & repeated attachments.
                 let start_cmd = viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 1 },
-                    machine, target: t1, intent: .StartThread("BlobThread", .None),
+                    machine, target: viz.contract.Target.all(), intent: .StartThread("BlobThread", .None),
                 }
                 assert(rt_blob_submit(mut store, start_cmd, rt_blob_ts(15))?.result is .Accepted(_))
 

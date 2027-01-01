@@ -354,7 +354,7 @@ priv fn push_turn(
 }
 
 priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.contract.AgentCatalog) -> Store needs { sql.Db } fails { sql.Error } {
-    let catalog = viz.contract.Catalog {}
+    let catalog = viz.contract.Catalog { default_cwd: head.cwd.clone() }
     for row in (sql"SELECT id, name, cwd FROM projects ORDER BY id ASC".query_as<ProjectRow>()?) {
         catalog.projects.push(viz.contract.Workspace {
             id: viz.contract.Project { value: row.id },
@@ -363,6 +363,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         })
     }
 
+    let thread_projects = Map.new<u64, Option<u64>>()
     for row in (sql"SELECT id, project_id, title, parent_id, cwd, kind, instructions, discord_profile, paused, wipe_gen, context_since, archived, halted, harness, model, effort FROM threads ORDER BY id ASC".query_as<ThreadRow>()?) {
         let target = target_from_cols(row.project_id, row.id)
         let parent: Option<viz.contract.Thread> = row.parent_id.map { move p => viz.contract.Thread { value: p } }
@@ -378,6 +379,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
             model: row.model.clone().map { move m => viz.contract.ModelName { value: m } },
             effort: row.effort.clone().map { move e => viz.contract.EffortLevel { value: e } },
         }
+        thread_projects.insert(row.id, row.project_id)
         catalog.threads.push(viz.contract.Conversation {
             target,
             title: row.title.clone(),
@@ -394,17 +396,25 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
             next_selection,
         })
     }
+    // Enforce same-project ancestry invariant on hydrated threads.
+    for conv in catalog.threads {
+        if conv.parent is .Some(parent_thread) {
+            if parent_thread == conv.target.thread { fail .Decode }
+            let .Some(parent_proj) = thread_projects.lookup(parent_thread.value) else { fail .Decode }
+            if parent_proj != conv.target.project_u64() { fail .Decode }
+        }
+    }
 
     let atts = batch_load_hydrated_attachments()?
 
-    let pending_rows = sql"SELECT revision, project_id, thread_id, session, sequence, status, prompt, output, diagnostic, accepted_at, pending, attempted FROM turns WHERE pending=1 ORDER BY revision ASC".query_as<TurnRow>()?
+    let pending_rows = sql"SELECT tu.revision, t.project_id, tu.thread_id, tu.session, tu.sequence, tu.status, tu.prompt, tu.output, tu.diagnostic, tu.accepted_at, tu.pending, tu.attempted FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.pending=1 ORDER BY tu.revision ASC".query_as<TurnRow>()?
     let remaining: u64 = if pending_rows.len() < viz.contract.LIVE_TURNS {
         viz.contract.LIVE_TURNS - pending_rows.len()
     } else {
         0
     }
     let recent: Vec<TurnRow> = if remaining > 0 {
-        sql"SELECT revision, project_id, thread_id, session, sequence, status, prompt, output, diagnostic, accepted_at, pending, attempted FROM turns WHERE pending=0 ORDER BY revision DESC LIMIT $remaining".query_as<TurnRow>()?
+        sql"SELECT tu.revision, t.project_id, tu.thread_id, tu.session, tu.sequence, tu.status, tu.prompt, tu.output, tu.diagnostic, tu.accepted_at, tu.pending, tu.attempted FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.pending=0 ORDER BY tu.revision DESC LIMIT $remaining".query_as<TurnRow>()?
     } else {
         []
     }
@@ -432,7 +442,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
 
     let queue: Vec<viz.contract.QueueItem> = []
     let started_queue: Vec<viz.contract.QueueId> = []
-    for row in (sql"SELECT id, project_id, thread_id, session, sequence, prompt, mode, state, note, accepted_at FROM queue ORDER BY position ASC, id ASC".query_as<QueueRow>()?) {
+    for row in (sql"SELECT q.id, t.project_id, q.thread_id, q.session, q.sequence, q.prompt, q.mode, q.state, q.note, q.accepted_at FROM queue q JOIN threads t ON t.id = q.thread_id ORDER BY q.position ASC, q.id ASC".query_as<QueueRow>()?) {
         let qid = viz.contract.QueueId { value: row.id }
         let state = delivery_state_from_str(row.state)?
         if state == .Confirmed {
@@ -456,7 +466,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
     }
 
     let recovered: Vec<viz.contract.RecoveredPrompt> = []
-    for row in (sql"SELECT id, project_id, thread_id, takeback_session, takeback_sequence, prompt, accepted_at FROM recovered ORDER BY position ASC, id ASC".query_as<RecoveredRow>()?) {
+    for row in (sql"SELECT r.id, t.project_id, r.thread_id, r.takeback_session, r.takeback_sequence, r.prompt, r.accepted_at FROM recovered r JOIN threads t ON t.id = r.thread_id ORDER BY r.position ASC, r.id ASC".query_as<RecoveredRow>()?) {
         recovered.push(viz.contract.RecoveredPrompt {
             id: viz.contract.QueueId { value: row.id },
             target: target_from_cols(row.project_id, row.thread_id),
@@ -484,7 +494,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
     }
 
     let questions: Vec<viz.contract.PendingQuestion> = []
-    for row in (sql"SELECT id, project_id, thread_id, kind, prompt, detail, status, answer_kind, answer_option, answered_session, answered_sequence, created_at FROM questions ORDER BY id ASC".query_as<QuestionRow>()?) {
+    for row in (sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.status, q.answer_kind, q.answer_option, q.answered_session, q.answered_sequence, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id ORDER BY q.id ASC".query_as<QuestionRow>()?) {
         let qid = row.id
         let kind: viz.contract.QuestionKind = match row.kind {
             "permission" => .Permission { title: row.prompt.clone(), options: choices_by_q.remove(qid) ?? [] }
@@ -517,7 +527,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
     }
 
     let timers: Vec<viz.contract.TimerInfo> = []
-    for row in (sql"SELECT id, project_id, thread_id, kind, name, cron, tz, prompt, due_at, next_due, last_fired FROM timers ORDER BY next_due ASC, id ASC".query_as<TimerRow>()?) {
+    for row in (sql"SELECT tm.id, t.project_id, tm.thread_id, tm.kind, tm.name, tm.cron, tm.tz, tm.prompt, tm.due_at, tm.next_due, tm.last_fired FROM timers tm JOIN threads t ON t.id = tm.thread_id ORDER BY tm.next_due ASC, tm.id ASC".query_as<TimerRow>()?) {
         let kind: viz.contract.TimerKind = match row.kind {
             "once" => .Once { due_at: viz.contract.Timestamp { value: row.due_at } }
             "repeating" => .Repeating {
@@ -547,7 +557,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
     let .Ok(timer_book) = try hydrate_timers(timers, fired_keys) else { fail .Decode }
 
     let targets_by_w = Map.new<u64, (Vec<viz.contract.Target>, Vec<viz.contract.Target>)>()
-    for wt in (sql"SELECT watch_id, target_project, target_thread, observed FROM watch_targets ORDER BY watch_id ASC, target_thread ASC".query_as<WatchTargetRow>()?) {
+    for wt in (sql"SELECT wt.watch_id, t.project_id AS target_project, wt.target_thread, wt.observed FROM watch_targets wt JOIN threads t ON t.id = wt.target_thread ORDER BY wt.watch_id ASC, wt.target_thread ASC".query_as<WatchTargetRow>()?) {
         let (ts, obs) = targets_by_w.remove(wt.watch_id) ?? ([], [])
         let tgt = target_from_cols(wt.target_project, wt.target_thread)
         ts.push(tgt)
@@ -555,7 +565,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         targets_by_w.insert(wt.watch_id, (ts, obs))
     }
     let watches: Vec<viz.contract.WatchInfo> = []
-    for row in (sql"SELECT id, subscriber_project, subscriber_thread, mode, active FROM watches ORDER BY id ASC".query_as<WatchRow>()?) {
+    for row in (sql"SELECT w.id, t.project_id AS subscriber_project, w.subscriber_thread, w.mode, w.active FROM watches w JOIN threads t ON t.id = w.subscriber_thread ORDER BY w.id ASC".query_as<WatchRow>()?) {
         let (targets, observed) = targets_by_w.remove(row.id) ?? ([], [])
         watches.push(viz.contract.WatchInfo {
             id: viz.contract.SubscriptionId { value: row.id },
@@ -568,7 +578,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
     }
 
     let delivered_wakeups: Vec<viz.server.WakeupKey> = []
-    for row in (sql"SELECT subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind FROM wakeup_deliveries".query_as<WakeupDeliveryRow>()?) {
+    for row in (sql"SELECT sub.project_id AS subscriber_project, wd.subscriber_thread, src.project_id AS source_project, wd.source_thread, wd.revision, wd.trigger_kind FROM wakeup_deliveries wd LEFT JOIN threads sub ON sub.id = wd.subscriber_thread LEFT JOIN threads src ON src.id = wd.source_thread".query_as<WakeupDeliveryRow>()?) {
         delivered_wakeups.push(viz.server.WakeupKey {
             subscriber: target_from_cols(row.subscriber_project, row.subscriber_thread),
             source: target_from_cols(row.source_project, row.source_thread),
@@ -578,7 +588,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
     }
 
     let pending_wakeups: Vec<viz.server.WakeupItem> = []
-    for row in (sql"SELECT subscriber_project, subscriber_thread, source_project, source_thread, revision, trigger_kind, watch_id, summary, created_at FROM pending_wakeups ORDER BY id ASC".query_as<PendingWakeupRow>()?) {
+    for row in (sql"SELECT sub.project_id AS subscriber_project, pw.subscriber_thread, src.project_id AS source_project, pw.source_thread, pw.revision, pw.trigger_kind, pw.watch_id, pw.summary, pw.created_at FROM pending_wakeups pw JOIN threads sub ON sub.id = pw.subscriber_thread LEFT JOIN threads src ON src.id = pw.source_thread ORDER BY pw.id ASC".query_as<PendingWakeupRow>()?) {
         let key = viz.server.WakeupKey {
             subscriber: target_from_cols(row.subscriber_project, row.subscriber_thread),
             source: target_from_cols(row.source_project, row.source_thread),
@@ -594,12 +604,12 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
     }
 
     let entry_counts: Vec<(viz.contract.Target, u64)> = []
-    for row in (sql"SELECT project_id, thread_id, COALESCE(MAX(entry), 0) AS max_entry FROM entries GROUP BY thread_id".query_as<EntryCountRow>()?) {
+    for row in (sql"SELECT t.project_id, e.thread_id, COALESCE(MAX(e.entry), 0) AS max_entry FROM entries e JOIN threads t ON t.id = e.thread_id GROUP BY e.thread_id".query_as<EntryCountRow>()?) {
         entry_counts.push((target_from_cols(row.project_id, row.thread_id), row.max_entry))
     }
 
     let usage_reports: Vec<(viz.contract.Target, viz.server.UsageReport)> = []
-    for row in (sql"SELECT project_id, thread_id, revision, input_tokens, output_tokens, currency, amount FROM thread_usage".query_as<ThreadUsageRow>()?) {
+    for row in (sql"SELECT t.project_id, u.thread_id, u.revision, u.input_tokens, u.output_tokens, u.currency, u.amount FROM thread_usage u JOIN threads t ON t.id = u.thread_id".query_as<ThreadUsageRow>()?) {
         let cost: Option<viz.server.CostAmount> = match (row.currency, row.amount) {
             (.Some(cur), .Some(amt)) => {
                 let .Ok(parsed) = try viz.server.CostAmount.parse_str(cur, amt) else { fail .Decode }

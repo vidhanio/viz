@@ -547,66 +547,6 @@ test "host git inspection covers status, branches, files, and diffs" {
 }
 
 @tag("host")
-test "copy_uncommitted_work preserves source index and zero stash, and refuses overlap conflicts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.with_prefix("viz-wt-copy-")?
-        defer std.r#test.TempDir.close(move dir)?
-
-        let main_dir = dir.join("main")?
-        let dst_dir = dir.join("wt-dst")?
-        std.sys.Fs.make_dir_all(main_dir)?
-        let c1 = git_init_repo_fixture(
-            main_dir,
-            "main",
-            [("keep.txt", "base\n"), ("drop.txt", "remove-me\n")],
-            "base commit",
-            1_700_000_000u64,
-        )?
-        git_materialize_linked_worktree_files(
-            main_dir,
-            dst_dir,
-            "wt-dst",
-            "wt-branch",
-            c1,
-            [("keep.txt", "base\n"), ("drop.txt", "remove-me\n")],
-        )?
-
-        // Make source dirty: modify keep.txt, delete drop.txt, add untracked new.txt.
-        std.sys.Fs.write(std.path.join(main_dir, "keep.txt"), std.bytes.of_str("edited-in-src\n"))?
-        std.sys.Fs.remove(std.path.join(main_dir, "drop.txt"))?
-        std.sys.Fs.write(std.path.join(main_dir, "new.txt"), std.bytes.of_str("untracked-data\n"))?
-
-        let index_path = std.path.join(main_dir, ".git/index")
-        let stash_ref = std.path.join(main_dir, ".git/refs/stash")
-        let index_before = std.sys.Fs.read(index_path)?
-        assert !std.sys.Fs.exists(stash_ref)?
-
-        let src_root = RepoRoot.parse(main_dir)?
-        let dst_root = RepoRoot.parse(dst_dir)?
-
-        // Clean copy succeeds without modifying source index or creating any stash.
-        let copied = copy_uncommitted_work(src_root, dst_root)?
-        assert copied.copied_files.contains("keep.txt")
-        assert copied.copied_files.contains("new.txt")
-        assert copied.deleted_files == ["drop.txt"]
-        assert std.sys.Fs.read_text(std.path.join(dst_dir, "keep.txt"))? == "edited-in-src\n"
-        assert std.sys.Fs.read_text(std.path.join(dst_dir, "new.txt"))? == "untracked-data\n"
-        assert !std.sys.Fs.exists(std.path.join(dst_dir, "drop.txt"))?
-        assert std.sys.Fs.read(index_path)? == index_before
-        assert !std.sys.Fs.exists(stash_ref)?
-
-        // Now create a conflicting dirty edit in dst_dir on keep.txt and verify atomic refusal.
-        std.sys.Fs.write(std.path.join(dst_dir, "keep.txt"), std.bytes.of_str("conflicting-dst\n"))?
-        std.sys.Fs.write(std.path.join(main_dir, "extra.txt"), std.bytes.of_str("should-not-be-copied\n"))?
-        let res = try copy_uncommitted_work(src_root, dst_root)
-        assert res is .Err(.Conflict { .. })
-        // Refusal happened atomically before copying non-conflicting files!
-        assert !std.sys.Fs.exists(std.path.join(dst_dir, "extra.txt"))?
-        assert std.sys.Fs.read_text(std.path.join(dst_dir, "keep.txt"))? == "conflicting-dst\n"
-    }
-}
-
-@tag("host")
 test "create_worktree runs only viz setup and cleans up on setup failure, timeout, or incomplete cleanup" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let dir = std.r#test.TempDir.with_prefix("viz-wt-create-")?
@@ -1008,28 +948,6 @@ test "worktree creation validates flags/inputs before git, inserts --, saturates
             }
             assert saw_rm_dd && saw_update_ref
         }
-    }
-}
-
-@tag("host")
-test "copy_uncommitted_work rejects symlinks along source or destination paths" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.with_prefix("viz-wt-symlink-")?
-        defer std.r#test.TempDir.close(move dir)?
-
-        let main_dir = dir.join("main")?
-        let dst_dir = dir.join("wt-dst")?
-        let secret_file = dir.join("outside.txt")?
-        std.sys.Fs.make_dir_all(main_dir)?
-        std.sys.Fs.write(secret_file, std.bytes.of_str("secret\n"))?
-        let c1 = git_init_repo_fixture(main_dir, "main", [("a.txt", "base\n")], "base", 1_700_000_000u64)?
-        git_materialize_linked_worktree_files(main_dir, dst_dir, "wt-dst", "wt-sym", c1, [("a.txt", "base\n")])?
-
-        // Plant a symlink as an untracked file in source.
-        std.sys.Fs.symlink(secret_file, std.path.join(main_dir, "leak.txt"))?
-        let res = try copy_uncommitted_work(RepoRoot.parse(main_dir)?, RepoRoot.parse(dst_dir)?)
-        assert res is .Err(.InvalidPath { .. })
-        assert !std.sys.Fs.exists(std.path.join(dst_dir, "leak.txt"))?
     }
 }
 

@@ -23,7 +23,6 @@ priv struct ModelAct {
 priv enum StoredOutcome {
     Accepted(u64)
     UnknownThread
-    AlreadyCreated
 }
 
 @derive(Copy, Eq, Hash)
@@ -36,13 +35,12 @@ priv struct Receipt {
 priv enum ObservedOutcome {
     Accepted(u64)
     UnknownThread
-    AlreadyCreated
     OperationConflict
 }
 
 @derive(Eq, Hash)
 priv struct RefState {
-    priv created: bool = false
+    priv created_count: u64 = 0
     priv revision: u64 = 0
     priv turns: u64 = 0
     priv r0: Option<Receipt> = .None
@@ -63,7 +61,6 @@ priv fn stored_to_observed(o: StoredOutcome) -> ObservedOutcome {
     match o {
         .Accepted(rev) => .Accepted(rev)
         .UnknownThread => .UnknownThread
-        .AlreadyCreated => .AlreadyCreated
     }
 }
 
@@ -72,12 +69,12 @@ priv fn op_for(slot: u8) -> viz.contract.Operation {
 }
 
 priv fn cmd_for(a: ModelAct) -> viz.contract.Command {
-    let intent: viz.contract.Intent = match a.kind {
-        .Create => .StartThread("", .None)
-        .SendA => .Send { prompt: "alpha" }
-        .SendB => .Send { prompt: "beta" }
+    let (target, intent): (viz.contract.Target, viz.contract.Intent) = match a.kind {
+        .Create => (viz.contract.Target.all(), .StartThread("", .None))
+        .SendA => (MODEL_TARGET, .Send { prompt: "alpha" })
+        .SendB => (MODEL_TARGET, .Send { prompt: "beta" })
     }
-    viz.contract.Command { id: op_for(a.slot), machine: MODEL_MACHINE, target: MODEL_TARGET, intent }
+    viz.contract.Command { id: op_for(a.slot), machine: MODEL_MACHINE, target, intent }
 }
 
 priv fn ref_step(s: RefState, a: ModelAct) -> RefState {
@@ -95,18 +92,13 @@ priv fn ref_step(s: RefState, a: ModelAct) -> RefState {
     next.last_replayed = false
     match a.kind {
         .Create => {
-            if s.created {
-                slot_set(mut next, a.slot, Receipt { kind: .Create, outcome: .AlreadyCreated })
-                next.last = .Some(.AlreadyCreated)
-            } else {
-                next.created = true
-                next.revision += 1
-                slot_set(mut next, a.slot, Receipt { kind: .Create, outcome: .Accepted(next.revision) })
-                next.last = .Some(.Accepted(next.revision))
-            }
+            next.created_count += 1
+            next.revision += 1
+            slot_set(mut next, a.slot, Receipt { kind: .Create, outcome: .Accepted(next.revision) })
+            next.last = .Some(.Accepted(next.revision))
         }
         .SendA | .SendB => {
-            if !s.created {
+            if s.created_count == 0 {
                 slot_set(mut next, a.slot, Receipt { kind: a.kind, outcome: .UnknownThread })
                 next.last = .Some(.UnknownThread)
             } else {
@@ -134,11 +126,10 @@ impl verify.Named<ModelAct> for AdmissionModel {
     }
 }
 
-priv fn receipt_ok(r: Option<Receipt>, revision: u64, created: bool) -> bool {
+priv fn receipt_ok(r: Option<Receipt>, revision: u64, created_count: u64) -> bool {
     let .Some(item) = r else { return true }
     match item.outcome {
-        .Accepted(rev) => rev >= 1 && rev <= revision && created
-        .AlreadyCreated => created
+        .Accepted(rev) => rev >= 1 && rev <= revision && created_count > 0
         .UnknownThread => item.kind != .Create
     }
 }
@@ -161,13 +152,13 @@ impl verify.Model<RefState, ModelAct> for AdmissionModel {
     }
 
     fn check(_m: Self, s: RefState, mut broken: Vec<verify.FailureId>) {
-        if !s.created && (s.revision != 0 || s.turns != 0) {
+        if s.created_count == 0 && (s.revision != 0 || s.turns != 0) {
             broken.push(verify.FailureId.invariant("state", .Custom("uncreated-advanced")))
         }
-        if s.created && s.revision != 1 + s.turns {
+        if s.revision != s.created_count + s.turns {
             broken.push(verify.FailureId.invariant("state", .Custom("revision-turn-mismatch")))
         }
-        if !receipt_ok(s.r0, s.revision, s.created) || !receipt_ok(s.r1, s.revision, s.created) {
+        if !receipt_ok(s.r0, s.revision, s.created_count) || !receipt_ok(s.r1, s.revision, s.created_count) {
             broken.push(verify.FailureId.invariant("receipt", .Custom("receipt-invariant")))
         }
     }
@@ -191,7 +182,6 @@ priv fn decision_to_observed(d: viz.contract.Decision) -> Option<ObservedOutcome
     match d {
         .Accepted(rev) => .Some(.Accepted(rev.value))
         .Refused(.UnknownThread) => .Some(.UnknownThread)
-        .Refused(.AlreadyCreated) => .Some(.AlreadyCreated)
         .Refused(.OperationConflict) => .Some(.OperationConflict)
         .Refused(_) => .None
     }
@@ -201,7 +191,6 @@ priv fn observed_to_stored(o: ObservedOutcome) -> Option<StoredOutcome> {
     match o {
         .Accepted(rev) => .Some(.Accepted(rev))
         .UnknownThread => .Some(.UnknownThread)
-        .AlreadyCreated => .Some(.AlreadyCreated)
         .OperationConflict => .None
     }
 }
@@ -245,7 +234,7 @@ impl verify.Sut<RefState, ModelAct> for ServerSut {
     fn observe(sut: Self) -> RefState {
         let snap = sut.state.snapshot()
         RefState {
-            created: snap.catalog.has_thread(MODEL_TARGET)
+            created_count: snap.catalog.threads.len()
             revision: snap.revision.value
             turns: snap.turns.len()
             r0: sut.r0
@@ -268,7 +257,7 @@ test "server admission and receipt deduplication conform to reference model" {
     rt.expect(.Sometimes, "duplicate_replay")
     rt.expect(.Sometimes, "operation_conflict")
     rt.expect(.Sometimes, "unknown_thread")
-    rt.expect(.Sometimes, "already_created")
+    rt.expect(.Sometimes, "multi_create")
     rt.expect(.Sometimes, "unknown_survived_create")
     for i in 0..space.states_len() {
         let .Some(st) = space.get_cloned(i) else { continue }
@@ -276,10 +265,10 @@ test "server admission and receipt deduplication conform to reference model" {
         let _ = rt.sometimes("duplicate_replay", st.last_replayed)
         let _ = rt.sometimes("operation_conflict", st.last == .Some(.OperationConflict))
         let _ = rt.sometimes("unknown_thread", st.last == .Some(.UnknownThread))
-        let _ = rt.sometimes("already_created", st.last == .Some(.AlreadyCreated))
+        let _ = rt.sometimes("multi_create", st.created_count >= 2)
         let unknown_cached = (st.r0 is .Some(Receipt { outcome: .UnknownThread, .. }))
             || (st.r1 is .Some(Receipt { outcome: .UnknownThread, .. }))
-        let _ = rt.sometimes("unknown_survived_create", st.created && unknown_cached && st.last == .Some(.UnknownThread) && st.last_replayed)
+        let _ = rt.sometimes("unknown_survived_create", st.created_count > 0 && unknown_cached && st.last == .Some(.UnknownThread) && st.last_replayed)
     }
     rt.assert_all()
 

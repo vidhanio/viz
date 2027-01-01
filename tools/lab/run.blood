@@ -61,7 +61,12 @@ priv fn Run.issue(mut r: Run, t: Trace, actor: Actor, move cmd: viz.contract.Com
     }
     expect("viz.client.issue session", session, cmd.id.session.value)?
     expect("viz.client.issue machine", t.machine, cmd.machine.value)?
-    expect("viz.client.issue target", true, cmd.target == thread_target(t, t.thread))?
+    let expected_target = if cmd.intent is .StartThread(_, _) {
+        viz.contract.Target { project: thread_target(t, t.thread).project, thread: viz.contract.Thread { value: 0 } }
+    } else {
+        thread_target(t, t.thread)
+    }
+    expect("viz.client.issue target", true, cmd.target == expected_target)?
     for previous in r.commands {
         expect("viz.client.issue reused operation", false, previous.id == cmd.id)?
     }
@@ -117,7 +122,8 @@ priv fn Run.apply(mut r: Run, t: Trace, step: Step) fails { Divergence, NotFound
             r.now += delta
         }
         .Create(actor) => {
-            let cmd = r.clients[index(actor)].create(target)
+            let scope = viz.contract.Target { project: target.project, thread: viz.contract.Thread { value: 0 } }
+            let cmd = r.clients[index(actor)].create(scope)
             r.issue(t, actor, move cmd)?
         }
         .Send(actor, prompt) => {

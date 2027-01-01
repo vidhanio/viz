@@ -29,6 +29,7 @@ pub struct Conversation {
 
 @derive(Eq, bind.Pack)
 pub struct Catalog {
+    pub default_cwd: str = ""
     pub projects: Vec<Workspace> = []
     pub threads: Vec<Conversation> = []
 }
@@ -49,7 +50,13 @@ pub fn Catalog.directory(c: Catalog, target: Target) -> str {
             if p.id == pid { return p.cwd.clone() }
         }
     }
-    ""
+    c.default_cwd.clone()
+}
+
+/// True when `conv` has no explicit per-thread working directory override and
+/// inherits its project directory (or the server's default directory when projectless).
+pub fn Conversation.inherits_directory(conv: Conversation) -> bool {
+    conv.cwd.is_empty()
 }
 
 pub fn Target.includes(scope: Target, t: Target) -> bool {
@@ -86,7 +93,7 @@ pub fn Catalog.subtree(c: Catalog, root: Target) -> Vec<Target> {
         idx += 1
         result.push(current)
         for conv in c.threads {
-            if conv.parent == .Some(current.thread) {
+            if conv.parent == .Some(current.thread) && conv.target.project == current.project {
                 if visited.insert(conv.target) {
                     queue.push(conv.target)
                 }

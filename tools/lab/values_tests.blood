@@ -41,7 +41,7 @@ test "retry-after-lost-reply with only client and server values" {
     let a = viz.client.Client.new(viz.contract.SessionId { value: 11 }, machine)
     let b = viz.client.Client.new(viz.contract.SessionId { value: 22 }, machine)
     let s = viz.server.State.new(machine)
-    let create = s.decide(a.create(target), viz.contract.Timestamp { value: 9 })
+    let create = s.decide(a.create(viz.contract.Target.all()), viz.contract.Timestamp { value: 9 })
     let .Some(created) = s.commit(move create) else { fail NotFound {} }
     a.receive(created.reply)
     a.observe(s.snapshot())
@@ -81,7 +81,7 @@ test "stop names the observed generation and a retired stream cannot add output"
     let target = viz.client.thread(1)
     let machine = a.snapshot().machine
     let s = viz.server.State.new(machine)
-    let create = s.decide(a.create(target), viz.contract.Timestamp { value: 1 })
+    let create = s.decide(a.create(viz.contract.Target.all()), viz.contract.Timestamp { value: 1 })
     assert(s.commit(move create).is_some())
     let send = a.send(target, "go")
     let plan = s.decide(send, viz.contract.Timestamp { value: 2 })
@@ -180,10 +180,10 @@ test "Wave 2B-2: delta-snapshot equivalence across all durable and ephemeral mut
     let t1 = viz.client.thread(1)
     let t2 = viz.client.thread(2)
     let bot = viz.client.thread(3)
-    assert(apply_and_verify_delta(mut s, mut sub, actor.start(t1, "Root"), 1)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.start(t2, "Child", .Some(t1.thread)), 2)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.start(viz.contract.Target.all(), "Root"), 1)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.start(viz.contract.Target.all(), "Child", .Some(t1.thread)), 2)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.create_bot(viz.client.destination(.None, 0), "Helper", "/work", "Stay concise"), 3)? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.new_project(.Some(2), "Atlas", "/atlas"), 4)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.new_project(.None, "Atlas", "/atlas"), 4)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.rename(t1, "Root Renamed"), 5)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.select(t1, viz.contract.AgentSelection {
         model: .Some(viz.contract.ModelName { value: "m2" }),
@@ -335,7 +335,7 @@ test "Wave 2B-2: delta ring overflow falls back to snapshot and resumes delta st
     let start_cmd = viz.contract.Command {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 },
         machine,
-        target: t1,
+        target: viz.contract.Target.all(),
         intent: .StartThread("Ring", .None),
     }
     assert(s.commit(s.decide(start_cmd, viz.contract.Timestamp { value: 1 })).is_some())
@@ -757,7 +757,7 @@ impl verify.Sut<SyncRefState, SyncAct> for SyncProtocolSut {
 
         match a {
             .StartThread => {
-                sync_sut_submit(mut sut, sut.actor.start(SYNC_M_TARGET, "Verified"))?
+                sync_sut_submit(mut sut, sut.actor.start(viz.contract.Target.all(), "Verified"))?
                 sut.thread = .Idle
                 sut.lag = sync_lag_after_durable(sut.lag)
             }

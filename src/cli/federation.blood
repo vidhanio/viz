@@ -500,7 +500,7 @@ priv fn fed_collect_threads(
             context_since: t.context_since.value,
             archived: t.archived,
             cwd,
-            inherits: t.cwd.is_empty() && t.target.project.is_some(),
+            inherits: t.inherits_directory(),
             next,
             active,
         })

@@ -1,8 +1,7 @@
 /// Safe relative path parsing and component-wise no-symlink filesystem validation.
 ///
-/// Used by Git worktree transfers (`worktree.blood`) and path-validation boundaries so
-/// traversal, `.git` segments, Windows drive prefixes, and intermediate/leaf symlinks
-/// are refused uniformly.
+/// Used by Git diff/quote path-validation boundaries so traversal, `.git` segments,
+/// Windows drive prefixes, and intermediate/leaf symlinks are refused uniformly.
 namespace viz.runtime
 
 /// Maximum byte length of a single validated relative file path.
@@ -73,53 +72,6 @@ pub fn SafeRelPath.parse(raw: str) -> SafeRelPath fails { SafePathError } {
 /// Joins this validated relative path cleanly beneath `base_dir`.
 pub fn SafeRelPath.resolve_under(p: SafeRelPath, base_dir: str) -> str {
     std.path.join(base_dir, p.value)
-}
-
-/// Verifies via `lstat` that `dir` is a real directory (not a symlink or file) when present.
-pub fn verify_dir_no_symlinks(dir: str, must_exist: bool) needs { std.sys.Fs } fails { SafePathError } {
-    match (try std.sys.Fs.lstat(dir)) {
-        .Ok(st) => {
-            if !(st.kind is .Dir) { fail .NotADirectory(dir.clone()) }
-        }
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
-            if must_exist { fail .NotFound(dir.clone()) }
-        }
-        .Err(e) => fail .Io(e)
-    }
-}
-
-/// Validates an absolute POSIX directory path, rejecting `"/"`, `.` and `..` segments,
-/// NUL bytes, and walking every existing ancestor component with `lstat` to refuse any
-/// symlink or non-directory ancestor.
-pub fn verify_abs_path_no_symlinks(raw: str) needs { std.sys.Fs } fails { SafePathError } {
-    if raw.trim().is_empty() || raw.len() > 1024 || raw.contains("\0") || !std.path.is_abs_in(.Posix, raw) || raw == "/" {
-        fail .UnsafePath(raw.clone())
-    }
-    // First pass: validate EVERY segment lexically before touching the filesystem so
-    // nonexistent prefixes cannot bypass trailing `..` / `.` traversal checks.
-    let clean_segs: Vec<str> = []
-    for seg in raw.split("/") {
-        if seg.is_empty() { continue }
-        if seg == "." || seg == ".." {
-            fail .UnsafePath(raw.clone())
-        }
-        clean_segs.push(seg.clone())
-    }
-    if clean_segs.is_empty() {
-        fail .UnsafePath(raw.clone())
-    }
-    // Second pass: lstat every existing prefix component to refuse symlinks and non-dirs.
-    let cur = ""
-    for seg in clean_segs {
-        cur = "$cur/$seg"
-        match (try std.sys.Fs.lstat(cur)) {
-            .Ok(st) => {
-                if !(st.kind is .Dir) { fail .NotADirectory(cur) }
-            }
-            .Err(std.sys.IoError { kind: .NotFound, .. }) => return
-            .Err(e) => fail .Io(e)
-        }
-    }
 }
 
 /// Walks every parent directory component of `rel` beneath `root` with `lstat`, ensuring

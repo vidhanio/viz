@@ -349,13 +349,13 @@ test "ops runtime: structured server and per-thread logs persist offline with ze
 
                         let r_t1 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
                             id: viz.contract.Operation { session: sess, sequence: 1 },
-                            machine, target: t1, intent: .StartThread("Alpha", .None),
+                            machine, target: viz.contract.Target.all(), intent: .StartThread("Alpha", .None),
                         }, opsrt_ts(100))?
                         assert(r_t1.result is .Accepted(_))
 
                         let r_t2 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
                             id: viz.contract.Operation { session: sess, sequence: 2 },
-                            machine, target: t2, intent: .StartThread("Watcher", .None),
+                            machine, target: viz.contract.Target.all(), intent: .StartThread("Watcher", .None),
                         }, opsrt_ts(101))?
                         assert(r_t2.result is .Accepted(_))
 
@@ -605,7 +605,7 @@ models = ["b1"]
                 opsrt_hello_via_socket(mut stream, mut r, peer, opsrt_ts(1))?
                 assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
                     id: viz.contract.Operation { session: sess, sequence: 1 },
-                    machine: viz.contract.Machine { value: 1 }, target: t1,
+                    machine: viz.contract.Machine { value: 1 }, target: viz.contract.Target.all(),
                     intent: .StartThread("DiscTest", .None),
                 }, opsrt_ts(2))?.result is .Accepted(_))
                 assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
@@ -734,6 +734,97 @@ user = "bob"
                 let wt = r.drain_wakeups(opsrt_ts(100))?
                 assert(wt.is_empty())
             }
+        }
+    }
+}
+
+priv layer opsrt_MockNotifyProcess(exit_code: u8): std.sys.Process needs { std.sys.Process } {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output { status: .Code(exit_code), stdout: "", stderr: "", timed_out: false }
+    }
+    ..
+}
+
+test "systemd bridge: status sanitization, env validation, multi-fd cleanup, ready failure, and watchdog confirmation" {
+    // 1. Status sanitization strips control chars/newlines and bounds length.
+    assert(sanitize_systemd_status("ok\r\nready\t\u{0007}\u{007f}!") == "ok ready !")
+    let long_status = std.text.repeat("x", 1200)
+    assert(sanitize_systemd_status(long_status).len() == MAX_STATUS_BYTES)
+
+    // 2. Env parsing rejects malformed LISTEN_FDNAMES, WATCHDOG_USEC, and closes excess fds on LISTEN_FDS > 1.
+    let self_pid = 4242u64
+    let env_bad_names = std.sys.EnvMap.from([
+        ("LISTEN_PID", "$self_pid"),
+        ("LISTEN_FDS", "1"),
+        ("LISTEN_FDNAMES", "a:b"),
+    ])?
+    provide { std.sys.Env.Fixed(move env_bad_names) } {
+        assert((try SystemdBridge.from_env(self_pid)) is .Err(.Protocol(_)))
+    }
+
+    let env_bad_wd = std.sys.EnvMap.from([("WATCHDOG_USEC", "abc")])?
+    provide { std.sys.Env.Fixed(move env_bad_wd) } {
+        assert((try SystemdBridge.from_env(self_pid)) is .Err(.Protocol(_)))
+    }
+
+    let env_too_many = std.sys.EnvMap.from([
+        ("LISTEN_PID", "$self_pid"),
+        ("LISTEN_FDS", "3"),
+    ])?
+    let sock = std.sync.Shared.new(std.sync.Mutex.new(opsrt_SockState {}))
+    defer std.sync.Shared.release_mutex(move sock)
+    provide { std.sys.Env.Fixed(move env_too_many), std.sys.MemFs, opsrt_MockNet(sock) } {
+        let bridge_many = SystemdBridge.from_env(self_pid)?
+        let too_many = try {
+            let s = bridge_many.take_activated_socket()?
+            viz.transport.ActivatedSocket.close(move s)
+            false
+        } catch {
+            SystemdStartupError.TooManyActivatedFds { count: 3u64 } => true
+            SystemdStartupError.Protocol(_) | SystemdStartupError.TooManyActivatedFds { .. } | SystemdStartupError.InvalidActivatedFd { .. } => false
+        }
+        assert(too_many)
+    }
+    let closed_all = sock.with_mutex { s =>
+        s.closed.contains(3i32) && s.closed.contains(4i32) && s.closed.contains(5i32)
+    }
+    assert(closed_all)
+
+    // 3. Failed systemd-notify --ready delivery keeps phase at Starting and does not arm watchdog;
+    //    confirmed exit-0 delivery advances phase to Ready and confirms watchdog only on exit-0.
+    let env_notify = std.sys.EnvMap.from([
+        ("NOTIFY_SOCKET", "/run/systemd/notify"),
+        ("WATCHDOG_USEC", "20000000"),
+    ])?
+    provide { std.sys.Env.Fixed(move env_notify), std.sys.Process.Test } {
+        let bridge = SystemdBridge.from_env(self_pid)?
+        assert(bridge.phase() == .Starting)
+
+        provide { opsrt_MockNotifyProcess(1u8) } {
+            assert(bridge.notify_ready(1_000_000u64)? == .Failed)
+            assert(bridge.phase() == .Starting)
+            assert(bridge.last_watchdog_usec.is_none())
+        }
+
+        provide { opsrt_MockNotifyProcess(0u8) } {
+            assert(bridge.notify_ready(1_000_000u64)? == .Sent)
+            assert(bridge.phase() == .Ready)
+            assert(!bridge.watchdog_due(5_000_000u64))
+            assert(bridge.watchdog_due(12_000_000u64))
+        }
+
+        // Failed watchdog tick does NOT advance last_watchdog_usec or ping count!
+        provide { opsrt_MockNotifyProcess(1u8) } {
+            assert(!bridge.notify_watchdog_if_due(12_000_000u64))
+            assert(bridge.watchdog_ping_count() == 0u64)
+            assert(bridge.watchdog_due(12_000_000u64))
+        }
+
+        // Confirmed watchdog tick advances timestamp and ping count!
+        provide { opsrt_MockNotifyProcess(0u8) } {
+            assert(bridge.notify_watchdog_if_due(12_000_000u64))
+            assert(bridge.watchdog_ping_count() == 1u64)
+            assert(!bridge.watchdog_due(15_000_000u64))
         }
     }
 }

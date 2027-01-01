@@ -202,14 +202,19 @@ test "P0-5: Listener.write rejects slow reader exceeding bounded outbound cap wi
 }
 
 @tag("host")
-test "H2: Stream.receive surfaces WouldBlock instead of Malformed and resets waiting state" {
+test "Stream.receive preserves waiting state and partial frame bytes across WouldBlock retry" {
     provide { std.sys.Net.Live, std.sys.Unix.Live } {
         let (a, b) = std.sys.Unix.pair_nonblocking()?
         defer std.sys.Net.close_quiet(move a)
         let stream = Stream { fd: move b, input: std.bytes.Bytes.new(), waiting: true }
         defer Stream.close(move stream)
 
-        let got_would_block = try {
+        let expected = Response.Welcome(viz.contract.Machine { value: 3u64 }, viz.contract.StoreId { value: 9u64 })
+        let encoded = encode(.Answer(expected.clone()))?
+        let raw = encoded.view_of()
+
+        // 1. Empty socket returns WouldBlock while keeping waiting == true.
+        let wb0 = try {
             let _ = stream.receive()?
             false
         } catch {
@@ -217,7 +222,60 @@ test "H2: Stream.receive surfaces WouldBlock instead of Malformed and resets wai
             std.sys.IoError { .. } => false
             Error.Closed | Error.Busy | Error.Malformed | Error.Limit | Error.Truncated | Error.OutOfOrder | Error.Incompatible => false
         }
-        assert(got_would_block)
-        assert(!stream.waiting)
+        assert(wb0 && stream.waiting && stream.input.is_empty())
+
+        // 2. Partial frame (3 bytes) returns WouldBlock while keeping waiting == true and preserving all 3 bytes!
+        std.sys.Net.send(a, raw[0..3])?
+        let wb1 = try {
+            let _ = stream.receive()?
+            false
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => true
+            std.sys.IoError { .. } => false
+            Error.Closed | Error.Busy | Error.Malformed | Error.Limit | Error.Truncated | Error.OutOfOrder | Error.Incompatible => false
+        }
+        assert(wb1 && stream.waiting && stream.input.len() == 3u64)
+
+        // 3. Send remaining bytes -> retry completes the frame cleanly and clears waiting!
+        std.sys.Net.send(a, raw[3..raw.len])?
+        assert(stream.receive()? == expected)
+        assert(!stream.waiting && stream.input.is_empty())
+    }
+}
+
+@tag("host")
+test "ActivatedSocketFd.from_raw rejects regular files and invalid fds before store open" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live } {
+        let dir = std.r#test.TempDir.with_prefix("viz-actfd-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let regular_path = dir.join("not-a-socket.txt")?
+        std.sys.write_text(regular_path, "plain file")?
+
+        let fd = std.sys.Fs.open(regular_path, .Read)?
+        let raw_file_fd = std.os.into_raw(move fd)
+        assert(raw_file_fd >= 3i32)
+
+        // Regular file fd is rejected with Invalid (and closed cleanly by errdefer).
+        let rejected_file = try {
+            let sock = ActivatedSocketFd.from_raw(raw_file_fd)?
+            let l = Listener.from_activated_fd(move sock)?
+            l.close()?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert(rejected_file)
+
+        // Closed / invalid fd (now closed by errdefer above) is also rejected cleanly.
+        let rejected_closed = try {
+            let sock = ActivatedSocketFd.from_raw(raw_file_fd)?
+            let l = Listener.from_activated_fd(move sock)?
+            l.close()?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert(rejected_closed)
     }
 }

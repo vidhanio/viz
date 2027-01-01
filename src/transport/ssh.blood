@@ -151,20 +151,49 @@ pub fn SshTarget.destination(target: SshTarget) -> str {
     }
 }
 
-priv fn ssh_is_allowed_option(key: str) -> bool {
-    let lower = std.text.ascii_lower_str(key)
-    match lower {
-        "connecttimeout"
-        | "stricthostkeychecking"
-        | "userknownhostsfile"
-        | "identitiesonly"
-        | "compression"
-        | "addressfamily"
-        | "ipqos"
-        | "serveraliveinterval"
-        | "serveralivecountmax" => true
-        _ => false
+priv fn ssh_is_positive_u32(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 10 { return false }
+    for i in 0u64..raw.len() {
+        if !ssh_is_ascii_digit(raw.byte(i)) { return false }
     }
+    let parsed = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } | std.Overflow {} => return false
+    }
+    parsed >= 1u64 && parsed <= 4_294_967_295u64
+}
+
+priv fn ssh_is_valid_ipqos_token(tok: str) -> bool {
+    if tok.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(tok)
+    match lower {
+        "af11" | "af12" | "af13" | "af21" | "af22" | "af23"
+        | "af31" | "af32" | "af33" | "af41" | "af42" | "af43"
+        | "cs0" | "cs1" | "cs2" | "cs3" | "cs4" | "cs5" | "cs6" | "cs7"
+        | "ef" | "le" | "lowdelay" | "throughput" | "reliability" | "none" => return true
+        _ => {}
+    }
+    if tok.len() > 3 { return false }
+    for i in 0u64..tok.len() {
+        if !ssh_is_ascii_digit(tok.byte(i)) { return false }
+    }
+    let parsed = try { std.num.parse_u64(tok)? } catch {
+        std.Malformed { .. } | std.Overflow {} => return false
+    }
+    parsed <= 255u64
+}
+
+priv fn ssh_is_valid_known_hosts_path(value: str) -> bool {
+    if value.is_empty() || value.len() > SSH_MAX_OPTION_LEN { return false }
+    if value.byte(0) == '-' { return false }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if ssh_is_ctrl(b) || b == ' ' || b == '\t' || b == '"' || b == '\'' || b == ';' {
+            return false
+        }
+    }
+    let lower = std.text.ascii_lower_str(value)
+    if lower == "none" || lower == "/dev/null" { return false }
+    true
 }
 
 priv fn ssh_validate_option(key: str, value: str) fails { SshError } {
@@ -173,11 +202,37 @@ priv fn ssh_validate_option(key: str, value: str) fails { SshError } {
     for i in 1u64..key.len() {
         if !ssh_is_ascii_alnum(key.byte(i)) { fail .InvalidOption }
     }
-    if !ssh_is_allowed_option(key) { fail .InvalidOption }
     if value.is_empty() || value.len() > SSH_MAX_OPTION_LEN { fail .InvalidOption }
     if value.byte(0) == '-' { fail .InvalidOption }
     for i in 0u64..value.len() {
         if ssh_is_ctrl(value.byte(i)) { fail .InvalidOption }
+    }
+    let lower_key = std.text.ascii_lower_str(key)
+    let lower_val = std.text.ascii_lower_str(value)
+    match lower_key {
+        "connecttimeout" | "serveraliveinterval" | "serveralivecountmax" => {
+            if !ssh_is_positive_u32(value) { fail .InvalidOption }
+        }
+        "identitiesonly" | "compression" => {
+            if lower_val != "yes" && lower_val != "no" { fail .InvalidOption }
+        }
+        "addressfamily" => {
+            if lower_val != "any" && lower_val != "inet" && lower_val != "inet6" { fail .InvalidOption }
+        }
+        "stricthostkeychecking" => {
+            if lower_val != "yes" && lower_val != "accept-new" { fail .InvalidOption }
+        }
+        "userknownhostsfile" => {
+            if !ssh_is_valid_known_hosts_path(value) { fail .InvalidOption }
+        }
+        "ipqos" => {
+            let parts = value.split(" ")
+            if parts.is_empty() || parts.len() > 2u64 { fail .InvalidOption }
+            for p in parts {
+                if !ssh_is_valid_ipqos_token(p) { fail .InvalidOption }
+            }
+        }
+        _ => fail .InvalidOption
     }
 }
 
@@ -217,15 +272,22 @@ pub fn build_ssh_command(target: SshTarget) -> std.sys.Command fails { SshError 
     cmd.args.push("-o")
     cmd.args.push("BatchMode=yes")
     cmd.args.push("-o")
-    cmd.args.push("ServerAliveInterval=15")
-    cmd.args.push("-o")
-    cmd.args.push("ServerAliveCountMax=3")
-    cmd.args.push("-o")
     cmd.args.push("ExitOnForwardFailure=yes")
-    let has_connect_timeout = for (key, _) in target.extra_options {
-        if std.text.eq_ignore_ascii_case(key, "ConnectTimeout") { break true }
-    } else {
-        false
+    let has_connect_timeout = false
+    let has_alive_interval = false
+    let has_alive_count = false
+    for (key, _) in target.extra_options {
+        if std.text.eq_ignore_ascii_case(key, "ConnectTimeout") { has_connect_timeout = true }
+        if std.text.eq_ignore_ascii_case(key, "ServerAliveInterval") { has_alive_interval = true }
+        if std.text.eq_ignore_ascii_case(key, "ServerAliveCountMax") { has_alive_count = true }
+    }
+    if !has_alive_interval {
+        cmd.args.push("-o")
+        cmd.args.push("ServerAliveInterval=15")
+    }
+    if !has_alive_count {
+        cmd.args.push("-o")
+        cmd.args.push("ServerAliveCountMax=3")
     }
     if !has_connect_timeout {
         cmd.args.push("-o")
@@ -458,6 +520,11 @@ fn SshStream.write_message(
     let hard_deadline = std.u64.saturating_add(start, std.num.max(timeout_ns, scaled_cap))
     while off < bytes.len {
         s.drain_stderr()
+        let iter_now = std.sys.Clock.now()
+        let iter_effective = std.num.min(idle_deadline, hard_deadline)
+        if iter_now >= iter_effective {
+            fail .Io(std.sys.io(.TimedOut, "ssh write"))
+        }
         let wrote = try { s.child.write_some(bytes[off..bytes.len])? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => {
                 s.drain_stderr()

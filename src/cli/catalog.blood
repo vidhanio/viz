@@ -96,7 +96,7 @@ priv fn thread_records(c: viz.client.Client, project_id: Option<u64>, thread_id:
             context_since: t.context_since.value,
             archived: t.archived,
             cwd: catalog.directory(t.target),
-            inherits: t.cwd.is_empty(),
+            inherits: t.inherits_directory(),
             next,
             active,
         })

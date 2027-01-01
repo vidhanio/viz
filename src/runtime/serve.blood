@@ -74,19 +74,39 @@ priv fn ops_log_systemd_err(ops: ServerOps, phase: str, err: SystemdStartupError
 }
 
 pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    if (try ops.systemd.notify_ready(now_ns / 1_000u64, .Some("ready"))) is .Err(err) {
-        ops_log_systemd_err(ops, "ready", err)
+    match (try ops.systemd.notify_ready(now_ns / 1_000u64, .Some("ready"))) {
+        .Ok(.Sent) => {
+            let _ = ops.log_event(LogEvent {
+                level: .Info,
+                thread_id: .None,
+                component: "server",
+                event: "server_started",
+                detail: "ready systemd=true",
+                fields: [log.OwnedField.bool("systemd_notify", true)],
+            })
+        }
+        .Ok(.Disabled) => {
+            let _ = ops.log_event(LogEvent {
+                level: .Info,
+                thread_id: .None,
+                component: "server",
+                event: "server_started",
+                detail: "ready systemd=false",
+                fields: [log.OwnedField.bool("systemd_notify", false)],
+            })
+        }
+        .Ok(.Failed) => {
+            let _ = ops.log_event(LogEvent {
+                level: .Warn,
+                thread_id: .None,
+                component: "systemd",
+                event: "systemd_notify_error",
+                detail: "phase=ready error=delivery_failed",
+                fields: [log.OwnedField.str("phase", "ready")],
+            })
+        }
+        .Err(err) => ops_log_systemd_err(ops, "ready", err)
     }
-    let _ = ops.log_event(LogEvent {
-        level: .Info,
-        thread_id: .None,
-        component: "server",
-        event: "server_started",
-        detail: "ready systemd=${ops.systemd.is_notify_enabled()}",
-        fields: [
-            log.OwnedField.bool("systemd_notify", ops.systemd.is_notify_enabled()),
-        ],
-    })
 }
 
 pub fn ServerOps.tick_watchdog(mut ops: ServerOps, now_ns: u64) -> bool needs { std.sys.Process } {

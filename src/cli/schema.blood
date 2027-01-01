@@ -4,7 +4,7 @@ namespace viz.cli
 @derive(cli.Command)
 @cli.Command(name: "viz", after_help: """
 Examples:
-  viz run "Explain this repo" --project local
+  viz run "Explain this repo"
   viz run "Review screenshot" --attach screen.png --attach log.txt
   viz run - --detach --json < prompt.txt
   viz send 1 "Follow up" --attach patch.diff
@@ -17,7 +17,7 @@ Examples:
   viz tasks 1 --json
   viz stop 1 --tree --json
   viz show 1 --limit 12
-  viz search "timeout" --project local --json
+  viz search "timeout" --json
   viz list --tree
   viz --json list
   viz models --json
@@ -39,7 +39,6 @@ Examples:
   viz watch cancel 1 --json
   viz wait 3 4 --any --brief --timeout 5m
   viz message 2 "Please verify release notes" --from 1 --json
-  viz git status --json
   viz git diff --staged
   viz git quote src/main.blood --start 1 --end 20 --json
   viz worktree create ../wt-feat --branch feat/demo --json
@@ -252,9 +251,9 @@ pub enum Action {
     }
     /// Inspect and maintain content-addressed blob storage.
     Blob { action: BlobAction }
-    /// Inspect local Git repository status, branches, files, diffs, and line quotes.
+    /// Inspect local Git diffs and line quotes.
     Git { action: GitAction }
-    /// Create, copy uncommitted work into, preview, and safely remove Git worktrees.
+    /// Create and safely remove Git worktrees.
     Worktree { action: WorktreeAction }
     /// Print a shell completion script.
     Completions {
@@ -389,11 +388,11 @@ pub enum ThreadAction {
         @cli.Command(positional: true, value_name: "TITLE", help: "New thread title")
         title: str
     }
-    /// Override a thread's working directory or return to the project directory.
+    /// Override a thread's working directory or return to the project or server directory.
     Move {
         @cli.Command(long: "dir", value_name: "PATH", conflicts: "inherit", help: "Existing absolute directory")
         dir: Option<DirArg>
-        @cli.Command(conflicts: "dir", help: "Inherit the project's working directory")
+        @cli.Command(conflicts: "dir", help: "Inherit the project or server working directory")
         inherit: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef

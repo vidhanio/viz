@@ -367,5 +367,25 @@ test "Phase 2k: malformed systemd watchdog env fails server startup cleanly" {
         assert(!out.timed_out)
         assert(out.status == .Code { code: 78 })
         assert(out.stderr.contains("invalid systemd environment"))
+
+        // Inheriting LISTEN_FDS=1 with fd 3 bound to a regular file fails startup with EX_CONFIG (78)
+        // BEFORE creating viz.db!
+        let dummy = dir.join("not-a-socket.txt")?
+        std.sys.write_text(dummy, "not a socket")?
+        let bash = proc_bash()?
+        let act_cmd = std.sys.command(bash)
+        act_cmd.args = [
+            "-c",
+            "exec 3<\"$1\"; LISTEN_PID=$$$$ LISTEN_FDS=1 exec \"$2\" server run",
+            "sh",
+            dummy,
+            cfg.viz_bin.clone(),
+        ]
+        act_cmd.env = .Some(cfg.env.clone())
+        act_cmd.timeout_ns = std.time.seconds(10).ns.to_u64()
+        let act_out = std.sys.Process.run_status(act_cmd)?
+        assert(!act_out.timed_out)
+        assert(act_out.status == .Code { code: 78 })
+        assert(!std.sys.Fs.exists(std.path.join(cfg.state, "viz.db"))?)
     }
 }

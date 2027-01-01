@@ -35,8 +35,13 @@ pub struct State {
     priv quotas: QuotaTracker = QuotaTracker.new()
 }
 
-pub fn State.new(machine: viz.contract.Machine, _cwd: str = ".") -> State {
-    State { snapshot: viz.contract.Snapshot { machine } }
+pub fn State.new(machine: viz.contract.Machine, cwd: str = ".") -> State {
+    State {
+        snapshot: viz.contract.Snapshot {
+            machine,
+            catalog: viz.contract.Catalog { default_cwd: cwd.clone() },
+        },
+    }
 }
 
 /// Persisted server state loaded from storage to rehydrate an authoritative `State`.

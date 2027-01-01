@@ -1,11 +1,10 @@
 namespace viz.runtime
 
-// Phase 2e: Safe Git worktree lifecycle — creation with viz-only setup + timeout/cleanup,
-// stash-free & index-preserving uncommitted work transfer, and guarded removal preview.
+// Safe Git worktree lifecycle — creation with viz-only setup + timeout/cleanup
+// and guarded removal preview.
 
 pub const DEFAULT_SETUP_TIMEOUT_MS: u64 = 60_000u64
 pub const DEFAULT_GIT_TIMEOUT_MS: u64 = 30_000u64
-pub const MAX_WORKTREE_TRANSFER_FILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 @derive(Eq, Show)
 pub struct WorktreeConfig {
@@ -24,12 +23,6 @@ pub struct CreatedWorktree {
     pub branch: BranchName
     pub setup_ran: bool
     pub setup_stdout: str
-}
-
-@derive(Eq, Show)
-pub struct CopyUncommittedResult {
-    pub copied_files: Vec<str>
-    pub deleted_files: Vec<str>
 }
 
 @derive(Eq, Show)
@@ -55,7 +48,6 @@ pub enum WorktreeError {
     SetupTimedOut { path: str, timeout_ms: u64, cleaned_up: bool }
     SetupInterrupted { path: str, detail: str, cleaned_up: bool }
     CleanupIncomplete { path: str, cause: str, cleanup_error: str, manual_steps: Vec<str> }
-    Conflict { paths: Vec<str> }
     UnsafeRemoval { preview: RemovalPreview }
 }
 
@@ -119,16 +111,6 @@ priv fn validate_start_point(sp: str) fails { WorktreeError } {
         if b <= 0x20u8 || b == 0x7Fu8 {
             fail .Git { error: .InvalidRef { name: sp.clone() } }
         }
-    }
-}
-
-priv fn wt_map_safe_path_error(rel: str, err: SafePathError) -> WorktreeError {
-    match err {
-        .UnsafePath(_) => .InvalidPath { path: rel.clone(), detail: "unsafe relative path in repository status" }
-        .NotADirectory(_) => .InvalidPath { path: rel.clone(), detail: "path component is not a real directory" }
-        .NotARegularFile(_) => .InvalidPath { path: rel.clone(), detail: "worktree transfer only permits regular files" }
-        .NotFound(_) => .InvalidPath { path: rel.clone(), detail: "path disappeared during transfer" }
-        .Io(std.sys.IoError { kind, path, .. }) => .Io { kind, path: path.clone() }
     }
 }
 
@@ -573,160 +555,6 @@ pub fn create_unadmitted_worktree(
         }
     }
     UnadmittedWorktree { repo_root: repo_root.clone(), created, base_oid }
-}
-
-priv fn head_entry_oid(mut store: git.object.Store, tree_oid: Option<git.Oid>, rel: str) -> Option<git.Oid> needs { std.sys.Fs } {
-    let .Some(tid) = tree_oid else { return .None }
-    let loaded: Option<git.Oid> = try {
-        let ent = store.read_tree_path(tid, rel)?
-        ent.oid
-    }
-    loaded
-}
-
-/// Copies dirty and untracked working-tree files from `src_repo` into `dst_worktree`
-/// without touching `src_repo`'s git index or creating any git stash.
-/// Refuses atomically with `WorktreeError.Conflict` before writing if `dst_worktree`
-/// has overlapping uncommitted edits, diverging HEAD blob OIDs for tracked paths,
-/// or conflicting existing files.
-pub fn copy_uncommitted_work(
-    src_repo: RepoRoot,
-    dst_worktree: RepoRoot,
-) -> CopyUncommittedResult needs { std.sys.Fs } fails { WorktreeError } {
-    let (src_root, src_git) = open_repo(src_repo.path) catch { e => fail .Git { error: e } }
-    let (dst_root, dst_git) = open_repo(dst_worktree.path) catch { e => fail .Git { error: e } }
-    if src_root.path == dst_root.path {
-        fail .InvalidPath { path: dst_root.path, detail: "source and destination worktrees must differ" }
-    }
-
-    let src_status = repo_status_with_repo(src_root, src_git) catch { e => fail .Git { error: e } }
-    let dst_status = repo_status_with_repo(dst_root, dst_git) catch { e => fail .Git { error: e } }
-
-    let src_store = git.object.Store.open(src_git) catch {
-        std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
-        e => fail .Git { error: .Git { error: e } }
-    }
-    let dst_store = git.object.Store.open(dst_git) catch {
-        std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
-        e => fail .Git { error: .Git { error: e } }
-    }
-    let src_head_tree = resolve_head_tree(src_git, mut src_store) catch { e => fail .Git { error: e } }
-    let dst_head_tree = resolve_head_tree(dst_git, mut dst_store) catch { e => fail .Git { error: e } }
-
-    // Reject if source has unresolved merge conflicts.
-    let src_conflicts: Vec<str> = []
-    for e in src_status.entries {
-        if !(e.conflict is .None) { src_conflicts.push(e.path.clone()) }
-    }
-    if !src_conflicts.is_empty() {
-        fail .Conflict { paths: move src_conflicts }
-    }
-
-    let dst_dirty: Set<str> = Set.new<str>()
-    for e in dst_status.entries {
-        dst_dirty.insert(e.path.clone())
-    }
-
-    // Phase 1 (pure plan & conflict detection — zero writes):
-    let seen: Set<str> = Set.new<str>()
-    let to_copy: Vec<SafeRelPath> = []
-    let to_delete: Vec<SafeRelPath> = []
-    let conflicts: Vec<str> = []
-
-    for e in src_status.entries {
-        if !seen.insert(e.path.clone()) { continue }
-        let safe_rel = SafeRelPath.parse(e.path) catch {
-            err => fail wt_map_safe_path_error(e.path, err)
-        }
-        let src_stat_opt = verify_rel_path_no_symlinks(src_root.path, safe_rel, false) catch {
-            err => fail wt_map_safe_path_error(safe_rel.value, err)
-        }
-        let dst_stat_opt = verify_rel_path_no_symlinks(dst_root.path, safe_rel, false) catch {
-            err => fail wt_map_safe_path_error(safe_rel.value, err)
-        }
-        let src_exists = src_stat_opt.is_some()
-        let dst_exists = dst_stat_opt.is_some()
-
-        if dst_dirty.contains(safe_rel.value) {
-            conflicts.push(safe_rel.value.clone())
-            continue
-        }
-        if !(e.worktree is .Untracked) {
-            let src_oid = head_entry_oid(mut src_store, src_head_tree, safe_rel.value)
-            let dst_oid = head_entry_oid(mut dst_store, dst_head_tree, safe_rel.value)
-            if src_oid != dst_oid {
-                conflicts.push(safe_rel.value.clone())
-                continue
-            }
-        }
-        if src_stat_opt is .Some(st) && st.len > MAX_WORKTREE_TRANSFER_FILE_BYTES {
-            fail .InvalidPath { path: safe_rel.value.clone(), detail: "file exceeds maximum worktree transfer size" }
-        }
-        if (e.worktree is .Untracked) && dst_exists {
-            let src_abs = safe_rel.resolve_under(src_root.path)
-            let dst_abs = safe_rel.resolve_under(dst_root.path)
-            let src_bytes = std.sys.Fs.read_regular_bounded_nofollow(src_abs, MAX_WORKTREE_TRANSFER_FILE_BYTES) catch { std.sys.IoError { kind, path, .. } => fail .Io { kind, path } }
-            let dst_bytes = std.sys.Fs.read_regular_bounded_nofollow(dst_abs, MAX_WORKTREE_TRANSFER_FILE_BYTES) catch { std.sys.IoError { kind, path, .. } => fail .Io { kind, path } }
-            if !std.bytes.eq(src_bytes.view_of(), dst_bytes.view_of()) {
-                conflicts.push(safe_rel.value.clone())
-                continue
-            }
-        }
-        if src_exists {
-            to_copy.push(move safe_rel)
-        } else {
-            to_delete.push(move safe_rel)
-        }
-    }
-
-    if !conflicts.is_empty() {
-        conflicts.sort()
-        fail .Conflict { paths: move conflicts }
-    }
-
-    // Phase 2 (apply verified plan to destination working tree: deletions BEFORE copies):
-    let deleted_files: Vec<str> = []
-    for rel in to_delete {
-        let dst_exists = (verify_rel_path_no_symlinks(dst_root.path, rel, false) catch {
-            err => fail wt_map_safe_path_error(rel.value, err)
-        }).is_some()
-        if dst_exists {
-            let dst_abs = rel.resolve_under(dst_root.path)
-            std.sys.Fs.remove(dst_abs) catch { std.sys.IoError { kind, path, .. } => fail .Io { kind, path } }
-        }
-        deleted_files.push(rel.value.clone())
-    }
-
-    let copied_files: Vec<str> = []
-    for rel in to_copy {
-        let src_stat = verify_rel_path_no_symlinks(src_root.path, rel, true) catch {
-            err => fail wt_map_safe_path_error(rel.value, err)
-        }
-        if src_stat is .Some(st) && st.len > MAX_WORKTREE_TRANSFER_FILE_BYTES {
-            fail .InvalidPath { path: rel.value.clone(), detail: "file exceeds maximum worktree transfer size" }
-        }
-        let _ = verify_rel_path_no_symlinks(dst_root.path, rel, false) catch {
-            err => fail wt_map_safe_path_error(rel.value, err)
-        }
-        let src_abs = rel.resolve_under(src_root.path)
-        let dst_abs = rel.resolve_under(dst_root.path)
-        if (try std.path.parent(dst_abs)) is .Ok(parent_dir) {
-            if !parent_dir.is_empty() {
-                std.sys.Fs.make_dir_all(parent_dir) catch { std.sys.IoError { kind, path, .. } => fail .Io { kind, path } }
-            }
-        }
-        let _ = std.sys.Fs.copy_file_with(
-            src_abs,
-            dst_abs,
-            std.sys.CopyOptions { overwrite: .Replace, mode: .Preserve },
-        ) catch { std.sys.IoError { kind, path, .. } => fail .Io { kind, path } }
-        copied_files.push(rel.value.clone())
-    }
-
-    CopyUncommittedResult {
-        copied_files: move copied_files,
-        deleted_files: move deleted_files,
-    }
 }
 
 priv fn collect_unmerged_commits(repo: git.Repo, head_branch: Option<BranchName>) -> Vec<CommitOid> needs { std.sys.Fs } fails { WorktreeError } {

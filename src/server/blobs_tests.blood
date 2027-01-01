@@ -36,7 +36,7 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
 
     let start_plan = s.decide(viz.contract.Command {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 },
-        machine, target: t, intent: .StartThread("Blobs", .None),
+        machine, target: viz.contract.Target.all(), intent: .StartThread("Blobs", .None),
     }, viz.contract.Timestamp { value: 1 })
     assert(s.commit(move start_plan).is_some())
 

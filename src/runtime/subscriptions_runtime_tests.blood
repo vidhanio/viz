@@ -325,27 +325,27 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
 
                 assert(sub_rt_submit(mut store, viz.contract.Command {
                     id: viz.contract.Operation { session: sess, sequence: 1 },
-                    machine, target: parent_a, intent: .StartThread("Parent A", .None),
+                    machine, target: viz.contract.Target.all(), intent: .StartThread("Parent A", .None),
                 }, t0, mut zones)?.result is .Accepted(_))
                 assert(sub_rt_submit(mut store, viz.contract.Command {
                     id: viz.contract.Operation { session: sess, sequence: 2 },
-                    machine, target: parent_b, intent: .StartThread("Parent B", .None),
+                    machine, target: viz.contract.Target.all(), intent: .StartThread("Parent B", .None),
                 }, t0, mut zones)?.result is .Accepted(_))
                 assert(sub_rt_submit(mut store, viz.contract.Command {
                     id: viz.contract.Operation { session: sess, sequence: 3 },
-                    machine, target: child_a1, intent: .StartThread("Child A1", .Some(parent_a.thread)),
+                    machine, target: viz.contract.Target.all(), intent: .StartThread("Child A1", .Some(parent_a.thread)),
                 }, t0, mut zones)?.result is .Accepted(_))
                 assert(sub_rt_submit(mut store, viz.contract.Command {
                     id: viz.contract.Operation { session: sess, sequence: 4 },
-                    machine, target: child_a2, intent: .StartThread("Child A2", .Some(parent_a.thread)),
+                    machine, target: viz.contract.Target.all(), intent: .StartThread("Child A2", .Some(parent_a.thread)),
                 }, t0, mut zones)?.result is .Accepted(_))
                 assert(sub_rt_submit(mut store, viz.contract.Command {
                     id: viz.contract.Operation { session: sess, sequence: 5 },
-                    machine, target: watcher_all, intent: .StartThread("Watcher All", .None),
+                    machine, target: viz.contract.Target.all(), intent: .StartThread("Watcher All", .None),
                 }, t0, mut zones)?.result is .Accepted(_))
                 assert(sub_rt_submit(mut store, viz.contract.Command {
                     id: viz.contract.Operation { session: sess, sequence: 6 },
-                    machine, target: watcher_any, intent: .StartThread("Watcher Any", .None),
+                    machine, target: viz.contract.Target.all(), intent: .StartThread("Watcher Any", .None),
                 }, t0, mut zones)?.result is .Accepted(_))
 
                 // Register WatchMode.All on [child_a1, child_a2] and WatchMode.Any on [child_a1, child_a2].

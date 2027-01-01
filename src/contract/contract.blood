@@ -54,10 +54,6 @@ pub fn Target.project_scope(id: Project) -> Target {
     Target { project: .Some(id), thread: Thread { value: 0 } }
 }
 
-pub fn Target.thread_only(thread: Thread) -> Target {
-    Target { project: .None, thread }
-}
-
 pub fn Target.all() -> Target {
     Target { project: .None, thread: Thread { value: 0 } }
 }

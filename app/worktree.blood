@@ -57,11 +57,6 @@ priv fn report_worktree_error(err: viz.runtime.WorktreeError) -> u8 needs { std.
             std.sys.Stdio.eprintln("refused: '$path' is the main repository, not a linked worktree")
             3
         }
-        .Conflict { paths } => {
-            let joined = std.text.join(paths, ", ")
-            std.sys.Stdio.eprintln("refused to copy uncommitted work due to conflicting path(s): $joined")
-            3
-        }
         .UnsafeRemoval { preview } => {
             let joined = std.text.join(preview.reasons, "; ")
             std.sys.Stdio.eprintln("refused to remove worktree '${preview.worktree.path}': $joined (pass --force to override)")

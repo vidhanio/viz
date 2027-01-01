@@ -1,12 +1,14 @@
 namespace viz.runtime
 
-// Direct relational STRICT SQLite schema v1 (`viz_relational_v1`).
-// Uniform INTEGER server-assigned IDs, real FOREIGN KEY ... ON DELETE CASCADE,
-// 7-column hashed receipts, thread_usage persistence, and zero-amplification FTS5 entries.
+// Direct relational STRICT SQLite schema v2 (`viz_relational_v2`).
+// Uniform INTEGER server-assigned IDs, optional projects (nullable threads.project_id),
+// normalized child tables deriving project ownership strictly via JOIN threads through
+// FOREIGN KEY ... ON DELETE CASCADE, 7-column hashed receipts, thread_usage persistence,
+// and zero-amplification FTS5 entries.
 // Decimal TEXT is kept only for caller-supplied u64 IDs (machine, instance, session, sequence)
 // that can exceed i64::MAX.
-priv const SCHEMA_FORMAT: u64 = 1
-priv const MIGRATION_NAME: str = "viz_relational_v1"
+priv const SCHEMA_FORMAT: u64 = 2
+priv const MIGRATION_NAME: str = "viz_relational_v2"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -33,7 +35,7 @@ CREATE TABLE threads (
     id INTEGER PRIMARY KEY,
     project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
     title TEXT NOT NULL CHECK (title <> ''),
-    parent_id INTEGER,
+    parent_id INTEGER REFERENCES threads(id) ON DELETE SET NULL,
     cwd TEXT,
     kind TEXT NOT NULL DEFAULT 'thread' CHECK (kind IN ('thread','lead','bot')),
     instructions TEXT NOT NULL DEFAULT '',
@@ -54,7 +56,6 @@ CREATE UNIQUE INDEX threads_one_lead ON threads(project_id) WHERE kind = 'lead' 
 CREATE UNIQUE INDEX threads_one_discord_profile ON threads(discord_profile) WHERE discord_profile IS NOT NULL;
 CREATE TABLE turns (
     revision INTEGER PRIMARY KEY,
-    project_id INTEGER,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     session TEXT NOT NULL,
     sequence TEXT NOT NULL,
@@ -71,7 +72,6 @@ CREATE INDEX turns_thread ON turns(thread_id, revision);
 CREATE INDEX turns_pending ON turns(revision) WHERE pending = 1;
 CREATE TABLE queue (
     id INTEGER PRIMARY KEY,
-    project_id INTEGER,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     session TEXT NOT NULL,
     sequence TEXT NOT NULL,
@@ -85,7 +85,6 @@ CREATE TABLE queue (
 CREATE INDEX queue_by_thread ON queue(thread_id, position);
 CREATE TABLE recovered (
     id INTEGER PRIMARY KEY,
-    project_id INTEGER,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     takeback_session TEXT NOT NULL,
     takeback_sequence TEXT NOT NULL,
@@ -96,7 +95,6 @@ CREATE TABLE recovered (
 CREATE INDEX recovered_by_thread ON recovered(thread_id, position);
 CREATE TABLE questions (
     id INTEGER PRIMARY KEY,
-    project_id INTEGER,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('permission','form','url')),
     prompt TEXT NOT NULL,
@@ -125,7 +123,6 @@ CREATE TABLE question_answer_fields (
 ) STRICT;
 CREATE TABLE timers (
     id INTEGER PRIMARY KEY,
-    project_id INTEGER,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('once','repeating')),
     name TEXT NOT NULL,
@@ -145,22 +142,18 @@ CREATE TABLE timer_firings (
 ) STRICT;
 CREATE TABLE watches (
     id INTEGER PRIMARY KEY,
-    subscriber_project INTEGER,
     subscriber_thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     mode TEXT NOT NULL CHECK (mode IN ('all','any')),
     active INTEGER NOT NULL CHECK (active IN (0, 1))
 ) STRICT;
 CREATE TABLE watch_targets (
     watch_id INTEGER NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
-    target_project INTEGER,
     target_thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     observed INTEGER NOT NULL CHECK (observed IN (0, 1)),
     PRIMARY KEY (watch_id, target_thread)
 ) STRICT;
 CREATE TABLE wakeup_deliveries (
-    subscriber_project INTEGER,
     subscriber_thread INTEGER NOT NULL,
-    source_project INTEGER,
     source_thread INTEGER NOT NULL,
     revision INTEGER NOT NULL,
     trigger_kind TEXT NOT NULL,
@@ -168,9 +161,7 @@ CREATE TABLE wakeup_deliveries (
 ) STRICT;
 CREATE TABLE pending_wakeups (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    subscriber_project INTEGER,
     subscriber_thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-    source_project INTEGER,
     source_thread INTEGER NOT NULL,
     revision INTEGER NOT NULL,
     trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('completed','cancelled','interrupted','question','direct-message')),
@@ -181,7 +172,6 @@ CREATE TABLE pending_wakeups (
 ) STRICT;
 CREATE INDEX pending_wakeups_by_sub ON pending_wakeups(subscriber_thread, id);
 CREATE TABLE sessions (
-    project_id INTEGER,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     harness TEXT NOT NULL,
     program TEXT NOT NULL,
@@ -192,7 +182,6 @@ CREATE TABLE sessions (
     PRIMARY KEY (thread_id, harness)
 ) STRICT;
 CREATE TABLE thread_usage (
-    project_id INTEGER,
     thread_id INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
     revision INTEGER NOT NULL,
     input_tokens INTEGER NOT NULL,
@@ -229,7 +218,6 @@ CREATE TABLE attachment_refs (
 CREATE INDEX attachment_refs_by_digest ON attachment_refs(digest);
 CREATE TABLE entries (
     cursor INTEGER PRIMARY KEY,
-    project_id INTEGER,
     thread_id INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     turn INTEGER NOT NULL,
     entry INTEGER NOT NULL,
@@ -243,7 +231,6 @@ CREATE TABLE entries (
 CREATE INDEX by_operation ON entries(session, sequence);
 CREATE INDEX by_thread ON entries(thread_id, cursor);
 CREATE INDEX by_turn ON entries(turn);
-CREATE INDEX by_project ON entries(project_id, cursor);
 CREATE VIRTUAL TABLE entries_fts USING fts5(body, content='entries', content_rowid='cursor');
 """
 

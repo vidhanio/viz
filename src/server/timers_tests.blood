@@ -25,8 +25,8 @@ test "pure server admits, replaces, cancels, and cleans up timers with idempoten
     let t2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
     let s = State.new(m)
 
-    assert(t_apply(mut s, 1, t1, .StartThread("One", .None))?.reply.result is .Accepted(_))
-    assert(t_apply(mut s, 2, t2, .StartThread("Two", .None))?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 1, viz.contract.Target.all(), .StartThread("One", .None))?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 2, viz.contract.Target.all(), .StartThread("Two", .None))?.reply.result is .Accepted(_))
 
     // Empty prompt refused.
     assert(t_apply(mut s, 3, t1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 500 }, prompt: "   " })?.reply.result == .Refused(.Invalid))
@@ -102,7 +102,7 @@ test "plan_fire_timer starts turn when idle, queues when busy, and refuses cance
     let m = viz.contract.Machine { value: 2 }
     let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
     let s = State.new(m)
-    assert(t_apply(mut s, 1, t1, .StartThread("Work", .None))?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 1, viz.contract.Target.all(), .StartThread("Work", .None))?.reply.result is .Accepted(_))
     assert(t_apply(mut s, 2, t1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 500 }, prompt: "Wake up" })?.reply.result is .Accepted(_))
     assert(t_apply(mut s, 3, t1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 501 }, prompt: "Second wake" })?.reply.result is .Accepted(_))
 
@@ -149,7 +149,7 @@ test "plan_fire_timer skips delivery on halted thread without clearing halted or
     let m = viz.contract.Machine { value: 3 }
     let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
     let s = State.new(m)
-    assert(t_apply(mut s, 1, t1, .StartThread("HaltedWork", .None))?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 1, viz.contract.Target.all(), .StartThread("HaltedWork", .None))?.reply.result is .Accepted(_))
     assert(t_apply(mut s, 2, t1, .Send { prompt: "initial" })?.reply.result is .Accepted(_))
     assert(t_apply(mut s, 3, t1, .Stop(.None))?.reply.result is .Accepted(_))
     assert(s.snapshot_view().catalog.threads[0].halted)

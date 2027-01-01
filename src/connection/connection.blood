@@ -19,6 +19,7 @@ fn ProtocolState.hello(version: viz.transport.WireVersion) -> ProtocolState {
 
 fn ProtocolState.expect_ready(p: ProtocolState) fails { viz.transport.Error } {
     if !p.ready { fail .OutOfOrder }
+    if p.waiting.is_some() { fail .Busy }
 }
 
 fn ProtocolState.mark_waiting(mut p: ProtocolState, move req: viz.transport.Request) {
@@ -319,9 +320,20 @@ fn decode_put_blob(move res: viz.transport.Response) -> viz.contract.BlobRef fai
     }
 }
 
-fn decode_get_blob(move res: viz.transport.Response) -> BlobPayload fails { BlobFailure } {
+fn decode_get_blob(
+    requested: viz.contract.BlobDigest,
+    move res: viz.transport.Response,
+) -> BlobPayload fails { BlobFailure } {
     match move res {
-        .BlobData { info, bytes } => BlobPayload { info, bytes }
+        .BlobData { info, bytes } => {
+            if info.digest != requested
+                || info.size_bytes != bytes.len()
+                || viz.contract.BlobDigest.from_bytes(bytes.view_of()) != requested
+            {
+                fail .DigestMismatch
+            }
+            BlobPayload { info, bytes }
+        }
         .Refused(err) => fail map_blob_error(err)
         .Limit | .Busy => fail .Capacity
         _ => fail .Lost
@@ -364,7 +376,7 @@ pub fn Connection.get_blob(
         viz.transport.Error.Limit | viz.transport.Error.Busy => fail .Capacity
         _ => fail .Lost
     }
-    decode_get_blob(move res)?
+    decode_get_blob(digest, move res)?
 }
 
 pub fn Connection.cleanup_blobs(

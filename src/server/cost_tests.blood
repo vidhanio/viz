@@ -286,13 +286,13 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
     assert(commit_cmd(mut s, viz.contract.Command {
         id: viz.contract.Operation { session: sid, sequence: 1 }
         machine
-        target: t1
+        target: viz.contract.Target.all()
         intent: .StartThread("Parent", .None)
     }).is_some())
     assert(commit_cmd(mut s, viz.contract.Command {
         id: viz.contract.Operation { session: sid, sequence: 2 }
         machine
-        target: t2
+        target: viz.contract.Target.all()
         intent: .StartThread("Child", .Some(t1.thread))
     }).is_some())
 

@@ -97,10 +97,6 @@ pub fn Client.review_key(c: Client, target: viz.contract.Target) -> str {
     "$instance-${c.view.revision.value}-$proj_part-${target.thread.value}"
 }
 
-pub fn project_id(value: u64) -> viz.contract.Project {
-    viz.contract.Project { value }
-}
-
 fn catalog_lead_id(catalog: view viz.contract.Catalog, project_id: u64) -> Option<u64> {
     for t in catalog.threads {
         if t.target.project == .Some(viz.contract.Project { value: project_id }) && t.kind == .Lead {

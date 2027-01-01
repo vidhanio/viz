@@ -81,13 +81,28 @@ pub fn Stream.send_within(mut s: Stream, move req: Request, timeout_ns: u64) nee
 
 pub fn Stream.receive(mut s: Stream) -> Response needs { std.sys.Net } fails { Error, std.sys.IoError } {
     if !s.waiting { fail .OutOfOrder }
-    errdefer s.waiting = false
-    match read_frame(s.fd, mut s.input)? {
+    let frame = try { read_frame(s.fd, mut s.input)? } catch {
+        Error.Malformed => { s.waiting = false; fail Error.Malformed }
+        Error.Limit => { s.waiting = false; fail Error.Limit }
+        Error.Truncated => { s.waiting = false; fail Error.Truncated }
+        Error.Closed => { s.waiting = false; fail Error.Closed }
+        Error.Incompatible => { s.waiting = false; fail Error.Incompatible }
+        Error.Busy => { s.waiting = false; fail Error.Busy }
+        Error.OutOfOrder => { s.waiting = false; fail Error.OutOfOrder }
+        std.sys.IoError { kind, path } => {
+            s.waiting = false
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    match frame {
         .Some(.Answer(answer)) => {
             s.waiting = false
             answer
         }
-        .Some(.Ask(_)) => fail .Malformed
+        .Some(.Ask(_)) => {
+            s.waiting = false
+            fail .Malformed
+        }
         .None => fail std.sys.io(.WouldBlock, "socket receive")
     }
 }
@@ -164,11 +179,23 @@ pub linear struct ActivatedSocketFd {
     priv fd: std.os.Fd
 }
 
-pub fn ActivatedSocketFd.from_raw(raw_fd: i32) -> ActivatedSocketFd fails { std.sys.IoError } {
+pub fn ActivatedSocketFd.from_raw(raw_fd: i32) -> ActivatedSocketFd needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
     if raw_fd < 3 {
         fail std.sys.IoError { kind: .Invalid, path: "" }
     }
-    ActivatedSocketFd { fd: std.os.from_raw(raw_fd) }
+    let fd = std.os.from_raw(raw_fd)
+    errdefer std.sys.Net.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .Other) {
+        fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+    // On POSIX, require S_IFSOCK (0o140000) when st_mode is populated so regular files,
+    // pipes, FIFOs, and char devices fail startup deterministically.
+    if st.mode != 0u16 && (st.mode & 0o170000u16) != 0o140000u16 {
+        fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+    std.sys.Net.set_nonblocking(fd, false)?
+    ActivatedSocketFd { fd }
 }
 
 pub fn ActivatedSocketFd.close(move s: ActivatedSocketFd) needs { std.sys.Net } {
@@ -186,7 +213,7 @@ pub fn ActivatedSocket.none() -> ActivatedSocket { .None }
 
 pub fn ActivatedSocket.from_fd(move sock: ActivatedSocketFd) -> ActivatedSocket { .Fd(move sock) }
 
-pub fn ActivatedSocket.from_raw(raw_fd: i32) -> ActivatedSocket fails { std.sys.IoError } {
+pub fn ActivatedSocket.from_raw(raw_fd: i32) -> ActivatedSocket needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
     .Fd(ActivatedSocketFd.from_raw(raw_fd)?)
 }
 

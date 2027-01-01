@@ -54,7 +54,7 @@ priv fn setup_harness_state() -> State {
     let create = viz.contract.Command {
         id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 }
         machine: MODEL_MACHINE
-        target: MODEL_TARGET
+        target: viz.contract.Target.all()
         intent: .StartThread("", .None)
     }
     let plan = state.decide(create, viz.contract.Timestamp { value: 1 })

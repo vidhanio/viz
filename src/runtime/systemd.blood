@@ -13,6 +13,9 @@ priv const SYSTEMD_NOTIFY_TIMEOUT_NS: u64 = 2_000_000_000u64
 @derive(Copy, Eq, Show)
 pub enum SystemdPhase { Starting, Ready, Stopping }
 
+@derive(Copy, Eq, Show)
+pub enum NotifyOutcome { Disabled, Sent, Failed }
+
 @derive(Eq, Show)
 pub enum SystemdStartupError {
     Protocol(str)
@@ -200,7 +203,7 @@ pub fn SystemdBridge.confirm_watchdog_sent(mut b: SystemdBridge, now_usec: u64) 
 
 pub fn SystemdBridge.take_activated_socket(
     mut b: SystemdBridge,
-) -> viz.transport.ActivatedSocket needs { std.sys.Net } fails { SystemdStartupError } {
+) -> viz.transport.ActivatedSocket needs { std.sys.Fs, std.sys.Net } fails { SystemdStartupError } {
     let fds = std.mem.replace(mut b.activated_fds, [])
     if fds.is_empty() { return viz.transport.ActivatedSocket.none() }
     if fds.len() > 1u64 {
@@ -216,8 +219,8 @@ pub fn SystemdBridge.take_activated_socket(
     move sock
 }
 
-priv fn dispatch_systemd_notify(b: SystemdBridge, control_arg: str, status: Option<str>) -> bool needs { std.sys.Process } {
-    if b.notify_socket.is_none() { return false }
+priv fn dispatch_systemd_notify(b: SystemdBridge, control_arg: str, status: Option<str>) -> NotifyOutcome needs { std.sys.Process } {
+    if b.notify_socket.is_none() { return .Disabled }
     let args: Vec<str> = [control_arg.clone()]
     if status is .Some(msg) {
         args.push("--status=${sanitize_systemd_status(msg)}")
@@ -225,22 +228,26 @@ priv fn dispatch_systemd_notify(b: SystemdBridge, control_arg: str, status: Opti
     let cmd = std.sys.command("systemd-notify")
     cmd.args = move args
     cmd.timeout_ns = SYSTEMD_NOTIFY_TIMEOUT_NS
-    try {
+    let sent = try {
         let out = std.sys.Process.run_status(cmd)?
         out.status == .Code(0)
     } catch {
         std.sys.IoError { .. } => false
     }
+    if sent { .Sent } else { .Failed }
 }
 
-pub fn SystemdBridge.notify_ready(mut b: SystemdBridge, now_usec: u64, status: Option<str> = .None) -> bool needs { std.sys.Process } fails { SystemdStartupError } {
+pub fn SystemdBridge.notify_ready(mut b: SystemdBridge, now_usec: u64, status: Option<str> = .None) -> NotifyOutcome needs { std.sys.Process } fails { SystemdStartupError } {
     if b.phase != .Starting { fail .Protocol("invalid ready transition") }
-    b.phase = .Ready
-    if b.watchdog.is_some() { b.last_watchdog_usec = .Some(now_usec) }
-    dispatch_systemd_notify(b, "--ready", status)
+    let outcome = dispatch_systemd_notify(b, "--ready", status)
+    if outcome != .Failed {
+        b.phase = .Ready
+        if b.watchdog.is_some() { b.last_watchdog_usec = .Some(now_usec) }
+    }
+    outcome
 }
 
-pub fn SystemdBridge.notify_stopping(mut b: SystemdBridge, status: Option<str> = .None) -> bool needs { std.sys.Process } fails { SystemdStartupError } {
+pub fn SystemdBridge.notify_stopping(mut b: SystemdBridge, status: Option<str> = .None) -> NotifyOutcome needs { std.sys.Process } fails { SystemdStartupError } {
     if b.phase == .Stopping { fail .Protocol("invalid stopping transition") }
     b.phase = .Stopping
     dispatch_systemd_notify(b, "--stopping", status)
@@ -248,7 +255,9 @@ pub fn SystemdBridge.notify_stopping(mut b: SystemdBridge, status: Option<str> =
 
 pub fn SystemdBridge.notify_watchdog_if_due(mut b: SystemdBridge, now_usec: u64) -> bool needs { std.sys.Process } {
     if !b.watchdog_due(now_usec) { return false }
-    let sent = dispatch_systemd_notify(b, "WATCHDOG=1", .None)
-    if sent { b.confirm_watchdog_sent(now_usec) }
-    sent
+    if dispatch_systemd_notify(b, "WATCHDOG=1", .None) == .Sent {
+        b.confirm_watchdog_sent(now_usec)
+        return true
+    }
+    false
 }

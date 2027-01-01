@@ -34,8 +34,9 @@ priv fn q_setup(steering: bool) -> (State, viz.contract.Target) fails { NotFound
         }],
     })
     let t = queue_target(1)
-    let c = q_apply(mut s, 1, 1, t, .StartThread("Main", .None), 1)?
+    let c = q_apply(mut s, 1, 1, viz.contract.Target.all(), .StartThread("Main", .None), 1)?
     assert(c.reply.result is .Accepted(_))
+    assert(c.reply.allocated == .Some(t))
     (s, t)
 }
 
@@ -376,9 +377,9 @@ test "stop-a-tree" {
     let child = queue_target(2)
     let grand = queue_target(3)
     let sibling = queue_target(4)
-    assert(q_apply(mut s, 1, 2, child, .StartThread("Child", .Some(parent.thread)), 2)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 3, grand, .StartThread("Grand", .Some(child.thread)), 3)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 4, sibling, .StartThread("Other", .None), 4)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 2, viz.contract.Target.all(), .StartThread("Child", .Some(parent.thread)), 2)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 3, viz.contract.Target.all(), .StartThread("Grand", .Some(child.thread)), 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 4, viz.contract.Target.all(), .StartThread("Other", .None), 4)?.reply.result is .Accepted(_))
 
     // Parent has a running turn -> stop is also available with queued work across children.
     let p_owner = start_running_turn(mut s, parent, 1, 5, "p-run")?
@@ -612,7 +613,7 @@ impl verify.Sut<RaceRefState, RaceAct> for QueueRaceSut {
             }],
         })
         let t = queue_target(1)
-        let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 1), machine: Q_MACHINE, target: t, intent: .StartThread("Main", .None) }, viz.contract.Timestamp { value: 1 }))
+        let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 1), machine: Q_MACHINE, target: viz.contract.Target.all(), intent: .StartThread("Main", .None) }, viz.contract.Timestamp { value: 1 }))
         let _ = s.commit(s.decide(viz.contract.Command { id: queue_op(1, 2), machine: Q_MACHINE, target: t, intent: .Send { prompt: "run" } }, viz.contract.Timestamp { value: 2 }))
         let _ = try q_attempt(mut s, queue_op(1, 2))
         let _ = try q_advance(mut s, Finished { machine: Q_MACHINE, target: t, id: queue_op(1, 2) }, .Started)
@@ -786,9 +787,9 @@ test "P0-4: Stop and StopTree cancelling unattempted Accepted turns emit updated
     let child1 = queue_target(2)
     let child2 = queue_target(3)
     let watcher = queue_target(4)
-    assert(q_apply(mut s, 1, 2, child1, .StartThread("C1", .Some(parent.thread)), 2)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 3, child2, .StartThread("C2", .Some(parent.thread)), 3)?.reply.result is .Accepted(_))
-    assert(q_apply(mut s, 1, 4, watcher, .StartThread("W", .None), 4)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 2, viz.contract.Target.all(), .StartThread("C1", .Some(parent.thread)), 2)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 3, viz.contract.Target.all(), .StartThread("C2", .Some(parent.thread)), 3)?.reply.result is .Accepted(_))
+    assert(q_apply(mut s, 1, 4, viz.contract.Target.all(), .StartThread("W", .None), 4)?.reply.result is .Accepted(_))
 
     // Start an unattempted Accepted turn on child1 and ask a pending question before registering watches.
     assert(q_apply(mut s, 1, 5, child1, .Send { prompt: "c1-work" }, 5)?.reply.result is .Accepted(_))

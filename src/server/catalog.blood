@@ -29,37 +29,25 @@ priv fn check_discord_profile_unique(
     }
 }
 
+// Upper bound for server-assigned IDs so both the allocated ID and the persisted
+// monotonic counter (`next_project` / `next_thread`) stay strictly within signed
+// 64-bit SQLite INTEGER range (`<= i64::MAX`).
+priv const MAX_SERVER_ID: u64 = 9_223_372_036_854_775_807u64
+
 priv fn lead_title_for(name: str) -> str {
     if name.len() <= 120 { "$name lead" } else { name.clone() }
-}
-
-priv fn allocate_lead_thread(s: State, id: viz.contract.Project) -> viz.contract.Thread fails { viz.contract.Refusal } {
-    if id.value != 0 && id.value >= s.next_thread {
-        return viz.contract.Thread { value: id.value }
-    }
-    if s.next_thread == std.u64.MAX { fail .Capacity }
-    viz.contract.Thread { value: s.next_thread }
 }
 
 fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent, valid: bool) -> (viz.contract.Target, viz.contract.Catalog) fails { viz.contract.Refusal } {
     let number = target.thread.value
     let project = number == 0
     if intent is .NewProject(name, cwd) {
-        if !project { fail .Invalid }
-        let id = match target.project {
-            .None => {
-                if s.next_project == std.u64.MAX { fail .Capacity }
-                viz.contract.Project { value: s.next_project }
-            }
-            .Some(p) => {
-                if p.value == 0 { fail .Invalid }
-                if p.value < s.next_project { fail .AlreadyCreated }
-                p
-            }
-        }
+        if !project || target.project.is_some() { fail .Invalid }
+        if s.next_project >= MAX_SERVER_ID || s.next_thread >= MAX_SERVER_ID { fail .Capacity }
+        let id = viz.contract.Project { value: s.next_project }
         check_name(name)?
         check_path(cwd, valid)?
-        let lead_thread = allocate_lead_thread(s, id)?
+        let lead_thread = viz.contract.Thread { value: s.next_thread }
         let lead_target = viz.contract.Target { project: .Some(id), thread: lead_thread }
         let c = s.snapshot.catalog.clone()
         c.projects.push(viz.contract.Workspace { id, name: name.clone(), cwd: cwd.clone() })
@@ -80,13 +68,9 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
         if !exists { fail .Invalid }
     }
     if intent is .StartThread(title, parent) {
-        let resolved_number = if number == 0 {
-            if s.next_thread == std.u64.MAX { fail .Capacity }
-            s.next_thread
-        } else {
-            if number < s.next_thread { fail .AlreadyCreated }
-            number
-        }
+        if number != 0 { fail .Invalid }
+        if s.next_thread >= MAX_SERVER_ID { fail .Capacity }
+        let resolved_number = s.next_thread
         let resolved = viz.contract.Target { project: target.project, thread: viz.contract.Thread { value: resolved_number } }
         let resolved_title = if title.is_empty() { "Thread $resolved_number" } else { title.clone() }
         check_name(resolved_title)?
@@ -100,13 +84,9 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
         return (resolved, c)
     }
     if intent is .CreateBot { title, cwd, instructions, discord_profile } {
-        let resolved_number = if number == 0 {
-            if s.next_thread == std.u64.MAX { fail .Capacity }
-            s.next_thread
-        } else {
-            if number < s.next_thread { fail .AlreadyCreated }
-            number
-        }
+        if number != 0 { fail .Invalid }
+        if s.next_thread >= MAX_SERVER_ID { fail .Capacity }
+        let resolved_number = s.next_thread
         let resolved = viz.contract.Target { project: target.project, thread: viz.contract.Thread { value: resolved_number } }
         let resolved_title = if title.is_empty() { "Bot $resolved_number" } else { title.clone() }
         check_name(resolved_title)?

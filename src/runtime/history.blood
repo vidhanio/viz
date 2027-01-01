@@ -29,11 +29,11 @@ priv fn delete_scope_tx(mut tx: sql.Tx, scope: viz.contract.Target) needs { sql.
         if n != 1 { fail .Decode }
     } else {
         let .Some(pid) = scope.project_u64() else { fail .Decode }
-        let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', cursor, body FROM entries WHERE project_id=$pid AND indexed=1")?
-        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='entry' AND owner_id IN (SELECT cursor FROM entries WHERE project_id=$pid)")?
-        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='turn' AND owner_id IN (SELECT revision FROM turns WHERE project_id=$pid)")?
-        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id IN (SELECT id FROM queue WHERE project_id=$pid)")?
-        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='recovered' AND owner_id IN (SELECT id FROM recovered WHERE project_id=$pid)")?
+        let _ = tx.exec(sql"INSERT INTO entries_fts(entries_fts, rowid, body) SELECT 'delete', e.cursor, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE t.project_id=$pid AND e.indexed=1")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='entry' AND owner_id IN (SELECT e.cursor FROM entries e JOIN threads t ON t.id = e.thread_id WHERE t.project_id=$pid)")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='turn' AND owner_id IN (SELECT tu.revision FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE t.project_id=$pid)")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id IN (SELECT q.id FROM queue q JOIN threads t ON t.id = q.thread_id WHERE t.project_id=$pid)")?
+        let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='recovered' AND owner_id IN (SELECT r.id FROM recovered r JOIN threads t ON t.id = r.thread_id WHERE t.project_id=$pid)")?
         let n = tx.exec(sql"DELETE FROM projects WHERE id=$pid")?
         if n != 1 { fail .Decode }
     }
@@ -158,7 +158,6 @@ fn index_new_turn(mut tx: sql.Tx, turn: view viz.contract.Turn) needs { sql.Db }
     let rev = turn.revision.value
     let session = "${turn.id.session.value}"
     let sequence = "${turn.id.sequence}"
-    let pid = turn.target.project_u64()
     let tid = turn.target.thread.value
     let text = turn.prompt
     let pos = rev * 3
@@ -166,9 +165,9 @@ fn index_new_turn(mut tx: sql.Tx, turn: view viz.contract.Turn) needs { sql.Db }
     let assistant_k = EntryKind.as_str(.Assistant)
     let accepted_k = EntryKind.as_str(.Accepted)
     let prompt_indexed: u64 = if text.is_empty() { 0 } else { 1 }
-    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$pid,$tid,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence,$prompt_indexed FROM entries WHERE thread_id=$tid")?
-    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,project_id,thread_id,turn,entry+1,$assistant_k,'',session,sequence,0 FROM entries WHERE cursor=$pos")?
-    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,project_id,thread_id,turn,entry+2,$accepted_k,'',session,sequence,0 FROM entries WHERE cursor=$pos")?
+    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$tid,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence,$prompt_indexed FROM entries WHERE thread_id=$tid")?
+    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+1,thread_id,turn,entry+1,$assistant_k,'',session,sequence,0 FROM entries WHERE cursor=$pos")?
+    let _ = tx.exec(sql"INSERT INTO entries SELECT cursor+2,thread_id,turn,entry+2,$accepted_k,'',session,sequence,0 FROM entries WHERE cursor=$pos")?
     if !text.is_empty() {
         let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
     }
@@ -179,12 +178,11 @@ fn index_relayed_message(mut tx: sql.Tx, op: viz.contract.Operation, msg: view v
     let rev = msg.revision.value
     let session = "${op.session.value}"
     let sequence = "${op.sequence}"
-    let pid = msg.to.project_u64()
     let tid = msg.to.thread.value
     let text = "[from thread ${msg.from.thread.value}] ${msg.body}"
     let pos = rev * 3
     let prompt_k = EntryKind.as_str(.Prompt)
-    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$pid,$tid,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence,1 FROM entries WHERE thread_id=$tid")?
+    let _ = tx.exec(sql"INSERT INTO entries SELECT $pos,$tid,$rev,coalesce(max(entry),0)+1,$prompt_k,$text,$session,$sequence,1 FROM entries WHERE thread_id=$tid")?
     let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($pos, $text)")?
 }
 
@@ -410,21 +408,21 @@ fn read_history(s: viz.contract.Snapshot, q: viz.contract.Query) -> viz.contract
         let (fts_opt, needs_exact) = build_fts_query(term)
         match fts_opt {
             .Some(fts_q) if needs_exact => {
-                sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR e.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid JOIN threads t ON t.id = e.thread_id WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
             }
             .Some(fts_q) => {
-                sql"SELECT e.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR e.project_id=$pid) AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+                sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries_fts JOIN entries e ON e.cursor = entries_fts.rowid JOIN threads t ON t.id = e.thread_id WHERE entries_fts MATCH $fts_q AND ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
             }
             .None => {
-                sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE ($tid=0 OR thread_id=$tid) AND ($pid IS NULL OR project_id=$pid) AND cursor<$end AND instr(lower(body), lower($term))>0 ORDER BY cursor DESC LIMIT $n".query_as<Hit>()?
+                sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
             }
         }
     } else {
         match q.direction {
-            .Before => sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE thread_id=$tid AND entry<$end ORDER BY entry DESC LIMIT $n".query_as<Hit>()?
-            .After => sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE thread_id=$tid AND entry>$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
-            .At => sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE thread_id=$tid AND entry>=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
-            .Turn => sql"SELECT project_id, thread_id, turn, entry, cursor, kind, body FROM entries WHERE thread_id=$tid AND turn=$pos ORDER BY entry LIMIT $n".query_as<Hit>()?
+            .Before => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry<$end ORDER BY e.entry DESC LIMIT $n".query_as<Hit>()?
+            .After => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry>$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
+            .At => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry>=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
+            .Turn => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.turn=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
         }
     }
     let atts_by_cursor = batch_load_entry_attachments(hits.view_of())?

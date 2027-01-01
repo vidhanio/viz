@@ -42,7 +42,7 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 let start_cmd = viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 1 },
                     machine,
-                    target: t1,
+                    target: viz.contract.Target.all(),
                     intent: .StartThread("Deploy", .None),
                 }
                 assert(rt_submit(mut store, start_cmd, t0, mut zones)?.result is .Accepted(_))
@@ -60,7 +60,7 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(rt_submit(mut store, set_rep_cmd, t0, mut zones)?.result is .Accepted(_))
 
                 assert(store.state.snapshot_view().timers.len() == 2)
-                assert(sql"SELECT COUNT(*) FROM timers WHERE kind='once' AND project_id IS NULL AND thread_id=1".scalar<u64>()? == 1)
+                assert(sql"SELECT COUNT(*) FROM timers WHERE kind='once' AND thread_id=1".scalar<u64>()? == 1)
                 assert(sql"SELECT COUNT(*) FROM timers WHERE kind='repeating' AND name='hourly' AND cron='0 * * * *' AND tz='UTC'".scalar<u64>()? == 1)
                 assert(sql"SELECT next_timer FROM head WHERE singleton=1".scalar<u64>()? == 3)
             }
@@ -146,11 +146,11 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 // Create t1 and t2.
                 assert(rt_submit(mut store, viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 1 },
-                    machine, target: t1, intent: .StartThread("One", .None),
+                    machine, target: viz.contract.Target.all(), intent: .StartThread("One", .None),
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(rt_submit(mut store, viz.contract.Command {
                     id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 2 },
-                    machine, target: t2, intent: .StartThread("Two", .None),
+                    machine, target: viz.contract.Target.all(), intent: .StartThread("Two", .None),
                 }, pre_dst, mut zones)?.result is .Accepted(_))
 
                 // Set named repeating timer across spring-forward DST gap in America/New_York.
@@ -171,7 +171,7 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].id == viz.contract.TimerId { value: 2 })
                 assert(store.state.snapshot_view().timers[0].prompt == "Replaced standup")
-                assert(sql"SELECT COUNT(*) FROM timers WHERE project_id IS NULL AND thread_id=1 AND name='standup'".scalar<u64>()? == 1)
+                assert(sql"SELECT COUNT(*) FROM timers WHERE thread_id=1 AND name='standup'".scalar<u64>()? == 1)
 
                 // Cancel-before-tick race: add two one-shots at same time, cancel first before tick.
                 let race_due = utc_ts("2026-03-07T13:00:00Z")?

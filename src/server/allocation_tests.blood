@@ -66,64 +66,85 @@ test "auto-assigned project and thread IDs allocate monotonically and never use 
     assert(s.snapshot().catalog.threads[2].title == "Thread 3")
 }
 
-test "mixed explicit and auto IDs never collide or reuse deleted IDs and replay identically" {
+test "server-only IDs reject caller-supplied creation IDs, never reuse deleted IDs, and enforce i64 capacity" {
     let machine = viz.contract.Machine { value: 1 }
     let log: Vec<viz.contract.Command> = [
-        // Explicit project 5 advances next_project to 6.
+        // Explicit project ID is refused without advancing next_project or next_thread.
         viz.contract.Command {
             id: viz.contract.Operation { session: viz.contract.SessionId { value: 2 }, sequence: 1 }
             machine
             target: viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 0 } }
             intent: .NewProject("Five", "/five")
         },
-        // Auto project gets 6.
+        // Explicit thread ID on NewProject is also refused.
         viz.contract.Command {
             id: viz.contract.Operation { session: viz.contract.SessionId { value: 2 }, sequence: 2 }
             machine
-            target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0 } }
-            intent: .NewProject("Six", "/six")
+            target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 7 } }
+            intent: .NewProject("BadLead", "/bad")
         },
-        // Explicit thread 10 advances next_thread to 11.
+        // Auto project gets Project(1) with Lead Thread(1).
         viz.contract.Command {
             id: viz.contract.Operation { session: viz.contract.SessionId { value: 2 }, sequence: 3 }
             machine
-            target: viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 10 } }
-            intent: .StartThread("Ten", .None)
+            target: viz.contract.Target.all()
+            intent: .NewProject("One", "/one")
         },
-        // Delete thread 10 at revision 3.
+        // Explicit thread ID on StartThread is refused.
         viz.contract.Command {
             id: viz.contract.Operation { session: viz.contract.SessionId { value: 2 }, sequence: 4 }
             machine
-            target: viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 10 } }
-            intent: .Delete(viz.contract.Revision { value: 3 })
+            target: viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 10 } }
+            intent: .StartThread("Ten", .None)
         },
-        // Auto thread after deletion gets 11, never 10.
+        // Explicit thread ID on CreateBot is refused.
         viz.contract.Command {
             id: viz.contract.Operation { session: viz.contract.SessionId { value: 2 }, sequence: 5 }
             machine
-            target: viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 0 } }
-            intent: .StartThread("Eleven", .None)
+            target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 10 } }
+            intent: .CreateBot { title: "BotTen", cwd: "/bot", instructions: "" }
         },
-        // Reusing deleted explicit thread 10 is refused.
+        // Auto thread in project 1 gets Thread(2).
         viz.contract.Command {
             id: viz.contract.Operation { session: viz.contract.SessionId { value: 2 }, sequence: 6 }
             machine
-            target: viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 10 } }
-            intent: .StartThread("Reused", .None)
+            target: viz.contract.Target.project_scope(viz.contract.Project { value: 1 })
+            intent: .StartThread("Two", .None)
         },
-        // Delete project 6 at revision 5.
+        // Delete thread 2 at revision 2.
         viz.contract.Command {
             id: viz.contract.Operation { session: viz.contract.SessionId { value: 2 }, sequence: 7 }
             machine
-            target: viz.contract.Target { project: .Some(viz.contract.Project { value: 6 }), thread: viz.contract.Thread { value: 0 } }
-            intent: .Delete(viz.contract.Revision { value: 5 })
+            target: viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }
+            intent: .Delete(viz.contract.Revision { value: 2 })
         },
-        // Auto project after deletion gets 7, never 6.
+        // Auto thread after deletion gets Thread(3), never reusing Thread(2).
         viz.contract.Command {
             id: viz.contract.Operation { session: viz.contract.SessionId { value: 2 }, sequence: 8 }
             machine
-            target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0 } }
-            intent: .NewProject("Seven", "/seven")
+            target: viz.contract.Target.project_scope(viz.contract.Project { value: 1 })
+            intent: .StartThread("Three", .None)
+        },
+        // Auto project 2 gets Project(2) with Lead Thread(4).
+        viz.contract.Command {
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 2 }, sequence: 9 }
+            machine
+            target: viz.contract.Target.all()
+            intent: .NewProject("Two", "/two")
+        },
+        // Delete project 2 at revision 5.
+        viz.contract.Command {
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 2 }, sequence: 10 }
+            machine
+            target: viz.contract.Target.project_scope(viz.contract.Project { value: 2 })
+            intent: .Delete(viz.contract.Revision { value: 5 })
+        },
+        // Auto project after deletion gets Project(3), never reusing Project(2).
+        viz.contract.Command {
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 2 }, sequence: 11 }
+            machine
+            target: viz.contract.Target.all()
+            intent: .NewProject("Three", "/three")
         },
     ]
 
@@ -133,14 +154,17 @@ test "mixed explicit and auto IDs never collide or reuse deleted IDs and replay 
         first_replies.push(apply(mut first, log[i].clone(), i + 1)?)
     }
 
-    assert(first_replies[0].allocated == .Some(viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 0 } }))
-    assert(first_replies[1].allocated == .Some(viz.contract.Target { project: .Some(viz.contract.Project { value: 6 }), thread: viz.contract.Thread { value: 0 } }))
-    assert(first_replies[2].allocated == .Some(viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 10 } }))
-    assert(first_replies[3].allocated == .None)
-    assert(first_replies[4].allocated == .Some(viz.contract.Target { project: .Some(viz.contract.Project { value: 5 }), thread: viz.contract.Thread { value: 11 } }))
-    assert(first_replies[5].result == .Refused(.AlreadyCreated))
-    assert(first_replies[5].allocated == .None)
-    assert(first_replies[7].allocated == .Some(viz.contract.Target { project: .Some(viz.contract.Project { value: 7 }), thread: viz.contract.Thread { value: 0 } }))
+    assert(first_replies[0].result == .Refused(.Invalid) && first_replies[0].allocated == .None)
+    assert(first_replies[1].result == .Refused(.Invalid) && first_replies[1].allocated == .None)
+    assert(first_replies[2].allocated == .Some(viz.contract.Target.project_scope(viz.contract.Project { value: 1 })))
+    assert(first_replies[3].result == .Refused(.Invalid) && first_replies[3].allocated == .None)
+    assert(first_replies[4].result == .Refused(.Invalid) && first_replies[4].allocated == .None)
+    assert(first_replies[5].allocated == .Some(viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }))
+    assert(first_replies[6].allocated == .None)
+    assert(first_replies[7].allocated == .Some(viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 3 } }))
+    assert(first_replies[8].allocated == .Some(viz.contract.Target.project_scope(viz.contract.Project { value: 2 })))
+    assert(first_replies[9].allocated == .None)
+    assert(first_replies[10].allocated == .Some(viz.contract.Target.project_scope(viz.contract.Project { value: 3 })))
 
     // Deterministic replay produces identical replies and snapshots.
     let second = State.new(machine, "/root")
@@ -150,6 +174,27 @@ test "mixed explicit and auto IDs never collide or reuse deleted IDs and replay 
     }
     assert(second_replies == first_replies)
     assert(second.snapshot() == first.snapshot())
+
+    // Allocator refuses creation with Capacity once monotonic counters reach i64::MAX.
+    let capped_proj = State.hydrate(PersistedState { machine, next_project: MAX_SERVER_ID, next_thread: 1 })
+    assert(apply(mut capped_proj, viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 1 },
+        machine, target: viz.contract.Target.all(), intent: .NewProject("Cap", "/cap"),
+    }, 1)?.result == .Refused(.Capacity))
+
+    let capped_thread = State.hydrate(PersistedState { machine, next_project: 1, next_thread: MAX_SERVER_ID })
+    assert(apply(mut capped_thread, viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 1 },
+        machine, target: viz.contract.Target.all(), intent: .NewProject("CapLead", "/cap"),
+    }, 1)?.result == .Refused(.Capacity))
+    assert(apply(mut capped_thread, viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 2 },
+        machine, target: viz.contract.Target.all(), intent: .StartThread("CapT", .None),
+    }, 2)?.result == .Refused(.Capacity))
+    assert(apply(mut capped_thread, viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 3 },
+        machine, target: viz.contract.Target.all(), intent: .CreateBot { title: "CapB", cwd: "", instructions: "" },
+    }, 3)?.result == .Refused(.Capacity))
 }
 
 test "more than eight projects and threads are allowed without CATALOG_LIMIT" {

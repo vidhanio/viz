@@ -846,12 +846,19 @@ test "P0-7: codec rejects commands with zero session or zero sequence while allo
     round_trip(.Answer(.Snapshot(viz.contract.Snapshot { machine, revision: viz.contract.Revision { value: 7 }, turns: [synth_turn] })))?
 }
 
-test "H2: wire codec property test verifies round-trip stability and envelope version pinning" {
-    // Hello(WireVersion { value: 1 }) always encodes with ENVELOPE_VERSION=1 so older/newer
-    // peers decode Hello cleanly and negotiate compatibility via Response.Incompatible.
+test "wire codec pins literal outer envelope byte 1u8 on golden frame, negotiates incompatible Hello, and round-trips via property test" {
+    // Fixed golden wire frame for Ask(Hello(WireVersion { value: 1 })):
+    // 4-byte BE length + "VIZ" + literal outer envelope byte 1u8 + packed Ask(Hello(1)).
+    // Asserting the literal byte 1u8 (not a constant) ensures future VERSION bumps never break Hello framing.
     let v1_hello = encode(.Ask(.Hello(WireVersion { value: 1u64 })))?
-    assert(v1_hello.view_of()[7] == ENVELOPE_VERSION)
-    assert(decode(v1_hello.view_of()[4..v1_hello.len()])? == .Ask(.Hello(WireVersion { value: 1u64 })))
+    let raw = v1_hello.view_of()
+    assert(raw[4] == 'V' && raw[5] == 'I' && raw[6] == 'Z' && raw[7] == 1u8)
+    let golden: Vec<u8> = [0u8, 0u8, 0u8, 7u8, 'V', 'I', 'Z', 1u8, 0u8, 0u8, 1u8]
+    assert(raw.to_vec() == golden)
+    let decoded_v1 = decode(golden[4..golden.len()])?
+    assert(decoded_v1 == .Ask(.Hello(WireVersion { value: 1u64 })))
+    let .Ask(req_v1) = decoded_v1 else { assert(false); return }
+    assert((try check_hello(req_v1)) == .Err(.Incompatible))
 
     let prompts: Vec<str> = ["hello", "line1\nline2", "unicode ☃", ""]
     verify.property(.{ seed: 909, trials: 180, name: "wire_codec_roundtrip" }) { mut t =>
@@ -873,7 +880,7 @@ test "H2: wire codec property test verifies round-trip stability and envelope ve
             _ => .Answer(.Incompatible)
         }
         let .Ok(frame) = try encode(msg.clone()) else { return false }
-        if frame.view_of()[7] != ENVELOPE_VERSION { return false }
+        if frame.view_of()[7] != 1u8 { return false }
         let .Ok(decoded) = try decode(frame.view_of()[4..frame.len()]) else { return false }
         decoded == msg
     }

@@ -431,7 +431,7 @@ pub fn PeerLink.get_blob(
         PeerError.Limit | PeerError.Busy => fail .Capacity
         _ => fail .Lost
     }
-    decode_get_blob(move res)?
+    decode_get_blob(digest, move res)?
 }
 
 pub fn PeerLink.cleanup_blobs(
