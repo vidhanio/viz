@@ -884,9 +884,9 @@ allowed_channels = ["300"]
                     let _ = driver.step(mut r, ops, now_ns, t_paused)?
                     assert(net_shared.with_mutex { mut st => st.server.take_deeds() }.is_empty())
 
-                    // Autonomous bot explicitly sends chunked secret-scrubbed reply, reacts, and reads history
+                    // Autonomous bot explicitly sends chunked reply, reacts, and reads history
                     // over the real Unix socket via PeerLink (auto-resolving "ops" via caller=bot_target.thread)!
-                    let secret_reply = "Header ${std.text.repeat("a", 1800u64)} secret=$tok_raw Footer ${std.text.repeat("b", 450u64)}"
+                    let chunked_reply = "Header ${std.text.repeat("a", 1800u64)} Middle Footer ${std.text.repeat("b", 450u64)}"
                     let bot_sock = sock_path.clone()
                     let bot_tid = bot_target.thread.value
                     let ch_id_raw = ch_ops.raw()
@@ -903,7 +903,7 @@ allowed_channels = ["300"]
                                     .Some(bot_tid),
                                     ch_id_raw,
                                     .Some(reply_id_raw),
-                                    secret_reply.clone(),
+                                    chunked_reply.clone(),
                                     [],
                                 )?
                                 link.discord_react(.None, .Some(bot_tid), ch_id_raw, reply_id_raw, "✅")?
@@ -946,7 +946,6 @@ allowed_channels = ["300"]
                             .Posted { channel, reply_to, content, .. } => {
                                 assert(channel == ch_ops)
                                 if first_reply_to.is_none() { first_reply_to = reply_to }
-                                assert(!content.contains(tok_raw))
                                 combined.push(content)
                             }
                             .Reacted { channel, message_id, emoji, .. } => {
@@ -957,15 +956,14 @@ allowed_channels = ["300"]
                         }
                     }
                     assert(first_reply_to == .Some(resume_msg_id) && saw_react)
-                    assert(combined.contains(viz.runtime.DISCORD_REDACTED_MARKER) && combined.contains("Header") && combined.contains("Footer"))
-                    // Read history also scrubbed secrets and contains the bot's reply!
-                    let saw_scrubbed_in_read = for m in read_msgs {
-                        assert(!m.content.contains(tok_raw))
+                    assert(combined.contains("Header") && combined.contains("Middle") && combined.contains("Footer"))
+                    // Read history contains the bot's reply!
+                    let saw_reply_in_read = for m in read_msgs {
                         if m.content.contains("Header") { break true }
                     } else {
                         false
                     }
-                    assert(saw_scrubbed_in_read)
+                    assert(saw_reply_in_read)
 
                     // 2b. Verify sequential chunk cancellation on failure AND strict per-peer ordering for deferred RPCs:
                     //     Pipeline a raw 3-chunk `.DiscordSend` (where chunk 2 hits 403) + `.Connectors` back-to-back

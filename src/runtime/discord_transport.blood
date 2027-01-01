@@ -17,6 +17,12 @@ priv const DISCORD_WS_POLL_SLICE_NS: u64 = 20_000_000u64
 priv const DISCORD_WS_SEND_NS: u64 = 5_000_000_000u64
 priv const DISCORD_WS_CLOSE_MS: u64 = 250u64
 
+/// Monotonic request identifier for an asynchronous Discord REST call.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DeliveryId {
+    pub value: u64
+}
+
 /// Opaque handle to an open Discord Gateway WebSocket managed by a `DiscordTransport` layer.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct GatewayHandle {
@@ -186,9 +192,9 @@ priv fn live_http_method(m: discord.HttpMethod) -> http.Method {
 priv fn live_scrub_token(text: str, token: discord.BotToken) -> str {
     let raw = token.expose()
     let auth = token.authorization()
-    let out = text.replace(auth.expose(), DISCORD_REDACTED_MARKER)
+    let out = text.replace(auth.expose(), "[REDACTED]")
     if !raw.is_empty() {
-        out = out.replace(raw, DISCORD_REDACTED_MARKER)
+        out = out.replace(raw, "[REDACTED]")
     }
     out
 }

@@ -11,6 +11,9 @@ pub const DISCORD_MAX_ID_LIST: u64 = 256u64
 /// Maximum TOML configuration text size accepted by the Discord config parser.
 pub const DISCORD_MAX_CONFIG_BYTES: u64 = 65_536u64
 
+/// Maximum length of a `SecretRef` environment variable name.
+pub const DISCORD_MAX_SECRET_REF_LEN: u64 = 128u64
+
 /// Structured errors returned when parsing `[connectors.discord.<name>]` TOML configuration.
 /// Never echoes raw secret or token values.
 @derive(Eq, Show)
@@ -26,6 +29,118 @@ pub enum DiscordConfigError {
     InvalidSnowflake { connector: str, field: str, raw: str }
     UnknownField { connector: str, field: str }
     LimitExceeded(str)
+}
+
+/// Named reference to an external secret (an environment variable name).
+/// Connector configuration stores only this reference name, never the raw credential.
+@derive(Eq, Ord, Hash, Show)
+pub struct SecretRef {
+    pub env_var: str
+}
+
+/// Parses and validates an ASCII environment variable reference (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn SecretRef.parse(raw: str, connector: str = "*") -> SecretRef fails { DiscordConfigError } {
+    if raw.is_empty() || raw.len() > DISCORD_MAX_SECRET_REF_LEN {
+        fail .InvalidSecretRef { connector: connector.clone(), detail: "secret reference must be 1..=$DISCORD_MAX_SECRET_REF_LEN ASCII bytes" }
+    }
+    let first = raw.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !first_ok {
+        fail .InvalidSecretRef { connector: connector.clone(), detail: "secret reference must start with an ASCII letter or '_'" }
+    }
+    for i in 1u64..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            fail .InvalidSecretRef { connector: connector.clone(), detail: "secret reference contains invalid character" }
+        }
+    }
+    SecretRef { env_var: raw.clone() }
+}
+
+/// Structured reason why an access policy check refused an action or inbound trigger.
+@derive(Copy, Eq, Hash, Show)
+pub enum AccessDenial {
+    UnauthorizedUser
+    DisallowedChannel
+    DirectMessagesDisabled
+}
+
+/// Result of evaluating a Discord action against `DiscordAccessPolicy`.
+@derive(Copy, Eq, Hash, Show)
+pub enum AccessDecision {
+    Allowed
+    Denied(AccessDenial)
+}
+
+pub fn AccessDecision.is_allowed(d: AccessDecision) -> bool { d == .Allowed }
+
+/// Access rules for owners, allowed users, allowed channels, and DMs.
+///
+/// Authorization checks only server-verified actor and channel identity. Untrusted
+/// quoted history, replied-to message authors, or mentions inside message content can
+/// never authorize or escalate privileges.
+@derive(Eq, Show)
+pub struct DiscordAccessPolicy {
+    pub owners: Set<discord.UserId> = Set.new<discord.UserId>()
+    pub allowed_users: Set<discord.UserId> = Set.new<discord.UserId>()
+    pub allowed_channels: Set<discord.ChannelId> = Set.new<discord.ChannelId>()
+    pub allow_dm: bool = false
+}
+
+pub fn DiscordAccessPolicy.is_owner(p: DiscordAccessPolicy, user: discord.UserId) -> bool {
+    p.owners.contains(user)
+}
+
+pub fn DiscordAccessPolicy.is_allowed_user(p: DiscordAccessPolicy, user: discord.UserId) -> bool {
+    p.owners.contains(user) || p.allowed_users.contains(user)
+}
+
+/// Checks whether an outbound operation targeting `channel` is permitted by `p`.
+/// For DMs (`is_dm == true`), requires `allow_dm` AND a bound authorized recipient `UserId`
+/// so callers cannot target arbitrary channel IDs by setting `is_dm = true`.
+pub fn DiscordAccessPolicy.allows_outbound_channel(
+    p: DiscordAccessPolicy,
+    channel: discord.ChannelId,
+    is_dm: bool,
+    dm_recipient: Option<discord.UserId>,
+) -> AccessDecision {
+    if is_dm {
+        if !p.allow_dm { return .Denied(.DirectMessagesDisabled) }
+        let .Some(recipient) = dm_recipient else { return .Denied(.DisallowedChannel) }
+        if !p.is_allowed_user(recipient) { return .Denied(.UnauthorizedUser) }
+        return .Allowed
+    }
+    if p.allowed_channels.contains(channel) { .Allowed } else { .Denied(.DisallowedChannel) }
+}
+
+/// Authorizes an inbound `discord.Message` strictly from `msg.author.id` and
+/// `msg.channel_id`/`msg.guild_id`, never trusting `msg.content`, `msg.mentions`, or `msg.reply_to`.
+pub fn DiscordAccessPolicy.authorize_message(
+    p: DiscordAccessPolicy,
+    msg: discord.Message,
+) -> AccessDecision {
+    if msg.guild_id.is_none() {
+        if !p.allow_dm { return .Denied(.DirectMessagesDisabled) }
+    } else if !p.allowed_channels.contains(msg.channel_id) {
+        return .Denied(.DisallowedChannel)
+    }
+    if !p.is_allowed_user(msg.author.id) { return .Denied(.UnauthorizedUser) }
+    .Allowed
+}
+
+/// Strips `\r`, `\n`, `]`, and ASCII control bytes from untrusted Discord display/file names
+/// so they cannot break `[discord:...]` headers or inject fake lines.
+pub fn sanitize_discord_display_name(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        let u: u32 = c
+        if u < 32u32 || u == 127u32 || u == 93u32 {
+            continue
+        }
+        std.text.push_char(mut out, c)
+    }
+    out
 }
 
 /// Validated `[connectors.discord.<name>]` configuration parsed from TOML.
@@ -54,18 +169,6 @@ pub fn DiscordTomlConfig.to_access_policy(c: DiscordTomlConfig) -> DiscordAccess
         allowed_users
         allowed_channels
         allow_dm: c.allow_dm
-    }
-}
-
-/// Converts this TOML configuration into a `DiscordConnectorConfig`.
-pub fn DiscordTomlConfig.to_connector_config(
-    c: DiscordTomlConfig,
-    buckets: discord.BucketConfig = discord.BucketConfig {},
-) -> DiscordConnectorConfig {
-    DiscordConnectorConfig {
-        token_secret: c.token_env.clone()
-        policy: c.to_access_policy()
-        buckets
     }
 }
 
@@ -249,12 +352,7 @@ priv fn dcfg_parse_connector_table(
                 let toml.Value.Str { v } = entry.value else {
                     fail .InvalidField { connector: name.clone(), field: k.clone(), detail: "expected env var name string" }
                 }
-                let parsed_ref = SecretRef.parse(v) catch {
-                    DiscordConnectorError.InvalidSecretRef(detail) => {
-                        fail .InvalidSecretRef { connector: name.clone(), detail }
-                    }
-                    _ => fail .InvalidSecretRef { connector: name.clone(), detail: "invalid secret reference" }
-                }
+                let parsed_ref = SecretRef.parse(v, name)?
                 token_env = .Some(parsed_ref)
             }
             "owners" => profile_owners = dcfg_parse_user_ids(name, k, entry.value)?

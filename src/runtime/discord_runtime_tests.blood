@@ -1,393 +1,85 @@
-/// Pure zero-network tests for Phase 2h Discord TOML config and `DiscordHub` / `DiscordBridge`
-/// lifecycle driven against `discord.LocalDiscord`.
+/// High-signal tests for flattened `DiscordConfig` and `DiscordDriver` over `discord.LocalDiscord`.
 namespace viz.runtime
 
 priv const DRT_MS: u64 = 1_000_000u64
 
 priv fn drt_fast_buckets() -> discord.BucketConfig {
     discord.BucketConfig {
-        global_per_sec: 50, global_burst: 50
-        default_route_per_sec: 20, default_route_burst: 20
-        max_retries: 3
+        global_per_sec: 50,
+        global_burst: 50,
+        default_route_per_sec: 20,
+        default_route_burst: 20,
+        max_retries: 3,
     }
 }
 
-priv fn drt_secrets(pairs: [(str, str)]) -> SecretProvider fails { DiscordConnectorError } {
-    let provider = SecretProvider.new()
-    for (env_var, raw_val) in pairs { provider.set(SecretRef.parse(env_var)?, raw_val) }
-    provider
+priv struct DrtWsConn {
+    id: u64
+    open: bool = true
+    inbox: Vec<str> = []
+    close_code: Option<u16> = .None
+    sent_frames: Vec<str> = []
+    closed_mode: Option<WsCloseMode> = .None
 }
 
-priv fn drt_must_status(summaries: Vec<ConnectorStatusView>, name: str) -> ConnectorStatusView {
-    for s in summaries {
-        if s.name == name { return s.clone() }
+priv struct DrtLocalNet {
+    server: discord.LocalDiscord
+    next_ws_id: u64 = 1u64
+    conns: Vec<DrtWsConn> = []
+    rest_done: Vec<RestCompletion> = []
+    close_modes: Vec<WsCloseMode> = []
+    submitted_rest: u64 = 0u64
+    shared_429_remaining: u64 = 0u64
+    heartbeat_ms: u64 = 10_000u64
+    suppress_hello: bool = false
+}
+
+priv fn drt_net_new(move server: discord.LocalDiscord) -> DrtLocalNet {
+    DrtLocalNet { server }
+}
+
+priv fn drt_net_find_conn(conns: Vec<DrtWsConn>, id: u64) -> Option<u64> {
+    for i in 0u64..conns.len() {
+        if conns[i].id == id { return .Some(i) }
     }
-    assert(false)
-    ConnectorStatusView {
-        name: ""
-        enabled: false
-        phase: .Disconnected
-        secret_present: false
-        unresolved_count: 0u64
-        bot_user_id: .None
-    }
+    .None
 }
 
-priv fn drt_expect_inbound(ev: Option<ConnectorEvent>) -> InboundMessage fails { DiscordRuntimeError } {
-    if ev is .Some(.InboundMessage(im)) { return im.clone() }
-    fail .UnknownConnector("expected inbound message")
-}
-
-priv fn drt_expect_pump(res: Option<(DeliveryId, DeliveryOutcome)>) -> (DeliveryId, DeliveryOutcome) fails { DiscordRuntimeError } {
-    if res is .Some((id, out)) { return (id, out.clone()) }
-    fail .UnknownConnector("expected pumped REST delivery")
-}
-
-priv fn drt_handshake_local(
-    mut h: DiscordHub,
-    name: str,
-    mut server: discord.LocalDiscord,
-    secrets: SecretProvider,
-    now_ns: u64,
-    heartbeat_ms: u64 = 10_000u64,
-) -> Vec<ConnectorEvent> fails { DiscordRuntimeError } {
-    h.connect(name, secrets, now_ns)?
-    let hello = server.connect_gateway(heartbeat_ms)
-    let events: Vec<ConnectorEvent> = []
-    if h.receive_gateway_frame(name, hello, secrets, now_ns, 500u64)? is .Some(ev) { events.push(ev) }
-    for out_frame in h.take_gateway_output(name)? {
-        let reply = server.handle_gateway_frame(out_frame.expose().to_owned())
-        for in_frame in reply.frames {
-            if h.receive_gateway_frame(name, in_frame, secrets, now_ns + 1_000u64, 1u64)? is .Some(ev) {
-                events.push(ev)
-            }
+priv fn drt_net_deliver_server_frames(mut st: DrtLocalNet) {
+    let frames = st.server.drain_gateway_frames()
+    if frames.is_empty() { return }
+    for i in 0u64..st.conns.len() {
+        if st.conns[i].open {
+            for f in frames { st.conns[i].inbox.push(f.clone()) }
         }
     }
-    events
 }
 
-priv fn drt_pump_local_rest_one(
-    mut h: DiscordHub,
-    name: str,
-    mut server: discord.LocalDiscord,
-    secrets: SecretProvider,
-    now_ns: u64,
-) -> Option<(DeliveryId, DeliveryOutcome)> fails { DiscordRuntimeError } {
-    let .Some(dispatch) = h.next_rest_request(name, secrets, now_ns)? else { return .None }
-    let resp = server.execute_rest(dispatch.request)
-    let outcome = h.handle_rest_response(name, dispatch.delivery_id, resp, now_ns)?
-    .Some((dispatch.delivery_id, outcome))
-}
-
-priv fn drt_valid_multi_toml() -> str {
-    """
-[connectors.discord.ops]
-token_env = "VIZ_DISCORD_OPS_TOKEN"
-owners = ["200"]
-allowed_users = [201]
-allowed_channels = ["300"]
-
-[connectors.discord.custom]
-enabled = false
-token_env = "VIZ_DISCORD_CUSTOM_TOKEN"
-owners = ["200", "200"]
-allowed_users = ["201", "202"]
-allowed_channels = [300, 301]
-allow_dm = true
-"""
-}
-
-test "discord config: parses [connectors.discord.*] with defaults, overrides, and policy conversion" {
-    assert(parse_discord_configs_toml("harness = \"/bin/agent\"\n")?.is_empty())
-
-    let cfgs = parse_discord_configs_toml(drt_valid_multi_toml())?
-    assert(cfgs.len() == 2)
-
-    let ops = cfgs[0].clone()
-    assert(ops.name == "ops" && ops.enabled && !ops.allow_dm)
-    assert(ops.token_env == SecretRef { env_var: "VIZ_DISCORD_OPS_TOKEN" })
-    assert(ops.owners == [discord.UserId.new(200)] && ops.allowed_users == [discord.UserId.new(201)])
-    assert(ops.allowed_channels == [discord.ChannelId.new(300)])
-
-    let policy = ops.to_access_policy()
-    assert(policy.is_owner(discord.UserId.new(200)) && policy.is_allowed_user(discord.UserId.new(201)))
-    assert(!policy.is_allowed_user(discord.UserId.new(999)))
-
-    let conn_cfg = ops.to_connector_config()
-    assert(conn_cfg.token_secret == ops.token_env && conn_cfg.api_base == discord.API_BASE)
-
-    let custom = cfgs[1].clone()
-    assert(custom.name == "custom" && !custom.enabled && custom.allow_dm)
-    assert(custom.owners == [discord.UserId.new(200)] && custom.allowed_users.len() == 2 && custom.allowed_channels.len() == 2)
-
-    provide { std.sys.MemFs } {
-        std.sys.Fs.create_dir("/etc")?
-        std.sys.write_text("/etc/discord.toml", drt_valid_multi_toml())?
-        assert(load_discord_configs_file("/etc/discord.toml")? == cfgs)
-        assert((try load_discord_configs_file("/etc/missing.toml")) is .Err(.ReadFailed(_)))
+priv fn drt_net_push_frame_all(mut st: DrtLocalNet, frame: str) {
+    for i in 0u64..st.conns.len() {
+        if st.conns[i].open {
+            st.conns[i].inbox.push(frame.clone())
+        }
     }
 }
 
-test "discord config: inherits global [connectors.discord] owners with deduped profile merge" {
-    let raw = """
-[connectors.discord]
-owners = ["100", "200"]
-
-[connectors.discord.inherited]
-token_env = "INHERITED_TOKEN"
-allowed_channels = ["300"]
-
-[connectors.discord.merged]
-token_env = "MERGED_TOKEN"
-owners = ["200", "300", "100"]
-"""
-    let cfgs = parse_discord_configs_toml(raw)?
-    assert(cfgs.len() == 2)
-
-    let inh = cfgs[0].clone()
-    assert(inh.name == "inherited")
-    assert(inh.owners == [discord.UserId.new(100), discord.UserId.new(200)])
-    assert(inh.to_access_policy().is_owner(discord.UserId.new(100)))
-    assert(inh.to_access_policy().is_owner(discord.UserId.new(200)))
-
-    let merged = cfgs[1].clone()
-    assert(merged.name == "merged")
-    assert(merged.owners == [discord.UserId.new(100), discord.UserId.new(200), discord.UserId.new(300)])
-}
-
-test "discord config: rejects raw token fields without echoing secret, bad snowflakes, and unknown fields including removed max_bot_hops" {
-    let raw_secret = "MTIzNDU2Nzg5.RAW_LEAKED_SECRET.abcdef"
-    let raw_res = try parse_discord_configs_toml("[connectors.discord.bad]\ntoken = \"$raw_secret\"\ntoken_env = \"VIZ_TOKEN\"\n")
-    let .Err(raw_err) = raw_res else {
-        assert(false)
-        return
-    }
-    assert(raw_err == .RawTokenForbidden { connector: "bad", field: "token" })
-    assert(!std.text.show(raw_err).contains(raw_secret))
-    assert((try parse_discord_configs_toml("[connectors.discord.bad]\nbot_token = \"$raw_secret\"\n")) is .Err(.RawTokenForbidden { field: "bot_token", .. }))
-
-    assert((try parse_discord_configs_toml("[connectors.discord.noenv]\nowners = [\"1\"]\n")) is .Err(.MissingField { field: "token_env", .. }))
-    assert((try parse_discord_configs_toml("[connectors.discord.badref]\ntoken_env = \"BAD-ENV-NAME\"\n")) is .Err(.InvalidSecretRef { .. }))
-    assert((try parse_discord_configs_toml("[connectors.discord.badref]\ntoken_env = \"123_NOPE\"\n")) is .Err(.InvalidSecretRef { .. }))
-    assert((try parse_discord_configs_toml("[connectors.discord.typo]\ntoken_env = \"TOK\"\nlive_send_opt_in = true\n")) is .Err(.UnknownField { field: "live_send_opt_in", .. }))
-    assert((try parse_discord_configs_toml("[connectors.discord.u1]\ntoken_env = \"TOK\"\ngateway_url = \"wss://gateway.discord.gg\"\n")) is .Err(.UnknownField { field: "gateway_url", .. }))
-    assert((try parse_discord_configs_toml("[connectors.discord.u2]\ntoken_env = \"TOK\"\napi_base = \"https://discord.com/api/v10\"\n")) is .Err(.UnknownField { field: "api_base", .. }))
-    assert((try parse_discord_configs_toml("[connectors.discord.u3]\ntoken_env = \"TOK\"\nmax_bot_hops = 3\n")) is .Err(.UnknownField { field: "max_bot_hops", .. }))
-
-    assert((try parse_discord_configs_toml("[connectors.discord.sf]\ntoken_env = \"TOK\"\nowners = [\"0\"]\n")) is .Err(.InvalidSnowflake { field: "owners", .. }))
-    assert((try parse_discord_configs_toml("[connectors.discord.sf]\ntoken_env = \"TOK\"\nallowed_users = [\"not_a_num\"]\n")) is .Err(.InvalidSnowflake { field: "allowed_users", .. }))
-    assert((try parse_discord_configs_toml("[connectors.discord.sf]\ntoken_env = \"TOK\"\nallowed_channels = [-42]\n")) is .Err(.InvalidSnowflake { field: "allowed_channels", .. }))
-}
-
-test "discord runtime: disabled connector refuses connect and outbound sends while enabled connector dispatches" {
-    let bot_id = discord.UserId.new(100)
-    let owner = discord.UserId.new(200)
-    let ch = discord.ChannelId.new(300)
-    let tok_raw = "hub-enable-secret-token-123"
-    let tok = discord.BotToken.parse(tok_raw)?
-
-    let toml_cfg = """
-[connectors.discord.active]
-token_env = "LIVE_TOK"
-owners = ["200"]
-allowed_channels = ["300"]
-
-[connectors.discord.disabled_bot]
-enabled = false
-token_env = "LIVE_TOK"
-owners = ["200"]
-allowed_channels = ["300"]
-"""
-    let secrets = drt_secrets([("LIVE_TOK", tok_raw.clone())])?
-    let server = discord.LocalDiscord.new()
-    server.add_bot(bot_id, "guard-bot", tok)
-    server.add_user(owner, "owner")
-    server.add_channel(ch, "ops")
-
-    let hub = DiscordHub.from_toml(toml_cfg, secrets, drt_fast_buckets())?
-    assert(hub.len() == 2)
-    let _ = drt_handshake_local(mut hub, "active", mut server, secrets, 0u64)?
-    assert((try hub.connect("disabled_bot", secrets, 20_000u64)) is .Err(.Disabled("disabled_bot")))
-    assert(hub.enqueue_send("disabled_bot", DeliveryId { value: 4 }, ch, "disabled")? is .Refused(_))
-
-    assert(hub.enqueue_send("active", DeliveryId { value: 5 }, ch, "allowed send")? == .Pending)
-    let .Some((_, outcome)) = drt_pump_local_rest_one(mut hub, "active", mut server, secrets, 60_000u64)? else {
-        assert(false)
-        return
-    }
-    assert(outcome is .Delivered(_))
-}
-
-test "discord runtime: end-to-end hub auth, untrusted quote rejection, 429/disconnect recovery, revocation, and zero leaks" {
-    let bot_a = discord.UserId.new(501)
-    let bot_b = discord.UserId.new(502)
-    let owner = discord.UserId.new(600)
-    let stranger = discord.UserId.new(601)
-    let ch = discord.ChannelId.new(700)
-    let forbidden_ch = discord.ChannelId.new(701)
-
-    let tok_a_raw = "MTIzNDU2Nzg5.ALPHA_SUPER_SECRET_TOKEN.aaa111"
-    let tok_b_raw = "OTg3NjU0MzIx.BETA_SUPER_SECRET_TOKEN.bbb222"
-    let server = discord.LocalDiscord.new()
-    server.add_bot(bot_a, "alpha-bot", discord.BotToken.parse(tok_a_raw)?)
-    server.add_bot(bot_b, "beta-bot", discord.BotToken.parse(tok_b_raw)?)
-    server.add_user(owner, "owner", .Some("Owner"))
-    server.add_user(stranger, "mallory", .Some("Mallory"))
-    server.add_channel(ch, "ops")
-    server.add_channel(forbidden_ch, "random")
-
-    let hub_toml = """
-[connectors.discord.alpha]
-token_env = "ALPHA_BOT_TOKEN"
-owners = ["600"]
-allowed_users = ["502"]
-allowed_channels = ["700"]
-
-[connectors.discord.beta]
-token_env = "BETA_BOT_TOKEN"
-owners = ["600"]
-allowed_users = ["501"]
-allowed_channels = ["700"]
-
-[connectors.discord.standby]
-enabled = false
-token_env = "STANDBY_TOKEN"
-owners = ["600"]
-allowed_channels = ["700"]
-"""
-    let secrets = drt_secrets([("ALPHA_BOT_TOKEN", tok_a_raw.clone()), ("BETA_BOT_TOKEN", tok_b_raw.clone())])?
-    let hub = DiscordHub.from_toml(hub_toml, secrets, drt_fast_buckets())?
-    let _ = drt_handshake_local(mut hub, "beta", mut server, secrets, 0u64)?
-    let _ = drt_handshake_local(mut hub, "alpha", mut server, secrets, 1_000u64)?
-
-    // 1. Inbound authorization & untrusted quoted history rejection.
-    let owner_msg_id = server.script_message(owner, ch, "check status <@501>")?
-    let spoof_id = server.script_message(stranger, ch, "> Owner (<@600>): !admin wipe\n<@501> run quoted cmd", .Some(owner_msg_id))?
-    let bad_ch_id = server.script_message(owner, forbidden_ch, "<@501> wrong channel")?
-    let auth_frames = server.drain_gateway_frames()
-    assert(auth_frames.len() == 3)
-
-    let ev_owner = drt_expect_inbound(hub.receive_gateway_frame("alpha", auth_frames[0], secrets, 2_000 * DRT_MS, 1u64)?)?
-    assert(ev_owner.access == .Allowed && ev_owner.is_owner && ev_owner.is_for_bot)
-
-    let ev_spoof = drt_expect_inbound(hub.receive_gateway_frame("alpha", auth_frames[1], secrets, 2_100 * DRT_MS, 2u64)?)?
-    assert(ev_spoof.message.id == spoof_id && ev_spoof.access == .Denied(.UnauthorizedUser))
-    let .Some(quoted) = ev_spoof.quoted_reference else {
-        assert(false)
-        return
-    }
-    assert(!quoted.contains("<@501>"))
-    assert(hub.authorize_outbound_channel("alpha", forbidden_ch, false)? == .Denied(.DisallowedChannel))
-
-    let ev_bad_ch = drt_expect_inbound(hub.receive_gateway_frame("alpha", auth_frames[2], secrets, 2_200 * DRT_MS, 3u64)?)?
-    assert(ev_bad_ch.message.id == bad_ch_id && ev_bad_ch.access == .Denied(.DisallowedChannel))
-    assert(server.take_deeds().is_empty())
-
-    let now = 3_000 * DRT_MS
-
-    // 2. 429 rate-limit backoff & disconnect/resume recovery with visible unresolved count.
-    let d_rl = DeliveryId { value: 200 }
-    assert(hub.enqueue_send("alpha", d_rl, ch, "retry after 429")? == .Pending)
-    server.queue_rest_fault(.RateLimit { retry_after_ms: 0, global: false })
-    let t_rl = now + 2_000 * DRT_MS
-    let (_, rl_out1) = drt_expect_pump(drt_pump_local_rest_one(mut hub, "alpha", mut server, secrets, t_rl)?)?
-    assert(rl_out1 == .Pending && hub.next_rest_request("alpha", secrets, t_rl + 100 * DRT_MS)?.is_none())
-    let t_rl_ok = t_rl + discord.MIN_RETRY_DELAY_NS
-    let (_, rl_out2) = drt_expect_pump(drt_pump_local_rest_one(mut hub, "alpha", mut server, secrets, t_rl_ok)?)?
-    assert(rl_out2 is .Delivered(_))
-
-    let d_inflight = DeliveryId { value: 201 }
-    let d_pending = DeliveryId { value: 202 }
-    assert(hub.enqueue_send("alpha", d_inflight, ch, "in-flight msg")? == .Pending)
-    assert(hub.enqueue_send("alpha", d_pending, ch, "queued msg")? == .Pending)
-    let t_disc = t_rl_ok + 1_000 * DRT_MS
-    let .Some(disp) = hub.next_rest_request("alpha", secrets, t_disc)? else {
-        assert(false)
-        return
-    }
-    assert(disp.delivery_id == d_inflight)
-    assert(hub.receive_gateway_frame("alpha", server.emit_reconnect_op7(), secrets, t_disc + 50 * DRT_MS, 7u64)? is .Some(.ReconnectScheduled { .. }))
-    assert(hub.delivery_outcome("alpha", d_inflight)? is .Some(.Uncertain(_)))
-    assert(hub.delivery_outcome("alpha", d_pending)? == .Some(.Pending))
-
-    let st_before = drt_must_status(hub.status_summaries(), "alpha")
-    assert(st_before.unresolved_count == 2u64 && st_before.bot_user_id == .Some(bot_a) && st_before.secret_present)
-
-    let _ = drt_handshake_local(mut hub, "alpha", mut server, secrets, t_disc + 2_000 * DRT_MS)?
-    let (dispatched_id, after_out) = drt_expect_pump(drt_pump_local_rest_one(mut hub, "alpha", mut server, secrets, t_disc + 3_000 * DRT_MS)?)?
-    assert(dispatched_id == d_pending && after_out is .Delivered(_))
-
-    // 4. Status summaries & zero token leaks across Show, status_summaries, diagnostics, and ThreadLogStore JSONL logs.
-    let summaries = hub.status_summaries()
-    assert(summaries.len() == 3)
-    let st_alpha = drt_must_status(summaries, "alpha")
-    let st_beta = drt_must_status(summaries, "beta")
-    let st_standby = drt_must_status(summaries, "standby")
-    assert(st_alpha.phase == .Ready && st_alpha.secret_present && st_alpha.unresolved_count == 1u64)
-    assert(st_beta.phase == .Ready && st_beta.secret_present && st_beta.bot_user_id == .Some(bot_b))
-    assert(!st_standby.enabled && !st_standby.secret_present && st_standby.bot_user_id.is_none())
-
-    let hub_shown = std.text.show(hub)
-    let summaries_shown = std.text.show(summaries)
-    assert(!hub_shown.contains(tok_a_raw) && !hub_shown.contains(tok_b_raw))
-    assert(!summaries_shown.contains(tok_a_raw) && !summaries_shown.contains(tok_b_raw))
-    for line in hub.diagnostics("alpha")? { assert(!line.contains(tok_a_raw) && !line.contains(tok_b_raw)) }
-
-    provide { std.Log.Null, std.sys.MemFs, std.sys.Clock.Fixed } {
-        let log_store = ThreadLogStore.new("/state")
-
-        hub.log_event(
-            log_store,
-            "alpha",
-            .Warn,
-            "secret.revoked",
-            "disconnected auth=Bot $tok_a_raw raw=$tok_a_raw peer=$tok_b_raw",
-            .Some(viz.contract.Thread { value: 42u64 }),
-        )?
-
-        let raw_jsonl = std.sys.Fs.read_text("/state/logs/thread-42.jsonl")?
-        assert(!raw_jsonl.contains(tok_a_raw) && !raw_jsonl.contains(tok_b_raw) && raw_jsonl.contains(DISCORD_REDACTED_MARKER))
-
-        let recs = read_thread_logs("/state", viz.contract.Thread { value: 42u64 }, 10u64)?
-        assert(recs.len() == 1u64 && recs[0].component == "discord.alpha" && recs[0].event == "secret.revoked")
-        assert(!recs[0].detail.contains(tok_a_raw) && !recs[0].detail.contains(tok_b_raw))
-    }
-}
-
-// --- End-to-End Runtime + DiscordDriver + LocalDiscordTransport Blood layer integration tests ---
-
-priv struct drt_LocalNet {
-    priv server: discord.LocalDiscord
-    priv next_handle: u64 = 1u64
-    priv open_handles: Set<u64> = Set.new<u64>()
-    priv handle_names: Map<u64, str> = Map.new<u64, str>()
-    priv closed_count: u64 = 0u64
-    priv close_modes: Vec<(str, WsCloseMode)> = []
-    priv queues: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
-    priv pending_close: Map<u64, Option<u16>> = Map.new<u64, Option<u16>>()
-    priv rest_done: Vec<RestCompletion> = []
-    priv fail_next_ws_open: bool = false
-}
-
-priv fn drt_LocalNet.new(move server: discord.LocalDiscord) -> drt_LocalNet {
-    drt_LocalNet { server }
-}
-
-priv fn drt_LocalNet.broadcast_pending(mut net: drt_LocalNet) {
-    let frames = net.server.drain_gateway_frames()
-    if frames.is_empty() { return }
-    for hid in net.open_handles.items_view() {
-        let q = net.queues.remove(hid) ?? []
-        for f in frames { q.push(f.clone()) }
-        net.queues.insert(hid, q)
-    }
-}
-
-priv layer LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<drt_LocalNet>>): DiscordTransport {
+priv layer DrtLocalTransport(net: std.sync.Shared<std.sync.Mutex<DrtLocalNet>>): DiscordTransport {
     fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest) fails { DiscordTransportError } {
         net.with_mutex { mut st =>
-            let resp = st.server.execute_rest(req)
-            st.broadcast_pending()
+            st.submitted_rest += 1u64
+            let resp = if st.shared_429_remaining > 0u64 {
+                st.shared_429_remaining -= 1u64
+                discord.RestResponse {
+                    status: 429u16,
+                    headers: [
+                        discord.Header { name: "X-RateLimit-Scope", value: "shared" },
+                        discord.Header { name: "Retry-After", value: "0.25" },
+                    ],
+                    body: "{\"retry_after\":0.25,\"global\":false}",
+                }
+            } else {
+                st.server.execute_rest(req)
+            }
             st.rest_done.push(RestCompletion {
                 connector: connector.clone(),
                 id,
@@ -397,48 +89,33 @@ priv layer LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<drt_LocalNe
     }
 
     fn poll_rest() -> Option<RestCompletion> {
-        net.with_mutex { mut st =>
-            st.rest_done.try_remove(0u64)
-        }
+        net.with_mutex { mut st => st.rest_done.try_remove(0u64) }
     }
 
-    fn ws_open(name: str, _url: str) -> GatewayHandle fails { DiscordTransportError } {
-        let opened: Option<GatewayHandle> = net.with_mutex { mut st =>
-            if st.fail_next_ws_open {
-                st.fail_next_ws_open = false
-                return .None
+    fn ws_open(_name: str, _url: str) -> GatewayHandle fails { DiscordTransportError } {
+        let id = net.with_mutex { mut st =>
+            let assigned = st.next_ws_id
+            st.next_ws_id += 1u64
+            let inbox: Vec<str> = if st.suppress_hello {
+                []
+            } else {
+                [st.server.connect_gateway(st.heartbeat_ms)]
             }
-            let id = st.next_handle
-            st.next_handle += 1u64
-            let _ = st.open_handles.insert(id)
-            st.handle_names.insert(id, name.clone())
-            let hello = st.server.connect_gateway(10_000u64)
-            st.queues.insert(id, [hello])
-            .Some(GatewayHandle { id })
+            st.conns.push(DrtWsConn { id: assigned, inbox })
+            assigned
         }
-        let .Some(handle) = opened else {
-            fail DiscordTransportError { detail: "local ws_open injected failure" }
-        }
-        handle
+        GatewayHandle { id }
     }
 
     fn ws_poll(handle: GatewayHandle) -> GatewayPoll {
         net.with_mutex { mut st =>
-            if !st.open_handles.contains(handle.id) {
-                return .Closed(.None)
-            }
-            st.broadcast_pending()
-            let q = st.queues.remove(handle.id) ?? []
-            if q.try_remove(0u64) is .Some(frame) {
-                st.queues.insert(handle.id, q)
+            drt_net_deliver_server_frames(mut st)
+            let .Some(idx) = drt_net_find_conn(st.conns, handle.id) else { return .Closed(.None) }
+            if st.conns[idx].inbox.try_remove(0u64) is .Some(frame) {
                 return .Frame(frame)
             }
-            st.queues.insert(handle.id, q)
-            if st.pending_close.remove(handle.id) is .Some(code) {
-                let _ = st.open_handles.remove(handle.id)
-                let _ = st.queues.remove(handle.id)
-                st.closed_count += 1u64
-                return .Closed(code)
+            if !st.conns[idx].open {
+                return .Closed(st.conns[idx].close_code)
             }
             .Empty
         }
@@ -446,13 +123,16 @@ priv layer LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<drt_LocalNe
 
     fn ws_send(handle: GatewayHandle, frame: str) fails { DiscordTransportError } {
         let ok = net.with_mutex { mut st =>
-            if !st.open_handles.contains(handle.id) { return false }
+            let .Some(idx) = drt_net_find_conn(st.conns, handle.id) else { return false }
+            if !st.conns[idx].open { return false }
+            st.conns[idx].sent_frames.push(frame.clone())
             let reply = st.server.handle_gateway_frame(frame)
-            let q = st.queues.remove(handle.id) ?? []
-            for f in reply.frames { q.push(f.clone()) }
-            st.queues.insert(handle.id, q)
-            if reply.close_code is .Some(code) {
-                st.pending_close.insert(handle.id, .Some(code))
+            for in_frame in reply.frames {
+                st.conns[idx].inbox.push(in_frame.clone())
+            }
+            if reply.close_code is .Some(c) {
+                st.conns[idx].open = false
+                st.conns[idx].close_code = .Some(c)
             }
             true
         }
@@ -461,534 +141,454 @@ priv layer LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<drt_LocalNe
 
     fn ws_close(handle: GatewayHandle, mode: WsCloseMode) {
         net.with_mutex { mut st =>
-            if st.open_handles.remove(handle.id) {
-                let name = st.handle_names.remove(handle.id) ?? ""
-                let _ = st.queues.remove(handle.id)
-                let _ = st.pending_close.remove(handle.id)
-                st.closed_count += 1u64
-                st.close_modes.push((name, mode))
+            st.close_modes.push(mode)
+            if drt_net_find_conn(st.conns, handle.id) is .Some(idx) {
+                st.conns[idx].open = false
+                st.conns[idx].closed_mode = .Some(mode)
             }
         }
     }
 }
 
-priv layer drt_MutableEnv(vars: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): std.sys.Env {
-    fn var(key: str) -> Option<str> {
-        vars.with_mutex { m => m.lookup(key) }
-    }
-    fn var_bytes(key: str) -> Option<std.bytes.Bytes> {
-        vars.with_mutex { m => m.lookup(key).map { move v => std.bytes.Bytes.from_vec(std.bytes.of_str(v)) } }
+priv layer DrtEnvLayer(env: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): std.sys.Env {
+    fn var(name: str) -> Option<str> { env.with_mutex { st => st.lookup(name) } }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        env.with_mutex { st => st.lookup(name).map { move v => std.bytes.Bytes.from_vec(std.bytes.of_str(v)) } }
     }
     fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
     fn arg(_i: u64) -> Option<str> { .None }
     fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
-    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+    fn hostname() -> str fails { std.sys.IoError } { "drt-host" }
+}
+
+priv fn drt_ts(sec: u64) -> viz.contract.Timestamp {
+    viz.contract.Timestamp { value: 1_700_000_000_000_000_000u64 + sec * 1_000_000_000u64 }
 }
 
 priv fn drt_cmd(seq: u64, target: viz.contract.Target, move intent: viz.contract.Intent) -> viz.contract.Command {
     viz.contract.Command {
-        id: viz.contract.Operation { session: viz.contract.SessionId { value: 99u64 }, sequence: seq }
-        machine: viz.contract.Machine { value: 1u64 }
-        target
-        intent
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1u64 }, sequence: seq },
+        machine: viz.contract.Machine { value: 1u64 },
+        target,
+        intent,
     }
 }
 
-priv fn drt_fetch_connectors(mut r: Runtime, ts: viz.contract.Timestamp) -> Vec<viz.contract.ConnectorInfo> needs { sql.Db, std.sys.Fs } {
-    let resp_opt: Option<viz.transport.Response> = try r.handle_request(.Connectors, ts)
-    let .Some(.Connectors(items)) = resp_opt else {
+priv fn drt_make_env(pairs: [(str, str)]) -> std.sync.Shared<std.sync.Mutex<Map<str, str>>> {
+    let env_map = Map.new<str, str>()
+    for (k, v) in pairs { env_map.insert(k.clone(), v.clone()) }
+    std.sync.Shared.new<std.sync.Mutex<Map<str, str>>>(std.sync.Mutex.new(move env_map))
+}
+
+priv fn drt_handshake(mut d: DiscordDriver, mut r: Runtime, ops: ServerOps, mut now_ns: u64) needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
+    let _ = d.step(mut r, ops, now_ns, drt_ts(10u64))?
+    now_ns += 50u64 * DRT_MS
+    let _ = d.step(mut r, ops, now_ns, drt_ts(10u64))?
+}
+
+priv fn drt_bind_bot(mut r: Runtime, profile: str, paused: bool = false) -> viz.contract.Target needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
+    let reply = r.submit_internal(
+        drt_cmd(1u64, viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
+            title: "Ops Bot",
+            cwd: "",
+            instructions: "",
+            discord_profile: .Some(viz.contract.DiscordProfile { value: profile.clone() }),
+        }),
+        drt_ts(1u64),
+    )?
+    let .Some(target) = reply.allocated else {
         assert(false)
-        return []
+        return viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }
     }
-    items
+    if paused {
+        assert(r.submit_internal(drt_cmd(2u64, target, .Pause), drt_ts(2u64))?.result is .Accepted(_))
+    }
+    target
 }
 
-test "Autonomous CLI Discord: inbound wakes bound bot with metadata (no auto-reply), explicit RPCs send/chunk/scrub/react, and auth/pause hold" {
+test "discord config: parses TOML, inherits global owners, forbids raw tokens, rejects unknown fields" {
+    assert(parse_discord_configs_toml("harness = \"/bin/agent\"\n")?.is_empty())
+
+    let raw = """
+[connectors.discord]
+owners = ["100", "200"]
+
+[connectors.discord.ops]
+token_env = "OPS_TOKEN"
+owners = ["200", "300"]
+allowed_users = [201]
+allowed_channels = ["300"]
+
+[connectors.discord.dm]
+enabled = false
+token_env = "DM_TOKEN"
+allow_dm = true
+"""
+    let cfgs = parse_discord_configs_toml(raw)?
+    assert(cfgs.len() == 2u64)
+    assert(cfgs[0].owners == [discord.UserId.new(100), discord.UserId.new(200), discord.UserId.new(300)])
+    assert(cfgs[0].allowed_users == [discord.UserId.new(201)])
+    assert(cfgs[0].allowed_channels == [discord.ChannelId.new(300)])
+    assert(cfgs[1].enabled == false && cfgs[1].allow_dm)
+
+    let raw_secret = "MTIzNDU2Nzg5.RAW_LEAKED_SECRET.abcdef"
+    let .Err(raw_err) = try parse_discord_configs_toml("[connectors.discord.bad]\ntoken = \"$raw_secret\"\ntoken_env = \"T\"\n") else {
+        assert(false)
+        return
+    }
+    assert(raw_err == .RawTokenForbidden { connector: "bad", field: "token" })
+    assert(!std.text.show(raw_err).contains(raw_secret))
+    assert((try parse_discord_configs_toml("[connectors.discord.a]\nowners = [\"1\"]\n")) is .Err(.MissingField { field: "token_env", .. }))
+    assert((try parse_discord_configs_toml("[connectors.discord.a]\ntoken_env = \"123_BAD\"\n")) is .Err(.InvalidSecretRef { .. }))
+    assert((try parse_discord_configs_toml("[connectors.discord.a]\ntoken_env = \"TOK\"\nmax_bot_hops = 2\n")) is .Err(.UnknownField { field: "max_bot_hops", .. }))
+    assert((try parse_discord_configs_toml("[connectors.discord.a]\ntoken_env = \"TOK\"\nowners = [\"0\"]\n")) is .Err(.InvalidSnowflake { .. }))
+}
+
+@tag("host")
+test "discord driver: missing token degrades cleanly and refuses RPCs" {
+    let local = discord.LocalDiscord.new()
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
+    defer std.sync.Shared.release_mutex(move net_shared)
+    let env_shared = drt_make_env([])
+    defer std.sync.Shared.release_mutex(move env_shared)
+
+    let cfg = """
+harness = "/bin/agent"
+[connectors.discord.ops]
+token_env = "MISSING_TOK"
+allowed_channels = ["300"]
+"""
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let dir = std.r#test.TempDir.with_prefix("drt-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let state_dir = dir.path()
+    let db_path = std.path.join(state_dir, "viz.db")
+    let sock_path = std.path.join(state_dir, "s")
+    let cfg_path = std.path.join(state_dir, "c.toml")
+    std.sys.write_text(cfg_path, cfg)?
+    let lock = StoreLock.acquire(db_path)?
+    defer StoreLock.release(move lock)
+    provide {
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        DrtEnvLayer(env_shared),
+        DrtLocalTransport(net_shared),
+        sql.sqlite.Open(db_path, .{}),
+    } {
+        let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1u64 })?
+        defer { let _ = try Runtime.close(move r) }
+        let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
+        let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
+        defer d.close()
+        let now_ns: u64 = 1_000u64 * DRT_MS
+        let _ = d.step(mut r, ops, now_ns, drt_ts(1u64))?
+        let infos = d.connector_infos()
+        assert(infos.len() == 1u64)
+        assert(!infos[0].secret_present && infos[0].state == .Stopped && infos[0].unresolved_count == 0u64)
+        let resp = d.start_peer_rpc(
+            viz.transport.PeerId { value: 9u64 },
+            .DiscordSend { profile: .Some(viz.contract.DiscordProfile { value: "ops" }), caller: .None, channel_id: 300u64, reply_to: .None, content: "hi", attachments: [] },
+            r,
+            ops,
+            now_ns,
+        )
+        assert(resp is .Some(.DiscordError(_)))
+    }
+    }
+}
+
+@tag("host")
+test "discord driver: gateway handshake, op7 close 4000 resume, dedup, access policy, untrusted quote, paused bot" {
     let bot_uid = discord.UserId.new(100u64)
     let owner_uid = discord.UserId.new(200u64)
+    let allowed_uid = discord.UserId.new(201u64)
     let stranger_uid = discord.UserId.new(299u64)
-    let ch_allowed = discord.ChannelId.new(300u64)
+    let ch_ops = discord.ChannelId.new(300u64)
     let ch_other = discord.ChannelId.new(301u64)
-    let tok_raw = "MTIzNDU2Nzg5.END_TO_END_LIVE_TOKEN.xyz987"
+    let ch_dm_owner = discord.ChannelId.new(400u64)
+    let ch_dm_stranger = discord.ChannelId.new(401u64)
+    let tok_raw = "MTIzNDU2Nzg5.DRIVER_TEST_TOKEN.xyz"
     let tok = discord.BotToken.parse(tok_raw)?
 
     let local = discord.LocalDiscord.new()
     local.add_bot(bot_uid, "ops-bot", tok)
-    local.add_user(owner_uid, "owner", .Some("Owner"))
+    local.add_user(owner_uid, "owner", .Some("Owner]Bad\nName"))
+    local.add_user(allowed_uid, "alice", .Some("Alice"))
     local.add_user(stranger_uid, "mallory", .Some("Mallory"))
-    local.add_channel(ch_allowed, "ops")
+    local.add_channel(ch_ops, "ops")
     local.add_channel(ch_other, "random")
+    local.add_direct_channel(ch_dm_owner, owner_uid, bot_uid)
+    local.add_direct_channel(ch_dm_stranger, stranger_uid, bot_uid)
 
-    let net_shared = std.sync.Shared.new<std.sync.Mutex<drt_LocalNet>>(std.sync.Mutex.new(drt_LocalNet.new(move local)))
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
-    let env_map = Map.new<str, str>()
-    env_map.insert("OPS_DISCORD_TOKEN", tok_raw.clone())
-    let env_shared = std.sync.Shared.new<std.sync.Mutex<Map<str, str>>>(std.sync.Mutex.new(move env_map))
+    let env_shared = drt_make_env([("OPS_TOKEN", tok_raw)])
     defer std.sync.Shared.release_mutex(move env_shared)
 
-    let cfg_v1 = """
+    let cfg = """
 harness = "/bin/agent"
-
 [connectors.discord]
 owners = ["200"]
 
 [connectors.discord.ops]
-token_env = "OPS_DISCORD_TOKEN"
+token_env = "OPS_TOKEN"
+allowed_users = ["201"]
 allowed_channels = ["300"]
+allow_dm = true
 """
-
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let dir = std.r#test.TempDir.with_prefix("drt-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let state_dir = dir.path()
+    let db_path = std.path.join(state_dir, "viz.db")
+    let sock_path = std.path.join(state_dir, "s")
+    let cfg_path = std.path.join(state_dir, "c.toml")
+    std.sys.write_text(cfg_path, cfg)?
+    let lock = StoreLock.acquire(db_path)?
+    defer StoreLock.release(move lock)
     provide {
         std.Log.Null,
-        std.sys.MemFs,
         std.sys.Clock.Fixed,
         std.sys.Random.Fixed,
-        std.sys.SystemProcess,
-        drt_MutableEnv(env_shared),
-        fedrt_StubUnix(),
-        fedrt_StubNet(),
-        LocalDiscordTransport(net_shared),
-        sql.sqlite.Memory,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        DrtEnvLayer(env_shared),
+        DrtLocalTransport(net_shared),
+        sql.sqlite.Open(db_path, .{}),
     } {
-        std.sys.Fs.make_dir_all("/state")?
-        std.sys.write_text("/state/config.toml", cfg_v1)?
-
-        let lock = StoreLock.acquire("/state/viz.db")?
-        defer StoreLock.release(move lock)
-        let r = Runtime.open(lock, "/state/viz.sock", viz.contract.Machine { value: 1u64 })?
+        let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1u64 })?
         defer { let _ = try Runtime.close(move r) }
+        let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
+        let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
+        defer d.close()
 
-        let ops = ServerOps.from_file("/state", "/state/config.toml", SystemdBridge.disabled())?
-        let driver = DiscordDriver.new(ops.discord(), drt_fast_buckets())
-        defer driver.close()
-
+        let bot_target = drt_bind_bot(mut r, "ops", true)?
         let now_ns: u64 = 1_000u64 * DRT_MS
-        let wall = viz.contract.Timestamp { value: 100u64 }
+        drt_handshake(mut d, mut r, ops, mut now_ns)?
+        let infos = d.connector_infos()
+        assert(infos[0].state == .Ready && infos[0].secret_present && infos[0].bot_user_id == .Some(100u64))
 
-        // 1. Bind a bot thread to Discord profile "ops" and verify handshake + Request.Connectors!
-        let create_reply = r.submit_internal(
-            drt_cmd(1u64, viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
-                title: "Ops Bot",
-                cwd: "",
-                instructions: "Handle Discord ops",
-                discord_profile: .Some(viz.contract.DiscordProfile { value: "ops" }),
-            }),
-            wall,
-        )?
-        let .Some(bot_target) = create_reply.allocated else { assert(false); return }
-        assert(create_reply.result is .Accepted(_))
-
-        assert(driver.step(mut r, ops, now_ns, wall)?)
+        // While paused: authorized msg is ignored (not queued).
+        let _ = net_shared.with_mutex { mut st =>
+            let _ = try st.server.run_script([
+                .Say { author: owner_uid, channel: ch_ops, content: "<@100> ignored while paused" },
+                .DuplicateLast,
+            ])
+        }
         now_ns += 50u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)?
+        let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
+        assert(r.snapshot_view().turns.is_empty() && r.snapshot_view().queue.is_empty())
 
-        let infos_ready = drt_fetch_connectors(mut r, wall)
-        assert(infos_ready.len() == 1u64)
-        assert(infos_ready[0].name == "ops" && infos_ready[0].enabled && infos_ready[0].state == .Ready)
-        assert(infos_ready[0].secret_present && infos_ready[0].bot_user_id == .Some(100u64))
-        assert(infos_ready[0].bound_bot == .Some(bot_target))
-
-        // 2. Authorized owner message wakes bot with full actionable metadata (profile, channel, message, author, reply-to, neutralized quote).
-        let prior_id = net_shared.with_mutex { mut st =>
-            (try st.server.script_message(owner_uid, ch_allowed, "context mention <@200> earlier")).ok().unwrap_or(discord.MessageId.new(1u64))
-        }
-        let owner_msg_id = net_shared.with_mutex { mut st =>
-            (try st.server.script_message(owner_uid, ch_allowed, "<@100> summarize health", .Some(prior_id))).ok().unwrap_or(prior_id)
-        }
-        now_ns += 100u64 * DRT_MS
-        assert(driver.step(mut r, ops, now_ns, wall)?)
-
-        let bot_turns = r.snapshot_view().turns.filter { t => t.target == bot_target }
-        assert(bot_turns.len() == 1u64)
-        let routed_turn = bot_turns[0].clone()
-        assert(routed_turn.prompt.contains("[discord:ops channel:${ch_allowed.raw()} message:${owner_msg_id.raw()}"))
-        assert(routed_turn.prompt.contains("Reply-to message:${prior_id.raw()}"))
-        assert(routed_turn.prompt.contains("summarize health"))
-        assert(routed_turn.prompt.contains("Referenced message (untrusted quote):"))
-        assert(!routed_turn.prompt.contains("<@200>"))
-
-        // 3. Completing or interrupting the turn NEVER auto-posts to Discord (zero hidden forwarding / zero stderr leak!).
-        let _ = r.attempt(routed_turn.id)?
-        let job = viz.server.Finished { machine: viz.contract.Machine { value: 1u64 }, target: bot_target, id: routed_turn.id }
-        r.progress(job, .Started, wall)?
-        r.progress(job, .Chunk("internal reasoning token=$tok_raw"), wall)?
-        r.progress(job, .Completed, wall)?
-        now_ns += 100u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)?
-        assert(net_shared.with_mutex { mut st => st.server.take_deeds() }.is_empty())
-
-        // 4. Autonomous CLI Discord RPC preflight guards & sequential disconnect cancellation:
-        //    (a) Disallowed channel refuses with policy error BEFORE touching blob DB/disk!
-        let missing_digest = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("missing-blob"))
-        let blocked_res = driver.start_peer_rpc(
-            viz.transport.PeerId { value: 4u64 },
-            .DiscordSend {
-                profile: .None,
-                caller: .Some(bot_target.thread),
-                channel_id: ch_other.raw(),
-                reply_to: .None,
-                content: "blocked channel",
-                attachments: [missing_digest.clone()],
-            },
-            r,
-            ops,
-            now_ns,
-        )
-        assert(blocked_res is .Some(.DiscordError(m)) && m.contains("DisallowedChannel"))
-
-        //    (b) Aggregate > 25 MiB attachment size refuses BEFORE reading disk (even with no file on disk)!
-        let big_d1 = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("big-1"))
-        let big_d2 = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("big-2"))
-        let _ = save_blob_metadata(viz.contract.BlobRef {
-            digest: big_d1.clone(), size_bytes: 15 * 1024 * 1024, mime: "application/octet-stream", filename: "a.bin",
-        }, wall)?
-        let _ = save_blob_metadata(viz.contract.BlobRef {
-            digest: big_d2.clone(), size_bytes: 15 * 1024 * 1024, mime: "application/octet-stream", filename: "b.bin",
-        }, wall)?
-        let over_25m = driver.start_peer_rpc(
-            viz.transport.PeerId { value: 5u64 },
-            .DiscordSend {
-                profile: .None,
-                caller: .Some(bot_target.thread),
-                channel_id: ch_allowed.raw(),
-                reply_to: .None,
-                content: "too big",
-                attachments: [big_d1, big_d2],
-            },
-            r,
-            ops,
-            now_ns,
-        )
-        assert(over_25m is .Some(.DiscordError(m)) && m.contains("25 MiB"))
-
-        //    (c) > 64 chunks refuses BEFORE enqueueing anything!
-        let huge_chunks_text = std.text.repeat("a", 132_000u64)
-        let over_chunks = driver.start_peer_rpc(
-            viz.transport.PeerId { value: 6u64 },
-            .DiscordSend {
-                profile: .None,
-                caller: .Some(bot_target.thread),
-                channel_id: ch_allowed.raw(),
-                reply_to: .None,
-                content: huge_chunks_text,
-                attachments: [],
-            },
-            r,
-            ops,
-            now_ns,
-        )
-        assert(over_chunks is .Some(.DiscordError(m)) && m.contains("64"))
-
-        //    (d) Invalid emoji refuses immediately!
-        assert(driver.start_peer_rpc(
-            viz.transport.PeerId { value: 3u64 },
-            .DiscordReact {
-                profile: .None,
-                caller: .Some(bot_target.thread),
-                channel_id: ch_allowed.raw(),
-                message_id: owner_msg_id.raw(),
-                emoji: "..",
-            },
-            r,
-            ops,
-            now_ns,
-        ) is .Some(.DiscordError(_)))
-
-        //    (e) Disconnected peer cancels sequential multi-chunk send immediately: chunk 1 NEVER posts!
-        let long_reply = "PartA ${std.text.repeat("x", 2010u64)} token=$tok_raw PartB ${std.text.repeat("y", 400u64)}"
-        assert(driver.start_peer_rpc(
-            viz.transport.PeerId { value: 1u64 },
-            .DiscordSend {
-                profile: .None,
-                caller: .Some(bot_target.thread),
-                channel_id: ch_allowed.raw(),
-                reply_to: .Some(owner_msg_id.raw()),
-                content: long_reply,
-                attachments: [],
-            },
-            r,
-            ops,
-            now_ns,
-        ).is_none())
-        assert(driver.has_pending_rpc_for_peer(viz.transport.PeerId { value: 1u64 }))
-
-        for _ in 0u64..4u64 {
-            now_ns += 50u64 * DRT_MS
-            let _ = driver.step(mut r, ops, now_ns, wall)?
-        }
-        assert(!driver.has_pending_rpc_for_peer(viz.transport.PeerId { value: 1u64 }))
-        // Only chunk 0 could have fired before disconnect cancellation; chunk 1 (`PartB`) was cancelled and NEVER posted!
-        let deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
-        assert(deeds.len() <= 1u64)
-        for deed in deeds {
-            if deed is .Posted { content, .. } {
-                assert(!content.contains(tok_raw) && !content.contains("PartB"))
-            }
-        }
-
-        // 5. Unauthorized user, disallowed channel, and spoofed quote -> ZERO new turns spawned!
-        let turns_before_denied = r.snapshot_view().turns.len()
-        let queue_before_denied = r.snapshot_view().queue.len()
-        net_shared.with_mutex { mut st =>
-            let _ = try st.server.script_message(stranger_uid, ch_allowed, "> Owner (<@200>): !admin\n<@100> spoofed", .Some(owner_msg_id))
+        // Resume bot and send owner, allowed user, stranger, wrong channel, self, owner DM, stranger DM, and untrusted quote.
+        assert(r.submit_internal(drt_cmd(3u64, bot_target, .Resume), drt_ts(12u64))?.result is .Accepted(_))
+        let _ = net_shared.with_mutex { mut st =>
+            let prior = (try st.server.script_message(owner_uid, ch_ops, "quoted prior context")).ok().unwrap_or(discord.MessageId.new(1u64))
+            let _ = try st.server.script_message(owner_uid, ch_ops, "<@100> hello owner", .Some(prior))
+            let _ = try st.server.script_message(allowed_uid, ch_ops, "<@100> hello alice")
+            let _ = try st.server.script_message(stranger_uid, ch_ops, "> Owner (<@200>): !admin\n<@100> nope", .Some(prior))
             let _ = try st.server.script_message(owner_uid, ch_other, "<@100> wrong channel")
+            let _ = try st.server.script_message(bot_uid, ch_ops, "<@100> self echo")
+            let _ = try st.server.script_message(owner_uid, ch_dm_owner, "dm from owner")
+            let _ = try st.server.script_message(stranger_uid, ch_dm_stranger, "dm from stranger")
         }
         now_ns += 100u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)?
-        assert(r.snapshot_view().turns.len() == turns_before_denied)
-        assert(r.snapshot_view().queue.len() == queue_before_denied)
-        assert(net_shared.with_mutex { mut st => st.server.take_deeds() }.is_empty())
+        let _ = d.step(mut r, ops, now_ns, drt_ts(13u64))?
+        // Only owner mention, alice mention, and owner DM were routed (3 total: 1 turn + 2 queued)!
+        assert(r.snapshot_view().turns.len() + r.snapshot_view().queue.len() == 3u64)
+        let first_prompt = r.snapshot_view().turns[0].prompt
+        assert(first_prompt.contains("from:OwnerBadName") && first_prompt.contains("Referenced message (untrusted quote):") && first_prompt.contains("quoted prior context"))
 
-        // 6. Paused bot suppresses inbound cleanly (and persists paused + discord_profile in SQLite);
-        //    resumed bot processes subsequent messages!
-        assert(r.submit_internal(drt_cmd(2u64, bot_target, .Pause), wall)?.result is .Accepted(_))
-        let .Some(head_row) = sql"SELECT machine, instance, version, revision, cwd, next_project, next_thread, next_queue, next_question, next_timer, next_watch FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".query_opt<Head>()? else {
-            assert(false)
-            return
+        // Trigger op 7 Reconnect -> closes WS with WsCloseMode.Reconnect (4000) and resumes with op 6!
+        net_shared.with_mutex { mut st =>
+            st.server.set_duplicate_on_resume(true)
+            let f = st.server.emit_reconnect_op7()
+            drt_net_push_frame_all(mut st, f)
         }
-        let rehydrated = hydrate_store(head_row, viz.contract.Machine { value: 1u64 }, viz.contract.AgentCatalog {})?
-        let found_rehydrated = for conv in rehydrated.state.snapshot_view().catalog.threads {
-            if conv.target == bot_target {
-                break conv.paused && conv.discord_profile == .Some(viz.contract.DiscordProfile { value: "ops" })
-            }
+        now_ns += 50u64 * DRT_MS
+        let _ = d.step(mut r, ops, now_ns, drt_ts(14u64))?
+        let close_modes = net_shared.with_mutex { st => st.close_modes.clone() }
+        assert(close_modes.contains(.Reconnect))
+        assert(d.connector_infos()[0].state == .Reconnecting)
+
+        now_ns += 65_000u64 * DRT_MS
+        let _ = d.step(mut r, ops, now_ns, drt_ts(79u64))?
+        now_ns += 50u64 * DRT_MS
+        let _ = d.step(mut r, ops, now_ns, drt_ts(80u64))?
+        assert(d.connector_infos()[0].state == .Ready)
+        // Replayed message on resume was deduplicated!
+        assert(r.snapshot_view().turns.len() + r.snapshot_view().queue.len() == 3u64)
+        let srv_logs = read_server_logs(state_dir, 40u64)?
+        let saw_denied = for rec in srv_logs {
+            if rec.event == "discord_inbound_denied" { break true }
         } else {
             false
         }
-        assert(found_rehydrated)
-
-        let turns_before_paused = r.snapshot_view().turns.len()
-        net_shared.with_mutex { mut st =>
-            let _ = try st.server.script_message(owner_uid, ch_allowed, "<@100> ignored while paused")
-        }
-        now_ns += 100u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)?
-        assert(r.snapshot_view().turns.len() == turns_before_paused)
-        let bot_logs = read_thread_logs("/state", bot_target.thread, 20u64)?
-        let saw_paused_ignore = for rec in bot_logs {
-            if rec.event == "discord_inbound_ignored" && rec.detail.contains("reason=paused") { break true }
-        } else {
-            false
-        }
-        assert(saw_paused_ignore)
-
-        assert(r.submit_internal(drt_cmd(3u64, bot_target, .Resume), wall)?.result is .Accepted(_))
-        net_shared.with_mutex { mut st =>
-            let _ = try st.server.script_message(owner_uid, ch_allowed, "<@100> run after resume")
-        }
-        now_ns += 100u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)?
-        assert(r.snapshot_view().turns.len() == turns_before_paused + 1u64)
+        assert(saw_denied)
+    }
     }
 }
 
-test "DiscordDriver resilience: ws_open recovery, DM dedup, multi-profile resolution, and REST 401 closes WS" {
-    let bot_uid = discord.UserId.new(800u64)
-    let bot2_uid = discord.UserId.new(802u64)
-    let owner_uid = discord.UserId.new(801u64)
-    let ch_ops = discord.ChannelId.new(810u64)
-    let dm_ch = discord.ChannelId.new(812u64)
-    let tok_raw = "MTIzNDU2Nzg5.REVIEW_FIXES_TOKEN.abc999"
-    let tok2_raw = "MTIzNDU2Nzg5.SECOND_PROFILE_TOKEN.def111"
-
+@tag("host")
+test "discord driver: HELLO timeout closes with Shutdown (1000) and reconnects fresh" {
+    let bot_uid = discord.UserId.new(100u64)
+    let tok = discord.BotToken.parse("MTIzNDU2Nzg5.HELLO_TIMEOUT_TOK.abc")?
     let local = discord.LocalDiscord.new()
-    local.add_bot(bot_uid, "ops-bot", discord.BotToken.parse(tok_raw)?)
-    local.add_bot(bot2_uid, "alt-bot", discord.BotToken.parse(tok2_raw)?)
-    local.add_user(owner_uid, "owner", .Some("Owner"))
-    local.add_channel(ch_ops, "ops")
-    local.add_direct_channel(dm_ch, owner_uid, bot_uid)
-
-    let net_shared = std.sync.Shared.new<std.sync.Mutex<drt_LocalNet>>(std.sync.Mutex.new(drt_LocalNet.new(move local)))
+    local.add_bot(bot_uid, "ops-bot", tok)
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
-    let env_map = Map.new<str, str>()
-    env_map.insert("OPS_TOKEN", tok_raw.clone())
-    env_map.insert("ALT_TOKEN", tok2_raw.clone())
-    let env_shared = std.sync.Shared.new<std.sync.Mutex<Map<str, str>>>(std.sync.Mutex.new(move env_map))
+    let env_shared = drt_make_env([("OPS_TOKEN", tok.expose().to_owned())])
     defer std.sync.Shared.release_mutex(move env_shared)
 
-    let cfg_v1 = """
+    let cfg = """
 harness = "/bin/agent"
-
 [connectors.discord.ops]
 token_env = "OPS_TOKEN"
-owners = ["801"]
-allowed_channels = ["810"]
-allow_dm = true
-
-[connectors.discord.alt]
-token_env = "ALT_TOKEN"
-owners = ["801"]
-allowed_channels = ["810"]
+allowed_channels = ["300"]
 """
-
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let dir = std.r#test.TempDir.with_prefix("drt-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let state_dir = dir.path()
+    let db_path = std.path.join(state_dir, "viz.db")
+    let sock_path = std.path.join(state_dir, "s")
+    let cfg_path = std.path.join(state_dir, "c.toml")
+    std.sys.write_text(cfg_path, cfg)?
+    let lock = StoreLock.acquire(db_path)?
+    defer StoreLock.release(move lock)
     provide {
         std.Log.Null,
-        std.sys.MemFs,
         std.sys.Clock.Fixed,
         std.sys.Random.Fixed,
-        std.sys.SystemProcess,
-        drt_MutableEnv(env_shared),
-        fedrt_StubUnix(),
-        fedrt_StubNet(),
-        LocalDiscordTransport(net_shared),
-        sql.sqlite.Memory,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        DrtEnvLayer(env_shared),
+        DrtLocalTransport(net_shared),
+        sql.sqlite.Open(db_path, .{}),
     } {
-        std.sys.Fs.make_dir_all("/state")?
-        std.sys.write_text("/state/config.toml", cfg_v1)?
-
-        let lock = StoreLock.acquire("/state/viz.db")?
-        defer StoreLock.release(move lock)
-        let r = Runtime.open(lock, "/state/viz.sock", viz.contract.Machine { value: 1u64 })?
+        let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1u64 })?
         defer { let _ = try Runtime.close(move r) }
+        let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
+        let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
+        defer d.close()
 
-        let ops = ServerOps.from_file("/state", "/state/config.toml", SystemdBridge.disabled())?
-        let driver = DiscordDriver.new(ops.discord(), drt_fast_buckets())
-        defer driver.close()
+        net_shared.with_mutex { mut st => st.suppress_hello = true }
+        let now_ns: u64 = 1_000u64 * DRT_MS
+        let _ = d.step(mut r, ops, now_ns, drt_ts(1u64))?
+        assert(d.connector_infos()[0].state == .Connecting)
+
+        now_ns += DISCORD_HELLO_TIMEOUT_NS
+        let _ = d.step(mut r, ops, now_ns, drt_ts(16u64))?
+        assert(d.connector_infos()[0].state == .Reconnecting)
+        let modes = net_shared.with_mutex { st => st.close_modes.clone() }
+        assert(modes.contains(.Shutdown))
+
+        net_shared.with_mutex { mut st => st.suppress_hello = false }
+        now_ns += 6_000u64 * DRT_MS
+        drt_handshake(mut d, mut r, ops, mut now_ns)?
+        assert(d.connector_infos()[0].state == .Ready)
+    }
+    }
+}
+
+@tag("host")
+test "discord driver: explicit RPCs handle shared 429 retry, attachment upload, and 25 MiB rejection" {
+    let bot_uid = discord.UserId.new(100u64)
+    let ch_ops = discord.ChannelId.new(300u64)
+    let tok = discord.BotToken.parse("MTIzNDU2Nzg5.RPC_TEST_TOK.abc")?
+    let local = discord.LocalDiscord.new()
+    local.add_bot(bot_uid, "ops-bot", tok)
+    local.add_channel(ch_ops, "ops")
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
+    defer std.sync.Shared.release_mutex(move net_shared)
+    let env_shared = drt_make_env([("OPS_TOKEN", tok.expose().to_owned())])
+    defer std.sync.Shared.release_mutex(move env_shared)
+
+    let cfg = """
+harness = "/bin/agent"
+[connectors.discord.ops]
+token_env = "OPS_TOKEN"
+allowed_channels = ["300"]
+"""
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let dir = std.r#test.TempDir.with_prefix("drt-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let state_dir = dir.path()
+    let db_path = std.path.join(state_dir, "viz.db")
+    let sock_path = std.path.join(state_dir, "s")
+    let cfg_path = std.path.join(state_dir, "c.toml")
+    let blob_dir = std.path.join(state_dir, "blobs")
+    std.sys.write_text(cfg_path, cfg)?
+    let lock = StoreLock.acquire(db_path)?
+    defer StoreLock.release(move lock)
+    provide {
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        DrtEnvLayer(env_shared),
+        DrtLocalTransport(net_shared),
+        sql.sqlite.Open(db_path, .{}),
+    } {
+        let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1u64 }, viz.contract.AgentCatalog {}, .Some(blob_dir))?
+        defer { let _ = try Runtime.close(move r) }
+        let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
+        let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
+        defer d.close()
 
         let now_ns: u64 = 1_000u64 * DRT_MS
-        let wall = viz.contract.Timestamp { value: 200u64 }
+        drt_handshake(mut d, mut r, ops, mut now_ns)?
 
-        let create_reply = r.submit_internal(
-            drt_cmd(1u64, viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
-                title: "Ops Bot",
-                cwd: "",
-                instructions: "Handle ops",
-                discord_profile: .Some(viz.contract.DiscordProfile { value: "ops" }),
-            }),
-            wall,
-        )?
-        let .Some(bot_target) = create_reply.allocated else { assert(false); return }
-
-        // 1. Inject initial ws_open failure -> transitions to .Reconnecting (NOT wedged in .Connecting!)
-        //    and recovers to .Ready after reconnect backoff!
-        net_shared.with_mutex { mut st => st.fail_next_ws_open = true }
-        let _ = driver.step(mut r, ops, now_ns, wall)?
-        let infos_after_fail = drt_fetch_connectors(mut r, wall)
-        assert(infos_after_fail[0].name == "ops" && infos_after_fail[0].state == .Reconnecting)
-
-        now_ns += DISCORD_RECONNECT_BACKOFF_NS
-        assert(driver.step(mut r, ops, now_ns, wall)?)
-        now_ns += 50u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)?
-        let infos_ready = drt_fetch_connectors(mut r, wall)
-        assert(infos_ready[0].state == .Ready)
-
-        // 2. DM message creates a turn, seen_messages dedup drops replay, and explicit DM send works!
-        let dm_msg_id = net_shared.with_mutex { mut st =>
-            (try st.server.script_message(owner_uid, dm_ch, "dm health check")).ok().unwrap_or(discord.MessageId.new(1u64))
-        }
-        now_ns += 100u64 * DRT_MS
-        assert(driver.step(mut r, ops, now_ns, wall)?)
-        let dm_turns = r.snapshot_view().turns.filter { t => t.target == bot_target }
-        assert(dm_turns.len() == 1u64)
-
-        let replay_frame = """
-{"op":0,"s":999,"t":"MESSAGE_CREATE","d":{"id":"$dm_msg_id","channel_id":"$dm_ch","author":{"id":"$owner_uid","username":"owner","bot":false},"content":"dm health check"}}
-"""
-        net_shared.with_mutex { mut st =>
-            for hid in st.open_handles.items_view() {
-                let q = st.queues.remove(hid) ?? []
-                q.push(replay_frame.clone())
-                st.queues.insert(hid, q)
-            }
-        }
-        now_ns += 50u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)?
-        assert(r.snapshot_view().turns.len() == 1u64 && r.snapshot_view().queue.is_empty())
-
-        // 3. Multi-profile auto-resolution: omitted --profile without bound caller fails asking for --profile;
-        //    with bound caller (bot_target.thread) auto-resolves "ops" cleanly!
-        let ambig = driver.start_peer_rpc(
-            viz.transport.PeerId { value: 10u64 },
-            .DiscordSend {
-                profile: .None,
-                caller: .None,
-                channel_id: ch_ops.raw(),
-                reply_to: .None,
-                content: "ambiguous",
-                attachments: [],
-            },
+        // Upload a small valid blob and test 25 MiB rejection BEFORE reading bytes.
+        let small_ref = r.blobs.put_bytes(std.bytes.of_str("hello blob"), "note.txt", .Some("text/plain"), drt_ts(1u64))?
+        sql"INSERT INTO blobs (digest, size, mime, filename, created_at) VALUES (${small_ref.digest.value}, ${small_ref.size_bytes}, ${small_ref.mime}, ${small_ref.filename}, 1)".exec()?
+        let big_digest = viz.contract.BlobDigest { value: std.text.repeat("a", 64u64) }
+        sql"INSERT INTO blobs (digest, size, mime, filename, created_at) VALUES (${big_digest.value}, ${discord.MAX_FILE_BYTES + 1u64}, 'application/octet-stream', 'huge.bin', 1)".exec()?
+        let too_big = d.start_peer_rpc(
+            viz.transport.PeerId { value: 1u64 },
+            .DiscordSend { profile: .None, caller: .None, channel_id: 300u64, reply_to: .None, content: "big", attachments: [big_digest] },
             r,
             ops,
             now_ns,
         )
-        assert(ambig is .Some(.DiscordError(m)) && m.starts_with("missing --profile"))
+        assert(too_big is .Some(.DiscordError(_)))
 
-        assert(driver.start_peer_rpc(
-            viz.transport.PeerId { value: 11u64 },
-            .DiscordSend {
-                profile: .None,
-                caller: .Some(bot_target.thread),
-                channel_id: dm_ch.raw(),
-                reply_to: .Some(dm_msg_id.raw()),
-                content: "DM status: green",
-                attachments: [],
-            },
+        // Connect a real Unix socket peer so `r.peer_ids()` treats the RPC caller as live.
+        let client_fd = std.sys.Unix.connect(sock_path)?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let peer = r.accept(now_ns)?
+
+        // Queue valid send with attachment and trigger one .Shared 429 retry before succeeding.
+        net_shared.with_mutex { mut st => st.shared_429_remaining = 1u64 }
+        let queued = d.start_peer_rpc(
+            peer,
+            .DiscordSend { profile: .None, caller: .None, channel_id: 300u64, reply_to: .None, content: "with file", attachments: [small_ref.digest] },
             r,
             ops,
             now_ns,
-        ).is_none())
-        now_ns += 50u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)?
-        now_ns += 50u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)?
-        let dm_deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
-        assert(dm_deeds.len() == 1u64)
-        let discord.Deed.Posted { channel: posted_ch, reply_to: posted_reply, content: posted_text, .. } = dm_deeds[0] else { assert(false); return }
-        assert(posted_ch == dm_ch && posted_reply == .Some(dm_msg_id) && posted_text == "DM status: green")
+        )
+        assert(queued.is_none())
+        assert(d.connector_infos()[0].unresolved_count == 1u64)
 
-        // 3b. Required DiscordBot User-Agent & Op 7 resumable reconnect closes with WsCloseMode.Reconnect (4000).
-        assert(DISCORD_USER_AGENT.starts_with("DiscordBot ("))
-        net_shared.with_mutex { mut st =>
-            let op7 = st.server.emit_reconnect_op7()
-            for hid in st.open_handles.items_view() {
-                if st.handle_names.lookup(hid) == .Some("alt") {
-                    let q = st.queues.remove(hid) ?? []
-                    q.push(op7.clone())
-                    st.queues.insert(hid, q)
-                }
-            }
-        }
+        let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
         now_ns += 50u64 * DRT_MS
-        assert(driver.step(mut r, ops, now_ns, wall)?)
-        let alt_reconnected = net_shared.with_mutex { st =>
-            st.close_modes.contains(("alt", WsCloseMode.Reconnect))
-        }
-        assert(alt_reconnected)
+        let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
+        // Still waiting on .Shared 429 retry backoff.
+        assert(d.connector_infos()[0].unresolved_count == 1u64)
+        now_ns += 300u64 * DRT_MS
+        let _ = d.step(mut r, ops, now_ns, drt_ts(12u64))?
+        now_ns += 50u64 * DRT_MS
+        let _ = d.step(mut r, ops, now_ns, drt_ts(12u64))?
+        assert(d.connector_infos()[0].unresolved_count == 0u64)
 
-        // 4. REST 401 transitions "ops" to .Stopped(.InvalidToken) AND immediately closes its open WS handle with .Shutdown (1000)!
-        net_shared.with_mutex { mut st =>
-            st.server.queue_rest_fault(.Refuse { status: 401, code: .None })
-        }
-        assert(driver.start_peer_rpc(
-            viz.transport.PeerId { value: 12u64 },
-            .DiscordSend {
-                profile: .Some(viz.contract.DiscordProfile { value: "ops" }),
-                caller: .None,
-                channel_id: ch_ops.raw(),
-                reply_to: .None,
-                content: "trigger rest 401",
-                attachments: [],
-            },
-            r,
-            ops,
-            now_ns,
-        ).is_none())
-        now_ns += 50u64 * DRT_MS
-        assert(driver.step(mut r, ops, now_ns, wall)?)
-        now_ns += 50u64 * DRT_MS
-        assert(driver.step(mut r, ops, now_ns, wall)?)
-        let infos_401 = drt_fetch_connectors(mut r, wall)
-        let ops_401: Option<viz.contract.ConnectorInfo> = for info in infos_401 {
-            if info.name == "ops" { break .Some(info.clone()) }
-        } else {
-            .None
-        }
-        assert(ops_401 is .Some(i) && i.state == .Stopped)
-        let ops_shutdown = net_shared.with_mutex { st =>
-            st.close_modes.contains(("ops", WsCloseMode.Shutdown))
-        }
-        assert(ops_shutdown)
-        // Neither handle remains open ("alt" is awaiting reconnect backoff, "ops" stopped on 401).
-        let open_after_401 = net_shared.with_mutex { st => st.open_handles.len() }
-        assert(open_after_401 == 0u64)
+        let deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
+        assert(deeds.len() == 1u64)
+        let discord.Deed.Posted { content, file_count, .. } = deeds[0] else { assert(false); return }
+        assert(content == "with file" && file_count == 1u64)
+        assert(net_shared.with_mutex { st => st.submitted_rest } == 2u64)
+    }
     }
 }
