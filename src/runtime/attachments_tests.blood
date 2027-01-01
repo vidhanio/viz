@@ -86,41 +86,74 @@ test "render_acp_prompt uses canonical web MIME from header, rejects spoofed/non
         }
     }
     assert saw_png
-    // Non-web BMP format falls back cleanly with a notice instead of emitting an unsupported ACP image block.
+    // Non-web BMP format falls back cleanly with an unsupported-format notice (not "unreadable").
     assert notices.len() == 1
     assert notices[0].contains("bitmap.bmp")
+    assert notices[0].contains("unsupported image format (bmp)")
     // Notice header in first text block includes the fallback notice.
     let .Text(header_text) = blocks[0] else { assert(false); return }
     assert header_text.contains("[Attachment notices]")
     assert header_text.contains("bitmap.bmp")
 }
 
-test "render_acp_prompt includes in-loop frame-limit notices in the [Attachment notices] header" {
-    let png = make_sample_png(2u32, 2u32)?
-    let png_digest = viz.core.BlobDigest.from_bytes(png)
-    let png_ref = viz.core.BlobRef {
-        digest: png_digest.clone(),
-        size_bytes: png.len(),
-        mime: "image/png",
-        filename: "tight.png",
+test "render_acp_prompt includes in-loop frame-limit notices in [Attachment notices] header and stays within ACP frame budget" {
+    // Build a valid ~192 KiB noisy PNG so repeated attachments realistically push past 4 MiB acp.MAX_FRAME
+    // while keeping the text prompt strictly within acp.MAX_INPUT (2 MiB).
+    let w = 256u32
+    let h = 256u32
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    let state: u64 = 0x9e3779b97f4a7c15u64
+    for _ in 0u64..(w.to_u64() * h.to_u64()) {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        pixels.push((state >> 56u64).to_u8())
+        pixels.push((state >> 48u64).to_u8())
+        pixels.push((state >> 40u64).to_u8())
+        pixels.push(255u8)
     }
+    let big_png = image.png_encode(image.Image { w, h, pixels: move pixels })?
+    let png_digest = viz.core.BlobDigest.from_bytes(big_png)
     let bytes_map: Map<viz.core.BlobDigest, Vec<u8>> = Map.new<viz.core.BlobDigest, Vec<u8>>()
-    bytes_map.insert(png_digest.clone(), png)
+    let png_len = big_png.len()
+    bytes_map.insert(png_digest.clone(), move big_png)
 
-    // First attachment fills a FileFallback line; prompt pushes approx_frame right up to acp.MAX_FRAME
-    // so the valid PNG hits the in-loop frame-limit fallback path AFTER the delivery loop started.
-    let big_prompt = std.text.repeat("x", acp.MAX_FRAME - 600u64)
-    let slots: Vec<viz.core.AttachmentSlot> = [
-        viz.core.AttachmentSlot { position: 0u64, blob: png_ref },
-    ]
-    let (blocks, notices) = render_acp_prompt(big_prompt, slots.view_of(), bytes_map, true)
+    // Realistic prompt well within acp.MAX_INPUT plus 20 image slots so early images fit and
+    // later images spill into the in-loop frame-limit fallback path.
+    let valid_prompt = std.text.repeat("x", 1_000_000u64)
+    let slots: Vec<viz.core.AttachmentSlot> = []
+    for idx in 0u64..20u64 {
+        slots.push(viz.core.AttachmentSlot {
+            position: idx,
+            blob: viz.core.BlobRef {
+                digest: png_digest.clone(),
+                size_bytes: png_len,
+                mime: "image/png",
+                filename: "img-$idx.png",
+            },
+        })
+    }
+    let (blocks, notices) = render_acp_prompt(valid_prompt, slots.view_of(), bytes_map, true)
 
-    assert notices.len() == 1
-    assert notices[0].contains("tight.png")
+    assert !notices.is_empty()
     assert notices[0].contains("ACP frame limit")
-    assert blocks.len() == 1
-    let .Text(body) = blocks[0] else { assert(false); return }
-    assert body.starts_with("[Attachment notices]\n")
-    assert body.contains("tight.png")
-    assert body.contains("ACP frame limit")
+    let image_blocks: u64 = 0u64
+    let total_text: u64 = 0u64
+    let total_payload: u64 = 0u64
+    for blk in blocks {
+        match blk {
+            .Text(t) => {
+                total_text += t.len()
+                total_payload += t.len()
+            }
+            .Image { data, mime_type } => {
+                image_blocks += 1u64
+                total_payload += data.len() + mime_type.len()
+            }
+        }
+    }
+    assert image_blocks > 0u64
+    assert total_text <= acp.MAX_INPUT
+    assert total_payload <= acp.MAX_FRAME
+    let .Text(first_text) = blocks[0] else { assert(false); return }
+    assert first_text.starts_with("[Attachment notices]\n")
+    assert first_text.contains("ACP frame limit")
 }

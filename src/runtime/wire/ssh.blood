@@ -49,9 +49,7 @@ pub struct SshTarget {
 priv fn ssh_is_ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
 priv fn ssh_is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 priv fn ssh_is_ascii_alnum(b: u8) -> bool { ssh_is_ascii_alpha(b) || ssh_is_ascii_digit(b) }
-priv fn ssh_is_ascii_hex(b: u8) -> bool { ssh_is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
 priv fn ssh_is_ctrl(b: u8) -> bool { b < 0x20 || b == 0x7f }
-priv fn ssh_is_ipv6_char(b: u8) -> bool { ssh_is_ascii_hex(b) || b == ':' || b == '.' }
 
 priv fn ssh_is_unquoted_shell_byte(b: u8) -> bool {
     ssh_is_ascii_alnum(b) || b == '_' || b == '.' || b == '/' || b == ':' || b == '=' || b == '+' || b == '@' || b == '-'
@@ -89,10 +87,7 @@ pub fn SshHost.parse(raw: str) -> SshHost fails { SshError } {
         if b == ':' { colons += 1 }
     }
     if colons > 0 {
-        if colons < 2 { fail .InvalidHost }
-        for i in 0u64..n {
-            if !ssh_is_ipv6_char(raw.byte(i)) { fail .InvalidHost }
-        }
+        let _ = std.sys.Ipv6Addr.parse(raw) catch { std.Malformed { .. } => fail .InvalidHost }
         return SshHost { value: raw.clone() }
     }
     if !ssh_is_ascii_alnum(first) { fail .InvalidHost }

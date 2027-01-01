@@ -547,7 +547,7 @@ allowed_channels = ["300"]
         drt_handshake(mut d, mut r, ops, mut now_ns)?
 
         // Upload a small valid blob and test 25 MiB rejection BEFORE reading bytes.
-        let small_ref = r.blobs.put_bytes(std.bytes.of_str("hello blob"), "note.txt", .Some("text/plain"), drt_ts(1u64))?
+        let small_ref = r.blobs.put_bytes(std.bytes.of_str("hello blob"), "note.txt", .Some("text/plain"))?
         sql"INSERT INTO blobs (digest, size, mime, filename, created_at) VALUES (${small_ref.digest.value}, ${small_ref.size_bytes}, ${small_ref.mime}, ${small_ref.filename}, 1)".exec()?
         let big_digest = viz.core.BlobDigest { value: std.text.repeat("a", 64u64) }
         sql"INSERT INTO blobs (digest, size, mime, filename, created_at) VALUES (${big_digest.value}, ${discord.MAX_FILE_BYTES + 1u64}, 'application/octet-stream', 'huge.bin', 1)".exec()?

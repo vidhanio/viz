@@ -83,7 +83,6 @@ pub fn BlobStore.put_bytes(
     bytes: [u8],
     filename: str,
     explicit_mime: Option<str>,
-    _now: viz.core.Timestamp,
 ) -> viz.core.BlobRef needs { std.sys.Fs } fails { viz.core.BlobError } {
     if bytes.len() == 0 { fail .EmptyInput }
     if bytes.len() > store.limits.max_blob_bytes { fail .TooLarge }
@@ -94,13 +93,25 @@ pub fn BlobStore.put_bytes(
     let dir = store.shard_dir(digest)?
     let path = std.path.join(dir, digest.value)
 
+    let root_existed = (try std.sys.Fs.exists(store.root)) == .Ok(true)
+    let dir_existed = (try std.sys.Fs.exists(dir)) == .Ok(true)
     std.sys.Fs.make_dir_all(dir) catch { _ => fail .Io }
+    if !root_existed {
+        if (try std.path.parent(store.root)) is .Ok(parent) && !parent.is_empty() {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) catch { _ => fail .Io }
+        }
+    }
+    if !dir_existed {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(store.root)) catch { _ => fail .Io }
+    }
 
     match try std.sys.Fs.read_regular_bounded_nofollow(path, store.limits.max_blob_bytes) {
         .Ok(existing) => {
             if viz.core.BlobDigest.from_bytes(existing.view_of()) != digest {
                 fail .DigestMismatch
             }
+            // Re-sync shard dir so retries after a post-rename SyncDir failure remain crash-durable.
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { _ => fail .Io }
         }
         .Err(std.sys.IoError { kind: .NotFound, .. }) => {
             let af = std.sys.AtomicFile.create(path, 0o600u32) catch { _ => fail .Io }
@@ -139,19 +150,32 @@ pub fn BlobStore.get_bytes(
     move vec
 }
 
-priv fn is_blob_temp_name(name: str) -> bool {
-    name.contains(".tmp.") || name.contains(".blood-tmp-")
+priv fn is_hex_shard_dir(name: str) -> bool {
+    if name.len() != 2u64 { return false }
+    let b0 = name.byte(0)
+    let b1 = name.byte(1)
+    let hex0 = (b0 >= '0' && b0 <= '9') || (b0 >= 'a' && b0 <= 'f')
+    let hex1 = (b1 >= '0' && b1 <= '9') || (b1 >= 'a' && b1 <= 'f')
+    hex0 && hex1
 }
 
-/// Best-effort sweep of leftover temp files (`.tmp.*` and `AtomicFile` `.blood-tmp-*`)
-/// under the blob root and its shard directories. Continues past unreadable entries.
+priv fn is_blob_temp_name(name: str) -> bool {
+    name.starts_with(".") && (name.contains(".tmp.") || name.contains(".blood-tmp-"))
+}
+
+/// Best-effort sweep of leftover temp files (`.<...>.tmp.*` and `AtomicFile` `.<...>.blood-tmp-*`)
+/// under a real (non-symlink) blob root and its 2-hex-char shard directories. Continues past unreadable entries.
 pub fn BlobStore.sweep_temp_files(store: BlobStore) -> u64 needs { std.sys.Fs } {
+    let .Ok(root_st) = try std.sys.Fs.lstat(store.root) else { return 0u64 }
+    if !(root_st.kind is .Dir) { return 0u64 }
     let .Ok(top_entries) = try std.sys.Fs.list(store.root) else { return 0u64 }
     let removed: u64 = 0u64
     for entry in top_entries {
         let entry_path = std.path.join(store.root, entry.name)
         match entry.kind {
-            .Dir => {
+            .Dir if is_hex_shard_dir(entry.name) => {
+                let .Ok(shard_st) = try std.sys.Fs.lstat(entry_path) else { continue }
+                if !(shard_st.kind is .Dir) { continue }
                 let .Ok(shard_entries) = try std.sys.Fs.list(entry_path) else { continue }
                 for child in shard_entries {
                     if child.kind is .File && is_blob_temp_name(child.name) {
@@ -162,11 +186,9 @@ pub fn BlobStore.sweep_temp_files(store: BlobStore) -> u64 needs { std.sys.Fs } 
                     }
                 }
             }
-            .File => {
-                if is_blob_temp_name(entry.name) {
-                    if (try std.sys.Fs.remove(entry_path)) is .Ok(_) {
-                        removed += 1u64
-                    }
+            .File if is_blob_temp_name(entry.name) => {
+                if (try std.sys.Fs.remove(entry_path)) is .Ok(_) {
+                    removed += 1u64
                 }
             }
             _ => {}

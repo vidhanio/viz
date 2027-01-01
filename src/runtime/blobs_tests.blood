@@ -1,9 +1,5 @@
 namespace viz.runtime
 
-priv fn blob_ts(seconds: u64) -> viz.core.Timestamp {
-    viz.core.Timestamp { value: seconds * 1_000_000_000u64 }
-}
-
 priv fn make_test_png(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
     let count = w.to_u64() * h.to_u64()
     let pixels: Vec<u8> = Vec.with_capacity<u8>(count * 4)
@@ -30,7 +26,7 @@ test "retrieve-a-saved-image" {
         let store = BlobStore.new("/state/blobs", limits)
 
         // 1. Save a real PNG to the blob store and retrieve exact bytes.
-        let saved = store.put_bytes(png_bytes, "diagram.png", .None, blob_ts(10))?
+        let saved = store.put_bytes(png_bytes, "diagram.png", .None)?
         assert saved.filename == "diagram.png"
         assert saved.mime == "image/png"
         assert saved.size_bytes == png_bytes.len()
@@ -41,16 +37,16 @@ test "retrieve-a-saved-image" {
         assert fetched == png_bytes
 
         // 2. Deduplicate identical content idempotently.
-        let dup = store.put_bytes(png_bytes, "copy.png", .None, blob_ts(15))?
+        let dup = store.put_bytes(png_bytes, "copy.png", .None)?
         assert dup.digest == saved.digest
 
         // 3. Reject oversized input cleanly with .TooLarge.
         let huge = Vec.filled<u8>(limits.max_blob_bytes + 1, 7u8)
-        assert (try store.put_bytes(huge, "huge.bin", .None, blob_ts(20))) == .Err(.TooLarge)
+        assert (try store.put_bytes(huge, "huge.bin", .None)) == .Err(.TooLarge)
 
         // 4. Independent blobs coexist cleanly.
-        let other = store.put_bytes(old_png_bytes, "old.png", .None, blob_ts(10))?
-        let fresh = store.put_bytes(fresh_unreferenced_bytes, "fresh.png", .None, blob_ts(95))?
+        let other = store.put_bytes(old_png_bytes, "old.png", .None)?
+        let fresh = store.put_bytes(fresh_unreferenced_bytes, "fresh.png", .None)?
         assert store.get_bytes(other.digest)? == old_png_bytes
         assert store.get_bytes(fresh.digest)? == fresh_unreferenced_bytes
 
@@ -75,7 +71,7 @@ test "blob store persists across real TempDir restart and enforces validation" {
             retention_ns: 30u64 * 1_000_000_000u64,
         }
         let store1 = BlobStore.new(blob_root, limits)
-        let saved = store1.put_bytes(png_bytes, "photo.png", .None, blob_ts(100))?
+        let saved = store1.put_bytes(png_bytes, "photo.png", .None)?
 
         // Reopen a fresh BlobStore against the same on-disk directory (simulating daemon restart).
         let store2 = BlobStore.new(blob_root, limits)
@@ -88,7 +84,7 @@ test "blob store persists across real TempDir restart and enforces validation" {
 
         // Verify empty input and invalid digest rejections.
         let empty: Vec<u8> = []
-        assert (try store2.put_bytes(empty, "empty.txt", .None, blob_ts(101))) == .Err(.EmptyInput)
+        assert (try store2.put_bytes(empty, "empty.txt", .None)) == .Err(.EmptyInput)
         assert (try viz.core.BlobDigest.parse("not-a-hex-digest")) == .Err(.InvalidDigest)
         assert (try viz.core.BlobDigest.parse(std.text.repeat("A", 64))) == .Err(.InvalidDigest)
         assert (try store2.get_bytes(viz.core.BlobDigest { value: "../escape" })) == .Err(.InvalidDigest)
@@ -101,17 +97,17 @@ test "blob store detects MIME via explicit override, content sniff, and extensio
         let png = make_test_png(1u32, 1u32, 1u8, 2u8, 3u8)?
 
         // Sniff beats misleading extension when bytes are real PNG.
-        let r_sniff = store.put_bytes(png, "opaque.dat", .None, blob_ts(1))?
+        let r_sniff = store.put_bytes(png, "opaque.dat", .None)?
         assert r_sniff.mime == "image/png"
 
         // Extension fallback refines plain text formats like JSON.
         let json_bytes = std.bytes.of_str("{\"ok\":true}\n")
-        let r_ext = store.put_bytes(json_bytes, "data.json", .None, blob_ts(2))?
+        let r_ext = store.put_bytes(json_bytes, "data.json", .None)?
         assert r_ext.mime == "application/json"
 
         // Explicit MIME override wins and is normalized to lowercase.
         let txt_bytes = std.bytes.of_str("hello")
-        let r_explicit = store.put_bytes(txt_bytes, "note.txt", .Some(" Text/Markdown "), blob_ts(3))?
+        let r_explicit = store.put_bytes(txt_bytes, "note.txt", .Some(" Text/Markdown "))?
         assert r_explicit.mime == "text/markdown"
     }
 }
@@ -122,19 +118,19 @@ test "blob store validates explicit_mime and filename" {
         let data = std.bytes.of_str("hello blob")
 
         // Invalid explicit MIME values rejected.
-        assert (try store.put_bytes(data, "ok.txt", .Some(""), blob_ts(1))) == .Err(.Io)
-        assert (try store.put_bytes(data, "ok.txt", .Some("not-a-mime"), blob_ts(1))) == .Err(.Io)
-        assert (try store.put_bytes(data, "ok.txt", .Some("text/plain\r\nX-Bad: 1"), blob_ts(1))) == .Err(.Io)
-        assert (try store.put_bytes(data, "ok.txt", .Some("text/plain; evil"), blob_ts(1))) == .Err(.Io)
+        assert (try store.put_bytes(data, "ok.txt", .Some(""))) == .Err(.Io)
+        assert (try store.put_bytes(data, "ok.txt", .Some("not-a-mime"))) == .Err(.Io)
+        assert (try store.put_bytes(data, "ok.txt", .Some("text/plain\r\nX-Bad: 1"))) == .Err(.Io)
+        assert (try store.put_bytes(data, "ok.txt", .Some("text/plain; evil"))) == .Err(.Io)
 
         // Invalid filenames rejected.
-        assert (try store.put_bytes(data, "../escape.txt", .None, blob_ts(1))) == .Err(.Io)
-        assert (try store.put_bytes(data, "sub/file.txt", .None, blob_ts(1))) == .Err(.Io)
-        assert (try store.put_bytes(data, "bad\nname.txt", .None, blob_ts(1))) == .Err(.Io)
+        assert (try store.put_bytes(data, "../escape.txt", .None)) == .Err(.Io)
+        assert (try store.put_bytes(data, "sub/file.txt", .None)) == .Err(.Io)
+        assert (try store.put_bytes(data, "bad\nname.txt", .None)) == .Err(.Io)
 
         // Existing valid blob is preserved across duplicate put_bytes calls.
-        let b1 = store.put_bytes(data, "ok.txt", .Some("text/plain"), blob_ts(3))?
-        let b2 = store.put_bytes(data, "ok2.txt", .Some("text/plain"), blob_ts(3))?
+        let b1 = store.put_bytes(data, "ok.txt", .Some("text/plain"))?
+        let b2 = store.put_bytes(data, "ok2.txt", .Some("text/plain"))?
         assert b1.digest == b2.digest
         assert store.get_bytes(b1.digest)? == data
     }
@@ -147,7 +143,7 @@ test "blob store creates blobs with restrictive 0600 permissions" {
         defer std.r#test.TempDir.close(move dir)?
 
         let store = BlobStore.new(dir.join("blobs")?)
-        let saved = store.put_bytes(std.bytes.of_str("private-blob"), "secret.txt", .None, blob_ts(10))?
+        let saved = store.put_bytes(std.bytes.of_str("private-blob"), "secret.txt", .None)?
         let path = store.blob_path(saved.digest)?
         let st = std.sys.Fs.lstat(path)?
         assert (st.mode.to_u32() & 0o777u32) == 0o600u32
@@ -161,23 +157,31 @@ test "blob store sweep_temp_files removes leftover tmp and blood-tmp files and c
 
         let store = BlobStore.new("/sweep-blobs")
         let data = std.bytes.of_str("keep-me")
-        let saved = store.put_bytes(data, "keep.txt", .Some("text/plain"), blob_ts(1))?
+        let saved = store.put_bytes(data, "keep.txt", .Some("text/plain"))?
         let shard_dir = store.shard_dir(saved.digest)?
 
-        // Seed leftover legacy `.tmp.*` and `AtomicFile` `.blood-tmp-*` files.
+        // Seed leftover legacy `.tmp.*` and `AtomicFile` `.blood-tmp-*` files plus unrelated files.
         let legacy_tmp = std.path.join(shard_dir, ".abc.tmp.1.2.3.0")
         let atomic_tmp = std.path.join(shard_dir, ".def.blood-tmp-10-1")
         let root_tmp = std.path.join(store.root, ".root.blood-tmp-10-2")
+        let unrelated_file = std.path.join(shard_dir, "report.tmp.csv")
+        let non_shard_dir = std.path.join(store.root, "notes")
+        let non_shard_tmp = std.path.join(non_shard_dir, ".keep.tmp.1")
+        std.sys.Fs.make_dir_all(non_shard_dir)?
         std.sys.Fs.write(legacy_tmp, std.bytes.of_str("stale-legacy"))?
         std.sys.Fs.write(atomic_tmp, std.bytes.of_str("stale-atomic"))?
         std.sys.Fs.write(root_tmp, std.bytes.of_str("stale-root"))?
+        std.sys.Fs.write(unrelated_file, std.bytes.of_str("keep-csv"))?
+        std.sys.Fs.write(non_shard_tmp, std.bytes.of_str("keep-non-shard"))?
 
         let removed = store.sweep_temp_files()
         assert removed == 3u64
         assert !(std.sys.Fs.exists(legacy_tmp)?)
         assert !(std.sys.Fs.exists(atomic_tmp)?)
         assert !(std.sys.Fs.exists(root_tmp)?)
-        // Real committed blob is untouched.
+        // Unrelated files, non-hex subdirs, and real committed blobs are untouched.
+        assert std.sys.Fs.exists(unrelated_file)?
+        assert std.sys.Fs.exists(non_shard_tmp)?
         assert store.get_bytes(saved.digest)? == data
     }
 }
@@ -189,14 +193,14 @@ priv layer BlobCutTarget(
 ): std.sim.CutSweepTarget needs { std.sys.Fs } {
     fn setup() fails { std.sys.IoError } {
         let store = BlobStore.new(root)
-        match try store.put_bytes(seed_bytes.view_of(), "seed.bin", .Some("application/octet-stream"), blob_ts(1)) {
+        match try store.put_bytes(seed_bytes.view_of(), "seed.bin", .Some("application/octet-stream")) {
             .Ok(_) => {}
             .Err(_) => fail std.sys.IoError { kind: .Other { code: std.sim.CUT_ERRNO }, path: root.clone() }
         }
     }
     fn run() fails { std.sys.IoError } {
         let store = BlobStore.new(root)
-        match try store.put_bytes(new_bytes.view_of(), "new.bin", .Some("application/octet-stream"), blob_ts(2)) {
+        match try store.put_bytes(new_bytes.view_of(), "new.bin", .Some("application/octet-stream")) {
             .Ok(_) => {}
             .Err(_) => fail std.sys.IoError { kind: .Other { code: std.sim.CUT_ERRNO }, path: root.clone() }
         }
@@ -221,7 +225,7 @@ priv layer BlobCutTarget(
     }
 }
 
-test "blob store put_bytes never leaves a torn or corrupt blob across SimFs cut sweep" {
+test "blob store put_bytes is crash-durable across SimFs cut sweep and post-commit power loss" {
     let seed_bytes = std.bytes.of_str("pre-existing-durable-blob-contents")
     let new_bytes = Vec.filled<u8>(8192u64, 0x5Au8)
     let root = "/cut-blobs"
@@ -233,6 +237,15 @@ test "blob store put_bytes never leaves a torn or corrupt blob across SimFs cut 
                 assert sweep.edges() > 0u64
                 assert sweep.checks() > 0u64
                 assert sweep.passed()
+            }
+            // Successful put_bytes into a brand-new root+shard MUST survive every power-loss seed
+            // (proves parent/shard directory syncs + AtomicFile.commit_durable are actually enforced).
+            let store = BlobStore.new(root)
+            for seed in 0u64..std.sim.CUT_CRASH_SEEDS {
+                let _ = std.sim.Disk.run(.Reset)?
+                let saved = store.put_bytes(new_bytes.view_of(), "new.bin", .Some("application/octet-stream"))?
+                let _ = std.sim.Disk.run(.CutCrash { seed })?
+                assert store.get_bytes(saved.digest)? == new_bytes
             }
         }
     }

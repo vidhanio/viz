@@ -264,9 +264,9 @@ test "mixed attachment order, ACP image block encoding, and fallback notices" {
         let txt_bytes = std.bytes.of_str("error at line 42\n")
         let corrupt_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8]
 
-        let img_ref = store.put_bytes(png_bytes, "screen.png", .None, rt_blob_ts(1))?
-        let txt_ref = store.put_bytes(txt_bytes, "trace.txt", .None, rt_blob_ts(2))?
-        let bad_ref = store.put_bytes(corrupt_bytes, "broken.png", .Some("image/png"), rt_blob_ts(3))?
+        let img_ref = store.put_bytes(png_bytes, "screen.png", .None)?
+        let txt_ref = store.put_bytes(txt_bytes, "trace.txt", .None)?
+        let bad_ref = store.put_bytes(corrupt_bytes, "broken.png", .Some("image/png"))?
 
         let slots: Vec<viz.core.AttachmentSlot> = [
             viz.core.AttachmentSlot { position: 0, blob: img_ref.clone() },

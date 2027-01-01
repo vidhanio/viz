@@ -49,6 +49,8 @@ test "SshHost rejects option injection, shell metacharacters, whitespace, and em
         "[]",
         "[not-ipv6]",
         "[::1",
+        ":::",
+        "1::2::3",
         "127.0.0.1:22",
         "example.com:22",
         "host\0nul",

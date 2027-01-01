@@ -350,7 +350,7 @@ priv fn handle_put_blob(
     mime: Option<str>,
     now: viz.core.Timestamp,
 ) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
-    match try blobs.put_bytes(bytes, filename, mime, now) {
+    match try blobs.put_bytes(bytes, filename, mime) {
         .Err(err) => .Refused(err)
         .Ok(stored) => {
             let .Ok(canonical) = try save_blob_metadata(stored, now) else { fail .Storage }
@@ -384,16 +384,22 @@ priv fn handle_cleanup_blobs(
 ) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
     let referenced = store.state.referenced_blobs()
     let .Ok((removed_digests, retained)) = try delete_eligible_unreferenced_blobs(referenced, retention_ns, now) else { fail .Storage }
+    let unlinked: u64 = 0u64
+    let had_io_error = false
     for digest in removed_digests {
-        let .Ok(path) = try blobs.blob_path(digest) else { continue }
+        let .Ok(path) = try blobs.blob_path(digest) else {
+            had_io_error = true
+            continue
+        }
         // Continue on error so one unreadable/locked file does not abort GC for the rest.
         match (try std.sys.Fs.remove(path)) {
-            .Ok(_) => {}
-            .Err(_) => {}
+            .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => unlinked += 1u64
+            .Err(_) => had_io_error = true
         }
     }
     let _ = blobs.sweep_temp_files()
-    .BlobsCleaned { removed: removed_digests.len(), retained }
+    if had_io_error { return .Refused(.Io) }
+    .BlobsCleaned { removed: unlinked, retained }
 }
 
 /// Authoritative request dispatcher shared by Unix socket peers (`Runtime.step`) and framed harnesses.
