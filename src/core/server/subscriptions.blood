@@ -91,13 +91,6 @@ priv fn catalog_is_paused(catalog: viz.core.Catalog, target: viz.core.Target) ->
     }
 }
 
-priv fn catalog_is_archived(catalog: viz.core.Catalog, target: viz.core.Target) -> bool {
-    match catalog_thread(catalog, target) {
-        .Some(conv) => conv.archived
-        .None => true
-    }
-}
-
 priv fn catalog_suppresses_wakeup(catalog: viz.core.Catalog, target: viz.core.Target) -> bool {
     match catalog_thread(catalog, target) {
         .Some(conv) => conv.paused || conv.archived
@@ -526,4 +519,29 @@ pub fn SubscriptionBook.drain_wakeups_for(mut b: SubscriptionBook, catalog: viz.
         let _ = b.delivered.insert(item.key)
     }
     .Some(move pw)
+}
+
+/// Marks a specific subset of `keys` for `subscriber` as delivered, keeping any
+/// remaining coalesced items pending for subsequent delivery.
+pub fn SubscriptionBook.mark_delivered_keys(mut b: SubscriptionBook, subscriber: viz.core.Target, keys: [WakeupKey]) {
+    let .Some(pw) = b.pending.remove(subscriber) else { return }
+    let done = Set.new<WakeupKey>()
+    for k in keys { let _ = done.insert(k) }
+    let remaining: Vec<WakeupItem> = []
+    for item in pw.items {
+        if done.contains(item.key) {
+            let _ = b.pending_keys.remove(item.key)
+            let _ = b.delivered.insert(item.key)
+        } else {
+            remaining.push(item.clone())
+        }
+    }
+    if !remaining.is_empty() {
+        b.pending.insert(subscriber, PendingWakeup {
+            id: pw.id,
+            subscriber,
+            items: remaining,
+            created_at: pw.created_at,
+        })
+    }
 }

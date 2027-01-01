@@ -158,7 +158,7 @@ pub fn State.plan_fire_timer(
 
     let revision = s.snapshot.revision.next()
     let dispatch = if enqueue {
-        s.plan_synthetic_dispatch(existing.target, existing.prompt, revision, now, true)?
+        s.plan_synthetic_dispatch(existing.target, existing.prompt, revision, now)?
     } else {
         SyntheticDispatch { next_queue_id: s.next_queue }
     }

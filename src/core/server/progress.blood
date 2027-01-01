@@ -208,7 +208,6 @@ fn State.plan_synthetic_dispatch(
     prompt: str,
     revision: viz.core.Revision,
     now: viz.core.Timestamp,
-    fail_on_queue_full: bool = false,
 ) -> SyntheticDispatch fails { NotFound } {
     let writable = (try s.check_thread_writable(target)).is_ok()
     if !writable || s.thread_paused(target) || s.thread_halted(target) {
@@ -233,8 +232,7 @@ fn State.plan_synthetic_dispatch(
         }
     }
     if s.snapshot.queue.len() >= viz.core.MAX_QUEUE || s.next_queue == std.u64.MAX {
-        if fail_on_queue_full { fail NotFound {} }
-        return SyntheticDispatch { next_queue_id: s.next_queue }
+        fail NotFound {}
     }
     let q = s.snapshot.queue_for(target)
     q.push(viz.core.QueueItem {
@@ -286,16 +284,42 @@ priv fn State.commit_synthetic_dispatch(
     (new_turn_delta, queue_delta)
 }
 
-priv fn format_wakeup_prompt(pw: PendingWakeup) -> str {
+priv fn clip_utf8_prefix(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    text[0..text.floor_char_boundary(max_bytes)].clone()
+}
+
+priv fn take_fitting_wakeup_batch(pw: PendingWakeup) -> (Vec<WakeupKey>, str) {
+    if pw.items.is_empty() { return ([], "") }
+    let first = pw.items[0]
+    let single = "[Wakeup] ${first.summary}"
     if pw.items.len() == 1 {
-        let item = pw.items[0]
-        return "[Wakeup] ${item.summary}"
+        return ([first.key], clip_utf8_prefix(single, viz.core.MAX_PROMPT_BYTES))
     }
-    let out = "[Wakeups (${pw.items.len()})]\n"
+    let header_reserve: u64 = 32u64
+    let taken_keys: Vec<WakeupKey> = []
+    let lines: Vec<str> = []
+    let body_bytes: u64 = 0u64
     for item in pw.items {
-        out.push("- ${item.summary}\n")
+        let line = "- ${item.summary}\n"
+        if !taken_keys.is_empty() && header_reserve + body_bytes + line.len() > viz.core.MAX_PROMPT_BYTES {
+            break
+        }
+        if taken_keys.is_empty() && header_reserve + line.len() > viz.core.MAX_PROMPT_BYTES {
+            return ([first.key], clip_utf8_prefix(single, viz.core.MAX_PROMPT_BYTES))
+        }
+        taken_keys.push(item.key)
+        body_bytes += line.len()
+        lines.push(move line)
     }
-    out.trim()
+    if taken_keys.len() == 1 {
+        return (taken_keys, clip_utf8_prefix(single, viz.core.MAX_PROMPT_BYTES))
+    }
+    let out = "[Wakeups (${taken_keys.len()})]\n"
+    for line in lines {
+        out.push(line)
+    }
+    (taken_keys, out.trim().clone())
 }
 
 fn State.can_accept_synthetic_dispatch(s: State, target: viz.core.Target) -> bool {
@@ -307,21 +331,20 @@ fn State.can_accept_synthetic_dispatch(s: State, target: viz.core.Target) -> boo
     s.snapshot.queue.len() < viz.core.MAX_QUEUE && s.next_queue < std.u64.MAX
 }
 
-/// Plans atomic delivery of the next coalesced pending wakeup for a non-paused, non-archived,
-/// non-halted subscriber that can currently accept a turn or queued prompt without dropping it.
+/// Plans atomic delivery of the next coalesced pending wakeup batch that fits within
+/// `MAX_PROMPT_BYTES` for a subscriber that can currently accept a turn or queued prompt.
 pub fn State.plan_deliver_wakeup(s: State, now: viz.core.Timestamp) -> DeliveryPlan fails { NotFound } {
     let .Some(pw) = s.subscriptions.peek_next_wakeup_where(
         s.snapshot.catalog,
-        { sub => !s.thread_archived(sub) && !s.thread_halted(sub) && s.can_accept_synthetic_dispatch(sub) },
+        { sub => s.can_accept_synthetic_dispatch(sub) },
     ) else {
         fail NotFound {}
     }
     let subscriber = pw.subscriber
-    let keys: Vec<WakeupKey> = []
-    for item in pw.items { keys.push(item.key) }
-    let prompt = format_wakeup_prompt(pw)
+    let (keys, prompt) = take_fitting_wakeup_batch(pw)
+    if keys.is_empty() { fail NotFound {} }
     let revision = s.snapshot.revision.next()
-    let dispatch = s.plan_synthetic_dispatch(subscriber, prompt, revision, now, true)?
+    let dispatch = s.plan_synthetic_dispatch(subscriber, prompt, revision, now)?
     if dispatch.new_turn.is_none() && dispatch.next_queue.is_none() {
         fail NotFound {}
     }
@@ -538,7 +561,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.version += 1
         }
         .DeliverWakeup(act) => {
-            let _ = s.subscriptions.drain_wakeups_for(s.snapshot.catalog, act.subscriber)
+            s.subscriptions.mark_delivered_keys(act.subscriber, act.keys.view_of())
             s.snapshot.revision = act.revision
             let (new_turn_delta, queue_delta) = s.commit_synthetic_dispatch(
                 act.subscriber,

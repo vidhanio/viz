@@ -142,8 +142,8 @@ test "load_turn_digests runs bounded SQL preserving original_goal and newest 32 
         let (goal, digests) = load_turn_digests(t1, exclude_rev)?
         assert(goal == "prompt-1")
         assert(digests.len() == HANDOFF_RECENT_TURNS)
-        assert(digests[0].prompt == "prompt-9")
-        assert(digests[0].reply == "reply-9")
+        assert(digests[0].prompt == "prompt-37")
+        assert(digests[0].reply == "reply-37")
         assert(digests[digests.len() - 1].prompt == "prompt-40")
         assert(digests[digests.len() - 1].reply == "reply-40")
         for idx in 1..digests.len() {

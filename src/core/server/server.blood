@@ -1084,7 +1084,7 @@ pub fn State.next_watch_id(s: State) -> u64 {
 pub fn State.has_pending_wakeups(s: State) -> bool {
     s.subscriptions.peek_next_wakeup_where(
         s.snapshot.catalog,
-        { sub => !s.thread_archived(sub) && !s.thread_halted(sub) && s.can_accept_synthetic_dispatch(sub) },
+        { sub => s.can_accept_synthetic_dispatch(sub) },
     ).is_some()
 }
 

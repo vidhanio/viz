@@ -258,6 +258,7 @@ CREATE TABLE entries (
     UNIQUE(thread_id, entry)
 ) STRICT;
 CREATE INDEX by_operation ON entries(session, sequence);
+CREATE INDEX by_thread_turn ON entries(thread_id, turn, entry);
 CREATE INDEX by_thread ON entries(thread_id, cursor);
 CREATE INDEX by_turn ON entries(turn);
 CREATE VIRTUAL TABLE entries_fts USING fts5(body, content='entries', content_rowid='cursor');

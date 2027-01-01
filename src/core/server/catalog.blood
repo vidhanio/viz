@@ -274,6 +274,7 @@ fn decide_set_paused(
     revision: viz.core.Revision,
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    s.check_thread_writable(target)?
     for t in s.snapshot.catalog.threads {
         if t.target == target && t.paused == paused { fail .Invalid }
     }
@@ -286,6 +287,7 @@ fn decide_wipe(
     revision: viz.core.Revision,
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
+    s.check_thread_writable(target)?
     s.check_not_busy(target)?
     let count = s.entry_counts.lookup(target) ?? 0u64
     let proposed = if count == 0u64 { 0u64 } else { count + 1u64 }

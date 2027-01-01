@@ -524,6 +524,12 @@ fn Worker.take_usage(mut w: Worker) -> Option<PendingUsage> {
     std.mem.replace(mut w.pending_usage, .None)
 }
 
+fn Worker.restore_usage_if_empty(mut w: Worker, move u: PendingUsage) {
+    if w.pending_usage.is_none() {
+        w.pending_usage = .Some(move u)
+    }
+}
+
 fn Worker.take_session_opened(mut w: Worker) -> bool {
     let opened = w.session_opened
     w.session_opened = false

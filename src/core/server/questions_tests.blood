@@ -889,12 +889,15 @@ test "archived threads refuse mutating commands and questions, while Restore/Del
     assert(arch_apply(mut s, m, 16, .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "r" }, cron: "0 * * * *", tz: "UTC", prompt: "ping" }).result == .Refused(.Archived))
     assert(arch_apply(mut s, m, 17, .RelayMessage { from: t1.thread, to: other.thread, body: "hi" }).result == .Refused(.Archived))
     assert(arch_apply(mut s, m, 18, .RelayMessage { from: other.thread, to: t1.thread, body: "hi" }).result == .Refused(.Archived))
+    assert(arch_apply(mut s, m, 19, .Pause(t1.thread)).result == .Refused(.Archived))
+    assert(arch_apply(mut s, m, 20, .Resume(t1.thread)).result == .Refused(.Archived))
+    assert(arch_apply(mut s, m, 21, .Wipe(t1.thread)).result == .Refused(.Archived))
 
     // plan_ask_question rejects archived targets.
-    assert((try s.plan_ask_question(t1, .Url { message: "auth", url: "https://example.com" }, viz.core.Timestamp { value: 20 })).is_err())
+    assert((try s.plan_ask_question(t1, .Url { message: "auth", url: "https://example.com" }, viz.core.Timestamp { value: 22 })).is_err())
 
     // Restore and Delete still succeed on archived threads.
-    assert(arch_apply(mut s, m, 19, .Restore(t1.thread)).result is .Accepted(_))
+    assert(arch_apply(mut s, m, 23, .Restore(t1.thread)).result is .Accepted(_))
     let del_rev = s.snapshot_view().revision
-    assert(arch_apply(mut s, m, 20, .Delete { target: .Thread(bot.thread), seen: del_rev }).result is .Accepted(_))
+    assert(arch_apply(mut s, m, 24, .Delete { target: .Thread(bot.thread), seen: del_rev }).result is .Accepted(_))
 }

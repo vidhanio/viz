@@ -1030,6 +1030,11 @@ fn Store.tick_timers(
         let _ = load_timezone_cached(mut zones, mut s.missing_zones, tz)
     }
     let skipped = Set.new<viz.core.TimerId>()
+    for timer in s.state.snapshot_view().timers {
+        if timer.kind is .Once { .. } && s.state.thread_halted(timer.target) {
+            let _ = skipped.insert(timer.id)
+        }
+    }
     let fired: Vec<(viz.core.Target, viz.core.TimerId)> = []
     loop {
         let .Some(fire_plan) = s.timers.next_fire_plan(now, zones, skipped) else { break }
@@ -1055,6 +1060,16 @@ fn Store.tick_timers(
         if did_fire && dispatched { fired.push((target, timer_id)) }
     }
     fired
+}
+
+fn Store.record_usage(
+    mut s: Store,
+    target: viz.core.Target,
+    move report: viz.core.server.UsageReport,
+) -> bool needs { sql.Db } fails { viz.core.server.CostError, Error } {
+    let .Some(plan) = s.state.plan_usage(target, move report)? else { return false }
+    let .Ok(_) = try persist_thread_usage(plan.target(), plan.report_view()) else { fail Error.Storage }
+    s.state.commit_usage(move plan)
 }
 
 fn Store.drain_wakeups(mut s: Store, now: viz.core.Timestamp) -> Vec<viz.core.Target> needs { sql.Db } fails { Error } {

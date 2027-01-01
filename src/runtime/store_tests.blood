@@ -1245,7 +1245,7 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
     }
 }
 
-test "two-phase plan_usage/persist_thread_usage/commit_usage keeps memory behind disk on SQLite failure" {
+test "Store.record_usage keeps memory behind disk on SQLite failure" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 45 }
         let store = open_store(false, machine, "/work")?
@@ -1258,13 +1258,17 @@ test "two-phase plan_usage/persist_thread_usage/commit_usage keeps memory behind
             output_tokens: 25,
             cost: .Some(viz.core.server.CostAmount.parse_str("USD", "0.10")?),
         }
-        // Plan succeeds without mutating in-memory state yet.
-        let .Some(plan) = store.state.plan_usage(t1, rep.clone())? else { assert false; return }
-        assert(store.state.snapshot_view().usage.threads.is_empty())
-
-        // Simulate DB failure before commit (drop table): persist fails and in-memory State stays clean!
+        // Simulate SQLite persistence failure inside the real Store.record_usage entrypoint:
+        // must fail with Error.Storage and leave in-memory State untouched!
         sql.exec_script("DROP TABLE thread_usage;")?
-        assert((try persist_thread_usage(plan.target(), plan.report_view())).is_err())
+        let got_storage_err = try {
+            let _ = store.record_usage(t1, rep.clone())?
+            false
+        } catch {
+            Error.Storage => true
+            _ => ?
+        }
+        assert(got_storage_err)
         assert(store.state.snapshot_view().usage.threads.is_empty())
     }
 }
@@ -1309,9 +1313,21 @@ test "batch_load_entry_attachments loads exact sparse search hit cursors without
             seq += 1
         }
 
+        let all_prompts = find_test_entries(store, .All, "unrelated")?
+        assert(all_prompts.len() == 1)
+        let mid_cursor = all_prompts[0].cursor.value
         let hits = find_test_entries(store, .All, "needle")?
         assert(hits.len() == 2)
         assert(hits[0].text == "needle beta" && hits[0].attachments.len() == 1 && hits[0].attachments[0].blob == b_b)
         assert(hits[1].text == "needle alpha" && hits[1].attachments.len() == 1 && hits[1].attachments[0].blob == b_a)
+
+        // Direct exact-cursor assertion: would FAIL under a BETWEEN min..max query!
+        let sparse_hits: Vec<Hit> = [
+            Hit { project_id: .None, thread_id: t1.thread.value, turn: hits[1].turn.value, entry: hits[1].entry.value, cursor: hits[1].cursor.value, kind: "prompt", body: hits[1].text.clone() },
+            Hit { project_id: .None, thread_id: t1.thread.value, turn: hits[0].turn.value, entry: hits[0].entry.value, cursor: hits[0].cursor.value, kind: "prompt", body: hits[0].text.clone() },
+        ]
+        let loaded = batch_load_entry_attachments(sparse_hits.view_of())?
+        assert(loaded.len() == 2)
+        assert(!loaded.contains(mid_cursor))
     }
 }

@@ -237,9 +237,7 @@ pub fn Runtime.record_usage(
     move report: viz.core.server.UsageReport,
 ) -> bool needs { sql.Db } fails { viz.core.server.CostError, Error } {
     if r.stopped { fail Error.Interrupted }
-    let .Some(plan) = r.store.state.plan_usage(target, move report)? else { return false }
-    let .Ok(_) = try persist_thread_usage(plan.target(), plan.report_view()) else { fail Error.Storage }
-    r.store.state.commit_usage(move plan)
+    r.store.record_usage(target, move report)?
 }
 
 pub fn Runtime.peer_ids(r: Runtime) -> Vec<viz.runtime.wire.PeerId> {

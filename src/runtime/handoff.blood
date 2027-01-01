@@ -157,7 +157,7 @@ pub fn compose_instructions(instructions: str, prompt: str) -> str {
     "$header$body$sep$prompt"
 }
 
-priv const HANDOFF_RECENT_TURNS: u64 = 32u64
+priv const HANDOFF_RECENT_TURNS: u64 = 4u64
 
 @derive(sql.Row)
 priv struct TurnEntryRow {

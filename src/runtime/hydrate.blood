@@ -103,13 +103,13 @@ priv struct QuestionFieldRow {
 }
 
 @derive(sql.Row)
-priv struct OwnerAttachmentRow {
-    priv owner_id: u64
-    priv position: u64
-    priv digest: str
-    priv size: u64
-    priv mime: str
-    priv filename: str
+struct OwnerAttachmentRow {
+    owner_id: u64
+    position: u64
+    digest: str
+    size: u64
+    mime: str
+    filename: str
 }
 
 @derive(sql.Row)
@@ -271,7 +271,7 @@ priv struct HydratedAttachments {
     priv receipt_items: Map<u64, Vec<viz.core.AttachmentSlot>>
 }
 
-priv fn push_owner_attachment(
+fn push_owner_attachment(
     mut map: Map<u64, Vec<viz.core.AttachmentSlot>>,
     row: OwnerAttachmentRow,
 ) fails { sql.Error } {
