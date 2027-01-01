@@ -44,13 +44,13 @@ test "retry-after-lost-reply with only client and server values" {
     let first = s.decide(cmd, viz.core.Timestamp { value: 9 })
     let .Some(lost) = s.commit(move first) else { fail NotFound {} }
     a.disconnect()
-    a.receive(lost.reply)
+    a.receive(lost.reply.clone())
     assert(a.outcome(cmd.id) == .Unknown)
     a.reconnect()
     let retry = s.decide(a.retry(cmd.id)?, viz.core.Timestamp { value: 14 })
     let .Some(duplicate) = s.commit(move retry) else { fail NotFound {} }
     assert(duplicate.reply == lost.reply)
-    assert(duplicate.deltas.is_empty())
+    assert(duplicate.from_seq == duplicate.to_seq)
     a.receive(duplicate.reply)
     a.observe(s.snapshot())
     b.observe(s.snapshot())
@@ -92,8 +92,10 @@ test "stop names the observed generation and a retired stream cannot add output"
     let stop = a.stop(target.thread)?
     let proposal = s.decide(stop, viz.core.Timestamp { value: 3 })
     let .Some(commit) = s.commit(move proposal) else { fail NotFound {} }
-    assert(!commit.deltas.is_empty())
-    a.apply_events(commit.from_seq, commit.to_seq, commit.deltas.view_of())
+    assert(commit.from_seq != commit.to_seq)
+    let .Some((to_seq, deltas)) = s.deltas_since(commit.from_seq) else { fail NotFound {} }
+    assert(to_seq == commit.to_seq && !deltas.is_empty())
+    a.apply_events(commit.from_seq, to_seq, move deltas)
     assert(a.snapshot() == s.snapshot())
     lab_advance(mut s, owner, .Cancelled)?
     assert((try lab_advance(mut s, owner, .Chunk("late"))).is_err())
@@ -113,7 +115,7 @@ priv fn sync_client_via_deltas(s: viz.core.server.State, mut c: viz.core.client.
                 // Verify every wire batch round-trips through viz.runtime.wire codec cleanly!
                 let wire = viz.runtime.wire.Response.Events { from_seq: cursor, to_seq, deltas: deltas.clone() }
                 assert((try viz.runtime.wire.encode_response(wire)).is_ok())
-                c.apply_events(cursor, to_seq, deltas.view_of())
+                c.apply_events(cursor, to_seq, move deltas)
             }
             .None => {
                 fell_back = true
@@ -179,12 +181,13 @@ test "Wave 2B-2: delta-snapshot equivalence for agents, watches, repeating timer
     }), 4)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.SetInstructions { thread: bot.thread, instructions: "Updated" }), 5)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.AddWatch { subscriber: t1.thread, mode: .All, targets: [bot.thread] }), 6)? is .Accepted(_))
+    let daily = viz.core.ScheduleName.parse("daily")?
     assert(apply_and_verify_delta(
         mut s, mut sub,
-        actor.issue(.SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "daily" }, cron: "0 9 * * *", tz: "UTC", prompt: "Daily" }),
+        actor.issue(.SetRepeatingTimer { thread: t1.thread, name: daily.clone(), cron: "0 9 * * *", tz: "UTC", prompt: "Daily" }),
         7, .Some(viz.core.Timestamp { value: 900 }),
     )? is .Accepted(_))
-    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.CancelNamedTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "daily" } }), 8)? is .Accepted(_))
+    assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.CancelNamedTimer { thread: t1.thread, name: daily }), 8)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.RelayMessage { from: t1.thread, to: bot.thread, body: "hello bot" }), 9)? is .Accepted(_))
     let wake_plan = s.plan_deliver_wakeup(viz.core.Timestamp { value: 10 })?
     assert(s.commit_delivery(move wake_plan))
@@ -204,7 +207,7 @@ test "Wave 2B-2: delta-snapshot equivalence for agents, watches, repeating timer
     assert(s.record_usage(t1, viz.core.server.UsageReport {
         revision: s.snapshot_view().revision, input_tokens: 120, output_tokens: 45,
         cost: .Some(viz.core.server.CostAmount.parse_str("USD", "0.15")?),
-    })?)
+    }))
     assert(!sync_client_via_deltas(s, mut sub))
 }
 
@@ -426,7 +429,7 @@ impl verify.Sut<SyncObs, SyncAct> for SyncProtocolSut {
                             deltas
                         }
                         let applied_to = if sut.mutant == .SkipSyncSeqAdvance { cursor } else { to_seq }
-                        sut.sub.apply_events(cursor, applied_to, applied.view_of())
+                        sut.sub.apply_events(cursor, applied_to, move applied)
                     }
                     .None => sut.sub.observe(sut.server.snapshot())
                 }
@@ -843,7 +846,7 @@ test "Wave S6: unbounded >32 KiB TurnChunk streaming, Delta.ThreadUpsert, take_o
     let _ = actor.take_outcome(ren_cmd.id)
     let .Some((to_seq, deltas)) = s.deltas_since(before_rename) else { assert(false); return }
     assert(deltas.len() == 1 && deltas[0] is .ThreadUpsert { .. })
-    sub.apply_events(before_rename, to_seq, deltas.view_of())
+    sub.apply_events(before_rename, to_seq, move deltas)
     assert(!sub.needs_snapshot())
     assert(sub.snapshot() == s.snapshot())
 
@@ -862,7 +865,7 @@ test "Wave S6: unbounded >32 KiB TurnChunk streaming, Delta.ThreadUpsert, take_o
         let _ = actor.take_outcome(cmd.id)
         let .Some((next_seq, batch)) = s.deltas_since(seq_before) else { assert(false); return }
         assert(batch.len() == 1 && batch[0] is .ThreadUpsert { .. })
-        sub.apply_events(seq_before, next_seq, batch.view_of())
+        sub.apply_events(seq_before, next_seq, move batch)
         assert(!sub.needs_snapshot())
         assert(sub.snapshot() == s.snapshot())
         ts += 1
@@ -895,6 +898,7 @@ test "Wave S6: unbounded >32 KiB TurnChunk streaming, Delta.ThreadUpsert, take_o
         (30_004u64, c3.clone()),
         (55_004u64, c4.clone()),
     ]
+    sub.watch_chunks(.Some(send_cmd.id))
     let streamed = ""
     let next_expected_offset: u64 = 0
     for (want_off, piece) in expected_chunks {
@@ -905,7 +909,7 @@ test "Wave S6: unbounded >32 KiB TurnChunk streaming, Delta.ThreadUpsert, take_o
         assert(batch.len() == 1)
         let .TurnChunk { offset, text, .. } = batch[0].clone() else { assert(false); return }
         assert(offset == want_off && text == piece)
-        sub.apply_events(seq_before, next_seq, batch.view_of())
+        sub.apply_events(seq_before, next_seq, move batch)
         assert(!sub.needs_snapshot())
         assert(sub.snapshot() == s.snapshot())
         // Subscriber receives FULL live chunk BEFORE turn completion!
@@ -974,5 +978,5 @@ test "Wave S6: unbounded >32 KiB TurnChunk streaming, Delta.ThreadUpsert, take_o
     viz.core.client.patch_page(mut page, sub.snapshot())
     assert(page.entries.is_empty())
     assert(actor.resolved_count() == 0)
-    assert(sub.drain_streamed_chunks().is_empty())
+    assert(sub.buffered_chunk_count() == 0)
 }

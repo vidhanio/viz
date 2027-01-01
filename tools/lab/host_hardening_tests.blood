@@ -78,7 +78,7 @@ default_effort = "medium"
             std.sys.Fs.make_dir_all(proj_dir)?
             let proj_created = proc_cli(cfg, ["project", "create", "LeadProj", "--dir", proj_dir, "--json"])?
             let proj_cur = std.json.Cursor.new(proj_created)
-            assert(proj_cur.field("project")?.as_u64()? == 1)
+            assert(proj_cur.field("id")?.as_u64()? == 1)
             let lead_tid = proj_cur.field("lead")?.as_u64()?
             let _ = proc_cli(cfg, ["bot", "set", "$lead_tid", "--instructions", "Lead Rule One", "--json"])?
             let lead_reply1 = proc_cli(cfg, ["send", "$lead_tid", "status report"])?

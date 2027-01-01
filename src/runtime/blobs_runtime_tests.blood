@@ -189,7 +189,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
                 assert(retained == 2)
                 assert(sql"SELECT COUNT(*) FROM blobs".scalar<u64>()? == 2)
                 assert(handle_get_blob(blobs, unref_ref.digest)? == .Refused(.NotFound))
-                assert(!(std.sys.Fs.exists(blobs.blob_path(unref_ref.digest)?)?))
+                assert(!(std.sys.Fs.exists(blobs.blob_path(unref_ref.digest))?))
             }
         }
 
@@ -414,16 +414,17 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
                 let dp = store.state.plan_dispatch_queued(target, next_qid, rt_blob_ts(14))?
                 assert(persist_delivery_plan(store, dp)? && store.state.commit_delivery(move dp))
 
-                // GC with 0 retention: b_rep (replaced) and b_clr (cleared) MUST be collected;
-                // b_pro (receipt_item) and b_dsp (dispatched turn + entry) MUST be retained!
+                // GC with 0 retention: b_rep (replaced), b_clr (cleared), and b_pro (taken back;
+                // receipt_item_attachments does not pin unreferenced blobs) MUST be collected;
+                // b_dsp (dispatched turn + entry) MUST be retained!
                 let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(store, blobs, 0u64, rt_blob_ts(50))? else {
                     assert(false)
                     return
                 }
-                assert(removed == 2u64 && retained == 2u64)
+                assert(removed == 3u64 && retained == 1u64)
                 assert(handle_get_blob(blobs, b_rep.digest)? == .Refused(.NotFound))
                 assert(handle_get_blob(blobs, b_clr.digest)? == .Refused(.NotFound))
-                assert(handle_get_blob(blobs, b_pro.digest)? is .BlobData { .. })
+                assert(handle_get_blob(blobs, b_pro.digest)? == .Refused(.NotFound))
                 assert(handle_get_blob(blobs, b_dsp.digest)? is .BlobData { .. })
             }
         }
@@ -443,16 +444,18 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
                 let store = open_store(lock.existed, machine, "")?
                 let blobs = BlobStore.new(blob_dir)
                 let replayed = rt_blob_submit(mut store, take_cmd, rt_blob_ts(99))?
-                assert(same_durable_reply(replayed, take_reply))
-                assert(replayed.taken[0].attachments[0].blob == b_pro)
+                assert(replayed.result == take_reply.result)
+                assert(replayed.taken.len() == 1 && replayed.taken[0].id == take_reply.taken[0].id && replayed.taken[0].prompt == take_reply.taken[0].prompt)
+                assert(replayed.taken[0].attachments.is_empty())
                 assert(store.state.snapshot_view().turns.any({ t => t.prompt == "q3" && t.attachments.len() == 1 && t.attachments[0].blob == b_dsp }))
                 let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(store, blobs, 0u64, rt_blob_ts(100))? else {
                     assert(false)
                     return
                 }
-                assert(removed == 0u64 && retained == 2u64)
+                assert(removed == 0u64 && retained == 1u64)
                 assert(handle_get_blob(blobs, b_rep.digest)? == .Refused(.NotFound))
                 assert(handle_get_blob(blobs, b_clr.digest)? == .Refused(.NotFound))
+                assert(handle_get_blob(blobs, b_pro.digest)? == .Refused(.NotFound))
             }
         }
     }

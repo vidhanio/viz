@@ -17,7 +17,7 @@ pub struct BlobPayload {
     pub bytes: Vec<u8>
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 pub struct BlobCleanupResult {
     pub removed: u64
     pub retained: u64
@@ -168,11 +168,11 @@ fn ProtocolState.accept_wire_response(
 fn ProtocolState.apply_response(
     mut p: ProtocolState,
     expected: ExpectedReply,
-    response: Response,
+    move response: Response,
     mut client: viz.core.client.Client,
 ) -> Delivery fails { Error } {
     p.waiting = .None
-    match response {
+    match move response {
         .Incompatible => fail .Incompatible("protocol version incompatible")
         .Welcome(machine, instance) => {
             if !(expected is .Hello) { fail .OutOfOrder }
@@ -183,17 +183,17 @@ fn ProtocolState.apply_response(
         .Reply(reply) => {
             let .Submit(op, hash) = expected else { fail .OutOfOrder }
             if reply.id != op || reply.command_hash != hash { fail .OutOfOrder }
-            client.receive(reply)
+            client.receive(move reply)
             .Reply
         }
         .Snapshot(snapshot) => {
             if !(expected is .Subscribe | .Next) { fail .OutOfOrder }
-            client.observe(snapshot)
+            client.observe(move snapshot)
             .Snapshot
         }
         .Events { from_seq, to_seq, deltas } => {
             if !(expected is .Next) { fail .OutOfOrder }
-            client.apply_events(from_seq, to_seq, deltas.view_of())
+            client.apply_events(from_seq, to_seq, move deltas)
             .Event
         }
         .Idle => {
@@ -222,61 +222,36 @@ priv linear enum PeerTransport {
 }
 
 priv fn peer_send_unix(
-    move stream: Stream,
+    mut stream: Stream,
     move req: Request,
     timeout_override_ns: Option<u64>,
-) -> (Stream, Result<(), Error>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let res: Result<(), Error> = try {
-        match timeout_override_ns {
-            .Some(ov) => stream.send_within(move req, ov) catch {
-                std.sys.IoError { kind, path } => fail error_from_io(std.sys.IoError { kind, path })
-                err => fail err
-            }
-            .None => stream.send(move req) catch {
-                std.sys.IoError { kind, path } => fail error_from_io(std.sys.IoError { kind, path })
-                err => fail err
-            }
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    match timeout_override_ns {
+        .Some(ov) => stream.send_within(move req, ov) catch {
+            std.sys.IoError { kind, path } => fail error_from_io(std.sys.IoError { kind, path })
+            err => fail err
+        }
+        .None => stream.send(move req) catch {
+            std.sys.IoError { kind, path } => fail error_from_io(std.sys.IoError { kind, path })
+            err => fail err
         }
     }
-    (move stream, res)
-}
-
-priv fn peer_send_ssh(
-    move stream: SshStream,
-    move req: Request,
-    timeout_ns: u64,
-    absolute_deadline: bool = false,
-) -> (SshStream, Result<(), Error>) needs { std.sys.Clock } {
-    let res: Result<(), Error> = try stream.send_request(move req, timeout_ns, absolute_deadline)
-    (move stream, res)
 }
 
 priv fn peer_recv_unix(
-    move stream: Stream,
+    mut stream: Stream,
     timeout_override_ns: Option<u64>,
-) -> (Stream, Result<Response, Error>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let res: Result<Response, Error> = try {
-        match timeout_override_ns {
-            .Some(ov) => stream.receive_within(ov) catch {
-                std.sys.IoError { kind, path } => fail error_from_io(std.sys.IoError { kind, path })
-                err => fail err
-            }
-            .None => stream.receive() catch {
-                std.sys.IoError { kind, path } => fail error_from_io(std.sys.IoError { kind, path })
-                err => fail err
-            }
+) -> Response needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    match timeout_override_ns {
+        .Some(ov) => stream.receive_within(ov) catch {
+            std.sys.IoError { kind, path } => fail error_from_io(std.sys.IoError { kind, path })
+            err => fail err
+        }
+        .None => stream.receive() catch {
+            std.sys.IoError { kind, path } => fail error_from_io(std.sys.IoError { kind, path })
+            err => fail err
         }
     }
-    (move stream, move res)
-}
-
-priv fn peer_recv_ssh(
-    move stream: SshStream,
-    timeout_ns: u64,
-    absolute_deadline: bool = false,
-) -> (SshStream, Result<Response, Error>) needs { std.sys.Clock } {
-    let res: Result<Response, Error> = try stream.receive_response(timeout_ns, absolute_deadline)
-    (move stream, move res)
 }
 
 priv fn PeerTransport.close(move t: PeerTransport) needs { std.sys.Net, std.sys.Process } {
@@ -303,7 +278,7 @@ pub linear struct PeerLink {
     priv proto: ProtocolState
 }
 
-priv fn peer_link_box(move t: PeerTransport) -> Vec<PeerTransport> {
+priv fn peer_slot(move t: PeerTransport) -> Vec<PeerTransport> {
     let slot = Vec.new_linear<PeerTransport>()
     slot.push_linear(move t)
     slot
@@ -321,7 +296,7 @@ pub fn PeerLink.open_unix(
         std.sys.IoError { kind, path: err_path } => fail error_from_io(std.sys.IoError { kind, path: err_path })
         err => fail err
     }
-    PeerLink { transport: peer_link_box(.Unix(move stream)), proto: ProtocolState.hello() }
+    PeerLink { transport: peer_slot(.Unix(move stream)), proto: ProtocolState.hello() }
 }
 
 pub fn PeerLink.open_unix_within(
@@ -337,7 +312,7 @@ pub fn PeerLink.open_unix_within(
         std.sys.IoError { kind, path: err_path } => fail error_from_io(std.sys.IoError { kind, path: err_path })
         err => fail err
     }
-    PeerLink { transport: peer_link_box(.Unix(move stream)), proto: ProtocolState.hello() }
+    PeerLink { transport: peer_slot(.Unix(move stream)), proto: ProtocolState.hello() }
 }
 
 pub fn PeerLink.from_ssh_stream(
@@ -347,7 +322,7 @@ pub fn PeerLink.from_ssh_stream(
 ) -> PeerLink needs { std.sys.Process, std.sys.Clock } fails { Error } {
     errdefer SshStream.close(move stream)
     stream.send_request(.Hello(version), timeout_ns)?
-    PeerLink { transport: peer_link_box(.Ssh(SshPeer { stream: move stream, timeout_ns })), proto: ProtocolState.hello() }
+    PeerLink { transport: peer_slot(.Ssh(SshPeer { stream: move stream, timeout_ns })), proto: ProtocolState.hello() }
 }
 
 pub fn PeerLink.open_command(
@@ -375,20 +350,20 @@ priv fn PeerLink.send_transport(
     timeout_override_ns: Option<u64>,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let t = link.transport.pop_linear() catch { NotFound { .. } => fail .Closed("transport closed") }
-    match move t {
+    let res: Result<(), Error> = match move t {
         .Unix(stream) => {
-            let (s, r) = peer_send_unix(move stream, move req, timeout_override_ns)
-            link.transport.push_linear(.Unix(move s))
-            r?
+            let r: Result<(), Error> = try peer_send_unix(mut stream, move req, timeout_override_ns)
+            link.transport.push_linear(.Unix(move stream))
+            r
         }
         .Ssh(ssh) => {
-            let SshPeer { stream, timeout_ns } = move ssh
-            let effective_timeout = timeout_override_ns ?? timeout_ns
-            let (s, r) = peer_send_ssh(move stream, move req, effective_timeout, timeout_override_ns.is_some())
-            link.transport.push_linear(.Ssh(SshPeer { stream: move s, timeout_ns }))
-            r?
+            let effective_timeout = timeout_override_ns ?? ssh.timeout_ns
+            let r: Result<(), Error> = try ssh.stream.send_request(move req, effective_timeout, timeout_override_ns.is_some())
+            link.transport.push_linear(.Ssh(move ssh))
+            r
         }
     }
+    res?
 }
 
 priv fn PeerLink.recv_transport(
@@ -396,20 +371,20 @@ priv fn PeerLink.recv_transport(
     timeout_override_ns: Option<u64>,
 ) -> Response needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let t = link.transport.pop_linear() catch { NotFound { .. } => fail .Closed("transport closed") }
-    match move t {
+    let res: Result<Response, Error> = match move t {
         .Unix(stream) => {
-            let (s, r) = peer_recv_unix(move stream, timeout_override_ns)
-            link.transport.push_linear(.Unix(move s))
-            return r?
+            let r: Result<Response, Error> = try peer_recv_unix(mut stream, timeout_override_ns)
+            link.transport.push_linear(.Unix(move stream))
+            move r
         }
         .Ssh(ssh) => {
-            let SshPeer { stream, timeout_ns } = move ssh
-            let effective_timeout = timeout_override_ns ?? timeout_ns
-            let (s, r) = peer_recv_ssh(move stream, effective_timeout, timeout_override_ns.is_some())
-            link.transport.push_linear(.Ssh(SshPeer { stream: move s, timeout_ns }))
-            return r?
+            let effective_timeout = timeout_override_ns ?? ssh.timeout_ns
+            let r: Result<Response, Error> = try ssh.stream.receive_response(effective_timeout, timeout_override_ns.is_some())
+            link.transport.push_linear(.Ssh(move ssh))
+            move r
         }
     }
+    res?
 }
 
 priv fn PeerLink.request(
@@ -461,7 +436,7 @@ priv fn PeerLink.receive_with_timeout(
     }
     let expected = link.proto.take_waiting()?
     let response = link.recv_transport(timeout_override_ns)?
-    link.proto.apply_response(expected, response, mut client)?
+    link.proto.apply_response(expected, move response, mut client)?
 }
 
 pub fn PeerLink.receive(
@@ -511,14 +486,10 @@ pub fn PeerLink.refresh(
 ) -> Delivery needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
     let req: Request = if client.needs_snapshot() { .Subscribe } else { .Next { wait_ms } }
     link.request(move req) catch { err => fail .Transport(err) }
-    let recv_timeout: Option<u64> = if wait_ms > 0u64 {
-        if link.transport.is_empty_linear() {
-            .None
-        } else {
-            match link.transport[0u64] {
-                .Ssh(ssh) => .Some(std.num.max(ssh.timeout_ns, wait_ms.saturating_mul(1_000_000u64).saturating_add(5_000_000_000u64)))
-                .Unix(_) => .None
-            }
+    let recv_timeout: Option<u64> = if wait_ms > 0u64 && !link.transport.is_empty_linear() {
+        match link.transport[0u64] {
+            .Ssh(ssh) => .Some(std.num.max(ssh.timeout_ns, wait_ms.saturating_mul(1_000_000u64).saturating_add(5_000_000_000u64)))
+            .Unix(_) => .None
         }
     } else {
         .None
@@ -619,6 +590,39 @@ pub fn PeerLink.connectors(
     }
 }
 
+priv fn parse_discord_rpc_meta(
+    profile: Option<str>,
+    caller_thread: Option<u64>,
+) -> (Option<viz.core.DiscordProfile>, Option<viz.core.Thread>) fails { Failure } {
+    let prof: Option<viz.core.DiscordProfile> = match profile {
+        .Some(p) => {
+            let parsed = viz.core.DiscordProfile.parse(p) catch {
+                _ => fail .Discord { kind: .Usage, message: "invalid Discord profile '$p'" }
+            }
+            .Some(move parsed)
+        }
+        .None => .None
+    }
+    let caller: Option<viz.core.Thread> = caller_thread.map { move t => viz.core.Thread { value: t } }
+    (prof, caller)
+}
+
+priv fn PeerLink.discord_rpc(
+    mut link: PeerLink,
+    move req: Request,
+) -> Response needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
+    let res = try {
+        link.request(move req, .Some(SSH_DISCORD_TIMEOUT_NS))?
+        link.receive_response(.Some(SSH_DISCORD_TIMEOUT_NS))?
+    } catch {
+        err => fail .Transport(err)
+    }
+    match move res {
+        .DiscordError { kind, message } => fail .Discord { kind, message }
+        other => other
+    }
+}
+
 pub fn PeerLink.discord_send(
     mut link: PeerLink,
     profile: Option<str>,
@@ -628,33 +632,17 @@ pub fn PeerLink.discord_send(
     content: str,
     attachments: Vec<viz.core.BlobDigest> = [],
 ) -> Vec<u64> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
-    let prof: Option<viz.core.DiscordProfile> = match profile {
-        .Some(p) => .Some(viz.core.DiscordProfile { value: p.clone() })
-        .None => .None
-    }
-    let caller: Option<viz.core.Thread> = match caller_thread {
-        .Some(t) => .Some(viz.core.Thread { value: t })
-        .None => .None
-    }
-    let res = try {
-        link.request(
-            .DiscordSend {
-                profile: prof,
-                caller,
-                channel_id,
-                reply_to,
-                content: content.clone(),
-                attachments: attachments.clone(),
-            },
-            .Some(SSH_DISCORD_TIMEOUT_NS),
-        )?
-        link.receive_response(.Some(SSH_DISCORD_TIMEOUT_NS))?
-    } catch {
-        err => fail .Transport(err)
-    }
+    let (prof, caller) = parse_discord_rpc_meta(profile, caller_thread)?
+    let res = link.discord_rpc(.DiscordSend {
+        profile: prof,
+        caller,
+        channel_id,
+        reply_to,
+        content: content.clone(),
+        attachments: attachments.clone(),
+    })?
     match move res {
         .DiscordSent { message_ids } => message_ids
-        .DiscordError { kind, message } => fail .Discord { kind, message: move message }
         _ => fail .Transport(.OutOfOrder)
     }
 }
@@ -667,32 +655,16 @@ pub fn PeerLink.discord_read(
     limit: u64 = 20,
     before: Option<u64> = .None,
 ) -> Vec<viz.core.DiscordMessageView> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
-    let prof: Option<viz.core.DiscordProfile> = match profile {
-        .Some(p) => .Some(viz.core.DiscordProfile { value: p.clone() })
-        .None => .None
-    }
-    let caller: Option<viz.core.Thread> = match caller_thread {
-        .Some(t) => .Some(viz.core.Thread { value: t })
-        .None => .None
-    }
-    let res = try {
-        link.request(
-            .DiscordRead {
-                profile: prof,
-                caller,
-                channel_id,
-                limit,
-                before,
-            },
-            .Some(SSH_DISCORD_TIMEOUT_NS),
-        )?
-        link.receive_response(.Some(SSH_DISCORD_TIMEOUT_NS))?
-    } catch {
-        err => fail .Transport(err)
-    }
+    let (prof, caller) = parse_discord_rpc_meta(profile, caller_thread)?
+    let res = link.discord_rpc(.DiscordRead {
+        profile: prof,
+        caller,
+        channel_id,
+        limit,
+        before,
+    })?
     match move res {
         .DiscordMessages(items) => items
-        .DiscordError { kind, message } => fail .Discord { kind, message: move message }
         _ => fail .Transport(.OutOfOrder)
     }
 }
@@ -705,32 +677,16 @@ pub fn PeerLink.discord_react(
     message_id: u64,
     emoji: str,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
-    let prof: Option<viz.core.DiscordProfile> = match profile {
-        .Some(p) => .Some(viz.core.DiscordProfile { value: p.clone() })
-        .None => .None
-    }
-    let caller: Option<viz.core.Thread> = match caller_thread {
-        .Some(t) => .Some(viz.core.Thread { value: t })
-        .None => .None
-    }
-    let res = try {
-        link.request(
-            .DiscordReact {
-                profile: prof,
-                caller,
-                channel_id,
-                message_id,
-                emoji: emoji.clone(),
-            },
-            .Some(SSH_DISCORD_TIMEOUT_NS),
-        )?
-        link.receive_response(.Some(SSH_DISCORD_TIMEOUT_NS))?
-    } catch {
-        err => fail .Transport(err)
-    }
+    let (prof, caller) = parse_discord_rpc_meta(profile, caller_thread)?
+    let res = link.discord_rpc(.DiscordReact {
+        profile: prof,
+        caller,
+        channel_id,
+        message_id,
+        emoji: emoji.clone(),
+    })?
     match move res {
         .DiscordReacted => {}
-        .DiscordError { kind, message } => fail .Discord { kind, message: move message }
         _ => fail .Transport(.OutOfOrder)
     }
 }

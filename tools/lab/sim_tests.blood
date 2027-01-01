@@ -90,7 +90,7 @@ priv fn sim_submit(
         let .Some(dup) = w.server.commit(move retry_plan) else {
             return .Err(SimFailure { kind: "retry_commit_failed", detail: "idempotent retry plan failed to commit" })
         }
-        if dup.reply != committed.reply || !dup.deltas.is_empty() {
+        if dup.reply != committed.reply || dup.from_seq != dup.to_seq {
             return .Err(SimFailure { kind: "idempotent_retry_mismatch", detail: "idempotent retry diverged or emitted deltas" })
         }
         w.cov.idempotent_retries += 1
@@ -112,7 +112,7 @@ priv fn sim_sync_client(w: SimWorld, mut c: viz.core.client.Client, mut cov: Sim
             } else {
                 deltas
             }
-            c.apply_events(cursor, to_seq, applied.view_of())
+            c.apply_events(cursor, to_seq, move applied)
         }
         .None => {
             cov.ring_overflows += 1
@@ -163,8 +163,9 @@ priv fn sim_run_script(script: str, mutant: SimMutant = .None) -> (Option<SimFai
                     let cmd = w.c1.issue(.StartThread { title: "T-${w.now}" })
                     match sim_submit(mut w, cmd, i % 2 == 0) {
                         .Ok(c) => {
-                            w.c1.receive(c.reply)
-                            if c.reply.allocated is .Some(.Thread(t)) { w.threads.push(t) }
+                            let alloc = c.reply.allocated
+                            w.c1.receive(move c.reply)
+                            if alloc is .Some(.Thread(t)) { w.threads.push(t) }
                         }
                         .Err(f) => return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
                     }
@@ -175,8 +176,9 @@ priv fn sim_run_script(script: str, mutant: SimMutant = .None) -> (Option<SimFai
                     let cmd = w.c1.issue(.Send { thread: target.thread, prompt: "p-${w.now}" })
                     match sim_submit(mut w, cmd.clone(), true) {
                         .Ok(c) => {
-                            w.c1.receive(c.reply)
-                            if c.reply.disposition is .Some(.Started(op_id)) {
+                            let disp = c.reply.disposition
+                            w.c1.receive(move c.reply)
+                            if disp is .Some(.Started(op_id)) {
                                 if (try lab_attempt(mut w.server, op_id)).is_ok() {
                                     let owner = viz.core.server.Finished { machine: SIM_MACHINE, target, id: op_id }
                                     if (try lab_advance(mut w.server, owner, .Started)).is_ok() {
@@ -268,26 +270,22 @@ priv fn sim_run_script(script: str, mutant: SimMutant = .None) -> (Option<SimFai
             'A' => {
                 let qs = w.server.snapshot_view().questions
                 for q in qs {
-                    if q.status == .Pending {
-                        if w.c1.answer(q.target, q.id, .AllowOption("yes")) is .Some(cmd) {
-                            match sim_submit(mut w, cmd, true) {
-                                .Ok(c) => if c.reply.result is .Accepted(_) { w.cov.questions_answered += 1 }
-                                .Err(f) => return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
-                            }
+                    if w.c1.answer(q.target, q.id, .AllowOption("yes")) is .Some(cmd) {
+                        match sim_submit(mut w, cmd, true) {
+                            .Ok(c) => if c.reply.result is .Accepted(_) { w.cov.questions_answered += 1 }
+                            .Err(f) => return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
                         }
-                        break
                     }
+                    break
                 }
             }
             'V' => {
                 let qs = w.server.snapshot_view().questions
                 for q in qs {
-                    if q.status == .Pending {
-                        if (try w.server.plan_withdraw_question(q.target, q.id)) is .Ok(plan) {
-                            if w.server.commit_delivery(move plan) { w.cov.questions_withdrawn += 1 }
-                        }
-                        break
+                    if (try w.server.plan_withdraw_question(q.target, q.id)) is .Ok(plan) {
+                        if w.server.commit_delivery(move plan) { w.cov.questions_withdrawn += 1 }
                     }
+                    break
                 }
             }
             'M' => {

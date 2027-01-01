@@ -48,13 +48,14 @@ test "pure server admits, replaces, cancels, and cleans up timers with idempoten
     assert(p1_retry.reply() == c1.reply)
     assert(s.snapshot_view().timers.len() == 1)
 
+    let standup = viz.core.ScheduleName.parse("standup")?
     // SetRepeatingTimer without computed next_due is refused cleanly.
-    assert(t_apply(mut s, 5, .SetRepeatingTimer { thread: t1, name: viz.core.ScheduleName { value: "standup" }, cron: "bad", tz: "UTC", prompt: "hi" })?.reply.result == .Refused(.Invalid))
+    assert(t_apply(mut s, 5, .SetRepeatingTimer { thread: t1, name: standup.clone(), cron: "bad", tz: "UTC", prompt: "hi" })?.reply.result == .Refused(.Invalid))
 
     // SetRepeatingTimer with valid next_due succeeds; same name replaces atomically with monotonic ID.
     let set1 = t_apply(
         mut s, 6,
-        .SetRepeatingTimer { thread: t1, name: viz.core.ScheduleName { value: "standup" }, cron: "0 9 * * *", tz: "UTC", prompt: "Old" },
+        .SetRepeatingTimer { thread: t1, name: standup.clone(), cron: "0 9 * * *", tz: "UTC", prompt: "Old" },
         100,
         .Some(viz.core.Timestamp { value: 900 }),
     )?
@@ -63,7 +64,7 @@ test "pure server admits, replaces, cancels, and cleans up timers with idempoten
 
     let set2 = t_apply(
         mut s, 7,
-        .SetRepeatingTimer { thread: t1, name: viz.core.ScheduleName { value: "standup" }, cron: "30 9 * * *", tz: "UTC", prompt: "New" },
+        .SetRepeatingTimer { thread: t1, name: standup.clone(), cron: "30 9 * * *", tz: "UTC", prompt: "New" },
         100,
         .Some(viz.core.Timestamp { value: 930 }),
     )?
@@ -77,9 +78,9 @@ test "pure server admits, replaces, cancels, and cleans up timers with idempoten
     assert(t_apply(mut s, 9, .CancelTimer { thread: t2, id: viz.core.TimerId { value: 1 } })?.reply.result == .Refused(.Invalid))
     assert(t_apply(mut s, 10, .CancelTimer { thread: t1, id: viz.core.TimerId { value: 1 } })?.reply.result is .Accepted(_))
     assert(s.snapshot_view().timers.len() == 1)
-    assert(t_apply(mut s, 11, .CancelNamedTimer { thread: t1, name: viz.core.ScheduleName { value: "standup" } })?.reply.result is .Accepted(_))
+    assert(t_apply(mut s, 11, .CancelNamedTimer { thread: t1, name: standup.clone() })?.reply.result is .Accepted(_))
     assert(s.snapshot_view().timers.is_empty())
-    assert(t_apply(mut s, 12, .CancelNamedTimer { thread: t1, name: viz.core.ScheduleName { value: "standup" } })?.reply.result == .Refused(.Invalid))
+    assert(t_apply(mut s, 12, .CancelNamedTimer { thread: t1, name: standup })?.reply.result == .Refused(.Invalid))
 
     // Archived thread rejects creating timers.
     assert(t_apply(mut s, 13, .Archive(t2))?.reply.result is .Accepted(_))
@@ -92,7 +93,7 @@ test "pure server admits, replaces, cancels, and cleans up timers with idempoten
     let del = t_apply(mut s, 16, .Delete { target: .Thread(t1), seen: rev })?
     assert(del.reply.result is .Accepted(_))
     assert(s.snapshot_view().timers.is_empty())
-    assert(!del.deltas.is_empty())
+    assert(del.from_seq != del.to_seq)
 }
 
 test "plan_fire_timer starts turn when idle, queues when busy, and refuses cancelled timer" {

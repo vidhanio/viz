@@ -132,14 +132,24 @@ priv fn fed_sorted_machines(peers: Map<viz.core.Machine, PeerEntry>) -> Vec<viz.
 pub fn FederatedClient.register_machine(
     mut f: FederatedClient, machine: viz.core.Machine, name: MachineName, is_local: bool, session_id: viz.core.SessionId,
 ) -> bool {
+    let client = Client.new(session_id, machine)
+    f.register_online(name, is_local, move client)
+}
+
+/// Transfers an already-populated `Client` directly into `FederatedClient` as an `.Online` peer
+/// without creating a throwaway client or cloning its snapshot.
+pub fn FederatedClient.register_online(
+    mut f: FederatedClient, name: MachineName, is_local: bool, move client: Client,
+) -> bool {
+    let machine = client.view.machine
     if machine.value == 0 || f.peers.contains(machine) { return false }
     for m in f.peers.keys_view() {
         if f.peers.get_view(m) is .Some(existing) {
             if (is_local && existing.is_local) || existing.name == name { return false }
         }
     }
-    let client = Client.new(session_id, machine)
-    f.peers.insert(machine, PeerEntry { name: name.clone(), is_local, session: session_id, status: .Online, client })
+    let session = client.session
+    f.peers.insert(machine, PeerEntry { name: name.clone(), is_local, session, status: .Online, client: move client })
     true
 }
 
@@ -213,12 +223,12 @@ pub fn FederatedClient.reconnect(
             let fresh = Client.new(peer.session, machine)
             fresh.sequence = prev_seq
             let _ = fresh.attach(machine, store_id)
-            fresh.observe(snapshot)
+            fresh.observe(snapshot.clone())
             peer.client = move fresh
         } else {
             let _ = peer.client.attach(machine, store_id)
             if snapshot.revision > peer.client.latest { peer.client.latest = snapshot.revision }
-            peer.client.observe(snapshot)
+            peer.client.observe(snapshot.clone())
         }
         peer.status = .Online
     }
@@ -270,31 +280,57 @@ pub fn FederatedClient.visible_projects(f: FederatedClient) -> Vec<FederatedProj
 
 /// Merges search pages from online machines tagged by `Machine` and populates
 /// `missed_machines` with every `Partitioned` or `Incompatible` machine.
+/// Interleaves hits round-robin across online machines (each sorted descending by its own
+/// local cursor) so a machine with larger local SQLite cursors cannot crowd out another
+/// machine's results before global truncation.
 pub fn FederatedClient.merge_search_results(
     f: FederatedClient, pages: [(viz.core.Machine, viz.core.Page)],
 ) -> FederatedSearchResult {
-    let hits: Vec<FederatedHit> = []
     let missed: Vec<viz.core.Machine> = []
+    let online_order: Vec<viz.core.Machine> = []
     for machine in fed_sorted_machines(f.peers) {
         let .Some(peer) = f.peers.get_view(machine) else { continue }
-        if !(peer.status is .Online) { missed.push(machine) }
+        if peer.status is .Online {
+            online_order.push(machine)
+        } else {
+            missed.push(machine)
+        }
     }
     missed.sort()
+
+    let by_machine = Map.new<viz.core.Machine, Vec<FederatedHit>>()
     for (machine, page) in pages {
         let .Some(peer) = f.peers.get_view(machine) else { continue }
         if !(peer.status is .Online) { continue }
+        let bucket = by_machine.remove(machine) ?? []
         for entry in page.entries {
-            hits.push(FederatedHit { machine, machine_name: peer.name.clone(), entry: entry.clone() })
+            bucket.push(FederatedHit { machine, machine_name: peer.name.clone(), entry: entry.clone() })
         }
+        by_machine.insert(machine, move bucket)
     }
-    hits.sort_by { a, b =>
-        let c = b.entry.cursor.cmp(a.entry.cursor)
-        if c != .Equal { return c }
-        let m = a.machine.cmp(b.machine)
-        if m != .Equal { return m }
-        let t = a.entry.target.cmp(b.entry.target)
-        if t != .Equal { return t }
-        a.entry.entry.cmp(b.entry.entry)
+
+    let buckets: Vec<Vec<FederatedHit>> = []
+    let max_len: u64 = 0u64
+    for machine in online_order {
+        let .Some(bucket) = by_machine.remove(machine) else { continue }
+        bucket.sort_by { a, b =>
+            let c = b.entry.cursor.cmp(a.entry.cursor)
+            if c != .Equal { return c }
+            let t = a.entry.target.cmp(b.entry.target)
+            if t != .Equal { return t }
+            a.entry.entry.cmp(b.entry.entry)
+        }
+        if bucket.len() > max_len { max_len = bucket.len() }
+        buckets.push(move bucket)
+    }
+
+    let hits: Vec<FederatedHit> = []
+    for round in 0u64..max_len {
+        for b in buckets {
+            if round < b.len() {
+                hits.push(b[round].clone())
+            }
+        }
     }
     FederatedSearchResult { hits, missed_machines: missed }
 }

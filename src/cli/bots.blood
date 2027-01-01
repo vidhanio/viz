@@ -1,29 +1,6 @@
 namespace viz
 
 @derive(std.Json)
-priv struct ConnectorJson {
-    priv name: str
-    priv enabled: bool
-    priv state: str
-    priv secret_present: bool
-    priv unresolved_count: u64
-    priv bot_user_id: Option<u64>
-    priv bound_project: Option<u64>
-    priv bound_bot: Option<u64>
-}
-
-@derive(std.Json)
-priv struct WatchJson {
-    priv id: u64
-    priv subscriber_project: Option<u64>
-    priv subscriber_thread: u64
-    priv mode: str
-    priv targets: Vec<u64>
-    priv observed: Vec<u64>
-    priv active: bool
-}
-
-@derive(std.Json)
 priv struct MessageJson {
     priv from_project: Option<u64>
     priv from_thread: u64
@@ -50,42 +27,22 @@ priv struct WaitResultJson {
     priv threads: Vec<WaitThreadJson>
 }
 
-priv fn collect_watches(c: viz.core.client.Client) -> Vec<WatchJson> {
-    let out: Vec<WatchJson> = []
-    for w in c.watches() {
-        let targets: Vec<u64> = []
-        for t in w.targets { targets.push(t.thread.value) }
-        let observed: Vec<u64> = []
-        for o in w.observed { observed.push(o.thread.value) }
-        out.push(WatchJson {
-            id: w.id.value,
-            subscriber_project: w.subscriber.project_u64(),
-            subscriber_thread: w.subscriber.thread.value,
-            mode: w.mode.as_str(),
-            targets,
-            observed,
-            active: w.active,
-        })
-    }
-    out
-}
-
-priv fn format_u64_list(items: [u64]) -> str {
+priv fn format_target_ids(items: [viz.core.Target]) -> str {
     let parts: Vec<str> = []
-    for n in items { parts.push("$n") }
+    for t in items { parts.push("${t.thread.value}") }
     std.text.join(parts, ",")
 }
 
-priv fn format_watch_line(w: WatchJson) -> str {
+priv fn format_watch_line(w: viz.core.WatchInfo) -> str {
     let state = if w.active { "active" } else { "fired" }
-    let targets = format_u64_list(w.targets.view_of())
-    let observed = format_u64_list(w.observed.view_of())
-    "#${w.id}  from ${w.subscriber_thread}  [${w.mode}]  targets [$targets]  observed [$observed]  ($state)\n"
+    let targets = format_target_ids(w.targets.view_of())
+    let observed = format_target_ids(w.observed.view_of())
+    "#${w.id.value}  from ${w.subscriber.thread.value}  [${w.mode.as_str()}]  targets [$targets]  observed [$observed]  ($state)\n"
 }
 
-priv fn write_watches(items: [WatchJson], json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn write_watches(items: [viz.core.WatchInfo], json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if json {
-        std.sys.Stdio.write_out("${std.json.encode(items.to_vec())}\n")?
+        write_json_line(items.to_vec())?
         return
     }
     let out = std.io.StdoutWriter.new()
@@ -108,11 +65,7 @@ priv fn write_thread_output(
     mode: ThreadOutputMode,
 ) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     match mode {
-        .Json => {
-            let items = thread_records(c, .Thread(viz.core.Thread { value: thread_id }))
-            if items.is_empty() { fail .Transport(.Closed("")) }
-            std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
-        }
+        .Json => write_thread_json(c, thread_id)?
         .PlainId => std.sys.Stdio.write_out("$thread_id\n")?
         .Silent => {}
     }
@@ -123,37 +76,20 @@ fn connectors_command(
     mut link: viz.runtime.wire.PeerLink,
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let items = link.connectors()?
-    let rows: Vec<ConnectorJson> = Vec.with_capacity(items.len())
-    for item in items {
-        let (bound_project, bound_bot): (Option<u64>, Option<u64>) = match item.bound_bot {
-            .Some(t) => (t.project_u64(), .Some(t.thread.value))
-            .None => (.None, .None)
-        }
-        rows.push(ConnectorJson {
-            name: item.name.clone(),
-            enabled: item.enabled,
-            state: item.state.as_str(),
-            secret_present: item.secret_present,
-            unresolved_count: item.unresolved_count,
-            bot_user_id: item.bot_user_id,
-            bound_project,
-            bound_bot,
-        })
-    }
     if json {
-        std.sys.Stdio.write_out("${std.json.encode(rows)}\n")?
+        write_json_line(items)?
         return
     }
-    if rows.is_empty() {
+    if items.is_empty() {
         std.sys.Stdio.write_out("no connectors configured\n")?
         return
     }
     let out = std.io.StdoutWriter.new()
-    for row in rows {
+    for row in items {
         let enabled_str = if row.enabled { "enabled" } else { "disabled" }
         let secret_str = if row.secret_present { "secret:ok" } else { "secret:missing" }
         let bot_str = match row.bound_bot {
-            .Some(tid) => "bot:#$tid"
+            .Some(t) => "bot:#${t.thread.value}"
             .None => "bot:unbound"
         }
         let user_str = match row.bot_user_id {
@@ -161,7 +97,7 @@ fn connectors_command(
             .None => ""
         }
         let unres_str = if row.unresolved_count > 0u64 { "  unresolved:${row.unresolved_count}" } else { "" }
-        out.write_str("${row.name}  ${row.state}  $enabled_str  $secret_str  $bot_str$user_str$unres_str\n")?
+        out.write_str("${row.name}  ${row.state.as_str()}  $enabled_str  $secret_str  $bot_str$user_str$unres_str\n")?
     }
     out.finish()?
 }
@@ -184,7 +120,7 @@ fn bot_command(
             }
             let cmd = c.issue(.CreateBot {
                 project: project_opt,
-                title: title.clone(),
+                title: title.value.clone(),
                 cwd: bot_dir,
                 instructions: instructions.clone() ?? "",
                 discord_profile: discord.clone().map { move d => d.inner },
@@ -263,15 +199,14 @@ fn watch_command(
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
             let .Some(.Watch(watch_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
-            let all_watches = collect_watches(c)
-            let created: Option<WatchJson> = for w in all_watches {
-                if w.id == watch_id.value { break .Some(w.clone()) }
+            let created: Option<viz.core.WatchInfo> = for w in c.watches() {
+                if w.id == watch_id { break .Some(w.clone()) }
             } else {
                 .None
             }
             if created is .Some(found) {
                 if json {
-                    std.sys.Stdio.write_out("${std.json.encode(found)}\n")?
+                    write_json_line(found)?
                 } else {
                     std.sys.Stdio.write_out(format_watch_line(found))?
                 }
@@ -279,17 +214,13 @@ fn watch_command(
                 std.sys.Stdio.write_out("null\n")?
             }
         }
-        .List => {
-            let items = collect_watches(c)
-            write_watches(items.view_of(), json)?
-        }
+        .List => write_watches(c.watches().view_of(), json)?
         .Cancel { id } => {
             let cmd = c.issue(.CancelWatch(viz.core.SubscriptionId { value: id.value }))
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
             if json {
-                let remaining = collect_watches(c)
-                std.sys.Stdio.write_out("${std.json.encode(remaining)}\n")?
+                write_json_line(c.watches())?
             }
         }
     }
@@ -309,14 +240,13 @@ fn message_command(
     link.perform(mut c, cmd)?
     refresh_after_perform(mut link, mut c, cmd.id)?
     if json {
-        let payload = MessageJson {
+        write_json_line(MessageJson {
             from_project: from_target.project_u64(),
             from_thread: from_target.thread.value,
             to_project: to_target.project_u64(),
             to_thread: to_target.thread.value,
             body: text.clone(),
-        }
-        std.sys.Stdio.write_out("${std.json.encode(payload)}\n")?
+        })?
     } else {
         std.sys.Stdio.write_out("sent from ${from_target.thread.value} to ${to_target.thread.value}\n")?
     }
@@ -352,7 +282,6 @@ priv fn wait_state_meta(c: viz.core.client.Client, project_id: Option<u64>, thre
         }
     }
     for q in snap.questions {
-        if q.status != .Pending { continue }
         if q.target.project_u64() == project_id && q.target.thread.value == thread_id {
             let prompt = match q.kind {
                 .Permission { title: qtitle, .. } => qtitle.clone()
@@ -452,8 +381,7 @@ fn write_wait_output(
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let mode_str = match mode { .All => "all", .Any => "any" }
     if options.json {
-        let payload = WaitResultJson { mode: mode_str, timed_out: options.timed_out, threads: states }
-        std.sys.Stdio.write_out("${std.json.encode(payload)}\n")?
+        write_json_line(WaitResultJson { mode: mode_str, timed_out: options.timed_out, threads: states })?
         return
     }
     if options.timed_out {

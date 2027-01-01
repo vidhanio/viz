@@ -150,7 +150,7 @@ pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.
     let updated_watches: Vec<viz.core.WatchInfo> = []
     let planned_wakeups: Vec<WakeupItem> = []
     if terminal_wakeup_info(owner.target, change) is .Some((trig, summary)) {
-        cancels_q = s.questions.has_pending(owner.target)
+        cancels_q = s.has_pending_question(owner.target)
         let thread_queue = s.snapshot.queue_for(owner.target)
         let changed = false
         let halted_waiting = false
@@ -211,7 +211,7 @@ fn State.plan_synthetic_dispatch(
         session: viz.core.SessionId { value: 0 },
         sequence: revision.value,
     }
-    if !s.has_active_or_pending_turn(target) && !s.has_waiting_queue(target) && !s.questions.has_pending(target) {
+    if !s.has_active_or_pending_turn(target) && !s.has_waiting_queue(target) && !s.has_pending_question(target) {
         return SyntheticDispatch {
             new_turn: .Some(viz.core.Turn {
                 target,
@@ -392,8 +392,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
                 }
             }
             if cancels_q {
-                let _ = s.questions.cancel_thread(owner.target)
-                s.snapshot.questions = s.questions.all_pending()
+                let _ = s.cancel_thread_questions(owner.target)
             }
             s.snapshot.revision = rev
             let watch_deltas: Vec<viz.core.Delta> = []
@@ -458,8 +457,8 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.version += 1
         }
         .AskQuestion(q, next_id, updated_watches) => {
-            s.questions.insert_planned(move q, next_id)
-            s.snapshot.questions = s.questions.all_pending()
+            s.next_question = std.num.max(s.next_question, next_id)
+            s.snapshot.questions.push(move q)
             let rev = s.snapshot.revision.next()
             s.snapshot.revision = rev
             let _ = s.subscriptions.apply_planned(updated_watches.view_of(), planned_wakeups.view_of())
@@ -471,16 +470,14 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.version += 1
         }
         .WithdrawQuestion(target, id) => {
-            let _ = s.questions.withdraw(target, id)
-            s.snapshot.questions = s.questions.all_pending()
+            let _ = s.remove_pending_question(target, id)
             let rev = s.snapshot.revision.next()
             s.snapshot.revision = rev
             s.push_delta(.Questions { revision: rev, questions: s.snapshot.questions.clone() })
             s.version += 1
         }
         .CancelAllPendingQuestions => {
-            let _ = s.questions.cancel_all_pending()
-            s.snapshot.questions = s.questions.all_pending()
+            s.snapshot.questions.clear()
             let rev = s.snapshot.revision.next()
             s.snapshot.revision = rev
             s.push_delta(.Questions { revision: rev, questions: s.snapshot.questions.clone() })

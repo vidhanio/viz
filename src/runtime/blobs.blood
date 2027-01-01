@@ -64,14 +64,12 @@ priv fn detect_mime(bytes: [u8], filename: str, explicit_mime: Option<str>) -> s
     sniffed
 }
 
-pub fn BlobStore.shard_dir(store: BlobStore, digest: viz.core.BlobDigest) -> str fails { viz.core.BlobError } {
-    let shard = digest.shard()?
-    std.path.join(store.root, shard)
+pub fn BlobStore.shard_dir(store: BlobStore, digest: viz.core.BlobDigest) -> str {
+    std.path.join(store.root, digest.shard())
 }
 
-pub fn BlobStore.blob_path(store: BlobStore, digest: viz.core.BlobDigest) -> str fails { viz.core.BlobError } {
-    let dir = store.shard_dir(digest)?
-    std.path.join(dir, digest.value)
+pub fn BlobStore.blob_path(store: BlobStore, digest: viz.core.BlobDigest) -> str {
+    std.path.join(store.shard_dir(digest), digest.value)
 }
 
 /// Store raw bytes under their SHA-256 digest, deduplicating identical blobs.
@@ -86,7 +84,7 @@ pub fn BlobStore.put_bytes(
     let mime = detect_mime(bytes, safe_filename, explicit_mime)?
 
     let digest = viz.core.BlobDigest.from_bytes(bytes)
-    let dir = store.shard_dir(digest)?
+    let dir = store.shard_dir(digest)
     let path = std.path.join(dir, digest.value)
 
     let root_existed = (try std.sys.Fs.exists(store.root)) == .Ok(true)
@@ -137,7 +135,7 @@ pub fn BlobStore.get_bytes(
     store: BlobStore,
     digest: viz.core.BlobDigest,
 ) -> Vec<u8> needs { std.sys.Fs } fails { viz.core.BlobError } {
-    let path = store.blob_path(digest)?
+    let path = store.blob_path(digest)
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) catch { e => fail map_io_error(e) }
     let vec = std.bytes.Bytes.into_vec(move bytes)
     if viz.core.BlobDigest.from_bytes(vec) != digest {

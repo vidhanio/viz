@@ -92,20 +92,30 @@ test "same-numbered threads on Machine 1 and Machine 2 stay strictly isolated ac
     assert(threads[0].machine == FED_M1 && threads[0].is_local && threads[0].conversation.title == "Thread One Local")
     assert(threads[1].machine == FED_M2 && !threads[1].is_local && threads[1].conversation.title == "Thread One Remote")
 
-    // Unified search while both peers are online merges hits tagged by machine with zero missed machines.
+    // Unified search interleaves hits round-robin across online machines so larger local SQLite
+    // cursors on one machine cannot crowd out hits from another machine before global truncation.
     let online_p1 = viz.core.Page {
         revision: viz.core.Revision { value: 1 }
-        entries: [fed_entry(fed_target(1, 1), "Thread One Local", 10, "local hit")]
+        entries: [
+            fed_entry(fed_target(1, 1), "Thread One Local", 5, "local older"),
+            fed_entry(fed_target(1, 1), "Thread One Local", 10, "local newer"),
+        ]
     }
     let online_p2 = viz.core.Page {
         revision: viz.core.Revision { value: 1 }
-        entries: [fed_entry(fed_target(1, 1), "Thread One Remote", 25, "remote hit")]
+        entries: [
+            fed_entry(fed_target(1, 1), "Thread One Remote", 50_000, "remote older"),
+            fed_entry(fed_target(1, 1), "Thread One Remote", 99_999, "remote newer"),
+        ]
     }
     let online_search = fc.merge_search_results([(FED_M1, online_p1), (FED_M2, online_p2)])
     assert(online_search.missed_machines.is_empty())
-    assert(online_search.hits.len() == 2)
-    assert(online_search.hits[0].machine == FED_M2 && online_search.hits[0].machine_name == fed_name("gpu-box"))
-    assert(online_search.hits[1].machine == FED_M1 && online_search.hits[1].machine_name == fed_name("local"))
+    assert(online_search.hits.len() == 4)
+    // Round 0: local (local first) then remote; Round 1: local then remote.
+    assert(online_search.hits[0].machine == FED_M1 && online_search.hits[0].entry.text == "local newer")
+    assert(online_search.hits[1].machine == FED_M2 && online_search.hits[1].entry.text == "remote newer")
+    assert(online_search.hits[2].machine == FED_M1 && online_search.hits[2].entry.text == "local older")
+    assert(online_search.hits[3].machine == FED_M2 && online_search.hits[3].entry.text == "remote older")
 }
 
 test "partitioning and incompatible peers hide remote views, list missed machines, and reconcile cleanly on reconnect" {

@@ -236,7 +236,7 @@ allowed_channels = ["300"]
             let cb = std.json.Cursor.new(conns_bound)
             let .Some(elb) = cb.next_elem()? else { assert(false); return }
             assert(elb.field("name")?.as_str()? == "main")
-            assert(elb.field("bound_bot")?.as_u64()? == bot1_id)
+            assert(elb.field("bound_bot")?.field("thread")?.as_u64()? == bot1_id)
 
             let conns_human = proc_cli(cfg, ["server", "connectors"])?
             assert(conns_human.contains("main") && conns_human.contains("bot:#$bot1_id"))
@@ -269,7 +269,7 @@ allowed_channels = ["300"]
             let conns_rebound = proc_cli(cfg, ["server", "connectors", "--json"])?
             let cr = std.json.Cursor.new(conns_rebound)
             let .Some(elr) = cr.next_elem()? else { assert(false); return }
-            assert(elr.field("bound_bot")?.as_u64()? == bot1_id)
+            assert(elr.field("bound_bot")?.field("thread")?.as_u64()? == bot1_id)
 
             // 7. Atomic `viz bot set`: rejecting a duplicate `--discord main` on a second bot leaves its instructions untouched
             //    and prints a clear refusal mentioning the Discord profile!

@@ -4,13 +4,53 @@ namespace viz.core
 pub const BLOB_DIGEST_HEX_LEN: u64 = 64u64
 
 /// Validated 64-character lowercase hexadecimal SHA-256 content digest.
-@derive(Eq, Ord, Hash, Show, bind.Pack)
+@sealed
+@derive(Eq, Ord, Hash, Show)
 pub struct BlobDigest {
     pub value: str
 }
 
+impl bind.Pack for BlobDigest {
+    fn pack(d: BlobDigest, mut out: buf<u8>) {
+        bind.Pack.pack(d.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> BlobDigest fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        BlobDigest.parse(raw) catch {
+            BlobError.InvalidDigest
+            | BlobError.NotFound
+            | BlobError.DigestMismatch
+            | BlobError.EmptyInput
+            | BlobError.Io => fail std.Malformed { at: 0 }
+        }
+    }
+}
+
+impl std.Json for BlobDigest {
+    fn to_json(x: BlobDigest, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> BlobDigest fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> BlobDigest fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        BlobDigest.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "64-char lowercase hex sha256", found: .Str }
+        }
+    }
+
+    fn absent() -> BlobDigest fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "64-char lowercase hex sha256", found: .Missing }
+    }
+}
+
 /// Content-addressed reference to an immutable stored blob.
-@derive(Eq, Ord, Hash, Show, bind.Pack)
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
 pub struct BlobRef {
     pub digest: BlobDigest
     pub size_bytes: u64
@@ -19,10 +59,10 @@ pub struct BlobRef {
 }
 
 /// Ordered attachment slot preserving explicit position alongside its blob reference.
-@derive(Eq, Ord, Hash, Show, bind.Pack)
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
 pub struct AttachmentSlot {
     pub position: u64
-    pub blob: BlobRef
+    @std.Json(flatten) pub blob: BlobRef
 }
 
 /// Domain errors returned by content-addressed blob storage operations.
@@ -33,10 +73,6 @@ pub enum BlobError {
     InvalidDigest
     EmptyInput
     Io
-}
-
-pub fn BlobDigest.is_valid(d: BlobDigest) -> bool {
-    d.value.len() == BLOB_DIGEST_HEX_LEN && std.enc.is_lower_hex(d.value)
 }
 
 pub fn BlobDigest.parse(raw: str) -> BlobDigest fails { BlobError } {
@@ -52,12 +88,11 @@ pub fn BlobDigest.from_bytes(bytes: [u8]) -> BlobDigest {
 }
 
 pub fn BlobDigest.verify(expected: BlobDigest, bytes: [u8]) fails { BlobError } {
-    if !expected.is_valid() || BlobDigest.from_bytes(bytes) != expected {
+    if BlobDigest.from_bytes(bytes) != expected {
         fail .DigestMismatch
     }
 }
 
-pub fn BlobDigest.shard(d: BlobDigest) -> str fails { BlobError } {
-    if !d.is_valid() { fail .InvalidDigest }
+pub fn BlobDigest.shard(d: BlobDigest) -> str {
     d.value[0..2].clone()
 }

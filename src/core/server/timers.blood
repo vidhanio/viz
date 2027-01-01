@@ -52,7 +52,6 @@ fn decide_set_repeating_timer(
 ) -> (viz.core.TimerId, PlanEffect) fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
-    if !viz.core.is_valid_schedule_name(spec.name.value) { fail .Invalid }
     check_timer_prompt(spec.prompt)?
     if spec.cron.trim().is_empty() { fail .Invalid }
     if spec.tz.trim().is_empty() { fail .Invalid }
@@ -115,7 +114,6 @@ fn decide_cancel_named_timer(
     revision: viz.core.Revision,
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
-    if !viz.core.is_valid_schedule_name(name.value) { fail .Invalid }
     let matched: Option<viz.core.TimerId> = for item in s.snapshot.timers {
         if item.target == target {
             if item.kind is .Repeating { name: existing, .. } && existing == name {

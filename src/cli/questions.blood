@@ -1,24 +1,10 @@
 namespace viz
 
 @derive(std.Json)
-priv struct ChoiceJson {
-    priv id: str
-    priv label: str
-}
-
-@derive(std.Json)
 priv struct QuestionJson {
-    priv id: u64
-    priv project: Option<u64>
-    priv thread: u64
+    @std.Json(flatten) priv question: viz.core.PendingQuestion
     priv title: str
-    priv kind: str
-    priv prompt: str
-    priv detail: str
-    priv options: Vec<ChoiceJson>
-    priv status: str
     priv answer_command: str
-    priv created_at: u64
 }
 
 @derive(std.Json)
@@ -40,107 +26,56 @@ priv struct QuestionPendingRunJson {
 }
 
 @derive(std.Json)
-priv struct TaskJson {
-    priv id: str
-    priv project: Option<u64>
-    priv thread: u64
-    priv kind: str
-    priv title: str
-    priv status: str
-    priv harness: str
-    priv model: Option<str>
-    priv session_gen: u64
-    priv background: bool
-    priv cancellable: bool
-    priv updated_at: u64
-}
-
-@derive(std.Json)
-priv struct NoticeJson {
-    priv project: Option<u64>
-    priv thread: u64
-    priv severity: str
-    priv title: str
-    priv harness: str
-    priv model: Option<str>
-    priv session_gen: u64
-    priv background: bool
-    priv created_at: u64
-}
-
-@derive(std.Json)
-priv struct CommandJson {
-    priv project: Option<u64>
-    priv thread: u64
-    priv name: str
-    priv description: str
-    priv harness: str
-    priv session_gen: u64
-}
-
-@derive(std.Json)
 priv struct TasksOutputJson {
-    priv tasks: Vec<TaskJson>
-    priv notices: Vec<NoticeJson>
-    priv commands: Vec<CommandJson>
+    priv tasks: Vec<viz.core.BackgroundTask>
+    priv notices: Vec<viz.core.NoticeEntry>
+    priv commands: Vec<viz.core.AgentCommandInfo>
 }
 
-priv fn collect_questions(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64, filter: bool) -> Vec<QuestionJson> {
-    let raw = if filter {
-        c.pending_questions(.Some(viz.core.client.destination(project_id, thread_id)))
-    } else {
-        c.pending_questions(.None)
-    }
+@derive(std.Json)
+priv struct AnswerResultJson {
+    priv project: Option<u64>
+    priv thread: u64
+    priv question: u64
+    priv answered: bool
+    priv kind: str
+}
+
+priv fn collect_questions(c: viz.core.client.Client, target: Option<viz.core.Target>) -> Vec<QuestionJson> {
     let items: Vec<QuestionJson> = []
-    for q in raw {
-        let (thread_title, _) = thread_meta(c, q.target.project_u64(), q.target.thread.value)
-        let (kind, prompt, detail, options): (str, str, str, Vec<ChoiceJson>) = match q.kind {
-            .Permission { title, options: opts } => {
-                let list: Vec<ChoiceJson> = []
-                for o in opts { list.push(ChoiceJson { id: o.id.clone(), label: o.label.clone() }) }
-                ("permission", title.clone(), "", list)
-            }
-            .Form { message, schema_summary } => ("form", message.clone(), schema_summary.clone(), [])
-            .Url { message, url } => ("url", message.clone(), url.clone(), [])
-        }
+    for q in c.pending_questions(target) {
+        let (title, _) = thread_meta(c, q.target.project_u64(), q.target.thread.value)
         items.push(QuestionJson {
-            id: q.id.value,
-            project: q.target.project_u64(),
-            thread: q.target.thread.value,
-            title: thread_title,
-            kind,
-            prompt,
-            detail,
-            options,
-            status: q.status.as_str(),
             answer_command: viz.core.format_answer_command(q),
-            created_at: q.created_at.value,
+            question: q.clone(),
+            title,
         })
     }
     items
 }
 
-priv fn format_question_stderr(q: QuestionJson) -> str {
+priv fn format_question_stderr(item: QuestionJson) -> str {
+    let q = item.question
     match q.kind {
-        "permission" => {
+        .Permission { title, options } => {
             let opt_parts: Vec<str> = []
-            for o in q.options { opt_parts.push("${o.id} (${o.label})") }
+            for o in options { opt_parts.push("${o.id} (${o.label})") }
             let opts_line = if opt_parts.is_empty() { "" } else { "\noptions: ${std.text.join(opt_parts, ", ")}" }
-            "question #${q.id} pending on thread ${q.thread} (permission): ${q.prompt}$opts_line\nAnswer: ${q.answer_command}\n"
+            "question #${q.id.value} pending on thread ${q.target.thread.value} (permission): $title$opts_line\nAnswer: ${item.answer_command}\n"
         }
-        "form" => {
-            let schema_line = if q.detail.is_empty() { "" } else { "\nschema: ${q.detail}" }
-            "question #${q.id} pending on thread ${q.thread} (form): ${q.prompt}$schema_line\nAnswer: ${q.answer_command}\n"
+        .Form { message, schema_summary } => {
+            let schema_line = if schema_summary.is_empty() { "" } else { "\nschema: $schema_summary" }
+            "question #${q.id.value} pending on thread ${q.target.thread.value} (form): $message$schema_line\nAnswer: ${item.answer_command}\n"
         }
-        _ => {
-            "question #${q.id} pending on thread ${q.thread} (${q.kind}): ${q.prompt}\nurl: ${q.detail}\nAnswer: ${q.answer_command}\n"
+        .Url { message, url } => {
+            "question #${q.id.value} pending on thread ${q.target.thread.value} (url): $message\nurl: $url\nAnswer: ${item.answer_command}\n"
         }
     }
 }
 
 fn has_pending_question(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64) -> bool {
     for q in c.snapshot().questions {
-        if q.status == .Pending && q.target.project_u64() == project_id && q.target.thread.value == thread_id {
+        if q.target.project_u64() == project_id && q.target.thread.value == thread_id {
             return true
         }
     }
@@ -155,19 +90,18 @@ fn check_pending_question_exit(
     output: view str,
     json: bool,
 ) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let pending = collect_questions(c, project_id, thread_id, true)
+    let pending = collect_questions(c, .Some(viz.core.client.destination(project_id, thread_id)))
     if pending.is_empty() { return false }
     let q = pending[0].clone()
     if json {
-        let encoded = std.json.encode(QuestionPendingRunJson {
+        write_json_line(QuestionPendingRunJson {
             project: project_id,
             thread: thread_id,
             turn,
             status: "question",
             output: output.to_owned(),
             question: q.clone(),
-        })
-        std.sys.Stdio.write_out("$encoded\n")?
+        })?
     }
     write_stderr(format_question_stderr(q))
     true
@@ -175,79 +109,54 @@ fn check_pending_question_exit(
 
 priv fn write_questions_human(items: [QuestionJson]) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let out = std.io.StdoutWriter.new()
-    for q in items {
-        out.write_str("#${q.id}  thread ${q.thread} (${q.title})  [${q.kind}]  ${q.prompt}\n")?
-        if !q.detail.is_empty() {
-            out.write_str("    ${q.detail}\n")?
+    for item in items {
+        let q = item.question
+        let (kind_str, prompt, detail) = match q.kind {
+            .Permission { title, .. } => ("permission", title.clone(), "")
+            .Form { message, schema_summary } => ("form", message.clone(), schema_summary.clone())
+            .Url { message, url } => ("url", message.clone(), url.clone())
         }
-        out.write_str("    Answer: ${q.answer_command}\n")?
+        out.write_str("#${q.id.value}  thread ${q.target.thread.value} (${item.title})  [$kind_str]  $prompt\n")?
+        if !detail.is_empty() {
+            out.write_str("    $detail\n")?
+        }
+        out.write_str("    Answer: ${item.answer_command}\n")?
     }
     out.finish()?
-}
-
-@derive(std.Json)
-priv struct AnswerResultJson {
-    priv project: Option<u64>
-    priv thread: u64
-    priv question: u64
-    priv answered: bool
-    priv kind: str
-}
-
-priv fn format_answer_json(project_id: Option<u64>, thread_id: u64, question_id: u64, choice: AnswerChoice) -> str {
-    let kind = match choice {
-        .Choose(_) => "choose"
-        .Fields(_) => "form"
-        .Accept => "accept"
-        .Decline => "decline"
-    }
-    std.json.encode(AnswerResultJson {
-        project: project_id,
-        thread: thread_id,
-        question: question_id,
-        answered: true,
-        kind,
-    })
 }
 
 fn questions_command(thread: Option<TargetRef>, next: bool, format: OutputFormat, mut c: viz.core.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
     let json = format == .Json
     if next {
         let blocked = match thread {
-            .Some(key) => {
-                let t = c.locate(key.as_key())?
-                c.next_blocked_thread(.Some(t))
-            }
+            .Some(key) => c.next_blocked_thread(.Some(c.locate(key.as_key())?))
             .None => c.next_blocked_thread(.None)
         }
         let .Some(target) = blocked else {
             if json { std.sys.Stdio.write_out("null\n")? }
             return
         }
-        let qs = collect_questions(c, target.project_u64(), target.thread.value, true)
+        let qs = collect_questions(c, .Some(target))
         if json {
             let (title, _) = thread_meta(c, target.project_u64(), target.thread.value)
-            let body = std.json.encode(NextBlockedJson {
+            write_json_line(NextBlockedJson {
                 project: target.project_u64(),
                 thread: target.thread.value,
                 title,
                 questions: qs,
-            })
-            std.sys.Stdio.write_out("$body\n")?
+            })?
             return
         }
         write_questions_human(qs.view_of())?
         return
     }
-    let items = match thread {
-        .Some(key) => {
-            let t = c.locate(key.as_key())?
-            collect_questions(c, t.project_u64(), t.thread.value, true)
-        }
-        .None => collect_questions(c, .None, 0, false)
+    let filter: Option<viz.core.Target> = match thread {
+        .Some(key) => .Some(c.locate(key.as_key())?)
+        .None => .None
     }
+    let items = collect_questions(c, filter)
     if json {
-        std.sys.Stdio.write_out("${std.json.encode(items)}\n")?
+        write_json_line(items)?
         return
     }
     write_questions_human(items.view_of())?
@@ -255,82 +164,32 @@ fn questions_command(thread: Option<TargetRef>, next: bool, format: OutputFormat
 
 fn answer_command(thread: TargetRef, question: PositiveId, choice: AnswerChoice, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let t = c.locate(thread.as_key())?
-    let pid = t.project_u64()
-    let tid = t.thread.value
-    let qid = question.value
-    let answer_val: viz.core.AnswerValue = match choice {
-        .Choose(opt) => .AllowOption(opt.clone())
-        .Fields(pairs) => .FormSubmit(pairs.clone())
-        .Accept => .AcceptUrl
-        .Decline => .Decline
+    let (answer_val, kind): (viz.core.AnswerValue, str) = match choice {
+        .Choose(opt) => (.AllowOption(opt.clone()), "choose")
+        .Fields(pairs) => (.FormSubmit(pairs.clone()), "form")
+        .Accept => (.AcceptUrl, "accept")
+        .Decline => (.Decline, "decline")
     }
-    let submitted = c.answer(t, viz.core.QuestionId { value: qid }, answer_val)
+    let submitted = c.answer(t, viz.core.QuestionId { value: question.value }, answer_val)
     let .Some(cmd) = submitted else { fail .Denied(.Invalid) }
     link.perform(mut c, cmd)?
     if json {
-        std.sys.Stdio.write_out("${format_answer_json(pid, tid, qid, choice)}\n")?
+        write_json_line(AnswerResultJson {
+            project: t.project_u64(),
+            thread: t.thread.value,
+            question: question.value,
+            answered: true,
+            kind,
+        })?
     }
 }
 
-priv fn collect_tasks_output(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64, filter: bool) -> TasksOutputJson {
-    let raw_tasks = if filter {
-        c.background_tasks(.Some(viz.core.client.destination(project_id, thread_id)))
-    } else {
-        c.background_tasks(.None)
+priv fn collect_tasks_output(c: viz.core.client.Client, target: Option<viz.core.Target>) -> TasksOutputJson {
+    TasksOutputJson {
+        tasks: c.background_tasks(target),
+        notices: c.notices(target),
+        commands: c.available_commands(target),
     }
-    let raw_notices = if filter {
-        c.notices(.Some(viz.core.client.destination(project_id, thread_id)))
-    } else {
-        c.notices(.None)
-    }
-    let raw_commands = if filter {
-        c.available_commands(.Some(viz.core.client.destination(project_id, thread_id)))
-    } else {
-        c.available_commands(.None)
-    }
-    let tasks: Vec<TaskJson> = []
-    for t in raw_tasks {
-        tasks.push(TaskJson {
-            id: t.id.value.clone(),
-            project: t.target.project_u64(),
-            thread: t.target.thread.value,
-            kind: t.kind.as_str(),
-            title: t.title.clone(),
-            status: t.status.as_str(),
-            harness: t.harness.clone(),
-            model: t.model.clone(),
-            session_gen: t.session_gen.value,
-            background: t.background,
-            cancellable: t.cancellable,
-            updated_at: t.updated_at.value,
-        })
-    }
-    let notices: Vec<NoticeJson> = []
-    for n in raw_notices {
-        notices.push(NoticeJson {
-            project: n.target.project_u64(),
-            thread: n.target.thread.value,
-            severity: n.severity.as_str(),
-            title: n.title.clone(),
-            harness: n.harness.clone(),
-            model: n.model.clone(),
-            session_gen: n.session_gen.value,
-            background: n.background,
-            created_at: n.created_at.value,
-        })
-    }
-    let commands: Vec<CommandJson> = []
-    for cmd in raw_commands {
-        commands.push(CommandJson {
-            project: cmd.target.project_u64(),
-            thread: cmd.target.thread.value,
-            name: cmd.name.clone(),
-            description: cmd.description.clone(),
-            harness: cmd.harness.clone(),
-            session_gen: cmd.session_gen.value,
-        })
-    }
-    TasksOutputJson { tasks, notices, commands }
 }
 
 priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -340,22 +199,22 @@ priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails {
         for t in data.tasks {
             let bg = if t.background { " bg" } else { "" }
             let cancel_tag = if t.cancellable { " [cancellable]" } else { "" }
-            let prov = if t.model is .Some(m) { "${t.harness}/$m#s${t.session_gen}" } else { "${t.harness}#s${t.session_gen}" }
-            out.write_str("  thread ${t.thread}  ${t.kind}/${t.id}  [${t.status}$bg]  ${t.title}  ($prov)$cancel_tag\n")?
+            let prov = if t.model is .Some(m) { "${t.harness}/$m#s${t.session_gen.value}" } else { "${t.harness}#s${t.session_gen.value}" }
+            out.write_str("  thread ${t.target.thread.value}  ${t.kind.as_str()}/${t.id.value}  [${t.status.as_str()}$bg]  ${t.title}  ($prov)$cancel_tag\n")?
         }
     }
     if !data.notices.is_empty() {
         out.write_str("Notices:\n")?
         for n in data.notices {
             let bg = if n.background { " bg" } else { "" }
-            let prov = if n.model is .Some(m) { "${n.harness}/$m#s${n.session_gen}" } else { "${n.harness}#s${n.session_gen}" }
-            out.write_str("  thread ${n.thread}  [${n.severity}$bg]  ${n.title}  ($prov)\n")?
+            let prov = if n.model is .Some(m) { "${n.harness}/$m#s${n.session_gen.value}" } else { "${n.harness}#s${n.session_gen.value}" }
+            out.write_str("  thread ${n.target.thread.value}  [${n.severity.as_str()}$bg]  ${n.title}  ($prov)\n")?
         }
     }
     if !data.commands.is_empty() {
         out.write_str("Commands:\n")?
         for cmd in data.commands {
-            out.write_str("  thread ${cmd.thread}  /${cmd.name}  ${cmd.description}\n")?
+            out.write_str("  thread ${cmd.target.thread.value}  /${cmd.name}  ${cmd.description}\n")?
         }
     }
     out.finish()?
@@ -369,20 +228,17 @@ fn tasks_command(thread: Option<TargetRef>, cancel: Option<str>, json: bool, mut
         link.perform(mut c, cmd)?
         refresh_after_perform(mut link, mut c, cmd.id)?
         if json {
-            let out = collect_tasks_output(c, t.project_u64(), t.thread.value, true)
-            std.sys.Stdio.write_out("${std.json.encode(out)}\n")?
+            write_json_line(collect_tasks_output(c, .Some(t)))?
         }
         return
     }
-    let data = match thread {
-        .Some(key) => {
-            let t = c.locate(key.as_key())?
-            collect_tasks_output(c, t.project_u64(), t.thread.value, true)
-        }
-        .None => collect_tasks_output(c, .None, 0, false)
+    let filter: Option<viz.core.Target> = match thread {
+        .Some(key) => .Some(c.locate(key.as_key())?)
+        .None => .None
     }
+    let data = collect_tasks_output(c, filter)
     if json {
-        std.sys.Stdio.write_out("${std.json.encode(data)}\n")?
+        write_json_line(data)?
         return
     }
     write_tasks_human(data)?

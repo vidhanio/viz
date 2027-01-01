@@ -1,15 +1,17 @@
 namespace viz.core
 
 /// Monotonic server-assigned identifier for a pending or resolved question.
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct QuestionId { pub value: u64 }
 
 /// One selectable choice offered by a permission question.
-@derive(Eq, bind.Pack)
+@derive(Eq, bind.Pack, std.Json)
 pub struct PermissionChoice { pub id: str, pub label: str }
 
 /// Typed kind of interactive question raised by an agent.
-@derive(Eq, bind.Pack)
+@derive(Eq, bind.Pack, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
 pub enum QuestionKind {
     Permission { title: str, options: Vec<PermissionChoice> }
     Form { message: str, schema_summary: str }
@@ -44,15 +46,12 @@ pub fn QuestionStatus.as_str(s: QuestionStatus) -> str {
     }
 }
 
-/// Server-owned record of a question asked on a thread.
-@derive(Eq, bind.Pack)
+/// Server-owned record of a pending question asked on a thread.
+@derive(Eq, bind.Pack, std.Json)
 pub struct PendingQuestion {
     pub id: QuestionId
-    pub target: Target
+    @std.Json(flatten) pub target: Target
     pub kind: QuestionKind
-    pub status: QuestionStatus = .Pending
-    pub answer: Option<AnswerValue> = .None
-    pub answered_by: Option<Operation> = .None
     pub created_at: Timestamp
 }
 
@@ -77,7 +76,8 @@ pub fn format_answer_command(q: PendingQuestion) -> str {
 }
 
 /// Kind of live background task reported by an agent worker.
-@derive(Copy, Eq, Show, bind.Pack)
+@derive(Copy, Eq, Show, bind.Pack, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum TaskKind { Tool, Terminal }
 
 pub fn TaskKind.as_str(k: TaskKind) -> str {
@@ -88,11 +88,13 @@ pub fn TaskKind.as_str(k: TaskKind) -> str {
 }
 
 /// Identifier of a live tool or terminal task reported by an agent worker.
-@derive(Eq, Ord, Hash, Show, bind.Pack)
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct TaskId { pub value: str }
 
 /// Lifecycle status of a live background task.
-@derive(Copy, Eq, Hash, Show, bind.Pack)
+@derive(Copy, Eq, Hash, Show, bind.Pack, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum TaskStatus { Pending, Running, Cancelling, Completed, Cancelled, Failed }
 
 pub fn TaskStatus.as_str(s: TaskStatus) -> str {
@@ -123,7 +125,8 @@ pub fn TaskStatus.from_acp_str(raw: str) -> TaskStatus {
 }
 
 /// Severity of an agent notice or unsolicited background output entry.
-@derive(Copy, Eq, Hash, Show, bind.Pack)
+@derive(Copy, Eq, Hash, Show, bind.Pack, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum NoticeSeverity { Info, Warning, Error, Output }
 
 pub fn NoticeSeverity.as_str(s: NoticeSeverity) -> str {
@@ -146,14 +149,15 @@ pub fn NoticeSeverity.from_acp_str(raw: str) -> NoticeSeverity {
 }
 
 /// Monotonic worker session generation tagging provenance of live activity entries.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct SessionGen { pub value: u64 }
 
 /// Live tool or terminal task tracked with session provenance.
-@derive(Eq, bind.Pack)
+@derive(Eq, bind.Pack, std.Json)
 pub struct BackgroundTask {
     pub id: TaskId
-    pub target: Target
+    @std.Json(flatten) pub target: Target
     pub kind: TaskKind
     pub title: str
     pub status: TaskStatus
@@ -166,9 +170,9 @@ pub struct BackgroundTask {
 }
 
 /// Agent notice or unsolicited background output attributed to its originating session.
-@derive(Eq, bind.Pack)
+@derive(Eq, bind.Pack, std.Json)
 pub struct NoticeEntry {
-    pub target: Target
+    @std.Json(flatten) pub target: Target
     pub severity: NoticeSeverity
     pub title: str
     pub harness: str = ""
@@ -179,9 +183,9 @@ pub struct NoticeEntry {
 }
 
 /// Slash command advertised by an active agent session for a thread.
-@derive(Eq, bind.Pack)
+@derive(Eq, bind.Pack, std.Json)
 pub struct AgentCommandInfo {
-    pub target: Target
+    @std.Json(flatten) pub target: Target
     pub name: str
     pub description: str
     pub harness: str = ""

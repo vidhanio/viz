@@ -80,7 +80,6 @@ pub linear struct DiscordDriver {
     priv bots: Vec<DiscordBot> = []
     priv bot_index: Map<str, u64> = Map.new<str, u64>()
     priv rpc_ops: Vec<RpcOp>
-    priv last_published_statuses: Vec<viz.core.ConnectorInfo> = []
     priv next_req_id: u64 = 1u64
     priv op_session: viz.core.SessionId
     priv next_op_seq: u64 = 1u64
@@ -197,7 +196,7 @@ priv fn dr_bot_state(bot: DiscordBot) -> viz.core.ConnectorState {
     .Disconnected
 }
 
-pub fn DiscordDriver.connector_infos(d: DiscordDriver) -> Vec<viz.core.ConnectorInfo> {
+pub fn DiscordDriver.connector_infos(d: DiscordDriver, catalog: view viz.core.Catalog) -> Vec<viz.core.ConnectorInfo> {
     let out: Vec<viz.core.ConnectorInfo> = Vec.with_capacity(d.bots.len())
     for i in 0u64..d.bots.len() {
         let bot = d.bots[i]
@@ -211,6 +210,13 @@ pub fn DiscordDriver.connector_infos(d: DiscordDriver) -> Vec<viz.core.Connector
             .Some(u) => .Some(u.id.raw())
             .None => .None
         }
+        let bound_bot: Option<viz.core.Target> = for t in catalog.threads {
+            if t.kind == .Bot && t.discord_profile is .Some(dp) && dp.value == bot.config.name {
+                break .Some(t.target)
+            }
+        } else {
+            .None
+        }
         out.push(viz.core.ConnectorInfo {
             name: bot.config.name.clone(),
             enabled: bot.config.enabled,
@@ -218,18 +224,10 @@ pub fn DiscordDriver.connector_infos(d: DiscordDriver) -> Vec<viz.core.Connector
             secret_present: bot.token.is_some(),
             unresolved_count: unresolved,
             bot_user_id,
-            bound_bot: .None,
+            bound_bot,
         })
     }
     out
-}
-
-priv fn dr_publish_statuses_if_changed(mut d: DiscordDriver, mut r: Runtime) {
-    let next = d.connector_infos()
-    if next != d.last_published_statuses {
-        d.last_published_statuses = next.clone()
-        r.set_connector_statuses(move next)
-    }
 }
 
 /// Closes all open gateway connections and cancels any in-flight rate-limit permits on shutdown.
@@ -889,27 +887,34 @@ priv fn dr_complete_rpc(
             .Ok(msg) => {
                 if move remaining_permit is .Some(p) { d.bots[bot_idx].buckets.cancel(move p) }
                 let _ = dr_remember_message(mut d.bots[bot_idx], msg.id)
-                let prev_kind = std.mem.replace(mut op.kind, .Read { channel_id: 0u64, limit: 0u64, cursor: .None })
-                let (next_chunks, next_delivered): (Vec<str>, Vec<u64>) = match move prev_kind {
+                let RpcOp { id, peer, bot_idx: op_bot, channel_id, route, kind, permit, deadline_ns, peer_gone, .. } = move op
+                if move permit is .Some(p) { d.bots[op_bot].buckets.cancel(move p) }
+                let (next_chunks, next_delivered): (Vec<str>, Vec<u64>) = match move kind {
                     .Send { remaining_chunks, delivered_ids, .. } => (remaining_chunks, delivered_ids)
                     _ => ([], [])
                 }
                 next_delivered.push(msg.id.raw())
-                op.files.clear()
-                if !op.peer_gone && next_chunks.try_remove(0u64) is .Some(next_text) {
-                    op.kind = .Send {
-                        current_content: next_text,
-                        remaining_chunks: next_chunks,
-                        reply_to: .None,
-                        delivered_ids: next_delivered,
-                    }
-                    op.attempts = 0u64
-                    op.next_attempt_ns = 0u64
-                    return .Some(move op)
+                if !peer_gone && next_chunks.try_remove(0u64) is .Some(next_text) {
+                    return .Some(RpcOp {
+                        id,
+                        peer,
+                        bot_idx: op_bot,
+                        channel_id,
+                        route,
+                        kind: .Send {
+                            current_content: next_text,
+                            remaining_chunks: next_chunks,
+                            reply_to: .None,
+                            delivered_ids: next_delivered,
+                        },
+                        files: [],
+                        permit: .None,
+                        attempts: 0u64,
+                        next_attempt_ns: 0u64,
+                        deadline_ns,
+                        peer_gone,
+                    })
                 }
-                let peer = op.peer
-                let peer_gone = op.peer_gone
-                dr_drop_idle_op(move op, mut d.bots)
                 if !peer_gone {
                     r.write_peer_response(peer, .DiscordSent { message_ids: next_delivered }, now_ns)
                 }
@@ -1209,7 +1214,5 @@ pub fn DiscordDriver.step(
         }
     }
 
-    // 5. Publish connector statuses to Runtime only when changed.
-    dr_publish_statuses_if_changed(mut d, mut r)
     did_work
 }

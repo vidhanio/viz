@@ -155,6 +155,25 @@ impl cli.Value for PathArg {
     fn choices() -> Vec<str> { [] }
 }
 
+/// Non-empty POSIX absolute path argument (no NUL bytes).
+@derive(Eq)
+pub struct AbsPathArg { pub value: str }
+
+pub fn AbsPathArg.parse(text: str) -> AbsPathArg fails { cli.ValueError } {
+    if text.trim().is_empty() || text.contains("\0") || !std.path.is_abs_in(.Posix, text) {
+        fail cli.ValueError { text: text.clone(), expected: "an absolute directory path", detail: "" }
+    }
+    AbsPathArg { value: text.clone() }
+}
+
+impl cli.Value for AbsPathArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        AbsPathArg.parse(last_text(move texts, "an absolute directory path")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
 /// Non-blank, NUL-free string argument (harness/preset/model/effort names, cron expressions).
 @derive(Eq)
 pub struct NonBlankArg { pub value: str }
@@ -320,10 +339,10 @@ impl cli.Value for TzArg {
 pub struct TimerNameArg { pub inner: viz.core.ScheduleName }
 
 pub fn TimerNameArg.parse(text: str) -> TimerNameArg fails { cli.ValueError } {
-    if !viz.core.is_valid_schedule_name(text) {
-        fail cli.ValueError { text: text.clone(), expected: "a valid schedule name (non-empty printable bytes, no leading/trailing spaces)", detail: "" }
+    let inner = viz.core.ScheduleName.parse(text) catch {
+        _ => fail cli.ValueError { text: text.clone(), expected: "a valid schedule name (non-empty printable bytes, no leading/trailing spaces)", detail: "" }
     }
-    TimerNameArg { inner: viz.core.ScheduleName { value: text.clone() } }
+    TimerNameArg { inner }
 }
 
 impl cli.Value for TimerNameArg {
@@ -456,15 +475,14 @@ impl cli.Value for DiscordReadLimit {
 pub struct DiscordProfileArg { pub inner: viz.core.DiscordProfile }
 
 pub fn DiscordProfileArg.parse(text: str) -> DiscordProfileArg fails { cli.ValueError } {
-    let trimmed = text.trim()
-    if !viz.core.is_valid_discord_profile(trimmed) {
-        fail cli.ValueError {
+    let inner = viz.core.DiscordProfile.parse(text.trim()) catch {
+        _ => fail cli.ValueError {
             text: text.clone(),
             expected: "a valid Discord profile slug (ASCII [A-Za-z0-9][A-Za-z0-9_-]*)",
             detail: "",
         }
     }
-    DiscordProfileArg { inner: viz.core.DiscordProfile { value: trimmed } }
+    DiscordProfileArg { inner }
 }
 
 impl cli.Value for DiscordProfileArg {

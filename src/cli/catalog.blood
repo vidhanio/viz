@@ -5,10 +5,8 @@ priv struct Project {
     @std.Json(omit_empty) priv machine: Option<str> = .None
     @std.Json(omit_empty) priv machine_id: Option<u64> = .None
     @std.Json(omit_empty) priv is_local: Option<bool> = .None
-    priv project: u64
     priv lead: Option<u64>
-    priv name: str
-    priv cwd: str
+    @std.Json(flatten) priv workspace: viz.core.Workspace
 }
 
 @derive(std.Json)
@@ -16,21 +14,8 @@ priv struct Thread {
     @std.Json(omit_empty) priv machine: Option<str> = .None
     @std.Json(omit_empty) priv machine_id: Option<u64> = .None
     @std.Json(omit_empty) priv is_local: Option<bool> = .None
-    priv project: Option<u64>
-    priv thread: u64
-    priv title: str
-    priv kind: str
-    priv parent: u64
-    priv instructions: str
-    priv discord_profile: Option<str>
-    priv paused: bool
-    priv wipe_gen: u64
-    priv context_since: u64
-    priv archived: bool
-    priv cwd: str
     priv inherits: bool
-    priv next: SelectionJson
-    priv active: Option<SelectionJson>
+    @std.Json(flatten) priv conversation: viz.core.Conversation
 }
 
 @derive(std.Json)
@@ -54,18 +39,6 @@ priv struct DeletedRef {
     priv thread: u64
 }
 
-priv fn format_deleted_json(project_id: Option<u64>, thread_id: u64) -> str {
-    std.json.encode(DeletedRef { deleted: true, project: project_id, thread: thread_id })
-}
-
-priv fn selection_to_json(sel: viz.core.AgentSelection) -> SelectionJson {
-    SelectionJson {
-        harness: if sel.harness is .Some(h) { .Some(h.value.clone()) } else { .None },
-        model: if sel.model is .Some(m) { .Some(m.value.clone()) } else { .None },
-        effort: if sel.effort is .Some(e) { .Some(e.value.clone()) } else { .None },
-    }
-}
-
 fn build_project_record(
     ws: viz.core.Workspace,
     lead: Option<u64>,
@@ -75,7 +48,7 @@ fn build_project_record(
         .Some((m, id, local)) => (.Some(m.clone()), .Some(id), .Some(local))
         .None => (.None, .None, .None)
     }
-    Project { machine, machine_id, is_local, project: ws.id.value, lead, name: ws.name.clone(), cwd: ws.cwd.clone() }
+    Project { machine, machine_id, is_local, lead, workspace: ws.clone() }
 }
 
 fn build_thread_record(
@@ -87,27 +60,10 @@ fn build_thread_record(
         .Some((m, id, local)) => (.Some(m.clone()), .Some(id), .Some(local))
         .None => (.None, .None, .None)
     }
-    let parent_num: u64 = if t.parent is .Some(p) { p.value } else { 0u64 }
-    Thread {
-        machine,
-        machine_id,
-        is_local,
-        project: t.target.project_u64(),
-        thread: t.target.thread.value,
-        parent: parent_num,
-        title: t.title.clone(),
-        kind: t.kind.as_str(),
-        instructions: t.instructions.clone(),
-        discord_profile: if t.discord_profile is .Some(dp) { .Some(dp.value.clone()) } else { .None },
-        paused: t.paused,
-        wipe_gen: t.wipe_gen.value,
-        context_since: t.context_since.value,
-        archived: t.archived,
-        cwd: cwd.clone(),
-        inherits: t.inherits_directory(),
-        next: selection_to_json(t.next_selection),
-        active: t.active_selection.clone().map { move s => selection_to_json(s) },
-    }
+    let inherits = t.inherits_directory()
+    let conv = t.clone()
+    conv.cwd = cwd.clone()
+    Thread { machine, machine_id, is_local, inherits, conversation: move conv }
 }
 
 priv fn project_records(c: viz.core.client.Client, project_id: Option<u64>) -> Vec<Project> {
@@ -150,28 +106,14 @@ priv struct ThreadListViewOptions {
     priv include_archived: bool = false
 }
 
-priv fn describe_removal_json(c: viz.core.client.Client, target: viz.core.CatalogTarget) -> str {
-    let (projects, scope): (Vec<Project>, viz.core.Scope) = match target {
-        .Project(p) => (project_records(c, .Some(p.value)), .Project(p))
-        .Thread(t) => ([], .Thread(t))
-    }
-    let conversations = thread_records(c, scope)
-    std.json.encode(Removal {
-        confirm: c.review_key(target),
-        projects,
-        conversations,
-        effect: "Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories. Busy targets and individual parents with children are refused.",
-    })
-}
-
 priv fn write_projects(c: viz.core.client.Client, project_id: Option<u64>, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if json {
-        std.sys.Stdio.write_out("${std.json.encode(project_records(c, project_id))}\n")?
+        write_json_line(project_records(c, project_id))?
         return
     }
     let out = std.io.StdoutWriter.new()
     for p in project_records(c, project_id) {
-        out.write_str("${p.project}  ${p.name}  ${p.cwd}\n")?
+        out.write_str("${p.workspace.id.value}  ${p.workspace.name}  ${p.workspace.cwd}\n")?
     }
     out.finish()?
 }
@@ -185,22 +127,22 @@ priv struct ThreadRowView {
     thread: u64
     parent: u64
     title: str
-    kind: str
+    kind: viz.core.ThreadKind
     discord_profile: Option<str>
     paused: bool
     archived: bool
     cwd: str
-    next: SelectionJson
-    active: Option<SelectionJson>
+    next: viz.core.AgentSelection
+    active: Option<viz.core.AgentSelection>
 }
 
 priv fn write_thread_row_view(mut out: std.io.StdoutWriter, row: ThreadRowView, depth: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
     for _ in 0..depth { out.write_str("  ")? }
     let state = if row.archived { " [archived]" } else { "" }
     let kind_tag = match row.kind {
-        "lead" => " [lead]"
-        "bot" => " [bot]"
-        _ => ""
+        .Lead => " [lead]"
+        .Bot => " [bot]"
+        .Thread => ""
     }
     let discord_tag = match row.discord_profile {
         .Some(dp) => " [discord: $dp]"
@@ -213,7 +155,7 @@ priv fn write_thread_row_view(mut out: std.io.StdoutWriter, row: ThreadRowView, 
     } else {
         ""
     }
-    let next_tag = if selection_is_empty(row.next) {
+    let next_tag = if row.next.is_empty() {
         ""
     } else {
         " [next: ${format_selection(row.next)}]"
@@ -271,25 +213,26 @@ priv fn write_thread_rows(rows: Vec<ThreadRowView>, opts: ThreadListViewOptions)
 priv fn write_threads(c: viz.core.client.Client, scope: viz.core.Scope, opts: ThreadListViewOptions, format: OutputFormat) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let threads = thread_records(c, scope)
     if format == .Json {
-        std.sys.Stdio.write_out("${std.json.encode(threads)}\n")?
+        write_json_line(threads)?
         return
     }
     let rows: Vec<ThreadRowView> = Vec.with_capacity(threads.len())
     for t in threads {
+        let conv = t.conversation
         rows.push(ThreadRowView {
             machine_prefix: "",
             machine_id: 0u64,
-            project_name: project_name_of(c, t.project),
-            thread: t.thread,
-            parent: t.parent,
-            title: t.title.clone(),
-            kind: t.kind.clone(),
-            discord_profile: t.discord_profile.clone(),
-            paused: t.paused,
-            archived: t.archived,
-            cwd: t.cwd.clone(),
-            next: t.next.clone(),
-            active: t.active.clone(),
+            project_name: project_name_of(c, conv.target.project_u64()),
+            thread: conv.target.thread.value,
+            parent: if conv.parent is .Some(p) { p.value } else { 0u64 },
+            title: conv.title.clone(),
+            kind: conv.kind,
+            discord_profile: conv.discord_profile.clone().map { move d => d.value },
+            paused: conv.paused,
+            archived: conv.archived,
+            cwd: conv.cwd.clone(),
+            next: conv.next_selection.clone(),
+            active: conv.active_selection.clone(),
         })
     }
     write_thread_rows(rows, opts)?
@@ -297,7 +240,16 @@ priv fn write_threads(c: viz.core.client.Client, scope: viz.core.Scope, opts: Th
 
 priv fn write_removal_preview(c: viz.core.client.Client, target: viz.core.CatalogTarget, format: OutputFormat) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if format == .Json {
-        std.sys.Stdio.write_out("${describe_removal_json(c, target)}\n")?
+        let (projects, scope): (Vec<Project>, viz.core.Scope) = match target {
+            .Project(p) => (project_records(c, .Some(p.value)), .Project(p))
+            .Thread(t) => ([], .Thread(t))
+        }
+        write_json_line(Removal {
+            confirm: c.review_key(target),
+            projects,
+            conversations: thread_records(c, scope),
+            effect: "Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories. Busy targets and individual parents with children are refused.",
+        })?
         return
     }
     let confirm = c.review_key(target)
@@ -305,15 +257,15 @@ priv fn write_removal_preview(c: viz.core.client.Client, target: viz.core.Catalo
     let (scope, label, target_num): (viz.core.Scope, str, u64) = match target {
         .Project(p) => {
             for proj in project_records(c, .Some(p.value)) {
-                out.write_str("project ${proj.project} (${proj.name})  ${proj.cwd}\n")?
+                out.write_str("project ${proj.workspace.id.value} (${proj.workspace.name})  ${proj.workspace.cwd}\n")?
             }
             (.Project(p), "project", p.value)
         }
         .Thread(t) => (.Thread(t), "thread", t.value)
     }
     for t in thread_records(c, scope) {
-        let state = if t.archived { " [archived]" } else { "" }
-        out.write_str("thread ${t.thread} (${t.title})$state\n")?
+        let state = if t.conversation.archived { " [archived]" } else { "" }
+        out.write_str("thread ${t.conversation.target.thread.value} (${t.conversation.title})$state\n")?
     }
     out.write_str("Effect: Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories.\n")?
     out.write_str("Confirm: viz $label delete $target_num --confirm $confirm\n")?
@@ -339,7 +291,7 @@ priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: Catalog
     let cmd = c.remove(catalog_target)
     link.perform(mut c, cmd)?
     if format == .Json {
-        std.sys.Stdio.write_out("${format_deleted_json(pid, tid)}\n")?
+        write_json_line(DeletedRef { deleted: true, project: pid, thread: tid })?
     }
 }
 
@@ -385,12 +337,14 @@ priv fn plan_thread_target(
 
 priv fn commit_thread_target(
     planned: PlannedThread,
+    cwd: Option<str>,
+    selection: Option<viz.core.AgentSelection>,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) -> (Option<u64>, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
     let proj_opt = planned.project_id.map { move p => viz.core.Project { value: p } }
     let parent_opt = planned.parent_thread.map { move pt => viz.core.Thread { value: pt } }
-    let cmd = c.issue(.StartThread { project: proj_opt, title: planned.title.clone(), parent: parent_opt })
+    let cmd = c.issue(.StartThread { project: proj_opt, title: planned.title.clone(), parent: parent_opt, cwd: cwd.clone(), selection: selection.clone() })
     link.perform(mut c, cmd)?
     let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
     refresh_to_sync(mut link, mut c, resolved.sync_seq)?
@@ -401,13 +355,13 @@ priv fn commit_thread_target(
 priv fn write_project_json(c: viz.core.client.Client, project_id: u64) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let items = project_records(c, .Some(project_id))
     if items.is_empty() { fail .Transport(.Closed("")) }
-    std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+    write_json_line(items[0])?
 }
 
 priv fn write_thread_json(c: viz.core.client.Client, thread_id: u64) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let items = thread_records(c, .Thread(viz.core.Thread { value: thread_id }))
     if items.is_empty() { fail .Transport(.Closed("")) }
-    std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+    write_json_line(items[0])?
 }
 
 fn list_command(args: ListArgs, json: bool, mut c: viz.core.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
@@ -434,7 +388,7 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
         .Stdin => read_prompt(.Stdin)?
     }
     let planned = plan_thread_target(c, args.project, args.title, args.parent)?
-    validate_selection(c, args.selection)?
+    let selection = resolve_validated_selection(c, args.selection)?
     let attachments = ingest_attachments(args.attachments.view_of(), mut link)?
     let effective_cwd: Option<str> = if args.cwd is .Some(dir) {
         .Some(dir.value.clone())
@@ -443,20 +397,14 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
     } else {
         .None
     }
-    let (project_id, thread_id) = commit_thread_target(planned, mut link, mut c)?
+    let (project_id, thread_id) = commit_thread_target(planned, effective_cwd, selection, mut link, mut c)?
     let created_thread = viz.core.Thread { value: thread_id }
-    if effective_cwd is .Some(dir) {
-        let move_cmd = c.issue(.MoveThread { thread: created_thread, cwd: .Some(dir) })
-        link.perform(mut c, move_cmd)?
-    }
-    apply_selection(thread_id, args.selection, mut link, mut c)?
     let cmd = c.issue(.Send { thread: created_thread, prompt, attachments })
     link.perform(mut c, cmd)?
     if args.detach {
         let _ = c.take_outcome(cmd.id)
         if json {
-            let encoded = std.json.encode(CreatedRef { project: project_id, thread: thread_id })
-            std.sys.Stdio.write_out("$encoded\n")?
+            write_json_line(CreatedRef { project: project_id, thread: thread_id })?
         } else {
             std.sys.Stdio.write_out("$thread_id\n")?
         }
@@ -473,29 +421,28 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire
             if json {
                 let items = project_records(c, .Some(pid))
                 if items.is_empty() { fail NotFound {} }
-                std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+                write_json_line(items[0])?
             } else {
                 write_projects(c, .Some(pid), false)?
             }
         }
         .Create { dir, name } => {
             let .Some(resolved_dir) = dir else { fail .Denied(.Invalid) }
-            let cmd = c.issue(.NewProject { name: name.clone(), cwd: resolved_dir.value.clone() })
+            let cmd = c.issue(.NewProject { name: name.value.clone(), cwd: resolved_dir.value.clone() })
             link.perform(mut c, cmd)?
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
             let .Some(.Project(proj_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
             let pid = proj_id.value
             if json {
-                let encoded = std.json.encode(Project { project: pid, lead: c.project_lead(pid), name: name.clone(), cwd: resolved_dir.value.clone() })
-                std.sys.Stdio.write_out("$encoded\n")?
+                write_project_json(c, pid)?
             } else {
                 std.sys.Stdio.write_out("$pid\n")?
             }
         }
         .Rename { project, name } => {
             let proj = c.locate_project(project.as_key())?
-            let cmd = c.issue(.Rename { target: .Project(proj), name: name.clone() })
+            let cmd = c.issue(.Rename { target: .Project(proj), name: name.value.clone() })
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, cmd.id)?
@@ -523,15 +470,15 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
             if json {
                 let items = thread_records(c, .Thread(scope.thread))
                 if items.is_empty() { fail NotFound {} }
-                std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
+                write_json_line(items[0])?
             } else {
                 write_threads(c, .Thread(scope.thread), ThreadListViewOptions { include_archived: true }, .Plain)?
             }
         }
         .Create { project, dir, parent, harness, model, effort, preset, title, .. } => {
-            let planned = plan_thread_target(c, project, title, parent)?
+            let planned = plan_thread_target(c, project, opt_arg_val(title), parent)?
             let sel_args = SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }
-            validate_selection(c, sel_args)?
+            let selection = resolve_validated_selection(c, sel_args)?
             let effective_cwd: Option<str> = if dir is .Some(d) {
                 .Some(d.value.clone())
             } else if planned.project_id.is_none() {
@@ -539,13 +486,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
             } else {
                 .None
             }
-            let (_, thread_id) = commit_thread_target(planned, mut link, mut c)?
-            if effective_cwd is .Some(path) {
-                let move_cmd = c.issue(.MoveThread { thread: viz.core.Thread { value: thread_id }, cwd: .Some(path) })
-                link.perform(mut c, move_cmd)?
-                refresh_after_perform(mut link, mut c, move_cmd.id)?
-            }
-            apply_selection(thread_id, sel_args, mut link, mut c)?
+            let (_, thread_id) = commit_thread_target(planned, effective_cwd, selection, mut link, mut c)?
             if json {
                 write_thread_json(c, thread_id)?
             } else {
@@ -561,7 +502,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
         }
         .Rename { thread, title } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.issue(.Rename { target: .Thread(t.thread), name: title.clone() })
+            let cmd = c.issue(.Rename { target: .Thread(t.thread), name: title.value.clone() })
             link.perform(mut c, cmd)?
             if json {
                 refresh_after_perform(mut link, mut c, cmd.id)?

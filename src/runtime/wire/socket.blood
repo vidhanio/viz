@@ -408,10 +408,16 @@ pub fn Listener.read(mut l: Listener, id: PeerId, now_ns: u64 = 0u64) -> Option<
     fail .Closed("")
 }
 
-pub fn Listener.write(mut l: Listener, id: PeerId, res: Response, now_ns: u64 = 0u64) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+pub fn Listener.write(mut l: Listener, id: PeerId, move res: Response, now_ns: u64 = 0u64) needs { std.sys.Net } fails { std.sys.IoError, Error } {
     for i in 0..l.peers.len_linear() {
         if l.peers[i].id != id { continue }
-        let frame = encode(.Answer(res.clone()))?
+        let is_welcome = res is .Welcome(_, _)
+        let next_cursor: Option<viz.core.SyncSeq> = match res {
+            .Snapshot(s) => .Some(s.sync_seq)
+            .Events { to_seq, .. } => .Some(to_seq)
+            _ => .None
+        }
+        let frame = encode(.Answer(move res))?
         let _ = flush_peer_at(mut l.peers, i)?
         if l.peers[i].output_offset > 0 {
             let off = l.peers[i].output_offset
@@ -419,12 +425,8 @@ pub fn Listener.write(mut l: Listener, id: PeerId, res: Response, now_ns: u64 = 
             l.peers[i].output_offset = 0
         }
         l.peers[i].output.push_bytes(frame.view_of())
-        match res {
-            .Welcome(_, _) => l.peers[i].ready = true
-            .Snapshot(s) => l.peers[i].cursor = .Some(s.sync_seq)
-            .Events { to_seq, .. } => l.peers[i].cursor = .Some(to_seq)
-            _ => {}
-        }
+        if is_welcome { l.peers[i].ready = true }
+        if next_cursor is .Some(seq) { l.peers[i].cursor = .Some(seq) }
         let drained = flush_peer_at(mut l.peers, i)?
         if now_ns > 0u64 {
             l.peers[i].last_activity_ns = now_ns

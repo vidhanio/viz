@@ -7,7 +7,7 @@ pub struct PeerId { pub value: u64 }
 pub struct Version { pub value: u64 }
 
 pub const ENVELOPE_VERSION: u8 = 1u8
-pub const VERSION: Version = Version { value: 20 }
+pub const VERSION: Version = Version { value: 21 }
 
 /// Typed classification for Discord RPC rejections (eliminates English-prefix CLI matching).
 @derive(Copy, Eq, Show, bind.Pack)

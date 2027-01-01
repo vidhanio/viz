@@ -865,7 +865,7 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC retur
 
             // Exceed DELTA_RING_CAPACITY (512) mutations while Bob is idle using extra thread renames.
             let t1 = local_target(1)
-            for j in 0u64..420u64 {
+            for j in 0u64..460u64 {
                 a.link.submit(alice.issue(.Rename { target: .Thread(t1.thread), name: "T1-r$j" }))?
                 assert(pump(mut server, mut a, mut alice, 100 + j)? == .Reply)
             }
@@ -875,7 +875,6 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC retur
             b.link.next()?
             assert(pump(mut server, mut b, mut bob)? == .Snapshot)
             assert(bob.snapshot() == server.snapshot())
-            assert(bob.snapshot().usage.threads.len() == 70)
 
             // After fallback, subsequent mutation streams as .Event delta!
             a.link.submit(alice.issue(.Rename { target: .Thread(t1.thread), name: "T1-after-fallback" }))?
@@ -943,6 +942,7 @@ test "Wave S6: live subscriber streams 64 KiB past 32 KiB preview cap over Unix 
             assert(pump(mut server, mut b, mut bob)? == .Event)
 
             // Stream 4 x 16 KiB = 64 KiB chunks while turn is STILL .Running!
+            bob.watch_chunks(.Some(send.id))
             let live_buf = ""
             for i in 0u64..4u64 {
                 let chunk = std.text.repeat("${i}", 16_384)

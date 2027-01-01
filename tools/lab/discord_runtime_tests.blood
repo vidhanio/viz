@@ -185,14 +185,14 @@ priv fn drt_handshake(mut d: viz.runtime.DiscordDriver, mut r: viz.runtime.Runti
     let _ = d.step(mut r, ops, now_ns, drt_ts(10u64))?
 }
 
-priv fn drt_bind_bot(mut r: viz.runtime.Runtime, profile: str, paused: bool = false) -> viz.core.Target needs { sql.Db, std.sys.Fs } fails { viz.runtime.Error } {
+priv fn drt_bind_bot(mut r: viz.runtime.Runtime, profile: str, paused: bool = false) -> viz.core.Target needs { sql.Db, std.sys.Fs } fails { viz.runtime.Error, std.Malformed } {
     let reply = r.submit_internal(
         drt_cmd(1u64, .CreateBot {
             project: .None,
             title: "Ops Bot",
             cwd: "",
             instructions: "",
-            discord_profile: .Some(viz.core.DiscordProfile { value: profile.clone() }),
+            discord_profile: .Some(viz.core.DiscordProfile.parse(profile)?),
         }),
         drt_ts(1u64),
     )?
@@ -290,12 +290,12 @@ allowed_channels = ["300"]
         defer viz.runtime.DiscordDriver.close(move d)
         let now_ns: u64 = 1_000u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(1u64))?
-        let infos = d.connector_infos()
+        let infos = d.connector_infos(r.snapshot_view().catalog)
         assert(infos.len() == 1u64)
         assert(!infos[0].secret_present && infos[0].state == .Stopped && infos[0].unresolved_count == 0u64)
         let resp = d.start_peer_rpc(
             viz.runtime.wire.PeerId { value: 9u64 },
-            .DiscordSend { profile: .Some(viz.core.DiscordProfile { value: "ops" }), caller: .None, channel_id: 300u64, reply_to: .None, content: "hi", attachments: [] },
+            .DiscordSend { profile: .Some(viz.core.DiscordProfile.parse("ops")?), caller: .None, channel_id: 300u64, reply_to: .None, content: "hi", attachments: [] },
             r,
             ops,
             now_ns,
@@ -373,7 +373,7 @@ allow_dm = true
         let bot_target = drt_bind_bot(mut r, "ops", true)?
         let now_ns: u64 = 1_000u64 * DRT_MS
         drt_handshake(mut d, mut r, ops, mut now_ns)?
-        let infos = d.connector_infos()
+        let infos = d.connector_infos(r.snapshot_view().catalog)
         assert(infos[0].state == .Ready && infos[0].secret_present && infos[0].bot_user_id == .Some(100u64))
 
         // While paused: authorized msg is ignored (not queued).
@@ -415,13 +415,13 @@ allow_dm = true
         let _ = d.step(mut r, ops, now_ns, drt_ts(14u64))?
         let close_modes = net_shared.with_mutex { st => st.close_modes.clone() }
         assert(close_modes.contains(.Reconnect))
-        assert(d.connector_infos()[0].state == .Reconnecting)
+        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Reconnecting)
 
         now_ns += 65_000u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(79u64))?
         now_ns += 50u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(80u64))?
-        assert(d.connector_infos()[0].state == .Ready)
+        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Ready)
         assert(r.snapshot_view().turns.len() + r.snapshot_view().queue.len() == 3u64)
         let srv_logs = viz.runtime.read_server_logs(state_dir, 40u64)?
         let saw_denied = for rec in srv_logs {
@@ -480,18 +480,18 @@ allowed_channels = ["300"]
         net_shared.with_mutex { mut st => st.suppress_hello = true }
         let now_ns: u64 = 1_000u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(1u64))?
-        assert(d.connector_infos()[0].state == .Connecting)
+        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Connecting)
 
         now_ns += viz.runtime.DISCORD_HELLO_TIMEOUT_NS
         let _ = d.step(mut r, ops, now_ns, drt_ts(16u64))?
-        assert(d.connector_infos()[0].state == .Reconnecting)
+        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Reconnecting)
         let modes = net_shared.with_mutex { st => st.close_modes.clone() }
         assert(modes.contains(.Reconnect))
 
         net_shared.with_mutex { mut st => st.suppress_hello = false }
         now_ns += 6_000u64 * DRT_MS
         drt_handshake(mut d, mut r, ops, mut now_ns)?
-        assert(d.connector_infos()[0].state == .Ready)
+        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Ready)
     }
     }
 }
@@ -548,7 +548,7 @@ allowed_channels = ["300"]
         // Upload a small valid blob via PutBlob and test 25 MiB rejection BEFORE reading bytes.
         let put_res = r.handle_request(.PutBlob { bytes: std.bytes.of_str("hello blob"), filename: "note.txt", mime: .Some("text/plain") }, drt_ts(1u64))?
         let .BlobStored(small_ref) = put_res else { assert(false); return }
-        let big_digest = viz.core.BlobDigest { value: std.text.repeat("a", 64u64) }
+        let big_digest = viz.core.BlobDigest.parse(std.text.repeat("a", 64u64))?
         sql"INSERT INTO blobs (digest, size, mime, filename, created_at) VALUES (${big_digest.value}, ${discord.MAX_FILE_BYTES + 1u64}, 'application/octet-stream', 'huge.bin', 1)".exec()?
         let too_big = d.start_peer_rpc(
             viz.runtime.wire.PeerId { value: 1u64 },
@@ -574,17 +574,17 @@ allowed_channels = ["300"]
             now_ns,
         )
         assert(queued.is_none())
-        assert(d.connector_infos()[0].unresolved_count == 1u64)
+        assert(d.connector_infos(r.snapshot_view().catalog)[0].unresolved_count == 1u64)
 
         let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
         now_ns += 50u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
-        assert(d.connector_infos()[0].unresolved_count == 1u64)
+        assert(d.connector_infos(r.snapshot_view().catalog)[0].unresolved_count == 1u64)
         now_ns += 300u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(12u64))?
         now_ns += 50u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(12u64))?
-        assert(d.connector_infos()[0].unresolved_count == 0u64)
+        assert(d.connector_infos(r.snapshot_view().catalog)[0].unresolved_count == 0u64)
 
         let deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
         assert(deeds.len() == 1u64)
@@ -646,7 +646,7 @@ allowed_channels = ["300"]
 
         let now_ns: u64 = 1_000u64 * DRT_MS
         drt_handshake(mut d, mut r, ops, mut now_ns)?
-        assert(d.connector_infos()[0].state == .Ready)
+        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Ready)
 
         // Advance past the initial jittered first heartbeat + ACK so the full 41.25s cadence is armed.
         let .Some(first_hb_ns) = d.next_deadline_ns(now_ns) else { assert(false); return }

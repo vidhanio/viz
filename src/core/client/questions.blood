@@ -1,114 +1,56 @@
 namespace viz.core.client
 
-/// Client-assigned attempt identifier distinguishing retries for the same `(Target, QuestionId)`.
-@derive(Copy, Eq, Ord, Hash)
-pub struct AttemptId { pub value: u64 }
-
-/// Composite key identifying one question on a specific thread.
-@derive(Copy, Eq, Ord, Hash)
-pub struct QuestionKey { pub target: viz.core.Target, pub id: viz.core.QuestionId }
-
-/// Client-side in-flight answer submission guard keyed by `(Target, QuestionId, AttemptId)`.
-/// Prevents duplicate sends while ensuring confirmations for other questions or earlier
-/// attempts can never clear an active attempt.
-pub struct AnswerTracker {
-    priv in_flight: Map<QuestionKey, AttemptId> = Map.new<QuestionKey, AttemptId>()
-}
-
-/// Creates an empty `AnswerTracker`.
-pub fn AnswerTracker.new() -> AnswerTracker { AnswerTracker {} }
-
-/// Records an in-flight submission for `(target, id)` if none is active; returns `false` if suppressed.
-pub fn AnswerTracker.submit(mut t: AnswerTracker, target: viz.core.Target, id: viz.core.QuestionId, attempt: AttemptId) -> bool {
-    let key = QuestionKey { target, id }
-    if t.in_flight.contains(key) { return false }
-    t.in_flight.insert(key, attempt)
-    true
-}
-
-/// Clears pending state only when `(target, id, attempt)` matches the active in-flight attempt.
-pub fn AnswerTracker.confirm(mut t: AnswerTracker, target: viz.core.Target, id: viz.core.QuestionId, attempt: AttemptId) -> bool {
-    let key = QuestionKey { target, id }
-    if t.in_flight.get_cloned(key) != .Some(attempt) { return false }
-    let _ = t.in_flight.remove(key)
-    true
-}
-
-/// Returns whether `(target, id)` currently has an in-flight submission.
-pub fn AnswerTracker.is_pending(t: AnswerTracker, target: viz.core.Target, id: viz.core.QuestionId) -> bool {
-    t.in_flight.contains(QuestionKey { target, id })
-}
-
-/// Returns the total number of in-flight answer submissions across all threads.
-pub fn AnswerTracker.pending_count(t: AnswerTracker) -> u64 { t.in_flight.len() }
-
-/// Retains only in-flight entries whose `(target, id)` is present in `pending`.
-pub fn AnswerTracker.retain_pending(mut t: AnswerTracker, pending: Set<QuestionKey>) {
-    let stale: Vec<QuestionKey> = []
-    for k in t.in_flight.keys_view() {
-        if !pending.contains(k) { stale.push(k) }
-    }
-    for k in stale { let _ = t.in_flight.remove(k) }
-}
-
-/// Retains only in-flight entries whose target thread still exists in `catalog`.
-pub fn AnswerTracker.retain_catalog(mut t: AnswerTracker, catalog: view viz.core.Catalog) {
-    let stale: Vec<QuestionKey> = []
-    for k in t.in_flight.keys_view() {
-        if !catalog.has_thread(k.target) { stale.push(k) }
-    }
-    for k in stale { let _ = t.in_flight.remove(k) }
-}
-
-/// Submits an answer for `(target, id)` guarded by `AnswerTracker`.
-/// Returns `.None` if an answer attempt for `(target, id)` is already in flight.
+/// Submits an answer for `(target, id)` if no answer attempt for `(target, id)` is already in flight.
 pub fn Client.answer(
     mut c: Client,
     target: viz.core.Target,
     id: viz.core.QuestionId,
     value: viz.core.AnswerValue,
 ) -> Option<viz.core.Command> {
-    let attempt = AttemptId { value: c.next_attempt }
-    if !c.answer_tracker.submit(target, id, attempt) { return .None }
-    c.next_attempt += 1
+    let key = (target, id)
+    if c.pending_answers.contains(key) { return .None }
     let cmd = c.issue(.Answer { thread: target.thread, question: id, value: value.clone() })
-    c.answer_attempts.insert(cmd.id, (target, id, attempt))
+    c.pending_answers.insert(key, cmd.id)
     .Some(cmd)
 }
 
+/// Returns whether `(target, id)` currently has an unconfirmed in-flight answer submission.
+pub fn Client.is_answer_pending(c: Client, target: viz.core.Target, id: viz.core.QuestionId) -> bool {
+    c.pending_answers.contains((target, id))
+}
+
+/// Returns the total number of in-flight answer submissions tracked by `c`.
+pub fn Client.pending_answer_count(c: Client) -> u64 {
+    c.pending_answers.len()
+}
+
+/// Prunes in-flight answer guards for questions no longer pending in `c.view.questions`
+/// without removing operations from `c.outstanding` so late replies still resolve cleanly.
 fn Client.reconcile_answers_full(mut c: Client) {
-    let pending = Set.new<QuestionKey>()
+    if c.pending_answers.len() == 0 { return }
+    let pending = Set.new<(viz.core.Target, viz.core.QuestionId)>()
     for q in c.view.questions {
-        if q.status == .Pending {
-            let _ = pending.insert(QuestionKey { target: q.target, id: q.id })
-        }
+        let _ = pending.insert((q.target, q.id))
     }
-    c.answer_tracker.retain_pending(pending)
-    let stale_ops: Vec<viz.core.Operation> = []
-    c.answer_attempts.for_each { op, entry =>
-        let (target, qid, _) = entry
-        if !pending.contains(QuestionKey { target, id: qid }) {
-            stale_ops.push(op)
-        }
+    let stale: Vec<(viz.core.Target, viz.core.QuestionId)> = []
+    for key in c.pending_answers.keys_view() {
+        if !pending.contains(key) { stale.push(key) }
     }
-    for op in stale_ops {
-        let _ = c.answer_attempts.remove(op)
-        let _ = c.outstanding.remove(op)
+    for key in stale {
+        let _ = c.pending_answers.remove(key)
     }
 }
 
+/// Prunes in-flight answer guards for threads removed from `c.view.catalog`
+/// without removing operations from `c.outstanding` so late replies still resolve cleanly.
 fn Client.reconcile_answers_for_catalog(mut c: Client) {
-    c.answer_tracker.retain_catalog(c.view.catalog)
-    let stale_ops: Vec<viz.core.Operation> = []
-    c.answer_attempts.for_each { op, entry =>
-        let (target, _, _) = entry
-        if !c.view.catalog.has_thread(target) {
-            stale_ops.push(op)
-        }
+    if c.pending_answers.len() == 0 { return }
+    let stale: Vec<(viz.core.Target, viz.core.QuestionId)> = []
+    for key in c.pending_answers.keys_view() {
+        if !c.view.catalog.has_thread(key.0) { stale.push(key) }
     }
-    for op in stale_ops {
-        let _ = c.answer_attempts.remove(op)
-        let _ = c.outstanding.remove(op)
+    for key in stale {
+        let _ = c.pending_answers.remove(key)
     }
 }
 
@@ -116,7 +58,6 @@ fn Client.reconcile_answers_for_catalog(mut c: Client) {
 pub fn Client.pending_questions(c: Client, target: Option<viz.core.Target> = .None) -> Vec<viz.core.PendingQuestion> {
     let out: Vec<viz.core.PendingQuestion> = []
     for q in c.view.questions {
-        if q.status != .Pending { continue }
         if target is .Some(t) && q.target != t { continue }
         out.push(q.clone())
     }
@@ -127,7 +68,7 @@ pub fn Client.pending_questions(c: Client, target: Option<viz.core.Target> = .No
 pub fn Client.next_blocked_thread(c: Client, after: Option<viz.core.Target> = .None) -> Option<viz.core.Target> {
     let blocked: Vec<viz.core.Target> = []
     for q in c.view.questions {
-        if q.status == .Pending && !blocked.contains(q.target) {
+        if !blocked.contains(q.target) {
             blocked.push(q.target)
         }
     }

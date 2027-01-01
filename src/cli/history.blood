@@ -1,21 +1,6 @@
 namespace viz
 
 @derive(std.Json)
-priv struct Entry {
-    @std.Json(omit_empty) priv machine: Option<str> = .None
-    @std.Json(omit_empty) priv machine_id: Option<u64> = .None
-    priv project: Option<u64>
-    priv name: str
-    priv thread: u64
-    priv title: str
-    priv turn: u64
-    priv entry: u64
-    priv cursor: u64
-    priv kind: str
-    priv text: str
-}
-
-@derive(std.Json)
 priv struct RunResult {
     priv project: Option<u64>
     priv thread: u64
@@ -40,34 +25,6 @@ priv struct SendDetachedJson {
     priv thread: u64
     priv status: str
     priv mode: str
-}
-
-fn build_entry_record(e: viz.core.Entry, machine_meta: Option<(str, u64)> = .None) -> Entry {
-    let (machine, machine_id): (Option<str>, Option<u64>) = match machine_meta {
-        .Some((m, id)) => (.Some(m.clone()), .Some(id))
-        .None => (.None, .None)
-    }
-    Entry {
-        machine,
-        machine_id,
-        project: e.target.project_u64(),
-        name: e.project_name.clone(),
-        thread: e.target.thread.value,
-        title: e.title.clone(),
-        turn: e.turn.value,
-        entry: e.entry.value,
-        cursor: e.cursor.value,
-        kind: e.kind.as_str(),
-        text: e.text.clone(),
-    }
-}
-
-priv fn entries_from_page(page: view viz.core.Page) -> Vec<Entry> {
-    let result: Vec<Entry> = []
-    for e in page.entries {
-        result.push(build_entry_record(e))
-    }
-    result
 }
 
 priv fn write_transcript(page: view viz.core.Page, mut out: std.io.StdoutWriter) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -103,7 +60,7 @@ fn show_command(thread: TargetRef, mode: ShowMode, limit_opt: Option<PageLimit>,
     }
     let page = link.read(mut c, query)?
     if json {
-        std.sys.Stdio.write_out("${std.json.encode(entries_from_page(page))}\n")?
+        write_json_line(page.entries)?
         return
     }
     let out = std.io.StdoutWriter.new()
@@ -121,15 +78,14 @@ fn search_command(args: SearchArgs, json: bool, mut link: viz.runtime.wire.PeerL
     let limit: u64 = if args.limit is .Some(parsed) { parsed.value } else { 24 }
     let query = viz.core.client.search(scope, args.term, cursor, limit)?
     let page = link.read(mut c, query)?
-    let rows = entries_from_page(page)
     if json {
-        std.sys.Stdio.write_out("${std.json.encode(rows)}\n")?
+        write_json_line(page.entries)?
         return
     }
     let out = std.io.StdoutWriter.new()
-    for e in rows {
-        let proj_label = if e.name.is_empty() { "-" } else { e.name }
-        out.write_str("[$proj_label/${e.title} #${e.thread} e${e.entry} c${e.cursor} ${e.kind}] ${e.text}\n")?
+    for e in page.entries {
+        let proj_label = if e.project_name.is_empty() { "-" } else { e.project_name }
+        out.write_str("[$proj_label/${e.title} #${e.target.thread.value} e${e.entry.value} c${e.cursor.value} ${e.kind.as_str()}] ${e.text}\n")?
     }
     out.finish()?
 }
@@ -145,21 +101,20 @@ fn history(key: str, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz
     }
     let last = tail_page.entries[0].entry.value
     if json {
-        let all: Vec<Entry> = []
+        let all: Vec<viz.core.Entry> = []
         let cursor: u64 = 0
         while cursor < last {
             let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, last - cursor))?
-            let page_entries = entries_from_page(page)
-            if page_entries.is_empty() { fail .Transport(.Closed("")) }
+            if page.entries.is_empty() { fail .Transport(.Closed("")) }
             let next_cursor = cursor
-            for e in page_entries {
-                next_cursor = e.entry
+            for e in page.entries {
+                next_cursor = e.entry.value
                 all.push(e.clone())
             }
             if next_cursor <= cursor { fail .Transport(.Closed("")) }
             cursor = next_cursor
         }
-        std.sys.Stdio.write_out("${std.json.encode(all)}\n")?
+        write_json_line(all)?
         return
     }
     let out = std.io.StdoutWriter.new()
@@ -249,37 +204,37 @@ priv fn format_disposition_text(c: viz.core.client.Client, disp: viz.core.Submis
     }
 }
 
-priv fn format_disposition_json(
+priv fn write_disposition_json(
     c: viz.core.client.Client,
     project_id: Option<u64>,
     thread_id: u64,
     disp: viz.core.SubmissionDisposition,
-) -> str {
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (status, qid, note) = match disp {
         .Steering(id) => ("steered", id, lookup_queue_note(c, id))
         .Queued(id) => ("queued", id, lookup_queue_note(c, id))
         .Started(_) => ("started", viz.core.QueueId { value: 0 }, "")
     }
-    std.json.encode(SendQueuedJson {
+    write_json_line(SendQueuedJson {
         project: project_id,
         thread: thread_id,
         status,
         queue_id: .Some(qid.value),
         note,
-    })
+    })?
 }
 
-priv fn format_send_detached_json(project_id: Option<u64>, thread_id: u64, mode: SubmitMode) -> str {
+priv fn write_send_detached_json(project_id: Option<u64>, thread_id: u64, mode: SubmitMode) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let mode_str = match mode {
         .Steer => "steer"
         .Queue => "queue"
     }
-    std.json.encode(SendDetachedJson {
+    write_json_line(SendDetachedJson {
         project: project_id,
         thread: thread_id,
         status: "accepted",
         mode: mode_str,
-    })
+    })?
 }
 
 priv fn emit_follow_slice(text: str, json: bool, mut full_output: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -303,6 +258,8 @@ fn follow_sent(
     mut c: viz.core.client.Client,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let thread = viz.core.Thread { value: thread_id }
+    c.watch_chunks(.Some(op))
+    defer c.watch_chunks(.None)
     let offset: u64 = 0
     let full_output = ""
     loop {
@@ -349,8 +306,7 @@ fn follow_sent(
             }
             if state.exit_code is .Some(code) {
                 if json {
-                    let encoded = std.json.encode(RunResult { project: project_id, thread: thread_id, turn, status: state.label, output: full_output, diagnostic: state.diagnostic.clone() })
-                    std.sys.Stdio.write_out("$encoded\n")?
+                    write_json_line(RunResult { project: project_id, thread: thread_id, turn, status: state.label, output: full_output, diagnostic: state.diagnostic.clone() })?
                 } else if code == EXIT_OK {
                     std.sys.Stdio.write_out("\n")?
                 }
@@ -378,15 +334,14 @@ fn complete_submission(
     mut c: viz.core.client.Client,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let .Some(resolved) = c.take_outcome(cmd_id) else { fail .Transport(.Closed("")) }
-    let .Accepted(turn_rev) = resolved.outcome else { fail .Transport(.Closed("")) }
+    let .Accepted(turn_rev) = resolved.result else { fail .Transport(.Closed("")) }
     refresh_to_sync(mut link, mut c, resolved.sync_seq)?
     let .Some(disp) = resolved.disposition else { fail .Transport(.Closed("")) }
     match disp {
         .Started(started_op) => follow_sent(project_id, thread_id, started_op, turn_rev.value, json, mut link, mut c)?
         .Steering(_) | .Queued(_) => {
             if json {
-                let encoded = format_disposition_json(c, project_id, thread_id, disp)
-                std.sys.Stdio.write_out("$encoded\n")?
+                write_disposition_json(c, project_id, thread_id, disp)?
             } else {
                 std.sys.Stdio.write_out(format_disposition_text(c, disp))?
             }
@@ -416,7 +371,7 @@ fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOpt
     if options.detach {
         let _ = c.take_outcome(cmd.id)
         if options.json {
-            std.sys.Stdio.write_out("${format_send_detached_json(t.project_u64(), t.thread.value, options.mode)}\n")?
+            write_send_detached_json(t.project_u64(), t.thread.value, options.mode)?
         }
         return 0
     }

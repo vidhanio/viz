@@ -14,10 +14,6 @@ priv fn check_instructions(text: str) fails { viz.core.Refusal } {
     if text.contains("\0") { fail .Invalid }
 }
 
-priv fn check_discord_profile(profile: Option<viz.core.DiscordProfile>) fails { viz.core.Refusal } {
-    if profile is .Some(p) && !viz.core.is_valid_discord_profile(p.value) { fail .Invalid }
-}
-
 priv fn check_discord_profile_unique(
     catalog: viz.core.Catalog,
     profile: viz.core.DiscordProfile,
@@ -76,7 +72,10 @@ fn decide_start_thread(
     project: Option<viz.core.Project>,
     title: str,
     parent: Option<viz.core.Thread>,
+    cwd: Option<str>,
+    selection: Option<viz.core.AgentSelection>,
     revision: viz.core.Revision,
+    valid: bool,
 ) -> (viz.core.Target, PlanEffect) fails { viz.core.Refusal } {
     if project is .Some(pid) {
         if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
@@ -90,7 +89,24 @@ fn decide_start_thread(
         let dest = viz.core.Target { project, thread: parent_thread }
         if !s.snapshot.catalog.has_thread(dest) { fail .Invalid }
     }
-    let thread = viz.core.Conversation { target: resolved, title: resolved_title, parent }
+    let resolved_cwd = match cwd {
+        .Some(dir) => {
+            check_path(dir, valid)?
+            dir.clone()
+        }
+        .None => ""
+    }
+    let resolved_selection = match selection {
+        .Some(sel) => resolve_selection(s.snapshot.agents, viz.core.AgentSelection {}, sel)?
+        .None => viz.core.AgentSelection {}
+    }
+    let thread = viz.core.Conversation {
+        target: resolved,
+        title: resolved_title,
+        parent,
+        cwd: resolved_cwd,
+        next_selection: resolved_selection,
+    }
     (resolved, .CreateThread { revision, thread, next_thread: s.next_thread + 1 })
 }
 
@@ -113,7 +129,6 @@ fn decide_create_bot(
     check_name(resolved_title)?
     if !cwd.is_empty() { check_path(cwd, valid)? }
     check_instructions(instructions)?
-    check_discord_profile(discord_profile)?
     if discord_profile is .Some(p) {
         check_discord_profile_unique(s.snapshot.catalog, p, .None)?
     }
@@ -247,7 +262,6 @@ fn decide_update_bot(
     if !is_bot { fail .Invalid }
     if instructions is .Some(text) { check_instructions(text)? }
     if discord_profile is .Set(p) {
-        check_discord_profile(.Some(p.clone()))?
         check_discord_profile_unique(s.snapshot.catalog, p, .Some(target))?
     }
     .UpdateBot {

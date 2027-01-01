@@ -13,50 +13,6 @@ pub struct WakeupKey {
     pub trigger: viz.core.WakeupTrigger
 }
 
-/// Explicit subscription watching one or more targets under `WatchMode.All` or `WatchMode.Any`.
-pub struct Watch {
-    pub id: viz.core.SubscriptionId
-    pub subscriber: viz.core.Target
-    pub mode: viz.core.WatchMode
-    pub targets: Set<viz.core.Target>
-    pub observed: Set<viz.core.Target>
-    pub active: bool
-}
-
-/// Projects `Watch` into a canonical sorted `viz.core.WatchInfo`.
-pub fn Watch.to_info(w: Watch) -> viz.core.WatchInfo {
-    let targets = w.targets.items()
-    targets.sort()
-    let observed = w.observed.items()
-    observed.sort()
-    viz.core.WatchInfo {
-        id: w.id,
-        subscriber: w.subscriber,
-        mode: w.mode,
-        targets,
-        observed,
-        active: w.active,
-    }
-}
-
-impl Eq for Watch {
-    fn eq(a: Watch, b: Watch) -> bool {
-        if a.id != b.id || a.subscriber != b.subscriber || a.mode != b.mode || a.active != b.active {
-            return false
-        }
-        if a.targets.len() != b.targets.len() || a.observed.len() != b.observed.len() {
-            return false
-        }
-        for t in a.targets.items_view() {
-            if !b.targets.contains(t) { return false }
-        }
-        for o in a.observed.items_view() {
-            if !b.observed.contains(o) { return false }
-        }
-        true
-    }
-}
-
 /// Single deduplicated event inside a coalesced `PendingWakeup` or planned for persistence.
 @derive(Eq)
 pub struct WakeupItem {
@@ -99,7 +55,7 @@ priv fn catalog_parent(catalog: viz.core.Catalog, target: viz.core.Target) -> Op
     }
 }
 
-priv fn compare_watch_by_id(a: Watch, b: Watch) -> Ordering {
+priv fn compare_watch_info_by_id(a: viz.core.WatchInfo, b: viz.core.WatchInfo) -> Ordering {
     if a.id.value < b.id.value { .Less }
     else if a.id.value > b.id.value { .Greater }
     else { .Equal }
@@ -111,34 +67,18 @@ priv fn compare_pending_by_id(a: PendingWakeup, b: PendingWakeup) -> Ordering {
     else { .Equal }
 }
 
-/// Pure coordinator for explicit watches and deduplicated, coalesced wakeups.
-/// Borrows `viz.core.Catalog` whenever it needs thread existence, pause state, or parentage.
-pub struct SubscriptionBook {
-    priv watches: std.OrderedMap<viz.core.SubscriptionId, Watch>
-    priv pending: std.OrderedMap<viz.core.Target, PendingWakeup>
-    priv pending_keys: Set<WakeupKey>
-    priv delivered: Set<WakeupKey>
-    priv next_watch_id: u64
-    priv next_wakeup_id: u64
-}
-
-pub fn SubscriptionBook.new() -> SubscriptionBook {
-    SubscriptionBook {
-        watches: std.OrderedMap.new<viz.core.SubscriptionId, Watch>()
-        pending: std.OrderedMap.new<viz.core.Target, PendingWakeup>()
-        pending_keys: Set.new<WakeupKey>()
-        delivered: Set.new<WakeupKey>()
-        next_watch_id: 1
-        next_wakeup_id: 1
+priv fn normalize_watch_info(info: viz.core.WatchInfo) -> viz.core.WatchInfo {
+    let targets: Vec<viz.core.Target> = []
+    for t in info.targets {
+        if !targets.contains(t) { targets.push(t) }
     }
-}
-
-priv fn watch_from_info(info: viz.core.WatchInfo) -> Watch {
-    let targets = Set.new<viz.core.Target>()
-    for t in info.targets { let _ = targets.insert(t) }
-    let observed = Set.new<viz.core.Target>()
-    for o in info.observed { let _ = observed.insert(o) }
-    Watch {
+    targets.sort()
+    let observed: Vec<viz.core.Target> = []
+    for o in info.observed {
+        if !observed.contains(o) { observed.push(o) }
+    }
+    observed.sort()
+    viz.core.WatchInfo {
         id: info.id,
         subscriber: info.subscriber,
         mode: info.mode,
@@ -148,10 +88,32 @@ priv fn watch_from_info(info: viz.core.WatchInfo) -> Watch {
     }
 }
 
+/// Pure coordinator for explicit watches and deduplicated, coalesced wakeups.
+/// Borrows `viz.core.Catalog` whenever it needs thread existence, pause state, or parentage.
+pub struct SubscriptionBook {
+    priv watches: std.OrderedMap<viz.core.SubscriptionId, viz.core.WatchInfo>
+    priv pending: std.OrderedMap<viz.core.Target, PendingWakeup>
+    priv pending_keys: Set<WakeupKey>
+    priv delivered: Set<WakeupKey>
+    priv next_watch_id: u64
+    priv next_wakeup_id: u64
+}
+
+pub fn SubscriptionBook.new() -> SubscriptionBook {
+    SubscriptionBook {
+        watches: std.OrderedMap.new<viz.core.SubscriptionId, viz.core.WatchInfo>()
+        pending: std.OrderedMap.new<viz.core.Target, PendingWakeup>()
+        pending_keys: Set.new<WakeupKey>()
+        delivered: Set.new<WakeupKey>()
+        next_watch_id: 1
+        next_wakeup_id: 1
+    }
+}
+
 priv fn SubscriptionBook.replace_watches(mut b: SubscriptionBook, infos: [viz.core.WatchInfo]) {
-    b.watches = std.OrderedMap.new<viz.core.SubscriptionId, Watch>()
+    b.watches = std.OrderedMap.new<viz.core.SubscriptionId, viz.core.WatchInfo>()
     for info in infos {
-        b.watches.insert(info.id, watch_from_info(info))
+        b.watches.insert(info.id, normalize_watch_info(info))
     }
 }
 
@@ -174,7 +136,7 @@ pub fn SubscriptionBook.hydrate(
     let max_watch_id: u64 = 0
     for w in pruned {
         if w.id.value > max_watch_id { max_watch_id = w.id.value }
-        book.watches.insert(w.id, watch_from_info(w))
+        book.watches.insert(w.id, normalize_watch_info(w))
     }
     let min_watch = if max_watch_id == std.u64.MAX { std.u64.MAX } else { max_watch_id + 1 }
     book.next_watch_id = if next_watch_id > min_watch { next_watch_id } else { min_watch }
@@ -191,7 +153,7 @@ pub fn SubscriptionBook.delivered_count(b: SubscriptionBook) -> u64 { b.delivere
 
 pub fn SubscriptionBook.next_watch_id_value(b: SubscriptionBook) -> u64 { b.next_watch_id }
 
-pub fn SubscriptionBook.watch_view(b: SubscriptionBook, id: viz.core.SubscriptionId) -> Option<view Watch> from { b } {
+pub fn SubscriptionBook.watch_view(b: SubscriptionBook, id: viz.core.SubscriptionId) -> Option<view viz.core.WatchInfo> from { b } {
     b.watches.get_view(id)
 }
 
@@ -223,12 +185,8 @@ pub fn SubscriptionBook.pending_items(b: SubscriptionBook) -> Vec<WakeupItem> {
 
 /// Projects all watches in deterministic `SubscriptionId` order.
 pub fn SubscriptionBook.watch_infos(b: SubscriptionBook) -> Vec<viz.core.WatchInfo> {
-    let raw = b.watches.values()
-    raw.sort_by(compare_watch_by_id)
-    let out: Vec<viz.core.WatchInfo> = []
-    for w in raw {
-        out.push(w.to_info())
-    }
+    let out = b.watches.values()
+    out.sort_by(compare_watch_info_by_id)
     out
 }
 
@@ -322,7 +280,7 @@ pub fn SubscriptionBook.plan_direct_wakeup(
 
 /// Inserts a pre-allocated watch subscription (used by two-phase State commit).
 fn SubscriptionBook.insert_planned_watch(mut b: SubscriptionBook, info: viz.core.WatchInfo, next_watch_id: u64) {
-    b.watches.insert(info.id, watch_from_info(info))
+    b.watches.insert(info.id, normalize_watch_info(info))
     b.next_watch_id = std.num.max(b.next_watch_id, next_watch_id)
 }
 
@@ -387,7 +345,7 @@ fn SubscriptionBook.apply_planned(
     planned_wakeups: [WakeupItem],
 ) -> u64 {
     for w in changed_watches {
-        b.watches.insert(w.id, watch_from_info(w))
+        b.watches.insert(w.id, normalize_watch_info(w))
     }
     let enqueued: u64 = 0
     for item in planned_wakeups {

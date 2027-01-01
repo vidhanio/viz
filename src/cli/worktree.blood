@@ -82,9 +82,9 @@ fn run_in_worktree(
     json: bool,
     state_dir: str,
     socket: str,
-    machine_id: u64 = 1u64,
+    expected_machine: Option<u64> = .None,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
-    let prepared = match prepare_worktree_run(run_args, socket, json, machine_id)? {
+    let prepared = match prepare_worktree_run(run_args, socket, json, expected_machine)? {
         .Ok(p) => move p
         .Err(code) => return code
     }
@@ -136,10 +136,10 @@ fn run_in_worktree(
             return report_worktree_error(e)
         }
     }
-    let allocated = match PreparedWorktreeRun.allocate_thread(move prepared) {
+    let wt_path = token.path().to_owned()
+    let allocated = match PreparedWorktreeRun.allocate_thread(move prepared, wt_path.clone()) {
         .Ok(alloc) => move alloc
         .Err(code) => {
-            let wt_path = token.path().to_owned()
             let wt_branch = token.branch().to_owned()
             if (try viz.runtime.UnadmittedWorktree.rollback(move token)) is .Err(err) {
                 std.sys.Stdio.eprintln("warning: failed to roll back worktree '$wt_path' (branch '$wt_branch'): ${err.message}")
@@ -147,10 +147,10 @@ fn run_in_worktree(
             return code
         }
     }
-    // Linear handoff: commit worktree ownership BEFORE Relocate or Submit can reach the server.
+    // Linear handoff: commit worktree ownership BEFORE Submit can reach the server.
     // From this point on, `token` is consumed and rollback is statically impossible.
     let admitted = viz.runtime.UnadmittedWorktree.commit(move token)
-    let code = match (try AllocatedWorktreeRun.finish_admitted(move allocated, admitted.path.path)) {
+    let code = match (try AllocatedWorktreeRun.finish_admitted(move allocated)) {
         .Ok(rc) => rc
         .Err(io_err) => {
             std.sys.Stdio.eprintln("worktree preserved at ${admitted.path.path} (branch ${admitted.branch.value})")

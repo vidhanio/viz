@@ -971,10 +971,6 @@ priv fn Runtime.drive(
                     let _ = r.record_usage(dest, viz.core.server.UsageReport {
                         revision: rev, input_tokens: u.input_tokens, output_tokens: u.output_tokens, cost,
                     }) catch {
-                        viz.core.server.CostError.InvalidCurrency | viz.core.server.CostError.NegativeAmount | viz.core.server.CostError.Overflow => {
-                            std.Log.warn("ignored invalid thread usage report", [.Uint("thread", dest.thread.value)])
-                            false
-                        }
                         Error.Locked | Error.Stale | Error.Storage | Error.Unavailable => {
                             std.Log.warn("failed to persist thread usage; retaining for retry", [.Uint("thread", dest.thread.value)])
                             Worker.restore_usage_if_empty(mut workers[index], move u)
@@ -1376,7 +1372,6 @@ priv fn run_serve_loop(
     std.sys.Process.ignore_sigpipe()
     r.listener.polling()?
     r.recover(clamped_wall_now())?
-    r.set_connector_statuses(discord.connector_infos())
     ops.notify_ready(std.sys.Clock.now())
 
     let poller = std.sys.Poll.open()?

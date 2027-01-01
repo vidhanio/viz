@@ -7,18 +7,6 @@ priv struct DiscordSentJson {
 }
 
 @derive(std.Json)
-priv struct DiscordMessageJson {
-    priv id: u64
-    priv channel_id: u64
-    priv author_id: u64
-    priv author_name: str
-    priv timestamp: str
-    priv content: str
-    @std.Json(omit_empty) priv reply_to: Option<u64> = .None
-    priv attachment_names: Vec<str>
-}
-
-@derive(std.Json)
 priv struct DiscordReactJson {
     priv channel_id: u64
     priv message_id: u64
@@ -75,8 +63,7 @@ fn discord_send_command(
         digests,
     ) catch { err => return report_discord_failure(err) }
     if json {
-        let body = std.json.encode(DiscordSentJson { channel_id: place.channel_id, message_ids: ids })
-        std.sys.Stdio.write_out("$body\n")?
+        write_json_line(DiscordSentJson { channel_id: place.channel_id, message_ids: ids })?
         return EXIT_OK
     }
     let out = std.io.StdoutWriter.new()
@@ -122,7 +109,7 @@ priv fn format_discord_content_human(content: str) -> str {
     out
 }
 
-priv fn render_discord_messages_human(items: [DiscordMessageJson]) -> str {
+priv fn render_discord_messages_human(items: [viz.core.DiscordMessageView]) -> str {
     let out = ""
     for m in items {
         let ts_tag = if m.timestamp.is_empty() { "" } else { " ${escape_terminal_inline(m.timestamp)}" }
@@ -158,24 +145,11 @@ fn discord_read_command(
     let msgs = link.discord_read(profile, caller, place.channel_id, limit, before) catch {
         err => return report_discord_failure(err)
     }
-    let items: Vec<DiscordMessageJson> = []
-    for m in msgs {
-        items.push(DiscordMessageJson {
-            id: m.id,
-            channel_id: m.channel_id,
-            author_id: m.author_id,
-            author_name: m.author_name.clone(),
-            timestamp: m.timestamp.clone(),
-            content: m.content.clone(),
-            reply_to: m.reply_to,
-            attachment_names: m.attachment_names.clone(),
-        })
-    }
     if json {
-        std.sys.Stdio.write_out("${std.json.encode(items)}\n")?
+        write_json_line(msgs)?
         return EXIT_OK
     }
-    std.sys.Stdio.write_out(render_discord_messages_human(items.view_of()))?
+    std.sys.Stdio.write_out(render_discord_messages_human(msgs.view_of()))?
     EXIT_OK
 }
 
@@ -194,13 +168,12 @@ fn discord_react_command(
         err => return report_discord_failure(err)
     }
     if json {
-        let body = std.json.encode(DiscordReactJson {
+        write_json_line(DiscordReactJson {
             channel_id: place.channel_id,
             message_id: message.value,
             emoji: emoji.clone(),
             reacted: true,
-        })
-        std.sys.Stdio.write_out("$body\n")?
+        })?
         return EXIT_OK
     }
     std.sys.Stdio.write_out("reacted discord:${place.channel_id} message:${message.value} $emoji\n")?

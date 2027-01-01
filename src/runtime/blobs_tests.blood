@@ -18,7 +18,6 @@ test "retrieve-a-saved-image" {
         assert saved.filename == "diagram.png"
         assert saved.mime == "image/png"
         assert saved.size_bytes == png_bytes.len()
-        assert saved.digest.is_valid()
         assert saved.digest == viz.core.BlobDigest.from_bytes(png_bytes)
 
         let fetched = store.get_bytes(saved.digest)?
@@ -35,7 +34,7 @@ test "retrieve-a-saved-image" {
         assert store.get_bytes(fresh.digest)? == fresh_unreferenced_bytes
 
         // 5. Corrupt a stored blob on disk and verify get_bytes detects .DigestMismatch.
-        let saved_path = store.blob_path(saved.digest)?
+        let saved_path = store.blob_path(saved.digest)
         std.sys.Fs.write(saved_path, [0u8, 1u8, 2u8, 3u8])?
         assert (try store.get_bytes(saved.digest)) == .Err(.DigestMismatch)
     }
@@ -58,8 +57,8 @@ test "blob store persists across real TempDir restart and enforces validation" {
         assert store2.get_bytes(saved.digest)? == png_bytes
 
         // Verify sharded path layout <root>/<digest[0..2]>/<digest>.
-        let expected_path = std.path.join(std.path.join(blob_root, saved.digest.shard()?), saved.digest.value)
-        assert store2.blob_path(saved.digest)? == expected_path
+        let expected_path = std.path.join(std.path.join(blob_root, saved.digest.shard()), saved.digest.value)
+        assert store2.blob_path(saved.digest) == expected_path
         assert std.sys.Fs.exists(expected_path)?
 
         // Verify empty input and invalid digest rejections.
@@ -67,7 +66,7 @@ test "blob store persists across real TempDir restart and enforces validation" {
         assert (try store2.put_bytes(empty, "empty.txt", .None)) == .Err(.EmptyInput)
         assert (try viz.core.BlobDigest.parse("not-a-hex-digest")) == .Err(.InvalidDigest)
         assert (try viz.core.BlobDigest.parse(std.text.repeat("A", 64))) == .Err(.InvalidDigest)
-        assert (try store2.get_bytes(viz.core.BlobDigest { value: "../escape" })) == .Err(.InvalidDigest)
+        assert (try viz.core.BlobDigest.parse("../escape")) == .Err(.InvalidDigest)
     }
 }
 
@@ -124,7 +123,7 @@ test "blob store creates blobs with restrictive 0600 permissions" {
 
         let store = BlobStore.new(dir.join("blobs")?)
         let saved = store.put_bytes(std.bytes.of_str("private-blob"), "secret.txt", .None)?
-        let path = store.blob_path(saved.digest)?
+        let path = store.blob_path(saved.digest)
         let st = std.sys.Fs.lstat(path)?
         assert (st.mode.to_u32() & 0o777u32) == 0o600u32
     }
@@ -138,7 +137,7 @@ test "blob store sweep_temp_files removes leftover tmp and blood-tmp files and c
         let store = BlobStore.new("/sweep-blobs")
         let data = std.bytes.of_str("keep-me")
         let saved = store.put_bytes(data, "keep.txt", .Some("text/plain"))?
-        let shard_dir = store.shard_dir(saved.digest)?
+        let shard_dir = store.shard_dir(saved.digest)
 
         // Seed leftover legacy `.tmp.*` and `AtomicFile` `.blood-tmp-*` files plus unrelated files.
         let legacy_tmp = std.path.join(shard_dir, ".abc.tmp.1.2.3.0")

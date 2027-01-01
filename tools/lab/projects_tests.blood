@@ -4,7 +4,11 @@ namespace lab
 priv fn apply_command(mut s: viz.core.server.State, mut b: viz.core.client.Client, cmd: viz.core.Command) -> viz.core.Decision needs { std.r#test.Asserts } fails { NotFound } {
     let plan = s.decide(cmd, viz.core.Timestamp { value: 1 })
     let .Some(commit) = s.commit(move plan) else { fail NotFound {} }
-    if !commit.deltas.is_empty() { b.apply_events(commit.from_seq, commit.to_seq, commit.deltas.view_of()) }
+    if commit.from_seq != commit.to_seq {
+        if s.deltas_since(commit.from_seq) is .Some((to_seq, deltas)) {
+            b.apply_events(commit.from_seq, to_seq, move deltas)
+        }
+    }
     assert(b.snapshot() == s.snapshot())
     commit.reply.result
 }

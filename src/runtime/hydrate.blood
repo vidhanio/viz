@@ -80,7 +80,6 @@ priv struct QuestionRow {
     priv kind: str
     priv prompt: str
     priv detail: str
-    priv status: str
     priv created_at: u64
 }
 
@@ -473,8 +472,8 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
         let parent: Option<viz.core.Thread> = row.parent_id.map { move p => viz.core.Thread { value: p } }
         let discord_profile: Option<viz.core.DiscordProfile> = match row.discord_profile {
             .Some(raw) => {
-                if !viz.core.is_valid_discord_profile(raw) { fail .Decode }
-                .Some(viz.core.DiscordProfile { value: raw.clone() })
+                let .Ok(parsed) = try viz.core.DiscordProfile.parse(raw) else { fail .Decode }
+                .Some(move parsed)
             }
             .None => .None
         }
@@ -550,7 +549,7 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
     }
 
     let questions: Vec<viz.core.PendingQuestion> = []
-    for row in (sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.status, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' ORDER BY q.id ASC".query_as<QuestionRow>()?) {
+    for row in (sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' ORDER BY q.id ASC".query_as<QuestionRow>()?) {
         let qid = row.id
         let kind: viz.core.QuestionKind = match row.kind {
             "permission" => .Permission { title: row.prompt.clone(), options: choices_by_q.remove(qid) ?? [] }
@@ -558,14 +557,10 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
             "url" => .Url { message: row.prompt.clone(), url: row.detail.clone() }
             _ => fail .Decode
         }
-        let status = question_status_from_str(row.status)?
         questions.push(viz.core.PendingQuestion {
             id: viz.core.QuestionId { value: qid },
             target: target_from_cols(row.project_id, row.thread_id),
             kind,
-            status,
-            answer: .None,
-            answered_by: .None,
             created_at: viz.core.Timestamp { value: row.created_at },
         })
     }
@@ -583,8 +578,9 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
                 let .Some(cron) = row.cron else { fail .Decode }
                 let .Some(tz) = row.tz else { fail .Decode }
                 if row.due_at.is_some() { fail .Decode }
+                let .Ok(parsed_name) = try viz.core.ScheduleName.parse(name) else { fail .Decode }
                 .Repeating {
-                    name: viz.core.ScheduleName { value: name.clone() },
+                    name: move parsed_name,
                     cron: cron.clone(),
                     tz: tz.clone(),
                 }

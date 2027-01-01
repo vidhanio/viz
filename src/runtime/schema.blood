@@ -1,16 +1,17 @@
 namespace viz.runtime
 
-// Direct relational STRICT SQLite schema v5 (`viz_relational_v5`).
+// Direct relational STRICT SQLite schema v6 (`viz_relational_v6`).
 // Uniform INTEGER server-assigned IDs, optional projects (nullable threads.project_id),
 // normalized child tables deriving project ownership strictly via JOIN threads through
-// FOREIGN KEY ... ON DELETE CASCADE, owner-specific FK attachment tables, single-write
+// FOREIGN KEY ... ON DELETE CASCADE, owner-specific FK attachment tables (with non-blocking
+// receipt_item_attachments digests so taken-back/halted blobs can be GC'd), single-write
 // streaming (entries is the authoritative assistant output store with monotonic cursor),
 // partial unique active-turn index, XOR receipt CHECK with typed allocated/disposition,
 // thread_usage persistence, lean 3-state queue, and direct SQLite substring search.
 // Decimal TEXT is kept only for caller-supplied u64 IDs (machine, instance, session, sequence)
 // that can exceed i64::MAX.
-priv const SCHEMA_FORMAT: u64 = 5
-priv const MIGRATION_NAME: str = "viz_relational_v5"
+priv const SCHEMA_FORMAT: u64 = 6
+priv const MIGRATION_NAME: str = "viz_relational_v6"
 
 priv const SCHEMA: str = """
 CREATE TABLE head (
@@ -92,10 +93,6 @@ CREATE TABLE questions (
     prompt TEXT NOT NULL,
     detail TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending','answered','declined','cancelled')),
-    answer_kind TEXT CHECK (answer_kind IS NULL OR answer_kind IN ('allow','form','accept-url','decline')),
-    answer_option TEXT,
-    answered_session TEXT,
-    answered_sequence TEXT,
     created_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX questions_by_thread ON questions(thread_id, id);
@@ -104,13 +101,6 @@ CREATE TABLE question_choices (
     position INTEGER NOT NULL,
     choice_id TEXT NOT NULL,
     label TEXT NOT NULL,
-    PRIMARY KEY (question_id, position)
-) STRICT;
-CREATE TABLE question_answer_fields (
-    question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL,
-    field_key TEXT NOT NULL,
-    field_value TEXT NOT NULL,
     PRIMARY KEY (question_id, position)
 ) STRICT;
 CREATE TABLE timers (
@@ -263,7 +253,7 @@ CREATE TABLE receipt_item_attachments (
     receipt_item_id INTEGER NOT NULL REFERENCES receipt_items(id) ON DELETE CASCADE,
     ord INTEGER NOT NULL,
     position INTEGER NOT NULL,
-    digest TEXT NOT NULL REFERENCES blobs(digest),
+    digest TEXT NOT NULL,
     PRIMARY KEY (receipt_item_id, ord)
 ) STRICT;
 CREATE INDEX receipt_item_attachments_by_digest ON receipt_item_attachments(digest);
@@ -313,16 +303,6 @@ fn delivery_state_from_str(text: str) -> viz.core.DeliveryState fails { sql.Erro
     }
 }
 
-fn question_status_from_str(text: str) -> viz.core.QuestionStatus fails { sql.Error } {
-    match text {
-        "pending" => .Pending
-        "answered" => .Answered
-        "declined" => .Declined
-        "cancelled" => .Cancelled
-        _ => fail .Decode
-    }
-}
-
 fn thread_kind_from_str(text: str) -> viz.core.ThreadKind fails { sql.Error } {
     match text {
         "thread" => .Thread
@@ -348,15 +328,6 @@ fn wakeup_trigger_from_str(text: str) -> viz.core.WakeupTrigger fails { sql.Erro
         "question" => .Question
         "direct-message" => .DirectMessage
         _ => fail .Decode
-    }
-}
-
-fn answer_kind_name(val: viz.core.AnswerValue) -> str {
-    match val {
-        .AllowOption(_) => "allow"
-        .FormSubmit(_) => "form"
-        .AcceptUrl => "accept-url"
-        .Decline => "decline"
     }
 }
 

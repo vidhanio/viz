@@ -2,45 +2,55 @@ namespace viz.core
 
 pub const DELTA_RING_CAPACITY: u64 = 512
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct Machine { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct StoreId { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct Project { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct Thread { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct SessionId { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct Revision { pub value: u64 }
 
 pub fn Revision.next(r: Revision) -> Revision {
     Revision { value: r.value + 1 }
 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct SyncSeq { pub value: u64 }
 
 pub fn SyncSeq.next(s: SyncSeq) -> SyncSeq {
     SyncSeq { value: s.value + 1 }
 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct EntryPos { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct Cursor { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct Timestamp { pub value: u64 }
 
-@derive(Copy, Eq, Ord, Hash, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, bind.Pack, std.Json)
 pub struct Target {
     pub project: Option<Project> = .None
     pub thread: Thread
@@ -68,7 +78,7 @@ pub fn Scope.includes(scope: Scope, t: Target) -> bool {
     }
 }
 
-@derive(Copy, Eq, Hash, bind.Pack)
+@derive(Copy, Eq, Hash, bind.Pack, std.Json)
 pub struct Operation {
     pub session: SessionId
     pub sequence: u64
@@ -129,7 +139,13 @@ pub fn CatalogTarget.to_scope(t: CatalogTarget) -> Scope {
 @derive(Eq, bind.Pack)
 pub enum Intent {
     NewProject { name: str, cwd: str }
-    StartThread { project: Option<Project> = .None, title: str, parent: Option<Thread> = .None }
+    StartThread {
+        project: Option<Project> = .None
+        title: str
+        parent: Option<Thread> = .None
+        cwd: Option<str> = .None
+        selection: Option<AgentSelection> = .None
+    }
     CreateBot { project: Option<Project> = .None, title: str, cwd: str, instructions: str, discord_profile: Option<DiscordProfile> = .None }
     Rename { target: CatalogTarget, name: str }
     MoveProject { project: Project, cwd: str }
@@ -220,7 +236,8 @@ pub struct Reply {
     pub result: Decision
 }
 
-@derive(Copy, Eq, Show, bind.Pack)
+@derive(Copy, Eq, Show, bind.Pack, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum Status { Accepted, Running, Stopping, Completed, Cancelled, Interrupted }
 
 pub fn Status.as_str(s: Status) -> str {
@@ -251,7 +268,6 @@ pub struct Turn {
 pub struct Snapshot {
     pub catalog: Catalog = Catalog {}
     pub agents: AgentCatalog = AgentCatalog {}
-    pub usage: UsageSnapshot = UsageSnapshot {}
     pub machine: Machine
     pub revision: Revision = Revision { value: 0 }
     pub sync_seq: SyncSeq = SyncSeq { value: 0 }
@@ -374,5 +390,4 @@ pub enum Delta {
     Task(BackgroundTask)
     Notice(NoticeEntry)
     Commands { target: Target, commands: Vec<AgentCommandInfo> }
-    Usage(UsageSnapshot)
 }

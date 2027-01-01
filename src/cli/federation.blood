@@ -27,8 +27,15 @@ priv struct FederatedProjectListJson {
 }
 
 @derive(std.Json)
+priv struct FederatedEntry {
+    priv machine: str
+    priv machine_id: u64
+    @std.Json(flatten) priv entry: viz.core.Entry
+}
+
+@derive(std.Json)
 priv struct FederatedSearchJson {
-    priv hits: Vec<Entry>
+    priv hits: Vec<FederatedEntry>
     priv missed_machines: Vec<str>
 }
 
@@ -250,43 +257,48 @@ priv fn fed_probe_peers(
     let search_error: Option<str> = .None
     let matched_search_project = false
 
-    for idx in 0u64..targets.len {
+    let idx: u64 = 0u64
+    std.Vec.drain_with(move outcomes) { move outcome =>
         let target = targets[idx]
+        idx += 1u64
         let m = viz.core.Machine { value: target.id }
-        let sess = viz.core.SessionId { value: base_seed ^ (idx + 1u64) }
+        let sess = viz.core.SessionId { value: base_seed ^ idx }
         let is_local = target.endpoint is .Local { .. }
-        if !fed.register_machine(m, target.name, is_local, sess) { continue }
 
-        match outcomes[idx] {
-            .Partitioned(reason) => fed.partition(m, now_ts, reason)?
-            .Incompatible(reason) => fed.mark_incompatible(m, reason)?
+        match move outcome {
+            .Partitioned(reason) => {
+                if fed.register_machine(m, target.name, is_local, sess) {
+                    fed.partition(m, now_ts, reason)?
+                }
+            }
+            .Incompatible(reason) => {
+                if fed.register_machine(m, target.name, is_local, sess) {
+                    fed.mark_incompatible(m, reason)?
+                }
+            }
             .Online { client, search } => {
-                let .Some(store_id) = client.store_id() else {
-                    fed.partition(m, now_ts, "missing store ID after handshake")?
-                    continue
-                }
-                let snap = client.snapshot_owned()
-                let reconciled: Option<viz.core.client.ReconnectReport> = try fed.reconnect(m, store_id, snap)
-                if reconciled.is_none() {
-                    fed.mark_incompatible(m, "snapshot machine mismatch")?
-                    continue
-                }
-                match search {
-                    .Matched(page) => {
-                        matched_search_project = true
-                        pages.push((m, page.clone()))
+                if client.store_id().is_none() {
+                    if fed.register_machine(m, target.name, is_local, sess) {
+                        fed.partition(m, now_ts, "missing store ID after handshake")?
                     }
-                    .AmbiguousProject(pname) => {
-                        if search_error.is_none() {
-                            search_error = .Some("ambiguous project name '$pname' on machine '${target.name.value}'")
+                } else if fed.register_online(target.name, is_local, move client) {
+                    match move search {
+                        .Matched(page) => {
+                            matched_search_project = true
+                            pages.push((m, move page))
                         }
-                    }
-                    .Refused(msg) => {
-                        if search_error.is_none() {
-                            search_error = .Some(msg.clone())
+                        .AmbiguousProject(pname) => {
+                            if search_error.is_none() {
+                                search_error = .Some("ambiguous project name '$pname' on machine '${target.name.value}'")
+                            }
                         }
+                        .Refused(msg) => {
+                            if search_error.is_none() {
+                                search_error = .Some(move msg)
+                            }
+                        }
+                        .Skipped | .NoProject => {}
                     }
-                    .Skipped | .NoProject => {}
                 }
             }
         }
@@ -327,7 +339,7 @@ priv fn write_machines_output(
         })
     }
     if json {
-        std.sys.Stdio.write_out("${std.json.encode(rows)}\n")?
+        write_json_line(rows)?
         return
     }
     let out = std.io.StdoutWriter.new()
@@ -443,27 +455,27 @@ priv fn write_federated_list(
     let threads = fed_collect_threads(fed, filter_map)
     let missed = fed_missed_names(fed)
     if json {
-        let body = std.json.encode(FederatedListJson { threads, missed_machines: missed })
-        std.sys.Stdio.write_out("$body\n")?
+        write_json_line(FederatedListJson { threads, missed_machines: missed })?
         return if fed_any_online(fed) { EXIT_OK } else { EXIT_CONNECTION }
     }
     let rows: Vec<ThreadRowView> = Vec.with_capacity(threads.len())
     for t in threads {
         let mid = t.machine_id ?? 0u64
+        let conv = t.conversation
         rows.push(ThreadRowView {
             machine_prefix: t.machine.clone() ?? "",
             machine_id: mid,
-            project_name: fed_peer_project_name(fed, mid, t.project),
-            thread: t.thread,
-            parent: t.parent,
-            title: t.title.clone(),
-            kind: t.kind.clone(),
-            discord_profile: t.discord_profile.clone(),
-            paused: t.paused,
-            archived: t.archived,
-            cwd: t.cwd.clone(),
-            next: t.next.clone(),
-            active: t.active.clone(),
+            project_name: fed_peer_project_name(fed, mid, conv.target.project_u64()),
+            thread: conv.target.thread.value,
+            parent: if conv.parent is .Some(p) { p.value } else { 0u64 },
+            title: conv.title.clone(),
+            kind: conv.kind,
+            discord_profile: conv.discord_profile.clone().map { move d => d.value },
+            paused: conv.paused,
+            archived: conv.archived,
+            cwd: conv.cwd.clone(),
+            next: conv.next_selection.clone(),
+            active: conv.active_selection.clone(),
         })
     }
     write_thread_rows(rows, ThreadListViewOptions { tree: args.tree, include_archived: args.include_archived })?
@@ -486,14 +498,13 @@ priv fn write_federated_projects(
     }
     let missed = fed_missed_names(fed)
     if json {
-        let body = std.json.encode(FederatedProjectListJson { projects, missed_machines: missed })
-        std.sys.Stdio.write_out("$body\n")?
+        write_json_line(FederatedProjectListJson { projects, missed_machines: missed })?
         return if fed_any_online(fed) { EXIT_OK } else { EXIT_CONNECTION }
     }
     let out = std.io.StdoutWriter.new()
     for p in projects {
         let mname = p.machine.clone() ?? ""
-        out.write_str("[$mname]  ${p.project}  ${p.name}  ${p.cwd}\n")?
+        out.write_str("[$mname]  ${p.workspace.id.value}  ${p.workspace.name}  ${p.workspace.cwd}\n")?
     }
     out.finish()?
     fed_warn_missed(missed.view_of())
@@ -515,11 +526,15 @@ priv fn write_federated_search(
         return EXIT_REFUSED
     }
     let merged = batch.fed.merge_search_results(batch.pages.view_of())
-    let hits: Vec<Entry> = []
+    let hits: Vec<FederatedEntry> = []
     let max_hits = if args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_SIZE }
     for h in merged.hits {
         if hits.len() >= max_hits { break }
-        hits.push(build_entry_record(h.entry, .Some((h.machine_name.value.clone(), h.machine.value))))
+        hits.push(FederatedEntry {
+            machine: h.machine_name.value.clone(),
+            machine_id: h.machine.value,
+            entry: h.entry.clone(),
+        })
     }
     let missed: Vec<str> = []
     for m in merged.missed_machines {
@@ -530,15 +545,14 @@ priv fn write_federated_search(
         }
     }
     if json {
-        let body = std.json.encode(FederatedSearchJson { hits, missed_machines: missed })
-        std.sys.Stdio.write_out("$body\n")?
+        write_json_line(FederatedSearchJson { hits, missed_machines: missed })?
         return if any_online { EXIT_OK } else { EXIT_CONNECTION }
     }
     let out = std.io.StdoutWriter.new()
     for h in hits {
-        let mname = h.machine.clone() ?? ""
-        let proj_label = if h.name.is_empty() { "-" } else { h.name }
-        out.write_str("[$mname] [$proj_label/${h.title} #${h.thread} e${h.entry} c${h.cursor} ${h.kind}] ${h.text}\n")?
+        let e = h.entry
+        let proj_label = if e.project_name.is_empty() { "-" } else { e.project_name }
+        out.write_str("[${h.machine}] [$proj_label/${e.title} #${e.target.thread.value} e${e.entry.value} c${e.cursor.value} ${e.kind.as_str()}] ${e.text}\n")?
     }
     out.finish()?
     fed_warn_missed(missed.view_of())
@@ -589,20 +603,6 @@ fn run_federated(
 
 // Multi-machine CLI routing and federation dispatch.
 
-/// Resolves the configured local machine ID for implicit local commands.
-/// Missing `config.toml` silently defaults to `1`; a malformed existing `config.toml`
-/// emits a concise stderr warning before falling back to `1` so local CLI commands can
-/// still reach a server running its preserved last-good config.
-fn resolve_local_machine_id(config_path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
-    match (try viz.runtime.load_configured_machines(config_path)) {
-        .Ok((machine, _)) => machine.value
-        .Err(err) => {
-            std.sys.Stdio.eprintln("warning: ignoring malformed config in $config_path (${std.text.show(err)}); assuming machine_id=1")
-            1u64
-        }
-    }
-}
-
 /// Routes a server-backed CLI command to `"local"` (Unix socket) or a configured remote
 /// machine (`[machines.<name>]` over SSH `viz server stdio`). Fails cleanly on malformed
 /// `config.toml`, unknown machines (exit 2), or unreachable remotes (exit 4, never falling back).
@@ -623,7 +623,7 @@ fn run_on_machine(
     let sock_path = std.path.join(state_dir, "viz.sock")
     let lower_target = std.text.ascii_lower_str(machine_arg.inner.value)
     if lower_target == "local" {
-        return run_action(command, sock_path, json, local_machine.value)?
+        return run_action(command, sock_path, json, .Some(local_machine.value))?
     }
     for remote in remotes {
         if std.text.ascii_lower_str(remote.name) == lower_target {

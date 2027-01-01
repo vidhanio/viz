@@ -48,7 +48,7 @@ test "SQLite receipt persists refusals across reopen and rejects duplicate bot p
             let bot = viz.core.Command {
                 machine,
                 id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 1 },
-                intent: .CreateBot { title: "Ops", cwd: "", instructions: "", discord_profile: .Some(viz.core.DiscordProfile { value: "ops" }) },
+                intent: .CreateBot { title: "Ops", cwd: "", instructions: "", discord_profile: .Some(viz.core.DiscordProfile.parse("ops")?) },
             }
             assert(submit_cmd(mut store, bot, viz.core.Timestamp { value: 12 })?.result == .Accepted(viz.core.Revision { value: 2 }))
             bot.id.session = viz.core.SessionId { value: 8 }
@@ -235,11 +235,11 @@ priv fn find_test_entries(store: Store, scope: viz.core.Scope, term: str) -> Vec
     read_history(store.state.snapshot_view(), viz.core.Query { scope, kind: .Search { term: term.clone() }, limit: 10 })?.entries
 }
 
-test "relational STRICT v5 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
+test "relational STRICT v6 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 4 }
         let store = open_store(false, machine, "/root")?
-        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 5)
+        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 6)
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
         assert(sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000)
         assert(sql"SELECT COUNT(*) FROM projects".scalar<u64>()? == 0)
@@ -626,7 +626,6 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
         }
         let ans_form_reply = submit_cmd(mut store, ans_form_cmd, viz.core.Timestamp { value: 40 })?
         assert(ans_form_reply.result is .Accepted(_))
-        assert(sql"SELECT COUNT(*) FROM question_answer_fields WHERE question_id=2".scalar<u64>()? == 2)
         assert(sql"SELECT length(command_hash) FROM receipts WHERE sequence='2'".scalar<u64>()? == 32)
 
         // Reopen directly from SQLite: pending questions, choices, and next_question hydrate;
@@ -637,8 +636,6 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
         assert(reopened.state.next_question_id() == 4)
         assert(reopened.state.question_by_id(q2_id).is_none())
         assert(sql"SELECT status FROM questions WHERE id=2".scalar<str>()? == "answered")
-        assert(sql"SELECT field_value FROM question_answer_fields WHERE question_id=2 AND field_key='env'".scalar<str>()? == "staging")
-        assert(sql"SELECT field_value FROM question_answer_fields WHERE question_id=2 AND field_key='tag'".scalar<str>()? == "v2")
         // Idempotent retry of form answer receipt after reopen replays exact acceptance via SQLite lookup!
         assert(same_durable_reply(submit_cmd(mut reopened, ans_form_cmd, viz.core.Timestamp { value: 99 })?, ans_form_reply))
 
@@ -905,7 +902,7 @@ test "handle_cleanup_blobs deletes SQLite rows before unlinking files on disk" {
             }
             // Remove the file manually beforehand -> DB row is still deleted cleanly (no NotFound failure)
             // and DB never retains a dangling row pointing to a missing file.
-            std.sys.Fs.remove(blobs.blob_path(info.digest)?)?
+            std.sys.Fs.remove(blobs.blob_path(info.digest))?
             let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(store, blobs, 10u64, viz.core.Timestamp { value: 100 })? else {
                 assert(false)
                 return
@@ -933,7 +930,7 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
             output_tokens: 350,
             cost: .Some(usd),
         }
-        assert(store.state.record_usage(t1, rep1.clone())?)
+        assert(store.state.record_usage(t1, rep1.clone()))
         persist_thread_usage(t1, rep1)?
 
         let rep2 = viz.core.server.UsageReport {
@@ -942,21 +939,22 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
             output_tokens: 100,
             cost: .None,
         }
-        assert(store.state.record_usage(t2, rep2.clone())?)
+        assert(store.state.record_usage(t2, rep2.clone()))
         persist_thread_usage(t2, rep2)?
 
-        // Reopen restores exact thread_usage into CostLedger & Snapshot (sync_seq resets to 0 on reopen).
+        // Reopen restores exact thread_usage into CostLedger (served on demand via usage_report).
         let reopened = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
-        assert(reopened.state.snapshot_view().usage.threads.len() == 2)
-        assert(reopened.state.snapshot_view().usage.threads[0].cost == .Some(viz.core.CostView { currency: viz.core.CurrencyCode { value: "USD" }, amount: "0.42" }))
-        assert(reopened.state.snapshot_view().usage.threads[1].cost.is_none())
+        let usage_before = reopened.state.usage_report(.All)
+        assert(usage_before.threads.len() == 2)
+        assert(usage_before.threads[0].cost == .Some(viz.core.CostView { currency: viz.core.CurrencyCode { value: "USD" }, amount: "0.42" }))
+        assert(usage_before.threads[1].cost.is_none())
 
         // Deleting t1 cascades to thread_usage automatically.
         let rev = reopened.state.snapshot_view().revision
         assert(send_test_cmd(mut reopened, machine, 3, .Delete { target: .Thread(t1.thread), seen: rev })?.result is .Accepted(_))
         assert(sql"SELECT COUNT(*) FROM thread_usage".scalar<u64>()? == 1)
-        assert(reopened.state.snapshot_view().usage.threads.len() == 1)
+        assert(reopened.state.usage_report(.All).threads.len() == 1)
     }
 }
 
@@ -1053,11 +1051,8 @@ test "Wave 2B-2: Request.Usage and Snapshot return all 80 threads untruncated" {
                 output_tokens: i * 5,
                 cost: .Some(viz.core.server.CostAmount.parse_str("USD", "0.01")?),
             }
-            assert(store.state.record_usage(target, rep)?)
+            assert(store.state.record_usage(target, rep))
         }
-
-        // Snapshot.usage.threads returns all 80 threads without arbitrary truncation.
-        assert(store.state.snapshot_view().usage.threads.len() == total)
 
         // On-demand usage_report(.All) returns all 80 threads and encodes cleanly as Response.Usage!
         let full = store.state.usage_report(.All)
@@ -1163,14 +1158,6 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
         assert(stop_reply.halted[0].items.len() == 1 && stop_reply.halted[0].items[0].prompt == "halt-me")
         assert(stop_reply.halted[0].items[0].attachments == att2)
 
-        // Run GC with 0 retention: both d1 (receipt_item) and d2 (queue + receipt_item) MUST be retained!
-        let (deleted_before, retained_before) = delete_eligible_unreferenced_blobs(
-            store.state.referenced_blobs(),
-            0u64,
-            viz.core.Timestamp { value: 100 },
-        )?
-        assert(deleted_before.is_empty() && retained_before == 2u64)
-
         // Restart store from SQLite and replay BOTH identical Operations -> exact taken & halted + attachments returned!
         let reopened = open_store(true, machine, "")?
         let replayed_take = submit_cmd(mut reopened, take_cmd, viz.core.Timestamp { value: 50 })?
@@ -1178,13 +1165,14 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
         let replayed_stop = submit_cmd(mut reopened, stop_cmd, viz.core.Timestamp { value: 51 })?
         assert(same_durable_reply(replayed_stop, stop_reply))
 
-        // GC after restart STILL retains d1 via receipt_item_attachments and in-memory receipt refs!
+        // GC with 0 retention collects d1 (only referenced by receipt_item_attachments, no active turn/queue/entry)
+        // while retaining d2 (still referenced by the halted queue item)!
         let (deleted_after, retained_after) = delete_eligible_unreferenced_blobs(
             reopened.state.referenced_blobs(),
             0u64,
             viz.core.Timestamp { value: 200 },
         )?
-        assert(deleted_after.is_empty() && retained_after == 2u64)
+        assert(deleted_after == [d1] && retained_after == 1u64)
     }
 }
 
@@ -1212,7 +1200,7 @@ test "Store.record_usage keeps memory behind disk on SQLite failure" {
             _ => ?
         }
         assert(got_storage_err)
-        assert(store.state.snapshot_view().usage.threads.is_empty())
+        assert(store.state.usage_report(.All).threads.is_empty())
     }
 }
 
@@ -1294,7 +1282,7 @@ test "Wave S6: 15x large timers and queued items fit in lightweight Snapshot and
             } else {
                 .SetRepeatingTimer {
                     thread: t1.thread,
-                    name: viz.core.ScheduleName { value: "rep-$i" },
+                    name: viz.core.ScheduleName.parse("rep-$i")?,
                     cron: "0 * * * *",
                     tz: "UTC",
                     prompt,
@@ -1457,8 +1445,26 @@ test "Wave S6: slim Reply hash across blob canonicalization, lazy SQLite receipt
         )?
         assert(t2_page.entries[2].cursor.value == 6u64)
         let _ = send_test_cmd(mut reopened, machine, 11, .Delete { target: .Thread(t2.thread), seen: reopened.state.snapshot_view().revision })?
-        let t3_reply = send_test_cmd(mut reopened, machine, 12, .StartThread { project: .None, title: "t3" })?
+        let t3_reply = send_test_cmd(mut reopened, machine, 12, .StartThread {
+            project: .None
+            title: "t3"
+            cwd: .Some("/work/atomic-t3")
+            selection: .Some(viz.core.AgentSelection {
+                model: .Some(viz.core.ModelName { value: "gpt-atomic" })
+                effort: .Some(viz.core.EffortLevel { value: "high" })
+            })
+        })?
         let .Some(.Thread(t3)) = t3_reply.allocated else { assert false; return }
+        let rehydrated = open_store(true, machine, "")?
+        let found_t3: Option<viz.core.Conversation> = for th in rehydrated.state.snapshot_view().catalog.threads {
+            if th.target == t3 { break .Some(th.clone()) }
+        } else {
+            .None
+        }
+        let .Some(t3_conv) = found_t3 else { assert false; return }
+        assert(t3_conv.cwd == "/work/atomic-t3")
+        assert(t3_conv.next_selection.model == .Some(viz.core.ModelName { value: "gpt-atomic" }))
+        assert(t3_conv.next_selection.effort == .Some(viz.core.EffortLevel { value: "high" }))
         let _ = send_test_cmd(mut reopened, machine, 13, .Send { thread: t3.thread, prompt: "t3 prompt" })?
         let t3_page = read_history(
             reopened.state.snapshot_view(),

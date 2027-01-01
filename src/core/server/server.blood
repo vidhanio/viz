@@ -21,6 +21,7 @@ pub struct State {
     priv next_project: u64 = 1
     priv next_thread: u64 = 1
     priv next_queue: u64 = 1
+    priv next_question: u64 = 1
     priv next_timer: u64 = 1
     priv version: u64 = 0
     priv usage_version: u64 = 0
@@ -31,7 +32,6 @@ pub struct State {
     priv snapshot: viz.core.Snapshot
     priv pending: Map<viz.core.Operation, viz.core.Command> = Map.new()
     priv attempted: Set<viz.core.Operation> = Set.new()
-    priv questions: QuestionBook = QuestionBook.new()
     priv subscriptions: SubscriptionBook = SubscriptionBook.new()
     priv costs: CostLedger = CostLedger.new()
 }
@@ -93,8 +93,12 @@ pub struct PersistedState {
 }
 
 pub fn State.hydrate(move data: PersistedState) -> State {
-    let book = QuestionBook.hydrate(data.next_question, move data.questions)
-    let pending_questions = book.all_pending()
+    let next_question = std.num.max(1u64, data.next_question)
+    for q in data.questions {
+        if q.id.value < std.u64.MAX {
+            next_question = std.num.max(next_question, q.id.value + 1)
+        }
+    }
     let sorted_timers = move data.timers
     sorted_timers.sort_by(viz.core.compare_timer_info)
     let sub_book = SubscriptionBook.hydrate(
@@ -109,9 +113,9 @@ pub fn State.hydrate(move data: PersistedState) -> State {
         next_project: std.num.max(1u64, data.next_project),
         next_thread: std.num.max(1u64, data.next_thread),
         next_queue: std.num.max(1u64, data.next_queue),
+        next_question,
         next_timer: std.num.max(1u64, data.next_timer),
         version: data.version,
-        questions: book,
         subscriptions: sub_book,
         snapshot: viz.core.Snapshot {
             machine: data.machine,
@@ -120,18 +124,15 @@ pub fn State.hydrate(move data: PersistedState) -> State {
             agents: data.agents,
             turns: move data.turns,
             queue: move data.queue,
-            questions: pending_questions,
+            questions: move data.questions,
             timers: sorted_timers,
             watches: watch_views,
         },
     }
     std.Vec.drain_with(move data.usage_reports) { move pair =>
         let (target, report) = move pair
-        let _ = s.costs.record(target, move report) catch {
-            CostError.InvalidCurrency | CostError.NegativeAmount | CostError.Overflow => false
-        }
+        let _ = s.costs.record(target, move report)
     }
-    s.snapshot.usage.threads = s.costs.to_views()
     for timer in s.snapshot.timers {
         if timer.id.value < std.u64.MAX {
             s.next_timer = std.num.max(s.next_timer, timer.id.value + 1)
@@ -433,7 +434,6 @@ pub struct Committed {
     pub reply: viz.core.Reply
     pub from_seq: viz.core.SyncSeq
     pub to_seq: viz.core.SyncSeq
-    pub deltas: Vec<viz.core.Delta> = []
 }
 
 /// Availability check for blobs referenced by `Send` / `Queue` attachments.
@@ -492,8 +492,8 @@ priv fn validate(
             let (project_id, effect) = decide_new_project(state, name, cwd, revision, valid)?
             ValidatedEffect { allocated: .Some(.Project(project_id)), effect: .Some(move effect) }
         }
-        .StartThread { project, title, parent } => {
-            let (allocated, effect) = decide_start_thread(state, project, title, parent, revision)?
+        .StartThread { project, title, parent, cwd, selection } => {
+            let (allocated, effect) = decide_start_thread(state, project, title, parent, cwd, selection, revision, valid)?
             ValidatedEffect { allocated: .Some(.Thread(allocated)), effect: .Some(move effect) }
         }
         .CreateBot { project, title, cwd, instructions, discord_profile } => {
@@ -571,12 +571,7 @@ priv fn validate(
         }
         .Answer { thread, question, value } => {
             let .Some(target) = s.catalog.resolve_thread(thread) else { fail .UnknownThread }
-            let status = try {
-                state.questions.validate_answer_plan(target, question, value)?
-            } catch {
-                QuestionError.AlreadyResolved => fail .NotRunning
-                QuestionError.UnknownQuestion | QuestionError.InvalidChoice => fail .Invalid
-            }
+            let status = state.validate_question_answer(target, question, value)?
             ValidatedEffect {
                 effect: .Some(.AnswerQuestion { revision, target, question, status, value: value.clone() }),
             }
@@ -745,14 +740,9 @@ pub fn State.decide(
     }
 }
 
-priv fn State.emit_delta(mut s: State, mut deltas: Vec<viz.core.Delta>, move d: viz.core.Delta) {
-    s.push_delta(d.clone())
-    deltas.push(move d)
-}
-
-priv fn State.emit_thread_upsert(mut s: State, mut deltas: Vec<viz.core.Delta>, revision: viz.core.Revision, target: viz.core.Target) {
+priv fn State.emit_thread_upsert(mut s: State, revision: viz.core.Revision, target: viz.core.Target) {
     if s.find_thread_cloned(target) is .Some(thread) {
-        s.emit_delta(mut deltas, .ThreadUpsert { revision, thread })
+        s.push_delta(.ThreadUpsert { revision, thread })
     }
 }
 
@@ -760,7 +750,6 @@ priv fn State.emit_thread_upsert(mut s: State, mut deltas: Vec<viz.core.Delta>, 
 pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
     if read_version(s) != plan.version { return .None }
     let from_seq = s.sync_seq
-    let deltas: Vec<viz.core.Delta> = []
     if plan.effect is .Some(effect) {
         match move effect {
             .NewProject { revision, project, lead, next_project, next_thread } => {
@@ -769,13 +758,13 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 s.next_thread = std.num.max(s.next_thread, next_thread)
                 s.snapshot.catalog.projects.push(move project)
                 s.snapshot.catalog.threads.push(move lead)
-                s.emit_delta(mut deltas, .Catalog { revision, catalog: s.snapshot.catalog.clone() })
+                s.push_delta(.Catalog { revision, catalog: s.snapshot.catalog.clone() })
             }
             .CreateThread { revision, thread, next_thread } => {
                 s.snapshot.revision = revision
                 s.next_thread = std.num.max(s.next_thread, next_thread)
                 s.snapshot.catalog.threads.push(move thread)
-                s.emit_delta(mut deltas, .Catalog { revision, catalog: s.snapshot.catalog.clone() })
+                s.push_delta(.Catalog { revision, catalog: s.snapshot.catalog.clone() })
             }
             .Rename { revision, target, name } => {
                 s.snapshot.revision = revision
@@ -784,7 +773,7 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                         for p in mut s.snapshot.catalog.projects {
                             if p.id == pid { p.name = name.clone() }
                         }
-                        s.emit_delta(mut deltas, .Catalog { revision, catalog: s.snapshot.catalog.clone() })
+                        s.push_delta(.Catalog { revision, catalog: s.snapshot.catalog.clone() })
                     }
                     .Thread(tid) => {
                         let updated: Option<viz.core.Conversation> = .None
@@ -795,7 +784,7 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                             }
                         }
                         if updated is .Some(thread) {
-                            s.emit_delta(mut deltas, .ThreadUpsert { revision, thread })
+                            s.push_delta(.ThreadUpsert { revision, thread })
                         }
                     }
                 }
@@ -805,7 +794,7 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 for p in mut s.snapshot.catalog.projects {
                     if p.id == project { p.cwd = cwd.clone() }
                 }
-                s.emit_delta(mut deltas, .Catalog { revision, catalog: s.snapshot.catalog.clone() })
+                s.push_delta(.Catalog { revision, catalog: s.snapshot.catalog.clone() })
             }
             .MoveThread { revision, target, cwd } => {
                 s.snapshot.revision = revision
@@ -813,14 +802,14 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 for t in mut s.snapshot.catalog.threads {
                     if t.target == target { t.cwd = stored_cwd.clone() }
                 }
-                s.emit_thread_upsert(mut deltas, revision, target)
+                s.emit_thread_upsert(revision, target)
             }
             .SetArchived { revision, target, archived } => {
                 s.snapshot.revision = revision
                 for t in mut s.snapshot.catalog.threads {
                     if t.target == target { t.archived = archived }
                 }
-                s.emit_thread_upsert(mut deltas, revision, target)
+                s.emit_thread_upsert(revision, target)
             }
             .Delete { revision, target } => {
                 s.snapshot.revision = revision
@@ -831,18 +820,17 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 }
                 next_catalog.threads = next_catalog.threads.filter { t => !scope.includes(t.target) }
                 s.snapshot.replace_catalog(next_catalog)
-                s.questions.delete_scope(scope)
                 s.clear_activity_for_scope(scope)
                 s.subscriptions.retain_catalog(s.snapshot.catalog)
                 let _ = s.costs.retain_catalog(s.snapshot.catalog)
-                s.emit_delta(mut deltas, .Catalog { revision, catalog: s.snapshot.catalog.clone() })
+                s.push_delta(.Catalog { revision, catalog: s.snapshot.catalog.clone() })
             }
             .Select { revision, target, selection } => {
                 s.snapshot.revision = revision
                 for t in mut s.snapshot.catalog.threads {
                     if t.target == target { t.next_selection = selection.clone() }
                 }
-                s.emit_thread_upsert(mut deltas, revision, target)
+                s.emit_thread_upsert(revision, target)
             }
             .StartTurn { revision, turn, evicted, clear_halted, removed_queue } => {
                 s.snapshot.revision = revision
@@ -851,7 +839,7 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                     for t in mut s.snapshot.catalog.threads {
                         if t.target == target { t.halted = false }
                     }
-                    s.emit_thread_upsert(mut deltas, revision, target)
+                    s.emit_thread_upsert(revision, target)
                 }
                 let work_cmd = viz.core.Command {
                     id: turn.id,
@@ -861,11 +849,11 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 s.pending.insert(turn.id, work_cmd)
                 if evicted is .Some(id) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != id } }
                 s.snapshot.turns.push(turn.clone())
-                s.emit_delta(mut deltas, .TurnUpsert { revision, turn: move turn, evicted })
+                s.push_delta(.TurnUpsert { revision, turn: move turn, evicted })
                 if removed_queue is .Some(qid) {
                     let remaining = s.snapshot.queue_for(target).filter { item => item.id != qid }
                     s.snapshot.replace_thread_queue(target, remaining.view_of())
-                    s.emit_delta(mut deltas, .QueueSet { revision, target, items: move remaining })
+                    s.push_delta(.QueueSet { revision, target, items: move remaining })
                 }
             }
             .Enqueue { revision, item, next_queue } => {
@@ -875,13 +863,13 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 let thread_queue = s.snapshot.queue_for(target)
                 thread_queue.push(move item)
                 s.snapshot.replace_thread_queue(target, thread_queue.view_of())
-                s.emit_delta(mut deltas, .QueueSet { revision, target, items: move thread_queue })
+                s.push_delta(.QueueSet { revision, target, items: move thread_queue })
             }
             .TakeBack { revision, target, removed } => {
                 s.snapshot.revision = revision
                 let remaining = s.snapshot.queue_for(target).filter { item => !removed.contains(item.id) }
                 s.snapshot.replace_thread_queue(target, remaining.view_of())
-                s.emit_delta(mut deltas, .QueueSet { revision, target, items: move remaining })
+                s.push_delta(.QueueSet { revision, target, items: move remaining })
             }
             .EditQueue { revision, target, id, prompt, attachments } => {
                 s.snapshot.revision = revision
@@ -893,7 +881,7 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                     }
                 }
                 s.snapshot.replace_thread_queue(target, thread_queue.view_of())
-                s.emit_delta(mut deltas, .QueueSet { revision, target, items: move thread_queue })
+                s.push_delta(.QueueSet { revision, target, items: move thread_queue })
             }
             .PromoteQueue { revision, target, thread_queue, clear_halted, .. } => {
                 s.snapshot.revision = revision
@@ -901,10 +889,10 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                     for t in mut s.snapshot.catalog.threads {
                         if t.target == target { t.halted = false }
                     }
-                    s.emit_thread_upsert(mut deltas, revision, target)
+                    s.emit_thread_upsert(revision, target)
                 }
                 s.snapshot.replace_thread_queue(target, thread_queue.view_of())
-                s.emit_delta(mut deltas, .QueueSet { revision, target, items: move thread_queue })
+                s.push_delta(.QueueSet { revision, target, items: move thread_queue })
             }
             .StopTurns { revision, stopping_turns, cancelled_turns, halted_targets, updated_queues, updated_watches, planned_wakeups } => {
                 s.snapshot.revision = revision
@@ -942,8 +930,7 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                         if s.set_active_selection(t, false) {
                             if !updated_threads.contains(t) { updated_threads.push(t) }
                         }
-                        if s.questions.cancel_thread(t) > 0 {
-                            s.snapshot.questions = s.questions.all_pending()
+                        if s.cancel_thread_questions(t) > 0 {
                             questions_changed = true
                         }
                     }
@@ -953,38 +940,37 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 }
                 let emitted_rev = false
                 for ut in updated_threads {
-                    s.emit_thread_upsert(mut deltas, revision, ut)
+                    s.emit_thread_upsert(revision, ut)
                     emitted_rev = true
                 }
-                for d in status_deltas {
-                    s.emit_delta(mut deltas, d.clone())
+                for d in move status_deltas {
+                    s.push_delta(move d)
                     emitted_rev = true
                 }
-                for (target, items) in updated_queues {
+                for (target, items) in move updated_queues {
                     s.snapshot.replace_thread_queue(target, items.view_of())
-                    s.emit_delta(mut deltas, .QueueSet { revision, target, items: items.clone() })
+                    s.push_delta(.QueueSet { revision, target, items })
                     emitted_rev = true
                 }
                 if questions_changed {
-                    s.emit_delta(mut deltas, .Questions { revision, questions: s.snapshot.questions.clone() })
+                    s.push_delta(.Questions { revision, questions: s.snapshot.questions.clone() })
                     emitted_rev = true
                 }
-                for w in updated_watches {
+                for w in move updated_watches {
                     s.snapshot.upsert_watch(w.clone())
-                    s.emit_delta(mut deltas, .WatchUpsert { revision, watch: w.clone() })
+                    s.push_delta(.WatchUpsert { revision, watch: move w })
                     emitted_rev = true
                 }
                 if !emitted_rev {
-                    s.emit_delta(mut deltas, .Revision(revision))
+                    s.push_delta(.Revision(revision))
                 }
             }
-            .AnswerQuestion { revision, target, question, value, .. } => {
+            .AnswerQuestion { revision, target, question, .. } => {
                 s.snapshot.revision = revision
-                if (try s.questions.answer(plan.reply.id, target, question, value)).is_ok() {
-                    s.snapshot.questions = s.questions.all_pending()
-                    s.emit_delta(mut deltas, .Questions { revision, questions: s.snapshot.questions.clone() })
+                if s.remove_pending_question(target, question) {
+                    s.push_delta(.Questions { revision, questions: s.snapshot.questions.clone() })
                 } else {
-                    s.emit_delta(mut deltas, .Revision(revision))
+                    s.push_delta(.Revision(revision))
                 }
             }
             .CancelTask { revision, target, task, session_gen, .. } => {
@@ -997,32 +983,32 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                         task_deltas.push(.Task(item.clone()))
                     }
                 }
-                for d in task_deltas {
-                    s.emit_delta(mut deltas, d.clone())
+                for d in move task_deltas {
+                    s.push_delta(move d)
                 }
-                s.emit_delta(mut deltas, .Revision(revision))
+                s.push_delta(.Revision(revision))
             }
             .UpsertTimer { revision, timer, replaced, next_timer } => {
                 s.snapshot.revision = revision
                 s.next_timer = std.num.max(s.next_timer, next_timer)
                 if replaced is .Some(old_id) {
                     s.snapshot.remove_timer(old_id)
-                    s.emit_delta(mut deltas, .TimerRemove { revision, id: old_id })
+                    s.push_delta(.TimerRemove { revision, id: old_id })
                 }
                 s.snapshot.upsert_timer(timer.clone())
-                s.emit_delta(mut deltas, .TimerUpsert { revision, timer: move timer })
+                s.push_delta(.TimerUpsert { revision, timer: move timer })
             }
             .CancelTimer { revision, id } => {
                 s.snapshot.revision = revision
                 s.snapshot.remove_timer(id)
-                s.emit_delta(mut deltas, .TimerRemove { revision, id })
+                s.push_delta(.TimerRemove { revision, id })
             }
             .SetInstructions { revision, target, instructions } => {
                 s.snapshot.revision = revision
                 for t in mut s.snapshot.catalog.threads {
                     if t.target == target { t.instructions = instructions.clone() }
                 }
-                s.emit_thread_upsert(mut deltas, revision, target)
+                s.emit_thread_upsert(revision, target)
             }
             .UpdateBot { revision, target, instructions, discord_profile } => {
                 s.snapshot.revision = revision
@@ -1036,14 +1022,14 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                         }
                     }
                 }
-                s.emit_thread_upsert(mut deltas, revision, target)
+                s.emit_thread_upsert(revision, target)
             }
             .SetPaused { revision, target, paused } => {
                 s.snapshot.revision = revision
                 for t in mut s.snapshot.catalog.threads {
                     if t.target == target { t.paused = paused }
                 }
-                s.emit_thread_upsert(mut deltas, revision, target)
+                s.emit_thread_upsert(revision, target)
             }
             .WipeThread { revision, target, wipe_gen, context_since } => {
                 s.snapshot.revision = revision
@@ -1053,19 +1039,19 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                         t.context_since = context_since
                     }
                 }
-                s.emit_thread_upsert(mut deltas, revision, target)
+                s.emit_thread_upsert(revision, target)
             }
             .AddWatch { revision, watch, next_watch } => {
                 s.snapshot.revision = revision
                 s.subscriptions.insert_planned_watch(watch.clone(), next_watch)
                 s.snapshot.upsert_watch(watch.clone())
-                s.emit_delta(mut deltas, .WatchUpsert { revision, watch: move watch })
+                s.push_delta(.WatchUpsert { revision, watch: move watch })
             }
             .CancelWatch { revision, id } => {
                 s.snapshot.revision = revision
                 let _ = s.subscriptions.cancel_watch(id)
                 s.snapshot.remove_watch(id)
-                s.emit_delta(mut deltas, .WatchRemove { revision, id })
+                s.push_delta(.WatchRemove { revision, id })
             }
             .RelayMessage { message, planned_wakeups } => {
                 let revision = message.revision
@@ -1073,7 +1059,7 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 if !planned_wakeups.is_empty() {
                     let _ = s.subscriptions.apply_planned([], planned_wakeups.view_of())
                 }
-                s.emit_delta(mut deltas, .Revision(revision))
+                s.push_delta(.Revision(revision))
             }
         }
     }
@@ -1091,7 +1077,7 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
             result: plan.reply.result,
         })
     }
-    .Some(Committed { reply: plan.reply, from_seq, to_seq, deltas })
+    .Some(Committed { reply: plan.reply, from_seq, to_seq })
 }
 
 pub fn State.thread_paused(s: State, target: viz.core.Target) -> bool {
@@ -1138,7 +1124,7 @@ pub struct Finished {
 }
 
 /// Return every unique blob digest currently referenced by live turns, queued prompts,
-/// stored receipt payloads, or pending work commands so runtime GC never deletes live references.
+/// or pending work commands so runtime GC never deletes live references.
 pub fn State.referenced_blobs(s: State) -> Set<viz.core.BlobDigest> {
     let refs = Set.new<viz.core.BlobDigest>()
     for turn in s.snapshot.turns {
@@ -1149,22 +1135,6 @@ pub fn State.referenced_blobs(s: State) -> Set<viz.core.BlobDigest> {
     for item in s.snapshot.queue {
         for slot in item.attachments {
             let _ = refs.insert(slot.blob.digest.clone())
-        }
-    }
-    for key in s.receipts.keys_view() {
-        if s.receipts.get_view(key) is .Some(rec) {
-            for item in rec.taken {
-                for slot in item.attachments {
-                    let _ = refs.insert(slot.blob.digest.clone())
-                }
-            }
-            for grp in rec.halted {
-                for item in grp.items {
-                    for slot in item.attachments {
-                        let _ = refs.insert(slot.blob.digest.clone())
-                    }
-                }
-            }
         }
     }
     for key in s.pending.keys_view() {

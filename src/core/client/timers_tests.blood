@@ -6,14 +6,16 @@ test "client issues timer commands and projects snapshot and incremental timer u
     let t2 = destination(.Some(2), 5)
     let c = Client.new(viz.core.SessionId { value: 1 }, m)
 
+    let standup = viz.core.ScheduleName.parse("standup")?
+    let nightly = viz.core.ScheduleName.parse("nightly")?
     let add_cmd = c.issue(.AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 500 }, prompt: "Remind me" })
     assert(add_cmd.intent == .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 500 }, prompt: "Remind me" })
-    let set_cmd = c.issue(.SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" }, cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
-    assert(set_cmd.intent == .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" }, cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
+    let set_cmd = c.issue(.SetRepeatingTimer { thread: t1.thread, name: standup.clone(), cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
+    assert(set_cmd.intent == .SetRepeatingTimer { thread: t1.thread, name: standup.clone(), cron: "0 9 * * *", tz: "UTC", prompt: "Daily" })
     let cancel_cmd = c.issue(.CancelTimer { thread: t1.thread, id: viz.core.TimerId { value: 3 } })
     assert(cancel_cmd.intent == .CancelTimer { thread: t1.thread, id: viz.core.TimerId { value: 3 } })
-    let cancel_named_cmd = c.issue(.CancelNamedTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" } })
-    assert(cancel_named_cmd.intent == .CancelNamedTimer { thread: t1.thread, name: viz.core.ScheduleName { value: "standup" } })
+    let cancel_named_cmd = c.issue(.CancelNamedTimer { thread: t1.thread, name: standup.clone() })
+    assert(cancel_named_cmd.intent == .CancelNamedTimer { thread: t1.thread, name: standup })
 
     let entry1 = viz.core.TimerInfo {
         id: viz.core.TimerId { value: 1 },
@@ -25,7 +27,7 @@ test "client issues timer commands and projects snapshot and incremental timer u
     let entry2 = viz.core.TimerInfo {
         id: viz.core.TimerId { value: 2 },
         target: t2,
-        kind: .Repeating { name: viz.core.ScheduleName { value: "nightly" }, cron: "0 0 * * *", tz: "UTC" },
+        kind: .Repeating { name: nightly, cron: "0 0 * * *", tz: "UTC" },
         prompt: "Nightly",
         next_due: viz.core.Timestamp { value: 900 },
     }

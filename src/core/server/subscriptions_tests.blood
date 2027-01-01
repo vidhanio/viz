@@ -81,7 +81,7 @@ priv fn sub_restart_state(s: State) -> State {
         agents: snap.agents,
         next_queue: s.next_queue,
         queue: snap.queue,
-        next_question: s.questions.next_id(),
+        next_question: s.next_question_id(),
         questions: snap.questions,
         next_timer: s.next_timer,
         timers: snap.timers,
@@ -413,8 +413,10 @@ test "P1-9: watch and relay guards enforce writability, forbid self-watch/self-r
     assert(s.snapshot_view().watches[0].observed == [t_a])
     assert(!s.snapshot_view().watches[0].active)
     let saw_cat = false
-    for d in del_res.deltas {
-        if d is .Catalog { .. } { saw_cat = true }
+    if s.deltas_since(del_res.from_seq) is .Some((_, deltas)) {
+        for d in deltas {
+            if d is .Catalog { .. } { saw_cat = true }
+        }
     }
     assert(saw_cat)
 
@@ -426,7 +428,7 @@ test "P1-9: watch and relay guards enforce writability, forbid self-watch/self-r
 test "bot DiscordProfile 1:1 uniqueness, validation, rebind, and atomic UpdateBot" {
     let m = viz.core.Machine { value: 1 }
     let s = State.new(m, "/work")
-    let ops = viz.core.DiscordProfile { value: "ops" }
+    let ops = viz.core.DiscordProfile.parse("ops")?
     assert(sub_state_apply(mut s, m, 1, .NewProject { name: "OpsProj", cwd: "/work/ops" }).reply.result is .Accepted(_))
     let .Some(lead) = s.project_lead(viz.core.Project { value: 1 }) else { assert(false); return }
     let .Some(.Thread(plain)) = sub_state_apply(mut s, m, 2, .StartThread { title: "Plain" }).reply.allocated else { assert(false); return }
@@ -442,7 +444,7 @@ test "bot DiscordProfile 1:1 uniqueness, validation, rebind, and atomic UpdateBo
         title: "Bot Two", cwd: "", instructions: "Original instructions", discord_profile: .None,
     }).reply.allocated else { assert(false); return }
 
-    assert(sub_state_apply(mut s, m, 7, .UpdateBot { thread: b2.thread, discord_profile: .Set(viz.core.DiscordProfile { value: "-bad slug" }) }).reply.result == .Refused(.Invalid))
+    assert((try viz.core.DiscordProfile.parse("-bad slug")).is_err())
 
     // Duplicate profile refusal is atomic: instructions on b2 remain untouched.
     assert(sub_state_apply(mut s, m, 8, .UpdateBot {

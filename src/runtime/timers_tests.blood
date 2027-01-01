@@ -106,10 +106,11 @@ priv fn t_rep_info(
     let .Some(next_due) = compute_repeating_next_due(name, cron, tz, zone, now, gap, fold) else {
         fail .InvalidCron
     }
+    let parsed_name = viz.core.ScheduleName.parse(name) catch { _ => fail .InvalidName }
     viz.core.TimerInfo {
         id: viz.core.TimerId { value: id },
         target,
-        kind: .Repeating { name: viz.core.ScheduleName { value: name.clone() }, cron: cron.clone(), tz: tz.clone() },
+        kind: .Repeating { name: parsed_name, cron: cron.clone(), tz: tz.clone() },
         prompt: prompt.clone(),
         next_due,
         last_fired: .None,

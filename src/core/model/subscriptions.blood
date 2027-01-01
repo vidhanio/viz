@@ -3,8 +3,48 @@ namespace viz.core
 pub const MAX_DISCORD_MESSAGES: u64 = 100
 
 /// Validated Discord connector profile slug (non-empty ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
-@derive(Eq, Ord, Hash, Show, bind.Pack)
+@sealed
+@derive(Eq, Ord, Hash, Show)
 pub struct DiscordProfile { pub value: str }
+
+/// Parses and validates a Discord connector profile slug matching `[connectors.discord.<profile>]`.
+pub fn DiscordProfile.parse(raw: str) -> DiscordProfile fails { std.Malformed } {
+    if !is_valid_discord_profile(raw) { fail std.Malformed { at: 0 } }
+    DiscordProfile { value: raw.clone() }
+}
+
+impl bind.Pack for DiscordProfile {
+    fn pack(p: DiscordProfile, mut out: buf<u8>) {
+        bind.Pack.pack(p.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> DiscordProfile fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        DiscordProfile.parse(raw)?
+    }
+}
+
+impl std.Json for DiscordProfile {
+    fn to_json(x: DiscordProfile, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> DiscordProfile fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DiscordProfile fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        DiscordProfile.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "discord profile slug", found: .Str }
+        }
+    }
+
+    fn absent() -> DiscordProfile fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "discord profile slug", found: .Missing }
+    }
+}
 
 /// Atomic Discord profile binding update patch for `Intent.UpdateBot`.
 @derive(Eq, Show, bind.Pack)
@@ -26,7 +66,8 @@ pub fn is_valid_discord_profile(raw: str) -> bool {
 }
 
 /// Live lifecycle state of a configured external connector.
-@derive(Copy, Eq, Show, bind.Pack)
+@derive(Copy, Eq, Show, bind.Pack, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum ConnectorState {
     Disconnected
     Connecting
@@ -46,7 +87,7 @@ pub fn ConnectorState.as_str(s: ConnectorState) -> str {
 }
 
 /// Redacted live status for one configured connector (zero secret values).
-@derive(Eq, bind.Pack)
+@derive(Eq, bind.Pack, std.Json)
 pub struct ConnectorInfo {
     pub name: str
     pub enabled: bool
@@ -58,7 +99,7 @@ pub struct ConnectorInfo {
 }
 
 /// Structured summary of one Discord channel message returned by `viz read discord:<channel_id>`.
-@derive(Eq, bind.Pack)
+@derive(Eq, bind.Pack, std.Json)
 pub struct DiscordMessageView {
     pub id: u64
     pub channel_id: u64
@@ -66,12 +107,13 @@ pub struct DiscordMessageView {
     pub author_name: str
     pub timestamp: str = ""
     pub content: str
-    pub reply_to: Option<u64> = .None
+    @std.Json(omit_empty) pub reply_to: Option<u64> = .None
     pub attachment_names: Vec<str> = []
 }
 
 /// Identity role of a thread within a project.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum ThreadKind { Thread, Lead, Bot }
 
 pub fn ThreadKind.as_str(k: ThreadKind) -> str {
@@ -83,7 +125,8 @@ pub fn ThreadKind.as_str(k: ThreadKind) -> str {
 }
 
 /// Monotonic counter incremented each time a thread/bot's active context is wiped.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct WipeGeneration { pub value: u64 }
 
 pub fn WipeGeneration.next(g: WipeGeneration) -> WipeGeneration {
@@ -91,11 +134,13 @@ pub fn WipeGeneration.next(g: WipeGeneration) -> WipeGeneration {
 }
 
 /// Server-assigned identifier for an explicit watch subscription.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@std.Json(transparent)
 pub struct SubscriptionId { pub value: u64 }
 
 /// Trigger policy for an explicit multi-target watch subscription.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum WatchMode { All, Any }
 
 pub fn WatchMode.as_str(m: WatchMode) -> str {
@@ -131,7 +176,7 @@ pub fn WakeupTrigger.is_child_event(t: WakeupTrigger) -> bool {
 }
 
 /// Projected explicit watch subscription shared across snapshots and updates.
-@derive(Eq, bind.Pack)
+@derive(Eq, bind.Pack, std.Json)
 pub struct WatchInfo {
     pub id: SubscriptionId
     pub subscriber: Target

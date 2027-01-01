@@ -91,7 +91,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
             assert(proc_json_count(bn_cur.field("questions")?)? == 1)
             let perm_q0 = bn_cur.field("questions")?.index(0)?
             let perm_qid = "${perm_q0.field("id")?.as_u64()?}"
-            assert(perm_q0.field("kind")?.as_str()? == "permission")
+            assert(perm_q0.field("kind")?.field("kind")?.as_str()? == "permission")
 
             // Remove queued plain text so completing the permission turn doesn't auto-run it.
             let taken_plain = proc_cli(cfg, ["queue", "take", "2", "--json"])?
@@ -230,14 +230,14 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         let cwd_cur = std.json.Cursor.new(cwd_created)
         assert(cwd_cur.field("name")?.as_str()? == "cwd-demo")
         assert(cwd_cur.field("cwd")?.as_str()? == cwd_proj_dir)
-        assert(cwd_cur.field("project")?.as_u64()? == 1)
+        assert(cwd_cur.field("id")?.as_u64()? == 1)
         proc_confirm_delete(cfg, "project", "cwd-demo")?
 
         // Auto-assigned project ID (gets 2 since deleted 1 is never reused).
         // Project 1 allocated lead thread 3 (retired on delete), so project 2 gets permanent lead thread 4.
         let created_proj = proc_cli(cfg, ["project", "create", "draft", "--dir", old_dir.clone(), "--json"])?
         let cp_cur = std.json.Cursor.new(created_proj)
-        assert(cp_cur.field("project")?.as_u64()? == 2 && cp_cur.field("lead")?.as_u64()? == 4)
+        assert(cp_cur.field("id")?.as_u64()? == 2 && cp_cur.field("lead")?.as_u64()? == 4)
         assert(cp_cur.field("name")?.as_str()? == "draft" && cp_cur.field("cwd")?.as_str()? == old_dir)
         let _ = proc_cli(cfg, ["project", "rename", "draft", "Atlas"])?
         project_json = proc_cli(cfg, ["project", "show", "Atlas", "--json"])?
@@ -331,7 +331,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
 
         let current_proj = proc_cli(cfg, ["project", "show", "2", "--json"])?
         let cur_p = std.json.Cursor.new(current_proj)
-        assert(cur_p.field("project")?.as_u64()? == 2 && cur_p.field("lead")?.as_u64()? == 4)
+        assert(cur_p.field("id")?.as_u64()? == 2 && cur_p.field("lead")?.as_u64()? == 4)
         assert(cur_p.field("name")?.as_str()? == "Atlas" && cur_p.field("cwd")?.as_str()? == new_dir)
 
         let atlas_tree = proc_cli(cfg, ["list", "--project", "Atlas", "--tree", "--json"])?
@@ -386,7 +386,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         let env_root_id = std.json.Cursor.new(env_root_json).field("thread")?.as_u64()?
         assert(std.json.Cursor.new(env_root_json).field("project")?.decode<Option<u64>>()?.is_none())
         let env_root_row = proc_cli(cfg, ["thread", "show", "$env_root_id", "--json"])?
-        assert(std.json.Cursor.new(env_root_row).field("parent")?.as_u64()? == 0)
+        std.json.Cursor.new(env_root_row).field("parent")?.as_null()?
         assert(std.json.Cursor.new(env_root_row).field("project")?.decode<Option<u64>>()?.is_none())
         proc_show_contains(cfg, "$env_root_id", "started root from env\n[completed]")?
         let vt_root = proc_read_lines(cfg.root, "viz_threads")?
@@ -408,7 +408,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         assert(std.json.Cursor.new(page0).index(0)?.decode<std.json.Value>()? == hit0_val)
         let hc_iter = hits_cur
         while hc_iter.next_elem()? is .Some(el) {
-            assert(el.field("title")?.as_str()? == "Child" && el.field("name")?.as_str()? == "Atlas")
+            assert(el.field("title")?.as_str()? == "Child" && el.field("project_name")?.as_str()? == "Atlas")
         }
         let page1 = proc_cli(cfg, ["search", "%_", "--before", hit0_cursor, "--limit", "1", "--json"])?
         assert(proc_json_count(std.json.Cursor.new(page1))? == 1)
@@ -492,7 +492,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
 
         assert(proc_cli(cfg, ["show", "1"])? == surviving)
         assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["search", "Atlas", "--json"])?))? == 0)
-        assert(proc_json_u64s(std.json.Cursor.new(proc_cli(cfg, ["project", "list", "--json"])?), "project")?.is_empty())
+        assert(proc_json_u64s(std.json.Cursor.new(proc_cli(cfg, ["project", "list", "--json"])?), "id")?.is_empty())
         assert(proc_json_u64s(std.json.Cursor.new(proc_cli(cfg, ["list", "--json"])?), "thread")? == [1, 2, 7, run_id, run_id + 1, run_id + 2])
         // Deleted projects 1 and 2 are never reused.
         assert(proc_cli(cfg, ["project", "create", "fresh", "--dir", old_dir.clone()])? == "3\n")
@@ -607,10 +607,10 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
             assert(proc_json_count(h_arr)? == 2)
             let h0 = h_arr.index(0)?
             let h1 = h_arr.index(1)?
-            assert(h0.field("name")?.as_str()? == "alpha" && h0.opt_u64("acp_version")?.is_none() && h0.field("default")?.as_bool()?)
+            assert(h0.field("name")?.as_str()? == "alpha" && h0.opt_u64("acp_version")?.is_none())
             assert(proc_json_strs(h0.field("models")?)? == ["m1", "m2"])
             assert(h0.field("default_model")?.as_str()? == "m1" && h0.field("default_effort")?.as_str()? == "low")
-            assert(h1.field("name")?.as_str()? == "beta" && h1.opt_u64("acp_version")? == .Some(1) && !h1.field("default")?.as_bool()?)
+            assert(h1.field("name")?.as_str()? == "beta" && h1.opt_u64("acp_version")? == .Some(1))
             assert(proc_json_strs(h1.field("models")?)? == ["b1"])
             assert(h1.field("default_model")?.as_str()? == "b1" && h1.field("default_effort")?.as_str()? == "low")
             let p_arr = ic.field("presets")?
@@ -639,10 +639,10 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
             let created = proc_cli(cfg, ["thread", "create", "Switch", "--as", "fast", "--effort", "high", "--json"])?
             let cr_cur = std.json.Cursor.new(created)
             tid = "${cr_cur.field("thread")?.as_u64()?}"
-            assert(cr_cur.field("next")?.field("harness")?.as_str()? == "alpha")
-            assert(cr_cur.field("next")?.field("model")?.as_str()? == "m1")
-            assert(cr_cur.field("next")?.field("effort")?.as_str()? == "high")
-            assert(cr_cur.opt_field("active")?.is_none())
+            assert(cr_cur.field("next_selection")?.field("harness")?.as_str()? == "alpha")
+            assert(cr_cur.field("next_selection")?.field("model")?.as_str()? == "m1")
+            assert(cr_cur.field("next_selection")?.field("effort")?.as_str()? == "high")
+            assert(cr_cur.opt_field("active_selection")?.is_none())
 
             // Invalid model/effort rejected cleanly.
             let _ = proc_cli_expect(cfg, ["thread", "set", tid.clone(), "--model", "nope"], 3)?
@@ -673,12 +673,12 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
                 // Change model mid-turn: active stays m1 while next updates to m2 and keeps effort high.
                 let updated = proc_cli(cfg, ["thread", "set", tid.clone(), "--model", "m2", "--json"])?
                 let uc = std.json.Cursor.new(updated)
-                assert(uc.field("active")?.field("harness")?.as_str()? == "alpha")
-                assert(uc.field("active")?.field("model")?.as_str()? == "m1")
-                assert(uc.field("active")?.field("effort")?.as_str()? == "high")
-                assert(uc.field("next")?.field("harness")?.as_str()? == "alpha")
-                assert(uc.field("next")?.field("model")?.as_str()? == "m2")
-                assert(uc.field("next")?.field("effort")?.as_str()? == "high")
+                assert(uc.field("active_selection")?.field("harness")?.as_str()? == "alpha")
+                assert(uc.field("active_selection")?.field("model")?.as_str()? == "m1")
+                assert(uc.field("active_selection")?.field("effort")?.as_str()? == "high")
+                assert(uc.field("next_selection")?.field("harness")?.as_str()? == "alpha")
+                assert(uc.field("next_selection")?.field("model")?.as_str()? == "m2")
+                assert(uc.field("next_selection")?.field("effort")?.as_str()? == "high")
                 let shown_human = proc_cli(cfg, ["thread", "show", tid.clone()])?
                 assert(shown_human.contains("[active: alpha/m1/high]") && shown_human.contains("[next: alpha/m2/high]"))
 
@@ -689,14 +689,14 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
 
             let after_stop = proc_cli(cfg, ["thread", "show", tid.clone(), "--json"])?
             let st_cur = std.json.Cursor.new(after_stop)
-            assert(st_cur.opt_field("active")?.is_none())
-            assert(st_cur.field("next")?.field("harness")?.as_str()? == "alpha")
-            assert(st_cur.field("next")?.field("model")?.as_str()? == "m2")
-            assert(st_cur.field("next")?.field("effort")?.as_str()? == "high")
+            assert(st_cur.opt_field("active_selection")?.is_none())
+            assert(st_cur.field("next_selection")?.field("harness")?.as_str()? == "alpha")
+            assert(st_cur.field("next_selection")?.field("model")?.as_str()? == "m2")
+            assert(st_cur.field("next_selection")?.field("effort")?.as_str()? == "high")
 
             // Switch harness to beta (v1): incompatible model m2 clears, supported effort high preserved.
             let switched = proc_cli(cfg, ["thread", "set", tid.clone(), "--harness", "beta", "--json"])?
-            let sw_cur = std.json.Cursor.new(switched).field("next")?
+            let sw_cur = std.json.Cursor.new(switched).field("next_selection")?
             assert(sw_cur.field("harness")?.as_str()? == "beta")
             assert(sw_cur.opt_str("model")?.is_none())
             assert(sw_cur.field("effort")?.as_str()? == "high")
@@ -736,7 +736,7 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
             assert(rb_cur.field("output")?.as_str()? == "started v1 new")
             let rb_tid = "${rb_cur.field("thread")?.as_u64()?}"
             let rb_row = proc_cli(cfg, ["thread", "show", rb_tid, "--json"])?
-            let rb_next = std.json.Cursor.new(rb_row).field("next")?
+            let rb_next = std.json.Cursor.new(rb_row).field("next_selection")?
             assert(rb_next.field("harness")?.as_str()? == "beta" && rb_next.field("model")?.as_str()? == "b1" && rb_next.opt_str("effort")?.is_none())
             server
         }

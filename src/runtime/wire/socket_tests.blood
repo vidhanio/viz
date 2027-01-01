@@ -130,7 +130,7 @@ test "P0-5: Listener.write buffers large frames and drains across ticks via send
         let big_res = Response.BlobData { info: info.clone(), bytes: payload.clone() }
 
         // Listener.write must succeed without failing WouldBlock and buffer the remainder.
-        listener.write(peer_id, big_res)?
+        listener.write(peer_id, big_res.clone())?
         assert(test_pending_outbound(listener, peer_id) > 0)
 
         // Drain via alternating nonblocking client reads and listener.read/flush ticks.

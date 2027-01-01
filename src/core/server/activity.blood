@@ -95,6 +95,59 @@ fn State.validate_cancel_task(s: State, target: viz.core.Target, task_id: viz.co
     fail .NotRunning
 }
 
+priv fn validate_answer_for_kind(kind: viz.core.QuestionKind, value: viz.core.AnswerValue) -> viz.core.QuestionStatus fails { viz.core.Refusal } {
+    if value is .Decline { return .Declined }
+    match kind {
+        .Permission { options, .. } => {
+            let .AllowOption(chosen) = value else { fail .Invalid }
+            for opt in options {
+                if opt.id == chosen { return .Answered }
+            }
+            fail .Invalid
+        }
+        .Form { .. } => {
+            let .FormSubmit(fields) = value else { fail .Invalid }
+            for (k, _) in fields {
+                if k.trim().is_empty() || k.contains("\0") { fail .Invalid }
+            }
+            .Answered
+        }
+        .Url { .. } => if value is .AcceptUrl { .Answered } else { fail .Invalid }
+    }
+}
+
+/// Validates answering pending question `id` on `target` directly against `snapshot.questions`.
+fn State.validate_question_answer(
+    s: State,
+    target: viz.core.Target,
+    id: viz.core.QuestionId,
+    value: viz.core.AnswerValue,
+) -> viz.core.QuestionStatus fails { viz.core.Refusal } {
+    for q in s.snapshot.questions {
+        if q.id != id { continue }
+        if q.target != target { fail .Invalid }
+        return validate_answer_for_kind(q.kind, value)?
+    }
+    if id.value == 0 || id.value >= s.next_question {
+        fail .Invalid
+    }
+    fail .NotRunning
+}
+
+/// Removes a single pending question on `target` and returns whether it existed.
+fn State.remove_pending_question(mut s: State, target: viz.core.Target, id: viz.core.QuestionId) -> bool {
+    let before = s.snapshot.questions.len()
+    s.snapshot.questions = s.snapshot.questions.filter { q => !(q.id == id && q.target == target) }
+    s.snapshot.questions.len() < before
+}
+
+/// Removes all pending questions on `target` and returns how many were cancelled.
+fn State.cancel_thread_questions(mut s: State, target: viz.core.Target) -> u64 {
+    let before = s.snapshot.questions.len()
+    s.snapshot.questions = s.snapshot.questions.filter { q => q.target != target }
+    before - s.snapshot.questions.len()
+}
+
 /// Plans registering a new pending question for `target`.
 pub fn State.plan_ask_question(
     s: State,
@@ -103,10 +156,10 @@ pub fn State.plan_ask_question(
     now: viz.core.Timestamp,
 ) -> DeliveryPlan fails { NotFound } {
     if (try s.check_thread_writable(target)).is_err() { fail NotFound {} }
-    if s.questions.next_id() == std.u64.MAX {
+    if s.next_question == std.u64.MAX {
         fail NotFound {}
     }
-    let id = viz.core.QuestionId { value: s.questions.next_id() }
+    let id = viz.core.QuestionId { value: s.next_question }
     let next_id = id.value + 1
     let question = viz.core.PendingQuestion { id, target, kind: kind.clone(), created_at: now }
     let (updated_watches, planned_wakeups) = s.subscriptions.plan_child_event(
@@ -130,11 +183,7 @@ pub fn State.plan_withdraw_question(
     target: viz.core.Target,
     id: viz.core.QuestionId,
 ) -> DeliveryPlan fails { NotFound } {
-    let found = for q in s.snapshot.questions {
-        if q.target == target && q.id == id && q.status == .Pending { break true }
-    } else {
-        false
-    }
+    let found = s.snapshot.questions.any({ q => q.target == target && q.id == id })
     if !found { fail NotFound {} }
     DeliveryPlan {
         version: read_version(s),
@@ -144,7 +193,7 @@ pub fn State.plan_withdraw_question(
 
 /// Plans cancelling all orphaned pending questions across all threads (used on restart recovery).
 pub fn State.plan_cancel_all_pending_questions(s: State) -> DeliveryPlan fails { NotFound } {
-    if !s.questions.has_any_pending() { fail NotFound {} }
+    if s.snapshot.questions.is_empty() { fail NotFound {} }
     DeliveryPlan {
         version: read_version(s),
         action: .CancelAllPendingQuestions,
@@ -152,23 +201,25 @@ pub fn State.plan_cancel_all_pending_questions(s: State) -> DeliveryPlan fails {
 }
 
 /// Returns the next monotonic question ID tracked by `State`.
-pub fn State.next_question_id(s: State) -> u64 { s.questions.next_id() }
+pub fn State.next_question_id(s: State) -> u64 { s.next_question }
 
-/// Returns the question record for `id`, if known (pending or resolved).
+/// Returns the pending question record for `id`, if currently pending.
 pub fn State.question_by_id(s: State, id: viz.core.QuestionId) -> Option<viz.core.PendingQuestion> {
-    s.questions.get_cloned(id)
+    for q in s.snapshot.questions {
+        if q.id == id { return .Some(q.clone()) }
+    }
+    .None
 }
 
 /// Returns whether `target` currently has any pending question.
 pub fn State.has_pending_question(s: State, target: viz.core.Target) -> bool {
-    s.questions.has_pending(target)
+    s.snapshot.questions.any({ q => q.target == target })
 }
 
 /// Returns the next thread with a pending question, cycling after `after`.
 pub fn State.next_blocked_thread(s: State, after: Option<viz.core.Target> = .None) -> Option<viz.core.Target> {
-    let pending = s.questions.all_pending()
     let threads: Vec<viz.core.Target> = []
-    for q in pending {
+    for q in s.snapshot.questions {
         if !threads.contains(q.target) { threads.push(q.target) }
     }
     if threads.is_empty() { return .None }

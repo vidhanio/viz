@@ -142,7 +142,6 @@ priv fn validate_prompt_and_attachments(
     if attachments.is_empty() { return }
     if !blobs_ok { fail .Invalid }
     for slot in attachments {
-        if !slot.blob.digest.is_valid() { fail .Invalid }
         if slot.blob.size_bytes == 0 { fail .Invalid }
     }
 }
@@ -213,7 +212,7 @@ fn decide_send(
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
     validate_prompt_and_attachments(prompt, attachments.view_of(), blobs_ok)?
-    if s.questions.has_pending(target) {
+    if s.has_pending_question(target) {
         return enqueue_effect(s, target, op, prompt, attachments, .Queue, .Waiting, NOTE_QUESTION_PENDING, revision, now)
     }
     if s.has_running_turn(target) {
@@ -252,12 +251,12 @@ fn decide_queue(
     validate_prompt_and_attachments(prompt, attachments.view_of(), blobs_ok)?
     if !s.has_active_or_pending_turn(target)
         && !s.has_waiting_queue(target)
-        && !s.questions.has_pending(target)
+        && !s.has_pending_question(target)
         && !s.has_steering_in_flight(target)
     {
         return start_turn_effect(s, target, op, prompt, attachments, revision, now)
     }
-    let note = if s.questions.has_pending(target) { NOTE_QUESTION_PENDING } else { "" }
+    let note = if s.has_pending_question(target) { NOTE_QUESTION_PENDING } else { "" }
     enqueue_effect(s, target, op, prompt, attachments, .Queue, .Waiting, note, revision, now)
 }
 
@@ -377,12 +376,12 @@ fn decide_promote(
     }
     let .Some(item) = picked else { fail .NotRunning }
 
-    if !s.has_active_or_pending_turn(target) && !s.questions.has_pending(target) && !s.has_steering_in_flight(target) {
+    if !s.has_active_or_pending_turn(target) && !s.has_pending_question(target) && !s.has_steering_in_flight(target) {
         return start_turn_effect(s, target, item.operation, item.prompt, item.attachments, revision, item.accepted_at, .Some(chosen_id))
     }
 
     let clear_halted = s.thread_halted(target)
-    if s.has_running_turn(target) && s.harness_supports_steering(target) && !s.has_steering_in_flight(target) && !s.questions.has_pending(target) {
+    if s.has_running_turn(target) && s.harness_supports_steering(target) && !s.has_steering_in_flight(target) && !s.has_pending_question(target) {
         let steered = item.clone()
         steered.mode = .Steer
         steered.state = .Steering
@@ -393,7 +392,7 @@ fn decide_promote(
 
     let promoted = item.clone()
     promoted.state = .Waiting
-    promoted.note = if s.questions.has_pending(target) {
+    promoted.note = if s.has_pending_question(target) {
         NOTE_QUESTION_PENDING
     } else if !s.harness_supports_steering(target) {
         NOTE_PROMOTED_NO_STEER
@@ -595,7 +594,7 @@ pub fn State.next_queued_work(s: State, target: viz.core.Target) -> Option<viz.c
     } else {
         false
     }
-    if !eligible || s.has_active_or_pending_turn(target) || s.has_steering_in_flight(target) || s.questions.has_pending(target) {
+    if !eligible || s.has_active_or_pending_turn(target) || s.has_steering_in_flight(target) || s.has_pending_question(target) {
         return .None
     }
     for item in s.snapshot.queue {

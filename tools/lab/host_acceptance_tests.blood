@@ -196,7 +196,7 @@ host = "remote.test"
                 // ONCE upon completion after resume (zero race between question & completion wakeups).
                 let proj_json = proc_cli(cfg1, ["project", "create", "Core", "--dir", repo1.clone(), "--json"])?
                 let pj = std.json.Cursor.new(proj_json)
-                core_proj_id = pj.field("project")?.as_u64()?
+                core_proj_id = pj.field("id")?.as_u64()?
                 lead_id = pj.field("lead")?.as_u64()?
                 assert(core_proj_id == 1u64 && lead_id == 1u64)
                 let _ = proc_cli(cfg1, ["bot", "pause", "$lead_id", "--json"])?
@@ -348,7 +348,7 @@ host = "remote.test"
                 // 1. Project, lead, both children, and linked worktree cwds survive restart intact.
                 let proj_after = proc_cli(cfg1, ["project", "show", "Core", "--json"])?
                 let paj = std.json.Cursor.new(proj_after)
-                assert(paj.field("project")?.as_u64()? == core_proj_id)
+                assert(paj.field("id")?.as_u64()? == core_proj_id)
                 assert(paj.field("lead")?.as_u64()? == lead_id)
 
                 let local_t_after = proc_cli(cfg1, ["thread", "show", "$local_child_id", "--json"])?
@@ -573,18 +573,6 @@ priv fn acc_fast_buckets() -> discord.BucketConfig {
     }
 }
 
-priv fn acc_fetch_connectors(
-    mut r: viz.runtime.Runtime,
-    ts: viz.core.Timestamp,
-) -> Vec<viz.core.ConnectorInfo> needs { sql.Db, std.sys.Fs } {
-    let resp_opt: Option<viz.runtime.wire.Response> = try r.handle_request(.Connectors, ts)
-    let .Some(.Connectors(items)) = resp_opt else {
-        assert(false)
-        return []
-    }
-    items
-}
-
 /// Scripts a real `LocalDiscord` message AND replays its exact verbatim `MESSAGE_CREATE`
 /// gateway frame via `ScriptStep.DuplicateLast` (zero hand-rolled JSON or swallowed errors).
 priv fn acc_deliver_with_duplicate(
@@ -733,7 +721,7 @@ allowed_channels = ["300"]
                                 title: "Ops Bot",
                                 cwd: "",
                                 instructions: "Handle ops alerts",
-                                discord_profile: .Some(viz.core.DiscordProfile { value: "ops" }),
+                                discord_profile: .Some(viz.core.DiscordProfile.parse("ops")?),
                             },
                         ),
                         t0,
@@ -746,7 +734,7 @@ allowed_channels = ["300"]
                     assert(driver.step(mut r, ops, now_ns, t0)?)
                     now_ns += 50u64 * ACC_MS
                     let _ = driver.step(mut r, ops, now_ns, t0)?
-                    let infos = acc_fetch_connectors(mut r, t0)
+                    let infos = driver.connector_infos(r.snapshot_view().catalog)
                     assert(infos.len() == 1u64 && infos[0].state == .Ready && infos[0].bound_bot == .Some(bot_target))
 
                     // 2. Attach one-shot reminder timer AND named repeating cron schedule, then pause bot.
@@ -757,7 +745,7 @@ allowed_channels = ["300"]
                     assert(r.submit_internal(
                         acc_cmd(3u64, .SetRepeatingTimer {
                             thread: bot_target.thread,
-                            name: viz.core.ScheduleName { value: "hourly" },
+                            name: viz.core.ScheduleName.parse("hourly")?,
                             cron: "0 * * * *",
                             tz: "UTC",
                             prompt: "Hourly ops check",
@@ -840,7 +828,7 @@ allowed_channels = ["300"]
                     assert(driver.step(mut r, ops, now_ns, t_paused)?)
                     now_ns += 50u64 * ACC_MS
                     let _ = driver.step(mut r, ops, now_ns, t_paused)?
-                    let infos_b2 = acc_fetch_connectors(mut r, t_paused)
+                    let infos_b2 = driver.connector_infos(r.snapshot_view().catalog)
                     assert(infos_b2.len() == 1u64 && infos_b2[0].state == .Ready && infos_b2[0].bound_bot == .Some(bot_target))
 
                     // 2. Resume bot and deliver authorized message (with untrusted quote + exact DuplicateLast replay).

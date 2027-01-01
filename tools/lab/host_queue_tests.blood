@@ -158,7 +158,7 @@ test "steering, queueing, promote, takeback, and tree-stop" {
             assert(proc_json_count(rq)? == 3)
             let rq_iter = rq
             while rq_iter.next_elem()? is .Some(el) {
-                assert(el.field("state")?.as_str()? == "halted" && el.field("halted")?.as_bool()?)
+                assert(el.field("state")?.as_str()? == "halted")
             }
             let p_rec = proc_cli(cfg, ["queue", "take", parent.clone(), "--json"])?
             assert(proc_json_strs(std.json.Cursor.new(p_rec), "prompt")? == ["parent-queued"])

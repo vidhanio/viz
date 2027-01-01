@@ -102,7 +102,6 @@ priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Opti
     if attachments.is_empty() { return .Some([]) }
     let digests: Vec<str> = []
     for slot in attachments {
-        if !slot.blob.digest.is_valid() { return .None }
         if !digests.contains(slot.blob.digest.value) {
             digests.push(slot.blob.digest.value.clone())
         }
@@ -176,7 +175,6 @@ priv fn delete_eligible_unreferenced_blobs(
 SELECT digest FROM entry_attachments
 UNION SELECT digest FROM turn_attachments
 UNION SELECT digest FROM queue_attachments
-UNION SELECT digest FROM receipt_item_attachments
 """)?) {
             if (try viz.core.BlobDigest.parse(row.digest)) is .Ok(d) {
                 let _ = referenced.insert(move d)
@@ -196,7 +194,6 @@ WHERE digest=$dv
   AND NOT EXISTS (SELECT 1 FROM entry_attachments WHERE digest=$dv)
   AND NOT EXISTS (SELECT 1 FROM turn_attachments WHERE digest=$dv)
   AND NOT EXISTS (SELECT 1 FROM queue_attachments WHERE digest=$dv)
-  AND NOT EXISTS (SELECT 1 FROM receipt_item_attachments WHERE digest=$dv)
 """)?
             if n > 0 { deleted.push(move digest) }
         }
@@ -206,39 +203,25 @@ WHERE digest=$dv
     })?
 }
 
-fn insert_entry_attachments(mut tx: sql.Tx, entry_cursor: u64, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
-    for i in 0..attachments.len {
-        let slot = attachments[i]
-        let pos = slot.position
-        let d = slot.blob.digest.value
-        let _ = tx.exec(sql"INSERT INTO entry_attachments(entry_cursor, ord, position, digest) VALUES($entry_cursor,$i,$pos,$d)")?
-    }
+@derive(Copy, Eq)
+enum AttachmentOwner {
+    Entry(u64)
+    Turn(u64)
+    Queue(u64)
+    ReceiptItem(u64)
 }
 
-priv fn insert_turn_attachments(mut tx: sql.Tx, turn_revision: u64, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
+fn insert_attachments(mut tx: sql.Tx, owner: AttachmentOwner, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
     for i in 0..attachments.len {
         let slot = attachments[i]
         let pos = slot.position
         let d = slot.blob.digest.value
-        let _ = tx.exec(sql"INSERT INTO turn_attachments(turn_revision, ord, position, digest) VALUES($turn_revision,$i,$pos,$d)")?
-    }
-}
-
-priv fn insert_queue_attachments(mut tx: sql.Tx, queue_id: u64, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
-    for i in 0..attachments.len {
-        let slot = attachments[i]
-        let pos = slot.position
-        let d = slot.blob.digest.value
-        let _ = tx.exec(sql"INSERT INTO queue_attachments(queue_id, ord, position, digest) VALUES($queue_id,$i,$pos,$d)")?
-    }
-}
-
-priv fn insert_receipt_item_attachments(mut tx: sql.Tx, receipt_item_id: u64, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
-    for i in 0..attachments.len {
-        let slot = attachments[i]
-        let pos = slot.position
-        let d = slot.blob.digest.value
-        let _ = tx.exec(sql"INSERT INTO receipt_item_attachments(receipt_item_id, ord, position, digest) VALUES($receipt_item_id,$i,$pos,$d)")?
+        let _ = match owner {
+            .Entry(owner_id) => tx.exec(sql"INSERT INTO entry_attachments(entry_cursor, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
+            .Turn(owner_id) => tx.exec(sql"INSERT INTO turn_attachments(turn_revision, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
+            .Queue(owner_id) => tx.exec(sql"INSERT INTO queue_attachments(queue_id, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
+            .ReceiptItem(owner_id) => tx.exec(sql"INSERT INTO receipt_item_attachments(receipt_item_id, ord, position, digest) VALUES($owner_id,$i,$pos,$d)")?
+        }
     }
 }
 
@@ -250,7 +233,7 @@ priv fn insert_turn_row(mut tx: sql.Tx, turn: view viz.core.Turn) needs { sql.Db
     let prompt = turn.prompt
     let stamp = turn.accepted_at.value
     let _ = tx.exec(sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, pending, attempted) VALUES($rev,$tid,$session,$sequence,'accepted',$prompt,'',$stamp,1,0)")?
-    insert_turn_attachments(mut tx, rev, turn.attachments.view_of())?
+    insert_attachments(mut tx, .Turn(rev), turn.attachments.view_of())?
 }
 
 priv fn delete_queue_row(mut tx: sql.Tx, qid: viz.core.QueueId) needs { sql.Db } fails { sql.Error } {
@@ -289,7 +272,7 @@ priv fn sync_thread_queue_rows(
             if edited == .Some(item.id) {
                 let _ = tx.exec(sql"UPDATE queue SET prompt=$prompt, mode=$mode, state=$state, note=$note, position=$pos WHERE id=$id")?
                 let _ = tx.exec(sql"DELETE FROM queue_attachments WHERE queue_id=$id")?
-                insert_queue_attachments(mut tx, id, item.attachments.view_of())?
+                insert_attachments(mut tx, .Queue(id), item.attachments.view_of())?
             } else {
                 let _ = tx.exec(sql"UPDATE queue SET mode=$mode, state=$state, note=$note, position=$pos WHERE id=$id")?
             }
@@ -298,7 +281,7 @@ priv fn sync_thread_queue_rows(
             let sequence = "${item.operation.sequence}"
             let stamp = item.accepted_at.value
             let _ = tx.exec(sql"INSERT INTO queue(id, thread_id, session, sequence, prompt, mode, state, note, accepted_at, position) VALUES($id,$tid,$session,$sequence,$prompt,$mode,$state,$note,$stamp,$pos)")?
-            insert_queue_attachments(mut tx, id, item.attachments.view_of())?
+            insert_attachments(mut tx, .Queue(id), item.attachments.view_of())?
         }
     }
     for id in existing.items_view() {
@@ -317,7 +300,10 @@ priv fn insert_thread_row(mut tx: sql.Tx, conv: view viz.core.Conversation) need
     let kind = conv.kind.as_str()
     let instr = conv.instructions
     let discord: Option<str> = conv.discord_profile.clone().map { move p => p.value }
-    let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, discord_profile) VALUES($tid, $pid_opt, $title, $parent_id, $cwd, $kind, $instr, $discord)")?
+    let h: Option<str> = conv.next_selection.harness.clone().map { move x => x.value }
+    let m: Option<str> = conv.next_selection.model.clone().map { move x => x.value }
+    let e: Option<str> = conv.next_selection.effort.clone().map { move x => x.value }
+    let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, discord_profile, harness, model, effort) VALUES($tid, $pid_opt, $title, $parent_id, $cwd, $kind, $instr, $discord, $h, $m, $e)")?
 }
 
 priv fn apply_halted_changes(mut tx: sql.Tx, changes: [(viz.core.Target, bool)]) needs { sql.Db } fails { sql.Error } {
@@ -336,9 +322,8 @@ priv fn insert_question_row(mut tx: sql.Tx, q: view viz.core.PendingQuestion) ne
         .Form { message, schema_summary } => ("form", message.clone(), schema_summary.clone())
         .Url { message, url } => ("url", message.clone(), url.clone())
     }
-    let status = q.status.as_str()
     let stamp = q.created_at.value
-    let _ = tx.exec(sql"INSERT INTO questions(id, thread_id, kind, prompt, detail, status, answer_kind, answer_option, answered_session, answered_sequence, created_at) VALUES($id,$tid,$kind_name,$prompt,$detail,$status,NULL,NULL,NULL,NULL,$stamp)")?
+    let _ = tx.exec(sql"INSERT INTO questions(id, thread_id, kind, prompt, detail, status, created_at) VALUES($id,$tid,$kind_name,$prompt,$detail,'pending',$stamp)")?
     if q.kind is .Permission { options, .. } {
         for i in 0..options.len() {
             let cid = options[i].id
@@ -350,26 +335,13 @@ priv fn insert_question_row(mut tx: sql.Tx, q: view viz.core.PendingQuestion) ne
 
 priv fn persist_question_answer(
     mut tx: sql.Tx,
-    op: viz.core.Operation,
     qid: viz.core.QuestionId,
     status: viz.core.QuestionStatus,
-    val: view viz.core.AnswerValue,
 ) needs { sql.Db } fails { sql.Error } {
     let id = qid.value
     let st = status.as_str()
-    let ak = answer_kind_name(val)
-    let ao: Option<str> = if val is .AllowOption(opt) { .Some(opt.clone()) } else { .None }
-    let session = "${op.session.value}"
-    let sequence = "${op.sequence}"
-    let changed = tx.exec(sql"UPDATE questions SET status=$st, answer_kind=$ak, answer_option=$ao, answered_session=$session, answered_sequence=$sequence WHERE id=$id AND status='pending'")?
+    let changed = tx.exec(sql"UPDATE questions SET status=$st WHERE id=$id AND status='pending'")?
     if changed != 1 { fail .Decode }
-    if val is .FormSubmit(fields) {
-        let _ = tx.exec(sql"DELETE FROM question_answer_fields WHERE question_id=$id")?
-        for i in 0..fields.len() {
-            let (fk, fv) = fields[i]
-            let _ = tx.exec(sql"INSERT INTO question_answer_fields(question_id, position, field_key, field_value) VALUES($id,$i,$fk,$fv)")?
-        }
-    }
 }
 
 priv fn insert_timer_row(mut tx: sql.Tx, timer: view viz.core.TimerInfo) needs { sql.Db } fails { sql.Error } {
@@ -536,7 +508,7 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
             let qid = item.id.value
             let prompt = item.prompt
             let row_id = tx.scalar<u64>(sql"INSERT INTO receipt_items(session, sequence, kind, group_ord, item_ord, target_project, target_thread, queue_id, prompt) VALUES($session,$sequence,'taken',0,$item_ord,$tp,$tt,$qid,$prompt) RETURNING id")?
-            insert_receipt_item_attachments(mut tx, row_id, item.attachments.view_of())?
+            insert_attachments(mut tx, .ReceiptItem(row_id), item.attachments.view_of())?
         }
         for group_ord in 0u64..reply.halted.len() {
             let grp = reply.halted[group_ord]
@@ -547,7 +519,7 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
                 let qid = item.id.value
                 let prompt = item.prompt
                 let row_id = tx.scalar<u64>(sql"INSERT INTO receipt_items(session, sequence, kind, group_ord, item_ord, target_project, target_thread, queue_id, prompt) VALUES($session,$sequence,'halted',$group_ord,$item_ord,$tp,$tt,$qid,$prompt) RETURNING id")?
-                insert_receipt_item_attachments(mut tx, row_id, item.attachments.view_of())?
+                insert_attachments(mut tx, .ReceiptItem(row_id), item.attachments.view_of())?
             }
         }
         if effect_opt is .Some(eff) {
@@ -666,8 +638,8 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
                     }
                     insert_pending_wakeups(mut tx, planned_wakeups.view_of())?
                 }
-                .AnswerQuestion { question, status, value, .. } => {
-                    persist_question_answer(mut tx, reply.id, question, status, value)?
+                .AnswerQuestion { question, status, .. } => {
+                    persist_question_answer(mut tx, question, status)?
                 }
                 .CancelTask { .. } => {}
                 .UpsertTimer { timer, replaced, .. } => {
@@ -1052,8 +1024,8 @@ fn Store.record_usage(
     mut s: Store,
     target: viz.core.Target,
     move report: viz.core.server.UsageReport,
-) -> bool needs { sql.Db } fails { viz.core.server.CostError, Error } {
-    let .Some(plan) = s.state.plan_usage(target, move report)? else { return false }
+) -> bool needs { sql.Db } fails { Error } {
+    let .Some(plan) = s.state.plan_usage(target, move report) else { return false }
     let .Ok(_) = try persist_thread_usage(plan.target(), plan.report_view()) else { fail Error.Storage }
     s.state.commit_usage(move plan)
 }

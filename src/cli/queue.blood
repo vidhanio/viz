@@ -1,50 +1,10 @@
 namespace viz
 
 @derive(std.Json)
-priv struct AttachmentSlotJson {
-    priv position: u64
-    priv digest: str
-    priv size_bytes: u64
-    priv mime: str
-    priv filename: str
-}
-
-@derive(std.Json)
-priv struct QueueEntryJson {
-    priv id: u64
-    priv project: Option<u64>
-    priv thread: u64
-    priv title: str
-    priv mode: str
-    priv state: str
-    priv prompt: str
-    priv note: str
-    priv halted: bool
-    priv attachments: Vec<AttachmentSlotJson>
-}
-
-@derive(std.Json)
-priv struct TakenBackJson {
-    priv id: u64
-    priv project: Option<u64>
-    priv thread: u64
-    priv prompt: str
-    priv attachments: Vec<AttachmentSlotJson>
-}
-
-@derive(std.Json)
-priv struct HaltedGroupJson {
-    priv project: Option<u64>
-    priv thread: u64
-    priv title: str
-    priv items: Vec<TakenBackJson>
-}
-
-@derive(std.Json)
 priv struct PromoteJson {
     priv project: Option<u64>
     priv thread: u64
-    priv queue: Vec<QueueEntryJson>
+    priv queue: Vec<viz.core.QueueItem>
 }
 
 @derive(std.Json)
@@ -53,18 +13,14 @@ priv struct StopResultJson {
     priv thread: u64
     priv tree: bool
     priv stopped: bool
-    priv halted: Vec<HaltedGroupJson> = []
+    priv halted: Vec<viz.core.HaltedGroup> = []
 }
 
-fn format_stop_json(project_id: Option<u64>, thread_id: u64, tree: bool, halted: Vec<HaltedGroupJson> = []) -> str {
-    std.json.encode(StopResultJson { project: project_id, thread: thread_id, tree, stopped: true, halted: halted.clone() })
-}
-
-priv fn format_slots_suffix(slots: [AttachmentSlotJson]) -> str {
+priv fn format_slots_suffix(slots: [viz.core.AttachmentSlot]) -> str {
     if slots.is_empty() { return "" }
     let parts: Vec<str> = []
     for s in slots {
-        parts.push("@${s.position}:${s.filename}")
+        parts.push("@${s.position}:${s.blob.filename}")
     }
     "  [${std.text.join(parts, ", ")}]"
 }
@@ -78,65 +34,31 @@ priv fn thread_meta(c: viz.core.client.Client, project_id: Option<u64>, thread_i
     ("Thread $thread_id", false)
 }
 
-priv fn queue_entries(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64, filter_thread: bool) -> Vec<QueueEntryJson> {
-    let items = if filter_thread {
-        c.queued_items(.Some(viz.core.client.destination(project_id, thread_id)))
-    } else {
-        c.queued_items(.None)
-    }
-    let out: Vec<QueueEntryJson> = []
-    for item in items {
-        let (title, halted) = thread_meta(c, item.target.project_u64(), item.target.thread.value)
-        let attachments: Vec<AttachmentSlotJson> = []
-        for slot in item.attachments {
-            attachments.push(AttachmentSlotJson {
-                position: slot.position,
-                digest: slot.blob.digest.value.clone(),
-                size_bytes: slot.blob.size_bytes,
-                mime: slot.blob.mime.clone(),
-                filename: slot.blob.filename.clone(),
-            })
-        }
-        out.push(QueueEntryJson {
-            id: item.id.value,
-            project: item.target.project_u64(),
-            thread: item.target.thread.value,
-            title,
-            mode: item.mode.as_str(),
-            state: item.state.as_str(),
-            prompt: item.prompt.clone(),
-            note: item.note.clone(),
-            halted,
-            attachments,
-        })
-    }
-    out
-}
-
-priv fn write_queue_list(entries: Vec<QueueEntryJson>, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn write_queue_list(c: viz.core.client.Client, items: Vec<viz.core.QueueItem>, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if json {
-        std.sys.Stdio.write_out("${std.json.encode(entries)}\n")?
+        write_json_line(items)?
         return
     }
     let out = std.io.StdoutWriter.new()
     let seen_threads: Vec<u64> = []
-    for e in entries {
-        if !seen_threads.contains(e.thread) {
-            seen_threads.push(e.thread)
+    for e in items {
+        if !seen_threads.contains(e.target.thread.value) {
+            seen_threads.push(e.target.thread.value)
         }
     }
     for tid in seen_threads {
         let header_written = false
-        for e in entries {
-            if e.thread != tid { continue }
+        for e in items {
+            if e.target.thread.value != tid { continue }
             if !header_written {
-                let halted_tag = if e.halted { " [halted]" } else { "" }
-                out.write_str("thread ${e.thread} (${e.title})$halted_tag\n")?
+                let (title, halted) = thread_meta(c, e.target.project_u64(), tid)
+                let halted_tag = if halted { " [halted]" } else { "" }
+                out.write_str("thread $tid ($title)$halted_tag\n")?
                 header_written = true
             }
             let note_tag = if e.note.is_empty() { "" } else { " (${e.note})" }
             let att_tag = format_slots_suffix(e.attachments.view_of())
-            out.write_str("  #${e.id}  [${e.mode}/${e.state}]  ${e.prompt}$att_tag$note_tag\n")?
+            out.write_str("  #${e.id.value}  [${e.mode.as_str()}/${e.state.as_str()}]  ${e.prompt}$att_tag$note_tag\n")?
         }
     }
     out.finish()?
@@ -156,46 +78,26 @@ fn write_stop_output(
     op: viz.core.Operation,
     json: bool,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let tree = scope == .Tree
-    let halted_json: Vec<HaltedGroupJson> = []
-    for g in c.halted_by(op) {
-        let g_proj = g.target.project_u64()
-        let g_tid = g.target.thread.value
-        let (title, _) = thread_meta(c, g_proj, g_tid)
-        let items: Vec<TakenBackJson> = []
-        for item in g.items {
-            let attachments: Vec<AttachmentSlotJson> = []
-            for slot in item.attachments {
-                attachments.push(AttachmentSlotJson {
-                    position: slot.position,
-                    digest: slot.blob.digest.value.clone(),
-                    size_bytes: slot.blob.size_bytes,
-                    mime: slot.blob.mime.clone(),
-                    filename: slot.blob.filename.clone(),
-                })
-            }
-            items.push(TakenBackJson {
-                id: item.id.value,
-                project: g_proj,
-                thread: g_tid,
-                prompt: item.prompt.clone(),
-                attachments,
-            })
-        }
-        halted_json.push(HaltedGroupJson { project: g_proj, thread: g_tid, title, items })
-    }
+    let halted = c.halted_by(op)
     if json {
-        let encoded = format_stop_json(project_id, thread_id, tree, halted_json)
-        std.sys.Stdio.write_out("$encoded\n")?
+        write_json_line(StopResultJson {
+            project: project_id,
+            thread: thread_id,
+            tree: scope == .Tree,
+            stopped: true,
+            halted,
+        })?
         return
     }
-    if halted_json.is_empty() { return }
+    if halted.is_empty() { return }
     let out = std.io.StdoutWriter.new()
-    for g in halted_json {
-        out.write_str("thread ${g.thread} (${g.title}) [halted]\n")?
+    for g in halted {
+        let g_tid = g.target.thread.value
+        let (title, _) = thread_meta(c, g.target.project_u64(), g_tid)
+        out.write_str("thread $g_tid ($title) [halted]\n")?
         for item in g.items {
             let att_tag = format_slots_suffix(item.attachments.view_of())
-            out.write_str("  #${item.id}  ${item.prompt}$att_tag\n")?
+            out.write_str("  #${item.id.value}  ${item.prompt}$att_tag\n")?
         }
     }
     out.finish()?
@@ -204,48 +106,26 @@ fn write_stop_output(
 fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
     match action {
         .List { thread } => {
-            let entries = match thread {
-                .Some(key) => {
-                    let t = c.locate(key.as_key())?
-                    queue_entries(c, t.project_u64(), t.thread.value, true)
-                }
-                .None => queue_entries(c, .None, 0, false)
+            let items = match thread {
+                .Some(key) => c.queued_items(.Some(c.locate(key.as_key())?))
+                .None => c.queued_items(.None)
             }
-            write_queue_list(entries, json)?
+            write_queue_list(c, items, json)?
         }
         .Take { thread, id } => {
             let t = c.locate(thread.as_key())?
             let qid = id.map { move p => viz.core.QueueId { value: p.value } }
             let cmd = c.issue(.TakeBack { thread: t.thread, id: qid })
             link.perform(mut c, cmd)?
-            let taken: Vec<TakenBackJson> = []
-            for item in c.taken_by(cmd.id) {
-                let attachments: Vec<AttachmentSlotJson> = []
-                for slot in item.attachments {
-                    attachments.push(AttachmentSlotJson {
-                        position: slot.position,
-                        digest: slot.blob.digest.value.clone(),
-                        size_bytes: slot.blob.size_bytes,
-                        mime: slot.blob.mime.clone(),
-                        filename: slot.blob.filename.clone(),
-                    })
-                }
-                taken.push(TakenBackJson {
-                    id: item.id.value,
-                    project: t.project_u64(),
-                    thread: t.thread.value,
-                    prompt: item.prompt.clone(),
-                    attachments,
-                })
-            }
+            let taken = c.taken_by(cmd.id)
             if json {
-                std.sys.Stdio.write_out("${std.json.encode(taken)}\n")?
+                write_json_line(taken)?
                 return
             }
             let out = std.io.StdoutWriter.new()
             for r in taken {
                 let att_tag = format_slots_suffix(r.attachments.view_of())
-                out.write_str("#${r.id}  ${r.prompt}$att_tag\n")?
+                out.write_str("#${r.id.value}  ${r.prompt}$att_tag\n")?
             }
             out.finish()?
         }
@@ -256,9 +136,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.wire.Pee
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
             if json {
-                let entries = queue_entries(c, t.project_u64(), t.thread.value, true)
-                let body = std.json.encode(PromoteJson { project: t.project_u64(), thread: t.thread.value, queue: entries })
-                std.sys.Stdio.write_out("$body\n")?
+                write_json_line(PromoteJson { project: t.project_u64(), thread: t.thread.value, queue: c.queued_items(.Some(t)) })?
             }
         }
         .Edit { attach, thread, id, text } => {
@@ -269,9 +147,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.wire.Pee
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
             if json {
-                let entries = queue_entries(c, t.project_u64(), t.thread.value, true)
-                let body = std.json.encode(PromoteJson { project: t.project_u64(), thread: t.thread.value, queue: entries })
-                std.sys.Stdio.write_out("$body\n")?
+                write_json_line(PromoteJson { project: t.project_u64(), thread: t.thread.value, queue: c.queued_items(.Some(t)) })?
             }
         }
     }

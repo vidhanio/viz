@@ -182,7 +182,7 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slas
             let proj_dir = std.path.join(cfg.root, "proj")
             std.sys.Fs.make_dir_all(proj_dir)?
             let p_create = proc_cli(cfg, ["project", "create", "Demo", "--dir", proj_dir, "--json"])?
-            let pid = std.json.Cursor.new(p_create).field("project")?.as_u64()?
+            let pid = std.json.Cursor.new(p_create).field("id")?.as_u64()?
 
             let t_create = proc_cli(cfg, ["thread", "create", "Temp", "--project", "$pid", "--json"])?
             let tid = std.json.Cursor.new(t_create).field("thread")?.as_u64()?

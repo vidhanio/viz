@@ -38,6 +38,7 @@ pub fn Currency.view_str(c: Currency) -> view str from { c } {
 }
 
 /// Non-negative exact monetary amount denominated in a single currency.
+@sealed
 @derive(Eq)
 pub struct CostAmount {
     pub currency: Currency
@@ -108,10 +109,7 @@ pub fn CostLedger.get_view(l: CostLedger, target: viz.core.Target) -> Option<vie
 
 /// Validates whether `report` can be recorded for `target` without mutating `l`.
 /// Returns `false` if `report` is stale (strictly older revision than stored).
-pub fn CostLedger.can_record(l: CostLedger, target: viz.core.Target, report: view UsageReport) -> bool fails { CostError } {
-    if report.cost is .Some(cost) {
-        if cost.amount.is_negative() { fail .NegativeAmount }
-    }
+pub fn CostLedger.can_record(l: CostLedger, target: viz.core.Target, report: view UsageReport) -> bool {
     if l.reports.get_view(target) is .Some(prev) {
         if report.revision.value < prev.revision.value { return false }
     }
@@ -120,8 +118,8 @@ pub fn CostLedger.can_record(l: CostLedger, target: viz.core.Target, report: vie
 
 /// Records or replaces `target`'s latest usage report.
 /// Returns `true` if applied, or `false` if ignored as a stale older revision.
-pub fn CostLedger.record(mut l: CostLedger, target: viz.core.Target, move report: UsageReport) -> bool fails { CostError } {
-    if !l.can_record(target, report)? { return false }
+pub fn CostLedger.record(mut l: CostLedger, target: viz.core.Target, move report: UsageReport) -> bool {
+    if !l.can_record(target, report) { return false }
     l.reports.insert(target, move report)
     true
 }
@@ -167,16 +165,6 @@ priv fn build_usage_view(target: viz.core.Target, report: view UsageReport) -> v
 
 priv fn sort_usage_views(mut out: Vec<viz.core.ThreadUsageView>) {
     out.sort_by { a, b => a.target.cmp(b.target) }
-}
-
-/// Projects stored per-thread usage reports into sorted snapshot views.
-pub fn CostLedger.to_views(l: CostLedger) -> Vec<viz.core.ThreadUsageView> {
-    let out: Vec<viz.core.ThreadUsageView> = []
-    l.reports.for_each { target, report =>
-        out.push(build_usage_view(target, report))
-    }
-    sort_usage_views(mut out)
-    out
 }
 
 /// Projects stored per-thread usage reports for an on-demand `Request.Usage(scope)` query.

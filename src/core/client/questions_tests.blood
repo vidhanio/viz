@@ -7,83 +7,53 @@ priv fn cq_target(project: u64, thread: u64) -> viz.core.Target {
     }
 }
 
-priv fn test_active_attempt(t: AnswerTracker, target: viz.core.Target, id: viz.core.QuestionId) -> Option<AttemptId> {
-    t.in_flight.get_cloned(QuestionKey { target, id })
-}
-
 test "ignore-late-confirmations" {
+    let c = Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
     let target = cq_target(1, 4)
     let qa = viz.core.QuestionId { value: 1 }
     let qb = viz.core.QuestionId { value: 2 }
-    let tracker = AnswerTracker.new()
-    let submissions: u64 = 0
 
     // 1. Present question A and choose an answer. Hold confirmation.
-    if tracker.submit(target, qa, AttemptId { value: 1 }) { submissions += 1 }
-    assert(submissions == 1)
+    let .Some(cmd_a) = c.answer(target, qa, .AllowOption("yes")) else { assert false; return }
+    assert(c.pending_answer_count() == 1)
 
     // 2. Present question B in the same thread and choose an answer.
-    if tracker.submit(target, qb, AttemptId { value: 2 }) { submissions += 1 }
-    assert(submissions == 2)
+    let .Some(cmd_b) = c.answer(target, qb, .Decline) else { assert false; return }
+    assert(c.pending_answer_count() == 2)
 
-    // 3. Choose B again while it is pending -> count stays at 2.
-    if tracker.submit(target, qb, AttemptId { value: 3 }) { submissions += 1 }
-    assert(submissions == 2)
+    // 3. Choose B again while it is pending -> suppressed.
+    assert(c.answer(target, qb, .Decline).is_none())
 
-    // 4. Confirm A while B is pending. Choosing B again MUST still stay at 2!
-    assert(tracker.confirm(target, qa, AttemptId { value: 1 }))
-    assert(!tracker.is_pending(target, qa))
-    assert(tracker.is_pending(target, qb))
-    if tracker.submit(target, qb, AttemptId { value: 4 }) { submissions += 1 }
-    assert(submissions == 2)
+    // 4. Confirm A while B is pending. Choosing B again MUST still be suppressed!
+    c.receive(viz.core.Reply { id: cmd_a.id, command_hash: cmd_a.hash(), result: .Accepted(viz.core.Revision { value: 1 }) })
+    assert(!c.is_answer_pending(target, qa))
+    assert(c.is_answer_pending(target, qb))
+    assert(c.answer(target, qb, .Decline).is_none())
 
     // Confirm B cleanly.
-    assert(tracker.confirm(target, qb, AttemptId { value: 2 }))
-    assert(tracker.pending_count() == 0)
-
-    // Delayed confirmation for an earlier AttemptId on the same question must be ignored.
-    let qc = viz.core.QuestionId { value: 3 }
-    let att1 = AttemptId { value: 10 }
-    let att2 = AttemptId { value: 11 }
-    let att3 = AttemptId { value: 12 }
-    assert(tracker.submit(target, qc, att1))
-    assert(tracker.confirm(target, qc, att1))
-    assert(tracker.submit(target, qc, att2))
-    assert(test_active_attempt(tracker, target, qc) == .Some(att2))
-
-    // Late confirmation for att1 MUST NOT clear att2!
-    assert(!tracker.confirm(target, qc, att1))
-    assert(tracker.is_pending(target, qc))
-    assert(test_active_attempt(tracker, target, qc) == .Some(att2))
-    assert(!tracker.submit(target, qc, att3))
-
-    // Matching confirmation for att2 clears qc.
-    assert(tracker.confirm(target, qc, att2))
-    assert(!tracker.is_pending(target, qc))
-}
-
-test "Client.answer enforces AnswerTracker across concurrent questions and delayed replies" {
-    let c = Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
-    let t = viz.core.Target { project: .None, thread: viz.core.Thread { value: 4 } }
-    let qa = viz.core.QuestionId { value: 1 }
-    let qb = viz.core.QuestionId { value: 2 }
-
-    // Submit A, then submit B while A is unconfirmed.
-    let .Some(cmd_a) = c.answer(t, qa, .AllowOption("yes")) else { assert false; return }
-    let .Some(cmd_b) = c.answer(t, qb, .Decline) else { assert false; return }
-    // Duplicate submission for B while pending is suppressed.
-    assert(c.answer(t, qb, .Decline).is_none())
-
-    // Confirm A -> A clears, B stays pending and suppressed!
-    c.receive(viz.core.Reply { id: cmd_a.id, command_hash: cmd_a.hash(), result: .Accepted(viz.core.Revision { value: 1 }) })
-    assert(!c.answer_tracker.is_pending(t, qa))
-    assert(c.answer_tracker.is_pending(t, qb))
-    assert(c.answer(t, qb, .Decline).is_none())
-
-    // Confirm B -> B clears cleanly and a subsequent answer can be issued.
     c.receive(viz.core.Reply { id: cmd_b.id, command_hash: cmd_b.hash(), result: .Accepted(viz.core.Revision { value: 2 }) })
-    assert(!c.answer_tracker.is_pending(t, qb))
-    assert(c.answer(t, qb, .Decline).is_some())
+    assert(!c.is_answer_pending(target, qb))
+    assert(c.pending_answer_count() == 0)
+
+    // Delayed confirmation for an earlier Operation on the same question must NOT clear a newer attempt.
+    let qc = viz.core.QuestionId { value: 3 }
+    let .Some(cmd_c1) = c.answer(target, qc, .AllowOption("yes")) else { assert false; return }
+    c.disconnect()
+    c.reconnect()
+    let .Some(cmd_c2) = c.answer(target, qc, .Decline) else { assert false; return }
+    assert(cmd_c2.id != cmd_c1.id)
+    assert(c.is_answer_pending(target, qc))
+
+    // Late reply for cmd_c1 resolves cmd_c1's outcome WITHOUT clearing cmd_c2's pending guard!
+    c.receive(viz.core.Reply { id: cmd_c1.id, command_hash: cmd_c1.hash(), result: .Refused(.Invalid) })
+    assert(c.outcome(cmd_c1.id) == .Refused(.Invalid))
+    assert(c.is_answer_pending(target, qc))
+    assert(c.answer(target, qc, .Decline).is_none())
+
+    // Matching reply for cmd_c2 clears qc.
+    c.receive(viz.core.Reply { id: cmd_c2.id, command_hash: cmd_c2.hash(), result: .Accepted(viz.core.Revision { value: 3 }) })
+    assert(!c.is_answer_pending(target, qc))
+    assert(c.answer(target, qc, .Decline).is_some())
 }
 
 test "Client exposes pending_questions, next_blocked_thread, tasks, notices, commands, and cancel_task" {
@@ -136,86 +106,96 @@ test "Client exposes pending_questions, next_blocked_thread, tasks, notices, com
     assert(cancel_cmd.intent == .CancelTask { thread: t2.thread, task: viz.core.TaskId { value: "tool-7" } })
 }
 
-test "answer tracker preserves unrelated questions and newer attempts under random interleavings" {
+test "pending_answers preserves unrelated questions and newer attempts under random interleavings" {
     let rt = verify.ReachTracker.new()
     rt.expect(.Sometimes, "duplicate_suppressed")
     rt.expect(.Sometimes, "stale_attempt_ignored")
     rt.expect(.Sometimes, "unrelated_confirm_preserved_other")
     rt.expect(.Always, "matches_reference")
 
-    verify.property(.{ seed: 404, trials: 160, name: "answer_tracker" }) { mut t =>
+    verify.property(.{ seed: 404, trials: 160, name: "client_pending_answers" }) { mut t =>
         let ok = true
-        let tracker = AnswerTracker.new()
-        let expected = Map.new<QuestionKey, AttemptId>()
-        let next_att: u64 = 1
-        let seen_attempts: Vec<(QuestionKey, AttemptId)> = []
+        let c = Client.new(viz.core.SessionId { value: 7 }, viz.core.Machine { value: 1 })
+        let expected = Map.new<(viz.core.Target, viz.core.QuestionId), viz.core.Operation>()
+        let seen_cmds: Vec<(viz.core.Target, viz.core.QuestionId, viz.core.Command)> = []
+        let rev: u64 = 1
 
         let steps = t.uint_span(10, 28)
         for _ in 0..steps {
             let tid = t.uint_span(1, 2)
             let qid = viz.core.QuestionId { value: t.uint_span(1, 2) }
             let target = cq_target(1, tid)
-            let key = QuestionKey { target, id: qid }
+            let key = (target, qid)
             match t.pick(5) {
                 0 | 1 => {
-                    let att = AttemptId { value: next_att }
-                    next_att += 1
                     let already = expected.contains(key)
-                    let accepted = tracker.submit(target, qid, att)
-                    if accepted == already { ok = false }
-                    if !already {
-                        expected.insert(key, att)
-                        seen_attempts.push((key, att))
-                    } else {
-                        let _ = rt.sometimes("duplicate_suppressed", true)
+                    match c.answer(target, qid, .Decline) {
+                        .Some(cmd) => {
+                            if already { ok = false }
+                            expected.insert(key, cmd.id)
+                            seen_cmds.push((target, qid, cmd))
+                        }
+                        .None => {
+                            if !already { ok = false }
+                            let _ = rt.sometimes("duplicate_suppressed", true)
+                        }
                     }
                 }
                 2 => {
-                    let (ckey, catt) = if !seen_attempts.is_empty() && t.bool() {
-                        seen_attempts[t.pick(seen_attempts.len())]
-                    } else {
-                        (key, AttemptId { value: t.uint_span(1, next_att) })
-                    }
-                    let active = expected.get_cloned(ckey)
-                    let other_pending_before = expected.len() > (if active.is_some() { 1u64 } else { 0u64 })
-                    let cleared = tracker.confirm(ckey.target, ckey.id, catt)
-                    let should_clear = active == .Some(catt)
-                    if cleared != should_clear { ok = false }
-                    if should_clear {
-                        let _ = expected.remove(ckey)
-                        if other_pending_before {
-                            let _ = rt.sometimes("unrelated_confirm_preserved_other", tracker.pending_count() == expected.len())
+                    if !seen_cmds.is_empty() {
+                        let (ct, cq, cmd) = seen_cmds[t.pick(seen_cmds.len())]
+                        let ckey = (ct, cq)
+                        let active = expected.get_cloned(ckey)
+                        let other_pending_before = expected.len() > (if active.is_some() { 1u64 } else { 0u64 })
+                        rev += 1
+                        c.receive(viz.core.Reply {
+                            id: cmd.id,
+                            command_hash: cmd.hash(),
+                            result: .Accepted(viz.core.Revision { value: rev }),
+                        })
+                        if active == .Some(cmd.id) {
+                            let _ = expected.remove(ckey)
+                            if other_pending_before {
+                                let _ = rt.sometimes("unrelated_confirm_preserved_other", c.pending_answer_count() == expected.len())
+                            }
+                        } else if active is .Some(cur) && cur != cmd.id {
+                            let _ = rt.sometimes("stale_attempt_ignored", c.pending_answers.get_cloned(ckey) == .Some(cur))
                         }
-                    } else if active is .Some(cur) && cur != catt {
-                        let _ = rt.sometimes("stale_attempt_ignored", test_active_attempt(tracker, ckey.target, ckey.id) == .Some(cur))
                     }
                 }
                 3 => {
-                    if expected.get_cloned(key) is .Some(att) {
-                        if !tracker.confirm(target, qid, att) { ok = false }
-                        let _ = expected.remove(key)
-                    }
+                    c.disconnect()
+                    c.reconnect()
+                    expected.clear()
                 }
                 _ => {
                     let surviving = if target == cq_target(1, 1) { cq_target(1, 2) } else { cq_target(1, 1) }
-                    let cat = viz.core.Catalog {
-                        threads: [viz.core.Conversation { target: surviving, title: "Surviving" }]
-                    }
-                    tracker.retain_catalog(cat)
-                    let to_drop: Vec<QuestionKey> = []
+                    rev += 1
+                    c.observe(viz.core.Snapshot {
+                        machine: viz.core.Machine { value: 1 },
+                        revision: viz.core.Revision { value: rev },
+                        catalog: viz.core.Catalog {
+                            threads: [viz.core.Conversation { target: surviving, title: "Surviving" }]
+                        },
+                        questions: [
+                            viz.core.PendingQuestion { id: viz.core.QuestionId { value: 1 }, target: surviving, kind: .Url { message: "a", url: "https://example.com" }, created_at: viz.core.Timestamp { value: 1 } },
+                            viz.core.PendingQuestion { id: viz.core.QuestionId { value: 2 }, target: surviving, kind: .Url { message: "b", url: "https://example.com" }, created_at: viz.core.Timestamp { value: 2 } },
+                        ],
+                    })
+                    let to_drop: Vec<(viz.core.Target, viz.core.QuestionId)> = []
                     for k in expected.keys_view() {
-                        if k.target == target { to_drop.push(k) }
+                        if k.0 == target { to_drop.push(k) }
                     }
                     for k in to_drop { let _ = expected.remove(k) }
                 }
             }
 
-            let synced = tracker.pending_count() == expected.len()
+            let synced = c.pending_answer_count() == expected.len()
             if synced {
                 for tid_check in 1u64..=2u64 {
                     for qid_check in 1u64..=2u64 {
-                        let k = QuestionKey { target: cq_target(1, tid_check), id: viz.core.QuestionId { value: qid_check } }
-                        if test_active_attempt(tracker, k.target, k.id) != expected.get_cloned(k) {
+                        let k = (cq_target(1, tid_check), viz.core.QuestionId { value: qid_check })
+                        if c.pending_answers.get_cloned(k) != expected.get_cloned(k) {
                             synced = false
                         }
                     }
@@ -228,7 +208,7 @@ test "answer tracker preserves unrelated questions and newer attempts under rand
     rt.assert_all()
 }
 
-test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempts on observe and update" {
+test "P1-8: Client.observe reconciles pending_answers without dropping outstanding late replies" {
     let machine = viz.core.Machine { value: 1 }
     let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
     let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
@@ -257,12 +237,12 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
     let .Some(ans1) = c.answer(t1, q1, .AcceptUrl) else { assert false; return }
     let .Some(ans2) = c.answer(t2, q2, .Decline) else { assert false; return }
     assert(c.outcome(queued_cmd.id) == .Unknown)
-    assert(c.answer_tracker.is_pending(t1, q1))
-    assert(c.answer_tracker.is_pending(t2, q2))
+    assert(c.is_answer_pending(t1, q1))
+    assert(c.is_answer_pending(t2, q2))
 
     // Observe snapshot with queued_cmd already in snapshot.queue and q1 resolved (no longer pending).
-    // Snapshot reconciliation prunes stale answer attempts without fabricating submission outcomes;
-    // queued_cmd stays retryable so receipt replay delivers its exact authoritative disposition.
+    // Snapshot reconciliation prunes pending_answers guard WITHOUT removing ans1 from outstanding
+    // so late replies for ans1 still resolve outcome cleanly instead of being silently dropped!
     c.observe(viz.core.Snapshot {
         machine
         revision: viz.core.Revision { value: 2 }
@@ -290,14 +270,15 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
     })
     assert(c.outcome(queued_cmd.id) == .Accepted(viz.core.Revision { value: 2 }))
     assert(c.disposition(queued_cmd.id) == .Some(.Queued(viz.core.QueueId { value: 1 })))
-    assert(!c.answer_tracker.is_pending(t1, q1))
-    assert((try c.retry(ans1.id)).is_err())
-    assert(c.answer_tracker.is_pending(t2, q2))
-    // Late reply for ans1 still resolves outcome without re-triggering tracker.
-    c.receive(viz.core.Reply { id: ans1.id, command_hash: ans1.hash(), result: .Accepted(viz.core.Revision { value: 2 }) })
-    assert(!c.answer_tracker.is_pending(t1, q1))
+    assert(!c.is_answer_pending(t1, q1))
+    assert(c.is_answer_pending(t2, q2))
 
-    // Incremental catalog delta deleting t2 must prune t2's answer attempt too.
+    // Late reply for ans1 MUST resolve outcome (not silently dropped!) without re-triggering pending guard.
+    c.receive(viz.core.Reply { id: ans1.id, command_hash: ans1.hash(), result: .Accepted(viz.core.Revision { value: 2 }) })
+    assert(c.outcome(ans1.id) == .Accepted(viz.core.Revision { value: 2 }))
+    assert(!c.is_answer_pending(t1, q1))
+
+    // Incremental catalog delta deleting t2 prunes t2's answer guard while still accepting late reply for ans2.
     c.apply_events(
         viz.core.SyncSeq { value: 0 },
         viz.core.SyncSeq { value: 1 },
@@ -309,12 +290,13 @@ test "P1-8: Client.observe reconciles queued ops and prunes stale answer attempt
             }
         }],
     )
-    assert(!c.answer_tracker.is_pending(t2, q2))
-    assert((try c.retry(ans2.id)).is_err())
+    assert(!c.is_answer_pending(t2, q2))
+    c.receive(viz.core.Reply { id: ans2.id, command_hash: ans2.hash(), result: .Refused(.NotRunning) })
+    assert(c.outcome(ans2.id) == .Refused(.NotRunning))
     assert(c.answer(t2, q2, .Decline).is_some())
 }
 
-test "Client.disconnect resets pending answer attempts so reconnect can retry safely" {
+test "Client.disconnect resets pending answer guard while preserving newer attempt against late replies" {
     let machine = viz.core.Machine { value: 1 }
     let t = cq_target(0, 4)
     let q = viz.core.QuestionId { value: 1 }
@@ -329,14 +311,12 @@ test "Client.disconnect resets pending answer attempts so reconnect can retry sa
         revision: viz.core.Revision { value: 1 }
         questions: [pq.clone()]
     }
-    c.observe(snap)
+    c.observe(snap.clone())
 
     // Submit answer, then lose the connection before any Reply arrives.
     let .Some(first_cmd) = c.answer(t, q, .AllowOption("yes")) else { assert false; return }
     assert(c.answer(t, q, .Decline).is_none())
     c.disconnect()
-    // Superseded answer operation is retired so it cannot be retried after reconnect.
-    assert((try c.retry(first_cmd.id)).is_err())
     c.reconnect()
     c.observe(snap)
 
@@ -347,10 +327,53 @@ test "Client.disconnect resets pending answer attempts so reconnect can retry sa
 
     // A stale Reply for the pre-disconnect command must not clear the new in-flight attempt.
     c.receive(viz.core.Reply { id: first_cmd.id, command_hash: first_cmd.hash(), result: .Refused(.Invalid) })
-    assert(c.answer_tracker.is_pending(t, q))
+    assert(c.is_answer_pending(t, q))
     assert(c.answer(t, q, .Decline).is_none())
 
     // Confirming the new attempt clears pending state cleanly.
     c.receive(viz.core.Reply { id: second_cmd.id, command_hash: second_cmd.hash(), result: .Accepted(viz.core.Revision { value: 2 }) })
-    assert(!c.answer_tracker.is_pending(t, q))
+    assert(!c.is_answer_pending(t, q))
+}
+
+test "Client.watch_chunks buffers chunks only for the explicitly followed operation" {
+    let machine = viz.core.Machine { value: 1 }
+    let t1 = cq_target(0, 1)
+    let op1 = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
+    let op2 = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }
+    let c = Client.new(viz.core.SessionId { value: 2 }, machine)
+    c.observe(viz.core.Snapshot {
+        machine,
+        revision: viz.core.Revision { value: 1 },
+        turns: [
+            viz.core.Turn { target: t1, id: op1, prompt: "p1", revision: viz.core.Revision { value: 1 }, accepted_at: viz.core.Timestamp { value: 1 } },
+        ],
+    })
+
+    // Unfollowed op1 chunks update Turn.output in snapshot but NEVER accumulate in streamed_chunks!
+    c.apply_events(
+        viz.core.SyncSeq { value: 0 },
+        viz.core.SyncSeq { value: 2 },
+        [
+            .TurnChunk { revision: viz.core.Revision { value: 2 }, id: op1, offset: 0, text: "hello " },
+            .TurnChunk { revision: viz.core.Revision { value: 3 }, id: op1, offset: 6, text: "world" },
+        ],
+    )
+    assert(c.snapshot().turns[0].output == "hello world")
+    assert(c.buffered_chunk_count() == 0)
+    assert(c.take_streamed_chunks(op1).is_empty())
+
+    // Opting into op2 buffers ONLY op2 chunks, ignoring op1 chunks.
+    c.watch_chunks(.Some(op2))
+    c.apply_events(
+        viz.core.SyncSeq { value: 2 },
+        viz.core.SyncSeq { value: 4 },
+        [
+            .TurnChunk { revision: viz.core.Revision { value: 4 }, id: op1, offset: 11, text: "!" },
+            .TurnChunk { revision: viz.core.Revision { value: 5 }, id: op2, offset: 0, text: "watched" },
+        ],
+    )
+    assert(c.buffered_chunk_count() == 1)
+    let got = c.take_streamed_chunks(op2)
+    assert(got.len() == 1 && got[0].text == "watched")
+    assert(c.buffered_chunk_count() == 0)
 }

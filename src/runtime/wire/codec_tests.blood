@@ -113,10 +113,10 @@ test "every key request and response variant round-trips" {
         .Answer { thread: t8, question: viz.core.QuestionId { value: 4 }, value: .Decline },
         .CancelTask { thread: t8, task: viz.core.TaskId { value: "tool-42" } },
         .AddTimerOnce { thread: t8, due_at: viz.core.Timestamp { value: 1_772_953_200_000_000_000 }, prompt: "Check deploy" },
-        .SetRepeatingTimer { thread: t8, name: viz.core.ScheduleName { value: "standup" }, cron: "0 9 * * 1-5", tz: "America/New_York", prompt: "Daily" },
+        .SetRepeatingTimer { thread: t8, name: viz.core.ScheduleName.parse("standup")?, cron: "0 9 * * 1-5", tz: "America/New_York", prompt: "Daily" },
         .CancelTimer { thread: t8, id: viz.core.TimerId { value: 7 } },
-        .CancelNamedTimer { thread: t8, name: viz.core.ScheduleName { value: "standup" } },
-        .CreateBot { project: .Some(p7), title: "Ops", cwd: "/ops", instructions: "Be crisp", discord_profile: .Some(viz.core.DiscordProfile { value: "ops" }) },
+        .CancelNamedTimer { thread: t8, name: viz.core.ScheduleName.parse("standup")? },
+        .CreateBot { project: .Some(p7), title: "Ops", cwd: "/ops", instructions: "Be crisp", discord_profile: .Some(viz.core.DiscordProfile.parse("ops")?) },
         .SetInstructions { thread: t8, instructions: "Be extra crisp" },
         .UpdateBot { thread: t8, instructions: .Some("New"), discord_profile: .Clear },
         .Pause(t8),
@@ -145,7 +145,7 @@ test "every key request and response variant round-trips" {
     round_trip(.Answer(.BlobStored(blob_ref.clone())))?
     round_trip(.Answer(.BlobData { info: blob_ref, bytes: std.bytes.of_str("blob") }))?
     round_trip(.Answer(.Refused(.EmptyInput)))?
-    round_trip(.Ask(.DiscordSend { profile: .Some(viz.core.DiscordProfile { value: "ops" }), caller: .Some(viz.core.Thread { value: 42 }), channel_id: 300, reply_to: .Some(999), content: "hi", attachments: [digest] }))?
+    round_trip(.Ask(.DiscordSend { profile: .Some(viz.core.DiscordProfile.parse("ops")?), caller: .Some(viz.core.Thread { value: 42 }), channel_id: 300, reply_to: .Some(999), content: "hi", attachments: [digest] }))?
     round_trip(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 300, limit: 20, before: .Some(888) }))?
     round_trip(.Ask(.DiscordReact { profile: .None, caller: .None, channel_id: 300, message_id: 999, emoji: "✅" }))?
     round_trip(.Answer(.DiscordSent { message_ids: [1001, 1002] }))?
@@ -179,8 +179,6 @@ test "structural wire invariants reject bad operations, digests, event ranges, a
     assert((try decode(pack_body(.Ask(.Submit(zero_session))).view_of())) is .Err(.Malformed))
     assert((try encode(.Ask(.Submit(zero_seq)))) is .Err(.Malformed))
 
-    let bad_digest = viz.core.BlobDigest { value: "not-a-digest" }
-    assert((try encode(.Ask(.GetBlob(bad_digest)))) is .Err(.Malformed))
     let good_digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("abcd"))
     let good_ref = viz.core.BlobRef { digest: good_digest, size_bytes: 4, mime: "text/plain", filename: "a.txt" }
     assert((try encode(.Answer(.BlobData { info: good_ref, bytes: [1u8, 2u8] }))) is .Err(.Malformed))

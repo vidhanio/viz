@@ -126,25 +126,12 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     assert(refs.contains(b2.digest))
     assert(refs.contains(b3.digest))
 
-    // 7. Unknown blob (blobs_ok = false) or invalid digest is refused with .Invalid.
+    // 7. Unknown blob (blobs_ok = false) is refused with .Invalid; invalid digests cannot even be constructed (@sealed).
     let missing_plan = s.decide(viz.core.Command {
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 7 },
         machine,
         intent: .Queue { thread: t.thread, prompt: "missing", attachments: slots1.clone() },
     }, viz.core.Timestamp { value: 8 }, DecideContext { blobs: .Missing })
     assert(missing_plan.reply().result == .Refused(.Invalid))
-
-    let bad_slot = viz.core.AttachmentSlot {
-        position: 0,
-        blob: viz.core.BlobRef {
-            digest: viz.core.BlobDigest { value: "bad" },
-            size_bytes: 3, mime: "text/plain", filename: "bad.txt",
-        },
-    }
-    let bad_plan = s.decide(viz.core.Command {
-        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 8 },
-        machine,
-        intent: .Queue { thread: t.thread, prompt: "bad", attachments: [bad_slot] },
-    }, viz.core.Timestamp { value: 9 })
-    assert(bad_plan.reply().result == .Refused(.Invalid))
+    assert((try viz.core.BlobDigest.parse("bad")) == .Err(.InvalidDigest))
 }

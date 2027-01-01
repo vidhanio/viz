@@ -162,7 +162,7 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
     assert(p_noop.reply().result == .Accepted(r_before_noop))
     let _ = rt.sometimes("noop_recorded_without_rev_bump", p_noop.records() && p_noop.effect_view().is_none())
     let .Some(c_noop) = state.commit(move p_noop) else { assert false; return }
-    assert(c_noop.deltas.is_empty())
+    assert(c_noop.from_seq == c_noop.to_seq)
     assert(state.version() == v_before_noop + 1)
     assert(state.snapshot_view().revision == r_before_noop)
 
@@ -279,6 +279,44 @@ test "change-model-mid-turn isolates active from next selection, keeps effort, a
         intent: .Select { thread: viz.core.Thread { value: 99 }, selection: viz.core.AgentSelection { model: .Some(viz.core.ModelName { value: "b1" }) } }
     }
     assert(state.decide(missing_sel, viz.core.Timestamp { value: 13 }).reply().result == .Refused(.UnknownThread))
+
+    // Atomic StartThread with cwd + selection refuses invalid inputs without allocating a thread,
+    // and applies both atomically when valid.
+    let before_count = state.snapshot_view().catalog.threads.len()
+    let bad_dir_start = viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 14 }
+        machine: MODEL_MACHINE
+        intent: .StartThread { title: "BadDir", cwd: .Some("relative/path") }
+    }
+    assert(state.decide(bad_dir_start, viz.core.Timestamp { value: 14 }).reply().result == .Refused(.Invalid))
+    let bad_sel_start = viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 15 }
+        machine: MODEL_MACHINE
+        intent: .StartThread {
+            title: "BadSel"
+            cwd: .Some("/work/ok")
+            selection: .Some(viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "missing" }) })
+        }
+    }
+    assert(state.decide(bad_sel_start, viz.core.Timestamp { value: 15 }).reply().result == .Refused(.Invalid))
+    assert(state.snapshot_view().catalog.threads.len() == before_count)
+
+    let atomic_sel = viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName { value: "alpha" })
+        model: .Some(viz.core.ModelName { value: "m2" })
+        effort: .Some(viz.core.EffortLevel { value: "high" })
+    }
+    let ok_start = viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 16 }
+        machine: MODEL_MACHINE
+        intent: .StartThread { title: "Atomic", cwd: .Some("/work/atomic"), selection: .Some(atomic_sel.clone()) }
+    }
+    let ok_plan = state.decide(ok_start, viz.core.Timestamp { value: 16 })
+    let .Some(ok_commit) = state.commit(move ok_plan) else { assert false; return }
+    let .Some(.Thread(atomic_target)) = ok_commit.reply.allocated else { assert false; return }
+    let atomic_thread = thread_of(state, atomic_target)?
+    assert(atomic_thread.cwd == "/work/atomic")
+    assert(atomic_thread.next_selection == atomic_sel)
 
     rt.assert_all()
 }

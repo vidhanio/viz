@@ -82,9 +82,9 @@ pub enum Action {
         @cli.Command(value_name: "PROJECT", help: "Project ID or unique exact name (omit for projectless thread)")
         project: Option<TargetRef>
         @cli.Command(long: "dir", value_name: "PATH", conflicts: "worktree", help: "Optional absolute working directory for this thread")
-        dir: Option<PathArg>
+        dir: Option<AbsPathArg>
         @cli.Command(value_name: "TITLE", help: "Thread title (defaults to \"Thread <id>\")")
-        title: Option<str>
+        title: Option<NonBlankArg>
         @cli.Command(value_name: "THREAD", help: "Optional parent thread ID or unique exact title")
         parent: Option<TargetRef>
         @cli.Command(conflicts: "parent", help: "Create a root thread even when VIZ_THREAD is set")
@@ -145,7 +145,7 @@ pub enum Action {
         @cli.Command(positional: true, value_name: "MESSAGE_ID", help: "Target Discord message ID")
         message: PositiveId
         @cli.Command(positional: true, value_name: "EMOJI", help: "Unicode emoji or custom name:id")
-        emoji: str
+        emoji: NonBlankArg
     }
     /// Manage waiting, steering, and halted queued prompts.
     Queue { action: QueueAction }
@@ -159,7 +159,7 @@ pub enum Action {
     /// Answer or decline a pending agent question.
     Answer {
         @cli.Command(value_name: "OPTION", conflicts: "field accept decline", help: "Select a permission option ID")
-        choose: Option<str>
+        choose: Option<NonBlankArg>
         @cli.Command(value_name: "K=V", conflicts: "choose accept decline", help: "Submit a form field as KEY=VALUE (repeatable)")
         field: Vec<FieldArg>
         @cli.Command(conflicts: "choose field decline", help: "Accept a URL question")
@@ -174,7 +174,7 @@ pub enum Action {
     /// Inspect background tasks, notices, and agent commands, or cancel a running task.
     Tasks {
         @cli.Command(value_name: "ID", help: "Cancel a running tool or terminal task by ID (requires THREAD)")
-        cancel: Option<str>
+        cancel: Option<NonBlankArg>
         @cli.Command(positional: true, value_name: "THREAD", help: "Optional thread ID or unique exact title")
         thread: Option<TargetRef>
     }
@@ -345,9 +345,9 @@ pub enum ProjectAction {
     /// Create a project with a lead identity and working directory.
     Create {
         @cli.Command(long: "dir", value_name: "PATH", help: "Existing absolute directory (defaults to current directory)")
-        dir: Option<PathArg>
+        dir: Option<AbsPathArg>
         @cli.Command(positional: true, value_name: "NAME", help: "Project name")
-        name: str
+        name: NonBlankArg
     }
     /// List projects.
     List {
@@ -364,12 +364,12 @@ pub enum ProjectAction {
         @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
         project: TargetRef
         @cli.Command(positional: true, value_name: "NAME", help: "New project name")
-        name: str
+        name: NonBlankArg
     }
     /// Change a project's working directory.
     Move {
         @cli.Command(long: "dir", value_name: "PATH", help: "Existing absolute directory")
-        dir: PathArg
+        dir: AbsPathArg
         @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
         project: TargetRef
     }
@@ -390,7 +390,7 @@ pub enum ThreadAction {
         @cli.Command(value_name: "PROJECT", help: "Project ID or unique exact name (omit for projectless thread)")
         project: Option<TargetRef>
         @cli.Command(long: "dir", value_name: "PATH", help: "Optional absolute working directory for this thread")
-        dir: Option<PathArg>
+        dir: Option<AbsPathArg>
         @cli.Command(value_name: "THREAD", help: "Optional parent thread ID or unique exact title")
         parent: Option<TargetRef>
         @cli.Command(conflicts: "parent", help: "Create a root thread even when VIZ_THREAD is set")
@@ -404,7 +404,7 @@ pub enum ThreadAction {
         @cli.Command(long: "as", value_name: "PRESET", help: "Apply a configured preset (flags override preset fields)")
         preset: Option<NonBlankArg>
         @cli.Command(positional: true, value_name: "TITLE", help: "Thread title (defaults to \"Thread <id>\")")
-        title: Option<str>
+        title: Option<NonBlankArg>
     }
     /// Show one thread.
     Show {
@@ -416,12 +416,12 @@ pub enum ThreadAction {
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
         thread: TargetRef
         @cli.Command(positional: true, value_name: "TITLE", help: "New thread title")
-        title: str
+        title: NonBlankArg
     }
     /// Override a thread's working directory or return to the project or server directory.
     Move {
         @cli.Command(long: "dir", value_name: "PATH", conflicts: "inherit", help: "Existing absolute directory")
-        dir: Option<PathArg>
+        dir: Option<AbsPathArg>
         @cli.Command(conflicts: "dir", help: "Inherit the project or server working directory")
         inherit: bool
         @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
@@ -525,7 +525,7 @@ pub enum BotAction {
     /// Create a persistent bot thread with its own working directory, instructions, and optional Discord profile.
     Create {
         @cli.Command(long: "dir", value_name: "PATH", help: "Optional absolute working directory override for this bot")
-        dir: Option<PathArg>
+        dir: Option<AbsPathArg>
         @cli.Command(value_name: "TEXT", help: "Persistent role instructions for this bot")
         instructions: Option<str>
         @cli.Command(value_name: "PROFILE", help: "Optional configured [connectors.discord.<profile>] slug to bind 1:1")
@@ -533,7 +533,7 @@ pub enum BotAction {
         @cli.Command(value_name: "ID", help: "Optional project ID or unique exact name (omit for projectless bot)")
         project: Option<TargetRef>
         @cli.Command(positional: true, value_name: "TITLE", help: "Bot title")
-        title: str
+        title: NonBlankArg
     }
     /// Update a bot's persistent instructions and/or Discord connector binding.
     Set {

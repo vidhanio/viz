@@ -39,12 +39,6 @@ test "P1-6: Snapshot.replace_catalog filters all per-thread collections and sett
             TimerInfo { id: TimerId { value: 1 }, target: t_keep, kind: .Once { due_at: ts }, prompt: "k", next_due: ts }
             TimerInfo { id: TimerId { value: 2 }, target: t_drop, kind: .Once { due_at: ts }, prompt: "d", next_due: ts }
         ]
-        usage: UsageSnapshot {
-            threads: [
-                ThreadUsageView { target: t_keep, revision: rev, input_tokens: 10, output_tokens: 5 }
-                ThreadUsageView { target: t_drop, revision: rev, input_tokens: 20, output_tokens: 9 }
-            ]
-        }
         watches: [
             WatchInfo { id: SubscriptionId { value: 1 }, subscriber: t_sub, mode: .All, targets: [t_keep, t_drop], observed: [t_keep], active: true }
             WatchInfo { id: SubscriptionId { value: 2 }, subscriber: t_sub, mode: .Any, targets: [t_drop], observed: [], active: true }
@@ -65,7 +59,6 @@ test "P1-6: Snapshot.replace_catalog filters all per-thread collections and sett
     assert(snap.notices.len() == 1 && snap.notices[0].target == t_keep)
     assert(snap.commands.len() == 1 && snap.commands[0].target == t_keep)
     assert(snap.timers.len() == 1 && snap.timers[0].target == t_keep)
-    assert(snap.usage.threads.len() == 1 && snap.usage.threads[0].target == t_keep)
     assert(snap.watches.len() == 1)
     assert(snap.watches[0].id == SubscriptionId { value: 1 })
     assert(snap.watches[0].targets == [t_keep])

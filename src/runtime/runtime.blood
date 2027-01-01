@@ -38,7 +38,6 @@ pub linear struct Runtime {
     priv pending_cancels: Vec<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = []
     priv pending_wipes: Vec<viz.core.Target> = []
     priv pending_next: Vec<PendingNext> = []
-    priv connector_statuses: Vec<viz.core.ConnectorInfo> = []
 }
 
 priv fn cleanup_stale_socket(socket: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
@@ -105,34 +104,6 @@ pub fn Runtime.open(
     Runtime { store, state_dir, blobs, listener, zones }
 }
 
-pub fn Runtime.set_connector_statuses(mut r: Runtime, move statuses: Vec<viz.core.ConnectorInfo>) {
-    r.connector_statuses = move statuses
-}
-
-pub fn Runtime.connector_statuses(r: Runtime) -> Vec<viz.core.ConnectorInfo> {
-    let catalog = r.store.state.snapshot_view().catalog
-    let out: Vec<viz.core.ConnectorInfo> = Vec.with_capacity(r.connector_statuses.len())
-    for info in r.connector_statuses {
-        let bound_bot: Option<viz.core.Target> = for t in catalog.threads {
-            if t.kind == .Bot && t.discord_profile == .Some(viz.core.DiscordProfile { value: info.name.clone() }) {
-                break .Some(t.target)
-            }
-        } else {
-            .None
-        }
-        out.push(viz.core.ConnectorInfo {
-            name: info.name.clone(),
-            enabled: info.enabled,
-            state: info.state,
-            secret_present: info.secret_present,
-            unresolved_count: info.unresolved_count,
-            bot_user_id: info.bot_user_id,
-            bound_bot,
-        })
-    }
-    out
-}
-
 pub fn Runtime.find_bot_for_discord_profile(r: Runtime, profile: str) -> Option<(viz.core.Target, bool)> {
     for t in r.store.state.snapshot_view().catalog.threads {
         if t.kind == .Bot && t.discord_profile is .Some(dp) && dp.value == profile {
@@ -157,9 +128,6 @@ struct DiscordUploadError {
 }
 
 fn Runtime.stat_discord_upload(r: Runtime, digest: viz.core.BlobDigest) -> viz.core.BlobRef needs { sql.Db } fails { DiscordUploadError } {
-    if !digest.is_valid() {
-        fail DiscordUploadError { message: "invalid attachment blob digest" }
-    }
     match (try load_blob_metadata(digest)) {
         .Ok(.Some(info)) => info
         .Ok(.None) => fail DiscordUploadError { message: "attachment blob not found: ${digest.value}" }
@@ -185,8 +153,8 @@ fn Runtime.read_discord_upload_bytes(r: Runtime, meta: viz.core.BlobRef, max_byt
     }
 }
 
-pub fn Runtime.write_peer_response(mut r: Runtime, id: viz.runtime.wire.PeerId, response: viz.runtime.wire.Response, mono_now_ns: u64 = 0u64) needs { std.sys.Net } {
-    let wrote: Option<()> = try r.listener.write(id, response, mono_now_ns)
+pub fn Runtime.write_peer_response(mut r: Runtime, id: viz.runtime.wire.PeerId, move response: viz.runtime.wire.Response, mono_now_ns: u64 = 0u64) needs { std.sys.Net } {
+    let wrote: Option<()> = try r.listener.write(id, move response, mono_now_ns)
     if wrote.is_none() {
         r.drop_peer(id)
     }
@@ -224,7 +192,7 @@ pub fn Runtime.record_usage(
     mut r: Runtime,
     target: viz.core.Target,
     move report: viz.core.server.UsageReport,
-) -> bool needs { sql.Db } fails { viz.core.server.CostError, Error } {
+) -> bool needs { sql.Db } fails { Error } {
     r.store.record_usage(target, move report)?
 }
 
@@ -396,9 +364,6 @@ priv fn handle_get_blob(
     blobs: BlobStore,
     digest: viz.core.BlobDigest,
 ) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
-    if !digest.is_valid() {
-        return .Refused(.InvalidDigest)
-    }
     let .Ok(meta_opt) = try load_blob_metadata(digest) else { fail .Storage }
     match meta_opt {
         .None => .Refused(.NotFound)
@@ -420,10 +385,7 @@ priv fn handle_cleanup_blobs(
     let unlinked: u64 = 0u64
     let had_io_error = false
     for digest in removed_digests {
-        let .Ok(path) = try blobs.blob_path(digest) else {
-            had_io_error = true
-            continue
-        }
+        let path = blobs.blob_path(digest)
         // Continue on error so one unreadable/locked file does not abort GC for the rest.
         match (try std.sys.Fs.remove(path)) {
             .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => unlinked += 1u64
@@ -457,7 +419,7 @@ pub fn Runtime.flush_pending_next(mut r: Runtime, mono_now_ns: u64) -> bool need
         }
         let resp = r.poll_next_response(p.cursor)
         if !(resp is .Idle) {
-            r.write_peer_response(p.peer, resp, mono_now_ns)
+            r.write_peer_response(p.peer, move resp, mono_now_ns)
             progressed = true
         } else if mono_now_ns >= p.deadline_ns {
             r.write_peer_response(p.peer, .Idle, mono_now_ns)
@@ -493,7 +455,7 @@ pub fn Runtime.handle_request(
             r.poll_next_response(since)
         }
         .Usage(scope) => .Usage(r.store.state.usage_report(scope))
-        .Connectors => .Connectors(r.connector_statuses())
+        .Connectors => .Connectors([])
         .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. } => {
             .DiscordError { kind: .Refused, message: "Discord connector unavailable on this server" }
         }
@@ -527,7 +489,7 @@ priv fn Runtime.finish_peer_request(
         r.listener.write(id, .Incompatible, mono_now_ns)?
         fail viz.runtime.wire.Error.Incompatible("protocol version incompatible")
     }
-    r.listener.write(id, response, mono_now_ns)?
+    r.listener.write(id, move response, mono_now_ns)?
 }
 
 // Pump a single peer without waiting for input or buffering output.
@@ -558,9 +520,13 @@ pub fn Runtime.step_with_discord(
     if r.has_pending_next(id) || discord.has_pending_rpc_for_peer(id) { return false }
     errdefer r.drop_peer(id)
     let .Some(req) = r.listener.read(id, mono_now_ns)? else { return false }
+    if req is .Connectors {
+        r.listener.write(id, .Connectors(discord.connector_infos(r.snapshot_view().catalog)), mono_now_ns)?
+        return true
+    }
     if req is .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. } {
         if discord.start_peer_rpc(id, req, r, ops, mono_now_ns) is .Some(immediate) {
-            r.listener.write(id, immediate, mono_now_ns)?
+            r.listener.write(id, move immediate, mono_now_ns)?
         }
         return true
     }
@@ -576,6 +542,7 @@ pub fn Runtime.progress(mut r: Runtime, owner: viz.core.server.Finished, change:
 priv fn valid_directory(cmd: viz.core.Command) -> bool needs { std.sys.Fs } {
     let path = match cmd.intent {
         .NewProject { cwd, .. } => cwd.clone()
+        .StartThread { cwd: .Some(cwd), .. } => cwd.clone()
         .MoveProject { cwd, .. } => cwd.clone()
         .MoveThread { cwd: .Some(cwd), .. } => cwd.clone()
         .CreateBot { cwd, .. } => cwd.clone()

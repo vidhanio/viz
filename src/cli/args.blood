@@ -88,7 +88,7 @@ pub struct RunArgs {
     pub project: Option<TargetRef>
     pub title: Option<str>
     pub parent: Option<TargetRef>
-    pub cwd: Option<PathArg> = .None
+    pub cwd: Option<AbsPathArg> = .None
     pub selection: SelectionArgs = SelectionArgs {}
     pub attachments: Vec<PathArg> = []
     pub detach: bool

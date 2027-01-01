@@ -39,7 +39,7 @@ fn index_new_turn(mut tx: sql.Tx, turn: view viz.core.Turn) needs { sql.Db } fai
     let e3 = next_entry + 2
     let _ = tx.exec(sql"INSERT INTO entries(thread_id, turn, entry, kind, body, session, sequence) VALUES($tid, $rev, $e2, $assistant_k, '', $session, $sequence)")?
     let _ = tx.exec(sql"INSERT INTO entries(thread_id, turn, entry, kind, body, session, sequence) VALUES($tid, $rev, $e3, $accepted_k, '', $session, $sequence)")?
-    insert_entry_attachments(mut tx, prompt_cursor, turn.attachments.view_of())?
+    insert_attachments(mut tx, .Entry(prompt_cursor), turn.attachments.view_of())?
 }
 
 fn index_relayed_message(mut tx: sql.Tx, op: viz.core.Operation, msg: view viz.core.server.RelayedMessage) needs { sql.Db } fails { sql.Error } {

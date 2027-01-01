@@ -82,7 +82,7 @@ test "core command parsing, flag conflicts, stdin dash, and offline validation" 
     }
 
     // project/thread/bot relative dir refusal
-    assert(parse(["project", "create", "draft"], .Absent, .Some("/work/repo")) is .Client { command: .Project(.Create { name: "draft", dir: .Some(PathArg { value: "/work/repo" }) }), .. })
+    assert(parse(["project", "create", "draft"], .Absent, .Some("/work/repo")) is .Client { command: .Project(.Create { name: NonBlankArg { value: "draft" }, dir: .Some(AbsPathArg { value: "/work/repo" }) }), .. })
     assert(parse(["thread", "move", "1", "--inherit"]) is .Client { command: .Thread(.Move { thread: .Id(1), dir: .None, inherit: true }), .. })
     let bad_dirs: Vec<Vec<str>> = [["project", "create", "d"], ["project", "create", "d", "--dir", "rel"], ["project", "move", "1", "--dir", "rel"], ["thread", "move", "1", "--dir", "rel"], ["thread", "move", "1", "--dir", "/tmp", "--inherit"], ["bot", "create", "Ops", "--dir", "rel"], ["bot", "create", "Ops", "--cwd", "/tmp"]]
     for bad_dir in bad_dirs {
@@ -169,8 +169,8 @@ test "Phase 2i: --machine, --all-machines, VIZ_THREAD remote isolation, and loca
 
     // Remote `project create` refuses local cwd leak; `--machine local` still defaults from cwd.
     assert_usage_error(["--machine", "remote", "project", "create", "P"], .Absent, .Some("/local/cwd"))
-    assert(parse(["--machine", "remote", "project", "create", "P", "--dir", "/remote/work"], .Absent, .Some("/local/cwd")) is .Client { machine: .Some(_), command: .Project(.Create { dir: .Some(PathArg { value: "/remote/work" }), .. }), .. })
-    assert(parse(["--machine", "local", "project", "create", "P"], .Absent, .Some("/local/cwd")) is .Client { machine: .Some(_), command: .Project(.Create { dir: .Some(PathArg { value: "/local/cwd" }), .. }), .. })
+    assert(parse(["--machine", "remote", "project", "create", "P", "--dir", "/remote/work"], .Absent, .Some("/local/cwd")) is .Client { machine: .Some(_), command: .Project(.Create { dir: .Some(AbsPathArg { value: "/remote/work" }), .. }), .. })
+    assert(parse(["--machine", "local", "project", "create", "P"], .Absent, .Some("/local/cwd")) is .Client { machine: .Some(_), command: .Project(.Create { dir: .Some(AbsPathArg { value: "/local/cwd" }), .. }), .. })
 
     // --all-machines routing & conflicts (--machine conflict, per-machine cursor/thread/numeric-project refusal).
     assert(parse(["--json", "machines"]) is .Federated { command: .Machines, json: true })
@@ -228,7 +228,7 @@ test "Discord target routing, flag isolation, queue edit, and terminal-safe huma
     }
 
     // Human rendering escapes terminal control sequences (ANSI ESC, BEL, C1) and indents continuation lines.
-    let rendered = render_discord_messages_human([DiscordMessageJson {
+    let rendered = render_discord_messages_human([viz.core.DiscordMessageView {
         id: 42, channel_id: 300, author_id: 200,
         author_name: "Mallory\x1b[31m",
         timestamp: "2026-06-01T10:00:00Z",
@@ -245,7 +245,7 @@ test "pre-mutation validation, wait deleted detection, stdin decoding, literal s
     assert(plan_thread_target(client, .None, .None, .None)? == PlannedThread { project_id: .None, parent_thread: .None, parent_cwd: .None, title: "" })
     let bad_proj: Option<PlannedThread> = try plan_thread_target(client, .Some(.Name("missing")), .None, .None)
     let bad_title: Option<PlannedThread> = try plan_thread_target(client, .None, .Some("   "), .None)
-    let bad_preset: Option<()> = try validate_selection(client, SelectionArgs { preset: .Some(NonBlankArg { value: "missing" }) })
+    let bad_preset: Option<Option<viz.core.AgentSelection>> = try resolve_validated_selection(client, SelectionArgs { preset: .Some(NonBlankArg { value: "missing" }) })
     assert(bad_proj.is_none() && bad_title.is_none() && bad_preset.is_none())
     assert(format_disposition_text(client, .Queued(viz.core.QueueId { value: 5 })) == "queued #5\n")
     assert(format_disposition_text(client, .Steering(viz.core.QueueId { value: 6 })) == "steered #6\n")

@@ -187,7 +187,7 @@ host = "remote.test"
                 )?
                 assert(std.json.Cursor.new(det_remote).field("thread")?.as_u64()? == 2u64)
                 let remote_t2_json = proc_cli(cfg1, ["--machine", "remote", "thread", "show", "2", "--json"])?
-                assert(std.json.Cursor.new(remote_t2_json).field("parent")?.as_u64()? == 0u64)
+                std.json.Cursor.new(remote_t2_json).field("parent")?.as_null()?
 
                 // Unknown machine exits 2; explicit --machine local targets Server 1 cleanly.
                 let unknown_out = proc_cli_expect(cfg1, ["--machine", "nope", "list"], 2)?
