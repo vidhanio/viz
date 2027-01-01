@@ -240,7 +240,7 @@ pub fn build_send_message(
     let validated_files: Vec<ValidatedFile> = []
     let total_bytes: u64 = 0u64
     for i in 0..req.files.len() {
-        let valid = validate_file(req.files[i].clone())?
+        let valid = validate_file(req.files[i])?
         total_bytes = total_bytes.saturating_add(valid.bytes.len())
         if total_bytes > MAX_FILE_BYTES {
             fail .Limit("total attachments exceed maximum size of $MAX_FILE_BYTES bytes")

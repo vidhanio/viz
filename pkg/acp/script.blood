@@ -166,33 +166,30 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
             }
             let frames: Vec<str> = []
             if a.v2 { frames.push(answer(id, "{\"messageId\":\"user\"}")?) }
-            if verb == "bg-work" {
-                if a.v2 { frames.push(update("{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}")?) }
-                frames.push(update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-bg\",\"title\":\"Run suite\",\"status\":\"running\"}")?)
-                frames.push(update("{\"sessionUpdate\":\"notice\",\"severity\":\"warning\",\"title\":\"cache warming\"}")?)
-                frames.push(chunk("working")?)
-                a.held = .Some(id)
-                return frames
-            }
-            if verb == "emit-after" {
-                if a.v2 { frames.push(update("{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}")?) }
-                frames.push(chunk("done-m1")?)
-                frames.push(a.stop(id, "end_turn")?)
-                frames.push(update("{\"sessionUpdate\":\"notice\",\"severity\":\"info\",\"title\":\"late from m1\"}")?)
-                frames.push(chunk("unsolicited-from-m1")?)
-                return frames
-            }
-            if verb == "ask-url" {
-                if a.v2 { frames.push(update("{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}")?) }
-                frames.push(chunk("asking")?)
-                a.asking = "url"
-                a.held = .Some(id)
-                let body = "{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Approve OAuth\",\"url\":\"https://example.invalid/oauth\",\"elicitationId\":\"e1\"}"
-                frames.push(jsonrpc.encode_request(jsonrpc.Request.with_params_raw(jsonrpc.Id.str("question"), "elicitation/create", move body)?)?)
-                return frames
-            }
             if a.bg {
                 if a.v2 { frames.push(update("{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}")?) }
+                if verb == "bg-work" {
+                    frames.push(update("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-bg\",\"title\":\"Run suite\",\"status\":\"running\"}")?)
+                    frames.push(update("{\"sessionUpdate\":\"notice\",\"severity\":\"warning\",\"title\":\"cache warming\"}")?)
+                    frames.push(chunk("working")?)
+                    a.held = .Some(id)
+                    return frames
+                }
+                if verb == "emit-after" {
+                    frames.push(chunk("done-m1")?)
+                    frames.push(a.stop(id, "end_turn")?)
+                    frames.push(update("{\"sessionUpdate\":\"notice\",\"severity\":\"info\",\"title\":\"late from m1\"}")?)
+                    frames.push(chunk("unsolicited-from-m1")?)
+                    return frames
+                }
+                if verb == "ask-url" {
+                    frames.push(chunk("asking")?)
+                    a.asking = "url"
+                    a.held = .Some(id)
+                    let body = "{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Approve OAuth\",\"url\":\"https://example.invalid/oauth\",\"elicitationId\":\"e1\"}"
+                    frames.push(jsonrpc.encode_request(jsonrpc.Request.with_params_raw(jsonrpc.Id.str("question"), "elicitation/create", move body)?)?)
+                    return frames
+                }
                 frames.push(chunk("echo:$text")?)
                 frames.push(a.stop(id, "end_turn")?)
                 return frames

@@ -79,22 +79,14 @@ pub fn Stream.send_within(mut s: Stream, move req: Request, timeout_ns: u64) nee
     s.waiting = true
 }
 
+priv fn Stream.read_frame_checked(mut s: Stream) -> Option<Message> needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    errdefer { s.waiting = false }
+    read_frame(s.fd, mut s.input)?
+}
+
 pub fn Stream.receive(mut s: Stream) -> Response needs { std.sys.Net } fails { Error, std.sys.IoError } {
     if !s.waiting { fail .OutOfOrder }
-    let frame = try { read_frame(s.fd, mut s.input)? } catch {
-        Error.Malformed => { s.waiting = false; fail Error.Malformed }
-        Error.Limit => { s.waiting = false; fail Error.Limit }
-        Error.Truncated => { s.waiting = false; fail Error.Truncated }
-        Error.Closed => { s.waiting = false; fail Error.Closed }
-        Error.Incompatible => { s.waiting = false; fail Error.Incompatible }
-        Error.Busy => { s.waiting = false; fail Error.Busy }
-        Error.OutOfOrder => { s.waiting = false; fail Error.OutOfOrder }
-        std.sys.IoError { kind, path } => {
-            s.waiting = false
-            fail std.sys.IoError { kind, path }
-        }
-    }
-    match frame {
+    match s.read_frame_checked()? {
         .Some(.Answer(answer)) => {
             s.waiting = false
             answer
@@ -109,9 +101,6 @@ pub fn Stream.receive(mut s: Stream) -> Response needs { std.sys.Net } fails { E
 
 pub fn Stream.receive_within(mut s: Stream, timeout_ns: u64) -> Response needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
     if !s.waiting { fail .OutOfOrder }
-    defer {
-        s.waiting = false
-    }
     let start = std.sys.Clock.now()
     let deadline = std.u64.saturating_add(start, timeout_ns)
     std.sys.Net.set_nonblocking(s.fd, true)?
@@ -119,12 +108,20 @@ pub fn Stream.receive_within(mut s: Stream, timeout_ns: u64) -> Response needs {
         let _ = try std.sys.Net.set_nonblocking(s.fd, false)
     }
     loop {
-        match read_frame(s.fd, mut s.input)? {
-            .Some(.Answer(answer)) => return answer
-            .Some(_) => fail .Malformed
+        match s.read_frame_checked()? {
+            .Some(.Answer(answer)) => {
+                s.waiting = false
+                return answer
+            }
+            .Some(_) => {
+                s.waiting = false
+                fail .Malformed
+            }
             .None => {
                 let now = std.sys.Clock.now()
                 if now >= deadline {
+                    // Keep `s.waiting = true` on timeout: the reply may still be in flight,
+                    // so callers must either retry `receive_within` or close the stream.
                     fail std.sys.io(.TimedOut, "socket receive")
                 }
                 let rem = deadline - now

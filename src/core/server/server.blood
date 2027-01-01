@@ -23,6 +23,7 @@ pub struct State {
     priv next_queue: u64 = 1
     priv next_timer: u64 = 1
     priv version: u64 = 0
+    priv usage_version: u64 = 0
     priv sync_seq: viz.core.SyncSeq = viz.core.SyncSeq { value: 0 }
     priv delta_ring: Vec<DeltaEntry> = []
     priv delta_bytes: u64 = 0

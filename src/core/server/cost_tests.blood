@@ -338,11 +338,28 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
     assert(after.totals[0].total.to_str() == "0.10")
     assert(after.totals[0].counted_threads == 1)
 
-    // Version fence (B10.4): a UsagePlan created before an intervening State commit must be rejected.
+    // Version fence (B10.4): a UsagePlan created before an intervening State commit OR
+    // an intervening commit_usage at the same state version & revision must be rejected.
     let .Some(stale_plan) = s.plan_usage(t1, UsageReport {
         revision: cost_rev(99)
         input_tokens: 999
         output_tokens: 999
+        cost: .None
+    })? else { assert false; return }
+    let .Some(newer_plan) = s.plan_usage(t1, UsageReport {
+        revision: cost_rev(99)
+        input_tokens: 250
+        output_tokens: 80
+        cost: .None
+    })? else { assert false; return }
+    assert(s.commit_usage(move newer_plan))
+    assert(!s.commit_usage(move stale_plan))
+    assert(s.tree_costs(t1)?.total_input_tokens == 250)
+
+    let .Some(stale_cmd_plan) = s.plan_usage(t1, UsageReport {
+        revision: cost_rev(100)
+        input_tokens: 777
+        output_tokens: 777
         cost: .None
     })? else { assert false; return }
     assert(commit_cmd(mut s, viz.core.Command {
@@ -350,6 +367,6 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
         machine
         intent: .StartThread { title: "Intervening" }
     }).is_some())
-    assert(!s.commit_usage(move stale_plan))
-    assert(s.tree_costs(t1)?.total_input_tokens == 100)
+    assert(!s.commit_usage(move stale_cmd_plan))
+    assert(s.tree_costs(t1)?.total_input_tokens == 250)
 }

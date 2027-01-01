@@ -882,7 +882,6 @@ priv struct Proposal {
     priv directory_ok: bool
     priv repeating_next_due: Option<viz.core.Timestamp> = .None
     priv blobs: viz.core.server.BlobCheck = .Available
-    priv next_entry_pos: Option<u64> = .None
 }
 
 priv fn compute_wipe_next_entry_pos(cmd: viz.core.Command) -> Option<u64> needs { sql.Db } fails { sql.Error } {
@@ -929,7 +928,7 @@ priv fn prepare_with_blobs(
             if queued_bytes > viz.runtime.wire.MAX_FRAME / 2u64 { fail .Limit }
         }
     }
-    Proposal { plan, now, directory_ok, repeating_next_due, blobs, next_entry_pos }
+    Proposal { plan, now, directory_ok, repeating_next_due, blobs }
 }
 
 priv struct SubmitEffects {

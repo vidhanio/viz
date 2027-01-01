@@ -290,7 +290,7 @@ fn decide_wipe(
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
     s.check_not_busy(target)?
-    let proposed = next_entry_pos ?? 0u64
+    let .Some(proposed) = next_entry_pos else { fail .Invalid }
     let (wipe_gen, context_since) = for t in s.snapshot.catalog.threads {
         if t.target == target {
             let cs = if proposed > t.context_since.value {

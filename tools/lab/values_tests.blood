@@ -135,7 +135,8 @@ priv fn apply_and_verify_delta(
     now: u64,
     repeating_due: Option<viz.core.Timestamp> = .None,
 ) -> viz.core.Decision needs { std.r#test.Asserts } fails { NotFound } {
-    let plan = s.decide(cmd, viz.core.Timestamp { value: now }, viz.core.server.DecideContext { repeating_next_due: repeating_due })
+    let next_entry_pos: Option<u64> = if cmd.intent is .Wipe(_) { .Some(0u64) } else { .None }
+    let plan = s.decide(cmd, viz.core.Timestamp { value: now }, viz.core.server.DecideContext { repeating_next_due: repeating_due, next_entry_pos })
     let .Some(commit) = s.commit(move plan) else { fail NotFound {} }
     assert(!sync_client_via_deltas(s, mut c))
     commit.reply.result
