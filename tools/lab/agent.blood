@@ -134,15 +134,36 @@ priv fn run_bg_agent() -> u8 needs { std.sys.Stdio } {
     }
 }
 
+/// Scripted ACP test agent double.
+@derive(Copy, cli.Command)
+@cli.Command(name: "scripted-agent")
+priv struct AgentArgs {
+    @cli.Command(conflicts: "steer", help: "Run the background-task and elicitation scripted agent")
+    bg: bool = false
+
+    @cli.Command(conflicts: "bg", help: "Advertise steering capability")
+    steer: bool = false
+}
+
 pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemStdio } {
-        let args = std.os.args()
-        if args.len() > 0 && args[0] == "--bg" {
+        let parsed = match try cli.parse<AgentArgs>(std.os.args()) {
+            .Ok(a) => a
+            .Err(u) => {
+                if u.code == 0 {
+                    std.sys.Stdio.write_out(u.message) catch { std.sys.IoError { .. } => return 1 }
+                } else {
+                    let msg = std.text.strip_suffix(u.message, "\n") catch { NotFound {} => u.message }
+                    std.sys.Stdio.eprintln(msg)
+                }
+                return u.code
+            }
+        }
+        if parsed.bg {
             return run_bg_agent()
         }
-        let steering = args.len() > 0 && args[0] == "--steer"
         let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: acp.MAX_FRAME })
-        let script = acp.Script.new(steering)
+        let script = acp.Script.new(parsed.steer)
         std.sys.Stdio.eprintln("scripted agent ready")
         loop {
             let read: Option<Option<str>> = try input.next_line()
