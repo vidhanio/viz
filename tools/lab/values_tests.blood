@@ -1339,18 +1339,26 @@ test "Wave S2A: bounded prompt preview, byte-bounded delta ring, unchanged catal
         .Some(viz.core.Timestamp { value: 1000 }),
     )? == .Refused(.Invalid))
 
-    // 3. Turn.prompt >32 KiB is truncated in Snapshot & Delta while s.work keeps full prompt and Client.confirm still settles!
+    // 3. Turn.prompt >32 KiB is truncated in Snapshot & Delta while s.work keeps full prompt.
+    // Client.confirm does not prematurely settle truncated prompts from prefix-only snapshots
+    // (preventing >32 KiB tail collision false positives), deferring to the authoritative Reply.
     let long_prompt = std.text.repeat("p", 40_000)
     let send_big = actor.send(t1, long_prompt)
-    assert(apply_and_verify_delta(mut s, mut sub, send_big, 9)? is .Accepted(_))
+    let big_plan = s.decide(send_big, viz.core.Timestamp { value: 9 })
+    let big_reply = big_plan.reply()
+    assert(big_reply.result is .Accepted(_))
+    assert(s.commit(move big_plan).is_some())
+    assert(!sync_client_via_deltas(s, mut sub))
+    assert(sub.snapshot() == s.snapshot())
     assert(s.snapshot_view().turns[0].prompt.len() == viz.core.MAX_LIVE_TURN_PREVIEW)
     assert(s.snapshot_view().turns[0].prompt_truncated)
     assert(s.snapshot_view().turns[0].prompt_bytes == 40_000)
     assert(sub.snapshot().turns[0].prompt.len() == viz.core.MAX_LIVE_TURN_PREVIEW)
     assert(sub.snapshot().turns[0].prompt_truncated)
     assert(s.work(send_big.id)? == send_big)
-    // Client.confirm matches truncated snapshot prompt against client's full pending command!
     actor.observe(s.snapshot())
+    assert(actor.outcome(send_big.id) == .Unknown)
+    actor.receive(big_reply)
     assert(actor.outcome(send_big.id) is .Accepted(_))
 
     // Queue and EditQueue also enforce MAX_PROMPT_BYTES while thread is busy.

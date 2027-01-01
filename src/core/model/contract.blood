@@ -306,7 +306,7 @@ pub fn Snapshot.replace_thread_queue(mut s: Snapshot, target: Target, items: [Qu
     s.queue = next
 }
 
-priv fn compare_timer_info(a: TimerInfo, b: TimerInfo) -> Ordering {
+pub fn compare_timer_info(a: TimerInfo, b: TimerInfo) -> Ordering {
     if a.next_due.value != b.next_due.value {
         return if a.next_due.value < b.next_due.value { .Less } else { .Greater }
     }
@@ -318,12 +318,20 @@ priv fn compare_timer_info(a: TimerInfo, b: TimerInfo) -> Ordering {
 
 /// Upserts `timer` into `s.timers` maintaining canonical `(next_due, id)` order.
 pub fn Snapshot.upsert_timer(mut s: Snapshot, move timer: TimerInfo) {
+    let target_id = timer.id
     let next: Vec<TimerInfo> = Vec.with_capacity(s.timers.len() + 1)
+    let inserted = false
     for existing in s.timers {
-        if existing.id != timer.id { next.push(existing.clone()) }
+        if existing.id == target_id { continue }
+        if !inserted && compare_timer_info(timer, existing) == .Less {
+            next.push(timer.clone())
+            inserted = true
+        }
+        next.push(existing.clone())
     }
-    next.push(move timer)
-    next.sort_by(compare_timer_info)
+    if !inserted {
+        next.push(move timer)
+    }
     s.timers = next
 }
 
@@ -340,12 +348,20 @@ priv fn compare_watch_info(a: WatchInfo, b: WatchInfo) -> Ordering {
 
 /// Upserts `watch` into `s.watches` maintaining canonical `SubscriptionId` order.
 pub fn Snapshot.upsert_watch(mut s: Snapshot, move watch: WatchInfo) {
+    let target_id = watch.id
     let next: Vec<WatchInfo> = Vec.with_capacity(s.watches.len() + 1)
+    let inserted = false
     for existing in s.watches {
-        if existing.id != watch.id { next.push(existing.clone()) }
+        if existing.id == target_id { continue }
+        if !inserted && compare_watch_info(watch, existing) == .Less {
+            next.push(watch.clone())
+            inserted = true
+        }
+        next.push(existing.clone())
     }
-    next.push(move watch)
-    next.sort_by(compare_watch_info)
+    if !inserted {
+        next.push(move watch)
+    }
     s.watches = next
 }
 

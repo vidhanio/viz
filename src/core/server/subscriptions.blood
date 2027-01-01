@@ -266,10 +266,11 @@ pub fn SubscriptionBook.plan_child_events(
         }
         for i in 0..watches.len() {
             if !watches[i].active || !watches[i].targets.contains(source) { continue }
-            dirty[i] = true
+            let changed = false
             if !watches[i].observed.contains(source) {
                 watches[i].observed.push(source)
                 watches[i].observed.sort()
+                changed = true
             }
             let fires = match watches[i].mode {
                 .Any => true
@@ -277,11 +278,13 @@ pub fn SubscriptionBook.plan_child_events(
             }
             if fires {
                 watches[i].active = false
+                changed = true
                 let key = WakeupKey { subscriber: watches[i].subscriber, source, revision, trigger }
                 if !catalog_is_paused(catalog, watches[i].subscriber) && !b.delivered.contains(key) && !b.pending_keys.contains(key) && seen.insert(key) {
                     planned.push(WakeupItem { key, watch_id: .Some(watches[i].id), summary: summary.clone(), at })
                 }
             }
+            if changed { dirty[i] = true }
         }
     }
     let changed_watches: Vec<viz.core.WatchInfo> = []

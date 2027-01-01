@@ -88,7 +88,9 @@ priv fn State.check_owner(s: State, owner: Finished) fails { NotFound } {
     let .Some(work) = s.pending.get_view(owner.id) else { fail NotFound {} }
     if work.machine != owner.machine { fail NotFound {} }
     match work.intent {
-        .Send { thread, .. } => if thread != owner.target.thread { fail NotFound {} }
+        .Send { thread, .. } => {
+            if s.snapshot.catalog.resolve_thread(thread) != .Some(owner.target) { fail NotFound {} }
+        }
         _ => fail NotFound {}
     }
 }

@@ -76,7 +76,7 @@ pub fn State.hydrate(move data: PersistedState) -> State {
     let book = QuestionBook.hydrate(data.next_question, move data.questions)
     let pending_questions = book.all_pending()
     let sorted_timers = move data.timers
-    sort_timers(mut sorted_timers)
+    sorted_timers.sort_by(viz.core.compare_timer_info)
     let sub_book = SubscriptionBook.hydrate(
         data.catalog,
         data.watches.view_of(),
@@ -804,8 +804,6 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 next_catalog.threads = next_catalog.threads.filter { t => !scope.includes(t.target) }
                 s.snapshot.replace_catalog(next_catalog)
                 s.questions.delete_scope(scope)
-                s.snapshot.questions = s.questions.all_pending()
-                s.snapshot.timers = s.snapshot.timers.filter { t => !scope.includes(t.target) }
                 s.clear_activity_for_scope(scope)
                 s.subscriptions.retain_catalog(s.snapshot.catalog)
                 let drop_ec: Vec<viz.core.Target> = []
@@ -813,19 +811,8 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                     if scope.includes(k) { drop_ec.push(k) }
                 }
                 for k in drop_ec { let _ = s.entry_counts.remove(k) }
-                let usage_changed = false
-                if s.costs.retain_catalog(s.snapshot.catalog) {
-                    let next_threads = s.costs.to_views()
-                    if next_threads != s.snapshot.usage.threads {
-                        s.snapshot.usage.threads = next_threads
-                        usage_changed = true
-                    }
-                }
-                s.snapshot.watches = s.subscriptions.watch_infos()
+                let _ = s.costs.retain_catalog(s.snapshot.catalog)
                 s.emit_delta(mut deltas, .Catalog { revision, catalog: s.snapshot.catalog.clone() })
-                if usage_changed {
-                    s.emit_delta(mut deltas, .Usage(s.snapshot.usage.clone()))
-                }
             }
             .Select { revision, target, selection } => {
                 s.snapshot.revision = revision

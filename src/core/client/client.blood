@@ -108,12 +108,7 @@ pub fn Client.receive(mut c: Client, reply: viz.core.Reply) {
 }
 
 priv fn turn_prompt_matches(sent: str, turn: viz.core.Turn) -> bool {
-    if turn.prompt_truncated {
-        let (preview, full_len, _) = viz.core.bound_turn_preview_str(sent)
-        preview == turn.prompt && (turn.prompt_bytes == 0 || turn.prompt_bytes == full_len)
-    } else {
-        sent == turn.prompt
-    }
+    !turn.prompt_truncated && sent == turn.prompt
 }
 
 priv fn Client.confirm(mut c: Client, target: viz.core.Target, turn: viz.core.Turn) {

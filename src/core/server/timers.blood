@@ -1,19 +1,5 @@
 namespace viz.core.server
 
-priv fn compare_timers(a: viz.core.TimerInfo, b: viz.core.TimerInfo) -> Ordering {
-    if a.next_due.value != b.next_due.value {
-        return if a.next_due.value < b.next_due.value { .Less } else { .Greater }
-    }
-    if a.id.value != b.id.value {
-        return if a.id.value < b.id.value { .Less } else { .Greater }
-    }
-    .Equal
-}
-
-fn sort_timers(mut items: Vec<viz.core.TimerInfo>) {
-    items.sort_by(compare_timers)
-}
-
 priv fn check_timer_prompt(prompt: str) fails { viz.core.Refusal } {
     if prompt.trim().is_empty() || prompt.len() > viz.core.MAX_PROMPT_BYTES || prompt.contains("\0") {
         fail .Invalid
