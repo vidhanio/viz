@@ -22,6 +22,7 @@ pub enum Stop { Complete, Cancelled, MaxTokens, MaxTurnRequests, Refusal, Failed
 pub enum Event {
     Ready(Capabilities)
     Controlled(RequestId, Outcome)
+    ControlFailed(RequestId, Error)
     AuthChanged(AuthStatus)
     Listed(Page)
     Closed
@@ -390,8 +391,12 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
                 let action = p.action
                 c.side = .None
                 let .Result { raw } = response.outcome else {
-                    if response.error() is .Some(err) && err.code == -32800 { fail .Cancelled }
-                    fail .Refused
+                    let err: Error = if response.error() is .Some(rpc_err) && rpc_err.code == -32800 {
+                        .Cancelled
+                    } else {
+                        .Refused
+                    }
+                    return .ControlFailed(id, err)
                 }
                 let result = Action.decode(action, std.json.Cursor.new(raw))?
                 if result is .Configured(opts) {

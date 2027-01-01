@@ -698,22 +698,6 @@ priv fn Worker.step_once(
             return (true, did_read)
         }
         acp.Error.Cancelled => {
-            if w.config_req.is_some() {
-                w.config_req = .None
-                fail acp.Error.Cancelled
-            }
-            if w.steering is .Some((qid, _)) && w.protocol.outstanding().is_some() {
-                w.steering = .None
-                w.events.push(.SteerResult { id: qid, outcome: .Halted, note: "steering call cancelled; outcome unknown" })
-                return (false, did_read)
-            }
-            if w.cancelling_task is .Some((task_id, kind, _)) && w.protocol.outstanding().is_some() {
-                let id_copy = task_id.clone()
-                let kind_copy = kind
-                w.cancelling_task = .None
-                w.events.push(.Task(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Running, background: false }))
-                return (false, did_read)
-            }
             if (turn_status is .Some(.Running | .Stopping)) && w.request.is_some() && w.ready && w.protocol.is_idle() {
                 w.active_tickets.clear()
                 w.request = .None
@@ -722,25 +706,7 @@ priv fn Worker.step_once(
             }
             fail acp.Error.Cancelled
         }
-        e => {
-            if (e is acp.Error.Refused) && w.config_req.is_some() {
-                w.config_req = .None
-                fail acp.Error.Refused
-            }
-            if (e is acp.Error.Refused) && w.steering is .Some((qid, _)) && w.protocol.outstanding().is_some() {
-                w.steering = .None
-                w.events.push(.SteerResult { id: qid, outcome: .Halted, note: "steering call refused; outcome unknown" })
-                return (false, did_read)
-            }
-            if (e is acp.Error.Refused) && w.cancelling_task is .Some((task_id, kind, _)) && w.protocol.outstanding().is_some() {
-                let id_copy = task_id.clone()
-                let kind_copy = kind
-                w.cancelling_task = .None
-                w.events.push(.Task(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Running, background: false }))
-                return (false, did_read)
-            }
-            fail e
-        }
+        e => fail e
     }
     let barrier = false
     match received {
@@ -859,6 +825,29 @@ priv fn Worker.step_once(
             }
         }
         .Controlled(_, _) | .AuthChanged(_) | .ElicitationComplete(_) => {}
+        .ControlFailed(req_id, err) => {
+            if w.config_req == .Some(req_id) {
+                w.config_req = .None
+                fail err
+            }
+            if w.steering is .Some((qid, steer_id)) && steer_id == req_id {
+                w.steering = .None
+                let note = if err == .Cancelled {
+                    "steering call cancelled; outcome unknown"
+                } else {
+                    "steering call refused; outcome unknown"
+                }
+                w.events.push(.SteerResult { id: qid, outcome: .Halted, note })
+                return (false, did_read)
+            }
+            if w.cancelling_task is .Some((task_id, kind, cancel_id)) && cancel_id == req_id {
+                let id_copy = task_id.clone()
+                let kind_copy = kind
+                w.cancelling_task = .None
+                w.events.push(.Task(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Running, background: false }))
+                return (false, did_read)
+            }
+        }
         .Listed(_) | .Closed | .Deleted | .Replay(_) | .Inserted(_) | .Unknown(_, _) => {}
     }
     w.flush(now)?

@@ -289,8 +289,11 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
         }
         .SideCancelErr => {
             let .Some(sid) = sut.side_id else { fail .Mismatch }
-            let res = try sut.client.receive(err_resp(sid, -32800, "cancelled")?)
-            if !(res is .Err(.Cancelled)) { sut.inv_ok = false }
+            let phase_before = acp_obs_phase(sut.client.phase)
+            let res = sut.client.receive(err_resp(sid, -32800, "cancelled")?)?
+            if res != .ControlFailed(sid, .Cancelled) || acp_obs_phase(sut.client.phase) != phase_before {
+                sut.inv_ok = false
+            }
             sut.side_id = .None
         }
         .AskQuestion => {
@@ -493,4 +496,68 @@ test "v1 vs v2 wire differences, version guards, error recovery, and control ID 
     let .Some(cls_id) = c5.outstanding() else { assert false; return }
     assert c5.receive(ok_resp(cls_id, "{}")?)? == .Closed
     assert c5.tokens.is_none() && c5.last_message.is_none() && c5.offers.config_options.is_empty()
+}
+
+test "side-RPC errors return ControlFailed and preserve active phase in Working, Inserted, and Idle" {
+    // ACP v1 .Working: steering cancel (-32800) and generic refusal (-32000) keep turn alive.
+    let v1 = Client.new()
+    let _ = init_with_caps(mut v1, .V1, V1_CAPS_JSON)?
+    let _ = v1.open("/work")?
+    let .Some(open1) = v1.outstanding() else { assert false; return }
+    let _ = v1.receive(ok_resp(open1, "{\"sessionId\":\"s1\"}")?)?
+    let p1 = v1.prompt("run")?
+    let st_cancel = v1.steer("nudge-cancel")?
+    assert v1.receive(err_resp(st_cancel.id, -32800, "cancelled")?)? == .ControlFailed(st_cancel.id, .Cancelled)
+    assert !v1.has_side_pending()
+    assert v1.phase is .Working
+    let st_refuse = v1.steer("nudge-refuse")?
+    assert v1.receive(err_resp(st_refuse.id, -32000, "refused")?)? == .ControlFailed(st_refuse.id, .Refused)
+    assert !v1.has_side_pending()
+    assert v1.phase is .Working
+    let chunk1 = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"still alive\"}}}}"
+    assert v1.receive(chunk1)? == .Text("still alive")
+    assert v1.receive(ok_resp(p1.id, "{\"stopReason\":\"end_turn\"}")?)? == .Ended(.Complete)
+    assert v1.is_idle()
+
+    // ACP v2 .Inserted: tool_call/cancel and terminal/cancel errors keep turn alive.
+    let v2 = Client.new()
+    let _ = init_with_caps(mut v2, .V2, V2_CAPS_JSON)?
+    let _ = v2.open("/work")?
+    let .Some(open2) = v2.outstanding() else { assert false; return }
+    let _ = v2.receive(ok_resp(open2, "{\"sessionId\":\"s2\"}")?)?
+    let p2 = v2.prompt("build")?
+    assert v2.receive(ok_resp(p2.id, "{\"messageId\":\"u2\"}")?)? is .Inserted(_)
+    assert v2.phase is .Inserted && v2.outstanding().is_none()
+
+    let ct1 = v2.control(.CancelTool(ToolId { value: "tc-1" }))?
+    assert v2.receive(err_resp(ct1.id, -32800, "cancelled")?)? == .ControlFailed(ct1.id, .Cancelled)
+    assert !v2.has_side_pending()
+    assert v2.phase is .Inserted
+
+    let cterm = v2.control(.CancelTerminal(TerminalId { value: "term-1" }))?
+    assert v2.receive(err_resp(cterm.id, -32000, "refused")?)? == .ControlFailed(cterm.id, .Refused)
+    assert !v2.has_side_pending()
+    assert v2.phase is .Inserted
+
+    let chunk2 = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m2\",\"content\":{\"type\":\"text\",\"text\":\"kept streaming\"}}}}"
+    assert v2.receive(chunk2)? == .Text("kept streaming")
+    let done2 = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}"
+    assert v2.receive(done2)? == .Ended(.Complete)
+    assert v2.is_idle()
+
+    // ACP v2 .Idle: background tool_call/cancel errors keep client alive and idle.
+    let bg_cancel = v2.control(.CancelTool(ToolId { value: "bg-tc" }))?
+    assert v2.receive(err_resp(bg_cancel.id, -32800, "cancelled")?)? == .ControlFailed(bg_cancel.id, .Cancelled)
+    assert !v2.has_side_pending()
+    assert v2.is_idle()
+
+    let bg_refuse = v2.control(.CancelTerminal(TerminalId { value: "bg-term" }))?
+    assert v2.receive(err_resp(bg_refuse.id, -32000, "refused")?)? == .ControlFailed(bg_refuse.id, .Refused)
+    assert !v2.has_side_pending()
+    assert v2.is_idle()
+
+    // Session remains healthy for the next turn.
+    let p3 = v2.prompt("next")?
+    assert v2.receive(ok_resp(p3.id, "{\"messageId\":\"u3\"}")?)? is .Inserted(_)
+    assert v2.phase is .Inserted
 }
