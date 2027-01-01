@@ -461,7 +461,7 @@ test "BucketManager property: fixed-window reset, in-flight reservation, saturat
         }
         assert((try classify_response(resp_120s)) == .Err(.RateLimited { retry_after_ms: 120_000u64, global: false }))
         let custom_mgr = BucketManager.new(BucketConfig { max_retry_ns: 180_000_000_000u64 })
-        let dec = custom_mgr.record_rate_limit(RouteKey.CreateMessage(ChannelId.new(7)), 120_000i64, false, 0, 1_000_000u64)
+        let dec = custom_mgr.record_rate_limit(RouteKey.CreateMessage(ChannelId.new(7)), 120_000i64, .User, 0, 1_000_000u64)
         assert(dec == .RetryAfter { wait_ns: 120_000_000_000u64, next_attempt: 1, global: false })
     }
 
@@ -520,22 +520,26 @@ test "BucketManager property: fixed-window reset, in-flight reservation, saturat
                 }
                 2 => {
                     let raw_ms = t.int_span(-500, 120_000)
-                    let is_global = t.bool()
-                    let dec = mgr.record_rate_limit(RouteKey.CreateMessage(ch_a), raw_ms, is_global, attempts_a, now_ns)
+                    let scope: RateLimitScope = match t.uint_span(0, 2) {
+                        0 => .User
+                        1 => .Global
+                        _ => .Shared
+                    }
+                    let dec = mgr.record_rate_limit(RouteKey.CreateMessage(ch_a), raw_ms, scope, attempts_a, now_ns)
                     let expected_wait = independent_expected_wait_ns(raw_ms, MIN_RETRY_DELAY_NS, MAX_RETRY_DELAY_NS)
                     assert(expected_wait >= MIN_RETRY_DELAY_NS && expected_wait <= MAX_RETRY_DELAY_NS)
                     if raw_ms <= 0 { let _ = rt.sometimes("zero_or_neg_clamped", true) }
-                    if is_global {
-                        global_until = std.num.max(global_until, now_ns.saturating_add(expected_wait))
-                    } else {
-                        route_a_until = std.num.max(route_a_until, now_ns.saturating_add(expected_wait))
+                    match scope {
+                        .Global => global_until = std.num.max(global_until, now_ns.saturating_add(expected_wait))
+                        .User => route_a_until = std.num.max(route_a_until, now_ns.saturating_add(expected_wait))
+                        .Shared => {}
                     }
                     if attempts_a >= max_retries {
                         assert(dec == .Exhausted)
                         let _ = rt.sometimes("exhausted", true)
                         attempts_a = 0
                     } else {
-                        assert(dec == .RetryAfter { wait_ns: expected_wait, next_attempt: attempts_a + 1, global: is_global })
+                        assert(dec == .RetryAfter { wait_ns: expected_wait, next_attempt: attempts_a + 1, global: scope == .Global })
                         attempts_a += 1
                     }
                 }

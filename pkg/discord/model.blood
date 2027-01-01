@@ -282,7 +282,7 @@ pub struct ReadHistoryRequest {
 @derive(Eq, Show)
 pub enum Error {
     Malformed(str)
-    RateLimited { retry_after_ms: u64, global: bool }
+    RateLimited { retry_after_ms: u64, global: bool, scope: RateLimitScope = .User }
     Unauthorized
     Forbidden { code: Option<u64> }
     NotFound { code: Option<u64> }

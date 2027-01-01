@@ -94,23 +94,40 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     assert(gw.receive(stale_dispatch, t_hb3 + 3_000, 7)? == .Some(.Unknown { event_type: "TYPING_START" }))
     assert(gw.seq() == .Some(high_seq))
 
-    // 6. Op 7 Reconnect preserves session for Resume and subsequent closed() does NOT double-schedule!
+    // 6. Op 7 Reconnect preserves session for Resume and subsequent resumable close (4000) does NOT double-schedule!
     assert(gw.receive(server.emit_reconnect_op7(), t_hb3 + 4_000, 8)? is .Some(.ReconnectRequired { fresh: false, .. }))
     assert(gw.can_resume())
     assert(gw.reconnect_attempts() == 1)
-    assert(gw.closed(.Some(1000), 8).is_none())
+    assert(gw.closed(.Some(4000), 8).is_none())
     assert(gw.reconnect_attempts() == 1)
 
-    // Reconnect (Hello -> Resumed) then Op 9 resumable=true preserves session without double-scheduling on close.
+    // Reconnect (Hello -> Resumed) then Op 9 resumable=true preserves session with 1-5s jitter.
     assert(gw.receive(server.connect_gateway(10_000), t_hb3 + 4_500, 8)?.is_none())
     let _ = gw.take_output()
-    assert(gw.receive(server.emit_invalid_session(true), t_hb3 + 5_000, 9)? is .Some(.ReconnectRequired { fresh: false, .. }))
+    let .Some(.ReconnectRequired { fresh: op9_true_fresh, after_ms: op9_true_ms }) =
+        gw.receive(server.emit_invalid_session(true), t_hb3 + 5_000, 2_500)? else {
+        assert false
+        return
+    }
+    assert(!op9_true_fresh)
+    assert(op9_true_ms >= 1_000 && op9_true_ms <= 5_000)
     assert(gw.can_resume())
     let attempts_after_op9_true = gw.reconnect_attempts()
-    assert(gw.closed(.Some(1000), 9).is_none())
+    assert(gw.closed(.Some(4000), 9).is_none())
     assert(gw.reconnect_attempts() == attempts_after_op9_true)
 
-    // Reconnect then Op 9 resumable=false resets fresh and subsequent close does not double-schedule.
+    // Reconnect then Op 9 resumable=false resets fresh with 1-5s jitter across rand edge values.
+    for seed in [0u64, 1_234u64, 4_000u64, 999_999u64] {
+        let g = GatewaySession.new(token, Intents.default_bot())
+        assert(g.receive(server.connect_gateway(10_000), 0, 1)?.is_none())
+        let _ = g.take_output()
+        let .Some(.ReconnectRequired { fresh: f, after_ms: ms }) = g.receive(server.emit_invalid_session(false), 1_000, seed)? else {
+            assert false
+            return
+        }
+        assert(f && ms >= 1_000 && ms <= 5_000)
+    }
+
     assert(gw.receive(server.connect_gateway(10_000), t_hb3 + 5_500, 9)?.is_none())
     let _ = gw.take_output()
     let .Some(.ReconnectRequired { fresh, after_ms }) = gw.receive(server.emit_invalid_session(false), t_hb3 + 6_000, 10)? else {
@@ -121,6 +138,28 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     assert(after_ms >= 1_000 && after_ms <= MAX_BACKOFF_MS)
     assert(!gw.can_resume())
     assert(gw.closed(.Some(1000), 10).is_none())
+
+    // Non-resumable close codes (1000, 1001, 4003, 4007, 4008, 4009) clear resume state (fresh: true),
+    // while 1006 and 4000 remain resumable (fresh: false).
+    let ok_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://gateway-us-east1-b.discord.gg\"}}"
+    for code in [1000u16, 1001u16, 4003u16, 4007u16, 4008u16, 4009u16] {
+        let g = GatewaySession.new(token, Intents.default_bot())
+        assert(g.receive(server.connect_gateway(10_000), 0, 1)?.is_none())
+        let _ = g.take_output()
+        assert(g.receive(ok_ready, 1_000, 2)? is .Some(.Ready(_)))
+        assert(g.can_resume())
+        assert(g.closed(.Some(code), 3) is .Some(.ReconnectRequired { fresh: true, .. }))
+        assert(!g.can_resume())
+    }
+    for code in [1006u16, 4000u16] {
+        let g = GatewaySession.new(token, Intents.default_bot())
+        assert(g.receive(server.connect_gateway(10_000), 0, 1)?.is_none())
+        let _ = g.take_output()
+        assert(g.receive(ok_ready, 1_000, 2)? is .Some(.Ready(_)))
+        assert(g.can_resume())
+        assert(g.closed(.Some(code), 3) is .Some(.ReconnectRequired { fresh: false, .. }))
+        assert(g.can_resume())
+    }
 
     // 7. Fatal close code permanently stops session.
     assert(gw.closed(.Some(4004), 11) == .Some(.Fatal(.InvalidToken)))

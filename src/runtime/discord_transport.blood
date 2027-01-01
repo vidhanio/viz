@@ -7,7 +7,7 @@
 /// with zero production test flags.
 namespace viz.runtime
 
-priv const DISCORD_USER_AGENT: str = "viz (https://github.com/vidhanio/viz, 0.2.0)"
+priv const DISCORD_USER_AGENT: str = "DiscordBot (https://github.com/vidhanio/viz, 0.2.0)"
 priv const DISCORD_REST_CONNECT_MS: u64 = 5_000u64
 priv const DISCORD_REST_HEADERS_MS: u64 = 10_000u64
 priv const DISCORD_REST_TOTAL_MS: u64 = 15_000u64
@@ -45,6 +45,17 @@ pub struct DiscordTransportError {
     pub detail: str
 }
 
+/// Close mode for `DiscordTransport.ws_close`.
+/// Per Discord Gateway v10 & Serenity/Twilight, sending RFC 6455 close code `1000`
+/// invalidates the session server-side, so resumable reconnects must use non-1000 (`4000`).
+@derive(Copy, Eq, Show)
+pub enum WsCloseMode {
+    /// Graceful shutdown or non-resumable stop (RFC 6455 close code `1000`).
+    Shutdown
+    /// Resumable reconnect (close code `4000`, keeping the Discord session resumable).
+    Reconnect
+}
+
 /// Strictly non-blocking transport service for Discord REST and Gateway WebSocket I/O.
 pub service DiscordTransport {
     /// Enqueues one Discord v10 REST request for asynchronous execution without blocking.
@@ -57,8 +68,8 @@ pub service DiscordTransport {
     fn ws_poll(handle: GatewayHandle) -> GatewayPoll
     /// Non-blockingly enqueues one Gateway JSON text frame to send on `handle`.
     fn ws_send(handle: GatewayHandle, frame: str) fails { DiscordTransportError }
-    /// Non-blockingly signals `handle` to close and releases its local queues.
-    fn ws_close(handle: GatewayHandle)
+    /// Non-blockingly signals `handle` to close with `mode` (`Shutdown` = 1000, `Reconnect` = 4000).
+    fn ws_close(handle: GatewayHandle, mode: WsCloseMode)
 }
 
 // --- Background live transport implementation (`http` + `tls` + `std.tasks`) ---
@@ -69,15 +80,20 @@ priv struct LiveRestJob {
     priv req: discord.RestRequest
 }
 
+priv enum LiveWsOutbound {
+    Text(str)
+    Close(WsCloseMode)
+}
+
 priv linear struct LiveWsOpenCmd {
     priv url: str
-    priv send_rx: std.sync.Channel<str>
+    priv send_rx: std.sync.Channel<LiveWsOutbound>
     priv ev_tx: std.sync.Sink<GatewayPoll>
 }
 
 priv linear struct LiveWsHandleSlot {
     priv id: u64
-    priv send_tx: std.sync.Sink<str>
+    priv send_tx: std.sync.Sink<LiveWsOutbound>
     priv ev_rx: std.sync.Channel<GatewayPoll>
 }
 
@@ -339,10 +355,10 @@ priv fn live_ws_conn_task(
             conn.abort()
             return
         }
-        // 1. Drain all queued outbound Gateway frames; exit on ws_close (.Closed).
-        let closed_by_local = loop {
+        // 1. Drain all queued outbound Gateway frames; exit on explicit Close(mode) or channel close.
+        let close_mode_opt: Option<WsCloseMode> = loop {
             match send_rx.try_recv() {
-                .Ok(frame) => {
+                .Ok(.Text(frame)) => {
                     let send_dl = std.u64.saturating_add(std.sys.Clock.now(), DISCORD_WS_SEND_NS)
                     if (try conn.send_text(frame, send_dl)).is_err() {
                         let _ = ev_tx.try_send(.Closed(.None))
@@ -350,12 +366,17 @@ priv fn live_ws_conn_task(
                         return
                     }
                 }
-                .Err(.Empty) => break false
-                .Err(.Closed) => break true
+                .Ok(.Close(mode)) => break .Some(mode)
+                .Err(.Empty) => break .None
+                .Err(.Closed) => break .Some(.Shutdown)
             }
         }
-        if closed_by_local {
-            conn.close(http.WsClose.normal(), DISCORD_WS_CLOSE_MS)
+        if close_mode_opt is .Some(mode) {
+            let ws_close = match mode {
+                .Shutdown => http.WsClose.normal()
+                .Reconnect => (try http.WsClose.try_new(4000u16, "reconnect")).ok().unwrap_or(http.WsClose.normal())
+            }
+            conn.close(ws_close, DISCORD_WS_CLOSE_MS)
             return
         }
         // 2. Poll inbound frames for up to 20ms, looping past Ping/Pong/Binary/Opened control events.
@@ -465,7 +486,7 @@ pub layer LiveDiscordTransport(move bus: LiveDiscordBus): DiscordTransport {
     }
 
     fn ws_open(_name: str, url: str) -> GatewayHandle fails { DiscordTransportError } {
-        let send_ch = std.sync.Channel.unbounded<str>()
+        let send_ch = std.sync.Channel.unbounded<LiveWsOutbound>()
         let send_tx = send_ch.sink()
         let ev_ch = std.sync.Channel.unbounded<GatewayPoll>()
         let ev_tx = ev_ch.sink()
@@ -521,7 +542,7 @@ pub layer LiveDiscordTransport(move bus: LiveDiscordBus): DiscordTransport {
     fn ws_send(handle: GatewayHandle, frame: str) fails { DiscordTransportError } {
         let ok = bus.ws_handles.with { mut tbl =>
             let .Some(idx) = live_ws_table_find(tbl.slots, handle) else { return false }
-            match tbl.slots[idx].send_tx.try_send(frame.clone()) {
+            match tbl.slots[idx].send_tx.try_send(.Text(frame.clone())) {
                 .Ok(_) => true
                 .Err(_) => {
                     live_ws_table_remove_at(mut tbl.slots, idx)
@@ -534,9 +555,10 @@ pub layer LiveDiscordTransport(move bus: LiveDiscordBus): DiscordTransport {
         }
     }
 
-    fn ws_close(handle: GatewayHandle) {
+    fn ws_close(handle: GatewayHandle, mode: WsCloseMode) {
         bus.ws_handles.with { mut tbl =>
             if live_ws_table_find(tbl.slots, handle) is .Some(idx) {
+                let _ = tbl.slots[idx].send_tx.try_send(.Close(mode))
                 live_ws_table_remove_at(mut tbl.slots, idx)
             }
         }

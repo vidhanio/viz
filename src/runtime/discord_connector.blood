@@ -1097,13 +1097,13 @@ priv fn dc_handle_rest_error(
     now_ns: u64,
 ) -> DeliveryOutcome {
     match err {
-        .RateLimited { retry_after_ms, global } => {
+        .RateLimited { retry_after_ms, scope, .. } => {
             let attempt = if c.deliveries[idx].attempts > 0 { c.deliveries[idx].attempts - 1 } else { 0 }
-            match c.buckets.record_rate_limit(route, retry_after_ms.to_i64(), global, attempt, now_ns) {
+            match c.buckets.record_rate_limit(route, retry_after_ms.to_i64(), scope, attempt, now_ns) {
                 .RetryAfter { wait_ns, .. } => {
                     c.deliveries[idx].next_attempt_ns = now_ns.saturating_add(wait_ns)
                     c.deliveries[idx].outcome = .Pending
-                    dc_log(mut c, "429 rate limited (global=$global); retry scheduled after ${wait_ns / DC_NS_PER_MS}ms")
+                    dc_log(mut c, "429 rate limited (scope=$scope); retry scheduled after ${wait_ns / DC_NS_PER_MS}ms")
                 }
                 .Exhausted => {
                     let reason = "rate limit retries exhausted"

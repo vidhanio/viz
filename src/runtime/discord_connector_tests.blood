@@ -816,9 +816,9 @@ test "discord connector: pre-HELLO close, HELLO timeout, protocol error, check_s
     let _ = dc_handshake(mut conn, mut server, secrets, 1_000 * DC_TEST_MS)?
     assert(conn.phase() == .Ready && conn.can_resume())
 
-    // 2. Simulate resumable disconnect -> reconnect attempt that closes BEFORE HELLO arrives:
+    // 2. Simulate resumable disconnect (1006) -> reconnect attempt that closes BEFORE HELLO arrives:
     //    must transition .Connecting -> .Reconnecting { fresh: true } and clear stale resume state!
-    let _ = conn.on_gateway_closed(.Some(1001), 2_000 * DC_TEST_MS, 0)
+    let _ = conn.on_gateway_closed(.Some(1006), 2_000 * DC_TEST_MS, 0)
     assert(conn.phase() is .Reconnecting { fresh: false, .. } && conn.can_resume())
 
     conn.connect(secrets, 10_000 * DC_TEST_MS)?
@@ -858,7 +858,7 @@ test "discord connector: pre-HELLO close, HELLO timeout, protocol error, check_s
         _ => { assert(false); return }
     }
     let _ = dc_handshake(mut conn, mut server, secrets, ready_at3)?
-    assert(conn.phase() == .Ready)
+    assert(conn.phase() == .Ready && conn.can_resume())
 
     // 6. Explicit send to disallowed channel is refused; explicit sequential sends deliver cleanly!
     assert(conn.enqueue_send(DeliveryId { value: 10 }, denied_ch, "blocked channel") is .Refused(_))
@@ -869,6 +869,11 @@ test "discord connector: pre-HELLO close, HELLO timeout, protocol error, check_s
     let .Some((id1, out1)) = dc_pump_one_rest(mut conn, mut server, secrets, t_send + 100 * DC_TEST_MS) else { assert(false); return }
     assert(id0 == DeliveryId { value: 20 } && out0.is_delivered())
     assert(id1 == DeliveryId { value: 21 } && out1.is_delivered())
+
+    // 6b. Non-resumable close code 1001 transitions to fresh reconnect and clears resume state.
+    let ev_1001 = conn.on_gateway_closed(.Some(1001), t_send + 500 * DC_TEST_MS, 0)
+    assert(ev_1001 is .Some(.ReconnectScheduled { fresh: true, .. }))
+    assert(conn.phase() is .Reconnecting { fresh: true, .. } && !conn.can_resume())
 
     // 7. Repeated check_secret calls when already .Stopped(.SecretRemoved) do NOT spam diagnostics!
     let empty_secrets = SecretProvider.new()

@@ -47,6 +47,6 @@ test "readme: safe chunking and 429 zero-delay clamp" {
 
     let buckets = discord.BucketManager.new()
     let route = discord.RouteKey.CreateMessage(discord.ChannelId.new(300))
-    let retry = buckets.record_rate_limit(route, 0, false, 0, 1_000_000_000)
+    let retry = buckets.record_rate_limit(route, 0, .User, 0, 1_000_000_000)
     assert(retry == .RetryAfter { wait_ns: discord.MIN_RETRY_DELAY_NS, next_attempt: 1, global: false })
 }

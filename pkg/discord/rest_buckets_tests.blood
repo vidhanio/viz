@@ -136,7 +136,7 @@ test "REST send, multipart upload, edit, and response classification" {
         status: 429
         body: "{\"retry_after\":-5.0,\"global\":true}"
     })
-    assert(rl_neg == .Err(.RateLimited { retry_after_ms: MIN_RETRY_DELAY_MS, global: true }))
+    assert(rl_neg == .Err(.RateLimited { retry_after_ms: MIN_RETRY_DELAY_MS, global: true, scope: .Global }))
 
     let rl_header = try classify_response(RestResponse {
         status: 429
@@ -146,7 +146,18 @@ test "REST send, multipart upload, edit, and response classification" {
         ]
         body: "not json"
     })
-    assert(rl_header == .Err(.RateLimited { retry_after_ms: 1500, global: true }))
+    assert(rl_header == .Err(.RateLimited { retry_after_ms: 1500, global: true, scope: .Global }))
+
+    let rl_shared_resp = RestResponse {
+        status: 429
+        headers: [
+            Header { name: "Retry-After", value: "2.5" }
+            Header { name: "X-RateLimit-Scope", value: "shared" }
+        ]
+        body: "{\"retry_after\":2.5,\"global\":false}"
+    }
+    assert(rl_shared_resp.rate_limit_headers().scope == .Shared)
+    assert((try classify_response(rl_shared_resp)) == .Err(.RateLimited { retry_after_ms: 2500, global: false, scope: .Shared }))
 }
 
 test "BucketManager clamps 0/negative retry delays, enforces global/shared buckets, and bounds retries" {
@@ -195,13 +206,26 @@ test "BucketManager clamps 0/negative retry delays, enforces global/shared bucke
     assert(mgr.acquire(r2, t0 + 100 * ratelimit.NS_PER_MS) == .Allowed)
     assert(!mgr.is_blocked(r1, t0 + 500 * ratelimit.NS_PER_MS))
 
+    // Shared-scope 429 (X-RateLimit-Scope: shared) backs off this request WITHOUT poisoning
+    // the bot's own per-route bucket window or global limiter!
+    let t_shared = t0 + 1_000_000_000
+    assert(mgr.record_rate_limit(r1, 5_000, .Shared, 0, t_shared) == .RetryAfter {
+        wait_ns: 5_000 * ratelimit.NS_PER_MS
+        next_attempt: 1
+        global: false
+    })
+    assert(!mgr.is_blocked(r1, t_shared + 1_000_000))
+    assert(mgr.global_blocked_until() == 0)
+    assert(mgr.acquire(r1, t_shared + 1_000_000) == .Allowed)
+    assert(mgr.record_rate_limit(r1, 5_000, .Shared, 3, t_shared) == .Exhausted)
+
     // Global 429 blocks all routes and stops retrying after max_retries.
     let t1 = t0 + 2_000_000_000
-    assert(mgr.record_rate_limit(r1, 0, true, 0, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 1, global: true })
+    assert(mgr.record_rate_limit(r1, 0, .Global, 0, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 1, global: true })
     assert(mgr.acquire(r2, t1 + 10_000_000) == .Wait { wait_ns: MIN_RETRY_DELAY_NS - 10_000_000, global: true })
-    assert(mgr.record_rate_limit(r1, 0, true, 1, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 2, global: true })
-    assert(mgr.record_rate_limit(r1, 0, true, 2, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 3, global: true })
-    assert(mgr.record_rate_limit(r1, 0, true, 3, t1) == .Exhausted)
+    assert(mgr.record_rate_limit(r1, 0, .Global, 1, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 2, global: true })
+    assert(mgr.record_rate_limit(r1, 0, .Global, 2, t1) == .RetryAfter { wait_ns: MIN_RETRY_DELAY_NS, next_attempt: 3, global: true })
+    assert(mgr.record_rate_limit(r1, 0, .Global, 3, t1) == .Exhausted)
 
     // Idle pruning cleans expired windows.
     let pruned = mgr.prune_idle(t1 + 10_000_000_000)

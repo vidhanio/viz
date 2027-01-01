@@ -360,7 +360,9 @@ priv struct drt_LocalNet {
     priv server: discord.LocalDiscord
     priv next_handle: u64 = 1u64
     priv open_handles: Set<u64> = Set.new<u64>()
+    priv handle_names: Map<u64, str> = Map.new<u64, str>()
     priv closed_count: u64 = 0u64
+    priv close_modes: Vec<(str, WsCloseMode)> = []
     priv queues: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
     priv pending_close: Map<u64, Option<u16>> = Map.new<u64, Option<u16>>()
     priv rest_done: Vec<RestCompletion> = []
@@ -400,7 +402,7 @@ priv layer LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<drt_LocalNe
         }
     }
 
-    fn ws_open(_name: str, _url: str) -> GatewayHandle fails { DiscordTransportError } {
+    fn ws_open(name: str, _url: str) -> GatewayHandle fails { DiscordTransportError } {
         let opened: Option<GatewayHandle> = net.with_mutex { mut st =>
             if st.fail_next_ws_open {
                 st.fail_next_ws_open = false
@@ -409,6 +411,7 @@ priv layer LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<drt_LocalNe
             let id = st.next_handle
             st.next_handle += 1u64
             let _ = st.open_handles.insert(id)
+            st.handle_names.insert(id, name.clone())
             let hello = st.server.connect_gateway(10_000u64)
             st.queues.insert(id, [hello])
             .Some(GatewayHandle { id })
@@ -456,12 +459,14 @@ priv layer LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<drt_LocalNe
         if !ok { fail DiscordTransportError { detail: "local gateway handle closed" } }
     }
 
-    fn ws_close(handle: GatewayHandle) {
+    fn ws_close(handle: GatewayHandle, mode: WsCloseMode) {
         net.with_mutex { mut st =>
             if st.open_handles.remove(handle.id) {
+                let name = st.handle_names.remove(handle.id) ?? ""
                 let _ = st.queues.remove(handle.id)
                 let _ = st.pending_close.remove(handle.id)
                 st.closed_count += 1u64
+                st.close_modes.push((name, mode))
             }
         }
     }
@@ -930,7 +935,26 @@ allowed_channels = ["810"]
         let discord.Deed.Posted { channel: posted_ch, reply_to: posted_reply, content: posted_text, .. } = dm_deeds[0] else { assert(false); return }
         assert(posted_ch == dm_ch && posted_reply == .Some(dm_msg_id) && posted_text == "DM status: green")
 
-        // 4. REST 401 transitions "ops" to .Stopped(.InvalidToken) AND immediately closes its open WS handle in the same tick!
+        // 3b. Required DiscordBot User-Agent & Op 7 resumable reconnect closes with WsCloseMode.Reconnect (4000).
+        assert(DISCORD_USER_AGENT.starts_with("DiscordBot ("))
+        net_shared.with_mutex { mut st =>
+            let op7 = st.server.emit_reconnect_op7()
+            for hid in st.open_handles.items_view() {
+                if st.handle_names.lookup(hid) == .Some("alt") {
+                    let q = st.queues.remove(hid) ?? []
+                    q.push(op7.clone())
+                    st.queues.insert(hid, q)
+                }
+            }
+        }
+        now_ns += 50u64 * DRT_MS
+        assert(driver.step(mut r, ops, now_ns, wall)?)
+        let alt_reconnected = net_shared.with_mutex { st =>
+            st.close_modes.contains(("alt", WsCloseMode.Reconnect))
+        }
+        assert(alt_reconnected)
+
+        // 4. REST 401 transitions "ops" to .Stopped(.InvalidToken) AND immediately closes its open WS handle with .Shutdown (1000)!
         net_shared.with_mutex { mut st =>
             st.server.queue_rest_fault(.Refuse { status: 401, code: .None })
         }
@@ -959,8 +983,12 @@ allowed_channels = ["810"]
             .None
         }
         assert(ops_401 is .Some(i) && i.state == .Stopped)
-        // Only "alt"'s WS handle remains open (ops's handle was closed immediately on 401).
+        let ops_shutdown = net_shared.with_mutex { st =>
+            st.close_modes.contains(("ops", WsCloseMode.Shutdown))
+        }
+        assert(ops_shutdown)
+        // Neither handle remains open ("alt" is awaiting reconnect backoff, "ops" stopped on 401).
         let open_after_401 = net_shared.with_mutex { st => st.open_handles.len() }
-        assert(open_after_401 == 1u64)
+        assert(open_after_401 == 0u64)
     }
 }

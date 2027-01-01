@@ -207,7 +207,14 @@ pub fn GatewaySession.closed(mut s: GatewaySession, code: Option<u16>, rand_u64:
         s.resume_url = .None
         return .Some(.Fatal(reason))
     }
-    let fresh = code is .Some(4007u16) | .Some(4009u16)
+    // Per Discord Gateway v10 spec & Serenity/Twilight, server close codes 1000, 1001,
+    // 4003, 4007, 4008, and 4009 invalidate the session server-side -> reconnect fresh.
+    let fresh = code is .Some(1000u16)
+        | .Some(1001u16)
+        | .Some(4003u16)
+        | .Some(4007u16)
+        | .Some(4008u16)
+        | .Some(4009u16)
     if s.phase is .Disconnected {
         if fresh {
             s.session_id = .None
@@ -286,12 +293,10 @@ priv fn handle_invalid_session(mut s: GatewaySession, raw_d: str, rand_u64: u64)
         }
         return .None
     }
-    if resumable {
-        return .Some(schedule_reconnect(mut s, false, 0, rand_u64))
-    }
-    // Discord recommends waiting 1-5 seconds before fresh Identify after non-resumable op 9.
-    let min_wait_ms = 1_000 + (rand_u64 % 4_001)
-    .Some(schedule_reconnect(mut s, true, min_wait_ms, rand_u64))
+    // Per Discord Gateway v10 spec & Serenity/Twilight, wait 1-5 seconds randomized
+    // jitter before reconnecting after Opcode 9 Invalid Session (resumable or fresh).
+    let min_wait_ms = 1_000u64 + (rand_u64 % 4_001u64)
+    .Some(schedule_reconnect(mut s, !resumable, min_wait_ms, rand_u64))
 }
 
 priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<GatewayEvent> fails { Error } {

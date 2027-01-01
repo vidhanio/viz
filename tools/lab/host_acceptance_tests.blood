@@ -539,7 +539,7 @@ priv layer acc_LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<acc_Loc
         if !ok { fail viz.runtime.DiscordTransportError { detail: "local gateway handle closed" } }
     }
 
-    fn ws_close(handle: viz.runtime.GatewayHandle) {
+    fn ws_close(handle: viz.runtime.GatewayHandle, _mode: viz.runtime.WsCloseMode) {
         net.with_mutex { mut st =>
             if st.open_handles.remove(handle.id) {
                 let _ = st.queues.remove(handle.id)

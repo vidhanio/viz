@@ -489,7 +489,7 @@ priv fn dr_close_all_handles(mut d: DiscordDriver) needs { DiscordTransport } {
     let names = d.handles.keys_view().to_vec()
     for name in names {
         if d.handles.remove(name) is .Some(h) {
-            DiscordTransport.ws_close(h)
+            DiscordTransport.ws_close(h, .Shutdown)
         }
     }
 }
@@ -568,7 +568,7 @@ priv fn dr_flush_gateway_output(
     for frame in frames {
         if (try DiscordTransport.ws_send(handle, frame.expose().to_owned())) is .Err(err) {
             if d.handles.remove(name) is .Some(h) {
-                DiscordTransport.ws_close(h)
+                DiscordTransport.ws_close(h, .Reconnect)
             }
             let _ = dr_on_closed_quiet(mut d, name, .None, now_ns, dr_rand_u64())
             dr_log(d, ops, name, .Warn, "discord_gateway_send_error", err.detail)
@@ -595,13 +595,13 @@ priv fn dr_handle_connector_event(
         }
         .ReconnectScheduled { fresh, after_ms } => {
             if d.handles.remove(name) is .Some(h) {
-                DiscordTransport.ws_close(h)
+                DiscordTransport.ws_close(h, if fresh { .Shutdown } else { .Reconnect })
             }
             dr_log(d, ops, name, .Warn, "discord_reconnect_scheduled", "fresh=$fresh after_ms=$after_ms")
         }
         .Disconnected { reason, resumable } => {
             if d.handles.remove(name) is .Some(h) {
-                DiscordTransport.ws_close(h)
+                DiscordTransport.ws_close(h, if resumable { .Reconnect } else { .Shutdown })
             }
             dr_log(d, ops, name, .Warn, "discord_disconnected", "resumable=$resumable reason=$reason")
         }
@@ -1117,7 +1117,7 @@ pub fn DiscordDriver.step(
                     let post_phase = (try d.hub.phase(done.connector)).ok() ?? .Disconnected
                     if post_phase is .Stopped(_) {
                         if d.handles.remove(done.connector) is .Some(h) {
-                            DiscordTransport.ws_close(h)
+                            DiscordTransport.ws_close(h, .Shutdown)
                         }
                     }
                 }
@@ -1138,7 +1138,7 @@ pub fn DiscordDriver.step(
         let name = cfg.name
         if !cfg.enabled {
             if d.handles.remove(name) is .Some(h) {
-                DiscordTransport.ws_close(h)
+                DiscordTransport.ws_close(h, .Shutdown)
                 did_work = true
             }
             continue
@@ -1153,7 +1153,7 @@ pub fn DiscordDriver.step(
             let retry_at = d.connect_retry_after.lookup(name) ?? 0u64
             if now_ns >= retry_at {
                 if d.handles.remove(name) is .Some(stale) {
-                    DiscordTransport.ws_close(stale)
+                    DiscordTransport.ws_close(stale, .Reconnect)
                 }
                 match try d.hub.connect(name, secrets, now_ns) {
                     .Ok(_) => {
@@ -1192,11 +1192,20 @@ pub fn DiscordDriver.step(
                             .Err(err) => {
                                 dr_log(d, ops, name, .Warn, "discord_gateway_protocol_error", std.text.show(err))
                                 let post_err_phase = (try d.hub.phase(name)).ok() ?? .Disconnected
-                                if post_err_phase is .Reconnecting { .. } | .Stopped(_) {
-                                    if d.handles.remove(name) is .Some(h) {
-                                        DiscordTransport.ws_close(h)
+                                match post_err_phase {
+                                    .Reconnecting { fresh, .. } => {
+                                        if d.handles.remove(name) is .Some(h) {
+                                            DiscordTransport.ws_close(h, if fresh { .Shutdown } else { .Reconnect })
+                                        }
+                                        break
                                     }
-                                    break
+                                    .Stopped(_) => {
+                                        if d.handles.remove(name) is .Some(h) {
+                                            DiscordTransport.ws_close(h, .Shutdown)
+                                        }
+                                        break
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -1218,10 +1227,18 @@ pub fn DiscordDriver.step(
             }
             if dr_flush_gateway_output(mut d, name, ops, now_ns) { did_work = true }
             let post_phase = (try d.hub.phase(name)).ok() ?? .Disconnected
-            if post_phase is .Reconnecting { .. } | .Stopped(_) {
-                if d.handles.remove(name) is .Some(h) {
-                    DiscordTransport.ws_close(h)
+            match post_phase {
+                .Reconnecting { fresh, .. } => {
+                    if d.handles.remove(name) is .Some(h) {
+                        DiscordTransport.ws_close(h, if fresh { .Shutdown } else { .Reconnect })
+                    }
                 }
+                .Stopped(_) => {
+                    if d.handles.remove(name) is .Some(h) {
+                        DiscordTransport.ws_close(h, .Shutdown)
+                    }
+                }
+                _ => {}
             }
         }
     }

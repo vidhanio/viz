@@ -62,6 +62,16 @@ priv struct FixedWindowBucket {
     reset_at_ns: u64
 }
 
+/// Discord REST 429 rate-limit scope parsed from `X-RateLimit-Scope` / `X-RateLimit-Global`.
+/// Per Serenity/Twilight, `.Shared` 429s apply retry backoff to the triggering request only
+/// without poisoning this bot's own bucket window or global limiter.
+@derive(Copy, Eq, Hash, Show)
+pub enum RateLimitScope {
+    User
+    Global
+    Shared
+}
+
 /// Parsed Discord `X-RateLimit-*` and `Retry-After` response headers.
 @derive(Eq, Show)
 pub struct BucketHeaders {
@@ -71,6 +81,7 @@ pub struct BucketHeaders {
     pub reset_after_ms: Option<i64> = .None
     pub retry_after_ms: Option<i64> = .None
     pub global: bool = false
+    pub scope: RateLimitScope = .User
 }
 
 /// Configuration for `BucketManager`.
@@ -482,11 +493,13 @@ pub fn BucketManager.record_response(mut m: BucketManager, route: RouteKey, head
 }
 
 /// Records an HTTP 429 rate-limit response and returns a bounded, non-zero retry decision.
+/// On `.Shared` (`X-RateLimit-Scope: shared`), schedules backoff for this request without
+/// poisoning the bot's own bucket window or global limiter.
 pub fn BucketManager.record_rate_limit(
     mut m: BucketManager,
     route: RouteKey,
     retry_after_ms: i64,
-    global: bool,
+    scope: RateLimitScope,
     attempt: u64,
     now_ns: u64,
 ) -> RetryDecision {
@@ -498,15 +511,17 @@ pub fn BucketManager.record_rate_limit(
 
     let wait_ns = clamp_retry_ms_to_ns(retry_after_ms, m.config.min_retry_ns, m.config.max_retry_ns)
     let until = now_ns.saturating_add(wait_ns)
-    if global {
-        m.global_blocked_until_ns = std.num.max(m.global_blocked_until_ns, until)
-    } else if existing_key is .Some(key) {
-        record_bucket_backoff(mut m, key, until, now_ns)
-    } else {
-        record_route_backoff(mut m, route, until, now_ns)
+    match scope {
+        .Global => m.global_blocked_until_ns = std.num.max(m.global_blocked_until_ns, until)
+        .User => if existing_key is .Some(key) {
+            record_bucket_backoff(mut m, key, until, now_ns)
+        } else {
+            record_route_backoff(mut m, route, until, now_ns)
+        }
+        .Shared => {}
     }
     if attempt >= m.config.max_retries { return .Exhausted }
-    .RetryAfter { wait_ns, next_attempt: attempt + 1, global }
+    .RetryAfter { wait_ns, next_attempt: attempt + 1, global: scope == .Global }
 }
 
 /// Prunes idle default route limiters, expired fixed-window buckets, and expired backoff entries at `now_ns`.

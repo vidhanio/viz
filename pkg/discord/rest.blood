@@ -75,7 +75,24 @@ pub fn RestResponse.rate_limit_headers(r: RestResponse) -> BucketHeaders {
         .Some(v) => std.text.eq_ignore_ascii_case(v.trim(), "true")
         .None => false
     }
-    BucketHeaders { bucket, limit, remaining, reset_after_ms, retry_after_ms, global }
+    let scope: RateLimitScope = match r.header("x-ratelimit-scope") {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if std.text.eq_ignore_ascii_case(trimmed, "global") {
+                .Global
+            } else if std.text.eq_ignore_ascii_case(trimmed, "shared") {
+                .Shared
+            } else if std.text.eq_ignore_ascii_case(trimmed, "user") {
+                .User
+            } else if global {
+                .Global
+            } else {
+                .User
+            }
+        }
+        .None => if global { .Global } else { .User }
+    }
+    BucketHeaders { bucket, limit, remaining, reset_after_ms, retry_after_ms, global: global || scope == .Global, scope }
 }
 
 priv fn parse_opt_u64(opt: Option<str>) -> Option<u64> {
@@ -477,7 +494,12 @@ pub fn classify_response(resp: RestResponse) -> str fails { Error } {
             }
         }
         let retry_after_ms = std.num.max(raw_ms, MIN_RETRY_DELAY_MS)
-        fail .RateLimited { retry_after_ms, global: rl.global || headers.global }
+        let scope: RateLimitScope = if rl.global || headers.global || headers.scope == .Global {
+            .Global
+        } else {
+            headers.scope
+        }
+        fail .RateLimited { retry_after_ms, global: scope == .Global, scope }
     }
     fail .Refused { status: resp.status, code: parsed_code }
 }
