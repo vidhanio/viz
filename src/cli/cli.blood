@@ -103,6 +103,7 @@ priv fn execute(
     deadline: Option<u64>,
     mut link: viz.runtime.wire.PeerLink,
     mut client: viz.core.client.Client,
+    machine_label: str = "",
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
     match wait_deadline_remaining(deadline) {
         .Some(0u64) => fail .Transport(.TimedOut)
@@ -117,11 +118,11 @@ priv fn execute(
         }
     }
     match command {
-        .Run(args) => return run_command(args, json, mut link, mut client)?
+        .Run(args) => return run_command(args, json, mut link, mut client, machine_label)?
         .Send { thread, prompt, attachments, queue, detach } => {
             let text = read_prompt(prompt)?
             let mode: SubmitMode = if queue { .Queue } else { .Steer }
-            return follow(thread.as_key(), move text, attachments.view_of(), FollowOptions { mode, detach, json }, mut link, mut client)?
+            return follow(thread.as_key(), move text, attachments.view_of(), FollowOptions { mode, detach, json }, mut link, mut client, machine_label)?
         }
         .ConnectorSend { place, profile, caller, reply, prompt, attachments } => {
             return connector_send_command(place, profile, caller, reply, prompt, attachments.view_of(), json, mut link)?
@@ -133,7 +134,7 @@ priv fn execute(
             return connector_react_command(place, profile, caller, message, emoji, json, mut link)?
         }
         .Queue(action) => queue_command(action, json, mut link, mut client)?
-        .Questions { thread, next } => questions_command(thread, next, if json { .Json } else { .Plain }, mut client)?
+        .Questions { thread, next } => questions_command(thread, next, if json { .Json } else { .Plain }, mut client, machine_label)?
         .Answer { thread, question, choice } => answer_command(thread, question, choice, json, mut link, mut client)?
         .Tasks { thread, cancel } => tasks_command(thread, cancel, json, mut link, mut client)?
         .Stop { thread, tree } => {
@@ -269,7 +270,7 @@ priv fn run_on_peer(
     let client = make_cli_client(viz.core.SessionId { value: std.bytes.load_u64_be(seed, 0) }, expected_machine)
     defer viz.runtime.wire.PeerLink.close(move link, mut client)
     let deadline: Option<u64> = wait_meta.map { move m => m.0 }
-    try { execute(command, json, deadline, mut link, mut client)? } catch {
+    try { execute(command, json, deadline, mut link, mut client, machine_label)? } catch {
         Exit { code } => code
         NotFound {} => {
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")

@@ -56,8 +56,13 @@ pub struct PendingQuestion {
 }
 
 /// Formats a runnable CLI command a waiting script can invoke to answer `q`.
-pub fn format_answer_command(q: PendingQuestion) -> str {
-    let prefix = "viz answer ${q.target.thread.value} ${q.id.value}"
+/// When `machine` is non-empty, prefixes `--machine <machine>` so remote suggestions remain runnable.
+pub fn format_answer_command(q: PendingQuestion, machine: str = "") -> str {
+    let prefix = if machine.is_empty() {
+        "viz answer ${q.target.thread.value} ${q.id.value}"
+    } else {
+        "viz --machine $machine answer ${q.target.thread.value} ${q.id.value}"
+    }
     match q.kind {
         .Permission { options, .. } => {
             if options.is_empty() {

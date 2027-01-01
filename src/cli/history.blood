@@ -256,6 +256,7 @@ fn follow_sent(
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
+    machine_label: str = "",
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let thread = viz.core.Thread { value: thread_id }
     c.watch_chunks(.Some(op))
@@ -300,7 +301,7 @@ fn follow_sent(
             }
             if state.exit_code.is_none() && has_pending_question(c, project_id, thread_id) {
                 let current_out: view str = if json { full_output } else { state.output }
-                if check_pending_question_exit(c, project_id, thread_id, turn, current_out, json)? {
+                if check_pending_question_exit(c, project_id, thread_id, turn, current_out, json, machine_label)? {
                     return EXIT_REFUSED
                 }
             }
@@ -317,7 +318,7 @@ fn follow_sent(
                 }
                 return code
             }
-        } else if has_pending_question(c, project_id, thread_id) && check_pending_question_exit(c, project_id, thread_id, turn, "", json)? {
+        } else if has_pending_question(c, project_id, thread_id) && check_pending_question_exit(c, project_id, thread_id, turn, "", json, machine_label)? {
             return EXIT_REFUSED
         }
         // Long-poll directly on server `.Next { wait_ms }` — zero Clock.sleep polling!
@@ -332,13 +333,14 @@ fn complete_submission(
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
+    machine_label: str = "",
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let .Some(resolved) = c.take_outcome(cmd_id) else { fail .Transport(.Closed("")) }
     let .Accepted(turn_rev) = resolved.result else { fail .Transport(.Closed("")) }
     refresh_to_sync(mut link, mut c, resolved.sync_seq)?
     let .Some(disp) = resolved.disposition else { fail .Transport(.Closed("")) }
     match disp {
-        .Started(started_op) => follow_sent(project_id, thread_id, started_op, turn_rev.value, json, mut link, mut c)?
+        .Started(started_op) => follow_sent(project_id, thread_id, started_op, turn_rev.value, json, mut link, mut c, machine_label)?
         .Steering(_) | .Queued(_) => {
             if json {
                 write_disposition_json(c, project_id, thread_id, disp)?
@@ -360,7 +362,7 @@ struct FollowOptions {
     json: bool
 }
 
-fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
+fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine_label: str = "") -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
     let t = c.locate(key)?
     let slots = ingest_attachments(attachments, mut link)?
     let cmd = match options.mode {
@@ -375,5 +377,5 @@ fn follow(key: str, move prompt: str, attachments: [PathArg], options: FollowOpt
         }
         return 0
     }
-    complete_submission(t.project_u64(), t.thread.value, cmd.id, options.json, mut link, mut c)?
+    complete_submission(t.project_u64(), t.thread.value, cmd.id, options.json, mut link, mut c, machine_label)?
 }

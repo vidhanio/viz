@@ -308,3 +308,99 @@ test "uncertain worktree admission preserves worktree when server drops after St
         assert(std.sys.Fs.exists(std.path.join(wt_dir, "file.txt"))?)
     }
 }
+
+test "format_answer_command and CLI question outputs propagate --machine label" {
+    let target2 = viz.core.client.destination(.None, 2)
+    let target3 = viz.core.client.destination(.None, 3)
+    let target4 = viz.core.client.destination(.None, 4)
+    let ts = viz.core.Timestamp { value: 1000 }
+    let perm_q = viz.core.PendingQuestion {
+        id: viz.core.QuestionId { value: 1 },
+        target: target2,
+        kind: .Permission {
+            title: "Run rm?",
+            options: [
+                viz.core.PermissionChoice { id: "allow-once", label: "Allow once" },
+                viz.core.PermissionChoice { id: "allow-always", label: "Allow always" },
+            ],
+        },
+        created_at: ts,
+    }
+    let form_q = viz.core.PendingQuestion {
+        id: viz.core.QuestionId { value: 2 },
+        target: target3,
+        kind: .Form { message: "Provide env", schema_summary: "key: string" },
+        created_at: ts,
+    }
+    let url_q = viz.core.PendingQuestion {
+        id: viz.core.QuestionId { value: 3 },
+        target: target4,
+        kind: .Url { message: "Open SSO", url: "https://example.com/auth" },
+        created_at: ts,
+    }
+
+    // Local default omits --machine.
+    assert(viz.core.format_answer_command(perm_q) == "viz answer 2 1 --choose <allow-once|allow-always> | --decline")
+    assert(viz.core.format_answer_command(form_q) == "viz answer 3 2 --field <key=value>... | --decline")
+    assert(viz.core.format_answer_command(url_q) == "viz answer 4 3 --accept | --decline")
+
+    // Remote machine prefixes --machine <name> for all question kinds.
+    assert(viz.core.format_answer_command(perm_q, "prod") == "viz --machine prod answer 2 1 --choose <allow-once|allow-always> | --decline")
+    assert(viz.core.format_answer_command(form_q, "prod") == "viz --machine prod answer 3 2 --field <key=value>... | --decline")
+    assert(viz.core.format_answer_command(url_q, "prod") == "viz --machine prod answer 4 3 --accept | --decline")
+
+    let machine = viz.core.Machine { value: 7 }
+    let client = viz.core.client.Client.new(viz.core.SessionId { value: 11 }, machine)
+    client.observe(viz.core.Snapshot {
+        machine,
+        catalog: viz.core.Catalog {
+            threads: [
+                viz.core.Conversation { target: target2, title: "Deploy" },
+                viz.core.Conversation { target: target3, title: "Config" },
+                viz.core.Conversation { target: target4, title: "Auth" },
+            ],
+        },
+        questions: [perm_q.clone(), form_q.clone(), url_q.clone()],
+    })
+
+    // Direct collect_questions propagation.
+    let local_qs = collect_questions(client, .None)
+    assert(local_qs.len() == 3)
+    assert(local_qs[0].answer_command == "viz answer 2 1 --choose <allow-once|allow-always> | --decline")
+    let remote_qs = collect_questions(client, .None, "prod")
+    assert(remote_qs.len() == 3)
+    assert(remote_qs[0].answer_command == "viz --machine prod answer 2 1 --choose <allow-once|allow-always> | --decline")
+    assert(remote_qs[1].answer_command == "viz --machine prod answer 3 2 --field <key=value>... | --decline")
+    assert(remote_qs[2].answer_command == "viz --machine prod answer 4 3 --accept | --decline")
+
+    provide { std.sys.Stdio.Capture } {
+        // Local questions_command human output omits --machine.
+        questions_command(.None, false, .Plain, mut client)?
+        let local_human = std.sys.Stdio.Capture.stdout_text()?
+        assert(local_human.contains("Answer: viz answer 2 1 --choose <allow-once|allow-always> | --decline"))
+        assert(!local_human.contains("--machine"))
+
+        // Remote questions_command human output includes --machine prod.
+        std.sys.Stdio.Capture.clear_stdout()
+        questions_command(.None, false, .Plain, mut client, "prod")?
+        let remote_human = std.sys.Stdio.Capture.stdout_text()?
+        assert(remote_human.contains("Answer: viz --machine prod answer 2 1 --choose <allow-once|allow-always> | --decline"))
+        assert(remote_human.contains("Answer: viz --machine prod answer 3 2 --field <key=value>... | --decline"))
+        assert(remote_human.contains("Answer: viz --machine prod answer 4 3 --accept | --decline"))
+
+        // Remote questions_command --next --json includes --machine prod in answer_command.
+        std.sys.Stdio.Capture.clear_stdout()
+        questions_command(.None, true, .Json, mut client, "prod")?
+        let next_json = std.sys.Stdio.Capture.stdout_text()?
+        assert(next_json.contains("\"answer_command\":\"viz --machine prod answer 2 1 --choose <allow-once|allow-always> | --decline\""))
+
+        // Remote check_pending_question_exit propagates --machine prod in both JSON stdout and stderr.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert(check_pending_question_exit(client, .None, 3, 5, "partial", true, "prod")?)
+        let exit_json = std.sys.Stdio.Capture.stdout_text()?
+        let exit_err = std.sys.Stdio.Capture.stderr_text()?
+        assert(exit_json.contains("\"answer_command\":\"viz --machine prod answer 3 2 --field <key=value>... | --decline\""))
+        assert(exit_err.contains("Answer: viz --machine prod answer 3 2 --field <key=value>... | --decline"))
+    }
+}

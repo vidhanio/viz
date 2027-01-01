@@ -41,12 +41,12 @@ priv struct AnswerResultJson {
     priv kind: str
 }
 
-priv fn collect_questions(c: viz.core.client.Client, target: Option<viz.core.Target>) -> Vec<QuestionJson> {
+priv fn collect_questions(c: viz.core.client.Client, target: Option<viz.core.Target>, machine_label: str = "") -> Vec<QuestionJson> {
     let items: Vec<QuestionJson> = []
     for q in c.pending_questions(target) {
         let (title, _) = thread_meta(c, q.target.project_u64(), q.target.thread.value)
         items.push(QuestionJson {
-            answer_command: viz.core.format_answer_command(q),
+            answer_command: viz.core.format_answer_command(q, machine_label),
             question: q.clone(),
             title,
         })
@@ -89,8 +89,9 @@ fn check_pending_question_exit(
     turn: u64,
     output: view str,
     json: bool,
+    machine_label: str = "",
 ) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let pending = collect_questions(c, .Some(viz.core.client.destination(project_id, thread_id)))
+    let pending = collect_questions(c, .Some(viz.core.client.destination(project_id, thread_id)), machine_label)
     if pending.is_empty() { return false }
     let q = pending[0].clone()
     if json {
@@ -125,7 +126,7 @@ priv fn write_questions_human(items: [QuestionJson]) needs { std.sys.Stdio } fai
     out.finish()?
 }
 
-fn questions_command(thread: Option<TargetRef>, next: bool, format: OutputFormat, mut c: viz.core.client.Client) needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
+fn questions_command(thread: Option<TargetRef>, next: bool, format: OutputFormat, mut c: viz.core.client.Client, machine_label: str = "") needs { std.sys.Stdio } fails { NotFound, std.sys.IoError } {
     let json = format == .Json
     if next {
         let blocked = match thread {
@@ -136,7 +137,7 @@ fn questions_command(thread: Option<TargetRef>, next: bool, format: OutputFormat
             if json { std.sys.Stdio.write_out("null\n")? }
             return
         }
-        let qs = collect_questions(c, .Some(target))
+        let qs = collect_questions(c, .Some(target), machine_label)
         if json {
             let (title, _) = thread_meta(c, target.project_u64(), target.thread.value)
             write_json_line(NextBlockedJson {
@@ -154,7 +155,7 @@ fn questions_command(thread: Option<TargetRef>, next: bool, format: OutputFormat
         .Some(key) => .Some(c.locate(key.as_key())?)
         .None => .None
     }
-    let items = collect_questions(c, filter)
+    let items = collect_questions(c, filter, machine_label)
     if json {
         write_json_line(items)?
         return

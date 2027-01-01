@@ -392,7 +392,7 @@ priv fn project_cwd_of(c: viz.core.client.Client, project_id: u64) -> Option<str
     .None
 }
 
-fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
+fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine_label: str = "") -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
     // Prompt was already read and validated by `prevalidate_run_args`.
     let prompt = match args.prompt {
         .Text(p) => p.clone()
@@ -421,7 +421,7 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
         }
         return EXIT_OK
     }
-    complete_submission(project_id, thread_id, cmd.id, json, mut link, mut c)?
+    complete_submission(project_id, thread_id, cmd.id, json, mut link, mut c, machine_label)?
 }
 
 fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
