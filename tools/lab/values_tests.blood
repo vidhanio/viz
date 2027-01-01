@@ -459,7 +459,7 @@ impl verify.Sut<SyncObs, SyncAct> for SyncProtocolSut {
         let sub_snap = sut.sub.snapshot()
         let phase: SyncPhase = if !srv.catalog.has_thread(SYNC_M_TARGET) {
             if sut.now == 1 { .Absent } else { .Deleted }
-        } else if sut.owner.is_some() {
+        } else if (for t in srv.turns { if t.status is .Accepted | .Running | .Stopping { break true } } else { false }) {
             .Running
         } else {
             .Idle
@@ -764,7 +764,7 @@ test "ACP ConfigSyncState conforms to reference model and catches missing-option
     verify.breaks("bypass_missing_option_mutant", proof, kind: .Some(.ConformDrift)).assert_caught()
 }
 
-test "Wave S2A: bounded prompt preview, byte-bounded delta ring, unchanged catalog skip, and typed intent guards" {
+test "Wave S2A: bounded prompt preview, bounded delta ring, unchanged catalog skip, and typed intent guards" {
     let machine = viz.core.Machine { value: 1 }
     let s = viz.core.server.State.new(machine, "/work")
     let actor = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, machine)

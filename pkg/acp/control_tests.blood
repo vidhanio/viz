@@ -72,6 +72,7 @@ priv struct AcpObs {
     priv pending_q: bool = false
     priv cancelling: bool = false
     priv session_open: bool = false
+    priv ever_closed: bool = false
     priv inv_ok: bool = true
 }
 
@@ -166,7 +167,7 @@ impl verify.Model<AcpObs, AcpAct> for AcpModel {
             .SideOk | .SideCancelErr => { next.side = false }
             .AskQuestion => { next.pending_q = true }
             .RespondQuestion | .WithdrawQuestion => { next.pending_q = false }
-            .CloseSession => { next.phase = .Ready; next.session_open = false; next.pending_q = false; next.cancelling = false }
+            .CloseSession => { next.phase = .Ready; next.session_open = false; next.pending_q = false; next.cancelling = false; next.ever_closed = true }
             .DeleteSession => { next.phase = .Ready }
         }
         .Some(next)
@@ -201,7 +202,8 @@ priv struct AcpSut {
     priv side_id: Option<RequestId> = .None
     priv side_is_steer: bool = false
     priv ticket: Option<Ticket> = .None
-    priv stale_ticket: Option<Ticket> = .None
+    priv active_inquiry: Option<Inquiry> = .None
+    priv ever_closed: bool = false
     priv q_seq: i64 = 100
     priv inv_ok: bool = true
     priv mutant: AcpMutant = .None
@@ -249,7 +251,7 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
             }
         }
         .EndTurn => {
-            sut.stale_ticket = sut.ticket.clone()
+            let stale_inq = sut.active_inquiry.clone()
             let .Some(tid) = sut.turn_id else { fail .Mismatch }
             if sut.ver == .V1 {
                 let .Ended(_) = sut.client.receive(ok_resp(tid, "{\"stopReason\":\"end_turn\"}")?)? else { fail .Mismatch }
@@ -259,11 +261,15 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
             }
             sut.turn_id = .None
             sut.ticket = .None
-            // Stale ticket from an ended turn MUST be rejected with .Mismatch!
-            if sut.stale_ticket is .Some(old_t) {
+            sut.active_inquiry = .None
+            // Stale ticket from an ended turn MUST be rejected with .Mismatch by production `respond`!
+            if stale_inq is .Some(old_inq) {
+                let old_t = old_inq.ticket.clone()
                 if sut.mutant == .KeepStaleTicketAfterEnd {
-                    sut.inv_ok = false
-                } else if !((try sut.client.respond(old_t, .Decline)) is .Err(.Mismatch)) {
+                    // Simulate a buggy EndTurn that forgot to clear `client.pending`.
+                    sut.client.pending.push(old_inq)
+                }
+                if !((try sut.client.respond(old_t, .Decline)) is .Err(.Mismatch)) {
                     sut.inv_ok = false
                 }
             }
@@ -272,11 +278,14 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
             let .Some(tid) = sut.turn_id else { fail .Mismatch }
             let _ = sut.client.cancel(tid)?
             sut.ticket = .None
-            // Steering while cancelling MUST be refused with .Busy on v1!
+            sut.active_inquiry = .None
+            // Steering while cancelling MUST be refused with .Busy by production `steer` on v1!
             if sut.ver == .V1 && !sut.client.has_side_pending() {
                 if sut.mutant == .AllowSteerWhileCancelling {
-                    sut.inv_ok = false
-                } else if !((try sut.client.steer("late")) is .Err(.Busy)) {
+                    // Simulate a buggy cancel() that forgot to set `client.cancelling`.
+                    sut.client.cancelling = false
+                }
+                if !((try sut.client.steer("late")) is .Err(.Busy)) {
                     sut.inv_ok = false
                 }
             }
@@ -317,13 +326,15 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
                 "{\"jsonrpc\":\"2.0\",\"id\":$qid,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s1\",\"mode\":\"url\",\"message\":\"Auth\",\"elicitationId\":\"e$qid\",\"url\":\"https://example.invalid\"}}"
             }
             let .Asked(inq) = sut.client.receive(frame)? else { fail .Mismatch }
-            sut.ticket = .Some(inq.ticket)
+            sut.ticket = .Some(inq.ticket.clone())
+            sut.active_inquiry = .Some(inq)
         }
         .RespondQuestion => {
             let .Some(t) = sut.ticket else { fail .Mismatch }
             let reply: Reply = if sut.ver == .V1 { .AllowOnce } else { .AcceptUrl }
             let _ = sut.client.respond(t, reply)?
             sut.ticket = .None
+            sut.active_inquiry = .None
         }
         .WithdrawQuestion => {
             let .Some(t) = sut.ticket else { fail .Mismatch }
@@ -332,13 +343,16 @@ priv fn acp_sut_step(mut sut: AcpSut, a: AcpAct) fails { Error } {
             let .Withdrawn(wt) = sut.client.receive(note)? else { fail .Mismatch }
             if wt != t { sut.inv_ok = false }
             sut.ticket = .None
+            sut.active_inquiry = .None
         }
         .CloseSession => {
             let _ = sut.client.close()?
             let .Some(req_id) = sut.client.outstanding() else { fail .Mismatch }
             let .Closed = sut.client.receive(ok_resp(req_id, "{}")?)? else { fail .Mismatch }
             sut.ticket = .None
+            sut.active_inquiry = .None
             sut.turn_id = .None
+            sut.ever_closed = true
         }
         .DeleteSession => {
             let _ = sut.client.delete(SessionId { value: "old" })?
@@ -356,7 +370,8 @@ impl verify.Sut<AcpObs, AcpAct> for AcpSut {
         sut.side_id = .None
         sut.side_is_steer = false
         sut.ticket = .None
-        sut.stale_ticket = .None
+        sut.active_inquiry = .None
+        sut.ever_closed = false
         sut.q_seq = 100
         sut.inv_ok = true
     }
@@ -373,6 +388,7 @@ impl verify.Sut<AcpObs, AcpAct> for AcpSut {
             pending_q: !sut.client.pending.is_empty(),
             cancelling: sut.client.cancelling,
             session_open: !sut.client.session.is_empty(),
+            ever_closed: sut.ever_closed,
             inv_ok: sut.inv_ok,
         }
     }
@@ -407,8 +423,8 @@ test "acp.Client v1/v2 state machine conforms to formal model with ReachTracker 
         let _ = rt.sometimes("side_during_turn", st.side && (st.phase is .Working | .Inserted))
         let _ = rt.sometimes("question_pending", st.pending_q)
         let _ = rt.sometimes("cancelling_turn", st.cancelling)
-        let _ = rt.sometimes("v1_ready_after_close", st.ver == .V1 && st.phase == .Ready && !st.session_open)
-        let _ = rt.sometimes("v2_ready_after_close", st.ver == .V2 && st.phase == .Ready && !st.session_open)
+        let _ = rt.sometimes("v1_ready_after_close", st.ver == .V1 && st.ever_closed && st.phase == .Ready && !st.session_open)
+        let _ = rt.sometimes("v2_ready_after_close", st.ver == .V2 && st.ever_closed && st.phase == .Ready && !st.session_open)
     }
     rt.assert_all()
 
@@ -475,10 +491,41 @@ test "v1 vs v2 wire differences, version guards, error recovery, and control ID 
     let ok_idle = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"error\":null,\"stopReason\":\"end_turn\"}}}"
     assert v2.receive(ok_idle)? == .Ended(.Complete)
 
-    // -32022 Unsupported and cancel_request on Closed
+    // -32022 Unsupported, -32602 saved-session stays .Refused (NOT .SessionLost),
+    // steering startedNewTurn, advisory cancel_request + eventual side reply, and close metadata cleanup.
     let _ = v2.disconnect()
     assert (try v2.cancel_request(RequestId { value: 1 })) is .Err(.Transport)
     let c3 = Client.new()
     let _ = c3.initialize(.V2)?
     assert (try c3.receive(err_resp(RequestId { value: 1 }, -32022, "unsupported")?)) is .Err(.Unsupported)
+
+    let c4 = Client.new()
+    let _ = init_with_caps(mut c4, .V1, V1_CAPS_JSON)?
+    let _ = c4.open("/work", .Some(SessionId { value: "stale-id" }))?
+    let .Some(open_id) = c4.outstanding() else { assert false; return }
+    assert (try c4.receive(err_resp(open_id, -32602, "Unknown session id")?)) is .Err(.Refused)
+
+    let c5 = Client.new()
+    let _ = init_with_caps(mut c5, .V1, V1_CAPS_JSON)?
+    let _ = c5.open("/work")?
+    let .Some(s5_open) = c5.outstanding() else { assert false; return }
+    let _ = c5.receive(ok_resp(s5_open, "{\"sessionId\":\"s5\",\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m1\",\"options\":[]}]}")?)?
+    let p5 = c5.prompt("go")?
+    let st5 = c5.steer("redirect")?
+    assert c5.receive(ok_resp(st5.id, "{\"outcome\":\"startedNewTurn\"}")?)? == .Controlled(st5.id, .Steered(.Started))
+    let cfg5 = c5.control(.Set(ConfigId { value: "model" }, .Id("m2")))?
+    let cancel_note = c5.cancel_request(cfg5.id)?
+    assert cancel_note.contains("cancel_request")
+    // Side slot remains active until the eventual response arrives.
+    assert c5.has_side_pending()
+    assert c5.receive(ok_resp(cfg5.id, "{\"configOptions\":[{\"id\":\"model\",\"type\":\"select\",\"currentValue\":\"m2\",\"options\":[]}]}")?)? is .Controlled(_, .Configured(_))
+    assert !c5.has_side_pending()
+    let chunk_note = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s5\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"msg5\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}}}"
+    assert c5.receive(chunk_note)? == .Text("hi")
+    assert c5.receive(ok_resp(p5.id, "{\"stopReason\":\"end_turn\",\"usage\":{\"totalTokens\":15,\"inputTokens\":10,\"outputTokens\":5}}")?)? == .Ended(.Complete)
+    assert c5.tokens.is_some() && c5.last_message.is_some() && !c5.offers.config_options.is_empty()
+    let _ = c5.close()?
+    let .Some(cls_id) = c5.outstanding() else { assert false; return }
+    assert c5.receive(ok_resp(cls_id, "{}")?)? == .Closed
+    assert c5.tokens.is_none() && c5.last_message.is_none() && c5.offers.config_options.is_empty()
 }

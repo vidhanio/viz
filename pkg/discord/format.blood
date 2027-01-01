@@ -27,13 +27,27 @@ priv fn advance_chars(text: str, start: u64, max_chars: u64) -> (u64, u64) {
     (at, count)
 }
 
-priv fn flush_chunk(mut out: Vec<str>, mut cur: str, mut cur_chars: u64, open_fence: Option<str>) {
+priv struct OpenFence {
+    priv ticks: u64
+    priv lang: str
+}
+
+priv fn leading_backticks(line: str) -> u64 {
+    let n: u64 = 0u64
+    while n < line.len() && line.byte(n) == '`' {
+        n += 1u64
+    }
+    n
+}
+
+priv fn flush_chunk(mut out: Vec<str>, mut cur: str, mut cur_chars: u64, open_fence: Option<OpenFence>) {
     if cur.is_empty() { return }
-    if open_fence.is_some() {
+    if open_fence is .Some(f) {
+        let close = std.text.repeat("`", f.ticks)
         if cur.ends_with("\n") {
-            cur.push("```")
+            cur.push(close)
         } else {
-            cur.push("\n```")
+            cur.push("\n$close")
         }
     }
     if !cur.trim_view().is_empty() {
@@ -43,9 +57,9 @@ priv fn flush_chunk(mut out: Vec<str>, mut cur: str, mut cur_chars: u64, open_fe
     cur_chars = 0u64
 }
 
-priv fn start_reopened(open_fence: Option<str>) -> (str, u64) {
-    if open_fence is .Some(lang) {
-        let s = "```$lang\n"
+priv fn start_reopened(open_fence: Option<OpenFence>) -> (str, u64) {
+    if open_fence is .Some(f) {
+        let s = "${std.text.repeat("`", f.ticks)}${f.lang}\n"
         let n = std.text.char_count(s)
         (move s, n)
     } else {
@@ -53,19 +67,27 @@ priv fn start_reopened(open_fence: Option<str>) -> (str, u64) {
     }
 }
 
-priv fn fence_transition(line: str, current: Option<str>) -> Option<str> {
-    if !line.starts_with("```") { return current.clone() }
-    let tail = line[3..line.len()].trim()
-    if current.is_some() {
-        // CommonMark closing fence has only optional trailing whitespace after ```.
-        if tail.is_empty() { return .None }
-        return current.clone()
+priv fn fence_close_cost(open_fence: Option<OpenFence>, ends_with_nl: bool) -> u64 {
+    match open_fence {
+        .Some(f) => f.ticks + (if ends_with_nl { 0u64 } else { 1u64 })
+        .None => 0u64
     }
-    // Only reopen a fence across chunks if its reopen header fits comfortably in MAX_MESSAGE_CHARS.
-    if std.text.char_count(tail) + 8u64 > MAX_MESSAGE_CHARS / 2u64 {
+}
+
+priv fn fence_transition(line: str, current: Option<OpenFence>) -> Option<OpenFence> {
+    let ticks = leading_backticks(line)
+    if ticks < 3u64 { return current.clone() }
+    let tail = line[ticks..line.len()].trim()
+    if current is .Some(open) {
+        // CommonMark closing fence: at least as many backticks as the opener + optional whitespace only.
+        if ticks >= open.ticks && tail.is_empty() { return .None }
+        return .Some(open.clone())
+    }
+    // CommonMark info strings on backtick fences cannot contain backticks; also ensure reopen fits cleanly.
+    if tail.contains("`") || ticks + std.text.char_count(tail) + 5u64 > MAX_MESSAGE_CHARS / 2u64 {
         return .None
     }
-    .Some(tail)
+    .Some(OpenFence { ticks, lang: tail })
 }
 
 /// Splits `text` into chunks of at most `MAX_MESSAGE_CHARS` Unicode code points,
@@ -78,7 +100,7 @@ pub fn split_message(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let cur = ""
     let cur_chars: u64 = 0u64
-    let open_fence: Option<str> = .None
+    let open_fence: Option<OpenFence> = .None
 
     let pos: u64 = 0u64
     while pos < text.len() {
@@ -92,19 +114,23 @@ pub fn split_message(text: str) -> Vec<str> {
         let next_fence = fence_transition(line, open_fence)
         // Normalize oversized whitespace-padded opening or closing fence lines so a fence line
         // never splits mid-line or pushes a chunk past MAX_MESSAGE_CHARS.
-        if open_fence.is_none() && next_fence is .Some(lang) {
+        if open_fence.is_none() && next_fence is .Some(f) {
             let line_chars_raw = std.text.char_count(line)
-            if line_chars_raw > std.text.char_count(lang) + 4u64 && line_chars_raw + 4u64 > MAX_MESSAGE_CHARS {
+            let canonical_len = f.ticks + std.text.char_count(f.lang) + 1u64
+            if line_chars_raw > canonical_len && line_chars_raw + f.ticks + 1u64 > MAX_MESSAGE_CHARS {
                 let nl_suffix = if line.ends_with("\n") { "\n" } else { "" }
-                line = "```$lang$nl_suffix"
+                line = "${std.text.repeat("`", f.ticks)}${f.lang}$nl_suffix"
             }
-        } else if open_fence.is_some() && next_fence.is_none() && std.text.char_count(line) > 4u64 {
-            let nl_suffix = if line.ends_with("\n") { "\n" } else { "" }
-            line = "```$nl_suffix"
+        } else if open_fence is .Some(f) && next_fence.is_none() {
+            let canonical_len = f.ticks + 1u64
+            if std.text.char_count(line) > canonical_len {
+                let nl_suffix = if line.ends_with("\n") { "\n" } else { "" }
+                line = "${std.text.repeat("`", f.ticks)}$nl_suffix"
+            }
         }
         let line_chars = std.text.char_count(line)
-        let close_reserve: u64 = if next_fence.is_some() && !is_last {
-            if line.ends_with("\n") { 3u64 } else { 4u64 }
+        let close_reserve: u64 = if !is_last {
+            fence_close_cost(next_fence, line.ends_with("\n"))
         } else {
             0u64
         }
@@ -117,7 +143,7 @@ pub fn split_message(text: str) -> Vec<str> {
         }
 
         // Flush accumulated lines before handling this line (unless cur is only a reopen header).
-        let reopen_len: u64 = if open_fence is .Some(lang) { std.text.char_count(lang) + 4u64 } else { 0u64 }
+        let reopen_len: u64 = if open_fence is .Some(f) { f.ticks + std.text.char_count(f.lang) + 1u64 } else { 0u64 }
         if cur_chars > reopen_len {
             flush_chunk(mut out, mut cur, mut cur_chars, open_fence)
             let (reopened, rchars) = start_reopened(open_fence)
@@ -134,7 +160,10 @@ pub fn split_message(text: str) -> Vec<str> {
         // Single line exceeds remaining room: advance byte offset strictly on UTF-8 code-point boundaries (O(N)).
         let line_at: u64 = 0u64
         while line_at < line.len() {
-            let effective_close: u64 = if open_fence.is_some() || (next_fence.is_some() && !is_last) { 4u64 } else { 0u64 }
+            let effective_close: u64 = std.num.max(
+                fence_close_cost(open_fence, false),
+                if !is_last { fence_close_cost(next_fence, false) } else { 0u64 },
+            )
             let room = if cur_chars + effective_close < MAX_MESSAGE_CHARS {
                 MAX_MESSAGE_CHARS - cur_chars - effective_close
             } else {

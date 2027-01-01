@@ -85,10 +85,10 @@ test "resolve_slash_input precedence, escaping, and round-trip properties" {
         let escaped = escape_literal_slash(raw)
         let r_auto = resolve_slash_input(escaped, viz_cmds, agent_cmds, .Auto)
         let r_force = resolve_slash_input(escaped, viz_cmds, agent_cmds, .ForceAgent)
-        assert(r_auto == .LiteralText(raw.clone()))
-        assert(r_force == .LiteralText(raw.clone()))
-        assert(!is_agent_slash_command(escaped, viz_cmds, agent_cmds, .Auto))
-        assert(!is_agent_slash_command(escaped, viz_cmds, agent_cmds, .ForceAgent))
+        if r_auto != .LiteralText(raw.clone()) { return false }
+        if r_force != .LiteralText(raw.clone()) { return false }
+        if is_agent_slash_command(escaped, viz_cmds, agent_cmds, .Auto) { return false }
+        if is_agent_slash_command(escaped, viz_cmds, agent_cmds, .ForceAgent) { return false }
 
         if !lead.is_empty() && slashes >= 1 { let _ = rt.sometimes("escaped_with_leading_ws", true) }
         if slashes == 1 && name.is_empty() && arg.is_empty() { let _ = rt.sometimes("escaped_bare_slash", true) }
@@ -100,22 +100,22 @@ test "resolve_slash_input precedence, escaping, and round-trip properties" {
             .VizCommand { name: n, .. } => {
                 let _ = rt.sometimes("viz_resolved", true)
                 if n == "compact" {
-                    assert(d_force is .AgentCommand { name: "compact", .. })
-                    assert(is_agent_slash_command(raw, viz_cmds, agent_cmds, .ForceAgent))
-                    assert(!is_agent_slash_command(raw, viz_cmds, agent_cmds, .Auto))
+                    if !(d_force is .AgentCommand { name: "compact", .. }) { return false }
+                    if !is_agent_slash_command(raw, viz_cmds, agent_cmds, .ForceAgent) { return false }
+                    if is_agent_slash_command(raw, viz_cmds, agent_cmds, .Auto) { return false }
                     let _ = rt.sometimes("collision_force_agent", true)
                 }
             }
             .AgentCommand { .. } => {
-                assert(is_agent_slash_command(raw, viz_cmds, agent_cmds, .Auto))
+                if !is_agent_slash_command(raw, viz_cmds, agent_cmds, .Auto) { return false }
                 let _ = rt.sometimes("agent_resolved", true)
             }
             .UnknownSlash { .. } => {
-                assert(d_force is .UnknownSlash { .. })
+                if !(d_force is .UnknownSlash { .. }) { return false }
                 let _ = rt.sometimes("unknown_slash", true)
             }
             .LiteralText(_) => {
-                assert(d_force == d_auto)
+                if d_force != d_auto { return false }
                 let _ = rt.sometimes("literal_passthrough", true)
             }
         }

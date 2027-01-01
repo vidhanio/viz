@@ -32,7 +32,7 @@ priv fn acc_wait_pending_question(
     args: [str],
 ) -> u64 needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
     let found: Option<u64> = .None
-    let ok = std.r#test.wait_until(std.time.seconds(15), std.time.millis(10)) {
+    let _ = std.r#test.wait_until(std.time.seconds(15), std.time.millis(10)) {
         let raw = proc_cli(cfg, args)?
         let cur = std.json.Cursor.new(raw)
         if cur.next_elem()? is .Some(first) {
@@ -42,7 +42,6 @@ priv fn acc_wait_pending_question(
         false
     }?
     let .Some(qid) = found else {
-        if !ok { fail std.sys.io(.TimedOut, "pending question") }
         fail std.sys.io(.TimedOut, "pending question")
     }
     qid

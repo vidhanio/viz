@@ -94,6 +94,11 @@ test "core command parsing, flag conflicts, stdin dash, and offline validation" 
     let .Client { command: .Answer { choice: .Fields(fields), .. }, .. } = parse(["answer", "2", "3", "--field", "env=prod", "--field", "tag=v1"]) else { assert(false); return }
     assert(fields == [("env", "prod"), ("tag", "v1")])
     assert(parse(["timer", "add", "1", "-dash", "--in", "1h30m"]) is .Client { command: .Timer(.Add { after: .Some(DurationArg { nanos: 5_400_000_000_000u64 }), .. }), .. })
+    // timer add --at accepts both RFC3339 and epoch seconds and converts identically to ns
+    let .Client { command: .Timer(.Add { at: .Some(at_rfc), .. }), .. } = parse(["timer", "add", "1", "ping", "--at", "2027-01-01T00:00:00Z"]) else { assert(false); return }
+    let .Client { command: .Timer(.Add { at: .Some(at_epoch), .. }), .. } = parse(["timer", "add", "1", "ping", "--at", "1798761600"]) else { assert(false); return }
+    assert(at_rfc.nanos == 1_798_761_600_000_000_000u64 && at_rfc.nanos == at_epoch.nanos)
+    assert_usage_error(["timer", "add", "1", "ping", "--at", "not-a-timestamp"])
     assert(parse(["blob", "gc", "--retention", "0s"]) is .Client { command: .Blob(.Gc { retention: .Some(RetentionArg { nanos: 0u64 }) }), .. })
     assert(parse(["run", "work", "--worktree", "--branch", "feat/x"], .Absent, .Some("/work/repo")) is .RunWorktree { branch: .Some(BranchNameArg { .. }), .. })
     let bad_subs: Vec<Vec<str>> = [

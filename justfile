@@ -60,7 +60,7 @@ test-cli: build
 
 # Run all non-process tests under runtime memory scrubbing & cache bypass
 test-scrub:
-    BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --skip-tag process pkg src tools/lab
+    BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 BLOOD_NO_VERDICT_CACHE=1 blood test --skip-tag process pkg src tools/lab
 
 fmt:
     treefmt --walk filesystem flake.nix nix

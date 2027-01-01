@@ -111,20 +111,41 @@ test "message chunking respects 2000 code points, UTF-8 boundaries, and code fen
         assert(std.text.char_count(c) <= MAX_MESSAGE_CHARS)
         assert(chunk_fences_balanced(c))
     }
+
+    // 4-backtick opener & closer + trailing prose crossing a chunk boundary: closing fence closes properly!
+    let quad_closed = "```rust\n${std.text.repeat("let a = 1;\n", 140)}````\n${std.text.repeat("plain prose line here\n", 80)}"
+    let quad_chunks = split_message(quad_closed)
+    assert(quad_chunks.len() >= 2)
+    for c in quad_chunks {
+        assert(std.text.char_count(c) <= MAX_MESSAGE_CHARS)
+        assert(chunk_fences_balanced(c))
+    }
+    // Trailing prose chunk after ```` closer must NOT be reopened inside a ```rust fence!
+    assert(!quad_chunks[quad_chunks.len() - 1].starts_with("```rust"))
+
+    let four_tick = "````md\n```inner```\n${std.text.repeat("doc line\n", 260)}````\n"
+    let four_chunks = split_message(four_tick)
+    assert(four_chunks.len() >= 2)
+    assert(four_chunks[1].starts_with("````md\n"))
+    for c in four_chunks {
+        assert(std.text.char_count(c) <= MAX_MESSAGE_CHARS)
+        assert(chunk_fences_balanced(c))
+    }
 }
 
 priv fn chunk_fences_balanced(chunk: str) -> bool {
-    let open = false
+    let open_ticks: u64 = 0u64
     for line in chunk.lines() {
-        if !line.starts_with("```") { continue }
-        let tail = line[3..line.len()].trim()
-        if open {
-            if tail.is_empty() { open = false }
-        } else {
-            open = true
+        let ticks = leading_backticks(line)
+        if ticks < 3u64 { continue }
+        let tail = line[ticks..line.len()].trim()
+        if open_ticks > 0u64 {
+            if ticks >= open_ticks && tail.is_empty() { open_ticks = 0u64 }
+        } else if !tail.contains("`") {
+            open_ticks = ticks
         }
     }
-    !open
+    open_ticks == 0u64
 }
 
 priv fn check_split_invariants(input: str, chunks: [str], balanced_input: bool) -> bool {
@@ -151,7 +172,6 @@ test "split_message verify.property: <=2000 chars, valid UTF-8, balanced fences,
     verify.property(.{ seed: 202608, trials: 180, name: "discord_split_message" }) { mut t =>
         let segs = t.uint_span(1, 10)
         let input = ""
-        let in_fence = false
         let has_emoji = false
         let has_fenced = false
         let has_long_line = false
@@ -200,12 +220,14 @@ test "split_message verify.property: <=2000 chars, valid UTF-8, balanced fences,
                     } else {
                         ""
                     }
+                    let open_ticks = if t.pick(3) == 0 { "````" } else { "```" }
+                    let close_ticks = if t.pick(3) == 0 { "````" } else { open_ticks }
                     let body_lines = t.uint_span(1, 240)
-                    input.push("```$lang$pad_open\n")
+                    input.push("$open_ticks$lang$pad_open\n")
                     input.push(std.text.repeat("let x = 42 // 🚀\n", body_lines))
                     // Include an embedded triple-backtick-with-text line inside the block!
                     if t.bool() { input.push("```not-a-closer\n") }
-                    input.push("```$pad_close\n")
+                    input.push("$close_ticks$pad_close\n")
                     has_fenced = true
                 }
                 4 => {
@@ -219,7 +241,7 @@ test "split_message verify.property: <=2000 chars, valid UTF-8, balanced fences,
             }
         }
         let chunks = split_message(input)
-        assert(check_split_invariants(input, chunks.view_of(), !in_fence))
+        if !check_split_invariants(input, chunks.view_of(), true) { return false }
         if chunks.len() > 1 { let _ = rt.sometimes("multi_chunk", true) }
         if chunks.len() > 1 && has_emoji { let _ = rt.sometimes("emoji_split", true) }
         if chunks.len() > 1 && has_fenced { let _ = rt.sometimes("fenced_split", true) }
