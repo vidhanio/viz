@@ -270,8 +270,8 @@ test "project and thread catalog subcommands use flags, cwd default, universal -
     assert_usage_error(["project", "create", "draft", "--dir", ""])
     assert_usage_error(["project", "create", "draft", "--dir", "/tmp", "--id", "2"])
 
-    assert(parse(["project", "list"]) is .Run { command: .Project(.List), json: false })
-    assert(parse(["project", "list", "--json"]) is .Run { command: .Project(.List), json: true })
+    assert(parse(["project", "list"]) is .Run { command: .Project(.List { all_machines: false }), json: false })
+    assert(parse(["project", "list", "--json"]) is .Run { command: .Project(.List { all_machines: false }), json: true })
     assert(parse(["project", "show", "Atlas", "--json"]) is .Run { command: .Project(.Show { project: .Name("Atlas") }), json: true })
     assert(parse(["project", "rename", "draft", "Atlas"]) is .Run { command: .Project(.Rename { project: .Name("draft"), name: "Atlas" }), json: false })
     assert(parse(["project", "rename", "draft", "Atlas", "--json"]) is .Run { command: .Project(.Rename { project: .Name("draft"), name: "Atlas" }), json: true })
@@ -1275,4 +1275,169 @@ test "P1-14: offline exit 2 validation for empty query/prompt, blank names, NUL 
     assert((try decode_stdin_prompt(bad_utf8.view_of())) == .Err(StdinPromptError.InvalidUtf8 { at: 0 }))
     let blank_bytes: Vec<u8> = [' ', '\n', '\t']
     assert((try decode_stdin_prompt(blank_bytes.view_of())) == .Err(StdinPromptError.Empty))
+}
+
+test "Phase 2i: --machine, viz machines, --all-machines, conflicts, local-only rejections, and VIZ_THREAD safety" {
+    // 1. MachineArg validation delegates to viz.client.MachineName.parse.
+    assert(MachineArg.parse("local")? == MachineArg { value: "local" })
+    assert(MachineArg.parse("remote")? == MachineArg { value: "remote" })
+    assert(MachineArg.parse("gpu-01.prod_box")? == MachineArg { value: "gpu-01.prod_box" })
+    assert((try MachineArg.parse("")).is_err())
+    assert((try MachineArg.parse("   ")).is_err())
+    assert((try MachineArg.parse("-bad")).is_err())
+    assert((try MachineArg.parse("bad slug!")).is_err())
+    assert((try MachineArg.parse("a/b")).is_err())
+    assert((try MachineArg.parse(std.text.repeat("a", 65))).is_err())
+
+    // 2. Help text exposes --machine, machines, and --all-machines.
+    let help = help_text()
+    assert(help.contains("--machine"))
+    assert(help.contains("machines"))
+    for sub in ["list", "search"] {
+        let .Output { code, stdout, stderr } = parse([sub.clone(), "--help"]) else { assert(false); return }
+        assert(code == 0 && stderr.is_empty() && stdout.contains("--all-machines") && stdout.contains("--machine"))
+    }
+    let .Output { code: plc, stdout: plo, stderr: ple } = parse(["project", "list", "--help"]) else { assert(false); return }
+    assert(plc == 0 && ple.is_empty() && plo.contains("--all-machines"))
+    let .Output { code: mc, stdout: mo, stderr: me } = parse(["machines", "--help"]) else { assert(false); return }
+    assert(mc == 0 && me.is_empty() && mo.contains("Usage: viz machines"))
+
+    // 3. viz machines parses plain and --json (both positions).
+    assert(parse(["machines"]) is .Federated { command: .Machines, json: false })
+    assert(parse(["machines", "--json"]) is .Federated { command: .Machines, json: true })
+    assert(parse(["--json", "machines"]) is .Federated { command: .Machines, json: true })
+
+    // 4. --machine routes server-backed commands (before or after subcommand) and allows --machine local.
+    assert(parse(["--machine", "remote", "run", "hello"]) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Run(RunArgs { prompt: .Text("hello"), parent: .None, .. }),
+        json: false,
+    })
+    assert(parse(["run", "hello", "--machine", "remote", "--json"]) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Run(RunArgs { prompt: .Text("hello"), parent: .None, .. }),
+        json: true,
+    })
+    assert(parse(["--machine", "local", "list", "--json"]) is .RunOn {
+        machine: MachineArg { value: "local" },
+        command: .List(ListArgs { project: .None, tree: false, include_archived: false }),
+        json: true,
+    })
+    assert(parse(["--machine", "remote", "show", "1"]) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Show(ShowArgs { thread: .Id(1), mode: .Full, limit: .None }),
+        json: false,
+    })
+    assert(parse(["--machine", "remote", "send", "1", "follow up"]) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Send { thread: .Id(1), prompt: .Text("follow up"), .. },
+        json: false,
+    })
+    assert(parse(["--machine", "remote", "search", "alpha"]) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Search(SearchArgs { term: "alpha", scope: .All, .. }),
+        json: false,
+    })
+    assert(parse(["--machine", "remote", "server", "connectors", "--json"]) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Connectors,
+        json: true,
+    })
+    assert(parse(["--machine", "remote", "project", "list"]) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Project(.List { all_machines: false }),
+        json: false,
+    })
+    assert(parse(["--machine", "remote", "blob", "gc"]) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Blob(.Gc { .. }),
+        json: false,
+    })
+
+    // 5. VIZ_THREAD safety: remote --machine never inherits local VIZ_THREAD; --machine local still does.
+    let caller = CallerEnv.Valid(PositiveId { value: 42 })
+    assert(parse(["--machine", "remote", "run", "child"], caller) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Run(RunArgs { prompt: .Text("child"), parent: .None, .. }),
+        json: false,
+    })
+    assert(parse(["--machine", "remote", "thread", "create"], caller) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Thread(.Create { parent: .None, .. }),
+        json: false,
+    })
+    assert_usage_error(["--machine", "remote", "show"], caller)
+    assert_usage_error(["--machine", "remote", "thread", "show"], caller)
+    assert_usage_error(["--machine", "remote", "watch", "1"], caller)
+    assert_usage_error(["--machine", "remote", "message", "2", "hi"], caller)
+
+    assert(parse(["--machine", "local", "run", "child"], caller) is .RunOn {
+        machine: MachineArg { value: "local" },
+        command: .Run(RunArgs { prompt: .Text("child"), parent: .Some(.Id(42)), .. }),
+        json: false,
+    })
+    assert(parse(["--machine", "local", "show"], caller) is .RunOn {
+        machine: MachineArg { value: "local" },
+        command: .Show(ShowArgs { thread: .Id(42), mode: .Full, .. }),
+        json: false,
+    })
+
+    let bad_caller = CallerEnv.from_raw(.Some("not-a-thread"))
+    assert(parse(["--machine", "remote", "run", "ok"], bad_caller) is .RunOn {
+        machine: MachineArg { value: "remote" },
+        command: .Run(RunArgs { prompt: .Text("ok"), parent: .None, .. }),
+        json: false,
+    })
+
+    // 6. --all-machines parses on list, search, and project list.
+    assert(parse(["list", "--all-machines"]) is .Federated {
+        command: .List(ListArgs { project: .None, tree: false, include_archived: false }),
+        json: false,
+    })
+    assert(parse(["list", "--all-machines", "--tree", "--archived", "--project", "local", "--json"]) is .Federated {
+        command: .List(ListArgs { project: .Some(.Name("local")), tree: true, include_archived: true }),
+        json: true,
+    })
+    assert(parse(["search", "alpha", "--all-machines", "--json"]) is .Federated {
+        command: .Search(SearchArgs { term: "alpha", scope: .All, before: .None, limit: .None }),
+        json: true,
+    })
+    assert(parse(["project", "list", "--all-machines", "--json"]) is .Federated {
+        command: .ProjectList,
+        json: true,
+    })
+
+    // 7. --machine conflicts with --all-machines (both flag orders) and invalid names exit 2.
+    assert_usage_error(["--machine", "remote", "list", "--all-machines"])
+    assert_usage_error(["list", "--all-machines", "--machine", "remote"])
+    assert_usage_error(["--machine", "local", "list", "--all-machines"])
+    assert_usage_error(["--machine", "remote", "search", "alpha", "--all-machines"])
+    assert_usage_error(["search", "alpha", "--all-machines", "--machine", "remote"])
+    assert_usage_error(["--machine", "remote", "project", "list", "--all-machines"])
+    assert_usage_error(["project", "list", "--all-machines", "--machine", "remote"])
+    assert_usage_error(["--machine", "-bad", "list"])
+    assert_usage_error(["--machine", "", "list"])
+
+    // 8. --machine is rejected cleanly with exit 2 on offline/local-only commands.
+    let local_only_cmds: Vec<Vec<str>> = [
+        ["server", "run"],
+        ["server", "stdio"],
+        ["server", "logs"],
+        ["server", "validate"],
+        ["completions", "bash"],
+        ["git", "status"],
+        ["worktree", "preview", "/tmp/wt"],
+        ["run", "hi", "--worktree"],
+        ["machines"],
+    ]
+    for local_only in local_only_cmds {
+        let with_remote: Vec<str> = ["--machine", "remote"]
+        let with_local: Vec<str> = ["--machine", "local"]
+        for tok in local_only {
+            with_remote.push(tok.clone())
+            with_local.push(tok.clone())
+        }
+        assert_usage_error(with_remote, caller, .Some("/work/repo"))
+        assert_usage_error(with_local, caller, .Some("/work/repo"))
+    }
 }

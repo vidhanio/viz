@@ -1,0 +1,99 @@
+namespace viz
+
+// Multi-machine CLI routing and federation dispatch at the app/ root.
+// Composes `viz.runtime` machine configuration with `viz.cli` execution while
+// keeping `viz.cli` strictly decoupled from `viz.runtime`.
+
+/// Resolves the configured local machine ID, falling back to `1` when config is missing
+/// or temporarily invalid on disk so local CLI commands continue working during bad reloads.
+fn resolve_local_machine_id(config_path: str) -> u64 needs { std.sys.Fs } {
+    match (try viz.runtime.load_configured_machines(config_path)) {
+        .Ok((machine, _)) => machine.value
+        .Err(_) => 1u64
+    }
+}
+
+/// Routes a server-backed CLI command to `"local"` (Unix socket) or a configured remote
+/// machine (`[machines.<name>]` over SSH `viz server stdio`). Never falls back to local
+/// on unknown or unreachable remote machines.
+fn run_on_machine(
+    command: viz.cli.ClientCommand,
+    machine_arg: viz.cli.MachineArg,
+    json: bool,
+    state_dir: str,
+    config_path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let sock_path = std.path.join(state_dir, "viz.sock")
+    let lower_target = std.text.ascii_lower_str(machine_arg.value)
+    if lower_target == "local" {
+        return viz.cli.run_action(command, sock_path, json, resolve_local_machine_id(config_path))?
+    }
+    let (_, remotes) = match (try viz.runtime.load_configured_machines(config_path)) {
+        .Ok(pair) => pair
+        .Err(err) => {
+            std.sys.Stdio.eprintln("invalid config in ${err.source}: ${err.detail}")
+            return 1
+        }
+    }
+    for remote in remotes {
+        if std.text.ascii_lower_str(remote.name) == lower_target {
+            let ssh_cmd = match (try remote.ssh_command()) {
+                .Ok(c) => c
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("invalid SSH configuration for machine '${remote.name}'")
+                    return 2
+                }
+            }
+            return viz.cli.run_action_ssh(command, ssh_cmd, remote.name, remote.id.value, json)?
+        }
+    }
+    std.sys.Stdio.eprintln("unknown machine '${machine_arg.value}' (configure [machines.${machine_arg.value}] in $config_path)")
+    2
+}
+
+/// Builds the full local + configured remote machine target list and dispatches federated
+/// commands (`viz machines`, `viz list --all-machines`, `viz project list --all-machines`,
+/// `viz search --all-machines`).
+fn run_federated_command(
+    command: viz.cli.FederatedCommand,
+    json: bool,
+    state_dir: str,
+    config_path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let (local_machine, remotes) = match (try viz.runtime.load_configured_machines(config_path)) {
+        .Ok(pair) => pair
+        .Err(err) => {
+            std.sys.Stdio.eprintln("invalid config in ${err.source}: ${err.detail}")
+            return 1
+        }
+    }
+    let sock_path = std.path.join(state_dir, "viz.sock")
+    let targets: Vec<viz.cli.MachineTarget> = [
+        viz.cli.MachineTarget {
+            id: local_machine.value,
+            name: "local",
+            is_local: true,
+            host: .None,
+            socket: .Some(sock_path),
+            ssh_cmd: .None,
+        },
+    ]
+    for remote in remotes {
+        let ssh_cmd = match (try remote.ssh_command()) {
+            .Ok(c) => c
+            .Err(_) => {
+                std.sys.Stdio.eprintln("invalid SSH configuration for machine '${remote.name}'")
+                return 2
+            }
+        }
+        targets.push(viz.cli.MachineTarget {
+            id: remote.id.value,
+            name: remote.name.clone(),
+            is_local: false,
+            host: .Some(remote.host_display()),
+            socket: .None,
+            ssh_cmd: .Some(ssh_cmd),
+        })
+    }
+    viz.cli.run_federated(command, targets, json)?
+}

@@ -315,6 +315,25 @@ pub fn CallerEnv.from_raw(raw: Option<str>) -> CallerEnv {
     }
 }
 
+/// Validated multi-machine federated CLI command.
+@derive(Eq)
+pub enum FederatedCommand {
+    Machines
+    List(ListArgs)
+    Search(SearchArgs)
+    ProjectList
+}
+
+/// Configured local or remote machine target passed from `app/` to `viz.cli.run_federated`.
+pub struct MachineTarget {
+    pub id: u64
+    pub name: str
+    pub is_local: bool
+    pub host: Option<str>
+    pub socket: Option<str>
+    pub ssh_cmd: Option<std.sys.Command>
+}
+
 /// Outcome of parsing a command line.
 pub enum Parsed {
     /// Run the server process (`viz server run`).
@@ -325,8 +344,12 @@ pub enum Parsed {
     ServerLogs { args: ServerLogsArgs, json: bool }
     /// Validate server configuration offline (`viz server validate`).
     ServerValidate { args: ServerValidateArgs, json: bool }
-    /// Run a client command against the server socket.
+    /// Run a client command against the default local server socket.
     Run { command: ClientCommand, json: bool }
+    /// Run a client command routed explicitly to a named machine (`--machine NAME`).
+    RunOn { machine: MachineArg, command: ClientCommand, json: bool }
+    /// Run a multi-machine federated command (`viz machines`, `--all-machines`).
+    Federated { command: FederatedCommand, json: bool }
     /// Run a local Git inspection command.
     Git { command: GitCommand, json: bool }
     /// Run a local Git worktree lifecycle command.

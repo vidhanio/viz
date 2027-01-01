@@ -465,3 +465,279 @@ test "Phase 2i: real two-server federation over Unix and viz server stdio" {
         proc_shutdown_server(move srv1, cfg1)?
     }
 }
+
+priv fn hstd_write_machine_config(
+    cfg: ProcEnv,
+    machine_id: u64,
+    remote_section: str = "",
+) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let bash = proc_bash()?
+    let harness = std.path.join(cfg.root, "agent")
+    proc_write_exec(
+        harness,
+        "#!$bash\necho $$$$ >> \"$$HOME/children\"\nexec \"${cfg.agent_bin}\"\n",
+    )?
+    let enc_harness = std.json.encode(harness)
+    let cfg_text = "machine_id = $machine_id\ndefault_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
+    if !remote_section.is_empty() {
+        cfg_text.push("\n")
+        cfg_text.push(remote_section)
+    }
+    std.sys.write_text(cfg.config, cfg_text)?
+}
+
+priv fn hstd_prepend_path(cfg: ProcEnv, bin_dir: str) -> ProcEnv {
+    let out = cfg.clone()
+    let updated: Vec<str> = []
+    let found = false
+    for entry in cfg.env {
+        if (try std.text.strip_prefix(entry, "PATH=")) is .Ok(rest) {
+            updated.push("PATH=$bin_dir:$rest")
+            found = true
+        } else {
+            updated.push(entry.clone())
+        }
+    }
+    if !found { updated.push("PATH=$bin_dir") }
+    out.env = updated
+    out
+}
+
+priv fn hstd_install_ssh_shim(shim_dir: str, remote_cfg: ProcEnv) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(shim_dir)?
+    let bash = proc_bash()?
+    let shim_path = std.path.join(shim_dir, "ssh")
+    // Verify the production build_ssh_command argv passes `-- remote.test viz server stdio`,
+    // then exec the real test `viz server stdio` targeting Server 2's isolated VIZ_STATE.
+    let script = """
+#!$bash
+set -eu
+seen_sep=0
+dest=""
+for arg in "$$@"; do
+  if [ "$$seen_sep" -eq 1 ]; then
+    dest="$$arg"
+    break
+  fi
+  if [ "$$arg" = "--" ]; then
+    seen_sep=1
+  fi
+done
+if [ "$$dest" != "remote.test" ]; then
+  echo "unexpected ssh destination: $$dest" >&2
+  exit 255
+fi
+export VIZ_STATE="${remote_cfg.state}"
+export VIZ_CONFIG="${remote_cfg.config}"
+exec "${remote_cfg.viz_bin}" server stdio
+"""
+    proc_write_exec(shim_path, script)?
+}
+
+priv fn hstd_find_machine_status(
+    json_text: str,
+    want_name: str,
+) -> (u64, bool, str, Option<str>) fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(json_text)
+    while cur.next_elem()? is .Some(el) {
+        let name = el.field("name")?.as_str()?
+        if name == want_name {
+            let id = el.field("id")?.as_u64()?
+            let is_local = el.field("is_local")?.as_bool()?
+            let status = el.field("status")?.as_str()?
+            let host_cur = el.field("host")?
+            let host: Option<str> = (try host_cur.as_str()).ok()
+            return (id, is_local, status, host)
+        }
+    }
+    assert(false)
+    (0u64, false, "", .None)
+}
+
+@tag("process")
+test "Phase 2i: end-to-end CLI SSH federation (--machine, machines, --all-machines, partition, reconnect)" {
+    provide { hstd_Host } {
+        let dir1 = std.r#test.TempDir.with_prefix("vc1-")?
+        defer std.r#test.TempDir.close_quiet(move dir1)
+        let dir2 = std.r#test.TempDir.with_prefix("vc2-")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+
+        let cfg1_base = proc_make_env(dir1.path())?
+        let cfg2 = proc_make_env(dir2.path())?
+        let shim_dir = std.path.join(dir1.path(), "ssh-bin")
+        hstd_install_ssh_shim(shim_dir, cfg2)?
+        let cfg1 = hstd_prepend_path(cfg1_base, shim_dir)
+
+        let remote_toml = """
+[machines.remote]
+id = 2
+host = "remote.test"
+"""
+        hstd_write_machine_config(cfg1, 1u64, remote_toml)?
+        hstd_write_machine_config(cfg2, 2u64)?
+
+        let srv1 = {
+            let s1 = proc_start_server(cfg1)?
+            errdefer proc_abort_server(move s1)
+
+            // Phase 1: Boot Server 2 (machine_id = 2) and exercise full online federation via real CLI.
+            let s2 = {
+                let server2 = proc_start_server(cfg2)?
+                errdefer proc_abort_server(move server2)
+
+                // Create Thread 1 on Server 1 (local) and Thread 1 on Server 2 (remote over SSH).
+                assert(proc_cli(cfg1, ["run", "local alpha"])? == "started local alpha\n")
+                assert(proc_cli(cfg1, ["--machine", "remote", "run", "remote alpha"])? == "started remote alpha\n")
+
+                // VIZ_THREAD safety: local VIZ_THREAD=1 must NOT parent a remote thread created via --machine remote.
+                let det_remote = proc_cli_expect(
+                    cfg1,
+                    ["--machine", "remote", "run", "remote second", "--detach", "--json"],
+                    0,
+                    "",
+                    [("VIZ_THREAD", "1")],
+                )?
+                assert(std.json.Cursor.new(det_remote).field("thread")?.as_u64()? == 2u64)
+                let remote_t2_json = proc_cli(cfg1, ["--machine", "remote", "thread", "show", "2", "--json"])?
+                assert(std.json.Cursor.new(remote_t2_json).field("parent")?.as_u64()? == 0u64)
+
+                // Unknown machine exits 2; explicit --machine local targets Server 1 cleanly.
+                let unknown_out = proc_cli_expect(cfg1, ["--machine", "nope", "list"], 2)?
+                assert(unknown_out.is_empty())
+                let local_explicit = proc_cli(cfg1, ["--machine", "local", "list", "--json"])?
+                assert(proc_json_u64s(std.json.Cursor.new(local_explicit), "thread")? == [1u64])
+
+                // `viz machines --json` shows both local (id 1, online) and remote (id 2, online, host remote.test).
+                let machines_on = proc_cli(cfg1, ["machines", "--json"])?
+                assert(hstd_find_machine_status(machines_on, "local")? == (1u64, true, "online", .None))
+                assert(hstd_find_machine_status(machines_on, "remote")? == (2u64, false, "online", .Some("remote.test")))
+                let machines_human = proc_cli(cfg1, ["machines"])?
+                assert(machines_human.contains("local") && machines_human.contains("remote") && machines_human.contains("online"))
+
+                // `viz --machine remote show 1` reads Server 2's Thread 1 (not Server 1's Thread 1).
+                let remote_show = proc_cli(cfg1, ["--machine", "remote", "show", "1"])?
+                assert(remote_show.contains("remote alpha") && !remote_show.contains("local alpha"))
+                let local_show = proc_cli(cfg1, ["show", "1"])?
+                assert(local_show.contains("local alpha") && !local_show.contains("remote alpha"))
+
+                // `viz list --all-machines --json` shows BOTH Thread 1s with distinct machine_id (1 vs 2) and empty missed_machines.
+                let list_all_json = proc_cli(cfg1, ["list", "--all-machines", "--json"])?
+                let list_cur = std.json.Cursor.new(list_all_json)
+                assert(proc_json_strs(list_cur.field("missed_machines")?)?.is_empty())
+                let saw_m1_t1 = false
+                let saw_m2_t1 = false
+                let threads_cur = list_cur.field("threads")?
+                while threads_cur.next_elem()? is .Some(el) {
+                    let mid = el.field("machine_id")?.as_u64()?
+                    let mname = el.field("machine")?.as_str()?
+                    let tid = el.field("thread")?.as_u64()?
+                    if mid == 1u64 && mname == "local" && tid == 1u64 { saw_m1_t1 = true }
+                    if mid == 2u64 && mname == "remote" && tid == 1u64 { saw_m2_t1 = true }
+                }
+                assert(saw_m1_t1 && saw_m2_t1)
+
+                let list_all_human = proc_cli(cfg1, ["list", "--all-machines"])?
+                assert(list_all_human.contains("[local]") && list_all_human.contains("[remote]"))
+
+                // `viz project list --all-machines --json` lists projects from both machines.
+                let proj_all_json = proc_cli(cfg1, ["project", "list", "--all-machines", "--json"])?
+                let proj_cur = std.json.Cursor.new(proj_all_json)
+                assert(proc_json_strs(proj_cur.field("missed_machines")?)?.is_empty())
+                assert(proc_json_u64s(proj_cur.field("projects")?, "machine_id")? == [1u64, 2u64])
+
+                // `viz search "alpha" --all-machines --json` returns hits from both machines with empty missed_machines.
+                let search_all_json = proc_cli(cfg1, ["search", "alpha", "--all-machines", "--json"])?
+                let sc = std.json.Cursor.new(search_all_json)
+                assert(proc_json_strs(sc.field("missed_machines")?)?.is_empty())
+                let saw_hit_m1 = false
+                let saw_hit_m2 = false
+                let hits_cur = sc.field("hits")?
+                while hits_cur.next_elem()? is .Some(el) {
+                    let mid = el.field("machine_id")?.as_u64()?
+                    let txt = el.field("text")?.as_str()?
+                    if mid == 1u64 && txt.contains("local alpha") { saw_hit_m1 = true }
+                    if mid == 2u64 && txt.contains("remote alpha") { saw_hit_m2 = true }
+                }
+                assert(saw_hit_m1 && saw_hit_m2)
+
+                server2
+            }
+            // Stop Server 2 cleanly to simulate network/host partition.
+            proc_shutdown_server(move s2, cfg2)?
+
+            // Phase 2: Server 2 is partitioned — local commands continue, remote reports partitioned & exits 4.
+            assert(proc_cli(cfg1, ["send", "1", "local alpha during partition"])? == "started local alpha during partition\n")
+
+            let machines_part = proc_cli(cfg1, ["machines", "--json"])?
+            assert(hstd_find_machine_status(machines_part, "local")? == (1u64, true, "online", .None))
+            assert(hstd_find_machine_status(machines_part, "remote")? == (2u64, false, "partitioned", .Some("remote.test")))
+
+            // `viz list --all-machines --json` hides Server 2's threads cleanly and reports "remote" missed.
+            let list_part_json = proc_cli(cfg1, ["list", "--all-machines", "--json"])?
+            let lpc = std.json.Cursor.new(list_part_json)
+            assert(proc_json_strs(lpc.field("missed_machines")?)? == ["remote"])
+            let part_mids = proc_json_u64s(lpc.field("threads")?, "machine_id")?
+            assert(part_mids == [1u64])
+
+            // `viz search "alpha" --all-machines --json` returns Server 1's hits AND explicitly lists "remote" in missed_machines.
+            let search_part_json = proc_cli(cfg1, ["search", "alpha", "--all-machines", "--json"])?
+            let spc = std.json.Cursor.new(search_part_json)
+            assert(proc_json_strs(spc.field("missed_machines")?)? == ["remote"])
+            let sp_hits = spc.field("hits")?
+            let saw_local_only = false
+            while sp_hits.next_elem()? is .Some(el) {
+                assert(el.field("machine_id")?.as_u64()? == 1u64)
+                if el.field("text")?.as_str()?.contains("local alpha during partition") { saw_local_only = true }
+            }
+            assert(saw_local_only)
+
+            // Human search emits a stderr warning naming the missed machine while keeping stdout strictly hits.
+            let search_part_human = proc_cli_raw(cfg1, ["search", "alpha", "--all-machines"])?
+            assert(!search_part_human.timed_out && search_part_human.status == .Code { code: 0 })
+            assert(search_part_human.stdout.contains("[local]") && !search_part_human.stdout.contains("[remote]"))
+            assert(search_part_human.stderr.contains("remote"))
+
+            // `viz --machine remote list` exits 4 without falling back to local!
+            let remote_down = proc_cli_expect(cfg1, ["--machine", "remote", "list"], 4)?
+            assert(remote_down.is_empty())
+
+            // Phase 3: Restart Server 2 and verify clean catch-up across machines, list, and search.
+            let s2_back = {
+                let server2_back = proc_start_server(cfg2)?
+                errdefer proc_abort_server(move server2_back)
+
+                let machines_back = proc_cli(cfg1, ["machines", "--json"])?
+                assert(hstd_find_machine_status(machines_back, "local")? == (1u64, true, "online", .None))
+                assert(hstd_find_machine_status(machines_back, "remote")? == (2u64, false, "online", .Some("remote.test")))
+
+                assert(proc_cli(cfg1, ["--machine", "remote", "send", "1", "remote alpha after reconnect"])? == "started remote alpha after reconnect\n")
+
+                let list_back_json = proc_cli(cfg1, ["list", "--all-machines", "--json"])?
+                let lbc = std.json.Cursor.new(list_back_json)
+                assert(proc_json_strs(lbc.field("missed_machines")?)?.is_empty())
+                let back_mids = proc_json_u64s(lbc.field("threads")?, "machine_id")?
+                assert(back_mids.contains(1u64) && back_mids.contains(2u64))
+
+                let search_back_json = proc_cli(cfg1, ["search", "alpha", "--all-machines", "--json"])?
+                let sbc = std.json.Cursor.new(search_back_json)
+                assert(proc_json_strs(sbc.field("missed_machines")?)?.is_empty())
+                let saw_local_part = false
+                let saw_remote_back = false
+                let sb_hits = sbc.field("hits")?
+                while sb_hits.next_elem()? is .Some(el) {
+                    let mid = el.field("machine_id")?.as_u64()?
+                    let txt = el.field("text")?.as_str()?
+                    if mid == 1u64 && txt.contains("local alpha during partition") { saw_local_part = true }
+                    if mid == 2u64 && txt.contains("remote alpha after reconnect") { saw_remote_back = true }
+                }
+                assert(saw_local_part && saw_remote_back)
+
+                server2_back
+            }
+            proc_shutdown_server(move s2_back, cfg2)?
+
+            s1
+        }
+        proc_shutdown_server(move srv1, cfg1)?
+    }
+}

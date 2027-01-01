@@ -113,8 +113,8 @@ priv fn write_thread_json_or_id(
 
 fn connectors_command(
     json: bool,
-    mut link: viz.connection.Connection,
-) needs { std.sys.Net, std.sys.Stdio } fails { viz.connection.Failure, std.sys.IoError } {
+    mut link: viz.connection.PeerLink,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.connection.Failure, std.sys.IoError } {
     let items = link.connectors()?
     let rows: Vec<ConnectorJson> = Vec.with_capacity(items.len())
     for item in items {
@@ -162,9 +162,9 @@ fn connectors_command(
 fn bot_command(
     command: BotCommand,
     json: bool,
-    mut link: viz.connection.Connection,
+    mut link: viz.connection.PeerLink,
     mut c: viz.client.Client,
-) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match command {
         .Create { title, dir, instructions, discord, project } => {
             let project_id: u64 = match project {
@@ -226,9 +226,9 @@ fn bot_command(
 fn watch_command(
     command: WatchCommand,
     json: bool,
-    mut link: viz.connection.Connection,
+    mut link: viz.connection.PeerLink,
     mut c: viz.client.Client,
-) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match command {
         .Add { from, mode, targets } => {
             let subscriber = c.locate(from.as_key())?
@@ -290,9 +290,9 @@ fn watch_command(
 fn message_command(
     args: MessageArgs,
     json: bool,
-    mut link: viz.connection.Connection,
+    mut link: viz.connection.PeerLink,
     mut c: viz.client.Client,
-) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let from_target = c.locate(args.from.as_key())?
     let to_target = c.locate(args.to.as_key())?
     let cmd = c.relay_message(from_target, to_target, args.text)
@@ -453,7 +453,7 @@ priv fn write_wait_output(
 fn wait_command(
     args: WaitArgs,
     json: bool,
-    mut link: viz.connection.Connection,
+    mut link: viz.connection.PeerLink,
     mut c: viz.client.Client,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let resolved: Vec<(u64, u64)> = []

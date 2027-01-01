@@ -534,3 +534,26 @@ impl cli.Value for DiscordProfileArg {
     }
     fn choices() -> Vec<str> { [] }
 }
+
+/// Validated machine name argument (`--machine NAME`, or `"local"`).
+@derive(Eq)
+pub struct MachineArg { pub value: str }
+
+pub fn MachineArg.parse(text: str) -> MachineArg fails { cli.ValueError } {
+    let parsed = viz.client.MachineName.parse(text) catch {
+        std.Malformed { .. } => fail cli.ValueError {
+            text: text.clone(),
+            expected: "a valid machine name (1-64 ASCII [A-Za-z0-9][A-Za-z0-9._-]*)",
+            detail: "",
+        }
+    }
+    MachineArg { value: parsed.value }
+}
+
+impl cli.Value for MachineArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        MachineArg.parse(last_text(move texts, "a valid machine name")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}

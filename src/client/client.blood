@@ -121,6 +121,18 @@ pub fn Client.snapshot(c: Client) -> view viz.contract.Snapshot from { c } {
     c.view
 }
 
+pub fn Client.snapshot_owned(c: Client) -> viz.contract.Snapshot {
+    c.view.clone()
+}
+
+pub fn Client.reading_owned(c: Client) -> viz.contract.Page {
+    c.page.clone()
+}
+
+pub fn Client.store_id(c: Client) -> Option<viz.contract.StoreId> {
+    c.instance
+}
+
 pub fn Client.needs_snapshot(c: Client) -> bool {
     c.resync
 }
@@ -271,6 +283,14 @@ pub fn Client.attach(mut c: Client, machine: viz.contract.Machine, instance: viz
 
 pub fn session(id: u64) -> viz.contract.SessionId {
     viz.contract.SessionId { value: id }
+}
+
+pub fn machine(id: u64) -> viz.contract.Machine {
+    viz.contract.Machine { value: id }
+}
+
+pub fn for_machine(session: viz.contract.SessionId, id: u64) -> Client {
+    Client.new(session, viz.contract.Machine { value: id })
 }
 
 pub fn local(session: viz.contract.SessionId) -> Client {

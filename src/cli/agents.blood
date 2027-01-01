@@ -109,9 +109,9 @@ fn apply_selection(
     project_id: u64,
     thread_id: u64,
     args: SelectionArgs,
-    mut link: viz.connection.Connection,
+    mut link: viz.connection.PeerLink,
     mut c: viz.client.Client,
-) needs { std.sys.Net } fails { NotFound, viz.connection.Failure } {
+) needs { std.sys.Net, std.sys.Clock } fails { NotFound, viz.connection.Failure } {
     if args.is_empty() { return }
     validate_selection(c, args)?
     let sel = c.resolve_selection(

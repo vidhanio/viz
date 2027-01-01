@@ -17,6 +17,7 @@ priv struct LogRecordJson {
 priv struct ServerValidateJson {
     priv config: str
     priv valid: bool
+    priv machine_id: u64
     priv default_harness: Option<str>
     priv harnesses: Vec<str>
     priv presets: Vec<str>
@@ -142,10 +143,12 @@ fn run_server_validate(args: viz.cli.ServerValidateArgs, json: bool, default_con
     for p in agents.presets {
         presets.push(p.name.value.clone())
     }
+    let machine_id = reloader.machine().value
     if json {
         write_json_line(ServerValidateJson {
             config: config_path,
             valid: true,
+            machine_id,
             default_harness,
             harnesses,
             presets,
@@ -158,7 +161,7 @@ fn run_server_validate(args: viz.cli.ServerValidateArgs, json: bool, default_con
         return 0
     }
     let dh_label = default_harness ?? "(none)"
-    std.sys.Stdio.write_out("valid: $config_path (default_harness=$dh_label, harnesses=${harnesses.len()}, presets=${presets.len()}, discord=${discord_connectors.len()}, machines=${machines.len()})\n")?
+    std.sys.Stdio.write_out("valid: $config_path (machine_id=$machine_id, default_harness=$dh_label, harnesses=${harnesses.len()}, presets=${presets.len()}, discord=${discord_connectors.len()}, machines=${machines.len()})\n")?
     0
 }
 

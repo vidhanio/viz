@@ -218,6 +218,12 @@ pub fn FederatedClient.peer_status(f: FederatedClient, machine: viz.contract.Mac
     .Some(peer.status.clone())
 }
 
+/// Returns the latest observed snapshot for `machine`, if registered.
+pub fn FederatedClient.peer_snapshot(f: FederatedClient, machine: viz.contract.Machine) -> Option<view viz.contract.Snapshot> from { f } {
+    let .Some(peer) = f.peers.get_view(machine) else { return .None }
+    .Some(peer.client.view)
+}
+
 /// Marks a registered peer incompatible and disconnects its `Client`.
 pub fn FederatedClient.mark_incompatible(mut f: FederatedClient, machine: viz.contract.Machine, reason: str) fails { RouteError } {
     let updated = f.peers.modify(machine) { mut peer =>
@@ -436,6 +442,29 @@ pub fn FederatedClient.visible_turns(f: FederatedClient, key: Option<RemoteKey> 
         }
     }
     out
+}
+
+/// Batch of per-machine search pages ready to merge via `FederatedClient.merge_search_pages`.
+pub struct FederatedSearchPages {
+    priv items: Vec<(viz.contract.Machine, viz.contract.Page)> = []
+}
+
+pub fn FederatedSearchPages.new() -> FederatedSearchPages { FederatedSearchPages {} }
+
+pub fn FederatedSearchPages.push(
+    mut p: FederatedSearchPages,
+    machine: viz.contract.Machine,
+    move page: viz.contract.Page,
+) {
+    p.items.push((machine, move page))
+}
+
+/// Merges a collected `FederatedSearchPages` batch via `merge_search_results`.
+pub fn FederatedClient.merge_search_pages(
+    f: FederatedClient,
+    pages: FederatedSearchPages,
+) -> FederatedSearchResult {
+    f.merge_search_results(pages.items.view_of())
 }
 
 /// Merges search pages from online machines tagged by `Machine` and populates

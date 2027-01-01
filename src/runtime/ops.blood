@@ -97,11 +97,33 @@ pub fn ConfigReloader.from_file(path: str) -> ConfigReloader needs { std.sys.Fs 
 fn ConfigReloader.settings_view(r: ConfigReloader) -> view Settings from { r } { r.active }
 pub fn ConfigReloader.generation(r: ConfigReloader) -> ConfigGeneration { r.generation }
 pub fn ConfigReloader.source(r: ConfigReloader) -> view str from { r } { r.source }
+pub fn ConfigReloader.machine(r: ConfigReloader) -> viz.contract.Machine { r.active.machine }
 pub fn ConfigReloader.program(r: ConfigReloader) -> view str from { r } { r.active.program }
 pub fn ConfigReloader.warm_limits(r: ConfigReloader) -> WarmLimits { r.active.warm }
 pub fn ConfigReloader.agents(r: ConfigReloader) -> view viz.contract.AgentCatalog from { r } { r.active.agents }
 pub fn ConfigReloader.discord(r: ConfigReloader) -> [DiscordTomlConfig] from { r } { r.active.discord.view_of() }
 pub fn ConfigReloader.machines(r: ConfigReloader) -> [RemoteMachineConfig] from { r } { r.active.machines.view_of() }
+
+/// Loads the configured local `Machine` ID and `[machines.*]` entries from `config_path`.
+/// Returns `(Machine { value: 1 }, [])` when `config_path` is empty or does not exist so
+/// zero-config local CLI invocations continue working seamlessly.
+pub fn load_configured_machines(
+    config_path: str,
+) -> (viz.contract.Machine, Vec<RemoteMachineConfig>) needs { std.sys.Fs } fails { ReloadError } {
+    if config_path.is_empty() {
+        return (viz.contract.Machine { value: 1u64 }, [])
+    }
+    let exists = std.sys.Fs.exists(config_path) catch {
+        std.sys.IoError { .. } => fail ReloadError {
+            kind: .ReadFailed, source: config_path.clone(), detail: "unable to stat configuration file"
+        }
+    }
+    if !exists {
+        return (viz.contract.Machine { value: 1u64 }, [])
+    }
+    let reloader = ConfigReloader.from_file(config_path)?
+    (reloader.machine(), reloader.machines().to_vec())
+}
 
 /// Validates `raw_toml` via the existing runtime config rules; swaps active config and increments
 /// generation only on success, preserving the prior working config intact on any error.

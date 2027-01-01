@@ -486,12 +486,6 @@ pub fn SshStream.send_response(mut s: SshStream, move res: Response) fails { Ssh
     s.write_message(.Answer(move res))?
 }
 
-pub fn SshStream.poll_request(mut s: SshStream, timeout_ns: u64 = 0) -> Option<Request> fails { SshError } {
-    let .Some(msg) = s.poll_message(timeout_ns)? else { return .None }
-    let .Ask(req) = msg else { fail .Transport(.Malformed) }
-    .Some(req)
-}
-
 pub fn SshStream.close(move s: SshStream) needs { std.sys.Process } {
     let SshStream { child, .. } = move s
     child.abort()

@@ -48,7 +48,7 @@ priv fn read_prompt(prompt: PromptSource) -> str needs { std.sys.Stdio } fails {
 priv fn execute(
     command: ClientCommand,
     json: bool,
-    mut link: viz.connection.Connection,
+    mut link: viz.connection.PeerLink,
     mut client: viz.client.Client,
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
     let _ = link.exchange(mut client)?
@@ -104,20 +104,20 @@ pub fn write_stderr(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(trimmed)
 }
 
-/// Execute a validated client command against the given server socket path.
-pub fn run_action(
+priv fn run_on_peer(
     command: ClientCommand,
-    socket: str,
-    json: bool = false,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
-    let .Ok(seed) = try std.sys.Random.bytes(8) else { return 1 }
-    let client = viz.client.local(viz.client.session(std.bytes.load_u64_be(seed, 0)))
-    let connection: Option<viz.connection.Connection> = try viz.connection.Connection.open(socket)
-    let .Some(link) = move connection else {
-        std.sys.Stdio.eprintln("cannot connect to viz server")
-        return 4
+    move link: viz.connection.PeerLink,
+    machine_id: u64,
+    machine_label: str,
+    json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let .Ok(seed) = try std.sys.Random.bytes(8) else {
+        let dummy = viz.client.for_machine(viz.client.session(0), machine_id)
+        viz.connection.PeerLink.close(move link, mut dummy)
+        return 1
     }
-    defer viz.connection.Connection.close(move link, mut client)
+    let client = viz.client.for_machine(viz.client.session(std.bytes.load_u64_be(seed, 0)), machine_id)
+    defer viz.connection.PeerLink.close(move link, mut client)
     try { execute(command, json, mut link, mut client)? } catch {
         Exit { code } => code
         NotFound {} => {
@@ -125,7 +125,16 @@ pub fn run_action(
             3
         }
         viz.connection.Failure.Lost => {
-            std.sys.Stdio.eprintln("connection lost, check history before resubmitting")
+            let remote_diag = link.recent_stderr()
+            if !machine_label.is_empty() {
+                if remote_diag.is_empty() {
+                    std.sys.Stdio.eprintln("cannot reach remote machine '$machine_label' (connection lost or machine ID mismatch)")
+                } else {
+                    std.sys.Stdio.eprintln("cannot reach remote machine '$machine_label': $remote_diag")
+                }
+            } else {
+                std.sys.Stdio.eprintln("connection lost, check history before resubmitting")
+            }
             4
         }
         viz.connection.Failure.Denied(reason) => {
@@ -147,4 +156,39 @@ pub fn run_action(
         }
         _ => ?
     }
+}
+
+/// Execute a validated client command against the given local Unix socket path.
+pub fn run_action(
+    command: ClientCommand,
+    socket: str,
+    json: bool = false,
+    machine_id: u64 = 1u64,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let link = match (try viz.connection.PeerLink.open_unix(socket)) {
+        .Ok(opened) => move opened
+        .Err(_) => {
+            std.sys.Stdio.eprintln("cannot connect to viz server")
+            return 4
+        }
+    }
+    run_on_peer(command, move link, machine_id, "", json)?
+}
+
+/// Execute a validated client command against a configured remote machine over SSH (`viz server stdio`).
+pub fn run_action_ssh(
+    command: ClientCommand,
+    cmd: std.sys.Command,
+    machine_name: str,
+    machine_id: u64,
+    json: bool = false,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let link = match (try viz.connection.PeerLink.open_ssh_command(cmd, viz.connection.SSH_COMMAND_TIMEOUT_NS)) {
+        .Ok(opened) => move opened
+        .Err(err) => {
+            std.sys.Stdio.eprintln("cannot connect to remote machine '$machine_name': ${std.text.show(err)}")
+            return 4
+        }
+    }
+    run_on_peer(command, move link, machine_id, machine_name, json)?
 }

@@ -236,7 +236,7 @@ priv fn write_removal_preview(c: viz.client.Client, project_id: u64, thread_id: 
     out.finish()?
 }
 
-priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, as_project: bool, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, as_project: bool, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(key.as_key(), as_project)?
     let .Some(token) = confirm else {
         write_removal_preview(c, t.project.value, t.thread.value, as_project, json)?
@@ -291,9 +291,9 @@ priv fn plan_thread_target(
 
 priv fn commit_thread_target(
     planned: PlannedThread,
-    mut link: viz.connection.Connection,
+    mut link: viz.connection.PeerLink,
     mut c: viz.client.Client,
-) -> (u64, u64) needs { std.sys.Net } fails { viz.connection.Failure } {
+) -> (u64, u64) needs { std.sys.Net, std.sys.Clock } fails { viz.connection.Failure } {
     let cmd = if planned.parent_thread is .Some(pt) {
         c.start(viz.client.destination(planned.project_id, 0), planned.title, .Some(viz.client.destination(planned.project_id, pt).thread))
     } else {
@@ -325,7 +325,7 @@ fn list_command(args: ListArgs, json: bool, mut c: viz.client.Client) needs { st
     write_threads(c, project_id, 0, args.tree, args.include_archived, json)?
 }
 
-fn run_command(args: RunArgs, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
+fn run_command(args: RunArgs, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
     let raw_prompt = read_prompt(args.prompt)?
     let prompt = match viz.client.resolve_slash_input(raw_prompt, viz_slash_commands().view_of(), [], if args.force_agent { .ForceAgent } else { .Auto }) {
         .LiteralText(text) => text
@@ -372,9 +372,9 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.connection.Connection, m
     follow_sent(project_id, thread_id, turn.value, json, mut link, mut c)?
 }
 
-fn project_command(action: ProjectAction, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn project_command(action: ProjectAction, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match action {
-        .List => write_projects(c, 0, json)?
+        .List { .. } => write_projects(c, 0, json)?
         .Show { project } => {
             let scope = c.locate(project.as_key(), true)?
             if json {
@@ -420,7 +420,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.connection.C
     }
 }
 
-fn thread_command(action: ThreadAction, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn thread_command(action: ThreadAction, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match action {
         .Show { thread } => {
             let .Some(target_ref) = thread else { fail NotFound {} }

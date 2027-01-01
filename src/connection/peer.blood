@@ -1,0 +1,396 @@
+namespace viz.connection
+
+/// Bounded timeout used when probing remote machines (`viz machines` / `--all-machines`).
+pub const SSH_PROBE_TIMEOUT_NS: u64 = 3_000_000_000u64
+/// Default bounded timeout for remote commands executed over SSH (`viz --machine <name>`).
+pub const SSH_COMMAND_TIMEOUT_NS: u64 = SSH_DEFAULT_TIMEOUT_NS
+
+/// Structured transport/handshake error surfaced by `PeerLink` without exposing `viz.transport`.
+@derive(Eq)
+pub enum PeerError {
+    Incompatible
+    Busy
+    Limit
+    TimedOut
+    Closed(str)
+    Protocol(str)
+    SpawnFailed(str)
+    Io(str)
+}
+
+impl std.Show for PeerError {
+    fn show(err: PeerError, mut s: str) {
+        match err {
+            .Incompatible => s.push("protocol version or store incompatible")
+            .Busy => s.push("server busy")
+            .Limit => s.push("frame size limit exceeded")
+            .TimedOut => s.push("connection timed out")
+            .Closed(diag) => {
+                if diag.is_empty() { s.push("connection closed") } else { s.push(diag) }
+            }
+            .Protocol(detail) => s.push("protocol error: $detail")
+            .SpawnFailed(detail) => s.push("failed to spawn SSH transport: $detail")
+            .Io(detail) => s.push(detail)
+        }
+    }
+}
+
+priv fn peer_from_transport(err: viz.transport.Error) -> PeerError {
+    match err {
+        .Incompatible => .Incompatible
+        .Busy => .Busy
+        .Limit => .Limit
+        .Closed => .Closed("")
+        other => .Protocol(std.text.show(other))
+    }
+}
+
+priv fn peer_from_io(err: std.sys.IoError) -> PeerError {
+    if err.kind == .TimedOut { return .TimedOut }
+    if err.kind == .BrokenPipe { return .Closed("") }
+    if err.path.is_empty() {
+        .Io(err.kind.message())
+    } else {
+        .Io("${err.kind.message()}: ${err.path}")
+    }
+}
+
+priv fn peer_from_ssh(move err: viz.transport.SshError) -> PeerError {
+    match move err {
+        .InvalidHost => .Protocol("invalid SSH host")
+        .InvalidUser => .Protocol("invalid SSH user")
+        .InvalidPort => .Protocol("invalid SSH port")
+        .InvalidOption => .Protocol("invalid SSH option")
+        .InvalidRemoteCommand => .Protocol("invalid SSH remote command")
+        .SpawnFailed(msg) => .SpawnFailed(move msg)
+        .Closed => .Closed("")
+        .ClosedWithStderr(diag) => .Closed(move diag)
+        .Transport(e) => peer_from_transport(e)
+        .Io(e) => peer_from_io(e)
+    }
+}
+
+/// Unified client protocol connection over either a local Unix domain socket
+/// (`Connection`) or an SSH/stdio remote stream (`SshConnection`).
+pub linear enum PeerLink {
+    Unix(Connection)
+    Ssh(SshConnection)
+}
+
+pub fn PeerLink.open_unix(
+    path: str,
+    version: viz.transport.WireVersion = viz.transport.VERSION,
+) -> PeerLink needs { std.sys.Net, std.sys.Unix } fails { PeerError } {
+    let conn = try { Connection.open(path, version)? } catch {
+        std.sys.IoError { kind, path: err_path } => fail peer_from_io(std.sys.IoError { kind, path: err_path })
+        err => fail peer_from_transport(err)
+    }
+    .Unix(move conn)
+}
+
+pub fn PeerLink.open_ssh(
+    target: viz.transport.SshTarget,
+    timeout_ns: u64 = SSH_COMMAND_TIMEOUT_NS,
+    version: viz.transport.WireVersion = viz.transport.VERSION,
+) -> PeerLink needs { std.sys.Process } fails { PeerError } {
+    let conn = SshConnection.open(target, version, timeout_ns) catch {
+        err => fail peer_from_ssh(move err)
+    }
+    .Ssh(move conn)
+}
+
+pub fn PeerLink.open_ssh_command(
+    cmd: std.sys.Command,
+    timeout_ns: u64 = SSH_COMMAND_TIMEOUT_NS,
+    version: viz.transport.WireVersion = viz.transport.VERSION,
+) -> PeerLink needs { std.sys.Process } fails { PeerError } {
+    let conn = SshConnection.open_command(cmd, version, timeout_ns) catch {
+        err => fail peer_from_ssh(move err)
+    }
+    .Ssh(move conn)
+}
+
+pub fn PeerLink.close(move link: PeerLink, mut client: viz.client.Client) needs { std.sys.Net, std.sys.Process } {
+    match move link {
+        .Unix(conn) => Connection.close(move conn, mut client)
+        .Ssh(conn) => SshConnection.close(move conn, mut client)
+    }
+}
+
+pub fn PeerLink.recent_stderr(link: PeerLink) -> str {
+    match link {
+        .Unix(_) => ""
+        .Ssh(conn) => conn.recent_stderr()
+    }
+}
+
+pub fn PeerLink.submit(mut link: PeerLink, cmd: viz.contract.Command) needs { std.sys.Net } fails { PeerError } {
+    match move link {
+        .Unix(conn) => {
+            let res: Result<(), PeerError> = try {
+                conn.submit(cmd) catch {
+                    std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
+                    err => fail peer_from_transport(err)
+                }
+            }
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res: Result<(), PeerError> = try {
+                conn.submit(cmd) catch { err => fail peer_from_ssh(move err) }
+            }
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}
+
+pub fn PeerLink.subscribe(mut link: PeerLink) needs { std.sys.Net } fails { PeerError } {
+    match move link {
+        .Unix(conn) => {
+            let res: Result<(), PeerError> = try {
+                conn.subscribe() catch {
+                    std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
+                    err => fail peer_from_transport(err)
+                }
+            }
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res: Result<(), PeerError> = try {
+                conn.subscribe() catch { err => fail peer_from_ssh(move err) }
+            }
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}
+
+pub fn PeerLink.next(mut link: PeerLink) needs { std.sys.Net } fails { PeerError } {
+    match move link {
+        .Unix(conn) => {
+            let res: Result<(), PeerError> = try {
+                conn.next() catch {
+                    std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
+                    err => fail peer_from_transport(err)
+                }
+            }
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res: Result<(), PeerError> = try {
+                conn.next() catch { err => fail peer_from_ssh(move err) }
+            }
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}
+
+priv enum ReceiveOutcome {
+    Ok(Delivery)
+    ErrPeer(PeerError)
+    ErrReplaced
+}
+
+pub fn PeerLink.receive(
+    mut link: PeerLink,
+    mut client: viz.client.Client,
+) -> Delivery needs { std.sys.Net, std.sys.Clock } fails { PeerError, Replaced } {
+    let outcome: ReceiveOutcome = match move link {
+        .Unix(conn) => {
+            let out: ReceiveOutcome = try {
+                .Ok(conn.receive(mut client)?)
+            } catch {
+                Replaced.Store => .ErrReplaced
+                std.sys.IoError { kind, path } => .ErrPeer(peer_from_io(std.sys.IoError { kind, path }))
+                err => .ErrPeer(peer_from_transport(err))
+            }
+            link = .Unix(move conn)
+            out
+        }
+        .Ssh(conn) => {
+            let out: ReceiveOutcome = try {
+                .Ok(conn.receive(mut client)?)
+            } catch {
+                Replaced.Store => .ErrReplaced
+                err => .ErrPeer(peer_from_ssh(move err))
+            }
+            link = .Ssh(move conn)
+            out
+        }
+    }
+    match outcome {
+        .Ok(d) => d
+        .ErrPeer(e) => fail e
+        .ErrReplaced => fail Replaced.Store
+    }
+}
+
+pub fn PeerLink.exchange(
+    mut link: PeerLink,
+    mut client: viz.client.Client,
+) -> Delivery needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+    match move link {
+        .Unix(conn) => {
+            let res = try conn.exchange(mut client)
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res = try conn.exchange(mut client)
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}
+
+pub fn PeerLink.perform(
+    mut link: PeerLink,
+    mut client: viz.client.Client,
+    cmd: viz.contract.Command,
+) needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+    match move link {
+        .Unix(conn) => {
+            let res = try conn.perform(mut client, cmd)
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res = try conn.perform(mut client, cmd)
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}
+
+pub fn PeerLink.refresh(
+    mut link: PeerLink,
+    mut client: viz.client.Client,
+) -> Delivery needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+    match move link {
+        .Unix(conn) => {
+            let res = try conn.refresh(mut client)
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res = try conn.refresh(mut client)
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}
+
+pub fn PeerLink.read(
+    mut link: PeerLink,
+    mut client: viz.client.Client,
+    q: viz.contract.Query,
+) needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+    match move link {
+        .Unix(conn) => {
+            let res = try conn.read(mut client, q)
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res = try conn.read(mut client, q)
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}
+
+pub fn PeerLink.usage(
+    mut link: PeerLink,
+    scope: Option<viz.contract.Target> = .None,
+) -> viz.contract.UsageSnapshot needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+    match move link {
+        .Unix(conn) => {
+            let res = try conn.usage(scope)
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res = try conn.usage(scope)
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}
+
+pub fn PeerLink.connectors(
+    mut link: PeerLink,
+) -> Vec<viz.contract.ConnectorInfo> needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+    match move link {
+        .Unix(conn) => {
+            let res = try conn.connectors()
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res = try conn.connectors()
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}
+
+pub fn PeerLink.put_blob(
+    mut link: PeerLink,
+    move bytes: Vec<u8>,
+    filename: str,
+    mime: Option<str> = .None,
+) -> viz.contract.BlobRef needs { std.sys.Net, std.sys.Clock } fails { BlobFailure } {
+    match move link {
+        .Unix(conn) => {
+            let res = try conn.put_blob(move bytes, filename, mime)
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res = try conn.put_blob(move bytes, filename, mime)
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}
+
+pub fn PeerLink.get_blob(
+    mut link: PeerLink,
+    digest: viz.contract.BlobDigest,
+) -> BlobPayload needs { std.sys.Net, std.sys.Clock } fails { BlobFailure } {
+    match move link {
+        .Unix(conn) => {
+            let res = try conn.get_blob(digest)
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res = try conn.get_blob(digest)
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}
+
+pub fn PeerLink.cleanup_blobs(
+    mut link: PeerLink,
+    retention_ns: u64,
+) -> BlobCleanupResult needs { std.sys.Net, std.sys.Clock } fails { BlobFailure } {
+    match move link {
+        .Unix(conn) => {
+            let res = try conn.cleanup_blobs(retention_ns)
+            link = .Unix(move conn)
+            res?
+        }
+        .Ssh(conn) => {
+            let res = try conn.cleanup_blobs(retention_ns)
+            link = .Ssh(move conn)
+            res?
+        }
+    }
+}

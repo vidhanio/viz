@@ -67,7 +67,7 @@ priv fn write_transcript(c: viz.client.Client, mut out: std.io.StdoutWriter) -> 
     last
 }
 
-fn show_command(args: ShowArgs, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn show_command(args: ShowArgs, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let key = args.thread.as_key()
     if args.mode is .Full {
         history(key, json, mut link, mut c)?
@@ -93,7 +93,7 @@ fn show_command(args: ShowArgs, json: bool, mut link: viz.connection.Connection,
     out.finish()?
 }
 
-fn search_command(args: SearchArgs, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn search_command(args: SearchArgs, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let scope = match args.scope {
         .All => viz.client.destination(0, 0)
         .Thread(key) => c.locate(key.as_key())?
@@ -116,7 +116,7 @@ fn search_command(args: SearchArgs, json: bool, mut link: viz.connection.Connect
 
 // Fix the final entry before walking forward so a busy conversation cannot
 // extend a history invocation indefinitely.
-fn history(key: str, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn history(key: str, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(key)?
     link.read(mut c, viz.client.page(t, .Before, 0, 1))?
     if c.reading().entries.is_empty() {
@@ -255,7 +255,7 @@ priv fn format_send_detached_json(project_id: u64, thread_id: u64, mode: SubmitM
     })
 }
 
-fn follow_sent(project_id: u64, thread_id: u64, turn: u64, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.connection.Failure, std.sys.IoError } {
+fn follow_sent(project_id: u64, thread_id: u64, turn: u64, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.connection.Failure, std.sys.IoError } {
     let t = viz.client.destination(project_id, thread_id)
     let offset: u64 = 0
     loop {
@@ -329,7 +329,7 @@ struct FollowOptions {
     json: bool
 }
 
-fn follow(key: str, prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.connection.Connection, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
+fn follow(key: str, prompt: str, attachments: [PathArg], options: FollowOptions, mut link: viz.connection.PeerLink, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(key)?
     let text = match resolve_cli_slash(t.project.value, t.thread.value, prompt, options, mut link, mut c)? {
         .SendText(resolved) => resolved

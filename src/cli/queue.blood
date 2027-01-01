@@ -91,7 +91,7 @@ priv fn write_queue_list(c: viz.client.Client, entries: Vec<QueueEntryJson>, jso
     out.finish()?
 }
 
-fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     match action {
         .List { thread } => {
             let entries = match thread {

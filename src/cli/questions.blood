@@ -243,7 +243,7 @@ fn questions_command(args: QuestionsArgs, json: bool, mut c: viz.client.Client) 
     write_questions_human(items.view_of())?
 }
 
-fn answer_command(args: AnswerArgs, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn answer_command(args: AnswerArgs, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let t = c.locate(args.thread.as_key())?
     let pid = t.project.value
     let tid = t.thread.value
@@ -350,7 +350,7 @@ priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails {
     out.finish()?
 }
 
-fn tasks_command(args: TasksArgs, json: bool, mut link: viz.connection.Connection, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+fn tasks_command(args: TasksArgs, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     if args.cancel is .Some(task_id) {
         let .Some(thread_ref) = args.thread else { fail NotFound {} }
         let t = c.locate(thread_ref.as_key())?
@@ -424,9 +424,9 @@ fn resolve_cli_slash(
     thread_id: u64,
     raw: str,
     options: FollowOptions,
-    mut link: viz.connection.Connection,
+    mut link: viz.connection.PeerLink,
     mut c: viz.client.Client,
-) -> SlashAction needs { std.sys.Net, std.sys.Stdio } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+) -> SlashAction needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
     let target = viz.client.destination(project_id, thread_id)
     let agent_cmds = c.agent_commands_for(target)
     match decide_cli_slash(raw, agent_cmds.view_of(), options.force_agent) {

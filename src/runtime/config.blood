@@ -52,11 +52,24 @@ priv fn default_warm_limits() -> WarmLimits {
 
 priv fn is_allowed_top_level_key(key: str) -> bool {
     match key {
-        "harness" | "acp_version" | "default_harness"
+        "machine_id" | "harness" | "acp_version" | "default_harness"
         | "sessions" | "harnesses" | "presets"
         | "connectors" | "machines" => true
         _ => false
     }
+}
+
+priv fn parse_local_machine_id(root: toml.Value) -> viz.contract.Machine fails { ConfigError } {
+    let .Some(val) = root.get("machine_id") else {
+        return viz.contract.Machine { value: 1u64 }
+    }
+    let toml.Value.Int { v } = val else {
+        fail .InvalidField { section: "root", field: "machine_id", detail: "expected positive integer (> 0)" }
+    }
+    if v <= 0 {
+        fail .InvalidField { section: "root", field: "machine_id", detail: "must be a positive integer (> 0)" }
+    }
+    viz.contract.Machine { value: v.to_u64() }
 }
 
 priv fn parse_duration_ms(raw: str) -> u64 fails { ConfigError } {
@@ -147,6 +160,7 @@ priv fn parse_sessions_limits(root: toml.Value) -> WarmLimits fails { ConfigErro
 }
 
 struct Settings {
+    priv machine: viz.contract.Machine = viz.contract.Machine { value: 1u64 }
     priv program: str
     priv version: Option<acp.Version>
     priv warm: WarmLimits = default_warm_limits()
@@ -297,12 +311,29 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             fail .UnknownTopLevelKey(entry.key.clone())
         }
     }
+    let machine = parse_local_machine_id(root)?
     let warm = parse_sessions_limits(root)?
     let discord = parse_discord_configs_value(root) catch {
         err => fail .InvalidDiscord(err)
     }
     let machines = parse_machines_from_value(root) catch {
         err => fail .InvalidMachines(err)
+    }
+    for m in machines {
+        if m.id == machine {
+            fail .InvalidField {
+                section: "machines.${m.name}",
+                field: "id",
+                detail: "cannot reuse local machine_id ${machine.value}",
+            }
+        }
+        if std.text.ascii_lower_str(m.name) == "local" {
+            fail .InvalidField {
+                section: "machines.${m.name}",
+                field: "name",
+                detail: "machine name 'local' is reserved for the local server",
+            }
+        }
     }
     let harness_names = table_child_names(root, "harnesses", viz.contract.MAX_HARNESSES)?
     let preset_names = table_child_names(root, "presets", viz.contract.MAX_PRESETS)?
@@ -337,7 +368,7 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             harnesses: [spec]
             presets: []
         }
-        return Settings { program, version, warm, agents, endpoints, discord, machines }
+        return Settings { machine, program, version, warm, agents, endpoints, discord, machines }
     }
     if root.get("harness").is_some() {
         fail .InvalidField { section: "root", field: "harness", detail: "cannot mix top-level harness with [harnesses.*]" }
@@ -464,5 +495,5 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
     let .Some(default_ep) = endpoints.lookup(default_harness) else {
         fail .InvalidField { section: "root", field: "default_harness", detail: "missing endpoint for default harness" }
     }
-    Settings { program: default_ep.program, version: default_ep.version, warm, agents, endpoints, discord, machines }
+    Settings { machine, program: default_ep.program, version: default_ep.version, warm, agents, endpoints, discord, machines }
 }

@@ -55,6 +55,7 @@ pub fn ServerOps.from_file(
 }
 
 pub fn ServerOps.generation(ops: ServerOps) -> ConfigGeneration { ops.reloader.generation() }
+pub fn ServerOps.machine(ops: ServerOps) -> viz.contract.Machine { ops.reloader.machine() }
 pub fn ServerOps.program(ops: ServerOps) -> view str from { ops } { ops.reloader.program() }
 pub fn ServerOps.warm_limits(ops: ServerOps) -> WarmLimits { ops.reloader.warm_limits() }
 pub fn ServerOps.agents(ops: ServerOps) -> view viz.contract.AgentCatalog from { ops } { ops.reloader.agents() }
@@ -1208,7 +1209,7 @@ priv fn serve_loop(
     watch: std.sys.SignalWatcher,
     mut ops: ServerOps,
 ) needs { DiscordTransport, sql.Db, sql.sqlite.Sqlite, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir.clone()))?
+    let r = Runtime.open(lock, sock_path, ops.machine(), ops.agents().to_owned(), .Some(blob_dir.clone()))?
     let workers = Vec.new_linear<Worker>()
     let pool = WarmPool.new(ops.warm_limits())
     let discord = DiscordDriver.new(ops.discord())

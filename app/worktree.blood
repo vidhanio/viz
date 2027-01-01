@@ -312,6 +312,7 @@ fn run_in_worktree(
     json: bool,
     state_dir: str,
     socket: str,
+    machine_id: u64 = 1u64,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let viz.cli.RunWorktreeArgs { repo, branch: branch_opt, run: run_args } = move args
     let (repo_root, _) = match (try viz.runtime.open_repo(repo.value)) {
@@ -345,7 +346,7 @@ fn run_in_worktree(
         .Err(e) => return report_worktree_error(e)
     }
     run_args.cwd = .Some(viz.cli.DirArg { value: created.path.path.clone() })
-    let code = match (try viz.cli.run_action(.Run(run_args), socket, json)) {
+    let code = match (try viz.cli.run_action(.Run(run_args), socket, json, machine_id)) {
         .Ok(rc) => rc
         .Err(io_err) => {
             rollback_created_worktree(repo_root, created)

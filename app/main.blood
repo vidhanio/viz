@@ -51,12 +51,18 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
         .ServerStdio => run_server_stdio(path(.State))?
         .ServerLogs { args: log_args, json } => run_server_logs(log_args, json, path(.State))?
         .ServerValidate { args: val_args, json } => run_server_validate(val_args, json, path(.Config))?
-        .Run { command, json } => viz.cli.run_action(command, std.path.join(path(.State), "viz.sock"), json)?
+        .Run { command, json } => {
+            let config = path(.Config)
+            viz.cli.run_action(command, std.path.join(path(.State), "viz.sock"), json, resolve_local_machine_id(config))?
+        }
+        .RunOn { machine, command, json } => run_on_machine(command, machine, json, path(.State), path(.Config))?
+        .Federated { command, json } => run_federated_command(command, json, path(.State), path(.Config))?
         .Git { command, json } => run_git_command(command, json)?
         .Worktree { command, json } => run_worktree_command(move command, json)?
         .RunWorktree { args: wt_run, json } => {
             let state = path(.State)
-            run_in_worktree(move wt_run, json, state, std.path.join(state, "viz.sock"))?
+            let config = path(.Config)
+            run_in_worktree(move wt_run, json, state, std.path.join(state, "viz.sock"), resolve_local_machine_id(config))?
         }
         .Output { code, stdout, stderr } => {
             if !stdout.is_empty() { std.sys.Stdio.write_out(stdout)? }

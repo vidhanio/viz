@@ -474,3 +474,86 @@ host = "-oProxyCommand=evil"
 """)
     assert bad_ssh_err is .InvalidMachines(.InvalidSsh { name: "badhost", .. })
 }
+
+test "Phase 2i: machine_id defaults to 1, validates positive integers, rejects remote ID/local-name collision, and load_configured_machines handles missing config" {
+    // Default machine_id is 1.
+    let s_default = parse_settings_toml("harness = \"/bin/agent\"\n")?
+    assert s_default.machine == viz.contract.Machine { value: 1u64 }
+
+    // Explicit positive machine_id with distinct remote machine ID succeeds.
+    let s_custom = parse_settings_toml("""
+machine_id = 2
+harness = "/bin/agent"
+
+[machines.primary]
+id = 1
+host = "primary.example.com"
+""")?
+    assert s_custom.machine == viz.contract.Machine { value: 2u64 }
+    assert s_custom.machines.len() == 1
+    assert s_custom.machines[0].id == viz.contract.Machine { value: 1u64 }
+    assert s_custom.machines[0].host_display() == "primary.example.com"
+
+    // Invalid machine_id values (0, negative, string) rejected cleanly.
+    assert (try parse_settings_toml("machine_id = 0\nharness = \"/bin/agent\"\n")) is .Err(.InvalidField { section: "root", field: "machine_id", .. })
+    assert (try parse_settings_toml("machine_id = -5\nharness = \"/bin/agent\"\n")) is .Err(.InvalidField { section: "root", field: "machine_id", .. })
+    assert (try parse_settings_toml("machine_id = \"two\"\nharness = \"/bin/agent\"\n")) is .Err(.InvalidField { section: "root", field: "machine_id", .. })
+
+    // Remote machine colliding with default or custom local machine_id is rejected cleanly.
+    assert (try parse_settings_toml("""
+harness = "/bin/agent"
+[machines.dup_default]
+id = 1
+host = "box.example.com"
+""")) is .Err(.InvalidField { section: "machines.dup_default", field: "id", .. })
+
+    assert (try parse_settings_toml("""
+machine_id = 7
+harness = "/bin/agent"
+[machines.dup_custom]
+id = 7
+host = "box.example.com"
+""")) is .Err(.InvalidField { section: "machines.dup_custom", field: "id", .. })
+
+    // Reserved machine name "local" is rejected cleanly (case-insensitive).
+    assert (try parse_settings_toml("""
+harness = "/bin/agent"
+[machines.local]
+id = 2
+host = "box.example.com"
+""")) is .Err(.InvalidField { section: "machines.local", field: "name", .. })
+    assert (try parse_settings_toml("""
+harness = "/bin/agent"
+[machines.Local]
+id = 2
+host = "box.example.com"
+""")) is .Err(.InvalidField { section: "machines.Local", field: "name", .. })
+
+    // load_configured_machines returns (Machine 1, []) when config file is missing, and parses when present.
+    provide { std.sys.MemFs } {
+        let (missing_m, missing_remotes) = load_configured_machines("/does/not/exist.toml")?
+        assert missing_m == viz.contract.Machine { value: 1u64 }
+        assert missing_remotes.is_empty()
+
+        let (empty_m, empty_remotes) = load_configured_machines("")?
+        assert empty_m == viz.contract.Machine { value: 1u64 }
+        assert empty_remotes.is_empty()
+
+        std.sys.Fs.make_dir_all("/etc/viz")?
+        std.sys.write_text("/etc/viz/config.toml", """
+machine_id = 3
+harness = "/bin/agent"
+
+[machines.remote]
+id = 4
+host = "remote.test"
+user = "ops"
+""")?
+        let (loaded_m, loaded_remotes) = load_configured_machines("/etc/viz/config.toml")?
+        assert loaded_m == viz.contract.Machine { value: 3u64 }
+        assert loaded_remotes.len() == 1
+        assert loaded_remotes[0].name == "remote"
+        assert loaded_remotes[0].id == viz.contract.Machine { value: 4u64 }
+        assert loaded_remotes[0].host_display() == "ops@remote.test"
+    }
+}

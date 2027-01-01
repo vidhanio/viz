@@ -48,6 +48,11 @@ Examples:
   viz server logs 1 --limit 50 --json
   viz server validate --json
   viz server stdio
+  viz machines --json
+  viz --machine remote run "Check remote status"
+  viz list --all-machines --json
+  viz search "timeout" --all-machines --json
+  viz project list --all-machines --json
 
 Exit codes:
   0    ok
@@ -62,6 +67,8 @@ Exit codes:
 pub struct Cli {
     @cli.Command(help: "Emit structured JSON output")
     pub json: bool
+    @cli.Command(value_name: "NAME", help: "Target a configured remote machine (or \"local\")")
+    pub machine: Option<MachineArg>
     pub action: Action
 }
 
@@ -179,6 +186,8 @@ pub enum Action {
         before: Option<CursorArg>
         @cli.Command(value_name: "N", help: "Maximum number of matches to return (1-200, default 24)")
         limit: Option<PageLimit>
+        @cli.Command(long: "all-machines", help: "Search across local and all configured remote machines")
+        all_machines: bool
         @cli.Command(positional: true, value_name: "TERM", allow_hyphen_values: true, help: "Literal substring to match (ASCII case-insensitive)")
         term: str
     }
@@ -190,7 +199,11 @@ pub enum Action {
         tree: bool
         @cli.Command(help: "Include archived threads in human-readable output")
         archived: bool
+        @cli.Command(long: "all-machines", help: "List threads across local and all configured remote machines")
+        all_machines: bool
     }
+    /// List configured local and remote machines and probe their connection status.
+    Machines
     /// List configured harnesses, models, supported efforts, and presets.
     Models {
         @cli.Command(value_name: "NAME", help: "Filter harnesses and presets to one harness")
@@ -306,7 +319,10 @@ pub enum ProjectAction {
         name: str
     }
     /// List projects.
-    List
+    List {
+        @cli.Command(long: "all-machines", help: "List projects across local and all configured remote machines")
+        all_machines: bool
+    }
     /// Show one project.
     Show {
         @cli.Command(positional: true, value_name: "PROJECT", help: "Project ID or unique exact name")
