@@ -20,14 +20,17 @@ pub enum SshError {
 }
 
 /// Validated non-empty SSH hostname, IPv4, or IPv6 literal that can never be parsed as an option.
+@sealed
 @derive(Eq, Ord, Hash)
 pub struct SshHost { pub value: str }
 
 /// Validated non-empty SSH username that can never be parsed as an option.
+@sealed
 @derive(Eq, Ord, Hash)
 pub struct SshUser { pub value: str }
 
 /// Validated TCP port in `1..=65535`.
+@sealed
 @derive(Copy, Eq, Ord, Hash)
 pub struct SshPort { pub value: u16 }
 

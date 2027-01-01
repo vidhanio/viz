@@ -6,6 +6,7 @@ namespace viz.runtime
 
 /// Named reference to an external secret (an environment variable name).
 /// Connector configuration stores only this reference name, never the raw credential.
+@sealed
 @derive(Eq, Ord, Hash, Show)
 pub struct SecretRef {
     pub env_var: str

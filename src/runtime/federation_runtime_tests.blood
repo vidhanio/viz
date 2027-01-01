@@ -259,14 +259,14 @@ IdentitiesOnly = "yes"
     assert(parsed[0].id == FEDRT_M2 && parsed[0].name == "gpu-box")
     assert(parsed[0].ssh.remote_bin == "/usr/local/bin/viz")
     assert(parsed[0].ssh.destination() == "deploy@gpu-01.prod.internal")
-    assert(parsed[0].ssh.port == .Some(viz.runtime.wire.SshPort { value: 2200u16 }))
+    assert(parsed[0].ssh.port == .Some(viz.runtime.wire.SshPort.new(2200u16)?))
     let gpu_cmd = viz.runtime.wire.build_ssh_command(parsed[0].ssh)?
     assert(gpu_cmd.program == "ssh" && gpu_cmd.args.contains("--") && gpu_cmd.args.contains("deploy@gpu-01.prod.internal"))
 
     assert(parsed[1].id == viz.core.Machine { value: 3u64 } && parsed[1].name == "arm_node")
     assert(parsed[1].ssh.remote_bin == "viz")
     assert(parsed[1].ssh.remote_args == ["server", "stdio"])
-    assert(parsed[1].ssh.port == .Some(viz.runtime.wire.SshPort { value: 2222u16 }))
+    assert(parsed[1].ssh.port == .Some(viz.runtime.wire.SshPort.new(2222u16)?))
 
     // Missing [machines] table yields an empty list cleanly.
     assert(test_parse_machines_toml("harness = \"/bin/agent\"\n")?.is_empty())

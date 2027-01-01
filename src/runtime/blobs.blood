@@ -19,13 +19,6 @@ priv fn map_io_error(err: std.sys.IoError) -> viz.core.BlobError {
     }
 }
 
-priv fn remove_if_present(path: str) -> bool needs { std.sys.Fs } {
-    match try std.sys.Fs.remove(path) {
-        .Ok(_) => true
-        .Err(_) => false
-    }
-}
-
 priv fn is_valid_mime_token_char(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
         || (b >= 'A' && b <= 'Z')
@@ -74,36 +67,6 @@ priv fn detect_mime(bytes: [u8], filename: str, explicit_mime: Option<str>) -> s
     sniffed
 }
 
-priv fn write_blob_temp_0600(
-    dir: str,
-    digest: viz.core.BlobDigest,
-    now: viz.core.Timestamp,
-    bytes: [u8],
-) -> str needs { std.sys.Fs } fails { viz.core.BlobError } {
-    let (pid, nonce) = std.sys.Fs.temp_seed(digest.value)
-    for attempt in 0u64..64u64 {
-        let tmp_path = std.path.join(dir, ".${digest.value}.tmp.${now.value}.${pid}.${nonce}.${attempt}")
-        let os_tmp = std.path.OsPath.from_str(tmp_path)
-        match (try std.sys.Fs.open_mode_os(os_tmp, .CreateNew, 0o600u32)) {
-            .Ok(fd) => {
-                errdefer { let _ = remove_if_present(tmp_path) }
-                let write_res = try {
-                    std.sys.Fs.write_all(fd, bytes)?
-                    std.sys.Fs.sync(fd, .Ordered)?
-                }
-                let close_res = try std.sys.Fs.close(move fd)
-                if write_res is .Err(_) || close_res is .Err(_) {
-                    fail .Io
-                }
-                return tmp_path
-            }
-            .Err(std.sys.IoError { kind: .Exists, .. }) => continue
-            .Err(_) => fail .Io
-        }
-    }
-    fail .Io
-}
-
 pub fn BlobStore.shard_dir(store: BlobStore, digest: viz.core.BlobDigest) -> str fails { viz.core.BlobError } {
     let shard = digest.shard()?
     std.path.join(store.root, shard)
@@ -120,7 +83,7 @@ pub fn BlobStore.put_bytes(
     bytes: [u8],
     filename: str,
     explicit_mime: Option<str>,
-    now: viz.core.Timestamp,
+    _now: viz.core.Timestamp,
 ) -> viz.core.BlobRef needs { std.sys.Fs } fails { viz.core.BlobError } {
     if bytes.len() == 0 { fail .EmptyInput }
     if bytes.len() > store.limits.max_blob_bytes { fail .TooLarge }
@@ -133,26 +96,25 @@ pub fn BlobStore.put_bytes(
 
     std.sys.Fs.make_dir_all(dir) catch { _ => fail .Io }
 
-    let already_exists = std.sys.Fs.exists(path) catch { _ => fail .Io }
-    if already_exists {
-        let existing = std.sys.Fs.read(path) catch { e => fail map_io_error(e) }
-        if viz.core.BlobDigest.from_bytes(existing) != digest {
-            fail .DigestMismatch
-        }
-    } else {
-        let tmp_path = write_blob_temp_0600(dir, digest, now, bytes)?
-        errdefer { let _ = remove_if_present(tmp_path) }
-        // Only publish if destination does not already exist; never unlink an existing valid blob.
-        let raced = std.sys.Fs.exists(path) catch { _ => fail .Io }
-        if raced {
-            let existing = std.sys.Fs.read(path) catch { e => fail map_io_error(e) }
-            if viz.core.BlobDigest.from_bytes(existing) != digest {
+    match try std.sys.Fs.read_regular_bounded_nofollow(path, store.limits.max_blob_bytes) {
+        .Ok(existing) => {
+            if viz.core.BlobDigest.from_bytes(existing.view_of()) != digest {
                 fail .DigestMismatch
             }
-            let _ = remove_if_present(tmp_path)
-        } else {
-            std.sys.Fs.rename(tmp_path, path) catch { _ => fail .Io }
         }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            let af = std.sys.AtomicFile.create(path, 0o600u32) catch { _ => fail .Io }
+            match try af.write_all(bytes) {
+                .Ok(_) => {
+                    af.commit_durable(.Ordered) catch { _ => fail .Io }
+                }
+                .Err(_) => {
+                    af.abort()
+                    fail .Io
+                }
+            }
+        }
+        .Err(e) => fail map_io_error(e)
     }
 
     viz.core.BlobRef {
@@ -169,9 +131,46 @@ pub fn BlobStore.get_bytes(
     digest: viz.core.BlobDigest,
 ) -> Vec<u8> needs { std.sys.Fs } fails { viz.core.BlobError } {
     let path = store.blob_path(digest)?
-    let bytes = std.sys.Fs.read(path) catch { e => fail map_io_error(e) }
-    if viz.core.BlobDigest.from_bytes(bytes) != digest {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, store.limits.max_blob_bytes) catch { e => fail map_io_error(e) }
+    let vec = std.bytes.Bytes.into_vec(move bytes)
+    if viz.core.BlobDigest.from_bytes(vec) != digest {
         fail .DigestMismatch
     }
-    move bytes
+    move vec
+}
+
+priv fn is_blob_temp_name(name: str) -> bool {
+    name.contains(".tmp.") || name.contains(".blood-tmp-")
+}
+
+/// Best-effort sweep of leftover temp files (`.tmp.*` and `AtomicFile` `.blood-tmp-*`)
+/// under the blob root and its shard directories. Continues past unreadable entries.
+pub fn BlobStore.sweep_temp_files(store: BlobStore) -> u64 needs { std.sys.Fs } {
+    let .Ok(top_entries) = try std.sys.Fs.list(store.root) else { return 0u64 }
+    let removed: u64 = 0u64
+    for entry in top_entries {
+        let entry_path = std.path.join(store.root, entry.name)
+        match entry.kind {
+            .Dir => {
+                let .Ok(shard_entries) = try std.sys.Fs.list(entry_path) else { continue }
+                for child in shard_entries {
+                    if child.kind is .File && is_blob_temp_name(child.name) {
+                        let tmp_path = std.path.join(entry_path, child.name)
+                        if (try std.sys.Fs.remove(tmp_path)) is .Ok(_) {
+                            removed += 1u64
+                        }
+                    }
+                }
+            }
+            .File => {
+                if is_blob_temp_name(entry.name) {
+                    if (try std.sys.Fs.remove(entry_path)) is .Ok(_) {
+                        removed += 1u64
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    removed
 }

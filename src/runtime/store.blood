@@ -921,18 +921,6 @@ priv fn prepare_with_blobs(
     Proposal { plan, now, directory_ok, repeating_next_due, blobs }
 }
 
-priv fn prepare(
-    s: Store,
-    cmd: viz.core.Command,
-    now: viz.core.Timestamp,
-    directory_ok: bool = true,
-    repeating_next_due: Option<viz.core.Timestamp> = .None,
-) -> Proposal needs { sql.Db } fails { sql.Error, viz.runtime.wire.Error } {
-    let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)?
-    let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
-    prepare_with_blobs(s, canon_cmd, now, directory_ok, repeating_next_due, blobs)?
-}
-
 priv struct SubmitEffects {
     priv reply: viz.core.Reply
     priv answered: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = .None
@@ -990,10 +978,6 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
         let retry_cmd = proposal.plan.reply_view().command.clone()
         proposal = prepare_with_blobs(s, retry_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, proposal.blobs)?
     }
-}
-
-priv fn submit(mut s: Store, move first: Proposal) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
-    submit_with_effects(mut s, move first)?.reply
 }
 
 priv fn compute_repeating_due(

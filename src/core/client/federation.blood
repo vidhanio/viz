@@ -1,6 +1,7 @@
 namespace viz.core.client
 
 /// Validated non-empty machine slug/label (`[A-Za-z0-9][A-Za-z0-9._-]*`).
+@sealed
 @derive(Eq, Ord, Hash)
 pub struct MachineName { pub value: str }
 

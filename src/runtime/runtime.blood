@@ -186,20 +186,6 @@ pub fn Runtime.write_peer_response(mut r: Runtime, id: viz.runtime.wire.PeerId, 
     }
 }
 
-pub fn Runtime.turn_output_text(r: Runtime, op: viz.core.Operation) -> Option<str> needs { sql.Db } {
-    for t in r.store.state.snapshot_view().turns {
-        if t.id == op {
-            if t.output_truncated {
-                if (try read_turn_assistant_text(op)) is .Ok(.Some(full)) {
-                    return .Some(full)
-                }
-            }
-            return .Some(t.output.clone())
-        }
-    }
-    .None
-}
-
 pub fn Runtime.submit_internal(
     mut r: Runtime,
     cmd: viz.core.Command,
@@ -400,12 +386,13 @@ priv fn handle_cleanup_blobs(
     let .Ok((removed_digests, retained)) = try delete_eligible_unreferenced_blobs(referenced, retention_ns, now) else { fail .Storage }
     for digest in removed_digests {
         let .Ok(path) = try blobs.blob_path(digest) else { continue }
-        match try std.sys.Fs.remove(path) {
+        // Continue on error so one unreadable/locked file does not abort GC for the rest.
+        match (try std.sys.Fs.remove(path)) {
             .Ok(_) => {}
-            .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
-            .Err(_) => return .Refused(.Io)
+            .Err(_) => {}
         }
     }
+    let _ = blobs.sweep_temp_files()
     .BlobsCleaned { removed: removed_digests.len(), retained }
 }
 

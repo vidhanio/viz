@@ -1,5 +1,21 @@
 namespace viz.runtime
 
+priv fn prepare(
+    s: Store,
+    cmd: viz.core.Command,
+    now: viz.core.Timestamp,
+    directory_ok: bool = true,
+    repeating_next_due: Option<viz.core.Timestamp> = .None,
+) -> Proposal needs { sql.Db } fails { sql.Error, viz.runtime.wire.Error } {
+    let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)?
+    let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
+    prepare_with_blobs(s, canon_cmd, now, directory_ok, repeating_next_due, blobs)?
+}
+
+priv fn submit(mut s: Store, move first: Proposal) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
+    submit_with_effects(mut s, move first)?.reply
+}
+
 priv fn same_durable_snapshot(a: view viz.core.Snapshot, b: view viz.core.Snapshot) -> bool {
     let x = a.to_owned()
     let y = b.to_owned()

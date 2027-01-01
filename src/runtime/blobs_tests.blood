@@ -153,3 +153,87 @@ test "blob store creates blobs with restrictive 0600 permissions" {
         assert (st.mode.to_u32() & 0o777u32) == 0o600u32
     }
 }
+
+test "blob store sweep_temp_files removes leftover tmp and blood-tmp files and continues past missing root" {
+    provide { std.sys.MemFs } {
+        let missing = BlobStore.new("/does-not-exist")
+        assert missing.sweep_temp_files() == 0u64
+
+        let store = BlobStore.new("/sweep-blobs")
+        let data = std.bytes.of_str("keep-me")
+        let saved = store.put_bytes(data, "keep.txt", .Some("text/plain"), blob_ts(1))?
+        let shard_dir = store.shard_dir(saved.digest)?
+
+        // Seed leftover legacy `.tmp.*` and `AtomicFile` `.blood-tmp-*` files.
+        let legacy_tmp = std.path.join(shard_dir, ".abc.tmp.1.2.3.0")
+        let atomic_tmp = std.path.join(shard_dir, ".def.blood-tmp-10-1")
+        let root_tmp = std.path.join(store.root, ".root.blood-tmp-10-2")
+        std.sys.Fs.write(legacy_tmp, std.bytes.of_str("stale-legacy"))?
+        std.sys.Fs.write(atomic_tmp, std.bytes.of_str("stale-atomic"))?
+        std.sys.Fs.write(root_tmp, std.bytes.of_str("stale-root"))?
+
+        let removed = store.sweep_temp_files()
+        assert removed == 3u64
+        assert !(std.sys.Fs.exists(legacy_tmp)?)
+        assert !(std.sys.Fs.exists(atomic_tmp)?)
+        assert !(std.sys.Fs.exists(root_tmp)?)
+        // Real committed blob is untouched.
+        assert store.get_bytes(saved.digest)? == data
+    }
+}
+
+priv layer BlobCutTarget(
+    root: str,
+    seed_bytes: Vec<u8>,
+    new_bytes: Vec<u8>,
+): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let store = BlobStore.new(root)
+        match try store.put_bytes(seed_bytes.view_of(), "seed.bin", .Some("application/octet-stream"), blob_ts(1)) {
+            .Ok(_) => {}
+            .Err(_) => fail std.sys.IoError { kind: .Other { code: std.sim.CUT_ERRNO }, path: root.clone() }
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        let store = BlobStore.new(root)
+        match try store.put_bytes(new_bytes.view_of(), "new.bin", .Some("application/octet-stream"), blob_ts(2)) {
+            .Ok(_) => {}
+            .Err(_) => fail std.sys.IoError { kind: .Other { code: std.sim.CUT_ERRNO }, path: root.clone() }
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let store = BlobStore.new(root)
+        let seed_digest = viz.core.BlobDigest.from_bytes(seed_bytes.view_of())
+        let new_digest = viz.core.BlobDigest.from_bytes(new_bytes.view_of())
+        // Pre-existing blob must always survive intact.
+        match try store.get_bytes(seed_digest) {
+            .Ok(got) => {
+                if got != seed_bytes { return false }
+            }
+            .Err(_) => return false
+        }
+        // New blob must be either cleanly absent or completely intact (never torn/corrupt).
+        match try store.get_bytes(new_digest) {
+            .Ok(got) => got == new_bytes
+            .Err(.NotFound) => true
+            .Err(_) => false
+        }
+    }
+}
+
+test "blob store put_bytes never leaves a torn or corrupt blob across SimFs cut sweep" {
+    let seed_bytes = std.bytes.of_str("pre-existing-durable-blob-contents")
+    let new_bytes = Vec.filled<u8>(8192u64, 0x5Au8)
+    let root = "/cut-blobs"
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs } {
+            provide { BlobCutTarget(root, seed_bytes.clone(), new_bytes.clone()) } {
+                let sweep = std.sim.sim_fs_cut_sweep()?
+                assert sweep.baseline()
+                assert sweep.edges() > 0u64
+                assert sweep.checks() > 0u64
+                assert sweep.passed()
+            }
+        }
+    }
+}

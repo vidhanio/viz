@@ -62,6 +62,10 @@ pub fn inspect_image(bytes: [u8], mime: str) -> Option<ImageInfo> {
 
     let caps = image.Caps { max_pixels: 16_777_216u64, max_chunks: 4096u64 }
     let .Some(header) = image.probe(bytes, caps) else { return .None }
+    let format = image_format_name(header.format)
+    if canonical_web_image_mime(format) is .None {
+        return .None
+    }
     if header.w == 0 || header.h == 0 || header.w > 8192u32 || header.h > 8192u32 {
         return .None
     }
@@ -76,7 +80,7 @@ pub fn inspect_image(bytes: [u8], mime: str) -> Option<ImageInfo> {
     .Some(ImageInfo {
         width: decoded.w,
         height: decoded.h,
-        format: image_format_name(header.format),
+        format,
     })
 }
 
@@ -167,23 +171,32 @@ pub fn render_acp_prompt(
 
     let blocks: Vec<acp.PromptBlock> = []
     let text_buf = ""
-    if !notices.is_empty() {
-        text_buf.push(format_fallback_notice_header(notices.view_of()))
+    let initial_header_len: u64 = if notices.is_empty() {
+        0u64
+    } else {
+        format_fallback_notice_header(notices.view_of()).len()
     }
-
-    let approx_frame: u64 = text_buf.len() + 512
+    let approx_frame: u64 = initial_header_len.saturating_add(512u64)
     for part in delivery {
         match part {
             .Text(s) => {
                 text_buf.push(s)
-                approx_frame += s.len()
+                approx_frame = approx_frame.saturating_add(s.len())
             }
             .ImageBlob { blob, info } => {
                 let .Some(canonical_mime) = canonical_web_image_mime(info.format) else {
                     let reason = "unsupported image format (${info.format}); sent as file reference"
-                    notices.push("${blob_label(blob)}: $reason")
-                    if !text_buf.is_empty() && !text_buf.ends_with("\n") { text_buf.push("\n") }
-                    text_buf.push(format_file_fallback_line(blob, reason))
+                    let notice = "${blob_label(blob)}: $reason"
+                    let notice_overhead = notice.len().saturating_add(32u64)
+                    notices.push(move notice)
+                    approx_frame = approx_frame.saturating_add(notice_overhead)
+                    let line = format_file_fallback_line(blob, reason)
+                    if !text_buf.is_empty() && !text_buf.ends_with("\n") {
+                        text_buf.push("\n")
+                        approx_frame = approx_frame.saturating_add(1u64)
+                    }
+                    text_buf.push(line)
+                    approx_frame = approx_frame.saturating_add(line.len())
                     continue
                 }
                 let encoded_opt: Option<str> = match blob_bytes.get_view(blob.digest) {
@@ -212,21 +225,51 @@ pub fn render_acp_prompt(
                     }
                     _ => {
                         let reason = "image exceeds ACP frame limit; sent as file reference"
-                        notices.push("${blob_label(blob)}: $reason")
-                        if !text_buf.is_empty() && !text_buf.ends_with("\n") { text_buf.push("\n") }
-                        text_buf.push(format_file_fallback_line(blob, reason))
+                        let notice = "${blob_label(blob)}: $reason"
+                        let notice_overhead = notice.len().saturating_add(32u64)
+                        notices.push(move notice)
+                        approx_frame = approx_frame.saturating_add(notice_overhead)
+                        let line = format_file_fallback_line(blob, reason)
+                        if !text_buf.is_empty() && !text_buf.ends_with("\n") {
+                            text_buf.push("\n")
+                            approx_frame = approx_frame.saturating_add(1u64)
+                        }
+                        text_buf.push(line)
+                        approx_frame = approx_frame.saturating_add(line.len())
                     }
                 }
             }
             .FileFallback { blob, reason } => {
-                if !text_buf.is_empty() && !text_buf.ends_with("\n") { text_buf.push("\n") }
-                text_buf.push(format_file_fallback_line(blob, reason))
+                let line = format_file_fallback_line(blob, reason)
+                if !text_buf.is_empty() && !text_buf.ends_with("\n") {
+                    text_buf.push("\n")
+                    approx_frame = approx_frame.saturating_add(1u64)
+                }
+                text_buf.push(line)
+                approx_frame = approx_frame.saturating_add(line.len())
             }
         }
     }
 
     if !text_buf.is_empty() {
         blocks.push(.Text(move text_buf))
+    }
+    if !notices.is_empty() {
+        let header = format_fallback_notice_header(notices.view_of())
+        if blocks.is_empty() {
+            blocks.push(.Text(move header))
+        } else if blocks[0] is .Text(first) {
+            let combined = header
+            combined.push(first)
+            blocks[0] = .Text(move combined)
+        } else {
+            let with_header: Vec<acp.PromptBlock> = Vec.with_capacity<acp.PromptBlock>(blocks.len() + 1)
+            with_header.push(.Text(move header))
+            for blk in blocks {
+                with_header.push(blk.clone())
+            }
+            blocks = move with_header
+        }
     }
     if blocks.is_empty() {
         blocks.push(.Text(prompt.clone()))

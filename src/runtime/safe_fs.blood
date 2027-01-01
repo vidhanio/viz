@@ -7,6 +7,7 @@ namespace viz.runtime
 /// Validated archive- and worktree-safe relative file path.
 /// Rejects empty strings, leading/trailing `/`, `.` and `..`, duplicate `/`, NUL bytes,
 /// backslashes, Windows drive prefixes, and case-insensitive `.git` segments.
+@sealed
 @derive(Eq, Ord, Hash, Show)
 pub struct SafeRelPath {
     pub value: str

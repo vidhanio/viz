@@ -20,7 +20,8 @@ test "inspect_image and prepare_attachment handle multi-format, corrupt, missing
 
     let bmp_img = image.Image { w: 2u32, h: 3u32, pixels: Vec.filled<u8>(24u64, 128u8) }
     let bmp = image.bmp_encode(bmp_img)?
-    assert inspect_image(bmp, "image/bmp") == .Some(ImageInfo { width: 2u32, height: 3u32, format: "bmp" })
+    // Non-web formats are rejected before image.decode is invoked.
+    assert inspect_image(bmp, "image/bmp") is .None
 
     // Corrupt image bytes fail decode cleanly and fall back with an unreadable explanation.
     let corrupt: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8]
@@ -88,4 +89,38 @@ test "render_acp_prompt uses canonical web MIME from header, rejects spoofed/non
     // Non-web BMP format falls back cleanly with a notice instead of emitting an unsupported ACP image block.
     assert notices.len() == 1
     assert notices[0].contains("bitmap.bmp")
+    // Notice header in first text block includes the fallback notice.
+    let .Text(header_text) = blocks[0] else { assert(false); return }
+    assert header_text.contains("[Attachment notices]")
+    assert header_text.contains("bitmap.bmp")
+}
+
+test "render_acp_prompt includes in-loop frame-limit notices in the [Attachment notices] header" {
+    let png = make_sample_png(2u32, 2u32)?
+    let png_digest = viz.core.BlobDigest.from_bytes(png)
+    let png_ref = viz.core.BlobRef {
+        digest: png_digest.clone(),
+        size_bytes: png.len(),
+        mime: "image/png",
+        filename: "tight.png",
+    }
+    let bytes_map: Map<viz.core.BlobDigest, Vec<u8>> = Map.new<viz.core.BlobDigest, Vec<u8>>()
+    bytes_map.insert(png_digest.clone(), png)
+
+    // First attachment fills a FileFallback line; prompt pushes approx_frame right up to acp.MAX_FRAME
+    // so the valid PNG hits the in-loop frame-limit fallback path AFTER the delivery loop started.
+    let big_prompt = std.text.repeat("x", acp.MAX_FRAME - 600u64)
+    let slots: Vec<viz.core.AttachmentSlot> = [
+        viz.core.AttachmentSlot { position: 0u64, blob: png_ref },
+    ]
+    let (blocks, notices) = render_acp_prompt(big_prompt, slots.view_of(), bytes_map, true)
+
+    assert notices.len() == 1
+    assert notices[0].contains("tight.png")
+    assert notices[0].contains("ACP frame limit")
+    assert blocks.len() == 1
+    let .Text(body) = blocks[0] else { assert(false); return }
+    assert body.starts_with("[Attachment notices]\n")
+    assert body.contains("tight.png")
+    assert body.contains("ACP frame limit")
 }

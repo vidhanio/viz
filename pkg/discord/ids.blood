@@ -118,6 +118,7 @@ impl std.Show for AttachmentId { fn show(x: Self, mut s: str) { s.push("${x.id}"
 
 /// A validated Discord bot token wrapped in `std.Redacted<str>`.
 /// Its `Show` encoding always emits `"<REDACTED>"` so credentials never leak.
+@sealed
 pub struct BotToken {
     priv inner: std.Redacted<str>
 }

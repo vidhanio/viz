@@ -3,6 +3,7 @@ namespace viz.runtime
 // Phase 2e: Read-only Git repository inspection, unified diffing, and line quoting.
 // Uses Blood's official `git` package (`needs { std.sys.Fs }`, zero shell-outs).
 
+@sealed
 @derive(Eq, Ord, Hash, Show)
 pub struct RepoRoot {
     pub path: str
@@ -14,6 +15,7 @@ pub fn RepoRoot.parse(raw: str) -> RepoRoot fails { GitError } {
     RepoRoot { path: std.path.normalize(trimmed) }
 }
 
+@sealed
 @derive(Eq, Ord, Hash, Show)
 pub struct BranchName {
     pub value: str
@@ -27,6 +29,7 @@ pub fn BranchName.parse(raw: str) -> BranchName fails { GitError } {
     BranchName { value: trimmed.clone() }
 }
 
+@sealed
 @derive(Eq, Ord, Hash, Show)
 pub struct CommitOid {
     pub value: str
