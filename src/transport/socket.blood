@@ -28,11 +28,12 @@ priv fn read_frame(fd: std.os.Fd, mut b: std.bytes.Bytes) -> Option<Message> nee
 
 pub linear struct Stream {
     priv fd: std.os.Fd
+    priv input: std.bytes.Bytes
     priv waiting: bool = false
 }
 
 pub fn Stream.connect(path: str) -> Stream needs { std.sys.Unix } fails { std.sys.IoError } {
-    Stream { fd: std.sys.Unix.connect(path)? }
+    Stream { fd: std.sys.Unix.connect(path)?, input: std.bytes.Bytes.new() }
 }
 
 pub fn Stream.close(move s: Stream) needs { std.sys.Net } {
@@ -49,13 +50,42 @@ pub fn Stream.send(mut s: Stream, move req: Request) needs { std.sys.Net } fails
 
 pub fn Stream.receive(mut s: Stream) -> Response needs { std.sys.Net } fails { Error, std.sys.IoError } {
     if !s.waiting { fail .OutOfOrder }
-    let b = std.bytes.Bytes.new()
-    let .Some(.Answer(res)) = read_frame(s.fd, mut b)? else { fail .Malformed }
+    let .Some(.Answer(answer)) = read_frame(s.fd, mut s.input)? else { fail .Malformed }
     s.waiting = false
-    res
+    answer
+}
+
+pub fn Stream.receive_within(mut s: Stream, timeout_ns: u64) -> Response needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if !s.waiting { fail .OutOfOrder }
+    let start = std.sys.Clock.now()
+    let deadline = std.u64.saturating_add(start, timeout_ns)
+    std.sys.Net.set_nonblocking(s.fd, true)?
+    defer {
+        let _ = try std.sys.Net.set_nonblocking(s.fd, false)
+    }
+    loop {
+        match read_frame(s.fd, mut s.input)? {
+            .Some(.Answer(answer)) => {
+                s.waiting = false
+                return answer
+            }
+            .Some(_) => fail .Malformed
+            .None => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail std.sys.io(.TimedOut, "socket receive")
+                }
+                let rem = deadline - now
+                let slice = std.num.min(rem, 2_000_000u64)
+                std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+            }
+        }
+    }
 }
 
 pub const MAX_PEER_OUTBOUND: u64 = MAX_FRAME + 1_048_576
+pub const PEER_IDLE_TIMEOUT_NS: u64 = 300_000_000_000u64
+pub const PEER_FLUSH_TIMEOUT_NS: u64 = 15_000_000_000u64
 
 pub linear struct Listener {
     priv fd: std.os.Fd
@@ -72,6 +102,8 @@ priv linear struct Peer {
     priv output_offset: u64 = 0
     priv ready: bool = false
     priv cursor: Option<viz.contract.SyncSeq> = .None
+    priv last_activity_ns: u64 = 0u64
+    priv flush_stalled_since_ns: u64 = 0u64
 }
 
 pub fn Listener.bind(path: str) -> Listener needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
@@ -188,7 +220,7 @@ priv fn flush_peer_at(mut peers: Vec<Peer>, idx: u64) -> bool needs { std.sys.Ne
     res?
 }
 
-pub fn Listener.accept(mut l: Listener) -> PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
+pub fn Listener.accept(mut l: Listener, now_ns: u64 = 0u64) -> PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
     let fd = std.sys.Unix.accept(l.fd)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
@@ -202,7 +234,13 @@ pub fn Listener.accept(mut l: Listener) -> PeerId needs { std.sys.Unix, std.sys.
     }
     l.serial += 1
     let id = PeerId { value: l.serial }
-    l.peers.push_linear(Peer { fd, id, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new() })
+    l.peers.push_linear(Peer {
+        fd,
+        id,
+        input: std.bytes.Bytes.new(),
+        output: std.bytes.Bytes.new(),
+        last_activity_ns: now_ns,
+    })
     id
 }
 
@@ -224,13 +262,81 @@ pub fn Listener.flush(mut l: Listener, id: PeerId) -> bool needs { std.sys.Net }
     fail .Closed
 }
 
-pub fn Listener.read(mut l: Listener, id: PeerId) -> Option<Request> needs { std.sys.Net } fails { std.sys.IoError, Error } {
+/// Drops peers that are stalled on outbound flushing, stuck mid-frame/pre-handshake,
+/// or completely idle past timeout so `MAX_STREAMS` cannot be wedged indefinitely.
+pub fn Listener.sweep_stalled(mut l: Listener, now_ns: u64) -> Vec<PeerId> needs { std.sys.Net } {
+    let dropped: Vec<PeerId> = []
+    let count = l.peers.len_linear()
+    for n in 0..count {
+        let idx = count - 1 - n
+        if l.peers[idx].last_activity_ns == 0u64 {
+            l.peers[idx].last_activity_ns = now_ns
+        }
+        let had_output = !l.peers[idx].output.is_empty()
+        let prev_offset = l.peers[idx].output_offset
+        let should_drop = false
+        if had_output {
+            match (try flush_peer_at(mut l.peers, idx)) {
+                .Ok(true) => {
+                    l.peers[idx].flush_stalled_since_ns = 0u64
+                    l.peers[idx].last_activity_ns = now_ns
+                }
+                .Ok(false) => {
+                    if l.peers[idx].output_offset > prev_offset {
+                        l.peers[idx].flush_stalled_since_ns = now_ns
+                        l.peers[idx].last_activity_ns = now_ns
+                    } else if l.peers[idx].flush_stalled_since_ns == 0u64 {
+                        l.peers[idx].flush_stalled_since_ns = now_ns
+                    } else if std.u64.saturating_sub(now_ns, l.peers[idx].flush_stalled_since_ns) >= PEER_FLUSH_TIMEOUT_NS {
+                        should_drop = true
+                    }
+                }
+                .Err(_) => { should_drop = true }
+            }
+        }
+        if !should_drop {
+            let elapsed = std.u64.saturating_sub(now_ns, l.peers[idx].last_activity_ns)
+            if (!l.peers[idx].ready || !l.peers[idx].input.is_empty()) && elapsed >= PEER_FLUSH_TIMEOUT_NS {
+                should_drop = true
+            } else if elapsed >= PEER_IDLE_TIMEOUT_NS {
+                should_drop = true
+            }
+        }
+        if should_drop {
+            let pid = l.peers[idx].id
+            if (try l.peers.swap_remove(idx)) is .Ok(peer) {
+                peer.close()
+                dropped.push(pid)
+            }
+        }
+    }
+    dropped
+}
+
+pub fn Listener.read(mut l: Listener, id: PeerId, now_ns: u64 = 0u64) -> Option<Request> needs { std.sys.Net } fails { std.sys.IoError, Error } {
     for i in 0..l.peers.len_linear() {
         if l.peers[i].id != id { continue }
-        if !flush_peer_at(mut l.peers, i)? { return .None }
+        let prev_off = l.peers[i].output_offset
+        if !flush_peer_at(mut l.peers, i)? {
+            if now_ns > 0u64 {
+                if l.peers[i].output_offset > prev_off {
+                    l.peers[i].last_activity_ns = now_ns
+                    l.peers[i].flush_stalled_since_ns = now_ns
+                } else if l.peers[i].flush_stalled_since_ns == 0u64 {
+                    l.peers[i].flush_stalled_since_ns = now_ns
+                }
+            }
+            return .None
+        }
+        l.peers[i].flush_stalled_since_ns = 0u64
+        let prev_in = l.peers[i].input.len()
         let input = std.mem.replace(mut l.peers[i].input, std.bytes.Bytes.new())
         let result = read_frame(l.peers[i].fd, mut input)?
+        let next_in = input.len()
         l.peers[i].input = move input
+        if now_ns > 0u64 && (result.is_some() || next_in > prev_in) {
+            l.peers[i].last_activity_ns = now_ns
+        }
         let .Some(msg) = result else { return .None }
         let .Ask(req) = msg else { fail .Malformed }
         if l.peers[i].ready == (req is .Hello(_)) { fail .OutOfOrder }
@@ -239,7 +345,7 @@ pub fn Listener.read(mut l: Listener, id: PeerId) -> Option<Request> needs { std
     fail .Closed
 }
 
-pub fn Listener.write(mut l: Listener, id: PeerId, res: Response) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+pub fn Listener.write(mut l: Listener, id: PeerId, res: Response, now_ns: u64 = 0u64) needs { std.sys.Net } fails { std.sys.IoError, Error } {
     for i in 0..l.peers.len_linear() {
         if l.peers[i].id != id { continue }
         let frame = encode(.Answer(res.clone()))?
@@ -257,7 +363,11 @@ pub fn Listener.write(mut l: Listener, id: PeerId, res: Response) needs { std.sy
             .Events { to_seq, .. } => l.peers[i].cursor = .Some(to_seq)
             _ => {}
         }
-        let _ = flush_peer_at(mut l.peers, i)?
+        let drained = flush_peer_at(mut l.peers, i)?
+        if now_ns > 0u64 {
+            l.peers[i].last_activity_ns = now_ns
+            l.peers[i].flush_stalled_since_ns = if drained { 0u64 } else { now_ns }
+        }
         return
     }
     fail .Closed

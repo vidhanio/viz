@@ -118,9 +118,15 @@ priv fn PeerTransport.recv(
     match move t {
         .Unix(stream) => {
             let res: Result<viz.transport.Response, PeerError> = try {
-                stream.receive() catch {
-                    std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
-                    err => fail peer_from_transport(err)
+                match timeout_override_ns {
+                    .Some(ov) => stream.receive_within(ov) catch {
+                        std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
+                        err => fail peer_from_transport(err)
+                    }
+                    .None => stream.receive() catch {
+                        std.sys.IoError { kind, path } => fail peer_from_io(std.sys.IoError { kind, path })
+                        err => fail peer_from_transport(err)
+                    }
                 }
             }
             t = .Unix(move stream)
@@ -128,7 +134,7 @@ priv fn PeerTransport.recv(
         }
         .Ssh { stream, timeout_ns } => {
             let effective_timeout = match timeout_override_ns {
-                .Some(ov) => std.num.min(timeout_ns, ov)
+                .Some(ov) => ov
                 .None => timeout_ns
             }
             let res: Result<viz.transport.Response, PeerError> = try {
@@ -269,6 +275,14 @@ pub fn PeerLink.exchange(
     mut client: viz.client.Client,
 ) -> Delivery needs { std.sys.Net, std.sys.Clock } fails { Failure } {
     link.exchange_with_timeout(mut client, .None)?
+}
+
+pub fn PeerLink.exchange_within(
+    mut link: PeerLink,
+    mut client: viz.client.Client,
+    timeout_ns: u64,
+) -> Delivery needs { std.sys.Net, std.sys.Clock } fails { Failure } {
+    link.exchange_with_timeout(mut client, .Some(timeout_ns))?
 }
 
 pub fn PeerLink.perform(

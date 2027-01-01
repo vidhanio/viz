@@ -183,7 +183,7 @@ fn bot_command(
                 if discord is .Some(d) { .Some(viz.client.discord_profile(d.value)) } else { .None },
             )
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
             write_thread_json_or_id(c, created.project.value, created.thread.value, json, true)?
         }
@@ -196,28 +196,28 @@ fn bot_command(
             }
             let cmd = c.update_bot(t, instructions, patch)
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             write_thread_json_or_id(c, t.project.value, t.thread.value, json, false)?
         }
         .Pause { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.pause(t)
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             write_thread_json_or_id(c, t.project.value, t.thread.value, json, false)?
         }
         .Resume { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.resume(t)
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             write_thread_json_or_id(c, t.project.value, t.thread.value, json, false)?
         }
         .Wipe { thread } => {
             let t = c.locate(thread.as_key())?
             let cmd = c.wipe(t)
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             write_thread_json_or_id(c, t.project.value, t.thread.value, json, false)?
         }
     }
@@ -246,7 +246,7 @@ fn watch_command(
             }
             let cmd = c.add_watch(subscriber, wire_mode, resolved_targets)
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let all_watches = collect_watches(c)
             let created: Option<WatchJson> = .None
             for w in all_watches {
@@ -278,7 +278,7 @@ fn watch_command(
             }
             let cmd = c.cancel_watch(viz.client.subscription_id(id.value), subscriber)
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             if json {
                 let remaining = collect_watches(c)
                 std.sys.Stdio.write_out("${std.json.encode(remaining)}\n")?
@@ -297,7 +297,7 @@ fn message_command(
     let to_target = c.locate(args.to.as_key())?
     let cmd = c.relay_message(from_target, to_target, args.text)
     link.perform(mut c, cmd)?
-    let _ = link.refresh(mut c)?
+    refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
     if json {
         let payload = MessageJson {
             from_project: from_target.project.value,
@@ -312,7 +312,13 @@ fn message_command(
     }
 }
 
-priv fn wait_state_for(c: viz.client.Client, project_id: u64, thread_id: u64) -> WaitThreadJson {
+priv struct WaitThreadMeta {
+    priv row: WaitThreadJson
+    priv latest_rev: u64 = 0u64
+    priv output_truncated: bool = false
+}
+
+priv fn wait_state_meta(c: viz.client.Client, project_id: u64, thread_id: u64) -> WaitThreadMeta {
     let snap = c.snapshot()
     let exists = false
     let title = "$thread_id"
@@ -324,14 +330,16 @@ priv fn wait_state_for(c: viz.client.Client, project_id: u64, thread_id: u64) ->
         }
     }
     if !exists {
-        return WaitThreadJson {
-            project: project_id,
-            thread: thread_id,
-            title,
-            status: "deleted",
-            ready: true,
-            output: "",
-            diagnostic: "thread was deleted",
+        return WaitThreadMeta {
+            row: WaitThreadJson {
+                project: project_id,
+                thread: thread_id,
+                title,
+                status: "deleted",
+                ready: true,
+                output: "",
+                diagnostic: "thread was deleted",
+            },
         }
     }
     for q in snap.questions {
@@ -342,14 +350,16 @@ priv fn wait_state_for(c: viz.client.Client, project_id: u64, thread_id: u64) ->
                 .Form { message, .. } => message.clone()
                 .Url { message, .. } => message.clone()
             }
-            return WaitThreadJson {
-                project: project_id,
-                thread: thread_id,
-                title,
-                status: "question",
-                ready: true,
-                output: prompt,
-                diagnostic: "",
+            return WaitThreadMeta {
+                row: WaitThreadJson {
+                    project: project_id,
+                    thread: thread_id,
+                    title,
+                    status: "question",
+                    ready: true,
+                    output: prompt,
+                    diagnostic: "",
+                },
             }
         }
     }
@@ -358,6 +368,7 @@ priv fn wait_state_for(c: viz.client.Client, project_id: u64, thread_id: u64) ->
     let latest_status = "idle"
     let latest_output = ""
     let latest_diag = ""
+    let latest_truncated = false
     for turn in snap.turns {
         if turn.target.project.value != project_id || turn.target.thread.value != thread_id { continue }
         if turn.status is .Accepted | .Running | .Stopping {
@@ -368,6 +379,7 @@ priv fn wait_state_for(c: viz.client.Client, project_id: u64, thread_id: u64) ->
             latest_status = turn.status.as_str()
             latest_output = turn.output.clone()
             latest_diag = turn.diagnostic.clone()
+            latest_truncated = turn.output_truncated
         }
     }
     let has_pending_queue = for item in snap.queue {
@@ -380,15 +392,23 @@ priv fn wait_state_for(c: viz.client.Client, project_id: u64, thread_id: u64) ->
         false
     }
     let ready = !has_active_turn && !has_pending_queue
-    WaitThreadJson {
-        project: project_id,
-        thread: thread_id,
-        title,
-        status: latest_status,
-        ready,
-        output: latest_output,
-        diagnostic: latest_diag,
+    WaitThreadMeta {
+        row: WaitThreadJson {
+            project: project_id,
+            thread: thread_id,
+            title,
+            status: latest_status,
+            ready,
+            output: latest_output,
+            diagnostic: latest_diag,
+        },
+        latest_rev,
+        output_truncated: latest_truncated,
     }
+}
+
+priv fn wait_state_for(c: viz.client.Client, project_id: u64, thread_id: u64) -> WaitThreadJson {
+    wait_state_meta(c, project_id, thread_id).row
 }
 
 priv fn wait_has_deleted(states: [WaitThreadJson]) -> bool {
@@ -416,26 +436,31 @@ priv fn wait_satisfied(mode: WaitMode, states: [WaitThreadJson]) -> bool {
     }
 }
 
-priv fn write_wait_output(
+@derive(Copy, Eq)
+struct WaitOutputOptions {
+    brief: bool
+    json: bool
+    timed_out: bool
+}
+
+fn write_wait_output(
     mode: WaitMode,
-    brief: bool,
-    json: bool,
-    timed_out: bool,
+    options: WaitOutputOptions,
     move states: Vec<WaitThreadJson>,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let mode_str = match mode { .All => "all", .Any => "any" }
-    if json {
-        let payload = WaitResultJson { mode: mode_str, timed_out, threads: states }
+    if options.json {
+        let payload = WaitResultJson { mode: mode_str, timed_out: options.timed_out, threads: states }
         std.sys.Stdio.write_out("${std.json.encode(payload)}\n")?
         return
     }
-    if timed_out {
+    if options.timed_out {
         std.sys.Stdio.eprintln("wait timed out; work left running")
         return
     }
     let out = std.io.StdoutWriter.new()
     for s in states {
-        if brief {
+        if options.brief {
             out.write_str("thread ${s.thread} (${s.title}): ${s.status}\n")?
         } else {
             out.write_str("thread ${s.thread} (${s.title}): ${s.status}\n")?
@@ -453,6 +478,7 @@ priv fn write_wait_output(
 fn wait_command(
     args: WaitArgs,
     json: bool,
+    deadline_opt: Option<u64>,
     mut link: viz.connection.PeerLink,
     mut c: viz.client.Client,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
@@ -462,34 +488,48 @@ fn wait_command(
         let pair = (t.project.value, t.thread.value)
         if !resolved.contains(pair) { resolved.push(pair) }
     }
-    let start_ns = std.sys.Clock.now()
-    let deadline: Option<u64> = match args.timeout_ns {
-        .Some(dur) => {
-            let max_u64 = std.u64.MAX
-            let end_ns = if dur > max_u64 - start_ns { max_u64 } else { start_ns + dur }
-            .Some(end_ns)
+    let deadline: Option<u64> = match deadline_opt {
+        .Some(end_ns) => .Some(end_ns)
+        .None => match args.timeout_ns {
+            .Some(dur) => .Some(std.u64.saturating_add(std.sys.Clock.now(), dur))
+            .None => .None
         }
-        .None => .None
     }
     loop {
+        let metas: Vec<WaitThreadMeta> = []
         let states: Vec<WaitThreadJson> = []
         for (pid, tid) in resolved {
-            states.push(wait_state_for(c, pid, tid))
+            let m = wait_state_meta(c, pid, tid)
+            states.push(m.row.clone())
+            metas.push(move m)
         }
         let has_deleted = wait_has_deleted(states.view_of())
         if has_deleted || wait_satisfied(args.mode, states.view_of()) {
+            if !args.brief {
+                for i in 0u64..metas.len() {
+                    if metas[i].output_truncated && metas[i].latest_rev > 0u64 {
+                        let target = viz.client.destination(states[i].project, states[i].thread)
+                        if (try link.read(mut c, viz.client.page(target, .Turn, metas[i].latest_rev, 3))).is_ok() {
+                            let page = c.reading()
+                            if page.entries.len() == 3 && page.entries[1].kind == .Assistant {
+                                states[i].output = page.entries[1].text.clone()
+                            }
+                        }
+                    }
+                }
+            }
             for s in states {
                 if s.status == "deleted" {
                     std.sys.Stdio.eprintln("watched thread ${s.thread} was deleted")
                 }
             }
-            write_wait_output(args.mode, args.brief, json, false, move states)?
+            write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: false }, move states)?
             return if has_deleted { 1 } else { 0 }
         }
         if deadline is .Some(end_ns) {
             let now = std.sys.Clock.now()
             if now >= end_ns {
-                write_wait_output(args.mode, args.brief, json, true, move states)?
+                write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: true }, move states)?
                 return 124
             }
         }
@@ -497,7 +537,7 @@ fn wait_command(
             .Some(end_ns) => {
                 let now = std.sys.Clock.now()
                 if now >= end_ns {
-                    write_wait_output(args.mode, args.brief, json, true, move states)?
+                    write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: true }, move states)?
                     return 124
                 }
                 try link.refresh_within(mut c, end_ns - now)
@@ -508,7 +548,7 @@ fn wait_command(
             .Ok(d) => d
             .Err(.TimedOut) => {
                 if deadline is .Some(end_ns) && std.sys.Clock.now() >= end_ns {
-                    write_wait_output(args.mode, args.brief, json, true, move states)?
+                    write_wait_output(args.mode, WaitOutputOptions { brief: args.brief, json, timed_out: true }, move states)?
                     return 124
                 }
                 fail .TimedOut

@@ -48,12 +48,24 @@ pub fn ReloadOutcome.generation(o: ReloadOutcome) -> ConfigGeneration {
 }
 
 priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { ReloadError } {
-    try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => fail ReloadError {
-            kind: .ReadFailed, source: path.clone(), detail: "unable to read configuration file"
+    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_BYTES + 1u64) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Invalid {
+                fail ReloadError {
+                    kind: .TooLarge, source: path.clone(), detail: "configuration exceeds 65536-byte limit"
+                }
+            }
+            fail ReloadError {
+                kind: .ReadFailed, source: path.clone(), detail: "unable to read configuration file"
+            }
         }
+    }
+    if raw_bytes.len() > MAX_CONFIG_BYTES {
+        fail ReloadError {
+            kind: .TooLarge, source: path.clone(), detail: "configuration exceeds 65536-byte limit"
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move raw_bytes)) catch {
         std.Malformed { .. } => fail ReloadError {
             kind: .InvalidToml, source: path.clone(), detail: "configuration file is not valid UTF-8"
         }
@@ -228,16 +240,38 @@ priv fn ops_is_reserved_log_key(key: str) -> bool {
 }
 
 priv fn ops_append_jsonl(path: str, bytes: [u8]) needs { std.sys.Fs } fails { LogError } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => {
+            if st.kind != .File { fail .InvalidPath }
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {}
+        .Err(_) => fail .Io
+    }
     try {
         if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
             std.sys.Fs.make_dir_all(parent)?
         }
-        let fd = std.sys.Fs.open(path, .Append)?
-        let write_res = try std.sys.Fs.write_all(fd, bytes)
-        let close_res = try std.sys.Fs.close(move fd)
-        write_res?
-        close_res?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600u32)?
+        let st_res = try std.sys.Fs.stat_fd(fd)
+        match st_res {
+            .Ok(st) if st.kind == .File => {
+                let write_ok = (try std.sys.Fs.write_all(fd, bytes)).is_ok()
+                let close_ok = (try std.sys.Fs.close(move fd)).is_ok()
+                if !write_ok || !close_ok { fail LogError.Io }
+            }
+            .Ok(_) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail LogError.InvalidPath
+            }
+            .Err(_) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail LogError.Io
+            }
+        }
     } catch {
+        LogError.InvalidPath => fail .InvalidPath
+        LogError.InvalidRecord => fail .InvalidRecord
+        LogError.Io => fail .Io
         std.sys.IoError { .. } => fail .Io
     }
 }
@@ -381,22 +415,17 @@ priv fn ops_read_log_file_bounded(
     for i in first_idx..spans.len() {
         let (a, b) = spans[i]
         if a >= b { continue }
-        let is_last = last_nonempty == .Some(i)
         let line_slice = raw_bytes.view_of()[a..b]
         let .Ok(line_str) = try std.text.from_utf8_slice(line_slice) else {
-            if is_last { break }
-            fail .InvalidRecord
+            continue
         }
         let trimmed = line_str.trim()
         if trimmed.is_empty() { continue }
-        match try ops_parse_jsonl_record(trimmed, fallback_thread) {
-            .Ok(rec) => all.push(rec)
-            .Err(err) => {
-                if is_last { break }
-                fail err
-            }
+        if (try ops_parse_jsonl_record(trimmed, fallback_thread)) is .Ok(rec) {
+            all.push(rec)
         }
     }
+    let _ = last_nonempty
     if all.len() <= limit { return all }
     all.slice(all.len() - limit, all.len())
 }

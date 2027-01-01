@@ -34,6 +34,39 @@ struct HarnessEndpoint {
     priv version: Option<acp.Version>
 }
 
+fn HarnessEndpoint.fingerprint(ep: HarnessEndpoint) -> str {
+    let h = std.hash.Blake3.new()
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(ep.program.len())
+    b.push_str(ep.program)
+    b.push_u64_be(ep.args.len())
+    for arg in ep.args {
+        b.push_u64_be(arg.len())
+        b.push_str(arg)
+    }
+    let sorted_env = ep.env.clone()
+    sorted_env.sort_by { x, y =>
+        if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else if x.1 < y.1 { .Less } else if x.1 > y.1 { .Greater } else { .Equal }
+    }
+    b.push_u64_be(sorted_env.len())
+    for (k, v) in sorted_env {
+        b.push_u64_be(k.len())
+        b.push_str(k)
+        b.push_u64_be(v.len())
+        b.push_str(v)
+    }
+    match ep.version {
+        .None => b.push_byte(0u8)
+        .Some(.V1) => b.push_byte(1u8)
+        .Some(.V2) => b.push_byte(2u8)
+    }
+    h.update(b.view_of())
+    let digest = h.finish()
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0u64..16u64 { out.push(digest[i]) }
+    std.enc.hex_str(out.view_of())
+}
+
 priv const MAX_CONFIG_BYTES: u64 = 65_536u64
 priv const NS_PER_MS: u64 = 1_000_000u64
 priv const MAX_HARNESS_ARGS: u64 = 64u64
@@ -170,14 +203,39 @@ struct Settings {
     priv machines: Vec<RemoteMachineConfig> = []
 }
 
-fn Settings.resolve_endpoint(s: Settings, sel: viz.contract.AgentSelection) -> HarnessEndpoint fails { Error } {
+fn Settings.endpoint_fingerprints(s: Settings) -> Map<viz.contract.HarnessName, str> {
+    let out = Map.new<viz.contract.HarnessName, str>()
+    for name in s.endpoints.keys_view() {
+        if s.endpoints.get_view(name) is .Some(ep) {
+            out.insert(name.clone(), ep.fingerprint())
+        }
+    }
+    out
+}
+
+fn Settings.resolve_effective_endpoint(s: Settings, sel: viz.contract.AgentSelection) -> (viz.contract.HarnessName, HarnessEndpoint) fails { Error } {
     if s.agents.effective_harness(sel) is .Some(name) {
-        if s.endpoints.lookup(name) is .Some(ep) { return ep }
+        if s.endpoints.lookup(name) is .Some(ep) {
+            return (name, ep)
+        }
+    }
+    if s.agents.default_harness is .Some(def_name) {
+        if s.endpoints.lookup(def_name) is .Some(def_ep) {
+            return (def_name.clone(), def_ep)
+        }
     }
     if !s.program.is_empty() {
-        return HarnessEndpoint { program: s.program.clone(), version: s.version }
+        return (
+            viz.contract.HarnessName { value: "default" },
+            HarnessEndpoint { program: s.program.clone(), version: s.version },
+        )
     }
     fail .Unavailable
+}
+
+fn Settings.resolve_endpoint(s: Settings, sel: viz.contract.AgentSelection) -> HarnessEndpoint fails { Error } {
+    let (_, ep) = s.resolve_effective_endpoint(sel)?
+    ep
 }
 
 priv fn parse_acp_version(section: str, raw: u64) -> acp.Version fails { ConfigError } {
@@ -383,6 +441,16 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
         let .Some(h_tbl) = harnesses_tbl.get_table(raw_name) else {
             fail .InvalidField { section, field: raw_name.clone(), detail: "expected TOML table" }
         }
+        if h_tbl is toml.Value.Table { entries: h_entries } {
+            for entry in h_entries {
+                match entry.key {
+                    "program" | "args" | "env" | "acp_version"
+                    | "models" | "efforts" | "default_model" | "default_effort"
+                    | "available" => {}
+                    other => fail .InvalidField { section, field: other.clone(), detail: "unknown field in [$section]" }
+                }
+            }
+        }
         let name = viz.contract.HarnessName { value: raw_name.clone() }
         let .Some(prog_val) = h_tbl.get("program") else {
             fail .MissingField { section, field: "program" }
@@ -463,6 +531,14 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             let section = "presets.$raw_preset"
             let .Some(p_tbl) = presets_tbl.get_table(raw_preset) else {
                 fail .InvalidField { section, field: raw_preset.clone(), detail: "expected TOML table" }
+            }
+            if p_tbl is toml.Value.Table { entries: p_entries } {
+                for entry in p_entries {
+                    match entry.key {
+                        "harness" | "model" | "effort" => {}
+                        other => fail .InvalidField { section, field: other.clone(), detail: "unknown field in [$section]" }
+                    }
+                }
             }
             let h_opt = parse_agent_string(p_tbl, section, "harness")?
             let m_opt = parse_agent_string(p_tbl, section, "model")?

@@ -234,7 +234,7 @@ host = "remote.test"
                     "--json",
                 ], repo1)?
                 local_child_id = std.json.Cursor.new(local_run_json).field("thread")?.as_u64()?
-                expected_wt1 = std.sys.Fs.resolve(std.path.join(std.path.join(cfg1.state, "worktrees"), "feat-local-acc"))?
+                expected_wt1 = proc_expected_worktree_path(cfg1, repo1, "feat-local-acc")?
 
                 // Delete local source attachment immediately after ingestion!
                 std.sys.Fs.remove(local_attach_path)?

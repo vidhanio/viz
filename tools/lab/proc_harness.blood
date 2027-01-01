@@ -350,6 +350,15 @@ priv fn proc_git(cfg: ProcEnv, cwd: str, args: [str]) -> str needs { std.sys.Pro
     out.stdout
 }
 
+priv fn proc_expected_worktree_path(cfg: ProcEnv, repo_dir: str, branch_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let resolved_repo = std.sys.Fs.resolve(repo_dir)?
+    let digest = std.hash.blake3(resolved_repo)
+    let prefix: Vec<u8> = Vec.with_capacity(8u64)
+    for i in 0u64..8u64 { prefix.push(digest[i]) }
+    let repo_hash = std.enc.hex_str(prefix.view_of())
+    std.sys.Fs.resolve(std.path.join(std.path.join(std.path.join(cfg.state, "worktrees"), repo_hash), branch_dir))?
+}
+
 priv fn proc_prepend_path(cfg: ProcEnv, bin_dir: str) -> ProcEnv {
     let out = cfg.clone()
     let updated: Vec<str> = []

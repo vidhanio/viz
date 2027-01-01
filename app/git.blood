@@ -110,26 +110,16 @@ fn report_git_error(err: viz.runtime.GitError) -> u8 needs { std.sys.Stdio } {
             std.sys.Stdio.eprintln("invalid line range ${start_line}..=${end_line} (file has ${max_line} line(s))")
             1
         }
+        .UnsafePath { path, detail } => {
+            std.sys.Stdio.eprintln("refused unsafe file path '$path': $detail")
+            2
+        }
         .NotFound { path } => { std.sys.Stdio.eprintln("file not found: $path"); 1 }
         .BinaryFile { path } => { std.sys.Stdio.eprintln("cannot quote binary file: $path"); 1 }
         .Git { error } => { std.sys.Stdio.eprintln("git error: $error"); 1 }
         .Io { kind, path } => { std.sys.Stdio.eprintln("I/O error ($kind): $path"); 1 }
         .Malformed { detail } => { std.sys.Stdio.eprintln("malformed git data: $detail"); 1 }
     }
-}
-
-priv fn resolve_repo_rel_file(repo_root: str, file_arg: str) -> Option<str> {
-    let raw = file_arg.trim()
-    if raw.is_empty() { return .None }
-    let rel = if raw.starts_with("/") {
-        std.path.relative(repo_root, std.path.normalize(raw))
-    } else {
-        std.path.normalize(raw)
-    }
-    if rel.is_empty() || rel == "." || rel == ".." || rel.starts_with("../") || rel.starts_with("/") {
-        return .None
-    }
-    .Some(move rel)
 }
 
 fn write_json_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -319,29 +309,11 @@ fn run_git_command(cmd: viz.cli.GitCommand, json: bool) -> u8 needs { std.sys.Fs
             0
         }
         .Quote { dir, file, start, end } => {
-            let (repo_root, _) = match (try viz.runtime.open_repo(dir.value)) {
-                .Ok(pair) => pair
+            let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
+                .Ok(r) => r
                 .Err(e) => return report_git_error(e)
             }
-            let .Some(rel) = resolve_repo_rel_file(repo_root.path, file.value) else {
-                std.sys.Stdio.eprintln("file path must stay inside repository root: ${file.value}")
-                return 2
-            }
-            let abs = std.path.join(repo_root.path, rel)
-            let exists = std.sys.Fs.exists(abs) catch {
-                std.sys.IoError { kind, path, .. } => return report_git_error(.Io { kind, path })
-            }
-            if !exists { return report_git_error(.NotFound { path: rel }) }
-            let raw = std.sys.Fs.read(abs) catch {
-                std.sys.IoError { kind, path, .. } => return report_git_error(.Io { kind, path })
-            }
-            for b in raw.view_of() {
-                if b == 0u8 { return report_git_error(.BinaryFile { path: rel }) }
-            }
-            let content = std.text.from_utf8(raw) catch {
-                std.Malformed { .. } => return report_git_error(.BinaryFile { path: rel })
-            }
-            let quoted = match (try viz.runtime.quote_file_lines(rel, content, start.value, end.value)) {
+            let quoted = match (try viz.runtime.quote_repo_file(root, file.value, start.value, end.value)) {
                 .Ok(q) => q
                 .Err(e) => return report_git_error(e)
             }

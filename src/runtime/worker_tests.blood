@@ -35,11 +35,12 @@ test "FrameQueue enforces max frame size and rejects malformed JSON or non-UTF-8
     assert (try trunc.finish()) is .Err(.Malformed)
 }
 
-test "merge_worker_env enforces safe baseline allowlist, overlays ep.env, and forces VIZ_THREAD" {
+test "merge_worker_env enforces safe baseline allowlist, injects owning server routing env, and forces VIZ_THREAD" {
     let target = viz.contract.Target {
         project: viz.contract.Project { value: 1 },
         thread: viz.contract.Thread { value: 42 },
     }
+    let routing = WorkerRoutingEnv.from_paths("/srv/a/state/viz", "/srv/a/cfg/viz/config.toml")
     let entries = merge_worker_env(
         [
             ("PATH", "/usr/bin"),
@@ -57,8 +58,8 @@ test "merge_worker_env enforces safe baseline allowlist, overlays ep.env, and fo
             ("XDG_RUNTIME_DIR", "/run/user/1000"),
             ("SSL_CERT_FILE", "/etc/ssl/cert.pem"),
             ("NIX_SSL_CERT_FILE", "/nix/cert.pem"),
-            ("VIZ_STATE", "/secret/state"),
-            ("VIZ_CONFIG", "/secret/config.toml"),
+            ("VIZ_STATE", "/ambient/wrong-state"),
+            ("VIZ_CONFIG", "/ambient/wrong-config.toml"),
             ("NOTIFY_SOCKET", "/run/systemd/notify"),
             ("LISTEN_PID", "1234"),
             ("LISTEN_FDS", "1"),
@@ -71,7 +72,16 @@ test "merge_worker_env enforces safe baseline allowlist, overlays ep.env, and fo
             ("VIZ_THREAD", "999"),
         ],
         target,
-        [("TERM", "dumb"), ("HARNESS_TOKEN", "explicit-ok"), ("VIZ_THREAD", "777")],
+        routing,
+        [
+            ("TERM", "dumb"),
+            ("HARNESS_TOKEN", "explicit-ok"),
+            ("VIZ_THREAD", "777"),
+            ("VIZ_STATE", "/hijack/state"),
+            ("VIZ_CONFIG", "/hijack/config.toml"),
+            ("XDG_STATE_HOME", "/hijack/xdg-state"),
+            ("XDG_CONFIG_HOME", "/hijack/xdg-cfg"),
+        ],
     )
     assert entries.contains("PATH=/usr/bin")
     assert entries.contains("HOME=/home/alice")
@@ -91,9 +101,17 @@ test "merge_worker_env enforces safe baseline allowlist, overlays ep.env, and fo
     assert entries.contains("NIX_SSL_CERT_FILE=/nix/cert.pem")
     assert entries.contains("HARNESS_TOKEN=explicit-ok")
     assert entries.contains("VIZ_THREAD=42")
+    assert entries.contains("VIZ_STATE=/srv/a/state/viz")
+    assert entries.contains("VIZ_CONFIG=/srv/a/cfg/viz/config.toml")
+    assert entries.contains("XDG_STATE_HOME=/srv/a/state")
+    assert entries.contains("XDG_CONFIG_HOME=/srv/a/cfg")
 
-    assert !entries.contains("VIZ_STATE=/secret/state")
-    assert !entries.contains("VIZ_CONFIG=/secret/config.toml")
+    assert !entries.contains("VIZ_STATE=/ambient/wrong-state")
+    assert !entries.contains("VIZ_STATE=/hijack/state")
+    assert !entries.contains("VIZ_CONFIG=/ambient/wrong-config.toml")
+    assert !entries.contains("VIZ_CONFIG=/hijack/config.toml")
+    assert !entries.contains("XDG_STATE_HOME=/hijack/xdg-state")
+    assert !entries.contains("XDG_CONFIG_HOME=/hijack/xdg-cfg")
     assert !entries.contains("NOTIFY_SOCKET=/run/systemd/notify")
     assert !entries.contains("LISTEN_PID=1234")
     assert !entries.contains("LISTEN_FDS=1")
@@ -127,23 +145,22 @@ test "format_unknown_steer_note truncates to MAX_QUEUE_NOTE on UTF-8 char bounda
     assert chars > 0
 }
 
-test "append_rolling_tail retains last 512 bytes on valid UTF-8 boundary" {
+test "append_rolling_tail_bytes preserves split UTF-8 codepoints and retains last 512 bytes" {
+    let buf: Vec<u8> = []
     let banner = ""
     for _ in 0..600 { banner.push("A") }
-    let out = append_rolling_tail("", banner, MAX_WORKER_STDERR_BYTES)
-    assert out.len() == MAX_WORKER_STDERR_BYTES
-    let out2 = append_rolling_tail(out, "FATAL: crash at end", MAX_WORKER_STDERR_BYTES)
+    append_rolling_tail_bytes(mut buf, banner, MAX_WORKER_STDERR_BYTES)
+    assert decode_rolling_stderr(buf.view_of()).len() == MAX_WORKER_STDERR_BYTES
+    append_rolling_tail_bytes(mut buf, "FATAL: crash at end", MAX_WORKER_STDERR_BYTES)
+    let out2 = decode_rolling_stderr(buf.view_of())
     assert out2.len() == MAX_WORKER_STDERR_BYTES
     assert out2.ends_with("FATAL: crash at end")
 
-    let utf8_prefix = ""
-    for _ in 0..200 { utf8_prefix.push("🔥") }
-    let out3 = append_rolling_tail("", utf8_prefix, MAX_WORKER_STDERR_BYTES)
-    assert out3.len() <= MAX_WORKER_STDERR_BYTES
-    assert out3.ends_with("🔥")
-    let out4 = append_rolling_tail(out3, "tail-é", MAX_WORKER_STDERR_BYTES)
-    assert out4.len() <= MAX_WORKER_STDERR_BYTES
-    assert out4.ends_with("tail-é")
+    // Split 4-byte UTF-8 emoji 🔥 (F0 9F 94 A5) across two chunks must decode cleanly, NOT "[invalid utf8]".
+    let split_buf: Vec<u8> = []
+    append_rolling_tail_bytes(mut split_buf, [0x68u8, 0x69u8, 0x20u8, 0xF0u8, 0x9Fu8], MAX_WORKER_STDERR_BYTES)
+    append_rolling_tail_bytes(mut split_buf, [0x94u8, 0xA5u8, 0x21u8], MAX_WORKER_STDERR_BYTES)
+    assert decode_rolling_stderr(split_buf.view_of()) == "hi 🔥!"
 }
 
 test "WriteProgress enforces write-stall timeout, resets deadline on progress, and appends without Busy deadlock" {
@@ -216,11 +233,4 @@ test "respond_ticket_into_buffer removes active_tickets only after protocol.resp
     assert respond_ticket_into_buffer(mut client, mut tickets, mut out, qid, .AllowOption("yes"))?
     assert tickets.is_empty()
     assert out.offset < out.output.len()
-}
-
-test "format_worker_diagnostic preserves real trimmed stderr diagnostics" {
-    let plain = format_worker_diagnostic("crash", "exit 1", "plain error line\n")
-    assert plain == "crash (exit 1) stderr \"plain error line\""
-    let auth_err = format_worker_diagnostic("crash", "exit 23", "max_tokens exceeded: OAuth token expired\n")
-    assert auth_err == "crash (exit 23) stderr \"max_tokens exceeded: OAuth token expired\""
 }

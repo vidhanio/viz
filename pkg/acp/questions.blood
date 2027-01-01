@@ -45,11 +45,32 @@ pub enum Reply {
 
 priv fn validate_elicitation_url(raw: str) -> str fails { Error } {
     if raw.is_empty() || raw.len() > 4096 { fail .Malformed }
+    let bytes: [u8] = raw
+    for b in bytes {
+        if b < 0x20u8 || b == 0x7Fu8 { fail .Malformed }
+    }
     let parsed = std.url.parse(raw) catch {
         std.Malformed { .. } => fail .Malformed
     }
     if !(parsed.scheme == "http" || parsed.scheme == "https") || parsed.host.is_empty() {
         fail .Malformed
+    }
+    if !parsed.userinfo.is_empty() {
+        fail .Malformed
+    }
+    if (try raw.find("://")) is .Ok(pos) {
+        let rest = raw[(pos + 3u64)..raw.len()]
+        let end = rest.len()
+        let rest_bytes: [u8] = rest
+        for i in 0u64..rest_bytes.len() {
+            let b = rest_bytes[i]
+            if b == '/' || b == '?' || b == '#' {
+                end = i
+                break
+            }
+            if b == '@' { fail .Malformed }
+        }
+        let _ = end
     }
     raw.clone()
 }
@@ -62,13 +83,13 @@ fn Client.ask(mut c: Client, request: jsonrpc.Request) -> Event fails { Error, s
     let p = std.json.Cursor.new(params)
     let scope: Option<Scope> = .None
     if request.method == "session/request_permission" || request.method == "elicitation/create" {
-        if p.opt_str("sessionId")? is .Some(id) {
-            if id.is_empty() || id != c.session || p.opt_field("requestId")?.is_some() { fail .Mismatch }
+        if opt_non_null_str(p, "sessionId")? is .Some(id) {
+            if id.is_empty() || id != c.session || opt_non_null(p, "requestId")?.is_some() { fail .Mismatch }
             scope = .Some(.Session(SessionId { value: id.clone() }))
         } else {
             let id = p.field("requestId")?.as_i64()?
             let side = c.side is .Some(other) && other.id.value == id
-            if request.method != "elicitation/create" || (!side && c.outstanding() != .Some(RequestId { value: id })) || p.opt_field("toolCallId")?.is_some() { fail .Mismatch }
+            if request.method != "elicitation/create" || (!side && c.outstanding() != .Some(RequestId { value: id })) || opt_non_null(p, "toolCallId")?.is_some() { fail .Mismatch }
             scope = .Some(.Request(RequestId { value: id }))
         }
     }
@@ -123,7 +144,7 @@ fn Client.withdraw(mut c: Client, raw: str) -> Event fails { Error, std.json.Bad
             return .Withdrawn(old.ticket)
         }
     }
-    fail .Mismatch
+    .Unknown("$$/cancel_request", raw.clone())
 }
 
 @derive(std.Json)

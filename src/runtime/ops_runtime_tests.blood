@@ -496,10 +496,12 @@ test "ops runtime: live ConfigReloader swaps valid TOML, rejects invalid TOML in
                     ops.notify_ready(base_ns)
                     assert(ops.systemd.session.phase() == .Ready)
 
-                    let _ = ops.tick_watchdog(base_ns + 5_000_000_000u64)
+                    // With NOTIFY_SOCKET unset, watchdog_due detects overdue heartbeat without advancing sent count.
+                    assert(!ops.tick_watchdog(base_ns + 5_000_000_000u64))
+                    assert(!ops.systemd.session.watchdog_overdue((base_ns + 5_000_000_000u64) / 1_000u64))
+                    assert(ops.systemd.session.watchdog_overdue((base_ns + 11_000_000_000u64) / 1_000u64))
+                    assert(!ops.tick_watchdog(base_ns + 11_000_000_000u64))
                     assert(ops.systemd.session.watchdog_ping_count() == 0u64)
-                    let _ = ops.tick_watchdog(base_ns + 11_000_000_000u64)
-                    assert(ops.systemd.session.watchdog_ping_count() == 1u64)
 
                     let _ = pool.mark_idle(t1, base_ns + 100u64)
                     let _ = pool.mark_idle(t2, base_ns + 200u64)

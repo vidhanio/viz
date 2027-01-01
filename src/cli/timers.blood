@@ -114,7 +114,7 @@ fn timer_command(
             }
             let cmd = c.add_timer_once(t, viz.client.timestamp(due_ns), prompt)
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let timers = collect_timers(c, t.project.value, t.thread.value, true)
             let created: Option<TimerJson> = .None
             for item in timers {
@@ -141,7 +141,7 @@ fn timer_command(
                 prompt: prompt.clone(),
             })
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let timers = collect_timers(c, t.project.value, t.thread.value, true)
             let updated: Option<TimerJson> = .None
             for item in timers {
@@ -172,7 +172,7 @@ fn timer_command(
                 .Name(tname) => c.cancel_named_timer(t, tname.value)
             }
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             if json {
                 let remaining = collect_timers(c, t.project.value, t.thread.value, true)
                 let body = std.json.encode(TimerCancelJson {

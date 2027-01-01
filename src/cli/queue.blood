@@ -108,7 +108,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.PeerL
             let qid = id.map { move p => viz.client.queue_id(p.value) }
             let cmd = c.take_back(t, qid)
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let recovered: Vec<RecoveredJson> = []
             for item in c.recovered_by(cmd.id) {
                 recovered.push(RecoveredJson {
@@ -134,7 +134,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.PeerL
             let qid = id.map { move p => viz.client.queue_id(p.value) }
             let cmd = c.promote(t, qid)
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             if json {
                 let entries = queue_entries(c, t.project.value, t.thread.value, true)
                 let body = std.json.encode(PromoteJson { project: t.project.value, thread: t.thread.value, queue: entries })

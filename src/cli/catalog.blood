@@ -3,7 +3,7 @@ namespace viz.cli
 @derive(std.Json)
 priv struct Project {
     priv project: u64
-    priv lead: u64
+    priv lead: Option<u64>
     priv name: str
     priv cwd: str
 }
@@ -60,20 +60,12 @@ priv fn format_deleted_json(project_id: u64, thread_id: u64) -> str {
     std.json.encode(DeletedRef { deleted: true, project: project_id, thread: thread_id })
 }
 
-priv fn project_lead_id(c: viz.client.Client, project_id: u64) -> u64 {
-    for t in c.snapshot().catalog.threads {
-        if t.target.project.value == project_id && t.kind == .Lead {
-            return t.target.thread.value
-        }
-    }
-    project_id
-}
-
 priv fn project_records(c: viz.client.Client, project_id: u64) -> Vec<Project> {
     let projects: Vec<Project> = []
-    for p in c.snapshot().catalog.projects {
+    let catalog = c.snapshot().catalog
+    for p in catalog.projects {
         if project_id != 0 && project_id != p.id.value { continue }
-        projects.push(Project { project: p.id.value, lead: project_lead_id(c, p.id.value), name: p.name.clone(), cwd: p.cwd.clone() })
+        projects.push(Project { project: p.id.value, lead: c.project_lead(p.id.value), name: p.name.clone(), cwd: p.cwd.clone() })
     }
     projects
 }
@@ -373,7 +365,7 @@ priv fn commit_thread_target(
         c.start(viz.client.destination(planned.project_id, 0), planned.title, .None)
     }
     link.perform(mut c, cmd)?
-    let _ = link.refresh(mut c)?
+    refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
     let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
     (created.project.value, created.thread.value)
 }
@@ -398,27 +390,43 @@ fn list_command(args: ListArgs, json: bool, mut c: viz.client.Client) needs { st
     write_threads(c, project_id, 0, args.tree, args.include_archived, json)?
 }
 
-fn run_command(args: RunArgs, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
-    let raw_prompt = read_prompt(args.prompt)?
-    let prompt = match viz.client.resolve_slash_input(raw_prompt, viz_slash_commands().view_of(), [], if args.force_agent { .ForceAgent } else { .Auto }) {
-        .LiteralText(text) => text
-        .AgentCommand { name, args: a } => if a.is_empty() { "/$name" } else { "/$name $a" }
+priv fn resolve_run_prompt(raw_prompt: str, force_agent: bool) -> Result<str, u8> needs { std.sys.Stdio } {
+    match viz.client.resolve_slash_input(raw_prompt, viz_slash_commands().view_of(), [], if force_agent { .ForceAgent } else { .Auto }) {
+        .LiteralText(text) => .Ok(text)
+        .AgentCommand { name, args: a } => .Ok(if a.is_empty() { "/$name" } else { "/$name $a" })
         .UnknownSlash { name, args: a } => {
-            if args.force_agent {
-                if a.is_empty() { "/$name" } else { "/$name $a" }
+            if force_agent {
+                .Ok(if a.is_empty() { "/$name" } else { "/$name $a" })
             } else {
                 std.sys.Stdio.eprintln("unknown slash command '/$name' (prefix with '//' to send a literal slash or pass --command)")
-                return 2
+                .Err(2u8)
             }
         }
         .VizCommand { name, .. } => {
-            if args.force_agent {
-                raw_prompt.trim()
+            if force_agent {
+                .Ok(raw_prompt.trim())
             } else {
                 std.sys.Stdio.eprintln("viz command '/$name' cannot be used with viz run (prefix with '//' to send a literal slash or pass --command)")
-                return 2
+                .Err(2u8)
             }
         }
+    }
+}
+
+priv fn project_cwd_of(c: viz.client.Client, project_id: u64) -> Option<str> {
+    for p in c.snapshot().catalog.projects {
+        if p.id.value == project_id && !p.cwd.is_empty() {
+            return .Some(p.cwd.clone())
+        }
+    }
+    .None
+}
+
+fn run_command(args: RunArgs, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
+    let raw_prompt = read_prompt(args.prompt)?
+    let prompt = match resolve_run_prompt(raw_prompt, args.force_agent) {
+        .Ok(p) => p
+        .Err(code) => return code
     }
     let planned = plan_thread_target(c, args.project, args.title, args.parent)?
     validate_selection(c, args.selection)?
@@ -462,10 +470,10 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.connection.P
             let .Some(resolved_dir) = dir else { fail .Refused }
             let cmd = c.new_project(0, name, resolved_dir.value)
             link.perform(mut c, cmd)?
-            let _ = link.refresh(mut c)?
+            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let .Some(created) = c.allocated(cmd.id) else { fail .Lost }
             if json {
-                let encoded = std.json.encode(Project { project: created.project.value, lead: project_lead_id(c, created.project.value), name: name.clone(), cwd: resolved_dir.value.clone() })
+                let encoded = std.json.encode(Project { project: created.project.value, lead: c.project_lead(created.project.value), name: name.clone(), cwd: resolved_dir.value.clone() })
                 std.sys.Stdio.write_out("$encoded\n")?
             } else {
                 std.sys.Stdio.write_out("${created.project.value}\n")?
@@ -476,7 +484,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.connection.P
             let cmd = c.rename(t, name)
             link.perform(mut c, cmd)?
             if json {
-                let _ = link.refresh(mut c)?
+                refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
                 write_project_json(c, t.project.value)?
             }
         }
@@ -485,7 +493,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.connection.P
             let cmd = c.relocate(t, dir.value)
             link.perform(mut c, cmd)?
             if json {
-                let _ = link.refresh(mut c)?
+                refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
                 write_project_json(c, t.project.value)?
             }
         }
@@ -530,7 +538,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.connection.Pee
             let cmd = c.rename(t, title)
             link.perform(mut c, cmd)?
             if json {
-                let _ = link.refresh(mut c)?
+                refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
                 write_thread_json(c, t.project.value, t.thread.value)?
             }
         }
@@ -541,7 +549,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.connection.Pee
             let cmd = c.relocate(t, cwd)
             link.perform(mut c, cmd)?
             if json {
-                let _ = link.refresh(mut c)?
+                refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
                 write_thread_json(c, t.project.value, t.thread.value)?
             }
         }
@@ -550,7 +558,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.connection.Pee
             let cmd = c.archive(t)
             link.perform(mut c, cmd)?
             if json {
-                let _ = link.refresh(mut c)?
+                refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
                 write_thread_json(c, t.project.value, t.thread.value)?
             }
         }
@@ -559,7 +567,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.connection.Pee
             let cmd = c.restore(t)
             link.perform(mut c, cmd)?
             if json {
-                let _ = link.refresh(mut c)?
+                refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
                 write_thread_json(c, t.project.value, t.thread.value)?
             }
         }

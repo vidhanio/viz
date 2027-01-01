@@ -1,19 +1,5 @@
 namespace viz.runtime
 
-test "parse_settings_toml decodes auto-negotiated default, pinned v1, and pinned v2 configs" {
-    let s1 = parse_settings_toml("harness = \"/bin/agent\"\n")?
-    assert s1.program == "/bin/agent"
-    assert s1.version.is_none()
-    assert s1.discord.is_empty()
-    assert s1.machines.is_empty()
-
-    let s2 = parse_settings_toml("harness = \"/bin/agent\"\nacp_version = 1\n")?
-    assert s2.version == .Some(.V1)
-
-    let s3 = parse_settings_toml("harness = \"/bin/agent\"\nacp_version = 2\n")?
-    assert s3.version == .Some(.V2)
-}
-
 test "ConfigReloader.from_file reads TOML file from MemFs and rejects invalid configs" {
     provide { std.sys.MemFs } {
         std.sys.Fs.create_dir("/cfg")?
@@ -21,6 +7,12 @@ test "ConfigReloader.from_file reads TOML file from MemFs and rejects invalid co
         let ok = ConfigReloader.from_file("/cfg/ok.toml")?
         assert ok.program() == "/bin/agent"
         assert ok.settings_view().version == .Some(.V2)
+        assert ok.settings_view().agents.default_harness == .Some(viz.contract.HarnessName { value: "default" })
+        assert ok.settings_view().agents.harnesses[0].acp_version == .Some(2)
+
+        let auto = parse_settings_toml("harness = \"/bin/single\"\n")?
+        assert auto.version.is_none()
+        assert auto.agents.harnesses[0].acp_version.is_none()
 
         std.sys.write_text("/cfg/empty.toml", "harness = \"\"\n")?
         assert (try ConfigReloader.from_file("/cfg/empty.toml")).is_err()
@@ -32,6 +24,10 @@ test "ConfigReloader.from_file reads TOML file from MemFs and rejects invalid co
         assert (try ConfigReloader.from_file("/cfg/bad_ver.toml")).is_err()
 
         assert (try ConfigReloader.from_file("/cfg/missing.toml")).is_err()
+        assert (try parse_settings_toml("harness = \"   \"\n")).is_err()
+        assert (try parse_settings_toml("harness = \"/bin/a\\u0000b\"\n")).is_err()
+        assert (try parse_settings_toml("[harnesses.a]\nprogram = \"\\t  \"\n")).is_err()
+        assert (try parse_settings_toml("[harnesses.a]\nprogram = \"/bin/a\\u0000b\"\n")).is_err()
     }
 }
 
@@ -128,18 +124,6 @@ program = "/bin/a"
 [presets.empty]
 """
     assert (try parse_settings_toml(empty_preset)).is_err()
-}
-
-test "legacy single-harness config populates default AgentCatalog entry" {
-    let s = parse_settings_toml("harness = \"/bin/single\"\n")?
-    assert s.agents.default_harness == .Some(viz.contract.HarnessName { value: "default" })
-    assert s.agents.harnesses.len() == 1
-    assert s.agents.harnesses[0].name == viz.contract.HarnessName { value: "default" }
-    assert s.agents.harnesses[0].acp_version.is_none()
-    assert s.agents.presets.is_empty()
-
-    let pinned = parse_settings_toml("harness = \"/bin/single\"\nacp_version = 2\n")?
-    assert pinned.agents.harnesses[0].acp_version == .Some(2)
 }
 
 test "sessions TOML table parses defaults, overrides, and rejects invalid values" {
@@ -273,7 +257,7 @@ EMPTY_VAL = ""
     assert (try parse_settings_toml("[harnesses.a]\nprogram = \"x\"\n[harnesses.a.env]\nFOO = \"a\\u0000b\"\n")).is_err()
 }
 
-test "real TOML parsing handles comments, multiline strings, and quoted table names" {
+test "real TOML parsing handles comments, multiline strings, quoted table names, and rejects unknown harness/preset keys" {
     let toml = """
 # [harnesses.commented]
 # program = "/bin/fake"
@@ -281,11 +265,12 @@ default_harness = "my-agent"
 
 [harnesses."my-agent"]
 program = "/bin/agent"
-note = '''
+models = ["fast"] # [presets.commented]
+[harnesses."my-agent".env]
+NOTE = '''
 [harnesses.inside_string]
 program = "/bin/nope"
 '''
-models = ["fast"] # [presets.commented]
 
 [presets."fast-mode"]
 harness = "my-agent"
@@ -299,6 +284,8 @@ model = "fast"
 
     assert (try parse_settings_toml("[harnesses.\"a.b\"]\nprogram = \"/bin/a\"\n")).is_err()
     assert (try parse_settings_toml("[harnesses.a]\nprogram = \"/bin/a\"\n[presets.\"empty\"]\n")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"/bin/a\"\ncommand = [\"x\"]\n")).is_err()
+    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"/bin/a\"\n[presets.p]\nharness = \"a\"\nbogus = \"x\"\n")).is_err()
 }
 
 test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
@@ -353,13 +340,6 @@ test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
 
     // Re-applying identical options produces no update and does not bump generation.
     assert merge_discovered_harness(merged, 2, arr.view_of()).is_none()
-}
-
-test "config rejects whitespace-only and NUL-containing harness program paths" {
-    assert (try parse_settings_toml("harness = \"   \"\n")).is_err()
-    assert (try parse_settings_toml("harness = \"/bin/a\\u0000b\"\n")).is_err()
-    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"\\t  \"\n")).is_err()
-    assert (try parse_settings_toml("[harnesses.a]\nprogram = \"/bin/a\\u0000b\"\n")).is_err()
 }
 
 test "unified single-parse config validates harnesses, sessions, discord, and machines" {

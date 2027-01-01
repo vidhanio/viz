@@ -1,0 +1,276 @@
+namespace lab
+
+// Wave H1 end-to-end real-process tests:
+// - ACP session/set_config_option for model & effort (apply, update, refuse)
+// - Bot & lead instructions delivery + live refresh on `viz bot set --instructions`
+// - Default local project lead is null (no fictitious project-ID fallback)
+// - Two isolated servers with colliding thread IDs: nested CLI routing + secret stripping
+// - >32 KiB (40 KiB) untruncated replies across `viz run`, `viz send`, and `viz wait`
+// - Queue promotion at LIVE_TURNS capacity (32 active turns) without crashing daemon
+
+@tag("process")
+test "H1: ACP model/effort set_config_option, bot instructions refresh, and null default local lead" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vh1-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+
+        let enc_agent = std.json.encode(cfg.agent_bin)
+        let cfg_text = """
+default_harness = "script"
+
+[harnesses.script]
+program = $enc_agent
+acp_version = 2
+models = ["script-default", "script-fast", "refuse-model"]
+efforts = ["low", "medium", "high"]
+default_model = "script-default"
+default_effort = "medium"
+"""
+        std.sys.write_text(cfg.config, cfg_text)?
+
+        let srv = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            // 1. Default local project 1 has no fictitious lead (lead == null in JSON).
+            let projects_json = proc_cli(cfg, ["project", "list", "--json"])?
+            let p0 = std.json.Cursor.new(projects_json).index(0)?
+            assert(p0.field("project")?.as_u64()? == 1)
+            assert(p0.field("lead")?.decode<Option<u64>>()?.is_none())
+
+            // 2. ACP session/set_config_option delivers model & effort to scripted-agent on fresh session.
+            let run1 = proc_cli(cfg, ["run", "config", "--model", "script-fast", "--effort", "high", "--json"])?
+            let r1 = std.json.Cursor.new(run1)
+            let tid = r1.field("thread")?.as_u64()?
+            assert(r1.field("status")?.as_str()? == "completed")
+            assert(r1.field("output")?.as_str()? == "started model=script-fast effort=high")
+
+            // 3. Changing model & effort on an existing warm thread re-applies via session/set_config_option.
+            let _ = proc_cli(cfg, ["thread", "set", "$tid", "--model", "script-default", "--effort", "low", "--json"])?
+            let send2 = proc_cli(cfg, ["send", "$tid", "config"])?
+            assert(send2 == "started model=script-default effort=low\n")
+
+            // 4. Agent refusing a config option fails the turn clearly (exit 6 interrupted).
+            let refused = proc_cli_raw(cfg, ["run", "config", "--model", "refuse-model"])?
+            assert(!refused.timed_out && refused.status == .Code { code: 6 })
+            assert(!refused.stderr.is_empty())
+
+            // 5. Bot instructions delivered on first turn AND refreshed immediately on `viz bot set --instructions`.
+            let bot_created = proc_cli(cfg, [
+                "bot", "create", "OpsBot",
+                "--dir", cfg.root.clone(),
+                "--instructions", "Rule Alpha",
+                "--json",
+            ])?
+            let bot_tid = std.json.Cursor.new(bot_created).field("thread")?.as_u64()?
+            let bot_reply1 = proc_cli(cfg, ["send", "$bot_tid", "check status"])?
+            assert(bot_reply1.starts_with("started ## Instructions\nRule Alpha\n\n"))
+            assert(bot_reply1.contains("check status"))
+
+            let _ = proc_cli(cfg, ["bot", "set", "$bot_tid", "--instructions", "Rule Beta", "--json"])?
+            let bot_reply2 = proc_cli(cfg, ["send", "$bot_tid", "check again"])?
+            assert(bot_reply2.starts_with("started ## Instructions\nRule Beta\n\n"))
+            assert(bot_reply2.contains("check again"))
+
+            server
+        }
+        proc_shutdown_server(move srv, cfg, "")?
+    }
+}
+
+@tag("process")
+test "H1: two isolated servers with colliding thread IDs keep nested CLI routing isolated and strip secrets" {
+    provide { ProcHost } {
+        let dir_a = std.r#test.TempDir.with_prefix("va-")?
+        defer std.r#test.TempDir.close_quiet(move dir_a)
+        let dir_b = std.r#test.TempDir.with_prefix("vb-")?
+        defer std.r#test.TempDir.close_quiet(move dir_b)
+
+        let cfg_b = proc_make_env(dir_b.path())?
+        let cfg_a = proc_make_env(dir_a.path(), [
+            ("DISCORD_TOKEN", "discord-secret-must-not-leak"),
+            ("ANTHROPIC_API_KEY", "anthropic-secret-must-not-leak"),
+        ])?
+        let bash = proc_bash()?
+
+        // Server B runs plain scripted-agent.
+        let enc_agent = std.json.encode(cfg_b.agent_bin)
+        std.sys.write_text(cfg_b.config, "harness = $enc_agent\nacp_version = 2\n")?
+
+        // Server A runs a harness that invokes nested `viz` commands using ONLY inherited env,
+        // records whether secrets leaked, and attempts to hijack VIZ_STATE/VIZ_CONFIG in config env
+        // (which WorkerRoutingEnv MUST override back to Server A!).
+        let nested_out_dir = std.path.join(cfg_a.root, "nested")
+        std.sys.Fs.make_dir_all(nested_out_dir)?
+        let harness_a = std.path.join(cfg_a.root, "nested-agent")
+        let script_a = """
+#!$bash
+set -eu
+if [ ! -f "$nested_out_dir/ran" ]; then
+  touch "$nested_out_dir/ran"
+  "${cfg_a.viz_bin}" thread show --json > "$nested_out_dir/show.json"
+  "${cfg_a.viz_bin}" run "nested child" --detach --json > "$nested_out_dir/run.json"
+  printf '%s\n' "$${DISCORD_TOKEN:-}" > "$nested_out_dir/discord_tok"
+  printf '%s\n' "$${ANTHROPIC_API_KEY:-}" > "$nested_out_dir/ant_key"
+  printf '%s\n' "$${VIZ_STATE:-}" > "$nested_out_dir/viz_state"
+fi
+exec "${cfg_a.agent_bin}"
+"""
+        proc_write_exec(harness_a, script_a)?
+        let enc_ha = std.json.encode(harness_a)
+        let enc_b_state = std.json.encode(cfg_b.state)
+        let enc_b_cfg = std.json.encode(cfg_b.config)
+        let cfg_a_text = """
+default_harness = "nested"
+
+[harnesses.nested]
+program = $enc_ha
+acp_version = 2
+[harnesses.nested.env]
+VIZ_STATE = $enc_b_state
+VIZ_CONFIG = $enc_b_cfg
+"""
+        std.sys.write_text(cfg_a.config, cfg_a_text)?
+
+        let (srv_a, srv_b) = {
+            let sa = proc_start_server(cfg_a)?
+            errdefer proc_abort_server(move sa)
+            let sb = proc_start_server(cfg_b)?
+            errdefer proc_abort_server(move sb)
+
+            // Both servers allocate colliding thread ID 1 with distinct titles.
+            let t1_a = proc_cli(cfg_a, ["thread", "create", "ServerA-Thread1", "--json"])?
+            let t1_b = proc_cli(cfg_b, ["thread", "create", "ServerB-Thread1", "--json"])?
+            assert(std.json.Cursor.new(t1_a).field("thread")?.as_u64()? == 1)
+            assert(std.json.Cursor.new(t1_b).field("thread")?.as_u64()? == 1)
+
+            // Run a turn on Server A thread 1, triggering nested CLI calls inside the worker.
+            let out_a = proc_cli(cfg_a, ["send", "1", "ping from A"])?
+            assert(out_a == "started ping from A\n")
+
+            // Nested `viz thread show --json` read Server A's thread 1, NOT Server B's!
+            let nested_show = std.sys.Fs.read_text(std.path.join(nested_out_dir, "show.json"))?
+            let ns_cur = std.json.Cursor.new(nested_show)
+            assert(ns_cur.field("thread")?.as_u64()? == 1)
+            assert(ns_cur.field("title")?.as_str()? == "ServerA-Thread1")
+
+            // Nested `viz run` created child thread 2 in Server A ONLY; Server B remains untouched!
+            let nested_run = std.sys.Fs.read_text(std.path.join(nested_out_dir, "run.json"))?
+            let child_tid = std.json.Cursor.new(nested_run).field("thread")?.as_u64()?
+            assert(child_tid == 2)
+            proc_show_contains(cfg_a, "$child_tid", "started nested child\n[completed]")?
+
+            let list_a = proc_cli(cfg_a, ["list", "--json"])?
+            let list_b = proc_cli(cfg_b, ["list", "--json"])?
+            assert(proc_json_count(std.json.Cursor.new(list_a))? == 2)
+            assert(proc_json_count(std.json.Cursor.new(list_b))? == 1)
+            assert(std.json.Cursor.new(list_b).index(0)?.field("title")?.as_str()? == "ServerB-Thread1")
+
+            // Secrets stripped and VIZ_STATE hijack overridden back to Server A.
+            assert(std.sys.Fs.read_text(std.path.join(nested_out_dir, "discord_tok"))?.trim().is_empty())
+            assert(std.sys.Fs.read_text(std.path.join(nested_out_dir, "ant_key"))?.trim().is_empty())
+            assert(std.sys.Fs.read_text(std.path.join(nested_out_dir, "viz_state"))?.trim() == cfg_a.state)
+
+            (sa, sb)
+        }
+        let sb_rem = {
+            errdefer proc_abort_server(move srv_b)
+            proc_shutdown_server(move srv_a, cfg_a, "")?
+            srv_b
+        }
+        proc_shutdown_server(move sb_rem, cfg_b, "")?
+    }
+}
+
+@tag("process")
+test "H1: >32 KiB (40 KiB) reply prints full untruncated output across viz run, viz send, and viz wait" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("v40k-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+
+        let enc_agent = std.json.encode(cfg.agent_bin)
+        std.sys.write_text(cfg.config, "harness = $enc_agent\nacp_version = 2\n")?
+
+        let body_40k = "HEAD-40K:${std.text.repeat("x", 40_960)}:TAIL-40K"
+        let expected_reply = "started $body_40k"
+        assert(expected_reply.len() > 40_960)
+
+        let srv = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            // 1. Plain `viz run` (streaming + full fetch on output_truncated)
+            let plain_run = proc_cli(cfg, ["run", body_40k.clone()])?
+            assert(plain_run == "$expected_reply\n")
+
+            // 2. `viz run --json`
+            let json_run = proc_cli(cfg, ["run", body_40k.clone(), "--json"])?
+            let jr = std.json.Cursor.new(json_run)
+            let tid = jr.field("thread")?.as_u64()?
+            assert(jr.field("output")?.as_str()? == expected_reply)
+
+            // 3. `viz send` on existing thread
+            let plain_send = proc_cli(cfg, ["send", "$tid", body_40k.clone()])?
+            assert(plain_send == "$expected_reply\n")
+
+            // 4. `viz wait --json` after detached send
+            let _ = proc_cli(cfg, ["send", "$tid", body_40k.clone(), "--detach"])?
+            let wait_json = proc_cli(cfg, ["wait", "$tid", "--json", "--timeout", "10s"])?
+            let wt0 = std.json.Cursor.new(wait_json).field("threads")?.index(0)?
+            assert(wt0.field("status")?.as_str()? == "completed")
+            assert(wt0.field("output")?.as_str()? == expected_reply)
+
+            server
+        }
+        proc_shutdown_server(move srv, cfg, "")?
+    }
+}
+
+@tag("process")
+test "H1: queue promotion at LIVE_TURNS capacity does not crash daemon and promotes as slots free" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vcap-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+
+        let enc_agent = std.json.encode(cfg.agent_bin)
+        std.sys.write_text(cfg.config, "harness = $enc_agent\nacp_version = 2\n")?
+
+        let srv = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            // Saturate all LIVE_TURNS active slots with detached held turns.
+            let held_tids: Vec<u64> = []
+            for i in 1u64..=viz.contract.LIVE_TURNS {
+                let res = proc_cli(cfg, ["run", "hold", "--title", "Hold-$i", "--detach", "--json"])?
+                held_tids.push(std.json.Cursor.new(res).field("thread")?.as_u64()?)
+            }
+
+            // Create two additional threads and queue prompts while all LIVE_TURNS slots are occupied.
+            let q_tid1 = std.json.Cursor.new(proc_cli(cfg, ["thread", "create", "QueuedCap1", "--json"])?).field("thread")?.as_u64()?
+            let q_tid2 = std.json.Cursor.new(proc_cli(cfg, ["thread", "create", "QueuedCap2", "--json"])?).field("thread")?.as_u64()?
+            let _ = proc_cli(cfg, ["send", "$q_tid1", "after-cap-1", "--queue", "--detach"])?
+            let _ = proc_cli(cfg, ["send", "$q_tid2", "after-cap-2", "--queue", "--detach"])?
+
+            // Verify both prompts stay queued while all LIVE_TURNS slots are occupied and daemon stays alive!
+            let q1 = proc_cli(cfg, ["queue", "list", "$q_tid1", "--json"])?
+            let q2 = proc_cli(cfg, ["queue", "list", "$q_tid2", "--json"])?
+            assert(proc_json_count(std.json.Cursor.new(q1))? == 1)
+            assert(proc_json_count(std.json.Cursor.new(q2))? == 1)
+            let list_at_cap = proc_cli(cfg, ["list", "--json"])?
+            assert(proc_json_count(std.json.Cursor.new(list_at_cap))? == viz.contract.LIVE_TURNS + 2u64)
+
+            // Free ONE active slot while TWO queued threads are ready: promote_ready_queued MUST cap
+            // to available capacity instead of crashing, then promote the second once the first finishes!
+            let _ = proc_cli(cfg, ["stop", "${held_tids[0]}"])?
+            proc_show_contains(cfg, "$q_tid1", "started after-cap-1\n[completed]")?
+            proc_show_contains(cfg, "$q_tid2", "started after-cap-2\n[completed]")?
+
+            server
+        }
+        proc_shutdown_server(move srv, cfg, "")?
+    }
+}

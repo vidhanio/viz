@@ -30,6 +30,7 @@ priv fn push_option_values(opts_val: view std.json.Value, mut out: Vec<str>, lim
 }
 
 priv struct DiscoveredOption {
+    priv id: str
     priv is_model: bool
     priv values: Vec<str>
     priv current: Option<str>
@@ -44,15 +45,29 @@ priv fn extract_config_options(options: [std.json.Value]) -> Vec<DiscoveredOptio
         let is_model = category == "model" || id == "model"
         let is_effort = category == "thought_level" || category == "effort" || id == "effort"
         if !is_model && !is_effort { continue }
+        let effective_id = if !id.is_empty() { id.clone() } else if is_model { "model" } else { "effort" }
         let values: Vec<str> = []
         let limit = if is_model { viz.contract.MAX_MODELS } else { viz.contract.MAX_EFFORTS }
         if opt.get_view("options") is .Some(arr) {
             push_option_values(arr, mut values, limit)
         }
         let current: Option<str> = if opt.get_view("currentValue") is .Some(v) { v.as_str() } else { .None }
-        out.push(DiscoveredOption { is_model, values, current })
+        out.push(DiscoveredOption { id: effective_id, is_model, values, current })
     }
     out
+}
+
+priv fn find_config_option_ids(options: [std.json.Value]) -> (Option<str>, Option<str>) {
+    let model_id: Option<str> = .None
+    let effort_id: Option<str> = .None
+    for opt in extract_config_options(options) {
+        if opt.is_model && model_id.is_none() {
+            model_id = .Some(opt.id.clone())
+        } else if !opt.is_model && effort_id.is_none() {
+            effort_id = .Some(opt.id.clone())
+        }
+    }
+    (model_id, effort_id)
 }
 
 priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, options: [std.json.Value], steering: bool = false) -> Option<viz.contract.HarnessSpec> {
@@ -102,6 +117,46 @@ priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, o
     if !changed { return .None }
     next.generation = viz.contract.ProbeGen { value: spec.generation.value + 1 }
     .Some(next)
+}
+
+/// Preserves runtime-discovered capabilities (`steering`, `acp_version`, `models`, `efforts`,
+/// `default_model`, `default_effort`, and `ProbeGen`) across a live config reload for every
+/// harness whose effective endpoint `(program, args, env, version)` fingerprint did not change.
+fn reconcile_agent_catalog_on_reload(
+    old_catalog: viz.contract.AgentCatalog,
+    old_fps: Map<viz.contract.HarnessName, str>,
+    new_catalog: viz.contract.AgentCatalog,
+    new_fps: Map<viz.contract.HarnessName, str>,
+) -> viz.contract.AgentCatalog {
+    let out = new_catalog.clone()
+    for h in mut out.harnesses {
+        let .Some(old_fp) = old_fps.lookup(h.name) else { continue }
+        let .Some(new_fp) = new_fps.lookup(h.name) else { continue }
+        if old_fp != new_fp { continue }
+        let .Some(old_h) = old_catalog.find_harness(h.name) else { continue }
+        h.steering = old_h.steering
+        if h.acp_version.is_none() {
+            h.acp_version = old_h.acp_version
+        }
+        for m in old_h.models {
+            if !h.models.contains(m) && h.models.len() < viz.contract.MAX_MODELS {
+                h.models.push(m.clone())
+            }
+        }
+        for e in old_h.efforts {
+            if !h.efforts.contains(e) && h.efforts.len() < viz.contract.MAX_EFFORTS {
+                h.efforts.push(e.clone())
+            }
+        }
+        if h.default_model.is_none() && old_h.default_model is .Some(dm) && h.models.contains(dm) {
+            h.default_model = .Some(dm.clone())
+        }
+        if h.default_effort.is_none() && old_h.default_effort is .Some(de) && h.efforts.contains(de) {
+            h.default_effort = .Some(de.clone())
+        }
+        h.generation = old_h.generation
+    }
+    out
 }
 
 fn Runtime.record_discovered_version(mut r: Runtime, harness_name: str, version: u64, steering: bool, options: [std.json.Value]) {

@@ -17,6 +17,12 @@ pub const MAX_STATUS_BYTES: u64 = 1024
 /// Maximum byte length of a formatted `sd_notify` datagram payload.
 pub const MAX_PAYLOAD_BYTES: u64 = 4096
 
+/// Maximum valid POSIX PID (`i32::MAX`).
+pub const MAX_PID: u64 = 2_147_483_647
+
+/// Maximum byte length of a single `LISTEN_FDNAMES` entry.
+pub const MAX_FD_NAME_BYTES: u64 = 255
+
 /// Lifecycle phase of a `Type=notify` / `Type=notify-reload` systemd service.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum LifecyclePhase {
@@ -160,18 +166,27 @@ pub fn sanitize_status(text: str) -> str {
 }
 
 /// Formats a batch of `NotifyEvent` values as a newline-separated systemd `sd_notify` payload,
-/// omitting invalid zero `MAINPID=0`/`ERRNO=0` events and capping total output to `MAX_PAYLOAD_BYTES`.
+/// prioritizing control events (`READY`, `RELOADING`, `STOPPING`, `WATCHDOG`, `MAINPID`, `ERRNO`)
+/// ahead of `STATUS` so long status lines can never evict critical lifecycle signals.
+/// Omits invalid zero or out-of-range `MAINPID`/`ERRNO` events and caps total output to `MAX_PAYLOAD_BYTES`.
 pub fn format_payload(events: Vec<NotifyEvent>) -> str {
+    let ordered: Vec<NotifyEvent> = Vec.with_capacity(events.len())
+    for ev in events {
+        if !(ev is .Status(_)) { ordered.push(ev.clone()) }
+    }
+    for ev in events {
+        if ev is .Status(_) { ordered.push(ev.clone()) }
+    }
     let lines: Vec<str> = []
     let total_bytes: u64 = 0u64
-    for ev in events {
+    for ev in ordered {
         let batch: Vec<str> = match ev {
             .Ready => ["READY=1"],
             .Reloading { monotonic_usec } => ["RELOADING=1", "MONOTONIC_USEC=${monotonic_usec}"],
             .Stopping => ["STOPPING=1"],
             .Watchdog => ["WATCHDOG=1"],
             .Status(text) => ["STATUS=${sanitize_status(text)}"],
-            .MainPid(pid) => if pid == 0u64 { [] } else { ["MAINPID=${pid}"] },
+            .MainPid(pid) => if pid == 0u64 || pid > MAX_PID { [] } else { ["MAINPID=${pid}"] },
             .Errno(code) => if code == 0u32 { [] } else { ["ERRNO=${code}"] },
         }
         if batch.is_empty() { continue }
@@ -236,7 +251,7 @@ priv fn parse_strict_pid(raw: str) -> u64 fails { Error } {
     let .Some(pid) = parse_strict_u64(raw) else {
         fail .InvalidPid { raw: raw.clone() }
     }
-    if pid == 0 { fail .InvalidPid { raw: raw.clone() } }
+    if pid == 0 || pid > MAX_PID { fail .InvalidPid { raw: raw.clone() } }
     pid
 }
 
@@ -245,10 +260,13 @@ priv fn validate_fd_name(index: u64, name: str) fails { Error } {
         fail .InvalidFdName { index, reason: "fd name must not be empty" }
     }
     let bytes: [u8] = name
+    if bytes.len() > MAX_FD_NAME_BYTES {
+        fail .InvalidFdName { index, reason: "fd name exceeds 255-byte limit" }
+    }
     for i in 0u64..bytes.len() {
         let b = bytes[i]
-        if b < 32u8 || b == 127u8 {
-            fail .InvalidFdName { index, reason: "fd name contains control character" }
+        if b < 32u8 || b > 126u8 {
+            fail .InvalidFdName { index, reason: "fd name must contain printable ASCII only" }
         }
     }
 }
@@ -463,12 +481,29 @@ pub fn Session.begin_stop(
     events
 }
 
-/// Evaluates watchdog scheduling at `now_usec` and emits `[.Watchdog]` when due.
-pub fn Session.tick_watchdog(mut s: Session, now_usec: u64) -> Vec<NotifyEvent> {
+/// Pure check returning `[.Watchdog]` when a watchdog heartbeat is due at `now_usec`
+/// without advancing the recorded ping timestamp. Call `confirm_watchdog_sent` only
+/// after the heartbeat has actually been delivered to systemd.
+pub fn Session.watchdog_due(s: Session, now_usec: u64) -> Vec<NotifyEvent> {
     if !s.watchdog_overdue(now_usec) { return [] }
+    [.Watchdog]
+}
+
+/// Records that a watchdog heartbeat was confirmed delivered at `now_usec`.
+pub fn Session.confirm_watchdog_sent(mut s: Session, now_usec: u64) {
+    if s.phase == .Stopping || s.watchdog.is_none() { return }
     s.last_watchdog_ping_usec = .Some(now_usec)
     s.watchdog_ping_count += 1
-    [.Watchdog]
+}
+
+/// Evaluates watchdog scheduling at `now_usec` and emits `[.Watchdog]` when due,
+/// immediately confirming the timestamp (pure convenience wrapper over
+/// `watchdog_due` + `confirm_watchdog_sent`).
+pub fn Session.tick_watchdog(mut s: Session, now_usec: u64) -> Vec<NotifyEvent> {
+    let due = s.watchdog_due(now_usec)
+    if due.is_empty() { return [] }
+    s.confirm_watchdog_sent(now_usec)
+    due
 }
 
 /// Produces a `STATUS=...` notification batch and records the latest status message.
@@ -492,10 +527,10 @@ pub fn Session.report_errno(
     events
 }
 
-/// Produces a `MAINPID=...` notification batch, rejecting `MAINPID=0`.
+/// Produces a `MAINPID=...` notification batch, rejecting `0` or values `> i32::MAX`.
 pub fn Session.announce_main_pid(s: Session, pid: u64) -> Vec<NotifyEvent> fails { Error } {
     let _ = s.phase
-    if pid == 0u64 { fail .InvalidPid { raw: "0" } }
+    if pid == 0u64 || pid > MAX_PID { fail .InvalidPid { raw: "$pid" } }
     [.MainPid(pid)]
 }
 

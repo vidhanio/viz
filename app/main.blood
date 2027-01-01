@@ -3,19 +3,32 @@ namespace viz
 @derive(Copy)
 priv enum Location { State, Config }
 
-priv fn path(location: Location) -> str needs { std.sys.Env } {
-    let (key, xdg, fallback, suffix) = match location {
-        .State => ("VIZ_STATE", "XDG_STATE_HOME", ".local/state", "viz")
-        .Config => ("VIZ_CONFIG", "XDG_CONFIG_HOME", ".config", "viz/config.toml")
+priv struct MissingBaseDir {
+    priv message: str
+}
+
+priv fn resolve_path(location: Location) -> str needs { std.sys.Env } fails { MissingBaseDir } {
+    let (key, xdg, fallback, suffix, label) = match location {
+        .State => ("VIZ_STATE", "XDG_STATE_HOME", ".local/state", "viz", "state directory")
+        .Config => ("VIZ_CONFIG", "XDG_CONFIG_HOME", ".config", "viz/config.toml", "config path")
     }
     if std.sys.Env.var(key) is .Some(value) {
         if !value.is_empty() { return value.clone() }
     }
+    // Per XDG Base Directory Specification, ignore relative XDG_* values.
     if std.sys.Env.var(xdg) is .Some(base) {
-        if !base.is_empty() { return std.path.join(base, suffix) }
+        if !base.is_empty() && std.path.is_abs_in(.Posix, base) {
+            return std.path.join(base, suffix)
+        }
     }
-    let home = std.sys.Env.var("HOME") ?? ""
-    std.path.join(std.path.join(home, fallback), suffix)
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() && std.path.is_abs_in(.Posix, home) {
+            return std.path.join(std.path.join(home, fallback), suffix)
+        }
+    }
+    fail MissingBaseDir {
+        message: "cannot resolve absolute $label: set $key, an absolute $xdg, or an absolute HOME"
+    }
 }
 
 priv fn resolve_cwd() -> Option<str> needs { std.sys.Fs } {
@@ -25,14 +38,14 @@ priv fn resolve_cwd() -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, MissingBaseDir } {
     let caller = viz.cli.CallerEnv.from_raw(std.sys.Env.var_non_empty("VIZ_THREAD"))
     let args = std.os.args()
     let cwd = resolve_cwd()
     match viz.cli.parse(args, caller, cwd) {
         .Serve => {
-            let state = path(.State)
-            let config = path(.Config)
+            let state = resolve_path(.State)?
+            let config = resolve_path(.Config)?
             try {
                 viz.runtime.serve(state, config)?
                 0
@@ -60,21 +73,25 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
                 }
             }
         }
-        .ServerStdio => run_server_stdio(path(.State))?
-        .ServerLogs { args: log_args, json } => run_server_logs(log_args, json, path(.State))?
-        .ServerValidate { args: val_args, json } => run_server_validate(val_args, json, path(.Config))?
-        .Run { command, json } => {
-            let config = path(.Config)
-            viz.cli.run_action(command, std.path.join(path(.State), "viz.sock"), json, resolve_local_machine_id(config))?
+        .ServerStdio => run_server_stdio(resolve_path(.State)?)?
+        .ServerLogs { args: log_args, json } => run_server_logs(log_args, json, resolve_path(.State)?)?
+        .ServerValidate { args: val_args, json } => {
+            let default_cfg = if val_args.config.is_some() { "" } else { resolve_path(.Config)? }
+            run_server_validate(val_args, json, default_cfg)?
         }
-        .RunOn { machine, command, json } => run_on_machine(command, machine, json, path(.State), path(.Config))?
-        .Federated { command, json } => run_federated_command(command, json, path(.State), path(.Config))?
-        .TransferMove { args: move_args, json } => run_transfer_move_command(move_args, json, path(.State), path(.Config))?
+        .Run { command, json } => {
+            let state = resolve_path(.State)?
+            let config = resolve_path(.Config)?
+            viz.cli.run_action(command, std.path.join(state, "viz.sock"), json, resolve_local_machine_id(config))?
+        }
+        .RunOn { machine, command, json } => run_on_machine(command, machine, json, resolve_path(.State)?, resolve_path(.Config)?)?
+        .Federated { command, json } => run_federated_command(command, json, resolve_path(.State)?, resolve_path(.Config)?)?
+        .TransferMove { args: move_args, json } => run_transfer_move_command(move_args, json, resolve_path(.State)?, resolve_path(.Config)?)?
         .Git { command, json } => run_git_command(command, json)?
         .Worktree { command, json } => run_worktree_command(move command, json)?
         .RunWorktree { args: wt_run, json } => {
-            let state = path(.State)
-            let config = path(.Config)
+            let state = resolve_path(.State)?
+            let config = resolve_path(.Config)?
             run_in_worktree(move wt_run, json, state, std.path.join(state, "viz.sock"), resolve_local_machine_id(config))?
         }
         .Output { code, stdout, stderr } => {
@@ -90,6 +107,10 @@ pub fn main() -> u8 {
         try {
             run_main()?
         } catch {
+            MissingBaseDir { message } => {
+                std.sys.Stdio.eprintln(message)
+                2
+            }
             std.sys.IoError { kind, path } => {
                 if kind != .BrokenPipe {
                     if path.is_empty() {

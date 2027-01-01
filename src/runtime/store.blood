@@ -4,6 +4,7 @@ struct Store {
     priv instance: viz.contract.StoreId
     priv state: viz.server.State
     priv timers: TimerBook
+    priv missing_zones: Set<str> = Set.new<str>()
 }
 
 priv fn migrations() -> Vec<sql.Migration> {
@@ -442,6 +443,11 @@ priv fn persist_command_plan(s: Store, plan: viz.server.Plan) -> bool needs { sq
         if reply.result is .Accepted(_) {
             // 1. Apply catalog/entity mutations first (so FK parents exist before child rows, and Delete cascades cleanly).
             sync_catalog(mut tx, plan)?
+            if cmd.intent is .UpdateBot { instructions: .Some(_), .. } {
+                let bpid = cmd.target.project.value
+                let btid = cmd.target.thread.value
+                let _ = tx.exec(sql"DELETE FROM sessions WHERE project_id=$bpid AND thread_id=$btid")?
+            }
             // 2. Apply domain table mutations.
             if plan.new_turn_view() is .Some(turn) {
                 insert_turn_row(mut tx, turn)?
@@ -662,7 +668,7 @@ priv fn prepare(
 priv struct SubmitEffects {
     priv reply: viz.contract.Reply
     priv answered: Option<(viz.contract.QuestionId, viz.contract.AnswerValue)> = .None
-    priv cancelled_task: Option<(viz.contract.TaskId, viz.contract.TaskKind)> = .None
+    priv cancelled_task: Option<(viz.contract.TaskId, viz.contract.TaskKind, viz.contract.SessionGen)> = .None
     priv wiped_target: Option<viz.contract.Target> = .None
 }
 
@@ -725,14 +731,28 @@ priv fn submit(mut s: Store, move first: Proposal) -> viz.contract.Reply needs {
     submit_with_effects(mut s, move first)?.reply
 }
 
-priv fn compute_repeating_due(cmd: viz.contract.Command, now: viz.contract.Timestamp, mut zones: Map<str, time.TimeZone>) -> Option<viz.contract.Timestamp> needs { std.sys.Fs } {
+priv fn compute_repeating_due_cached(
+    cmd: viz.contract.Command,
+    now: viz.contract.Timestamp,
+    mut zones: Map<str, time.TimeZone>,
+    mut missing_zones: Set<str>,
+) -> Option<viz.contract.Timestamp> needs { std.sys.Fs } {
     match cmd.intent {
-        .SetRepeatingTimer { name, cron, tz, .. } => match load_timezone(mut zones, tz) {
+        .SetRepeatingTimer { name, cron, tz, .. } => match load_timezone_cached(mut zones, mut missing_zones, tz) {
             .Some(zone) => compute_repeating_next_due(name.value, cron, tz, zone, now)
             .None => .None
         }
         _ => .None
     }
+}
+
+priv fn compute_repeating_due(
+    cmd: viz.contract.Command,
+    now: viz.contract.Timestamp,
+    mut zones: Map<str, time.TimeZone>,
+) -> Option<viz.contract.Timestamp> needs { std.sys.Fs } {
+    let missing = Set.new<str>()
+    compute_repeating_due_cached(cmd, now, mut zones, mut missing)
 }
 
 fn Store.tick_timers(
@@ -745,49 +765,40 @@ fn Store.tick_timers(
     let needed_tzs: Vec<str> = []
     for timer in s.state.snapshot_view().timers {
         if timer.kind is .Repeating { tz, .. } {
-            if tz != "UTC" && tz != "Etc/UTC" && !zones.contains(tz) && !needed_tzs.contains(tz) {
+            if tz != "UTC" && tz != "Etc/UTC" && !zones.contains(tz) && !s.missing_zones.contains(tz) && !needed_tzs.contains(tz) {
                 needed_tzs.push(tz.clone())
             }
         }
     }
     for tz in needed_tzs {
-        let _ = load_timezone(mut zones, tz)
+        let _ = load_timezone_cached(mut zones, mut s.missing_zones, tz)
     }
-    let skipped: Vec<viz.contract.TimerInfo> = []
-    let run_res: Result<Vec<(viz.contract.Target, viz.contract.TimerId)>, Error> = try {
-        let fired: Vec<(viz.contract.Target, viz.contract.TimerId)> = []
-        loop {
-            let .Some(fire_plan) = s.timers.next_fire_plan(now, zones) else { break }
-            let .Ok(plan) = try s.state.plan_fire_timer(
-                fire_plan.key.timer,
-                fire_plan.key.scheduled_at,
-                fire_plan.next_entry,
-                now,
-                fire_plan.should_fire,
-            ) else {
-                if s.timers.get_view(fire_plan.key.timer) is .Some(entry) {
-                    skipped.push(entry.to_owned())
-                }
-                if !s.timers.cancel(fire_plan.key.timer) { break }
-                continue
-            }
-            let (target, timer_id, dispatched) = match plan.action_view() {
-                .FireTimer(act) => (act.target, act.timer_id, act.new_turn.is_some() || act.next_queue.is_some())
-                _ => fail .Unavailable
-            }
-            let changed = persist_delivery_plan(s, plan) catch { _ => fail .Storage }
-            if !changed { fail .Stale }
-            if !s.state.commit_delivery(move plan) { fail .Stale }
-            let did_fire = fire_plan.should_fire
-            s.timers.commit_fire_plan(fire_plan)
-            if did_fire && dispatched { fired.push((target, timer_id)) }
+    let skipped = Set.new<viz.contract.TimerId>()
+    let fired: Vec<(viz.contract.Target, viz.contract.TimerId)> = []
+    loop {
+        let .Some(fire_plan) = s.timers.next_fire_plan(now, zones, skipped) else { break }
+        let .Ok(plan) = try s.state.plan_fire_timer(
+            fire_plan.key.timer,
+            fire_plan.key.scheduled_at,
+            fire_plan.next_entry,
+            now,
+            fire_plan.should_fire,
+        ) else {
+            let _ = skipped.insert(fire_plan.key.timer)
+            continue
         }
-        fired
+        let (target, timer_id, dispatched) = match plan.action_view() {
+            .FireTimer(act) => (act.target, act.timer_id, act.new_turn.is_some() || act.next_queue.is_some())
+            _ => fail .Unavailable
+        }
+        let changed = persist_delivery_plan(s, plan) catch { _ => fail .Storage }
+        if !changed { fail .Stale }
+        if !s.state.commit_delivery(move plan) { fail .Stale }
+        let did_fire = fire_plan.should_fire
+        s.timers.commit_fire_plan(fire_plan)
+        if did_fire && dispatched { fired.push((target, timer_id)) }
     }
-    for entry in skipped {
-        if (try s.timers.apply_upsert(entry)).is_err() { fail .Storage }
-    }
-    run_res?
+    fired
 }
 
 fn Store.drain_wakeups(mut s: Store, now: viz.contract.Timestamp) -> Vec<viz.contract.Target> needs { sql.Db } fails { Error } {

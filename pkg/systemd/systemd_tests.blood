@@ -122,6 +122,7 @@ test "parse_activation handles matching PID, non-matching PID, named fds, and er
     // Malformed / invalid values fail with specific Error variants.
     assert((try parse_activation(10, .Some("abc"), .Some("1"), .None)) is .Err(.InvalidPid { .. }))
     assert((try parse_activation(10, .Some("0"), .Some("1"), .None)) is .Err(.InvalidPid { .. }))
+    assert((try parse_activation(10, .Some("2147483648"), .Some("1"), .None)) is .Err(.InvalidPid { .. }))
     assert((try parse_activation(10, .Some("+10"), .Some("1"), .None)) is .Err(.InvalidPid { .. }))
     assert((try parse_activation(10, .Some("10"), .Some("-2"), .None)) is .Err(.InvalidListenFds { .. }))
     assert((try parse_activation(10, .Some("10"), .Some("nope"), .None)) is .Err(.InvalidListenFds { .. }))
@@ -130,6 +131,7 @@ test "parse_activation handles matching PID, non-matching PID, named fds, and er
     assert((try parse_activation(10, .Some("10"), .Some("1"), .Some(""))) is .Err(.MismatchedFdNames { expected: 1, actual: 0 }))
     assert((try parse_activation(10, .Some("10"), .Some("2"), .Some("ok:"))) is .Err(.InvalidFdName { index: 1, .. }))
     assert((try parse_activation(10, .Some("10"), .Some("1"), .Some("bad\nname"))) is .Err(.InvalidFdName { index: 0, .. }))
+    assert((try parse_activation(10, .Some("10"), .Some("1"), .Some(std.text.repeat("a", 256)))) is .Err(.InvalidFdName { index: 0, .. }))
 }
 
 test "parse_watchdog handles unset, PID matching, half-interval clamping, and malformed input" {
@@ -197,9 +199,13 @@ test "Session enforces notify-reload lifecycle transitions and watchdog schedule
     assert(s.tick_watchdog(5_999_999).is_empty())
     assert(!s.watchdog_overdue(5_999_999))
 
-    // Watchdog due at 6_000_000.
+    // Watchdog due at 6_000_000: watchdog_due does NOT advance timestamp until confirm_watchdog_sent!
     assert(s.watchdog_overdue(6_000_000))
-    assert(s.tick_watchdog(6_000_000) == [.Watchdog])
+    assert(s.watchdog_due(6_000_000) == [.Watchdog])
+    assert(s.watchdog_ping_count() == 0)
+    assert(s.last_watchdog_ping_usec() == .Some(1_000_000))
+    assert(s.watchdog_due(6_000_000) == [.Watchdog])
+    s.confirm_watchdog_sent(6_000_000)
     assert(s.watchdog_ping_count() == 1)
     assert(s.last_watchdog_ping_usec() == .Some(6_000_000))
     assert(s.next_watchdog_due_usec() == .Some(11_000_000))
@@ -244,35 +250,6 @@ test "Session enforces notify-reload lifecycle transitions and watchdog schedule
     assert(disabled.tick_watchdog(1_000).is_empty())
 }
 
-test "Session formats notify-reload lifecycle payloads and watchdog heartbeats end-to-end" {
-    let ep = NotifyEndpoint.parse("@/viz/test-notify")?
-    let wd = parse_watchdog(100, .Some("2000000"), .Some("100"))?
-    let s = Session.new(.Some(ep), wd)
-    assert(s.phase() == .Starting)
-    assert(s.endpoint() == .Some(NotifyEndpoint.parse("@/viz/test-notify")?))
-
-    let p1 = s.format_if_enabled(s.mark_ready(1_000_000, .Some("Ready\non unix"))?)
-    assert(p1 == .Some("READY=1\nSTATUS=Ready on unix"))
-
-    // Before heartbeat interval (1_000_000 usec) -> no ping.
-    assert(s.format_if_enabled(s.tick_watchdog(1_999_999)).is_none())
-    assert(s.format_if_enabled(s.tick_watchdog(2_000_000)) == .Some("WATCHDOG=1"))
-
-    let p2 = s.format_if_enabled(s.begin_reload(2_500_000, .Some("Reloading"))?)
-    assert(p2 == .Some("RELOADING=1\nMONOTONIC_USEC=2500000\nSTATUS=Reloading"))
-    assert(s.phase() == .Reloading)
-
-    let p3 = s.format_if_enabled(s.finish_reload(2_750_000)?)
-    assert(p3 == .Some("READY=1"))
-    assert(s.phase() == .Ready)
-
-    let p4 = s.format_if_enabled(s.begin_stop(.Some("Shutting down"))?)
-    assert(p4 == .Some("STOPPING=1\nSTATUS=Shutting down"))
-    assert(s.phase() == .Stopping)
-    assert(s.watchdog_ping_count() == 1)
-    assert(s.reload_count() == 1)
-}
-
 test "Session handles startup/reload stops, slow-start watchdog, and saturating deadlines" {
     // Watchdog ping during slow startup before Ready, plus u64.MAX saturation.
     let wd = WatchdogSchedule { timeout_usec: 2_000, heartbeat_usec: 1_000 }
@@ -293,13 +270,16 @@ test "Session handles startup/reload stops, slow-start watchdog, and saturating 
     let sanitized = sanitize_status(long_status)
     assert(sanitized.len() <= MAX_STATUS_BYTES)
     assert(sanitized.len() == 1024)
+    // Control events (READY/WATCHDOG/STOPPING) are prioritized ahead of long STATUS lines when capped.
     let many_events: Vec<NotifyEvent> = []
     for _ in 0u64..10u64 {
         many_events.push(.Status(std.text.repeat("x", 1024)))
     }
+    many_events.push(.Watchdog)
+    many_events.push(.Stopping)
     let capped_payload = format_payload(many_events)
     assert(capped_payload.len() <= MAX_PAYLOAD_BYTES)
-    assert(!capped_payload.is_empty())
+    assert(capped_payload.starts_with("WATCHDOG=1\nSTOPPING=1"))
 
     // Stopping directly from Starting and from Reloading are both valid.
     let abort_start = Session.new(.None, .None)

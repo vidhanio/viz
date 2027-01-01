@@ -269,7 +269,12 @@ fn decide_queue(
 ) -> QueueDecision fails { viz.contract.Refusal } {
     s.check_thread_writable(cmd.target)?
     validate_attachments(attachments.view_of(), blobs_ok)?
-    if !s.has_active_or_pending_turn(cmd.target) && !s.has_waiting_queue(cmd.target) && !s.questions.has_pending(cmd.target) && !s.has_steering_in_flight(cmd.target) {
+    if s.pending_count() < viz.contract.LIVE_TURNS
+        && !s.has_active_or_pending_turn(cmd.target)
+        && !s.has_waiting_queue(cmd.target)
+        && !s.questions.has_pending(cmd.target)
+        && !s.has_steering_in_flight(cmd.target)
+    {
         return start_turn_decision(s, cmd.target, cmd.id, prompt, attachments, revision, now)?
     }
     let note = if s.questions.has_pending(cmd.target) { NOTE_QUESTION_PENDING } else { "" }
@@ -584,6 +589,8 @@ pub fn State.next_steering_work(s: State, target: viz.contract.Target) -> Option
 /// Never returns work when the thread is archived, halted, has an active/pending turn,
 /// or has a steering item currently in flight.
 pub fn State.next_queued_work(s: State, target: viz.contract.Target) -> Option<viz.contract.QueueId> {
+    if s.snapshot.queue.is_empty() { return .None }
+    if s.pending_count() >= viz.contract.LIVE_TURNS { return .None }
     let eligible = for conv in s.snapshot.catalog.threads {
         if conv.target == target {
             if conv.archived || conv.halted { return .None }
@@ -594,7 +601,6 @@ pub fn State.next_queued_work(s: State, target: viz.contract.Target) -> Option<v
     }
     if !eligible || s.is_transfer_frozen(target) { return .None }
     if s.has_active_or_pending_turn(target) || s.has_steering_in_flight(target) || s.questions.has_pending(target) { return .None }
-    if s.pending_count() >= viz.contract.LIVE_TURNS { return .None }
     for item in s.snapshot.queue {
         if item.target == target && item.state == .Waiting {
             return .Some(item.id)

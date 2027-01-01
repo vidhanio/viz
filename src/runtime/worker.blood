@@ -86,6 +86,49 @@ priv const MAX_WORKER_STDERR_BYTES: u64 = 512
 priv const WORKER_WRITE_TIMEOUT_NS: u64 = 5_000_000_000u64
 priv const MAX_WORKER_WRITE_BUF: u64 = acp.MAX_FRAME * 2
 
+@derive(Eq)
+struct WorkerRoutingEnv {
+    priv state_dir: str = ""
+    priv config_path: str = ""
+    priv xdg_state_home: str = ""
+    priv xdg_config_home: str = ""
+}
+
+fn WorkerRoutingEnv.from_paths(state_dir: str, config_path: str) -> WorkerRoutingEnv {
+    let xdg_state = if state_dir.is_empty() {
+        ""
+    } else if (try std.path.file_name(state_dir)) == .Ok("viz") {
+        std.path.parent(state_dir) ?? state_dir.clone()
+    } else {
+        state_dir.clone()
+    }
+    let xdg_config = if config_path.is_empty() {
+        ""
+    } else {
+        let cfg_dir = std.path.parent(config_path) ?? ""
+        if cfg_dir.is_empty() {
+            ""
+        } else if (try std.path.file_name(cfg_dir)) == .Ok("viz") {
+            std.path.parent(cfg_dir) ?? cfg_dir
+        } else {
+            cfg_dir
+        }
+    }
+    WorkerRoutingEnv {
+        state_dir: state_dir.clone(),
+        config_path: config_path.clone(),
+        xdg_state_home: xdg_state,
+        xdg_config_home: xdg_config,
+    }
+}
+
+@derive(Eq)
+priv enum PendingConfigStep {
+    None
+    WaitingModel { req_id: acp.RequestId, target_val: str }
+    WaitingEffort { req_id: acp.RequestId, target_val: str }
+}
+
 // One child per thread. No task or descriptor belongs to the submitting peer.
 priv linear struct Worker {
     priv target: viz.contract.Target
@@ -93,6 +136,13 @@ priv linear struct Worker {
     priv program: str
     priv harness_name: str
     priv model_name: Option<str>
+    priv effort_name: Option<str>
+    priv applied_model: Option<str> = .None
+    priv applied_effort: Option<str> = .None
+    priv config_step: PendingConfigStep = .None
+    priv instructions: str = ""
+    priv endpoint_fingerprint: str = ""
+    priv config_gen: u64 = 0u64
     priv session_gen: viz.contract.SessionGen
     priv version: acp.Version
     priv binding: Option<Binding>
@@ -126,7 +176,8 @@ priv linear struct Worker {
     priv ready: bool = false
     priv frames: FrameQueue
     priv write: WriteProgress = WriteProgress {}
-    priv stderr: str = ""
+    priv stderr_buf: Vec<u8> = []
+    priv stderr_eof: bool = false
     priv deadline: u64 = 0
 }
 
@@ -140,7 +191,19 @@ priv fn is_allowed_baseline_env(key: str) -> bool {
     }
 }
 
-priv fn merge_worker_env(base: [(str, str)], target: viz.contract.Target, overrides: [(str, str)] = []) -> Vec<str> {
+priv fn is_reserved_routing_env(key: str) -> bool {
+    match key {
+        "VIZ_THREAD" | "VIZ_STATE" | "VIZ_CONFIG" | "XDG_STATE_HOME" | "XDG_CONFIG_HOME" => true
+        _ => false
+    }
+}
+
+priv fn merge_worker_env(
+    base: [(str, str)],
+    target: viz.contract.Target,
+    routing: WorkerRoutingEnv = WorkerRoutingEnv {},
+    overrides: [(str, str)] = [],
+) -> Vec<str> {
     let merged: Map<str, str> = Map.new<str, str>()
     for (key, value) in base {
         if is_allowed_baseline_env(key) {
@@ -148,9 +211,21 @@ priv fn merge_worker_env(base: [(str, str)], target: viz.contract.Target, overri
         }
     }
     for (key, value) in overrides {
-        if key != "VIZ_THREAD" {
+        if !is_reserved_routing_env(key) {
             merged.insert(key.clone(), value.clone())
         }
+    }
+    if !routing.state_dir.is_empty() {
+        merged.insert("VIZ_STATE", routing.state_dir.clone())
+    }
+    if !routing.config_path.is_empty() {
+        merged.insert("VIZ_CONFIG", routing.config_path.clone())
+    }
+    if !routing.xdg_state_home.is_empty() {
+        merged.insert("XDG_STATE_HOME", routing.xdg_state_home.clone())
+    }
+    if !routing.xdg_config_home.is_empty() {
+        merged.insert("XDG_CONFIG_HOME", routing.xdg_config_home.clone())
     }
     let entries: Vec<str> = []
     for key in merged.keys_view() {
@@ -162,15 +237,30 @@ priv fn merge_worker_env(base: [(str, str)], target: viz.contract.Target, overri
     entries
 }
 
-priv fn append_rolling_tail(existing: str, chunk: str, max_bytes: u64) -> str {
-    let combined = existing.clone()
-    combined.push(chunk)
-    if combined.len() <= max_bytes { return combined }
-    let start = combined.len() - max_bytes
-    while start < combined.len() && !combined.is_char_boundary(start) {
-        start += 1
+priv fn append_rolling_tail_bytes(mut buf: Vec<u8>, chunk: [u8], max_bytes: u64) {
+    if chunk.is_empty() { return }
+    if chunk.len >= max_bytes {
+        buf.clear()
+        let start = chunk.len - max_bytes
+        for i in start..chunk.len { buf.push(chunk[i]) }
+        return
     }
-    combined[start..combined.len()].clone()
+    let total = buf.len() + chunk.len
+    if total > max_bytes {
+        let drop = total - max_bytes
+        buf = buf.slice(drop, buf.len())
+    }
+    for b in chunk { buf.push(b) }
+}
+
+priv fn decode_rolling_stderr(buf: [u8]) -> str {
+    let start: u64 = 0u64
+    // Skip any leading UTF-8 continuation bytes left over after front-trimming.
+    while start < buf.len && (buf[start] & 0xC0u8) == 0x80u8 {
+        start += 1u64
+    }
+    if start >= buf.len { return "" }
+    std.text.from_utf8_lossy(buf[start..buf.len])
 }
 
 priv fn format_unknown_steer_note(other: str) -> str {
@@ -179,8 +269,8 @@ priv fn format_unknown_steer_note(other: str) -> str {
     raw[0..raw.floor_char_boundary(viz.contract.MAX_QUEUE_NOTE)].clone()
 }
 
-priv fn build_worker_env(target: viz.contract.Target, overrides: [(str, str)] = []) -> Vec<str> needs { std.sys.Env } {
-    merge_worker_env(std.sys.Env.vars().view_of(), target, overrides)
+priv fn build_worker_env(target: viz.contract.Target, routing: WorkerRoutingEnv, overrides: [(str, str)] = []) -> Vec<str> needs { std.sys.Env } {
+    merge_worker_env(std.sys.Env.vars().view_of(), target, routing, overrides)
 }
 
 fn Worker.launch(
@@ -188,10 +278,15 @@ fn Worker.launch(
     program: str,
     harness_name: str,
     model_name: Option<str>,
+    effort_name: Option<str>,
+    instructions: str,
+    endpoint_fingerprint: str,
+    config_gen: u64,
     session_gen: viz.contract.SessionGen,
     cwd: str,
     version: acp.Version,
     move binding: Option<Binding>,
+    routing: WorkerRoutingEnv,
     args: [str] = [],
     env: [(str, str)] = [],
 ) -> Worker needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
@@ -200,7 +295,7 @@ fn Worker.launch(
         command.args.push(arg.clone())
     }
     command.cwd = cwd.clone()
-    command.env = .Some(build_worker_env(target, env))
+    command.env = .Some(build_worker_env(target, routing, env))
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
     })?
@@ -209,6 +304,10 @@ fn Worker.launch(
         program: program.clone(),
         harness_name: harness_name.clone(),
         model_name: model_name.clone(),
+        effort_name: effort_name.clone(),
+        instructions: instructions.clone(),
+        endpoint_fingerprint: endpoint_fingerprint.clone(),
+        config_gen,
         session_gen,
         version,
         binding,
@@ -326,15 +425,22 @@ fn Worker.flush(mut w: Worker, now: u64) fails { std.sys.IoError, acp.Error } {
     w.write.on_write_result(count, now)?
 }
 
-fn Worker.drain_errors(mut w: Worker) fails { std.sys.IoError } {
+fn Worker.drain_errors(mut w: Worker) {
+    if w.stderr_eof { return }
     let bytes = std.bytes.Bytes.new()
-    let n = w.child.read_stderr_within(mut bytes, 0) catch {
-        std.sys.IoError { kind: .TimedOut, .. } => return
-        _ => ?
+    match (try w.child.read_stderr_within(mut bytes, 0)) {
+        .Ok(0) => {
+            w.stderr_eof = true
+        }
+        .Ok(_) => {
+            append_rolling_tail_bytes(mut w.stderr_buf, bytes.view_of(), MAX_WORKER_STDERR_BYTES)
+        }
+        .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => {}
+        .Err(_) => {
+            // Treat stderr pipe errors as non-fatal EOF so a healthy worker isn't killed.
+            w.stderr_eof = true
+        }
     }
-    if n == 0 { return }
-    let line = bytes.to_str() ?? "[invalid utf8]"
-    w.stderr = append_rolling_tail(w.stderr, line, MAX_WORKER_STDERR_BYTES)
 }
 
 priv fn format_worker_diagnostic(reason: str, exit: str, stderr: str) -> str {
@@ -342,14 +448,15 @@ priv fn format_worker_diagnostic(reason: str, exit: str, stderr: str) -> str {
 }
 
 fn Worker.diagnostic(mut w: Worker, reason: str) -> str {
-    if (try w.drain_errors()).is_err() && w.stderr.is_empty() { w.stderr = "[unavailable]" }
-    let status = w.child.wait_within(std.time.millis(5).ns.to_u64()) ?? .None
+    w.drain_errors()
+    let status = w.child.wait_within(0u64) ?? .None
     let exit = match status {
         .Some(.Signal { number }) => "signal $number"
         .Some(.Code { code }) => "exit $code"
         _ => "terminated"
     }
-    format_worker_diagnostic(reason, exit, w.stderr)
+    let stderr_text = decode_rolling_stderr(w.stderr_buf.view_of())
+    format_worker_diagnostic(reason, exit, stderr_text)
 }
 
 fn Worker.line(mut w: Worker) -> Option<str> fails { std.sys.IoError, acp.Error } {
@@ -371,6 +478,24 @@ fn Worker.prompt(mut w: Worker, text: str) fails { acp.Error } {
     let call = w.protocol.prompt(text)?
     w.request = .Some(call.id)
     w.queue(call.frame)?
+}
+
+fn Worker.advance_config_or_prompt(mut w: Worker) fails { acp.Error } {
+    let (model_cfg_id, effort_cfg_id) = find_config_option_ids(w.protocol.offers.config_options.view_of())
+    if model_cfg_id is .Some(cfg_id) && w.model_name is .Some(want_model) && w.applied_model != .Some(want_model.clone()) {
+        let call = w.protocol.control(.Set(acp.ConfigId { value: cfg_id }, .Id(want_model.clone())))?
+        w.config_step = .WaitingModel { req_id: call.id, target_val: want_model.clone() }
+        w.queue(call.frame)?
+        return
+    }
+    if effort_cfg_id is .Some(cfg_id) && w.effort_name is .Some(want_effort) && w.applied_effort != .Some(want_effort.clone()) {
+        let call = w.protocol.control(.Set(acp.ConfigId { value: cfg_id }, .Id(want_effort.clone())))?
+        w.config_step = .WaitingEffort { req_id: call.id, target_val: want_effort.clone() }
+        w.queue(call.frame)?
+        return
+    }
+    w.config_step = .None
+    w.send_wire_prompt()?
 }
 
 fn Worker.send_wire_prompt(mut w: Worker) fails { acp.Error } {
@@ -583,6 +708,9 @@ fn Worker.reopen_fresh(
     w.wire_attachments = attachments.clone()
     w.wire_blob_bytes = blob_bytes.clone()
     w.binding = .None
+    w.applied_model = .None
+    w.applied_effort = .None
+    w.config_step = .None
     w.deadline = now + std.time.seconds(10).ns.to_u64()
     let frame = w.protocol.open(w.cwd, .None)?
     w.queue(frame)?
@@ -607,6 +735,7 @@ fn Worker.begin(
 ) fails { acp.Error } {
     w.active = .Some(owner)
     w.request = .None
+    w.config_step = .None
     w.wire_prompt = prompt.clone()
     w.wire_attachments = attachments.clone()
     w.wire_blob_bytes = blob_bytes.clone()
@@ -615,7 +744,7 @@ fn Worker.begin(
     w.cancel_sent = false
     w.deadline = now + std.time.seconds(10).ns.to_u64()
     if w.ready {
-        w.send_wire_prompt()?
+        w.advance_config_or_prompt()?
     } else {
         let frame = w.protocol.initialize(w.version)?
         w.queue(frame)?
@@ -625,7 +754,7 @@ fn Worker.begin(
 fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Option<viz.server.Progress> fails { acp.Error, std.sys.IoError } {
     // Always pump stderr, stdin flush, and stdout together to prevent bidirectional
     // pipe deadlocks when writing large prompts while the child writes stdout/stderr.
-    w.drain_errors()?
+    w.drain_errors()
     w.flush(now)?
     if w.steering is .Some((qid, _)) && now > w.steer_deadline {
         w.steering = .None
@@ -662,7 +791,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                 w.pending_steer_result = .Some((qid, .Uncertain, "steering call refused; outcome unknown"))
                 return .None
             }
-            if (e is acp.Error.Refused | acp.Error.Cancelled) && w.cancelling_task is .Some((task_id, kind, _)) {
+            if (e is acp.Error.Refused | acp.Error.Cancelled) && w.cancelling_task is .Some((task_id, kind, _)) && w.protocol.outstanding().is_some() {
                 let id_copy = task_id.clone()
                 let kind_copy = kind
                 w.cancelling_task = .None
@@ -701,10 +830,11 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                 }
                 w.pending_commands = .Some(list)
             }
-            w.send_wire_prompt()?
+            w.advance_config_or_prompt()?
         }
         .Text(text) => {
-            if turn.is_none() { fail acp.Error.Mismatch }
+            let .Some(t) = turn else { fail acp.Error.Mismatch }
+            if t.status == .Accepted || w.request.is_none() { fail acp.Error.Mismatch }
             if !text.is_empty() { return .Some(.Chunk(text.clone())) }
         }
         .Ended(reason) => {
@@ -730,6 +860,22 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
         }
         .Stream(change) => record_change(mut w, change, false)
         .Background(change) => record_change(mut w, change, true)
+        .Controlled(req_id, .Configured(opts)) => {
+            w.pending_config = .Some(opts.clone())
+            match w.config_step {
+                .WaitingModel { req_id: expected, target_val } if req_id == expected => {
+                    w.applied_model = .Some(target_val.clone())
+                    w.config_step = .None
+                    w.advance_config_or_prompt()?
+                }
+                .WaitingEffort { req_id: expected, target_val } if req_id == expected => {
+                    w.applied_effort = .Some(target_val.clone())
+                    w.config_step = .None
+                    w.advance_config_or_prompt()?
+                }
+                _ => {}
+            }
+        }
         .Controlled(req_id, .Steered(res)) => {
             if w.steering is .Some((qid, expected_id)) && req_id == expected_id {
                 w.steering = .None

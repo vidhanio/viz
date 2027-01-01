@@ -142,39 +142,42 @@ priv fn sanitize_branch_dir(branch: str) -> str {
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." { "worktree" } else { cleaned }
 }
 
-priv fn run_git_cleanup_cmd(move args: Vec<str>) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command("git")
-    cmd.args = move args
-    match (try std.sys.Process.run_status(cmd)) {
-        .Ok(out) => out.status == .Code { code: 0u8 }
-        .Err(_) => false
+/// Linear ownership token for a freshly created linked worktree that has NOT yet
+/// been admitted to the server. Rollback is ONLY possible while holding this token;
+/// calling `commit` linearly consumes it before the worktree path or `Submit` can
+/// reach the server, making post-admission deletion statically impossible.
+priv linear struct UnadmittedWorktree {
+    priv repo_root: viz.runtime.RepoRoot
+    priv created: viz.runtime.CreatedWorktree
+}
+
+priv struct AdmittedWorktree {
+    priv path: str
+    priv branch: str
+}
+
+priv fn UnadmittedWorktree.rollback(move token: UnadmittedWorktree) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let UnadmittedWorktree { repo_root, created } = move token
+    if viz.runtime.cleanup_worktree_and_branch(repo_root, created.path.path, created.branch) is .Err(err) {
+        std.sys.Stdio.eprintln("warning: failed to roll back worktree '${created.path.path}' (branch '${created.branch.value}'): $err")
     }
 }
 
-/// Best-effort rollback of a freshly created worktree and branch when `viz run --worktree` fails.
-priv fn rollback_created_worktree(repo_root: viz.runtime.RepoRoot, created: viz.runtime.CreatedWorktree) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let wt_removed = (try viz.runtime.remove_worktree(created.path, true)).is_ok()
-    if !wt_removed {
-        if (try std.sys.Fs.remove_tree(created.path.path)) is .Err(err) {
-            std.sys.Stdio.eprintln("warning: failed removing worktree directory '${created.path.path}': ${err.kind}")
-        }
-        let _ = run_git_cleanup_cmd([
-            "-C", repo_root.path.clone(),
-            "-c", "core.hooksPath=/dev/null",
-            "-c", "core.fsmonitor=false",
-            "worktree", "prune",
-        ])
+priv fn UnadmittedWorktree.commit(move token: UnadmittedWorktree) -> AdmittedWorktree {
+    let UnadmittedWorktree { created, .. } = move token
+    AdmittedWorktree {
+        path: created.path.path,
+        branch: created.branch.value,
     }
-    let branch_deleted = run_git_cleanup_cmd([
-        "-C", repo_root.path.clone(),
-        "-c", "core.hooksPath=/dev/null",
-        "-c", "core.fsmonitor=false",
-        "branch", "-D", "--", created.branch.value.clone(),
-    ])
-    let still_exists = (try std.sys.Fs.exists(created.path.path)).ok() ?? false
-    if still_exists || !branch_deleted {
-        std.sys.Stdio.eprintln("warning: failed to fully roll back worktree '${created.path.path}' (branch '${created.branch.value}')")
+}
+
+priv fn repo_hash_dir(repo_root_path: str) -> str {
+    let digest = std.hash.blake3(repo_root_path)
+    let prefix: Vec<u8> = Vec.with_capacity(8u64)
+    for i in 0u64..8u64 {
+        prefix.push(digest[i])
     }
+    std.enc.hex_str(prefix.view_of())
 }
 
 /// Dispatch local `viz worktree` lifecycle subcommands.
@@ -305,24 +308,39 @@ fn run_worktree_command(move cmd: viz.cli.WorktreeCommand, json: bool) -> u8 nee
     }
 }
 
-/// Create a fresh linked worktree under `<VIZ_STATE>/worktrees/<sanitized-branch>` and run a thread in it.
-/// Rolls back the created worktree and branch if `viz.cli.run_action` fails so no orphan leaks.
+/// Create a fresh linked worktree under `<VIZ_STATE>/worktrees/<repo-hash>/<sanitized-branch>`
+/// and run a thread in it. Resolves `--project` to that project's repository root when set.
+/// Uses linear `UnadmittedWorktree` ownership so rollback can ONLY happen before server
+/// admission; any post-admission non-zero exit or I/O failure preserves the worktree and
+/// prints its path on stderr.
 fn run_in_worktree(
     move args: viz.cli.RunWorktreeArgs,
     json: bool,
     state_dir: str,
     socket: str,
     machine_id: u64 = 1u64,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let viz.cli.RunWorktreeArgs { repo, branch: branch_opt, run: run_args } = move args
-    let (repo_root, _) = match (try viz.runtime.open_repo(repo.value)) {
+    let prepared = match viz.cli.prepare_worktree_run(run_args, socket, json, machine_id)? {
+        .Ok(p) => move p
+        .Err(code) => return code
+    }
+    let repo_source = match prepared.project_dir() {
+        .Some(proj_cwd) => proj_cwd
+        .None => repo.value
+    }
+    let (repo_root, _) = match (try viz.runtime.open_repo(repo_source)) {
         .Ok(pair) => pair
-        .Err(e) => return report_git_error(e)
+        .Err(e) => {
+            viz.cli.PreparedWorktreeRun.abort(move prepared)
+            return report_git_error(e)
+        }
     }
     let branch_str = match move branch_opt {
         .Some(b) => b.value
         .None => {
             let .Ok(seed) = try std.sys.Random.bytes(4) else {
+                viz.cli.PreparedWorktreeRun.abort(move prepared)
                 std.sys.Stdio.eprintln("failed to generate branch name")
                 return 1
             }
@@ -331,30 +349,49 @@ fn run_in_worktree(
     }
     let branch = match (try viz.runtime.BranchName.parse(branch_str)) {
         .Ok(b) => b
-        .Err(e) => return report_git_error(e)
+        .Err(e) => {
+            viz.cli.PreparedWorktreeRun.abort(move prepared)
+            return report_git_error(e)
+        }
     }
-    let wt_base = std.path.join(state_dir, "worktrees")
-    std.sys.Fs.make_dir_all(wt_base) catch {
-        std.sys.IoError { kind, path, .. } => return report_worktree_error(.Io { kind, path })
+    let wt_repo_base = std.path.join(std.path.join(state_dir, "worktrees"), repo_hash_dir(repo_root.path))
+    if (try std.sys.Fs.make_dir_all(wt_repo_base)) is .Err(std.sys.IoError { kind, path, .. }) {
+        viz.cli.PreparedWorktreeRun.abort(move prepared)
+        return report_worktree_error(.Io { kind, path })
     }
-    let abs_base = std.sys.Fs.resolve(wt_base) catch {
-        std.sys.IoError { kind, path, .. } => return report_worktree_error(.Io { kind, path })
+    let abs_base = match (try std.sys.Fs.resolve(wt_repo_base)) {
+        .Ok(p) => p
+        .Err(std.sys.IoError { kind, path, .. }) => {
+            viz.cli.PreparedWorktreeRun.abort(move prepared)
+            return report_worktree_error(.Io { kind, path })
+        }
     }
     let target_path = std.path.join(abs_base, sanitize_branch_dir(branch.value))
     let created = match (try viz.runtime.create_worktree(repo_root.clone(), target_path, branch, .None, viz.runtime.WorktreeConfig.default())) {
         .Ok(c) => c
-        .Err(e) => return report_worktree_error(e)
+        .Err(e) => {
+            viz.cli.PreparedWorktreeRun.abort(move prepared)
+            return report_worktree_error(e)
+        }
     }
-    run_args.cwd = .Some(viz.cli.DirArg { value: created.path.path.clone() })
-    let code = match (try viz.cli.run_action(.Run(run_args), socket, json, machine_id)) {
+    let token = UnadmittedWorktree { repo_root, created }
+    if prepared.allocate_thread() is .Err(code) {
+        UnadmittedWorktree.rollback(move token)
+        viz.cli.PreparedWorktreeRun.abort(move prepared)
+        return code
+    }
+    // Linear handoff: commit worktree ownership BEFORE Relocate or Submit can reach the server.
+    // From this point on, `token` is consumed and rollback is statically impossible.
+    let admitted = UnadmittedWorktree.commit(move token)
+    let code = match (try viz.cli.PreparedWorktreeRun.finish_admitted(move prepared, admitted.path)) {
         .Ok(rc) => rc
         .Err(io_err) => {
-            rollback_created_worktree(repo_root, created)
+            std.sys.Stdio.eprintln("worktree preserved at ${admitted.path} (branch ${admitted.branch})")
             fail io_err
         }
     }
     if code != 0u8 {
-        rollback_created_worktree(repo_root, created)
+        std.sys.Stdio.eprintln("worktree preserved at ${admitted.path} (branch ${admitted.branch})")
     }
     code
 }

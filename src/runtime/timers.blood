@@ -101,12 +101,35 @@ pub fn compute_repeating_next_due(
     next_cron_due(parsed, now, zone, gap, fold)
 }
 
+priv const MAX_MISSING_TZ_CACHE: u64 = 256u64
+
 pub fn load_timezone(mut zones: Map<str, time.TimeZone>, tz: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
     if !time.is_valid_zone_name(tz) { return .None }
     if tz == "UTC" || tz == "Etc/UTC" { return .Some(time.TimeZone.utc()) }
     if zones.lookup(tz) is .Some(cached) { return .Some(cached) }
     let loaded_opt: Option<time.TimeZone> = try time.load_system(tz)
     let .Some(loaded) = loaded_opt else { return .None }
+    zones.insert(tz.clone(), loaded.clone())
+    .Some(loaded)
+}
+
+/// Loads `tz` with a bounded negative cache so invalid/missing zone names never hammer disk.
+pub fn load_timezone_cached(
+    mut zones: Map<str, time.TimeZone>,
+    mut missing: Set<str>,
+    tz: str,
+) -> Option<time.TimeZone> needs { std.sys.Fs } {
+    if !time.is_valid_zone_name(tz) { return .None }
+    if tz == "UTC" || tz == "Etc/UTC" { return .Some(time.TimeZone.utc()) }
+    if zones.lookup(tz) is .Some(cached) { return .Some(cached) }
+    if missing.contains(tz) { return .None }
+    let loaded_opt: Option<time.TimeZone> = try time.load_system(tz)
+    let .Some(loaded) = loaded_opt else {
+        if missing.len() < MAX_MISSING_TZ_CACHE {
+            let _ = missing.insert(tz.clone())
+        }
+        return .None
+    }
     zones.insert(tz.clone(), loaded.clone())
     .Some(loaded)
 }
@@ -244,14 +267,17 @@ priv fn advance_repeating(
 }
 
 /// Computes the next due firing plan without mutating `b`. Call `commit_fire_plan`
-/// after persisting the firing atomically in SQLite.
+/// after persisting the firing atomically in SQLite. Any timer ID in `skip` is bypassed
+/// without mutating `b.entries` or `b.fired`.
 pub fn TimerBook.next_fire_plan(
     b: TimerBook,
     now: viz.contract.Timestamp,
     zones: Map<str, time.TimeZone>,
+    skip: Set<viz.contract.TimerId> = Set.new<viz.contract.TimerId>(),
 ) -> Option<TimerFirePlan> {
     let due_ids: Vec<(viz.contract.Timestamp, viz.contract.TimerId)> = []
     for id in b.entries.keys_view() {
+        if skip.contains(id) { continue }
         if b.entries.get_view(id) is .Some(entry) {
             if entry.next_due.value <= now.value {
                 due_ids.push((entry.next_due, id))

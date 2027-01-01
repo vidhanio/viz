@@ -158,6 +158,7 @@ priv struct TurnState {
     priv label: str
     priv exit_code: Option<u8>
     priv output: str
+    priv output_truncated: bool
     priv diagnostic: str
 }
 
@@ -176,6 +177,7 @@ priv fn follow_state(c: viz.client.Client, project_id: u64, thread_id: u64, turn
             label: item.status.as_str(),
             exit_code,
             output: item.output.clone(),
+            output_truncated: item.output_truncated,
             diagnostic: item.diagnostic.clone(),
         })
     }
@@ -277,6 +279,7 @@ fn follow_sent(project_id: u64, thread_id: u64, turn: u64, json: bool, mut link:
                         label: status.as_str(),
                         exit_code,
                         output: page.entries[1].text.clone(),
+                        output_truncated: false,
                         diagnostic: page.entries[2].text.clone(),
                     })
                 } else {
@@ -295,8 +298,20 @@ fn follow_sent(project_id: u64, thread_id: u64, turn: u64, json: bool, mut link:
                 }
             }
             if state.exit_code is .Some(code) {
+                let final_output = state.output.clone()
+                if state.output_truncated {
+                    link.read(mut c, viz.client.page(t, .Turn, turn, 3))?
+                    let page = c.reading()
+                    if page.entries.len() == 3 && page.entries[1].kind == .Assistant {
+                        final_output = page.entries[1].text.clone()
+                    }
+                }
+                if !json && final_output.len() > offset {
+                    std.sys.Stdio.write_out(final_output[offset..final_output.len()])?
+                    offset = final_output.len()
+                }
                 if json {
-                    let encoded = std.json.encode(RunResult { project: project_id, thread: thread_id, turn, status: state.label, output: state.output, diagnostic: state.diagnostic.clone() })
+                    let encoded = std.json.encode(RunResult { project: project_id, thread: thread_id, turn, status: state.label, output: final_output, diagnostic: state.diagnostic.clone() })
                     std.sys.Stdio.write_out("$encoded\n")?
                 } else if code == 0 {
                     std.sys.Stdio.write_out("\n")?
@@ -348,7 +363,7 @@ fn follow(key: str, prompt: str, attachments: [PathArg], options: FollowOptions,
         return 0
     }
     let .Accepted(_) = c.outcome(cmd.id) else { fail .Lost }
-    let _ = link.refresh(mut c)?
+    refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
     if match_started_turn(c, cmd.id.session.value, cmd.id.sequence) is .Some(turn_rev) {
         return follow_sent(t.project.value, t.thread.value, turn_rev, options.json, mut link, mut c)?
     }

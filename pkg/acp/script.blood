@@ -7,6 +7,14 @@ pub struct Script {
     priv opened: str = ""
     priv v2: bool = false
     priv steering: bool = false
+    priv model: str = "script-default"
+    priv effort: str = "medium"
+}
+
+priv fn Script.config_options_json(a: Script) -> str {
+    let model = std.json.encode(a.model)
+    let effort = std.json.encode(a.effort)
+    "[{\"id\":\"model\",\"category\":\"model\",\"name\":\"Model\",\"type\":\"select\",\"currentValue\":$model,\"options\":[{\"value\":\"script-default\",\"name\":\"Script Default\"},{\"value\":\"script-fast\",\"name\":\"Script Fast\"}]},{\"id\":\"effort\",\"category\":\"thought_level\",\"name\":\"Effort\",\"type\":\"select\",\"currentValue\":$effort,\"options\":[{\"value\":\"low\",\"name\":\"Low\"},{\"value\":\"medium\",\"name\":\"Medium\"},{\"value\":\"high\",\"name\":\"High\"}]}]"
 }
 
 priv fn answer(id: jsonrpc.Id, body: str) -> str fails { jsonrpc.Error } {
@@ -88,22 +96,40 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
                 return [jsonrpc.encode_response(jsonrpc.Response.err(id, jsonrpc.RpcError.new(-32002, "session not found")))?]
             }
             a.opened = "load"
-            [chunk("history")?, answer(id, "{}")?]
+            let cfg = a.config_options_json()
+            [chunk("history")?, answer(id, "{\"configOptions\":$cfg}")?]
         }
         "session/resume" => {
             if params.field("sessionId")?.as_str()? != "s" {
                 return [jsonrpc.encode_response(jsonrpc.Response.err(id, jsonrpc.RpcError.new(-32002, "session not found")))?]
             }
             a.opened = "resume"
+            let cfg = a.config_options_json()
             if params.opt_field("replayFrom")?.is_some() {
-                return [chunk("history")?, update("{\"sessionUpdate\":\"replay_complete\"}")?, answer(id, "{}")?]
+                return [chunk("history")?, update("{\"sessionUpdate\":\"replay_complete\"}")?, answer(id, "{\"configOptions\":$cfg}")?]
             }
-            [answer(id, "{}")?]
+            [answer(id, "{\"configOptions\":$cfg}")?]
         }
         "session/new" => {
             a.opened = "new"
-            let cfg = "[{\"id\":\"model\",\"category\":\"model\",\"name\":\"Model\",\"type\":\"select\",\"currentValue\":\"script-default\",\"options\":[{\"value\":\"script-default\",\"name\":\"Script Default\"},{\"value\":\"script-fast\",\"name\":\"Script Fast\"}]},{\"id\":\"effort\",\"category\":\"thought_level\",\"name\":\"Effort\",\"type\":\"select\",\"currentValue\":\"medium\",\"options\":[{\"value\":\"low\",\"name\":\"Low\"},{\"value\":\"medium\",\"name\":\"Medium\"},{\"value\":\"high\",\"name\":\"High\"}]}]"
+            let cfg = a.config_options_json()
             [answer(id, "{\"sessionId\":\"s\",\"configOptions\":$cfg}")?]
+        }
+        "session/set_config_option" => {
+            if params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
+            let config_id = params.field("configId")?.as_str()?
+            let val = params.field("value")?.as_str()?
+            if config_id == "model" && !val.is_empty() && val != "refuse-model" {
+                a.model = val
+                let cfg = a.config_options_json()
+                return [answer(id, "{\"configOptions\":$cfg}")?]
+            }
+            if config_id == "effort" && !val.is_empty() && val != "refuse-effort" {
+                a.effort = val
+                let cfg = a.config_options_json()
+                return [answer(id, "{\"configOptions\":$cfg}")?]
+            }
+            [jsonrpc.encode_response(jsonrpc.Response.err(id, jsonrpc.RpcError.invalid_params("unsupported config option")))?]
         }
         "session/prompt" => {
             if a.held.is_some() || params.field("sessionId")?.as_str()? != "s" { fail NotFound {} }
@@ -146,7 +172,13 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
             } else {
                 let version = if a.v2 { "v2" } else { "v1" }
                 let opened = a.opened.clone()
-                if verb == "protocol" { frames.push(chunk(" $version $opened")?) } else { frames.push(chunk(" $text")?) }
+                if verb == "protocol" {
+                    frames.push(chunk(" $version $opened")?)
+                } else if verb == "config" {
+                    frames.push(chunk(" model=${a.model} effort=${a.effort}")?)
+                } else {
+                    frames.push(chunk(" $text")?)
+                }
                 frames.push(a.stop(id, "end_turn")?)
             }
             frames

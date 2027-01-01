@@ -863,11 +863,11 @@ priv fn dr_collect_completed_replies(
             }
             .Some((.Interrupted, diag)) => {
                 let .Some(route) = d.reply_routes.remove(key) else { continue }
-                let note = if diag.is_empty() {
-                    "Unable to complete request (turn interrupted)."
-                } else {
-                    "Unable to complete request: $diag"
+                if !diag.is_empty() {
+                    let end = diag.floor_char_boundary(std.num.min(diag.len(), viz.contract.MAX_DIAGNOSTIC))
+                    dr_log(d, ops, route.connector, .Warn, "discord_turn_interrupted_diag", diag[0..end].clone(), .Some(target.thread))
                 }
+                let note = "Turn interrupted; check server logs for details."
                 if dr_enqueue_reply_chunks(mut d, r, ops, target, route, note, .Warn, "discord_reply_interrupted") {
                     did_work = true
                 }

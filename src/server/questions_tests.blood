@@ -219,7 +219,7 @@ test "State integrates QuestionBook, prevents plain-text approval, and tracks ta
     // CancelTask transitions running cancellable task to cancelling; repeating fails NotRunning.
     let cancel_cmd = viz.contract.Command { id: q_op(1, 5), machine, target: t1, intent: .CancelTask(viz.contract.TaskId { value: "tool-1" }) }
     let cancel_plan = s.decide(cancel_cmd, q_ts(12))
-    assert(cancel_plan.cancelled_task() == .Some((viz.contract.TaskId { value: "tool-1" }, .Tool)))
+    assert(cancel_plan.cancelled_task() == .Some((viz.contract.TaskId { value: "tool-1" }, .Tool, viz.contract.SessionGen { value: 1 })))
     let .Some(cancel_res) = s.commit(move cancel_plan) else { assert false; return }
     assert(cancel_res.reply.result is .Accepted(_))
     assert(s.snapshot_view().tasks[0].status == .Cancelling)

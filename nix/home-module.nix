@@ -1,7 +1,6 @@
 { self }:
 {
   config,
-  options,
   lib,
   pkgs,
   ...
@@ -9,11 +8,8 @@
 let
   cfg = config.programs.viz;
   format = pkgs.formats.toml { };
-  # Only settings trigger a server restart; a theme change is picked up by clients.
   generated = format.generate "viz-config.toml" cfg.settings;
-  settings = cfg.settings // lib.optionalAttrs (cfg.theme != null) { inherit (cfg) theme; };
-  slots = map (digit: "base0${digit}") (lib.stringToCharacters "0123456789ABCDEF");
-  stylix = options ? stylix && config.stylix.enable && config.stylix.autoEnable;
+  quoteSystemdEnv = key: value: ''"${key}=${lib.escape [ "\\" "\"" ] value}"'';
   env = {
     VIZ_STATE = cfg.stateDirectory;
     VIZ_CONFIG = "${config.xdg.configHome}/viz/config.toml";
@@ -32,47 +28,40 @@ in
       type = lib.types.str;
       default = "${config.xdg.stateHome}/viz";
       defaultText = lib.literalExpression "config.xdg.stateHome + \"/viz\"";
-      description = "Absolute path for the database, socket, worktrees and bot homes.";
+      description = "Absolute path for the database, socket, worktrees and logs.";
     };
     settings = lib.mkOption {
       inherit (format) type;
       default = { };
       example = lib.literalExpression ''
         {
-          default_harness = "claude-deepseek";
-          secrets.opencode = "/run/secrets/opencode";
-          usage.opencode-go.token = "opencode";
-          harnesses.claude-deepseek = {
-            name = "Claude Code (DeepSeek)";
-            command = [ "claude-agent-acp" ];
-            icon = "deepseek";
-            usage = [ "opencode-go" ];
-            env.ANTHROPIC_API_KEY.secret = "opencode";
+          machine_id = 1;
+          default_harness = "claude";
+          sessions = {
+            idle_timeout = "15m";
+            max_idle = 8;
+            max_background = 4;
+          };
+          harnesses.claude = {
+            program = "claude-agent-acp";
+            args = [ "--stdio" ];
+            acp_version = 2;
+            models = [ "sonnet" "opus" ];
+            efforts = [ "low" "medium" "high" ];
+            default_model = "sonnet";
+            default_effort = "medium";
+          };
+          presets.fast = {
+            harness = "claude";
+            model = "sonnet";
+            effort = "low";
           };
         }
       '';
       description = ''
-        TOML settings for viz. Give each secret a name and a file path.
-        Declare each subscription under usage. Set enabled to false to pause checks.
-        Choose an icon and list subscriptions in display order for each harness.
-      '';
-    };
-    theme = lib.mkOption {
-      type = lib.types.nullOr (
-        lib.types.submodule {
-          options = lib.genAttrs slots (
-            slot:
-            lib.mkOption {
-              type = lib.types.strMatching "#?[0-9a-fA-F]{6}";
-              description = "The ${slot} colour.";
-            }
-          );
-        }
-      );
-      default = if stylix then lib.getAttrs slots config.lib.stylix.colors.withHashtag else null;
-      defaultText = lib.literalMD "the Stylix scheme when Stylix is on, otherwise viz's own colours";
-      description = ''
-        A Base16 scheme for every viz client. It is written into config.toml as [theme], and changing it doesn't restart the server.
+        TOML settings written to `config.toml` and validated by `viz server validate`.
+        Supported top-level keys: `machine_id`, `harness`, `acp_version`, `default_harness`,
+        `sessions`, `harnesses`, `presets`, `connectors`, and `machines`.
       '';
     };
     environmentFile = lib.mkOption {
@@ -93,7 +82,7 @@ in
     home.activation.vizWorkspace = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
       run ${pkgs.coreutils}/bin/mkdir -m 700 -p -- ${lib.escapeShellArg cfg.stateDirectory}
     '';
-    xdg.configFile."viz/config.toml".source = format.generate "viz-config.toml" settings;
+    xdg.configFile."viz/config.toml".source = generated;
     systemd.user.sockets.viz = lib.mkIf cfg.server.enable {
       Unit.Description = "viz workspace socket";
       Socket = {
@@ -117,18 +106,18 @@ in
         X-SwitchMethod = "restart";
       };
       Service = {
-        Type = "notify-reload";
-        NotifyAccess = "main";
+        Type = "notify";
+        NotifyAccess = "all";
         ExecStart = "${lib.getExe cfg.package} server run";
-        Environment = lib.mapAttrsToList (key: value: "${key}=${value}") env;
+        Environment = lib.mapAttrsToList quoteSystemdEnv env;
         WatchdogSec = "60s";
         TimeoutStartSec = "90s";
         TimeoutStopSec = "30s";
         Restart = "on-failure";
         RestartSec = 5;
         RestartPreventExitStatus = [
+          1
           2
-          6
         ];
         SyslogIdentifier = "viz";
         UMask = "0077";

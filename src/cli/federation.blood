@@ -49,7 +49,7 @@ priv struct FederatedProjectJson {
     priv machine_id: u64
     priv is_local: bool
     priv project: u64
-    priv lead: u64
+    priv lead: Option<u64>
     priv name: str
     priv cwd: str
 }
@@ -416,16 +416,6 @@ priv fn fed_peer_project_name(fed: viz.client.FederatedClient, machine_id: u64, 
     "$project_id"
 }
 
-priv fn fed_peer_lead_id(fed: viz.client.FederatedClient, machine_id: u64, project_id: u64) -> u64 {
-    let .Some(snap) = fed.peer_snapshot(viz.client.machine(machine_id)) else { return project_id }
-    for t in snap.catalog.threads {
-        if t.target.project.value == project_id && t.kind == .Lead {
-            return t.target.thread.value
-        }
-    }
-    project_id
-}
-
 priv enum ProjectFilterCheck {
     Ok(Map<u64, u64>)
     NotFound(str)
@@ -584,7 +574,7 @@ priv fn write_federated_projects(
     let projects: Vec<FederatedProjectJson> = []
     for fp in fed.visible_projects() {
         let ws = fp.workspace
-        let lead = fed_peer_lead_id(fed, fp.machine.value, ws.id.value)
+        let lead = fed.peer_project_lead(fp.machine, ws.id.value)
         projects.push(FederatedProjectJson {
             machine: fp.machine_name.value.clone(),
             machine_id: fp.machine.value,

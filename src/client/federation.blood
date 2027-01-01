@@ -224,6 +224,12 @@ pub fn FederatedClient.peer_snapshot(f: FederatedClient, machine: viz.contract.M
     .Some(peer.client.view)
 }
 
+/// Returns the authoritative lead thread ID for `project_id` on `machine`, if any.
+pub fn FederatedClient.peer_project_lead(f: FederatedClient, machine: viz.contract.Machine, project_id: u64) -> Option<u64> {
+    let .Some(peer) = f.peers.get_view(machine) else { return .None }
+    catalog_lead_id(peer.client.view.catalog, project_id)
+}
+
 /// Marks a registered peer incompatible and disconnects its `Client`.
 pub fn FederatedClient.mark_incompatible(mut f: FederatedClient, machine: viz.contract.Machine, reason: str) fails { RouteError } {
     let updated = f.peers.modify(machine) { mut peer =>

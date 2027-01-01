@@ -291,7 +291,7 @@ pub struct Plan {
     priv added_timer: Option<viz.contract.TimerInfo> = .None
     priv removed_timer: Option<viz.contract.TimerId> = .None
     priv answered_question: Option<(viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> = .None
-    priv cancelled_task: Option<(viz.contract.TaskId, viz.contract.TaskKind)> = .None
+    priv cancelled_task: Option<(viz.contract.TaskId, viz.contract.TaskKind, viz.contract.SessionGen)> = .None
     priv added_watch: Option<viz.contract.WatchInfo> = .None
     priv removed_watch: Option<viz.contract.SubscriptionId> = .None
     priv relayed_message: Option<RelayedMessage> = .None
@@ -319,7 +319,7 @@ priv struct Validated {
     priv watches: Option<Vec<viz.contract.WatchInfo>> = .None
     priv answered_question: Option<(viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> = .None
     priv questions: Option<Vec<viz.contract.PendingQuestion>> = .None
-    priv cancelled_task: Option<(viz.contract.TaskId, viz.contract.TaskKind)> = .None
+    priv cancelled_task: Option<(viz.contract.TaskId, viz.contract.TaskKind, viz.contract.SessionGen)> = .None
     priv added_watch: Option<viz.contract.WatchInfo> = .None
     priv removed_watch: Option<viz.contract.SubscriptionId> = .None
     priv next_project: u64 = 2
@@ -410,10 +410,10 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
         }
         .CancelTask(task_id) => {
             if state.is_transfer_frozen(command.target) { fail .Busy }
-            let kind = state.validate_cancel_task(command.target, task_id)?
+            let (kind, session_gen) = state.validate_cancel_task(command.target, task_id)?
             return Validated {
                 target: command.target,
-                cancelled_task: .Some((task_id.clone(), kind)),
+                cancelled_task: .Some((task_id.clone(), kind, session_gen)),
                 next_project: np,
                 next_thread: nt,
                 next_watch: nw,
@@ -827,9 +827,9 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 questions_changed = true
             }
         }
-        if plan.cancelled_task is .Some((task_id, _)) {
+        if plan.cancelled_task is .Some((task_id, _, session_gen)) {
             for task in mut s.snapshot.tasks {
-                if task.target == change.target && task.id == task_id {
+                if task.target == change.target && task.id == task_id && task.session_gen == session_gen {
                     task.status = .Cancelling
                     task.cancellable = false
                     task_deltas.push(.Task(task.clone()))
@@ -1059,7 +1059,7 @@ pub fn Plan.created_bot_view(p: Plan) -> Option<view viz.contract.Conversation> 
 pub fn Plan.answered_question_view(p: Plan) -> Option<view (viz.contract.QuestionId, viz.contract.QuestionStatus, viz.contract.AnswerValue)> from { p } {
     match p.answered_question { .Some(v) => .Some(v), .None => .None }
 }
-pub fn Plan.cancelled_task(p: Plan) -> Option<(viz.contract.TaskId, viz.contract.TaskKind)> { p.cancelled_task.clone() }
+pub fn Plan.cancelled_task(p: Plan) -> Option<(viz.contract.TaskId, viz.contract.TaskKind, viz.contract.SessionGen)> { p.cancelled_task.clone() }
 
 pub fn Plan.selected(p: Plan) -> Option<viz.contract.AgentSelection> {
     if p.resolved_selection is .Some(sel) { return .Some(sel.clone()) }

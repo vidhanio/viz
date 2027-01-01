@@ -48,6 +48,9 @@ pub fn CommitOid.short(c: CommitOid) -> str {
     if c.value.len() <= 7u64 { c.value.clone() } else { c.value[0u64..7u64].clone() }
 }
 
+pub const MAX_GIT_DIFF_FILE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_GIT_QUOTE_FILE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
 @derive(Eq, Show)
 pub enum GitError {
     NotARepo { path: str }
@@ -56,6 +59,7 @@ pub enum GitError {
     InvalidOid { value: str }
     InvalidScope { detail: str }
     InvalidLineRange { start_line: u64, end_line: u64, max_line: u64 }
+    UnsafePath { path: str, detail: str }
     NotFound { path: str }
     BinaryFile { path: str }
     Git { error: git.Error }
@@ -179,6 +183,49 @@ pub fn quote_file_lines(path: str, content: str, start_line: u64, end_line: u64)
         end_line,
         excerpt: std.text.join(picked, "\n"),
     }
+}
+
+priv fn git_map_safe_quote_error(raw: str, err: SafePathError) -> GitError {
+    match err {
+        .UnsafePath(_) => .UnsafePath { path: raw.clone(), detail: "path must be a safe relative path inside the repository (and outside .git)" }
+        .NotADirectory(_) => .UnsafePath { path: raw.clone(), detail: "path component is a symlink or not a real directory" }
+        .NotARegularFile(_) => .UnsafePath { path: raw.clone(), detail: "symlinks and non-regular files cannot be quoted" }
+        .NotFound(_) => .NotFound { path: raw.clone() }
+        .Io(std.sys.IoError { kind, path, .. }) => .Io { kind, path: path.clone() }
+    }
+}
+
+/// Safely reads and quotes a line range from a regular file inside a repository.
+/// Rejects path traversal, `.git` paths, symlinks (intermediate or leaf), binary files,
+/// and files exceeding `MAX_GIT_QUOTE_FILE_BYTES`.
+pub fn quote_repo_file(root: RepoRoot, file_arg: str, start_line: u64, end_line: u64) -> QuotedChange needs { std.sys.Fs } fails { GitError } {
+    let (repo_root, _) = open_repo(root.path)?
+    let raw = file_arg.trim()
+    if raw.is_empty() || raw.contains("\0") {
+        fail .UnsafePath { path: file_arg.clone(), detail: "file path must be non-empty and must not contain NUL bytes" }
+    }
+    let rel_raw = if raw.starts_with("/") {
+        std.path.relative(repo_root.path, std.path.normalize(raw))
+    } else {
+        std.path.normalize(raw)
+    }
+    let safe_rel = SafeRelPath.parse(rel_raw) catch {
+        err => fail git_map_safe_quote_error(file_arg, err)
+    }
+    let _ = verify_rel_path_no_symlinks(repo_root.path, safe_rel, true) catch {
+        err => fail git_map_safe_quote_error(safe_rel.value, err)
+    }
+    let abs = safe_rel.resolve_under(repo_root.path)
+    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_GIT_QUOTE_FILE_BYTES) catch {
+        std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
+    }
+    for b in raw_bytes.view_of() {
+        if b == 0u8 { fail .BinaryFile { path: safe_rel.value.clone() } }
+    }
+    let content = std.text.from_utf8(std.bytes.Bytes.into_vec(move raw_bytes)) catch {
+        std.Malformed { .. } => fail .BinaryFile { path: safe_rel.value.clone() }
+    }
+    quote_file_lines(safe_rel.value, content, start_line, end_line)?
 }
 
 @derive(Eq)
@@ -349,6 +396,14 @@ priv fn read_blob_opt(mut store: git.object.Store, oid: Option<git.Oid>) -> Vec<
     }
 }
 
+priv fn read_diff_side(mut store: git.object.Store, mode: u32, oid: Option<git.Oid>) -> Vec<u8> needs { std.sys.Fs } fails { GitError } {
+    if mode == 0o160000u32 {
+        let .Some(id) = oid else { return [] }
+        return std.bytes.of_str("Subproject commit ${id.to_hex()}\n")
+    }
+    read_blob_opt(mut store, oid)?
+}
+
 priv fn read_worktree_file(root: str, rel_path: str) -> Option<(u32, Vec<u8>)> needs { std.sys.Fs } fails { GitError } {
     let abs = std.path.join(root, rel_path)
     let st = match (try std.sys.Fs.lstat(abs)) {
@@ -363,7 +418,7 @@ priv fn read_worktree_file(root: str, rel_path: str) -> Option<(u32, Vec<u8>)> n
         }
         .Dir | .Other => .None
         .File => {
-            let data = std.sys.Fs.read_regular_bounded_nofollow(abs, std.u64.MAX) catch {
+            let data = std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_GIT_DIFF_FILE_BYTES) catch {
                 std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
             }
             let mode: u32 = if (st.mode.to_u32() & 0o111u32) != 0u32 { 0o100755u32 } else { 0o100644u32 }
@@ -381,8 +436,8 @@ fn assemble_diff(scope: DiffScope, move files: Vec<FilePatch>) -> DiffResult {
 priv fn render_store_diffs(mut store: git.object.Store, diffs: Vec<git.diff.FileDiff>, context: u64) -> Vec<FilePatch> needs { std.sys.Fs } fails { GitError } {
     let out: Vec<FilePatch> = []
     for fd in diffs {
-        let old_data = read_blob_opt(mut store, fd.old_oid)?
-        let new_data = read_blob_opt(mut store, fd.new_oid)?
+        let old_data = read_diff_side(mut store, fd.old_mode, fd.old_oid)?
+        let new_data = read_diff_side(mut store, fd.new_mode, fd.new_oid)?
         out.push(build_file_patch(fd.path, fd.kind, fd.old_mode, fd.new_mode, fd.old_oid, fd.new_oid, old_data.view_of(), new_data.view_of(), context))
     }
     out
@@ -451,7 +506,11 @@ priv fn compute_working_tree_diff(
             .Some(tid) => {
                 let loaded: Option<(u32, Option<git.Oid>, Vec<u8>)> = try {
                     let ent = store.read_tree_path(tid, p)?
-                    let data = store.read_blob(ent.oid)?
+                    let data = if ent.mode == 0o160000u32 {
+                        std.bytes.of_str("Subproject commit ${ent.oid.to_hex()}\n")
+                    } else {
+                        store.read_blob(ent.oid)?
+                    }
                     (ent.mode, .Some(ent.oid), move data)
                 }
                 match loaded {
@@ -466,13 +525,20 @@ priv fn compute_working_tree_diff(
                 let oid = git.Oid.hash_object(fmt, .Blob, data.view_of())
                 (m, .Some(oid), move data)
             }
-            .None => (0u32, .None, [])
+            .None => {
+                if old_mode == 0o160000u32 {
+                    continue
+                }
+                (0u32, .None, [])
+            }
         }
         if old_mode == new_mode && std.bytes.eq(old_data.view_of(), new_data.view_of()) { continue }
         let kind: git.diff.DeltaKind = if old_mode == 0u32 {
             .Added
         } else if new_mode == 0u32 {
             .Deleted
+        } else if (old_mode & 0o170000u32) != (new_mode & 0o170000u32) {
+            .TypeChanged
         } else {
             .Modified
         }

@@ -356,7 +356,7 @@ fn tasks_command(args: TasksArgs, json: bool, mut link: viz.connection.PeerLink,
         let t = c.locate(thread_ref.as_key())?
         let cmd = c.cancel_task(t, task_id)
         link.perform(mut c, cmd)?
-        let _ = link.refresh(mut c)?
+        refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
         if json {
             let out = collect_tasks_output(c, t.project.value, t.thread.value, true)
             std.sys.Stdio.write_out("${std.json.encode(out)}\n")?

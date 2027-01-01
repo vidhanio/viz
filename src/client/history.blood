@@ -51,10 +51,14 @@ fn Client.refresh_reading(mut c: Client) {
             if turn.revision != e.turn || turn.target != e.target { continue }
             match e.kind {
                 .Prompt => {}
-                .Assistant => e.text = turn.output.clone()
+                .Assistant => {
+                    // Never overwrite a longer authoritative history body with a 32 KiB live preview.
+                    if turn.output.len() > e.text.len() {
+                        e.text = turn.output.clone()
+                    }
+                }
                 .State(_) => {
-                    e.kind = .State(turn.status)
-                    e.text = turn.diagnostic.clone()
+                    // Historical `.State(_)` entries are immutable once read.
                 }
             }
         }

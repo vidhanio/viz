@@ -104,3 +104,16 @@ pub fn transfer_id_from_uuid(u: std.Uuid) -> viz.contract.TransferId {
 pub fn project_id(value: u64) -> viz.contract.Project {
     viz.contract.Project { value }
 }
+
+fn catalog_lead_id(catalog: view viz.contract.Catalog, project_id: u64) -> Option<u64> {
+    for t in catalog.threads {
+        if t.target.project.value == project_id && t.kind == .Lead {
+            return .Some(t.target.thread.value)
+        }
+    }
+    .None
+}
+
+pub fn Client.project_lead(c: Client, project_id: u64) -> Option<u64> {
+    catalog_lead_id(c.view.catalog, project_id)
+}

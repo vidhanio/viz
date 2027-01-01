@@ -29,8 +29,9 @@ pub linear struct Runtime {
     priv blobs: BlobStore
     priv listener: viz.transport.Listener
     priv zones: Map<str, time.TimeZone>
+    priv missing_zones: Set<str> = Set.new<str>()
     priv pending_answers: Vec<(viz.contract.Target, viz.contract.QuestionId, viz.contract.AnswerValue)> = []
-    priv pending_cancels: Vec<(viz.contract.Target, viz.contract.TaskId, viz.contract.TaskKind)> = []
+    priv pending_cancels: Vec<(viz.contract.Target, viz.contract.TaskId, viz.contract.TaskKind, viz.contract.SessionGen)> = []
     priv pending_wipes: Vec<viz.contract.Target> = []
     priv connector_statuses: Vec<viz.contract.ConnectorInfo> = []
     priv stopped: bool = false
@@ -90,6 +91,7 @@ pub fn Runtime.open(
     }
     let blobs = BlobStore.new(resolved_blob_dir, blob_limits)
     let zones = Map.new<str, time.TimeZone>()
+    let missing_zones = Set.new<str>()
     let init_tzs: Vec<str> = []
     for timer in store.state.snapshot_view().timers {
         if timer.kind is .Repeating { tz, .. } {
@@ -97,7 +99,7 @@ pub fn Runtime.open(
         }
     }
     for tz in init_tzs {
-        let _ = load_timezone(mut zones, tz)
+        let _ = load_timezone_cached(mut zones, mut missing_zones, tz)
     }
     let taken_fd = std.mem.replace(mut activated, viz.transport.ActivatedSocket.none())
     let listener = if taken_fd.is_some() {
@@ -107,7 +109,7 @@ pub fn Runtime.open(
         cleanup_stale_socket(socket)?
         viz.transport.Listener.bind(socket)?
     }
-    Runtime { store, state_dir, blobs, listener, zones }
+    Runtime { store, state_dir, blobs, listener, zones, missing_zones }
 }
 
 pub fn Runtime.set_agent_catalog(mut r: Runtime, catalog: viz.contract.AgentCatalog) {
@@ -171,7 +173,7 @@ pub fn Runtime.submit_internal(
     now: viz.contract.Timestamp,
 ) -> viz.contract.Reply needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
     if r.stopped { fail Error.Interrupted }
-    let repeating_due = compute_repeating_due(cmd, now, mut r.zones)
+    let repeating_due = compute_repeating_due_cached(cmd, now, mut r.zones, mut r.store.missing_zones)
     let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)
     let proposal = prepare(r.store, canon_cmd, now, valid_directory(canon_cmd), repeating_due, blobs_ok)?
     r.stopped = true
@@ -185,8 +187,8 @@ pub fn Runtime.submit_internal(
     if effects.answered is .Some((qid, val)) {
         r.pending_answers.push((effects.reply.command.target, qid, val))
     }
-    if effects.cancelled_task is .Some((task_id, kind)) {
-        r.pending_cancels.push((effects.reply.command.target, task_id, kind))
+    if effects.cancelled_task is .Some((task_id, kind, session_gen)) {
+        r.pending_cancels.push((effects.reply.command.target, task_id, kind, session_gen))
     }
     if effects.wiped_target is .Some(wt) {
         r.pending_wipes.push(wt)
@@ -244,9 +246,13 @@ pub fn Runtime.close(move r: Runtime) needs { std.sys.Net, std.sys.Fs } fails { 
     listener.close()?
 }
 
-pub fn Runtime.accept(mut r: Runtime) -> viz.transport.PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+pub fn Runtime.accept(mut r: Runtime, now_ns: u64 = 0u64) -> viz.transport.PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
     if r.stopped { fail .Closed }
-    r.listener.accept()?
+    r.listener.accept(now_ns)?
+}
+
+pub fn Runtime.sweep_stalled_peers(mut r: Runtime, now_ns: u64) -> Vec<viz.transport.PeerId> needs { std.sys.Net } {
+    r.listener.sweep_stalled(now_ns)
 }
 
 pub fn Runtime.snapshot(r: Runtime) -> viz.contract.Snapshot {
@@ -432,17 +438,17 @@ pub fn Runtime.handle_request(
 
 // Pump a single peer without waiting for input or buffering output.
 // Any framing or write failure retires that peer only.
-pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.Timestamp) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error, viz.transport.Error } {
+pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.Timestamp, mono_now_ns: u64 = 0u64) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error, viz.transport.Error } {
     if r.stopped { fail .Interrupted }
     errdefer r.listener.drop_peer(id)
-    let .Some(req) = r.listener.read(id)? else { return false }
+    let .Some(req) = r.listener.read(id, mono_now_ns)? else { return false }
     let cursor: Option<viz.contract.SyncSeq> = if req is .Next { r.listener.peer_cursor(id)? } else { .None }
     let response = r.handle_request(req, now, cursor)?
     if response == .Incompatible {
-        r.listener.write(id, .Incompatible)?
+        r.listener.write(id, .Incompatible, mono_now_ns)?
         fail viz.transport.Error.Incompatible
     }
-    r.listener.write(id, response)?
+    r.listener.write(id, response, mono_now_ns)?
     true
 }
 

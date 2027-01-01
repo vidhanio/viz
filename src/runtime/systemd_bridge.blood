@@ -140,7 +140,11 @@ pub fn SystemdBridge.notify_stopping(mut b: SystemdBridge, status: Option<str> =
 }
 
 pub fn SystemdBridge.notify_watchdog_if_due(mut b: SystemdBridge, now_usec: u64) -> bool needs { std.sys.Process } {
-    let events = b.session.tick_watchdog(now_usec)
+    let events = b.session.watchdog_due(now_usec)
     if events.is_empty() { return false }
-    dispatch_notify(b, events)
+    let sent = dispatch_notify(b, events)
+    if sent {
+        b.session.confirm_watchdog_sent(now_usec)
+    }
+    sent
 }

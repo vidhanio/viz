@@ -38,8 +38,19 @@ pub struct Page { pub sessions: Vec<Session>, pub next_cursor: Option<str> }
 @derive(Eq, std.Json)
 pub struct Identity { pub name: str, pub version: str }
 
+priv fn opt_non_null(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let .Some(value) = object.opt_field(key)? else { return .None }
+    if value.kind()? == .Null { return .None }
+    .Some(value)
+}
+
+priv fn opt_non_null_str(object: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(value) = opt_non_null(object, key)? else { return .None }
+    .Some(value.as_str()?)
+}
+
 priv fn marker(object: std.json.Cursor, key: str) -> bool fails { Error, std.json.Bad } {
-    let .Some(value) = object.opt_field(key)? else { return false }
+    let .Some(value) = opt_non_null(object, key)? else { return false }
     if value.kind()? != .Object { fail .Malformed }
     true
 }
@@ -49,22 +60,22 @@ priv fn negotiate(value: std.json.Cursor, offered: Version) -> Capabilities fail
     if (version == 2 && offered != .V2) || (version != 1 && version != 2) { fail .Unsupported }
     let modern = version == 2
     let caps = Capabilities { version: if modern { .V2 } else { .V1 } }
-    if !modern && value.opt_field("_meta")? is .Some(meta) {
-        if meta.opt_field("steering")? is .Some(ext) { caps.steering = ext.bool_or("supported", false)? }
+    if !modern && opt_non_null(value, "_meta")? is .Some(meta) {
+        if opt_non_null(meta, "steering")? is .Some(ext) { caps.steering = ext.bool_or("supported", false)? }
     }
     let empty = std.json.Cursor.new("{}")
-    let agent = if modern { value.field("capabilities")? } else { value.opt_field("agentCapabilities")? ?? empty }
+    let agent = if modern { value.field("capabilities")? } else { opt_non_null(value, "agentCapabilities")? ?? empty }
     if modern && !marker(agent, "session")? { fail .Unsupported }
-    let session = if modern { agent.field("session")? } else { agent.opt_field("sessionCapabilities")? ?? empty }
-    if agent.opt_field("auth")? is .Some(auth) {
+    let session = if modern { agent.field("session")? } else { opt_non_null(agent, "sessionCapabilities")? ?? empty }
+    if opt_non_null(agent, "auth")? is .Some(auth) {
         caps.auth_status = marker(auth, "status")?
         caps.logout = modern || marker(auth, "logout")?
     }
     caps.additional_directories = marker(session, "additionalDirectories")?
     caps.system_prompt = marker(session, "systemPrompt")?
     if modern {
-        if session.opt_field("mcp")? is .Some(mcp) { caps.mcp_http = marker(mcp, "http")? }
-    } else if agent.opt_field("mcpCapabilities")? is .Some(mcp) {
+        if opt_non_null(session, "mcp")? is .Some(mcp) { caps.mcp_http = marker(mcp, "http")? }
+    } else if opt_non_null(agent, "mcpCapabilities")? is .Some(mcp) {
         caps.mcp_http = mcp.bool_or("http", false)?
         caps.mcp_sse = mcp.bool_or("sse", false)?
     }
@@ -76,12 +87,12 @@ priv fn negotiate(value: std.json.Cursor, offered: Version) -> Capabilities fail
     caps.options = marker(session, "options")?
     caps.title = marker(session, "title")?
     if modern {
-        if session.opt_field("prompt")? is .Some(prompt) {
+        if opt_non_null(session, "prompt")? is .Some(prompt) {
             caps.image = marker(prompt, "image")?
             caps.audio = marker(prompt, "audio")?
             caps.embedded_context = marker(prompt, "embeddedContext")?
         }
-    } else if agent.opt_field("promptCapabilities")? is .Some(prompt) {
+    } else if opt_non_null(agent, "promptCapabilities")? is .Some(prompt) {
         caps.image = prompt.bool_or("image", false)?
         caps.audio = prompt.bool_or("audio", false)?
         caps.embedded_context = prompt.bool_or("embeddedContext", false)?

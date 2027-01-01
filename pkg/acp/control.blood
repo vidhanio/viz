@@ -221,6 +221,10 @@ pub fn Client.outstanding(c: Client) -> Option<RequestId> {
     .None
 }
 
+pub fn Client.has_side_pending(c: Client) -> bool {
+    c.side.is_some()
+}
+
 /// RPC cancellation is advisory. Continue matching the eventual response.
 pub fn Client.cancel_request(c: Client, id: RequestId) -> str fails { Error } {
     if c.phase is .Closed { fail .Transport }

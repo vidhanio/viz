@@ -48,7 +48,118 @@
             default = self'.packages.viz;
           };
 
-          checks.viz = self'.packages.viz;
+          checks =
+            let
+              hmLib = pkgs.lib // {
+                hm.dag.entryAfter = _deps: data: data;
+              };
+              hmEval = pkgs.lib.evalModules {
+                specialArgs = {
+                  inherit pkgs;
+                };
+                modules = [
+                  { _module.args.lib = hmLib; }
+                  (
+                    { lib, ... }:
+                    {
+                      options = {
+                        home = {
+                          packages = lib.mkOption {
+                            type = lib.types.listOf lib.types.package;
+                            default = [ ];
+                          };
+                          sessionVariables = lib.mkOption {
+                            type = lib.types.attrsOf lib.types.str;
+                            default = { };
+                          };
+                          activation = lib.mkOption {
+                            type = lib.types.attrsOf lib.types.anything;
+                            default = { };
+                          };
+                        };
+                        xdg = {
+                          configHome = lib.mkOption {
+                            type = lib.types.str;
+                            default = "/tmp/hm-config";
+                          };
+                          stateHome = lib.mkOption {
+                            type = lib.types.str;
+                            default = "/tmp/hm-state";
+                          };
+                          configFile = lib.mkOption {
+                            type = lib.types.attrsOf lib.types.anything;
+                            default = { };
+                          };
+                        };
+                        systemd.user = {
+                          sockets = lib.mkOption {
+                            type = lib.types.attrsOf lib.types.anything;
+                            default = { };
+                          };
+                          services = lib.mkOption {
+                            type = lib.types.attrsOf lib.types.anything;
+                            default = { };
+                          };
+                        };
+                      };
+                    }
+                  )
+                  self.homeModules.viz
+                  {
+                    programs.viz = {
+                      enable = true;
+                      package = self'.packages.viz;
+                      settings = {
+                        machine_id = 1;
+                        default_harness = "claude";
+                        sessions = {
+                          idle_timeout = "15m";
+                          max_idle = 8;
+                          max_background = 4;
+                        };
+                        harnesses.claude = {
+                          program = "claude-agent-acp";
+                          args = [ "--stdio" ];
+                          acp_version = 2;
+                          models = [
+                            "sonnet"
+                            "opus"
+                          ];
+                          efforts = [
+                            "low"
+                            "medium"
+                            "high"
+                          ];
+                          default_model = "sonnet";
+                          default_effort = "medium";
+                        };
+                        presets.fast = {
+                          harness = "claude";
+                          model = "sonnet";
+                          effort = "low";
+                        };
+                      };
+                    };
+                  }
+                ];
+              };
+              hmConfigFile = hmEval.config.xdg.configFile."viz/config.toml".source;
+              hmService = hmEval.config.systemd.user.services.viz.Service;
+            in
+            {
+              viz = self'.packages.viz;
+              home-module-config =
+                assert hmService.Type == "notify";
+                assert hmService.NotifyAccess == "all";
+                assert
+                  hmService.RestartPreventExitStatus == [
+                    1
+                    2
+                  ];
+                pkgs.runCommand "viz-home-module-validate" { } ''
+                  ${pkgs.lib.getExe self'.packages.viz} server validate --config ${hmConfigFile} --json > "$out"
+                '';
+            };
 
           devShells.default = blood.mkDevShell {
             src = ./.;

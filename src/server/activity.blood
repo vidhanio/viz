@@ -91,17 +91,27 @@ fn State.clear_activity_for_scope(mut s: State, scope: viz.contract.Target) {
     s.snapshot.commands = s.snapshot.commands.filter { c => !scope.includes(c.target) }
 }
 
-/// Validates a `CancelTask` request against live tracked tasks for `target`.
-fn State.validate_cancel_task(s: State, target: viz.contract.Target, task_id: viz.contract.TaskId) -> viz.contract.TaskKind fails { viz.contract.Refusal } {
+/// Validates a `CancelTask` request against live tracked tasks for `target`,
+/// qualifying by `(target, id, session_gen)` so an earlier completed task with the
+/// same ID never blocks cancelling a newer session's live task.
+fn State.validate_cancel_task(s: State, target: viz.contract.Target, task_id: viz.contract.TaskId) -> (viz.contract.TaskKind, viz.contract.SessionGen) fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(target) { fail .UnknownThread }
     if task_id.value.is_empty() || task_id.value.len() > viz.contract.MAX_ACTIVITY_TEXT { fail .Invalid }
+    let best: Option<(viz.contract.TaskKind, viz.contract.SessionGen, bool)> = .None
     for task in s.snapshot.tasks {
         if task.target != target || task.id != task_id { continue }
-        if task.status.is_terminal() || task.status == .Cancelling { fail .NotRunning }
-        if !task.cancellable { fail .Invalid }
-        return task.kind
+        if task.status.is_terminal() || task.status == .Cancelling { continue }
+        let take = match best {
+            .None => true
+            .Some((_, prev_gen, _)) => task.session_gen.value >= prev_gen.value
+        }
+        if take {
+            best = .Some((task.kind, task.session_gen, task.cancellable))
+        }
     }
-    fail .NotRunning
+    let .Some((kind, gen, cancellable)) = best else { fail .NotRunning }
+    if !cancellable { fail .Invalid }
+    (kind, gen)
 }
 
 /// Plans registering a new pending question for `target`.

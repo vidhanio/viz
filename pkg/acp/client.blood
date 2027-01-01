@@ -334,7 +334,7 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
             let caps = negotiate(value, offered)?
             if caps.version == .V2 {
                 c.info = .Some(value.field("info")?.decode<Identity>()?)
-            } else if value.opt_field("agentInfo")? is .Some(info) {
+            } else if opt_non_null(value, "agentInfo")? is .Some(info) {
                 c.info = .Some(info.decode<Identity>()?)
             }
             c.capabilities = caps
@@ -344,7 +344,7 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
         .Opening(old) => {
             let session = if old is .Some(saved) { saved.clone() } else { SessionId { value: value.field("sessionId")?.as_str()? } }
             if session.value.is_empty() || session.value.len() > 512 { fail .Malformed }
-            if value.opt_str("sessionId")? is .Some(actual) && actual != session.value { fail .Mismatch }
+            if opt_non_null_str(value, "sessionId")? is .Some(actual) && actual != session.value { fail .Mismatch }
             c.offers = value.decode<Offers>()?
             c.session = session.value.clone()
             c.phase = .Idle
@@ -352,7 +352,7 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
         }
         .Working => {
             if c.capabilities.version == .V1 {
-                if value.opt_field("usage")? is .Some(usage) { c.tokens = .Some(usage.decode<Tokens>()?) }
+                if opt_non_null(value, "usage")? is .Some(usage) { c.tokens = .Some(usage.decode<Tokens>()?) }
                 return c.end(value.field("stopReason")?.as_str()?)
             }
             let message = value.field("messageId")?.as_str()?
@@ -367,6 +367,7 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
 priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.Bad } {
     let params = std.json.Cursor.new(raw)
     let id = params.field("sessionId")?.as_str()?
+    if id.len() > 512 { fail .Malformed }
     let u = params.field("update")?
     let change = Change { update: decode_update(u, c.capabilities.version)?, params: raw.clone() }
     if c.phase is .Opening(.Some(old)) {
@@ -374,6 +375,9 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
         return .Replay(change)
     }
     if id != c.session || id.is_empty() { fail .Mismatch }
+    if change.update is .Config(opts) {
+        c.offers.config_options = opts.clone()
+    }
     if c.phase is .Idle | .Closing { return .Background(change) }
     if !(c.phase is .Working | .Inserted) { fail .Mismatch }
     match change.update {
@@ -392,7 +396,7 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
                 c.phase = .Idle
                 fail .Refused
             }
-            let reason = match (try u.opt_str("stopReason")) {
+            let reason = match (try opt_non_null_str(u, "stopReason")) {
                 .Ok(.Some(r)) => r
                 .Ok(.None) => "end_turn"
                 .Err(e) => {
@@ -432,18 +436,29 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
                     fail .Refused
                 }
                 let result = Action.decode(action, std.json.Cursor.new(raw))?
+                if result is .Configured(opts) {
+                    c.offers.config_options = opts.clone()
+                }
                 return .Controlled(id, result)
             }
             let .Some(id) = c.outstanding() else { fail .Mismatch }
             if response.id.as_i64() != .Some(id.value) { fail .Mismatch }
             let .Result { raw } = response.outcome else {
                 let opening_saved = c.phase is .Opening(.Some(_))
+                let in_session = c.phase is .Working | .Inserted | .Closing
+                let in_ready = c.phase is .Listing | .Deleting
                 c.pending.clear()
                 c.side = .None
                 c.cancelling = false
                 if response.error() is .Some(err) {
                     if err.code == -32800 {
-                        c.phase = .Closed
+                        if in_session {
+                            c.phase = .Idle
+                        } else if in_ready {
+                            c.phase = .Ready
+                        } else {
+                            c.phase = .Closed
+                        }
                         fail .Cancelled
                     }
                     if err.code == -32022 {
@@ -458,14 +473,28 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
                 c.phase = .Closed
                 fail .Refused
             }
-            c.result(std.json.Cursor.new(raw))?
+            try {
+                c.result(std.json.Cursor.new(raw))?
+            } catch {
+                err => {
+                    c.pending.clear()
+                    c.side = .None
+                    c.cancelling = false
+                    c.phase = .Closed
+                    fail err
+                }
+            }
         }
         .Notification { notification } => {
             let raw = notification.params.clone() ?? "{}"
             if notification.method == "auth/status_update" { return .AuthChanged(std.json.decode<AuthStatus>(raw)?) }
             if notification.method == "session/update" { return c.update(raw)? }
             if notification.method == "$$/cancel_request" { return c.withdraw(raw)? }
-            if notification.method == "elicitation/complete" { return .ElicitationComplete(std.json.Cursor.new(raw).field("elicitationId")?.as_str()?) }
+            if notification.method == "elicitation/complete" {
+                let eid = std.json.Cursor.new(raw).field("elicitationId")?.as_str()?
+                if eid.is_empty() || eid.len() > 512 { fail .Malformed }
+                return .ElicitationComplete(eid)
+            }
             .Unknown(notification.method.clone(), raw)
         }
         .Request { request } => c.ask(request)?

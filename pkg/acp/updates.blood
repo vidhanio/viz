@@ -129,7 +129,7 @@ priv fn decode_update(u: std.json.Cursor, version: Version) -> Update fails { Er
     match kind {
         "agent_message_chunk" | "user_message_chunk" | "agent_thought_chunk" | "session_message_chunk" => {
             let message: Option<MessageId> = .None
-            if u.opt_str("messageId")? is .Some(id) {
+            if opt_non_null_str(u, "messageId")? is .Some(id) {
                 if id.is_empty() || id.len() > 512 { fail .Malformed }
                 message = .Some(MessageId { value: id.clone() })
             } else if version == .V2 || kind == "session_message_chunk" { fail .Malformed }
@@ -138,9 +138,11 @@ priv fn decode_update(u: std.json.Cursor, version: Version) -> Update fails { Er
             .Chunk(author(kind), message, content)
         }
         "user_message" | "agent_message" | "agent_thought" | "session_message" => {
+            let mid = u.field("messageId")?.decode<MessageId>()?
+            if mid.value.is_empty() || mid.value.len() > 512 { fail .Malformed }
             let content: Option<Vec<Block>> = .None
-            if u.opt_field("content")? is .Some(items) { content = .Some(items.decode<Vec<Block>>()?) }
-            .Message(author(kind), u.field("messageId")?.decode<MessageId>()?, content)
+            if opt_non_null(u, "content")? is .Some(items) { content = .Some(items.decode<Vec<Block>>()?) }
+            .Message(author(kind), mid, content)
         }
         "tool_call" | "tool_call_update" => .Tool(u.decode<Tool>()?)
         "tool_call_content_chunk" => .ToolChunk(u.field("toolCallId")?.decode<ToolId>()?, u.field("content")?.decode<std.json.Value>()?)
@@ -162,7 +164,7 @@ priv fn decode_update(u: std.json.Cursor, version: Version) -> Update fails { Er
             if version == .V1 && (usage.size.is_none() || usage.used.is_none()) { fail .Malformed }
             .Usage(usage)
         }
-        "token_usage" => .Tokens(u.field("usage")?.decode<Tokens>()?, u.opt_str("model")?)
+        "token_usage" => .Tokens(u.field("usage")?.decode<Tokens>()?, opt_non_null_str(u, "model")?)
         "state_update" if version == .V2 => .State(match u.field("state")?.as_str()? {
             "idle" => .Idle
             "running" => .Running
@@ -172,11 +174,15 @@ priv fn decode_update(u: std.json.Cursor, version: Version) -> Update fails { Er
         })
         "current_mode_update" => .Mode(u.field("currentModeId")?.as_str()?)
         "config_option_update" => .Config(u.field("configOptions")?.decode<Vec<std.json.Value>>()?)
-        "session_info_update" => .Info(u.opt_str("title")?, u.opt_str("updatedAt")?)
+        "session_info_update" => .Info(opt_non_null_str(u, "title")?, opt_non_null_str(u, "updatedAt")?)
         "notice" => .Notice(u.field("severity")?.as_str()?, u.field("title")?.as_str()?)
-        "compaction_update" => .Compaction(u.field("compactionId")?.as_str()?, u.opt_str("status")?)
+        "compaction_update" => .Compaction(u.field("compactionId")?.as_str()?, opt_non_null_str(u, "status")?)
         "compaction_summary_chunk" => .Summary(u.field("compactionId")?.as_str()?, u.field("content")?.decode<Block>()?)
-        "subagent_update" => .Subagent(u.field("sessionId")?.decode<SessionId>()?)
+        "subagent_update" => {
+            let sid = u.field("sessionId")?.decode<SessionId>()?
+            if sid.value.is_empty() || sid.value.len() > 512 { fail .Malformed }
+            .Subagent(sid)
+        }
         "cursor_update" => .Cursor(u.field("cursorId")?.as_str()?)
         "replay_complete" => .ReplayComplete
         other => .Other(other.clone())

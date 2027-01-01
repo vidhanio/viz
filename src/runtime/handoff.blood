@@ -141,6 +141,24 @@ pub fn compose_prompt(handoff: Option<HandoffSummary>, next_prompt: str) -> str 
     }
 }
 
+// Prepends bot/lead instructions ahead of the initial prompt on a fresh session,
+// bounded safely within `acp.MAX_INPUT` on a UTF-8 char boundary.
+pub fn compose_instructions(instructions: str, prompt: str) -> str {
+    let trimmed = instructions.trim()
+    if trimmed.is_empty() || prompt.starts_with("/") {
+        return prompt.clone()
+    }
+    let header = "## Instructions\n"
+    let sep = "\n\n"
+    let overhead = header.len() + sep.len() + prompt.len()
+    if overhead >= acp.MAX_INPUT {
+        return prompt.clone()
+    }
+    let budget = acp.MAX_INPUT - overhead
+    let body = truncate_with_marker(trimmed, budget)
+    "$header$body$sep$prompt"
+}
+
 @derive(sql.Row)
 priv struct TurnEntryRow {
     priv turn: u64
