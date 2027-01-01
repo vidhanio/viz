@@ -440,6 +440,7 @@ priv fn validate(msg: Message) fails { Error } {
         .Answer(.Usage(u)) => validate_usage(u, viz.contract.MAX_USAGE_QUERY_THREADS)?
         .Answer(.Connectors(items)) => validate_connectors(items.view_of())?
         .Answer(.DiscordSent { message_ids }) => {
+            if message_ids.is_empty() { fail .Malformed }
             if message_ids.len() > 64 { fail .Limit }
             for id in message_ids {
                 if id == 0 { fail .Malformed }
@@ -474,6 +475,18 @@ pub fn encode_request(move req: Request) -> Vec<u8> fails { Error } {
 
 pub fn encode_response(move res: Response) -> Vec<u8> fails { Error } {
     std.bytes.Bytes.into_vec(encode(.Answer(move res))?)
+}
+
+pub fn decode_response(body: [u8]) -> Response fails { Error } {
+    match decode(body)? {
+        .Answer(res) => res
+        .Ask(_) => fail .Malformed
+    }
+}
+
+/// Preflights a reply against wire validation and `MAX_FRAME` before destructive commits.
+pub fn check_reply_fits(reply: viz.contract.Reply) fails { Error } {
+    let _ = encode(.Answer(.Reply(reply.clone())))?
 }
 
 priv fn decode(bytes: [u8]) -> Message fails { Error } {

@@ -85,18 +85,22 @@ priv fn parse_opt_u64(opt: Option<str>) -> Option<u64> {
     .Some(parsed)
 }
 
-priv const MAX_HEADER_DURATION_MS: f64 = 86_400_000.0
+priv const MAX_HEADER_DURATION_SECS: f64 = 86_400.0
+priv const MAX_HEADER_DURATION_MS: u64 = 86_400_000u64
+
+priv fn seconds_f64_to_ceil_ms(secs: f64) -> u64 {
+    if !std.f64.is_finite(secs) || secs <= 0.0 { return 0u64 }
+    if secs >= MAX_HEADER_DURATION_SECS { return MAX_HEADER_DURATION_MS }
+    let ms_f = secs * 1000.0
+    let floor_ms = ms_f.to_u64()
+    if ms_f > floor_ms.to_f64() { floor_ms.saturating_add(1u64) } else { floor_ms }
+}
 
 priv fn parse_opt_seconds_ms(opt: Option<str>) -> Option<i64> {
     let .Some(text) = opt else { return .None }
     let trimmed = text.trim()
     let secs = std.num.parse_f64(trimmed) catch { std.Malformed { .. } => return .None }
-    if !std.f64.is_finite(secs) || secs <= 0.0 { return .Some(0) }
-    let ms_f = secs * 1000.0
-    if ms_f >= MAX_HEADER_DURATION_MS { return .Some(MAX_HEADER_DURATION_MS.to_u64().to_i64()) }
-    let floor_ms = ms_f.to_u64()
-    let ceiled = if ms_f > floor_ms.to_f64() { floor_ms + 1u64 } else { floor_ms }
-    .Some(ceiled.to_i64())
+    .Some(seconds_f64_to_ceil_ms(secs).to_i64())
 }
 
 priv fn is_dot_segment(seg: str) -> bool {
@@ -465,13 +469,14 @@ pub fn classify_response(resp: RestResponse) -> str fails { Error } {
             std.json.Bad { .. } => WireRateLimitBody {}
         }
         let headers = resp.rate_limit_headers()
-        let retry_after_ms = match rl.retry_after {
-            .Some(secs) => clamp_retry_seconds_to_ms(secs)
+        let raw_ms = match rl.retry_after {
+            .Some(secs) => seconds_f64_to_ceil_ms(secs)
             .None => match headers.retry_after_ms {
-                .Some(ms) => clamp_retry_ms_to_ns(ms) / ratelimit.NS_PER_MS
-                .None => MIN_RETRY_DELAY_NS / ratelimit.NS_PER_MS
+                .Some(ms) if ms > 0 => ms.to_u64()
+                _ => 0u64
             }
         }
+        let retry_after_ms = std.num.max(raw_ms, MIN_RETRY_DELAY_MS)
         fail .RateLimited { retry_after_ms, global: rl.global || headers.global }
     }
     fail .Refused { status: resp.status, code: parsed_code }

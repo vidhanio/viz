@@ -203,6 +203,19 @@ priv struct ReceiptRow {
     priv allocated_thread: Option<u64>
 }
 
+@derive(sql.Row)
+priv struct ReceiptItemRow {
+    priv id: u64
+    priv session: str
+    priv sequence: str
+    priv kind: str
+    priv group_ord: u64
+    priv target_project: Option<u64>
+    priv target_thread: u64
+    priv queue_id: u64
+    priv prompt: str
+}
+
 priv fn unsigned(text: str) -> u64 fails { sql.Error } {
     let parsed: Option<u64> = try std.num.parse_u64(text)
     let .Some(n) = parsed else { fail .Decode }
@@ -256,12 +269,14 @@ priv fn decode_answer_value(kind: str, option: Option<str>, move fields: Vec<(st
 priv struct HydratedAttachments {
     priv turns: Map<u64, Vec<viz.contract.AttachmentSlot>>
     priv queue: Map<u64, Vec<viz.contract.AttachmentSlot>>
+    priv receipt_items: Map<u64, Vec<viz.contract.AttachmentSlot>>
 }
 
 priv fn batch_load_hydrated_attachments() -> HydratedAttachments needs { sql.Db } fails { sql.Error } {
     let turns = Map.new<u64, Vec<viz.contract.AttachmentSlot>>()
     let queue = Map.new<u64, Vec<viz.contract.AttachmentSlot>>()
-    for row in (sql"SELECT r.scope, r.owner_id, r.position, b.digest, b.size, b.mime, b.filename FROM attachment_refs r JOIN blobs b ON r.digest = b.digest WHERE r.scope IN ('turn','queue') ORDER BY r.scope ASC, r.owner_id ASC, r.ord ASC".query_as<ScopedAttachmentRow>()?) {
+    let receipt_items = Map.new<u64, Vec<viz.contract.AttachmentSlot>>()
+    for row in (sql"SELECT r.scope, r.owner_id, r.position, b.digest, b.size, b.mime, b.filename FROM attachment_refs r JOIN blobs b ON r.digest = b.digest WHERE r.scope IN ('turn','queue','receipt_item') ORDER BY r.scope ASC, r.owner_id ASC, r.ord ASC".query_as<ScopedAttachmentRow>()?) {
         let .Ok(digest) = try viz.contract.BlobDigest.parse(row.digest) else { fail .Decode }
         let slot = viz.contract.AttachmentSlot {
             position: row.position,
@@ -283,10 +298,15 @@ priv fn batch_load_hydrated_attachments() -> HydratedAttachments needs { sql.Db 
                 list.push(move slot)
                 queue.insert(row.owner_id, move list)
             }
+            "receipt_item" => {
+                let list = receipt_items.remove(row.owner_id) ?? []
+                list.push(move slot)
+                receipt_items.insert(row.owner_id, move list)
+            }
             _ => {}
         }
     }
-    HydratedAttachments { turns, queue }
+    HydratedAttachments { turns, queue, receipt_items }
 }
 
 priv fn target_from_cols(project_id: Option<u64>, thread_id: u64) -> viz.contract.Target {
@@ -591,6 +611,44 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         ))
     }
 
+    let taken_by_op = Map.new<viz.contract.Operation, Vec<viz.contract.TakenBackItem>>()
+    let halted_by_op = Map.new<viz.contract.Operation, Vec<viz.contract.HaltedGroup>>()
+    for row in (sql"SELECT id, session, sequence, kind, group_ord, target_project, target_thread, queue_id, prompt FROM receipt_items ORDER BY session ASC, sequence ASC, kind ASC, group_ord ASC, item_ord ASC".query_as<ReceiptItemRow>()?) {
+        let op = viz.contract.Operation {
+            session: viz.contract.SessionId { value: unsigned(row.session)? },
+            sequence: unsigned(row.sequence)?,
+        }
+        let item = viz.contract.TakenBackItem {
+            id: viz.contract.QueueId { value: row.queue_id },
+            prompt: row.prompt.clone(),
+            attachments: atts.receipt_items.remove(row.id) ?? [],
+        }
+        match row.kind {
+            "taken" => {
+                let list = taken_by_op.remove(op) ?? []
+                list.push(move item)
+                taken_by_op.insert(op, move list)
+            }
+            "halted" => {
+                let tgt = target_from_cols(row.target_project, row.target_thread)
+                let groups = halted_by_op.remove(op) ?? []
+                let added = for g in mut groups {
+                    if g.target == tgt {
+                        g.items.push(item.clone())
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !added {
+                    groups.push(viz.contract.HaltedGroup { target: tgt, items: [move item] })
+                }
+                halted_by_op.insert(op, move groups)
+            }
+            _ => fail .Decode
+        }
+    }
+
     let receipts: Vec<viz.server.StoredReceipt> = []
     for row in (sql"SELECT session, sequence, command_hash, revision, refusal, allocated_project, allocated_thread FROM receipts".query_as<ReceiptRow>()?) {
         let .Some(command_hash) = viz.contract.CommandHash.from_bytes(row.command_hash.view_of()) else { fail .Decode }
@@ -609,7 +667,9 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
             (.None, .Some(reason)) => .Refused(refusal_from_str(reason)?)
             _ => fail .Decode
         }
-        receipts.push(viz.server.StoredReceipt { id, command_hash, allocated, result })
+        let taken = taken_by_op.remove(id) ?? []
+        let halted = halted_by_op.remove(id) ?? []
+        receipts.push(viz.server.StoredReceipt { id, command_hash, allocated, taken, halted, result })
     }
 
     let state = viz.server.State.hydrate(viz.server.PersistedState {

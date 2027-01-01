@@ -123,8 +123,8 @@ pub fn clamp_retry_seconds_to_ms(
     let floor = if min_ms == 0 { 1u64 } else { min_ms }
     let ceiling = std.num.max(floor, max_ms)
     if !std.f64.is_finite(seconds) || seconds <= 0.0 { return floor }
+    if seconds >= ceiling.to_f64() / 1000.0 { return ceiling }
     let ms_f = seconds * 1000.0
-    if ms_f >= ceiling.to_f64() { return ceiling }
     let floor_ms = ms_f.to_u64()
     let ms = if ms_f > floor_ms.to_f64() { floor_ms.saturating_add(1u64) } else { floor_ms }
     std.num.clamp(ms, floor, ceiling)
@@ -150,8 +150,11 @@ pub struct BucketManager {
     priv route_buckets: Map<RouteKey, str>
     priv shared_buckets: std.SecureMap<str, FixedWindowBucket>
     priv global_blocked_until_ns: u64 = 0
+    priv saturated_blocked_until_ns: u64 = 0
     priv route_blocked_until_ns: Map<RouteKey, u64>
     priv bucket_blocked_until_ns: std.SecureMap<str, u64>
+    priv in_flight_routes: Map<RouteKey, u32>
+    priv in_flight_buckets: std.SecureMap<str, u32>
 }
 
 pub fn BucketManager.with_sip_key(config: BucketConfig, key: std.crypto.SipKey) -> BucketManager {
@@ -166,6 +169,8 @@ pub fn BucketManager.with_sip_key(config: BucketConfig, key: std.crypto.SipKey) 
         shared_buckets: std.SecureMap.with_key<str, FixedWindowBucket>(key)
         route_blocked_until_ns: Map.new<RouteKey, u64>()
         bucket_blocked_until_ns: std.SecureMap.with_key<str, u64>(key)
+        in_flight_routes: Map.new<RouteKey, u32>()
+        in_flight_buckets: std.SecureMap.with_key<str, u32>(key)
     }
 }
 
@@ -177,6 +182,47 @@ pub fn BucketManager.config(m: BucketManager) -> BucketConfig { m.config }
 pub fn BucketManager.global_blocked_until(m: BucketManager) -> u64 { m.global_blocked_until_ns }
 pub fn BucketManager.route_bucket_count(m: BucketManager) -> u64 { m.route_buckets.len() }
 pub fn BucketManager.shared_bucket_count(m: BucketManager) -> u64 { m.shared_buckets.len() }
+
+priv fn add_in_flight(mut m: BucketManager, route: RouteKey, key_opt: Option<str>) {
+    let cur = m.in_flight_routes.lookup(route) ?? 0u32
+    m.in_flight_routes.insert(route, cur.saturating_add(1u32))
+    if key_opt is .Some(key) {
+        let owned = key.clone()
+        let bcur = m.in_flight_buckets.get_cloned_str(owned) ?? 0u32
+        m.in_flight_buckets.insert(owned, bcur.saturating_add(1u32))
+    }
+}
+
+priv fn dec_in_flight(mut m: BucketManager, route: RouteKey, key_opt: Option<str>) -> u32 {
+    let cur = m.in_flight_routes.lookup(route) ?? 0u32
+    if cur <= 1u32 {
+        let _ = m.in_flight_routes.remove(route)
+    } else {
+        m.in_flight_routes.insert(route, cur - 1u32)
+    }
+    if key_opt is .Some(key) {
+        let owned = key.clone()
+        let bcur = m.in_flight_buckets.get_cloned_str(owned) ?? 0u32
+        let next = if bcur <= 1u32 {
+            let _ = m.in_flight_buckets.remove(owned)
+            0u32
+        } else {
+            m.in_flight_buckets.insert(owned, bcur - 1u32)
+            bcur - 1u32
+        }
+        return next
+    }
+    if cur <= 1u32 { 0u32 } else { cur - 1u32 }
+}
+
+/// Releases one outstanding in-flight reservation for `route` (e.g. on transport failure or disconnect).
+pub fn BucketManager.release(mut m: BucketManager, route: RouteKey) {
+    let key_opt: Option<str> = match m.route_buckets.get_cloned(route) {
+        .Some(bucket) => .Some(scoped_bucket_key(bucket, route.channel_id()))
+        .None => .None
+    }
+    let _ = dec_in_flight(mut m, route, key_opt)
+}
 
 /// Returns `true` if `route` is currently blocked by an active global or per-bucket backoff window.
 pub fn BucketManager.is_blocked(m: BucketManager, route: RouteKey, now_ns: u64) -> bool {
@@ -190,12 +236,14 @@ pub fn BucketManager.is_blocked(m: BucketManager, route: RouteKey, now_ns: u64) 
         if m.shared_buckets.get_cloned_str(key) is .Some(win) && win.remaining == 0u32 && now_ns < win.reset_at_ns {
             return true
         }
+        return false
     }
-    false
+    now_ns < m.saturated_blocked_until_ns
 }
 
 /// Checks global and per-route limits at explicit `now_ns`.
-/// Consumes global + route capacity atomically (cancels global reservation if the route denies).
+/// Consumes global + route capacity atomically (cancels global reservation if the route denies)
+/// and tracks outstanding in-flight reservations per route/bucket.
 pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64) -> AcquireDecision {
     if now_ns < m.global_blocked_until_ns {
         return .Wait { wait_ns: m.global_blocked_until_ns - now_ns, global: true }
@@ -211,6 +259,8 @@ pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64)
         if m.bucket_blocked_until_ns.get_cloned_str(key) is .Some(until) && now_ns < until {
             return .Wait { wait_ns: until - now_ns, global: false }
         }
+    } else if now_ns < m.saturated_blocked_until_ns {
+        return .Wait { wait_ns: clamp_wait_ns(m.saturated_blocked_until_ns - now_ns, m.config.min_retry_ns, m.config.max_retry_ns), global: false }
     }
 
     let gres = match m.global_limiter.reserve(now_ns, 0) {
@@ -224,12 +274,13 @@ pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64)
     if key_opt is .Some(key) {
         if m.shared_buckets.get_cloned_str(key) is .Some(win) {
             if now_ns >= win.reset_at_ns {
-                // Fixed window reset: clear expired window and admit immediately.
                 let _ = m.shared_buckets.remove(key)
+                add_in_flight(mut m, route, .Some(key.clone()))
                 return .Allowed
             }
             if win.remaining > 0u32 {
-                m.shared_buckets.insert(key, FixedWindowBucket { remaining: win.remaining - 1u32, reset_at_ns: win.reset_at_ns })
+                m.shared_buckets.insert(key.clone(), FixedWindowBucket { remaining: win.remaining - 1u32, reset_at_ns: win.reset_at_ns })
+                add_in_flight(mut m, route, .Some(key.clone()))
                 return .Allowed
             }
             m.global_limiter.cancel(now_ns, gres)
@@ -241,7 +292,10 @@ pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64)
     }
 
     match check_default_route(mut m, route, now_ns) {
-        .Allowed => .Allowed
+        .Allowed => {
+            add_in_flight(mut m, route, key_opt)
+            .Allowed
+        }
         .Denied { retry_after_ns } => {
             m.global_limiter.cancel(now_ns, gres)
             .Wait { wait_ns: clamp_wait_ns(retry_after_ns, m.config.min_retry_ns, m.config.max_retry_ns), global: false }
@@ -281,35 +335,98 @@ priv fn prune_route_limiters(mut m: BucketManager, now_ns: u64) -> u64 {
     before - m.route_limiters.len()
 }
 
-priv fn evict_one_shared_bucket(mut m: BucketManager, now_ns: u64) {
+priv fn prune_expired_shared_buckets(mut m: BucketManager, now_ns: u64) {
     m.shared_buckets.retain(|_, win: FixedWindowBucket| -> bool { now_ns < win.reset_at_ns })
-    if m.config.max_routes > 0 && m.shared_buckets.len() >= m.config.max_routes {
-        let keys = m.shared_buckets.keys()
-        if !keys.is_empty() {
-            let _ = m.shared_buckets.remove(keys[0])
-        }
-    }
 }
 
-priv fn evict_one_bucket_backoff(mut m: BucketManager, now_ns: u64) {
+priv fn prune_expired_bucket_backoffs(mut m: BucketManager, now_ns: u64) {
     m.bucket_blocked_until_ns.retain(|_, until: u64| -> bool { now_ns < until })
-    if m.config.max_routes > 0 && m.bucket_blocked_until_ns.len() >= m.config.max_routes {
-        let keys = m.bucket_blocked_until_ns.keys()
-        if !keys.is_empty() {
-            let _ = m.bucket_blocked_until_ns.remove(keys[0])
-        }
-    }
 }
 
-priv fn bound_route_buckets(mut m: BucketManager, route: RouteKey) {
-    if m.config.max_routes == 0 || m.route_buckets.contains(route) { return }
-    if m.route_buckets.len() >= m.config.max_routes {
-        let keys = m.route_buckets.keys_view()
-        if !keys.is_empty() {
-            let oldest = keys[0]
-            let _ = m.route_buckets.remove(oldest)
+priv fn prune_expired_route_backoffs(mut m: BucketManager, now_ns: u64) {
+    m.route_blocked_until_ns.retain(|_, until: u64| -> bool { now_ns < until })
+}
+
+priv fn route_mapping_is_active(m: BucketManager, route: RouteKey, bucket: str, now_ns: u64) -> bool {
+    if (m.in_flight_routes.lookup(route) ?? 0u32) > 0u32 { return true }
+    let key = scoped_bucket_key(bucket, route.channel_id())
+    if m.bucket_blocked_until_ns.get_cloned_str(key) is .Some(until) && now_ns < until { return true }
+    if m.shared_buckets.get_cloned_str(key) is .Some(win) && now_ns < win.reset_at_ns { return true }
+    false
+}
+
+priv fn try_insert_route_bucket(mut m: BucketManager, route: RouteKey, bucket: str, now_ns: u64) -> bool {
+    if m.route_buckets.contains(route) {
+        m.route_buckets.insert(route, bucket.clone())
+        return true
+    }
+    if m.config.max_routes > 0 && m.route_buckets.len() >= m.config.max_routes {
+        prune_expired_shared_buckets(mut m, now_ns)
+        prune_expired_bucket_backoffs(mut m, now_ns)
+        let expired: Vec<RouteKey> = []
+        for r in m.route_buckets.keys_view() {
+            if m.route_buckets.get_view(r) is .Some(b) {
+                if !route_mapping_is_active(m, r, b.to_owned(), now_ns) {
+                    expired.push(r)
+                }
+            }
+        }
+        for r in expired {
+            let _ = m.route_buckets.remove(r)
+        }
+        if m.route_buckets.len() >= m.config.max_routes {
+            return false
         }
     }
+    m.route_buckets.insert(route, bucket.clone())
+    true
+}
+
+priv fn try_insert_shared_bucket(mut m: BucketManager, key: str, win: FixedWindowBucket, now_ns: u64) -> bool {
+    if m.shared_buckets.contains_str(key) {
+        m.shared_buckets.insert(key.clone(), win)
+        return true
+    }
+    if m.config.max_routes > 0 && m.shared_buckets.len() >= m.config.max_routes {
+        prune_expired_shared_buckets(mut m, now_ns)
+        if m.shared_buckets.len() >= m.config.max_routes {
+            return false
+        }
+    }
+    m.shared_buckets.insert(key.clone(), win)
+    true
+}
+
+priv fn record_bucket_backoff(mut m: BucketManager, key: str, until: u64, now_ns: u64) {
+    if m.bucket_blocked_until_ns.contains_str(key) {
+        let prev = m.bucket_blocked_until_ns.get_cloned_str(key) ?? 0u64
+        m.bucket_blocked_until_ns.insert(key.clone(), std.num.max(prev, until))
+        return
+    }
+    if m.config.max_routes > 0 && m.bucket_blocked_until_ns.len() >= m.config.max_routes {
+        prune_expired_bucket_backoffs(mut m, now_ns)
+        if m.bucket_blocked_until_ns.len() >= m.config.max_routes {
+            // Saturated with active backoffs: conservatively hold unmapped traffic without discarding live windows.
+            m.saturated_blocked_until_ns = std.num.max(m.saturated_blocked_until_ns, until)
+            return
+        }
+    }
+    m.bucket_blocked_until_ns.insert(key.clone(), until)
+}
+
+priv fn record_route_backoff(mut m: BucketManager, route: RouteKey, until: u64, now_ns: u64) {
+    if m.route_blocked_until_ns.lookup(route) is .Some(prev) {
+        m.route_blocked_until_ns.insert(route, std.num.max(prev, until))
+        return
+    }
+    if m.config.max_routes > 0 && m.route_blocked_until_ns.len() >= m.config.max_routes {
+        prune_expired_route_backoffs(mut m, now_ns)
+        if m.route_blocked_until_ns.len() >= m.config.max_routes {
+            m.saturated_blocked_until_ns = std.num.max(m.saturated_blocked_until_ns, until)
+            return
+        }
+    }
+    m.route_blocked_until_ns.insert(route, until)
 }
 
 priv fn clamp_wait_ns(raw_ns: u64, min_ns: u64, max_ns: u64) -> u64 {
@@ -320,14 +437,22 @@ priv fn clamp_wait_ns(raw_ns: u64, min_ns: u64, max_ns: u64) -> u64 {
 }
 
 /// Updates fixed-window bucket state and proactive exhaustion windows from Discord headers.
+/// Subtracts still-outstanding in-flight reservations so delayed responses never replenish reserved permits.
 pub fn BucketManager.record_response(mut m: BucketManager, route: RouteKey, headers: BucketHeaders, now_ns: u64) {
+    let existing_key: Option<str> = match m.route_buckets.get_cloned(route) {
+        .Some(b) => .Some(scoped_bucket_key(b, route.channel_id()))
+        .None => .None
+    }
+    let remaining_in_flight = dec_in_flight(mut m, route, existing_key)
+
     if headers.bucket is .Some(bucket) && !bucket.is_empty() && bucket.len() <= MAX_BUCKET_ID_BYTES {
-        bound_route_buckets(mut m, route)
-        m.route_buckets.insert(route, bucket.clone())
         let key = scoped_bucket_key(bucket, route.channel_id())
+        let mapped = try_insert_route_bucket(mut m, route, bucket, now_ns)
         if headers.remaining is .Some(rem) {
             let rem_u32 = std.num.min(rem, std.u32.MAX.to_u64()).to_u32()
-            let wait_ns = if rem_u32 == 0u32 {
+            let bucket_in_flight = std.num.max(remaining_in_flight, m.in_flight_buckets.get_cloned_str(key) ?? 0u32)
+            let effective_rem = rem_u32.saturating_sub(bucket_in_flight)
+            let wait_ns = if effective_rem == 0u32 {
                 clamp_retry_ms_to_ns(headers.reset_after_ms ?? 0, m.config.min_retry_ns, m.config.max_retry_ns)
             } else {
                 match headers.reset_after_ms {
@@ -337,23 +462,22 @@ pub fn BucketManager.record_response(mut m: BucketManager, route: RouteKey, head
                 }
             }
             let reset_at_ns = now_ns.saturating_add(wait_ns)
-            if !m.shared_buckets.contains_str(key) {
-                evict_one_shared_bucket(mut m, now_ns)
-            }
-            m.shared_buckets.insert(key.clone(), FixedWindowBucket { remaining: rem_u32, reset_at_ns })
-            if rem_u32 == 0u32 {
-                if !m.bucket_blocked_until_ns.contains_str(key) {
-                    evict_one_bucket_backoff(mut m, now_ns)
+            if mapped {
+                let stored = try_insert_shared_bucket(mut m, key, FixedWindowBucket { remaining: effective_rem, reset_at_ns }, now_ns)
+                if !stored && effective_rem == 0u32 {
+                    m.saturated_blocked_until_ns = std.num.max(m.saturated_blocked_until_ns, reset_at_ns)
                 }
-                let prev = m.bucket_blocked_until_ns.get_cloned_str(key) ?? 0u64
-                m.bucket_blocked_until_ns.insert(key, std.num.max(prev, reset_at_ns))
+                if effective_rem == 0u32 {
+                    record_bucket_backoff(mut m, key, reset_at_ns, now_ns)
+                }
+            } else if effective_rem == 0u32 {
+                m.saturated_blocked_until_ns = std.num.max(m.saturated_blocked_until_ns, reset_at_ns)
             }
         }
     } else if headers.remaining is .Some(0) {
         let wait_ns = clamp_retry_ms_to_ns(headers.reset_after_ms ?? 0, m.config.min_retry_ns, m.config.max_retry_ns)
         let until = now_ns.saturating_add(wait_ns)
-        let prev = m.route_blocked_until_ns.lookup(route) ?? 0
-        m.route_blocked_until_ns.insert(route, std.num.max(prev, until))
+        record_route_backoff(mut m, route, until, now_ns)
     }
 }
 
@@ -366,20 +490,20 @@ pub fn BucketManager.record_rate_limit(
     attempt: u64,
     now_ns: u64,
 ) -> RetryDecision {
+    let existing_key: Option<str> = match m.route_buckets.get_cloned(route) {
+        .Some(b) => .Some(scoped_bucket_key(b, route.channel_id()))
+        .None => .None
+    }
+    let _ = dec_in_flight(mut m, route, existing_key)
+
     let wait_ns = clamp_retry_ms_to_ns(retry_after_ms, m.config.min_retry_ns, m.config.max_retry_ns)
     let until = now_ns.saturating_add(wait_ns)
     if global {
         m.global_blocked_until_ns = std.num.max(m.global_blocked_until_ns, until)
-    } else if m.route_buckets.get_cloned(route) is .Some(bucket) {
-        let key = scoped_bucket_key(bucket, route.channel_id())
-        if !m.bucket_blocked_until_ns.contains_str(key) {
-            evict_one_bucket_backoff(mut m, now_ns)
-        }
-        let prev = m.bucket_blocked_until_ns.get_cloned_str(key) ?? 0u64
-        m.bucket_blocked_until_ns.insert(key, std.num.max(prev, until))
+    } else if existing_key is .Some(key) {
+        record_bucket_backoff(mut m, key, until, now_ns)
     } else {
-        let prev = m.route_blocked_until_ns.lookup(route) ?? 0
-        m.route_blocked_until_ns.insert(route, std.num.max(prev, until))
+        record_route_backoff(mut m, route, until, now_ns)
     }
     if attempt >= m.config.max_retries { return .Exhausted }
     .RetryAfter { wait_ns, next_attempt: attempt + 1, global }
@@ -389,11 +513,11 @@ pub fn BucketManager.record_rate_limit(
 pub fn BucketManager.prune_idle(mut m: BucketManager, now_ns: u64) -> u64 {
     let removed = prune_route_limiters(mut m, now_ns)
     let before_shared = m.shared_buckets.len()
-    m.shared_buckets.retain(|_, win: FixedWindowBucket| -> bool { now_ns < win.reset_at_ns })
+    prune_expired_shared_buckets(mut m, now_ns)
     let before_routes = m.route_blocked_until_ns.len()
-    m.route_blocked_until_ns.retain(|_, until: u64| -> bool { now_ns < until })
+    prune_expired_route_backoffs(mut m, now_ns)
     let before_buckets = m.bucket_blocked_until_ns.len()
-    m.bucket_blocked_until_ns.retain(|_, until: u64| -> bool { now_ns < until })
+    prune_expired_bucket_backoffs(mut m, now_ns)
     removed
         + (before_shared - m.shared_buckets.len())
         + (before_routes - m.route_blocked_until_ns.len())

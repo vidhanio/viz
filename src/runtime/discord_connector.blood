@@ -1,7 +1,7 @@
 /// Phase 2h Core: Sans-I/O Discord connector state machine over standalone `pkg/discord`.
 ///
 /// Owns zero sockets, threads, or ambient clocks. Delegates secret references, access
-/// policy, bot-chain guarding, and outbound secret scrubbing to `discord_policy.blood`,
+/// policy, and outbound secret scrubbing to `discord_policy.blood`,
 /// and manages deduplicated gateway handling and rate-limited client-ID outbound delivery.
 namespace viz.runtime
 
@@ -207,6 +207,13 @@ fn dc_validate_config(config: DiscordConnectorConfig) fails { DiscordConnectorEr
     }
 }
 
+/// Constructs a validated `DiscordConnector` with an explicit `std.crypto.SipKey` for rate-limit maps.
+pub fn DiscordConnector.with_sip_key(config: DiscordConnectorConfig, sip_key: std.crypto.SipKey) -> DiscordConnector fails { DiscordConnectorError } {
+    dc_validate_config(config)?
+    let buckets = discord.BucketManager.with_sip_key(config.buckets, sip_key)
+    DiscordConnector { config: config.clone(), buckets }
+}
+
 /// Constructs a validated `DiscordConnector` from `config` (never holding raw tokens).
 pub fn DiscordConnector.new(config: DiscordConnectorConfig) -> DiscordConnector fails { DiscordConnectorError } {
     dc_validate_config(config)?
@@ -298,6 +305,16 @@ pub fn DiscordConnector.authorize_message(
     action: DiscordAction,
 ) -> AccessDecision {
     c.config.policy.authorize_message(msg, action)
+}
+
+/// Checks whether outbound channel/DM policy permits targeting `channel_id` before loading payloads.
+pub fn DiscordConnector.authorize_outbound_channel(
+    c: DiscordConnector,
+    channel_id: discord.ChannelId,
+    is_dm: bool = false,
+) -> AccessDecision {
+    let dm_recipient = c.dm_channels.lookup(channel_id)
+    c.config.policy.allows_outbound_channel(channel_id, is_dm, dm_recipient)
 }
 
 /// Resolves the configured `SecretRef` on demand and prepares the Gateway session for connection.
@@ -534,53 +551,46 @@ pub fn DiscordConnector.enqueue_send(
     c.enqueue(delivery_id, .Send(discord.SendRequest { channel_id, content: content.clone() }), is_dm)
 }
 
-/// Splits long outbound text via `discord.split_message` (ignoring silent/`NO_REPLY` text)
-/// and enqueues each chunk with sequential `DeliveryId`s starting at `first_id`.
-/// Fails atomically (returning `[]`) if `first_id + i` overflows or collides with any existing `DeliveryId`.
-pub fn DiscordConnector.enqueue_send_chunks(
+/// Enqueues a `SendRequest` whose text & file uploads were already scrubbed against the connector redactor
+/// (used by sequential chunked `DiscordSend` after per-digest scrubbing).
+pub fn DiscordConnector.enqueue_prescrubbed_send(
     mut c: DiscordConnector,
-    first_id: DeliveryId,
-    channel_id: discord.ChannelId,
-    content: str,
-    reply_to: Option<discord.MessageId> = .None,
+    delivery_id: DeliveryId,
+    req: discord.SendRequest,
     is_dm: bool = false,
-) -> Vec<DeliveryId> {
-    let clean = c.redactor.scrub(content)
-    if discord.is_silent(clean) { return [] }
-    let chunks = discord.split_message(clean)
-    let candidate_ids: Vec<DeliveryId> = []
-    for i in 0u64..chunks.len() {
-        let next_val = std.u64.checked_add(first_id.value, i) catch {
-            std.Overflow {} => {
-                dc_log(mut c, "enqueue_send_chunks refused: delivery id overflow")
-                return []
-            }
-        }
-        let id = DeliveryId { value: next_val }
-        if c.delivery_index.contains(id) {
-            dc_log(mut c, "enqueue_send_chunks refused: delivery id ${id.value} collision")
-            return []
-        }
-        candidate_ids.push(id)
+) -> DeliveryOutcome {
+    if c.delivery_index.lookup(delivery_id) is .Some(idx) {
+        return c.deliveries[idx].outcome.clone()
     }
-    let enqueued_ids: Vec<DeliveryId> = []
-    for i in 0u64..chunks.len() {
-        let id = candidate_ids[i]
-        let target_reply: Option<discord.MessageId> = if i == 0 { reply_to } else { .None }
-        let outcome = c.enqueue(
-            id,
-            .Send(discord.SendRequest {
-                channel_id
-                content: chunks[i].clone()
-                reply_to: target_reply
-            }),
-            is_dm,
-        )
-        if outcome == .Pending {
-            enqueued_ids.push(id)
+    let op = OutboundOp.Send(req.clone())
+    let dm_recipient = c.dm_channels.lookup(req.channel_id)
+    let outcome = match c.config.policy.allows_outbound_channel(req.channel_id, is_dm, dm_recipient) {
+        .Allowed => .Pending
+        .Denied(denial) => {
+            dc_release_op_payloads(mut op)
+            let reason = dc_scrub(c, "channel policy refused outbound action: $denial")
+            dc_log(mut c, reason)
+            .Refused(reason)
         }
     }
-    enqueued_ids
+    dc_push_delivery(mut c, OutboundEntry { id: delivery_id, op, outcome: outcome.clone() })
+    outcome
+}
+
+/// Cancels an unsent `.Pending` delivery (`!in_flight`) immediately and releases its payloads
+/// so it will never dispatch later. Returns `false` if the delivery is already in-flight on the
+/// wire (so its response still updates rate-limit buckets and detects 401 Unauthorized).
+pub fn DiscordConnector.cancel_pending(
+    mut c: DiscordConnector,
+    delivery_id: DeliveryId,
+    reason: str,
+) -> bool {
+    let .Some(idx) = c.delivery_index.lookup(delivery_id) else { return false }
+    if c.deliveries[idx].outcome != .Pending || c.deliveries[idx].in_flight { return false }
+    let safe = dc_scrub(c, reason)
+    dc_release_op_payloads(mut c.deliveries[idx].op)
+    c.deliveries[idx].outcome = .Refused("cancelled: $safe")
+    true
 }
 
 pub fn DiscordConnector.enqueue_reply(
@@ -596,47 +606,6 @@ pub fn DiscordConnector.enqueue_reply(
         .Send(discord.SendRequest { channel_id, content: content.clone(), reply_to: .Some(reply_to) }),
         is_dm,
     )
-}
-
-/// Enqueues a reply to an evaluated `InboundMessage`, enforcing access policy.
-pub fn DiscordConnector.enqueue_reply_to_inbound(
-    mut c: DiscordConnector,
-    delivery_id: DeliveryId,
-    inbound: InboundMessage,
-    content: str,
-) -> DeliveryOutcome {
-    if c.delivery_index.lookup(delivery_id) is .Some(idx) {
-        return c.deliveries[idx].outcome.clone()
-    }
-    let ch = inbound.message.channel_id
-    let op = OutboundOp.Send(discord.SendRequest {
-        channel_id: ch
-        content: c.redactor.scrub(content)
-        reply_to: .Some(inbound.message.id)
-    })
-    match inbound.access {
-        .Denied(denial) => {
-            let reason = dc_scrub(c, "inbound policy refused reply: $denial")
-            dc_log(mut c, reason)
-            return dc_record_refused(mut c, delivery_id, op, reason)
-        }
-        .Allowed => {}
-    }
-    let dm_recipient: Option<discord.UserId> = if inbound.is_dm { .Some(inbound.message.author.id) } else { c.dm_channels.lookup(ch) }
-    match c.config.policy.allows_outbound_channel(ch, inbound.is_dm, dm_recipient) {
-        .Denied(denial) => {
-            let reason = dc_scrub(c, "channel policy refused outbound reply: $denial")
-            dc_log(mut c, reason)
-            return dc_record_refused(mut c, delivery_id, op, reason)
-        }
-        .Allowed => {}
-    }
-    dc_push_delivery(mut c, OutboundEntry {
-        id: delivery_id
-        op
-        outcome: .Pending
-    })
-    .Pending
 }
 
 pub fn DiscordConnector.enqueue_upload(
@@ -805,6 +774,8 @@ pub fn DiscordConnector.handle_rest_transport_error(
     if !c.deliveries[idx].in_flight {
         return c.deliveries[idx].outcome.clone()
     }
+    let route = c.deliveries[idx].op.route()
+    c.buckets.release(route)
     c.deliveries[idx].in_flight = false
     dc_release_op_payloads(mut c.deliveries[idx].op)
     let safe = dc_scrub(c, "transport error (delivery outcome unknown): $detail")
@@ -954,6 +925,8 @@ priv fn dc_mark_in_flight_uncertain(mut c: DiscordConnector, reason: str) {
     let safe = dc_scrub(c, reason)
     for i in 0u64..c.deliveries.len() {
         if c.deliveries[i].in_flight {
+            let route = c.deliveries[i].op.route()
+            c.buckets.release(route)
             c.deliveries[i].in_flight = false
             dc_release_op_payloads(mut c.deliveries[i].op)
             c.deliveries[i].outcome = .Uncertain(safe.clone())

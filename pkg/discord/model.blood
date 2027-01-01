@@ -14,10 +14,10 @@ pub enum Emoji {
 
 priv fn is_safe_unicode_emoji(text: str) -> bool {
     if text.trim_view().is_empty() || std.text.grapheme_count(text) != 1 { return false }
-    if text == "." || text == ".." { return false }
+    if text == "." || text == ".." || text == "#" { return false }
     for i in 0..text.len() {
         let b = text.byte(i)
-        if b < 32 || b == 127 || b == '/' || b == '\\' || b == '?' || b == '#' || b == '%' {
+        if b < 32 || b == 127 || b == '/' || b == '\\' || b == '?' || b == '%' {
             return false
         }
     }

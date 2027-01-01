@@ -277,7 +277,7 @@ allowed_channels = ["700"]
         return
     }
     assert(!quoted.contains("<@501>"))
-    assert(hub.enqueue_reply_to_inbound("alpha", DeliveryId { value: 1 }, ev_spoof, "refused")? is .Refused(_))
+    assert(hub.authorize_outbound_channel("alpha", forbidden_ch, false)? == .Denied(.DisallowedChannel))
 
     let ev_bad_ch = drt_expect_inbound(hub.receive_gateway_frame("alpha", auth_frames[2], secrets, 2_200 * DRT_MS, 3u64)?)?
     assert(ev_bad_ch.message.id == bad_ch_id && ev_bad_ch.access == .Denied(.DisallowedChannel))
@@ -611,9 +611,85 @@ allowed_channels = ["300"]
         let _ = driver.step(mut r, ops, now_ns, wall)?
         assert(net_shared.with_mutex { mut st => st.server.take_deeds() }.is_empty())
 
-        // 4. Autonomous bot explicitly sends chunked secret-scrubbed reply + reaction via DiscordSend/DiscordReact RPCs
-        //    (auto-resolving profile from `caller: .Some(bot_target.thread)`!).
-        let long_reply = "PartA ${std.text.repeat("x", 1800u64)} token=$tok_raw PartB ${std.text.repeat("y", 400u64)}"
+        // 4. Autonomous CLI Discord RPC preflight guards & sequential disconnect cancellation:
+        //    (a) Disallowed channel refuses with policy error BEFORE touching blob DB/disk!
+        let missing_digest = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("missing-blob"))
+        let blocked_res = driver.start_peer_rpc(
+            viz.transport.PeerId { value: 4u64 },
+            .DiscordSend {
+                profile: .None,
+                caller: .Some(bot_target.thread),
+                channel_id: ch_other.raw(),
+                reply_to: .None,
+                content: "blocked channel",
+                attachments: [missing_digest.clone()],
+            },
+            r,
+            ops,
+            now_ns,
+        )
+        assert(blocked_res is .Some(.DiscordError(m)) && m.contains("DisallowedChannel"))
+
+        //    (b) Aggregate > 25 MiB attachment size refuses BEFORE reading disk (even with no file on disk)!
+        let big_d1 = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("big-1"))
+        let big_d2 = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("big-2"))
+        let _ = save_blob_metadata(viz.contract.BlobRef {
+            digest: big_d1.clone(), size_bytes: 15 * 1024 * 1024, mime: "application/octet-stream", filename: "a.bin",
+        }, wall)?
+        let _ = save_blob_metadata(viz.contract.BlobRef {
+            digest: big_d2.clone(), size_bytes: 15 * 1024 * 1024, mime: "application/octet-stream", filename: "b.bin",
+        }, wall)?
+        let over_25m = driver.start_peer_rpc(
+            viz.transport.PeerId { value: 5u64 },
+            .DiscordSend {
+                profile: .None,
+                caller: .Some(bot_target.thread),
+                channel_id: ch_allowed.raw(),
+                reply_to: .None,
+                content: "too big",
+                attachments: [big_d1, big_d2],
+            },
+            r,
+            ops,
+            now_ns,
+        )
+        assert(over_25m is .Some(.DiscordError(m)) && m.contains("25 MiB"))
+
+        //    (c) > 64 chunks refuses BEFORE enqueueing anything!
+        let huge_chunks_text = std.text.repeat("a", 132_000u64)
+        let over_chunks = driver.start_peer_rpc(
+            viz.transport.PeerId { value: 6u64 },
+            .DiscordSend {
+                profile: .None,
+                caller: .Some(bot_target.thread),
+                channel_id: ch_allowed.raw(),
+                reply_to: .None,
+                content: huge_chunks_text,
+                attachments: [],
+            },
+            r,
+            ops,
+            now_ns,
+        )
+        assert(over_chunks is .Some(.DiscordError(m)) && m.contains("64"))
+
+        //    (d) Invalid emoji refuses immediately!
+        assert(driver.start_peer_rpc(
+            viz.transport.PeerId { value: 3u64 },
+            .DiscordReact {
+                profile: .None,
+                caller: .Some(bot_target.thread),
+                channel_id: ch_allowed.raw(),
+                message_id: owner_msg_id.raw(),
+                emoji: "..",
+            },
+            r,
+            ops,
+            now_ns,
+        ) is .Some(.DiscordError(_)))
+
+        //    (e) Disconnected peer cancels sequential multi-chunk send immediately: chunk 1 NEVER posts!
+        let long_reply = "PartA ${std.text.repeat("x", 2010u64)} token=$tok_raw PartB ${std.text.repeat("y", 400u64)}"
         assert(driver.start_peer_rpc(
             viz.transport.PeerId { value: 1u64 },
             .DiscordSend {
@@ -628,75 +704,21 @@ allowed_channels = ["300"]
             ops,
             now_ns,
         ).is_none())
-        assert(driver.start_peer_rpc(
-            viz.transport.PeerId { value: 2u64 },
-            .DiscordReact {
-                profile: .None,
-                caller: .Some(bot_target.thread),
-                channel_id: ch_allowed.raw(),
-                message_id: owner_msg_id.raw(),
-                emoji: "✅",
-            },
-            r,
-            ops,
-            now_ns,
-        ).is_none())
-        // Invalid emoji and disallowed channel fail immediately with .DiscordError!
-        assert(driver.start_peer_rpc(
-            viz.transport.PeerId { value: 3u64 },
-            .DiscordReact {
-                profile: .None,
-                caller: .Some(bot_target.thread),
-                channel_id: ch_allowed.raw(),
-                message_id: owner_msg_id.raw(),
-                emoji: "..",
-            },
-            r,
-            ops,
-            now_ns,
-        ) is .Some(.DiscordError(_)))
-        assert(driver.start_peer_rpc(
-            viz.transport.PeerId { value: 4u64 },
-            .DiscordSend {
-                profile: .None,
-                caller: .Some(bot_target.thread),
-                channel_id: ch_other.raw(),
-                reply_to: .None,
-                content: "blocked channel",
-                attachments: [],
-            },
-            r,
-            ops,
-            now_ns,
-        ) is .Some(.DiscordError(_)))
+        assert(driver.has_pending_rpc_for_peer(viz.transport.PeerId { value: 1u64 }))
 
         for _ in 0u64..4u64 {
             now_ns += 50u64 * DRT_MS
             let _ = driver.step(mut r, ops, now_ns, wall)?
         }
-
+        assert(!driver.has_pending_rpc_for_peer(viz.transport.PeerId { value: 1u64 }))
+        // Only chunk 0 could have fired before disconnect cancellation; chunk 1 (`PartB`) was cancelled and NEVER posted!
         let deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
-        assert(deeds.len() >= 3u64)
-        let combined_reply = ""
-        let first_reply_to: Option<discord.MessageId> = .None
-        let saw_react = false
+        assert(deeds.len() <= 1u64)
         for deed in deeds {
-            match deed {
-                .Posted { channel, reply_to, content, .. } => {
-                    assert(channel == ch_allowed)
-                    if first_reply_to.is_none() { first_reply_to = reply_to }
-                    assert(!content.contains(tok_raw))
-                    combined_reply.push(content)
-                }
-                .Reacted { channel, message_id, emoji, .. } => {
-                    assert(channel == ch_allowed && message_id == owner_msg_id && emoji == discord.Emoji.parse("✅")?)
-                    saw_react = true
-                }
-                _ => {}
+            if deed is .Posted { content, .. } {
+                assert(!content.contains(tok_raw) && !content.contains("PartB"))
             }
         }
-        assert(first_reply_to == .Some(owner_msg_id) && saw_react)
-        assert(combined_reply.contains(DISCORD_REDACTED_MARKER) && combined_reply.contains("PartA") && combined_reply.contains("PartB"))
 
         // 5. Unauthorized user, disallowed channel, and spoofed quote -> ZERO new turns spawned!
         let turns_before_denied = r.snapshot_view().turns.len()

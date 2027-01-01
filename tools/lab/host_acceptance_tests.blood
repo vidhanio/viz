@@ -622,6 +622,31 @@ priv fn acc_assert_no_protocol_errors(state_dir: str) needs { std.sys.Fs } fails
     }
 }
 
+priv fn acc_write_all(sock_fd: std.os.Fd, move raw: Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.from_vec(move raw)
+    let off: u64 = 0u64
+    while off < bytes.len() {
+        let n = std.sys.Net.send_from(sock_fd, bytes, off)?
+        if n == 0u64 { fail std.sys.io(.BrokenPipe, "eof") }
+        off += n
+    }
+}
+
+priv fn acc_read_response(sock_fd: std.os.Fd, mut buf: std.bytes.Bytes) -> viz.transport.Response needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+    while buf.len() < 4u64 {
+        let n = std.sys.Net.recv(sock_fd, mut buf)?
+        if n == 0u64 { fail std.sys.io(.BrokenPipe, "eof") }
+    }
+    let body_len = std.bytes.load_u32_be(buf.view_of(), 0u64).to_u64()
+    while buf.len() < 4u64 + body_len {
+        let n = std.sys.Net.recv(sock_fd, mut buf)?
+        if n == 0u64 { fail std.sys.io(.BrokenPipe, "eof") }
+    }
+    let body = buf.view_of()[4u64..4u64 + body_len].to_vec()
+    buf.consume(4u64 + body_len)
+    viz.transport.decode_response(body.view_of())?
+}
+
 @tag("host")
 test "Phase 3a Scenario 2: persistent SQLite timer + paused bot + LocalDiscordTransport recovery across restart" {
     let bot_uid = discord.UserId.new(100u64)
@@ -941,6 +966,87 @@ allowed_channels = ["300"]
                         false
                     }
                     assert(saw_scrubbed_in_read)
+
+                    // 2b. Verify sequential chunk cancellation on failure AND strict per-peer ordering for deferred RPCs:
+                    //     Pipeline a raw 3-chunk `.DiscordSend` (where chunk 2 hits 403) + `.Connectors` back-to-back
+                    //     on one raw Unix socket -> server holds `.Connectors` until `.DiscordSend` finishes, returning
+                    //     `.DiscordError` FIRST (with chunk 1's ID, chunk 3 NEVER posted!) and `.Connectors` SECOND!
+                    let three_chunk_msg = "Chunk1 ${std.text.repeat("p", 1900u64)} Chunk2 ${std.text.repeat("q", 1900u64)} Chunk3 ${std.text.repeat("r", 400u64)}"
+                    let ord_sock = sock_path.clone()
+                    let ord_outcome = scope {
+                        let ord_task = fork {
+                            let res: Option<Option<(str, u64)>> = try {
+                                let fd = std.sys.Unix.connect(ord_sock)?
+                                defer std.sys.Net.close_quiet(move fd)
+                                let rx_buf = std.bytes.Bytes.new()
+                                let hello_bytes = viz.transport.encode_request(.Hello(viz.transport.VERSION))?
+                                acc_write_all(fd, move hello_bytes)?
+                                let _ = acc_read_response(fd, mut rx_buf)?
+
+                                // Pipeline DiscordSend + Connectors back-to-back in a single burst!
+                                let f1 = viz.transport.encode_request(.DiscordSend {
+                                    profile: .None,
+                                    caller: .Some(viz.contract.Thread { value: bot_tid }),
+                                    channel_id: ch_id_raw,
+                                    reply_to: .None,
+                                    content: three_chunk_msg.clone(),
+                                    attachments: [],
+                                })?
+                                let f2 = viz.transport.encode_request(.Connectors)?
+                                let burst = f1.clone()
+                                for b in f2 { burst.push(b) }
+                                acc_write_all(fd, move burst)?
+
+                                let first_resp = acc_read_response(fd, mut rx_buf)?
+                                let second_resp = acc_read_response(fd, mut rx_buf)?
+
+                                match (first_resp, second_resp) {
+                                    (.DiscordError(err_msg), .Connectors(infos)) => .Some((err_msg, infos.len()))
+                                    _ => .None
+                                }
+                            }
+                            let flat: Option<(str, u64)> = match res {
+                                .Some(inner) => inner
+                                .None => .None
+                            }
+                            flat
+                        }
+                        errdefer std.tasks.Task.cancel(move ord_task)
+                        let ord_accepted = false
+                        let injected_chunk2_fault = false
+                        for _ in 0u64..200_000u64 {
+                            if ord_task.is_finished() { break }
+                            if !ord_accepted {
+                                let acc: Option<viz.transport.PeerId> = try r.accept(now_ns)
+                                if acc.is_some() { ord_accepted = true }
+                            }
+                            for pid in r.peer_ids() {
+                                let _st: Option<bool> = try r.step_with_discord(pid, mut driver, ops, t_paused, now_ns)
+                            }
+                            now_ns += 5u64 * ACC_MS
+                            let _ = driver.step(mut r, ops, now_ns, t_paused)?
+                            if !injected_chunk2_fault {
+                                let posted_so_far = net_shared.with_mutex { st => st.server.messages().len() }
+                                if posted_so_far > read_msgs.len() {
+                                    net_shared.with_mutex { mut st => st.server.queue_rest_fault(.Refuse { status: 403, code: .Some(50013) }) }
+                                    injected_chunk2_fault = true
+                                }
+                            }
+                            std.tasks.fiber_yield()
+                        }
+                        std.tasks.Task.join_ok(move ord_task)
+                    }
+                    let .Some((partial_err, conn_count)) = ord_outcome else {
+                        assert(false)
+                        return
+                    }
+                    assert(partial_err.contains("partial send") && partial_err.contains("remaining chunks cancelled"))
+                    assert(conn_count == 1u64)
+                    // Chunk 1 posted, chunk 2 failed 403, chunk 3 was CANCELLED and never posted!
+                    let partial_deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
+                    assert(partial_deeds.len() == 1u64)
+                    let discord.Deed.Posted { content: c1_text, .. } = partial_deeds[0] else { assert(false); return }
+                    assert(c1_text.contains("Chunk1") && !c1_text.contains("Chunk3"))
 
                     // 3. Advance explicit time to repeating timer deadline (11:00Z): fires EXACTLY ONCE!
                     let fired1 = r.tick_timers(t_rep)?

@@ -191,6 +191,20 @@ CREATE TABLE receipts (
     allocated_thread INTEGER,
     PRIMARY KEY (session, sequence)
 ) STRICT;
+CREATE TABLE receipt_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session TEXT NOT NULL,
+    sequence TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('taken','halted')),
+    group_ord INTEGER NOT NULL,
+    item_ord INTEGER NOT NULL,
+    target_project INTEGER,
+    target_thread INTEGER NOT NULL,
+    queue_id INTEGER NOT NULL,
+    prompt TEXT NOT NULL,
+    FOREIGN KEY (session, sequence) REFERENCES receipts(session, sequence) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX receipt_items_by_receipt ON receipt_items(session, sequence, kind, group_ord, item_ord);
 CREATE TABLE blobs (
     digest TEXT PRIMARY KEY,
     size INTEGER NOT NULL CHECK (size > 0),
@@ -199,7 +213,7 @@ CREATE TABLE blobs (
     created_at INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE attachment_refs (
-    scope TEXT NOT NULL CHECK (scope IN ('entry','turn','queue')),
+    scope TEXT NOT NULL CHECK (scope IN ('entry','turn','queue','receipt_item')),
     owner_id INTEGER NOT NULL,
     ord INTEGER NOT NULL,
     position INTEGER NOT NULL,

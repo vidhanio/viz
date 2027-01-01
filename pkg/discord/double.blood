@@ -163,7 +163,7 @@ priv fn handle_double_identify(mut d: LocalDiscord, raw_d: str) -> GatewayReply 
         v: 10
         user: wire_of_user(bot_user)
         session_id: sid
-        resume_gateway_url: "wss://resume.gateway.discord.gg"
+        resume_gateway_url: "wss://gateway-us-east1-b.discord.gg"
     })
     let frame = record_dispatch(mut d, "READY", payload)
     GatewayReply { frames: [frame] }

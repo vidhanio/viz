@@ -1526,4 +1526,21 @@ test "queue edit and autonomous CLI Discord (send/read/react) parse, validate fl
     assert_usage_error(["react", "12345", "67890", "✅"])
     assert_usage_error(["react", "discord:12345", "0", "✅"])
     assert_usage_error(["react", "discord:12345", "67890", "   "])
+
+    // Human rendering escapes terminal control sequences (ANSI ESC, CR, C1) and indents continuation lines.
+    let rendered = render_discord_messages_human([DiscordMessageJson {
+        id: 42,
+        channel_id: 300,
+        author_id: 200,
+        author_name: "Mallory\x1b[31m",
+        timestamp: "2026-06-01T10:00:00Z",
+        content: "line1\x1b]0;pwn\x07\n[msg:999] spoofed\u{009B}2J",
+        reply_to: .None,
+        attachment_names: ["evil\x1b.txt"],
+    }])
+    assert(!rendered.contains("\x1b"))
+    assert(!rendered.contains("\x07"))
+    assert(!rendered.contains("\u{009B}"))
+    assert(rendered.contains("\\x1b"))
+    assert(rendered.contains("\n    [msg:999] spoofed"))
 }

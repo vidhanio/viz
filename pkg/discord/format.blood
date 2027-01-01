@@ -13,14 +13,12 @@ pub const MAX_FILES_PER_MESSAGE: u64 = 10
 /// Maximum allowed attachment filename length in bytes.
 pub const MAX_FILENAME_BYTES: u64 = 255
 
+/// Maximum fence info-string byte length reopened across message splits.
+/// Longer info strings are left inline so every chunk makes guaranteed forward progress.
+pub const MAX_REOPEN_FENCE_LANG_BYTES: u64 = 64
+
 /// Zero-width space used to neutralize accidental or spoofed mentions.
 priv const ZWS: str = "\u{200B}"
-
-/// Whether `text` is blank or the literal `NO_REPLY` once trimmed.
-pub fn is_silent(text: str) -> bool {
-    let trimmed = text.trim_view()
-    trimmed.is_empty() || trimmed == "NO_REPLY"
-}
 
 /// Splits `text` into chunks of at most `MAX_MESSAGE_CHARS` Unicode code points,
 /// respecting UTF-8 char boundaries and closing/reopening Markdown code fences across splits.
@@ -120,7 +118,7 @@ priv fn after_fence(at: u64, fence: Option<str>, text: str) -> Option<(u64, Opti
     let next_at = std.num.min(end + 1, text.len())
     if fence is .Some(_) { return .Some((next_at, .None)) }
     let language = std.text.trim(text[at + 3..end])
-    if std.text.char_count(language) + 9 > MAX_MESSAGE_CHARS { return .None }
+    if language.len() > MAX_REOPEN_FENCE_LANG_BYTES { return .None }
     .Some((next_at, .Some(language)))
 }
 

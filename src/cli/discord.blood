@@ -94,6 +94,62 @@ fn discord_send_command(
     0
 }
 
+priv fn escape_terminal_char(mut out: str, c: std.text.Char) {
+    let u: u32 = c
+    if u == 0x09u32 {
+        out.push("  ")
+    } else if u < 0x20u32 || u == 0x7fu32 || (u >= 0x80u32 && u <= 0x9fu32) {
+        let hex = std.enc.hex_str([u.to_u8()])
+        out.push("\\x$hex")
+    } else {
+        std.text.push_char(mut out, c)
+    }
+}
+
+priv fn escape_terminal_inline(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        escape_terminal_char(mut out, c)
+    }
+    out
+}
+
+priv fn format_discord_content_human(content: str) -> str {
+    let out = ""
+    let first = true
+    for line in content.split("\n") {
+        if !first { out.push("\n    ") }
+        first = false
+        for c in line.chars() {
+            let u: u32 = c
+            if u == 0x0du32 { continue }
+            escape_terminal_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn render_discord_messages_human(items: [DiscordMessageJson]) -> str {
+    let out = ""
+    for m in items {
+        let ts_tag = if m.timestamp.is_empty() { "" } else { " ${escape_terminal_inline(m.timestamp)}" }
+        let reply_tag = match m.reply_to {
+            .Some(rid) => " reply:$rid"
+            .None => ""
+        }
+        let att_tag = if m.attachment_names.is_empty() {
+            ""
+        } else {
+            let safe_atts = [escape_terminal_inline(a) for a in m.attachment_names]
+            " [attachments: ${std.text.join(safe_atts, ", ")}]"
+        }
+        let safe_author = escape_terminal_inline(m.author_name)
+        let safe_content = format_discord_content_human(m.content)
+        out.push("[msg:${m.id}$ts_tag$reply_tag] $safe_author (user:${m.author_id}): $safe_content$att_tag\n")
+    }
+    out
+}
+
 fn discord_read_command(
     args: DiscordReadArgs,
     json: bool,
@@ -131,21 +187,7 @@ fn discord_read_command(
         std.sys.Stdio.write_out("${std.json.encode(items)}\n")?
         return 0
     }
-    let out = std.io.StdoutWriter.new()
-    for m in items {
-        let ts_tag = if m.timestamp.is_empty() { "" } else { " ${m.timestamp}" }
-        let reply_tag = match m.reply_to {
-            .Some(rid) => " reply:$rid"
-            .None => ""
-        }
-        let att_tag = if m.attachment_names.is_empty() {
-            ""
-        } else {
-            " [attachments: ${std.text.join(m.attachment_names, ", ")}]"
-        }
-        out.write_str("[msg:${m.id}$ts_tag$reply_tag] ${m.author_name} (user:${m.author_id}): ${m.content}$att_tag\n")?
-    }
-    out.finish()?
+    std.sys.Stdio.write_out(render_discord_messages_human(items.view_of()))?
     0
 }
 

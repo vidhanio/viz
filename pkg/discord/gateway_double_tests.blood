@@ -32,7 +32,7 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     assert(gw.phase() == .Ready)
     assert(gw.seq() == .Some(1))
     assert(gw.can_resume())
-    assert(gw.connect_url() == "wss://resume.gateway.discord.gg/?v=10&encoding=json")
+    assert(gw.connect_url() == "wss://gateway-us-east1-b.discord.gg/?v=10&encoding=json")
 
     // 2. Heartbeat -> ACK keeps session healthy.
     assert(gw.tick(5_000 * ratelimit.NS_PER_MS, 2).is_none())
@@ -146,7 +146,11 @@ test "gateway rejects ws:// downgrade, handles partial MESSAGE_UPDATE, nullable 
     let evil_host_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://evil.example.com\"}}"
     assert((try gw.receive(evil_host_ready, 1_000, 1)) is .Err(.Malformed(_)))
 
-    let ok_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://resume.gateway.discord.gg\"}}"
+    let evil_sub_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://evil.discord.gg\"}}"
+    assert((try gw.receive(evil_sub_ready, 1_000, 1)) is .Err(.Malformed(_)))
+    let bad_port_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://gateway-us-east1-b.discord.gg:8443\"}}"
+    assert((try gw.receive(bad_port_ready, 1_000, 1)) is .Err(.Malformed(_)))
+    let ok_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://gateway-us-east1-b.discord.gg\"}}"
     assert(gw.receive(ok_ready, 1_000, 1)? is .Some(.Ready(_)))
 
     // 3. Partial MESSAGE_UPDATE (URL unfurl without author/content) does not fail!

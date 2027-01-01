@@ -328,3 +328,149 @@ test "mixed attachment order, ACP image block encoding, and fallback notices" {
         assert(bad_text.contains(IMAGE_UNREADABLE_FALLBACK))
     }
 }
+
+@tag("host")
+test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispatch, restart, replay, and GC" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("viz-qblob-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let db_path = dir.join("viz.db")?
+        let blob_dir = dir.join("blobs")?
+        let machine = viz.contract.Machine { value: 29 }
+        let limits = viz.contract.BlobLimits { retention_ns: 0 }
+        let target = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+
+        let b_replaced_opt: Option<viz.contract.BlobRef> = .None
+        let b_cleared_opt: Option<viz.contract.BlobRef> = .None
+        let b_promoted_opt: Option<viz.contract.BlobRef> = .None
+        let b_dispatched_opt: Option<viz.contract.BlobRef> = .None
+        let take_cmd_opt: Option<viz.contract.Command> = .None
+        let take_reply_opt: Option<viz.contract.Reply> = .None
+
+        // Boot 1: queue unique blobs -> replace one via EditQueue, clear one via EditQueue, promote & dispatch one, take back one!
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let store = open_store(lock.existed, machine, "/work")?
+                let blobs = BlobStore.new(blob_dir, limits)
+
+                let .BlobStored(b_rep) = handle_put_blob(blobs, std.bytes.of_str("replaced-blob"), "rep.txt", .Some("text/plain"), rt_blob_ts(1))? else { assert(false); return }
+                let .BlobStored(b_clr) = handle_put_blob(blobs, std.bytes.of_str("cleared-blob"), "clr.txt", .Some("text/plain"), rt_blob_ts(2))? else { assert(false); return }
+                let .BlobStored(b_pro) = handle_put_blob(blobs, std.bytes.of_str("promoted-blob"), "pro.txt", .Some("text/plain"), rt_blob_ts(3))? else { assert(false); return }
+                let .BlobStored(b_dsp) = handle_put_blob(blobs, std.bytes.of_str("dispatched-blob"), "dsp.txt", .Some("text/plain"), rt_blob_ts(4))? else { assert(false); return }
+                b_replaced_opt = .Some(b_rep.clone())
+                b_cleared_opt = .Some(b_clr.clone())
+                b_promoted_opt = .Some(b_pro.clone())
+                b_dispatched_opt = .Some(b_dsp.clone())
+
+                let mk_op: fn(u64) -> viz.contract.Operation = { seq =>
+                    viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: seq }
+                }
+                assert(rt_blob_submit(mut store, viz.contract.Command {
+                    id: mk_op(1), machine, target: viz.contract.Target.all(), intent: .StartThread("QBlobs", .None),
+                }, rt_blob_ts(5))?.result is .Accepted(_))
+
+                // Active holder turn so subsequent items queue.
+                let holder_op = mk_op(2)
+                assert(rt_blob_submit(mut store, viz.contract.Command {
+                    id: holder_op, machine, target, intent: .Send { prompt: "hold" },
+                }, rt_blob_ts(6))?.result is .Accepted(_))
+
+                // Queue item 1 with b_rep, then EditQueue replacing b_rep with b_pro!
+                assert(rt_blob_submit(mut store, viz.contract.Command {
+                    id: mk_op(3), machine, target,
+                    intent: .Queue { prompt: "q1", attachments: [viz.contract.AttachmentSlot { position: 0, blob: b_rep.clone() }] },
+                }, rt_blob_ts(7))?.result is .Accepted(_))
+                // Queue item 2 with b_clr, then EditQueue clearing attachments to []!
+                assert(rt_blob_submit(mut store, viz.contract.Command {
+                    id: mk_op(4), machine, target,
+                    intent: .Queue { prompt: "q2", attachments: [viz.contract.AttachmentSlot { position: 1, blob: b_clr.clone() }] },
+                }, rt_blob_ts(8))?.result is .Accepted(_))
+                // Queue item 3 with b_dsp (to be dispatched into a turn after holder completes).
+                assert(rt_blob_submit(mut store, viz.contract.Command {
+                    id: mk_op(5), machine, target,
+                    intent: .Queue { prompt: "q3", attachments: [viz.contract.AttachmentSlot { position: 3, blob: b_dsp.clone() }] },
+                }, rt_blob_ts(9))?.result is .Accepted(_))
+
+                let q1_id = store.state.snapshot_view().queue[0].id
+                let q2_id = store.state.snapshot_view().queue[1].id
+
+                assert(rt_blob_submit(mut store, viz.contract.Command {
+                    id: mk_op(6), machine, target,
+                    intent: .EditQueue { id: q1_id, prompt: "q1-edited", attachments: [viz.contract.AttachmentSlot { position: 4, blob: b_pro.clone() }] },
+                }, rt_blob_ts(10))?.result is .Accepted(_))
+                assert(rt_blob_submit(mut store, viz.contract.Command {
+                    id: mk_op(7), machine, target,
+                    intent: .EditQueue { id: q2_id, prompt: "q2-cleared", attachments: [] },
+                }, rt_blob_ts(11))?.result is .Accepted(_))
+
+                // Take back q1_id (receipt_items now retains b_pro!) and promote q3 to front.
+                let take_cmd = viz.contract.Command { id: mk_op(8), machine, target, intent: .TakeBack(.Some(q1_id)) }
+                let take_reply = rt_blob_submit(mut store, take_cmd.clone(), rt_blob_ts(12))?
+                assert(take_reply.result is .Accepted(_) && take_reply.taken.len() == 1 && take_reply.taken[0].attachments.len() == 1)
+                take_cmd_opt = .Some(take_cmd)
+                take_reply_opt = .Some(take_reply)
+
+                let q3_id = store.state.snapshot_view().queue[1].id
+                assert(rt_blob_submit(mut store, viz.contract.Command {
+                    id: mk_op(9), machine, target, intent: .Promote(.Some(q3_id)),
+                }, rt_blob_ts(13))?.result is .Accepted(_))
+
+                // Complete holder turn and dispatch promoted q3 (now front of queue!) into a turn!
+                let ap = store.state.plan_attempt(holder_op)?
+                assert(persist_delivery_plan(store, ap)? && store.state.commit_delivery(move ap))
+                let owner = viz.server.Finished { machine, target, id: holder_op }
+                let st = store.state.plan_advance(owner, .Started)?
+                assert(persist_delivery_plan(store, st)? && store.state.commit_delivery(move st))
+                let dn = store.state.plan_advance(owner, .Completed)?
+                assert(persist_delivery_plan(store, dn)? && store.state.commit_delivery(move dn))
+                let .Some(next_qid) = store.state.next_queued_work(target) else { assert(false); return }
+                assert(next_qid == q3_id)
+                let dp = store.state.plan_dispatch_queued(target, next_qid, rt_blob_ts(14))?
+                assert(persist_delivery_plan(store, dp)? && store.state.commit_delivery(move dp))
+
+                // GC with 0 retention: b_rep (replaced) and b_clr (cleared) MUST be collected;
+                // b_pro (receipt_item) and b_dsp (dispatched turn + entry) MUST be retained!
+                let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(store, blobs, 0u64, rt_blob_ts(50))? else {
+                    assert(false)
+                    return
+                }
+                assert(removed == 2u64 && retained == 2u64)
+                assert(handle_get_blob(blobs, b_rep.digest)? == .Refused(.NotFound))
+                assert(handle_get_blob(blobs, b_clr.digest)? == .Refused(.NotFound))
+                assert(handle_get_blob(blobs, b_pro.digest)? is .BlobData { .. })
+                assert(handle_get_blob(blobs, b_dsp.digest)? is .BlobData { .. })
+            }
+        }
+
+        let .Some(b_rep) = b_replaced_opt else { assert(false); return }
+        let .Some(b_clr) = b_cleared_opt else { assert(false); return }
+        let .Some(b_pro) = b_promoted_opt else { assert(false); return }
+        let .Some(b_dsp) = b_dispatched_opt else { assert(false); return }
+        let .Some(take_cmd) = take_cmd_opt else { assert(false); return }
+        let .Some(take_reply) = take_reply_opt else { assert(false); return }
+
+        // Boot 2: restart, replay TakeBack receipt, verify dispatched turn attachments & GC retention!
+        {
+            let lock = StoreLock.acquire(db_path)?
+            defer StoreLock.release(move lock)
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                let store = open_store(lock.existed, machine, "")?
+                let blobs = BlobStore.new(blob_dir, limits)
+                let replayed = rt_blob_submit(mut store, take_cmd, rt_blob_ts(99))?
+                assert(replayed == take_reply)
+                assert(replayed.taken[0].attachments[0].blob == b_pro)
+                assert(store.state.snapshot_view().turns.any({ t => t.prompt == "q3" && t.attachments.len() == 1 && t.attachments[0].blob == b_dsp }))
+                let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(store, blobs, 0u64, rt_blob_ts(100))? else {
+                    assert(false)
+                    return
+                }
+                assert(removed == 0u64 && retained == 2u64)
+                assert(handle_get_blob(blobs, b_rep.digest)? == .Refused(.NotFound))
+                assert(handle_get_blob(blobs, b_clr.digest)? == .Refused(.NotFound))
+            }
+        }
+    }
+}

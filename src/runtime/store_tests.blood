@@ -1147,3 +1147,105 @@ test "hydration rejects cross-project parent_id and project delete cascades FTS5
         assert((try open_store(true, machine, "")) is .Err(.Decode))
     }
 }
+
+test "receipt_items persist TakeBack and Stop payloads + attachments across restart, replay, and GC; preflight MAX_QUEUE_TOTAL_BYTES" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.contract.Machine { value: 44 }
+        let store = open_store(false, machine, "/work")?
+        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("QPersist", .None))?.result is .Accepted(_))
+
+        let d1 = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("takeback-blob"))
+        let b1 = save_blob_metadata(viz.contract.BlobRef {
+            digest: d1.clone(), size_bytes: 13, mime: "text/plain", filename: "tb.txt",
+        }, viz.contract.Timestamp { value: 1 })?
+        let d2 = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("halted-blob"))
+        let b2 = save_blob_metadata(viz.contract.BlobRef {
+            digest: d2.clone(), size_bytes: 11, mime: "text/plain", filename: "halt.txt",
+        }, viz.contract.Timestamp { value: 1 })?
+
+        // Start a turn so follow-ups queue cleanly.
+        assert(send_test_cmd(mut store, machine, 2, 0, 1, .Send { prompt: "holder" })?.result is .Accepted(_))
+        let att1: Vec<viz.contract.AttachmentSlot> = [viz.contract.AttachmentSlot { position: 2, blob: b1.clone() }]
+        let att2: Vec<viz.contract.AttachmentSlot> = [viz.contract.AttachmentSlot { position: 5, blob: b2.clone() }]
+        assert(send_test_cmd(mut store, machine, 3, 0, 1, .Queue { prompt: "take-me", attachments: att1.clone() })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, 4, 0, 1, .Queue { prompt: "halt-me", attachments: att2.clone() })?.result is .Accepted(_))
+
+        let q0_id = store.state.snapshot_view().queue[0].id
+        let take_cmd = viz.contract.Command {
+            machine, target: t1,
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 5 },
+            intent: .TakeBack(.Some(q0_id)),
+        }
+        let take_reply = submit(mut store, prepare(store, take_cmd, viz.contract.Timestamp { value: 5 })?)?
+        assert(take_reply.result is .Accepted(_) && take_reply.taken.len() == 1)
+        assert(take_reply.taken[0].prompt == "take-me" && take_reply.taken[0].attachments == att1)
+
+        let stop_cmd = viz.contract.Command {
+            machine, target: t1,
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 6 },
+            intent: .Stop(.None),
+        }
+        let stop_reply = submit(mut store, prepare(store, stop_cmd, viz.contract.Timestamp { value: 6 })?)?
+        assert(stop_reply.result is .Accepted(_) && stop_reply.halted.len() == 1)
+        assert(stop_reply.halted[0].items.len() == 1 && stop_reply.halted[0].items[0].prompt == "halt-me")
+        assert(stop_reply.halted[0].items[0].attachments == att2)
+
+        // Run GC with 0 retention: both d1 (receipt_item) and d2 (queue + receipt_item) MUST be retained!
+        let (deleted_before, retained_before) = delete_eligible_unreferenced_blobs(
+            store.state.referenced_blobs(),
+            0u64,
+            viz.contract.Timestamp { value: 100 },
+        )?
+        assert(deleted_before.is_empty() && retained_before == 2u64)
+
+        // Restart store from SQLite and replay BOTH identical Operations -> exact taken & halted + attachments returned!
+        let reopened = open_store(true, machine, "")?
+        let replayed_take = submit(mut reopened, prepare(reopened, take_cmd, viz.contract.Timestamp { value: 50 })?)?
+        assert(replayed_take == take_reply)
+        let replayed_stop = submit(mut reopened, prepare(reopened, stop_cmd, viz.contract.Timestamp { value: 51 })?)?
+        assert(replayed_stop == stop_reply)
+
+        // GC after restart STILL retains d1 via receipt_item attachment_refs and in-memory receipt refs!
+        let (deleted_after, retained_after) = delete_eligible_unreferenced_blobs(
+            reopened.state.referenced_blobs(),
+            0u64,
+            viz.contract.Timestamp { value: 200 },
+        )?
+        assert(deleted_after.is_empty() && retained_after == 2u64)
+
+        // Aggregate MAX_QUEUE_TOTAL_BYTES preflight refuses queue growth before destructive replies could ever exceed MAX_FRAME!
+        assert(send_test_cmd(mut reopened, machine, 7, 0, 1, .Send { prompt: "active-2" })?.result is .Accepted(_))
+        let big_prompt = std.text.repeat("x", viz.contract.MAX_PROMPT_BYTES)
+        let queued_big = 0u64
+        let hit_limit = false
+        for seq in 8u64..20u64 {
+            let big_cmd = viz.contract.Command {
+                machine, target: t1,
+                id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: seq },
+                intent: .Queue { prompt: big_prompt.clone() },
+            }
+            let p = prepare(reopened, big_cmd, viz.contract.Timestamp { value: seq }) catch {
+                viz.transport.Error.Limit => {
+                    hit_limit = true
+                    break
+                }
+                _ => {
+                    assert(false)
+                    break
+                }
+            }
+            assert(submit(mut reopened, move p)?.result is .Accepted(_))
+            queued_big += 1u64
+        }
+        assert(queued_big >= 6u64 && hit_limit)
+        // Taking back the full bounded queue fits cleanly inside MAX_FRAME!
+        let tb_all_cmd = viz.contract.Command {
+            machine, target: t1,
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 30 },
+            intent: .TakeBack(.None),
+        }
+        let tb_all_reply = submit(mut reopened, prepare(reopened, tb_all_cmd, viz.contract.Timestamp { value: 30 })?)?
+        assert(tb_all_reply.result is .Accepted(_) && tb_all_reply.taken.len() >= queued_big)
+    }
+}

@@ -68,14 +68,18 @@ test "BotToken validation and redaction across Show, RestRequest, GatewaySession
 }
 
 test "message chunking respects 2000 code points, UTF-8 boundaries, and code fences" {
-    assert(is_silent(""))
-    assert(is_silent("   \n\t  "))
-    assert(is_silent("  NO_REPLY  "))
-    assert(!is_silent("hello"))
-
     let short = split_message("hello world")
     assert(short.len() == 1)
     assert(short[0] == "hello world")
+
+    // Long fence info-strings (> 64 bytes) are not reopened across splits, preventing chunk amplification.
+    let huge_lang = std.text.repeat("x", 1500)
+    let huge_fence = "```$huge_lang\n${std.text.repeat("a", 2500)}\n```"
+    let huge_chunks = split_message(huge_fence)
+    assert(huge_chunks.len() <= 3)
+    for c in huge_chunks {
+        assert(std.text.char_count(c) <= MAX_MESSAGE_CHARS)
+    }
 
     // Multi-byte UTF-8 characters (4-byte emoji + 3-byte CJK) counted by code point, never split mid-char.
     let emoji_text = std.text.repeat("🚀漢", 1200)

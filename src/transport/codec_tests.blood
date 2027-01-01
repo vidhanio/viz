@@ -154,6 +154,8 @@ test "every request and response variant round-trips" {
     ])))?
     round_trip(.Answer(.DiscordReacted))?
     round_trip(.Answer(.DiscordError("channel disallowed")))?
+    assert((try encode(.Ask(.DiscordSend { profile: .None, caller: .None, channel_id: 300, reply_to: .Some(0), content: "hi", attachments: [] }))) is .Err(.Malformed))
+    assert((try encode(.Answer(.DiscordSent { message_ids: [] }))) is .Err(.Malformed))
     assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 0, limit: 10, before: .None }))) is .Err(.Malformed))
     assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 300, limit: 101, before: .None }))) is .Err(.Limit))
     assert((try encode(.Ask(.DiscordReact { profile: .None, caller: .None, channel_id: 300, message_id: 1, emoji: "" }))) is .Err(.Malformed))

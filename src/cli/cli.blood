@@ -106,7 +106,6 @@ priv fn execute(
                 c
             }
             link.perform(mut client, cmd)?
-            refresh_after_perform(mut link, mut client, client.outcome(cmd.id))?
             let scope = if tree { StopScope.Tree } else { StopScope.Thread }
             write_stop_output(client, t.project_u64(), t.thread.value, scope, cmd.id.session.value, cmd.id.sequence, json)?
         }

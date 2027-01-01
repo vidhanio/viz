@@ -159,8 +159,8 @@ test "discord connector: access control, DM rules, and untrusted quoted history 
         return
     }
     assert(!quoted_ref.contains("<@100>"))
-    // Attempting to enqueue a reply to the denied inbound message is refused without network effects.
-    assert(conn.enqueue_reply_to_inbound(DeliveryId { value: 1 }, ev_spoof, "nope") is .Refused(_))
+    // Channel policy pre-check refuses unauthorized DM or disallowed channel before enqueueing.
+    assert(conn.authorize_outbound_channel(forbidden_ch, false) == .Denied(.DisallowedChannel))
 
     // Member quoting owner -> allowed for Reply, DENIED for Admin (no privilege escalation!).
     let .Some(.InboundMessage(ev_member_spoof)) = conn.receive_gateway_frame(frames[2], secrets, 30_000, 12)? else {
@@ -409,12 +409,18 @@ test "discord connector: send, reply, history, react, upload, dedup, 429 backoff
     assert(unresolved_after[0].id == d_inflight)
     assert(unresolved_after[0].outcome is .Uncertain(_))
 
-    // Verify chunk splitting via `discord.split_message` and `NO_REPLY` suppression.
-    let silent_ids = conn.enqueue_send_chunks(DeliveryId { value: 300 }, ch, "   NO_REPLY  ")
-    assert(silent_ids.is_empty())
-    let long_body = "```blood\n${std.text.repeat("x", 2100)}\n```"
-    let chunk_ids = conn.enqueue_send_chunks(DeliveryId { value: 300 }, ch, long_body, .Some(missed_id))
-    assert(chunk_ids.len() == 2)
+    // Cancelling a pending delivery releases its payload and prevents any future dispatch!
+    let d_cancel = DeliveryId { value: 300 }
+    assert(conn.enqueue_upload(
+        d_cancel,
+        ch,
+        "never post",
+        [discord.FileUpload { filename: "cancel.txt", bytes: std.bytes.of_str("secret payload") }],
+        .Some(missed_id),
+    ) == .Pending)
+    assert(conn.cancel_pending(d_cancel, "client disconnected"))
+    assert(conn.delivery_outcome(d_cancel) is .Some(.Refused(_)))
+    assert(conn.next_rest_request(secrets, t_after + 2_000 * DC_TEST_MS).is_none())
 }
 
 test "discord connector: secret redaction across Show/logs/errors/outbound messages and live revocation disconnect" {
@@ -674,11 +680,9 @@ test "discord connector regressions: DM recipient binding, stale REST ignore, ch
     conn.bind_dm_channel(dm_owner, owner)
     assert(conn.enqueue_send(DeliveryId { value: 3 }, dm_owner, "to owner", true) == .Pending)
 
-    // 3. enqueue_send_chunks rejects overflow and pre-checks DeliveryId collisions atomically!
-    let two_chunks_text = std.text.repeat("a", 2100)
-    assert(conn.enqueue_send_chunks(DeliveryId { value: std.u64.MAX }, allowed_ch, two_chunks_text).is_empty())
-    // DeliveryId 3 already exists -> starting at 2 for 2 chunks collides at 3 -> returns empty without adding 2!
-    assert(conn.enqueue_send_chunks(DeliveryId { value: 2 }, allowed_ch, two_chunks_text).is_empty())
+    // 3. Explicit send to allowed channel queues cleanly and deduplicates DeliveryId.
+    assert(conn.enqueue_send(DeliveryId { value: 4 }, allowed_ch, "allowed", false) == .Pending)
+    assert(conn.enqueue_send(DeliveryId { value: 4 }, allowed_ch, "duplicate id", false) == .Pending)
 
     // 4. Unauthorized DM message is NOT recorded in dm_channels, and stale REST responses (!in_flight) are ignored!
     let dm_unauth_ch = discord.ChannelId.new(1299)
@@ -856,16 +860,15 @@ test "discord connector: pre-HELLO close, HELLO timeout, protocol error, check_s
     let _ = dc_handshake(mut conn, mut server, secrets, ready_at3)?
     assert(conn.phase() == .Ready)
 
-    // 6. Multi-chunk enqueue_send_chunks delivers cleanly and returns [] when refused by policy!
-    assert(conn.enqueue_send_chunks(DeliveryId { value: 10 }, denied_ch, "blocked channel").is_empty())
-    let long_msg = "${std.text.repeat("a", 1900)} ${std.text.repeat("b", 1900)}"
-    let chunk_ids = conn.enqueue_send_chunks(DeliveryId { value: 20 }, ch, long_msg)
-    assert(chunk_ids.len() == 2)
+    // 6. Explicit send to disallowed channel is refused; explicit sequential sends deliver cleanly!
+    assert(conn.enqueue_send(DeliveryId { value: 10 }, denied_ch, "blocked channel") is .Refused(_))
+    assert(conn.enqueue_send(DeliveryId { value: 20 }, ch, "chunk-0") == .Pending)
+    assert(conn.enqueue_send(DeliveryId { value: 21 }, ch, "chunk-1") == .Pending)
     let t_send = ready_at3 + 2_000 * DC_TEST_MS
     let .Some((id0, out0)) = dc_pump_one_rest(mut conn, mut server, secrets, t_send) else { assert(false); return }
     let .Some((id1, out1)) = dc_pump_one_rest(mut conn, mut server, secrets, t_send + 100 * DC_TEST_MS) else { assert(false); return }
-    assert(id0 == chunk_ids[0] && out0.is_delivered())
-    assert(id1 == chunk_ids[1] && out1.is_delivered())
+    assert(id0 == DeliveryId { value: 20 } && out0.is_delivered())
+    assert(id1 == DeliveryId { value: 21 } && out1.is_delivered())
 
     // 7. Repeated check_secret calls when already .Stopped(.SecretRemoved) do NOT spam diagnostics!
     let empty_secrets = SecretProvider.new()

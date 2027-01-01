@@ -4,6 +4,8 @@ namespace viz.connection
 pub const SSH_PROBE_TIMEOUT_NS: u64 = 3_000_000_000u64
 /// Default bounded timeout for remote commands executed over SSH (`viz --machine <name>`).
 pub const SSH_COMMAND_TIMEOUT_NS: u64 = 10_000_000_000u64
+/// Bounded timeout for explicit Discord RPCs over SSH (exceeds server's 20s Discord RPC deadline).
+pub const SSH_DISCORD_TIMEOUT_NS: u64 = 25_000_000_000u64
 
 /// Structured transport/handshake error surfaced by `PeerLink` without exposing `viz.transport`.
 @derive(Eq)
@@ -439,15 +441,18 @@ pub fn PeerLink.discord_send(
         .None => .None
     }
     let res = try {
-        link.request(.DiscordSend {
-            profile: prof,
-            caller,
-            channel_id,
-            reply_to,
-            content: content.clone(),
-            attachments: attachments.clone(),
-        })?
-        link.receive_response()?
+        link.request(
+            .DiscordSend {
+                profile: prof,
+                caller,
+                channel_id,
+                reply_to,
+                content: content.clone(),
+                attachments: attachments.clone(),
+            },
+            .Some(SSH_DISCORD_TIMEOUT_NS),
+        )?
+        link.receive_response(.Some(SSH_DISCORD_TIMEOUT_NS))?
     } catch {
         err => fail map_discord_peer_error(err)
     }
@@ -475,14 +480,17 @@ pub fn PeerLink.discord_read(
         .None => .None
     }
     let res = try {
-        link.request(.DiscordRead {
-            profile: prof,
-            caller,
-            channel_id,
-            limit,
-            before,
-        })?
-        link.receive_response()?
+        link.request(
+            .DiscordRead {
+                profile: prof,
+                caller,
+                channel_id,
+                limit,
+                before,
+            },
+            .Some(SSH_DISCORD_TIMEOUT_NS),
+        )?
+        link.receive_response(.Some(SSH_DISCORD_TIMEOUT_NS))?
     } catch {
         err => fail map_discord_peer_error(err)
     }
@@ -510,14 +518,17 @@ pub fn PeerLink.discord_react(
         .None => .None
     }
     let res = try {
-        link.request(.DiscordReact {
-            profile: prof,
-            caller,
-            channel_id,
-            message_id,
-            emoji: emoji.clone(),
-        })?
-        link.receive_response()?
+        link.request(
+            .DiscordReact {
+                profile: prof,
+                caller,
+                channel_id,
+                message_id,
+                emoji: emoji.clone(),
+            },
+            .Some(SSH_DISCORD_TIMEOUT_NS),
+        )?
+        link.receive_response(.Some(SSH_DISCORD_TIMEOUT_NS))?
     } catch {
         err => fail map_discord_peer_error(err)
     }

@@ -416,6 +416,27 @@ priv fn persist_command_plan(s: Store, plan: viz.server.Plan) -> bool needs { sq
         }
         if changed == 0 { return false }
         let _ = tx.exec(sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_project, allocated_thread) VALUES($session,$sequence,$hash_bytes,$rev_opt,$refusal_opt,$alloc_p,$alloc_t)")?
+        for item_ord in 0u64..reply.taken.len() {
+            let item = reply.taken[item_ord]
+            let tp = cmd.target.project_u64()
+            let tt = cmd.target.thread.value
+            let qid = item.id.value
+            let prompt = item.prompt
+            let row_id = tx.scalar<u64>(sql"INSERT INTO receipt_items(session, sequence, kind, group_ord, item_ord, target_project, target_thread, queue_id, prompt) VALUES($session,$sequence,'taken',0,$item_ord,$tp,$tt,$qid,$prompt) RETURNING id")?
+            insert_attachment_refs(mut tx, "receipt_item", row_id, item.attachments.view_of())?
+        }
+        for group_ord in 0u64..reply.halted.len() {
+            let grp = reply.halted[group_ord]
+            let tp = grp.target.project_u64()
+            let tt = grp.target.thread.value
+            for item_ord in 0u64..grp.items.len() {
+                let item = grp.items[item_ord]
+                let qid = item.id.value
+                let prompt = item.prompt
+                let row_id = tx.scalar<u64>(sql"INSERT INTO receipt_items(session, sequence, kind, group_ord, item_ord, target_project, target_thread, queue_id, prompt) VALUES($session,$sequence,'halted',$group_ord,$item_ord,$tp,$tt,$qid,$prompt) RETURNING id")?
+                insert_attachment_refs(mut tx, "receipt_item", row_id, item.attachments.view_of())?
+            }
+        }
         if reply.result is .Accepted(_) {
             // 1. Apply catalog/entity mutations first (so FK parents exist before child rows, and Delete cascades cleanly).
             sync_catalog(mut tx, plan)?
@@ -640,6 +661,9 @@ priv fn prepare(
     let blob_check: viz.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
     let plan = s.state.decide(cmd, now, viz.server.DecideContext { directory_ok, repeating_next_due, blobs: blob_check })
     if plan.reply_view().result == .Refused(.Capacity) { fail .Limit }
+    if plan.records() && (!plan.reply_view().taken.is_empty() || !plan.reply_view().halted.is_empty()) {
+        viz.transport.check_reply_fits(plan.reply())?
+    }
     Proposal { plan, now, directory_ok, repeating_next_due, blobs_ok }
 }
 

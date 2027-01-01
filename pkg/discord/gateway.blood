@@ -67,20 +67,32 @@ pub fn validate_gateway_url(url: str) -> str fails { Error } {
 
 priv fn is_discord_gateway_host(host: str) -> bool {
     let lower = std.text.ascii_lower_str(host)
-    lower == "discord.gg"
-        || lower == "discord.com"
-        || lower.ends_with(".discord.gg")
-        || lower.ends_with(".discord.com")
+    if lower == "gateway.discord.gg" { return true }
+    if !lower.starts_with("gateway-") || !lower.ends_with(".discord.gg") { return false }
+    let suffix_len = ".discord.gg".len()
+    let prefix_len = "gateway-".len()
+    if lower.len() <= prefix_len + suffix_len { return false }
+    let mid = lower[prefix_len..lower.len() - suffix_len]
+    for i in 0..mid.len() {
+        let b = mid.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
 }
 
-/// Validates a `resume_gateway_url` strictly pinned to `wss://` on `discord.gg` / `discord.com`.
+/// Validates a `resume_gateway_url` strictly pinned to `wss://` on
+/// `gateway.discord.gg` or `gateway-*.discord.gg` on default WSS port 443 only.
 pub fn validate_resume_gateway_url(url: str) -> str fails { Error } {
     let normalized = validate_gateway_url(url)?
     let parsed = std.url.parse(normalized) catch {
         std.Malformed { .. } => fail .Malformed("invalid resume gateway URL")
     }
+    if parsed.port is .Some(port) && port != 443u16 {
+        fail .Malformed("resume_gateway_url must use default port 443")
+    }
     if !is_discord_gateway_host(parsed.host) {
-        fail .Malformed("resume_gateway_url host must be discord.gg or discord.com")
+        fail .Malformed("resume_gateway_url host must be gateway.discord.gg or gateway-*.discord.gg")
     }
     normalized
 }
@@ -309,6 +321,21 @@ priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<Gatewa
             v: data.v
         }))
     }
+    if kind == "RESUMED" {
+        if s.phase != .Connected || !s.can_resume() {
+            fail .Malformed("unexpected RESUMED outside resumable handshake")
+        }
+        if f.s is .Some(seq) {
+            let should_advance = match s.seq {
+                .None => true
+                .Some(prev) => seq > prev
+            }
+            if should_advance { s.seq = .Some(seq) }
+        }
+        s.phase = .Ready
+        s.reconnect_attempts = 0
+        return .Some(.Resumed)
+    }
     if f.s is .Some(seq) {
         let should_advance = match s.seq {
             .None => true
@@ -317,14 +344,6 @@ priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<Gatewa
         if should_advance { s.seq = .Some(seq) }
     }
     match kind {
-        "RESUMED" => {
-            if s.phase != .Connected {
-                fail .Malformed("unexpected RESUMED outside connected handshake")
-            }
-            s.phase = .Ready
-            s.reconnect_attempts = 0
-            .Some(.Resumed)
-        }
         "MESSAGE_CREATE" => {
             let wire = std.json.decode<WireMessage>(f.d) catch {
                 std.json.Bad { .. } => fail .Malformed("invalid MESSAGE_CREATE payload")

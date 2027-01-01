@@ -1,6 +1,7 @@
 namespace viz.contract
 
 pub const MAX_QUEUE: u64 = 128
+pub const MAX_QUEUE_TOTAL_BYTES: u64 = 16_777_216
 pub const MAX_QUEUE_NOTE: u64 = 256
 
 @derive(Copy, Eq, Ord, Hash, bind.Pack)

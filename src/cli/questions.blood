@@ -448,7 +448,6 @@ fn resolve_cli_slash(
                         sc
                     }
                     link.perform(mut c, cmd)?
-                    refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
                     let scope = if tree { StopScope.Tree } else { StopScope.Thread }
                     write_stop_output(c, project_id, thread_id, scope, cmd.id.session.value, cmd.id.sequence, options.json)?
                 }

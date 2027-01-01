@@ -963,7 +963,7 @@ pub struct Finished {
 }
 
 /// Return every unique blob digest currently referenced by live turns, queued prompts,
-/// recovered prompts, or pending work commands so runtime GC never deletes live references.
+/// stored receipt payloads, or pending work commands so runtime GC never deletes live references.
 pub fn State.referenced_blobs(s: State) -> Set<viz.contract.BlobDigest> {
     let refs = Set.new<viz.contract.BlobDigest>()
     for turn in s.snapshot.turns {
@@ -974,6 +974,22 @@ pub fn State.referenced_blobs(s: State) -> Set<viz.contract.BlobDigest> {
     for item in s.snapshot.queue {
         for slot in item.attachments {
             let _ = refs.insert(slot.blob.digest.clone())
+        }
+    }
+    for key in s.receipts.keys_view() {
+        if s.receipts.get_view(key) is .Some(rec) {
+            for item in rec.taken {
+                for slot in item.attachments {
+                    let _ = refs.insert(slot.blob.digest.clone())
+                }
+            }
+            for grp in rec.halted {
+                for item in grp.items {
+                    for slot in item.attachments {
+                        let _ = refs.insert(slot.blob.digest.clone())
+                    }
+                }
+            }
         }
     }
     for key in s.pending.keys_view() {

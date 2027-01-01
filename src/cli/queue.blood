@@ -225,7 +225,6 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.PeerL
             let qid = id.map { move p => viz.client.queue_id(p.value) }
             let cmd = c.take_back(t, qid)
             link.perform(mut c, cmd)?
-            refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let taken: Vec<TakenBackJson> = []
             for item in c.taken_by(cmd.id) {
                 let attachments: Vec<AttachmentSlotJson> = []
