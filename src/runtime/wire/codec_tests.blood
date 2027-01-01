@@ -43,13 +43,13 @@ test "bad header, tags, truncated body, trailing bytes, and invalid utf8 fail" {
     }
 
     // Invalid UTF-8 inside a packed string is rejected by bind.Pack.
-    let bad_utf8_frame = encode(.Answer(.DiscordError { kind: .Refused, message: "a" }))?
+    let bad_utf8_frame = encode(.Answer(.ConnectorError { kind: .Refused, message: "a" }))?
     let bad_utf8 = bad_utf8_frame.view_of()[4..bad_utf8_frame.len()].to_vec()
     bad_utf8[bad_utf8.len() - 1] = 0xffu8
     assert((try decode(bad_utf8)) is .Err(.Malformed))
 }
 
-test "structural wire invariants reject bad operations, digests, event ranges, and discord limits" {
+test "structural wire invariants reject bad operations, digests, event ranges, and malformed connector args" {
     let machine = viz.core.Machine { value: 1 }
     let t1 = viz.core.Thread { value: 1 }
     let zero_session = viz.core.Command { machine, id: viz.core.Operation { session: viz.core.SessionId { value: 0 }, sequence: 1 }, intent: .Send { thread: t1, prompt: "x" } }
@@ -59,13 +59,36 @@ test "structural wire invariants reject bad operations, digests, event ranges, a
     assert((try encode(.Ask(.Submit(zero_seq)))) is .Err(.Malformed))
 
     let good_digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("abcd"))
-    let good_ref = viz.core.BlobRef { digest: good_digest, size_bytes: 4, mime: "text/plain", filename: "a.txt" }
+    let good_ref = viz.core.BlobRef { digest: good_digest.clone(), size_bytes: 4, mime: "text/plain", filename: "a.txt" }
     assert((try encode(.Answer(.BlobData { info: good_ref, bytes: [1u8, 2u8] }))) is .Err(.Malformed))
 
+    let good_place = viz.core.ConnectorPlace { kind: .Discord, channel: "300" }
+    let bad_place = viz.core.ConnectorPlace { kind: .Discord, channel: "bad ch" }
     assert((try encode(.Answer(.Events { from_seq: viz.core.SyncSeq { value: 2 }, to_seq: viz.core.SyncSeq { value: 2 }, deltas: [] }))) is .Err(.Malformed))
-    assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 0, limit: 10, before: .None }))) is .Err(.Malformed))
-    assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 300, limit: 101, before: .None }))) is .Err(.Malformed))
-    assert((try encode(.Ask(.DiscordReact { profile: .None, caller: .None, channel_id: 300, message_id: 1, emoji: "" }))) is .Err(.Malformed))
+    assert((try encode(.Ask(.ConnectorRead { place: bad_place, profile: .None, caller: .None, limit: 10, before: .None }))) is .Err(.Malformed))
+    assert((try encode(.Ask(.ConnectorRead { place: good_place.clone(), profile: .None, caller: .None, limit: 0, before: .None }))) is .Err(.Malformed))
+    // Wire layer has no Discord-specific 100-message cap; adapter validates that limit.
+    let big_read = encode(.Ask(.ConnectorRead { place: good_place.clone(), profile: .None, caller: .None, limit: 250, before: .None }))?
+    assert((try decode(big_read.view_of()[4..big_read.len()])) is .Ok(.Ask(.ConnectorRead { limit: 250, .. })))
+    assert((try encode(.Ask(.ConnectorRead { place: good_place.clone(), profile: .None, caller: .None, limit: 10, before: .Some("") }))) is .Err(.Malformed))
+    assert((try encode(.Ask(.ConnectorReact { place: good_place.clone(), profile: .None, caller: .None, message_id: "1", emoji: "" }))) is .Err(.Malformed))
+    assert((try encode(.Ask(.ConnectorReact { place: good_place.clone(), profile: .None, caller: .None, message_id: "bad\0id", emoji: "ok" }))) is .Err(.Malformed))
+    assert((try encode(.Ask(.ConnectorSend {
+        place: good_place.clone(),
+        profile: .None,
+        caller: .None,
+        reply_to: .None,
+        content: "",
+        attachments: [ConnectorUpload { digest: good_digest.clone(), filename: "", mime: .None }],
+    }))) is .Err(.Malformed))
+    assert((try encode(.Ask(.ConnectorSend {
+        place: good_place,
+        profile: .None,
+        caller: .None,
+        reply_to: .None,
+        content: "",
+        attachments: [ConnectorUpload { digest: good_digest, filename: "ok.txt", mime: .Some("text/\0plain") }],
+    }))) is .Err(.Malformed))
 }
 
 test "wire codec pins literal outer envelope byte 1u8 on golden frame, negotiates incompatible Hello, and round-trips via property test" {

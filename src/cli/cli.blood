@@ -109,7 +109,7 @@ priv fn execute(
         .Some(rem) => { let _ = link.exchange_within(mut client, rem)? }
         .None => { let _ = link.exchange(mut client)? }
     }
-    if !(command is .Blob(_) | .Connectors | .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. }) {
+    if !(command is .Blob(_) | .Connectors | .ConnectorSend { .. } | .ConnectorRead { .. } | .ConnectorReact { .. }) {
         match wait_deadline_remaining(deadline) {
             .Some(0u64) => fail .Transport(.TimedOut)
             .Some(rem) => { let _ = link.refresh_within(mut client, rem)? }
@@ -123,14 +123,14 @@ priv fn execute(
             let mode: SubmitMode = if queue { .Queue } else { .Steer }
             return follow(thread.as_key(), move text, attachments.view_of(), FollowOptions { mode, detach, json }, mut link, mut client)?
         }
-        .DiscordSend { place, profile, caller, reply, prompt, attachments } => {
-            return discord_send_command(place, profile, caller, reply, prompt, attachments.view_of(), json, mut link)?
+        .ConnectorSend { place, profile, caller, reply, prompt, attachments } => {
+            return connector_send_command(place, profile, caller, reply, prompt, attachments.view_of(), json, mut link)?
         }
-        .DiscordRead { place, profile, caller, limit, before } => {
-            return discord_read_command(place, profile, caller, limit, before, json, mut link)?
+        .ConnectorRead { place, profile, caller, limit, before } => {
+            return connector_read_command(place, profile, caller, limit, before, json, mut link)?
         }
-        .DiscordReact { place, profile, caller, message, emoji } => {
-            return discord_react_command(place, profile, caller, message, emoji, json, mut link)?
+        .ConnectorReact { place, profile, caller, message, emoji } => {
+            return connector_react_command(place, profile, caller, message, emoji, json, mut link)?
         }
         .Queue(action) => queue_command(action, json, mut link, mut client)?
         .Questions { thread, next } => questions_command(thread, next, if json { .Json } else { .Plain }, mut client)?
@@ -220,7 +220,7 @@ priv fn report_connection_failure(
                 .Busy => "work is still pending, stop it or wait for completion"
                 .Archived => "restore this conversation before sending"
                 .HasChildren => "delete child conversations first"
-                .AlreadyCreated => "this ID or Discord profile is already in use"
+                .AlreadyCreated => "this ID or connector binding is already in use"
                 .Invalid => "check name, directory, parent, lifecycle state or deletion preview"
                 .NotRunning => "no matching running turn or waiting queued prompt (it may have already started)"
                 _ => std.text.show(reason)
@@ -228,7 +228,7 @@ priv fn report_connection_failure(
             std.sys.Stdio.eprintln("request refused — $explanation")
             EXIT_REFUSED
         }
-        .Blob(_) | .Discord { .. } => {
+        .Blob(_) | .Connector { .. } => {
             std.sys.Stdio.eprintln("request refused, check thread, turn and limits")
             EXIT_REFUSED
         }
@@ -285,7 +285,7 @@ priv fn run_on_peer(
         viz.runtime.wire.Failure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), machine_label)
         viz.runtime.wire.Failure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), machine_label)
         viz.runtime.wire.Failure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), machine_label)
-        viz.runtime.wire.Failure.Discord { kind, message } => report_connection_failure(.Discord { kind, message }, link.recent_stderr(), machine_label)
+        viz.runtime.wire.Failure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), machine_label)
         _ => ?
     }
 }
@@ -469,7 +469,7 @@ fn AllocatedWorktreeRun.finish_admitted(
         viz.runtime.wire.Failure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), "")
         viz.runtime.wire.Failure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), "")
         viz.runtime.wire.Failure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), "")
-        viz.runtime.wire.Failure.Discord { kind, message } => report_connection_failure(.Discord { kind, message }, link.recent_stderr(), "")
+        viz.runtime.wire.Failure.Connector { kind, message } => report_connection_failure(.Connector { kind, message }, link.recent_stderr(), "")
         _ => ?
     }
 }

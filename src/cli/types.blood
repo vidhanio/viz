@@ -404,39 +404,38 @@ fn write_json_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sy
     std.sys.Stdio.write_out("${std.json.encode(value)}\n")?
 }
 
-/// Validated external Discord channel target (`discord:<channel_id>`).
-@derive(Copy, Eq)
-pub struct DiscordPlace { pub channel_id: u64 }
+/// Validated external connector channel target (`<kind>:<channel>`).
+@derive(Eq)
+pub struct ConnectorPlaceArg { pub inner: viz.core.ConnectorPlace }
 
-pub fn DiscordPlace.parse(text: str) -> DiscordPlace fails { cli.ValueError } {
-    let expected = "discord:<channel_id> (positive Discord channel snowflake)"
-    let rest = std.text.strip_prefix(text, "discord:") catch {
-        NotFound {} => fail cli.ValueError { text: text.clone(), expected, detail: "must start with 'discord:'" }
+pub fn ConnectorPlaceArg.parse(text: str) -> ConnectorPlaceArg fails { cli.ValueError } {
+    let expected = "<kind>:<channel> (e.g. discord:123456)"
+    let inner = viz.core.ConnectorPlace.parse(text) catch {
+        std.Malformed { .. } => fail cli.ValueError { text: text.clone(), expected, detail: "invalid connector target" }
     }
-    let id = PositiveId.parse(rest) catch {
-        _ => fail cli.ValueError { text: text.clone(), expected, detail: "invalid Discord channel ID" }
-    }
-    DiscordPlace { channel_id: id.value }
+    ConnectorPlaceArg { inner }
 }
 
-impl cli.Value for DiscordPlace {
+impl cli.Value for ConnectorPlaceArg {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        DiscordPlace.parse(last_text(move texts, "discord:<channel_id>")?)?
+        ConnectorPlaceArg.parse(last_text(move texts, "<kind>:<channel>")?)?
     }
     fn choices() -> Vec<str> { [] }
 }
 
-/// Primary target for `viz send`: either a viz thread or `discord:<channel_id>`.
+/// Primary target for `viz send`: either a viz thread or `<kind>:<channel>`.
 @derive(Eq)
 pub enum SendTarget {
     Thread(TargetRef)
-    Discord(DiscordPlace)
+    Connector(ConnectorPlaceArg)
 }
 
 pub fn SendTarget.parse(text: str) -> SendTarget fails { cli.ValueError } {
-    if text.starts_with("discord:") {
-        return .Discord(DiscordPlace.parse(text)?)
+    if (try text.find(":")) is .Ok(idx) {
+        if (try viz.core.ConnectorKind.parse(text[0..idx])) is .Ok(_) {
+            return .Connector(ConnectorPlaceArg.parse(text)?)
+        }
     }
     .Thread(TargetRef.parse(text)?)
 }
@@ -444,51 +443,87 @@ pub fn SendTarget.parse(text: str) -> SendTarget fails { cli.ValueError } {
 impl cli.Value for SendTarget {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        SendTarget.parse(last_text(move texts, "a thread ID/title or discord:<channel_id>")?)?
+        SendTarget.parse(last_text(move texts, "a thread ID/title or <kind>:<channel>")?)?
     }
     fn choices() -> Vec<str> { [] }
 }
 
-/// Bounded limit for `viz read discord:<channel_id> --limit N` (`1..=100`).
-@derive(Copy, Eq)
-pub struct DiscordReadLimit { pub value: u64 }
-
-pub fn DiscordReadLimit.parse(text: str) -> DiscordReadLimit fails { cli.ValueError } {
-    let expected = "an integer from 1 to ${viz.core.MAX_DISCORD_MESSAGES}"
-    let n = parse_unsigned(text, expected)?
-    if n == 0 || n > viz.core.MAX_DISCORD_MESSAGES {
-        fail cli.ValueError { text: text.clone(), expected, detail: "" }
-    }
-    DiscordReadLimit { value: n }
-}
-
-impl cli.Value for DiscordReadLimit {
-    fn kind() -> cli.Kind { .One }
-    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        DiscordReadLimit.parse(last_text(move texts, "an integer from 1 to ${viz.core.MAX_DISCORD_MESSAGES}")?)?
-    }
-    fn choices() -> Vec<str> { [] }
-}
-
-/// CLI `Value` adapter preserving a validated `viz.core.DiscordProfile`.
+/// CLI `Value` adapter preserving a validated `viz.core.ConnectorProfile`.
 @derive(Eq)
-pub struct DiscordProfileArg { pub inner: viz.core.DiscordProfile }
+pub struct ConnectorProfileArg { pub inner: viz.core.ConnectorProfile }
 
-pub fn DiscordProfileArg.parse(text: str) -> DiscordProfileArg fails { cli.ValueError } {
-    let inner = viz.core.DiscordProfile.parse(text.trim()) catch {
+pub fn ConnectorProfileArg.parse(text: str) -> ConnectorProfileArg fails { cli.ValueError } {
+    let inner = viz.core.ConnectorProfile.parse(text.trim()) catch {
         _ => fail cli.ValueError {
             text: text.clone(),
-            expected: "a valid Discord profile slug (ASCII [A-Za-z0-9][A-Za-z0-9_-]*)",
+            expected: "a valid connector profile slug (ASCII [A-Za-z0-9][A-Za-z0-9_-]*)",
             detail: "",
         }
     }
-    DiscordProfileArg { inner }
+    ConnectorProfileArg { inner }
 }
 
-impl cli.Value for DiscordProfileArg {
+impl cli.Value for ConnectorProfileArg {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        DiscordProfileArg.parse(last_text(move texts, "a valid Discord profile slug")?)?
+        ConnectorProfileArg.parse(last_text(move texts, "a valid connector profile slug")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// CLI `Value` adapter preserving a validated `viz.core.ConnectorRef` (`<kind>:<profile>`).
+@derive(Eq)
+pub struct ConnectorRefArg { pub inner: viz.core.ConnectorRef }
+
+pub fn ConnectorRefArg.parse(text: str) -> ConnectorRefArg fails { cli.ValueError } {
+    let inner = viz.core.ConnectorRef.parse(text.trim()) catch {
+        _ => fail cli.ValueError {
+            text: text.clone(),
+            expected: "a connector binding <kind>:<profile> (e.g. discord:ops)",
+            detail: "",
+        }
+    }
+    ConnectorRefArg { inner }
+}
+
+impl cli.Value for ConnectorRefArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        ConnectorRefArg.parse(last_text(move texts, "<kind>:<profile>")?)?
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Target for `--no-connector`: either a specific connector kind or `"all"`.
+@derive(Copy, Eq)
+pub enum UnbindTarget {
+    Kind(viz.core.ConnectorKind)
+    All
+}
+
+/// CLI `Value` adapter for `--no-connector <KIND|all>`.
+@derive(Copy, Eq)
+pub struct UnbindConnectorArg { pub target: UnbindTarget }
+
+pub fn UnbindConnectorArg.parse(text: str) -> UnbindConnectorArg fails { cli.ValueError } {
+    let trimmed = text.trim()
+    if trimmed == "all" {
+        return UnbindConnectorArg { target: .All }
+    }
+    let kind = viz.core.ConnectorKind.parse(trimmed) catch {
+        _ => fail cli.ValueError {
+            text: text.clone(),
+            expected: "a connector kind (e.g. discord) or 'all'",
+            detail: "",
+        }
+    }
+    UnbindConnectorArg { target: .Kind(kind) }
+}
+
+impl cli.Value for UnbindConnectorArg {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        UnbindConnectorArg.parse(last_text(move texts, "a connector kind or 'all'")?)?
     }
     fn choices() -> Vec<str> { [] }
 }

@@ -111,9 +111,9 @@ pub enum WaitMode { All, Any }
 pub enum ClientCommand {
     Run(RunArgs)
     Send { thread: TargetRef, prompt: PromptSource, attachments: Vec<PathArg>, queue: bool, detach: bool }
-    DiscordSend { place: DiscordPlace, profile: Option<DiscordProfileArg>, caller: Option<PositiveId>, reply: Option<PositiveId>, prompt: PromptSource, attachments: Vec<PathArg> }
-    DiscordRead { place: DiscordPlace, profile: Option<DiscordProfileArg>, caller: Option<PositiveId>, limit: u64, before: Option<PositiveId> }
-    DiscordReact { place: DiscordPlace, profile: Option<DiscordProfileArg>, caller: Option<PositiveId>, message: PositiveId, emoji: str }
+    ConnectorSend { place: ConnectorPlaceArg, profile: Option<ConnectorProfileArg>, caller: Option<PositiveId>, reply: Option<NonBlankArg>, prompt: PromptSource, attachments: Vec<PathArg> }
+    ConnectorRead { place: ConnectorPlaceArg, profile: Option<ConnectorProfileArg>, caller: Option<PositiveId>, limit: u64, before: Option<NonBlankArg> }
+    ConnectorReact { place: ConnectorPlaceArg, profile: Option<ConnectorProfileArg>, caller: Option<PositiveId>, message: NonBlankArg, emoji: str }
     Queue(QueueAction)
     Questions { thread: Option<TargetRef>, next: bool }
     Answer { thread: TargetRef, question: PositiveId, choice: AnswerChoice }

@@ -31,7 +31,6 @@ priv struct ThreadRow {
     priv cwd: Option<str>
     priv kind: str
     priv instructions: str
-    priv discord_profile: Option<str>
     priv paused: u64
     priv wipe_gen: u64
     priv context_since: u64
@@ -40,6 +39,13 @@ priv struct ThreadRow {
     priv harness: Option<str>
     priv model: Option<str>
     priv effort: Option<str>
+}
+
+@derive(sql.Row)
+priv struct ConnectorBindingRow {
+    priv thread_id: u64
+    priv kind: str
+    priv profile: str
 }
 
 @derive(sql.Row)
@@ -467,30 +473,27 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
     }
 
     let thread_projects = Map.new<u64, Option<u64>>()
-    for row in (sql"SELECT id, project_id, title, parent_id, cwd, kind, instructions, discord_profile, paused, wipe_gen, context_since, archived, halted, harness, model, effort FROM threads ORDER BY id ASC".query_as<ThreadRow>()?) {
+    let thread_persistent = Map.new<u64, bool>()
+    let bindings_by_thread = Map.new<u64, Vec<viz.core.ConnectorRef>>()
+    for row in (sql"SELECT id, project_id, title, parent_id, cwd, kind, instructions, paused, wipe_gen, context_since, archived, halted, harness, model, effort FROM threads ORDER BY id ASC".query_as<ThreadRow>()?) {
         let target = target_from_cols(row.project_id, row.id)
         let parent: Option<viz.core.Thread> = row.parent_id.map { move p => viz.core.Thread { value: p } }
-        let discord_profile: Option<viz.core.DiscordProfile> = match row.discord_profile {
-            .Some(raw) => {
-                let .Ok(parsed) = try viz.core.DiscordProfile.parse(raw) else { fail .Decode }
-                .Some(move parsed)
-            }
-            .None => .None
-        }
+        let kind = thread_kind_from_str(row.kind)?
         let next_selection = viz.core.AgentSelection {
             harness: row.harness.clone().map { move h => viz.core.HarnessName { value: h } },
             model: row.model.clone().map { move m => viz.core.ModelName { value: m } },
             effort: row.effort.clone().map { move e => viz.core.EffortLevel { value: e } },
         }
         thread_projects.insert(row.id, row.project_id)
+        thread_persistent.insert(row.id, kind.is_persistent())
         catalog.threads.push(viz.core.Conversation {
             target,
             title: row.title.clone(),
             parent,
             cwd: row.cwd.clone() ?? "",
-            kind: thread_kind_from_str(row.kind)?,
+            kind,
             instructions: row.instructions.clone(),
-            discord_profile,
+            connectors: [],
             paused: row.paused == 1,
             wipe_gen: viz.core.WipeGeneration { value: row.wipe_gen },
             context_since: viz.core.EntryPos { value: row.context_since },
@@ -498,6 +501,20 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
             halted: row.halted == 1,
             next_selection,
         })
+    }
+    for row in (sql"SELECT thread_id, kind, profile FROM connector_bindings ORDER BY thread_id ASC, kind ASC, profile ASC".query_as<ConnectorBindingRow>()?) {
+        let .Some(true) = thread_persistent.lookup(row.thread_id) else { fail .Decode }
+        let .Ok(kind) = try viz.core.ConnectorKind.parse(row.kind) else { fail .Decode }
+        let .Ok(profile) = try viz.core.ConnectorProfile.parse(row.profile) else { fail .Decode }
+        let list = bindings_by_thread.remove(row.thread_id) ?? []
+        list.push(viz.core.ConnectorRef { kind, profile })
+        bindings_by_thread.insert(row.thread_id, move list)
+    }
+    for conv in mut catalog.threads {
+        if bindings_by_thread.remove(conv.target.thread.value) is .Some(list) {
+            list.sort()
+            conv.connectors = list
+        }
     }
     // Enforce same-project ancestry invariant on hydrated threads.
     for conv in catalog.threads {

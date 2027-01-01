@@ -1260,19 +1260,19 @@ priv fn try_accept_peer(mut r: Runtime, now_ns: u64 = 0u64) -> AcceptOutcome nee
 
 /// Pumps one peer request and classifies failures explicitly:
 /// - Peer-local transport/wire/IO errors drop only that peer (already handled by `errdefer` in
-///   `step_with_discord`), log a warning on abnormal failures, and continue serving other peers.
+///   `step_with_connectors`), log a warning on abnormal failures, and continue serving other peers.
 /// - Server-wide `Error.Storage` / `Error.Stale` / `Error.Locked` errors log an `.Error` event
 ///   and propagate out of the serve loop instead of being silently swallowed.
 priv fn step_peer_checked(
     mut r: Runtime,
     id: viz.runtime.wire.PeerId,
-    mut discord: DiscordDriver,
+    mut connectors: ConnectorHub,
     ops: ServerOps,
     wall_now: viz.core.Timestamp,
     step_now: u64,
 ) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Net, std.sys.Fs } fails { Error } {
     try {
-        r.step_with_discord(id, mut discord, ops, wall_now, step_now)?
+        r.step_with_connectors(id, mut connectors, ops, wall_now, step_now)?
     } catch {
         Error.Storage => {
             let _ = ops.log_event(LogEvent {
@@ -1347,7 +1347,7 @@ priv fn step_peer_checked(
 
 priv const POLL_TOKEN_LISTENER: u64 = 0u64
 priv const POLL_TOKEN_SIGNAL: u64 = 1u64
-priv const POLL_TOKEN_DISCORD: u64 = 2u64
+priv const POLL_TOKEN_CONNECTORS: u64 = 2u64
 priv const POLL_TOKEN_PEER_BASE: u64 = 16u64
 priv const IDLE_POLL_CEILING_NS: u64 = 60_000_000_000u64
 priv const ACTIVE_WORKER_POLL_NS: u64 = 5_000_000u64
@@ -1445,7 +1445,7 @@ priv fn compute_poll_wait_ns(
     r: Runtime,
     workers: Vec<Worker>,
     pool: WarmPool,
-    discord: DiscordDriver,
+    connectors: ConnectorHub,
     ops: ServerOps,
     has_live_peers: bool,
     accept_backoff_until_ns: u64,
@@ -1465,7 +1465,7 @@ priv fn compute_poll_wait_ns(
     }
     wait_ns = min_wait_from_deadline(wait_ns, r.next_pending_next_deadline_ns(), now_ns)
     wait_ns = min_wait_from_deadline(wait_ns, ops.next_watchdog_deadline_ns(), now_ns)
-    wait_ns = min_wait_from_deadline(wait_ns, discord.next_deadline_ns(now_ns), now_ns)
+    wait_ns = min_wait_from_deadline(wait_ns, connectors.next_deadline_ns(now_ns), now_ns)
     wait_ns = min_wait_from_deadline(wait_ns, pool.next_expiry_ns(), now_ns)
     if !workers.is_empty_linear() {
         let has_buffered = false
@@ -1495,10 +1495,10 @@ priv fn run_serve_loop(
     mut r: Runtime,
     mut workers: Vec<Worker>,
     mut pool: WarmPool,
-    mut discord: DiscordDriver,
+    mut connectors: ConnectorHub,
     watch: std.sys.SignalWatcher,
     mut ops: ServerOps,
-    discord_waker_slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    connector_waker_slot: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
 ) needs { DiscordTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
     std.sys.Process.ignore_sigpipe()
     r.listener.polling()?
@@ -1511,9 +1511,9 @@ priv fn run_serve_loop(
     if std.sys.Signals.poll_fd(watch) is .Some(sig_fd) {
         std.sys.Poll.register_fd(mut poller, sig_fd, std.sys.Token { raw: POLL_TOKEN_SIGNAL }, std.sys.Interest.of(.Readable))?
     }
-    let discord_waker = poller.waker(std.sys.Token { raw: POLL_TOKEN_DISCORD })?
-    live_waker_slot_set(discord_waker_slot, .Some(move discord_waker))
-    defer live_waker_slot_set(discord_waker_slot, .None)
+    let connector_waker = poller.waker(std.sys.Token { raw: POLL_TOKEN_CONNECTORS })?
+    live_waker_slot_set(connector_waker_slot, .Some(move connector_waker))
+    defer live_waker_slot_set(connector_waker_slot, .None)
 
     let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
     let registered_peers = Map.new<i32, RegisteredPeerPoll>()
@@ -1571,9 +1571,9 @@ priv fn run_serve_loop(
             ready_peers.clear()
             for id in batch {
                 let step_now = std.sys.Clock.now()
-                if step_peer_checked(mut r, id, mut discord, ops, wall_now, step_now)? {
+                if step_peer_checked(mut r, id, mut connectors, ops, wall_now, step_now)? {
                     did_work = true
-                    if r.listener.is_peer_live(id) && !r.has_pending_next(id) && !discord.has_pending_rpc_for_peer(id) {
+                    if r.listener.is_peer_live(id) && !r.has_pending_next(id) && !connectors.has_pending_rpc_for_peer(id) {
                         let _ = ready_peers.insert(id)
                     }
                 }
@@ -1597,7 +1597,7 @@ priv fn run_serve_loop(
         if !workers.is_empty_linear() {
             if r.drive(mut workers, mut pool, now, wall_now, mut ops)? { did_work = true }
         }
-        if discord.step(mut r, ops, now, wall_now)? { did_work = true }
+        if connectors.step(mut r, ops, now, wall_now)? { did_work = true }
         let fired_timers = r.tick_timers(wall_now)?
         if !fired_timers.is_empty() {
             did_work = true
@@ -1625,7 +1625,7 @@ priv fn run_serve_loop(
         let entries = r.peer_poll_entries()
         let buffered_ready = false
         for e in entries {
-            if e.has_ready_frame && !r.has_pending_next(e.id) && !discord.has_pending_rpc_for_peer(e.id) {
+            if e.has_ready_frame && !r.has_pending_next(e.id) && !connectors.has_pending_rpc_for_peer(e.id) {
                 let _ = ready_peers.insert(e.id)
                 buffered_ready = true
             }
@@ -1647,7 +1647,7 @@ priv fn run_serve_loop(
             0u64
         } else {
             compute_poll_wait_ns(
-                r, workers, pool, discord, ops,
+                r, workers, pool, connectors, ops,
                 !entries.is_empty(), accept_backoff_until_ns, std.sys.Clock.now(), clamped_wall_now(),
             )
         }
@@ -1662,12 +1662,12 @@ priv fn run_serve_loop(
                 accept_needed = true
                 continue
             }
-            if ev.token.raw == POLL_TOKEN_SIGNAL || ev.token.raw == POLL_TOKEN_DISCORD {
+            if ev.token.raw == POLL_TOKEN_SIGNAL || ev.token.raw == POLL_TOKEN_CONNECTORS {
                 continue
             }
             if ev.token.raw < POLL_TOKEN_PEER_BASE { continue }
             let pid = viz.runtime.wire.PeerId { value: ev.token.raw - POLL_TOKEN_PEER_BASE }
-            if r.has_pending_next(pid) || discord.has_pending_rpc_for_peer(pid) {
+            if r.has_pending_next(pid) || connectors.has_pending_rpc_for_peer(pid) {
                 // Retire disconnected parked peers immediately and drain any unread bytes
                 // so level-triggered epoll never busy-spins on EOF/HUP.
                 if ev.hangup || ev.error || (ev.readable && !r.probe_parked_peer(pid)) {
@@ -1699,10 +1699,10 @@ priv fn serve_loop(
     let r = Runtime.open(lock, sock_path, ops.config.machine, ops.config.agents, .Some(blob_dir.clone()))?
     let workers = Vec.new_linear<Worker>()
     let pool = WarmPool.new(ops.config.idle_timeout_ns)
-    let discord = DiscordDriver.new(ops.config.discord.view_of())
-    defer DiscordDriver.close(move discord)
+    let connectors = ConnectorHub.new(ops.config)
+    defer ConnectorHub.close(move connectors)
     let run_exit: ServeExit = try {
-        run_serve_loop(mut r, mut workers, mut pool, mut discord, watch, mut ops, discord_waker_slot)?
+        run_serve_loop(mut r, mut workers, mut pool, mut connectors, watch, mut ops, discord_waker_slot)?
         .Ok
     } catch {
         Error.Locked => .Runtime(.Locked)

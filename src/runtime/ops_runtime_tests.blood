@@ -340,8 +340,8 @@ test "step_peer_checked distinguishes peer-local wire errors from Error.Storage 
         provide { sql.sqlite.Open(db_path, .{}) } {
             let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
             defer Runtime.close(move r)?
-            let discord = DiscordDriver.new(ops.config.discord.view_of())
-            defer DiscordDriver.close(move discord)
+            let connectors = ConnectorHub.new(ops.config)
+            defer ConnectorHub.close(move connectors)
 
             let bad_stream = viz.runtime.wire.Stream.connect(sock_path)?
             defer viz.runtime.wire.Stream.close(move bad_stream)
@@ -352,12 +352,12 @@ test "step_peer_checked distinguishes peer-local wire errors from Error.Storage 
             let peer_good = r.accept(1_000u64)?
 
             bad_stream.send(.Subscribe)?
-            assert(step_peer_checked(mut r, peer_bad, mut discord, ops, opsrt_ts(1), 2_000u64)?)
+            assert(step_peer_checked(mut r, peer_bad, mut connectors, ops, opsrt_ts(1), 2_000u64)?)
             assert(!r.listener.is_peer_live(peer_bad))
             assert(r.listener.is_peer_live(peer_good))
 
             good_stream.send(.Hello(viz.runtime.wire.VERSION))?
-            assert(step_peer_checked(mut r, peer_good, mut discord, ops, opsrt_ts(2), 3_000u64)?)
+            assert(step_peer_checked(mut r, peer_good, mut connectors, ops, opsrt_ts(2), 3_000u64)?)
             assert(good_stream.receive()? is .Welcome(_, _))
 
             sql"DROP TABLE head".exec()?
@@ -366,7 +366,7 @@ test "step_peer_checked distinguishes peer-local wire errors from Error.Storage 
                 machine: viz.core.Machine { value: 1 },
                 intent: .StartThread { title: "MustFailStorage" },
             }))?
-            let storage_res = try step_peer_checked(mut r, peer_good, mut discord, ops, opsrt_ts(3), 4_000u64)
+            let storage_res = try step_peer_checked(mut r, peer_good, mut connectors, ops, opsrt_ts(3), 4_000u64)
             assert(storage_res == .Err(Error.Storage))
 
             let srv_logs = read_server_logs(state_dir, 20u64)?
@@ -392,18 +392,18 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
         defer { let _ = try std.sys.Poll.close(mut poller) }
         let slot = live_waker_slot_new()
         defer live_waker_slot_release(move slot)
-        let w = poller.waker(std.sys.Token { raw: POLL_TOKEN_DISCORD })?
+        let w = poller.waker(std.sys.Token { raw: POLL_TOKEN_CONNECTORS })?
         live_waker_slot_set(slot, .Some(move w))
         live_waker_slot_wake(slot)
         let ready = Vec.with_capacity<std.sys.PollEvent>(4u64)
         let n = std.sys.Poll.wait(mut poller, mut ready, .Some(1_000_000_000u64))?
         assert(n >= 1u64)
-        let woke_discord = for ev in ready {
-            if ev.token.raw == POLL_TOKEN_DISCORD { break true }
+        let woke_connectors = for ev in ready {
+            if ev.token.raw == POLL_TOKEN_CONNECTORS { break true }
         } else {
             false
         }
-        assert(woke_discord)
+        assert(woke_connectors)
         live_waker_slot_set(slot, .None)
 
         let dir = std.r#test.TempDir.with_prefix("vo-ev-")?

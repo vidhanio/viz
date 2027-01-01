@@ -88,16 +88,16 @@ fn connectors_command(
     for row in items {
         let enabled_str = if row.enabled { "enabled" } else { "disabled" }
         let secret_str = if row.secret_present { "secret:ok" } else { "secret:missing" }
-        let bot_str = match row.bound_bot {
-            .Some(t) => "bot:#${t.thread.value}"
-            .None => "bot:unbound"
+        let thread_str = match row.bound_thread {
+            .Some(t) => "thread:#${t.thread.value}"
+            .None => "thread:unbound"
         }
-        let user_str = match row.bot_user_id {
-            .Some(uid) => "  user:$uid"
+        let id_str = match row.identity {
+            .Some(ident) => "  identity:$ident"
             .None => ""
         }
         let unres_str = if row.unresolved_count > 0u64 { "  unresolved:${row.unresolved_count}" } else { "" }
-        out.write_str("${row.name}  ${row.state.as_str()}  $enabled_str  $secret_str  $bot_str$user_str$unres_str\n")?
+        out.write_str("${row.kind.as_str()}:${row.name}  ${row.state.as_str()}  $enabled_str  $secret_str  $thread_str$id_str$unres_str\n")?
     }
     out.finish()?
 }
@@ -109,7 +109,7 @@ fn bot_command(
     mut c: viz.core.client.Client,
 ) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match action {
-        .Create { dir, instructions, discord, project, title } => {
+        .Create { dir, instructions, connector, project, title } => {
             let project_opt: Option<viz.core.Project> = match project {
                 .Some(proj_ref) => .Some(c.locate_project(proj_ref.as_key())?)
                 .None => .None
@@ -118,12 +118,13 @@ fn bot_command(
                 .Some(d) => d.value.clone()
                 .None => ""
             }
+            let connectors: Vec<viz.core.ConnectorRef> = [item.inner.clone() for item in connector]
             let cmd = c.issue(.CreateBot {
                 project: project_opt,
                 title: title.value.clone(),
                 cwd: bot_dir,
                 instructions: instructions.clone() ?? "",
-                discord_profile: discord.clone().map { move d => d.inner },
+                connectors,
             })
             link.perform(mut c, cmd)?
             let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
@@ -131,26 +132,19 @@ fn bot_command(
             let .Some(.Thread(created)) = resolved.allocated else { fail .Transport(.Closed("")) }
             write_thread_output(c, created.thread.value, if json { .Json } else { .PlainId })?
         }
-        .Set { instructions, discord, no_discord, thread } => {
+        .Set { instructions, connector, no_connector, thread } => {
             let t = c.locate(thread.as_key())?
-            let is_lead = for conv in c.snapshot().catalog.threads {
-                if conv.target == t { break conv.kind == .Lead }
-            } else {
-                false
-            }
-            let binding_unchanged = !no_discord && discord.is_none()
-            let cmd = if is_lead && binding_unchanged && instructions is .Some(instr) {
-                c.issue(.SetInstructions { thread: t.thread, instructions: instr.clone() })
-            } else {
-                let patch: viz.core.DiscordBindingPatch = if no_discord {
-                    .Clear
-                } else if discord is .Some(profile) {
-                    .Set(profile.inner.clone())
-                } else {
-                    .Unchanged
+            let patch: viz.core.ConnectorBindingPatch = if no_connector is .Some(unbind) {
+                match unbind.target {
+                    .Kind(k) => .Unbind(k)
+                    .All => .ClearAll
                 }
-                c.issue(.UpdateBot { thread: t.thread, instructions: instructions.clone(), discord_profile: patch })
+            } else if connector is .Some(cref) {
+                .Bind(cref.inner.clone())
+            } else {
+                .Unchanged
             }
+            let cmd = c.issue(.UpdateBot { thread: t.thread, instructions: instructions.clone(), connector: patch })
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?
             write_thread_output(c, t.thread.value, if json { .Json } else { .Silent })?

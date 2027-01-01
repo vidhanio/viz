@@ -1,0 +1,62 @@
+/// Unified runtime hub owning all configured external connector drivers.
+namespace viz.runtime
+
+/// Coordinates configured external connector drivers behind a single poll/RPC interface.
+pub linear struct ConnectorHub {
+    priv discord: DiscordDriver
+}
+
+pub fn ConnectorHub.new(
+    config: LoadedConfig,
+    discord_buckets: discord.BucketConfig = discord.BucketConfig {},
+) -> ConnectorHub needs { std.sys.Env, std.sys.Random } {
+    ConnectorHub {
+        discord: DiscordDriver.new(config.discord.view_of(), discord_buckets),
+    }
+}
+
+pub fn ConnectorHub.has_pending_rpc_for_peer(h: ConnectorHub, peer: viz.runtime.wire.PeerId) -> bool {
+    h.discord.has_pending_rpc_for_peer(peer)
+}
+
+pub fn ConnectorHub.next_deadline_ns(h: ConnectorHub, now_ns: u64) -> Option<u64> {
+    h.discord.next_deadline_ns(now_ns)
+}
+
+pub fn ConnectorHub.connector_infos(h: ConnectorHub, catalog: view viz.core.Catalog) -> Vec<viz.core.ConnectorInfo> {
+    h.discord.connector_infos(catalog)
+}
+
+pub fn ConnectorHub.start_peer_rpc(
+    mut h: ConnectorHub,
+    peer: viz.runtime.wire.PeerId,
+    req: viz.runtime.wire.Request,
+    r: Runtime,
+    ops: ServerOps,
+    now_ns: u64,
+) -> Option<viz.runtime.wire.Response> needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock } {
+    let kind: viz.core.ConnectorKind = match req {
+        .ConnectorSend { place, .. } => place.kind
+        .ConnectorRead { place, .. } => place.kind
+        .ConnectorReact { place, .. } => place.kind
+        _ => return .Some(.ConnectorError { kind: .Refused, message: "unsupported connector RPC request" }),
+    }
+    match kind {
+        .Discord => h.discord.start_peer_rpc(peer, req, r, ops, now_ns)
+    }
+}
+
+pub fn ConnectorHub.step(
+    mut h: ConnectorHub,
+    mut r: Runtime,
+    ops: ServerOps,
+    now_ns: u64,
+    wall_now: viz.core.Timestamp,
+) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
+    h.discord.step(mut r, ops, now_ns, wall_now)?
+}
+
+pub fn ConnectorHub.close(move h: ConnectorHub) needs { DiscordTransport } {
+    let ConnectorHub { discord } = move h
+    DiscordDriver.close(move discord)
+}

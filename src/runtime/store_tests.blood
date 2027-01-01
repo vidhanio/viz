@@ -48,17 +48,57 @@ test "SQLite receipt persists refusals across reopen and rejects duplicate bot p
             let bot = viz.core.Command {
                 machine,
                 id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 1 },
-                intent: .CreateBot { title: "Ops", cwd: "", instructions: "", discord_profile: .Some(viz.core.DiscordProfile.parse("ops")?) },
+                intent: .CreateBot { title: "Ops", cwd: "", instructions: "", connectors: [viz.core.ConnectorRef.parse("discord:ops")?] },
             }
             assert(submit_cmd(mut store, bot, viz.core.Timestamp { value: 12 })?.result == .Accepted(viz.core.Revision { value: 2 }))
             bot.id.session = viz.core.SessionId { value: 8 }
             assert(submit_cmd(mut store, bot, viz.core.Timestamp { value: 13 })?.result == .Refused(.AlreadyCreated))
+            // Project lead can bind a distinct connector, survives restart, and cascades on project delete.
+            let proj_cmd = viz.core.Command {
+                machine,
+                id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 1 },
+                intent: .NewProject { name: "LeadProj", cwd: "/tmp" },
+            }
+            let proj_reply = submit_cmd(mut store, proj_cmd, viz.core.Timestamp { value: 14 })?
+            let .Some(.Project(pid)) = proj_reply.allocated else { assert(false); return }
+            let .Some(lead) = store.state.project_lead(pid) else { assert(false); return }
+            let bind_lead = viz.core.Command {
+                machine,
+                id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 2 },
+                intent: .UpdateBot { thread: lead.thread, instructions: .Some("Lead role"), connector: .Bind(viz.core.ConnectorRef.parse("discord:lead")?) },
+            }
+            assert(submit_cmd(mut store, bind_lead, viz.core.Timestamp { value: 15 })?.result is .Accepted(_))
+            assert(sql"SELECT COUNT(*) FROM connector_bindings WHERE thread_id=${lead.thread.value} AND kind='discord' AND profile='lead'".scalar<u64>()? == 1)
             reply
         }
         provide { sql.sqlite.Open(path, .{}) } {
             let restored = open_store(true, machine, "")?
-            assert(restored.state.snapshot_view().revision == viz.core.Revision { value: 2 })
-            assert(same_durable_reply(submit_cmd(mut restored, cmd, viz.core.Timestamp { value: 14 })?, reply))
+            assert(restored.state.snapshot_view().revision == viz.core.Revision { value: 4 })
+            let lead_found = for t in restored.state.snapshot_view().catalog.threads {
+                if t.kind == .Lead { break t.connector_for(.Discord).map { move p => p.value } == .Some("lead") && t.instructions == "Lead role" }
+            } else {
+                false
+            }
+            assert(lead_found)
+            let rev = restored.state.snapshot_view().revision
+            let del_proj = viz.core.Command {
+                machine,
+                id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 3 },
+                intent: .Delete { target: .Project(viz.core.Project { value: 1 }), seen: rev },
+            }
+            assert(submit_cmd(mut restored, del_proj, viz.core.Timestamp { value: 16 })?.result is .Accepted(_))
+            assert(sql"SELECT COUNT(*) FROM connector_bindings WHERE profile='lead'".scalar<u64>()? == 0)
+            // Corrupting connector_bindings to reference a plain thread causes hydrate to fail Decode.
+            let plain_id = for t in restored.state.snapshot_view().catalog.threads {
+                if t.kind == .Thread { break t.target.thread.value }
+            } else {
+                0u64
+            }
+            let _ = sql"INSERT INTO connector_bindings(thread_id, kind, profile) VALUES($plain_id, 'discord', 'bad-plain')".exec()?
+            assert((try open_store(true, machine, "")) is .Err(sql.Error.Decode))
+            let _ = sql"DELETE FROM connector_bindings WHERE profile='bad-plain'".exec()?
+            let restored2 = open_store(true, machine, "")?
+            assert(same_durable_reply(submit_cmd(mut restored2, cmd, viz.core.Timestamp { value: 17 })?, reply))
         }
     }
 }
@@ -203,11 +243,11 @@ priv fn find_test_entries(store: Store, scope: viz.core.Scope, term: str) -> Vec
     read_history(store.state.snapshot_view(), viz.core.Query { scope, kind: .Search { term: term.clone() }, limit: 10 })?.entries
 }
 
-test "relational STRICT v6 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
+test "relational STRICT v7 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         let machine = viz.core.Machine { value: 4 }
         let store = open_store(false, machine, "/root")?
-        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 6)
+        assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 7)
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
         assert(sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000)
         assert(sql"SELECT COUNT(*) FROM projects".scalar<u64>()? == 0)
@@ -569,7 +609,7 @@ test "open_store enables PRAGMA foreign_keys = ON and enforces schema constraint
         // turns_one_running partial unique index rejects two active turns on the same thread.
         assert((try sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, pending, attempted) VALUES(1, 1, '1', '1', 'running', 'a', '', 1, 1, 1)".exec()).is_ok())
         assert((try sql"INSERT INTO turns(revision, thread_id, session, sequence, status, prompt, diagnostic, accepted_at, pending, attempted) VALUES(2, 1, '1', '2', 'accepted', 'b', '', 2, 1, 0)".exec()).is_err())
-        // Schema v6 hygiene CHECKs: head singleton, receipts NULL-discriminator, timers nullable kind.
+        // Schema v7 hygiene CHECKs: head singleton, receipts NULL-discriminator, timers nullable kind.
         assert((try sql"UPDATE head SET singleton = 2".exec()).is_err())
         assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES('99', '1', zeroblob(32), 1, NULL, NULL, NULL, 3, NULL, NULL, NULL, NULL)".exec()).is_err())
         assert((try sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES('99', '2', zeroblob(32), 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 7)".exec()).is_err())
@@ -1163,7 +1203,7 @@ test "open_store recovers interrupted first-start DB while refusing foreign DBs 
             assert(store.state.snapshot_view().catalog.default_cwd == "/recovered")
             assert(sql"SELECT COUNT(*) FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".scalar<u64>()? == 1)
         }
-        // 2. Migrated empty v6 schema with 0 head rows recovers cleanly.
+        // 2. Migrated empty v7 schema with 0 head rows recovers cleanly.
         provide { sql.sqlite.Memory } {
             let _ = sql.migrate(migrations().view_of())?
             assert(sql"SELECT COUNT(*) FROM head".scalar<u64>()? == 0)

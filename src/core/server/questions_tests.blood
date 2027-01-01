@@ -613,7 +613,6 @@ test "archived threads refuse mutating commands and questions, while Restore/Del
     assert(arch_apply(mut s, m, 10, .Rename { target: .Thread(t1.thread), name: "Nope" }).result == .Refused(.Archived))
     assert(arch_apply(mut s, m, 11, .MoveThread { thread: t1.thread, cwd: .Some("/tmp") }).result == .Refused(.Archived))
     assert(arch_apply(mut s, m, 12, .Select { thread: t1.thread, selection: viz.core.AgentSelection {} }).result == .Refused(.Archived))
-    assert(arch_apply(mut s, m, 13, .SetInstructions { thread: t1.thread, instructions: "new" }).result == .Refused(.Archived))
     assert(arch_apply(mut s, m, 14, .UpdateBot { thread: bot.thread, instructions: .Some("new") }).result == .Refused(.Archived))
     assert(arch_apply(mut s, m, 15, .AddTimerOnce { thread: t1.thread, due_at: viz.core.Timestamp { value: 500 }, prompt: "ping" }).result == .Refused(.Archived))
     assert(arch_apply(mut s, m, 16, .SetRepeatingTimer { thread: t1.thread, name: viz.core.ScheduleName.parse("r")?, cron: "0 * * * *", tz: "UTC", prompt: "ping" }).result == .Refused(.Archived))

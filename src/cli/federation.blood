@@ -163,7 +163,7 @@ priv fn fed_probe_query(
             .Partitioned(if reason.is_empty() { "search read failed" } else { reason })
         }
         .Err(.Denied(reason)) => .Online(.Refused("search request refused on '$machine_name': ${std.text.show(reason)}"))
-        .Err(.Blob(_) | .Discord { .. }) => .Online(.Refused("search request refused on '$machine_name'"))
+        .Err(.Blob(_) | .Connector { .. }) => .Online(.Refused("search request refused on '$machine_name'"))
     }
 }
 
@@ -197,7 +197,7 @@ priv fn fed_probe_one(
                 viz.runtime.wire.Failure.Transport(err) => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
                 viz.runtime.wire.Failure.Denied(reason) => .Partitioned("handshake refused: ${std.text.show(reason)}")
                 viz.runtime.wire.Failure.Blob(err) => .Partitioned("handshake error: ${std.text.show(err)}")
-                viz.runtime.wire.Failure.Discord { message, .. } => .Partitioned(message.clone())
+                viz.runtime.wire.Failure.Connector { message, .. } => .Partitioned(message.clone())
             }
         }
         let hello_err: Option<ProbeResultTag> = match hello_step {
@@ -219,7 +219,7 @@ priv fn fed_probe_one(
                     viz.runtime.wire.Failure.Transport(err) => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
                     viz.runtime.wire.Failure.Denied(reason) => .Partitioned("subscribe refused: ${std.text.show(reason)}")
                     viz.runtime.wire.Failure.Blob(err) => .Partitioned("subscribe error: ${std.text.show(err)}")
-                    viz.runtime.wire.Failure.Discord { message, .. } => .Partitioned(message.clone())
+                    viz.runtime.wire.Failure.Connector { message, .. } => .Partitioned(message.clone())
                 }
             }
             let sub_err: Option<ProbeResultTag> = match sub_step {
@@ -494,7 +494,7 @@ priv fn write_federated_list(
             parent: if conv.parent is .Some(p) { p.value } else { 0u64 },
             title: conv.title.clone(),
             kind: conv.kind,
-            discord_profile: conv.discord_profile.clone().map { move d => d.value },
+            connectors: conv.connectors.clone(),
             paused: conv.paused,
             archived: conv.archived,
             cwd: conv.cwd.clone(),

@@ -14,14 +14,18 @@ priv fn check_instructions(text: str) fails { viz.core.Refusal } {
     if text.contains("\0") { fail .Invalid }
 }
 
-priv fn check_discord_profile_unique(
+priv fn check_connector_unique(
     catalog: viz.core.Catalog,
-    profile: viz.core.DiscordProfile,
+    binding: viz.core.ConnectorRef,
     ignore: Option<viz.core.Target>,
 ) fails { viz.core.Refusal } {
     for t in catalog.threads {
         if ignore == .Some(t.target) { continue }
-        if t.discord_profile is .Some(dp) && dp.value == profile.value { fail .AlreadyCreated }
+        for existing in t.connectors {
+            if existing.kind == binding.kind && existing.profile.value == binding.profile.value {
+                fail .AlreadyCreated
+            }
+        }
     }
 }
 
@@ -116,7 +120,7 @@ fn decide_create_bot(
     title: str,
     cwd: str,
     instructions: str,
-    discord_profile: Option<viz.core.DiscordProfile>,
+    connectors: Vec<viz.core.ConnectorRef>,
     revision: viz.core.Revision,
     valid: bool,
 ) -> (viz.core.Target, PlanEffect) fails { viz.core.Refusal } {
@@ -129,9 +133,13 @@ fn decide_create_bot(
     check_name(resolved_title)?
     if !cwd.is_empty() { check_path(cwd, valid)? }
     check_instructions(instructions)?
-    if discord_profile is .Some(p) {
-        check_discord_profile_unique(s.snapshot.catalog, p, .None)?
+    let seen_kinds = Set.new<viz.core.ConnectorKind>()
+    for c in connectors {
+        if !seen_kinds.insert(c.kind) { fail .Invalid }
+        check_connector_unique(s.snapshot.catalog, c, .None)?
     }
+    let sorted_connectors = connectors.clone()
+    sorted_connectors.sort()
     let thread = viz.core.Conversation {
         target: resolved,
         title: resolved_title,
@@ -139,7 +147,7 @@ fn decide_create_bot(
         cwd: cwd.clone(),
         kind: .Bot,
         instructions: instructions.clone(),
-        discord_profile: discord_profile.clone(),
+        connectors: sorted_connectors,
     }
     (resolved, .CreateThread { revision, thread, next_thread: s.next_thread + 1 })
 }
@@ -232,43 +240,31 @@ fn decide_delete(
     .Delete { revision, target }
 }
 
-fn decide_set_instructions(
-    s: State,
-    thread: viz.core.Thread,
-    instructions: str,
-    revision: viz.core.Revision,
-) -> PlanEffect fails { viz.core.Refusal } {
-    let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
-    s.check_thread_writable(target)?
-    check_instructions(instructions)?
-    .SetInstructions { revision, target, instructions: instructions.clone() }
-}
-
 fn decide_update_bot(
     s: State,
     thread: viz.core.Thread,
     instructions: Option<str>,
-    discord_profile: viz.core.DiscordBindingPatch,
+    connector: viz.core.ConnectorBindingPatch,
     revision: viz.core.Revision,
 ) -> PlanEffect fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
-    if instructions.is_none() && discord_profile == .Unchanged { fail .Invalid }
-    let is_bot = for t in s.snapshot.catalog.threads {
-        if t.target == target { break t.kind == .Bot }
+    if instructions.is_none() && connector == .Unchanged { fail .Invalid }
+    let is_persistent = for t in s.snapshot.catalog.threads {
+        if t.target == target { break t.kind.is_persistent() }
     } else {
         false
     }
-    if !is_bot { fail .Invalid }
+    if !is_persistent { fail .Invalid }
     if instructions is .Some(text) { check_instructions(text)? }
-    if discord_profile is .Set(p) {
-        check_discord_profile_unique(s.snapshot.catalog, p, .Some(target))?
+    if connector is .Bind(cref) {
+        check_connector_unique(s.snapshot.catalog, cref, .Some(target))?
     }
     .UpdateBot {
         revision,
         target,
         instructions: instructions.clone(),
-        discord_profile: discord_profile.clone(),
+        connector: connector.clone(),
     }
 }
 

@@ -46,6 +46,44 @@ priv fn report_blob_failure(err: viz.runtime.wire.Failure, context: str) -> u8 n
     }
 }
 
+priv fn upload_attachment_file(
+    path: str,
+    mut link: viz.runtime.wire.PeerLink,
+) -> (viz.core.BlobRef, str, Option<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { Exit } {
+    let raw = std.sys.Fs.read_regular_bounded(path, std.u64.MAX) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            std.sys.Stdio.eprintln("cannot attach '$path': file not found")
+            fail Exit { code: EXIT_FAILURE }
+        }
+        std.sys.IoError { kind: .IsDir, .. } => {
+            std.sys.Stdio.eprintln("cannot attach '$path': not a regular file")
+            fail Exit { code: EXIT_FAILURE }
+        }
+        std.sys.IoError { kind: .Invalid, .. } => {
+            std.sys.Stdio.eprintln("cannot attach '$path': not a regular file")
+            fail Exit { code: EXIT_REFUSED }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("cannot attach '$path': failed to read file")
+            fail Exit { code: EXIT_FAILURE }
+        }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    if bytes.is_empty() {
+        std.sys.Stdio.eprintln("cannot attach '$path': file is empty")
+        fail Exit { code: EXIT_REFUSED }
+    }
+    let name = std.path.file_name(path) catch { NotFound => path.clone() }
+    let mime = std.mime.from_path(name)
+    let stored = link.put_blob(move bytes, name.clone(), mime) catch {
+        err => {
+            let code = report_blob_failure(err, "cannot attach '$path'")
+            fail Exit { code }
+        }
+    }
+    (stored, name, mime)
+}
+
 /// Ingest each `--attach PATH` file into the server blob store in exact order.
 fn ingest_attachments(
     paths: [PathArg],
@@ -53,40 +91,28 @@ fn ingest_attachments(
 ) -> Vec<viz.core.AttachmentSlot> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { Exit } {
     let slots: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(paths.len)
     for i in 0..paths.len {
-        let path = paths[i].value
-        let raw = std.sys.Fs.read_regular_bounded(path, std.u64.MAX) catch {
-            std.sys.IoError { kind: .NotFound, .. } => {
-                std.sys.Stdio.eprintln("cannot attach '$path': file not found")
-                fail Exit { code: EXIT_FAILURE }
-            }
-            std.sys.IoError { kind: .IsDir, .. } => {
-                std.sys.Stdio.eprintln("cannot attach '$path': not a regular file")
-                fail Exit { code: EXIT_FAILURE }
-            }
-            std.sys.IoError { kind: .Invalid, .. } => {
-                std.sys.Stdio.eprintln("cannot attach '$path': not a regular file")
-                fail Exit { code: EXIT_REFUSED }
-            }
-            _ => {
-                std.sys.Stdio.eprintln("cannot attach '$path': failed to read file")
-                fail Exit { code: EXIT_FAILURE }
-            }
-        }
-        let bytes = std.bytes.Bytes.into_vec(move raw)
-        if bytes.is_empty() {
-            std.sys.Stdio.eprintln("cannot attach '$path': file is empty")
-            fail Exit { code: EXIT_REFUSED }
-        }
-        let name = std.path.file_name(path) catch { NotFound => path.clone() }
-        let stored = link.put_blob(move bytes, name, .None) catch {
-            err => {
-                let code = report_blob_failure(err, "cannot attach '$path'")
-                fail Exit { code }
-            }
-        }
+        let (stored, _, _) = upload_attachment_file(paths[i].value, mut link)?
         slots.push(viz.core.AttachmentSlot { position: i, blob: stored })
     }
     slots
+}
+
+/// Ingest each `--attach PATH` file for an outbound connector message, preserving each
+/// caller-requested basename and guessed MIME type even when blob bytes were deduplicated.
+fn ingest_connector_uploads(
+    paths: [PathArg],
+    mut link: viz.runtime.wire.PeerLink,
+) -> Vec<viz.runtime.wire.ConnectorUpload> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { Exit } {
+    let uploads: Vec<viz.runtime.wire.ConnectorUpload> = Vec.with_capacity(paths.len)
+    for i in 0..paths.len {
+        let (stored, filename, mime) = upload_attachment_file(paths[i].value, mut link)?
+        uploads.push(viz.runtime.wire.ConnectorUpload {
+            digest: stored.digest,
+            filename,
+            mime,
+        })
+    }
+    uploads
 }
 
 fn blob_command(

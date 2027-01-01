@@ -336,11 +336,15 @@ priv fn insert_thread_row(mut tx: sql.Tx, conv: view viz.core.Conversation) need
     let cwd: Option<str> = if conv.cwd.is_empty() { .None } else { .Some(conv.cwd.clone()) }
     let kind = conv.kind.as_str()
     let instr = conv.instructions
-    let discord: Option<str> = conv.discord_profile.clone().map { move p => p.value }
     let h: Option<str> = conv.next_selection.harness.clone().map { move x => x.value }
     let m: Option<str> = conv.next_selection.model.clone().map { move x => x.value }
     let e: Option<str> = conv.next_selection.effort.clone().map { move x => x.value }
-    let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, discord_profile, harness, model, effort) VALUES($tid, $pid_opt, $title, $parent_id, $cwd, $kind, $instr, $discord, $h, $m, $e)")?
+    let _ = tx.exec(sql"INSERT INTO threads(id, project_id, title, parent_id, cwd, kind, instructions, harness, model, effort) VALUES($tid, $pid_opt, $title, $parent_id, $cwd, $kind, $instr, $h, $m, $e)")?
+    for conn in conv.connectors {
+        let kind_str = conn.kind.as_str()
+        let prof = conn.profile.value
+        let _ = tx.exec(sql"INSERT INTO connector_bindings(thread_id, kind, profile) VALUES($tid, $kind_str, $prof)")?
+    }
 }
 
 priv fn apply_halted_changes(mut tx: sql.Tx, changes: [(viz.core.Target, bool)]) needs { sql.Db } fails { sql.Error } {
@@ -690,30 +694,30 @@ priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs
                     let oid = id.value
                     let _ = tx.exec(sql"DELETE FROM timers WHERE id=$oid")?
                 }
-                .SetInstructions { target, instructions, .. } => {
-                    let tid = target.thread.value
-                    let n = tx.exec(sql"UPDATE threads SET instructions=$instructions WHERE id=$tid")?
-                    if n != 1 { fail .Decode }
-                    let _ = tx.exec(sql"DELETE FROM sessions WHERE thread_id=$tid")?
-                }
-                .UpdateBot { target, instructions, discord_profile, .. } => {
+                .UpdateBot { target, instructions, connector, .. } => {
                     let tid = target.thread.value
                     if instructions is .Some(text) {
                         let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid")?
                         if n != 1 { fail .Decode }
                         let _ = tx.exec(sql"DELETE FROM sessions WHERE thread_id=$tid")?
                     }
-                    match discord_profile {
+                    match connector {
                         .Unchanged => {}
-                        .Set(p) => {
-                            let dp = p.value.clone()
-                            let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid")?
-                            if n != 1 { fail .Decode }
+                        .Bind(cref) => {
+                            let kind_str = cref.kind.as_str()
+                            let prof = cref.profile.value
+                            let _ = tx.exec(sql"""
+INSERT INTO connector_bindings(thread_id, kind, profile)
+VALUES($tid, $kind_str, $prof)
+ON CONFLICT(thread_id, kind) DO UPDATE SET profile = excluded.profile
+""")?
                         }
-                        .Clear => {
-                            let dp: Option<str> = .None
-                            let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid")?
-                            if n != 1 { fail .Decode }
+                        .Unbind(kind) => {
+                            let kind_str = kind.as_str()
+                            let _ = tx.exec(sql"DELETE FROM connector_bindings WHERE thread_id=$tid AND kind=$kind_str")?
+                        }
+                        .ClearAll => {
+                            let _ = tx.exec(sql"DELETE FROM connector_bindings WHERE thread_id=$tid")?
                         }
                     }
                 }

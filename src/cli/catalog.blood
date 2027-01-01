@@ -128,7 +128,7 @@ priv struct ThreadRowView {
     parent: u64
     title: str
     kind: viz.core.ThreadKind
-    discord_profile: Option<str>
+    connectors: Vec<viz.core.ConnectorRef>
     paused: bool
     archived: bool
     cwd: str
@@ -144,9 +144,9 @@ priv fn write_thread_row_view(mut out: std.io.StdoutWriter, row: ThreadRowView, 
         .Bot => " [bot]"
         .Thread => ""
     }
-    let discord_tag = match row.discord_profile {
-        .Some(dp) => " [discord: $dp]"
-        .None => ""
+    let conn_tag = ""
+    for c in row.connectors {
+        conn_tag.push(" [${c.format()}]")
     }
     let paused_tag = if row.paused { " [paused]" } else { "" }
     let active_tag = if row.active is .Some(a) {
@@ -161,7 +161,7 @@ priv fn write_thread_row_view(mut out: std.io.StdoutWriter, row: ThreadRowView, 
         " [next: ${format_selection(row.next)}]"
     }
     let prefix = if row.machine_prefix.is_empty() { "" } else { "[${row.machine_prefix}]  " }
-    out.write_str("$prefix${row.thread}  ${row.title}  (${row.project_name})  ${row.cwd}$kind_tag$discord_tag$paused_tag$active_tag$next_tag$state\n")?
+    out.write_str("$prefix${row.thread}  ${row.title}  (${row.project_name})  ${row.cwd}$kind_tag$conn_tag$paused_tag$active_tag$next_tag$state\n")?
 }
 
 priv fn write_tree_branch_views(
@@ -227,7 +227,7 @@ priv fn write_threads(c: viz.core.client.Client, scope: viz.core.Scope, opts: Th
             parent: if conv.parent is .Some(p) { p.value } else { 0u64 },
             title: conv.title.clone(),
             kind: conv.kind,
-            discord_profile: conv.discord_profile.clone().map { move d => d.value },
+            connectors: conv.connectors.clone(),
             paused: conv.paused,
             archived: conv.archived,
             cwd: conv.cwd.clone(),

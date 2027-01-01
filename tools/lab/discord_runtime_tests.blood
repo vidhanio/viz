@@ -192,7 +192,7 @@ priv fn drt_bind_bot(mut r: viz.runtime.Runtime, profile: str, paused: bool = fa
             title: "Ops Bot",
             cwd: "",
             instructions: "",
-            discord_profile: .Some(viz.core.DiscordProfile.parse(profile)?),
+            connectors: [viz.core.ConnectorRef { kind: .Discord, profile: viz.core.ConnectorProfile.parse(profile)? }],
         }),
         drt_ts(1u64),
     )?
@@ -295,12 +295,12 @@ allowed_channels = ["300"]
         assert(!infos[0].secret_present && infos[0].state == .Stopped && infos[0].unresolved_count == 0u64)
         let resp = d.start_peer_rpc(
             viz.runtime.wire.PeerId { value: 9u64 },
-            .DiscordSend { profile: .Some(viz.core.DiscordProfile.parse("ops")?), caller: .None, channel_id: 300u64, reply_to: .None, content: "hi", attachments: [] },
+            .ConnectorSend { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .Some(viz.core.ConnectorProfile.parse("ops")?), caller: .None, reply_to: .None, content: "hi", attachments: [] },
             r,
             ops,
             now_ns,
         )
-        assert(resp is .Some(.DiscordError { .. }))
+        assert(resp is .Some(.ConnectorError { .. }))
     }
     }
 }
@@ -374,7 +374,7 @@ allow_dm = true
         let now_ns: u64 = 1_000u64 * DRT_MS
         drt_handshake(mut d, mut r, ops, mut now_ns)?
         let infos = d.connector_infos(r.snapshot_view().catalog)
-        assert(infos[0].state == .Ready && infos[0].secret_present && infos[0].bot_user_id == .Some(100u64))
+        assert(infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].secret_present && infos[0].identity == .Some("100") && infos[0].bound_thread == .Some(bot_target))
 
         // While paused: authorized msg is ignored (not queued).
         let _ = net_shared.with_mutex { mut st =>
@@ -552,12 +552,51 @@ allowed_channels = ["300"]
         sql"INSERT INTO blobs (digest, size, mime, filename, created_at) VALUES (${big_digest.value}, ${discord.MAX_FILE_BYTES + 1u64}, 'application/octet-stream', 'huge.bin', 1)".exec()?
         let too_big = d.start_peer_rpc(
             viz.runtime.wire.PeerId { value: 1u64 },
-            .DiscordSend { profile: .None, caller: .None, channel_id: 300u64, reply_to: .None, content: "big", attachments: [big_digest] },
+            .ConnectorSend {
+                place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" },
+                profile: .None,
+                caller: .None,
+                reply_to: .None,
+                content: "big",
+                attachments: [viz.runtime.wire.ConnectorUpload { digest: big_digest, filename: "huge.bin", mime: .Some("application/octet-stream") }],
+            },
             r,
             ops,
             now_ns,
         )
-        assert(too_big is .Some(.DiscordError { .. }))
+        assert(too_big is .Some(.ConnectorError { .. }))
+
+        // Discord boundary validation rejects non-snowflakes and limit > MAX_HISTORY_LIMIT with .Usage.
+        let bad_ch = d.start_peer_rpc(
+            viz.runtime.wire.PeerId { value: 1u64 },
+            .ConnectorSend { place: viz.core.ConnectorPlace { kind: .Discord, channel: "not-a-snowflake" }, profile: .None, caller: .None, reply_to: .None, content: "hi", attachments: [] },
+            r, ops, now_ns,
+        )
+        assert(bad_ch is .Some(.ConnectorError { kind: .Usage, .. }))
+        let bad_reply = d.start_peer_rpc(
+            viz.runtime.wire.PeerId { value: 1u64 },
+            .ConnectorSend { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .None, caller: .None, reply_to: .Some("abc"), content: "hi", attachments: [] },
+            r, ops, now_ns,
+        )
+        assert(bad_reply is .Some(.ConnectorError { kind: .Usage, .. }))
+        let bad_limit = d.start_peer_rpc(
+            viz.runtime.wire.PeerId { value: 1u64 },
+            .ConnectorRead { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .None, caller: .None, limit: discord.MAX_HISTORY_LIMIT + 1u64, before: .None },
+            r, ops, now_ns,
+        )
+        assert(bad_limit is .Some(.ConnectorError { kind: .Usage, .. }))
+        let bad_before = d.start_peer_rpc(
+            viz.runtime.wire.PeerId { value: 1u64 },
+            .ConnectorRead { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .None, caller: .None, limit: 10u64, before: .Some("0") },
+            r, ops, now_ns,
+        )
+        assert(bad_before is .Some(.ConnectorError { kind: .Usage, .. }))
+        let bad_msg_id = d.start_peer_rpc(
+            viz.runtime.wire.PeerId { value: 1u64 },
+            .ConnectorReact { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .None, caller: .None, message_id: "xyz", emoji: "👍" },
+            r, ops, now_ns,
+        )
+        assert(bad_msg_id is .Some(.ConnectorError { kind: .Usage, .. }))
 
         // Connect a real Unix socket peer so `r.peer_ids()` treats the RPC caller as live.
         let client_fd = std.sys.Unix.connect(sock_path)?
@@ -565,10 +604,25 @@ allowed_channels = ["300"]
         let peer = r.accept(now_ns)?
 
         // Queue valid send with attachment and trigger one .Shared 429 retry before succeeding.
+        // Also verify filename preservation when blob bytes were originally stored under "first.txt"!
+        let dup_put = r.handle_request(.PutBlob { bytes: std.bytes.of_str("hello blob"), filename: "first.txt", mime: .Some("text/plain") }, drt_ts(1u64))?
+        let .BlobStored(dup_ref) = dup_put else { assert(false); return }
+        assert(dup_ref.digest == small_ref.digest)
+
         net_shared.with_mutex { mut st => st.shared_429_remaining = 1u64 }
         let queued = d.start_peer_rpc(
             peer,
-            .DiscordSend { profile: .None, caller: .None, channel_id: 300u64, reply_to: .None, content: "with file", attachments: [small_ref.digest] },
+            .ConnectorSend {
+                place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" },
+                profile: .None,
+                caller: .None,
+                reply_to: .None,
+                content: "with file",
+                attachments: [
+                    viz.runtime.wire.ConnectorUpload { digest: dup_ref.digest.clone(), filename: "second.txt", mime: .Some("text/plain") },
+                    viz.runtime.wire.ConnectorUpload { digest: dup_ref.digest, filename: "third.md", mime: .Some("text/markdown") },
+                ],
+            },
             r,
             ops,
             now_ns,
@@ -589,7 +643,12 @@ allowed_channels = ["300"]
         let deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
         assert(deeds.len() == 1u64)
         let Deed.Posted { content, file_count, .. } = deeds[0] else { assert(false); return }
-        assert(content == "with file" && file_count == 1u64)
+        assert(content == "with file" && file_count == 2u64)
+        let uploaded_names: Vec<str> = net_shared.with_mutex { st =>
+            let msgs = ld_messages(st.server)
+            [a.filename.clone() for a in msgs[msgs.len() - 1u64].attachments]
+        }
+        assert(uploaded_names == ["second.txt", "third.md"])
         assert(net_shared.with_mutex { st => st.submitted_rest } == 2u64)
     }
     }
@@ -674,6 +733,109 @@ allowed_channels = ["300"]
 }
 
 @tag("host")
+test "discord driver: project Lead binds connector, receives inbound messages, and auto-resolves caller profile" {
+    let bot_uid = discord.UserId.new(100u64)
+    let owner_uid = discord.UserId.new(200u64)
+    let ch_ops = discord.ChannelId.new(300u64)
+    let tok = discord.BotToken.parse("MTIzNDU2Nzg5.LEAD_ROUTE_TOK.abc")?
+    let local = ld_new()
+    ld_add_bot(mut local, bot_uid, "ops-bot", tok)
+    ld_add_user(mut local, owner_uid, "owner", .Some("Owner"))
+    ld_add_channel(mut local, ch_ops, "ops")
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
+    defer std.sync.Shared.release_mutex(move net_shared)
+    let env_shared = drt_make_env([("OPS_TOKEN", tok.expose().to_owned())])
+    defer std.sync.Shared.release_mutex(move env_shared)
+
+    let cfg = """
+harness = "/bin/agent"
+[connectors.discord.ops]
+token_env = "OPS_TOKEN"
+owners = ["200"]
+allowed_channels = ["300"]
+"""
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    let dir = std.r#test.TempDir.with_prefix("drt-lead-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let state_dir = dir.path()
+    let db_path = std.path.join(state_dir, "viz.db")
+    let sock_path = std.path.join(state_dir, "s")
+    let cfg_path = std.path.join(state_dir, "c.toml")
+    std.sys.write_text(cfg_path, cfg)?
+    let lock = viz.runtime.StoreLock.acquire(db_path)?
+    defer viz.runtime.StoreLock.release(move lock)
+    provide {
+        std.Log.Null,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        DrtEnvLayer(env_shared),
+        DrtLocalTransport(net_shared),
+        sql.sqlite.Open(db_path, .{}),
+    } {
+        let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 })?
+        defer { let _ = try viz.runtime.Runtime.close(move r) }
+        let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
+        let d = viz.runtime.DiscordDriver.new(ops.config.discord.view_of(), drt_fast_buckets())
+        defer viz.runtime.DiscordDriver.close(move d)
+
+        let proj_reply = r.submit_internal(drt_cmd(1u64, .NewProject { name: "OpsLeadProj", cwd: state_dir.clone() }), drt_ts(1u64))?
+        let .Some(.Project(pid)) = proj_reply.allocated else { assert(false); return }
+        let lead = for t in r.snapshot_view().catalog.threads {
+            if t.target.project == .Some(pid) && t.kind == .Lead { break t.target }
+        } else {
+            assert(false)
+            return
+        }
+        let ops_ref = viz.core.ConnectorRef.parse("discord:ops")?
+        assert(r.submit_internal(
+            drt_cmd(2u64, .UpdateBot { thread: lead.thread, instructions: .Some("Lead ops"), connector: .Bind(ops_ref) }),
+            drt_ts(2u64),
+        )?.result is .Accepted(_))
+
+        let now_ns: u64 = 1_000u64 * DRT_MS
+        drt_handshake(mut d, mut r, ops, mut now_ns)?
+        let infos = d.connector_infos(r.snapshot_view().catalog)
+        assert(infos[0].bound_thread == .Some(lead))
+
+        // Inbound message routes to the bound project Lead!
+        let _ = net_shared.with_mutex { mut st =>
+            try ld_script_message(mut st.server, owner_uid, ch_ops, "<@100> ping lead")
+        }
+        now_ns += 50u64 * DRT_MS
+        let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
+        let turns = r.snapshot_view().turns.filter { t => t.target == lead }
+        assert(turns.len() == 1u64 && turns[0].prompt.contains("ping lead"))
+
+        // Outbound RPC with profile=.None and caller=.Some(lead.thread) auto-resolves "ops"!
+        let client_fd = std.sys.Unix.connect(sock_path)?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let peer = r.accept(now_ns)?
+        assert(d.start_peer_rpc(
+            peer,
+            .ConnectorSend {
+                place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" },
+                profile: .None,
+                caller: .Some(lead.thread),
+                reply_to: .None,
+                content: "reply from lead",
+                attachments: [],
+            },
+            r, ops, now_ns,
+        ).is_none())
+        let _ = d.step(mut r, ops, now_ns, drt_ts(12u64))?
+        now_ns += 50u64 * DRT_MS
+        let _ = d.step(mut r, ops, now_ns, drt_ts(12u64))?
+        let deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
+        assert(deeds.len() == 1u64)
+        let Deed.Posted { content, .. } = deeds[0] else { assert(false); return }
+        assert(content == "reply from lead")
+    }
+    }
+}
+
+@tag("host")
 test "discord driver: expired RPC retry while bot is disconnected does not busy-spin next_deadline_ns" {
     let bot_uid = discord.UserId.new(100u64)
     let ch_ops = discord.ChannelId.new(300u64)
@@ -729,7 +891,7 @@ allowed_channels = ["300"]
         net_shared.with_mutex { mut st => st.shared_429_remaining = 1u64 }
         assert(d.start_peer_rpc(
             peer,
-            .DiscordSend { profile: .None, caller: .None, channel_id: 300u64, reply_to: .None, content: "retry me" },
+            .ConnectorSend { place: viz.core.ConnectorPlace { kind: .Discord, channel: "300" }, profile: .None, caller: .None, reply_to: .None, content: "retry me" },
             r, ops, now_ns,
         ).is_none())
         let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?

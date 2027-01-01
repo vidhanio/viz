@@ -10,6 +10,9 @@ pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024
 /// Maximum number of attachments allowed on a single Discord message.
 pub const MAX_FILES_PER_MESSAGE: u64 = 10
 
+/// Discord's maximum message count accepted by `GET /channels/{id}/messages`.
+pub const MAX_HISTORY_LIMIT: u64 = 100
+
 /// Zero-width space used to neutralize accidental or spoofed mentions.
 priv const ZWS: str = "\u{200B}"
 

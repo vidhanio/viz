@@ -32,9 +32,9 @@ Examples:
   viz timer set 1 standup "Summarize status" --cron "0 9 * * 1-5" --tz America/New_York
   viz timer list --json
   viz timer cancel 1 --name standup
-  viz bot create "Docs Bot" --dir /work/docs --instructions "Keep docs current" --discord ops --json
-  viz bot set 2 --instructions "Triage alerts" --discord ops --json
-  viz bot set 2 --no-discord --json
+  viz bot create "Docs Bot" --dir /work/docs --instructions "Keep docs current" --connector discord:ops --json
+  viz bot set 2 --instructions "Triage alerts" --connector discord:ops --json
+  viz bot set 2 --no-connector discord --json
   viz bot pause 2 --json
   viz bot resume 2 --json
   viz bot wipe 2 --json
@@ -108,42 +108,42 @@ pub enum Action {
         @cli.Command(positional: true, value_name: "PROMPT", allow_hyphen_values: true, help: "Prompt text, or - to read from standard input")
         prompt: str
     }
-    /// Send a prompt to a thread (steers when busy) or post to `discord:<channel_id>`.
+    /// Send a prompt to a thread (steers when busy) or post to `<kind>:<channel>`.
     Send {
         @cli.Command(help: "Queue as a separate follow-up turn instead of steering an active turn (threads only)")
         queue: bool
-        @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt or Discord message (repeatable, preserves order)")
+        @cli.Command(value_name: "PATH", help: "Attach a local file to this prompt or connector message (repeatable, preserves order)")
         attach: Vec<PathArg>
         @cli.Command(help: "Exit silently after durable acceptance without waiting for completion (threads only)")
         detach: bool
-        @cli.Command(value_name: "MESSAGE_ID", help: "Reply to a Discord message ID (discord:<channel_id> targets only)")
-        reply: Option<PositiveId>
-        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (discord:<channel_id> targets only)")
-        profile: Option<DiscordProfileArg>
-        @cli.Command(positional: true, value_name: "TARGET", help: "Thread ID/title or discord:<channel_id>")
+        @cli.Command(value_name: "MESSAGE_ID", help: "Reply to an external message ID (connector targets only)")
+        reply: Option<NonBlankArg>
+        @cli.Command(value_name: "NAME", help: "Connector profile slug (connector targets only)")
+        profile: Option<ConnectorProfileArg>
+        @cli.Command(positional: true, value_name: "TARGET", help: "Thread ID/title or <kind>:<channel>")
         target: SendTarget
         @cli.Command(positional: true, value_name: "TEXT", allow_hyphen_values: true, help: "Prompt or message text, or - to read from standard input")
         prompt: str
     }
-    /// Read recent messages from an external Discord channel (`discord:<channel_id>`).
+    /// Read recent messages from an external connector channel (`<kind>:<channel>`).
     Read {
-        @cli.Command(value_name: "N", help: "Maximum number of messages to read (1-100, default 20)")
-        limit: Option<DiscordReadLimit>
+        @cli.Command(value_name: "N", help: "Maximum number of messages to read (default 20)")
+        limit: Option<PositiveId>
         @cli.Command(value_name: "MESSAGE_ID", help: "Read messages strictly before MESSAGE_ID")
-        before: Option<PositiveId>
-        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound bots or single profile)")
-        profile: Option<DiscordProfileArg>
-        @cli.Command(positional: true, value_name: "PLACE", help: "Discord channel target (discord:<channel_id>)")
-        place: DiscordPlace
+        before: Option<NonBlankArg>
+        @cli.Command(value_name: "NAME", help: "Connector profile slug (auto-resolved for bound threads or single profile)")
+        profile: Option<ConnectorProfileArg>
+        @cli.Command(positional: true, value_name: "PLACE", help: "Connector channel target (<kind>:<channel>)")
+        place: ConnectorPlaceArg
     }
-    /// Add an emoji reaction to a Discord message (`discord:<channel_id> <message_id> <emoji>`).
+    /// Add an emoji reaction to an external message (`<kind>:<channel> <message_id> <emoji>`).
     React {
-        @cli.Command(value_name: "NAME", help: "Discord connector profile slug (auto-resolved for bound bots or single profile)")
-        profile: Option<DiscordProfileArg>
-        @cli.Command(positional: true, value_name: "PLACE", help: "Discord channel target (discord:<channel_id>)")
-        place: DiscordPlace
-        @cli.Command(positional: true, value_name: "MESSAGE_ID", help: "Target Discord message ID")
-        message: PositiveId
+        @cli.Command(value_name: "NAME", help: "Connector profile slug (auto-resolved for bound threads or single profile)")
+        profile: Option<ConnectorProfileArg>
+        @cli.Command(positional: true, value_name: "PLACE", help: "Connector channel target (<kind>:<channel>)")
+        place: ConnectorPlaceArg
+        @cli.Command(positional: true, value_name: "MESSAGE_ID", help: "Target external message ID")
+        message: NonBlankArg
         @cli.Command(positional: true, value_name: "EMOJI", help: "Unicode emoji or custom name:id")
         emoji: NonBlankArg
     }
@@ -300,7 +300,7 @@ pub enum ServerAction {
         @cli.Command(value_name: "PATH", help: "Path to config.toml (defaults to VIZ_CONFIG)")
         config: Option<PathArg>
     }
-    /// Show live configured external connectors and their bound bot threads.
+    /// Show live configured external connectors and their bound threads.
     Connectors
 }
 
@@ -522,28 +522,28 @@ pub enum BlobAction {
 /// Bot subcommands.
 @derive(cli.Command)
 pub enum BotAction {
-    /// Create a persistent bot thread with its own working directory, instructions, and optional Discord profile.
+    /// Create a persistent bot thread with its own working directory, instructions, and optional connector bindings.
     Create {
         @cli.Command(long: "dir", value_name: "PATH", help: "Optional absolute working directory override for this bot")
         dir: Option<AbsPathArg>
         @cli.Command(value_name: "TEXT", help: "Persistent role instructions for this bot")
         instructions: Option<str>
-        @cli.Command(value_name: "PROFILE", help: "Optional configured [connectors.discord.<profile>] slug to bind 1:1")
-        discord: Option<DiscordProfileArg>
+        @cli.Command(value_name: "KIND:PROFILE", help: "Optional configured connector binding (e.g. discord:ops; repeatable)")
+        connector: Vec<ConnectorRefArg>
         @cli.Command(value_name: "ID", help: "Optional project ID or unique exact name (omit for projectless bot)")
         project: Option<TargetRef>
         @cli.Command(positional: true, value_name: "TITLE", help: "Bot title")
         title: NonBlankArg
     }
-    /// Update a bot's persistent instructions and/or Discord connector binding.
+    /// Update a bot or project lead's persistent instructions and/or connector bindings.
     Set {
         @cli.Command(value_name: "TEXT", help: "Update persistent role instructions")
         instructions: Option<str>
-        @cli.Command(value_name: "PROFILE", conflicts: "no_discord", help: "Bind this bot 1:1 to a configured Discord profile slug")
-        discord: Option<DiscordProfileArg>
-        @cli.Command(long: "no-discord", conflicts: "discord", help: "Unbind any Discord profile from this bot")
-        no_discord: bool
-        @cli.Command(positional: true, value_name: "THREAD", help: "Bot thread ID or unique exact title")
+        @cli.Command(value_name: "KIND:PROFILE", conflicts: "no_connector", help: "Bind this bot or lead 1:1 to a configured connector (e.g. discord:ops)")
+        connector: Option<ConnectorRefArg>
+        @cli.Command(long: "no-connector", value_name: "KIND|all", conflicts: "connector", help: "Unbind a connector kind (e.g. discord) or 'all' from this bot or lead")
+        no_connector: Option<UnbindConnectorArg>
+        @cli.Command(positional: true, value_name: "THREAD", help: "Bot or project lead thread ID or unique exact title")
         thread: TargetRef
     }
     /// Pause automatic timers and wakeups on a bot or thread (survives restart).

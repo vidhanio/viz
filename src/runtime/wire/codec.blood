@@ -2,21 +2,32 @@ namespace viz.runtime.wire
 
 priv const MAGIC: [u8; 3] = b"VIZ"
 
+priv fn valid_wire_id(s: str) -> bool {
+    !s.trim().is_empty() && !s.contains("\0")
+}
+
 priv fn validate(msg: Message) fails { Error } {
     match msg {
         .Ask(.Submit(cmd)) => {
             if cmd.id.session.value == 0 || cmd.id.sequence == 0 { fail .Malformed }
         }
-        .Ask(.DiscordSend { channel_id, reply_to, content, attachments, .. }) => {
-            if channel_id == 0 || reply_to == .Some(0u64) { fail .Malformed }
+        .Ask(.ConnectorSend { place, reply_to, content, attachments, .. }) => {
+            if !viz.core.is_valid_connector_channel(place.channel) { fail .Malformed }
+            if reply_to is .Some(rid) && !valid_wire_id(rid) { fail .Malformed }
+            for att in attachments {
+                if !valid_wire_id(att.filename) { fail .Malformed }
+                if att.mime is .Some(m) && m.contains("\0") { fail .Malformed }
+            }
             if content.trim().is_empty() && attachments.is_empty() { fail .Malformed }
         }
-        .Ask(.DiscordRead { channel_id, limit, before, .. }) => {
-            if channel_id == 0 || before == .Some(0u64) { fail .Malformed }
-            if limit == 0 || limit > viz.core.MAX_DISCORD_MESSAGES { fail .Malformed }
+        .Ask(.ConnectorRead { place, limit, before, .. }) => {
+            if !viz.core.is_valid_connector_channel(place.channel) { fail .Malformed }
+            if before is .Some(bid) && !valid_wire_id(bid) { fail .Malformed }
+            if limit == 0 { fail .Malformed }
         }
-        .Ask(.DiscordReact { channel_id, message_id, emoji, .. }) => {
-            if channel_id == 0 || message_id == 0 || emoji.trim().is_empty() { fail .Malformed }
+        .Ask(.ConnectorReact { place, message_id, emoji, .. }) => {
+            if !viz.core.is_valid_connector_channel(place.channel) { fail .Malformed }
+            if !valid_wire_id(message_id) || !valid_wire_id(emoji) { fail .Malformed }
         }
         .Answer(.BlobStored(info)) => {
             if info.size_bytes == 0 { fail .Malformed }

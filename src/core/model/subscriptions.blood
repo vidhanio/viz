@@ -1,61 +1,25 @@
 namespace viz.core
 
-pub const MAX_DISCORD_MESSAGES: u64 = 100
+/// Supported external connector kinds.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ConnectorKind { Discord }
 
-/// Validated Discord connector profile slug (non-empty ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
-@sealed
-@derive(Eq, Ord, Hash, Show)
-pub struct DiscordProfile { pub value: str }
-
-/// Parses and validates a Discord connector profile slug matching `[connectors.discord.<profile>]`.
-pub fn DiscordProfile.parse(raw: str) -> DiscordProfile fails { std.Malformed } {
-    if !is_valid_discord_profile(raw) { fail std.Malformed { at: 0 } }
-    DiscordProfile { value: raw.clone() }
-}
-
-impl bind.Pack for DiscordProfile {
-    fn pack(p: DiscordProfile, mut out: buf<u8>) {
-        bind.Pack.pack(p.value, mut out)
-    }
-
-    fn unpack(bytes: [u8], mut r: bind.Reader) -> DiscordProfile fails { std.Malformed } {
-        let raw: str = bind.Pack.unpack(bytes, mut r)?
-        DiscordProfile.parse(raw)?
+pub fn ConnectorKind.as_str(k: ConnectorKind) -> str {
+    match k {
+        .Discord => "discord"
     }
 }
 
-impl std.Json for DiscordProfile {
-    fn to_json(x: DiscordProfile, mut out: [u8], mut at: u64) {
-        std.Json.to_json(x.value, mut out, mut at)
-    }
-
-    fn from_json(bytes: [u8], mut at: u64) -> DiscordProfile fails { std.json.Bad } {
-        std.Json.from_json_at(bytes, mut at, 0)?
-    }
-
-    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DiscordProfile fails { std.json.Bad } {
-        let start = at
-        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
-        DiscordProfile.parse(raw) catch {
-            _ => fail std.json.Bad { at: start, expected: "discord profile slug", found: .Str }
-        }
-    }
-
-    fn absent() -> DiscordProfile fails { std.json.Bad } {
-        fail std.json.Bad { at: 0, expected: "discord profile slug", found: .Missing }
+pub fn ConnectorKind.parse(raw: str) -> ConnectorKind fails { std.Malformed } {
+    match raw {
+        "discord" => .Discord
+        _ => fail std.Malformed { at: 0 }
     }
 }
 
-/// Atomic Discord profile binding update patch for `Intent.UpdateBot`.
-@derive(Eq, Show, bind.Pack)
-pub enum DiscordBindingPatch {
-    Unchanged
-    Set(DiscordProfile)
-    Clear
-}
-
-/// Returns whether `raw` is a valid Discord connector profile slug matching `[connectors.discord.<profile>]`.
-pub fn is_valid_discord_profile(raw: str) -> bool {
+/// Returns whether `raw` is a valid connector profile slug (`[A-Za-z0-9][A-Za-z0-9_-]*`).
+pub fn is_valid_connector_profile(raw: str) -> bool {
     if raw.is_empty() { return false }
     if !std.text.is_ascii_alnum(raw.byte(0)) { return false }
     for i in 1u64..raw.len() {
@@ -63,6 +27,109 @@ pub fn is_valid_discord_profile(raw: str) -> bool {
         if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
     }
     true
+}
+
+/// Returns whether `raw` is a valid non-empty connector channel identifier with
+/// no ASCII whitespace, NUL, or control bytes (`< 0x20` or `0x7f`).
+pub fn is_valid_connector_channel(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+/// Validated connector profile slug (non-empty ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
+@sealed
+@derive(Eq, Ord, Hash, Show)
+pub struct ConnectorProfile { pub value: str }
+
+/// Parses and validates a connector profile slug matching `[connectors.<kind>.<profile>]`.
+pub fn ConnectorProfile.parse(raw: str) -> ConnectorProfile fails { std.Malformed } {
+    if !is_valid_connector_profile(raw) { fail std.Malformed { at: 0 } }
+    ConnectorProfile { value: raw.clone() }
+}
+
+impl bind.Pack for ConnectorProfile {
+    fn pack(p: ConnectorProfile, mut out: buf<u8>) {
+        bind.Pack.pack(p.value, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> ConnectorProfile fails { std.Malformed } {
+        let raw: str = bind.Pack.unpack(bytes, mut r)?
+        ConnectorProfile.parse(raw)?
+    }
+}
+
+impl std.Json for ConnectorProfile {
+    fn to_json(x: ConnectorProfile, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ConnectorProfile fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ConnectorProfile fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        ConnectorProfile.parse(raw) catch {
+            _ => fail std.json.Bad { at: start, expected: "connector profile slug", found: .Str }
+        }
+    }
+
+    fn absent() -> ConnectorProfile fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "connector profile slug", found: .Missing }
+    }
+}
+
+/// Qualified reference to a configured connector profile (`<kind>:<profile>`).
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+pub struct ConnectorRef {
+    pub kind: ConnectorKind
+    pub profile: ConnectorProfile
+}
+
+pub fn ConnectorRef.parse(raw: str) -> ConnectorRef fails { std.Malformed } {
+    let idx = raw.find(":") catch { NotFound {} => fail std.Malformed { at: 0 } }
+    let kind = ConnectorKind.parse(raw[0..idx])?
+    let profile = ConnectorProfile.parse(raw[(idx + 1)..raw.len()].clone()) catch {
+        std.Malformed { .. } => fail std.Malformed { at: idx + 1 }
+    }
+    ConnectorRef { kind, profile }
+}
+
+pub fn ConnectorRef.format(r: ConnectorRef) -> str {
+    "${r.kind.as_str()}:${r.profile.value}"
+}
+
+/// Qualified external channel/destination address (`<kind>:<channel>`).
+@derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
+pub struct ConnectorPlace {
+    pub kind: ConnectorKind
+    pub channel: str
+}
+
+pub fn ConnectorPlace.parse(raw: str) -> ConnectorPlace fails { std.Malformed } {
+    let idx = raw.find(":") catch { NotFound {} => fail std.Malformed { at: 0 } }
+    let kind = ConnectorKind.parse(raw[0..idx])?
+    let channel = raw[(idx + 1)..raw.len()].clone()
+    if !is_valid_connector_channel(channel) { fail std.Malformed { at: idx + 1 } }
+    ConnectorPlace { kind, channel }
+}
+
+pub fn ConnectorPlace.format(p: ConnectorPlace) -> str {
+    "${p.kind.as_str()}:${p.channel}"
+}
+
+/// Atomic connector binding update patch for `Intent.UpdateBot`.
+@derive(Eq, Show, bind.Pack)
+pub enum ConnectorBindingPatch {
+    Unchanged
+    Bind(ConnectorRef)
+    Unbind(ConnectorKind)
+    ClearAll
 }
 
 /// Live lifecycle state of a configured external connector.
@@ -89,25 +156,26 @@ pub fn ConnectorState.as_str(s: ConnectorState) -> str {
 /// Redacted live status for one configured connector (zero secret values).
 @derive(Eq, bind.Pack, std.Json)
 pub struct ConnectorInfo {
+    pub kind: ConnectorKind
     pub name: str
     pub enabled: bool
     pub state: ConnectorState
     pub secret_present: bool
     pub unresolved_count: u64
-    pub bot_user_id: Option<u64> = .None
-    pub bound_bot: Option<Target> = .None
+    @std.Json(omit_empty) pub identity: Option<str> = .None
+    @std.Json(omit_empty) pub bound_thread: Option<Target> = .None
 }
 
-/// Structured summary of one Discord channel message returned by `viz read discord:<channel_id>`.
+/// Structured summary of one external channel message returned by `viz read <kind>:<channel>`.
 @derive(Eq, bind.Pack, std.Json)
-pub struct DiscordMessageView {
-    pub id: u64
-    pub channel_id: u64
-    pub author_id: u64
+pub struct ExternalMessage {
+    pub id: str
+    pub channel_id: str
+    pub author_id: str
     pub author_name: str
     pub timestamp: str = ""
     pub content: str
-    @std.Json(omit_empty) pub reply_to: Option<u64> = .None
+    @std.Json(omit_empty) pub reply_to: Option<str> = .None
     pub attachment_names: Vec<str> = []
 }
 
@@ -122,6 +190,11 @@ pub fn ThreadKind.as_str(k: ThreadKind) -> str {
         .Lead => "lead"
         .Bot => "bot"
     }
+}
+
+/// Returns whether `k` is a persistent identity thread (project `.Lead` or `.Bot`).
+pub fn ThreadKind.is_persistent(k: ThreadKind) -> bool {
+    k is .Lead | .Bot
 }
 
 /// Monotonic counter incremented each time a thread/bot's active context is wiped.

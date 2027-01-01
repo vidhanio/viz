@@ -99,49 +99,59 @@ pub fn Runtime.open(
     Runtime { store, blobs, listener, zones }
 }
 
-pub fn Runtime.find_bot_for_discord_profile(r: Runtime, profile: str) -> Option<(viz.core.Target, bool)> {
+pub fn Runtime.find_thread_for_connector(r: Runtime, binding: viz.core.ConnectorRef) -> Option<(viz.core.Target, bool)> {
     for t in r.store.state.snapshot_view().catalog.threads {
-        if t.kind == .Bot && t.discord_profile is .Some(dp) && dp.value == profile {
+        if t.kind.is_persistent() && t.connector_for(binding.kind) is .Some(bound) && bound.value == binding.profile.value {
             return .Some((t.target, t.paused))
         }
     }
     .None
 }
 
-pub fn Runtime.find_discord_profile_for_thread(r: Runtime, thread: viz.core.Thread) -> Option<str> {
+pub fn Runtime.find_connector_for_thread(
+    r: Runtime,
+    thread: viz.core.Thread,
+    kind: viz.core.ConnectorKind,
+) -> Option<viz.core.ConnectorProfile> {
     for t in r.store.state.snapshot_view().catalog.threads {
-        if t.target.thread == thread && t.kind == .Bot {
-            return t.discord_profile.clone().map { move dp => dp.value }
+        if t.target.thread == thread && t.kind.is_persistent() {
+            return t.connector_for(kind)
         }
     }
     .None
 }
 
 @derive(Eq, Show)
-struct DiscordUploadError {
+struct ConnectorUploadError {
     message: str
 }
 
-fn Runtime.stat_discord_upload(r: Runtime, digest: viz.core.BlobDigest) -> viz.core.BlobRef needs { sql.Db } fails { DiscordUploadError } {
+struct ConnectorUploadData {
+    filename: str
+    content_type: Option<str>
+    bytes: Vec<u8>
+}
+
+fn Runtime.stat_connector_upload(r: Runtime, digest: viz.core.BlobDigest) -> viz.core.BlobRef needs { sql.Db } fails { ConnectorUploadError } {
     match (try load_blob_metadata(digest)) {
         .Ok(.Some(info)) => info
-        .Ok(.None) => fail DiscordUploadError { message: "attachment blob not found: ${digest.value}" }
-        .Err(_) => fail DiscordUploadError { message: "failed to read attachment blob metadata" }
+        .Ok(.None) => fail ConnectorUploadError { message: "attachment blob not found: ${digest.value}" }
+        .Err(_) => fail ConnectorUploadError { message: "failed to read attachment blob metadata" }
     }
 }
 
-fn Runtime.read_discord_upload_bytes(r: Runtime, meta: viz.core.BlobRef, max_bytes: u64) -> discord.FileUpload needs { std.sys.Fs } fails { DiscordUploadError } {
+fn Runtime.read_connector_upload_bytes(r: Runtime, meta: viz.core.BlobRef, max_bytes: u64) -> ConnectorUploadData needs { std.sys.Fs } fails { ConnectorUploadError } {
     if meta.size_bytes > max_bytes {
-        fail DiscordUploadError { message: "attachment '${meta.filename}' exceeds size limit" }
+        fail ConnectorUploadError { message: "attachment '${meta.filename}' exceeds size limit" }
     }
     let bytes = match (try r.blobs.get_bytes(meta.digest)) {
         .Ok(raw) => raw
-        .Err(_) => fail DiscordUploadError { message: "attachment blob bytes missing: ${meta.digest.value}" }
+        .Err(_) => fail ConnectorUploadError { message: "attachment blob bytes missing: ${meta.digest.value}" }
     }
     if bytes.len() > max_bytes || bytes.len() != meta.size_bytes {
-        fail DiscordUploadError { message: "attachment blob size mismatch: ${meta.digest.value}" }
+        fail ConnectorUploadError { message: "attachment blob size mismatch: ${meta.digest.value}" }
     }
-    discord.FileUpload {
+    ConnectorUploadData {
         filename: meta.filename.clone(),
         content_type: if meta.mime.is_empty() { .None } else { .Some(meta.mime.clone()) },
         bytes,
@@ -461,8 +471,8 @@ pub fn Runtime.handle_request(
         }
         .Usage(scope) => .Usage(r.store.state.usage_report(scope))
         .Connectors => .Connectors([])
-        .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. } => {
-            .DiscordError { kind: .Refused, message: "Discord connector unavailable on this server" }
+        .ConnectorSend { .. } | .ConnectorRead { .. } | .ConnectorReact { .. } => {
+            .ConnectorError { kind: .Refused, message: "external connectors unavailable on this server" }
         }
         .PutBlob { bytes, filename, mime } => handle_put_blob(r.blobs, bytes.view_of(), filename, mime, now)?
         .GetBlob(digest) => handle_get_blob(r.blobs, digest)?
@@ -512,25 +522,25 @@ pub fn Runtime.step(
     true
 }
 
-/// Pumps one peer request, routing explicit `DiscordSend`/`DiscordRead`/`DiscordReact` RPCs
-/// asynchronously through `discord` and sharing the exact `finish_peer_request` path for all other requests.
-pub fn Runtime.step_with_discord(
+/// Pumps one peer request, routing explicit `ConnectorSend`/`ConnectorRead`/`ConnectorReact` RPCs
+/// asynchronously through `connectors` and sharing the exact `finish_peer_request` path for all other requests.
+pub fn Runtime.step_with_connectors(
     mut r: Runtime,
     id: viz.runtime.wire.PeerId,
-    mut discord: DiscordDriver,
+    mut connectors: ConnectorHub,
     ops: ServerOps,
     now: viz.core.Timestamp,
     mono_now_ns: u64 = 0u64,
 ) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.runtime.wire.Error } {
-    if r.has_pending_next(id) || discord.has_pending_rpc_for_peer(id) { return false }
+    if r.has_pending_next(id) || connectors.has_pending_rpc_for_peer(id) { return false }
     errdefer r.drop_peer(id)
     let .Some(req) = r.listener.read(id, mono_now_ns)? else { return false }
     if req is .Connectors {
-        r.listener.write(id, .Connectors(discord.connector_infos(r.snapshot_view().catalog)), mono_now_ns)?
+        r.listener.write(id, .Connectors(connectors.connector_infos(r.snapshot_view().catalog)), mono_now_ns)?
         return true
     }
-    if req is .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. } {
-        if discord.start_peer_rpc(id, req, r, ops, mono_now_ns) is .Some(immediate) {
+    if req is .ConnectorSend { .. } | .ConnectorRead { .. } | .ConnectorReact { .. } {
+        if connectors.start_peer_rpc(id, req, r, ops, mono_now_ns) is .Some(immediate) {
             r.listener.write(id, move immediate, mono_now_ns)?
         }
         return true

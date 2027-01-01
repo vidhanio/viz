@@ -358,7 +358,7 @@ pub fn build_edit_message(base: str, token: BotToken, req: EditRequest) -> RestR
 
 /// Builds a `GET /channels/{id}/messages` request using `std.url.push_with_query`.
 pub fn build_read_history(base: str, token: BotToken, req: ReadHistoryRequest) -> RestRequest fails { Error } {
-    let limit = std.num.clamp(req.limit, 1, 100)
+    let limit = std.num.clamp(req.limit, 1, MAX_HISTORY_LIMIT)
     let path = ""
     std.url.push_with_query(mut path, "/channels/${req.channel_id}/messages", "limit", "$limit", .Percent)
     if req.cursor is .Some(cursor) {

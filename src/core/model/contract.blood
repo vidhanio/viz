@@ -146,7 +146,7 @@ pub enum Intent {
         cwd: Option<str> = .None
         selection: Option<AgentSelection> = .None
     }
-    CreateBot { project: Option<Project> = .None, title: str, cwd: str, instructions: str, discord_profile: Option<DiscordProfile> = .None }
+    CreateBot { project: Option<Project> = .None, title: str, cwd: str, instructions: str, connectors: Vec<ConnectorRef> = [] }
     Rename { target: CatalogTarget, name: str }
     MoveProject { project: Project, cwd: str }
     MoveThread { thread: Thread, cwd: Option<str> }
@@ -167,8 +167,7 @@ pub enum Intent {
     SetRepeatingTimer { thread: Thread, name: ScheduleName, cron: str, tz: str, prompt: str }
     CancelTimer { thread: Thread, id: TimerId }
     CancelNamedTimer { thread: Thread, name: ScheduleName }
-    SetInstructions { thread: Thread, instructions: str }
-    UpdateBot { thread: Thread, instructions: Option<str> = .None, discord_profile: DiscordBindingPatch = .Unchanged }
+    UpdateBot { thread: Thread, instructions: Option<str> = .None, connector: ConnectorBindingPatch = .Unchanged }
     Pause(Thread)
     Resume(Thread)
     Wipe(Thread)

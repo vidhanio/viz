@@ -162,7 +162,7 @@ fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> fails
     for entry in entries {
         if entry.key == "owners" { continue }
         let slug = entry.key
-        if !viz.core.is_valid_discord_profile(slug) {
+        if !viz.core.is_valid_connector_profile(slug) {
             fail .InvalidField {
                 section,
                 field: slug.clone(),

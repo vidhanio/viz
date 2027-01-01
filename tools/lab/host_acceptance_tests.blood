@@ -535,10 +535,11 @@ allowed_channels = ["300"]
                     defer { let _ = try viz.runtime.Runtime.close(move r) }
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let driver = viz.runtime.DiscordDriver.new(ops.config.discord.view_of(), drt_fast_buckets())
-                    defer viz.runtime.DiscordDriver.close(move driver)
+                    let connectors = viz.runtime.ConnectorHub.new(ops.config, drt_fast_buckets())
+                    defer viz.runtime.ConnectorHub.close(move connectors)
 
                     // 1. Create persistent bot bound 1:1 to Discord profile "ops".
+                    let ops_ref = viz.core.ConnectorRef.parse("discord:ops")?
                     let create_reply = r.submit_internal(
                         acc_cmd(
                             1u64,
@@ -547,7 +548,7 @@ allowed_channels = ["300"]
                                 title: "Ops Bot",
                                 cwd: "",
                                 instructions: "Handle ops alerts",
-                                discord_profile: .Some(viz.core.DiscordProfile.parse("ops")?),
+                                connectors: [ops_ref.clone()],
                             },
                         ),
                         t0,
@@ -556,12 +557,12 @@ allowed_channels = ["300"]
                     assert(create_reply.result is .Accepted(_))
                     bot_target = created_bot
 
-                    // Handshake DiscordDriver -> Ready with 1:1 binding.
-                    assert(driver.step(mut r, ops, now_ns, t0)?)
+                    // Handshake ConnectorHub -> Ready with 1:1 binding.
+                    assert(connectors.step(mut r, ops, now_ns, t0)?)
                     now_ns += 50u64 * ACC_MS
-                    let _ = driver.step(mut r, ops, now_ns, t0)?
-                    let infos = driver.connector_infos(r.snapshot_view().catalog)
-                    assert(infos.len() == 1u64 && infos[0].state == .Ready && infos[0].bound_bot == .Some(bot_target))
+                    let _ = connectors.step(mut r, ops, now_ns, t0)?
+                    let infos = connectors.connector_infos(r.snapshot_view().catalog)
+                    assert(infos.len() == 1u64 && infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].bound_thread == .Some(bot_target))
 
                     // 2. Attach one-shot reminder timer AND named repeating cron schedule, then pause bot.
                     assert(r.submit_internal(
@@ -579,7 +580,7 @@ allowed_channels = ["300"]
                         t0,
                     )?.result is .Accepted(_))
                     assert(r.submit_internal(acc_cmd(4u64, .Pause(bot_target.thread)), t0)?.result is .Accepted(_))
-                    assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, true)))
+                    assert(r.find_thread_for_connector(ops_ref) == .Some((bot_target, true)))
 
                     // 3. Advance explicit time past the one-shot deadline while paused:
                     //    tick_timers returns empty AND zero firings recorded.
@@ -603,7 +604,7 @@ allowed_channels = ["300"]
                     let _ = unauth_res?
 
                     now_ns += 100u64 * ACC_MS
-                    let _ = driver.step(mut r, ops, now_ns, t_paused)?
+                    let _ = connectors.step(mut r, ops, now_ns, t_paused)?
 
                     // While paused: zero turns started, zero queue items, zero outbound replies, zero protocol errors!
                     assert(r.snapshot_view().turns.is_empty())
@@ -631,7 +632,7 @@ allowed_channels = ["300"]
                 }
             }
 
-            // --- Boot 2: Restart Runtime + Store + DiscordDriver from exact same SQLite DB ---
+            // --- Boot 2: Restart Runtime + Store + ConnectorHub from exact same SQLite DB ---
             {
                 let lock = viz.runtime.StoreLock.acquire(db_path)?
                 defer viz.runtime.StoreLock.release(move lock)
@@ -640,26 +641,27 @@ allowed_channels = ["300"]
                     defer { let _ = try viz.runtime.Runtime.close(move r) }
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let driver = viz.runtime.DiscordDriver.new(ops.config.discord.view_of(), drt_fast_buckets())
-                    defer viz.runtime.DiscordDriver.close(move driver)
+                    let connectors = viz.runtime.ConnectorHub.new(ops.config, drt_fast_buckets())
+                    defer viz.runtime.ConnectorHub.close(move connectors)
+                    let ops_ref = viz.core.ConnectorRef.parse("discord:ops")?
 
                     // 1. Assert paused state, 1:1 Discord binding, and repeating timer survived restart!
-                    assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, true)))
+                    assert(r.find_thread_for_connector(ops_ref) == .Some((bot_target, true)))
                     assert(r.snapshot_view().turns.is_empty())
                     assert(r.snapshot_view().timers.len() == 1u64)
                     assert(r.snapshot_view().timers[0].next_due == t_rep)
 
-                    // Reconnect DiscordDriver to LocalDiscordTransport.
+                    // Reconnect ConnectorHub to LocalDiscordTransport.
                     now_ns += 100u64 * ACC_MS
-                    assert(driver.step(mut r, ops, now_ns, t_paused)?)
+                    assert(connectors.step(mut r, ops, now_ns, t_paused)?)
                     now_ns += 50u64 * ACC_MS
-                    let _ = driver.step(mut r, ops, now_ns, t_paused)?
-                    let infos_b2 = driver.connector_infos(r.snapshot_view().catalog)
-                    assert(infos_b2.len() == 1u64 && infos_b2[0].state == .Ready && infos_b2[0].bound_bot == .Some(bot_target))
+                    let _ = connectors.step(mut r, ops, now_ns, t_paused)?
+                    let infos_b2 = connectors.connector_infos(r.snapshot_view().catalog)
+                    assert(infos_b2.len() == 1u64 && infos_b2[0].state == .Ready && infos_b2[0].bound_thread == .Some(bot_target))
 
                     // 2. Resume bot and deliver authorized message (with untrusted quote + exact DuplicateLast replay).
                     assert(r.submit_internal(acc_cmd(5u64, .Resume(bot_target.thread)), t_paused)?.result is .Accepted(_))
-                    assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, false)))
+                    assert(r.find_thread_for_connector(ops_ref) == .Some((bot_target, false)))
 
                     let quoted_res: Result<discord.MessageId, discord.Error> = net_shared.with_mutex { mut st =>
                         try ld_script_message(mut st.server, owner_uid, ch_ops, "quoted mention <@200> history")
@@ -673,7 +675,7 @@ allowed_channels = ["300"]
                         .Some(quoted_prior),
                     )?
                     now_ns += 100u64 * ACC_MS
-                    assert(driver.step(mut r, ops, now_ns, t_paused)?)
+                    assert(connectors.step(mut r, ops, now_ns, t_paused)?)
                     acc_assert_no_protocol_errors(state_dir)?
 
                     // Exactly one turn routed (exact DuplicateLast dropped), with actionable Discord metadata
@@ -693,7 +695,7 @@ allowed_channels = ["300"]
                     r.progress(job, .Chunk("internal notes token=$tok_raw"), t_paused)?
                     r.progress(job, .Completed, t_paused)?
                     now_ns += 50u64 * ACC_MS
-                    let _ = driver.step(mut r, ops, now_ns, t_paused)?
+                    let _ = connectors.step(mut r, ops, now_ns, t_paused)?
                     assert(net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }.is_empty())
 
                     // Autonomous bot explicitly sends chunked reply, reacts, and reads history
@@ -703,23 +705,24 @@ allowed_channels = ["300"]
                     let bot_tid = bot_target.thread.value
                     let ch_id_raw = ch_ops.raw()
                     let reply_id_raw = resume_msg_id.raw()
+                    let place = viz.core.ConnectorPlace { kind: .Discord, channel: "$ch_id_raw" }
                     let bot_outcome = scope {
                         let bot_task = fork {
-                            let res: Option<(Vec<u64>, Vec<viz.core.DiscordMessageView>)> = try {
+                            let res: Option<(Vec<str>, Vec<viz.core.ExternalMessage>)> = try {
                                 let client = viz.core.client.Client.new(viz.core.SessionId { value: 77u64 }, machine)
                                 let link = viz.runtime.wire.PeerLink.open_unix(bot_sock)?
                                 defer viz.runtime.wire.PeerLink.close(move link, mut client)
                                 let _ = link.receive(mut client)?
-                                let sent = link.discord_send(
+                                let sent = link.connector_send(
+                                    place.clone(),
                                     .None,
                                     .Some(bot_tid),
-                                    ch_id_raw,
-                                    .Some(reply_id_raw),
+                                    .Some("$reply_id_raw"),
                                     chunked_reply.clone(),
                                     [],
                                 )?
-                                link.discord_react(.None, .Some(bot_tid), ch_id_raw, reply_id_raw, "✅")?
-                                let hist = link.discord_read(.None, .Some(bot_tid), ch_id_raw, 10u64, .None)?
+                                link.connector_react(place.clone(), .None, .Some(bot_tid), "$reply_id_raw", "✅")?
+                                let hist = link.connector_read(place.clone(), .None, .Some(bot_tid), 10u64, .None)?
                                 (sent, hist)
                             }
                             res
@@ -733,10 +736,10 @@ allowed_channels = ["300"]
                                 if acc.is_some() { accepted = true }
                             }
                             for pid in r.peer_ids() {
-                                let _st: Option<bool> = try r.step_with_discord(pid, mut driver, ops, t_paused, now_ns)
+                                let _st: Option<bool> = try r.step_with_connectors(pid, mut connectors, ops, t_paused, now_ns)
                             }
                             now_ns += 5u64 * ACC_MS
-                            let _ = driver.step(mut r, ops, now_ns, t_paused)?
+                            let _ = connectors.step(mut r, ops, now_ns, t_paused)?
                             bot_task.is_finished()
                         }?)
                         std.tasks.Task.join_ok(move bot_task)
@@ -793,11 +796,11 @@ allowed_channels = ["300"]
                                 acc_write_all(fd, move hello_bytes)?
                                 let _ = acc_read_response(fd, mut rx_buf)?
 
-                                // Pipeline DiscordSend + Connectors back-to-back in a single burst!
-                                let f1 = viz.runtime.wire.encode_request(.DiscordSend {
+                                // Pipeline ConnectorSend + Connectors back-to-back in a single burst!
+                                let f1 = viz.runtime.wire.encode_request(.ConnectorSend {
+                                    place: place.clone(),
                                     profile: .None,
                                     caller: .Some(viz.core.Thread { value: bot_tid }),
-                                    channel_id: ch_id_raw,
                                     reply_to: .None,
                                     content: three_chunk_msg.clone(),
                                     attachments: [],
@@ -811,7 +814,7 @@ allowed_channels = ["300"]
                                 let second_resp = acc_read_response(fd, mut rx_buf)?
 
                                 match (first_resp, second_resp) {
-                                    (.DiscordError { message: err_msg, .. }, .Connectors(infos)) => .Some((err_msg, infos.len()))
+                                    (.ConnectorError { message: err_msg, .. }, .Connectors(infos)) => .Some((err_msg, infos.len()))
                                     _ => .None
                                 }
                             }
@@ -831,10 +834,10 @@ allowed_channels = ["300"]
                                 if acc.is_some() { ord_accepted = true }
                             }
                             for pid in r.peer_ids() {
-                                let _st: Option<bool> = try r.step_with_discord(pid, mut driver, ops, t_paused, now_ns)
+                                let _st: Option<bool> = try r.step_with_connectors(pid, mut connectors, ops, t_paused, now_ns)
                             }
                             now_ns += 5u64 * ACC_MS
-                            let _ = driver.step(mut r, ops, now_ns, t_paused)?
+                            let _ = connectors.step(mut r, ops, now_ns, t_paused)?
                             if !injected_chunk2_fault {
                                 let posted_so_far = net_shared.with_mutex { st => ld_messages(st.server).len() }
                                 if posted_so_far > read_msgs.len() {
@@ -881,7 +884,7 @@ allowed_channels = ["300"]
                     let r = viz.runtime.Runtime.open(lock, sock_path, machine)?
                     defer { let _ = try viz.runtime.Runtime.close(move r) }
 
-                    assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, false)))
+                    assert(r.find_thread_for_connector(viz.core.ConnectorRef.parse("discord:ops")?) == .Some((bot_target, false)))
                     assert(r.snapshot_view().turns.len() == 1u64)
                     assert(r.snapshot_view().queue.is_empty())
                     assert(r.snapshot_view().timers.len() == 1u64)

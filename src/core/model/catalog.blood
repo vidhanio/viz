@@ -17,7 +17,7 @@ pub struct Conversation {
     pub cwd: str = ""
     pub kind: ThreadKind = .Thread
     pub instructions: str = ""
-    pub discord_profile: Option<DiscordProfile> = .None
+    pub connectors: Vec<ConnectorRef> = []
     pub paused: bool = false
     pub wipe_gen: WipeGeneration = WipeGeneration { value: 0 }
     pub context_since: EntryPos = EntryPos { value: 0 }
@@ -73,6 +73,14 @@ pub fn Catalog.directory(c: Catalog, target: Target) -> str {
 /// inherits its project directory (or the server's default directory when projectless).
 pub fn Conversation.inherits_directory(conv: Conversation) -> bool {
     conv.cwd.is_empty()
+}
+
+/// Returns the profile bound to `conv` for connector `kind`, if any.
+pub fn Conversation.connector_for(conv: Conversation, kind: ConnectorKind) -> Option<ConnectorProfile> {
+    for c in conv.connectors {
+        if c.kind == kind { return .Some(c.profile.clone()) }
+    }
+    .None
 }
 
 /// Cycle-safe BFS returning all thread targets in `scope`.

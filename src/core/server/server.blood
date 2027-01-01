@@ -363,16 +363,11 @@ pub enum PlanEffect {
         revision: viz.core.Revision
         id: viz.core.TimerId
     }
-    SetInstructions {
-        revision: viz.core.Revision
-        target: viz.core.Target
-        instructions: str
-    }
     UpdateBot {
         revision: viz.core.Revision
         target: viz.core.Target
         instructions: Option<str> = .None
-        discord_profile: viz.core.DiscordBindingPatch = .Unchanged
+        connector: viz.core.ConnectorBindingPatch = .Unchanged
     }
     SetPaused {
         revision: viz.core.Revision
@@ -420,7 +415,6 @@ pub fn PlanEffect.revision(e: PlanEffect) -> viz.core.Revision {
         .CancelTask { revision, .. } => revision
         .UpsertTimer { revision, .. } => revision
         .CancelTimer { revision, .. } => revision
-        .SetInstructions { revision, .. } => revision
         .UpdateBot { revision, .. } => revision
         .SetPaused { revision, .. } => revision
         .WipeThread { revision, .. } => revision
@@ -504,8 +498,8 @@ priv fn validate(
             let (allocated, effect) = decide_start_thread(state, project, title, parent, cwd, selection, revision, valid)?
             ValidatedEffect { allocated: .Some(.Thread(allocated)), effect: .Some(move effect) }
         }
-        .CreateBot { project, title, cwd, instructions, discord_profile } => {
-            let (allocated, effect) = decide_create_bot(state, project, title, cwd, instructions, discord_profile, revision, valid)?
+        .CreateBot { project, title, cwd, instructions, connectors } => {
+            let (allocated, effect) = decide_create_bot(state, project, title, cwd, instructions, connectors, revision, valid)?
             ValidatedEffect { allocated: .Some(.Thread(allocated)), effect: .Some(move effect) }
         }
         .Rename { target, name } => {
@@ -608,12 +602,8 @@ priv fn validate(
             let effect = decide_cancel_named_timer(state, thread, name, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
-        .SetInstructions { thread, instructions } => {
-            let effect = decide_set_instructions(state, thread, instructions, revision)?
-            ValidatedEffect { effect: .Some(move effect) }
-        }
-        .UpdateBot { thread, instructions, discord_profile } => {
-            let effect = decide_update_bot(state, thread, instructions, discord_profile, revision)?
+        .UpdateBot { thread, instructions, connector } => {
+            let effect = decide_update_bot(state, thread, instructions, connector, revision)?
             ValidatedEffect { effect: .Some(move effect) }
         }
         .Pause(thread) => {
@@ -1011,22 +1001,27 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 s.snapshot.remove_timer(id)
                 s.push_delta(.TimerRemove { revision, id })
             }
-            .SetInstructions { revision, target, instructions } => {
-                s.snapshot.revision = revision
-                for t in mut s.snapshot.catalog.threads {
-                    if t.target == target { t.instructions = instructions.clone() }
-                }
-                s.emit_thread_upsert(revision, target)
-            }
-            .UpdateBot { revision, target, instructions, discord_profile } => {
+            .UpdateBot { revision, target, instructions, connector } => {
                 s.snapshot.revision = revision
                 for t in mut s.snapshot.catalog.threads {
                     if t.target == target {
                         if instructions is .Some(text) { t.instructions = text.clone() }
-                        match discord_profile {
+                        match connector {
                             .Unchanged => {}
-                            .Set(p) => t.discord_profile = .Some(p.clone())
-                            .Clear => t.discord_profile = .None
+                            .Bind(cref) => {
+                                let cur = t.connectors.clone()
+                                let next = cur.filter { existing => existing.kind != cref.kind }
+                                next.push(cref.clone())
+                                next.sort()
+                                t.connectors = next
+                            }
+                            .Unbind(kind) => {
+                                let cur = t.connectors.clone()
+                                t.connectors = cur.filter { existing => existing.kind != kind }
+                            }
+                            .ClearAll => {
+                                t.connectors = []
+                            }
                         }
                     }
                 }

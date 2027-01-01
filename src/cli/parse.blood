@@ -227,27 +227,27 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
         }
         .Send { queue, attach, detach, reply, profile, target, prompt } => match move target {
             .Thread(thread) => {
-                if reply.is_some() { refuse(s, cmd, "--reply can only be used with discord:<channel_id> targets")? }
-                if profile.is_some() { refuse(s, cmd, "--profile can only be used with discord:<channel_id> targets")? }
+                if reply.is_some() { refuse(s, cmd, "--reply can only be used with connector targets (<kind>:<channel>)")? }
+                if profile.is_some() { refuse(s, cmd, "--profile can only be used with connector targets (<kind>:<channel>)")? }
                 if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
                 .Client { machine, command: .Send { thread, prompt: resolve_prompt(move prompt), attachments: attach, queue, detach }, json }
             }
-            .Discord(place) => {
-                if queue { refuse(s, cmd, "--queue cannot be used with discord:<channel_id> targets")? }
-                if detach { refuse(s, cmd, "--detach cannot be used with discord:<channel_id> targets")? }
+            .Connector(place) => {
+                if queue { refuse(s, cmd, "--queue cannot be used with connector targets (<kind>:<channel>)")? }
+                if detach { refuse(s, cmd, "--detach cannot be used with connector targets (<kind>:<channel>)")? }
                 if prompt.trim().is_empty() && attach.is_empty() { refuse(s, cmd, "TEXT must be non-empty (or supply --attach)")? }
                 let caller_id = resolve_caller_id(effective_caller)?
-                .Client { machine, command: .DiscordSend { place, profile, caller: caller_id, reply, prompt: resolve_prompt(move prompt), attachments: attach }, json }
+                .Client { machine, command: .ConnectorSend { place, profile, caller: caller_id, reply, prompt: resolve_prompt(move prompt), attachments: attach }, json }
             }
         }
         .Read { limit, before, profile, place } => {
             let caller_id = resolve_caller_id(effective_caller)?
             let effective_limit = if limit is .Some(n) { n.value } else { 20u64 }
-            .Client { machine, command: .DiscordRead { place, profile, caller: caller_id, limit: effective_limit, before }, json }
+            .Client { machine, command: .ConnectorRead { place, profile, caller: caller_id, limit: effective_limit, before }, json }
         }
         .React { profile, place, message, emoji } => {
             let caller_id = resolve_caller_id(effective_caller)?
-            .Client { machine, command: .DiscordReact { place, profile, caller: caller_id, message, emoji: emoji.value }, json }
+            .Client { machine, command: .ConnectorReact { place, profile, caller: caller_id, message, emoji: emoji.value }, json }
         }
         .Queue { action } => {
             if action is .Edit { attach, text, .. } && text.trim().is_empty() && attach.is_empty() {
@@ -332,9 +332,9 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
                 .Create { instructions, .. } => {
                     if instructions is .Some(i) && i.contains("\0") { refuse(s, cmd, "--instructions must not contain NUL bytes")? }
                 }
-                .Set { instructions, discord, no_discord, .. } => {
-                    if instructions.is_none() && discord.is_none() && !no_discord {
-                        refuse(s, cmd, "expected at least one of --instructions, --discord, or --no-discord")?
+                .Set { instructions, connector, no_connector, .. } => {
+                    if instructions.is_none() && connector.is_none() && no_connector.is_none() {
+                        refuse(s, cmd, "expected at least one of --instructions, --connector, or --no-connector")?
                     }
                     if instructions is .Some(i) && i.contains("\0") { refuse(s, cmd, "--instructions must not contain NUL bytes")? }
                 }

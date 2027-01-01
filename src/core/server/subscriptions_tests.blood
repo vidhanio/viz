@@ -115,9 +115,9 @@ test "keep-project-identities" {
     })
     let .Some(.Thread(bot_ci)) = b_ci.reply.allocated else { assert false; return }
 
-    // Update lead instructions and verify distinct identities on catalog.
-    assert(sub_state_apply(mut s, m, 5, .SetInstructions { thread: lead_p2.thread, instructions: "Own alpha roadmap" }).reply.result is .Accepted(_))
-    assert(sub_state_apply(mut s, m, 6, .SetInstructions { thread: lead_p3.thread, instructions: "Own beta deployments" }).reply.result is .Accepted(_))
+    // Update lead instructions via unified UpdateBot and verify distinct identities on catalog.
+    assert(sub_state_apply(mut s, m, 5, .UpdateBot { thread: lead_p2.thread, instructions: .Some("Own alpha roadmap") }).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 6, .UpdateBot { thread: lead_p3.thread, instructions: .Some("Own beta deployments") }).reply.result is .Accepted(_))
     let snap = s.snapshot_view()
     assert(snap.catalog.directory(bot_docs) == "/work/alpha/docs")
     assert(snap.catalog.directory(bot_ci) == "/work/alpha/ci")
@@ -425,47 +425,76 @@ test "P1-9: watch and relay guards enforce writability, forbid self-watch/self-r
     assert(s.snapshot_view().watches.is_empty())
 }
 
-test "bot DiscordProfile 1:1 uniqueness, validation, rebind, and atomic UpdateBot" {
+test "lead/bot unified UpdateBot, ConnectorRef 1:1 uniqueness, duplicate kind refusal, and project cascade" {
     let m = viz.core.Machine { value: 1 }
     let s = State.new(m, "/work")
-    let ops = viz.core.DiscordProfile.parse("ops")?
+    let ops = viz.core.ConnectorRef.parse("discord:ops")?
+    let alt = viz.core.ConnectorRef.parse("discord:alt")?
+    assert(ops.format() == "discord:ops")
+    assert((try viz.core.ConnectorRef.parse("slack:ops")).is_err())
+    assert((try viz.core.ConnectorRef.parse("discord:-bad slug")).is_err())
+    assert(viz.core.ConnectorPlace.parse("discord:300")?.format() == "discord:300")
+    assert((try viz.core.ConnectorPlace.parse("discord:")).is_err())
+    assert((try viz.core.ConnectorPlace.parse("discord:bad channel")).is_err())
+    assert((try viz.core.ConnectorPlace.parse("discord:bad\nch")).is_err())
+    assert((try viz.core.ConnectorPlace.parse("discord:bad\x7fch")).is_err())
+
     assert(sub_state_apply(mut s, m, 1, .NewProject { name: "OpsProj", cwd: "/work/ops" }).reply.result is .Accepted(_))
-    let .Some(lead) = s.project_lead(viz.core.Project { value: 1 }) else { assert(false); return }
+    let p1 = viz.core.Project { value: 1 }
+    let .Some(lead) = s.project_lead(p1) else { assert(false); return }
     let .Some(.Thread(plain)) = sub_state_apply(mut s, m, 2, .StartThread { title: "Plain" }).reply.allocated else { assert(false); return }
 
-    // Non-bot threads (Lead & regular) and invalid slugs are refused.
-    assert(sub_state_apply(mut s, m, 3, .UpdateBot { thread: lead.thread, discord_profile: .Set(ops.clone()) }).reply.result == .Refused(.Invalid))
-    assert(sub_state_apply(mut s, m, 4, .UpdateBot { thread: plain.thread, discord_profile: .Set(ops.clone()) }).reply.result == .Refused(.Invalid))
+    // Plain threads are refused; duplicate ConnectorKind in CreateBot is refused.
+    assert(sub_state_apply(mut s, m, 3, .UpdateBot { thread: plain.thread, connector: .Bind(ops.clone()) }).reply.result == .Refused(.Invalid))
+    assert(sub_state_apply(mut s, m, 4, .CreateBot {
+        title: "DupKind", cwd: "", instructions: "", connectors: [ops.clone(), alt.clone()],
+    }).reply.result == .Refused(.Invalid))
 
-    let .Some(.Thread(b1)) = sub_state_apply(mut s, m, 5, .CreateBot {
-        title: "Bot One", cwd: "", instructions: "One", discord_profile: .Some(ops.clone()),
+    // Lead CAN update instructions and bind a connector; deleting Lead directly is refused.
+    assert(sub_state_apply(mut s, m, 5, .UpdateBot {
+        thread: lead.thread,
+        instructions: .Some("Lead ops"),
+        connector: .Bind(ops.clone()),
+    }).reply.result is .Accepted(_))
+    let rev_lead = s.snapshot_view().revision
+    assert(sub_state_apply(mut s, m, 6, .Delete { target: .Thread(lead.thread), seen: rev_lead }).reply.result == .Refused(.Invalid))
+
+    // Bot cannot steal a connector bound to a Lead (1:1 uniqueness across ALL persistent threads).
+    assert(sub_state_apply(mut s, m, 7, .CreateBot {
+        title: "StealBot", cwd: "", instructions: "No", connectors: [ops.clone()],
+    }).reply.result == .Refused(.AlreadyCreated))
+
+    let .Some(.Thread(b1)) = sub_state_apply(mut s, m, 8, .CreateBot {
+        title: "Bot One", cwd: "", instructions: "Original instructions", connectors: [],
     }).reply.allocated else { assert(false); return }
-    let .Some(.Thread(b2)) = sub_state_apply(mut s, m, 6, .CreateBot {
-        title: "Bot Two", cwd: "", instructions: "Original instructions", discord_profile: .None,
-    }).reply.allocated else { assert(false); return }
 
-    assert((try viz.core.DiscordProfile.parse("-bad slug")).is_err())
-
-    // Duplicate profile refusal is atomic: instructions on b2 remain untouched.
-    assert(sub_state_apply(mut s, m, 8, .UpdateBot {
-        thread: b2.thread,
+    // Duplicate binding refusal is atomic: instructions on b1 remain untouched.
+    assert(sub_state_apply(mut s, m, 9, .UpdateBot {
+        thread: b1.thread,
         instructions: .Some("SHOULD NOT APPLY"),
-        discord_profile: .Set(ops.clone()),
+        connector: .Bind(ops.clone()),
     }).reply.result == .Refused(.AlreadyCreated))
     let kept = for t in s.snapshot_view().catalog.threads {
-        if t.target == b2 { break t.instructions == "Original instructions" && t.discord_profile.is_none() }
+        if t.target == b1 { break t.instructions == "Original instructions" && t.connectors.is_empty() }
     } else {
         false
     }
     assert(kept)
 
-    // Unbinding b1 frees the profile for b2; deleting b2 frees it for a fresh bot.
-    assert(sub_state_apply(mut s, m, 9, .UpdateBot { thread: b1.thread, discord_profile: .Clear }).reply.result is .Accepted(_))
-    assert(sub_state_apply(mut s, m, 10, .UpdateBot { thread: b2.thread, discord_profile: .Set(ops.clone()) }).reply.result is .Accepted(_))
+    // Unbinding Lead frees discord:ops for b1; then Lead cannot steal it back.
+    assert(sub_state_apply(mut s, m, 10, .UpdateBot { thread: lead.thread, connector: .Unbind(.Discord) }).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 11, .UpdateBot { thread: b1.thread, connector: .Bind(ops.clone()) }).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 12, .UpdateBot { thread: lead.thread, connector: .Bind(ops.clone()) }).reply.result == .Refused(.AlreadyCreated))
+
+    // Replacing b1's binding with alt frees ops for Lead; deleting b1 frees alt; deleting Project frees ops.
+    assert(sub_state_apply(mut s, m, 13, .UpdateBot { thread: b1.thread, connector: .Bind(alt.clone()) }).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 14, .UpdateBot { thread: lead.thread, connector: .Bind(ops.clone()) }).reply.result is .Accepted(_))
     let rev = s.snapshot_view().revision
-    assert(sub_state_apply(mut s, m, 11, .Delete { target: .Thread(b2.thread), seen: rev }).reply.result is .Accepted(_))
-    assert(sub_state_apply(mut s, m, 12, .CreateBot {
-        title: "Bot Three", cwd: "", instructions: "Three", discord_profile: .Some(ops),
+    assert(sub_state_apply(mut s, m, 15, .Delete { target: .Thread(b1.thread), seen: rev }).reply.result is .Accepted(_))
+    let rev2 = s.snapshot_view().revision
+    assert(sub_state_apply(mut s, m, 16, .Delete { target: .Project(p1), seen: rev2 }).reply.result is .Accepted(_))
+    assert(sub_state_apply(mut s, m, 17, .CreateBot {
+        title: "Bot Three", cwd: "", instructions: "Three", connectors: [ops],
     }).reply.result is .Accepted(_))
 }
 
