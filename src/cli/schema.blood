@@ -401,8 +401,8 @@ pub enum ThreadAction {
         dest_dir: Option<DirArg>
         @cli.Command(help: "Abort an in-flight transfer before adoption (requires --to and --transfer-id)")
         abort: bool
-        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title")
-        thread: TargetRef
+        @cli.Command(positional: true, value_name: "THREAD", help: "Thread ID or unique exact title (defaults to VIZ_THREAD)")
+        thread: Option<TargetRef>
     }
     /// Update a thread's next-turn harness, model, or effort.
     Set {

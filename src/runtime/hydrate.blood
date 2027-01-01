@@ -239,6 +239,11 @@ priv struct TransferItemRow {
 }
 
 @derive(sql.Row)
+priv struct TransferAbortRow {
+    priv id: str
+}
+
+@derive(sql.Row)
 priv struct ForwardingRow {
     priv source_machine: str
     priv source_project: u64
@@ -781,11 +786,18 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
             },
         })
     }
+    let aborted_ids: Vec<viz.contract.TransferId> = []
+    for row in (sql"SELECT id FROM transfer_aborts ORDER BY id ASC".query_as<TransferAbortRow>()?) {
+        let .Ok(tid) = try viz.contract.TransferId.parse(row.id) else { fail .Decode }
+        aborted_ids.push(move tid)
+    }
+
     let transfers = viz.contract.TransferSnapshot {
         records: move transfer_records,
         forwarding: move forwarding_entries,
+        aborted_ids: move aborted_ids,
     }
-    if (try viz.server.hydrate_transfers(transfers)).is_err() { fail .Decode }
+    let .Ok(transfer_coord) = try viz.server.hydrate_transfers(transfers) else { fail .Decode }
 
     let state = viz.server.State.hydrate(viz.server.PersistedState {
         machine,
@@ -813,7 +825,7 @@ priv fn hydrate_store(head: Head, machine: viz.contract.Machine, agents: viz.con
         pending_wakeups,
         entry_counts,
         usage_reports: move usage_reports,
-        transfers: move transfers,
+        transfers: move transfer_coord,
     })
     Store { instance: viz.contract.StoreId { value: unsigned(head.instance)? }, state, timers: timer_book }
 }

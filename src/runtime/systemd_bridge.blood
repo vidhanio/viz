@@ -10,6 +10,15 @@ priv fn env_opt(name: str) -> Option<str> needs { std.sys.Env } {
     }
 }
 
+/// Typed startup failure when systemd activation/watchdog environment variables are present
+/// for the current process and malformed or unsupported.
+@derive(Eq, Show)
+pub enum SystemdStartupError {
+    Protocol(systemd.Error)
+    TooManyActivatedFds { count: u64 }
+    InvalidActivatedFd { fd: i32 }
+}
+
 pub struct SystemdBridge {
     pub session: systemd.Session
     pub activation: Option<systemd.SocketActivation>
@@ -46,19 +55,32 @@ pub fn SystemdBridge.from_current_process() -> SystemdBridge needs { std.sys.Env
     SystemdBridge.from_env(pid)?
 }
 
-pub fn SystemdBridge.from_current_process_or_disabled() -> SystemdBridge needs { std.sys.Env, std.sys.Process } {
-    (try SystemdBridge.from_current_process()).ok() ?? SystemdBridge.disabled()
-}
-
 pub fn SystemdBridge.is_notify_enabled(b: SystemdBridge) -> bool {
     b.session.is_notify_enabled()
 }
 
-pub fn SystemdBridge.activated_fd(b: SystemdBridge) -> Option<i32> {
-    match b.activation {
-        .Some(act) => if act.fds.is_empty() { .None } else { .Some(act.fds[0]) },
-        .None => .None,
+/// Takes ownership of the single systemd socket-activated descriptor, if configured for this PID.
+/// Fails cleanly when `LISTEN_FDS > 1`, closing every inherited fd >= 3 before failing so no
+/// activated descriptor leaks.
+pub fn SystemdBridge.take_activated_socket(
+    mut b: SystemdBridge,
+) -> viz.transport.ActivatedSocket needs { std.sys.Net } fails { SystemdStartupError } {
+    let activation = std.mem.replace(mut b.activation, .None)
+    let .Some(act) = activation else { return viz.transport.ActivatedSocket.none() }
+    if act.fds.is_empty() { return viz.transport.ActivatedSocket.none() }
+    if act.fds.len() > 1 {
+        for raw in act.fds {
+            if raw >= 3 {
+                std.sys.Net.close_quiet(std.os.from_raw(raw))
+            }
+        }
+        fail .TooManyActivatedFds { count: act.fds.len() }
     }
+    let raw = act.fds[0]
+    let sock = viz.transport.ActivatedSocket.from_raw(raw) catch {
+        _ => fail .InvalidActivatedFd { fd: raw }
+    }
+    move sock
 }
 
 priv const SYSTEMD_NOTIFY_TIMEOUT_NS: u64 = 2_000_000_000u64

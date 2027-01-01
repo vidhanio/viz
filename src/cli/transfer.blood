@@ -1,12 +1,5 @@
 namespace viz.cli
 
-@derive(Copy, std.Json)
-priv struct TransferEndpointJson {
-    priv machine: u64
-    priv project: u64
-    priv thread: u64
-}
-
 @derive(std.Json)
 priv struct TransferMoveResultJson {
     priv transfer_id: str
@@ -17,14 +10,6 @@ priv struct TransferMoveResultJson {
     priv local_commits: Vec<str> = []
     priv dirty_files: Vec<str> = []
     priv timers_moved: u64 = 0
-}
-
-@derive(std.Json)
-priv struct TransferRetryHintJson {
-    priv transfer_id: str
-    priv stage: str
-    priv error: str
-    priv retry_command: str
 }
 
 priv linear enum TransferPeerOpen {
@@ -58,20 +43,20 @@ priv fn transfer_open_peer(
     .Ok { link: move link, client: move client }
 }
 
-priv fn format_retry_command(
+fn format_retry_command(
     args: TransferMoveArgs,
     transfer_id: str,
 ) -> str {
     let out = "viz"
     if args.source_machine is .Some(src_m) {
-        out.push(" --machine ${src_m.value}")
+        out.push(" --machine ${std.os.shell_quote(src_m.value)}")
     }
-    out.push(" thread move ${args.thread.as_key()} --to ${args.dest_machine.value} --transfer-id ${transfer_id}")
+    out.push(" thread move ${std.os.shell_quote(args.thread.as_key())} --to ${std.os.shell_quote(args.dest_machine.value)} --transfer-id ${std.os.shell_quote(transfer_id)}")
     if args.dest_project is .Some(p) {
-        out.push(" --project ${p.as_key()}")
+        out.push(" --project ${std.os.shell_quote(p.as_key())}")
     }
     if args.dest_dir is .Some(d) {
-        out.push(" --dest-dir ${d.value}")
+        out.push(" --dest-dir ${std.os.shell_quote(d.value)}")
     }
     out
 }
@@ -79,21 +64,10 @@ priv fn format_retry_command(
 priv fn emit_ambiguous_failure(
     args: TransferMoveArgs,
     transfer_id: str,
-    stage: str,
     error_detail: str,
-    json: bool,
-) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Stdio } {
     let retry_cmd = format_retry_command(args, transfer_id)
     std.sys.Stdio.eprintln("transfer '${transfer_id}' interrupted (${error_detail}); source remains frozen to prevent split-brain. Retry with: ${retry_cmd}")
-    if json {
-        let body = std.json.encode(TransferRetryHintJson {
-            transfer_id: transfer_id.clone(),
-            stage: stage.clone(),
-            error: error_detail.clone(),
-            retry_command: retry_cmd,
-        })
-        std.sys.Stdio.write_out("$body\n")?
-    }
     4u8
 }
 
@@ -104,6 +78,22 @@ priv fn emit_transfer_refusal(
 ) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("transfer '${transfer_id}' refused by ${where_label}: ${detail}")
     3u8
+}
+
+priv fn transfer_record_matches(
+    src_machine_id: u64,
+    src_project_id: u64,
+    src_thread_id: u64,
+    dest_machine_id: u64,
+    rec_src_machine: u64,
+    rec_src_project: u64,
+    rec_src_thread: u64,
+    rec_dest_machine: u64,
+) -> bool {
+    rec_src_machine == src_machine_id
+        && rec_src_project == src_project_id
+        && rec_src_thread == src_thread_id
+        && rec_dest_machine == dest_machine_id
 }
 
 priv fn write_transfer_result(
@@ -234,25 +224,48 @@ pub fn run_transfer_move(
         .None => viz.client.project_id(1u64)
     }
 
-    // Step 3: Explicit `--abort` path — verify destination has NOT adopted before aborting source.
+    // Step 3: Explicit `--abort` path — validate target match, tombstone Destination FIRST to
+    // eliminate any TOCTOU race with a late in-flight TransferAdopt, then abort Source.
     if args.abort {
-        match (try dst_link.transfer_status(transfer_id)) {
-            .Ok(.Some(dst_rec)) if dst_rec.stage.is_adopted() => {
-                let dt_str = match dst_rec.dest_target {
-                    .Some(dt) => "#${dt.thread.value}"
-                    .None => "(unknown)"
+        match (try src_link.transfer_status(transfer_id)) {
+            .Ok(.Some(src_rec)) => {
+                if !transfer_record_matches(
+                    source.id,
+                    src_target.project.value,
+                    src_target.thread.value,
+                    dest.id,
+                    src_rec.manifest.source.machine.value,
+                    src_rec.manifest.source.target.project.value,
+                    src_rec.manifest.source.target.thread.value,
+                    src_rec.manifest.dest_machine.value,
+                ) {
+                    std.sys.Stdio.eprintln("transfer '${transfer_id.value}' belongs to a different thread or destination machine; refusing to abort")
+                    return 3u8
                 }
-                std.sys.Stdio.eprintln("cannot abort transfer '${transfer_id.value}': already durably adopted on '${dest.name.value}' as thread $dt_str — retry without --abort to finish source archival")
-                return 3u8
             }
-            .Ok(_) => {}
-            .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, dest.name.value, std.text.show(r))
+            .Ok(.None) => {}
+            .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, source.name.value, std.text.show(r))
             .Err(err) => {
-                std.sys.Stdio.eprintln("cannot verify adoption state on '${dest.name.value}' before aborting (${std.text.show(err)}); refusing to abort blindly")
+                std.sys.Stdio.eprintln("cannot verify transfer '${transfer_id.value}' on '${source.name.value}': ${std.text.show(err)}")
                 return 4u8
             }
         }
-        match (try src_link.transfer_abort(transfer_id)) {
+
+        // Abort/tombstone on Destination FIRST so any racing TransferAdopt fails ConflictingTransferId.
+        match (try dst_link.transfer_abort_destination(transfer_id)) {
+            .Ok(_) => {}
+            .Err(.Refused(.AlreadyOwnedByOther(_))) => {
+                std.sys.Stdio.eprintln("cannot abort transfer '${transfer_id.value}': already durably adopted on '${dest.name.value}' — retry without --abort to finish source archival")
+                return 3u8
+            }
+            .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, dest.name.value, std.text.show(r))
+            .Err(err) => {
+                std.sys.Stdio.eprintln("cannot record abort tombstone on '${dest.name.value}' (${std.text.show(err)}); refusing to abort source blindly")
+                return 4u8
+            }
+        }
+
+        match (try src_link.transfer_abort_source(transfer_id)) {
             .Ok(rec) => {
                 write_transfer_result(
                     rec.manifest.id.value,
@@ -281,9 +294,22 @@ pub fn run_transfer_move(
     let src_status = match (try src_link.transfer_status(transfer_id)) {
         .Ok(opt) => opt
         .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, source.name.value, std.text.show(r))
-        .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, "status", std.text.show(err), json)?
+        .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, std.text.show(err))
     }
     if src_status is .Some(src_rec) && src_rec.stage == .SourceArchived {
+        if !transfer_record_matches(
+            source.id,
+            src_target.project.value,
+            src_target.thread.value,
+            dest.id,
+            src_rec.manifest.source.machine.value,
+            src_rec.manifest.source.target.project.value,
+            src_rec.manifest.source.target.thread.value,
+            src_rec.manifest.dest_machine.value,
+        ) {
+            std.sys.Stdio.eprintln("transfer '${transfer_id.value}' was already archived for a different thread or destination machine")
+            return 3u8
+        }
         let dest_opt: Option<(u64, u64, u64)> = src_rec.dest_target.map { move dt =>
             (src_rec.manifest.dest_machine.value, dt.project.value, dt.thread.value)
         }
@@ -313,11 +339,25 @@ pub fn run_transfer_move(
     let dst_status = match (try dst_link.transfer_status(transfer_id)) {
         .Ok(opt) => opt
         .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, dest.name.value, std.text.show(r))
-        .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, "status", std.text.show(err), json)?
+        .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, std.text.show(err))
     }
 
-    // If Destination has ALREADY durably adopted this TransferId, skip staging/adoption and finish Source archival!
+    // If Destination has ALREADY durably adopted this TransferId, verify source/dest match,
+    // skip staging/adoption, and finish Source archival!
     let adopted_record = if dst_status is .Some(dst_rec) && dst_rec.stage.is_adopted() {
+        if !transfer_record_matches(
+            source.id,
+            src_target.project.value,
+            src_target.thread.value,
+            dest.id,
+            dst_rec.manifest.source.machine.value,
+            dst_rec.manifest.source.target.project.value,
+            dst_rec.manifest.source.target.thread.value,
+            dst_rec.manifest.dest_machine.value,
+        ) {
+            std.sys.Stdio.eprintln("transfer '${transfer_id.value}' was already adopted on '${dest.name.value}' for a different thread or destination")
+            return 3u8
+        }
         move dst_rec
     } else {
         // Step 5: Stage bundle on Source (freezes source thread durably).
@@ -331,7 +371,7 @@ pub fn run_transfer_move(
         )) {
             .Ok(payload) => move payload
             .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, source.name.value, std.text.show(r))
-            .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, "prepare", std.text.show(err), json)?
+            .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, std.text.show(err))
         }
 
         // Step 6: Durably adopt bundle on Destination.
@@ -346,20 +386,20 @@ pub fn run_transfer_move(
             .Ok(rec) => move rec
             .Err(.Refused(r)) => {
                 // Definite refusal from Destination -> cleanly unfreeze Source via TransferAbort!
-                if (try src_link.transfer_abort(transfer_id)) is .Err(abort_err) {
+                if (try src_link.transfer_abort_source(transfer_id)) is .Err(abort_err) {
                     std.sys.Stdio.eprintln("warning: failed to auto-abort transfer '${transfer_id.value}' on '${source.name.value}': ${std.text.show(abort_err)}")
                 }
                 return emit_transfer_refusal(transfer_id.value, dest.name.value, std.text.show(r))
             }
             .Err(err) => {
-                // Ambiguous transport drop/timeout -> NEVER abort Source! Emit transfer_id + retry command.
-                return emit_ambiguous_failure(args, transfer_id.value, "adopt", std.text.show(err), json)?
+                // Ambiguous transport drop/timeout -> NEVER abort Source! Emit transfer_id + retry command on stderr.
+                return emit_ambiguous_failure(args, transfer_id.value, std.text.show(err))
             }
         }
     }
 
     let .Some(dest_target) = adopted_record.dest_target else {
-        return emit_ambiguous_failure(args, transfer_id.value, "adopt", "destination returned no target", json)?
+        return emit_ambiguous_failure(args, transfer_id.value, "destination returned no target")
     }
 
     // Step 7: ONLY after durable Destination adoption, archive Source and record forwarding pointer!
@@ -370,7 +410,7 @@ pub fn run_transfer_move(
     )) {
         .Ok(rec) => move rec
         .Err(.Refused(r)) => return emit_transfer_refusal(transfer_id.value, source.name.value, std.text.show(r))
-        .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, "archive_source", std.text.show(err), json)?
+        .Err(err) => return emit_ambiguous_failure(args, transfer_id.value, std.text.show(err))
     }
 
     // Step 8: Refresh Destination snapshot to read restored directory and emit final summary/JSON.

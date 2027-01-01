@@ -4,7 +4,7 @@ priv fn tb_sample_timers() -> Vec<viz.contract.TransferTimer> {
     [
         viz.contract.TransferTimer {
             id: 11u64,
-            kind: "once",
+            kind: .Once,
             name: "",
             cron: "",
             tz: "UTC",
@@ -14,7 +14,7 @@ priv fn tb_sample_timers() -> Vec<viz.contract.TransferTimer> {
         },
         viz.contract.TransferTimer {
             id: 12u64,
-            kind: "repeating",
+            kind: .Repeating,
             name: "daily-standup",
             cron: "0 9 * * 1-5",
             tz: "America/New_York",
@@ -27,8 +27,8 @@ priv fn tb_sample_timers() -> Vec<viz.contract.TransferTimer> {
 
 priv fn tb_sample_entries() -> Vec<viz.contract.TransferEntry> {
     [
-        viz.contract.TransferEntry { turn: 1u64, kind: "prompt", body: "secret user prompt alpha" },
-        viz.contract.TransferEntry { turn: 1u64, kind: "assistant", body: "secret assistant answer beta" },
+        viz.contract.TransferEntry { turn: 1u64, kind: .Prompt, body: "secret user prompt alpha" },
+        viz.contract.TransferEntry { turn: 1u64, kind: .Assistant, body: "secret assistant answer beta" },
     ]
 }
 
@@ -485,5 +485,55 @@ test "transfer bundle rejects .git segments, symlinks on disk, manifest smugglin
         assert !shown.contains("secret assistant answer beta")
         assert shown.contains("<redacted")
         assert shown.contains("bytes>")
+    }
+}
+
+test "transfer bundle applies deletions before overlay (file-replaced-by-dir), prunes empty parents, and validates cwd_rel & abs paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/src-frd/item")?
+        std.sys.write_text("/src-frd/item/child.txt", "now a directory child\n")?
+
+        let meta = BundleMetadata {
+            transfer_id: "xfer-frd-1",
+            source_machine: 1u64,
+            source_project: 1u64,
+            source_thread: 1u64,
+            dest_machine: 2u64,
+            harness: "alpha",
+            cwd_rel: .Some("item"),
+            dirty_files: ["item/child.txt"],
+            deleted_files: ["item", "old/nested/gone.txt"],
+        }
+        let packed = pack_transfer_bundle("/src-frd", meta, ["item/child.txt"], BundleLimits.default())?
+
+        // Pre-populate destination with regular file `item` and nested `old/nested/gone.txt`.
+        std.sys.Fs.make_dir_all("/dst-frd/old/nested")?
+        std.sys.write_text("/dst-frd/item", "was a regular file")?
+        std.sys.write_text("/dst-frd/old/nested/gone.txt", "remove me")?
+
+        let unpacked = unpack_transfer_bundle(packed.tar_bytes.view_of(), packed.digest, "/dst-frd", BundleLimits.default())?
+        assert(unpacked.cwd_rel == .Some("item"))
+        assert(std.sys.Fs.read_text("/dst-frd/item/child.txt")? == "now a directory child\n")
+        assert(!(std.sys.Fs.exists("/dst-frd/old/nested/gone.txt")?))
+        assert(!(std.sys.Fs.exists("/dst-frd/old/nested")?))
+        assert(!(std.sys.Fs.exists("/dst-frd/old")?))
+
+        // Unsafe cwd_rel rejected at pack time.
+        let bad_meta = BundleMetadata {
+            transfer_id: "xfer-frd-bad",
+            source_machine: 1u64,
+            source_project: 1u64,
+            source_thread: 1u64,
+            dest_machine: 2u64,
+            harness: "alpha",
+            cwd_rel: .Some("../escape"),
+        }
+        assert((try pack_transfer_bundle("/src-frd", bad_meta, [], BundleLimits.default())) is .Err(.UnsafePath(_)))
+
+        // Absolute path validator rejects relative paths, `.` and `..` segments.
+        assert((try verify_abs_path_no_symlinks("relative/path")) is .Err(.UnsafePath(_)))
+        assert((try verify_abs_path_no_symlinks("/dst-frd/../escape")) is .Err(.UnsafePath(_)))
+        assert((try verify_abs_path_no_symlinks("/dst-frd/./sub")) is .Err(.UnsafePath(_)))
+        verify_abs_path_no_symlinks("/dst-frd/new/subdir")?
     }
 }

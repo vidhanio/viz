@@ -41,6 +41,18 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
                     std.sys.Stdio.eprintln("invalid config in $source: $detail")
                     1
                 }
+                viz.runtime.SystemdStartupError.Protocol(err) => {
+                    std.sys.Stdio.eprintln("invalid systemd environment: ${std.text.show(err)}")
+                    1
+                }
+                viz.runtime.SystemdStartupError.TooManyActivatedFds { count } => {
+                    std.sys.Stdio.eprintln("invalid systemd socket activation: expected at most 1 LISTEN_FDS socket, got $count")
+                    1
+                }
+                viz.runtime.SystemdStartupError.InvalidActivatedFd { fd } => {
+                    std.sys.Stdio.eprintln("invalid systemd socket activation descriptor: $fd")
+                    1
+                }
                 std.sys.IoError { kind, path: err_path } => fail std.sys.IoError { kind, path: err_path }
                 _ => {
                     std.sys.Stdio.eprintln("server failed, check harness in $config and store format or socket in $state. For incompatible data use a matching build or a fresh VIZ_STATE")

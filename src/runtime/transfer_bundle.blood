@@ -31,6 +31,7 @@ pub struct BundleMetadata {
     pub harness: str
     pub base_branch: Option<str> = .None
     pub head_oid: Option<str> = .None
+    pub cwd_rel: Option<str> = .None
     pub title: str = ""
     pub instructions: str = ""
     pub selection: viz.contract.AgentSelection = viz.contract.AgentSelection {}
@@ -124,28 +125,37 @@ pub fn validate_safe_rel_path(raw: str) -> SafeRelPath fails { BundleError } {
 /// Returns the tar archive entry path (`files/<rel_path>`) for this validated path.
 pub fn SafeRelPath.archive_path(p: SafeRelPath) -> str { "${BUNDLE_FILES_PREFIX}${p.value}" }
 
+/// Constructs a pure `viz.contract.TransferManifest` directly from `BundleMetadata`
+/// and its archive byte length.
+pub fn BundleMetadata.to_transfer_manifest(
+    meta: BundleMetadata,
+    payload_bytes: u64,
+) -> viz.contract.TransferManifest fails { viz.contract.TransferRefusal } {
+    let id = viz.contract.TransferId.parse(meta.transfer_id)?
+    viz.contract.TransferManifest {
+        id,
+        source: viz.contract.TransferLocation {
+            machine: viz.contract.Machine { value: meta.source_machine },
+            target: viz.contract.Target {
+                project: viz.contract.Project { value: meta.source_project },
+                thread: viz.contract.Thread { value: meta.source_thread },
+            },
+        },
+        dest_machine: viz.contract.Machine { value: meta.dest_machine },
+        harness: meta.harness.clone(),
+        payload_bytes,
+        dirty_files: meta.dirty_files.clone(),
+        local_commits: meta.local_commits.clone(),
+        timer_count: meta.timers.len(),
+    }
+}
+
 /// Constructs a pure `viz.contract.TransferManifest` directly from a `PackedBundle`
 /// so `TransferCoordinator` and `transfer_bundle` compose seamlessly.
 pub fn PackedBundle.to_transfer_manifest(
     bundle: PackedBundle,
 ) -> viz.contract.TransferManifest fails { viz.contract.TransferRefusal } {
-    let id = viz.contract.TransferId.parse(bundle.metadata.transfer_id)?
-    viz.contract.TransferManifest {
-        id,
-        source: viz.contract.TransferLocation {
-            machine: viz.contract.Machine { value: bundle.metadata.source_machine },
-            target: viz.contract.Target {
-                project: viz.contract.Project { value: bundle.metadata.source_project },
-                thread: viz.contract.Thread { value: bundle.metadata.source_thread },
-            },
-        },
-        dest_machine: viz.contract.Machine { value: bundle.metadata.dest_machine },
-        harness: bundle.metadata.harness.clone(),
-        payload_bytes: bundle.tar_bytes.len(),
-        dirty_files: bundle.metadata.dirty_files.clone(),
-        local_commits: bundle.metadata.local_commits.clone(),
-        timer_count: bundle.metadata.timers.len(),
-    }
+    bundle.metadata.to_transfer_manifest(bundle.tar_bytes.len())?
 }
 
 priv fn bundle_tar_options(limits: BundleLimits) -> tar.Options {
@@ -245,6 +255,11 @@ pub fn pack_transfer_bundle(
         staged.push(BundleStagedFile { rel_path: safe.clone(), bytes: move data })
     }
 
+    let validated_cwd_rel: Option<str> = match meta.cwd_rel {
+        .Some(rel) => .Some(validate_safe_rel_path(rel)?.value)
+        .None => .None
+    }
+
     let packed_meta = BundleMetadata {
         transfer_id: meta.transfer_id.clone(),
         source_machine: meta.source_machine,
@@ -254,6 +269,7 @@ pub fn pack_transfer_bundle(
         harness: meta.harness.clone(),
         base_branch: meta.base_branch.clone(),
         head_oid: meta.head_oid.clone(),
+        cwd_rel: validated_cwd_rel,
         title: meta.title.clone(),
         instructions: meta.instructions.clone(),
         selection: meta.selection.clone(),
@@ -408,6 +424,9 @@ fn stage_transfer_bundle(
     }
     if meta.dirty_files.len() > limits.max_files { fail .TooManyFiles }
     if meta.deleted_files.len() > limits.max_files { fail .TooManyFiles }
+    if meta.cwd_rel is .Some(rel) {
+        let _ = validate_safe_rel_path(rel)?
+    }
 
     let meta_files: Set<str> = Set.new<str>()
     for dirty_path in meta.dirty_files {
@@ -444,20 +463,52 @@ fn stage_transfer_bundle(
     }
 }
 
-/// Applies staged dirty files and validated deletions into `dest_dir`.
-/// Performs one pre-flight symlink check across `dest_dir` and all target paths before mutating
-/// disk, then verifies each file path once right before writing after `make_dir_all`.
+priv fn prune_empty_parents_under(dest_dir: str, rel: SafeRelPath) needs { std.sys.Fs } {
+    let segs = rel.value.split("/")
+    if segs.len() <= 1u64 { return }
+    let depth = segs.len() - 1u64
+    while depth > 0u64 {
+        let cur = dest_dir.clone()
+        for i in 0u64..depth {
+            cur = std.path.join(cur, segs[i])
+        }
+        let .Ok(st) = try std.sys.Fs.lstat(cur) else { break }
+        if !(st.kind is .Dir) { break }
+        let .Ok(children) = try std.sys.Fs.list(cur) else { break }
+        if !children.is_empty() { break }
+        if (try std.sys.Fs.remove_tree(cur)).is_err() { break }
+        depth -= 1u64
+    }
+}
+
+/// Applies validated deletions (pruning emptied parent dirs under `dest_dir`) BEFORE writing
+/// staged dirty files so file-replaced-by-directory changes succeed cleanly without `EEXIST`.
 fn apply_staged_files(
     staged_files: [BundleStagedFile],
     deleted_files: [SafeRelPath],
     dest_dir: str,
 ) needs { std.sys.Fs } fails { BundleError } {
     verify_dir_no_symlinks(dest_dir, false) catch { e => fail bundle_map_safe_path_error(e) }
-    for file in staged_files {
-        let _ = verify_rel_path_no_symlinks(dest_dir, file.rel_path, false) catch { e => fail bundle_map_safe_path_error(e) }
-    }
     for rel in deleted_files {
         let _ = verify_rel_path_no_symlinks(dest_dir, rel, false) catch { e => fail bundle_map_safe_path_error(e) }
+    }
+    // Apply deletions first so a path that switched from file to directory does not collide.
+    for rel in deleted_files {
+        let target_path = rel.resolve_under(dest_dir)
+        if (verify_rel_path_no_symlinks(dest_dir, rel, false) catch { e => fail bundle_map_safe_path_error(e) }).is_some() {
+            let _removed: bool = try {
+                std.sys.Fs.remove(target_path)?
+                true
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => false
+                e => fail .Io(e)
+            }
+            prune_empty_parents_under(dest_dir, rel)
+        }
+    }
+
+    for file in staged_files {
+        let _ = verify_rel_path_no_symlinks(dest_dir, file.rel_path, false) catch { e => fail bundle_map_safe_path_error(e) }
     }
 
     std.sys.Fs.make_dir_all(dest_dir) catch { e => fail .Io(e) }
@@ -470,19 +521,6 @@ fn apply_staged_files(
         }
         let _ = verify_rel_path_no_symlinks(dest_dir, file.rel_path, false) catch { e => fail bundle_map_safe_path_error(e) }
         std.sys.Fs.write(target_path, file.bytes) catch { e => fail .Io(e) }
-    }
-
-    for rel in deleted_files {
-        let target_path = rel.resolve_under(dest_dir)
-        if (verify_rel_path_no_symlinks(dest_dir, rel, false) catch { e => fail bundle_map_safe_path_error(e) }).is_some() {
-            let _removed: bool = try {
-                std.sys.Fs.remove(target_path)?
-                true
-            } catch {
-                std.sys.IoError { kind: .NotFound, .. } => false
-                e => fail .Io(e)
-            }
-        }
     }
 }
 

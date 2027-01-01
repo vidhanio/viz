@@ -72,8 +72,10 @@ pub fn Runtime.open(
     agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {},
     blob_dir: Option<str> = .None,
     blob_limits: viz.contract.BlobLimits = viz.contract.BlobLimits {},
-    activated_fd: Option<i32> = .None,
+    move activated_fd: viz.transport.ActivatedSocket = viz.transport.ActivatedSocket.none(),
 ) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
+    let activated = move activated_fd
+    defer viz.transport.ActivatedSocket.close(move activated)
     let cwd = if lock.existed {
         ""
     } else {
@@ -97,12 +99,13 @@ pub fn Runtime.open(
     for tz in init_tzs {
         let _ = load_timezone(mut zones, tz)
     }
-    let listener = match activated_fd {
-        .Some(raw_fd) => viz.transport.Listener.from_activated_fd(raw_fd)?
-        .None => {
-            cleanup_stale_socket(socket)?
-            viz.transport.Listener.bind(socket)?
-        }
+    let taken_fd = std.mem.replace(mut activated, viz.transport.ActivatedSocket.none())
+    let listener = if taken_fd.is_some() {
+        viz.transport.Listener.from_activated_socket(move taken_fd)?
+    } else {
+        viz.transport.ActivatedSocket.close(move taken_fd)
+        cleanup_stale_socket(socket)?
+        viz.transport.Listener.bind(socket)?
     }
     Runtime { store, state_dir, blobs, listener, zones }
 }
@@ -413,8 +416,8 @@ pub fn Runtime.handle_request(
         .TransferArchiveSource { id, dest_machine, dest_target } => {
             handle_transfer_archive_source(mut r, id, dest_machine, dest_target, now)?
         }
-        .TransferAbort { id } => {
-            handle_transfer_abort(mut r, id, now)?
+        .TransferAbort { id, mode } => {
+            handle_transfer_abort(mut r, id, mode, now)?
         }
         .Submit(cmd) => {
             try {

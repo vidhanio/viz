@@ -92,7 +92,6 @@ test "cross-machine move happy path and multi-hop forwarding resolution" {
     let r3 = c.adopt_at_destination(m.id, XFER_M2, dest_t, xfer_ts(30))?
     assert(r3.stage == .Adopted)
     assert(r3.dest_target == .Some(dest_t))
-    assert(r3.destination() == .Some(dest_loc))
     assert(c.destination_owner(m.id) == .Some(dest_loc))
     assert(!c.is_source_archived(src))
 
@@ -880,7 +879,7 @@ test "State single-owner transfer freeze blocks mutations and timer firing until
     // Stage transfer on Source -> thread #1 becomes frozen.
     let m = xfer_manifest("xfer-state-freeze-1", xfer_loc(XFER_M1, 1u64, 1u64), XFER_M2, "claude", 1024u64, ["a.txt"], ["deadbeef"], 1u64)
     let stage_plan = src_state.plan_transfer_stage(m.clone(), ["claude"], 65536u64, xfer_ts(20u64))?
-    let .Some(staged_rec) = src_state.commit_transfer(move stage_plan) else { assert(false); return }
+    let .Some(.Some(staged_rec)) = src_state.commit_transfer(move stage_plan) else { assert(false); return }
     assert(staged_rec.stage == .PayloadStaged)
     assert(src_state.is_transfer_frozen(t1))
 
@@ -902,8 +901,8 @@ test "State single-owner transfer freeze blocks mutations and timer firing until
     assert((try src_state.plan_transfer_archive_source(m.id, XFER_M2, xfer_target(0u64, 0u64), xfer_ts(25u64))) is .Err(.NotAdoptedYet))
 
     // Abort releases the freeze and leaves source unarchived and writable again.
-    let abort_plan = src_state.plan_transfer_abort(m.id, xfer_ts(30u64))?
-    let .Some(aborted_rec) = src_state.commit_transfer(move abort_plan) else { assert(false); return }
+    let abort_plan = src_state.plan_transfer_abort(m.id, .ExistingOnly, xfer_ts(30u64))?
+    let .Some(.Some(aborted_rec)) = src_state.commit_transfer(move abort_plan) else { assert(false); return }
     assert(aborted_rec.stage == .Aborted)
     assert(!src_state.is_transfer_frozen(t1))
     assert(!src_state.snapshot_view().catalog.threads[0].archived)
@@ -917,11 +916,11 @@ test "State single-owner transfer freeze blocks mutations and timer firing until
     assert(src_state.is_transfer_frozen(t1))
 
     let xfer_timers: Vec<viz.contract.TransferTimer> = [
-        viz.contract.TransferTimer { id: 1u64, kind: "once", name: "", cron: "", tz: "UTC", prompt: "ping", due_at: 50u64, next_due: 50u64 },
+        viz.contract.TransferTimer { id: 1u64, kind: .Once, name: "", cron: "", tz: "UTC", prompt: "ping", due_at: 50u64, next_due: 50u64 },
     ]
     let xfer_entries: Vec<viz.contract.TransferEntry> = [
-        viz.contract.TransferEntry { turn: 1u64, kind: "prompt", body: "hello" },
-        viz.contract.TransferEntry { turn: 1u64, kind: "assistant", body: "world" },
+        viz.contract.TransferEntry { turn: 1u64, kind: .Prompt, body: "hello" },
+        viz.contract.TransferEntry { turn: 1u64, kind: .Assistant, body: "world" },
     ]
     let adopt_plan = dst_state.plan_transfer_adopt(
         m2.clone(),
@@ -934,7 +933,7 @@ test "State single-owner transfer freeze blocks mutations and timer firing until
         xfer_entries,
         xfer_ts(45u64),
     )?
-    let .Some(adopted_rec) = dst_state.commit_transfer(move adopt_plan) else { assert(false); return }
+    let .Some(.Some(adopted_rec)) = dst_state.commit_transfer(move adopt_plan) else { assert(false); return }
     assert(adopted_rec.stage == .Adopted)
     let .Some(dest_t) = adopted_rec.dest_target else { assert(false); return }
     assert(dst_state.snapshot_view().catalog.threads.len() == 1u64)
@@ -954,13 +953,13 @@ test "State single-owner transfer freeze blocks mutations and timer firing until
         xfer_ts(46u64),
     )?
     assert(adopt_retry.is_noop())
-    let .Some(retry_rec) = dst_state.commit_transfer(move adopt_retry) else { assert(false); return }
+    let .Some(.Some(retry_rec)) = dst_state.commit_transfer(move adopt_retry) else { assert(false); return }
     assert(retry_rec == adopted_rec)
     assert(dst_state.snapshot_view().catalog.threads.len() == 1u64)
 
     // Archive Source AFTER adoption -> source archived, moved_to populated, source timers cleared.
     let arch_plan = src_state.plan_transfer_archive_source(m2.id, XFER_M2, dest_t, xfer_ts(50u64))?
-    let .Some(arch_rec) = src_state.commit_transfer(move arch_plan) else { assert(false); return }
+    let .Some(.Some(arch_rec)) = src_state.commit_transfer(move arch_plan) else { assert(false); return }
     assert(arch_rec.stage == .SourceArchived)
     assert(!src_state.is_transfer_frozen(t1))
     assert(src_state.snapshot_view().catalog.threads[0].archived)
@@ -968,5 +967,143 @@ test "State single-owner transfer freeze blocks mutations and timer firing until
     assert(src_state.snapshot_view().timers.is_empty())
 
     // Abort after archival is refused cleanly with AlreadyOwnedByOther.
-    assert((try src_state.plan_transfer_abort(m2.id, xfer_ts(55u64))) is .Err(.AlreadyOwnedByOther(_)))
+    assert((try src_state.plan_transfer_abort(m2.id, .ExistingOnly, xfer_ts(55u64))) is .Err(.AlreadyOwnedByOther(_)))
+
+    // Restoring an archived moved thread MUST be refused to prevent split-brain!
+    assert(xfer_apply_cmd(mut src_state, xfer_cmd(XFER_M1, 11u64, t1, .Restore)).result == .Refused(.Invalid))
+    assert(src_state.snapshot_view().catalog.threads[0].archived)
+}
+
+test "transfer freeze closes all mutation gaps, skips frozen wakeups without starving peers, and blocks queued sources" {
+    let s = State.new(XFER_M1, "/src")
+    let agents = viz.contract.AgentCatalog {
+        default_harness: .Some(viz.contract.HarnessName { value: "claude" }),
+        harnesses: [viz.contract.HarnessSpec { name: viz.contract.HarnessName { value: "claude" } }],
+    }
+    s.set_agent_catalog(agents)
+
+    // Create thread #1 (will be frozen), child #2 (under #1), and peer #3 (not frozen).
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 1u64, xfer_target(1u64, 0u64), .StartThread("Frozen", .None))).allocated == .Some(xfer_target(1u64, 1u64)))
+    let t1 = xfer_target(1u64, 1u64)
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 2u64, xfer_target(1u64, 0u64), .StartThread("Child", .Some(t1.thread)))).allocated == .Some(xfer_target(1u64, 2u64)))
+    let t2 = xfer_target(1u64, 2u64)
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 3u64, xfer_target(1u64, 0u64), .StartThread("Peer", .None))).allocated == .Some(xfer_target(1u64, 3u64)))
+    let t3 = xfer_target(1u64, 3u64)
+
+    // Add once + repeating timers and a watch on t1.
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 4u64, t1, .AddTimerOnce { due_at: xfer_ts(50u64), prompt: "once" })).result is .Accepted(_))
+    let rep_plan = s.decide(
+        xfer_cmd(XFER_M1, 5u64, t1, .SetRepeatingTimer {
+            name: viz.contract.ScheduleName { value: "daily" }, cron: "0 9 * * *", tz: "UTC", prompt: "rep",
+        }),
+        xfer_ts(10u64),
+        DecideContext { repeating_next_due: .Some(xfer_ts(60u64)) },
+    )
+    let .Some(rep_committed) = s.commit(move rep_plan) else { assert(false); return }
+    assert(rep_committed.reply.result is .Accepted(_))
+    let once_tid = s.snapshot_view().timers[0].id
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 6u64, t1, .AddWatch { mode: .Any, targets: [t3] })).result is .Accepted(_))
+    let watch_id = s.snapshot_view().watches[0].id
+
+    // Enqueue a pending wakeup for t1 FIRST, then a pending wakeup for peer t3 SECOND.
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 7u64, t3, .RelayMessage { to: t1, body: "wake frozen" })).result is .Accepted(_))
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 8u64, t1, .RelayMessage { to: t3, body: "wake peer" })).result is .Accepted(_))
+
+    // A thread with a halted/waiting queued prompt cannot be staged for move (ActiveWork)!
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 9u64, t2, .Send { prompt: "first" })).result is .Accepted(_))
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 10u64, t2, .Queue { prompt: "queued behind" })).result is .Accepted(_))
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 11u64, t2, .Stop(.None))).result is .Accepted(_))
+    let m_q = xfer_manifest("xfer-queued-block", xfer_loc(XFER_M1, 1u64, 2u64), XFER_M2, "claude", 256u64)
+    assert((try s.validate_transfer_source(m_q.id, t2, XFER_M2, ["claude"])) == .Err(.ActiveWork))
+    assert((try s.plan_transfer_stage(m_q, ["claude"], 65536u64, xfer_ts(15u64))) is .Err(.ActiveWork))
+
+    // Freeze t1 via PayloadStaged.
+    let m1 = xfer_manifest("xfer-freeze-gaps", xfer_loc(XFER_M1, 1u64, 1u64), XFER_M2, "claude", 512u64)
+    let st = s.plan_transfer_stage(m1.clone(), ["claude"], 65536u64, xfer_ts(20u64))?
+    let _ = s.commit_transfer(move st)
+    assert(s.is_transfer_frozen(t1))
+
+    // All previously-missed mutation intents on frozen t1 (and StopTree touching frozen t1) fail .Busy!
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 12u64, t1, .CancelTimer(once_tid))).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 13u64, t1, .CancelNamedTimer(viz.contract.ScheduleName { value: "daily" }))).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 14u64, t1, .TakeBack(.None))).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 15u64, t1, .Promote(.None))).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 16u64, t1, .CancelWatch(watch_id))).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 17u64, t1, .Stop(.None))).result == .Refused(.Busy))
+    assert(xfer_apply_cmd(mut s, xfer_cmd(XFER_M1, 18u64, t1, .StopTree)).result == .Refused(.Busy))
+
+    // CRITICAL: frozen t1's earlier wakeup MUST NOT starve non-frozen peer t3!
+    let wake_plan = s.plan_deliver_wakeup(xfer_ts(25u64))?
+    match wake_plan.action_view() {
+        .DeliverWakeup(act) => assert(act.subscriber == t3)
+        _ => assert(false)
+    }
+    assert(s.commit_delivery(move wake_plan))
+    // After t3's wakeup is delivered, only frozen t1 remains -> plan_deliver_wakeup yields NotFound.
+    assert((try s.plan_deliver_wakeup(xfer_ts(26u64))).is_err())
+}
+
+test "TransferId reuse enforces full manifest + dest_project match, abort tombstones block late adopt, and SyncSeq deltas emit" {
+    let src = State.new(XFER_M1, "/src")
+    let dst = State.new(XFER_M2, "/dst")
+    let agents = viz.contract.AgentCatalog {
+        default_harness: .Some(viz.contract.HarnessName { value: "claude" }),
+        harnesses: [viz.contract.HarnessSpec { name: viz.contract.HarnessName { value: "claude" } }],
+    }
+    src.set_agent_catalog(agents)
+    dst.set_agent_catalog(agents)
+    assert(xfer_apply_cmd(mut src, xfer_cmd(XFER_M1, 1u64, xfer_target(1u64, 0u64), .StartThread("T1", .None))).allocated == .Some(xfer_target(1u64, 1u64)))
+    assert(xfer_apply_cmd(mut dst, xfer_cmd(XFER_M2, 1u64, xfer_target(0u64, 0u64), .NewProject("OtherProj", "/other"))).allocated == .Some(xfer_target(2u64, 0u64)))
+
+    // 1. Source plan_transfer_stage rejects manifest mutation on retry (payload_bytes / dirty_files changed).
+    let m1 = xfer_manifest("xfer-reuse-check-1", xfer_loc(XFER_M1, 1u64, 1u64), XFER_M2, "claude", 1024u64, ["a.txt"], ["c1"], 0u64)
+    let st1 = src.plan_transfer_stage(m1.clone(), ["claude"], 65536u64, xfer_ts(10u64))?
+    let _ = src.commit_transfer(move st1)
+    let m1_diff_bytes = xfer_manifest("xfer-reuse-check-1", xfer_loc(XFER_M1, 1u64, 1u64), XFER_M2, "claude", 2048u64, ["a.txt"], ["c1"], 0u64)
+    assert((try src.plan_transfer_stage(m1_diff_bytes, ["claude"], 65536u64, xfer_ts(11u64))) is .Err(.ConflictingTransferId))
+    let m1_same = src.plan_transfer_stage(m1.clone(), ["claude"], 65536u64, xfer_ts(12u64))?
+    assert(m1_same.is_noop())
+
+    // 2. Destination adoption emits SyncSeq Deltas and rejects conflicting manifest OR dest_project on retry.
+    let dst_seq_before = dst.sync_seq()
+    let xfer_timers: Vec<viz.contract.TransferTimer> = [
+        viz.contract.TransferTimer { id: 1u64, kind: .Once, name: "", cron: "", tz: "UTC", prompt: "ping", due_at: 99u64, next_due: 99u64 },
+    ]
+    let adopt_p = dst.plan_transfer_adopt(m1.clone(), viz.contract.Project { value: 1u64 }, "T1", "/dst/t1", "", viz.contract.AgentSelection {}, xfer_timers, [], xfer_ts(20u64))?
+    let .Some(.Some(adopted_rec)) = dst.commit_transfer(move adopt_p) else { assert(false); return }
+    let .Some((_, dst_deltas)) = dst.deltas_since(dst_seq_before) else { assert(false); return }
+    assert(dst_deltas.len() == 2u64)
+    assert(dst_deltas[0] is .Catalog { .. })
+    assert(dst_deltas[1] is .Timers { .. })
+
+    // Reusing same TransferId on Destination with different dest_project or dirty_files MUST fail ConflictingTransferId!
+    assert((try dst.check_transfer_adopt(m1, viz.contract.Project { value: 2u64 })) is .Err(.ConflictingTransferId))
+    let m1_diff_files = xfer_manifest("xfer-reuse-check-1", xfer_loc(XFER_M1, 1u64, 1u64), XFER_M2, "claude", 1024u64, ["evil.txt"], ["c1"], 0u64)
+    assert((try dst.check_transfer_adopt(m1_diff_files, viz.contract.Project { value: 1u64 })) is .Err(.ConflictingTransferId))
+    assert((try dst.plan_transfer_adopt(m1_diff_files, viz.contract.Project { value: 1u64 }, "T1", "/dst/t1", "", viz.contract.AgentSelection {}, [], [], xfer_ts(21u64))) is .Err(.ConflictingTransferId))
+
+    // 3. Source archive emits SyncSeq Deltas cleanly.
+    let .Some(dest_t) = adopted_rec.dest_target else { assert(false); return }
+    let src_seq_before = src.sync_seq()
+    let arch_p = src.plan_transfer_archive_source(m1.id, XFER_M2, dest_t, xfer_ts(30u64))?
+    let _ = src.commit_transfer(move arch_p)
+    let .Some((_, src_deltas)) = src.deltas_since(src_seq_before) else { assert(false); return }
+    assert(src_deltas.len() == 1u64)
+    assert(src_deltas[0] is .Catalog { .. })
+
+    // 4. Destination abort tombstone blocks any late TransferAdopt with the same TransferId!
+    let tomb_id = viz.contract.TransferId.parse("xfer-tombstone-block-1")?
+    // ExistingOnly fails UnknownSource on Destination, TombstoneIfUnknown succeeds cleanly.
+    assert((try dst.plan_transfer_abort(tomb_id, .ExistingOnly, xfer_ts(40u64))) is .Err(.UnknownSource))
+    let tomb_plan = dst.plan_transfer_abort(tomb_id, .TombstoneIfUnknown, xfer_ts(40u64))?
+    assert(dst.commit_transfer(move tomb_plan) == .Some(.None))
+    // Repeating tombstone is an idempotent noop.
+    let tomb_retry = dst.plan_transfer_abort(tomb_id, .TombstoneIfUnknown, xfer_ts(41u64))?
+    assert(tomb_retry.is_noop())
+    // Late TransferAdopt for tombstoned ID MUST fail ConflictingTransferId!
+    let m_late = xfer_manifest("xfer-tombstone-block-1", xfer_loc(XFER_M1, 1u64, 1u64), XFER_M2, "claude", 512u64)
+    assert((try dst.check_transfer_adopt(m_late, viz.contract.Project { value: 1u64 })) is .Err(.ConflictingTransferId))
+    assert((try dst.plan_transfer_adopt(m_late, viz.contract.Project { value: 1u64 }, "Late", "/dst/late", "", viz.contract.AgentSelection {}, [], [], xfer_ts(42u64))) is .Err(.ConflictingTransferId))
+    // Tombstone on already-adopted TransferId MUST fail AlreadyOwnedByOther!
+    assert((try dst.plan_transfer_abort(m1.id, .TombstoneIfUnknown, xfer_ts(43u64))) is .Err(.AlreadyOwnedByOther(_)))
 }

@@ -1,7 +1,7 @@
 namespace viz.client
 
 pub const PAGE_SIZE: u64 = viz.contract.PAGE_SIZE
-pub const MAX_PROMPT_BYTES: u64 = 2_097_152
+pub const MAX_PROMPT_BYTES: u64 = viz.contract.MAX_PROMPT_BYTES
 
 pub fn page(target: viz.contract.Target, direction: viz.contract.Direction, cursor: u64, limit: u64) -> viz.contract.Query {
     viz.contract.Query { scope: target, direction, cursor: viz.contract.Cursor { value: cursor }, limit }

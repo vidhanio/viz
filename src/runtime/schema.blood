@@ -244,7 +244,7 @@ CREATE TABLE entries (
     thread_id INTEGER NOT NULL,
     turn INTEGER NOT NULL,
     entry INTEGER NOT NULL,
-    kind TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('prompt','assistant','accepted','started','stopping','done','cancelled','interrupted')),
     body TEXT NOT NULL,
     session TEXT NOT NULL,
     sequence TEXT NOT NULL,
@@ -259,15 +259,15 @@ CREATE INDEX by_project ON entries(project_id, cursor);
 CREATE VIRTUAL TABLE entries_fts USING fts5(body, content='entries', content_rowid='cursor');
 CREATE TABLE transfers (
     id TEXT PRIMARY KEY CHECK (id <> ''),
-    source_machine TEXT NOT NULL,
-    source_project INTEGER NOT NULL,
-    source_thread INTEGER NOT NULL,
-    dest_machine TEXT NOT NULL,
-    dest_project INTEGER,
-    dest_thread INTEGER,
+    source_machine TEXT NOT NULL CHECK (source_machine <> ''),
+    source_project INTEGER NOT NULL CHECK (source_project > 0),
+    source_thread INTEGER NOT NULL CHECK (source_thread > 0),
+    dest_machine TEXT NOT NULL CHECK (dest_machine <> '' AND source_machine <> dest_machine),
+    dest_project INTEGER CHECK (dest_project IS NULL OR dest_project > 0),
+    dest_thread INTEGER CHECK (dest_thread IS NULL OR dest_thread > 0),
     harness TEXT NOT NULL,
-    payload_bytes INTEGER NOT NULL,
-    timer_count INTEGER NOT NULL DEFAULT 0,
+    payload_bytes INTEGER NOT NULL CHECK (payload_bytes >= 0),
+    timer_count INTEGER NOT NULL DEFAULT 0 CHECK (timer_count >= 0),
     stage TEXT NOT NULL CHECK (stage IN ('prepared','payload_staged','adopted','source_archived','aborted')),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -277,17 +277,21 @@ CREATE INDEX transfers_by_source ON transfers(source_machine, source_project, so
 CREATE TABLE transfer_items (
     transfer_id TEXT NOT NULL REFERENCES transfers(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('dirty_file','local_commit')),
-    position INTEGER NOT NULL,
+    position INTEGER NOT NULL CHECK (position >= 0),
     value TEXT NOT NULL,
     PRIMARY KEY (transfer_id, kind, position)
 ) STRICT;
+CREATE TABLE transfer_aborts (
+    id TEXT PRIMARY KEY CHECK (id <> ''),
+    aborted_at INTEGER NOT NULL
+) STRICT;
 CREATE TABLE forwarding (
-    source_machine TEXT NOT NULL,
-    source_project INTEGER NOT NULL,
-    source_thread INTEGER NOT NULL,
-    dest_machine TEXT NOT NULL,
-    dest_project INTEGER NOT NULL,
-    dest_thread INTEGER NOT NULL,
+    source_machine TEXT NOT NULL CHECK (source_machine <> ''),
+    source_project INTEGER NOT NULL CHECK (source_project > 0),
+    source_thread INTEGER NOT NULL CHECK (source_thread > 0),
+    dest_machine TEXT NOT NULL CHECK (dest_machine <> '' AND source_machine <> dest_machine),
+    dest_project INTEGER NOT NULL CHECK (dest_project > 0),
+    dest_thread INTEGER NOT NULL CHECK (dest_thread > 0),
     PRIMARY KEY (source_machine, source_project, source_thread)
 ) STRICT;
 """

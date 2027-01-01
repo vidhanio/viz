@@ -9,10 +9,10 @@ priv struct Project {
 }
 
 @derive(Copy, std.Json)
-priv struct MovedToJson {
-    priv machine: u64
-    priv project: u64
-    priv thread: u64
+struct TransferEndpointJson {
+    machine: u64
+    project: u64
+    thread: u64
 }
 
 @derive(std.Json)
@@ -28,7 +28,7 @@ priv struct Thread {
     priv wipe_gen: u64
     priv context_since: u64
     priv archived: bool
-    @std.Json(omit_empty) priv moved_to: Option<MovedToJson> = .None
+    @std.Json(omit_empty) priv moved_to: Option<TransferEndpointJson> = .None
     priv cwd: str
     priv inherits: bool
     priv next: SelectionJson
@@ -99,8 +99,8 @@ priv fn thread_records(c: viz.client.Client, project_id: u64, thread_id: u64) ->
         } else {
             .None
         }
-        let moved_to: Option<MovedToJson> = match t.moved_to {
-            .Some(loc) => .Some(MovedToJson {
+        let moved_to: Option<TransferEndpointJson> = match t.moved_to {
+            .Some(loc) => .Some(TransferEndpointJson {
                 machine: loc.machine.value,
                 project: loc.target.project.value,
                 thread: loc.target.thread.value,
@@ -173,7 +173,7 @@ priv struct ThreadRowView {
     discord_profile: Option<str>
     paused: bool
     archived: bool
-    moved_to: Option<MovedToJson>
+    moved_to: Option<TransferEndpointJson>
     cwd: str
     next: SelectionJson
     active: Option<SelectionJson>
@@ -535,7 +535,8 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.connection.Pee
             }
         }
         .Move { dir, inherit, thread, .. } => {
-            let t = c.locate(thread.as_key())?
+            let .Some(target_ref) = thread else { fail NotFound {} }
+            let t = c.locate(target_ref.as_key())?
             let cwd = if inherit { "" } else { if dir is .Some(d) { d.value } else { "" } }
             let cmd = c.relocate(t, cwd)
             link.perform(mut c, cmd)?

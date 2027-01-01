@@ -382,10 +382,26 @@ pub fn PeerLink.cleanup_blobs(
     decode_cleanup_blobs(move res)?
 }
 
+@derive(Eq)
+pub struct TransferStagedPayload {
+    pub record: viz.contract.TransferRecord
+    pub digest: viz.contract.BlobDigest
+    pub bundle_bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum TransferFailure {
+    Lost
+    TimedOut
+    Capacity
+    Incompatible(str)
+    Refused(viz.contract.TransferRefusal)
+}
+
 priv fn map_peer_transfer_failure(err: PeerError) -> TransferFailure {
-    match err {
-        .Incompatible => .Incompatible("protocol version incompatible")
-        .Busy | .Limit => .Capacity
+    match map_peer_failure(err) {
+        .Incompatible(msg) => .Incompatible(msg)
+        .Capacity => .Capacity
         .TimedOut => .TimedOut
         _ => .Lost
     }
@@ -468,13 +484,25 @@ pub fn PeerLink.transfer_archive_source(
     }
 }
 
-pub fn PeerLink.transfer_abort(
+pub fn PeerLink.transfer_abort_source(
     mut link: PeerLink,
     id: viz.contract.TransferId,
 ) -> viz.contract.TransferRecord needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
-    let res = link.transfer_roundtrip(.TransferAbort { id: id.clone() })?
+    let res = link.transfer_roundtrip(.TransferAbort { id: id.clone(), mode: .ExistingOnly })?
     match move res {
-        .TransferDone(rec) => rec
+        .TransferAborted { record: .Some(rec), .. } => rec
+        .TransferRefused(r) => fail .Refused(r)
+        _ => fail .Lost
+    }
+}
+
+pub fn PeerLink.transfer_abort_destination(
+    mut link: PeerLink,
+    id: viz.contract.TransferId,
+) -> Option<viz.contract.TransferRecord> needs { std.sys.Net, std.sys.Clock } fails { TransferFailure } {
+    let res = link.transfer_roundtrip(.TransferAbort { id: id.clone(), mode: .TombstoneIfUnknown })?
+    match move res {
+        .TransferAborted { record, .. } => record
         .TransferRefused(r) => fail .Refused(r)
         _ => fail .Lost
     }

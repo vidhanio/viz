@@ -69,7 +69,7 @@ pub struct PersistedState {
     pub pending_wakeups: Vec<WakeupItem> = []
     pub entry_counts: Vec<(viz.contract.Target, u64)> = []
     pub usage_reports: Vec<(viz.contract.Target, UsageReport)> = []
-    pub transfers: viz.contract.TransferSnapshot = viz.contract.TransferSnapshot {}
+    pub transfers: TransferCoordinator = TransferCoordinator.new()
 }
 
 pub fn State.hydrate(move data: PersistedState) -> State {
@@ -89,7 +89,7 @@ pub fn State.hydrate(move data: PersistedState) -> State {
     for turn in mut bounded_turns {
         turn.bound_preview()
     }
-    let transfer_coord = (try hydrate_transfers(data.transfers)).ok() ?? TransferCoordinator.new()
+    let transfer_coord = move data.transfers
     let hydrated_catalog = data.catalog
     for conv in mut hydrated_catalog.threads {
         let loc = viz.contract.TransferLocation { machine: data.machine, target: conv.target }
@@ -391,6 +391,7 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
         }
         .Answer(qid, val) => {
             if !s.catalog.has_thread(command.target) { fail .UnknownThread }
+            if state.is_transfer_frozen(command.target) { fail .Busy }
             let next_status = try {
                 state.questions.validate_answer_plan(command.target, qid, val)?
             } catch {
@@ -408,6 +409,7 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
             }
         }
         .CancelTask(task_id) => {
+            if state.is_transfer_frozen(command.target) { fail .Busy }
             let kind = state.validate_cancel_task(command.target, task_id)?
             return Validated {
                 target: command.target,
@@ -475,6 +477,7 @@ priv fn validate(state: State, command: viz.contract.Command, revision: viz.cont
             } else if existing.subscriber.project != command.target.project {
                 fail .Invalid
             }
+            if state.is_transfer_frozen(existing.subscriber) { fail .Busy }
             let next_watches = s.watches.filter { w => w.id != sid }
             return Validated {
                 target: existing.subscriber,

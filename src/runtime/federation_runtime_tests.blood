@@ -614,7 +614,7 @@ test "fedrt: cross-machine move retries safely across Prepared, PayloadStaged, a
             local_commits: ["abc1234"],
             dirty_files: ["src/migrated.blood"],
             timers: [viz.contract.TransferTimer {
-                id: 1u64, kind: "once", name: "", cron: "", tz: "UTC",
+                id: 1u64, kind: .Once, name: "", cron: "", tz: "UTC",
                 prompt: "verify after move", due_at: 9_000_000_000u64, next_due: 9_000_000_000u64,
             }],
         }

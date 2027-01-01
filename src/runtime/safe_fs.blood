@@ -88,6 +88,31 @@ pub fn verify_dir_no_symlinks(dir: str, must_exist: bool) needs { std.sys.Fs } f
     }
 }
 
+/// Validates an absolute POSIX directory path, rejecting `.` and `..` segments, NUL bytes,
+/// and walking every existing ancestor component with `lstat` to refuse any symlink or
+/// non-directory ancestor.
+pub fn verify_abs_path_no_symlinks(raw: str) needs { std.sys.Fs } fails { SafePathError } {
+    if raw.trim().is_empty() || raw.len() > 1024 || raw.contains("\0") || !std.path.is_abs_in(.Posix, raw) {
+        fail .UnsafePath(raw.clone())
+    }
+    let segs = raw.split("/")
+    let cur = ""
+    for seg in segs {
+        if seg.is_empty() { continue }
+        if seg == "." || seg == ".." {
+            fail .UnsafePath(raw.clone())
+        }
+        cur = if cur.is_empty() { "/$seg" } else { "$cur/$seg" }
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => {
+                if !(st.kind is .Dir) { fail .NotADirectory(cur) }
+            }
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => return
+            .Err(e) => fail .Io(e)
+        }
+    }
+}
+
 /// Walks every path component of `rel` beneath `root` with `lstat`, ensuring every
 /// intermediate segment is a real directory and the leaf (if present) is a regular file.
 /// Returns `.Some(stat)` when the leaf exists as a regular file, or `.None` when absent

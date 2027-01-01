@@ -435,6 +435,26 @@ priv struct TransferEntryRow {
     priv body: str
 }
 
+@derive(Copy, sql.Row)
+priv struct ExistsRow {
+    priv present: u64
+}
+
+/// Returns whether `target` already has any locally-originated transcript entries (`session <> '0'`)
+/// strictly prior to `exclude_rev` (used to limit `HandoffReason.MachineTransfer` to Turn 1 on Destination).
+fn has_prior_local_turn_entries(
+    target: viz.contract.Target,
+    exclude_rev: viz.contract.Revision,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let pid = target.project.value
+    let tid = target.thread.value
+    let exclude = exclude_rev.value
+    match sql"SELECT EXISTS(SELECT 1 FROM entries WHERE project_id=$pid AND thread_id=$tid AND turn < $exclude AND session <> '0') AS present".query_opt<ExistsRow>()? {
+        .Some(row) => row.present != 0u64
+        .None => false
+    }
+}
+
 /// Reads chronological transcript entries for `target` within active context (`entry >= context_since`)
 /// bounded to `MAX_TRANSFER_ENTRIES` so a cross-machine move carries conversation history cleanly.
 fn read_transfer_entries(
@@ -450,9 +470,10 @@ fn read_transfer_entries(
     let i = rows.len()
     while i > 0 {
         i -= 1
+        let .Some(kind) = viz.contract.TransferEntryKind.from_str(rows[i].kind) else { fail .Decode }
         out.push(viz.contract.TransferEntry {
             turn: rows[i].turn,
-            kind: rows[i].kind.clone(),
+            kind,
             body: rows[i].body.clone(),
         })
     }

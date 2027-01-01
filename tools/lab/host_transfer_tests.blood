@@ -207,6 +207,12 @@ test "Phase 2j: full cross-machine move transfers real Git commits, dirty & dele
                 assert(remote_reply.contains("prior context phrase alpha"))
                 assert(remote_reply.contains("continue on remote"))
 
+                // Subsequent turn after wipe MUST NOT re-trigger MachineTransfer handoff!
+                let _ = proc_cli(cfg1, ["--machine", "remote", "bot", "wipe", "$dest_tid"])?
+                let remote_reply_2 = proc_cli(cfg1, ["--machine", "remote", "send", "$dest_tid", "after wipe turn"])?
+                assert(!remote_reply_2.contains("machine transfer"))
+                assert(remote_reply_2.contains("after wipe turn"))
+
                 // 4. Verify Source thread is archived with forwarding pointer and ZERO remaining timers!
                 let src_after_json = proc_cli(cfg1, ["thread", "show", "$src_tid", "--json"])?
                 let sac = std.json.Cursor.new(src_after_json)
@@ -215,6 +221,16 @@ test "Phase 2j: full cross-machine move transfers real Git commits, dirty & dele
                 assert(sac.field("moved_to")?.field("thread")?.as_u64()? == dest_tid)
                 let src_after_human = proc_cli(cfg1, ["thread", "show", "$src_tid"])?
                 assert(src_after_human.contains("[moved -> machine 2 #$dest_tid]"))
+
+                // Restoring an archived moved source thread MUST be refused (exit 3) to prevent split-brain!
+                let _ = proc_cli_expect(cfg1, ["thread", "restore", "$src_tid"], 3)?
+                assert(std.json.Cursor.new(proc_cli(cfg1, ["thread", "show", "$src_tid", "--json"])?).field("archived")?.as_bool()?)
+
+                // Reusing the archived transfer_id for a DIFFERENT thread MUST be refused by CLI (exit 3)!
+                let archived_xfer_id = mc.field("transfer_id")?.as_str()?
+                let other_tid = std.json.Cursor.new(proc_cli(cfg1, ["thread", "create", "OtherThread", "--json"])?).field("thread")?.as_u64()?
+                let _ = proc_cli_expect(cfg1, ["thread", "move", "$other_tid", "--to", "remote", "--transfer-id", archived_xfer_id.clone()], 3)?
+                let _ = proc_cli_expect(cfg1, ["thread", "move", "$other_tid", "--to", "remote", "--transfer-id", archived_xfer_id, "--abort"], 3)?
 
                 let src_timers_after = proc_cli(cfg1, ["timer", "list", "$src_tid", "--json"])?
                 assert(proc_json_count(std.json.Cursor.new(src_timers_after))? == 0u64)
@@ -321,6 +337,8 @@ test "Phase 2j: abort before adoption unfreezes source and leaves destination un
                 let xfer_id = viz.contract.TransferId.parse("xfer-abort-proc-1")?
 
                 // Stage on Server 1 directly via PeerLink without adopting on Server 2.
+                let staged_digest = viz.contract.BlobDigest.from_bytes([])
+                let staged_bytes: Vec<u8> = []
                 {
                     let c1 = viz.client.for_machine(viz.client.session(901u64), 1u64)
                     let link1 = viz.connection.PeerLink.open_unix(cfg1.sock)?
@@ -334,14 +352,32 @@ test "Phase 2j: abort before adoption unfreezes source and leaves destination un
                         viz.contract.DEFAULT_MAX_BLOB_BYTES,
                     )?
                     assert(staged.record.stage == .PayloadStaged)
+                    staged_digest = staged.digest
+                    staged_bytes = staged.bundle_bytes
                 }
 
                 // While staged, Server 1 refuses new turns (exit 3).
                 let _ = proc_cli_expect(cfg1, ["send", "1", "blocked while staged"], 3)?
 
-                // Abort cleanly via CLI `--abort`.
+                // Abort cleanly via CLI `--abort` (tombstones Destination FIRST, then aborts Source).
                 let abort_json = proc_cli(cfg1, ["thread", "move", "1", "--to", "remote", "--transfer-id", "xfer-abort-proc-1", "--abort", "--json"])?
                 assert(std.json.Cursor.new(abort_json).field("stage")?.as_str()? == "aborted")
+
+                // Late in-flight TransferAdopt with the aborted ID MUST fail ConflictingTransferId on Destination!
+                {
+                    let c2 = viz.client.for_machine(viz.client.session(902u64), 2u64)
+                    let link2 = viz.connection.PeerLink.open_unix(cfg2.sock)?
+                    defer viz.connection.PeerLink.close(move link2, mut c2)
+                    assert(link2.receive(mut c2)? == .Connected)
+                    let late = try link2.transfer_adopt(
+                        xfer_id,
+                        viz.contract.Project { value: 1u64 },
+                        .None,
+                        staged_digest,
+                        move staged_bytes,
+                    )
+                    assert(late == .Err(.Refused(.ConflictingTransferId)))
+                }
 
                 // Source is active, unarchived, and accepts new turns; Destination still has 0 threads.
                 assert(!std.json.Cursor.new(proc_cli(cfg1, ["thread", "show", "1", "--json"])?).field("archived")?.as_bool()?)
@@ -479,5 +515,83 @@ test "Phase 2j: lost confirmation and dual-server restart recovery completes ide
             s1
         }
         proc_shutdown_server(move srv1_re, cfg1)?
+    }
+}
+
+@tag("process")
+test "Phase 2j: workspace edge cases (unborn HEAD, file-replaced-by-dir, non-git files, repo subdir cwd)" {
+    provide { hxfer_Host } {
+        let dir1 = std.r#test.TempDir.with_prefix("ve1-")?
+        defer std.r#test.TempDir.close_quiet(move dir1)
+        let dir2 = std.r#test.TempDir.with_prefix("ve2-")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+
+        let (cfg1, cfg2) = hxfer_setup_two_servers(dir1.path(), dir2.path())?
+
+        // 1. Git repo with unborn HEAD (branch `unborn-feat`, zero commits, one untracked file).
+        let unborn_repo = std.path.join(dir1.path(), "unborn")
+        std.sys.Fs.make_dir_all(unborn_repo)?
+        let _ = hxfer_git(unborn_repo, ["init", "-b", "unborn-feat"])?
+        std.sys.write_text(std.path.join(unborn_repo, "draft.txt"), "unborn draft\n")?
+
+        // 2. Git repo with file-replaced-by-directory AND subdirectory cwd (`sub/pkg`).
+        let frd_repo = std.path.join(dir1.path(), "frd")
+        std.sys.Fs.make_dir_all(std.path.join(frd_repo, "sub/pkg"))?
+        let _ = hxfer_git(frd_repo, ["init", "-b", "main"])?
+        std.sys.write_text(std.path.join(frd_repo, "item"), "was a file\n")?
+        std.sys.write_text(std.path.join(frd_repo, "sub/pkg/mod.txt"), "pkg file\n")?
+        let _ = hxfer_git(frd_repo, ["add", "."])?
+        let _ = hxfer_git(frd_repo, ["commit", "-m", "init frd"])?
+        std.sys.Fs.remove(std.path.join(frd_repo, "item"))?
+        std.sys.Fs.make_dir_all(std.path.join(frd_repo, "item"))?
+        std.sys.write_text(std.path.join(frd_repo, "item/inside.txt"), "now inside dir\n")?
+        let frd_subdir = std.path.join(frd_repo, "sub/pkg")
+
+        // 3. Plain non-Git workspace with regular nested files.
+        let nongit_dir = std.path.join(dir1.path(), "nongit")
+        std.sys.Fs.make_dir_all(std.path.join(nongit_dir, "nested"))?
+        std.sys.write_text(std.path.join(nongit_dir, "plain.txt"), "plain content\n")?
+        std.sys.write_text(std.path.join(nongit_dir, "nested/deep.txt"), "deep content\n")?
+
+        let srv1 = {
+            let s1 = proc_start_server(cfg1)?
+            errdefer proc_abort_server(move s1)
+
+            let s2 = {
+                let server2 = proc_start_server(cfg2)?
+                errdefer proc_abort_server(move server2)
+
+                // Move unborn HEAD thread.
+                let t_unborn = std.json.Cursor.new(proc_cli(cfg1, ["thread", "create", "Unborn", "--json"])?).field("thread")?.as_u64()?
+                let _ = proc_cli(cfg1, ["thread", "move", "$t_unborn", "--dir", unborn_repo])?
+                let mv_unborn = std.json.Cursor.new(proc_cli(cfg1, ["thread", "move", "$t_unborn", "--to", "remote", "--json"])?)
+                let dst_unborn_dir = mv_unborn.field("dest_dir")?.as_str()?
+                assert(hxfer_git(dst_unborn_dir, ["symbolic-ref", "--short", "HEAD"])? == "unborn-feat")
+                assert(std.sys.Fs.read_text(std.path.join(dst_unborn_dir, "draft.txt"))? == "unborn draft\n")
+
+                // Move file-replaced-by-dir + subdirectory cwd thread.
+                let t_frd = std.json.Cursor.new(proc_cli(cfg1, ["thread", "create", "FrdSubdir", "--json"])?).field("thread")?.as_u64()?
+                let _ = proc_cli(cfg1, ["thread", "move", "$t_frd", "--dir", frd_subdir])?
+                let mv_frd = std.json.Cursor.new(proc_cli(cfg1, ["thread", "move", "$t_frd", "--to", "remote", "--json"])?)
+                let dst_frd_cwd = mv_frd.field("dest_dir")?.as_str()?
+                assert(dst_frd_cwd.ends_with("/sub/pkg"))
+                assert(std.sys.Fs.read_text(std.path.join(dst_frd_cwd, "mod.txt"))? == "pkg file\n")
+                let dst_frd_root = std.path.parent(std.path.parent(dst_frd_cwd)?)?
+                assert(std.sys.Fs.read_text(std.path.join(dst_frd_root, "item/inside.txt"))? == "now inside dir\n")
+
+                // Move non-Git workspace thread.
+                let t_ng = std.json.Cursor.new(proc_cli(cfg1, ["thread", "create", "NonGit", "--json"])?).field("thread")?.as_u64()?
+                let _ = proc_cli(cfg1, ["thread", "move", "$t_ng", "--dir", nongit_dir])?
+                let mv_ng = std.json.Cursor.new(proc_cli(cfg1, ["thread", "move", "$t_ng", "--to", "remote", "--json"])?)
+                let dst_ng_dir = mv_ng.field("dest_dir")?.as_str()?
+                assert(std.sys.Fs.read_text(std.path.join(dst_ng_dir, "plain.txt"))? == "plain content\n")
+                assert(std.sys.Fs.read_text(std.path.join(dst_ng_dir, "nested/deep.txt"))? == "deep content\n")
+
+                server2
+            }
+            proc_shutdown_server(move s2, cfg2)?
+            s1
+        }
+        proc_shutdown_server(move srv1, cfg1)?
     }
 }

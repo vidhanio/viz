@@ -840,15 +840,44 @@ test "v12 transfer RPCs and Conversation.moved_to round-trip and enforce validat
         bundle_bytes: payload.clone(),
     }))?
     round_trip(.Ask(.TransferArchiveSource { id: tid.clone(), dest_machine: m2, dest_target: dst_t }))?
-    round_trip(.Ask(.TransferAbort { id: tid.clone() }))?
+    round_trip(.Ask(.TransferAbort { id: tid.clone(), mode: .ExistingOnly }))?
+    round_trip(.Ask(.TransferAbort { id: tid.clone(), mode: .TombstoneIfUnknown }))?
 
     round_trip(.Answer(.TransferState(.None)))?
     round_trip(.Answer(.TransferState(.Some(rec.clone()))))?
     round_trip(.Answer(.TransferStaged { record: rec.clone(), digest: digest.clone(), bundle_bytes: payload }))?
-    round_trip(.Answer(.TransferDone(rec)))?
+    round_trip(.Answer(.TransferDone(rec.clone())))?
+    round_trip(.Answer(.TransferAborted { id: tid.clone(), record: .Some(rec) }))?
+    round_trip(.Answer(.TransferAborted { id: tid.clone(), record: .None }))?
     round_trip(.Answer(.TransferRefused(.NotAdoptedYet)))?
     round_trip(.Answer(.TransferRefused(.MissingHarness("alpha"))))?
     round_trip(.Answer(.TransferRefused(.PayloadTooLarge { bytes: 99u64, limit: 10u64 })))?
+
+    // Oversized TransferRefusal strings and zero transfer request IDs are rejected by codec validation.
+    let huge_diag = ""
+    for _ in 0u64..viz.contract.MAX_DIAGNOSTIC + 5u64 { huge_diag.push("x") }
+    assert((try encode(.Answer(.TransferRefused(.BundleInvalid(huge_diag.clone()))))) is .Err(.Limit))
+    assert((try encode(.Answer(.TransferRefused(.InvalidDestDir(huge_diag))))) is .Err(.Limit))
+    assert((try encode(.Answer(.TransferRefused(.AlreadyOwnedByOther(viz.contract.Machine { value: 0u64 }))))) is .Err(.Malformed))
+    assert((try encode(.Ask(.TransferPrepare {
+        id: tid.clone(),
+        source: viz.contract.Target { project: viz.contract.Project { value: 0u64 }, thread: viz.contract.Thread { value: 1u64 } },
+        dest_machine: m2,
+        dest_harnesses: ["alpha"],
+        max_payload_bytes: 1024u64,
+    }))) is .Err(.Malformed))
+    assert((try encode(.Ask(.TransferAdopt {
+        id: tid.clone(),
+        dest_project: viz.contract.Project { value: 0u64 },
+        dest_dir: .None,
+        digest: digest.clone(),
+        bundle_bytes: [],
+    }))) is .Err(.Malformed))
+    assert((try encode(.Ask(.TransferArchiveSource {
+        id: tid.clone(),
+        dest_machine: viz.contract.Machine { value: 0u64 },
+        dest_target: dst_t,
+    }))) is .Err(.Malformed))
 
     // Conversation.moved_to round-trips cleanly and rejects zero locations.
     let fwd_snap = viz.contract.Snapshot {

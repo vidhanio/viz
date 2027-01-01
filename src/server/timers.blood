@@ -112,6 +112,7 @@ fn decide_cancel_timer(
     id: viz.contract.TimerId,
 ) -> TimerDecision fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
+    if s.is_transfer_frozen(cmd.target) { fail .Busy }
     if id.value == 0 { fail .Invalid }
     let matched = false
     let next_timers: Vec<viz.contract.TimerInfo> = []
@@ -136,6 +137,7 @@ fn decide_cancel_named_timer(
     name: viz.contract.ScheduleName,
 ) -> TimerDecision fails { viz.contract.Refusal } {
     if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
+    if s.is_transfer_frozen(cmd.target) { fail .Busy }
     if !viz.contract.is_valid_schedule_name(name.value) { fail .Invalid }
     let matched: Option<viz.contract.TimerId> = .None
     let next_timers: Vec<viz.contract.TimerInfo> = []

@@ -454,11 +454,16 @@ pub fn SubscriptionBook.record_child_event(
     b.apply_planned(updated_watches, planned.view_of())
 }
 
-/// Peeks the next due coalesced pending wakeup for any non-paused subscriber without mutating `b`.
-pub fn SubscriptionBook.peek_next_wakeup(b: SubscriptionBook, catalog: viz.contract.Catalog) -> Option<PendingWakeup> {
+/// Peeks the next due coalesced pending wakeup for any non-paused subscriber matching `allow`
+/// without mutating `b`, preventing a frozen or archived subscriber from starving other threads.
+pub fn SubscriptionBook.peek_next_wakeup_where(
+    b: SubscriptionBook,
+    catalog: viz.contract.Catalog,
+    allow: (viz.contract.Target) -> bool,
+) -> Option<PendingWakeup> {
     let best: Option<PendingWakeup> = .None
     for sub in b.pending.keys() {
-        if catalog_is_paused(catalog, sub) { continue }
+        if catalog_is_paused(catalog, sub) || !allow(sub) { continue }
         let .Some(pw) = b.pending.get_cloned(sub) else { continue }
         let take = match best {
             .Some(prev) => pw.id.value < prev.id.value
@@ -467,6 +472,11 @@ pub fn SubscriptionBook.peek_next_wakeup(b: SubscriptionBook, catalog: viz.contr
         if take { best = .Some(move pw) }
     }
     best
+}
+
+/// Peeks the next due coalesced pending wakeup for any non-paused subscriber without mutating `b`.
+pub fn SubscriptionBook.peek_next_wakeup(b: SubscriptionBook, catalog: viz.contract.Catalog) -> Option<PendingWakeup> {
+    b.peek_next_wakeup_where(catalog, { _ => true })
 }
 
 /// Drains all due coalesced wakeup batches for non-paused subscribers in deterministic `WakeupId` order.

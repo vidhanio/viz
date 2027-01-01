@@ -60,7 +60,6 @@ pub fn ServerOps.program(ops: ServerOps) -> view str from { ops } { ops.reloader
 pub fn ServerOps.warm_limits(ops: ServerOps) -> WarmLimits { ops.reloader.warm_limits() }
 pub fn ServerOps.agents(ops: ServerOps) -> view viz.contract.AgentCatalog from { ops } { ops.reloader.agents() }
 pub fn ServerOps.discord(ops: ServerOps) -> [DiscordTomlConfig] from { ops } { ops.reloader.discord() }
-pub fn ServerOps.activated_fd(ops: ServerOps) -> Option<i32> { ops.systemd.activated_fd() }
 fn ServerOps.settings_view(ops: ServerOps) -> view Settings from { ops } { ops.reloader.settings_view() }
 fn settings_view(ops: ServerOps) -> view Settings from { ops } { ops.settings_view() }
 
@@ -595,7 +594,8 @@ priv fn Runtime.dispatch(
             }
             if saved.is_none() {
                 let from_harness: Option<str> = (try latest_session_harness(item.target, item.harness_name)).ok().unwrap_or(.None)
-                let reason: HandoffReason = if r.store.state.is_adopted_thread(item.target) && from_harness.is_none() {
+                let has_local_turns = (try has_prior_local_turn_entries(item.target, item.revision)).ok() ?? true
+                let reason: HandoffReason = if r.store.state.is_adopted_thread(item.target) && item.context_since.value == 0u64 && !has_local_turns && from_harness.is_none() {
                     .MachineTransfer
                 } else if from_harness.is_some() {
                     .HarnessSwitch
@@ -1143,7 +1143,9 @@ priv fn run_serve_loop(
         let live_peers = r.peer_ids()
         if !live_peers.is_empty() {
             for id in live_peers {
+                let _ = ops.tick_watchdog(std.sys.Clock.now())
                 let handled: Option<bool> = try r.step(id, wall_now)
+                let _ = ops.tick_watchdog(std.sys.Clock.now())
                 match handled {
                     .Some(true) | .None => did_work = true
                     .Some(false) => {}
@@ -1215,8 +1217,9 @@ priv fn serve_loop(
     blob_dir: str,
     watch: std.sys.SignalWatcher,
     mut ops: ServerOps,
+    move activated: viz.transport.ActivatedSocket,
 ) needs { DiscordTransport, sql.Db, sql.sqlite.Sqlite, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    let r = Runtime.open(lock, sock_path, ops.machine(), ops.agents().to_owned(), .Some(blob_dir.clone()), viz.contract.BlobLimits {}, ops.activated_fd())?
+    let r = Runtime.open(lock, sock_path, ops.machine(), ops.agents().to_owned(), .Some(blob_dir.clone()), viz.contract.BlobLimits {}, move activated)?
     let workers = Vec.new_linear<Worker>()
     let pool = WarmPool.new(ops.warm_limits())
     let discord = DiscordDriver.new(ops.discord())
@@ -1250,10 +1253,14 @@ priv fn open_store_and_serve(
     blob_dir: str,
     watch: std.sys.SignalWatcher,
     mut ops: ServerOps,
+    move activated: viz.transport.ActivatedSocket,
 ) needs { DiscordTransport, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    let act = move activated
+    defer viz.transport.ActivatedSocket.close(move act)
     try {
         provide { sql.sqlite.Open(db_path, .{}) } {
-            serve_loop(lock, sock_path, blob_dir, watch, mut ops)?
+            let taken = std.mem.replace(mut act, viz.transport.ActivatedSocket.none())
+            serve_loop(lock, sock_path, blob_dir, watch, mut ops, move taken)?
         }
     } catch {
         Error.Locked => fail .Locked
@@ -1266,8 +1273,12 @@ priv fn open_store_and_serve(
     }
 }
 
-pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ReloadError, std.sys.IoError } {
-    let systemd = SystemdBridge.from_current_process_or_disabled()
+pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ReloadError, SystemdStartupError, std.sys.IoError } {
+    let systemd = SystemdBridge.from_current_process() catch {
+        err => fail SystemdStartupError.Protocol(err)
+    }
+    let activated = systemd.take_activated_socket()?
+    defer viz.transport.ActivatedSocket.close(move activated)
     let ops = ServerOps.from_file(state, config, move systemd)?
     let watch = std.sys.Signals.open([.Term, .Int])?
     defer std.sys.Signals.close(move watch)?
@@ -1285,12 +1296,13 @@ pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, st
         defer std.sync.Channel.release(move rest_in)
         defer std.sync.Sink.release(move rest_out_tx)
         defer live_ws_cmd_channel_release(move ws_cmd_in)
+        let taken_act = std.mem.replace(mut activated, viz.transport.ActivatedSocket.none())
         let exit_err: ServeExit = scope {
             let rest_worker = fork { live_rest_worker(rest_in, rest_out_tx) }
             let ws_worker = fork { live_ws_supervisor(ws_cmd_in) }
             let res: ServeExit = provide { LiveDiscordTransport(move bus) } {
                 try {
-                    open_store_and_serve(db_path, lock, sock_path, blob_dir, watch, mut ops)?
+                    open_store_and_serve(db_path, lock, sock_path, blob_dir, watch, mut ops, move taken_act)?
                     .Ok
                 } catch {
                     Error.Locked => .Runtime(.Locked)

@@ -8,6 +8,8 @@ pub const MAX_TRANSFER_DIRTY_FILES: u64 = 4096u64
 pub const MAX_TRANSFER_COMMITS: u64 = 4096u64
 /// Maximum number of transcript entries carried in a transfer bundle.
 pub const MAX_TRANSFER_ENTRIES: u64 = 2048u64
+/// Maximum byte length of a prompt text payload.
+pub const MAX_PROMPT_BYTES: u64 = 2_097_152u64
 
 /// Validated non-empty UUID or transfer identifier used for idempotent cross-machine moves.
 @derive(Eq, Ord, Hash, bind.Pack)
@@ -66,11 +68,13 @@ pub fn TransferId.view_str(id: TransferId) -> view str from { id } {
 @derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
 pub enum TransferStage { Prepared, PayloadStaged, Adopted, SourceArchived, Aborted }
 
-/// Returns whether this stage is terminal (`SourceArchived` or `Aborted`).
-pub fn TransferStage.is_terminal(s: TransferStage) -> bool { s is .SourceArchived | .Aborted }
-
 /// Returns whether destination ownership has been durably established.
 pub fn TransferStage.is_adopted(s: TransferStage) -> bool { s is .Adopted | .SourceArchived }
+
+/// Controls whether `TransferAbort` requires an existing source record or also durably
+/// tombstones an unknown `TransferId` (used on Destination first to close `--abort` TOCTOU races).
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub enum TransferAbortMode { ExistingOnly, TombstoneIfUnknown }
 
 pub fn TransferStage.as_str(s: TransferStage) -> str {
     match s {
@@ -154,14 +158,6 @@ pub struct TransferRecord {
     pub updated_at: Timestamp
 }
 
-/// Returns the adopted destination `TransferLocation` once destination ownership is recorded.
-pub fn TransferRecord.destination(r: TransferRecord) -> Option<TransferLocation> {
-    match r.dest_target {
-        .Some(target) => .Some(TransferLocation { machine: r.manifest.dest_machine, target })
-        .None => .None
-    }
-}
-
 /// Persisted forwarding entry mapping an archived source thread to its adopted destination.
 @derive(Copy, Eq, Ord, Hash, bind.Pack)
 pub struct ForwardingEntry {
@@ -169,18 +165,39 @@ pub struct ForwardingEntry {
     pub moved_to: TransferLocation
 }
 
-/// Deterministic serializable snapshot of all transfer records and forwarding pointers.
+/// Deterministic serializable snapshot of all transfer records, forwarding pointers,
+/// and durable destination abort tombstones.
 @derive(Eq, bind.Pack)
 pub struct TransferSnapshot {
     pub records: Vec<TransferRecord> = []
     pub forwarding: Vec<ForwardingEntry> = []
+    pub aborted_ids: Vec<TransferId> = []
+}
+
+/// Exhaustive kind of a timer transported across a cross-machine move.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+pub enum TransferTimerKind { Once, Repeating }
+
+pub fn TransferTimerKind.as_str(k: TransferTimerKind) -> str {
+    match k {
+        .Once => "once"
+        .Repeating => "repeating"
+    }
+}
+
+pub fn TransferTimerKind.from_str(raw: str) -> Option<TransferTimerKind> {
+    match raw {
+        "once" => .Some(.Once)
+        "repeating" => .Some(.Repeating)
+        _ => .None
+    }
 }
 
 /// Serializable timer state transported with a cross-machine thread move.
 @derive(Eq, bind.Pack, std.Json)
 pub struct TransferTimer {
     pub id: u64
-    pub kind: str
+    pub kind: TransferTimerKind
     pub name: str
     pub cron: str
     pub tz: str
@@ -191,7 +208,47 @@ pub struct TransferTimer {
 
 impl std.Show for TransferTimer {
     fn show(r: TransferTimer, mut s: str) {
-        s.push("TransferTimer { id: ${r.id}, kind: ${r.kind}, name: ${r.name}, cron: ${r.cron}, tz: ${r.tz}, prompt: <redacted ${r.prompt.len()} bytes>, due_at: ${r.due_at}, next_due: ${r.next_due} }")
+        s.push("TransferTimer { id: ${r.id}, kind: ${r.kind.as_str()}, name: ${r.name}, cron: ${r.cron}, tz: ${r.tz}, prompt: <redacted ${r.prompt.len()} bytes>, due_at: ${r.due_at}, next_due: ${r.next_due} }")
+    }
+}
+
+/// Exhaustive kind of a transcript entry transported across a cross-machine move.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack, std.Json)
+pub enum TransferEntryKind {
+    Prompt
+    Assistant
+    Accepted
+    Started
+    Stopping
+    Done
+    Cancelled
+    Interrupted
+}
+
+pub fn TransferEntryKind.as_str(k: TransferEntryKind) -> str {
+    match k {
+        .Prompt => "prompt"
+        .Assistant => "assistant"
+        .Accepted => "accepted"
+        .Started => "started"
+        .Stopping => "stopping"
+        .Done => "done"
+        .Cancelled => "cancelled"
+        .Interrupted => "interrupted"
+    }
+}
+
+pub fn TransferEntryKind.from_str(raw: str) -> Option<TransferEntryKind> {
+    match raw {
+        "prompt" => .Some(.Prompt)
+        "assistant" => .Some(.Assistant)
+        "accepted" => .Some(.Accepted)
+        "started" => .Some(.Started)
+        "stopping" => .Some(.Stopping)
+        "done" => .Some(.Done)
+        "cancelled" => .Some(.Cancelled)
+        "interrupted" => .Some(.Interrupted)
+        _ => .None
     }
 }
 
@@ -200,12 +257,12 @@ impl std.Show for TransferTimer {
 @derive(Eq, bind.Pack, std.Json)
 pub struct TransferEntry {
     pub turn: u64
-    pub kind: str
+    pub kind: TransferEntryKind
     pub body: str
 }
 
 impl std.Show for TransferEntry {
     fn show(e: TransferEntry, mut s: str) {
-        s.push("TransferEntry { turn: ${e.turn}, kind: ${e.kind}, body: <redacted ${e.body.len()} bytes> }")
+        s.push("TransferEntry { turn: ${e.turn}, kind: ${e.kind.as_str()}, body: <redacted ${e.body.len()} bytes> }")
     }
 }

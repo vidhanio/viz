@@ -806,6 +806,11 @@ fn Store.drain_wakeups(mut s: Store, now: viz.contract.Timestamp) -> Vec<viz.con
     targets
 }
 
+@derive(Copy, sql.Row)
+priv struct CountRow {
+    priv n: u64
+}
+
 priv fn upsert_transfer_record_tx(
     mut tx: sql.Tx,
     record: view viz.contract.TransferRecord,
@@ -838,14 +843,20 @@ ON CONFLICT(id) DO UPDATE SET
     stage = excluded.stage,
     updated_at = excluded.updated_at
 """)?
-    let _ = tx.exec(sql"DELETE FROM transfer_items WHERE transfer_id=$id")?
-    for i in 0u64..record.manifest.dirty_files.len() {
-        let val = record.manifest.dirty_files[i]
-        let _ = tx.exec(sql"INSERT INTO transfer_items(transfer_id, kind, position, value) VALUES($id, 'dirty_file', $i, $val)")?
+    // Transfer items (dirty_files, local_commits) are immutable once written for a TransferId.
+    let existing_items: u64 = match tx.query_opt<CountRow>(sql"SELECT COUNT(*) AS n FROM transfer_items WHERE transfer_id=$id")? {
+        .Some(row) => row.n
+        .None => 0u64
     }
-    for i in 0u64..record.manifest.local_commits.len() {
-        let val = record.manifest.local_commits[i]
-        let _ = tx.exec(sql"INSERT INTO transfer_items(transfer_id, kind, position, value) VALUES($id, 'local_commit', $i, $val)")?
+    if existing_items == 0u64 {
+        for i in 0u64..record.manifest.dirty_files.len() {
+            let val = record.manifest.dirty_files[i]
+            let _ = tx.exec(sql"INSERT INTO transfer_items(transfer_id, kind, position, value) VALUES($id, 'dirty_file', $i, $val)")?
+        }
+        for i in 0u64..record.manifest.local_commits.len() {
+            let val = record.manifest.local_commits[i]
+            let _ = tx.exec(sql"INSERT INTO transfer_items(transfer_id, kind, position, value) VALUES($id, 'local_commit', $i, $val)")?
+        }
     }
 }
 
@@ -858,7 +869,8 @@ priv fn persist_transfer_plan(
     let action = plan.action_view()
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         let changed = match action {
-            .StageSource { .. } | .AbortSource { .. } => {
+            .Noop(_) | .NoopTombstone { .. } => return true
+            .StageSource { .. } | .AbortSource { .. } | .AbortTombstone { .. } => {
                 tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
             }
             .AdoptDestination(act) => {
@@ -874,6 +886,7 @@ priv fn persist_transfer_plan(
         }
         if changed == 0 { return false }
         match action {
+            .Noop(_) | .NoopTombstone { .. } => {}
             .StageSource { record } => {
                 upsert_transfer_record_tx(mut tx, record)?
             }
@@ -896,9 +909,9 @@ priv fn persist_transfer_plan(
                     let cursor = act.base_cursor + i
                     let entry_pos = i + 1u64
                     let mapped_turn = act.entry_turns[i]
-                    let kind = ent.kind
+                    let kind = ent.kind.as_str()
                     let body = ent.body
-                    let indexed: u64 = if !body.is_empty() && (kind == "prompt" || kind == "assistant" || kind == "interrupted") { 1u64 } else { 0u64 }
+                    let indexed: u64 = if !body.is_empty() && (ent.kind is .Prompt | .Assistant | .Interrupted) { 1u64 } else { 0u64 }
                     let _ = tx.exec(sql"INSERT INTO entries(cursor, project_id, thread_id, turn, entry, kind, body, session, sequence, indexed) VALUES($cursor, $pid, $tid, $mapped_turn, $entry_pos, $kind, $body, '0', '0', $indexed)")?
                     if indexed == 1u64 {
                         let _ = tx.exec(sql"INSERT INTO entries_fts(rowid, body) VALUES($cursor, $body)")?
@@ -926,6 +939,11 @@ priv fn persist_transfer_plan(
             .AbortSource { record } => {
                 upsert_transfer_record_tx(mut tx, record)?
             }
+            .AbortTombstone { id, at } => {
+                let tid = id.value
+                let at_val = at.value
+                let _ = tx.exec(sql"INSERT OR IGNORE INTO transfer_aborts(id, aborted_at) VALUES($tid, $at_val)")?
+            }
         }
         true
     })?
@@ -935,7 +953,7 @@ fn Store.commit_transfer_plan(
     mut s: Store,
     move plan: viz.server.TransferPlan,
     mut zones: Map<str, time.TimeZone>,
-) -> viz.contract.TransferRecord needs { sql.Db, std.sys.Fs } fails { Error } {
+) -> Option<viz.contract.TransferRecord> needs { sql.Db, std.sys.Fs } fails { Error } {
     if plan.is_noop() {
         let .Some(rec) = s.state.commit_transfer(move plan) else { fail .Stale }
         return rec

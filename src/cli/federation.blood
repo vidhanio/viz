@@ -30,7 +30,7 @@ priv struct FederatedThreadJson {
     priv wipe_gen: u64
     priv context_since: u64
     priv archived: bool
-    @std.Json(omit_empty) priv moved_to: Option<MovedToJson> = .None
+    @std.Json(omit_empty) priv moved_to: Option<TransferEndpointJson> = .None
     priv cwd: str
     priv inherits: bool
     priv next: SelectionJson
@@ -494,8 +494,8 @@ priv fn fed_collect_threads(
         } else {
             t.cwd.clone()
         }
-        let moved_to: Option<MovedToJson> = match t.moved_to {
-            .Some(loc) => .Some(MovedToJson {
+        let moved_to: Option<TransferEndpointJson> = match t.moved_to {
+            .Some(loc) => .Some(TransferEndpointJson {
                 machine: loc.machine.value,
                 project: loc.target.project.value,
                 thread: loc.target.thread.value,

@@ -170,7 +170,15 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
         .Archive | .Restore => {
             if project { fail .Invalid }
             for t in s.snapshot.catalog.threads {
-                if t.target == target && t.archived == (intent is .Archive) { fail .Invalid }
+                if t.target == target {
+                    if t.archived == (intent is .Archive) { fail .Invalid }
+                    if intent is .Restore {
+                        let loc = viz.contract.TransferLocation { machine: s.snapshot.machine, target }
+                        if t.moved_to.is_some() || s.transfers.is_source_archived(loc) {
+                            fail .Invalid
+                        }
+                    }
+                }
             }
         }
         .Delete(revision) => {

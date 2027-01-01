@@ -178,14 +178,26 @@ priv fn validate_thread(s: cli.Spec, cmd: cli.CmdId, move action: ThreadAction, 
     match move action {
         .Move { dir, inherit, to, transfer_id, project, dest_dir, abort, thread } => {
             if to is .Some(dest_m) {
+                let resolved_opt = match resolve_thread_target(move thread, caller) {
+                    .Resolved(t) => t
+                    .Invalid(out) => return out
+                }
+                let .Some(resolved_thread) = resolved_opt else {
+                    return refuse_cmd(s, cmd, "missing THREAD (or set VIZ_THREAD)")
+                }
                 if dir.is_some() || inherit {
                     return refuse_cmd(s, cmd, "--to cannot be combined with --dir or --inherit")
                 }
                 if dest_dir is .Some(d) && !is_abs_dir(d) {
                     return refuse_cmd(s, cmd, "--dest-dir PATH must be an absolute directory path")
                 }
-                if abort && transfer_id.is_none() {
-                    return refuse_cmd(s, cmd, "--abort requires --transfer-id ID")
+                if abort {
+                    if transfer_id.is_none() {
+                        return refuse_cmd(s, cmd, "--abort requires --transfer-id ID")
+                    }
+                    if project.is_some() || dest_dir.is_some() {
+                        return refuse_cmd(s, cmd, "--abort cannot be combined with --project or --dest-dir")
+                    }
                 }
                 let src_label = match machine {
                     .Some(m) => std.text.ascii_lower_str(m.value)
@@ -198,7 +210,7 @@ priv fn validate_thread(s: cli.Spec, cmd: cli.CmdId, move action: ThreadAction, 
                     args: TransferMoveArgs {
                         source_machine: move machine,
                         dest_machine: move dest_m,
-                        thread,
+                        thread: resolved_thread,
                         transfer_id,
                         dest_project: project,
                         dest_dir,
@@ -209,6 +221,9 @@ priv fn validate_thread(s: cli.Spec, cmd: cli.CmdId, move action: ThreadAction, 
             }
             if transfer_id.is_some() || project.is_some() || dest_dir.is_some() || abort {
                 return refuse_cmd(s, cmd, "--transfer-id, --project, --dest-dir, and --abort require --to MACHINE")
+            }
+            let .Some(explicit_thread) = thread else {
+                return refuse_cmd(s, cmd, "missing THREAD")
             }
             if dir.is_none() && !inherit {
                 return refuse_cmd(s, cmd, "expected either --dir PATH, --inherit, or --to MACHINE")
@@ -224,7 +239,7 @@ priv fn validate_thread(s: cli.Spec, cmd: cli.CmdId, move action: ThreadAction, 
                 project: .None,
                 dest_dir: .None,
                 abort: false,
-                thread,
+                thread: .Some(explicit_thread),
             }), move machine, json)
         }
         .Set { harness: .None, model: .None, effort: .None, preset: .None, .. } => {

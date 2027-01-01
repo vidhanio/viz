@@ -46,7 +46,10 @@ pub enum Request {
         dest_machine: viz.contract.Machine
         dest_target: viz.contract.Target
     }
-    TransferAbort { id: viz.contract.TransferId }
+    TransferAbort {
+        id: viz.contract.TransferId
+        mode: viz.contract.TransferAbortMode = .ExistingOnly
+    }
 }
 
 @derive(Eq, bind.Pack)
@@ -73,6 +76,10 @@ pub enum Response {
         bundle_bytes: Vec<u8>
     }
     TransferDone(viz.contract.TransferRecord)
+    TransferAborted {
+        id: viz.contract.TransferId
+        record: Option<viz.contract.TransferRecord>
+    }
     TransferRefused(viz.contract.TransferRefusal)
 }
 

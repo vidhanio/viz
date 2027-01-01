@@ -6,7 +6,7 @@ test "systemd bridge is a clean no-op when systemd env vars are absent" {
     provide { std.sys.Env.Fixed(move env_map) } {
         let bridge = SystemdBridge.from_env(4242)?
         assert(!bridge.is_notify_enabled())
-        assert(bridge.activated_fd().is_none())
+        assert(bridge.activation.is_none())
         assert(bridge.session.watchdog().is_none())
     }
 }
@@ -23,7 +23,8 @@ test "systemd bridge parses activation, watchdog, and formats systemd-notify arg
     provide { std.sys.Env.Fixed(move env_map) } {
         let bridge = SystemdBridge.from_env(777)?
         assert(bridge.is_notify_enabled())
-        assert(bridge.activated_fd() == .Some(3))
+        let .Some(act) = bridge.activation else { assert(false); return }
+        assert(act.fds == [3])
         assert(bridge.session.watchdog() == .Some(systemd.WatchdogSchedule {
             timeout_usec: 60_000_000,
             heartbeat_usec: 30_000_000,
@@ -50,5 +51,41 @@ test "systemd bridge parses activation, watchdog, and formats systemd-notify arg
         assert(bridge.session.tick_watchdog(20_000_000).is_empty())
         let wd = bridge.session.tick_watchdog(31_000_000)
         assert(wd == [.Watchdog])
+    }
+}
+
+test "systemd bridge rejects malformed env vars and LISTEN_FDS > 1 cleanly" {
+    let bad_fds_env = std.sys.EnvMap.from([
+        ("LISTEN_PID", "777"),
+        ("LISTEN_FDS", "bogus"),
+    ])?
+    provide { std.sys.Env.Fixed(move bad_fds_env) } {
+        assert((try SystemdBridge.from_env(777)) is .Err(.InvalidListenFds { .. }))
+    }
+
+    let bad_wd_env = std.sys.EnvMap.from([
+        ("WATCHDOG_PID", "777"),
+        ("WATCHDOG_USEC", "not-a-number"),
+    ])?
+    provide { std.sys.Env.Fixed(move bad_wd_env) } {
+        assert((try SystemdBridge.from_env(777)) is .Err(.InvalidWatchdogUsec { .. }))
+    }
+
+    let multi_fds_env = std.sys.EnvMap.from([
+        ("LISTEN_PID", "777"),
+        ("LISTEN_FDS", "2"),
+    ])?
+    provide { std.sys.Env.Fixed(move multi_fds_env), std.sys.Net.Live } {
+        let bridge = SystemdBridge.from_env(777)?
+        // Passing LISTEN_FDS=2 fails with TooManyActivatedFds cleanly.
+        let got = try {
+            let sock = bridge.take_activated_socket()?
+            viz.transport.ActivatedSocket.close(move sock)
+            false
+        } catch {
+            SystemdStartupError.TooManyActivatedFds { count } => count == 2u64
+            SystemdStartupError.Protocol(_) | SystemdStartupError.InvalidActivatedFd { .. } => false
+        }
+        assert(got)
     }
 }

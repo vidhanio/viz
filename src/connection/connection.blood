@@ -79,7 +79,10 @@ fn ProtocolState.accept_wire_response(
             if !(req is .TransferPrepare { .. }) { fail .OutOfOrder }
         }
         .TransferDone(_) => {
-            if !(req is .TransferAdopt { .. } | .TransferArchiveSource { .. } | .TransferAbort { .. }) { fail .OutOfOrder }
+            if !(req is .TransferAdopt { .. } | .TransferArchiveSource { .. }) { fail .OutOfOrder }
+        }
+        .TransferAborted { .. } => {
+            if !(req is .TransferAbort { .. }) { fail .OutOfOrder }
         }
         .TransferRefused(_) => {
             if !(req is .TransferStatus(_) | .TransferPrepare { .. } | .TransferAdopt { .. } | .TransferArchiveSource { .. } | .TransferAbort { .. }) {
@@ -132,7 +135,7 @@ fn ProtocolState.apply_response(
             .Idle
         }
         .Usage(_) | .Connectors(_) | .BlobStored(_) | .BlobData { .. } | .BlobsCleaned { .. } | .Refused(_)
-        | .TransferState(_) | .TransferStaged { .. } | .TransferDone(_) | .TransferRefused(_) => fail .OutOfOrder
+        | .TransferState(_) | .TransferStaged { .. } | .TransferDone(_) | .TransferAborted { .. } | .TransferRefused(_) => fail .OutOfOrder
     }
 }
 
@@ -368,22 +371,6 @@ pub fn Connection.get_blob(
 ) -> BlobPayload needs { std.sys.Net } fails { BlobFailure } {
     let res = link.blob_roundtrip(.GetBlob(digest.clone()))?
     decode_get_blob(move res)?
-}
-
-@derive(Eq)
-pub struct TransferStagedPayload {
-    pub record: viz.contract.TransferRecord
-    pub digest: viz.contract.BlobDigest
-    pub bundle_bytes: Vec<u8>
-}
-
-@derive(Eq, Show)
-pub enum TransferFailure {
-    Lost
-    TimedOut
-    Capacity
-    Incompatible(str)
-    Refused(viz.contract.TransferRefusal)
 }
 
 pub fn Connection.cleanup_blobs(

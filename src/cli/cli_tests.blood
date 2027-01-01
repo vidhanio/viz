@@ -307,10 +307,10 @@ test "project and thread catalog subcommands use flags, cwd default, universal -
     assert(parse(["thread", "rename", "4", "Parent"]) is .Run { command: .Thread(.Rename { thread: .Id(4), title: "Parent" }), json: false })
     assert(parse(["thread", "rename", "4", "Parent", "--json"]) is .Run { command: .Thread(.Rename { thread: .Id(4), title: "Parent" }), json: true })
     assert(parse(["--json", "thread", "rename", "4", "Parent"]) is .Run { command: .Thread(.Rename { thread: .Id(4), title: "Parent" }), json: true })
-    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false }), json: false })
-    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old", "--json"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false }), json: true })
-    assert(parse(["thread", "move", "Parent", "--inherit"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .None, inherit: true }), json: false })
-    assert(parse(["--json", "thread", "move", "Parent", "--inherit"]) is .Run { command: .Thread(.Move { thread: .Name("Parent"), dir: .None, inherit: true }), json: true })
+    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old"]) is .Run { command: .Thread(.Move { thread: .Some(.Name("Parent")), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false }), json: false })
+    assert(parse(["thread", "move", "Parent", "--dir", "/tmp/old", "--json"]) is .Run { command: .Thread(.Move { thread: .Some(.Name("Parent")), dir: .Some(DirArg { value: "/tmp/old" }), inherit: false }), json: true })
+    assert(parse(["thread", "move", "Parent", "--inherit"]) is .Run { command: .Thread(.Move { thread: .Some(.Name("Parent")), dir: .None, inherit: true }), json: false })
+    assert(parse(["--json", "thread", "move", "Parent", "--inherit"]) is .Run { command: .Thread(.Move { thread: .Some(.Name("Parent")), dir: .None, inherit: true }), json: true })
     assert_usage_error(["thread", "move", "Parent"])
     assert_usage_error(["thread", "move", "Parent", "--dir", "/tmp/old", "--inherit"])
     assert(parse(["thread", "archive", "Child"]) is .Run { command: .Thread(.Archive { thread: .Name("Child") }), json: false })
@@ -1520,6 +1520,40 @@ test "Phase 2j: viz thread move --to parses cross-machine flags and rejects inva
         command: .Thread(.Move { dir: .None, inherit: true, to: .None, .. }),
         json: false,
     })
+
+    // THREAD defaults to VIZ_THREAD on `viz thread move --to`, while local `--dir`/`--inherit` still require explicit THREAD.
+    assert(parse(["thread", "move", "--to", "remote"], .Valid(PositiveId { value: 7 })) is .TransferMove {
+        args: TransferMoveArgs {
+            source_machine: .None,
+            dest_machine: MachineArg { value: "remote" },
+            thread: .Id(7),
+            transfer_id: .None,
+            dest_project: .None,
+            dest_dir: .None,
+            abort: false,
+        },
+        json: false,
+    })
+    assert_usage_error(["thread", "move", "--dir", "/tmp/work"], .Valid(PositiveId { value: 7 }))
+    assert_usage_error(["thread", "move", "--to", "remote"])
+
+    // `--abort` cannot be combined with `--project` or `--dest-dir`.
+    assert_usage_error(["thread", "move", "1", "--to", "remote", "--transfer-id", "xfer-1", "--abort", "--project", "local"])
+    assert_usage_error(["thread", "move", "1", "--to", "remote", "--transfer-id", "xfer-1", "--abort", "--dest-dir", "/tmp/d"])
+
+    // Retry command shell-quotes arguments safely.
+    let quoted_retry = format_retry_command(TransferMoveArgs {
+        source_machine: .None,
+        dest_machine: MachineArg { value: "remote" },
+        thread: .Name("My Thread '1'"),
+        transfer_id: .None,
+        dest_project: .Some(.Name("Proj A")),
+        dest_dir: .Some(DirArg { value: "/tmp/my dir" }),
+        abort: false,
+    }, "xfer-q-1")
+    assert(quoted_retry.contains(std.os.shell_quote("My Thread '1'")))
+    assert(quoted_retry.contains(std.os.shell_quote("/tmp/my dir")))
+    assert(quoted_retry.contains(std.os.shell_quote("Proj A")))
 
     // Invalid flag combinations rejected at parse time (exit 2).
     assert_usage_error(["thread", "move", "1"])
