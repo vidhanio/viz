@@ -187,3 +187,39 @@ test "Stream.receive preserves waiting state and partial frame bytes across Woul
         assert(!stream.waiting && stream.decoder.is_empty())
     }
 }
+
+@tag("host")
+test "connected local socket peer sitting idle for 1 hour of virtual time is NOT disconnected" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("idle-ok")?
+        let listener = Listener.bind(path)?
+        defer Listener.close(move listener)?
+
+        let client = Stream.connect(path)?
+        defer Stream.close(move client)
+        let t0 = 1_000_000_000u64
+        let peer_id = listener.accept(t0)?
+
+        // Complete Hello/Welcome handshake.
+        client.send(.Hello(VERSION))?
+        assert(listener.read(peer_id, t0)? == .Some(.Hello(VERSION)))
+        let machine = viz.core.Machine { value: 1 }
+        let store = viz.core.StoreId { value: 7 }
+        listener.write(peer_id, .Welcome(machine, store), t0)?
+        assert(client.receive()? == .Welcome(machine, store))
+
+        // Sweep after 1 hour (3_600s) of complete inactivity — idle peer MUST stay connected!
+        let one_hour_later = t0 + 3_600_000_000_000u64
+        let dropped = listener.sweep_stalled(one_hour_later)
+        assert(dropped.is_empty())
+        assert(listener.connections() == [peer_id])
+
+        // Peer still exchanges frames cleanly after 1 hour idle.
+        client.send(.Next {})?
+        assert(listener.read(peer_id, one_hour_later)? == .Some(.Next {}))
+        listener.write(peer_id, .Idle, one_hour_later)?
+        assert(client.receive()? == .Idle)
+    }
+}

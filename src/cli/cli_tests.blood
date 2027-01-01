@@ -24,8 +24,8 @@ test "cli.Value parsers validate domain constraints and reject NUL/overflow/empt
     assert(PositiveId.parse("1")? == PositiveId { value: 1 })
     assert((try PositiveId.parse("0")).is_err() && (try PositiveId.parse("-1")).is_err() && (try PositiveId.parse("abc")).is_err())
 
-    assert(PageLimit.parse("1")? == PageLimit { value: 1 } && PageLimit.parse("200")? == PageLimit { value: 200 })
-    assert((try PageLimit.parse("0")).is_err() && (try PageLimit.parse("201")).is_err())
+    assert(PageLimit.parse("1")? == PageLimit { value: 1 } && PageLimit.parse("200")? == PageLimit { value: 200 } && PageLimit.parse("500")? == PageLimit { value: 500 })
+    assert((try PageLimit.parse("0")).is_err() && (try PageLimit.parse("-1")).is_err())
 
     assert(CursorArg.parse("0")? == CursorArg { value: 0 } && (try CursorArg.parse("-1")).is_err())
 
@@ -74,8 +74,9 @@ test "core command parsing, flag conflicts, stdin dash, and offline validation" 
     // show & search & usage mutual exclusions
     assert(parse(["show", "1"]) is .Client { command: .Show { thread: .Id(1), mode: .Full, limit: .None }, json: false, .. })
     assert(parse(["show", "1", "--limit", "5", "--json"]) is .Client { command: .Show { thread: .Id(1), mode: .Latest, limit: .Some(PageLimit { value: 5 }) }, json: true, .. })
+    assert(parse(["show", "1", "--limit", "500", "--json"]) is .Client { command: .Show { thread: .Id(1), mode: .Latest, limit: .Some(PageLimit { value: 500 }) }, json: true, .. })
     assert(parse(["search", "' OR 1=1 --", "--before", "0"]) is .Client { command: .Search(SearchArgs { term: "' OR 1=1 --", scope: .All, before: .Some(CursorArg { value: 0 }), limit: .None }), .. })
-    let bad_qs: Vec<Vec<str>> = [["show", "1", "--before", "9", "--after", "1"], ["show", "1", "--at", "9", "--turn", "1"], ["show", "1", "--limit", "201"], ["search", ""], ["search", "x", "--thread", "1", "--project", "Atlas"], ["usage", "--thread", "1", "--project", "Atlas"]]
+    let bad_qs: Vec<Vec<str>> = [["show", "1", "--before", "9", "--after", "1"], ["show", "1", "--at", "9", "--turn", "1"], ["show", "1", "--limit", "0"], ["search", ""], ["search", "x", "--thread", "1", "--project", "Atlas"], ["usage", "--thread", "1", "--project", "Atlas"]]
     for bad_q in bad_qs {
         assert_usage_error(bad_q)
     }
@@ -174,7 +175,7 @@ test "Phase 2i: --machine, --all-machines, VIZ_THREAD remote isolation, and loca
     // --all-machines routing & conflicts (--machine conflict, per-machine cursor/thread/numeric-project refusal).
     assert(parse(["--json", "machines"]) is .Federated { command: .Machines, json: true })
     assert(parse(["search", "alpha", "--all-machines", "--project", "local", "--limit", "5", "--json"]) is .Federated {
-        command: .Search(SearchArgs { scope: .Project(.Name("local")), limit: .Some(PageLimit { value: 5 }), .. }),
+        command: .Search(FederatedSearchArgs { project: .Some(.Name("local")), limit: .Some(PageLimit { value: 5 }), .. }),
         json: true,
     })
     let bad_feds: Vec<Vec<str>> = [
@@ -250,7 +251,7 @@ test "pre-mutation validation, wait deleted detection, stdin decoding, literal s
     assert(format_disposition_text(client, .Steering(viz.core.QueueId { value: 6 })) == "steered #6\n")
 
     // viz wait detects deleted threads instead of reporting idle.
-    let deleted = wait_state_for(client, .None, 42)
+    let deleted = wait_state_meta(client, .None, 42).row
     assert(deleted.status == "deleted" && deleted.ready && wait_has_deleted([deleted]))
 
     // Stdin prompt decoding rejects invalid UTF-8, empty/whitespace, and embedded NUL.

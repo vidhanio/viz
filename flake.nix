@@ -112,8 +112,6 @@
                         default_harness = "claude";
                         sessions = {
                           idle_timeout = "15m";
-                          max_idle = 8;
-                          max_background = 4;
                         };
                         harnesses.claude = {
                           program = "claude-agent-acp";

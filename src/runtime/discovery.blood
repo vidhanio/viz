@@ -232,7 +232,6 @@ priv fn merge_discovered_harness(spec: viz.core.HarnessSpec, version: u64, optio
         }
     }
     if !changed { return .None }
-    next.generation = viz.core.ProbeGen { value: spec.generation.value + 1 }
     .Some(next)
 }
 

@@ -74,7 +74,7 @@ priv fn gen_fts_case(mut t: std.Tape) -> FtsSearchCase {
     FtsSearchCase { docs, query }
 }
 
-priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, Error, viz.runtime.wire.Error, NotFound } {
+priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, Error, NotFound } {
     let machine = viz.core.Machine { value: 77 }
     let has_head = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 1
     let store = if has_head {

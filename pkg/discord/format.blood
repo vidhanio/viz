@@ -10,9 +10,6 @@ pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024
 /// Maximum number of attachments allowed on a single Discord message.
 pub const MAX_FILES_PER_MESSAGE: u64 = 10
 
-/// Maximum allowed attachment filename length in bytes.
-pub const MAX_FILENAME_BYTES: u64 = 255
-
 /// Zero-width space used to neutralize accidental or spoofed mentions.
 priv const ZWS: str = "\u{200B}"
 
@@ -222,14 +219,6 @@ pub fn encode_emoji_path(emoji: Emoji) -> str {
     encoded
 }
 
-/// A validated upload with a safe filename and resolved MIME content type.
-@derive(Eq, Show)
-pub struct ValidatedFile {
-    pub filename: str
-    pub content_type: str
-    pub bytes: Vec<u8>
-}
-
 /// Validates attachment filename, size limit, and resolves MIME type without copying file bytes.
 fn validate_file_meta(
     filename: str,
@@ -241,7 +230,7 @@ fn validate_file_meta(
         fail .Limit("attachment exceeds maximum size of $max_bytes bytes")
     }
     let name = filename.trim()
-    if name.is_empty() || name.len() > MAX_FILENAME_BYTES {
+    if name.is_empty() {
         fail .Malformed("invalid attachment filename")
     }
     if name == "." || name == ".." {
@@ -264,12 +253,6 @@ fn validate_file_meta(
         .None => std.mime.from_path(name) ?? std.mime.sniff(bytes)
     }
     (name, mime)
-}
-
-/// Validates attachment filename, size limit, and resolves MIME type via `std.mime`.
-pub fn validate_file(upload: FileUpload, max_bytes: u64 = MAX_FILE_BYTES) -> ValidatedFile fails { Error } {
-    let (filename, content_type) = validate_file_meta(upload.filename, upload.content_type, upload.bytes.view_of(), max_bytes)?
-    ValidatedFile { filename, content_type, bytes: upload.bytes.clone() }
 }
 
 priv fn is_ascii_content_type(s: str) -> bool {

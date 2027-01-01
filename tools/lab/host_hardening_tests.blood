@@ -6,7 +6,6 @@ namespace lab
 // - Optional projects: fresh server has 0 projects, projectless run/bot emit project=null, first project gets ID 1 + lead
 // - Two isolated servers with colliding thread IDs: nested CLI routing + secret stripping
 // - >32 KiB (40 KiB) untruncated replies across `viz run`, `viz send`, and `viz wait`
-// - Queue promotion at LIVE_TURNS capacity (32 active turns) without crashing daemon
 
 @tag("process")
 test "H1/H2: ACP model/effort set_config_option, bot instructions refresh, and projectless defaults" {
@@ -225,7 +224,7 @@ test "H1: >32 KiB (40 KiB) reply prints full untruncated output across viz run, 
             let server = proc_start_server(cfg)?
             errdefer proc_abort_server(move server)
 
-            // 1. Plain `viz run` (streaming + full fetch on output_truncated)
+            // 1. Plain `viz run` (untruncated streaming reply)
             let plain_run = proc_cli(cfg, ["run", body_40k.clone()])?
             assert(plain_run == "$expected_reply\n")
 
@@ -245,53 +244,6 @@ test "H1: >32 KiB (40 KiB) reply prints full untruncated output across viz run, 
             let wt0 = std.json.Cursor.new(wait_json).field("threads")?.index(0)?
             assert(wt0.field("status")?.as_str()? == "completed")
             assert(wt0.field("output")?.as_str()? == expected_reply)
-
-            server
-        }
-        proc_shutdown_server(move srv, cfg, "")?
-    }
-}
-
-@tag("process")
-test "H1: queue promotion at LIVE_TURNS capacity does not crash daemon and promotes as slots free" {
-    provide { ProcHost } {
-        let dir = std.r#test.TempDir.with_prefix("vcap-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg = proc_make_env(dir.path())?
-
-        let enc_agent = std.json.encode(cfg.agent_bin)
-        std.sys.write_text(cfg.config, "harness = $enc_agent\nacp_version = 2\n")?
-
-        let srv = {
-            let server = proc_start_server(cfg)?
-            errdefer proc_abort_server(move server)
-
-            // Saturate all LIVE_TURNS active slots with detached held turns.
-            let held_tids: Vec<u64> = []
-            for i in 1u64..=viz.core.LIVE_TURNS {
-                let res = proc_cli(cfg, ["run", "hold", "--title", "Hold-$i", "--detach", "--json"])?
-                held_tids.push(std.json.Cursor.new(res).field("thread")?.as_u64()?)
-            }
-
-            // Create two additional threads and queue prompts while all LIVE_TURNS slots are occupied.
-            let q_tid1 = std.json.Cursor.new(proc_cli(cfg, ["thread", "create", "QueuedCap1", "--json"])?).field("thread")?.as_u64()?
-            let q_tid2 = std.json.Cursor.new(proc_cli(cfg, ["thread", "create", "QueuedCap2", "--json"])?).field("thread")?.as_u64()?
-            let _ = proc_cli(cfg, ["send", "$q_tid1", "after-cap-1", "--queue", "--detach"])?
-            let _ = proc_cli(cfg, ["send", "$q_tid2", "after-cap-2", "--queue", "--detach"])?
-
-            // Verify both prompts stay queued while all LIVE_TURNS slots are occupied and daemon stays alive!
-            let q1 = proc_cli(cfg, ["queue", "list", "$q_tid1", "--json"])?
-            let q2 = proc_cli(cfg, ["queue", "list", "$q_tid2", "--json"])?
-            assert(proc_json_count(std.json.Cursor.new(q1))? == 1)
-            assert(proc_json_count(std.json.Cursor.new(q2))? == 1)
-            let list_at_cap = proc_cli(cfg, ["list", "--json"])?
-            assert(proc_json_count(std.json.Cursor.new(list_at_cap))? == viz.core.LIVE_TURNS + 2u64)
-
-            // Free ONE active slot while TWO queued threads are ready: promote_ready_queued MUST cap
-            // to available capacity instead of crashing, then promote the second once the first finishes!
-            let _ = proc_cli(cfg, ["stop", "${held_tids[0]}"])?
-            proc_show_contains(cfg, "$q_tid1", "started after-cap-1\n[completed]")?
-            proc_show_contains(cfg, "$q_tid2", "started after-cap-2\n[completed]")?
 
             server
         }

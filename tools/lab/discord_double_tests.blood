@@ -1,31 +1,31 @@
-namespace discord
+namespace lab
 
 test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, op7, op9, and fatal close" {
-    let token = BotToken.parse("gw-lifecycle-token")?
-    let bot_id = UserId.new(10)
-    let alice = UserId.new(20)
-    let ch = ChannelId.new(30)
+    let token = discord.BotToken.parse("gw-lifecycle-token")?
+    let bot_id = discord.UserId.new(10)
+    let alice = discord.UserId.new(20)
+    let ch = discord.ChannelId.new(30)
 
-    let server = LocalDiscord.new()
-    server.add_bot(bot_id, "bot", token)
-    server.add_user(alice, "alice", .Some("Alice"))
-    server.add_channel(ch, "general")
+    let server = ld_new()
+    ld_add_bot(mut server, bot_id, "bot", token)
+    ld_add_user(mut server, alice, "alice", .Some("Alice"))
+    ld_add_channel(mut server, ch, "general")
 
-    let gw = GatewaySession.new(token, Intents.default_bot())
+    let gw = discord.GatewaySession.new(token, discord.Intents.default_bot())
     assert(gw.phase() == .Disconnected)
-    assert(gw.connect_url() == GATEWAY_URL)
+    assert(gw.connect_url() == discord.GATEWAY_URL)
 
     // 1. Hello -> Identify -> Ready.
-    let hello = server.connect_gateway(10_000)
+    let hello = ld_connect_gateway(mut server, 10_000)
     assert(gw.receive(hello, 0, 500)?.is_none())
     assert(gw.phase() == .Connected)
-    assert(gw.next_deadline_ns() == .Some(5_000 * ratelimit.NS_PER_MS))
+    assert(gw.next_deadline_ns() == .Some(5_000 * 1_000_000u64))
 
     let out1 = gw.take_output()
     assert(out1.len() == 1)
     assert("${out1[0]}" == "<REDACTED>")
     assert(out1[0].expose().contains("\"op\":2"))
-    let reply1 = server.handle_gateway_frame(out1[0].expose().to_owned())
+    let reply1 = ld_handle_gateway_frame(mut server, out1[0].expose().to_owned())
     assert(reply1.close_code.is_none())
     let .Some(.Ready(ready)) = gw.receive(reply1.frames[0], 1_000, 1)? else { assert false; return }
     assert(ready.user.id == bot_id)
@@ -35,42 +35,42 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     assert(gw.connect_url() == "wss://gateway-us-east1-b.discord.gg/?v=10&encoding=json")
 
     // 2. Heartbeat -> ACK keeps session healthy.
-    assert(gw.tick(5_000 * ratelimit.NS_PER_MS, 2).is_none())
+    assert(gw.tick(5_000 * 1_000_000u64, 2).is_none())
     assert(gw.awaiting_ack())
     let hb = gw.take_output()
     assert(hb.len() == 1)
     assert(hb[0].expose() == "{\"op\":1,\"d\":1}")
-    let ack = server.handle_gateway_frame(hb[0].expose().to_owned()).frames[0].clone()
-    assert(gw.receive(ack, 5_100 * ratelimit.NS_PER_MS, 3)?.is_none())
+    let ack = ld_handle_gateway_frame(mut server, hb[0].expose().to_owned()).frames[0].clone()
+    assert(gw.receive(ack, 5_100 * 1_000_000u64, 3)?.is_none())
     assert(!gw.awaiting_ack())
 
     // 3. Zombie detection when server stops ACKing heartbeats.
-    server.set_zombie_mode(true)
-    let t_hb2 = 15_000 * ratelimit.NS_PER_MS
+    ld_set_zombie_mode(mut server, true)
+    let t_hb2 = 15_000 * 1_000_000u64
     assert(gw.tick(t_hb2, 4).is_none())
     assert(gw.awaiting_ack())
     let zombie_hb = gw.take_output()
-    assert(server.handle_gateway_frame(zombie_hb[0].expose().to_owned()).frames.is_empty())
+    assert(ld_handle_gateway_frame(mut server, zombie_hb[0].expose().to_owned()).frames.is_empty())
 
-    let t_hb3 = 25_000 * ratelimit.NS_PER_MS
+    let t_hb3 = 25_000 * 1_000_000u64
     let zombie_ev = gw.tick(t_hb3, 5)
     assert(zombie_ev is .Some(.ReconnectRequired { fresh: false, .. }))
     assert(gw.phase() == .Disconnected)
     assert(gw.can_resume())
 
     // 4. Missed message arrives while disconnected; Resume replays it (plus duplicate) without regressing seq!
-    server.set_zombie_mode(false)
-    server.set_duplicate_on_resume(true)
-    let missed_id = server.script_message(alice, ch, "missed while offline <@10>")?
-    let _ = server.drain_gateway_frames()
+    ld_set_zombie_mode(mut server, false)
+    ld_set_duplicate_on_resume(mut server, true)
+    let missed_id = ld_script_message(mut server, alice, ch, "missed while offline <@10>")?
+    let _ = ld_drain_gateway_frames(mut server)
 
-    let hello2 = server.connect_gateway(10_000)
+    let hello2 = ld_connect_gateway(mut server, 10_000)
     assert(gw.receive(hello2, t_hb3 + 1_000, 100)?.is_none())
     let out_resume = gw.take_output()
     assert(out_resume.len() == 1)
     assert(out_resume[0].expose().contains("\"op\":6"))
 
-    let resumed_reply = server.handle_gateway_frame(out_resume[0].expose().to_owned())
+    let resumed_reply = ld_handle_gateway_frame(mut server, out_resume[0].expose().to_owned())
     assert(resumed_reply.frames.len() >= 2)
     let saw_missed = false
     let saw_resumed = false
@@ -95,17 +95,17 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     assert(gw.seq() == .Some(high_seq))
 
     // 6. Op 7 Reconnect preserves session for Resume and subsequent resumable close (4000) does NOT double-schedule!
-    assert(gw.receive(server.emit_reconnect_op7(), t_hb3 + 4_000, 8)? is .Some(.ReconnectRequired { fresh: false, .. }))
+    assert(gw.receive(ld_emit_reconnect_op7(), t_hb3 + 4_000, 8)? is .Some(.ReconnectRequired { fresh: false, .. }))
     assert(gw.can_resume())
     assert(gw.reconnect_attempts() == 1)
     assert(gw.closed(.Some(4000), 8).is_none())
     assert(gw.reconnect_attempts() == 1)
 
     // Reconnect (Hello -> Resumed) then Op 9 resumable=true preserves session with 1-5s jitter.
-    assert(gw.receive(server.connect_gateway(10_000), t_hb3 + 4_500, 8)?.is_none())
+    assert(gw.receive(ld_connect_gateway(mut server, 10_000), t_hb3 + 4_500, 8)?.is_none())
     let _ = gw.take_output()
     let .Some(.ReconnectRequired { fresh: op9_true_fresh, after_ms: op9_true_ms }) =
-        gw.receive(server.emit_invalid_session(true), t_hb3 + 5_000, 2_500)? else {
+        gw.receive(ld_emit_invalid_session(true), t_hb3 + 5_000, 2_500)? else {
         assert false
         return
     }
@@ -118,24 +118,24 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
 
     // Reconnect then Op 9 resumable=false resets fresh with 1-5s jitter across rand edge values.
     for seed in [0u64, 1_234u64, 4_000u64, 999_999u64] {
-        let g = GatewaySession.new(token, Intents.default_bot())
-        assert(g.receive(server.connect_gateway(10_000), 0, 1)?.is_none())
+        let g = discord.GatewaySession.new(token, discord.Intents.default_bot())
+        assert(g.receive(ld_connect_gateway(mut server, 10_000), 0, 1)?.is_none())
         let _ = g.take_output()
-        let .Some(.ReconnectRequired { fresh: f, after_ms: ms }) = g.receive(server.emit_invalid_session(false), 1_000, seed)? else {
+        let .Some(.ReconnectRequired { fresh: f, after_ms: ms }) = g.receive(ld_emit_invalid_session(false), 1_000, seed)? else {
             assert false
             return
         }
         assert(f && ms >= 1_000 && ms <= 5_000)
     }
 
-    assert(gw.receive(server.connect_gateway(10_000), t_hb3 + 5_500, 9)?.is_none())
+    assert(gw.receive(ld_connect_gateway(mut server, 10_000), t_hb3 + 5_500, 9)?.is_none())
     let _ = gw.take_output()
-    let .Some(.ReconnectRequired { fresh, after_ms }) = gw.receive(server.emit_invalid_session(false), t_hb3 + 6_000, 10)? else {
+    let .Some(.ReconnectRequired { fresh, after_ms }) = gw.receive(ld_emit_invalid_session(false), t_hb3 + 6_000, 10)? else {
         assert false
         return
     }
     assert(fresh)
-    assert(after_ms >= 1_000 && after_ms <= MAX_BACKOFF_MS)
+    assert(after_ms >= 1_000 && after_ms <= discord.MAX_BACKOFF_MS)
     assert(!gw.can_resume())
     assert(gw.closed(.Some(1000), 10).is_none())
 
@@ -143,8 +143,8 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
     // while 1006 and 4000 remain resumable (fresh: false).
     let ok_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://gateway-us-east1-b.discord.gg\"}}"
     for code in [1000u16, 1001u16, 4003u16, 4007u16, 4008u16, 4009u16] {
-        let g = GatewaySession.new(token, Intents.default_bot())
-        assert(g.receive(server.connect_gateway(10_000), 0, 1)?.is_none())
+        let g = discord.GatewaySession.new(token, discord.Intents.default_bot())
+        assert(g.receive(ld_connect_gateway(mut server, 10_000), 0, 1)?.is_none())
         let _ = g.take_output()
         assert(g.receive(ok_ready, 1_000, 2)? is .Some(.Ready(_)))
         assert(g.can_resume())
@@ -152,8 +152,8 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
         assert(!g.can_resume())
     }
     for code in [1006u16, 4000u16] {
-        let g = GatewaySession.new(token, Intents.default_bot())
-        assert(g.receive(server.connect_gateway(10_000), 0, 1)?.is_none())
+        let g = discord.GatewaySession.new(token, discord.Intents.default_bot())
+        assert(g.receive(ld_connect_gateway(mut server, 10_000), 0, 1)?.is_none())
         let _ = g.take_output()
         assert(g.receive(ok_ready, 1_000, 2)? is .Some(.Ready(_)))
         assert(g.can_resume())
@@ -168,23 +168,20 @@ test "gateway lifecycle: hello, identify, heartbeat, zombie detection, resume, o
 }
 
 test "gateway rejects ws:// downgrade, handles partial MESSAGE_UPDATE, nullable custom emoji, op 1 ACK timing, and 3-digit ms" {
-    let token = BotToken.parse("gw-regression-token")?
-    let gw = GatewaySession.new(token, Intents.default_bot())
+    let token = discord.BotToken.parse("gw-regression-token")?
+    let gw = discord.GatewaySession.new(token, discord.Intents.default_bot())
 
-    // 1. validate_gateway_url rejects ws:// downgrade and accepts wss://.
-    assert((try validate_gateway_url("ws://gateway.discord.gg/?v=10")) is .Err(.Malformed(_)))
-    assert((try validate_gateway_url("https://gateway.discord.gg/")) is .Err(.Malformed(_)))
-    assert((try validate_gateway_url("wss://user:pass@gateway.discord.gg/")) is .Err(.Malformed(_)))
-    assert(validate_gateway_url("wss://gateway.discord.gg/?v=10")? == "wss://gateway.discord.gg/?v=10")
+    assert((try discord.validate_gateway_url("ws://gateway.discord.gg/?v=10")) is .Err(.Malformed(_)))
+    assert((try discord.validate_gateway_url("https://gateway.discord.gg/")) is .Err(.Malformed(_)))
+    assert((try discord.validate_gateway_url("wss://user:pass@gateway.discord.gg/")) is .Err(.Malformed(_)))
+    assert(discord.validate_gateway_url("wss://gateway.discord.gg/?v=10")? == "wss://gateway.discord.gg/?v=10")
 
-    // 2. READY with ws:// or non-Discord resume_gateway_url is rejected!
     assert(gw.receive("{\"op\":10,\"d\":{\"heartbeat_interval\":10000}}", 0, 500)?.is_none())
     let _ = gw.take_output()
     let bad_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"ws://evil.discord.gg\"}}"
     assert((try gw.receive(bad_ready, 1_000, 1)) is .Err(.Malformed(_)))
     let evil_host_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://evil.example.com\"}}"
     assert((try gw.receive(evil_host_ready, 1_000, 1)) is .Err(.Malformed(_)))
-
     let evil_sub_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://evil.discord.gg\"}}"
     assert((try gw.receive(evil_sub_ready, 1_000, 1)) is .Err(.Malformed(_)))
     let bad_port_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://gateway-us-east1-b.discord.gg:8443\"}}"
@@ -192,76 +189,69 @@ test "gateway rejects ws:// downgrade, handles partial MESSAGE_UPDATE, nullable 
     let ok_ready = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://gateway-us-east1-b.discord.gg\"}}"
     assert(gw.receive(ok_ready, 1_000, 1)? is .Some(.Ready(_)))
 
-    // 3. Partial MESSAGE_UPDATE (URL unfurl without author/content) does not fail!
     let unfurl = "{\"op\":0,\"s\":2,\"t\":\"MESSAGE_UPDATE\",\"d\":{\"id\":\"500\",\"channel_id\":\"600\",\"embeds\":[{\"title\":\"link\"}]}}"
     assert(gw.receive(unfurl, 2_000, 2)?.is_none())
     assert(gw.seq() == .Some(2))
 
-    // 4. Reaction dispatch with nullable custom emoji name (deleted guild emoji) decodes cleanly!
     let null_name_rx = "{\"op\":0,\"s\":3,\"t\":\"MESSAGE_REACTION_ADD\",\"d\":{\"user_id\":\"20\",\"channel_id\":\"600\",\"message_id\":\"500\",\"emoji\":{\"id\":\"9999\",\"name\":null}}}"
     let .Some(.ReactionAdd { emoji, .. }) = gw.receive(null_name_rx, 3_000, 3)? else {
         assert false
         return
     }
-    assert(emoji == .Custom { name: "", id: Snowflake.new(9999) })
+    assert(emoji == .Custom { name: "", id: discord.Snowflake.new(9999) })
 
-    // 5. Server op 1 immediate heartbeat resets next_heartbeat_ns so tick doesn't falsely zombie-kill!
-    let before_hb_ms = 4_995 * ratelimit.NS_PER_MS
+    let before_hb_ms = 4_995 * 1_000_000u64
     assert(gw.receive("{\"op\":1,\"d\":null}", before_hb_ms, 4)?.is_none())
     let hb_out = gw.take_output()
     assert(hb_out.len() == 1)
     assert(gw.awaiting_ack())
-    // 5ms later (at original next_heartbeat_ns = 5000ms), tick must NOT declare zombie!
-    assert(gw.tick(5_000 * ratelimit.NS_PER_MS, 5).is_none())
+    assert(gw.tick(5_000 * 1_000_000u64, 5).is_none())
     assert(gw.phase() == .Ready)
 
-    // 6. LocalDiscord 3-digit zero-padded ms formatting: 1050ms -> "1.050" (not "1.50" = 1500ms!).
-    let ch = ChannelId.new(600)
-    let server = LocalDiscord.new()
-    server.add_bot(UserId.new(10), "bot", token)
-    server.add_channel(ch, "general")
-    server.queue_rest_fault(.RateLimit { retry_after_ms: 1050, global: false })
-    let req = build_trigger_typing(API_BASE, token, ch)?
-    let resp = server.execute_rest(req)
+    let ch = discord.ChannelId.new(600)
+    let server = ld_new()
+    ld_add_bot(mut server, discord.UserId.new(10), "bot", token)
+    ld_add_channel(mut server, ch, "general")
+    ld_queue_rest_fault(mut server, .RateLimit { retry_after_ms: 1050, global: false })
+    let req = discord.build_trigger_typing(discord.API_BASE, token, ch)?
+    let resp = ld_execute_rest(mut server, req)
     assert(resp.header("Retry-After") == .Some("1.050"))
-    assert((try classify_response(resp)) == .Err(.RateLimited { retry_after_ms: 1050, global: false }))
+    assert((try discord.classify_response(resp)) == .Err(.RateLimited { retry_after_ms: 1050, global: false }))
 }
 
 test "LocalDiscord REST operations, multipart files, faults, and replayable scripts" {
-    let token = BotToken.parse("double-rest-token")?
-    let wrong_token = BotToken.parse("wrong-bot-token")?
-    let bot_id = UserId.new(100)
-    let alice = UserId.new(200)
-    let ch = ChannelId.new(300)
-    let dm = ChannelId.new(301)
+    let token = discord.BotToken.parse("double-rest-token")?
+    let wrong_token = discord.BotToken.parse("wrong-bot-token")?
+    let bot_id = discord.UserId.new(100)
+    let alice = discord.UserId.new(200)
+    let ch = discord.ChannelId.new(300)
+    let dm = discord.ChannelId.new(301)
 
-    let server = LocalDiscord.new()
-    server.add_bot(bot_id, "helper", token)
-    server.add_user(alice, "alice", .Some("Alice"))
-    server.add_channel(ch, "dev")
-    server.add_direct_channel(dm, alice, bot_id)
+    let server = ld_new()
+    ld_add_bot(mut server, bot_id, "helper", token)
+    ld_add_user(mut server, alice, "alice", .Some("Alice"))
+    ld_add_channel(mut server, ch, "dev")
+    ld_add_direct_channel(mut server, dm, alice, bot_id)
 
-    // Bad token rejected with 401.
-    let bad_req = build_trigger_typing(API_BASE, wrong_token, ch)?
-    assert((try decode_empty_response(server.execute_rest(bad_req))) is .Err(.Unauthorized))
+    let bad_req = discord.build_trigger_typing(discord.API_BASE, wrong_token, ch)?
+    assert((try discord.decode_empty_response(ld_execute_rest(mut server, bad_req))) is .Err(.Unauthorized))
 
-    // Normal send + reply + edit + reaction + unreaction + typing + multipart upload + history + get_channel.
-    let m1 = decode_message_response(server.execute_rest(build_send_message(
-        API_BASE,
+    let m1 = discord.decode_message_response(ld_execute_rest(mut server, discord.build_send_message(
+        discord.API_BASE,
         token,
-        SendRequest { channel_id: ch, content: "first message" },
+        discord.SendRequest { channel_id: ch, content: "first message" },
     )?))?
     let binary_png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 0xffu8, 0xfeu8]
-    let m2 = decode_message_response(server.execute_rest(build_send_message(
-        API_BASE,
+    let m2 = discord.decode_message_response(ld_execute_rest(mut server, discord.build_send_message(
+        discord.API_BASE,
         token,
-        SendRequest {
+        discord.SendRequest {
             channel_id: ch
             content: "reply with binary file"
             reply_to: .Some(m1.id)
             files: [
-                FileUpload { filename: "log.txt", bytes: std.bytes.of_str("line1\nline2") }
-                FileUpload { filename: "pic.png", bytes: binary_png.clone() }
+                discord.FileUpload { filename: "log.txt", bytes: std.bytes.of_str("line1\nline2") }
+                discord.FileUpload { filename: "pic.png", bytes: binary_png.clone() }
             ]
         },
     )?))?
@@ -272,35 +262,34 @@ test "LocalDiscord REST operations, multipart files, faults, and replayable scri
     assert(m2.attachments[1].filename == "pic.png")
     assert(m2.attachments[1].size == binary_png.len())
 
-    let edited = decode_message_response(server.execute_rest(build_edit_message(
-        API_BASE,
+    let edited = discord.decode_message_response(ld_execute_rest(mut server, discord.build_edit_message(
+        discord.API_BASE,
         token,
-        EditRequest { channel_id: ch, message_id: m1.id, content: "first message (edited)" },
+        discord.EditRequest { channel_id: ch, message_id: m1.id, content: "first message (edited)" },
     )?))?
     assert(edited.is_edited() && edited.content == "first message (edited)")
 
-    decode_empty_response(server.execute_rest(build_add_reaction(API_BASE, token, ch, m1.id, Emoji.parse("👍")?)?))?
-    decode_empty_response(server.execute_rest(build_remove_reaction(API_BASE, token, ch, m1.id, Emoji.parse("👍")?)?))?
-    decode_empty_response(server.execute_rest(build_trigger_typing(API_BASE, token, ch)?))?
+    discord.decode_empty_response(ld_execute_rest(mut server, discord.build_add_reaction(discord.API_BASE, token, ch, m1.id, discord.Emoji.parse("👍")?)?))?
+    discord.decode_empty_response(ld_execute_rest(mut server, discord.build_remove_reaction(discord.API_BASE, token, ch, m1.id, discord.Emoji.parse("👍")?)?))?
+    discord.decode_empty_response(ld_execute_rest(mut server, discord.build_trigger_typing(discord.API_BASE, token, ch)?))?
 
-    let hist = decode_history_response(server.execute_rest(build_read_history(
-        API_BASE,
+    let hist = discord.decode_history_response(ld_execute_rest(mut server, discord.build_read_history(
+        discord.API_BASE,
         token,
-        ReadHistoryRequest { channel_id: ch, limit: 10 },
+        discord.ReadHistoryRequest { channel_id: ch, limit: 10 },
     )?))?
     assert(hist.len() == 2)
     assert(hist[0].id == m1.id && hist[1].id == m2.id)
     assert(hist[0].guild_id.is_none())
 
-    let dm_chan = decode_channel_response(server.execute_rest(build_get_channel(API_BASE, token, dm)?))?
+    let dm_chan = discord.decode_channel_response(ld_execute_rest(mut server, discord.build_get_channel(discord.API_BASE, token, dm)?))?
     assert(dm_chan.kind == .Direct)
     assert(dm_chan.recipient_ids() == [alice])
 
-    let deeds = server.take_deeds()
+    let deeds = ld_take_deeds(mut server)
     assert(deeds.len() == 6)
 
-    // Fault injection: 0ms 429, 502, 403, and replayable script.
-    let script_frames = server.run_script([
+    let script_frames = ld_run_script(mut server, [
         .Say { author: alice, channel: ch, content: "ping <@100>" }
         .DuplicateLast
         .ReconnectOp7
@@ -314,9 +303,34 @@ test "LocalDiscord REST operations, multipart files, faults, and replayable scri
     assert(script_frames[2].contains("\"op\":7"))
     assert(script_frames[3].contains("\"op\":9"))
 
-    let typing_req = build_trigger_typing(API_BASE, token, ch)?
-    assert((try decode_empty_response(server.execute_rest(typing_req))) == .Err(.RateLimited { retry_after_ms: MIN_RETRY_DELAY_MS, global: false }))
-    assert((try decode_empty_response(server.execute_rest(typing_req))) == .Err(.Refused { status: 502, code: .None }))
-    assert((try decode_empty_response(server.execute_rest(typing_req))) == .Err(.Forbidden { code: .Some(50013) }))
-    decode_empty_response(server.execute_rest(typing_req))?
+    let typing_req = discord.build_trigger_typing(discord.API_BASE, token, ch)?
+    assert((try discord.decode_empty_response(ld_execute_rest(mut server, typing_req))) == .Err(.RateLimited { retry_after_ms: discord.MIN_RETRY_DELAY_MS, global: false }))
+    assert((try discord.decode_empty_response(ld_execute_rest(mut server, typing_req))) == .Err(.Refused { status: 502, code: .None }))
+    assert((try discord.decode_empty_response(ld_execute_rest(mut server, typing_req))) == .Err(.Forbidden { code: .Some(50013) }))
+    discord.decode_empty_response(ld_execute_rest(mut server, typing_req))?
+}
+
+test "lab.Script dispatches first-line verbs on multi-line prompts while echoing plain multi-line prompts in full" {
+    let c = acp.Client.new()
+    let a = Script.new()
+    let _ = c.receive(a.reply(c.initialize(.V2)?)?[0])?
+    let _ = c.receive(a.reply(c.open("/")?)?[0])?
+
+    let call_q = c.prompt("permission\nadditional context line")?
+    let asked: Option<acp.Inquiry> = .None
+    for f in a.reply(call_q.frame)? {
+        if c.receive(f)? is .Asked(q) { asked = .Some(q) }
+    }
+    let .Some(q) = asked else { assert false; return }
+    let frames = a.reply(c.respond(q.ticket, .AllowOnce)?)?
+    assert(c.receive(frames[0])? == .Text(" yes"))
+    assert(c.receive(frames[1])? == .Ended(.Complete))
+
+    let plain = "line one\nline two"
+    let call = c.prompt(plain)?
+    let out = ""
+    for f in a.reply(call.frame)? {
+        if c.receive(f)? is .Text(t) { out.push(t) }
+    }
+    assert(out == "started line one\nline two")
 }

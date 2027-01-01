@@ -89,16 +89,6 @@ pub fn compute_repeating_next_due(
     next_cron_due(parsed, now, zone, gap, fold)
 }
 
-pub fn load_timezone(mut zones: Map<str, time.TimeZone>, tz: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
-    if !time.is_valid_zone_name(tz) { return .None }
-    if tz == "UTC" || tz == "Etc/UTC" { return .Some(time.TimeZone.utc()) }
-    if zones.lookup(tz) is .Some(cached) { return .Some(cached) }
-    let loaded_opt: Option<time.TimeZone> = try time.load_system(tz)
-    let .Some(loaded) = loaded_opt else { return .None }
-    zones.insert(tz.clone(), loaded.clone())
-    .Some(loaded)
-}
-
 /// Loads `tz` with a negative cache so definitively missing/invalid zone names
 /// never hammer disk, while transient I/O errors are NOT cached.
 pub fn load_timezone_cached(
@@ -158,19 +148,6 @@ pub fn TimerBook.new() -> TimerBook {
 
 pub fn TimerBook.with_dst_policy(gap_policy: schedule.GapPolicy, fold_policy: schedule.FoldPolicy) -> TimerBook {
     TimerBook { gap_policy, fold_policy }
-}
-
-/// Computes the earliest `next_due` across the authoritative `timers` slice from `State`.
-pub fn next_timer_due_in(timers: [viz.core.TimerInfo]) -> Option<viz.core.Timestamp> {
-    let best: Option<viz.core.Timestamp> = .None
-    for entry in timers {
-        let candidate = entry.next_due
-        best = match best {
-            .Some(prev) => if candidate.value < prev.value { .Some(candidate) } else { .Some(prev) },
-            .None => .Some(candidate),
-        }
-    }
-    best
 }
 
 /// Removes cached cron/dedup state for any timer IDs no longer present in `timers`.

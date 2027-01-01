@@ -16,7 +16,7 @@ priv fn upsert_harness(mut agents: viz.core.AgentCatalog, spec: viz.core.Harness
     if (try check_agent_name(spec.name.value)).is_err() { return false }
     for h in mut agents.harnesses {
         if h.name == spec.name {
-            if h.generation > spec.generation || h == spec { return false }
+            if h == spec { return false }
             h = spec.clone()
             return true
         }
@@ -26,8 +26,7 @@ priv fn upsert_harness(mut agents: viz.core.AgentCatalog, spec: viz.core.Harness
 }
 
 /// Update ephemeral runtime discovery metadata (such as negotiated ACP version)
-/// fenced by `ProbeGen` without advancing the durable receipt `version` or
-/// transcript `revision`.
+/// without advancing the durable receipt `version` or transcript `revision`.
 pub fn State.sync_discovery(mut s: State, spec: viz.core.HarnessSpec) -> bool {
     if !upsert_harness(mut s.snapshot.agents, spec) { return false }
     s.push_delta(.Agents(s.snapshot.agents.clone()))

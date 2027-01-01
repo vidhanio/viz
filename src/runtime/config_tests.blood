@@ -123,29 +123,17 @@ program = "/bin/a"
     assert (try LoadedConfig.from_toml(empty_preset)).is_err()
 }
 
-test "sessions TOML table parses defaults, overrides, and rejects invalid values" {
+test "sessions TOML table parses idle_timeout defaults, overrides, and rejects removed/invalid keys" {
     let defaults = LoadedConfig.from_toml("harness = \"/bin/single\"\n")?
-    assert defaults.warm == WarmLimits { idle_ttl_ns: 300_000_000_000u64, max_idle: 8, max_background: 4 }
+    assert defaults.idle_timeout_ns == DEFAULT_IDLE_TIMEOUT_NS
 
     let single_sessions = """
 harness = "/bin/single"
 [sessions]
 idle_timeout = "5s"
-max_idle = 1
-max_background = 2
 """
     let lw = LoadedConfig.from_toml(single_sessions)?
-    assert lw.warm == WarmLimits { idle_ttl_ns: 5_000_000_000u64, max_idle: 1, max_background: 2 }
-
-    let multi_sessions = """
-[harnesses.alpha]
-program = "/bin/alpha"
-[sessions]
-max_idle = 0
-max_background = 0
-"""
-    let mw = LoadedConfig.from_toml(multi_sessions)?
-    assert mw.warm == WarmLimits { max_idle: 0, max_background: 0 }
+    assert lw.idle_timeout_ns == 5_000_000_000u64
 
     let legacy_ttl_ms = """
 harness = "/bin/single"
@@ -154,12 +142,12 @@ idle_ttl_ms = 5000
 """
     assert (try LoadedConfig.from_toml(legacy_ttl_ms)) is .Err(.UnknownKey { section: "sessions", field: "idle_ttl_ms" })
 
-    let bad_type = """
+    let removed_max_idle = """
 harness = "/bin/single"
 [sessions]
-max_idle = "lots"
+max_idle = 1
 """
-    assert (try LoadedConfig.from_toml(bad_type)).is_err()
+    assert (try LoadedConfig.from_toml(removed_max_idle)) is .Err(.UnknownKey { section: "sessions", field: "max_idle" })
 }
 
 test "sessions TOML supports human-readable idle_timeout and rejects invalid values" {
@@ -178,17 +166,15 @@ test "sessions TOML supports human-readable idle_timeout and rejects invalid val
 program = "/bin/alpha"
 [sessions]
 idle_timeout = "5m"
-max_idle = 3
-max_background = 2
 """)?
-    assert s.warm == WarmLimits { idle_ttl_ns: 300_000_000_000u64, max_idle: 3, max_background: 2 }
+    assert s.idle_timeout_ns == 300_000_000_000u64
 
     let s_ms = LoadedConfig.from_toml("""
 harness = "/bin/single"
 [sessions]
 idle_timeout = "500ms"
 """)?
-    assert s_ms.warm == WarmLimits { idle_ttl_ns: 500_000_000u64, max_idle: 8, max_background: 4 }
+    assert s_ms.idle_timeout_ns == 500_000_000u64
 
     let non_string_timeout = """
 harness = "/bin/single"
@@ -269,7 +255,6 @@ test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
         name: viz.core.HarnessName { value: "alpha" }
         models: [viz.core.ModelName { value: "m1" }]
         default_model: .Some(viz.core.ModelName { value: "m1" })
-        generation: viz.core.ProbeGen { value: 2 }
     }
     let arr: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>("""
 [
@@ -300,7 +285,6 @@ test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
         return
     }
     assert merged.acp_version == .Some(2)
-    assert merged.generation == viz.core.ProbeGen { value: 3 }
     assert merged.models == [
         viz.core.ModelName { value: "m1" },
         viz.core.ModelName { value: "m-new" },
@@ -333,8 +317,6 @@ model = "m1"
 
 [sessions]
 idle_timeout = "2m"
-max_idle = 3
-max_background = 1
 
 [connectors.discord.main]
 enabled = true
@@ -350,7 +332,7 @@ port = 2222
 """
     let s = LoadedConfig.from_toml(full_toml)?
     assert s.program == "/bin/alpha"
-    assert s.warm == WarmLimits { idle_ttl_ns: 120_000_000_000u64, max_idle: 3, max_background: 1 }
+    assert s.idle_timeout_ns == 120_000_000_000u64
     assert s.agents.harnesses.len() == 1
     assert s.agents.presets.len() == 1
     assert s.discord.len() == 1

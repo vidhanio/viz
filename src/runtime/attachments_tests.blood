@@ -1,41 +1,34 @@
 namespace viz.runtime
 
-priv fn make_sample_png(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
-    let count = w.to_u64() * h.to_u64()
-    let pixels: Vec<u8> = Vec.with_capacity<u8>(count * 4)
-    for i in 0..count {
-        pixels.push(((i * 37) % 256).to_u8())
-        pixels.push(((i * 73) % 256).to_u8())
-        pixels.push(((i * 19) % 256).to_u8())
-        pixels.push(255u8)
-    }
-    let img = image.Image { w, h, pixels: move pixels }
-    image.png_encode(img)?
+priv fn make_sample_png() -> Vec<u8> {
+    [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8]
 }
 
-test "inspect_image and prepare_attachment handle multi-format, corrupt, missing, and non-image blobs" {
-    let png = make_sample_png(5u32, 7u32)?
-    assert inspect_image(png, "image/png") == .Some(ImageInfo { width: 5u32, height: 7u32, format: "png" })
-    assert inspect_image(png, "text/plain") is .None
+priv fn make_sample_bmp() -> Vec<u8> {
+    [0x42u8, 0x4Du8, 0x1Eu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+}
 
-    let bmp_img = image.Image { w: 2u32, h: 3u32, pixels: Vec.filled<u8>(24u64, 128u8) }
-    let bmp = image.bmp_encode(bmp_img)?
-    // Non-web formats are rejected before image.decode is invoked.
-    assert inspect_image(bmp, "image/bmp") is .None
+test "sniff_web_image_mime and prepare_attachment handle web, non-web, unreadable, missing, and non-image blobs" {
+    let png = make_sample_png()
+    assert sniff_web_image_mime(png.view_of(), "image/png") == .Some("image/png")
+    assert sniff_web_image_mime(png.view_of(), "text/plain") is .None
 
-    // Corrupt image bytes fail decode cleanly and fall back with an unreadable explanation.
-    let corrupt: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8]
-    assert inspect_image(corrupt, "image/png") is .None
+    let bmp = make_sample_bmp()
+    assert sniff_web_image_mime(bmp.view_of(), "image/bmp") is .None
+
+    // Unrecognized bytes claimed as image/png fall back with an unreadable explanation.
+    let corrupt: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    assert sniff_web_image_mime(corrupt.view_of(), "image/png") is .None
 
     let corrupt_ref = viz.core.BlobRef {
-        digest: viz.core.BlobDigest.from_bytes(corrupt),
+        digest: viz.core.BlobDigest.from_bytes(corrupt.view_of()),
         size_bytes: corrupt.len(),
         mime: "image/png",
         filename: "broken.png",
     }
-    let part = prepare_attachment(corrupt_ref, corrupt, true)
+    let part = prepare_attachment(corrupt_ref, corrupt.view_of(), true)
     assert part == .FileFallback { blob: corrupt_ref.clone(), reason: IMAGE_UNREADABLE_FALLBACK }
-    assert prepare_attachment(corrupt_ref, corrupt, false) == .FileFallback { blob: corrupt_ref.clone(), reason: IMAGE_UNSUPPORTED_FALLBACK }
+    assert prepare_attachment(corrupt_ref, corrupt.view_of(), false) == .FileFallback { blob: corrupt_ref.clone(), reason: IMAGE_UNSUPPORTED_FALLBACK }
 
     // Missing blob bytes in render_acp_prompt produce a safe fallback + notice.
     let empty_map: Map<viz.core.BlobDigest, Vec<u8>> = Map.new<viz.core.BlobDigest, Vec<u8>>()
@@ -48,18 +41,17 @@ test "inspect_image and prepare_attachment handle multi-format, corrupt, missing
     assert notices[0].contains("broken.png")
 }
 
-test "render_acp_prompt uses canonical web MIME from header, rejects spoofed/non-web MIME, and checks frame budget before base64" {
-    let png = make_sample_png(2u32, 2u32)?
-    let png_digest = viz.core.BlobDigest.from_bytes(png)
+test "render_acp_prompt uses sniffed canonical web MIME and falls back cleanly on non-web image formats" {
+    let png = make_sample_png()
+    let png_digest = viz.core.BlobDigest.from_bytes(png.view_of())
     let spoofed_ref = viz.core.BlobRef {
         digest: png_digest.clone(),
         size_bytes: png.len(),
         mime: "image/svg+xml",
         filename: "spoof.svg",
     }
-    let bmp_img = image.Image { w: 2u32, h: 2u32, pixels: Vec.filled<u8>(16u64, 200u8) }
-    let bmp = image.bmp_encode(bmp_img)?
-    let bmp_digest = viz.core.BlobDigest.from_bytes(bmp)
+    let bmp = make_sample_bmp()
+    let bmp_digest = viz.core.BlobDigest.from_bytes(bmp.view_of())
     let bmp_ref = viz.core.BlobRef {
         digest: bmp_digest.clone(),
         size_bytes: bmp.len(),
@@ -86,10 +78,10 @@ test "render_acp_prompt uses canonical web MIME from header, rejects spoofed/non
         }
     }
     assert saw_png
-    // Non-web BMP format falls back cleanly with an unsupported-format notice (not "unreadable").
+    // Non-web BMP format falls back cleanly with an unsupported-format notice.
     assert notices.len() == 1
     assert notices[0].contains("bitmap.bmp")
-    assert notices[0].contains("unsupported image format (bmp)")
+    assert notices[0].contains("unsupported image format (image/bmp)")
     // Notice header in first text block includes the fallback notice.
     let .Text(header_text) = blocks[0] else { assert(false); return }
     assert header_text.contains("[Attachment notices]")

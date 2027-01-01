@@ -290,33 +290,31 @@ test "emoji parsing and RFC 3986 path encoding" {
     assert((try Emoji.parse("ok:0")) is .Err(InvalidEmoji {}))
 }
 
-test "file validation enforces limits, safe names, and resolves MIME via std.mime" {
+test "file validation enforces Discord size limit, safe names, and resolves MIME via std.mime" {
     let png_magic: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-    let by_ext = validate_file(FileUpload { filename: "diagram.png", bytes: png_magic.clone() })?
-    assert(by_ext.content_type == "image/png")
+    let (_, by_ext_ct) = validate_file_meta("diagram.png", .None, png_magic.view_of())?
+    assert(by_ext_ct == "image/png")
 
-    let by_sniff = validate_file(FileUpload { filename: "blob.unknownext", bytes: png_magic })?
-    assert(by_sniff.content_type == "image/png")
+    let (_, by_sniff_ct) = validate_file_meta("blob.unknownext", .None, png_magic.view_of())?
+    assert(by_sniff_ct == "image/png")
 
-    let explicit = validate_file(FileUpload {
-        filename: "data.json"
-        content_type: .Some("application/json")
-        bytes: std.bytes.of_str("{}")
-    })?
-    assert(explicit.content_type == "application/json")
+    let (_, explicit_ct) = validate_file_meta("data.json", .Some("application/json"), std.bytes.of_str("{}").view_of())?
+    assert(explicit_ct == "application/json")
+
+    // Long filenames (>255 bytes) are accepted — Discord has no 255-byte filename cap.
+    let long_name = "${std.text.repeat("a", 300)}.txt"
+    let (got_long, _) = validate_file_meta(long_name, .None, std.bytes.of_str("ok").view_of())?
+    assert(got_long == long_name)
 
     // Legitimate filenames containing `..` (like `v1..v2.diff`) are accepted; only `.`, `..`, path separators, quotes, and control bytes are rejected.
-    let dotted = validate_file(FileUpload { filename: "v1..v2.diff", bytes: std.bytes.of_str("diff") })?
-    assert(dotted.filename == "v1..v2.diff")
-    assert((try validate_file(FileUpload { filename: ".", bytes: [1u8] })) is .Err(.Malformed(_)))
-    assert((try validate_file(FileUpload { filename: "..", bytes: [1u8] })) is .Err(.Malformed(_)))
-    assert((try validate_file(FileUpload { filename: "big.bin", bytes: Vec.filled(64, 1u8) }, 32)) is .Err(.Limit(_)))
-    assert((try validate_file(FileUpload { filename: "../etc/passwd", bytes: [1u8] })) is .Err(.Malformed(_)))
-    assert((try validate_file(FileUpload { filename: "a/b.txt", bytes: [1u8] })) is .Err(.Malformed(_)))
-    assert((try validate_file(FileUpload { filename: "bad\"name.txt", bytes: [1u8] })) is .Err(.Malformed(_)))
-    assert((try validate_file(FileUpload {
-        filename: "ok.txt"
-        content_type: .Some("text/plain\r\nX-Injected: 1")
-        bytes: [1u8]
-    })) is .Err(.Malformed(_)))
+    let (dotted_name, _) = validate_file_meta("v1..v2.diff", .None, std.bytes.of_str("diff").view_of())?
+    assert(dotted_name == "v1..v2.diff")
+    let one_byte: Vec<u8> = [1u8]
+    assert((try validate_file_meta(".", .None, one_byte.view_of())) is .Err(.Malformed(_)))
+    assert((try validate_file_meta("..", .None, one_byte.view_of())) is .Err(.Malformed(_)))
+    assert((try validate_file_meta("big.bin", .None, Vec.filled(64, 1u8).view_of(), 32)) is .Err(.Limit(_)))
+    assert((try validate_file_meta("../etc/passwd", .None, one_byte.view_of())) is .Err(.Malformed(_)))
+    assert((try validate_file_meta("a/b.txt", .None, one_byte.view_of())) is .Err(.Malformed(_)))
+    assert((try validate_file_meta("bad\"name.txt", .None, one_byte.view_of())) is .Err(.Malformed(_)))
+    assert((try validate_file_meta("ok.txt", .Some("text/plain\r\nX-Injected: 1"), one_byte.view_of())) is .Err(.Malformed(_)))
 }

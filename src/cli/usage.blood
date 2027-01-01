@@ -95,7 +95,7 @@ fn usage_command(scope: TargetScope, json: bool, mut link: viz.runtime.wire.Peer
         .Project(key) => .Project(c.locate_project(key.as_key())?)
     }
     let raw = link.usage(wire_scope)?
-    let summary = viz.core.client.summarize_usage_snapshot(raw, c.snapshot().catalog, wire_scope)
+    let summary = viz.core.summarize_usage(raw.threads.view_of(), c.snapshot().catalog, wire_scope)
     let output = build_usage_output(summary)
     if json {
         std.sys.Stdio.write_out(render_usage_json(output))?

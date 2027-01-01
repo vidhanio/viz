@@ -16,14 +16,12 @@ fn decide_add_timer_once(
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
     check_timer_prompt(prompt)?
-    if s.next_timer == std.u64.MAX { fail .Capacity }
     let id = viz.core.TimerId { value: s.next_timer }
     let timer = viz.core.TimerInfo {
         id,
         target,
         kind: .Once { due_at },
         prompt: prompt.clone(),
-        prompt_bytes: prompt.len(),
         next_due: due_at,
         last_fired: .None,
     }
@@ -69,8 +67,6 @@ fn decide_set_repeating_timer(
             }
         }
     }
-    if s.next_timer == std.u64.MAX { fail .Capacity }
-
     let id = viz.core.TimerId { value: s.next_timer }
     let timer = viz.core.TimerInfo {
         id,
@@ -81,7 +77,6 @@ fn decide_set_repeating_timer(
             tz: spec.tz.clone(),
         },
         prompt: spec.prompt.clone(),
-        prompt_bytes: spec.prompt.len(),
         next_due: due,
         last_fired: .None,
     }
@@ -165,9 +160,8 @@ pub fn State.plan_fire_timer(
     }
 
     let revision = s.snapshot.revision.next()
-    let full_prompt = s.full_timer_prompt(existing)
     let dispatch = if enqueue {
-        s.plan_synthetic_dispatch(existing.target, full_prompt, revision, now)?
+        s.plan_synthetic_dispatch(existing.target, existing.prompt, revision, now)
     } else {
         SyntheticDispatch { next_queue_id: s.next_queue }
     }

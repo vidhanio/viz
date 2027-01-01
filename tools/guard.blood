@@ -74,7 +74,6 @@ priv fn is_allowed_cap_const(name: str) -> bool {
         "MAX_MESSAGE_CHARS" |
         "MAX_FILE_BYTES" |
         "MAX_FILES_PER_MESSAGE" |
-        "MAX_FILENAME_BYTES" |
         "MAX_BACKOFF_MS" => true
         _ => false
     }

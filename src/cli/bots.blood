@@ -325,7 +325,6 @@ fn message_command(
 priv struct WaitThreadMeta {
     priv row: WaitThreadJson
     priv latest_rev: u64 = 0u64
-    priv output_truncated: bool = false
 }
 
 priv fn wait_state_meta(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64) -> WaitThreadMeta {
@@ -378,7 +377,6 @@ priv fn wait_state_meta(c: viz.core.client.Client, project_id: Option<u64>, thre
     let latest_status = "idle"
     let latest_output = ""
     let latest_diag = ""
-    let latest_truncated = false
     for turn in snap.turns {
         if turn.target.project_u64() != project_id || turn.target.thread.value != thread_id { continue }
         if turn.status is .Accepted | .Running | .Stopping {
@@ -389,7 +387,6 @@ priv fn wait_state_meta(c: viz.core.client.Client, project_id: Option<u64>, thre
             latest_status = turn.status.as_str()
             latest_output = turn.output.clone()
             latest_diag = turn.diagnostic.clone()
-            latest_truncated = turn.output_truncated
         }
     }
     let has_pending_queue = for item in snap.queue {
@@ -413,12 +410,7 @@ priv fn wait_state_meta(c: viz.core.client.Client, project_id: Option<u64>, thre
             diagnostic: latest_diag,
         },
         latest_rev,
-        output_truncated: latest_truncated,
     }
-}
-
-priv fn wait_state_for(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64) -> WaitThreadJson {
-    wait_state_meta(c, project_id, thread_id).row
 }
 
 priv fn wait_has_deleted(states: [WaitThreadJson]) -> bool {
@@ -508,20 +500,6 @@ priv fn read_page_within(
     }
 }
 
-priv fn fetch_turn_output_within(
-    mut link: viz.runtime.wire.PeerLink,
-    mut c: viz.core.client.Client,
-    thread_id: u64,
-    rev: u64,
-    deadline: Option<u64>,
-) -> Option<Option<str>> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
-    let query = viz.core.client.page(viz.core.Thread { value: thread_id }, .Turn, rev, viz.core.PAGE_SIZE)
-    match read_page_within(mut link, mut c, query, deadline)? {
-        .Some(page) => .Some(find_assistant_entry_text(page))
-        .None => .None
-    }
-}
-
 priv fn fetch_evicted_latest_turn_within(
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
@@ -534,7 +512,7 @@ priv fn fetch_evicted_latest_turn_within(
     }
     if tail.entries.is_empty() { return .Some(.None) }
     let rev = tail.entries[0].turn.value
-    let .Some(page) = read_page_within(mut link, mut c, viz.core.client.page(thread, .Turn, rev, viz.core.PAGE_SIZE), deadline)? else {
+    let .Some(page) = read_page_within(mut link, mut c, viz.core.client.page(thread, .Turn, rev, std.i64.MAX.to_u64()), deadline)? else {
         return .None
     }
     let output = ""
@@ -582,16 +560,7 @@ fn wait_command(
         if has_deleted || wait_satisfied(mode, states.view_of()) {
             if !brief {
                 for i in 0u64..metas.len() {
-                    if metas[i].output_truncated && metas[i].latest_rev > 0u64 {
-                        match fetch_turn_output_within(mut link, mut c, states[i].thread, metas[i].latest_rev, deadline)? {
-                            .None => {
-                                write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?
-                                return EXIT_TIMEOUT
-                            }
-                            .Some(.Some(full_text)) => states[i].output = full_text
-                            .Some(.None) => {}
-                        }
-                    } else if metas[i].latest_rev == 0u64 && states[i].status == "idle" {
+                    if metas[i].latest_rev == 0u64 && states[i].status == "idle" {
                         match fetch_evicted_latest_turn_within(mut link, mut c, states[i].thread, deadline)? {
                             .None => {
                                 write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, move states)?

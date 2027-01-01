@@ -305,7 +305,8 @@ host = "b.example.com"
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.extra_options]\nConnectTimeout = \"5\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "extra_options" }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nidentity_file = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_bin = \"viz;rm -rf /\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nProxyCommand = \"id\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nProxyCommand = \"ssh -W %h:%p jump\"\n")).is_ok())
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nConnectTimeout = \"5\\nEvil=1\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nunknown_key = \"x\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "unknown_key" }))
 
     // File loading via MemFs through unified load_configured_machines.
@@ -354,7 +355,7 @@ test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Subm
             assert(partial.is_empty() && bridge.framer.buffered_len() == split)
             let welcome_frames = bridge.serve_bytes(mut rt, hello_raw.slice(split, hello_raw.len()).view_of(), fedrt_ts(10))?
             let welcome = fedrt_decode_one(welcome_frames)?
-            let (m_id, _) = viz.runtime.wire.check_welcome(welcome, .None)?
+            let .Welcome(m_id, _) = welcome else { assert(false); return }
             assert(m_id == FEDRT_M1 && bridge.ready)
 
             // Coalesced Subscribe + StartThread + Send in a single buffer.
@@ -420,7 +421,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.core.AgentCatalog {}, .Some(blobs1.clone()))?
                 defer { let _ = try rt1.close() }
                 let b1 = fedrt_Session.new()
-                let (m, s) = viz.runtime.wire.check_welcome(fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.runtime.wire.VERSION), fedrt_ts(1))?, .None)?
+                let .Welcome(m, s) = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.runtime.wire.VERSION), fedrt_ts(1))? else { assert(false); return }
                 assert(m == FEDRT_M1)
                 store1 = s
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, .StartThread { title: "Local Thread One" })), fedrt_ts(2))?
@@ -437,7 +438,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.core.AgentCatalog {}, .Some(blobs2.clone()))?
                 defer { let _ = try rt2.close() }
                 let b2 = fedrt_Session.new()
-                let (m, s) = viz.runtime.wire.check_welcome(fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.runtime.wire.VERSION), fedrt_ts(1))?, .None)?
+                let .Welcome(m, s) = fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.runtime.wire.VERSION), fedrt_ts(1))? else { assert(false); return }
                 assert(m == FEDRT_M2)
                 store2 = s
                 let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 1u64, .StartThread { title: "Remote Thread One" })), fedrt_ts(2))?
@@ -526,7 +527,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.core.AgentCatalog {}, .Some(blobs2.clone()))?
                 defer { let _ = try rt2.close() }
                 let b2 = fedrt_Session.new()
-                let (rm, rs) = viz.runtime.wire.check_welcome(fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.runtime.wire.VERSION), fedrt_ts(20))?, .Some(store2))?
+                let .Welcome(rm, rs) = fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.runtime.wire.VERSION), fedrt_ts(20))? else { assert(false); return }
                 assert(rm == FEDRT_M2 && rs == store2)
                 let .Snapshot(snap2) = fedrt_roundtrip(mut b2, mut rt2, .Subscribe, fedrt_ts(21))? else { assert(false); return }
                 m2_rev_after_reconnect = snap2.revision
@@ -547,7 +548,6 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 let bad_ver = viz.runtime.wire.Version { value: viz.runtime.wire.VERSION.value + 7u64 }
                 let res = fedrt_roundtrip(mut bad_bridge, mut rt2, .Hello(bad_ver), fedrt_ts(30))?
                 assert(res == .Incompatible)
-                assert((try viz.runtime.wire.check_welcome(res, .Some(store2))) is .Err(.Incompatible(_)))
                 assert(bad_bridge.closed && bad_bridge.incompatible && !bad_bridge.ready)
                 let got_closed = try {
                     let _ = bad_bridge.serve_bytes(mut rt2, viz.runtime.wire.encode_request(.Subscribe)?.view_of(), fedrt_ts(31))?

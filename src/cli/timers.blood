@@ -14,8 +14,6 @@ priv struct TimerJson {
     priv next_due_ns: u64
     priv last_fired: Option<str>
     priv prompt: str
-    priv prompt_bytes: u64
-    priv prompt_truncated: bool
 }
 
 @derive(std.Json)
@@ -57,23 +55,20 @@ priv fn collect_timers(c: viz.core.client.Client, thread_id: Option<u64>) -> Vec
             next_due_ns: item.next_due.value,
             last_fired,
             prompt: item.prompt.clone(),
-            prompt_bytes: std.num.max(item.prompt_bytes, item.prompt.len()),
-            prompt_truncated: item.prompt_truncated,
         })
     }
     out
 }
 
 priv fn format_timer_line(t: TimerJson) -> str {
-    let trunc_tag = if t.prompt_truncated { "... [truncated, ${t.prompt_bytes} bytes]" } else { "" }
     match t.kind {
         "repeating" => {
             let name = t.name.clone() ?? ""
             let cron = t.cron.clone() ?? ""
             let tz = t.tz.clone() ?? "UTC"
-            "#${t.id}  thread ${t.thread}  [repeating:$name]  $cron ($tz)  next ${t.next_due}  ${t.prompt}$trunc_tag\n"
+            "#${t.id}  thread ${t.thread}  [repeating:$name]  $cron ($tz)  next ${t.next_due}  ${t.prompt}\n"
         }
-        _ => "#${t.id}  thread ${t.thread}  [once]  due ${t.next_due}  ${t.prompt}$trunc_tag\n"
+        _ => "#${t.id}  thread ${t.thread}  [once]  due ${t.next_due}  ${t.prompt}\n"
     }
 }
 

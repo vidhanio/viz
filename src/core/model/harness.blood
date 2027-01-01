@@ -12,10 +12,6 @@ pub struct ModelName { pub value: str }
 @derive(Eq, Ord, Hash, Show, bind.Pack, std.Json)
 pub struct EffortLevel { pub value: str }
 
-/// Monotonic generation token used to fence out late or duplicate probe results.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
-pub struct ProbeGen { pub value: u64 }
-
 @derive(Eq, Show, bind.Pack, std.Json)
 pub struct AgentSelection {
     pub harness: Option<HarnessName> = .None
@@ -46,7 +42,6 @@ pub struct HarnessSpec {
     pub default_effort: Option<EffortLevel> = .None
     pub available: bool = true
     pub steering: bool = false
-    pub generation: ProbeGen = ProbeGen { value: 0 }
 }
 
 @derive(Eq, bind.Pack)

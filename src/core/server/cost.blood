@@ -83,26 +83,6 @@ pub struct UsageReport {
     pub cost: Option<CostAmount>
 }
 
-/// Exact sum of reported costs for one currency across a thread subtree.
-/// Reports with `cost: .None` carry no currency, so they are counted on
-/// `TreeCostSummary.missing_cost_threads` rather than guessed into a currency.
-@derive(Eq)
-pub struct CurrencyTotal {
-    pub currency: Currency
-    pub total: decimal.Decimal
-    pub counted_threads: u64
-}
-
-/// Aggregated token and per-currency cost totals for a thread subtree.
-/// `totals` is always sorted deterministically by `Currency`.
-@derive(Eq)
-pub struct TreeCostSummary {
-    pub totals: Vec<CurrencyTotal> = []
-    pub missing_cost_threads: u64 = 0
-    pub total_input_tokens: u64 = 0
-    pub total_output_tokens: u64 = 0
-}
-
 /// Pure ledger holding each thread's latest `UsageReport`.
 /// Updating a thread with a newer or equal revision replaces its previous report
 /// so each thread is counted at most once; stale older revisions are ignored.
@@ -222,31 +202,4 @@ pub fn CostLedger.to_report_views(
     }
     sort_usage_views(mut out)
     out
-}
-
-/// Sums the latest usage report for every thread in `scope`'s subtree via the shared
-/// checked `viz.core.summarize_usage_checked` aggregator.
-pub fn CostLedger.tree_totals(l: CostLedger, catalog: viz.core.Catalog, scope: viz.core.Scope) -> TreeCostSummary fails { CostError } {
-    let views = l.to_report_views(catalog, scope)
-    let summary = viz.core.summarize_usage_checked(views.view_of(), catalog, .All) catch {
-        std.Overflow {} => fail .Overflow
-    }
-    let totals: Vec<CurrencyTotal> = Vec.with_capacity(summary.currencies.len())
-    for cur in summary.currencies {
-        let currency = Currency.parse(cur.currency.value)?
-        let total = try { decimal.Decimal.parse_exact(cur.total)? } catch {
-            _ => fail .Overflow
-        }
-        totals.push(CurrencyTotal {
-            currency
-            total
-            counted_threads: cur.counted_threads
-        })
-    }
-    TreeCostSummary {
-        totals
-        missing_cost_threads: summary.missing_cost_threads
-        total_input_tokens: summary.input_tokens
-        total_output_tokens: summary.output_tokens
-    }
 }

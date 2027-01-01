@@ -199,10 +199,6 @@ pub fn SubscriptionBook.pending_view(b: SubscriptionBook, subscriber: viz.core.T
     b.pending.get_view(subscriber)
 }
 
-pub fn SubscriptionBook.has_delivered(b: SubscriptionBook, key: WakeupKey) -> bool {
-    b.delivered.contains(key)
-}
-
 pub fn SubscriptionBook.has_pending(b: SubscriptionBook, subscriber: viz.core.Target) -> bool {
     b.pending.contains(subscriber)
 }
@@ -324,36 +320,6 @@ pub fn SubscriptionBook.plan_direct_wakeup(
     .Some(WakeupItem { key, watch_id: .None, summary: summary.clone(), at })
 }
 
-/// Registers an explicit `Watch` (`WatchMode.All` or `WatchMode.Any`) over `targets`.
-pub fn SubscriptionBook.add_watch(
-    mut b: SubscriptionBook,
-    catalog: viz.core.Catalog,
-    subscriber: viz.core.Target,
-    mode: viz.core.WatchMode,
-    targets: [viz.core.Target],
-) -> viz.core.SubscriptionId fails { viz.core.Refusal } {
-    if !catalog.has_thread(subscriber) { fail .UnknownThread }
-    if targets.is_empty() { fail .Invalid }
-    let target_set = Set.new<viz.core.Target>()
-    for t in targets {
-        if t.thread.value == 0 || !catalog.has_thread(t) { fail .UnknownThread }
-        if t == subscriber { fail .Invalid }
-        let _ = target_set.insert(t)
-    }
-    if b.next_watch_id == std.u64.MAX { fail .Capacity }
-    let id = viz.core.SubscriptionId { value: b.next_watch_id }
-    b.next_watch_id += 1
-    b.watches.insert(id, Watch {
-        id,
-        subscriber,
-        mode,
-        targets: move target_set,
-        observed: Set.new<viz.core.Target>(),
-        active: true,
-    })
-    id
-}
-
 /// Inserts a pre-allocated watch subscription (used by two-phase State commit).
 fn SubscriptionBook.insert_planned_watch(mut b: SubscriptionBook, info: viz.core.WatchInfo, next_watch_id: u64) {
     b.watches.insert(info.id, watch_from_info(info))
@@ -414,19 +380,6 @@ priv fn SubscriptionBook.insert_pending_item(
     true
 }
 
-/// Enqueues a single deduplicated wakeup item if `key.subscriber` exists, is unpaused, and is unseen.
-pub fn SubscriptionBook.enqueue_wakeup(
-    mut b: SubscriptionBook,
-    catalog: viz.core.Catalog,
-    key: WakeupKey,
-    watch_id: Option<viz.core.SubscriptionId>,
-    summary: str,
-    at: viz.core.Timestamp,
-) -> bool {
-    if catalog_suppresses_wakeup(catalog, key.subscriber) { return false }
-    b.insert_pending_item(key, watch_id, summary, at)
-}
-
 /// Applies pre-planned watch updates and wakeup items during two-phase commit.
 fn SubscriptionBook.apply_planned(
     mut b: SubscriptionBook,
@@ -443,20 +396,6 @@ fn SubscriptionBook.apply_planned(
         }
     }
     enqueued
-}
-
-/// Records an actionable child/thread event by planning and applying watch/wakeup transitions.
-pub fn SubscriptionBook.record_child_event(
-    mut b: SubscriptionBook,
-    catalog: viz.core.Catalog,
-    source: viz.core.Target,
-    revision: viz.core.Revision,
-    trigger: viz.core.WakeupTrigger,
-    summary: str,
-    at: viz.core.Timestamp,
-) -> u64 {
-    let (changed_watches, planned) = b.plan_child_event(catalog, source, revision, trigger, summary, at)
-    b.apply_planned(changed_watches.view_of(), planned.view_of())
 }
 
 /// Peeks the next due coalesced pending wakeup for any non-paused subscriber matching `allow`
@@ -477,41 +416,6 @@ pub fn SubscriptionBook.peek_next_wakeup_where(
         if take { best = .Some(move pw) }
     }
     best
-}
-
-/// Peeks the next due coalesced pending wakeup for any non-paused subscriber without mutating `b`.
-pub fn SubscriptionBook.peek_next_wakeup(b: SubscriptionBook, catalog: viz.core.Catalog) -> Option<PendingWakeup> {
-    b.peek_next_wakeup_where(catalog, { _ => true })
-}
-
-/// Drains all due coalesced wakeup batches for non-paused subscribers in deterministic `WakeupId` order.
-pub fn SubscriptionBook.drain_wakeups(mut b: SubscriptionBook, catalog: viz.core.Catalog) -> Vec<PendingWakeup> {
-    let eligible: Vec<viz.core.Target> = []
-    for sub in b.pending.keys() {
-        if !catalog_suppresses_wakeup(catalog, sub) { eligible.push(sub) }
-    }
-    let out: Vec<PendingWakeup> = []
-    for sub in eligible {
-        let .Some(pw) = b.pending.remove(sub) else { continue }
-        for item in pw.items {
-            let _ = b.pending_keys.remove(item.key)
-            let _ = b.delivered.insert(item.key)
-        }
-        out.push(move pw)
-    }
-    out.sort_by(compare_pending_by_id)
-    out
-}
-
-/// Drains the pending wakeup batch for one non-paused, non-archived `subscriber`, if present.
-pub fn SubscriptionBook.drain_wakeups_for(mut b: SubscriptionBook, catalog: viz.core.Catalog, subscriber: viz.core.Target) -> Option<PendingWakeup> {
-    if catalog_suppresses_wakeup(catalog, subscriber) { return .None }
-    let .Some(pw) = b.pending.remove(subscriber) else { return .None }
-    for item in pw.items {
-        let _ = b.pending_keys.remove(item.key)
-        let _ = b.delivered.insert(item.key)
-    }
-    .Some(move pw)
 }
 
 /// Marks a specific subset of `keys` for `subscriber` as delivered, keeping any

@@ -36,16 +36,12 @@ priv fn report_blob_failure(err: viz.runtime.wire.Failure, context: str) -> u8 n
             std.sys.Stdio.eprintln("$context: invalid SHA-256 digest")
             EXIT_USAGE
         }
-        .Blob(.UnsupportedImage) => {
-            std.sys.Stdio.eprintln("$context: unsupported image format")
-            EXIT_REFUSED
-        }
         .Blob(.Io) => {
             std.sys.Stdio.eprintln("$context: server blob storage I/O error")
             EXIT_FAILURE
         }
-        .Transport(.Busy | .Limit) => {
-            std.sys.Stdio.eprintln("$context: server busy or frame size limit exceeded")
+        .Transport(.Busy) => {
+            std.sys.Stdio.eprintln("$context: server busy")
             EXIT_REFUSED
         }
         .Transport(.TimedOut) => {

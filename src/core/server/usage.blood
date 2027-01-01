@@ -59,8 +59,3 @@ pub fn State.usage_report(s: State, scope: viz.core.Scope = .All) -> viz.core.Us
         threads: s.costs.to_report_views(s.snapshot.catalog, scope),
     }
 }
-
-/// Computes exact token and per-currency cost totals for `scope`'s subtree.
-pub fn State.tree_costs(s: State, scope: viz.core.Scope) -> TreeCostSummary fails { CostError } {
-    s.costs.tree_totals(s.snapshot.catalog, scope)?
-}

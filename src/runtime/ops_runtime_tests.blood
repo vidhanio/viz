@@ -256,8 +256,6 @@ QUOTA_TOKEN = "$quota_token"
 
 [sessions]
 idle_timeout = "5m"
-max_idle = 4
-max_background = 2
 """
 }
 
@@ -466,7 +464,7 @@ test "ops runtime: startup ServerOps validates config and drives systemd notify/
             }
             let ops = ServerOps.from_file(state_dir, config_path, move bridge)?
             assert(ops.config.program == "/bin/alpha")
-            assert(ops.config.warm.max_idle == 4u64)
+            assert(ops.config.idle_timeout_ns == 300_000_000_000u64)
 
             {
                 let lock = StoreLock.acquire(db_path)?

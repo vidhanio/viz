@@ -27,8 +27,6 @@ fn decode_put_blob(move res: Response) -> viz.core.BlobRef fails { Failure } {
     match move res {
         .BlobStored(info) => info
         .Refused(err) => fail .Blob(err)
-        .Limit => fail .Transport(.Limit)
-        .Busy => fail .Transport(.Busy)
         _ => fail .Transport(.OutOfOrder)
     }
 }
@@ -48,8 +46,6 @@ fn decode_get_blob(
             BlobPayload { info, bytes }
         }
         .Refused(err) => fail .Blob(err)
-        .Limit => fail .Transport(.Limit)
-        .Busy => fail .Transport(.Busy)
         _ => fail .Transport(.OutOfOrder)
     }
 }
@@ -58,8 +54,6 @@ fn decode_cleanup_blobs(move res: Response) -> BlobCleanupResult fails { Failure
     match move res {
         .BlobsCleaned { removed, retained } => BlobCleanupResult { removed, retained }
         .Refused(err) => fail .Blob(err)
-        .Limit => fail .Transport(.Limit)
-        .Busy => fail .Transport(.Busy)
         _ => fail .Transport(.OutOfOrder)
     }
 }
@@ -137,8 +131,6 @@ fn ProtocolState.accept_wire_response(
     p.waiting = .None
     match response {
         .Incompatible => fail .Incompatible("protocol version incompatible")
-        .Busy => fail .Busy
-        .Limit => fail .Limit
         .Usage(_) => {
             if !(expected is .Usage) { fail .OutOfOrder }
         }
@@ -182,8 +174,6 @@ fn ProtocolState.apply_response(
     p.waiting = .None
     match response {
         .Incompatible => fail .Incompatible("protocol version incompatible")
-        .Busy => fail .Busy
-        .Limit => fail .Limit
         .Welcome(machine, instance) => {
             if !(expected is .Hello) { fail .OutOfOrder }
             if !client.attach(machine, instance) { fail .Incompatible("machine ID or store mismatch") }
@@ -567,8 +557,6 @@ pub fn PeerLink.receive_page(
     let .Read(q) = expected else { fail .OutOfOrder }
     match move response {
         .Incompatible => fail .Incompatible("protocol version incompatible")
-        .Busy => fail .Busy
-        .Limit => fail .Limit
         .Page(page) => {
             if !client.validate_page(q, page) { fail .OutOfOrder }
             move page

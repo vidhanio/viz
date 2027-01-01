@@ -120,12 +120,12 @@ priv fn fed_probe_query(
     mut link: viz.runtime.wire.PeerLink,
     mut tmp: viz.core.client.Client,
     machine_name: str,
-    s_args: SearchArgs,
+    s_args: FederatedSearchArgs,
 ) -> ProbeResultTag needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let limit: u64 = if s_args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_SIZE }
-    let scope: viz.core.Scope = match s_args.scope {
-        .All => .All
-        .Project(ref_key) => {
+    let scope: viz.core.Scope = match s_args.project {
+        .None => .All
+        .Some(ref_key) => {
             let pname = ref_key.as_key()
             let matches = fed_count_named_projects(tmp, pname)
             if matches == 0u64 { return .Online(.NoProject) }
@@ -133,19 +133,15 @@ priv fn fed_probe_query(
             let .Ok(pid) = try tmp.locate_project(pname) else { return .Online(.NoProject) }
             .Project(pid)
         }
-        .Thread(ref_key) => {
-            let .Ok(found) = try tmp.locate(ref_key.as_key()) else { return .Online(.NoProject) }
-            .Thread(found.thread)
-        }
     }
     let q = match (try viz.core.client.search(scope, s_args.term, 0u64, limit)) {
         .Ok(query) => query
-        .Err(_) => return .Online(.Refused("invalid search query (check term length and limits)")),
+        .Err(_) => return .Online(.Refused("invalid search query")),
     }
     match (try link.read(mut tmp, q)) {
         .Ok(page) => .Online(.Matched(move page))
         .Err(.Transport(.Incompatible(reason))) => .Incompatible(reason.clone())
-        .Err(.Transport(.Busy | .Limit)) => .Online(.Refused("search request refused on '$machine_name' (check query and limits)"))
+        .Err(.Transport(.Busy)) => .Online(.Refused("search request refused on '$machine_name'"))
         .Err(.Transport(_)) => {
             let diag = link.recent_stderr()
             .Partitioned(if diag.is_empty() { "search read failed" } else { diag })
@@ -159,7 +155,7 @@ priv fn fed_probe_one(
     target: MachineTarget,
     sess_id: u64,
     timeout_ns: u64,
-    search_opt: Option<SearchArgs>,
+    search_opt: Option<FederatedSearchArgs>,
 ) -> PeerProbeOutcome needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll } {
     let opened = try fed_open_endpoint(target.endpoint, timeout_ns)
     let link = match move opened {
@@ -229,7 +225,7 @@ priv struct ProbeBatch {
 priv fn fed_probe_peers(
     targets: [MachineTarget],
     timeout_ns: u64,
-    search_opt: Option<SearchArgs>,
+    search_opt: Option<FederatedSearchArgs>,
 ) -> ProbeBatch needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { viz.core.client.RouteError } {
     let base_seed: u64 = match (try std.sys.Random.bytes(8)) {
         .Ok(b) => std.bytes.load_u64_be(b, 0)
@@ -506,7 +502,7 @@ priv fn write_federated_projects(
 
 priv fn write_federated_search(
     batch: ProbeBatch,
-    args: SearchArgs,
+    args: FederatedSearchArgs,
     json: bool,
 ) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if batch.search_error is .Some(err_msg) {
@@ -514,7 +510,7 @@ priv fn write_federated_search(
         return EXIT_REFUSED
     }
     let any_online = fed_any_online(batch.fed)
-    if any_online && args.scope is .Project(ref_key) && !batch.matched_search_project {
+    if any_online && args.project is .Some(ref_key) && !batch.matched_search_project {
         std.sys.Stdio.eprintln("unknown project '${ref_key.as_key()}' across online machines")
         return EXIT_REFUSED
     }
@@ -583,7 +579,6 @@ fn run_federated(
         }
     } catch {
         viz.core.client.RouteError.UnknownMachine
-        | viz.core.client.RouteError.MachinePartitioned(_)
         | viz.core.client.RouteError.MachineIncompatible(_) => {
             std.sys.Stdio.eprintln("internal federation routing error while probing machines")
             EXIT_FAILURE

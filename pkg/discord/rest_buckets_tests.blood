@@ -174,11 +174,6 @@ test "BucketManager clamps 0/negative retry delays, enforces global/shared bucke
     assert(clamp_retry_ms_to_ns(5_000) == 5_000 * ratelimit.NS_PER_MS)
     assert(clamp_retry_ms_to_ns(999_999) == max_retry_ns)
 
-    assert(clamp_retry_seconds_to_ms(0.0) == MIN_RETRY_DELAY_MS)
-    assert(clamp_retry_seconds_to_ms(-1.5) == MIN_RETRY_DELAY_MS)
-    assert(clamp_retry_seconds_to_ms(1.25) == 1250)
-    assert(clamp_retry_seconds_to_ms(999.0) == MAX_BACKOFF_MS)
-
     let mgr = BucketManager.new(std.crypto.SipKey.from_bytes([1u8; 16]), BucketConfig {
         global_per_sec: 10
         global_burst: 10

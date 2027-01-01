@@ -60,7 +60,6 @@ priv fn SimWorld.new(mutant: SimMutant = .None) -> SimWorld {
             acp_version: .Some(2),
             steering: true,
             available: true,
-            generation: viz.core.ProbeGen { value: 1 },
         }],
     })
     let c1 = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, SIM_MACHINE)
@@ -133,15 +132,9 @@ priv fn sim_check_invariants(w: SimWorld, prev_rev: u64, prev_seq: u64) -> Optio
     if snap.revision.value < prev_rev { return .Some(SimFailure { kind: "rev_regressed", detail: "server revision regressed" }) }
     if snap.sync_seq.value < prev_seq { return .Some(SimFailure { kind: "seq_regressed", detail: "server sync_seq regressed" }) }
 
-    // At most one live active turn (.Accepted | .Running | .Stopping) per thread + preview bounds exact.
+    // At most one live active turn (.Accepted | .Running | .Stopping) per thread.
     let running_threads = Set.new<viz.core.Thread>()
     for t in snap.turns {
-        if t.prompt.len() > viz.core.LIVE_PREVIEW_BYTES || t.prompt_truncated != (t.prompt_bytes > viz.core.LIVE_PREVIEW_BYTES) {
-            return .Some(SimFailure { kind: "prompt_preview", detail: "server turn prompt preview invariant broken" })
-        }
-        if t.output.len() > viz.core.LIVE_PREVIEW_BYTES || t.output_truncated != (t.output_bytes > viz.core.LIVE_PREVIEW_BYTES) {
-            return .Some(SimFailure { kind: "output_preview", detail: "server turn output preview invariant broken" })
-        }
         if t.status is .Accepted | .Running | .Stopping {
             if !running_threads.insert(t.target.thread) {
                 return .Some(SimFailure { kind: "multi_live_turn", detail: "multiple live turns on same thread" })
@@ -201,7 +194,7 @@ priv fn sim_run_script(script: str, mutant: SimMutant = .None) -> (Option<SimFai
                     if w.active.lookup(target.thread) is .Some(owner) {
                         if (try lab_advance(mut w.server, owner, .Chunk(std.text.repeat("z", 40_000)))).is_ok() {
                             for t in w.server.snapshot_view().turns {
-                                if t.id == owner.id && t.output_truncated {
+                                if t.id == owner.id && t.output.len() >= 40_000 {
                                     w.cov.chunks_truncated += 1
                                     break
                                 }

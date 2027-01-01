@@ -147,16 +147,6 @@ priv fn Hit.entry_value(
     fail .Decode
 }
 
-fn read_turn_assistant_text(op: viz.core.Operation) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    let session = "${op.session.value}"
-    let sequence = "${op.sequence}"
-    let assistant_k = EntryKind.as_str(.Assistant)
-    let .Some(row) = sql"SELECT cursor, body FROM entries WHERE session=$session AND sequence=$sequence AND kind=$assistant_k".query_opt<EntryBodyRow>()? else {
-        return .None
-    }
-    .Some(row.body)
-}
-
 fn read_history(s: viz.core.Snapshot, q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { sql.Error } {
     let (pid, tid): (Option<u64>, u64) = match q.scope {
         .All => (.None, 0u64)

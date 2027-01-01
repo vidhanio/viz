@@ -43,12 +43,20 @@ pub enum ShowMode {
     Turn(PositiveId)
 }
 
-/// Validated search request (shared by local and federated search).
+/// Validated search request for single-machine `viz search`.
 @derive(Eq)
 pub struct SearchArgs {
     pub term: str
     pub scope: TargetScope
     pub before: Option<CursorArg>
+    pub limit: Option<PageLimit>
+}
+
+/// Validated search request for `--all-machines` (thread/cursor scopes unrepresentable).
+@derive(Eq)
+pub struct FederatedSearchArgs {
+    pub term: str
+    pub project: Option<TargetRef>
     pub limit: Option<PageLimit>
 }
 
@@ -152,7 +160,7 @@ pub fn CallerEnv.from_raw(raw: Option<str>) -> CallerEnv {
 pub enum FederatedCommand {
     Machines
     List(ListArgs)
-    Search(SearchArgs)
+    Search(FederatedSearchArgs)
     ProjectList
 }
 

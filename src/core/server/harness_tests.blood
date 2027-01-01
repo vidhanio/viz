@@ -16,7 +16,6 @@ priv fn sample_agents() -> viz.core.AgentCatalog {
         default_model: .Some(viz.core.ModelName { value: "m1" })
         default_effort: .Some(viz.core.EffortLevel { value: "low" })
         available: true
-        generation: viz.core.ProbeGen { value: 1 }
     }
     let beta = viz.core.HarnessSpec {
         name: viz.core.HarnessName { value: "beta" }
@@ -31,7 +30,6 @@ priv fn sample_agents() -> viz.core.AgentCatalog {
         default_model: .Some(viz.core.ModelName { value: "b1" })
         default_effort: .Some(viz.core.EffortLevel { value: "low" })
         available: true
-        generation: viz.core.ProbeGen { value: 1 }
     }
     let fast = viz.core.PresetSpec {
         name: viz.core.PresetName { value: "fast" }
@@ -88,70 +86,35 @@ priv fn h_advance(mut s: State, owner: Finished, change: Progress) fails { NotFo
     let _ = s.commit_delivery(move plan)
 }
 
-test "discover-available-agents fences late probes by generation" {
+test "discover-available-agents updates existing and new harnesses without bumping durable revision" {
     let state = setup_harness_state()
     let v0 = state.version()
     let r0 = state.snapshot_view().revision
     let seq0 = state.sync_seq()
     let rt = verify.ReachTracker.new()
-    rt.expect(.Sometimes, "newer_accepted")
-    rt.expect(.Sometimes, "stale_ignored")
-    rt.expect(.Sometimes, "equal_accepted")
+    rt.expect(.Sometimes, "updated_existing")
     rt.expect(.Sometimes, "inserted_new")
 
-    // Newer generation updates existing harness without bumping durable version/revision.
-    let gen3 = viz.core.HarnessSpec {
+    // Updating existing harness refreshes in place without bumping durable version/revision.
+    let updated = viz.core.HarnessSpec {
         name: viz.core.HarnessName { value: "alpha" }
         acp_version: .Some(2)
         models: [viz.core.ModelName { value: "m3" }]
         efforts: [viz.core.EffortLevel { value: "high" }]
         available: true
-        generation: viz.core.ProbeGen { value: 3 }
     }
-    let applied_new = state.sync_discovery(gen3)
+    let applied_new = state.sync_discovery(updated)
     assert(applied_new)
-    let _ = rt.sometimes("newer_accepted", applied_new)
+    let _ = rt.sometimes("updated_existing", applied_new)
     assert(state.version() == v0)
     assert(state.snapshot_view().revision == r0)
     assert(state.sync_seq() == seq0.next())
-
-    // Late probe with lower generation is ignored and mutates nothing.
-    let late = viz.core.HarnessSpec {
-        name: viz.core.HarnessName { value: "alpha" }
-        acp_version: .Some(1)
-        models: [viz.core.ModelName { value: "old" }]
-        available: false
-        generation: viz.core.ProbeGen { value: 2 }
-    }
-    let applied_late = state.sync_discovery(late)
-    assert(!applied_late)
-    let _ = rt.sometimes("stale_ignored", !applied_late)
-    assert(state.version() == v0)
-    assert(state.snapshot_view().revision == r0)
-    assert(state.sync_seq() == seq0.next())
-    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "alpha" }) == .Some(gen3))
-
-    // Equal generation refreshes in place.
-    let gen3b = viz.core.HarnessSpec {
-        name: viz.core.HarnessName { value: "alpha" }
-        acp_version: .Some(2)
-        models: [viz.core.ModelName { value: "m3" }, viz.core.ModelName { value: "m4" }]
-        efforts: [viz.core.EffortLevel { value: "high" }]
-        available: true
-        generation: viz.core.ProbeGen { value: 3 }
-    }
-    let applied_eq = state.sync_discovery(gen3b)
-    assert(applied_eq)
-    let _ = rt.sometimes("equal_accepted", applied_eq)
-    assert(state.version() == v0)
-    assert(state.sync_seq() == seq0.next().next())
-    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "alpha" }) == .Some(gen3b))
+    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "alpha" }) == .Some(updated))
 
     // New harness is inserted cleanly.
     let gamma = viz.core.HarnessSpec {
         name: viz.core.HarnessName { value: "gamma" }
         acp_version: .None
-        generation: viz.core.ProbeGen { value: 1 }
     }
     let applied_ins = state.sync_discovery(gamma)
     assert(applied_ins)
@@ -162,16 +125,8 @@ test "discover-available-agents fences late probes by generation" {
     let gamma_probed = viz.core.HarnessSpec {
         name: viz.core.HarnessName { value: "gamma" }
         acp_version: .Some(2)
-        generation: viz.core.ProbeGen { value: 2 }
     }
     assert(state.sync_discovery(gamma_probed))
-    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "gamma" }) == .Some(gamma_probed.clone()))
-    let gamma_stale = viz.core.HarnessSpec {
-        name: viz.core.HarnessName { value: "gamma" }
-        acp_version: .Some(1)
-        generation: viz.core.ProbeGen { value: 1 }
-    }
-    assert(!state.sync_discovery(gamma_stale))
     assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "gamma" }) == .Some(gamma_probed))
 
     rt.assert_all()

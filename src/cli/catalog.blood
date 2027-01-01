@@ -449,7 +449,7 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
         let move_cmd = c.issue(.MoveThread { thread: created_thread, cwd: .Some(dir) })
         link.perform(mut c, move_cmd)?
     }
-    apply_selection(project_id, thread_id, args.selection, mut link, mut c)?
+    apply_selection(thread_id, args.selection, mut link, mut c)?
     let cmd = c.issue(.Send { thread: created_thread, prompt, attachments })
     link.perform(mut c, cmd)?
     if args.detach {
@@ -539,13 +539,13 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
             } else {
                 .None
             }
-            let (project_id, thread_id) = commit_thread_target(planned, mut link, mut c)?
+            let (_, thread_id) = commit_thread_target(planned, mut link, mut c)?
             if effective_cwd is .Some(path) {
                 let move_cmd = c.issue(.MoveThread { thread: viz.core.Thread { value: thread_id }, cwd: .Some(path) })
                 link.perform(mut c, move_cmd)?
                 refresh_after_perform(mut link, mut c, move_cmd.id)?
             }
-            apply_selection(project_id, thread_id, sel_args, mut link, mut c)?
+            apply_selection(thread_id, sel_args, mut link, mut c)?
             if json {
                 write_thread_json(c, thread_id)?
             } else {
@@ -554,8 +554,7 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
         }
         .Set { harness, model, effort, preset, thread } => {
             let t = c.locate(thread.as_key())?
-            let pid = t.project.map { move p => p.value }
-            apply_selection(pid, t.thread.value, SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }, mut link, mut c)?
+            apply_selection(t.thread.value, SelectionArgs { harness: harness.clone(), model: model.clone(), effort: effort.clone(), preset: preset.clone() }, mut link, mut c)?
             if json {
                 write_thread_json(c, t.thread.value)?
             }

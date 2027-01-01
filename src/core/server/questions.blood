@@ -32,19 +32,6 @@ pub fn QuestionBook.hydrate(next_id: u64, move questions: Vec<viz.core.PendingQu
 /// Returns the next monotonic question ID that will be assigned.
 pub fn QuestionBook.next_id(b: QuestionBook) -> u64 { b.next_id }
 
-/// Records a new pending question for `target` and assigns a monotonic `QuestionId`.
-pub fn QuestionBook.ask(
-    mut b: QuestionBook,
-    target: viz.core.Target,
-    kind: viz.core.QuestionKind,
-    now: viz.core.Timestamp,
-) -> viz.core.QuestionId {
-    let id = viz.core.QuestionId { value: b.next_id }
-    b.next_id += 1
-    b.questions.push(viz.core.PendingQuestion { id, target, kind: kind.clone(), created_at: now })
-    id
-}
-
 /// Inserts a pre-allocated pending question record (used by two-phase delivery commit).
 fn QuestionBook.insert_planned(mut b: QuestionBook, move q: viz.core.PendingQuestion, next_id: u64) {
     b.next_id = std.num.max(b.next_id, next_id)
@@ -75,20 +62,6 @@ pub fn QuestionBook.get_cloned(b: QuestionBook, id: viz.core.QuestionId) -> Opti
     .None
 }
 
-/// Returns all tracked questions in creation order.
-pub fn QuestionBook.all(b: QuestionBook) -> Vec<viz.core.PendingQuestion> {
-    b.questions.clone()
-}
-
-/// Returns all `.Pending` questions for `target` in creation order.
-pub fn QuestionBook.pending_for(b: QuestionBook, target: viz.core.Target) -> Vec<viz.core.PendingQuestion> {
-    let out: Vec<viz.core.PendingQuestion> = []
-    for q in b.questions {
-        if q.target == target && q.status == .Pending { out.push(q.clone()) }
-    }
-    out
-}
-
 /// Returns all `.Pending` questions across all threads in creation order.
 pub fn QuestionBook.all_pending(b: QuestionBook) -> Vec<viz.core.PendingQuestion> {
     let out: Vec<viz.core.PendingQuestion> = []
@@ -96,22 +69,6 @@ pub fn QuestionBook.all_pending(b: QuestionBook) -> Vec<viz.core.PendingQuestion
         if q.status == .Pending { out.push(q.clone()) }
     }
     out
-}
-
-/// Finds the next thread with a `.Pending` question, cycling deterministically after `after`.
-pub fn QuestionBook.next_blocked_thread(b: QuestionBook, after: Option<viz.core.Target> = .None) -> Option<viz.core.Target> {
-    let blocked: Vec<viz.core.Target> = []
-    for q in b.questions {
-        if q.status == .Pending && !blocked.contains(q.target) { blocked.push(q.target) }
-    }
-    if blocked.is_empty() { return .None }
-    blocked.sort()
-    if after is .Some(cur) {
-        for t in blocked {
-            if t > cur { return .Some(t) }
-        }
-    }
-    .Some(blocked[0])
 }
 
 priv fn validate_answer(kind: viz.core.QuestionKind, value: viz.core.AnswerValue) -> viz.core.QuestionStatus fails { QuestionError } {

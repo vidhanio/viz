@@ -1,43 +1,75 @@
 namespace acp
 
+priv fn u_update(body: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":$body}}"
+}
+
+priv fn u_chunk(text: str) -> str {
+    let value = std.json.encode(text)
+    u_update("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m\",\"content\":{\"type\":\"text\",\"text\":$value}}")
+}
+
 test "stream projections preserve versions, open values and separate message IDs" {
     for version in [Version.V1, .V2] {
         let c = Client.new()
-        let a = Script.new()
-        let _ = c.receive(a.reply(c.initialize(version)?)?[0])?
-        let _ = c.receive(a.reply(c.open("/")?)?[0])?
-        let frames = a.reply(c.prompt("events")?.frame)?
-        let i: u64 = 0
-        if version == .V2 {
-            assert(c.receive(frames[0])? == .Inserted(MessageId { value: "user" }))
-            assert(c.receive(frames[1])? is .Stream(Change { update: .State(.Running), .. }))
-            i = 2
+        let _ = c.initialize(version)?
+        let init_json = if version == .V1 {
+            "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}"
+        } else {
+            "{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
         }
-        assert(c.receive(frames[i])? is .Stream(Change { update: .Chunk(.Thought, _, _), .. }))
-        assert(c.receive(frames[i+1])? is .Stream(Change { update: .Tool(_), .. }))
-        assert(c.receive(frames[i+2])? is .Stream(Change { update: .Plan(.Items(_, _)), .. }))
-        assert(c.receive(frames[i+3])? is .Stream(Change { update: .Commands(_), .. }))
-        assert(c.receive(frames[i+4])? is .Stream(Change { update: .Usage(Usage { used: .Some(3), .. }), .. }))
-        assert(c.receive(frames[i+5])? is .Unknown("future", _))
-        assert(c.receive(frames[i+6])? == .Text("started"))
+        let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$init_json}")?
+        let _ = c.open("/")?
+        let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s\"}}")?
+        let call = c.prompt("events")?
+        if version == .V2 {
+            assert(c.receive("{\"jsonrpc\":\"2.0\",\"id\":${call.id.value},\"result\":{\"messageId\":\"user\"}}")? == .Inserted(MessageId { value: "user" }))
+            assert(c.receive(u_update("{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}"))? is .Stream(Change { update: .State(.Running), .. }))
+        }
+        assert(c.receive(u_update("{\"sessionUpdate\":\"agent_thought_chunk\",\"messageId\":\"idea\",\"content\":{\"type\":\"text\",\"text\":\"private\"}}"))? is .Stream(Change { update: .Chunk(.Thought, _, _), .. }))
+        assert(c.receive(u_update("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool\",\"status\":\"completed\"}"))? is .Stream(Change { update: .Tool(_), .. }))
+        assert(c.receive(u_update("{\"sessionUpdate\":\"plan_update\",\"plan\":{\"type\":\"items\",\"planId\":\"p\",\"entries\":[]}}"))? is .Stream(Change { update: .Plan(.Items(_, _)), .. }))
+        assert(c.receive(u_update("{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"type\":\"command\",\"name\":\"help\",\"description\":\"Help\"}]}"))? is .Stream(Change { update: .Commands(_), .. }))
+        assert(c.receive(u_update("{\"sessionUpdate\":\"usage_update\",\"used\":3,\"size\":10,\"cost\":{\"amount\":0.2,\"currency\":\"USD\"}}"))? is .Stream(Change { update: .Usage(Usage { used: .Some(3), .. }), .. }))
+        assert(c.receive(u_update("{\"sessionUpdate\":\"future\",\"value\":42}"))? is .Unknown("future", _))
+        let started = u_chunk("started")
+        assert(c.receive(started)? == .Text("started"))
         assert(c.last_message == .Some(MessageId { value: "m" }))
-        assert(c.receive(frames[i+7])? == .Text(" events"))
-        assert(c.receive(frames[i+8])? == .Ended(.Complete))
-        assert(c.receive(frames[i+6])? is .Background(_))
+        assert(c.receive(u_chunk(" events"))? == .Text(" events"))
+        let end_frame = if version == .V1 {
+            "{\"jsonrpc\":\"2.0\",\"id\":${call.id.value},\"result\":{\"stopReason\":\"end_turn\"}}"
+        } else {
+            u_update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}")
+        }
+        assert(c.receive(end_frame)? == .Ended(.Complete))
+        assert(c.receive(started)? is .Background(_))
     }
 }
 
 test "cancellation crossing a normal end does not cancel the next prompt" {
     for version in [Version.V1, .V2] {
         let c = Client.new()
-        let a = Script.new()
-        let _ = c.receive(a.reply(c.initialize(version)?)?[0])?
-        let _ = c.receive(a.reply(c.open("/")?)?[0])?
+        let _ = c.initialize(version)?
+        let init_json = if version == .V1 {
+            "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}"
+        } else {
+            "{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
+        }
+        let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$init_json}")?
+        let _ = c.open("/")?
+        let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s\"}}")?
         let call = c.prompt("finish")?
-        let frames = a.reply(call.frame)?
-        let cancel = c.cancel(call.id)?
-        for line in frames { let _ = c.receive(line)? }
-        assert(a.reply(cancel)?.is_empty())
+        let _ = c.cancel(call.id)?
+        if version == .V2 {
+            let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":${call.id.value},\"result\":{\"messageId\":\"user\"}}")?
+        }
+        let _ = c.receive(u_chunk("started"))?
+        let end_frame = if version == .V1 {
+            "{\"jsonrpc\":\"2.0\",\"id\":${call.id.value},\"result\":{\"stopReason\":\"end_turn\"}}"
+        } else {
+            u_update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}")
+        }
+        assert(c.receive(end_frame)? == .Ended(.Complete))
         let _ = c.prompt("next")?
         assert((try c.cancel(call.id)) is .Err(.Mismatch))
     }

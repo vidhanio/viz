@@ -19,42 +19,6 @@ pub struct SshUser { pub value: str }
 @derive(Copy, Eq, Ord, Hash)
 pub struct SshPort { pub value: u16 }
 
-/// Typed OpenSSH `AddressFamily` option.
-@derive(Copy, Eq, Show)
-pub enum SshAddressFamily { Any, Inet, Inet6 }
-
-priv fn SshAddressFamily.as_str(a: SshAddressFamily) -> str {
-    match a {
-        .Any => "any"
-        .Inet => "inet"
-        .Inet6 => "inet6"
-    }
-}
-
-/// Typed OpenSSH `StrictHostKeyChecking` option (strictly excluding insecure `no`/`off`).
-@derive(Copy, Eq, Show)
-pub enum SshHostKeyChecking { Yes, AcceptNew }
-
-priv fn SshHostKeyChecking.as_str(h: SshHostKeyChecking) -> str {
-    match h {
-        .Yes => "yes"
-        .AcceptNew => "accept-new"
-    }
-}
-
-/// Typed, allowlisted OpenSSH transport options (replaces raw string `-o` key/value lists).
-@derive(Eq)
-pub struct SshOptions {
-    pub connect_timeout_secs: u32 = 5u32
-    pub server_alive_interval_secs: u32 = 15u32
-    pub server_alive_count_max: u32 = 3u32
-    pub identities_only: Option<bool> = .None
-    pub compression: Option<bool> = .None
-    pub address_family: Option<SshAddressFamily> = .None
-    pub strict_host_key_checking: Option<SshHostKeyChecking> = .None
-    pub user_known_hosts_file: Option<str> = .None
-}
-
 /// Validated SSH connection target and remote stdio server command configuration.
 @derive(Eq)
 pub struct SshTarget {
@@ -64,7 +28,7 @@ pub struct SshTarget {
     pub identity_file: Option<str> = .None
     pub remote_bin: str = "viz"
     pub remote_args: Vec<str> = ["server", "stdio"]
-    pub options: SshOptions = SshOptions {}
+    pub options: Vec<(str, str)> = []
 }
 
 priv fn ssh_is_ctrl(b: u8) -> bool { b < 0x20 || b == 0x7f }
@@ -139,72 +103,18 @@ pub fn SshTarget.destination(target: SshTarget) -> str {
     }
 }
 
-priv fn ssh_parse_positive_u32(raw: str) -> u32 fails { Error } {
-    if raw.is_empty() || raw.len() > 10 { fail .InvalidConfig("invalid SSH option") }
-    for i in 0u64..raw.len() {
-        if !std.text.is_ascii_digit(raw.byte(i)) { fail .InvalidConfig("invalid SSH option") }
+priv fn ssh_validate_option(key: str, value: str) fails { Error } {
+    if key.is_empty() || key.byte(0) == '-' { fail .InvalidConfig("invalid SSH option key") }
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        if ssh_is_ctrl(b) || b == ' ' || b == '\t' || b == '=' {
+            fail .InvalidConfig("invalid SSH option key")
+        }
     }
-    let parsed = try { std.num.parse_u64(raw)? } catch {
-        std.Malformed { .. } | std.Overflow {} => fail .InvalidConfig("invalid SSH option")
-    }
-    if parsed < 1u64 || parsed > 4_294_967_295u64 { fail .InvalidConfig("invalid SSH option") }
-    parsed.to_u32()
-}
-
-priv fn ssh_parse_yes_no(raw: str) -> bool fails { Error } {
-    match std.text.ascii_lower_str(raw) {
-        "yes" => true
-        "no" => false
-        _ => fail .InvalidConfig("invalid SSH option")
-    }
-}
-
-priv fn ssh_validate_known_hosts_path(value: str) fails { Error } {
-    if value.is_empty() || value.byte(0) == '-' { fail .InvalidConfig("invalid SSH option") }
+    if value.is_empty() { fail .InvalidConfig("invalid SSH option value") }
     for i in 0u64..value.len() {
-        let b = value.byte(i)
-        if ssh_is_ctrl(b) || b == ' ' || b == '\t' || b == '"' || b == '\'' || b == ';' {
-            fail .InvalidConfig("invalid SSH option")
-        }
+        if ssh_is_ctrl(value.byte(i)) { fail .InvalidConfig("invalid SSH option value") }
     }
-    let lower = std.text.ascii_lower_str(value)
-    if lower == "none" || lower == "/dev/null" { fail .InvalidConfig("invalid SSH option") }
-}
-
-/// Parses config.toml `[machines.<name>.ssh_options]` key/value pairs into typed `SshOptions`.
-pub fn SshOptions.from_pairs(pairs: [(str, str)]) -> SshOptions fails { Error } {
-    let opts = SshOptions {}
-    for (key, value) in pairs {
-        if key.is_empty() || value.is_empty() { fail .InvalidConfig("invalid SSH option") }
-        match std.text.ascii_lower_str(key) {
-            "connecttimeout" => opts.connect_timeout_secs = ssh_parse_positive_u32(value)?
-            "serveraliveinterval" => opts.server_alive_interval_secs = ssh_parse_positive_u32(value)?
-            "serveralivecountmax" => opts.server_alive_count_max = ssh_parse_positive_u32(value)?
-            "identitiesonly" => opts.identities_only = .Some(ssh_parse_yes_no(value)?)
-            "compression" => opts.compression = .Some(ssh_parse_yes_no(value)?)
-            "addressfamily" => {
-                opts.address_family = .Some(match std.text.ascii_lower_str(value) {
-                    "any" => .Any
-                    "inet" => .Inet
-                    "inet6" => .Inet6
-                    _ => fail .InvalidConfig("invalid SSH option")
-                })
-            }
-            "stricthostkeychecking" => {
-                opts.strict_host_key_checking = .Some(match std.text.ascii_lower_str(value) {
-                    "yes" => .Yes
-                    "accept-new" => .AcceptNew
-                    _ => fail .InvalidConfig("invalid SSH option")
-                })
-            }
-            "userknownhostsfile" => {
-                ssh_validate_known_hosts_path(value)?
-                opts.user_known_hosts_file = .Some(value.clone())
-            }
-            _ => fail .InvalidConfig("invalid SSH option '$key'")
-        }
-    }
-    opts
 }
 
 priv fn ssh_validate_identity(path: str) fails { Error } {
@@ -235,24 +145,21 @@ priv fn push_ssh_opt(mut cmd: std.sys.Command, opt: str) {
     cmd.args.push(opt.clone())
 }
 
-/// Builds an injection-safe `ssh` command configured for non-interactive binary stdio framing.
-/// Trusts `@sealed` `SshHost`, `SshUser`, and `SshPort` and uses `std.os.shell_quote` for remote args.
+/// Builds an `ssh` command configured for non-interactive binary stdio framing.
+/// Passes user-configured `-o key=value` options ahead of defaults (OpenSSH first-match-wins),
+/// validates NUL/control bytes, separates destination with `--`, and quotes remote args.
 pub fn build_ssh_command(target: SshTarget) -> std.sys.Command fails { Error } {
-    let opts = target.options
-    if opts.connect_timeout_secs == 0u32 || opts.server_alive_interval_secs == 0u32 || opts.server_alive_count_max == 0u32 {
-        fail .InvalidConfig("invalid SSH option")
-    }
-    if opts.user_known_hosts_file is .Some(kh) {
-        ssh_validate_known_hosts_path(kh)?
-    }
-
     let cmd = std.sys.command("ssh")
     cmd.args.push("-T")
+    for (key, value) in target.options {
+        ssh_validate_option(key, value)?
+        push_ssh_opt(mut cmd, "$key=$value")
+    }
     push_ssh_opt(mut cmd, "BatchMode=yes")
     push_ssh_opt(mut cmd, "ExitOnForwardFailure=yes")
-    push_ssh_opt(mut cmd, "ServerAliveInterval=${opts.server_alive_interval_secs}")
-    push_ssh_opt(mut cmd, "ServerAliveCountMax=${opts.server_alive_count_max}")
-    push_ssh_opt(mut cmd, "ConnectTimeout=${opts.connect_timeout_secs}")
+    push_ssh_opt(mut cmd, "ServerAliveInterval=15")
+    push_ssh_opt(mut cmd, "ServerAliveCountMax=3")
+    push_ssh_opt(mut cmd, "ConnectTimeout=5")
 
     if target.port is .Some(p) {
         cmd.args.push("-p")
@@ -262,21 +169,6 @@ pub fn build_ssh_command(target: SshTarget) -> std.sys.Command fails { Error } {
         ssh_validate_identity(path)?
         cmd.args.push("-i")
         cmd.args.push(path.clone())
-    }
-    if opts.identities_only is .Some(v) {
-        push_ssh_opt(mut cmd, if v { "IdentitiesOnly=yes" } else { "IdentitiesOnly=no" })
-    }
-    if opts.compression is .Some(v) {
-        push_ssh_opt(mut cmd, if v { "Compression=yes" } else { "Compression=no" })
-    }
-    if opts.address_family is .Some(af) {
-        push_ssh_opt(mut cmd, "AddressFamily=${af.as_str()}")
-    }
-    if opts.strict_host_key_checking is .Some(hk) {
-        push_ssh_opt(mut cmd, "StrictHostKeyChecking=${hk.as_str()}")
-    }
-    if opts.user_known_hosts_file is .Some(kh) {
-        push_ssh_opt(mut cmd, "UserKnownHostsFile=$kh")
     }
 
     cmd.args.push("--")
@@ -289,28 +181,6 @@ pub fn build_ssh_command(target: SshTarget) -> std.sys.Command fails { Error } {
         cmd.args.push(std.os.shell_quote(arg))
     }
     cmd
-}
-
-/// Validates a peer's `Hello` request against this binary's `VERSION`.
-pub fn check_hello(req: Request) fails { Error } {
-    match req {
-        .Hello(ver) => if ver != VERSION { fail .Incompatible("protocol version mismatch") }
-        _ => fail .OutOfOrder
-    }
-}
-
-/// Validates a peer's `Welcome` response against an optional expected `StoreId`.
-pub fn check_welcome(res: Response, expected_store: Option<viz.core.StoreId>) -> (viz.core.Machine, viz.core.StoreId) fails { Error } {
-    match res {
-        .Welcome(machine, store_id) => {
-            if expected_store is .Some(want) && want != store_id { fail .Incompatible("store mismatch") }
-            (machine, store_id)
-        }
-        .Incompatible => fail .Incompatible("protocol version incompatible")
-        .Busy => fail .Busy
-        .Limit => fail .Limit
-        _ => fail .OutOfOrder
-    }
 }
 
 /// Framed binary `viz.runtime.wire` stream running over an SSH child process's stdio pipes.
@@ -398,29 +268,21 @@ fn SshStream.write_message(
     let frame = encode(msg)?
     let bytes = frame.view_of()
     let off = 0u64
-    let start = std.sys.Clock.now()
-    let idle_deadline = std.u64.saturating_add(start, timeout_ns)
-    let hard_deadline = if absolute_deadline {
-        idle_deadline
-    } else {
-        std.u64.saturating_add(start, timeout_ns.saturating_mul(6u64))
-    }
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
     while off < bytes.len {
         s.drain_stderr()
         let iter_now = std.sys.Clock.now()
-        let iter_effective = std.num.min(idle_deadline, hard_deadline)
-        if iter_now >= iter_effective {
+        if iter_now >= deadline {
             fail .TimedOut
         }
         let wrote = try { s.child.write_some(bytes[off..bytes.len])? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => {
                 s.drain_stderr()
                 let now = std.sys.Clock.now()
-                let effective = std.num.min(idle_deadline, hard_deadline)
-                if now >= effective {
+                if now >= deadline {
                     fail .TimedOut
                 }
-                let slice = std.num.min(effective - now, SSH_POLL_SLICE_NS)
+                let slice = std.num.min(deadline - now, SSH_POLL_SLICE_NS)
                 // Wait via IoChild's internal Poller (draining stdout/stderr and waking on exit) — zero Clock.sleep!
                 match (try s.child.wait_within(slice)) {
                     .Ok(.Some(_)) => fail s.fail_closed()
@@ -442,7 +304,9 @@ fn SshStream.write_message(
             fail s.fail_closed()
         }
         off += wrote
-        idle_deadline = std.num.min(hard_deadline, std.u64.saturating_add(std.sys.Clock.now(), timeout_ns))
+        if !absolute_deadline {
+            deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+        }
     }
     s.drain_stderr()
 }
@@ -498,31 +362,20 @@ pub fn SshStream.receive_response(
     absolute_deadline: bool = false,
 ) -> Response needs { std.sys.Clock } fails { Error } {
     if s.poll_response(0u64)? is .Some(res) { return res }
-    let start = std.sys.Clock.now()
-    let idle_deadline = std.u64.saturating_add(start, timeout_ns)
-    let hard_deadline = if absolute_deadline {
-        idle_deadline
-    } else {
-        std.u64.saturating_add(start, timeout_ns.saturating_mul(6u64))
-    }
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
     loop {
         let now = std.sys.Clock.now()
-        let effective_deadline = std.num.min(idle_deadline, hard_deadline)
-        if now >= effective_deadline {
+        if now >= deadline {
             s.drain_stderr()
             fail .TimedOut
         }
-        let slice = std.num.min(effective_deadline - now, SSH_POLL_SLICE_NS)
+        let slice = std.num.min(deadline - now, SSH_POLL_SLICE_NS)
         let prev_buffered = s.decoder.buffered_len()
         if s.poll_response(slice)? is .Some(res) { return res }
-        if s.decoder.buffered_len() > prev_buffered {
-            idle_deadline = std.num.min(hard_deadline, std.u64.saturating_add(std.sys.Clock.now(), timeout_ns))
+        if !absolute_deadline && s.decoder.buffered_len() > prev_buffered {
+            deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
         }
     }
-}
-
-pub fn SshStream.send_response(mut s: SshStream, move res: Response, timeout_ns: u64 = SSH_WRITE_TIMEOUT_NS) needs { std.sys.Clock } fails { Error } {
-    s.write_message(.Answer(move res), timeout_ns)?
 }
 
 pub fn SshStream.close(move s: SshStream) needs { std.sys.Process } {

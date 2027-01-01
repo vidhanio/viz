@@ -199,8 +199,8 @@ priv fn report_connection_failure(
             }
             EXIT_TIMEOUT
         }
-        .Transport(.Busy | .Limit) => {
-            std.sys.Stdio.eprintln("request refused, check thread, turn and limits")
+        .Transport(.Busy) => {
+            std.sys.Stdio.eprintln("request refused, check thread and turn")
             EXIT_REFUSED
         }
         .Transport(_) => {
@@ -434,7 +434,7 @@ fn AllocatedWorktreeRun.finish_admitted(
         let created_thread = viz.core.Thread { value: thread_id }
         let move_cmd = client.issue(.MoveThread { thread: created_thread, cwd: .Some(worktree_path.clone()) })
         link.perform(mut client, move_cmd)?
-        apply_selection(project_id, thread_id, selection, mut link, mut client)?
+        apply_selection(thread_id, selection, mut link, mut client)?
         let cmd = client.issue(.Send { thread: created_thread, prompt, attachments })
         link.perform(mut client, cmd)?
         if detach {

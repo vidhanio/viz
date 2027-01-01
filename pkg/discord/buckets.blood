@@ -122,22 +122,6 @@ pub fn clamp_retry_ms_to_ns(
     std.num.clamp(raw_ns, floor, ceiling)
 }
 
-/// Parses a floating-point `retry_after` duration in seconds into ceiling-rounded clamped ms.
-pub fn clamp_retry_seconds_to_ms(
-    seconds: f64,
-    min_ms: u64 = MIN_RETRY_DELAY_MS,
-    max_ms: u64 = MAX_BACKOFF_MS,
-) -> u64 {
-    let floor = if min_ms == 0 { 1u64 } else { min_ms }
-    let ceiling = std.num.max(floor, max_ms)
-    if !std.f64.is_finite(seconds) || seconds <= 0.0 { return floor }
-    if seconds >= ceiling.to_f64() / 1000.0 { return ceiling }
-    let ms_f = seconds * 1000.0
-    let floor_ms = ms_f.to_u64()
-    let ms = if ms_f > floor_ms.to_f64() { floor_ms.saturating_add(1u64) } else { floor_ms }
-    std.num.clamp(ms, floor, ceiling)
-}
-
 priv fn clamp_wait_ns(raw_ns: u64, min_ns: u64, max_ns: u64) -> u64 {
     let floor = if min_ns == 0 { 1u64 } else { min_ns }
     let ceiling = std.num.max(floor, max_ns)

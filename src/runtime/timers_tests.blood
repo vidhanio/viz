@@ -205,7 +205,6 @@ test "replace-a-schedule" {
     t_upsert(mut entries, mut book, t_rep_info(3u64, other_target, "standup", "0 * * * *", "UTC", time.TimeZone.utc(), "Other thread standup", start)?)
     assert entries.len() == 3u64
     assert t_find(entries.view_of(), old_id).map { move e => e.next_due } == .Some(utc_ts("2026-06-01T11:00:00Z")?)
-    assert next_timer_due_in(entries.view_of()) == .Some(once_due)
 
     assert compute_repeating_next_due("standup", "99 * * * *", "UTC", time.TimeZone.utc(), start) is .None
     assert t_find(entries.view_of(), old_id).map { move e => e.prompt } == .Some("Old hourly summary")

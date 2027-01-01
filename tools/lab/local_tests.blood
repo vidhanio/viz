@@ -127,8 +127,9 @@ test "retry-after-lost-reply over Unix and SQLite" {
                 b.link.next()?
                 assert(pump(mut server, mut a, mut alice)? == .Event)
                 assert(pump(mut server, mut b, mut bob)? == .Event)
-                assert(alice.snapshot().turns.len() == 2)
-                assert(alice.snapshot().turns[1].prompt == "Go")
+                assert(alice.snapshot().turns.len() == 1)
+                assert(alice.snapshot().turns[0].id == second.id)
+                assert(alice.snapshot().turns[0].prompt == "Go")
                 assert(alice.snapshot() == bob.snapshot())
             }
         }
@@ -149,7 +150,7 @@ test "retry-after-lost-reply over Unix and SQLite" {
             assert(fresh.snapshot() == pre_bob)
             assert(fresh.snapshot() == pre_alice)
             assert(server.pending_count() == 1)
-            assert((try server.attempt(fresh.snapshot().turns[0].id)).is_err())
+            assert(server.attempt(fresh.snapshot().turns[0].id)?.id == fresh.snapshot().turns[0].id)
         }
     }
 }
@@ -521,7 +522,7 @@ test "writer exclusion precedes bind even for another live socket" {
 }
 
 @tag("host")
-test "a full pending queue stays readable and retries still resolve" {
+test "anti-cap: 60 concurrent active turns across 60 threads succeed with zero refusal and clean queue promotion" {
     provide { ProcNetHost } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
@@ -533,54 +534,144 @@ test "a full pending queue stays readable and retries still resolve" {
         provide { sql.sqlite.Open(path, .{}) } {
             let server = viz.runtime.Runtime.open(lock, socket, machine)?
             defer viz.runtime.Runtime.close(move server)?
-            let target = local_target(1)
             let alice = viz.core.client.Client.new(viz.core.SessionId { value: 5 }, machine)
-            let create = alice.issue(.StartThread { title: "" })
             let a = connect(mut server, socket, mut alice)?
             defer detach(move a, mut alice)
-            a.link.submit(create)?
-            assert(pump(mut server, mut a, mut alice)? == .Reply)
-            for i in 0..viz.core.LIVE_TURNS {
-                let t_i = if i == 0 { target } else {
-                    let next_t = local_target(i + 1)
-                    a.link.submit(alice.issue(.StartThread { title: "" }))?
-                    assert(pump(mut server, mut a, mut alice)? == .Reply)
-                    next_t
-                }
-                a.link.submit(alice.issue(.Send { thread: t_i.thread, prompt: "message $i" }))?
+
+            let first_send: Option<viz.core.Command> = .None
+            for i in 1u64..=60u64 {
+                a.link.submit(alice.issue(.StartThread { title: "T-$i" }))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
+                let send_cmd = alice.issue(.Send { thread: viz.core.Thread { value: i }, prompt: "message $i" })
+                if i == 1u64 { first_send = .Some(send_cmd.clone()) }
+                a.link.submit(send_cmd)?
+                assert(pump(mut server, mut a, mut alice)? == .Reply)
+                assert(alice.outcome(send_cmd.id) is .Accepted(_))
             }
-            let extra_t = local_target(viz.core.LIVE_TURNS + 1)
-            a.link.submit(alice.issue(.StartThread { title: "" }))?
+
+            // Queue a follow-up on thread 1 while all 60 active turns are live.
+            let t1 = local_target(1)
+            let q_cmd = alice.issue(.Queue { thread: t1.thread, prompt: "promoted-at-60" })
+            a.link.submit(q_cmd)?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
-            let overflow = alice.issue(.Send { thread: extra_t.thread, prompt: "one too many" })
-            a.link.submit(overflow)?
-            let limited = try {
-                let _ = pump(mut server, mut a, mut alice)?
-                false
-            } catch {
-                viz.runtime.wire.Error.Limit => true
-                _ => ?
-            }
-            assert(limited)
-            let retired = try {
-                a.link.subscribe()?
-                false
-            } catch {
-                viz.runtime.wire.Error.OutOfOrder => true
-                _ => ?
-            }
-            assert(retired)
-            let fresh = viz.core.client.Client.new(viz.core.SessionId { value: 5 }, machine)
+            assert(alice.outcome(q_cmd.id) is .Accepted(_))
+
+            let fresh = viz.core.client.Client.new(viz.core.SessionId { value: 6 }, machine)
             let b = connect(mut server, socket, mut fresh)?
             defer detach(move b, mut fresh)
-            b.link.submit(fresh.issue(.StartThread { title: "" }))?
-            assert(pump(mut server, mut b, mut fresh)? == .Reply)
-            assert(fresh.outcome(create.id) == .Accepted(viz.core.Revision { value: 1 }))
             b.link.subscribe()?
             assert(pump(mut server, mut b, mut fresh)? == .Snapshot)
-            assert(fresh.snapshot().turns.len() == viz.core.LIVE_TURNS)
+            assert(fresh.snapshot().turns.len() == 60u64)
+            assert(fresh.snapshot().queue.len() == 1u64)
             assert(fresh.snapshot() == server.snapshot())
+
+            // Complete thread 1's active turn and promote its queued prompt while 59 other turns remain active.
+            let .Some(s1) = first_send else { assert(false); return }
+            let _ = server.attempt(s1.id)?
+            let job = viz.core.server.Finished { machine, target: t1, id: s1.id }
+            server.progress(job, .Started)?
+            server.progress(job, .Completed)?
+            let qid = server.snapshot().queue[0].id
+            server.dispatch_queued(t1, qid, viz.core.Timestamp { value: 999 })?
+            assert(server.snapshot().turns.len() == 60u64)
+            assert(server.snapshot().queue.is_empty())
+            assert(server.snapshot().turns.any { t => t.target == t1 && t.prompt == "promoted-at-60" && t.status == .Accepted })
+        }
+    }
+}
+
+@tag("host")
+test "anti-cap: reading 250+ history entries in a single page succeeds without limit refusal" {
+    provide { ProcNetHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("db")?
+        let socket = dir.join("socket")?
+        let machine = viz.core.Machine { value: 1 }
+        let lock = viz.runtime.StoreLock.acquire(path)?
+        defer viz.runtime.StoreLock.release(move lock)
+        provide { sql.sqlite.Open(path, .{}) } {
+            let server = viz.runtime.Runtime.open(lock, socket, machine)?
+            defer viz.runtime.Runtime.close(move server)?
+            let t = local_target(1)
+            let a = viz.core.client.Client.new(viz.core.SessionId { value: 5 }, machine)
+            let peer = connect(mut server, socket, mut a)?
+            defer detach(move peer, mut a)
+            peer.link.submit(a.issue(.StartThread { title: "ManyEntries" }))?
+            assert(pump(mut server, mut peer, mut a)? == .Reply)
+            // 90 turns x 3 entries/turn = 270 history entries (> 250).
+            for i in 1u64..=90u64 {
+                let cmd = a.issue(.Send { thread: t.thread, prompt: "entry-$i" })
+                peer.link.submit(cmd)?
+                assert(pump(mut server, mut peer, mut a)? == .Reply)
+                let _ = server.attempt(cmd.id)?
+                let job = viz.core.server.Finished { id: cmd.id, target: t, machine }
+                server.progress(job, .Started)?
+                server.progress(job, .Chunk("reply-$i"))?
+                server.progress(job, .Completed)?
+            }
+            peer.link.query(viz.core.client.page(t.thread, .Before, 0, 300))?
+            let big_page = pump_page(mut server, mut peer, mut a)?
+            assert(big_page.entries.len() == 270u64)
+            assert(big_page.entries[0].text == "entry-1")
+            assert(big_page.entries[267].text == "entry-90")
+            assert(big_page.entries[268].text == "reply-90")
+        }
+    }
+}
+
+@tag("host")
+test "anti-cap: sending, persisting, and reloading a >64 KiB prompt preserves full text end-to-end" {
+    provide { ProcNetHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("bigprompt.db")?
+        let socket = dir.join("bigprompt.sock")?
+        let machine = viz.core.Machine { value: 1 }
+        let t1 = local_target(1)
+        let big_prompt = "START-${std.text.repeat("p", 33_000)}-🚀-${std.text.repeat("q", 33_000)}-END"
+        assert(big_prompt.len() > 65_536u64)
+
+        {
+            let lock = viz.runtime.StoreLock.acquire(path)?
+            defer viz.runtime.StoreLock.release(move lock)
+            provide { sql.sqlite.Open(path, .{}) } {
+                let server = viz.runtime.Runtime.open(lock, socket, machine)?
+                defer viz.runtime.Runtime.close(move server)?
+                let alice = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, machine)
+                let a = connect(mut server, socket, mut alice)?
+                defer detach(move a, mut alice)
+                a.link.submit(alice.issue(.StartThread { title: "BigPrompt" }))?
+                assert(pump(mut server, mut a, mut alice)? == .Reply)
+                let send = alice.issue(.Send { thread: t1.thread, prompt: big_prompt.clone() })
+                a.link.submit(send)?
+                assert(pump(mut server, mut a, mut alice)? == .Reply)
+                assert(alice.outcome(send.id) is .Accepted(_))
+                a.link.subscribe()?
+                assert(pump(mut server, mut a, mut alice)? == .Snapshot)
+                assert(alice.snapshot().turns.len() == 1)
+                assert(alice.snapshot().turns[0].prompt == big_prompt)
+            }
+        }
+
+        // Reload Runtime from SQLite and verify full >64 KiB prompt survives in both Snapshot and history Read!
+        {
+            let lock = viz.runtime.StoreLock.acquire(path)?
+            defer viz.runtime.StoreLock.release(move lock)
+            provide { sql.sqlite.Open(path, .{}) } {
+                let server = viz.runtime.Runtime.open(lock, socket, machine)?
+                defer viz.runtime.Runtime.close(move server)?
+                let bob = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, machine)
+                let b = connect(mut server, socket, mut bob)?
+                defer detach(move b, mut bob)
+                b.link.subscribe()?
+                assert(pump(mut server, mut b, mut bob)? == .Snapshot)
+                assert(bob.snapshot().turns.len() == 1)
+                assert(bob.snapshot().turns[0].prompt == big_prompt)
+                b.link.query(viz.core.client.page(t1.thread, .Before, 0, 10))?
+                let page = pump_page(mut server, mut b, mut bob)?
+                assert(page.entries.any { e => e.kind == .Prompt && e.text == big_prompt })
+            }
         }
     }
 }
@@ -633,7 +724,7 @@ test "find-an-old-turn beyond live projection during a stream over Unix and SQLi
                 }
                 server.progress(job, .Completed)?
             }
-            assert(server.snapshot().turns.len() == viz.core.LIVE_TURNS)
+            assert(server.snapshot().turns.len() == 1)
             peer.link.query(viz.core.client.search(.Thread(t.thread), "MESSAGE 0")?)?
             let search_page = pump_page(mut server, mut peer, mut a)?
             let hit = search_page.entries[0].clone()
@@ -862,11 +953,10 @@ test "Wave S6: live subscriber streams 64 KiB past 32 KiB preview cap over Unix 
                 assert(got.len() == 1 && got[0].offset == i * 16_384 && got[0].text == chunk)
                 live_buf.push(got[0].text)
                 assert(bob.snapshot().turns[0].status == .Running)
-                assert(bob.snapshot().turns[0].output.len() <= viz.core.LIVE_PREVIEW_BYTES)
+                assert(bob.snapshot().turns[0].output == live_buf)
             }
             assert(live_buf.len() == 65_536)
-            assert(bob.snapshot().turns[0].output_truncated)
-            assert(bob.snapshot().turns[0].output_bytes == 65_536)
+            assert(bob.snapshot().turns[0].output == live_buf)
 
             // Finish turn and verify decoupled PeerLink.read returns full 64 KiB Page directly!
             server.progress(owner, .Completed)?

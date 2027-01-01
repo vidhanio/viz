@@ -335,9 +335,10 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
                 check_all_machines(s, cmd, machine, project)?
                 if before.is_some() { refuse(s, cmd, "--before cannot be used with --all-machines (search cursors are per-machine)")? }
                 if thread.is_some() { refuse(s, cmd, "--thread cannot be used with --all-machines (use --machine NAME to target one machine)")? }
+                return .Federated { command: .Search(FederatedSearchArgs { term, project, limit }), json }
             }
             let search_args = SearchArgs { term, scope: resolve_scope(move thread, move project), before, limit }
-            if all_machines { .Federated { command: .Search(search_args), json } } else { .Client { machine, command: .Search(search_args), json } }
+            .Client { machine, command: .Search(search_args), json }
         }
         .List { project, tree, archived, all_machines } => {
             if all_machines {

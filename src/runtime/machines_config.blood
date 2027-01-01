@@ -43,7 +43,7 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
     let identity_opt: Option<str> = .None
     let bin_opt: Option<str> = .None
     let args_opt: Option<Vec<str>> = .None
-    let opts = viz.runtime.wire.SshOptions {}
+    let opts: Vec<(str, str)> = []
 
     for field in entries {
         match field.key {
@@ -73,10 +73,7 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
             "remote_bin" => bin_opt = .Some(toml_expect_str(field.value, section, "remote_bin")?)
             "remote_args" => args_opt = .Some(toml_expect_str_array(field.value, section, "remote_args", true)?)
             "ssh_options" => {
-                let pairs = toml_expect_str_map(field.value, section, "ssh_options")?
-                opts = viz.runtime.wire.SshOptions.from_pairs(pairs.view_of()) catch {
-                    err => fail .InvalidSsh { section, error: err }
-                }
+                opts = toml_expect_str_map(field.value, section, "ssh_options")?
             }
             other => fail .UnknownKey { section, field: other.clone() }
         }

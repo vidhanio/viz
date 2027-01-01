@@ -1,31 +1,51 @@
 namespace acp
 
-priv fn ask(mut c: Client, mut agent: Script, name: str) -> Inquiry fails { Error } {
-    let call = c.prompt(name)?
-    for frame in (agent.reply(call.frame)?) {
-        if c.receive(frame)? is .Asked(q) { return q.clone() }
+priv fn q_setup(version: Version) -> Client fails { Error } {
+    let c = Client.new()
+    let _ = c.initialize(version)?
+    let init_json = if version == .V1 {
+        "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}"
+    } else {
+        "{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
     }
-    fail .Mismatch
+    let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$init_json}")?
+    let _ = c.open("/")?
+    let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s\"}}")?
+    c
+}
+
+priv fn q_ask_frame(version: Version, kind: str, id: i64) -> str {
+    match kind {
+        "permission" => {
+            let subject = if version == .V2 { "\"title\":\"Run?\"" } else { "\"toolCall\":{\"title\":\"Run?\",\"toolCallId\":\"tool\"}" }
+            "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s\",$subject,\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}}"
+        }
+        "form" => "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s\",\"mode\":\"form\",\"message\":\"Name?\",\"requestedSchema\":{\"type\":\"object\"}}}"
+        _ => "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Open?\",\"url\":\"https://example.invalid\",\"elicitationId\":\"url\"}}"
+    }
 }
 
 test "answers match both the offered choices and this occurrence of the question" {
     for version in [Version.V1, .V2] {
-        let c = Client.new()
-        let a = Script.new()
-        let _ = c.receive(a.reply(c.initialize(version)?)?[0])?
-        let _ = c.receive(a.reply(c.open("/")?)?[0])?
+        let c = q_setup(version)?
         let old: Option<Ticket> = .None
-        for (name, reply, expected) in [
-            ("permission", Reply.AllowOnce, "yes"),
-            ("permission", .DenyOnce, "no"),
-            ("permission", .Choose(ChoiceId { value: "yes" }), "yes"),
-            ("permission", .Decline, "cancelled"),
-            ("form", .Submit("{\"name\":\"A\"}"), "accept"),
-            ("form", .Decline, "decline"),
-            ("url", .AcceptUrl, "accept"),
-            ("url", .Cancel, "cancel"),
+        let qid: i64 = 100
+        for (name, reply, expected_substr) in [
+            ("permission", Reply.AllowOnce, "\"optionId\":\"yes\""),
+            ("permission", .DenyOnce, "\"optionId\":\"no\""),
+            ("permission", .Choose(ChoiceId { value: "yes" }), "\"optionId\":\"yes\""),
+            ("permission", .Decline, "\"outcome\":\"cancelled\""),
+            ("form", .Submit("{\"name\":\"A\"}"), "\"content\":{\"name\":\"A\"}"),
+            ("form", .Decline, "\"action\":\"decline\""),
+            ("url", .AcceptUrl, "\"action\":\"accept\""),
+            ("url", .Cancel, "\"action\":\"cancel\""),
         ] {
-            let q = ask(mut c, mut a, name)?
+            qid += 1
+            let call = c.prompt(name)?
+            if version == .V2 {
+                let _ = c.receive("{\"jsonrpc\":\"2.0\",\"id\":${call.id.value},\"result\":{\"messageId\":\"u\"}}")?
+            }
+            let .Asked(q) = c.receive(q_ask_frame(version, name, qid))? else { assert false; return }
             if old is .Some(ticket) { assert((try c.respond(ticket, .AllowOnce)) is .Err(.Mismatch)) }
             if name == "permission" {
                 assert((try c.respond(q.ticket, .Choose(ChoiceId { value: "missing" }))) is .Err(.Mismatch))
@@ -34,10 +54,13 @@ test "answers match both the offered choices and this occurrence of the question
                 assert((try c.respond(q.ticket, .Submit("[]"))) is .Err(.Malformed))
             }
             let frame = c.respond(q.ticket, reply)?
-            if reply is .Submit(_) { assert(frame.contains("\"content\":{\"name\":\"A\"}")) }
-            let frames = a.reply(frame)?
-            assert(c.receive(frames[0])? == .Text(" $expected"))
-            assert(c.receive(frames[1])? == .Ended(.Complete))
+            assert(frame.contains(expected_substr))
+            let end_frame = if version == .V1 {
+                "{\"jsonrpc\":\"2.0\",\"id\":${call.id.value},\"result\":{\"stopReason\":\"end_turn\"}}"
+            } else {
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}"
+            }
+            assert(c.receive(end_frame)? == .Ended(.Complete))
             old = .Some(q.ticket.clone())
         }
     }
@@ -55,10 +78,7 @@ test "agent withdrawal retires the ticket and unknown methods get an explicit er
 }
 
 test "URL elicitation rejects non-http(s) schemes and empty elicitationId" {
-    let c = Client.new()
-    let a = Script.new()
-    let _ = c.receive(a.reply(c.initialize(.V2)?)?[0])?
-    let _ = c.receive(a.reply(c.open("/")?)?[0])?
+    let c = q_setup(.V2)?
 
     let js_url = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Click\",\"elicitationId\":\"e1\",\"url\":\"javascript:alert(1)\"}}"
     assert (try c.receive(js_url)) is .Err(.Malformed)
@@ -71,26 +91,4 @@ test "URL elicitation rejects non-http(s) schemes and empty elicitationId" {
 
     let ok_url = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Click\",\"elicitationId\":\"e3\",\"url\":\"https://example.invalid/auth\"}}"
     assert c.receive(ok_url)? is .Asked(Inquiry { question: .Url("Click", "e3", "https://example.invalid/auth"), .. })
-}
-
-test "Script dispatches first-line verbs on multi-line prompts while echoing plain multi-line prompts in full" {
-    let c = Client.new()
-    let a = Script.new()
-    let _ = c.receive(a.reply(c.initialize(.V2)?)?[0])?
-    let _ = c.receive(a.reply(c.open("/")?)?[0])?
-
-    // Multi-line prompt whose first line is a script verb triggers the verb cleanly.
-    let q = ask(mut c, mut a, "permission\nadditional context line")?
-    let frames = a.reply(c.respond(q.ticket, .AllowOnce)?)?
-    assert(c.receive(frames[0])? == .Text(" yes"))
-    assert(c.receive(frames[1])? == .Ended(.Complete))
-
-    // Multi-line plain prompt still echoes the full multi-line text.
-    let plain = "line one\nline two"
-    let call = c.prompt(plain)?
-    let out = ""
-    for f in a.reply(call.frame)? {
-        if c.receive(f)? is .Text(t) { out.push(t) }
-    }
-    assert(out == "started line one\nline two")
 }

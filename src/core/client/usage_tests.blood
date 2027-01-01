@@ -48,7 +48,8 @@ test "client usage_view and tree_usage aggregate subtrees, separate currencies, 
     c.observe(viz.core.Snapshot { machine, revision: viz.core.Revision { value: 1 }, catalog, usage })
 
     // Subtree scoped to root.
-    let sub = c.tree_usage(.Thread(root.thread))
+    let snap = c.snapshot()
+    let sub = viz.core.summarize_usage(snap.usage.threads.view_of(), snap.catalog, .Thread(root.thread))
     assert(sub.threads.len() == 4)
     assert(sub.input_tokens == 350)
     assert(sub.output_tokens == 155)
@@ -62,13 +63,13 @@ test "client usage_view and tree_usage aggregate subtrees, separate currencies, 
     assert(sub.currencies[1].counted_threads == 2)
 
     // Project scoped to project 1 includes outsider but not other_proj.
-    let proj = c.tree_usage(.Project(viz.core.Project { value: 1 }))
+    let proj = viz.core.summarize_usage(snap.usage.threads.view_of(), snap.catalog, .Project(viz.core.Project { value: 1 }))
     assert(proj.threads.len() == 5)
     assert(proj.currencies[0].total == "1.50")
     assert(proj.currencies[1].total == "9.30")
 
-    // Global usage_view includes all 6 threads.
-    let all = c.usage_view()
+    // Global usage summary includes all 6 threads.
+    let all = viz.core.summarize_usage(snap.usage.threads.view_of(), snap.catalog, .All)
     assert(all.threads.len() == 6)
     assert(all.currencies[0].total == "5.50")
     assert(all.currencies[1].total == "9.30")
@@ -93,7 +94,7 @@ test "P1-7: client usage summary saturates u64 token totals without overflow" {
     }
     let c = Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
     c.observe(viz.core.Snapshot { machine, revision: viz.core.Revision { value: 2 }, catalog, usage })
-    let summary = c.usage_view()
+    let summary = viz.core.summarize_usage(c.snapshot().usage.threads.view_of(), c.snapshot().catalog, .All)
     assert(summary.input_tokens == std.u64.MAX)
     assert(summary.output_tokens == std.u64.MAX)
 }
@@ -120,7 +121,7 @@ test "client usage summary treats malformed or negative cost amounts as missing 
     }
     let c = Client.new(viz.core.SessionId { value: 1 }, viz.core.Machine { value: 1 })
     c.observe(viz.core.Snapshot { machine, revision: viz.core.Revision { value: 3 }, catalog, usage })
-    let summary = c.usage_view()
+    let summary = viz.core.summarize_usage(c.snapshot().usage.threads.view_of(), c.snapshot().catalog, .All)
     assert(summary.missing_cost_threads == 2)
     assert(summary.currencies.len() == 1)
     assert(summary.currencies[0].counted_threads == 1)

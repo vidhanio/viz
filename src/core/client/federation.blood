@@ -90,7 +90,6 @@ pub struct ReconnectReport {
 @derive(Copy, Eq)
 pub enum RouteError {
     UnknownMachine
-    MachinePartitioned(viz.core.Machine)
     MachineIncompatible(viz.core.Machine)
 }
 

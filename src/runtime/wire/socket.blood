@@ -127,7 +127,6 @@ pub fn Stream.receive_within(
     }
 }
 
-pub const PEER_IDLE_TIMEOUT_NS: u64 = 300_000_000_000u64
 pub const PEER_FLUSH_TIMEOUT_NS: u64 = 15_000_000_000u64
 
 @derive(Copy, Eq)
@@ -295,16 +294,8 @@ pub fn Listener.probe_parked_peer(mut l: Listener, id: PeerId) -> bool needs { s
     false
 }
 
-pub fn Listener.flush(mut l: Listener, id: PeerId) -> bool needs { std.sys.Net } fails { std.sys.IoError, Error } {
-    for i in 0..l.peers.len_linear() {
-        if l.peers[i].id != id { continue }
-        return flush_peer_at(mut l.peers, i)?
-    }
-    fail .Closed("")
-}
-
-/// Drops peers that are stalled on outbound flushing, stuck mid-frame/pre-handshake,
-/// or completely idle past timeout so zombie connections are reaped.
+/// Drops peers that are stalled on outbound flushing or stuck mid-frame/pre-handshake.
+/// Connected, handshaken idle peers are never dropped for inactivity.
 pub fn Listener.sweep_stalled(mut l: Listener, now_ns: u64) -> Vec<PeerId> needs { std.sys.Net } {
     let dropped: Vec<PeerId> = []
     let count = l.peers.len_linear()
@@ -338,8 +329,6 @@ pub fn Listener.sweep_stalled(mut l: Listener, now_ns: u64) -> Vec<PeerId> needs
         if !should_drop {
             let elapsed = std.u64.saturating_sub(now_ns, l.peers[idx].last_activity_ns)
             if (!l.peers[idx].ready || !l.peers[idx].decoder.is_empty()) && elapsed >= PEER_FLUSH_TIMEOUT_NS {
-                should_drop = true
-            } else if elapsed >= PEER_IDLE_TIMEOUT_NS {
                 should_drop = true
             }
         }

@@ -4,24 +4,15 @@ priv fn rt_blob_ts(seconds: u64) -> viz.core.Timestamp {
     viz.core.Timestamp { value: seconds * 1_000_000_000u64 }
 }
 
-priv fn make_runtime_png(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
-    let count = w.to_u64() * h.to_u64()
-    let pixels: Vec<u8> = Vec.with_capacity<u8>(count * 4)
-    for _ in 0..count {
-        pixels.push(r)
-        pixels.push(g)
-        pixels.push(b)
-        pixels.push(255u8)
-    }
-    let img = image.Image { w, h, pixels: move pixels }
-    image.png_encode(img)?
+priv fn make_runtime_png(tag: u8) -> Vec<u8> {
+    [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, tag]
 }
 
 priv fn rt_blob_submit(
     mut store: Store,
     cmd: viz.core.Command,
     now: viz.core.Timestamp,
-) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
+) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error } {
     submit_cmd(mut store, cmd, now, true, .None)?
 }
 
@@ -35,16 +26,13 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
         let blob_dir = dir.join("blobs")?
         let src_png_path = dir.join("diagram.png")?
 
-        let png_bytes = make_runtime_png(5u32, 4u32, 20u8, 140u8, 230u8)?
-        let old_unref_bytes = make_runtime_png(2u32, 2u32, 200u8, 40u8, 40u8)?
+        let png_bytes = make_runtime_png(1u8)
+        let old_unref_bytes = make_runtime_png(2u8)
         let doc_bytes = std.bytes.of_str("build log: all green\n")
         std.sys.Fs.write(src_png_path, png_bytes)?
 
         let machine = viz.core.Machine { value: 1 }
         let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        let limits = viz.core.BlobLimits {
-            retention_ns: 60u64 * 1_000_000_000u64,
-        }
 
         let png_ref_opt: Option<viz.core.BlobRef> = .None
         let doc_ref_opt: Option<viz.core.BlobRef> = .None
@@ -59,7 +47,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
                 let store = open_store(lock.existed, machine, "/work")?
-                let blobs = BlobStore.new(blob_dir, limits)
+                let blobs = BlobStore.new(blob_dir)
 
                 // 1. Read real PNG from disk and ingest via PutBlob handler.
                 let raw_from_disk = std.sys.Fs.read(src_png_path)?
@@ -218,7 +206,7 @@ test "end-to-end blob store, source deletion, size cap, SQLite v8 refs, GC, and 
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
                 let store = open_store(lock.existed, machine, "")?
-                let blobs = BlobStore.new(blob_dir, limits)
+                let blobs = BlobStore.new(blob_dir)
 
                 // Hydrated snapshot retains ordered turn and queued attachments.
                 let snap = store.state.snapshot_view()
@@ -256,9 +244,9 @@ test "mixed attachment order, ACP image block encoding, and fallback notices" {
         defer std.r#test.TempDir.close(move dir)?
 
         let store = BlobStore.new(dir.join("blobs")?)
-        let png_bytes = make_runtime_png(4u32, 3u32, 10u8, 200u8, 90u8)?
+        let png_bytes = make_runtime_png(3u8)
         let txt_bytes = std.bytes.of_str("error at line 42\n")
-        let corrupt_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8]
+        let corrupt_bytes: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
 
         let img_ref = store.put_bytes(png_bytes, "screen.png", .None)?
         let txt_ref = store.put_bytes(txt_bytes, "trace.txt", .None)?
@@ -334,7 +322,6 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
         let db_path = dir.join("viz.db")?
         let blob_dir = dir.join("blobs")?
         let machine = viz.core.Machine { value: 29 }
-        let limits = viz.core.BlobLimits { retention_ns: 0 }
         let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
 
         let b_replaced_opt: Option<viz.core.BlobRef> = .None
@@ -350,7 +337,7 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
                 let store = open_store(lock.existed, machine, "/work")?
-                let blobs = BlobStore.new(blob_dir, limits)
+                let blobs = BlobStore.new(blob_dir)
 
                 let .BlobStored(b_rep) = handle_put_blob(blobs, std.bytes.of_str("replaced-blob"), "rep.txt", .Some("text/plain"), rt_blob_ts(1))? else { assert(false); return }
                 let .BlobStored(b_clr) = handle_put_blob(blobs, std.bytes.of_str("cleared-blob"), "clr.txt", .Some("text/plain"), rt_blob_ts(2))? else { assert(false); return }
@@ -454,7 +441,7 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
                 let store = open_store(lock.existed, machine, "")?
-                let blobs = BlobStore.new(blob_dir, limits)
+                let blobs = BlobStore.new(blob_dir)
                 let replayed = rt_blob_submit(mut store, take_cmd, rt_blob_ts(99))?
                 assert(same_durable_reply(replayed, take_reply))
                 assert(replayed.taken[0].attachments[0].blob == b_pro)

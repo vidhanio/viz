@@ -9,19 +9,11 @@ pub const IMAGE_UNREADABLE_FALLBACK: str = "unreadable image; sent as file refer
 /// Fallback reason when a referenced blob's bytes cannot be loaded for delivery.
 pub const BLOB_MISSING_FALLBACK: str = "blob content unavailable; sent as file reference"
 
-/// Decoded metadata for a validated raster image.
-@derive(Eq, Show)
-pub struct ImageInfo {
-    pub width: u32
-    pub height: u32
-    pub format: str
-}
-
 /// Ordered delivery unit produced from an attachment before dispatch to an agent harness.
 @derive(Eq, Show)
 pub enum DeliveryPart {
     Text(str)
-    ImageBlob { blob: viz.core.BlobRef, info: ImageInfo }
+    ImageBlob { blob: viz.core.BlobRef, mime: str }
     FileFallback { blob: viz.core.BlobRef, reason: str }
 }
 
@@ -30,74 +22,35 @@ pub fn is_image_mime(mime: str) -> bool {
     lower.starts_with("image/")
 }
 
-priv fn image_format_name(fmt: image.Format) -> str {
-    match fmt {
-        .Png => "png"
-        .Jpeg => "jpeg"
-        .Gif => "gif"
-        .Webp => "webp"
-        .Bmp => "bmp"
-        .Qoi => "qoi"
-        .Ppm => "ppm"
-        .Tga => "tga"
-        .Tiff => "tiff"
-    }
-}
-
-priv fn canonical_web_image_mime(format: str) -> Option<str> {
-    match format {
-        "png" => .Some("image/png")
-        "jpeg" => .Some("image/jpeg")
-        "gif" => .Some("image/gif")
-        "webp" => .Some("image/webp")
-        _ => .None
-    }
-}
-
 priv enum ImageInspect {
-    Valid(ImageInfo)
+    Valid(str)
     UnsupportedFormat(str)
     Unreadable
 }
 
 priv fn inspect_image_detail(bytes: [u8], mime: str) -> ImageInspect {
-    if bytes.len() == 0 || bytes.len() > 16_777_216u64 { return .Unreadable }
+    if bytes.is_empty() { return .Unreadable }
     if !mime.trim().is_empty() && !is_image_mime(mime) { return .Unreadable }
-
-    let caps = image.Caps { max_pixels: 16_777_216u64, max_chunks: 4096u64 }
-    let .Some(header) = image.probe(bytes, caps) else { return .Unreadable }
-    let format = image_format_name(header.format)
-    if canonical_web_image_mime(format) is .None {
-        return .UnsupportedFormat(format)
+    let sniffed = std.mime.sniff(bytes)
+    if sniffed == "image/png" || sniffed == "image/jpeg" || sniffed == "image/gif" || sniffed == "image/webp" {
+        return .Valid(sniffed.clone())
     }
-    if header.w == 0 || header.h == 0 || header.w > 8192u32 || header.h > 8192u32 {
-        return .Unreadable
+    if sniffed.starts_with("image/") {
+        return .UnsupportedFormat(sniffed.clone())
     }
-    if header.w.to_u64().saturating_mul(header.h.to_u64()) > 16_777_216u64 {
-        return .Unreadable
-    }
-    let .Ok(decoded) = try image.decode(bytes, caps) else { return .Unreadable }
-    if decoded.w == 0 || decoded.h == 0 || decoded.w > 8192u32 || decoded.h > 8192u32 {
-        return .Unreadable
-    }
-
-    .Valid(ImageInfo {
-        width: decoded.w,
-        height: decoded.h,
-        format,
-    })
+    .Unreadable
 }
 
-/// Inspect and decode raw image bytes via Blood's `image` package, enforcing tight dimension,
-/// pixel, chunk, and byte bounds before decoding.
-pub fn inspect_image(bytes: [u8], mime: str) -> Option<ImageInfo> {
+/// Sniffs canonical web image MIME (`image/png`, `image/jpeg`, `image/gif`, `image/webp`)
+/// from raw bytes via `std.mime.sniff` without decoding or artificial size/dimension caps.
+pub fn sniff_web_image_mime(bytes: [u8], mime: str) -> Option<str> {
     match inspect_image_detail(bytes, mime) {
-        .Valid(info) => .Some(info)
+        .Valid(m) => .Some(m)
         .UnsupportedFormat(_) | .Unreadable => .None
     }
 }
 
-/// Decide whether an attachment delivers as a validated image or a file reference with explanation.
+/// Decide whether an attachment delivers as a sniffed web image or a file reference with explanation.
 pub fn prepare_attachment(blob: viz.core.BlobRef, bytes: [u8], target_supports_image: bool) -> DeliveryPart {
     if !is_image_mime(blob.mime) {
         return .FileFallback { blob: blob.clone(), reason: "" }
@@ -109,7 +62,7 @@ pub fn prepare_attachment(blob: viz.core.BlobRef, bytes: [u8], target_supports_i
         }
     }
     match inspect_image_detail(bytes, blob.mime) {
-        .Valid(info) => .ImageBlob { blob: blob.clone(), info }
+        .Valid(mime) => .ImageBlob { blob: blob.clone(), mime }
         .UnsupportedFormat(format) => .FileFallback {
             blob: blob.clone(),
             reason: "unsupported image format ($format); sent as file reference",
@@ -199,15 +152,14 @@ pub fn render_acp_prompt(
     for part in delivery {
         match part {
             .Text(s) => text_buf.push(s)
-            .ImageBlob { blob, info } => {
-                let canonical_mime = canonical_web_image_mime(info.format) ?? "image/png"
+            .ImageBlob { blob, mime } => {
                 match blob_bytes.get_view(blob.digest) {
                     .Some(raw) => {
                         if !text_buf.is_empty() {
                             blocks.push(.Text(std.mem.replace(mut text_buf, "")))
                         }
                         let data = std.enc.base64_str(raw.view_of(), .Standard)
-                        blocks.push(.Image { data, mime_type: canonical_mime })
+                        blocks.push(.Image { data, mime_type: mime.clone() })
                     }
                     .None => {
                         notices.push("${blob_label(blob)}: $BLOB_MISSING_FALLBACK")

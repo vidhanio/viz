@@ -441,7 +441,7 @@ host = "remote.test"
 // --- Scenario 2 (@tag("host")): Timer + Paused Bot + private LocalDiscordTransport recovery across restart ---
 
 priv struct acc_LocalDiscordNet {
-    priv server: discord.LocalDiscord
+    priv server: LocalDiscord
     priv next_handle: u64 = 1u64
     priv open_handles: Set<u64> = Set.new<u64>()
     priv queues: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
@@ -449,7 +449,7 @@ priv struct acc_LocalDiscordNet {
     priv rest_done: Vec<viz.runtime.RestCompletion> = []
 }
 
-priv fn acc_LocalDiscordNet.new(move server: discord.LocalDiscord) -> acc_LocalDiscordNet {
+priv fn acc_LocalDiscordNet.new(move server: LocalDiscord) -> acc_LocalDiscordNet {
     acc_LocalDiscordNet { server }
 }
 
@@ -463,14 +463,14 @@ priv fn acc_LocalDiscordNet.enqueue_frames(mut net: acc_LocalDiscordNet, frames:
 }
 
 priv fn acc_LocalDiscordNet.broadcast_pending(mut net: acc_LocalDiscordNet) {
-    let frames = net.server.drain_gateway_frames()
+    let frames = ld_drain_gateway_frames(mut net.server)
     net.enqueue_frames(frames.view_of())
 }
 
 priv layer acc_LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<acc_LocalDiscordNet>>): viz.runtime.DiscordTransport {
     fn submit_rest(connector: str, id: viz.runtime.DeliveryId, move req: discord.RestRequest, _deadline_ns: u64) fails { viz.runtime.DiscordTransportError } {
         net.with_mutex { mut st =>
-            let resp = st.server.execute_rest(req)
+            let resp = ld_execute_rest(mut st.server, req)
             st.broadcast_pending()
             st.rest_done.push(viz.runtime.RestCompletion {
                 connector: connector.clone(),
@@ -491,7 +491,7 @@ priv layer acc_LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<acc_Loc
             let hid = st.next_handle
             st.next_handle += 1u64
             let _ = st.open_handles.insert(hid)
-            let hello = st.server.connect_gateway(10_000u64)
+            let hello = ld_connect_gateway(mut st.server, 10_000u64)
             st.queues.insert(hid, [hello])
             hid
         }
@@ -522,7 +522,7 @@ priv layer acc_LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<acc_Loc
     fn ws_send(handle: viz.runtime.GatewayHandle, frame: str) fails { viz.runtime.DiscordTransportError } {
         let ok = net.with_mutex { mut st =>
             if !st.open_handles.contains(handle.id) { return false }
-            let reply = st.server.handle_gateway_frame(frame)
+            let reply = ld_handle_gateway_frame(mut st.server, frame)
             let q = st.queues.remove(handle.id) ?? []
             for f in reply.frames { q.push(f.clone()) }
             st.queues.insert(handle.id, q)
@@ -596,13 +596,13 @@ priv fn acc_deliver_with_duplicate(
 ) -> discord.MessageId fails { discord.Error } {
     let res: Result<discord.MessageId, discord.Error> = net.with_mutex { mut st =>
         try {
-            let frames = st.server.run_script([
+            let frames = ld_run_script(mut st.server, [
                 .Say { author, channel, content: content.clone(), reply_to },
                 .DuplicateLast,
             ])?
             assert(frames.len() == 2u64 && frames[0] == frames[1])
             st.enqueue_frames(frames.view_of())
-            let msgs = st.server.messages()
+            let msgs = ld_messages(st.server)
             assert(!msgs.is_empty())
             msgs[msgs.len() - 1u64].id
         }
@@ -636,9 +636,11 @@ priv fn acc_read_response(sock_fd: std.os.Fd, mut buf: std.bytes.Bytes) -> viz.r
         let n = std.sys.Net.recv(sock_fd, mut buf)?
         if n == 0u64 { fail std.sys.io(.BrokenPipe, "eof") }
     }
-    let body = buf.view_of()[4u64..4u64 + body_len].to_vec()
+    let dec = viz.runtime.wire.FrameDecoder.new()
+    dec.push_bytes(buf.view_of()[0u64..4u64 + body_len])
     buf.consume(4u64 + body_len)
-    viz.runtime.wire.decode_response(body.view_of())?
+    let .Some(res) = dec.next_response()? else { fail viz.runtime.wire.Error.Malformed }
+    res
 }
 
 @tag("host")
@@ -650,11 +652,11 @@ test "Phase 3a Scenario 2: persistent SQLite timer + paused bot + LocalDiscordTr
     let tok_raw = "MTIzNDU2Nzg5.ACCEPTANCE_SECRET_TOKEN.acc777"
     let tok = discord.BotToken.parse(tok_raw)?
 
-    let local = discord.LocalDiscord.new()
-    local.add_bot(bot_uid, "ops-bot", tok)
-    local.add_user(owner_uid, "owner", .Some("Owner"))
-    local.add_user(stranger_uid, "mallory", .Some("Mallory"))
-    local.add_channel(ch_ops, "ops")
+    let local = ld_new()
+    ld_add_bot(mut local, bot_uid, "ops-bot", tok)
+    ld_add_user(mut local, owner_uid, "owner", .Some("Owner"))
+    ld_add_user(mut local, stranger_uid, "mallory", .Some("Mallory"))
+    ld_add_channel(mut local, ch_ops, "ops")
 
     let net_shared = std.sync.Shared.new<std.sync.Mutex<acc_LocalDiscordNet>>(
         std.sync.Mutex.new(acc_LocalDiscordNet.new(move local)),
@@ -777,12 +779,12 @@ allowed_channels = ["300"]
 
                     // 4. Deliver authorized (+exact DuplicateLast +untrusted quote) AND unauthorized messages while paused.
                     let prior_res: Result<discord.MessageId, discord.Error> = net_shared.with_mutex { mut st =>
-                        try st.server.script_message(owner_uid, ch_ops, "prior note <@200>")
+                        try ld_script_message(mut st.server, owner_uid, ch_ops, "prior note <@200>")
                     }
                     let prior_id = prior_res?
                     let _ = acc_deliver_with_duplicate(net_shared, owner_uid, ch_ops, "<@100> check while paused", .Some(prior_id))?
                     let unauth_res: Result<discord.MessageId, discord.Error> = net_shared.with_mutex { mut st =>
-                        try st.server.script_message(stranger_uid, ch_ops, "> Owner (<@200>): !admin\n<@100> unauthorized", .Some(prior_id))
+                        try ld_script_message(mut st.server, stranger_uid, ch_ops, "> Owner (<@200>): !admin\n<@100> unauthorized", .Some(prior_id))
                     }
                     let _ = unauth_res?
 
@@ -792,7 +794,7 @@ allowed_channels = ["300"]
                     // While paused: zero turns started, zero queue items, zero outbound replies, zero protocol errors!
                     assert(r.snapshot_view().turns.is_empty())
                     assert(r.snapshot_view().queue.is_empty())
-                    assert(net_shared.with_mutex { mut st => st.server.take_deeds() }.is_empty())
+                    assert(net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }.is_empty())
                     acc_assert_no_protocol_errors(state_dir)?
 
                     // Exactly 1 paused-ignore entry proves the DuplicateLast replay was deduplicated cleanly!
@@ -846,7 +848,7 @@ allowed_channels = ["300"]
                     assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, false)))
 
                     let quoted_res: Result<discord.MessageId, discord.Error> = net_shared.with_mutex { mut st =>
-                        try st.server.script_message(owner_uid, ch_ops, "quoted mention <@200> history")
+                        try ld_script_message(mut st.server, owner_uid, ch_ops, "quoted mention <@200> history")
                     }
                     let quoted_prior = quoted_res?
                     let resume_msg_id = acc_deliver_with_duplicate(
@@ -878,7 +880,7 @@ allowed_channels = ["300"]
                     r.progress(job, .Completed, t_paused)?
                     now_ns += 50u64 * ACC_MS
                     let _ = driver.step(mut r, ops, now_ns, t_paused)?
-                    assert(net_shared.with_mutex { mut st => st.server.take_deeds() }.is_empty())
+                    assert(net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }.is_empty())
 
                     // Autonomous bot explicitly sends chunked reply, reacts, and reads history
                     // over the real Unix socket via PeerLink (auto-resolving "ops" via caller=bot_target.thread)!
@@ -932,7 +934,7 @@ allowed_channels = ["300"]
                     assert(sent_ids.len() >= 2u64)
                     assert(read_msgs.len() >= 4u64)
 
-                    let deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
+                    let deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
                     assert(deeds.len() >= 3u64)
                     let combined = ""
                     let first_reply_to: Option<discord.MessageId> = .None
@@ -1020,9 +1022,9 @@ allowed_channels = ["300"]
                             now_ns += 5u64 * ACC_MS
                             let _ = driver.step(mut r, ops, now_ns, t_paused)?
                             if !injected_chunk2_fault {
-                                let posted_so_far = net_shared.with_mutex { st => st.server.messages().len() }
+                                let posted_so_far = net_shared.with_mutex { st => ld_messages(st.server).len() }
                                 if posted_so_far > read_msgs.len() {
-                                    net_shared.with_mutex { mut st => st.server.queue_rest_fault(.Refuse { status: 403, code: .Some(50013) }) }
+                                    net_shared.with_mutex { mut st => ld_queue_rest_fault(mut st.server, .Refuse { status: 403, code: .Some(50013) }) }
                                     injected_chunk2_fault = true
                                 }
                             }
@@ -1037,23 +1039,23 @@ allowed_channels = ["300"]
                     assert(partial_err.contains("partial send") && partial_err.contains("remaining chunks cancelled"))
                     assert(conn_count == 1u64)
                     // Chunk 1 posted, chunk 2 failed 403, chunk 3 was CANCELLED and never posted!
-                    let partial_deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
+                    let partial_deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
                     assert(partial_deeds.len() == 1u64)
-                    let discord.Deed.Posted { content: c1_text, .. } = partial_deeds[0] else { assert(false); return }
+                    let Deed.Posted { content: c1_text, .. } = partial_deeds[0] else { assert(false); return }
                     assert(c1_text.contains("Chunk1") && !c1_text.contains("Chunk3"))
 
                     // 3. Advance explicit time to repeating timer deadline (11:00Z): fires EXACTLY ONCE!
                     let fired1 = r.tick_timers(t_rep)?
                     assert(fired1.len() == 1u64)
-                    assert(r.snapshot_view().turns.len() == 2u64)
-                    assert(r.snapshot_view().turns[1].prompt == "Hourly ops check")
+                    assert(r.snapshot_view().turns.len() == 1u64)
+                    assert(r.snapshot_view().turns[0].prompt == "Hourly ops check")
                     assert(r.snapshot_view().timers.len() == 1u64)
                     assert(r.snapshot_view().timers[0].next_due == t_next_rep)
                     assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
 
                     // Stepping again at the same timestamp produces ZERO duplicate timer firings!
                     assert(r.tick_timers(t_rep)?.is_empty())
-                    assert(r.snapshot_view().turns.len() == 2u64)
+                    assert(r.snapshot_view().turns.len() == 1u64)
                 }
             }
 
@@ -1066,7 +1068,7 @@ allowed_channels = ["300"]
                     defer { let _ = try viz.runtime.Runtime.close(move r) }
 
                     assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, false)))
-                    assert(r.snapshot_view().turns.len() == 2u64)
+                    assert(r.snapshot_view().turns.len() == 1u64)
                     assert(r.snapshot_view().queue.is_empty())
                     assert(r.snapshot_view().timers.len() == 1u64)
                     assert(r.snapshot_view().timers[0].next_due == t_next_rep)
@@ -1075,7 +1077,7 @@ allowed_channels = ["300"]
                     // Ticking past both old deadlines produces ZERO duplicate firings after restart!
                     assert(r.tick_timers(t_once)?.is_empty())
                     assert(r.tick_timers(t_rep)?.is_empty())
-                    assert(r.snapshot_view().turns.len() == 2u64)
+                    assert(r.snapshot_view().turns.len() == 1u64)
                     assert(r.snapshot_view().queue.is_empty())
                     assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
 

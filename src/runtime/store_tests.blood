@@ -6,7 +6,7 @@ priv fn submit_cmd(
     now: viz.core.Timestamp,
     directory_ok: bool = true,
     repeating_next_due: Option<viz.core.Timestamp> = .None,
-) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
+) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error } {
     let raw_hash = cmd.hash()
     let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)?
     let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
@@ -215,14 +215,14 @@ test "EntryKind, Status, QueueIntent, DeliveryState, and Refusal round-trip exha
     }
     assert((try status_from_str("bogus")) is .Err(.Decode))
 
-    let refusals: Vec<viz.core.Refusal> = [.Busy, .Invalid, .HasChildren, .Capacity, .Archived, .WrongMachine, .UnknownThread, .AlreadyCreated, .NotRunning, .OperationConflict]
+    let refusals: Vec<viz.core.Refusal> = [.Busy, .Invalid, .HasChildren, .Archived, .WrongMachine, .UnknownThread, .AlreadyCreated, .NotRunning, .OperationConflict]
     for reason in refusals {
         assert(refusal_from_str(refusal_name(reason))? == reason)
     }
     assert((try refusal_from_str("bogus")) is .Err(.Decode))
 }
 
-priv fn send_test_cmd(mut store: Store, machine: viz.core.Machine, seq: u64, intent: viz.core.Intent) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
+priv fn send_test_cmd(mut store: Store, machine: viz.core.Machine, seq: u64, intent: viz.core.Intent) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error } {
     let cmd = viz.core.Command {
         machine,
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
@@ -528,7 +528,7 @@ test "direct hydration keeps older pending turn alongside latest live turns" {
 
         let reopened = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
-        assert(reopened.state.snapshot_view().turns.len() == viz.core.LIVE_TURNS)
+        assert(reopened.state.snapshot_view().turns.len() == 2)
         assert(reopened.state.pending_count() == 1)
         assert(reopened.state.attempted(old_send.id))
         assert(reopened.state.work(old_send.id)? == old_send)
@@ -1001,18 +1001,12 @@ test "Wave 2B-2: bounded 32 KiB live turn prompt & output preview on wire while 
         assert(persist_delivery_plan(store, done)?)
         assert(store.state.commit_delivery(move done))
 
-        // Live wire Snapshot & Turn stay bounded at valid UTF-8 boundary <= 32 KiB for BOTH prompt and output!
+        // Live wire Snapshot & Turn preserve FULL untruncated prompt and output (>42 KiB, zero 32 KiB clipping)!
         let snap = store.state.snapshot()
         assert(snap.turns.len() == 1)
         let live_turn = snap.turns[0]
-        assert(live_turn.prompt.len() == 32_766)
-        assert(live_turn.prompt.len() <= viz.core.LIVE_PREVIEW_BYTES)
-        assert(live_turn.prompt_truncated)
-        assert(live_turn.prompt_bytes == expected_prompt.len())
-        assert(live_turn.output.len() == 32_766)
-        assert(live_turn.output.len() <= viz.core.LIVE_PREVIEW_BYTES)
-        assert(live_turn.output_truncated)
-        assert(live_turn.output_bytes == expected_full.len())
+        assert(live_turn.prompt == expected_prompt)
+        assert(live_turn.output == expected_full)
         let _encoded = viz.runtime.wire.encode_response(.Snapshot(snap.clone()))?
 
         // SQLite entries (single-write streaming) and Read(Query) (`read_history`) hold the COMPLETE untruncated transcript!
@@ -1037,15 +1031,11 @@ test "Wave 2B-2: bounded 32 KiB live turn prompt & output preview on wire while 
         }
         assert(saw_full_prompt && saw_full)
 
-        // Reopening from SQLite hydrates the EXACT same bounded UTF-8 previews & metadata!
+        // Reopening from SQLite hydrates the EXACT same full untruncated prompt and output!
         let reopened = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
-        assert(reopened.state.snapshot_view().turns[0].prompt.len() == 32_766)
-        assert(reopened.state.snapshot_view().turns[0].prompt_truncated)
-        assert(reopened.state.snapshot_view().turns[0].prompt_bytes == expected_prompt.len())
-        assert(reopened.state.snapshot_view().turns[0].output.len() == 32_766)
-        assert(reopened.state.snapshot_view().turns[0].output_truncated)
-        assert(reopened.state.snapshot_view().turns[0].output_bytes == expected_full.len())
+        assert(reopened.state.snapshot_view().turns[0].prompt == expected_prompt)
+        assert(reopened.state.snapshot_view().turns[0].output == expected_full)
     }
 }
 
@@ -1322,17 +1312,15 @@ test "Wave S6: 15x large timers and queued items fit in lightweight Snapshot and
             seq += 1
         }
 
-        // 15x 1.5 MiB timers (~22.5 MiB raw) fit comfortably inside ONE lightweight wire Snapshot (< 1 MiB)!
+        // All 15 large timers preserve full untruncated prompts in Snapshot and round-trip over wire!
         assert(store.state.snapshot_view().timers.len() == 15)
         for timer in store.state.snapshot_view().timers {
-            assert(timer.prompt.len() == viz.core.LIVE_PREVIEW_BYTES)
-            assert(timer.prompt_truncated)
-            assert(timer.prompt_bytes > 1_500_000)
+            assert(timer.prompt.len() > 1_500_000)
         }
         let snap_frame = viz.runtime.wire.encode_response(.Snapshot(store.state.snapshot()))?
-        assert(snap_frame.len() < 1_000_000)
-        let decoded = viz.runtime.wire.decode_response(snap_frame.view_of()[4..snap_frame.len()])?
-        assert(decoded == .Snapshot(store.state.snapshot()))
+        let dec = viz.runtime.wire.FrameDecoder.new()
+        dec.push_bytes(snap_frame.view_of())
+        assert(dec.next_response()? == .Some(.Snapshot(store.state.snapshot())))
 
         // Reopen from SQLite, fire the first one-shot timer, and verify the FULL 1.5 MiB prompt executes!
         let reopened = open_store(true, machine, "")?
@@ -1347,7 +1335,7 @@ test "Wave S6: 15x large timers and queued items fit in lightweight Snapshot and
         assert(sql"SELECT prompt FROM turns WHERE revision=(SELECT MAX(revision) FROM turns)".scalar<str>()? == first_timer_prompt)
         assert(sql"SELECT body FROM entries WHERE kind='prompt' ORDER BY cursor DESC LIMIT 1".scalar<str>()? == first_timer_prompt)
 
-        // Enqueue 15x 1.5 MiB prompts while the turn is running (no MAX_FRAME/2 band-aid!) and verify Snapshot + dispatch!
+        // Enqueue 15x 1.5 MiB prompts while the turn is running and verify Snapshot + dispatch!
         let first_q_prompt = ""
         for i in 1u64..=15u64 {
             let qprompt = "$pad-QUEUE-TAIL-$i"
@@ -1362,8 +1350,7 @@ test "Wave S6: 15x large timers and queued items fit in lightweight Snapshot and
             assert(qr.disposition == .Some(.Queued(viz.core.QueueId { value: i })))
         }
         assert(reopened.state.snapshot_view().queue.len() == 15)
-        let qsnap_frame = viz.runtime.wire.encode_response(.Snapshot(reopened.state.snapshot()))?
-        assert(qsnap_frame.len() < 1_500_000)
+        let _qsnap_frame = viz.runtime.wire.encode_response(.Snapshot(reopened.state.snapshot()))?
 
         // Reopen again, finish the active turn, dispatch queue item 1, and assert FULL 1.5 MiB prompt executes!
         let reopened2 = open_store(true, machine, "")?
@@ -1378,7 +1365,7 @@ test "Wave S6: 15x large timers and queued items fit in lightweight Snapshot and
         let .Some(next_qid) = reopened2.state.next_queued_work(t1) else { assert(false); return }
         let disp = reopened2.state.plan_dispatch_queued(t1, next_qid, viz.core.Timestamp { value: 10_500 })?
         assert(persist_delivery_plan(reopened2, disp)? && reopened2.state.commit_delivery(move disp))
-        let disp_op = reopened2.state.snapshot_view().turns[1].id
+        let disp_op = reopened2.state.snapshot_view().turns[0].id
         let disp_cmd = reopened2.state.work(disp_op)?
         let .Send { prompt: disp_prompt, .. } = disp_cmd.intent else { assert(false); return }
         assert(disp_prompt == first_q_prompt)

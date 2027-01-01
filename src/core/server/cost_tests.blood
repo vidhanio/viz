@@ -11,9 +11,14 @@ priv fn cost_rev(v: u64) -> viz.core.Revision {
     viz.core.Revision { value: v }
 }
 
-priv fn currency_total(summary: TreeCostSummary, code: str) -> Option<CurrencyTotal> {
-    for item in summary.totals {
-        if item.currency.as_str() == code { return .Some(item.clone()) }
+priv fn summarize_ledger(ledger: CostLedger, catalog: viz.core.Catalog, scope: viz.core.Scope) -> viz.core.UsageSummary {
+    let views = ledger.to_report_views(catalog, scope)
+    viz.core.summarize_usage(views.view_of(), catalog, scope)
+}
+
+priv fn currency_total(summary: viz.core.UsageSummary, code: str) -> Option<viz.core.CurrencyTotalView> {
+    for item in summary.currencies {
+        if item.currency.value == code { return .Some(item.clone()) }
     }
     .None
 }
@@ -76,32 +81,31 @@ test "total-tree-costs" {
     assert(ledger.record(unrelated, UsageReport { revision: cost_rev(1), input_tokens: 1000, output_tokens: 1000, cost: .Some(CostAmount.new(usd_cur.clone(), decimal.Decimal.parse_exact("50.00")?)?) })?)
     assert(ledger.record(other_project, UsageReport { revision: cost_rev(1), input_tokens: 2000, output_tokens: 2000, cost: .Some(CostAmount.new(eur_cur.clone(), decimal.Decimal.parse_exact("75.00")?)?) })?)
 
-    let summary = ledger.tree_totals(catalog.clone(), .Thread(root.thread))?
-    assert(summary.totals.len() == 2)
+    let summary = summarize_ledger(ledger, catalog.clone(), .Thread(root.thread))
+    assert(summary.currencies.len() == 2)
     // Sorted deterministically by currency code: EUR before USD.
-    assert(summary.totals[0].currency == eur_cur)
-    assert(summary.totals[0].total == decimal.Decimal.parse_exact("1.50")?)
-    assert(summary.totals[0].counted_threads == 1)
-    assert(summary.totals[1].currency == usd_cur)
-    assert(summary.totals[1].total == decimal.Decimal.parse_exact("0.30")?)
-    assert(summary.totals[1].total.to_str() == "0.30")
-    assert(summary.totals[1].counted_threads == 2)
+    assert(summary.currencies[0].currency == viz.core.CurrencyCode { value: "EUR" })
+    assert(summary.currencies[0].total == "1.50")
+    assert(summary.currencies[0].counted_threads == 1)
+    assert(summary.currencies[1].currency == viz.core.CurrencyCode { value: "USD" })
+    assert(summary.currencies[1].total == "0.30")
+    assert(summary.currencies[1].counted_threads == 2)
     assert(summary.missing_cost_threads == 1)
-    assert(summary.total_input_tokens == 350)
-    assert(summary.total_output_tokens == 155)
+    assert(summary.input_tokens == 350)
+    assert(summary.output_tokens == 155)
 
     // Removing the missing-cost thread removes it cleanly from the totals.
     assert(ledger.remove_thread(missing))
     assert(!ledger.remove_thread(missing))
-    let after_remove = ledger.tree_totals(catalog.clone(), .Thread(root.thread))?
+    let after_remove = summarize_ledger(ledger, catalog.clone(), .Thread(root.thread))
     assert(after_remove.missing_cost_threads == 0)
-    assert(after_remove.total_input_tokens == 340)
-    assert(after_remove.total_output_tokens == 150)
+    assert(after_remove.input_tokens == 340)
+    assert(after_remove.output_tokens == 150)
 
     // Project scope includes root subtree plus unrelated sibling in project 1, never project 2.
-    let proj_summary = ledger.tree_totals(catalog, .Project(viz.core.Project { value: 1 }))?
-    assert(proj_summary.totals[1].total == decimal.Decimal.parse_exact("50.30")?)
-    assert(proj_summary.totals[0].total == decimal.Decimal.parse_exact("1.50")?)
+    let proj_summary = summarize_ledger(ledger, catalog, .Project(viz.core.Project { value: 1 }))
+    assert(proj_summary.currencies[1].total == "50.30")
+    assert(proj_summary.currencies[0].total == "1.50")
 }
 
 test "cost ledger guards parent cycles and duplicate catalog entries" {
@@ -119,12 +123,12 @@ test "cost ledger guards parent cycles and duplicate catalog entries" {
     let ledger = CostLedger.new()
     let _ = ledger.record(t1, UsageReport { revision: cost_rev(1), input_tokens: 1, output_tokens: 2, cost: .Some(CostAmount.new(usd_cur.clone(), decimal.Decimal.parse_exact("0.10")?)?) })?
     let _ = ledger.record(t2, UsageReport { revision: cost_rev(1), input_tokens: 3, output_tokens: 4, cost: .Some(CostAmount.new(usd_cur, decimal.Decimal.parse_exact("0.20")?)?) })?
-    let s = ledger.tree_totals(catalog, .Thread(t1.thread))?
-    assert(s.totals.len() == 1)
-    assert(s.totals[0].counted_threads == 2)
-    assert(s.totals[0].total == decimal.Decimal.parse_exact("0.30")?)
-    assert(s.total_input_tokens == 4)
-    assert(s.total_output_tokens == 6)
+    let s = summarize_ledger(ledger, catalog, .Thread(t1.thread))
+    assert(s.currencies.len() == 1)
+    assert(s.currencies[0].counted_threads == 2)
+    assert(s.currencies[0].total == "0.30")
+    assert(s.input_tokens == 4)
+    assert(s.output_tokens == 6)
 }
 
 test "cost ledger rejects raw negative CostAmount struct literal and detects decimal precision" {
@@ -140,11 +144,11 @@ test "cost ledger rejects raw negative CostAmount struct literal and detects dec
     let solo_cat = viz.core.Catalog {
         threads: [viz.core.Conversation { target: cost_target(1, 1), title: "solo" }]
     }
-    let s = ledger.tree_totals(solo_cat, .Thread(viz.core.Thread { value: 1 }))?
-    assert(s.totals[0].total == decimal.Decimal.parse_exact("2.50")?)
-    assert(s.totals[0].counted_threads == 1)
-    assert(s.total_input_tokens == 20)
-    assert(s.total_output_tokens == 2)
+    let s = summarize_ledger(ledger, solo_cat, .Thread(viz.core.Thread { value: 1 }))
+    assert(s.currencies[0].total == "2.50")
+    assert(s.currencies[0].counted_threads == 1)
+    assert(s.input_tokens == 20)
+    assert(s.output_tokens == 2)
 }
 
 test "cost ledger properties hold under random updates and sibling ordering" {
@@ -244,8 +248,8 @@ test "cost ledger properties hold under random updates and sibling ordering" {
             k -= 1
         }
 
-        let .Ok(s_fwd) = try l_fwd.tree_totals(catalog, .Thread(root.thread)) else { return false }
-        let .Ok(s_rev) = try l_rev.tree_totals(catalog, .Thread(root.thread)) else { return false }
+        let s_fwd = summarize_ledger(l_fwd, catalog.clone(), .Thread(root.thread))
+        let s_rev = summarize_ledger(l_rev, catalog.clone(), .Thread(root.thread))
         let _ = rt.sometimes("multi_currency", exp_usd_count > 0 && exp_eur_count > 0)
         let _ = rt.sometimes("missing_cost_seen", exp_missing > 0)
 
@@ -258,16 +262,16 @@ test "cost ledger properties hold under random updates and sibling ordering" {
         let got_eur = currency_total(s_fwd, "EUR")
         let usd_ok = match got_usd {
             .None => exp_usd_count == 0
-            .Some(ct) => ct.total == exp_usd && ct.counted_threads == exp_usd_count
+            .Some(ct) => ct.total == exp_usd.to_str() && ct.counted_threads == exp_usd_count
         }
         let eur_ok = match got_eur {
             .None => exp_eur_count == 0
-            .Some(ct) => ct.total == exp_eur && ct.counted_threads == exp_eur_count
+            .Some(ct) => ct.total == exp_eur.to_str() && ct.counted_threads == exp_eur_count
         }
         let counts_ok = rt.always("no_double_count", usd_ok && eur_ok && s_fwd.missing_cost_threads == exp_missing)
         if !counts_ok { ok = false }
 
-        let scoped_ok = rt.always("subtree_scoped", s_fwd.total_input_tokens <= 100 && s_fwd.total_output_tokens <= 10)
+        let scoped_ok = rt.always("subtree_scoped", s_fwd.input_tokens <= 100 && s_fwd.output_tokens <= 10)
         if !scoped_ok { ok = false }
         ok
     }
@@ -318,12 +322,12 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
     assert(snap.usage.threads[1].target == t2)
     assert(snap.usage.threads[1].cost == .Some(viz.core.CostView { currency: viz.core.CurrencyCode { value: "USD" }, amount: "0.20" }))
 
-    let tree = s.tree_costs(.Thread(t1.thread))?
-    assert(tree.total_input_tokens == 300)
-    assert(tree.total_output_tokens == 100)
-    assert(tree.totals.len() == 1)
-    assert(tree.totals[0].total.to_str() == "0.30")
-    assert(tree.totals[0].counted_threads == 2)
+    let tree = viz.core.summarize_usage(s.usage_report(.Thread(t1.thread)).threads.view_of(), s.snapshot().catalog, .Thread(t1.thread))
+    assert(tree.input_tokens == 300)
+    assert(tree.output_tokens == 100)
+    assert(tree.currencies.len() == 1)
+    assert(tree.currencies[0].total == "0.30")
+    assert(tree.currencies[0].counted_threads == 2)
 
     // Deleting the child thread removes its cost from both ledger and snapshot.usage.
     let del_rev = s.snapshot().revision
@@ -335,11 +339,11 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
 
     assert(s.snapshot().usage.threads.len() == 1)
     assert(s.snapshot().usage.threads[0].target == t1)
-    let after = s.tree_costs(.Thread(t1.thread))?
-    assert(after.total_input_tokens == 100)
-    assert(after.total_output_tokens == 40)
-    assert(after.totals[0].total.to_str() == "0.10")
-    assert(after.totals[0].counted_threads == 1)
+    let after = viz.core.summarize_usage(s.usage_report(.Thread(t1.thread)).threads.view_of(), s.snapshot().catalog, .Thread(t1.thread))
+    assert(after.input_tokens == 100)
+    assert(after.output_tokens == 40)
+    assert(after.currencies[0].total == "0.10")
+    assert(after.currencies[0].counted_threads == 1)
 
     // Version fence (B10.4): a UsagePlan created before an intervening State commit OR
     // an intervening commit_usage at the same state version & revision must be rejected.
@@ -357,7 +361,7 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
     })? else { assert false; return }
     assert(s.commit_usage(move newer_plan))
     assert(!s.commit_usage(move stale_plan))
-    assert(s.tree_costs(.Thread(t1.thread))?.total_input_tokens == 250)
+    assert(viz.core.summarize_usage(s.usage_report(.Thread(t1.thread)).threads.view_of(), s.snapshot().catalog, .Thread(t1.thread)).input_tokens == 250)
 
     let .Some(stale_cmd_plan) = s.plan_usage(t1, UsageReport {
         revision: cost_rev(100)
@@ -371,5 +375,5 @@ test "State wires record_usage, tree_costs, snapshot usage, and cleans up delete
         intent: .StartThread { title: "Intervening" }
     }).is_some())
     assert(!s.commit_usage(move stale_cmd_plan))
-    assert(s.tree_costs(.Thread(t1.thread))?.total_input_tokens == 250)
+    assert(viz.core.summarize_usage(s.usage_report(.Thread(t1.thread)).threads.view_of(), s.snapshot().catalog, .Thread(t1.thread)).input_tokens == 250)
 }

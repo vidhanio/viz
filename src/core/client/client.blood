@@ -267,25 +267,13 @@ priv fn Client.apply_delta(mut c: Client, delta: viz.core.Delta) {
                 c.view.turns.push(turn.clone())
             }
         }
-        .TurnChunk { revision, id, offset, text, output_bytes, output_truncated } => {
+        .TurnChunk { revision, id, offset, text } => {
             c.advance_revision(revision)
             for item in mut c.view.turns {
                 if item.id == id {
-                    if !item.output_truncated && offset == item.output.len() && !text.is_empty() {
-                        let remaining = if item.output.len() < viz.core.LIVE_PREVIEW_BYTES {
-                            viz.core.LIVE_PREVIEW_BYTES - item.output.len()
-                        } else {
-                            0u64
-                        }
-                        if text.len() <= remaining {
-                            item.output.push(text)
-                        } else if remaining > 0 {
-                            let cut = text.floor_char_boundary(remaining)
-                            if cut > 0 { item.output.push(text[0..cut]) }
-                        }
+                    if offset == item.output.len() && !text.is_empty() {
+                        item.output.push(text)
                     }
-                    item.output_bytes = output_bytes
-                    item.output_truncated = output_truncated
                     break
                 }
             }

@@ -1,31 +1,50 @@
 namespace acp
 
+priv fn test_ok(id: i64, body: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}"
+}
+
+priv fn test_update(body: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":$body}}"
+}
+
+priv fn test_chunk(text: str) -> str {
+    let value = std.json.encode(text)
+    test_update("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m\",\"content\":{\"type\":\"text\",\"text\":$value}}")
+}
+
+priv const TEST_V1_INIT: str = "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"close\":{}}}}"
+priv const TEST_V2_INIT: str = "{\"protocolVersion\":2,\"info\":{\"name\":\"script\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
+
 test "a held prompt streams until its own cancellation" {
     let c = Client.new()
-    let agent = Script.new()
-    assert(c.receive(agent.reply(c.initialize(.V1)?)?[0])? is .Ready(_))
-    assert(c.receive(agent.reply(c.open("/")?)?[0])? is .Opened(_))
+    let _ = c.initialize(.V1)?
+    assert(c.receive(test_ok(1, TEST_V1_INIT))? is .Ready(_))
+    let _ = c.open("/")?
+    assert(c.receive(test_ok(2, "{\"sessionId\":\"s\"}"))? is .Opened(_))
     let prompt = c.prompt("hold")?
-    assert(c.receive(agent.reply(prompt.frame)?[0])? == .Text("started"))
-    assert(c.receive(agent.reply(c.cancel(prompt.id)?)?[0])? == .Ended(.Cancelled))
+    assert(c.receive(test_chunk("started"))? == .Text("started"))
+    let _ = c.cancel(prompt.id)?
+    assert(c.receive(test_ok(prompt.id.value, "{\"stopReason\":\"cancelled\"}"))? == .Ended(.Cancelled))
 }
 
 test "v2 insertion is not completion and stale cancellation cannot target a later turn" {
     let c = Client.new()
-    let a = Script.new()
-    assert(c.receive(a.reply(c.initialize(.V2)?)?[0])? == .Ready(Capabilities { version: .V2, resume: true, list: true, close: true }))
+    let _ = c.initialize(.V2)?
+    assert(c.receive(test_ok(1, TEST_V2_INIT))? == .Ready(Capabilities { version: .V2, resume: true, list: true, close: true }))
     let session = SessionId { value: "s" }
-    assert(c.receive(a.reply(c.open("/", .Some(session.clone()))?)?[0])? == .Opened(session))
+    let _ = c.open("/", .Some(session.clone()))?
+    assert(c.receive(test_ok(2, "{}"))? == .Opened(session))
     let call = c.prompt("hello")?
-    let frames = a.reply(call.frame)?
-    assert(c.receive(frames[0])? is .Inserted(_))
+    let inserted = test_ok(call.id.value, "{\"messageId\":\"user\"}")
+    assert(c.receive(inserted)? is .Inserted(_))
     assert((try c.prompt("busy")) is .Err(.Busy))
-    assert(c.receive(frames[1])? == .Text("started"))
-    assert(c.receive(frames[2])? == .Text(" hello"))
-    assert(c.receive(frames[3])? == .Ended(.Complete))
+    assert(c.receive(test_chunk("started"))? == .Text("started"))
+    assert(c.receive(test_chunk(" hello"))? == .Text(" hello"))
+    assert(c.receive(test_update("{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}"))? == .Ended(.Complete))
     let _ = c.prompt("hold")?
     assert((try c.cancel(call.id)) is .Err(.Mismatch))
-    assert((try c.receive(frames[0])) is .Err(.Mismatch))
+    assert((try c.receive(inserted)) is .Err(.Mismatch))
 }
 
 test "malformed, refused and disconnected frames expose no payload in errors" {
@@ -41,13 +60,12 @@ test "malformed, refused and disconnected frames expose no payload in errors" {
 
 test "v2 caller negotiates v1, preserves future updates and refuses foreign sessions" {
     let c = Client.new()
-    let a = Script.new()
-    let init = c.initialize(.V2)?
-    let v1 = init.replace("Version\":2", "Version\":1")
-    assert(c.receive(a.reply(v1)?[0])? == .Ready(Capabilities { version: .V1, load: true, list: true, close: true }))
-    assert(c.receive(a.reply(c.open("/")?)?[0])? is .Opened(_))
+    let _ = c.initialize(.V2)?
+    assert(c.receive(test_ok(1, TEST_V1_INIT))? == .Ready(Capabilities { version: .V1, load: true, list: true, close: true }))
+    let _ = c.open("/")?
+    assert(c.receive(test_ok(2, "{\"sessionId\":\"s\"}"))? is .Opened(_))
     let call = c.prompt("hold")?
-    let frame = a.reply(call.frame)?[0].clone()
+    let frame = test_chunk("started")
     let foreign = frame.replace("\"s\"", "\"different\"")
     assert((try c.receive(foreign)) is .Err(.Mismatch))
     let future = frame.replace("agent_message_chunk", "future")
@@ -60,17 +78,21 @@ test "v2 caller negotiates v1, preserves future updates and refuses foreign sess
 test "list, reopen and close without confusing history with new output" {
     for version in [Version.V1, .V2] {
         let c = Client.new()
-        let a = Script.new()
-        let .Ready(caps) = c.receive(a.reply(c.initialize(version)?)?[0])? else { fail NotFound {} }
+        let _ = c.initialize(version)?
+        let init_json = if version == .V1 { TEST_V1_INIT } else { TEST_V2_INIT }
+        let .Ready(caps) = c.receive(test_ok(1, init_json))? else { fail NotFound {} }
         assert(caps.list && caps.close)
-        let .Listed(page) = c.receive(a.reply(c.list()?)?[0])? else { fail NotFound {} }
+        let _ = c.list()?
+        let .Listed(page) = c.receive(test_ok(2, "{\"sessions\":[{\"sessionId\":\"s\",\"cwd\":\"/\"}]}"))? else { fail NotFound {} }
         let id = page.sessions[0].session_id.clone()
-        let frames = a.reply(c.open("/", .Some(id.clone()))?)?
+        let _ = c.open("/", .Some(id.clone()))?
         if version == .V1 {
-            assert(c.receive(frames[0])? is .Replay(_))
+            assert(c.receive(test_chunk("history"))? is .Replay(_))
         }
-        assert(c.receive(frames[frames.len() - 1])? == .Opened(id))
-        assert(c.receive(a.reply(c.close()?)?[0])? == .Closed)
-        assert(c.receive(a.reply(c.open("/")?)?[0])? is .Opened(_))
+        assert(c.receive(test_ok(3, "{}"))? == .Opened(id))
+        let _ = c.close()?
+        assert(c.receive(test_ok(4, "{}"))? == .Closed)
+        let _ = c.open("/")?
+        assert(c.receive(test_ok(5, "{\"sessionId\":\"s2\"}"))? is .Opened(_))
     }
 }

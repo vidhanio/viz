@@ -28,8 +28,6 @@ pub struct State {
     priv delta_ring: std.VecDeque<DeltaEntry> = std.VecDeque.new()
     priv receipts: Map<viz.core.Operation, StoredReceipt> = Map.new()
     priv external_receipts: bool = false
-    priv queue_prompts: Map<viz.core.QueueId, str> = Map.new()
-    priv timer_prompts: Map<viz.core.TimerId, str> = Map.new()
     priv snapshot: viz.core.Snapshot
     priv pending: Map<viz.core.Operation, viz.core.Command> = Map.new()
     priv attempted: Set<viz.core.Operation> = Set.new()
@@ -44,48 +42,6 @@ pub fn State.set_external_receipt_store(mut s: State, enabled: bool) {
 
 pub fn State.in_memory_receipt_count(s: State) -> u64 {
     s.receipts.len()
-}
-
-fn State.remember_queue_prompt(mut s: State, id: viz.core.QueueId, prompt: str) {
-    if prompt.len() > viz.core.LIVE_PREVIEW_BYTES {
-        s.queue_prompts.insert(id, prompt.clone())
-    } else {
-        let _ = s.queue_prompts.remove(id)
-    }
-}
-
-fn State.forget_queue_prompt(mut s: State, id: viz.core.QueueId) {
-    let _ = s.queue_prompts.remove(id)
-}
-
-fn State.full_queue_prompt(s: State, item: view viz.core.QueueItem) -> str {
-    s.queue_prompts.lookup(item.id) ?? item.prompt.clone()
-}
-
-fn State.remember_timer_prompt(mut s: State, id: viz.core.TimerId, prompt: str) {
-    if prompt.len() > viz.core.LIVE_PREVIEW_BYTES {
-        s.timer_prompts.insert(id, prompt.clone())
-    } else {
-        let _ = s.timer_prompts.remove(id)
-    }
-}
-
-fn State.forget_timer_prompt(mut s: State, id: viz.core.TimerId) {
-    let _ = s.timer_prompts.remove(id)
-}
-
-fn State.full_timer_prompt(s: State, timer: view viz.core.TimerInfo) -> str {
-    s.timer_prompts.lookup(timer.id) ?? timer.prompt.clone()
-}
-
-fn State.bound_queue_items(mut s: State, move items: Vec<viz.core.QueueItem>) -> Vec<viz.core.QueueItem> {
-    for item in mut items {
-        if !item.prompt_truncated {
-            s.remember_queue_prompt(item.id, item.prompt)
-        }
-        item.bound_preview()
-    }
-    move items
 }
 
 fn State.find_thread_cloned(s: State, target: viz.core.Target) -> Option<viz.core.Conversation> {
@@ -149,33 +105,12 @@ pub fn State.hydrate(move data: PersistedState) -> State {
         data.pending_wakeups.view_of(),
     )
     let watch_views = sub_book.watch_infos()
-    let bounded_turns = move data.turns
-    for turn in mut bounded_turns {
-        turn.bound_preview()
-    }
-    let queue_prompts = Map.new<viz.core.QueueId, str>()
-    let bounded_queue = move data.queue
-    for item in mut bounded_queue {
-        if item.prompt.len() > viz.core.LIVE_PREVIEW_BYTES {
-            queue_prompts.insert(item.id, item.prompt.clone())
-        }
-        item.bound_preview()
-    }
-    let timer_prompts = Map.new<viz.core.TimerId, str>()
-    for timer in mut sorted_timers {
-        if timer.prompt.len() > viz.core.LIVE_PREVIEW_BYTES {
-            timer_prompts.insert(timer.id, timer.prompt.clone())
-        }
-        timer.bound_preview()
-    }
     let s = State {
         next_project: std.num.max(1u64, data.next_project),
         next_thread: std.num.max(1u64, data.next_thread),
         next_queue: std.num.max(1u64, data.next_queue),
         next_timer: std.num.max(1u64, data.next_timer),
         version: data.version,
-        queue_prompts,
-        timer_prompts,
         questions: book,
         subscriptions: sub_book,
         snapshot: viz.core.Snapshot {
@@ -183,8 +118,8 @@ pub fn State.hydrate(move data: PersistedState) -> State {
             revision: data.revision,
             catalog: data.catalog,
             agents: data.agents,
-            turns: bounded_turns,
-            queue: bounded_queue,
+            turns: move data.turns,
+            queue: move data.queue,
             questions: pending_questions,
             timers: sorted_timers,
             watches: watch_views,
@@ -241,10 +176,6 @@ pub fn State.hydrate(move data: PersistedState) -> State {
 
 pub fn State.sync_seq(s: State) -> viz.core.SyncSeq {
     s.sync_seq
-}
-
-pub fn State.delta_ring_len(s: State) -> u64 {
-    s.delta_ring.len()
 }
 
 fn State.push_delta(mut s: State, move delta: viz.core.Delta) {
@@ -706,7 +637,6 @@ priv fn validate(
             }
             unique.sort()
             let nw = state.next_watch_id()
-            if nw == std.u64.MAX { fail .Capacity }
             let watch_id = viz.core.SubscriptionId { value: nw }
             let watch = viz.core.WatchInfo {
                 id: watch_id,
@@ -791,7 +721,7 @@ pub fn State.decide(
     let checked = try { validate(s, command, revision, now, ctx)? } catch {
         reason => {
             let reply = viz.core.Reply { id, command_hash, sync_seq: s.sync_seq, result: .Refused(reason) }
-            return Plan { version, record: reason != .Capacity, command_hash, reply }
+            return Plan { version, record: true, command_hash, reply }
         }
     }
     match move checked.effect {
@@ -900,12 +830,6 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                     next_catalog.projects = next_catalog.projects.filter { p => p.id != pid }
                 }
                 next_catalog.threads = next_catalog.threads.filter { t => !scope.includes(t.target) }
-                for item in s.snapshot.queue {
-                    if scope.includes(item.target) { s.forget_queue_prompt(item.id) }
-                }
-                for timer in s.snapshot.timers {
-                    if scope.includes(timer.target) { s.forget_timer_prompt(timer.id) }
-                }
                 s.snapshot.replace_catalog(next_catalog)
                 s.questions.delete_scope(scope)
                 s.clear_activity_for_scope(scope)
@@ -936,12 +860,9 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 }
                 s.pending.insert(turn.id, work_cmd)
                 if evicted is .Some(id) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != id } }
-                let live_turn = move turn
-                live_turn.bound_preview()
-                s.snapshot.turns.push(live_turn.clone())
-                s.emit_delta(mut deltas, .TurnUpsert { revision, turn: move live_turn, evicted })
+                s.snapshot.turns.push(turn.clone())
+                s.emit_delta(mut deltas, .TurnUpsert { revision, turn: move turn, evicted })
                 if removed_queue is .Some(qid) {
-                    s.forget_queue_prompt(qid)
                     let remaining = s.snapshot.queue_for(target).filter { item => item.id != qid }
                     s.snapshot.replace_thread_queue(target, remaining.view_of())
                     s.emit_delta(mut deltas, .QueueSet { revision, target, items: move remaining })
@@ -951,31 +872,23 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 s.snapshot.revision = revision
                 s.next_queue = std.num.max(s.next_queue, next_queue)
                 let target = item.target
-                s.remember_queue_prompt(item.id, item.prompt)
-                let bounded_item = move item
-                bounded_item.bound_preview()
                 let thread_queue = s.snapshot.queue_for(target)
-                thread_queue.push(move bounded_item)
+                thread_queue.push(move item)
                 s.snapshot.replace_thread_queue(target, thread_queue.view_of())
                 s.emit_delta(mut deltas, .QueueSet { revision, target, items: move thread_queue })
             }
             .TakeBack { revision, target, removed } => {
                 s.snapshot.revision = revision
-                for qid in removed { s.forget_queue_prompt(qid) }
                 let remaining = s.snapshot.queue_for(target).filter { item => !removed.contains(item.id) }
                 s.snapshot.replace_thread_queue(target, remaining.view_of())
                 s.emit_delta(mut deltas, .QueueSet { revision, target, items: move remaining })
             }
             .EditQueue { revision, target, id, prompt, attachments } => {
                 s.snapshot.revision = revision
-                s.remember_queue_prompt(id, prompt)
                 let thread_queue = s.snapshot.queue_for(target)
                 for item in mut thread_queue {
                     if item.id == id {
                         item.prompt = prompt.clone()
-                        item.prompt_bytes = prompt.len()
-                        item.prompt_truncated = false
-                        item.bound_preview()
                         item.attachments = attachments.clone()
                     }
                 }
@@ -990,9 +903,8 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                     }
                     s.emit_thread_upsert(mut deltas, revision, target)
                 }
-                let bounded = s.bound_queue_items(move thread_queue)
-                s.snapshot.replace_thread_queue(target, bounded.view_of())
-                s.emit_delta(mut deltas, .QueueSet { revision, target, items: move bounded })
+                s.snapshot.replace_thread_queue(target, thread_queue.view_of())
+                s.emit_delta(mut deltas, .QueueSet { revision, target, items: move thread_queue })
             }
             .StopTurns { revision, stopping_turns, cancelled_turns, halted_targets, updated_queues, updated_watches, planned_wakeups } => {
                 s.snapshot.revision = revision
@@ -1049,9 +961,8 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                     emitted_rev = true
                 }
                 for (target, items) in updated_queues {
-                    let bounded = s.bound_queue_items(items.clone())
-                    s.snapshot.replace_thread_queue(target, bounded.view_of())
-                    s.emit_delta(mut deltas, .QueueSet { revision, target, items: move bounded })
+                    s.snapshot.replace_thread_queue(target, items.view_of())
+                    s.emit_delta(mut deltas, .QueueSet { revision, target, items: items.clone() })
                     emitted_rev = true
                 }
                 if questions_changed {
@@ -1095,19 +1006,14 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 s.snapshot.revision = revision
                 s.next_timer = std.num.max(s.next_timer, next_timer)
                 if replaced is .Some(old_id) {
-                    s.forget_timer_prompt(old_id)
                     s.snapshot.remove_timer(old_id)
                     s.emit_delta(mut deltas, .TimerRemove { revision, id: old_id })
                 }
-                s.remember_timer_prompt(timer.id, timer.prompt)
-                let live_timer = move timer
-                live_timer.bound_preview()
-                s.snapshot.upsert_timer(live_timer.clone())
-                s.emit_delta(mut deltas, .TimerUpsert { revision, timer: move live_timer })
+                s.snapshot.upsert_timer(timer.clone())
+                s.emit_delta(mut deltas, .TimerUpsert { revision, timer: move timer })
             }
             .CancelTimer { revision, id } => {
                 s.snapshot.revision = revision
-                s.forget_timer_prompt(id)
                 s.snapshot.remove_timer(id)
                 s.emit_delta(mut deltas, .TimerRemove { revision, id })
             }
@@ -1221,10 +1127,6 @@ pub fn State.pending_wakeup_count(s: State) -> u64 {
 
 pub fn State.delivered_wakeup_count(s: State) -> u64 {
     s.subscriptions.delivered_count()
-}
-
-pub fn State.watches_snapshot(s: State) -> Vec<viz.core.WatchInfo> {
-    s.snapshot.watches.clone()
 }
 
 // Each send has one unit of work in this slice. Only its completion retires it.

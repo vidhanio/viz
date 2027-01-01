@@ -1,37 +1,39 @@
 namespace discord
 
-test "readme: gateway handshake and reply via local double" {
+test "readme: gateway handshake and REST message round-trip" {
     let token = discord.BotToken.parse("bot-secret-token")?
     let bot_id = discord.UserId.new(100)
-    let alice = discord.UserId.new(200)
     let chan = discord.ChannelId.new(300)
 
-    let server = discord.LocalDiscord.new()
-    server.add_bot(bot_id, "helper", token)
-    server.add_user(alice, "alice", .Some("Alice"))
-    server.add_channel(chan, "general")
-
     let gw = discord.GatewaySession.new(token, discord.Intents.default_bot())
-    let hello = server.connect_gateway(40_000)
+    let hello = "{\"op\":10,\"d\":{\"heartbeat_interval\":40000}}"
     assert(gw.receive(hello, 0, 250)?.is_none())
 
     let identify = gw.take_output()[0].expose().to_owned()
-    let ready_frame = server.handle_gateway_frame(identify).frames[0].clone()
+    assert(identify.contains("\"op\":2"))
+    let ready_frame = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"100\",\"username\":\"helper\",\"bot\":true},\"session_id\":\"s1\",\"resume_gateway_url\":\"wss://gateway-us-east1-b.discord.gg\"}}"
     assert(gw.receive(ready_frame, 1_000, 1)? is .Some(.Ready(_)))
 
-    let incoming_id = server.script_message(alice, chan, "hello <@100>")?
-    let dispatch = server.drain_gateway_frames()[0].clone()
-    let .Some(.MessageCreate(msg)) = gw.receive(dispatch, 2_000, 2)? else { assert false; return }
+    let incoming_frame = "{\"op\":0,\"s\":2,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"900\",\"channel_id\":\"300\",\"author\":{\"id\":\"200\",\"username\":\"alice\",\"global_name\":\"Alice\",\"bot\":false},\"content\":\"hello <@100>\",\"mentions\":[{\"id\":\"100\",\"username\":\"helper\",\"bot\":true}],\"attachments\":[],\"reactions\":[]}}"
+    let .Some(.MessageCreate(msg)) = gw.receive(incoming_frame, 2_000, 2)? else { assert false; return }
     assert(msg.is_for(bot_id))
 
     let buckets = discord.BucketManager.new(std.crypto.SipKey.from_bytes([2u8; 16]))
     let req = discord.build_send_message(
         discord.API_BASE,
         token,
-        discord.SendRequest { channel_id: chan, content: "hi Alice!", reply_to: .Some(incoming_id) },
+        discord.SendRequest { channel_id: chan, content: "hi Alice!", reply_to: .Some(msg.id) },
     )?
     let permit = buckets.acquire(req.route, 2_000)?
-    let resp = server.execute_rest(req)
+    let resp = discord.RestResponse {
+        status: 200,
+        headers: [
+            discord.Header { name: "X-RateLimit-Bucket", value: "send-300" },
+            discord.Header { name: "X-RateLimit-Remaining", value: "4" },
+            discord.Header { name: "X-RateLimit-Reset-After", value: "1.0" },
+        ],
+        body: "{\"id\":\"901\",\"channel_id\":\"300\",\"author\":{\"id\":\"100\",\"username\":\"helper\",\"bot\":true},\"content\":\"hi Alice!\",\"mentions\":[],\"attachments\":[],\"reactions\":[]}",
+    }
     buckets.complete(move permit, resp.rate_limit_headers(), 2_000)
     let sent = discord.decode_message_response(resp)?
     assert(sent.content == "hi Alice!")

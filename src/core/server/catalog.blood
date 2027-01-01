@@ -49,8 +49,6 @@ fn decide_new_project(
     revision: viz.core.Revision,
     valid: bool,
 ) -> (viz.core.Project, PlanEffect) fails { viz.core.Refusal } {
-    let max_id = std.i64.MAX.to_u64()
-    if s.next_project >= max_id || s.next_thread >= max_id { fail .Capacity }
     check_name(name)?
     check_path(cwd, valid)?
     let id = viz.core.Project { value: s.next_project }
@@ -83,7 +81,6 @@ fn decide_start_thread(
     if project is .Some(pid) {
         if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
     }
-    if s.next_thread >= std.i64.MAX.to_u64() { fail .Capacity }
     let resolved_number = s.next_thread
     let resolved = viz.core.Target { project, thread: viz.core.Thread { value: resolved_number } }
     let resolved_title = if title.is_empty() { "Thread $resolved_number" } else { title.clone() }
@@ -110,7 +107,6 @@ fn decide_create_bot(
     if project is .Some(pid) {
         if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
     }
-    if s.next_thread >= std.i64.MAX.to_u64() { fail .Capacity }
     let resolved_number = s.next_thread
     let resolved = viz.core.Target { project, thread: viz.core.Thread { value: resolved_number } }
     let resolved_title = if title.is_empty() { "Bot $resolved_number" } else { title.clone() }

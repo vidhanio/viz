@@ -155,19 +155,6 @@ priv struct PromptBlocksParams {
     priv prompt: Vec<WirePromptBlock>
 }
 
-@derive(std.Json)
-priv struct TextBlock {
-    @std.Json(rename: "type") priv kind: str = "text"
-    priv text: str
-}
-
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct PromptParams {
-    priv session_id: str
-    priv prompt: Vec<TextBlock>
-}
-
 fn Client.request<P: std.Json>(mut c: Client, method: str, params: P, move phase: Phase) -> str fails { Error } {
     if c.side.is_some() { fail .Busy }
     let frame = c.encode<P>(method, params)?
@@ -216,14 +203,8 @@ pub fn Client.supports_image(c: Client) -> bool {
 }
 
 pub fn Client.prompt(mut c: Client, text: str) -> Call fails { Error } {
-    if !(c.phase is .Idle) { fail .Busy }
     if text.is_empty() { fail .Malformed }
-    let params = PromptParams { session_id: c.session.clone(), prompt: [TextBlock { text: text.clone() }] }
-    let frame = c.request("session/prompt", params, .Working)?
-    c.last_message = .None
-    c.tokens = .None
-    c.cancelling = false
-    Call { id: RequestId { value: c.serial }, frame }
+    c.prompt_blocks([.Text(text.clone())])?
 }
 
 pub fn Client.prompt_blocks(mut c: Client, blocks: [PromptBlock]) -> Call fails { Error } {

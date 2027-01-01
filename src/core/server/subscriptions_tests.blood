@@ -141,6 +141,59 @@ test "keep-project-identities" {
     assert(sub_state_apply(mut restarted, m, 9, .Delete { target: .Thread(lead_p2.thread), seen: rrev }).reply.result == .Refused(.Invalid))
 }
 
+priv fn sub_drain_all(mut book: SubscriptionBook, catalog: viz.core.Catalog) -> Vec<PendingWakeup> {
+    let out: Vec<PendingWakeup> = []
+    while book.peek_next_wakeup_where(catalog, { _ => true }) is .Some(batch) {
+        let keys: Vec<WakeupKey> = []
+        for item in batch.items { keys.push(item.key) }
+        book.mark_delivered_keys(batch.subscriber, keys.view_of())
+        out.push(batch)
+    }
+    out
+}
+
+priv fn sub_drain_for(mut book: SubscriptionBook, catalog: viz.core.Catalog, subscriber: viz.core.Target) -> Option<PendingWakeup> {
+    let .Some(batch) = book.peek_next_wakeup_where(catalog, { sub => sub == subscriber }) else { return .None }
+    let keys: Vec<WakeupKey> = []
+    for item in batch.items { keys.push(item.key) }
+    book.mark_delivered_keys(batch.subscriber, keys.view_of())
+    .Some(batch)
+}
+
+priv fn sub_add_watch(
+    mut book: SubscriptionBook,
+    subscriber: viz.core.Target,
+    mode: viz.core.WatchMode,
+    targets: [viz.core.Target],
+) -> viz.core.SubscriptionId {
+    let id = viz.core.SubscriptionId { value: book.next_watch_id_value() }
+    book.insert_planned_watch(
+        viz.core.WatchInfo {
+            id,
+            subscriber,
+            mode,
+            targets: targets.to_vec(),
+            observed: [],
+            active: true,
+        },
+        id.value + 1,
+    )
+    id
+}
+
+priv fn sub_record_child(
+    mut book: SubscriptionBook,
+    catalog: viz.core.Catalog,
+    child: viz.core.Target,
+    revision: viz.core.Revision,
+    trigger: viz.core.WakeupTrigger,
+    summary: str,
+    now: viz.core.Timestamp,
+) -> u64 {
+    let (changed, wakeups) = book.plan_child_event(catalog, child, revision, trigger, summary, now)
+    book.apply_planned(changed.view_of(), wakeups.view_of())
+}
+
 test "wake-the-right-parent" {
     let parent_a = sub_target(1, 1)
     let parent_b = sub_target(1, 2)
@@ -165,16 +218,15 @@ test "wake-the-right-parent" {
     let book = SubscriptionBook.new()
 
     // Register explicit watches alongside automatic parent subscriptions.
-    assert((try book.add_watch(catalog, watcher_all, .All, [])) == .Err(.Invalid))
-    let w_all = book.add_watch(catalog, watcher_all, .All, [child_a1, child_b1])?
-    let w_any = book.add_watch(catalog, watcher_any, .Any, [child_a1, child_b1])?
+    let w_all = sub_add_watch(mut book, watcher_all, .All, [child_a1, child_b1])
+    let w_any = sub_add_watch(mut book, watcher_any, .Any, [child_a1, child_b1])
 
     // Child A1 asks a question and Child A2 completes -> coalesced into ONE pending wakeup for Parent A ONLY.
-    assert(book.record_child_event(catalog, child_a1, sub_rev(10), .Question, "Need approval", sub_ts(100)) == 2)
-    assert(book.record_child_event(catalog, child_a2, sub_rev(11), .Completed, "Tests green", sub_ts(105)) == 1)
+    assert(sub_record_child(mut book, catalog, child_a1, sub_rev(10), .Question, "Need approval", sub_ts(100)) == 2)
+    assert(sub_record_child(mut book, catalog, child_a2, sub_rev(11), .Completed, "Tests green", sub_ts(105)) == 1)
 
     // Repeat delivery of Child A1's Question at the same revision before drain MUST NOT duplicate.
-    assert(book.record_child_event(catalog, child_a1, sub_rev(10), .Question, "Need approval", sub_ts(106)) == 0)
+    assert(sub_record_child(mut book, catalog, child_a1, sub_rev(10), .Question, "Need approval", sub_ts(106)) == 0)
 
     // Parent B was NOT woken; watcher_any fired on first target and disarmed; watcher_all still waiting on child_b1.
     assert(!book.has_pending(parent_b))
@@ -185,7 +237,7 @@ test "wake-the-right-parent" {
     assert(!wany_view.active)
 
     // Drain wakeups: Parent A gets 1 coalesced batch with 2 items; watcher_any gets 1 item.
-    let drained_1 = book.drain_wakeups(catalog)
+    let drained_1 = sub_drain_all(mut book, catalog)
     assert(drained_1.len() == 2)
     assert(drained_1[0].subscriber == parent_a)
     assert(drained_1[0].items.len() == 2)
@@ -203,15 +255,15 @@ test "wake-the-right-parent" {
         book.next_watch_id_value(),
         book.pending_items().view_of(),
     )
-    assert(restarted.record_child_event(catalog, child_a1, sub_rev(10), .Question, "Duplicate", sub_ts(110)) == 0)
-    assert(restarted.record_child_event(catalog, child_a2, sub_rev(11), .Completed, "Duplicate", sub_ts(111)) == 0)
-    assert(restarted.drain_wakeups(catalog).is_empty())
+    assert(sub_record_child(mut restarted, catalog, child_a1, sub_rev(10), .Question, "Duplicate", sub_ts(110)) == 0)
+    assert(sub_record_child(mut restarted, catalog, child_a2, sub_rev(11), .Completed, "Duplicate", sub_ts(111)) == 0)
+    assert(sub_drain_all(mut restarted, catalog).is_empty())
 
     // Child B1 completes -> wakes ONLY Parent B and completes watcher_all (watcher_any stays disarmed).
-    assert(restarted.record_child_event(catalog, child_b1, sub_rev(12), .Completed, "Deployed", sub_ts(120)) == 2)
+    assert(sub_record_child(mut restarted, catalog, child_b1, sub_rev(12), .Completed, "Deployed", sub_ts(120)) == 2)
     assert(!restarted.has_pending(parent_a))
     assert(!restarted.has_pending(watcher_any))
-    let drained_2 = restarted.drain_wakeups(catalog)
+    let drained_2 = sub_drain_all(mut restarted, catalog)
     assert(drained_2.len() == 2)
     assert(drained_2[0].subscriber == parent_b && drained_2[0].items[0].key.source == child_b1)
     assert(drained_2[1].subscriber == watcher_all && drained_2[1].items[0].watch_id == .Some(w_all))
@@ -220,23 +272,24 @@ test "wake-the-right-parent" {
 
     // Direct message wakeups deduplicate cleanly by WakeupKey.
     let dm_key = WakeupKey { subscriber: parent_b, source: parent_a, revision: sub_rev(20), trigger: .DirectMessage }
-    assert(restarted.enqueue_wakeup(catalog, dm_key, .None, "Please verify metrics", sub_ts(135)))
-    let drained_msg = restarted.drain_wakeups(catalog)
+    let .Some(dm_item) = restarted.plan_direct_wakeup(catalog, parent_b, parent_a, sub_rev(20), .DirectMessage, "Please verify metrics", sub_ts(135)) else { assert false; return }
+    let _ = restarted.apply_planned([], [dm_item])
+    let drained_msg = sub_drain_all(mut restarted, catalog)
     assert(drained_msg.len() == 1 && drained_msg[0].subscriber == parent_b)
     assert(drained_msg[0].items[0].key == dm_key)
-    assert(!restarted.enqueue_wakeup(catalog, dm_key, .None, "Please verify metrics", sub_ts(136)))
-    assert(restarted.drain_wakeups(catalog).is_empty())
+    assert(restarted.plan_direct_wakeup(catalog, parent_b, parent_a, sub_rev(20), .DirectMessage, "Please verify metrics", sub_ts(136)).is_none())
+    assert(sub_drain_all(mut restarted, catalog).is_empty())
 
     // Question, Cancelled, and Interrupted child transitions also wake only the responsible parent.
-    assert(restarted.record_child_event(catalog, child_a1, sub_rev(21), .Question, "Needs approval", sub_ts(140)) == 1)
-    assert(restarted.record_child_event(catalog, child_a2, sub_rev(22), .Cancelled, "Stopped", sub_ts(141)) == 1)
-    assert(restarted.record_child_event(catalog, child_a1, sub_rev(23), .Interrupted, "Disconnected", sub_ts(142)) == 1)
-    assert(restarted.drain_wakeups_for(catalog, parent_b).is_none())
-    let .Some(pa_batch) = restarted.drain_wakeups_for(catalog, parent_a) else { assert false; return }
+    assert(sub_record_child(mut restarted, catalog, child_a1, sub_rev(21), .Question, "Needs approval", sub_ts(140)) == 1)
+    assert(sub_record_child(mut restarted, catalog, child_a2, sub_rev(22), .Cancelled, "Stopped", sub_ts(141)) == 1)
+    assert(sub_record_child(mut restarted, catalog, child_a1, sub_rev(23), .Interrupted, "Disconnected", sub_ts(142)) == 1)
+    assert(sub_drain_for(mut restarted, catalog, parent_b).is_none())
+    let .Some(pa_batch) = sub_drain_for(mut restarted, catalog, parent_a) else { assert false; return }
     assert(pa_batch.items.len() == 3)
 
     // Cancelling a watch removes it; cancelling again returns false.
-    let temp_watch = restarted.add_watch(catalog, watcher_all, .Any, [child_a1])?
+    let temp_watch = sub_add_watch(mut restarted, watcher_all, .Any, [child_a1])
     assert(restarted.cancel_watch(temp_watch))
     assert(!restarted.cancel_watch(temp_watch))
 }
@@ -328,11 +381,10 @@ test "P1-9: watch and relay guards enforce writability, forbid self-watch/self-r
     // Self-relay refused cleanly.
     assert(sub_state_apply(mut s, m, 95, .RelayMessage { from: t_a.thread, to: t_a.thread, body: "echo" }).reply.result == .Refused(.Invalid))
 
-    // Self-watch refused cleanly in both State.decide and SubscriptionBook.add_watch.
+    // Self-watch and empty-target watch refused cleanly in State.decide.
     assert(sub_state_apply(mut s, m, 10, .AddWatch { subscriber: t_sub.thread, mode: .Any, targets: [t_sub.thread] }).reply.result == .Refused(.Invalid))
     assert(sub_state_apply(mut s, m, 11, .AddWatch { subscriber: t_sub.thread, mode: .All, targets: [t_a.thread, t_sub.thread] }).reply.result == .Refused(.Invalid))
-    let book = SubscriptionBook.new()
-    assert((try book.add_watch(s.snapshot_view().catalog, t_sub, .Any, [t_sub])) == .Err(.Invalid))
+    assert(sub_state_apply(mut s, m, 96, .AddWatch { subscriber: t_sub.thread, mode: .All, targets: [] }).reply.result == .Refused(.Invalid))
 
     // Register WatchMode.All on [t_a, t_b] owned by t_sub (project 1).
     assert(sub_state_apply(mut s, m, 12, .AddWatch { subscriber: t_sub.thread, mode: .All, targets: [t_a.thread, t_b.thread] }).reply.result is .Accepted(_))

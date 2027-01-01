@@ -209,7 +209,6 @@ priv fn refusal_name(reason: viz.core.Refusal) -> str {
         .Busy => "busy"
         .Invalid => "invalid"
         .HasChildren => "children"
-        .Capacity => "capacity"
         .Archived => "archived"
         .WrongMachine => "wrong-machine"
         .UnknownThread => "unknown-thread"
@@ -224,7 +223,6 @@ priv fn refusal_from_str(text: str) -> viz.core.Refusal fails { sql.Error } {
         "busy" => .Busy
         "invalid" => .Invalid
         "children" => .HasChildren
-        "capacity" => .Capacity
         "archived" => .Archived
         "wrong-machine" => .WrongMachine
         "unknown-thread" => .UnknownThread
@@ -456,7 +454,6 @@ priv fn push_turn(
         revision,
         accepted_at,
     }
-    turn.bound_preview()
     turns.push(move turn)
 }
 
@@ -512,43 +509,17 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
         }
     }
 
-    let pending_rows = sql"SELECT tu.revision, t.project_id, tu.thread_id, tu.session, tu.sequence, tu.status, tu.prompt, COALESCE(e.body, '') AS output, tu.diagnostic, tu.accepted_at, tu.pending, tu.attempted FROM turns tu JOIN threads t ON t.id = tu.thread_id LEFT JOIN entries e ON e.session = tu.session AND e.sequence = tu.sequence AND e.kind = 'assistant' WHERE tu.pending=1 ORDER BY tu.revision ASC".query_as<TurnRow>()?
-    let remaining: u64 = if pending_rows.len() < viz.core.LIVE_TURNS {
-        viz.core.LIVE_TURNS - pending_rows.len()
-    } else {
-        0
-    }
-    let recent: Vec<TurnRow> = if remaining > 0 {
-        sql"SELECT tu.revision, t.project_id, tu.thread_id, tu.session, tu.sequence, tu.status, tu.prompt, COALESCE(e.body, '') AS output, tu.diagnostic, tu.accepted_at, tu.pending, tu.attempted FROM turns tu JOIN threads t ON t.id = tu.thread_id LEFT JOIN entries e ON e.session = tu.session AND e.sequence = tu.sequence AND e.kind = 'assistant' WHERE tu.pending=0 ORDER BY tu.revision DESC LIMIT $remaining".query_as<TurnRow>()?
-    } else {
-        []
-    }
-    let selected_revs: Vec<u64> = Vec.with_capacity(pending_rows.len() + recent.len())
-    for r in pending_rows { selected_revs.push(r.revision) }
-    for r in recent { selected_revs.push(r.revision) }
+    let turn_rows = sql"SELECT tu.revision, t.project_id, tu.thread_id, tu.session, tu.sequence, tu.status, tu.prompt, COALESCE(e.body, '') AS output, tu.diagnostic, tu.accepted_at, tu.pending, tu.attempted FROM turns tu JOIN threads t ON t.id = tu.thread_id LEFT JOIN entries e ON e.session = tu.session AND e.sequence = tu.sequence AND e.kind = 'assistant' WHERE tu.pending=1 OR tu.revision = (SELECT MAX(t2.revision) FROM turns t2 WHERE t2.thread_id = tu.thread_id) ORDER BY tu.revision ASC".query_as<TurnRow>()?
+    let selected_revs: Vec<u64> = Vec.with_capacity(turn_rows.len())
+    for r in turn_rows { selected_revs.push(r.revision) }
     let turn_atts = load_turn_attachments_for(selected_revs.view_of())?
     let queue_atts = load_queue_attachments()?
 
     let turns: Vec<viz.core.Turn> = []
     let pending: Vec<(viz.core.Operation, viz.core.Command)> = []
     let attempted: Vec<viz.core.Operation> = []
-    let i: u64 = 0
-    let j = recent.len()
-    while i < pending_rows.len() || j > 0 {
-        let take_pending = if j == 0 {
-            true
-        } else if i == pending_rows.len() {
-            false
-        } else {
-            pending_rows[i].revision < recent[j - 1].revision
-        }
-        if take_pending {
-            push_turn(pending_rows[i], machine, mut turn_atts, mut turns, mut pending, mut attempted)?
-            i += 1
-        } else {
-            j -= 1
-            push_turn(recent[j], machine, mut turn_atts, mut turns, mut pending, mut attempted)?
-        }
+    for row in turn_rows {
+        push_turn(row, machine, mut turn_atts, mut turns, mut pending, mut attempted)?
     }
 
     let queue: Vec<viz.core.QueueItem> = []
@@ -563,7 +534,6 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
                 sequence: unsigned(row.sequence)?,
             },
             prompt: row.prompt.clone(),
-            prompt_bytes: row.prompt.len(),
             attachments: queue_atts.remove(row.id) ?? [],
             mode: queue_intent_from_str(row.mode)?,
             state,
@@ -626,7 +596,6 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
             target: target_from_cols(row.project_id, row.thread_id),
             kind,
             prompt: row.prompt.clone(),
-            prompt_bytes: row.prompt.len(),
             next_due: viz.core.Timestamp { value: row.next_due },
             last_fired: row.last_fired.map { move v => viz.core.Timestamp { value: v } },
         })

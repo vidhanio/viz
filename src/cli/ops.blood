@@ -23,8 +23,6 @@ priv struct ServerValidateJson {
     priv discord_connectors: Vec<str>
     priv machines: Vec<str>
     priv warm_idle_ttl_ms: u64
-    priv warm_max_idle: u64
-    priv warm_max_background: u64
 }
 
 priv fn ops_record_to_json(rec: viz.runtime.LogRecord) -> LogRecordJson {
@@ -127,9 +125,7 @@ fn run_server_validate(config: Option<PathArg>, json: bool, default_config: str)
             presets,
             discord_connectors,
             machines,
-            warm_idle_ttl_ms: loaded.warm.idle_ttl_ns / 1_000_000u64,
-            warm_max_idle: loaded.warm.max_idle,
-            warm_max_background: loaded.warm.max_background,
+            warm_idle_ttl_ms: loaded.idle_timeout_ns / 1_000_000u64,
         })?
         return 0
     }

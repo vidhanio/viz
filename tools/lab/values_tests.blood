@@ -68,7 +68,8 @@ test "retry-after-lost-reply with only client and server values" {
     assert(s.commit(move plan).is_some())
     a.observe(s.snapshot())
     b.observe(s.snapshot())
-    assert(a.snapshot().turns.len() == 2)
+    assert(a.snapshot().turns.len() == 1)
+    assert(a.snapshot().turns[0].id == second.id)
     assert(a.snapshot() == b.snapshot())
 }
 
@@ -157,13 +158,13 @@ test "Wave 2B-2: delta-snapshot equivalence for agents, watches, repeating timer
             efforts: [viz.core.EffortLevel { value: "low" }, viz.core.EffortLevel { value: "high" }],
             default_model: .Some(viz.core.ModelName { value: "m1" }),
             default_effort: .Some(viz.core.EffortLevel { value: "low" }),
-            steering: true, available: true, generation: viz.core.ProbeGen { value: 1 },
+            steering: true, available: true,
         }],
     })
     assert(!sync_client_via_deltas(s, mut sub))
     assert(s.sync_discovery(viz.core.HarnessSpec {
         name: viz.core.HarnessName { value: "beta" },
-        acp_version: .Some(2), steering: true, available: true, generation: viz.core.ProbeGen { value: 2 },
+        acp_version: .Some(2), steering: true, available: true,
     }))
     assert(!sync_client_via_deltas(s, mut sub))
 
@@ -447,11 +448,6 @@ impl verify.Sut<SyncObs, SyncAct> for SyncProtocolSut {
             }
         }
         if sut.sub.snapshot().sync_seq.value < prev_seq || sut.sub.snapshot().revision.value < prev_rev { sut.inv_ok = false }
-        for turn in sut.sub.snapshot().turns {
-            if turn.output.len() > viz.core.LIVE_PREVIEW_BYTES || turn.output_truncated != (turn.output_bytes > viz.core.LIVE_PREVIEW_BYTES) {
-                sut.inv_ok = false
-            }
-        }
     }
 
     fn observe(sut: Self) -> SyncObs {
@@ -464,7 +460,7 @@ impl verify.Sut<SyncObs, SyncAct> for SyncProtocolSut {
         } else {
             .Idle
         }
-        let truncated = for t in srv.turns { if t.output_truncated { break true } } else { false }
+        let truncated = for t in srv.turns { if t.output.len() >= 40_000 { break true } } else { false }
         let lag: SyncLag = if sub_snap == sut.server.snapshot() {
             .Synced
         } else if sut.server.deltas_since(sub_snap.sync_seq).is_none() {
@@ -778,7 +774,6 @@ test "Wave S2A: bounded prompt preview, bounded delta ring, unchanged catalog sk
             name: viz.core.HarnessName { value: "alpha" },
             acp_version: .Some(2),
             available: true,
-            generation: viz.core.ProbeGen { value: 1 },
         }],
     }
     s.set_agent_catalog(catalog)
@@ -795,25 +790,18 @@ test "Wave S2A: bounded prompt preview, bounded delta ring, unchanged catalog sk
     assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.MoveThread { thread: t1, cwd: .None }), 4)? is .Accepted(_))
     assert(apply_and_verify_delta(mut s, mut sub, actor.issue(.RelayMessage { from: t1, to: t1, body: "self" }), 5)? == .Refused(.Invalid))
 
-    // 3. Turn.prompt >32 KiB is truncated in Snapshot & Delta while s.work keeps full prompt.
-    // Client.confirm does not prematurely settle truncated prompts from prefix-only snapshots
-    // (preventing >32 KiB tail collision false positives), deferring to the authoritative Reply.
+    // 3. Turn.prompt >32 KiB is preserved in full in Snapshot, Delta, and s.work with zero clipping!
     let long_prompt = std.text.repeat("p", 40_000)
-    let send_big = actor.issue(.Send { thread: t1, prompt: long_prompt })
+    let send_big = actor.issue(.Send { thread: t1, prompt: long_prompt.clone() })
     let big_plan = s.decide(send_big, viz.core.Timestamp { value: 9 })
     let big_reply = big_plan.reply()
     assert(big_reply.result is .Accepted(_))
     assert(s.commit(move big_plan).is_some())
     assert(!sync_client_via_deltas(s, mut sub))
     assert(sub.snapshot() == s.snapshot())
-    assert(s.snapshot_view().turns[0].prompt.len() == viz.core.LIVE_PREVIEW_BYTES)
-    assert(s.snapshot_view().turns[0].prompt_truncated)
-    assert(s.snapshot_view().turns[0].prompt_bytes == 40_000)
-    assert(sub.snapshot().turns[0].prompt.len() == viz.core.LIVE_PREVIEW_BYTES)
-    assert(sub.snapshot().turns[0].prompt_truncated)
+    assert(s.snapshot_view().turns[0].prompt == long_prompt)
+    assert(sub.snapshot().turns[0].prompt == long_prompt)
     assert(s.work(send_big.id)? == send_big)
-    actor.observe(s.snapshot())
-    assert(actor.outcome(send_big.id) == .Unknown)
     actor.receive(big_reply)
     assert(actor.outcome(send_big.id) is .Accepted(_))
 
@@ -925,15 +913,13 @@ test "Wave S6: unbounded >32 KiB TurnChunk streaming, Delta.ThreadUpsert, take_o
         assert(got.len() == 1 && got[0].offset == next_expected_offset && got[0].text == piece)
         streamed.push(got[0].text)
         next_expected_offset += got[0].text.len()
-        // Snapshot.turns[0].output stays strictly bounded at <= 32 KiB!
-        assert(sub.snapshot().turns[0].output.len() <= viz.core.LIVE_PREVIEW_BYTES)
+        // Snapshot.turns[0].output preserves full untruncated live output!
+        assert(sub.snapshot().turns[0].output == streamed)
         assert(sub.snapshot().turns[0].status == .Running)
     }
     assert(streamed.len() == 80_004)
     assert(streamed == "$c1$c2$c3$c4")
-    assert(sub.snapshot().turns[0].output_truncated)
-    assert(sub.snapshot().turns[0].output_bytes == 80_004)
-    assert(sub.snapshot().turns[0].output.len() == viz.core.LIVE_PREVIEW_BYTES)
+    assert(sub.snapshot().turns[0].output == streamed)
 
     // Decoupled patch_page updates a Page from Snapshot and removes deleted threads cleanly.
     let page = viz.core.Page {
@@ -972,7 +958,7 @@ test "Wave S6: unbounded >32 KiB TurnChunk streaming, Delta.ThreadUpsert, take_o
         ],
     }
     viz.core.client.patch_page(mut page, sub.snapshot())
-    assert(page.entries[1].text.len() == viz.core.LIVE_PREVIEW_BYTES)
+    assert(page.entries[1].text == streamed)
     assert(page.entries[2].kind == .State(.Running))
 
     // Complete turn, then delete thread -> patch_page drops deleted thread entries cleanly.

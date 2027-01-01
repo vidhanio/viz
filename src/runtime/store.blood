@@ -918,7 +918,7 @@ priv fn submit_with_effects(
     repeating_next_due: Option<viz.core.Timestamp>,
     blobs: viz.core.server.BlobCheck,
     command_hash: Option<viz.core.CommandHash> = .None,
-) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
+) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error } {
     let next_entry_pos = compute_wipe_next_entry_pos(cmd)?
     let existing_receipt = lookup_existing_receipt(s, cmd.id)?
     let plan = s.state.decide(cmd, now, viz.core.server.DecideContext {
@@ -929,7 +929,6 @@ priv fn submit_with_effects(
         existing_receipt,
         command_hash,
     })
-    if plan.reply_view().result == .Refused(.Capacity) { fail viz.runtime.wire.Error.Limit }
     if !plan.records() {
         return SubmitEffects { reply: plan.reply() }
     }

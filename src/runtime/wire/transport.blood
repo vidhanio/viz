@@ -7,7 +7,7 @@ pub struct PeerId { pub value: u64 }
 pub struct Version { pub value: u64 }
 
 pub const ENVELOPE_VERSION: u8 = 1u8
-pub const VERSION: Version = Version { value: 19 }
+pub const VERSION: Version = Version { value: 20 }
 
 /// Typed classification for Discord RPC rejections (eliminates English-prefix CLI matching).
 @derive(Copy, Eq, Show, bind.Pack)
@@ -20,7 +20,6 @@ pub enum DiscordErrorKind {
 @derive(Eq)
 pub enum Error {
     Malformed
-    Limit
     Truncated
     Closed(str)
     Incompatible(str)
@@ -36,7 +35,6 @@ impl std.Show for Error {
     fn show(err: Error, mut s: str) {
         match err {
             .Malformed => s.push("malformed wire message")
-            .Limit => s.push("frame or request limit exceeded")
             .Truncated => s.push("truncated wire frame")
             .Closed(diag) => {
                 if diag.is_empty() { s.push("connection closed") } else { s.push(diag) }
@@ -151,8 +149,6 @@ pub enum Request {
 pub enum Response {
     Welcome(viz.core.Machine, viz.core.StoreId)
     Incompatible
-    Busy
-    Limit
     Reply(viz.core.Reply)
     Snapshot(viz.core.Snapshot)
     Events { from_seq: viz.core.SyncSeq, to_seq: viz.core.SyncSeq, deltas: Vec<viz.core.Delta> }

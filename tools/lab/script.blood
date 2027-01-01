@@ -1,4 +1,4 @@
-namespace acp
+namespace lab
 
 /// A prompt of "hold" waits for cancellation. Other prompts echo in two chunks.
 pub struct Script {
@@ -237,7 +237,7 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
     }
 }
 
-pub fn Script.reply(mut a: Script, frame: str) -> Vec<str> fails { Error } {
+pub fn Script.reply(mut a: Script, frame: str) -> Vec<str> fails { acp.Error } {
     let result: Option<Vec<str>> = try a.play(frame)
     let .Some(frames) = result else { fail .Malformed }
     frames

@@ -609,7 +609,7 @@ fn Worker.reopen_fresh(
     w.config_req = .None
     w.config_sync = ConfigSyncState {}
     w.config_sync.begin_turn(w.model_name.clone(), w.effort_name.clone())
-    w.deadline = now + std.time.seconds(10).ns.to_u64()
+    w.deadline = 0u64
     let frame = w.protocol.open(w.cwd, .None)?
     w.queue(frame)
 }
@@ -618,7 +618,7 @@ fn Worker.begin(
     mut w: Worker,
     owner: viz.core.server.Finished,
     prompt: str,
-    now: u64,
+    _now: u64,
     attachments: Vec<viz.core.AttachmentSlot> = [],
     blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new(),
 ) fails { acp.Error } {
@@ -631,7 +631,7 @@ fn Worker.begin(
     w.wire_blob_bytes = blob_bytes.clone()
     w.stopping = false
     w.cancel_sent = false
-    w.deadline = now + std.time.seconds(10).ns.to_u64()
+    w.deadline = 0u64
     if w.ready {
         w.advance_config_or_prompt()?
     } else {
@@ -671,7 +671,7 @@ priv fn Worker.step_once(
             w.cancel_sent = true
             w.flush(now)?
         }
-        if (w.stopping || status == .Accepted) && now > w.deadline { fail acp.Error.Transport }
+        if w.stopping && now > w.deadline { fail acp.Error.Transport }
         if status == .Accepted && w.request.is_some() && !w.has_pending_write() {
             w.events.push(.Progress(.Started))
             return true

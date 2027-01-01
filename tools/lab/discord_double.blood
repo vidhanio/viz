@@ -1,21 +1,21 @@
-/// Deterministic in-memory Discord v10 Gateway + REST test double (`caps: []`).
-namespace discord
+/// Deterministic in-memory Discord v10 Gateway + REST test double (test-only in `lab`).
+namespace lab
 
 priv const FIRST_SNOWFLAKE: u64 = 1_320_114_862_509_527_040
 
 /// Recorded bot side effects observed by `LocalDiscord`.
 @derive(Eq, Show)
-pub enum Deed {
-    Posted { by: UserId, channel: ChannelId, message_id: MessageId, reply_to: Option<MessageId>, content: str, file_count: u64 }
-    Edited { by: UserId, channel: ChannelId, message_id: MessageId, content: str }
-    Reacted { by: UserId, channel: ChannelId, message_id: MessageId, emoji: Emoji }
-    Unreacted { by: UserId, channel: ChannelId, message_id: MessageId, emoji: Emoji }
-    Typed { by: UserId, channel: ChannelId }
+priv enum Deed {
+    Posted { by: discord.UserId, channel: discord.ChannelId, message_id: discord.MessageId, reply_to: Option<discord.MessageId>, content: str, file_count: u64 }
+    Edited { by: discord.UserId, channel: discord.ChannelId, message_id: discord.MessageId, content: str }
+    Reacted { by: discord.UserId, channel: discord.ChannelId, message_id: discord.MessageId, emoji: discord.Emoji }
+    Unreacted { by: discord.UserId, channel: discord.ChannelId, message_id: discord.MessageId, emoji: discord.Emoji }
+    Typed { by: discord.UserId, channel: discord.ChannelId }
 }
 
 /// Faults injectable into `LocalDiscord` REST responses.
 @derive(Copy, Eq, Show)
-pub enum RestFault {
+priv enum RestFault {
     RateLimit { retry_after_ms: i64, global: bool }
     ServerError { status: u16 }
     Refuse { status: u16, code: Option<u64> }
@@ -23,8 +23,8 @@ pub enum RestFault {
 
 /// One step in a replayable deterministic event script.
 @derive(Eq, Show)
-pub enum ScriptStep {
-    Say { author: UserId, channel: ChannelId, content: str, reply_to: Option<MessageId> = .None }
+priv enum ScriptStep {
+    Say { author: discord.UserId, channel: discord.ChannelId, content: str, reply_to: Option<discord.MessageId> = .None }
     DuplicateLast
     ReconnectOp7
     InvalidSession { resumable: bool }
@@ -34,14 +34,14 @@ pub enum ScriptStep {
 
 /// Result of feeding one client Gateway frame into `LocalDiscord`.
 @derive(Eq, Show)
-pub struct GatewayReply {
-    pub frames: Vec<str> = []
-    pub close_code: Option<u16> = .None
+priv struct GatewayReply {
+    priv frames: Vec<str> = []
+    priv close_code: Option<u16> = .None
 }
 
 priv struct BotAccount {
-    id: UserId
-    token: BotToken
+    id: discord.UserId
+    token: discord.BotToken
 }
 
 priv struct DispatchRecord {
@@ -49,92 +49,133 @@ priv struct DispatchRecord {
     frame: str
 }
 
+priv struct ParsedUpload {
+    filename: str
+    content_type: str
+    bytes: Vec<u8>
+}
+
+@derive(std.Json)
+priv struct DoubleGatewayFrame {
+    op: u64
+    @std.Json(raw: true)
+    d: str = "null"
+}
+
+@derive(std.Json)
+priv struct DoubleIdentifyData {
+    token: str
+}
+
+@derive(std.Json)
+priv struct DoubleResumeData {
+    token: str
+    session_id: str
+    seq: Option<u64> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct DoubleMessageRef {
+    message_id: discord.MessageId
+}
+
+@derive(std.Json)
+priv struct DoubleCreateMessage {
+    content: str = ""
+    @std.Json(omit_empty)
+    message_reference: Option<DoubleMessageRef> = .None
+}
+
+@derive(std.Json)
+priv struct DoubleEditMessage {
+    content: str
+}
+
+@derive(std.Json)
+priv struct DoubleReactionDispatch {
+    user_id: discord.UserId
+    channel_id: discord.ChannelId
+    message_id: discord.MessageId
+    guild_id: Option<discord.GuildId> = .None
+    emoji: discord.Emoji
+}
+
 /// Deterministic local Discord Gateway + REST double for offline tests and replay.
-pub struct LocalDiscord {
-    priv guild_id: GuildId
-    priv users: Vec<User> = []
+priv struct LocalDiscord {
+    priv guild_id: discord.GuildId
+    priv users: Vec<discord.User> = []
     priv accounts: Vec<BotAccount> = []
-    priv channels: Map<ChannelId, Channel>
-    priv messages: Vec<Message> = []
+    priv channels: Map<discord.ChannelId, discord.Channel>
+    priv messages: Vec<discord.Message> = []
     priv deeds: Vec<Deed> = []
     priv rest_faults: Vec<RestFault> = []
     priv next_id: u64 = FIRST_SNOWFLAKE
     priv next_seq: u64 = 1
     priv next_session: u64 = 1
     priv active_session_id: Option<str> = .None
-    priv active_bot: Option<UserId> = .None
+    priv active_bot: Option<discord.UserId> = .None
     priv suppress_ack: bool = false
     priv duplicate_on_resume: bool = false
     priv history_dispatches: Vec<DispatchRecord> = []
     priv pending_frames: Vec<str> = []
 }
 
-pub fn LocalDiscord.new(guild_id: GuildId = GuildId.new(1_320_114_862_509_527_000)) -> LocalDiscord {
-    LocalDiscord { guild_id, channels: Map.new<ChannelId, Channel>() }
+priv fn ld_new(guild_id: discord.GuildId = discord.GuildId.new(1_320_114_862_509_527_000)) -> LocalDiscord {
+    LocalDiscord { guild_id, channels: Map.new<discord.ChannelId, discord.Channel>() }
 }
 
-pub fn LocalDiscord.add_user(mut d: LocalDiscord, id: UserId, username: str, global_name: Option<str> = .None) {
-    d.users.push(User { id, username: username.clone(), global_name: global_name.clone(), bot: false })
+priv fn ld_add_user(mut d: LocalDiscord, id: discord.UserId, username: str, global_name: Option<str> = .None) {
+    d.users.push(discord.User { id, username: username.clone(), global_name: global_name.clone(), bot: false })
 }
 
-pub fn LocalDiscord.add_bot(mut d: LocalDiscord, id: UserId, username: str, token: BotToken) {
-    d.users.push(User { id, username: username.clone(), global_name: .None, bot: true })
+priv fn ld_add_bot(mut d: LocalDiscord, id: discord.UserId, username: str, token: discord.BotToken) {
+    d.users.push(discord.User { id, username: username.clone(), global_name: .None, bot: true })
     d.accounts.push(BotAccount { id, token: token.clone() })
 }
 
-pub fn LocalDiscord.add_channel(mut d: LocalDiscord, id: ChannelId, name: str, kind: ChannelKind = .GuildText) {
-    d.channels.insert(id, Channel { id, kind, name: .Some(name.clone()), guild_id: .Some(d.guild_id), recipients: [] })
+priv fn ld_add_channel(mut d: LocalDiscord, id: discord.ChannelId, name: str, kind: discord.ChannelKind = .GuildText) {
+    d.channels.insert(id, discord.Channel { id, kind, name: .Some(name.clone()), guild_id: .Some(d.guild_id), recipients: [] })
 }
 
-pub fn LocalDiscord.add_direct_channel(mut d: LocalDiscord, id: ChannelId, person: UserId, bot: UserId) {
+priv fn ld_add_direct_channel(mut d: LocalDiscord, id: discord.ChannelId, person: discord.UserId, bot: discord.UserId) {
     let users = [lookup_user(d, person), lookup_user(d, bot)]
-    d.channels.insert(id, Channel { id, kind: .Direct, name: .None, guild_id: .None, recipients: users.to_vec() })
+    d.channels.insert(id, discord.Channel { id, kind: .Direct, name: .None, guild_id: .None, recipients: users.to_vec() })
 }
 
-/// Queues a REST fault to be triggered on the next `execute_rest` call.
-pub fn LocalDiscord.queue_rest_fault(mut d: LocalDiscord, fault: RestFault) {
+priv fn ld_queue_rest_fault(mut d: LocalDiscord, fault: RestFault) {
     d.rest_faults.push(fault)
 }
 
-/// Enables or disables zombie-heartbeat mode (suppressing op 11 ACKs).
-pub fn LocalDiscord.set_zombie_mode(mut d: LocalDiscord, enabled: bool) {
+priv fn ld_set_zombie_mode(mut d: LocalDiscord, enabled: bool) {
     d.suppress_ack = enabled
 }
 
-/// Configures Resume to re-deliver the last event before `seq` (simulating Discord at-least-once replay).
-pub fn LocalDiscord.set_duplicate_on_resume(mut d: LocalDiscord, enabled: bool) {
+priv fn ld_set_duplicate_on_resume(mut d: LocalDiscord, enabled: bool) {
     d.duplicate_on_resume = enabled
 }
 
-/// Drains all recorded bot deeds since the last call.
-pub fn LocalDiscord.take_deeds(mut d: LocalDiscord) -> Vec<Deed> { std.mem.take(mut d.deeds) }
+priv fn ld_take_deeds(mut d: LocalDiscord) -> Vec<Deed> { std.mem.take(mut d.deeds) }
 
-/// Returns all stored messages in chronological order.
-pub fn LocalDiscord.messages(d: LocalDiscord) -> Vec<Message> { d.messages.clone() }
+priv fn ld_messages(d: LocalDiscord) -> Vec<discord.Message> { d.messages.clone() }
 
-/// Starts a simulated Gateway connection by returning an op 10 Hello JSON frame.
-pub fn LocalDiscord.connect_gateway(mut d: LocalDiscord, heartbeat_interval_ms: u64 = 41_250) -> str {
+priv fn ld_connect_gateway(mut d: LocalDiscord, heartbeat_interval_ms: u64 = 41_250) -> str {
     let _ = d.next_seq
     "{\"op\":10,\"d\":{\"heartbeat_interval\":$heartbeat_interval_ms}}"
 }
 
-/// Produces an op 7 Reconnect JSON frame.
-pub fn LocalDiscord.emit_reconnect_op7(_d: LocalDiscord) -> str { "{\"op\":7,\"d\":null}" }
+priv fn ld_emit_reconnect_op7() -> str { "{\"op\":7,\"d\":null}" }
 
-/// Produces an op 9 InvalidSession JSON frame.
-pub fn LocalDiscord.emit_invalid_session(_d: LocalDiscord, resumable: bool) -> str {
+priv fn ld_emit_invalid_session(resumable: bool) -> str {
     let flag = if resumable { "true" } else { "false" }
     "{\"op\":9,\"d\":$flag}"
 }
 
-/// Drains queued server-to-client Gateway JSON frames.
-pub fn LocalDiscord.drain_gateway_frames(mut d: LocalDiscord) -> Vec<str> {
+priv fn ld_drain_gateway_frames(mut d: LocalDiscord) -> Vec<str> {
     std.mem.take(mut d.pending_frames)
 }
 
-/// Handles one client-to-server Gateway JSON frame (Identify, Resume, or Heartbeat).
-pub fn LocalDiscord.handle_gateway_frame(mut d: LocalDiscord, client_frame: str) -> GatewayReply {
-    let parsed = std.json.decode<GatewayFrame>(client_frame) catch {
+priv fn ld_handle_gateway_frame(mut d: LocalDiscord, client_frame: str) -> GatewayReply {
+    let parsed = std.json.decode<DoubleGatewayFrame>(client_frame) catch {
         std.json.Bad { .. } => return GatewayReply { close_code: .Some(4002) }
     }
     match parsed.op {
@@ -149,7 +190,7 @@ pub fn LocalDiscord.handle_gateway_frame(mut d: LocalDiscord, client_frame: str)
 }
 
 priv fn handle_double_identify(mut d: LocalDiscord, raw_d: str) -> GatewayReply {
-    let data = std.json.decode<WireIdentifyData>(raw_d) catch {
+    let data = std.json.decode<DoubleIdentifyData>(raw_d) catch {
         std.json.Bad { .. } => return GatewayReply { close_code: .Some(4002) }
     }
     let .Some(bot_id) = authenticate_str(d, data.token) else {
@@ -160,7 +201,7 @@ priv fn handle_double_identify(mut d: LocalDiscord, raw_d: str) -> GatewayReply 
     d.active_session_id = .Some(sid.clone())
     d.active_bot = .Some(bot_id)
     let bot_user = lookup_user(d, bot_id)
-    let payload = std.json.encode(Ready {
+    let payload = std.json.encode(discord.Ready {
         v: 10
         user: bot_user
         session_id: sid
@@ -171,7 +212,7 @@ priv fn handle_double_identify(mut d: LocalDiscord, raw_d: str) -> GatewayReply 
 }
 
 priv fn handle_double_resume(mut d: LocalDiscord, raw_d: str) -> GatewayReply {
-    let data = std.json.decode<WireResumeData>(raw_d) catch {
+    let data = std.json.decode<DoubleResumeData>(raw_d) catch {
         std.json.Bad { .. } => return GatewayReply { close_code: .Some(4002) }
     }
     let .Some(bot_id) = authenticate_str(d, data.token) else {
@@ -199,22 +240,20 @@ priv fn handle_double_resume(mut d: LocalDiscord, raw_d: str) -> GatewayReply {
     GatewayReply { frames: out }
 }
 
-/// Posts a user or bot message directly into the simulated server and queues a `MESSAGE_CREATE` frame.
-pub fn LocalDiscord.script_message(
+priv fn ld_script_message(
     mut d: LocalDiscord,
-    author: UserId,
-    channel: ChannelId,
+    author: discord.UserId,
+    channel: discord.ChannelId,
     content: str,
-    reply_to: Option<MessageId> = .None,
-) -> MessageId fails { Error } {
+    reply_to: Option<discord.MessageId> = .None,
+) -> discord.MessageId fails { discord.Error } {
     let msg = create_stored_message(mut d, author, channel, content, reply_to, [])?
     let frame = record_dispatch(mut d, "MESSAGE_CREATE", std.json.encode(msg))
     d.pending_frames.push(frame)
     msg.id
 }
 
-/// Executes a deterministic script of events and fault injections, returning all emitted Gateway frames.
-pub fn LocalDiscord.run_script(mut d: LocalDiscord, steps: Vec<ScriptStep>) -> Vec<str> fails { Error } {
+priv fn ld_run_script(mut d: LocalDiscord, steps: Vec<ScriptStep>) -> Vec<str> fails { discord.Error } {
     let emitted: Vec<str> = []
     for step in steps {
         match step {
@@ -229,17 +268,24 @@ pub fn LocalDiscord.run_script(mut d: LocalDiscord, steps: Vec<ScriptStep>) -> V
                     emitted.push(last)
                 }
             }
-            .ReconnectOp7 => emitted.push(d.emit_reconnect_op7())
-            .InvalidSession { resumable } => emitted.push(d.emit_invalid_session(resumable))
-            .ZombieMode(enabled) => d.set_zombie_mode(enabled)
-            .QueueRestFault(fault) => d.queue_rest_fault(fault)
+            .ReconnectOp7 => emitted.push(ld_emit_reconnect_op7())
+            .InvalidSession { resumable } => emitted.push(ld_emit_invalid_session(resumable))
+            .ZombieMode(enabled) => ld_set_zombie_mode(mut d, enabled)
+            .QueueRestFault(fault) => ld_queue_rest_fault(mut d, fault)
         }
     }
     emitted
 }
 
-/// Executes a pure `RestRequest` against `LocalDiscord`, applying any queued faults first.
-pub fn LocalDiscord.execute_rest(mut d: LocalDiscord, req: RestRequest) -> RestResponse {
+priv fn extract_path_and_query(url: str) -> str {
+    let .Ok(parsed) = try std.url.parse(url) else { return url.clone() }
+    match parsed.query {
+        .Some(q) => "${parsed.path}?$q"
+        .None => parsed.path
+    }
+}
+
+priv fn ld_execute_rest(mut d: LocalDiscord, req: discord.RestRequest) -> discord.RestResponse {
     if d.rest_faults.try_remove(0) is .Some(fault) {
         match fault {
             .RateLimit { retry_after_ms, global } => {
@@ -258,68 +304,69 @@ pub fn LocalDiscord.execute_rest(mut d: LocalDiscord, req: RestRequest) -> RestR
                     "$whole.$frac"
                 }
                 let gflag = if global { "true" } else { "false" }
-                return RestResponse {
+                return discord.RestResponse {
                     status: 429
                     headers: [
-                        Header { name: "Retry-After", value: secs.clone() }
-                        Header { name: "X-RateLimit-Global", value: gflag.clone() }
+                        discord.Header { name: "Retry-After", value: secs.clone() }
+                        discord.Header { name: "X-RateLimit-Global", value: gflag.clone() }
                     ]
                     body: "{\"message\":\"You are being rate limited.\",\"retry_after\":$secs,\"global\":$gflag}"
                 }
             }
-            .ServerError { status } => return RestResponse { status, headers: [], body: "{\"message\":\"upstream error\"}" }
+            .ServerError { status } => return discord.RestResponse { status, headers: [], body: "{\"message\":\"upstream error\"}" }
             .Refuse { status, code } => {
                 let body = match code {
                     .Some(c) => "{\"code\":$c,\"message\":\"refused\"}"
                     .None => "{\"message\":\"refused\"}"
                 }
-                return RestResponse { status, headers: [], body }
+                return discord.RestResponse { status, headers: [], body }
             }
         }
     }
 
     let .Some(bot_id) = authenticate_token(d, req.token) else {
-        return RestResponse { status: 401, headers: [], body: "{\"code\":0,\"message\":\"401: Unauthorized\"}" }
+        return discord.RestResponse { status: 401, headers: [], body: "{\"code\":0,\"message\":\"401: Unauthorized\"}" }
     }
 
+    let path = extract_path_and_query(req.url)
     match req.route {
         .CreateMessage(ch) => rest_create_message(mut d, bot_id, ch, req.body)
-        .EditMessage(ch) => rest_edit_message(mut d, bot_id, ch, req.path, req.body)
-        .ReadHistory(ch) => rest_read_history(d, ch, req.path)
-        .Reaction(ch) => rest_reaction(mut d, bot_id, ch, req.method, req.path)
+        .EditMessage(ch) => rest_edit_message(mut d, bot_id, ch, path, req.body)
+        .ReadHistory(ch) => rest_read_history(d, ch, path)
+        .Reaction(ch) => rest_reaction(mut d, bot_id, ch, req.method, path)
         .TriggerTyping(ch) => rest_typing(mut d, bot_id, ch)
         .GetChannel(ch) => rest_get_channel(d, ch, bot_id)
     }
 }
 
-priv fn default_rl_headers(bucket: str) -> Vec<Header> {
+priv fn default_rl_headers(bucket: str) -> Vec<discord.Header> {
     [
-        Header { name: "X-RateLimit-Bucket", value: bucket.clone() }
-        Header { name: "X-RateLimit-Limit", value: "5" }
-        Header { name: "X-RateLimit-Remaining", value: "4" }
-        Header { name: "X-RateLimit-Reset-After", value: "1.0" }
+        discord.Header { name: "X-RateLimit-Bucket", value: bucket.clone() }
+        discord.Header { name: "X-RateLimit-Limit", value: "5" }
+        discord.Header { name: "X-RateLimit-Remaining", value: "4" }
+        discord.Header { name: "X-RateLimit-Reset-After", value: "1.0" }
     ]
 }
 
-priv fn rest_create_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, body: RestBody) -> RestResponse {
-    let empty_files: Vec<ValidatedFile> = []
+priv fn rest_create_message(mut d: LocalDiscord, bot: discord.UserId, ch: discord.ChannelId, body: discord.RestBody) -> discord.RestResponse {
+    let empty_files: Vec<ParsedUpload> = []
     let (json_str, files) = match body {
         .Json(s) => (s.clone(), empty_files)
         .Multipart { boundary, bytes } => parse_multipart_payload(boundary, bytes)
-        .Empty => return RestResponse { status: 400, headers: [], body: "{\"code\":50006,\"message\":\"empty body\"}" }
+        .Empty => return discord.RestResponse { status: 400, headers: [], body: "{\"code\":50006,\"message\":\"empty body\"}" }
     }
-    let parsed = std.json.decode<WireCreateMessage>(json_str) catch {
-        std.json.Bad { .. } => return RestResponse { status: 400, headers: [], body: "{\"code\":50035,\"message\":\"invalid json\"}" }
+    let parsed = std.json.decode<DoubleCreateMessage>(json_str) catch {
+        std.json.Bad { .. } => return discord.RestResponse { status: 400, headers: [], body: "{\"code\":50035,\"message\":\"invalid json\"}" }
     }
-    let reply_to: Option<MessageId> = match parsed.message_reference {
+    let reply_to: Option<discord.MessageId> = match parsed.message_reference {
         .Some(r) => .Some(r.message_id)
         .None => .None
     }
     let msg = create_stored_message(mut d, bot, ch, parsed.content, reply_to, files) catch {
-        Error.NotFound { code } => return not_found_response(code)
-        Error.Malformed(_) | Error.RateLimited { .. } | Error.Unauthorized | Error.Forbidden { .. }
-        | Error.Refused { .. } | Error.Limit(_) => {
-            return RestResponse { status: 400, headers: [], body: "{\"message\":\"bad request\"}" }
+        discord.Error.NotFound { code } => return not_found_response(code)
+        discord.Error.Malformed(_) | discord.Error.RateLimited { .. } | discord.Error.Unauthorized | discord.Error.Forbidden { .. }
+        | discord.Error.Refused { .. } | discord.Error.Limit(_) => {
+            return discord.RestResponse { status: 400, headers: [], body: "{\"message\":\"bad request\"}" }
         }
     }
     d.deeds.push(.Posted {
@@ -332,19 +379,19 @@ priv fn rest_create_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, bod
     })
     let frame = record_dispatch(mut d, "MESSAGE_CREATE", std.json.encode(msg))
     d.pending_frames.push(frame)
-    RestResponse {
+    discord.RestResponse {
         status: 200
         headers: default_rl_headers("create-msg-$ch")
         body: std.json.encode(msg)
     }
 }
 
-priv fn rest_edit_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, path: str, body: RestBody) -> RestResponse {
+priv fn rest_edit_message(mut d: LocalDiscord, bot: discord.UserId, ch: discord.ChannelId, path: str, body: discord.RestBody) -> discord.RestResponse {
     let .Json(json_str) = body else {
-        return RestResponse { status: 400, headers: [], body: "{\"message\":\"expected json\"}" }
+        return discord.RestResponse { status: 400, headers: [], body: "{\"message\":\"expected json\"}" }
     }
-    let parsed = std.json.decode<WireEditMessage>(json_str) catch {
-        std.json.Bad { .. } => return RestResponse { status: 400, headers: [], body: "{\"message\":\"invalid json\"}" }
+    let parsed = std.json.decode<DoubleEditMessage>(json_str) catch {
+        std.json.Bad { .. } => return discord.RestResponse { status: 400, headers: [], body: "{\"message\":\"invalid json\"}" }
     }
     let .Some(msg_id) = extract_message_id_from_path(path) else {
         return not_found_response(.Some(10008))
@@ -357,7 +404,7 @@ priv fn rest_edit_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, path:
             d.deeds.push(.Edited { by: bot, channel: ch, message_id: msg_id, content: parsed.content })
             let frame = record_dispatch(mut d, "MESSAGE_UPDATE", std.json.encode(updated))
             d.pending_frames.push(frame)
-            return RestResponse {
+            return discord.RestResponse {
                 status: 200
                 headers: default_rl_headers("edit-msg-$ch")
                 body: std.json.encode(updated)
@@ -367,39 +414,46 @@ priv fn rest_edit_message(mut d: LocalDiscord, bot: UserId, ch: ChannelId, path:
     not_found_response(.Some(10008))
 }
 
-priv fn rest_read_history(d: LocalDiscord, ch: ChannelId, path: str) -> RestResponse {
+priv fn double_parse_opt_u64(opt: Option<str>) -> Option<u64> {
+    let .Some(text) = opt else { return .None }
+    let trimmed = text.trim()
+    let parsed = std.num.parse_u64(trimmed) catch { std.Malformed { .. } | std.Overflow {} => return .None }
+    .Some(parsed)
+}
+
+priv fn rest_read_history(d: LocalDiscord, ch: discord.ChannelId, path: str) -> discord.RestResponse {
     if !d.channels.contains(ch) { return not_found_response(.Some(10003)) }
     let query = match (try std.text.split_once(path, "?")) {
         .Ok(p) => p.after
         .Err(_) => ""
     }
-    let limit = parse_opt_u64(try_query_param(query, "limit")) ?? 50
+    let limit = double_parse_opt_u64(try_query_param(query, "limit")) ?? 50
     let clamped = std.num.clamp(limit, 1, 100)
     let before = parse_opt_msg_id(try_query_param(query, "before"))
     let after = parse_opt_msg_id(try_query_param(query, "after"))
-    let matched: Vec<Message> = []
+    let matched: Vec<discord.Message> = []
     for m in d.messages {
         if m.channel_id != ch { continue }
         if before is .Some(b) && m.id >= b { continue }
         if after is .Some(a) && m.id <= a { continue }
-        matched.push(Message { guild_id: .None, ..m.clone() })
+        matched.push(discord.Message { guild_id: .None, ..m.clone() })
     }
     let skip = std.u64.saturating_sub(matched.len(), clamped)
-    let page: Vec<Message> = [matched[i].clone() for i in skip..matched.len()]
+    let page: Vec<discord.Message> = [matched[i].clone() for i in skip..matched.len()]
     page.reverse()
-    RestResponse {
+    discord.RestResponse {
         status: 200
         headers: default_rl_headers("history-$ch")
         body: std.json.encode(page)
     }
 }
 
-priv fn rest_reaction(mut d: LocalDiscord, bot: UserId, ch: ChannelId, method: HttpMethod, path: str) -> RestResponse {
+priv fn rest_reaction(mut d: LocalDiscord, bot: discord.UserId, ch: discord.ChannelId, method: discord.HttpMethod, path: str) -> discord.RestResponse {
     let .Some(msg_id) = extract_message_id_from_path(path) else {
         return not_found_response(.Some(10008))
     }
     let .Some(emoji) = extract_reaction_emoji(path) else {
-        return RestResponse { status: 400, headers: [], body: "{\"code\":10014,\"message\":\"Unknown Emoji\"}" }
+        return discord.RestResponse { status: 400, headers: [], body: "{\"code\":10014,\"message\":\"Unknown Emoji\"}" }
     }
     for i in 0..d.messages.len() {
         if d.messages[i].id == msg_id && d.messages[i].channel_id == ch {
@@ -413,7 +467,7 @@ priv fn rest_reaction(mut d: LocalDiscord, bot: UserId, ch: ChannelId, method: H
                 d.deeds.push(.Unreacted { by: bot, channel: ch, message_id: msg_id, emoji: emoji.clone() })
                 "MESSAGE_REACTION_REMOVE"
             }
-            let payload = std.json.encode(WireReactionDispatch {
+            let payload = std.json.encode(DoubleReactionDispatch {
                 user_id: bot
                 channel_id: ch
                 message_id: msg_id
@@ -422,73 +476,71 @@ priv fn rest_reaction(mut d: LocalDiscord, bot: UserId, ch: ChannelId, method: H
             })
             let frame = record_dispatch(mut d, ev_type, payload)
             d.pending_frames.push(frame)
-            return RestResponse { status: 204, headers: default_rl_headers("react-$ch"), body: "" }
+            return discord.RestResponse { status: 204, headers: default_rl_headers("react-$ch"), body: "" }
         }
     }
     not_found_response(.Some(10008))
 }
 
-priv fn rest_typing(mut d: LocalDiscord, bot: UserId, ch: ChannelId) -> RestResponse {
+priv fn rest_typing(mut d: LocalDiscord, bot: discord.UserId, ch: discord.ChannelId) -> discord.RestResponse {
     if !d.channels.contains(ch) { return not_found_response(.Some(10003)) }
     d.deeds.push(.Typed { by: bot, channel: ch })
-    RestResponse { status: 204, headers: default_rl_headers("typing-$ch"), body: "" }
+    discord.RestResponse { status: 204, headers: default_rl_headers("typing-$ch"), body: "" }
 }
 
-priv fn rest_get_channel(d: LocalDiscord, ch: ChannelId, me: UserId) -> RestResponse {
+priv fn rest_get_channel(d: LocalDiscord, ch: discord.ChannelId, me: discord.UserId) -> discord.RestResponse {
     let .Some(found) = d.channels.get_cloned(ch) else { return not_found_response(.Some(10003)) }
-    let recips: Vec<User> = [u.clone() for u in found.recipients if u.id != me]
-    let out = Channel {
+    let recips: Vec<discord.User> = [u.clone() for u in found.recipients if u.id != me]
+    let out = discord.Channel {
         id: found.id
         kind: found.kind
         name: found.name
         guild_id: found.guild_id
         recipients: recips
     }
-    RestResponse { status: 200, headers: default_rl_headers("channel-$ch"), body: std.json.encode(out) }
+    discord.RestResponse { status: 200, headers: default_rl_headers("channel-$ch"), body: std.json.encode(out) }
 }
 
-// --- Internal helpers ---
-
-priv fn not_found_response(code: Option<u64>) -> RestResponse {
+priv fn not_found_response(code: Option<u64>) -> discord.RestResponse {
     let c = code ?? 10003
-    RestResponse { status: 404, headers: [], body: "{\"code\":$c,\"message\":\"Not Found\"}" }
+    discord.RestResponse { status: 404, headers: [], body: "{\"code\":$c,\"message\":\"Not Found\"}" }
 }
 
-priv fn authenticate_token(d: LocalDiscord, token: BotToken) -> Option<UserId> {
+priv fn authenticate_token(d: LocalDiscord, token: discord.BotToken) -> Option<discord.UserId> {
     for acc in d.accounts {
         if acc.token == token { return .Some(acc.id) }
     }
     .None
 }
 
-priv fn authenticate_str(d: LocalDiscord, candidate: str) -> Option<UserId> {
+priv fn authenticate_str(d: LocalDiscord, candidate: str) -> Option<discord.UserId> {
     for acc in d.accounts {
         if acc.token.eq_str(candidate) { return .Some(acc.id) }
     }
     .None
 }
 
-priv fn lookup_user(d: LocalDiscord, id: UserId) -> User {
+priv fn lookup_user(d: LocalDiscord, id: discord.UserId) -> discord.User {
     for u in d.users {
         if u.id == id { return u.clone() }
     }
-    User { id, username: "user-$id" }
+    discord.User { id, username: "user-$id" }
 }
 
 priv fn create_stored_message(
     mut d: LocalDiscord,
-    author_id: UserId,
-    channel_id: ChannelId,
+    author_id: discord.UserId,
+    channel_id: discord.ChannelId,
     content: str,
-    reply_to: Option<MessageId>,
-    uploads: Vec<ValidatedFile>,
-) -> Message fails { Error } {
+    reply_to: Option<discord.MessageId>,
+    uploads: Vec<ParsedUpload>,
+) -> discord.Message fails { discord.Error } {
     let .Some(ch) = d.channels.get_cloned(channel_id) else { fail .NotFound { code: .Some(10003) } }
-    let referenced: Option<ReferencedMessage> = if reply_to is .Some(rid) {
-        let found: Option<ReferencedMessage> = .None
+    let referenced: Option<discord.ReferencedMessage> = if reply_to is .Some(rid) {
+        let found: Option<discord.ReferencedMessage> = .None
         for m in d.messages {
             if m.id == rid && m.channel_id == channel_id {
-                found = .Some(ReferencedMessage { id: m.id, author: m.author.clone(), content: m.content.clone() })
+                found = .Some(discord.ReferencedMessage { id: m.id, author: m.author.clone(), content: m.content.clone() })
                 break
             }
         }
@@ -497,14 +549,14 @@ priv fn create_stored_message(
     } else {
         .None
     }
-    let id = MessageId.new(d.next_id)
+    let id = discord.MessageId.new(d.next_id)
     d.next_id += 1
-    let mentions: Vec<User> = [u.clone() for u in d.users if content.contains("<@${u.id}>") || content.contains("<@!${u.id}>")]
-    let attachments: Vec<Attachment> = []
+    let mentions: Vec<discord.User> = [u.clone() for u in d.users if content.contains("<@${u.id}>") || content.contains("<@!${u.id}>")]
+    let attachments: Vec<discord.Attachment> = []
     for f in uploads {
-        let aid = AttachmentId.new(d.next_id)
+        let aid = discord.AttachmentId.new(d.next_id)
         d.next_id += 1
-        attachments.push(Attachment {
+        attachments.push(discord.Attachment {
             id: aid
             filename: f.filename.clone()
             content_type: .Some(f.content_type.clone())
@@ -512,7 +564,7 @@ priv fn create_stored_message(
             url: "https://cdn.discordapp.test/attachments/$channel_id/$aid/${f.filename}"
         })
     }
-    let msg = Message {
+    let msg = discord.Message {
         id
         channel_id
         guild_id: ch.guild_id
@@ -536,7 +588,7 @@ priv fn record_dispatch(mut d: LocalDiscord, event_type: str, payload_json: str)
     frame
 }
 
-priv fn apply_reaction_add(mut msg: Message, emoji: Emoji) {
+priv fn apply_reaction_add(mut msg: discord.Message, emoji: discord.Emoji) {
     for i in 0..msg.reactions.len() {
         if msg.reactions[i].emoji == emoji {
             msg.reactions[i].count += 1
@@ -544,14 +596,14 @@ priv fn apply_reaction_add(mut msg: Message, emoji: Emoji) {
             return
         }
     }
-    msg.reactions.push(Reaction { emoji: emoji.clone(), count: 1, me: true })
+    msg.reactions.push(discord.Reaction { emoji: emoji.clone(), count: 1, me: true })
 }
 
-priv fn apply_reaction_remove(mut msg: Message, emoji: Emoji) {
-    let keep: Vec<Reaction> = []
+priv fn apply_reaction_remove(mut msg: discord.Message, emoji: discord.Emoji) {
+    let keep: Vec<discord.Reaction> = []
     for rx in msg.reactions {
         if rx.emoji == emoji {
-            if rx.count > 1 { keep.push(Reaction { emoji: rx.emoji.clone(), count: rx.count - 1, me: false }) }
+            if rx.count > 1 { keep.push(discord.Reaction { emoji: rx.emoji.clone(), count: rx.count - 1, me: false }) }
         } else {
             keep.push(rx.clone())
         }
@@ -574,13 +626,13 @@ priv fn bytes_find_from(haystack: [u8], needle: [u8], start: u64) -> Option<u64>
     .None
 }
 
-priv fn parse_multipart_payload(boundary: str, bytes: Vec<u8>) -> (str, Vec<ValidatedFile>) {
+priv fn parse_multipart_payload(boundary: str, bytes: Vec<u8>) -> (str, Vec<ParsedUpload>) {
     let raw = bytes.view_of()
     let delim_str = "--$boundary"
     let delim: [u8] = delim_str
     let crlfcrlf: [u8] = "\r\n\r\n"
     let payload = "{}"
-    let files: Vec<ValidatedFile> = []
+    let files: Vec<ParsedUpload> = []
     let pos: u64 = 0u64
     loop {
         let .Some(found) = bytes_find_from(raw, delim, pos) else { break }
@@ -611,7 +663,7 @@ priv fn parse_multipart_payload(boundary: str, bytes: Vec<u8>) -> (str, Vec<Vali
                 } else if headers.contains("filename=\"") {
                     let fname = extract_quoted_attr(headers, "filename=\"")
                     let ct = extract_header_value(headers, "Content-Type:")
-                    files.push(ValidatedFile {
+                    files.push(ParsedUpload {
                         filename: fname
                         content_type: if ct.is_empty() { "application/octet-stream" } else { ct }
                         bytes: val_bytes.to_vec()
@@ -637,7 +689,7 @@ priv fn extract_header_value(headers: str, key: str) -> str {
     ""
 }
 
-priv fn extract_message_id_from_path(path: str) -> Option<MessageId> {
+priv fn extract_message_id_from_path(path: str) -> Option<discord.MessageId> {
     let parts = path.split("/")
     for i in 0..parts.len() {
         if parts[i] == "messages" && i + 1 < parts.len() {
@@ -645,20 +697,20 @@ priv fn extract_message_id_from_path(path: str) -> Option<MessageId> {
                 .Ok(p) => p.before
                 .Err(_) => parts[i + 1].clone()
             }
-            let id = MessageId.from_str(seg) catch { InvalidId {} => return .None }
+            let id = discord.MessageId.from_str(seg) catch { discord.InvalidId {} => return .None }
             return .Some(id)
         }
     }
     .None
 }
 
-priv fn extract_reaction_emoji(path: str) -> Option<Emoji> {
+priv fn extract_reaction_emoji(path: str) -> Option<discord.Emoji> {
     let parts = path.split("/")
     for i in 0..parts.len() {
         if parts[i] == "reactions" && i + 1 < parts.len() {
             let decoded = ""
             std.url.decode_component(parts[i + 1], mut decoded) catch { std.Malformed { .. } => return .None }
-            let emoji = Emoji.parse(decoded) catch { InvalidEmoji {} => return .None }
+            let emoji = discord.Emoji.parse(decoded) catch { discord.InvalidEmoji {} => return .None }
             return .Some(emoji)
         }
     }
@@ -671,8 +723,8 @@ priv fn try_query_param(query: str, key: str) -> Option<str> {
     .Some(val)
 }
 
-priv fn parse_opt_msg_id(opt: Option<str>) -> Option<MessageId> {
+priv fn parse_opt_msg_id(opt: Option<str>) -> Option<discord.MessageId> {
     let .Some(s) = opt else { return .None }
-    let id = MessageId.from_str(s) catch { InvalidId {} => return .None }
+    let id = discord.MessageId.from_str(s) catch { discord.InvalidId {} => return .None }
     .Some(id)
 }

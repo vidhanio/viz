@@ -30,7 +30,7 @@ pub fn main() -> u8 {
             }
         }
         let input = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: std.u64.MAX })
-        let script = if parsed.bg { acp.Script.background() } else { acp.Script.new(parsed.steer) }
+        let script = if parsed.bg { lab.Script.background() } else { lab.Script.new(parsed.steer) }
         std.sys.Stdio.eprintln("scripted agent ready")
         loop {
             let read: Option<Option<str>> = try input.next_line()

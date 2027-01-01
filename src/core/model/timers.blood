@@ -34,23 +34,8 @@ pub struct TimerInfo {
     pub target: Target
     pub kind: TimerKind
     pub prompt: str
-    pub prompt_bytes: u64 = 0
-    pub prompt_truncated: bool = false
     pub next_due: Timestamp
     pub last_fired: Option<Timestamp> = .None
-}
-
-/// Projects any full `t.prompt` into a snapshot preview sized to `LIVE_PREVIEW_BYTES`.
-pub fn TimerInfo.bound_preview(mut t: TimerInfo) {
-    let full_len = std.num.max(t.prompt_bytes, t.prompt.len())
-    t.prompt_bytes = full_len
-    if t.prompt.len() > LIVE_PREVIEW_BYTES {
-        let cut = t.prompt.floor_char_boundary(LIVE_PREVIEW_BYTES)
-        t.prompt = t.prompt[0..cut].clone()
-        t.prompt_truncated = true
-    } else if full_len > t.prompt.len() {
-        t.prompt_truncated = true
-    }
 }
 
 priv const DUR_NS_PER_MS: u64 = 1_000_000u64

@@ -11,6 +11,11 @@ Package {
     ]
     deps: [
         Dep { name: "acp" }
+        Dep { name: "jsonrpc", source: .Blood }
         Dep { name: "viz.core" }
+    ]
+    batches: [
+        Batch { name: "lab", include: ["tools/lab/agent.blood", "tools/lab/script.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["tools/lab/*_tests.blood", "tools/lab/discord_double.blood", "tools/lab/proc_harness.blood"] }
     ]
 }

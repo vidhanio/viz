@@ -17,7 +17,6 @@ priv struct HarnessJson {
     priv default_effort: Option<str>
     priv models: Vec<str>
     priv efforts: Vec<str>
-    priv generation: u64
 }
 
 @derive(std.Json)
@@ -66,11 +65,11 @@ priv fn format_named_list(items: Vec<str>, default_item: Option<str>) -> str {
     std.text.join(parts, ", ")
 }
 
-fn validate_selection(
+fn resolve_validated_selection(
     c: viz.core.client.Client,
     args: SelectionArgs,
-) fails { NotFound, viz.runtime.wire.Failure } {
-    if args.is_empty() { return }
+) -> Option<viz.core.AgentSelection> fails { NotFound, viz.runtime.wire.Failure } {
+    if args.is_empty() { return .None }
     let sel = c.resolve_selection(
         opt_arg_val(args.preset),
         opt_arg_val(args.harness),
@@ -103,23 +102,23 @@ fn validate_selection(
     if sel.effort is .Some(e) && found_harness && !matched_efforts.is_empty() && !matched_efforts.contains(e.value) {
         fail .Denied(.Invalid)
     }
+    .Some(sel)
+}
+
+fn validate_selection(
+    c: viz.core.client.Client,
+    args: SelectionArgs,
+) fails { NotFound, viz.runtime.wire.Failure } {
+    let _ = resolve_validated_selection(c, args)?
 }
 
 fn apply_selection(
-    project_id: Option<u64>,
     thread_id: u64,
     args: SelectionArgs,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure } {
-    if args.is_empty() { return }
-    validate_selection(c, args)?
-    let sel = c.resolve_selection(
-        opt_arg_val(args.preset),
-        opt_arg_val(args.harness),
-        opt_arg_val(args.model),
-        opt_arg_val(args.effort),
-    )?
+    let .Some(sel) = resolve_validated_selection(c, args)? else { return }
     let cmd = c.issue(.Select { thread: viz.core.Thread { value: thread_id }, selection: sel })
     link.perform(mut c, cmd)?
     refresh_after_perform(mut link, mut c, cmd.id)?
@@ -147,7 +146,6 @@ fn models_command(harness: Option<NonBlankArg>, json: bool, mut c: viz.core.clie
             default_effort: if h.default_effort is .Some(e) { .Some(e.value.clone()) } else { .None },
             models,
             efforts,
-            generation: h.generation.value,
         })
     }
     if filter.is_some() && !matched_harness { fail NotFound {} }

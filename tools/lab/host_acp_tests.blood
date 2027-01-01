@@ -359,8 +359,9 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         assert(tail.contains("## Original Goal"))
         assert(tail.contains("## Next Request\ncontinue\n[completed]\n"))
 
-        // CLI rejects --limit 201 at parse time via PageLimit (exit 2).
-        let _ = proc_cli_expect(cfg, ["show", "Child", "--limit", "201"], 2)?
+        // CLI accepts --limit > 200 without an artificial page cap, and rejects --limit 0 (exit 2).
+        let _ = proc_cli_expect(cfg, ["show", "Child", "--limit", "250"], 0)?
+        let _ = proc_cli_expect(cfg, ["show", "Child", "--limit", "0"], 2)?
 
         // VIZ_THREAD defaults for read-only show/thread show and auto-parent on run.
         assert(proc_cli_expect(cfg, ["show"], 0, "", [("VIZ_THREAD", "6")])? == proc_cli(cfg, ["show", "6"])?)
@@ -767,50 +768,5 @@ test "multi-harness, handoff, session recovery, and dynamic configOptions" {
             server
         }
         proc_shutdown_server(move s2, cfg, "launches")?
-    }
-}
-
-@tag("process")
-test "warm-session LRU eviction" {
-    provide { ProcHost } {
-        let dir = std.r#test.TempDir.with_prefix("vw-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg = proc_make_env(dir.path())?
-        let bash = proc_bash()?
-
-        let harness = std.path.join(cfg.root, "agent")
-        proc_write_exec(harness, "#!$bash\necho \"$$$$\" >> \"$$HOME/pids\"\nexec \"${cfg.agent_bin}\"\n")?
-        let enc_harness = std.json.encode(harness)
-        std.sys.write_text(cfg.config, "harness = $enc_harness\n[sessions]\nidle_timeout = \"5m\"\nmax_idle = 1\nmax_background = 1\n")?
-
-        let done_server = {
-            let server = proc_start_server(cfg)?
-            errdefer proc_abort_server(move server)
-
-            let t1 = proc_cli(cfg, ["thread", "create"])?.trim()
-            let t2 = proc_cli(cfg, ["thread", "create"])?.trim()
-            assert(proc_cli(cfg, ["send", t1.clone(), "first"])? == "started first\n")
-            let p1_list = proc_read_pids(cfg.root, "pids")?
-            let pid1 = p1_list[p1_list.len() - 1]
-            assert(proc_alive(pid1))
-
-            // Running a turn on thread 2 exceeds max_idle=1 and evicts thread 1's idle worker.
-            assert(proc_cli(cfg, ["send", t2.clone(), "second"])? == "started second\n")
-            let p2_list = proc_read_pids(cfg.root, "pids")?
-            let pid2 = p2_list[p2_list.len() - 1]
-            assert(pid2 != pid1)
-            proc_wait_dead(pid1)?
-            assert(proc_alive(pid2))
-
-            // Returning to thread 1 launches a new worker and evicts thread 2's idle worker.
-            assert(proc_cli(cfg, ["send", t1.clone(), "protocol"])? == "started v2 resume\n")
-            let p3_list = proc_read_pids(cfg.root, "pids")?
-            let pid3 = p3_list[p3_list.len() - 1]
-            assert(pid3 != pid1 && pid3 != pid2)
-            proc_wait_dead(pid2)?
-            assert(proc_alive(pid3))
-            server
-        }
-        proc_shutdown_server(move done_server, cfg, "pids")?
     }
 }

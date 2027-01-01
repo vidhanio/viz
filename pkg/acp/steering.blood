@@ -17,7 +17,7 @@ priv struct SteeringExt {
 @derive(std.Json)
 priv struct SteeringParams {
     @std.Json(rename: "sessionId") priv session_id: str
-    priv prompt: Vec<TextBlock>
+    priv prompt: Vec<WirePromptBlock>
     @std.Json(rename: "_meta") priv meta: SteeringExt = SteeringExt {}
 }
 
@@ -26,6 +26,9 @@ pub fn Client.steer(mut c: Client, text: str) -> Call fails { Error } {
     if !c.capabilities.steering { fail .Unsupported }
     if !(c.phase is .Working) || c.cancelling { fail .Busy }
     if text.is_empty() { fail .Malformed }
-    let params = SteeringParams { session_id: c.session.clone(), prompt: [TextBlock { text: text.clone() }] }
+    let params = SteeringParams {
+        session_id: c.session.clone(),
+        prompt: [WirePromptBlock { kind: "text", text: .Some(text.clone()) }],
+    }
     c.side_call("_session/steering", params, .Steering)?
 }

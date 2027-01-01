@@ -20,14 +20,12 @@ pub struct HandoffInput {
     pub to_harness: str
     pub original_goal: str
     pub recent_turns: Vec<TurnDigest>
-    pub max_bytes: u64 = 4096
 }
 
 @derive(Eq)
 pub struct HandoffSummary {
     pub text: str
     pub included_turns: u64
-    pub truncated: bool
 }
 
 priv fn reason_label(reason: HandoffReason) -> str {
@@ -35,18 +33,6 @@ priv fn reason_label(reason: HandoffReason) -> str {
         .HarnessSwitch => "harness switch"
         .SessionLost => "session lost"
     }
-}
-
-priv fn truncate_utf8(text: str, max_bytes: u64) -> str {
-    if text.len() <= max_bytes { return text.clone() }
-    text[0..text.floor_char_boundary(max_bytes)].clone()
-}
-
-priv fn truncate_with_marker(text: str, max_bytes: u64) -> str {
-    if text.len() <= max_bytes { return text.clone() }
-    let marker = "..."
-    if max_bytes <= marker.len() { return truncate_utf8(text, max_bytes) }
-    "${truncate_utf8(text, max_bytes - marker.len())}$marker"
 }
 
 priv fn format_header(reason: HandoffReason, from_harness: Option<str>, to_harness: str) -> str {
@@ -78,12 +64,8 @@ priv fn format_turn(t: TurnDigest) -> str {
     line
 }
 
-// Builds a deterministic, strictly byte-bounded, UTF-8-safe handoff summary.
-// Prioritizes the newest turns within the remaining byte budget after header and goal.
+// Builds a deterministic handoff summary from the thread's original goal and prior turns.
 pub fn build_handoff(input: HandoffInput) -> HandoffSummary {
-    if input.max_bytes == 0 {
-        return HandoffSummary { text: "", included_turns: 0, truncated: true }
-    }
     let turn_lines: Vec<str> = []
     let seen_turns: Vec<TurnDigest> = []
     for t in input.recent_turns {
@@ -94,62 +76,9 @@ pub fn build_handoff(input: HandoffInput) -> HandoffSummary {
     }
     let header = format_header(input.reason, input.from_harness, input.to_harness)
     let goal = if input.original_goal.is_empty() { "\n## Original Goal\n(none)\n" } else { "\n## Original Goal\n${input.original_goal}\n" }
-    let full_turns_sec = format_section("Recent Work", turn_lines.view_of())
-    let fixed_len = header.len() + goal.len()
-    if fixed_len + full_turns_sec.len() <= input.max_bytes {
-        let out = "$header$goal$full_turns_sec"
-        return HandoffSummary { text: move out, included_turns: turn_lines.len(), truncated: false }
-    }
-    let heading = "\n## Recent Work\n"
-    let goal_prefix = "\n## Original Goal\n"
-    let goal_suffix = "\n"
-    let goal_overhead = goal_prefix.len() + goal_suffix.len()
-    if !turn_lines.is_empty() && !input.original_goal.is_empty() {
-        let base_len = header.len() + heading.len() + goal_overhead
-        if base_len < input.max_bytes {
-            let max_goal_body = (input.max_bytes - base_len) / 2u64
-            if input.original_goal.len() > max_goal_body {
-                let clipped_goal = truncate_with_marker(input.original_goal, max_goal_body)
-                goal = "$goal_prefix$clipped_goal$goal_suffix"
-                fixed_len = header.len() + goal.len()
-            }
-        }
-    }
-    if fixed_len + heading.len() <= input.max_bytes {
-        let line_budget = input.max_bytes - fixed_len - heading.len()
-        let chosen_rev: Vec<str> = []
-        let used = 0u64
-        let i = turn_lines.len()
-        while i > 0 {
-            i -= 1
-            if used + turn_lines[i].len() <= line_budget {
-                chosen_rev.push(turn_lines[i].clone())
-                used += turn_lines[i].len()
-            } else { break }
-        }
-        if chosen_rev.is_empty() && !turn_lines.is_empty() && line_budget > 0 {
-            let clipped = truncate_with_marker(turn_lines[turn_lines.len() - 1], line_budget - 1)
-            if !clipped.is_empty() { chosen_rev.push("$clipped\n") }
-        }
-        let chosen: Vec<str> = []
-        let j = chosen_rev.len()
-        while j > 0 {
-            j -= 1
-            chosen.push(chosen_rev[j].clone())
-        }
-        let turns_sec = if chosen.is_empty() { heading } else { format_section("Recent Work", chosen.view_of()) }
-        let out = "$header$goal$turns_sec"
-        if out.len() <= input.max_bytes {
-            return HandoffSummary { text: move out, included_turns: chosen.len(), truncated: true }
-        }
-    }
-    // Tight budget fallback: keep section headers in priority order and clip at UTF-8 boundary.
-    let clipped = truncate_with_marker("$header$goal$full_turns_sec", input.max_bytes)
-    let included = 0u64
-    for line in turn_lines {
-        if clipped.contains(line) { included += 1 }
-    }
-    HandoffSummary { text: move clipped, included_turns: included, truncated: true }
+    let turns_sec = format_section("Recent Work", turn_lines.view_of())
+    let text = "$header$goal$turns_sec"
+    HandoffSummary { text, included_turns: turn_lines.len() }
 }
 
 // Prepends an optional handoff summary cleanly ahead of the user's next prompt.
@@ -169,18 +98,11 @@ pub fn compose_instructions(instructions: str, prompt: str) -> str {
     "## Instructions\n$trimmed\n\n$prompt"
 }
 
-priv const HANDOFF_RECENT_TURNS: u64 = 12u64
-
 @derive(sql.Row)
 priv struct TurnEntryRow {
     priv turn: u64
     priv kind: str
     priv body: str
-}
-
-@derive(Copy, sql.Row)
-priv struct TurnRevRow {
-    priv turn: u64
 }
 
 priv fn flush_turn(mut digests: Vec<TurnDigest>, rev: u64, prompt: str, reply: str, status: viz.core.Status) {
@@ -192,9 +114,8 @@ priv fn flush_turn(mut digests: Vec<TurnDigest>, rev: u64, prompt: str, reply: s
     })
 }
 
-// Reads the initial prompt (`original_goal`) plus at most `HANDOFF_RECENT_TURNS` recent prior
-// turns for `target` strictly before `exclude_rev` and within active context (`entry >= context_since`)
-// via bounded SQL queries, returning `(original_goal, recent_turns)` in chronological order.
+// Reads the initial prompt (`original_goal`) and prior turns for `target` strictly before
+// `exclude_rev` and within active context (`entry >= context_since`) in chronological order.
 fn load_turn_digests(
     target: viz.core.Target,
     exclude_rev: viz.core.Revision,
@@ -205,12 +126,10 @@ fn load_turn_digests(
     let since = context_since.value
     let prompt_k = EntryKind.as_str(.Prompt)
     let original_goal = sql"SELECT body FROM entries WHERE thread_id=$tid AND turn < $exclude AND entry >= $since AND kind=$prompt_k AND body <> '' ORDER BY turn ASC, entry ASC LIMIT 1".scalar_opt<str>()? ?? ""
-    let recent_revs = sql"SELECT DISTINCT turn FROM entries WHERE thread_id=$tid AND turn < $exclude AND entry >= $since ORDER BY turn DESC LIMIT $HANDOFF_RECENT_TURNS".query_as<TurnRevRow>()?
-    if recent_revs.is_empty() {
+    let rows = sql"SELECT turn, kind, body FROM entries WHERE thread_id=$tid AND turn < $exclude AND entry >= $since ORDER BY turn ASC, entry ASC".query_as<TurnEntryRow>()?
+    if rows.is_empty() {
         return (original_goal, [])
     }
-    let min_turn = recent_revs[recent_revs.len() - 1].turn
-    let rows = sql"SELECT turn, kind, body FROM entries WHERE thread_id=$tid AND turn >= $min_turn AND turn < $exclude AND entry >= $since ORDER BY turn ASC, entry ASC".query_as<TurnEntryRow>()?
     let digests: Vec<TurnDigest> = []
     let has_cur = false
     let cur_rev: u64 = 0

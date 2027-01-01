@@ -39,8 +39,8 @@ priv fn report_discord_failure(err: viz.runtime.wire.Failure) -> u8 needs { std.
             std.sys.Stdio.eprintln("timed out waiting for Discord response")
             EXIT_TIMEOUT
         }
-        .Transport(.Busy | .Limit) => {
-            std.sys.Stdio.eprintln("server busy or frame size limit exceeded")
+        .Transport(.Busy) => {
+            std.sys.Stdio.eprintln("server busy")
             EXIT_REFUSED
         }
         _ => {

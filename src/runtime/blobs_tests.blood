@@ -1,28 +1,17 @@
 namespace viz.runtime
 
-priv fn make_test_png(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
-    let count = w.to_u64() * h.to_u64()
-    let pixels: Vec<u8> = Vec.with_capacity<u8>(count * 4)
-    for _ in 0..count {
-        pixels.push(r)
-        pixels.push(g)
-        pixels.push(b)
-        pixels.push(255u8)
-    }
-    let img = image.Image { w, h, pixels: move pixels }
-    image.png_encode(img)?
+priv fn make_test_png(tag: u8) -> Vec<u8> {
+    // Valid PNG magic signature plus a distinct payload byte for content-addressing tests.
+    [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, tag]
 }
 
 test "retrieve-a-saved-image" {
     provide { std.sys.MemFs } {
-        let png_bytes = make_test_png(4u32, 3u32, 30u8, 120u8, 220u8)?
-        let old_png_bytes = make_test_png(2u32, 2u32, 240u8, 50u8, 20u8)?
-        let fresh_unreferenced_bytes = make_test_png(1u32, 1u32, 10u8, 200u8, 10u8)?
+        let png_bytes = make_test_png(1u8)
+        let old_png_bytes = make_test_png(2u8)
+        let fresh_unreferenced_bytes = make_test_png(3u8)
 
-        let limits = viz.core.BlobLimits {
-            retention_ns: 60u64 * 1_000_000_000u64,
-        }
-        let store = BlobStore.new("/state/blobs", limits)
+        let store = BlobStore.new("/state/blobs")
 
         // 1. Save a real PNG to the blob store and retrieve exact bytes.
         let saved = store.put_bytes(png_bytes, "diagram.png", .None)?
@@ -59,16 +48,13 @@ test "blob store persists across real TempDir restart and enforces validation" {
         defer std.r#test.TempDir.close(move dir)?
 
         let blob_root = dir.join("blobs")?
-        let png_bytes = make_test_png(3u32, 2u32, 90u8, 180u8, 45u8)?
+        let png_bytes = make_test_png(4u8)
 
-        let limits = viz.core.BlobLimits {
-            retention_ns: 30u64 * 1_000_000_000u64,
-        }
-        let store1 = BlobStore.new(blob_root, limits)
+        let store1 = BlobStore.new(blob_root)
         let saved = store1.put_bytes(png_bytes, "photo.png", .None)?
 
         // Reopen a fresh BlobStore against the same on-disk directory (simulating daemon restart).
-        let store2 = BlobStore.new(blob_root, limits)
+        let store2 = BlobStore.new(blob_root)
         assert store2.get_bytes(saved.digest)? == png_bytes
 
         // Verify sharded path layout <root>/<digest[0..2]>/<digest>.
@@ -88,7 +74,7 @@ test "blob store persists across real TempDir restart and enforces validation" {
 test "blob store detects MIME via explicit override, content sniff, and extension fallback" {
     provide { std.sys.MemFs } {
         let store = BlobStore.new("/blobs")
-        let png = make_test_png(1u32, 1u32, 1u8, 2u8, 3u8)?
+        let png = make_test_png(5u8)
 
         // Sniff beats misleading extension when bytes are real PNG.
         let r_sniff = store.put_bytes(png, "opaque.dat", .None)?

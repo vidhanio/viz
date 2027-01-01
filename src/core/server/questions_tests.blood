@@ -41,71 +41,76 @@ priv fn q_withdraw(mut s: State, target: viz.core.Target, id: viz.core.QuestionI
 }
 
 test "defer-a-question" {
-    let t1 = q_target(1, 1)
-    let t2 = q_target(1, 2)
-    let t3 = q_target(1, 3)
+    let machine = viz.core.Machine { value: 1 }
+    let s = State.new(machine, "/work")
+    let t1 = q_target(0, 1)
+    let t2 = q_target(0, 2)
+    let t3 = q_target(0, 3)
+    for title in ["One", "Two", "Three"] {
+        let seq = s.snapshot_view().catalog.threads.len() + 1
+        let cmd = viz.core.Command { id: q_op(9, seq), machine, intent: .StartThread { title: title.clone() } }
+        assert(s.commit(s.decide(cmd, q_ts(seq))).is_some())
+    }
 
-    let book = QuestionBook.new()
-    assert(book.next_blocked_thread().is_none())
-    assert(book.all_pending().is_empty())
+    assert(s.next_blocked_thread().is_none())
+    assert(s.snapshot_view().questions.is_empty())
 
     // Ask permission, form, and URL questions across threads and leave them pending.
-    let q_perm = book.ask(t2, perm_kind("Run cargo test"), q_ts(10))
-    let q_form = book.ask(t2, .Form { message: "Release target", schema_summary: "env:string,tag:string" }, q_ts(20))
+    let q_perm = q_ask(mut s, t2, perm_kind("Run cargo test"), q_ts(10))?
+    let q_form = q_ask(mut s, t2, .Form { message: "Release target", schema_summary: "env:string,tag:string" }, q_ts(20))?
     let url_kind = viz.core.QuestionKind.url("Authorize OAuth", "https://example.com/auth")?
     assert((try viz.core.QuestionKind.url("Bad URL", "not a url")).is_err())
-    let q_url = book.ask(t3, url_kind, q_ts(30))
+    let q_url = q_ask(mut s, t3, url_kind, q_ts(30))?
 
-    assert(!book.has_pending(t1))
-    assert(book.has_pending(t2))
-    assert(book.has_pending(t3))
-    assert(book.pending_for(t2).len() == 2)
-    assert(book.all_pending().len() == 3)
+    assert(!s.has_pending_question(t1))
+    assert(s.has_pending_question(t2))
+    assert(s.has_pending_question(t3))
+    assert(s.snapshot_view().questions.len() == 3)
 
     // Find the next blocked thread deterministically while switching threads.
-    assert(book.next_blocked_thread() == .Some(t2))
-    assert(book.next_blocked_thread(.Some(t1)) == .Some(t2))
-    assert(book.next_blocked_thread(.Some(t2)) == .Some(t3))
-    assert(book.next_blocked_thread(.Some(t3)) == .Some(t2))
+    assert(s.next_blocked_thread() == .Some(t2))
+    assert(s.next_blocked_thread(.Some(t1)) == .Some(t2))
+    assert(s.next_blocked_thread(.Some(t2)) == .Some(t3))
+    assert(s.next_blocked_thread(.Some(t3)) == .Some(t2))
 
     // Waiting scripts receive runnable CLI answer commands for every question kind.
-    let .Some(perm_rec) = book.get_cloned(q_perm) else { assert false; return }
-    let .Some(form_rec) = book.get_cloned(q_form) else { assert false; return }
-    let .Some(url_rec) = book.get_cloned(q_url) else { assert false; return }
+    let .Some(perm_rec) = s.question_by_id(q_perm) else { assert false; return }
+    let .Some(form_rec) = s.question_by_id(q_form) else { assert false; return }
+    let .Some(url_rec) = s.question_by_id(q_url) else { assert false; return }
     assert(viz.core.format_answer_command(perm_rec) == "viz answer 2 1 --choose <allow-once|allow-always> | --decline")
     assert(viz.core.format_answer_command(form_rec) == "viz answer 2 2 --field <key=value>... | --decline")
     assert(viz.core.format_answer_command(url_rec) == "viz answer 3 3 --accept | --decline")
 
     // Invalid permission choices and mismatched answer kinds are refused cleanly.
-    assert((try book.answer(q_op(1, 1), t2, q_perm, .AllowOption("bogus"))) == .Err(.InvalidChoice))
-    assert((try book.answer(q_op(1, 2), t2, q_perm, .AcceptUrl)) == .Err(.InvalidChoice))
-    assert((try book.answer(q_op(1, 3), t2, q_form, .AllowOption("allow-once"))) == .Err(.InvalidChoice))
-    assert((try book.answer(q_op(1, 4), t3, q_url, .FormSubmit([("k", "v")]))) == .Err(.InvalidChoice))
-    assert((try book.answer(q_op(1, 5), t1, q_perm, .AllowOption("allow-once"))) == .Err(.UnknownQuestion))
+    assert(s.decide(viz.core.Command { id: q_op(1, 1), machine, intent: .Answer { thread: t2.thread, question: q_perm, value: .AllowOption("bogus") } }, q_ts(31)).reply().result == .Refused(.Invalid))
+    assert(s.decide(viz.core.Command { id: q_op(1, 2), machine, intent: .Answer { thread: t2.thread, question: q_perm, value: .AcceptUrl } }, q_ts(32)).reply().result == .Refused(.Invalid))
+    assert(s.decide(viz.core.Command { id: q_op(1, 3), machine, intent: .Answer { thread: t2.thread, question: q_form, value: .AllowOption("allow-once") } }, q_ts(33)).reply().result == .Refused(.Invalid))
+    assert(s.decide(viz.core.Command { id: q_op(1, 4), machine, intent: .Answer { thread: t3.thread, question: q_url, value: .FormSubmit([("k", "v")]) } }, q_ts(34)).reply().result == .Refused(.Invalid))
+    assert(s.decide(viz.core.Command { id: q_op(1, 5), machine, intent: .Answer { thread: t1.thread, question: q_perm, value: .AllowOption("allow-once") } }, q_ts(35)).reply().result == .Refused(.Invalid))
 
     // Return to deferred questions and answer or decline them.
-    let d1 = book.answer(q_op(1, 10), t2, q_perm, .AllowOption("allow-once"))?
-    assert(d1 == .Answered)
-    assert(book.pending_for(t2).len() == 1)
+    let .Some(r1) = s.commit(s.decide(viz.core.Command { id: q_op(1, 10), machine, intent: .Answer { thread: t2.thread, question: q_perm, value: .AllowOption("allow-once") } }, q_ts(36))) else { assert false; return }
+    assert(r1.reply.result is .Accepted(_))
+    assert(s.has_pending_question(t2))
 
-    let d2 = book.answer(q_op(1, 11), t2, q_form, .FormSubmit([("env", "staging"), ("tag", "v1")]))?
-    assert(d2 == .Answered)
-    assert(!book.has_pending(t2))
-    assert(book.next_blocked_thread(.Some(t1)) == .Some(t3))
+    let .Some(r2) = s.commit(s.decide(viz.core.Command { id: q_op(1, 11), machine, intent: .Answer { thread: t2.thread, question: q_form, value: .FormSubmit([("env", "staging"), ("tag", "v1")]) } }, q_ts(37))) else { assert false; return }
+    assert(r2.reply.result is .Accepted(_))
+    assert(!s.has_pending_question(t2))
+    assert(s.next_blocked_thread(.Some(t1)) == .Some(t3))
 
-    let d3 = book.answer(q_op(1, 12), t3, q_url, .Decline)?
-    assert(d3 == .Declined)
-    assert(book.next_blocked_thread().is_none())
+    let .Some(r3) = s.commit(s.decide(viz.core.Command { id: q_op(1, 12), machine, intent: .Answer { thread: t3.thread, question: q_url, value: .Decline } }, q_ts(38))) else { assert false; return }
+    assert(r3.reply.result is .Accepted(_))
+    assert(s.next_blocked_thread().is_none())
 
     // Withdraw and cancel_thread clear only pending questions and never touch resolved ones.
-    let q_extra_1 = book.ask(t1, perm_kind("Extra 1"), q_ts(40))
-    let q_extra_2 = book.ask(t1, perm_kind("Extra 2"), q_ts(50))
-    assert(book.withdraw(t1, q_extra_1))
-    assert(!book.withdraw(t1, q_extra_1))
-    assert(!book.withdraw(t2, q_perm))
-    assert(book.cancel_thread(t1) == 1)
-    assert(!book.has_pending(t1))
-    let .Some(extra2) = book.get_cloned(q_extra_2) else { assert false; return }
+    let q_extra_1 = q_ask(mut s, t1, perm_kind("Extra 1"), q_ts(40))?
+    let q_extra_2 = q_ask(mut s, t1, perm_kind("Extra 2"), q_ts(50))?
+    assert(q_withdraw(mut s, t1, q_extra_1))
+    assert(!q_withdraw(mut s, t1, q_extra_1))
+    assert(!q_withdraw(mut s, t2, q_perm))
+    assert(s.questions.cancel_thread(t1) == 1)
+    assert(!s.has_pending_question(t1))
+    let .Some(extra2) = s.question_by_id(q_extra_2) else { assert false; return }
     assert(extra2.status == .Cancelled)
 }
 

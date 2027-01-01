@@ -36,14 +36,14 @@ impl cli.Value for PositiveId {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Bounded page limit (`1..=viz.core.PAGE_SIZE`).
+/// Positive page limit (`> 0`).
 @derive(Copy, Eq)
 pub struct PageLimit { pub value: u64 }
 
 pub fn PageLimit.parse(text: str) -> PageLimit fails { cli.ValueError } {
-    let expected = "an integer from 1 to ${viz.core.PAGE_SIZE}"
+    let expected = "a positive integer (> 0)"
     let n = parse_unsigned(text, expected)?
-    if n == 0 || n > viz.core.PAGE_SIZE {
+    if n == 0 || n > std.i64.MAX.to_u64() {
         fail cli.ValueError { text: text.clone(), expected, detail: "" }
     }
     PageLimit { value: n }
@@ -52,7 +52,7 @@ pub fn PageLimit.parse(text: str) -> PageLimit fails { cli.ValueError } {
 impl cli.Value for PageLimit {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        PageLimit.parse(last_text(move texts, "an integer from 1 to ${viz.core.PAGE_SIZE}")?)?
+        PageLimit.parse(last_text(move texts, "a positive integer (> 0)")?)?
     }
     fn choices() -> Vec<str> { [] }
 }

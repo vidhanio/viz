@@ -74,8 +74,6 @@ test "every key request and response variant round-trips" {
     round_trip(.Ask(.Read(viz.core.Query { scope: .Project(p7), kind: .Search { term: "hi" }, limit: 24 })))?
     round_trip(.Answer(.Welcome(machine, viz.core.StoreId { value: 42 })))?
     round_trip(.Answer(.Incompatible))?
-    round_trip(.Answer(.Busy))?
-    round_trip(.Answer(.Limit))?
     round_trip(.Answer(.Idle))?
 
     let digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("blob"))
@@ -189,7 +187,7 @@ test "structural wire invariants reject bad operations, digests, event ranges, a
 
     assert((try encode(.Answer(.Events { from_seq: viz.core.SyncSeq { value: 2 }, to_seq: viz.core.SyncSeq { value: 2 }, deltas: [] }))) is .Err(.Malformed))
     assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 0, limit: 10, before: .None }))) is .Err(.Malformed))
-    assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 300, limit: 101, before: .None }))) is .Err(.Limit))
+    assert((try encode(.Ask(.DiscordRead { profile: .None, caller: .None, channel_id: 300, limit: 101, before: .None }))) is .Err(.Malformed))
     assert((try encode(.Ask(.DiscordReact { profile: .None, caller: .None, channel_id: 300, message_id: 1, emoji: "" }))) is .Err(.Malformed))
 }
 
@@ -201,8 +199,6 @@ test "wire codec pins literal outer envelope byte 1u8 on golden frame, negotiate
     assert(raw.to_vec() == golden)
     let decoded_v1 = decode(golden[4..golden.len()])?
     assert(decoded_v1 == .Ask(.Hello(Version { value: 1u64 })))
-    let .Ask(req_v1) = decoded_v1 else { assert(false); return }
-    assert((try check_hello(req_v1)) is .Err(.Incompatible(_)))
 
     let prompts: Vec<str> = ["hello", "line1\nline2", "unicode ☃", ""]
     verify.property(.{ seed: 909, trials: 180, name: "wire_codec_roundtrip" }) { mut t =>

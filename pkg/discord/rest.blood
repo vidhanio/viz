@@ -35,7 +35,6 @@ pub enum RestBody {
 pub struct RestRequest {
     pub method: HttpMethod
     pub url: str
-    pub path: str
     pub route: RouteKey
     pub headers: Vec<Header>
     pub token: BotToken
@@ -225,7 +224,6 @@ pub fn build_send_message(
         return RestRequest {
             method: .Post
             url
-            path
             route: .CreateMessage(req.channel_id)
             headers: [Header { name: "Content-Type", value: "application/json" }]
             token: token.clone()
@@ -247,7 +245,6 @@ pub fn build_send_message(
     RestRequest {
         method: .Post
         url
-        path
         route: .CreateMessage(req.channel_id)
         headers: [Header { name: "Content-Type", value: "multipart/form-data; boundary=$safe_boundary" }]
         token: token.clone()
@@ -352,7 +349,6 @@ pub fn build_edit_message(base: str, token: BotToken, req: EditRequest) -> RestR
     RestRequest {
         method: .Patch
         url
-        path
         route: .EditMessage(req.channel_id)
         headers: [Header { name: "Content-Type", value: "application/json" }]
         token: token.clone()
@@ -379,7 +375,6 @@ pub fn build_read_history(base: str, token: BotToken, req: ReadHistoryRequest) -
     RestRequest {
         method: .Get
         url
-        path
         route: .ReadHistory(req.channel_id)
         headers: []
         token: token.clone()
@@ -401,7 +396,6 @@ pub fn build_add_reaction(
     RestRequest {
         method: .Put
         url
-        path
         route: .Reaction(channel_id)
         headers: []
         token: token.clone()
@@ -423,7 +417,6 @@ pub fn build_remove_reaction(
     RestRequest {
         method: .Delete
         url
-        path
         route: .Reaction(channel_id)
         headers: []
         token: token.clone()
@@ -438,7 +431,6 @@ pub fn build_trigger_typing(base: str, token: BotToken, channel_id: ChannelId) -
     RestRequest {
         method: .Post
         url
-        path
         route: .TriggerTyping(channel_id)
         headers: []
         token: token.clone()
@@ -453,7 +445,6 @@ pub fn build_get_channel(base: str, token: BotToken, channel_id: ChannelId) -> R
     RestRequest {
         method: .Get
         url
-        path
         route: .GetChannel(channel_id)
         headers: []
         token: token.clone()

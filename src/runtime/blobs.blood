@@ -5,11 +5,10 @@ namespace viz.runtime
 @derive(Eq, Show)
 pub struct BlobStore {
     pub root: str
-    pub limits: viz.core.BlobLimits = viz.core.BlobLimits {}
 }
 
-pub fn BlobStore.new(root: str, limits: viz.core.BlobLimits = viz.core.BlobLimits {}) -> BlobStore {
-    BlobStore { root: root.clone(), limits }
+pub fn BlobStore.new(root: str) -> BlobStore {
+    BlobStore { root: root.clone() }
 }
 
 priv fn map_io_error(err: std.sys.IoError) -> viz.core.BlobError {

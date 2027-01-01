@@ -120,10 +120,9 @@ test "ordered attachments survive send, queue, promote, dispatch, takeback, and 
     let work2 = s.work(dispatched.id)?
     assert(work2.intent == .Send { thread: t.thread, prompt: "second-q", attachments: slots3.clone() })
 
-    // 6. Referenced digests include b1, b2, and b3 across live turns + pending work.
+    // 6. Referenced digests include b2 and b3 from the live dispatched turn + pending work (completed turn 1 was replaced by turn 2 on the same thread).
     let refs = s.referenced_blobs()
-    assert(refs.len() == 3)
-    assert(refs.contains(b1.digest))
+    assert(refs.len() == 2)
     assert(refs.contains(b2.digest))
     assert(refs.contains(b3.digest))
 

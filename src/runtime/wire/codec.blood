@@ -19,7 +19,7 @@ priv fn validate(msg: Message) fails { Error } {
         }
         .Ask(.DiscordRead { channel_id, limit, before, .. }) => {
             if channel_id == 0 || before == .Some(0u64) { fail .Malformed }
-            if limit == 0 || limit > viz.core.MAX_DISCORD_MESSAGES { fail .Limit }
+            if limit == 0 || limit > viz.core.MAX_DISCORD_MESSAGES { fail .Malformed }
         }
         .Ask(.DiscordReact { channel_id, message_id, emoji, .. }) => {
             if channel_id == 0 || message_id == 0 || emoji.trim().is_empty() { fail .Malformed }
@@ -53,7 +53,7 @@ priv fn encode(msg: Message) -> std.bytes.Bytes fails { Error } {
     b.push_u32_be(0)
     pack_body_into(mut b, msg)
     let len = b.len() - 4
-    if len > std.u32.MAX.to_u64() { fail .Limit }
+    if len > std.u32.MAX.to_u64() { fail .Malformed }
     b.put_u32_be(0, len.to_u32())
     b
 }
@@ -66,16 +66,9 @@ pub fn encode_response(move res: Response) -> Vec<u8> fails { Error } {
     std.bytes.Bytes.into_vec(encode(.Answer(move res))?)
 }
 
-pub fn decode_response(body: [u8]) -> Response fails { Error } {
-    match decode(body)? {
-        .Answer(res) => res
-        .Ask(_) => fail .Malformed
-    }
-}
-
 priv fn decode(bytes: [u8]) -> Message fails { Error } {
     let r = bind.reader_with_limit(bytes, std.u64.MAX) catch {
-        bind.TooLarge {} => fail .Limit
+        bind.TooLarge {} => fail .Malformed
     }
     let msg = try {
         bind.expect_header(bytes, mut r, MAGIC, ENVELOPE_VERSION)?

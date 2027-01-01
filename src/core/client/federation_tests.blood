@@ -141,7 +141,7 @@ test "partitioning and incompatible peers hide remote views, list missed machine
         false
     } catch {
         std.Malformed { .. } => true
-        RouteError.UnknownMachine | RouteError.MachinePartitioned(_) | RouteError.MachineIncompatible(_) => false
+        RouteError.UnknownMachine | RouteError.MachineIncompatible(_) => false
     }
     assert(wrong_machine_rejected)
     let regressive_rejected = try {
@@ -149,7 +149,7 @@ test "partitioning and incompatible peers hide remote views, list missed machine
         false
     } catch {
         std.Malformed { .. } => true
-        RouteError.UnknownMachine | RouteError.MachinePartitioned(_) | RouteError.MachineIncompatible(_) => false
+        RouteError.UnknownMachine | RouteError.MachineIncompatible(_) => false
     }
     assert(regressive_rejected)
 
@@ -195,7 +195,7 @@ test "partitioning and incompatible peers hide remote views, list missed machine
         false
     } catch {
         RouteError.MachineIncompatible(m) => m == FED_M2
-        RouteError.UnknownMachine | RouteError.MachinePartitioned(_) => false
+        RouteError.UnknownMachine => false
         std.Malformed { .. } => false
     }
     assert(incomp_reconnect)
@@ -348,7 +348,7 @@ impl verify.Sut<FedRefState, FedModelAct> for FedSut {
                     FedObs.ReconnectedM2
                 } catch {
                     RouteError.MachineIncompatible(_) => FedObs.IncompatibleRefusedReconnect
-                    RouteError.UnknownMachine | RouteError.MachinePartitioned(_) => fail verify.Refused {}
+                    RouteError.UnknownMachine => fail verify.Refused {}
                     std.Malformed { .. } => fail verify.Refused {}
                 }
                 sut.last = .Some(obs)

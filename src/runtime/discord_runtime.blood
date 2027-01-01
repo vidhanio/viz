@@ -380,31 +380,12 @@ priv fn dr_handle_message_create(
         machine: r.snapshot_view().machine,
         intent: .Queue { thread: bot_target.thread, prompt },
     }
-    let reply_opt: Option<viz.core.Reply> = try {
-        .Some(r.submit_internal(cmd, wall_now)?)
-    } catch {
-        Error.Locked => fail Error.Locked
-        Error.Interrupted => fail Error.Interrupted
-        Error.Stale => fail Error.Stale
-        Error.Storage => fail Error.Storage
-        Error.Unavailable => fail Error.Unavailable
-        viz.runtime.wire.Error.Malformed | viz.runtime.wire.Error.Limit | viz.runtime.wire.Error.Truncated
-        | viz.runtime.wire.Error.Closed(_) | viz.runtime.wire.Error.Incompatible(_) | viz.runtime.wire.Error.Busy
-        | viz.runtime.wire.Error.OutOfOrder | viz.runtime.wire.Error.TimedOut
-        | viz.runtime.wire.Error.InvalidConfig(_) | viz.runtime.wire.Error.SpawnFailed(_)
-        | viz.runtime.wire.Error.Io(_) => .None
-    }
-    match reply_opt {
-        .Some(reply) if reply.result is .Accepted(_) => {
-            dr_log(ops, name, .Info, "discord_inbound_routed", "channel=${msg.channel_id} message=${msg.id} op_seq=$seq", .Some(bot_target.thread))
-        }
-        .Some(reply) => {
-            let why = if reply.result is .Refused(reason) { std.text.show(reason) } else { "refused" }
-            dr_log(ops, name, .Warn, "discord_inbound_ignored", "reason=refused detail=$why", .Some(bot_target.thread))
-        }
-        .None => {
-            dr_log(ops, name, .Warn, "discord_inbound_ignored", "reason=capacity", .Some(bot_target.thread))
-        }
+    let reply = r.submit_internal(cmd, wall_now)?
+    if reply.result is .Accepted(_) {
+        dr_log(ops, name, .Info, "discord_inbound_routed", "channel=${msg.channel_id} message=${msg.id} op_seq=$seq", .Some(bot_target.thread))
+    } else {
+        let why = if reply.result is .Refused(reason) { std.text.show(reason) } else { "refused" }
+        dr_log(ops, name, .Warn, "discord_inbound_ignored", "reason=refused detail=$why", .Some(bot_target.thread))
     }
 }
 

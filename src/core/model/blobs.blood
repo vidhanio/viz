@@ -1,8 +1,5 @@
 namespace viz.core
 
-/// Retention window for unreferenced blobs (7 days in nanoseconds).
-pub const BLOB_RETENTION_NS: u64 = 604_800_000_000_000u64
-
 /// Expected length of a SHA-256 hex digest.
 pub const BLOB_DIGEST_HEX_LEN: u64 = 64u64
 
@@ -28,12 +25,6 @@ pub struct AttachmentSlot {
     pub blob: BlobRef
 }
 
-/// Unreferenced retention settings for blob storage.
-@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
-pub struct BlobLimits {
-    pub retention_ns: u64 = BLOB_RETENTION_NS
-}
-
 /// Domain errors returned by content-addressed blob storage operations.
 @derive(Copy, Eq, Show, bind.Pack)
 pub enum BlobError {
@@ -41,7 +32,6 @@ pub enum BlobError {
     DigestMismatch
     InvalidDigest
     EmptyInput
-    UnsupportedImage
     Io
 }
 

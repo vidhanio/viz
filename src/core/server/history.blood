@@ -1,9 +1,9 @@
 namespace viz.core.server
 
-// Bound every read before asking storage for facts.
+// Validate query scope, cursor bounds, and positive limit before asking storage for facts.
 pub fn State.allows(s: State, q: viz.core.Query) -> bool {
-    if q.limit == 0 || q.limit > viz.core.PAGE_SIZE { return false }
     let max_pos = std.i64.MAX.to_u64()
+    if q.limit == 0 || q.limit > max_pos { return false }
     match q.scope {
         .All => {}
         .Project(pid) => if !s.snapshot.catalog.has_project(pid) { return false }

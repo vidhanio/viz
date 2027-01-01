@@ -320,12 +320,8 @@ priv fn Runtime.promote_ready_queued(mut r: Runtime, now: viz.core.Timestamp) ->
     {
         let s = r.snapshot_view()
         if s.queue.is_empty() { return false }
-        let pending = r.pending_count()
-        if pending >= viz.core.LIVE_TURNS { return false }
-        let cap = viz.core.LIVE_TURNS - pending
         let seen = Set.new<viz.core.Target>()
         for item in s.queue {
-            if ready.len() >= cap { break }
             if item.state != .Waiting || !seen.insert(item.target) { continue }
             if r.store.state.next_queued_work(item.target) is .Some(qid) {
                 ready.push((item.target, qid))
@@ -335,10 +331,9 @@ priv fn Runtime.promote_ready_queued(mut r: Runtime, now: viz.core.Timestamp) ->
     if ready.is_empty() { return false }
     let promoted = false
     for (target, qid) in ready {
-        if r.pending_count() >= viz.core.LIVE_TURNS { break }
         match (try r.dispatch_queued(target, qid, now)) {
             .Ok(()) => promoted = true
-            .Err(.Unavailable) => break
+            .Err(.Unavailable) => {}
             .Err(err) => fail err
         }
     }
@@ -415,7 +410,6 @@ priv fn build_wire_prompt(
         to_harness: to_harness.clone(),
         original_goal,
         recent_turns,
-        max_bytes: 4096u64,
     })
     compose_prompt(.Some(summary), prompt)
 }
@@ -966,7 +960,7 @@ priv fn Runtime.drive(
                             std.Log.warn("ignored invalid thread usage report", [.Uint("thread", dest.thread.value)])
                             false
                         }
-                        Error.Locked | Error.Interrupted | Error.Stale | Error.Storage | Error.Unavailable => {
+                        Error.Locked | Error.Stale | Error.Storage | Error.Unavailable => {
                             std.Log.warn("failed to persist thread usage; retaining for retry", [.Uint("thread", dest.thread.value)])
                             Worker.restore_usage_if_empty(mut workers[index], move u)
                             false
@@ -982,7 +976,7 @@ priv fn Runtime.drive(
         if !bg_text.is_empty() {
             pool.push_warm_output(dest, bg_text)
             if active.is_none() && !failed {
-                for retired in pool.mark_background(dest, now) { to_close.push(retired) }
+                pool.mark_background(dest)
             }
         }
 
@@ -1403,7 +1397,7 @@ priv fn serve_loop(
 ) needs { DiscordTransport, sql.Db, sql.sqlite.Sqlite, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
     let r = Runtime.open(lock, sock_path, ops.config.machine, ops.config.agents, .Some(blob_dir.clone()))?
     let workers = Vec.new_linear<Worker>()
-    let pool = WarmPool.new(ops.config.warm)
+    let pool = WarmPool.new(ops.config.idle_timeout_ns)
     let discord = DiscordDriver.new(ops.config.discord.view_of())
     defer DiscordDriver.close(move discord)
     let run_exit: ServeExit = try {
@@ -1411,7 +1405,6 @@ priv fn serve_loop(
         .Ok
     } catch {
         Error.Locked => .Runtime(.Locked)
-        Error.Interrupted => .Runtime(.Interrupted)
         Error.Stale => .Runtime(.Stale)
         Error.Storage => .Runtime(.Storage)
         Error.Unavailable => .Runtime(.Unavailable)
@@ -1442,7 +1435,6 @@ priv fn open_store_and_serve(
         }
     } catch {
         Error.Locked => fail .Locked
-        Error.Interrupted => fail .Interrupted
         Error.Stale => fail .Stale
         Error.Storage => fail .Storage
         Error.Unavailable => fail .Unavailable
@@ -1479,7 +1471,6 @@ pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, st
                     .Ok
                 } catch {
                     Error.Locked => .Runtime(.Locked)
-                    Error.Interrupted => .Runtime(.Interrupted)
                     Error.Stale => .Runtime(.Stale)
                     Error.Storage => .Runtime(.Storage)
                     Error.Unavailable => .Runtime(.Unavailable)

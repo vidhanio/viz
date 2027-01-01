@@ -93,8 +93,7 @@ fn show_command(thread: TargetRef, mode: ShowMode, limit_opt: Option<PageLimit>,
         return
     }
     let t = c.locate(key)?
-    let default_limit: u64 = if mode is .Latest { viz.core.PAGE_SIZE } else { 24 }
-    let limit = if limit_opt is .Some(parsed) { parsed.value } else { default_limit }
+    let limit = if limit_opt is .Some(parsed) { parsed.value } else { 24u64 }
     let query = match mode {
         .Full | .Latest => viz.core.client.page(t.thread, .Before, 0, limit)
         .Before(entry) => viz.core.client.page(t.thread, .Before, entry.value, limit)
@@ -149,7 +148,7 @@ fn history(key: str, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz
         let all: Vec<Entry> = []
         let cursor: u64 = 0
         while cursor < last {
-            let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, std.num.min(viz.core.PAGE_SIZE, last - cursor)))?
+            let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, last - cursor))?
             let page_entries = entries_from_page(page)
             if page_entries.is_empty() { fail .Transport(.Closed("")) }
             let next_cursor = cursor
@@ -166,7 +165,7 @@ fn history(key: str, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz
     let out = std.io.StdoutWriter.new()
     let cursor: u64 = 0
     while cursor < last {
-        let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, std.num.min(viz.core.PAGE_SIZE, last - cursor)))?
+        let page = link.read(mut c, viz.core.client.page(t.thread, .After, cursor, last - cursor))?
         if page.entries.is_empty() { fail .Transport(.Closed("")) }
         let next_cursor = write_transcript(page, mut out)?
         if next_cursor <= cursor { fail .Transport(.Closed("")) }
@@ -179,17 +178,7 @@ priv struct TurnState {
     priv label: str
     priv exit_code: Option<u8>
     priv output: str
-    priv output_bytes: u64
     priv diagnostic: str
-}
-
-fn find_assistant_entry_text(page: view viz.core.Page) -> Option<str> {
-    for e in page.entries {
-        if e.kind == .Assistant {
-            return .Some(e.text.clone())
-        }
-    }
-    .None
 }
 
 priv fn turn_state_from_page(page: view viz.core.Page) -> TurnState fails { viz.runtime.wire.Failure } {
@@ -209,12 +198,10 @@ priv fn turn_state_from_page(page: view viz.core.Page) -> TurnState fails { viz.
         .Cancelled => .Some(EXIT_CANCELLED)
         .Interrupted => .Some(EXIT_INTERRUPTED)
     }
-    let full_len = assistant_text.len()
     TurnState {
         label: status.as_str(),
         exit_code,
         output: move assistant_text,
-        output_bytes: full_len,
         diagnostic,
     }
 }
@@ -234,7 +221,6 @@ priv fn follow_state(c: viz.core.client.Client, project_id: Option<u64>, thread_
             label: item.status.as_str(),
             exit_code,
             output: item.output.clone(),
-            output_bytes: std.num.max(item.output_bytes, item.output.len()),
             diagnostic: item.diagnostic.clone(),
         })
     }
@@ -307,23 +293,6 @@ priv fn emit_follow_slice(text: str, json: bool, mut full_output: str) needs { s
 
 priv const FOLLOW_LONG_POLL_MS: u64 = 5_000u64
 
-priv fn recover_turn_output(
-    thread: viz.core.Thread,
-    turn: u64,
-    offset: u64,
-    json: bool,
-    mut full_output: str,
-    mut link: viz.runtime.wire.PeerLink,
-    mut c: viz.core.client.Client,
-) -> u64 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
-    let page = link.read(mut c, viz.core.client.page(thread, .Turn, turn, viz.core.PAGE_SIZE))?
-    if find_assistant_entry_text(page) is .Some(auth) && auth.len() > offset {
-        emit_follow_slice(auth[offset..auth.len()], json, mut full_output)?
-        return auth.len()
-    }
-    offset
-}
-
 fn follow_sent(
     project_id: Option<u64>,
     thread_id: u64,
@@ -342,14 +311,14 @@ fn follow_sent(
             .Some(live) => .Some(live)
             .None => {
                 if c.snapshot().revision.value >= turn {
-                    let page = link.read(mut c, viz.core.client.page(thread, .Turn, turn, viz.core.PAGE_SIZE))?
+                    let page = link.read(mut c, viz.core.client.page(thread, .Turn, turn, std.i64.MAX.to_u64()))?
                     .Some(turn_state_from_page(page)?)
                 } else {
                     .None
                 }
             }
         }
-        // Emit any newly arrived live streamed chunks (unbounded past 32 KiB).
+        // Emit any newly arrived live streamed chunks.
         for chunk in chunks {
             if chunk.offset == offset {
                 emit_follow_slice(chunk.text, json, mut full_output)?
@@ -360,33 +329,17 @@ fn follow_sent(
                     emit_follow_slice(chunk.text[(offset - chunk.offset)..chunk.text.len()], json, mut full_output)?
                     offset = end
                 }
-            } else {
-                // Gap (e.g. after snapshot fallback): fill missing prefix cleanly.
-                let filled = false
-                if maybe_state is .Some(st) && chunk.offset <= st.output.len() {
-                    emit_follow_slice(st.output[offset..chunk.offset], json, mut full_output)?
-                    offset = chunk.offset
-                    emit_follow_slice(chunk.text, json, mut full_output)?
-                    offset += chunk.text.len()
-                    filled = true
-                }
-                if !filled {
-                    offset = recover_turn_output(thread, turn, offset, json, mut full_output, mut link, mut c)?
-                    let end = chunk.offset + chunk.text.len()
-                    if end > offset && chunk.offset <= offset {
-                        emit_follow_slice(chunk.text[(offset - chunk.offset)..chunk.text.len()], json, mut full_output)?
-                        offset = end
-                    }
-                }
+            } else if maybe_state is .Some(st) && chunk.offset <= st.output.len() {
+                emit_follow_slice(st.output[offset..chunk.offset], json, mut full_output)?
+                offset = chunk.offset
+                emit_follow_slice(chunk.text, json, mut full_output)?
+                offset += chunk.text.len()
             }
         }
         if maybe_state is .Some(state) {
             if state.output.len() > offset {
                 emit_follow_slice(state.output[offset..state.output.len()], json, mut full_output)?
                 offset = state.output.len()
-            }
-            if state.output_bytes > offset {
-                offset = recover_turn_output(thread, turn, offset, json, mut full_output, mut link, mut c)?
             }
             if state.exit_code.is_none() && has_pending_question(c, project_id, thread_id) {
                 let current_out: view str = if json { full_output } else { state.output }
