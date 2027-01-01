@@ -565,3 +565,127 @@ fn live_discord_setup() -> LiveDiscordSetup {
     }
     LiveDiscordSetup { bus, rest_in, rest_out_tx, ws_cmd_in }
 }
+
+// --- Deterministic in-memory transport layer backed by `discord.LocalDiscord` ---
+
+/// In-memory Gateway + REST test double state backing `LocalDiscordTransport`.
+pub struct LocalDiscordNet {
+    pub server: discord.LocalDiscord
+    priv next_handle: u64 = 1u64
+    pub open_handles: Set<u64> = Set.new<u64>()
+    pub closed_count: u64 = 0u64
+    pub queues: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
+    priv pending_close: Map<u64, Option<u16>> = Map.new<u64, Option<u16>>()
+    priv rest_done: Vec<RestCompletion> = []
+    pub fail_next_ws_open: bool = false
+}
+
+pub fn LocalDiscordNet.new(move server: discord.LocalDiscord) -> LocalDiscordNet {
+    LocalDiscordNet { server }
+}
+
+pub fn LocalDiscordNet.broadcast_pending(mut net: LocalDiscordNet) {
+    let frames = net.server.drain_gateway_frames()
+    if frames.is_empty() { return }
+    for hid in net.open_handles.items_view() {
+        let q = net.queues.remove(hid) ?? []
+        for f in frames { q.push(f.clone()) }
+        net.queues.insert(hid, q)
+    }
+}
+
+pub fn LocalDiscordNet.push_raw_frame(mut net: LocalDiscordNet, frame: str) {
+    for hid in net.open_handles.items_view() {
+        let q = net.queues.remove(hid) ?? []
+        q.push(frame.clone())
+        net.queues.insert(hid, q)
+    }
+}
+
+/// Deterministic `DiscordTransport` Blood layer wired against `discord.LocalDiscord`
+/// for zero-network runtime and acceptance tests.
+pub layer LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<LocalDiscordNet>>): DiscordTransport {
+    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest) fails { DiscordTransportError } {
+        net.with_mutex { mut st =>
+            let resp = st.server.execute_rest(req)
+            st.broadcast_pending()
+            st.rest_done.push(RestCompletion {
+                connector: connector.clone(),
+                id,
+                result: .Ok(resp),
+            })
+        }
+    }
+
+    fn poll_rest() -> Option<RestCompletion> {
+        net.with_mutex { mut st =>
+            st.rest_done.try_remove(0u64)
+        }
+    }
+
+    fn ws_open(_name: str, _url: str) -> GatewayHandle fails { DiscordTransportError } {
+        let opened: Option<GatewayHandle> = net.with_mutex { mut st =>
+            if st.fail_next_ws_open {
+                st.fail_next_ws_open = false
+                return .None
+            }
+            let id = st.next_handle
+            st.next_handle += 1u64
+            let _ = st.open_handles.insert(id)
+            let hello = st.server.connect_gateway(10_000u64)
+            st.queues.insert(id, [hello])
+            .Some(GatewayHandle { id })
+        }
+        let .Some(handle) = opened else {
+            fail DiscordTransportError { detail: "local ws_open injected failure" }
+        }
+        handle
+    }
+
+    fn ws_poll(handle: GatewayHandle) -> GatewayPoll {
+        net.with_mutex { mut st =>
+            if !st.open_handles.contains(handle.id) {
+                return .Closed(.None)
+            }
+            st.broadcast_pending()
+            let q = st.queues.remove(handle.id) ?? []
+            if q.try_remove(0u64) is .Some(frame) {
+                st.queues.insert(handle.id, q)
+                return .Frame(frame)
+            }
+            st.queues.insert(handle.id, q)
+            if st.pending_close.remove(handle.id) is .Some(code) {
+                let _ = st.open_handles.remove(handle.id)
+                let _ = st.queues.remove(handle.id)
+                st.closed_count += 1u64
+                return .Closed(code)
+            }
+            .Empty
+        }
+    }
+
+    fn ws_send(handle: GatewayHandle, frame: str) fails { DiscordTransportError } {
+        let ok = net.with_mutex { mut st =>
+            if !st.open_handles.contains(handle.id) { return false }
+            let reply = st.server.handle_gateway_frame(frame)
+            let q = st.queues.remove(handle.id) ?? []
+            for f in reply.frames { q.push(f.clone()) }
+            st.queues.insert(handle.id, q)
+            if reply.close_code is .Some(code) {
+                st.pending_close.insert(handle.id, .Some(code))
+            }
+            true
+        }
+        if !ok { fail DiscordTransportError { detail: "local gateway handle closed" } }
+    }
+
+    fn ws_close(handle: GatewayHandle) {
+        net.with_mutex { mut st =>
+            if st.open_handles.remove(handle.id) {
+                let _ = st.queues.remove(handle.id)
+                let _ = st.pending_close.remove(handle.id)
+                st.closed_count += 1u64
+            }
+        }
+    }
+}

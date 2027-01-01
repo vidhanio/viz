@@ -22,7 +22,13 @@ test target="pure":
       changed)
         mapfile -t files < <(git diff --name-only HEAD; git ls-files --others --exclude-standard)
         blood_files=()
-        for f in "${files[@]}"; do [[ "$f" == *.blood ]] && blood_files+=("$f"); done
+        for f in "${files[@]}"; do
+          [[ "$f" == *.blood ]] || continue
+          case "$(basename "$f")" in
+            package.blood|workspace.blood) continue ;;
+          esac
+          blood_files+=("$f")
+        done
         if [ "${#blood_files[@]}" -eq 0 ]; then
           exec blood test --skip-tag host --skip-tag process app pkg src tools/lab
         fi

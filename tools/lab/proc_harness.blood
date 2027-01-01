@@ -9,6 +9,12 @@ priv layer ProcHost = {
     std.sys.Clock.Live, std.sys.Random.Live,
 }
 
+priv layer ProcNetHost = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+    std.sys.Clock.Live, std.sys.Random.Live,
+    std.sys.Net.Live, std.sys.Unix.Live,
+}
+
 priv struct ProcEnv {
     priv viz_bin: str
     priv agent_bin: str
@@ -317,4 +323,105 @@ priv fn proc_confirm_delete(cfg: ProcEnv, kind: str, key: str, status: u8 = 0) n
     let preview = proc_cli(cfg, [kind.clone(), "delete", key.clone(), "--json"])?
     let token = std.json.Cursor.new(preview).field("confirm")?.as_str()?
     let _ = proc_cli_expect(cfg, [kind.clone(), "delete", key.clone(), "--confirm", token], status)?
+}
+
+priv fn proc_git_env(root: str, extra_env: [(str, str)] = []) -> ProcEnv needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let env: Vec<(str, str)> = [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_AUTHOR_NAME", "Viz Test"),
+        ("GIT_AUTHOR_EMAIL", "test@viz.local"),
+        ("GIT_COMMITTER_NAME", "Viz Test"),
+        ("GIT_COMMITTER_EMAIL", "test@viz.local"),
+    ]
+    for (k, v) in extra_env { env.push((k.clone(), v.clone())) }
+    proc_make_env(root, env.view_of())?
+}
+
+priv fn proc_git(cfg: ProcEnv, cwd: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(cfg.env.clone())
+    cmd.timeout_ns = std.time.seconds(10).ns.to_u64()
+    let out = std.sys.Process.run_status(cmd)?
+    assert(!out.timed_out)
+    assert(out.status == .Code { code: 0 })
+    out.stdout
+}
+
+priv fn proc_prepend_path(cfg: ProcEnv, bin_dir: str) -> ProcEnv {
+    let out = cfg.clone()
+    let updated: Vec<str> = []
+    let found = false
+    for entry in cfg.env {
+        if (try std.text.strip_prefix(entry, "PATH=")) is .Ok(rest) {
+            updated.push("PATH=$bin_dir:$rest")
+            found = true
+        } else {
+            updated.push(entry.clone())
+        }
+    }
+    if !found { updated.push("PATH=$bin_dir") }
+    out.env = updated
+    out
+}
+
+priv fn proc_stdio_cmd(cfg: ProcEnv) -> std.sys.Command {
+    let cmd = proc_build_cmd(cfg, ["server", "stdio"])
+    cmd.timeout_ns = 0
+    cmd
+}
+
+priv fn proc_install_ssh_shim(shim_dir: str, remote_cfg: ProcEnv) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(shim_dir)?
+    let bash = proc_bash()?
+    let shim_path = std.path.join(shim_dir, "ssh")
+    // Verify production build_ssh_command passes `-- remote.test viz server stdio`,
+    // then exec the real test `viz server stdio` targeting Server 2's isolated VIZ_STATE.
+    let script = """
+#!$bash
+set -eu
+seen_sep=0
+dest=""
+for arg in "$$@"; do
+  if [ "$$seen_sep" -eq 1 ]; then
+    dest="$$arg"
+    break
+  fi
+  if [ "$$arg" = "--" ]; then
+    seen_sep=1
+  fi
+done
+if [ "$$dest" != "remote.test" ]; then
+  echo "unexpected ssh destination: $$dest" >&2
+  exit 255
+fi
+export VIZ_STATE="${remote_cfg.state}"
+export VIZ_CONFIG="${remote_cfg.config}"
+exec "${remote_cfg.viz_bin}" server stdio
+"""
+    proc_write_exec(shim_path, script)?
+}
+
+priv fn proc_write_machine_config(
+    cfg: ProcEnv,
+    machine_id: u64,
+    remote_section: str = "",
+    record_cwd: bool = false,
+) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let bash = proc_bash()?
+    let harness = std.path.join(cfg.root, "agent")
+    let cwd_line = if record_cwd { "pwd >> \"$$HOME/worker_dirs\"\n" } else { "" }
+    proc_write_exec(
+        harness,
+        "#!$bash\necho $$$$ >> \"$$HOME/children\"\n${cwd_line}exec \"${cfg.agent_bin}\"\n",
+    )?
+    let enc_harness = std.json.encode(harness)
+    let cfg_text = "machine_id = $machine_id\ndefault_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_harness\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
+    if !remote_section.is_empty() {
+        cfg_text.push("\n")
+        cfg_text.push(remote_section)
+    }
+    std.sys.write_text(cfg.config, cfg_text)?
 }

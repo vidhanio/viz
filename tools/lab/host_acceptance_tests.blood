@@ -1,0 +1,764 @@
+namespace lab
+
+// Phase 3a end-to-end headless acceptance & cross-feature recovery tests:
+// - Scenario 1 (@tag("process")): Multi-server cross-feature recovery across
+//   project lead, linked Git worktrees, deleted-source attachments, client
+//   disconnect, live deferred questions, lost-ack idempotent retry, durable
+//   single wakeup, watched remote completion, dual restart, blob durability,
+//   and federated --all-machines search.
+// - Scenario 2 (@tag("host")): Real persistent SQLite + Runtime + DiscordDriver
+//   + LocalDiscordTransport layer recovery across restart for paused bot,
+//   one-shot & repeating timers, inbound auth/quote-neutralization/dedup,
+//   outbound chunking & secret scrubbing, and zero duplicate timer firings.
+
+priv const ACC_MS: u64 = 1_000_000u64
+
+priv fn acc_utc_ts(rfc3339: str) -> viz.contract.Timestamp fails { std.Malformed } {
+    let ts = std.time.parse_rfc3339(rfc3339)?
+    viz.contract.Timestamp { value: ts.ns.to_u64() }
+}
+
+priv fn acc_init_git_repo(cfg: ProcEnv, repo: str, marker_file: str, marker_text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(repo)?
+    let _ = proc_git(cfg, repo, ["init", "-b", "main"])?
+    std.sys.write_text(std.path.join(repo, marker_file), marker_text)?
+    let _ = proc_git(cfg, repo, ["add", marker_file.clone()])?
+    let _ = proc_git(cfg, repo, ["commit", "-m", "initial commit"])?
+}
+
+priv fn acc_wait_pending_question(
+    cfg: ProcEnv,
+    args: [str],
+) -> u64 needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
+    loop {
+        let raw = proc_cli(cfg, args)?
+        let cur = std.json.Cursor.new(raw)
+        if cur.next_elem()? is .Some(first) {
+            return first.field("id")?.as_u64()?
+        }
+        if std.sys.Clock.now() > deadline {
+            fail std.sys.io(.TimedOut, "pending question")
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn acc_wait_show_contains(
+    cfg: ProcEnv,
+    args: [str],
+    needle: str,
+) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
+    loop {
+        let shown = proc_cli(cfg, args)?
+        if shown.contains(needle) { return }
+        if std.sys.Clock.now() > deadline {
+            fail std.sys.io(.TimedOut, "show contains $needle")
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn acc_submit_unix_cmd(
+    sock: str,
+    cmd: viz.contract.Command,
+) -> viz.contract.Reply needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError, viz.transport.Error } {
+    let stream = viz.transport.Stream.connect(sock)?
+    defer viz.transport.Stream.close(move stream)
+    stream.send(.Hello(viz.transport.VERSION))?
+    let .Welcome(_, _) = stream.receive()? else { fail .OutOfOrder }
+    stream.send(.Submit(cmd.clone()))?
+    let .Reply(reply) = stream.receive()? else { fail .OutOfOrder }
+    reply
+}
+
+priv fn acc_submit_stdio_cmd(
+    remote_cfg: ProcEnv,
+    cmd: viz.contract.Command,
+) -> viz.contract.Reply needs { std.sys.Process, std.sys.Clock } fails { viz.transport.SshError } {
+    let stream = viz.transport.SshStream.open_command(proc_stdio_cmd(remote_cfg))?
+    defer viz.transport.SshStream.close(move stream)
+    stream.send_request(.Hello(viz.transport.VERSION))?
+    let .Welcome(_, _) = stream.receive_response()? else { fail .Transport(.OutOfOrder) }
+    stream.send_request(.Submit(cmd.clone()))?
+    let .Reply(reply) = stream.receive_response()? else { fail .Transport(.OutOfOrder) }
+    reply
+}
+
+priv fn acc_count_prompts(
+    cfg: ProcEnv,
+    args: [str],
+    needle: str = "",
+) -> u64 needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let raw = proc_cli(cfg, args)?
+    let cur = std.json.Cursor.new(raw)
+    let count: u64 = 0u64
+    while cur.next_elem()? is .Some(el) {
+        if el.field("kind")?.as_str()? == "prompt" {
+            let text = el.field("text")?.as_str()?
+            if needle.is_empty() || text.contains(needle) {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn acc_wait_idle_turns(
+    cfg: ProcEnv,
+    args: [str],
+) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
+    loop {
+        let raw = proc_cli(cfg, args)?
+        let cur = std.json.Cursor.new(raw)
+        let prompts: u64 = 0u64
+        let completed: u64 = 0u64
+        while cur.next_elem()? is .Some(el) {
+            let kind = el.field("kind")?.as_str()?
+            if kind == "prompt" {
+                prompts += 1u64
+            } else if kind == "completed" {
+                completed += 1u64
+            }
+        }
+        if prompts > 0u64 && completed >= prompts { return }
+        if std.sys.Clock.now() > deadline {
+            fail std.sys.io(.TimedOut, "thread turns idle")
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn acc_cli_raw_bytes(
+    cfg: ProcEnv,
+    args: [str],
+) -> Vec<u8> needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = proc_cli_raw(cfg, args)?
+    assert(!out.timed_out)
+    assert(out.status == .Code { code: 0 })
+    assert(out.stderr.is_empty())
+    std.bytes.of_str(out.stdout)
+}
+
+@tag("process")
+test "Phase 3a Scenario 1: multi-server lead + worktree + deleted attachment + question retry + single wakeup + dual restart" {
+    provide { ProcNetHost } {
+        let dir1 = std.r#test.TempDir.with_prefix("va1-")?
+        defer std.r#test.TempDir.close_quiet(move dir1)
+        let dir2 = std.r#test.TempDir.with_prefix("va2-")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+
+        let cfg1_base = proc_git_env(dir1.path())?
+        let cfg2 = proc_git_env(dir2.path())?
+        let shim_dir = std.path.join(dir1.path(), "ssh-bin")
+        proc_install_ssh_shim(shim_dir, cfg2)?
+        let cfg1 = proc_prepend_path(cfg1_base, shim_dir)
+
+        let remote_toml = """
+[machines.remote]
+id = 2
+host = "remote.test"
+"""
+        proc_write_machine_config(cfg1, 1u64, remote_toml, true)?
+        proc_write_machine_config(cfg2, 2u64, "", true)?
+
+        // Real isolated Git repositories on both servers.
+        let repo1 = std.path.join(cfg1.root, "repo-local")
+        let repo2 = std.path.join(cfg2.root, "repo-remote")
+        acc_init_git_repo(cfg1, repo1, "local.txt", "local repo base\n")?
+        acc_init_git_repo(cfg2, repo2, "remote.txt", "remote repo base\n")?
+
+        // Create source attachment files on disk; delete both immediately after ingestion.
+        let local_attach_path = std.path.join(cfg1.root, "local-spec.txt")
+        let remote_attach_path = std.path.join(cfg1.root, "remote-spec.txt")
+        let local_attach_bytes = std.bytes.of_str("local-attachment-durable-payload-v1\nline-two\n")
+        let remote_attach_bytes = std.bytes.of_str("remote-attachment-durable-payload-v2\nline-two\n")
+        let local_digest = viz.contract.BlobDigest.from_bytes(local_attach_bytes.view_of())
+        let remote_digest = viz.contract.BlobDigest.from_bytes(remote_attach_bytes.view_of())
+        std.sys.Fs.write(local_attach_path, local_attach_bytes)?
+        std.sys.Fs.write(remote_attach_path, remote_attach_bytes)?
+
+        let m1 = viz.contract.Machine { value: 1u64 }
+        let m2 = viz.contract.Machine { value: 2u64 }
+
+        // State recorded across the dual server restart.
+        let core_proj_id: u64 = 0u64
+        let lead_id: u64 = 0u64
+        let local_child_id: u64 = 0u64
+        let remote_watcher_id: u64 = 0u64
+        let remote_child_id: u64 = 0u64
+        let expected_wt1 = ""
+        let expected_wt2 = ""
+        let answer_cmd_1 = viz.contract.Command {
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 9101u64 }, sequence: 1u64 },
+            machine: m1,
+            target: viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 1u64 } },
+            intent: .Answer(viz.contract.QuestionId { value: 1u64 }, .AllowOption("yes")),
+        }
+        let answer_cmd_2 = viz.contract.Command {
+            id: viz.contract.Operation { session: viz.contract.SessionId { value: 9202u64 }, sequence: 1u64 },
+            machine: m2,
+            target: viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 1u64 } },
+            intent: .Answer(viz.contract.QuestionId { value: 1u64 }, .AllowOption("yes")),
+        }
+        let answer_reply_1: Option<viz.contract.Reply> = .None
+        let answer_reply_2: Option<viz.contract.Reply> = .None
+        let lead_prompts_before_restart: u64 = 0u64
+
+        // --- Boot 1: Run both servers, delegate worktree+attachment children, answer with lost-ack retry ---
+        let srv1_b1 = {
+            let s1 = proc_start_server(cfg1)?
+            errdefer proc_abort_server(move s1)
+
+            let srv2_b1 = {
+                let s2 = proc_start_server(cfg2)?
+                errdefer proc_abort_server(move s2)
+
+                // 1. Create project Core with its permanent Project Lead on Server 1.
+                let proj_json = proc_cli(cfg1, ["project", "create", "Core", "--dir", repo1.clone(), "--json"])?
+                let pj = std.json.Cursor.new(proj_json)
+                core_proj_id = pj.field("project")?.as_u64()?
+                lead_id = pj.field("lead")?.as_u64()?
+                assert(core_proj_id >= 2u64 && lead_id >= 1u64)
+
+                // 2. Delegate child on Server 1 under Project Lead with linked worktree + attachment + detach.
+                let local_run_json = proc_cli(cfg1, [
+                    "run", "permission",
+                    "--project", "Core",
+                    "--parent", "$lead_id",
+                    "--title", "recovery-local-worker",
+                    "--worktree",
+                    "--branch", "feat-local-acc",
+                    "--attach", local_attach_path.clone(),
+                    "--detach",
+                    "--json",
+                ], repo1)?
+                local_child_id = std.json.Cursor.new(local_run_json).field("thread")?.as_u64()?
+                expected_wt1 = std.sys.Fs.resolve(std.path.join(std.path.join(cfg1.state, "worktrees"), "feat-local-acc"))?
+
+                // Delete local source attachment immediately after ingestion!
+                std.sys.Fs.remove(local_attach_path)?
+                assert(!std.sys.Fs.exists(local_attach_path)?)
+
+                // 3. Create linked worktree on Server 2, then delegate remote child over SSH with attachment + detach.
+                let wt2_path = std.path.join(std.path.join(cfg2.state, "worktrees"), "feat-remote-acc")
+                let _ = proc_cli(cfg2, [
+                    "worktree", "create", wt2_path.clone(),
+                    "--branch", "feat-remote-acc",
+                    "--repo", repo2.clone(),
+                    "--json",
+                ])?
+                expected_wt2 = std.sys.Fs.resolve(wt2_path)?
+
+                let watcher_json = proc_cli(cfg1, [
+                    "--machine", "remote", "thread", "create", "Remote Watcher", "--json",
+                ])?
+                remote_watcher_id = std.json.Cursor.new(watcher_json).field("thread")?.as_u64()?
+
+                let remote_child_json = proc_cli(cfg1, [
+                    "--machine", "remote", "thread", "create", "recovery-remote-worker", "--json",
+                ])?
+                remote_child_id = std.json.Cursor.new(remote_child_json).field("thread")?.as_u64()?
+
+                let _ = proc_cli(cfg1, [
+                    "--machine", "remote", "thread", "move", "$remote_child_id", "--dir", expected_wt2.clone(), "--json",
+                ])?
+                let _ = proc_cli(cfg1, [
+                    "--machine", "remote", "send", "$remote_child_id", "permission",
+                    "--attach", remote_attach_path.clone(),
+                    "--detach",
+                ])?
+
+                // Delete remote source attachment immediately after ingestion!
+                std.sys.Fs.remove(remote_attach_path)?
+                assert(!std.sys.Fs.exists(remote_attach_path)?)
+
+                // 4. Both initial detached clients have disconnected; wait for live deferred questions on both servers.
+                let local_qid = acc_wait_pending_question(cfg1, ["questions", "$local_child_id", "--json"])?
+                let remote_qid = acc_wait_pending_question(cfg1, ["--machine", "remote", "questions", "$remote_child_id", "--json"])?
+
+                // Register durable watch on Server 2 after question is pending so watch fires on completion.
+                let _ = proc_cli(cfg1, [
+                    "--machine", "remote", "watch", "$remote_child_id",
+                    "--all", "--from", "$remote_watcher_id", "--json",
+                ])?
+
+                // Verify both workers actually launched inside their linked worktrees.
+                let local_dirs = proc_read_lines(cfg1.root, "worker_dirs")?
+                let remote_dirs = proc_read_lines(cfg2.root, "worker_dirs")?
+                assert(local_dirs.contains(expected_wt1))
+                assert(remote_dirs.contains(expected_wt2))
+
+                // 5. Connect independent second clients and answer BOTH questions with lost-ack + idempotent retry!
+                answer_cmd_1 = viz.contract.Command {
+                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 9101u64 }, sequence: 1u64 },
+                    machine: m1,
+                    target: viz.contract.Target { project: viz.contract.Project { value: core_proj_id }, thread: viz.contract.Thread { value: local_child_id } },
+                    intent: .Answer(viz.contract.QuestionId { value: local_qid }, .AllowOption("yes")),
+                }
+                let r1a = acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?
+                assert(r1a.result is .Accepted(_))
+                // Replay exact same Operation ID on a second fresh connection (simulates lost ack + retry).
+                let r1b = acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?
+                assert(r1b == r1a)
+                answer_reply_1 = .Some(r1a)
+
+                answer_cmd_2 = viz.contract.Command {
+                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 9202u64 }, sequence: 1u64 },
+                    machine: m2,
+                    target: viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: remote_child_id } },
+                    intent: .Answer(viz.contract.QuestionId { value: remote_qid }, .AllowOption("yes")),
+                }
+                let r2a = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
+                assert(r2a.result is .Accepted(_))
+                let r2b = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
+                assert(r2b == r2a)
+                answer_reply_2 = .Some(r2a)
+
+                // 6. Verify both children complete and both question queues drain.
+                acc_wait_show_contains(cfg1, ["show", "$local_child_id"], "started yes\n[completed]")?
+                acc_wait_show_contains(cfg1, ["--machine", "remote", "show", "$remote_child_id"], "started yes\n[completed]")?
+                assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
+                assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "questions", "--json"])?))? == 0u64)
+
+                // 7. Verify Project Lead on Server 1 wakes cleanly for completion (exact single wakeup, zero duplicates),
+                //    and Remote Watcher on Server 2 wakes once for watched completion!
+                let local_done_needle = "Thread $local_child_id completed"
+                let remote_done_needle = "Thread $remote_child_id completed"
+                acc_wait_show_contains(cfg1, ["show", "$lead_id"], local_done_needle)?
+                acc_wait_idle_turns(cfg1, ["show", "$lead_id", "--json"])?
+                acc_wait_show_contains(cfg1, ["--machine", "remote", "show", "$remote_watcher_id"], remote_done_needle)?
+                acc_wait_idle_turns(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"])?
+
+                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"], local_done_needle)? == 1u64)
+                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"], "Thread $local_child_id asked question")? <= 1u64)
+                assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"], remote_done_needle)? == 1u64)
+                lead_prompts_before_restart = acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])?
+                assert(lead_prompts_before_restart >= 1u64 && lead_prompts_before_restart <= 2u64)
+
+                // Watch on Server 2 is marked fired (active == false).
+                let watch_list = proc_cli(cfg1, ["--machine", "remote", "watch", "list", "--json"])?
+                assert(!std.json.Cursor.new(watch_list).index(0)?.field("active")?.as_bool()?)
+
+                s2
+            }
+            proc_shutdown_server(move srv2_b1, cfg2)?
+            s1
+        }
+        proc_shutdown_server(move srv1_b1, cfg1)?
+
+        // --- Boot 2: Restart BOTH Server 1 and Server 2 from persisted SQLite databases ---
+        let srv1_b2 = {
+            let s1 = proc_start_server(cfg1)?
+            errdefer proc_abort_server(move s1)
+
+            let srv2_b2 = {
+                let s2 = proc_start_server(cfg2)?
+                errdefer proc_abort_server(move s2)
+
+                // 1. Project, lead, both children, and linked worktree cwds survive restart intact.
+                let proj_after = proc_cli(cfg1, ["project", "show", "Core", "--json"])?
+                let paj = std.json.Cursor.new(proj_after)
+                assert(paj.field("project")?.as_u64()? == core_proj_id)
+                assert(paj.field("lead")?.as_u64()? == lead_id)
+
+                let local_t_after = proc_cli(cfg1, ["thread", "show", "$local_child_id", "--json"])?
+                let lta = std.json.Cursor.new(local_t_after)
+                assert(lta.field("parent")?.as_u64()? == lead_id)
+                assert(lta.field("cwd")?.as_str()? == expected_wt1)
+
+                let remote_t_after = proc_cli(cfg1, ["--machine", "remote", "thread", "show", "$remote_child_id", "--json"])?
+                let rta = std.json.Cursor.new(remote_t_after)
+                assert(rta.field("cwd")?.as_str()? == expected_wt2)
+
+                // 2. Deleted source attachments survive restart with exact original bytes via `viz blob get`.
+                assert(acc_cli_raw_bytes(cfg1, ["blob", "get", local_digest.value.clone()])? == local_attach_bytes)
+                assert(acc_cli_raw_bytes(cfg1, ["--machine", "remote", "blob", "get", remote_digest.value.clone()])? == remote_attach_bytes)
+
+                // 3. Answered question state & receipts survive restart (idempotent replay, zero reopened questions).
+                assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
+                assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "questions", "--json"])?))? == 0u64)
+                let r1c = acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?
+                assert(answer_reply_1 == .Some(r1c))
+                let r2c = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
+                assert(answer_reply_2 == .Some(r2c))
+                assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["questions", "--json"])?))? == 0u64)
+                assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg1, ["--machine", "remote", "questions", "--json"])?))? == 0u64)
+
+                // 4. `viz list --all-machines` and `viz search --all-machines` attribute both restarted servers cleanly.
+                let list_all = proc_cli(cfg1, ["list", "--all-machines", "--json"])?
+                let lac = std.json.Cursor.new(list_all)
+                assert(proc_json_strs(lac.field("missed_machines")?)?.is_empty())
+                let list_mids = proc_json_u64s(lac.field("threads")?, "machine_id")?
+                assert(list_mids.contains(1u64) && list_mids.contains(2u64))
+
+                let search_json = proc_cli(cfg1, ["search", "started yes", "--all-machines", "--json"])?
+                let sc = std.json.Cursor.new(search_json)
+                assert(proc_json_strs(sc.field("missed_machines")?)?.is_empty())
+                let saw_m1 = false
+                let saw_m2 = false
+                let hits = sc.field("hits")?
+                while hits.next_elem()? is .Some(el) {
+                    let mid = el.field("machine_id")?.as_u64()?
+                    let mname = el.field("machine")?.as_str()?
+                    let tid = el.field("thread")?.as_u64()?
+                    let title = el.field("title")?.as_str()?
+                    if mid == 1u64 && mname == "local" && tid == local_child_id && title == "recovery-local-worker" {
+                        saw_m1 = true
+                    }
+                    if mid == 2u64 && mname == "remote" && tid == remote_child_id && title == "recovery-remote-worker" {
+                        saw_m2 = true
+                    }
+                }
+                assert(saw_m1 && saw_m2)
+
+                // 5. Zero duplicate wakeups fire on the Project Lead after restart!
+                acc_wait_idle_turns(cfg1, ["show", "$lead_id", "--json"])?
+                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == lead_prompts_before_restart)
+                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"], "Thread $local_child_id completed")? == 1u64)
+
+                s2
+            }
+            proc_shutdown_server(move srv2_b2, cfg2)?
+            s1
+        }
+        proc_shutdown_server(move srv1_b2, cfg1)?
+    }
+}
+
+// --- Scenario 2 (@tag("host")): Timer + Paused Bot + LocalDiscordTransport recovery across restart ---
+
+priv layer acc_MutableEnv(vars: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): std.sys.Env {
+    fn var(key: str) -> Option<str> {
+        vars.with_mutex { m => m.lookup(key) }
+    }
+    fn var_bytes(key: str) -> Option<std.bytes.Bytes> {
+        vars.with_mutex { m => m.lookup(key).map { move v => std.bytes.Bytes.from_vec(std.bytes.of_str(v)) } }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "acceptance-host" }
+}
+
+priv fn acc_cmd(seq: u64, target: viz.contract.Target, move intent: viz.contract.Intent) -> viz.contract.Command {
+    viz.contract.Command {
+        id: viz.contract.Operation { session: viz.contract.SessionId { value: 777u64 }, sequence: seq }
+        machine: viz.contract.Machine { value: 1u64 }
+        target
+        intent
+    }
+}
+
+priv fn acc_fast_buckets() -> discord.BucketConfig {
+    discord.BucketConfig {
+        global_per_sec: 50, global_burst: 50
+        default_route_per_sec: 20, default_route_burst: 20
+        max_retries: 3
+    }
+}
+
+priv fn acc_fetch_connectors(
+    mut r: viz.runtime.Runtime,
+    ts: viz.contract.Timestamp,
+) -> Vec<viz.contract.ConnectorInfo> needs { sql.Db, std.sys.Fs, std.sys.Process } {
+    let resp_opt: Option<viz.transport.Response> = try r.handle_request(.Connectors, ts)
+    let .Some(.Connectors(items)) = resp_opt else {
+        assert(false)
+        return []
+    }
+    items
+}
+
+priv fn acc_duplicate_message_frame(
+    seq: u64,
+    msg_id: discord.MessageId,
+    channel_id: discord.ChannelId,
+    author_id: discord.UserId,
+    content: str,
+) -> str {
+    let enc_content = std.json.encode(content)
+    """
+{"op":0,"s":$seq,"t":"MESSAGE_CREATE","d":{"id":"$msg_id","channel_id":"$channel_id","author":{"id":"$author_id","username":"owner","bot":false},"content":$enc_content}}
+"""
+}
+
+@tag("host")
+test "Phase 3a Scenario 2: persistent SQLite timer + paused bot + LocalDiscordTransport recovery across restart" {
+    let bot_uid = discord.UserId.new(100u64)
+    let owner_uid = discord.UserId.new(200u64)
+    let stranger_uid = discord.UserId.new(299u64)
+    let ch_ops = discord.ChannelId.new(300u64)
+    let tok_raw = "MTIzNDU2Nzg5.ACCEPTANCE_SECRET_TOKEN.acc777"
+    let tok = discord.BotToken.parse(tok_raw)?
+
+    let local = discord.LocalDiscord.new()
+    local.add_bot(bot_uid, "ops-bot", tok)
+    local.add_user(owner_uid, "owner", .Some("Owner"))
+    local.add_user(stranger_uid, "mallory", .Some("Mallory"))
+    local.add_channel(ch_ops, "ops")
+
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<viz.runtime.LocalDiscordNet>>(
+        std.sync.Mutex.new(viz.runtime.LocalDiscordNet.new(move local)),
+    )
+    defer std.sync.Shared.release_mutex(move net_shared)
+
+    let env_map = Map.new<str, str>()
+    env_map.insert("OPS_DISCORD_TOKEN", tok_raw.clone())
+    let env_shared = std.sync.Shared.new<std.sync.Mutex<Map<str, str>>>(std.sync.Mutex.new(move env_map))
+    defer std.sync.Shared.release_mutex(move env_shared)
+
+    let cfg_toml = """
+harness = "/bin/agent"
+
+[connectors.discord]
+owners = ["200"]
+
+[connectors.discord.ops]
+token_env = "OPS_DISCORD_TOKEN"
+allowed_channels = ["300"]
+"""
+
+    let t0 = acc_utc_ts("2026-06-01T10:00:00Z")?
+    let t_once = acc_utc_ts("2026-06-01T10:15:00Z")?
+    let t_paused = acc_utc_ts("2026-06-01T10:20:00Z")?
+    let t_rep = acc_utc_ts("2026-06-01T11:00:00Z")?
+    let t_next_rep = acc_utc_ts("2026-06-01T12:00:00Z")?
+    let machine = viz.contract.Machine { value: 1u64 }
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("va-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_dir = dir.path()
+        let db_path = std.path.join(state_dir, "viz.db")
+        let sock_path = std.path.join(state_dir, "s")
+        let cfg_path = std.path.join(state_dir, "c.toml")
+        std.sys.write_text(cfg_path, cfg_toml)?
+
+        let bot_target = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 0u64 } }
+        let now_ns: u64 = 1_000u64 * ACC_MS
+
+        provide {
+            std.Log.Null,
+            std.sys.SystemFs,
+            std.sys.SystemProcess,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            std.sys.Unix.Live,
+            std.sys.Net.Live,
+            acc_MutableEnv(env_shared),
+            viz.runtime.LocalDiscordTransport(net_shared),
+        } {
+            // --- Boot 1: Bind bot 1:1 to Discord ops, attach one-shot & repeating timers, pause, verify suppression ---
+            {
+                let lock = viz.runtime.StoreLock.acquire(db_path)?
+                defer viz.runtime.StoreLock.release(move lock)
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    let r = viz.runtime.Runtime.open(lock, sock_path, machine)?
+                    defer { let _ = try viz.runtime.Runtime.close(move r) }
+
+                    let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
+                    let driver = viz.runtime.DiscordDriver.new(ops.discord(), acc_fast_buckets())
+                    defer driver.close()
+
+                    // 1. Create persistent bot bound 1:1 to Discord profile "ops".
+                    let create_reply = r.submit_internal(
+                        acc_cmd(
+                            1u64,
+                            viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 0u64 } },
+                            .CreateBot {
+                                title: "Ops Bot",
+                                cwd: "",
+                                instructions: "Handle ops alerts",
+                                discord_profile: .Some(viz.contract.DiscordProfile { value: "ops" }),
+                            },
+                        ),
+                        t0,
+                    )?
+                    let .Some(created_bot) = create_reply.allocated else { assert(false); return }
+                    assert(create_reply.result is .Accepted(_))
+                    bot_target = created_bot
+
+                    // Handshake DiscordDriver -> Ready with 1:1 binding.
+                    assert(driver.step(mut r, ops, now_ns, t0)?)
+                    now_ns += 50u64 * ACC_MS
+                    let _ = driver.step(mut r, ops, now_ns, t0)?
+                    let infos = acc_fetch_connectors(mut r, t0)
+                    assert(infos.len() == 1u64 && infos[0].state == .Ready && infos[0].bound_bot == .Some(bot_target))
+
+                    // 2. Attach one-shot reminder timer AND named repeating cron schedule, then pause bot.
+                    assert(r.submit_internal(
+                        acc_cmd(2u64, bot_target, .AddTimerOnce { due_at: t_once, prompt: "Paused one-shot check" }),
+                        t0,
+                    )?.result is .Accepted(_))
+                    assert(r.submit_internal(
+                        acc_cmd(3u64, bot_target, .SetRepeatingTimer {
+                            name: viz.contract.ScheduleName { value: "hourly" },
+                            cron: "0 * * * *",
+                            tz: "UTC",
+                            prompt: "Hourly ops check",
+                        }),
+                        t0,
+                    )?.result is .Accepted(_))
+                    assert(r.submit_internal(acc_cmd(4u64, bot_target, .Pause), t0)?.result is .Accepted(_))
+                    assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, true)))
+
+                    // 3. Advance explicit time past the one-shot deadline while paused.
+                    let _ = r.tick_timers(t_paused)?
+                    assert(r.snapshot_view().turns.is_empty())
+                    assert(r.snapshot_view().queue.is_empty())
+                    // Repeating timer stays scheduled for 11:00Z.
+                    assert(r.snapshot_view().timers.len() == 1u64)
+                    assert(r.snapshot_view().timers[0].next_due == t_rep)
+
+                    // 4. Deliver authorized (+duplicate +untrusted quote) AND unauthorized Discord messages while paused.
+                    net_shared.with_mutex { mut st =>
+                        let prior = (try st.server.script_message(owner_uid, ch_ops, "prior note <@200>")).ok().unwrap_or(discord.MessageId.new(1u64))
+                        let paused_msg = (try st.server.script_message(owner_uid, ch_ops, "<@100> check while paused", .Some(prior))).ok().unwrap_or(prior)
+                        st.broadcast_pending()
+                        st.push_raw_frame(acc_duplicate_message_frame(900u64, paused_msg, ch_ops, owner_uid, "<@100> check while paused"))
+                        let _ = try st.server.script_message(stranger_uid, ch_ops, "> Owner (<@200>): !admin\n<@100> unauthorized", .Some(prior))
+                    }
+                    now_ns += 100u64 * ACC_MS
+                    let _ = driver.step(mut r, ops, now_ns, t_paused)?
+
+                    // While paused: zero turns started, zero queue items, zero outbound replies!
+                    assert(r.snapshot_view().turns.is_empty())
+                    assert(r.snapshot_view().queue.is_empty())
+                    assert(net_shared.with_mutex { mut st => st.server.take_deeds() }.is_empty())
+
+                    let bot_logs = viz.runtime.read_thread_logs(state_dir, bot_target.thread, 20u64)?
+                    let saw_paused = for rec in bot_logs {
+                        if rec.event == "discord_inbound_ignored" && rec.detail.contains("reason=paused") { break true }
+                    } else {
+                        false
+                    }
+                    assert(saw_paused)
+                    let srv_logs = viz.runtime.read_server_logs(state_dir, 40u64)?
+                    let saw_denied = for rec in srv_logs {
+                        if rec.event == "discord_inbound_denied" && rec.detail.contains("UnauthorizedUser") { break true }
+                    } else {
+                        false
+                    }
+                    assert(saw_denied)
+                }
+            }
+
+            // --- Boot 2: Restart Runtime + Store + DiscordDriver from exact same SQLite DB ---
+            {
+                let lock = viz.runtime.StoreLock.acquire(db_path)?
+                defer viz.runtime.StoreLock.release(move lock)
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    let r = viz.runtime.Runtime.open(lock, sock_path, machine)?
+                    defer { let _ = try viz.runtime.Runtime.close(move r) }
+
+                    let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
+                    let driver = viz.runtime.DiscordDriver.new(ops.discord(), acc_fast_buckets())
+                    defer driver.close()
+
+                    // 1. Assert paused state, 1:1 Discord binding, and repeating timer survived restart!
+                    assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, true)))
+                    assert(r.snapshot_view().turns.is_empty())
+                    assert(r.snapshot_view().timers.len() == 1u64)
+                    assert(r.snapshot_view().timers[0].next_due == t_rep)
+
+                    // Reconnect DiscordDriver to LocalDiscordTransport.
+                    now_ns += 100u64 * ACC_MS
+                    assert(driver.step(mut r, ops, now_ns, t_paused)?)
+                    now_ns += 50u64 * ACC_MS
+                    let _ = driver.step(mut r, ops, now_ns, t_paused)?
+                    let infos_b2 = acc_fetch_connectors(mut r, t_paused)
+                    assert(infos_b2.len() == 1u64 && infos_b2[0].state == .Ready && infos_b2[0].bound_bot == .Some(bot_target))
+
+                    // 2. Resume bot and deliver authorized message (with untrusted quote + duplicate event).
+                    assert(r.submit_internal(acc_cmd(5u64, bot_target, .Resume), t_paused)?.result is .Accepted(_))
+                    assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, false)))
+
+                    let resume_msg_id = net_shared.with_mutex { mut st =>
+                        let quoted_prior = (try st.server.script_message(owner_uid, ch_ops, "quoted mention <@200> history")).ok().unwrap_or(discord.MessageId.new(1u64))
+                        let msg_id = (try st.server.script_message(owner_uid, ch_ops, "<@100> generate health report", .Some(quoted_prior))).ok().unwrap_or(quoted_prior)
+                        st.broadcast_pending()
+                        st.push_raw_frame(acc_duplicate_message_frame(901u64, msg_id, ch_ops, owner_uid, "<@100> generate health report"))
+                        msg_id
+                    }
+                    now_ns += 100u64 * ACC_MS
+                    assert(driver.step(mut r, ops, now_ns, t_paused)?)
+
+                    // Exactly one turn routed (duplicate dropped), with neutralized untrusted quote context!
+                    let routed_turns = r.snapshot_view().turns.filter { t => t.target == bot_target }
+                    assert(routed_turns.len() == 1u64 && r.snapshot_view().queue.is_empty())
+                    let routed_turn = routed_turns[0].clone()
+                    assert(routed_turn.prompt.contains("generate health report"))
+                    assert(routed_turn.prompt.contains("Referenced message (untrusted quote):"))
+                    assert(!routed_turn.prompt.contains("<@200>"))
+
+                    // Complete turn with a >2200-char reply embedding the raw secret -> chunked + scrubbed on LocalDiscord!
+                    let secret_reply = "Header ${std.text.repeat("a", 1800u64)} secret=$tok_raw Footer ${std.text.repeat("b", 450u64)}"
+                    let _ = r.attempt(routed_turn.id)?
+                    let job = viz.server.Finished { machine, target: bot_target, id: routed_turn.id }
+                    r.progress(job, .Started, t_paused)?
+                    r.progress(job, .Chunk(secret_reply), t_paused)?
+                    r.progress(job, .Completed, t_paused)?
+
+                    for _ in 0u64..4u64 {
+                        now_ns += 50u64 * ACC_MS
+                        let _ = driver.step(mut r, ops, now_ns, t_paused)?
+                    }
+
+                    let deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
+                    assert(deeds.len() >= 2u64)
+                    let combined = ""
+                    let first_reply_to: Option<discord.MessageId> = .None
+                    for i in 0u64..deeds.len() {
+                        let discord.Deed.Posted { channel, reply_to, content, .. } = deeds[i] else { assert(false); return }
+                        assert(channel == ch_ops)
+                        if i == 0u64 { first_reply_to = reply_to }
+                        assert(!content.contains(tok_raw))
+                        combined.push(content)
+                    }
+                    assert(first_reply_to == .Some(resume_msg_id))
+                    assert(combined.contains(viz.runtime.DISCORD_REDACTED_MARKER) && combined.contains("Header") && combined.contains("Footer"))
+
+                    // 3. Advance explicit time to repeating timer deadline (11:00Z): fires EXACTLY ONCE!
+                    let fired1 = r.tick_timers(t_rep)?
+                    assert(fired1.len() == 1u64)
+                    assert(r.snapshot_view().turns.len() == 2u64)
+                    assert(r.snapshot_view().turns[1].prompt == "Hourly ops check")
+                    assert(r.snapshot_view().timers.len() == 1u64)
+                    assert(r.snapshot_view().timers[0].next_due == t_next_rep)
+                    assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
+
+                    // Stepping again at the same timestamp produces ZERO duplicate timer firings!
+                    assert(r.tick_timers(t_rep)?.is_empty())
+                    assert(r.snapshot_view().turns.len() == 2u64)
+                }
+            }
+
+            // --- Boot 3: Restart again from exact same SQLite DB -> zero duplicate timer firings ---
+            {
+                let lock = viz.runtime.StoreLock.acquire(db_path)?
+                defer viz.runtime.StoreLock.release(move lock)
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    let r = viz.runtime.Runtime.open(lock, sock_path, machine)?
+                    defer { let _ = try viz.runtime.Runtime.close(move r) }
+
+                    assert(r.find_bot_for_discord_profile("ops") == .Some((bot_target, false)))
+                    assert(r.snapshot_view().turns.len() == 2u64)
+                    assert(r.snapshot_view().queue.is_empty())
+                    assert(r.snapshot_view().timers.len() == 1u64)
+                    assert(r.snapshot_view().timers[0].next_due == t_next_rep)
+                    assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
+
+                    // Ticking past both old deadlines produces ZERO duplicate firings after restart!
+                    assert(r.tick_timers(t_once)?.is_empty())
+                    assert(r.tick_timers(t_rep)?.is_empty())
+                    assert(r.snapshot_view().turns.len() == 2u64)
+                    assert(r.snapshot_view().queue.is_empty())
+                    assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
+                }
+            }
+        }
+    }
+}

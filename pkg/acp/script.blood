@@ -123,12 +123,16 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
                 frames.push(update("{\"sessionUpdate\":\"usage_update\",\"used\":3,\"size\":10,\"cost\":{\"amount\":0.2,\"currency\":\"USD\"}}")?)
                 frames.push(update("{\"sessionUpdate\":\"future\",\"value\":42}")?)
             }
+            let cmd_key = match (try text.find("\n[Attachment:")) {
+                .Ok(pos) => text[0..pos].clone()
+                .Err(_) => text.clone()
+            }
             frames.push(chunk("started")?)
-            if text == "permission" || text == "form" || text == "url" {
-                a.asking = text.clone()
+            if cmd_key == "permission" || cmd_key == "form" || cmd_key == "url" {
+                a.asking = cmd_key.clone()
                 a.held = .Some(id)
-                let method = if text == "permission" { "session/request_permission" } else { "elicitation/create" }
-                let body = match text {
+                let method = if cmd_key == "permission" { "session/request_permission" } else { "elicitation/create" }
+                let body = match cmd_key {
                     "permission" => {
                         let subject = if a.v2 { "\"title\":\"Run?\"" } else { "\"toolCall\":{\"title\":\"Run?\",\"toolCallId\":\"tool\"}" }
                         "{\"sessionId\":\"s\",$subject,\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}"
@@ -137,7 +141,7 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
                     _ => "{\"sessionId\":\"s\",\"mode\":\"url\",\"message\":\"Open?\",\"url\":\"https://example.invalid\",\"elicitationId\":\"url\"}"
                 }
                 frames.push(jsonrpc.encode_request(jsonrpc.Request.with_params_raw(jsonrpc.Id.str("question"), move method, move body)?)?)
-            } else if text == "hold" {
+            } else if cmd_key == "hold" {
                 a.held = .Some(id)
             } else {
                 let version = if a.v2 { "v2" } else { "v1" }
