@@ -660,8 +660,17 @@ priv fn prepare(
 ) -> Proposal fails { viz.transport.Error } {
     let plan = s.state.decide(cmd, now, viz.server.DecideContext { directory_ok, repeating_next_due, blobs })
     if plan.reply_view().result == .Refused(.Capacity) { fail .Limit }
-    if plan.records() && (!plan.reply_view().taken.is_empty() || !plan.reply_view().halted.is_empty()) {
-        viz.transport.check_reply_fits(plan.reply())?
+    if plan.records() {
+        if !plan.reply_view().taken.is_empty() || !plan.reply_view().halted.is_empty() {
+            viz.transport.check_reply_fits(plan.reply())?
+        }
+        if plan.queue_snapshot_view() is .Some(q) {
+            let queued_bytes: u64 = 0u64
+            for item in q {
+                queued_bytes = queued_bytes.saturating_add(item.prompt.len())
+            }
+            if queued_bytes > viz.transport.MAX_FRAME / 2u64 { fail .Limit }
+        }
     }
     Proposal { plan, now, directory_ok, repeating_next_due, blobs }
 }

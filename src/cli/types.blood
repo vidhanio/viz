@@ -158,13 +158,13 @@ impl cli.Value for DirArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Non-empty harness, preset, model, or effort identifier (1..=128 bytes).
+/// Non-empty harness, preset, model, or effort identifier.
 @derive(Eq)
 pub struct AgentNameArg { pub value: str }
 
 pub fn AgentNameArg.parse(text: str) -> AgentNameArg fails { cli.ValueError } {
-    if text.trim().is_empty() || text.len() > 128 || text.contains("\0") {
-        fail cli.ValueError { text: text.clone(), expected: "a non-empty name (at most 128 bytes)", detail: "" }
+    if text.trim().is_empty() || text.contains("\0") {
+        fail cli.ValueError { text: text.clone(), expected: "a non-empty name", detail: "" }
     }
     AgentNameArg { value: text.clone() }
 }
@@ -172,7 +172,7 @@ pub fn AgentNameArg.parse(text: str) -> AgentNameArg fails { cli.ValueError } {
 impl cli.Value for AgentNameArg {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        AgentNameArg.parse(last_text(move texts, "a non-empty name (at most 128 bytes)")?)?
+        AgentNameArg.parse(last_text(move texts, "a non-empty name")?)?
     }
     fn choices() -> Vec<str> { [] }
 }
@@ -329,13 +329,13 @@ impl cli.Value for TimerNameArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Non-empty 5-field cron expression argument (at most 128 bytes).
+/// Non-empty 5-field cron expression argument.
 @derive(Eq)
 pub struct CronArg { pub value: str }
 
 pub fn CronArg.parse(text: str) -> CronArg fails { cli.ValueError } {
     let trimmed = text.trim()
-    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains("\0") {
+    if trimmed.is_empty() || trimmed.contains("\0") {
         fail cli.ValueError { text: text.clone(), expected: "a non-empty 5-field cron expression", detail: "" }
     }
     CronArg { value: trimmed }
@@ -349,13 +349,13 @@ impl cli.Value for CronArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Non-empty IANA timezone argument (at most 128 bytes).
+/// Non-empty IANA timezone argument.
 @derive(Eq)
 pub struct TzArg { pub value: str }
 
 pub fn TzArg.parse(text: str) -> TzArg fails { cli.ValueError } {
     let trimmed = text.trim()
-    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains("\0") || trimmed.contains(" ") {
+    if trimmed.is_empty() || trimmed.contains("\0") || trimmed.contains(" ") {
         fail cli.ValueError { text: text.clone(), expected: "an IANA timezone name (e.g. UTC or America/New_York)", detail: "" }
     }
     TzArg { value: trimmed }

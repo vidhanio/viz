@@ -12,13 +12,13 @@ priv fn validate(msg: Message) fails { Error } {
             if cmd.id.session.value == 0 || cmd.id.sequence == 0 { fail .Malformed }
         }
         .Ask(.GetBlob(digest)) => validate_blob_digest(digest)?
-        .Ask(.DiscordSend { channel_id, content, attachments, .. }) => {
-            if channel_id == 0 { fail .Malformed }
+        .Ask(.DiscordSend { channel_id, reply_to, content, attachments, .. }) => {
+            if channel_id == 0 || reply_to == .Some(0u64) { fail .Malformed }
             for d in attachments { validate_blob_digest(d)? }
             if content.trim().is_empty() && attachments.is_empty() { fail .Malformed }
         }
-        .Ask(.DiscordRead { channel_id, limit, .. }) => {
-            if channel_id == 0 { fail .Malformed }
+        .Ask(.DiscordRead { channel_id, limit, before, .. }) => {
+            if channel_id == 0 || before == .Some(0u64) { fail .Malformed }
             if limit == 0 || limit > viz.contract.MAX_DISCORD_MESSAGES { fail .Limit }
         }
         .Ask(.DiscordReact { channel_id, message_id, emoji, .. }) => {

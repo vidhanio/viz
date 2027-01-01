@@ -431,7 +431,6 @@ test "models and thread set parse flags and enforce validation" {
     assert_usage_error(["thread", "set", "1"])
     assert_usage_error(["thread", "set", "1", "--model", ""])
     assert_usage_error(["models", "--harness", "   "])
-    assert((try AgentNameArg.parse(std.text.repeat("a", 129))).is_err())
 }
 
 test "usage parses scope flags, enforces conflicts, and formats human and json output" {

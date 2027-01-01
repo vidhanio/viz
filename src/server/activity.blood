@@ -23,18 +23,8 @@ pub fn State.record_task(mut s: State, move task: viz.contract.BackgroundTask) {
 /// Appends an agent notice or unsolicited background output attributed to its originating session.
 pub fn State.record_notice(mut s: State, move notice: viz.contract.NoticeEntry) {
     if notice.title.is_empty() { return }
-    let clean = viz.contract.NoticeEntry {
-        target: notice.target,
-        severity: notice.severity,
-        title: notice.title,
-        harness: notice.harness,
-        model: notice.model,
-        session_gen: notice.session_gen,
-        background: notice.background,
-        created_at: notice.created_at,
-    }
-    s.snapshot.push_notice(clean.clone())
-    s.push_delta(.Notice(clean))
+    s.snapshot.push_notice(notice.clone())
+    s.push_delta(.Notice(move notice))
 }
 
 /// Replaces the advertised agent slash commands for `target` for the active session generation.

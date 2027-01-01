@@ -185,8 +185,6 @@ pub fn SubscriptionBook.hydrate(
     book
 }
 
-pub fn SubscriptionBook.watch_count(b: SubscriptionBook) -> u64 { b.watches.len() }
-
 pub fn SubscriptionBook.pending_count(b: SubscriptionBook) -> u64 { b.pending.len() }
 
 pub fn SubscriptionBook.delivered_count(b: SubscriptionBook) -> u64 { b.delivered.len() }

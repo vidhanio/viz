@@ -230,10 +230,6 @@ priv fn decode_rolling_stderr(buf: [u8]) -> str {
     std.text.from_utf8_lossy(buf[start..buf.len])
 }
 
-priv fn format_unknown_steer_note(other: str) -> str {
-    "steering returned unknown outcome ($other)"
-}
-
 priv fn build_worker_env(target: viz.contract.Target, routing: WorkerRoutingEnv, overrides: [(str, str)] = []) -> Vec<str> needs { std.sys.Env } {
     merge_worker_env(std.sys.Env.vars().view_of(), target, routing, overrides)
 }
@@ -886,7 +882,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                         if other == "missed" || other == "promptRequired" || other == "idle" {
                             w.pending_steer_result = .Some((qid, .Missed, viz.server.NOTE_MISSED))
                         } else {
-                            w.pending_steer_result = .Some((qid, .Halted, format_unknown_steer_note(other)))
+                            w.pending_steer_result = .Some((qid, .Halted, "steering returned unknown outcome ($other)"))
                         }
                     }
                 }
