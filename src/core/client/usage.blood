@@ -1,0 +1,119 @@
+namespace viz.core.client
+
+/// Aggregated token totals and exact per-currency costs.
+@derive(Eq)
+pub struct UsageSummary {
+    pub threads: Vec<viz.core.ThreadUsageView> = []
+    pub currencies: Vec<viz.core.CurrencyTotalView> = []
+    pub missing_cost_threads: u64 = 0
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+}
+
+priv fn parse_decimal(text: str) -> decimal.Decimal {
+    try { decimal.Decimal.parse(text.trim())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => decimal.Decimal.ZERO
+    }
+}
+
+priv fn add_decimal(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal {
+    try { a.checked_add(b)? } catch {
+        std.Overflow {} => a.saturating_add(b)
+    }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Exact base-10 addition of two decimal strings via `decimal.Decimal`.
+/// Preserves the wider fractional precision (e.g. `"0.10" + "0.20" == "0.30"`)
+/// with zero binary floating-point drift.
+pub fn add_decimal_text(a: str, b: str) -> str {
+    add_decimal(parse_decimal(a), parse_decimal(b)).to_str()
+}
+
+@derive(Copy)
+priv struct CurrencyAcc {
+    priv total: decimal.Decimal
+    priv counted_threads: u64
+}
+
+/// Summarizes an arbitrary `UsageSnapshot` (such as an on-demand `Request.Usage` response)
+/// optionally scoped to a project or thread subtree using `catalog.subtree`.
+pub fn summarize_usage_snapshot(
+    usage: view viz.core.UsageSnapshot
+    catalog: view viz.core.Catalog
+    scope: Option<viz.core.Target> = .None
+) -> UsageSummary {
+    let scoped_targets: Option<Set<viz.core.Target>> = match scope {
+        .None => .None
+        .Some(target) if target.project.is_none() && target.thread.value == 0 => .None
+        .Some(target) => {
+            let allowed = Set.new<viz.core.Target>()
+            for t in catalog.subtree(target) {
+                let _ = allowed.insert(t)
+            }
+            .Some(allowed)
+        }
+    }
+
+    let threads: Vec<viz.core.ThreadUsageView> = []
+    let by_currency = Map.new<viz.core.CurrencyCode, CurrencyAcc>()
+    let missing_cost_threads: u64 = 0
+    let input_tokens: u64 = 0
+    let output_tokens: u64 = 0
+
+    for entry in usage.threads {
+        if scoped_targets is .Some(allowed) && !allowed.contains(entry.target) {
+            continue
+        }
+        threads.push(entry.clone())
+        input_tokens = saturating_add_u64(input_tokens, entry.input_tokens)
+        output_tokens = saturating_add_u64(output_tokens, entry.output_tokens)
+        if entry.cost is .Some(cost) {
+            let parsed = parse_decimal(cost.amount)
+            if by_currency.get_view(cost.currency) is .Some(acc) {
+                by_currency.insert(cost.currency.clone(), CurrencyAcc {
+                    total: add_decimal(acc.total, parsed)
+                    counted_threads: acc.counted_threads + 1
+                })
+            } else {
+                by_currency.insert(cost.currency.clone(), CurrencyAcc {
+                    total: parsed
+                    counted_threads: 1
+                })
+            }
+        } else {
+            missing_cost_threads += 1
+        }
+    }
+
+    let currencies: Vec<viz.core.CurrencyTotalView> = []
+    by_currency.for_each { currency, acc =>
+        currencies.push(viz.core.CurrencyTotalView {
+            currency: currency.clone()
+            total: acc.total.to_str()
+            counted_threads: acc.counted_threads
+        })
+    }
+    currencies.sort_by { a, b => a.currency.cmp(b.currency) }
+
+    UsageSummary {
+        threads
+        currencies
+        missing_cost_threads
+        input_tokens
+        output_tokens
+    }
+}
+
+/// Projects all observed thread usage reports.
+pub fn Client.usage_view(c: Client) -> UsageSummary {
+    summarize_usage_snapshot(c.view.usage, c.view.catalog, .None)
+}
+
+/// Projects usage reports scoped to `scope` (project when `thread == 0`, subtree otherwise).
+pub fn Client.tree_usage(c: Client, scope: viz.core.Target) -> UsageSummary {
+    summarize_usage_snapshot(c.view.usage, c.view.catalog, .Some(scope))
+}

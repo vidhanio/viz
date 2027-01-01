@@ -1,11 +1,11 @@
 Package {
     name: "viz"
     version: "0.2.0"
-    src: "app"
+    src: "src/cli"
     entry: "viz.main"
     caps: [.Env, .Stdio, .Clock, .Fs, .Random, .Net, .Process, .Scheduler]
     deps: [
+        Dep { name: "viz.core" }
         Dep { name: "viz.runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "viz.cli" }
     ]
 }

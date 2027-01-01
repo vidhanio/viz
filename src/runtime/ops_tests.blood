@@ -3,9 +3,9 @@ namespace viz.runtime
 // Phase 2k Core tests: ThreadLogStore offline JSONL diagnostic log writing and bounded reading.
 
 test "ThreadLogStore writes per-thread JSONL via MemFs and reads offline" {
-    let t1 = viz.contract.Thread { value: 1u64 }
-    let t2 = viz.contract.Thread { value: 2u64 }
-    let t99 = viz.contract.Thread { value: 99u64 }
+    let t1 = viz.core.Thread { value: 1u64 }
+    let t2 = viz.core.Thread { value: 2u64 }
+    let t99 = viz.core.Thread { value: 99u64 }
 
     provide { std.Log.Null, std.sys.MemFs, std.sys.Clock.Fixed } {
         let ring = log.Ring.Buffer.new(32u64)
@@ -93,7 +93,7 @@ test "ThreadLogStore persists JSONL logs to real TempDir and reads back offline"
         defer std.r#test.TempDir.close(move dir)?
 
         let state_dir = dir.join("state")?
-        let thread = viz.contract.Thread { value: 7u64 }
+        let thread = viz.core.Thread { value: 7u64 }
 
         let store = ThreadLogStore.new(state_dir)
         store.record(LogEvent {
@@ -136,7 +136,7 @@ test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read 
         // 1. Truncated partial JSON trailing line (no newline) is ignored cleanly.
         let truncated = "$line1$line2{\"ts\":\"2026-06-01T10:00:02Z\",\"level\":\"in"
         std.sys.write_text(path, truncated)?
-        let recs = read_thread_logs("/state", viz.contract.Thread { value: 5u64 }, 10u64)?
+        let recs = read_thread_logs("/state", viz.core.Thread { value: 5u64 }, 10u64)?
         assert recs.len() == 2u64
         assert recs[0].event == "ev1"
         assert recs[1].event == "ev2"
@@ -145,13 +145,13 @@ test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read 
         let raw_bytes = std.bytes.of_str("$line1$line2")
         raw_bytes.push(0xc3u8)
         std.sys.Fs.write(path, raw_bytes)?
-        let recs2 = read_thread_logs("/state", viz.contract.Thread { value: 5u64 }, 10u64)?
+        let recs2 = read_thread_logs("/state", viz.core.Thread { value: 5u64 }, 10u64)?
         assert recs2.len() == 2u64
         assert recs2[1].event == "ev2"
 
         // 3. Torn/malformed JSONL line in the middle of the file is skipped cleanly instead of failing the whole read.
         std.sys.write_text(path, "$line1{corrupt-middle}\n$line2")?
-        let recs3 = read_thread_logs("/state", viz.contract.Thread { value: 5u64 }, 10u64)?
+        let recs3 = read_thread_logs("/state", viz.core.Thread { value: 5u64 }, 10u64)?
         assert recs3.len() == 2u64
         assert recs3[0].event == "ev1"
         assert recs3[1].event == "ev2"
@@ -159,7 +159,7 @@ test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read 
         // 4. Bounded tail read caps bytes read and drops partial head line cleanly.
         std.sys.write_text(path, "$line1$line2$line3")?
         let window_bytes = line2.len() + line3.len() + 10u64
-        let bounded = ops_read_log_file_bounded(path, .Some(viz.contract.Thread { value: 5u64 }), 10u64, window_bytes)?
+        let bounded = ops_read_log_file_bounded(path, .Some(viz.core.Thread { value: 5u64 }), 10u64, window_bytes)?
         assert bounded.len() == 2u64
         assert bounded[0].event == "ev2"
         assert bounded[1].event == "ev3"

@@ -1,7 +1,5 @@
 namespace viz.runtime
 
-pub const MAX_WIRE_FRAME: u64 = viz.transport.MAX_FRAME
-
 @derive(Copy, Eq, Show)
 pub enum Error { Locked, Interrupted, Stale, Storage, Unavailable }
 
@@ -27,12 +25,12 @@ pub linear struct Runtime {
     priv store: Store
     priv state_dir: str
     priv blobs: BlobStore
-    priv listener: viz.transport.Listener
+    priv listener: viz.runtime.wire.Listener
     priv zones: Map<str, time.TimeZone>
-    priv pending_answers: Vec<(viz.contract.Target, viz.contract.QuestionId, viz.contract.AnswerValue)> = []
-    priv pending_cancels: Vec<(viz.contract.Target, viz.contract.TaskId, viz.contract.TaskKind, viz.contract.SessionGen)> = []
-    priv pending_wipes: Vec<viz.contract.Target> = []
-    priv connector_statuses: Vec<viz.contract.ConnectorInfo> = []
+    priv pending_answers: Vec<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = []
+    priv pending_cancels: Vec<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = []
+    priv pending_wipes: Vec<viz.core.Target> = []
+    priv connector_statuses: Vec<viz.core.ConnectorInfo> = []
     priv stopped: bool = false
 }
 
@@ -68,10 +66,10 @@ priv fn cleanup_stale_socket(socket: str) needs { std.sys.Fs, std.sys.Unix, std.
 pub fn Runtime.open(
     lock: StoreLock,
     socket: str,
-    machine: viz.contract.Machine,
-    agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {},
+    machine: viz.core.Machine,
+    agents: viz.core.AgentCatalog = viz.core.AgentCatalog {},
     blob_dir: Option<str> = .None,
-    blob_limits: viz.contract.BlobLimits = viz.contract.BlobLimits {},
+    blob_limits: viz.core.BlobLimits = viz.core.BlobLimits {},
 ) -> Runtime needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Error } {
     let cwd = if lock.existed {
         ""
@@ -97,26 +95,26 @@ pub fn Runtime.open(
         let _ = load_timezone_cached(mut zones, mut store.missing_zones, tz)
     }
     cleanup_stale_socket(socket)?
-    let listener = viz.transport.Listener.bind(socket)?
+    let listener = viz.runtime.wire.Listener.bind(socket)?
     Runtime { store, state_dir, blobs, listener, zones }
 }
 
-pub fn Runtime.set_connector_statuses(mut r: Runtime, move statuses: Vec<viz.contract.ConnectorInfo>) {
+pub fn Runtime.set_connector_statuses(mut r: Runtime, move statuses: Vec<viz.core.ConnectorInfo>) {
     r.connector_statuses = move statuses
 }
 
-pub fn Runtime.connector_statuses(r: Runtime) -> Vec<viz.contract.ConnectorInfo> {
+pub fn Runtime.connector_statuses(r: Runtime) -> Vec<viz.core.ConnectorInfo> {
     let catalog = r.store.state.snapshot_view().catalog
-    let out: Vec<viz.contract.ConnectorInfo> = Vec.with_capacity(r.connector_statuses.len())
+    let out: Vec<viz.core.ConnectorInfo> = Vec.with_capacity(r.connector_statuses.len())
     for info in r.connector_statuses {
-        let bound_bot: Option<viz.contract.Target> = for t in catalog.threads {
-            if t.kind == .Bot && t.discord_profile == .Some(viz.contract.DiscordProfile { value: info.name.clone() }) {
+        let bound_bot: Option<viz.core.Target> = for t in catalog.threads {
+            if t.kind == .Bot && t.discord_profile == .Some(viz.core.DiscordProfile { value: info.name.clone() }) {
                 break .Some(t.target)
             }
         } else {
             .None
         }
-        out.push(viz.contract.ConnectorInfo {
+        out.push(viz.core.ConnectorInfo {
             name: info.name.clone(),
             enabled: info.enabled,
             state: info.state,
@@ -129,7 +127,7 @@ pub fn Runtime.connector_statuses(r: Runtime) -> Vec<viz.contract.ConnectorInfo>
     out
 }
 
-pub fn Runtime.find_bot_for_discord_profile(r: Runtime, profile: str) -> Option<(viz.contract.Target, bool)> {
+pub fn Runtime.find_bot_for_discord_profile(r: Runtime, profile: str) -> Option<(viz.core.Target, bool)> {
     for t in r.store.state.snapshot_view().catalog.threads {
         if t.kind == .Bot && t.discord_profile is .Some(dp) && dp.value == profile {
             return .Some((t.target, t.paused))
@@ -138,7 +136,7 @@ pub fn Runtime.find_bot_for_discord_profile(r: Runtime, profile: str) -> Option<
     .None
 }
 
-pub fn Runtime.find_discord_profile_for_thread(r: Runtime, thread: viz.contract.Thread) -> Option<str> {
+pub fn Runtime.find_discord_profile_for_thread(r: Runtime, thread: viz.core.Thread) -> Option<str> {
     for t in r.store.state.snapshot_view().catalog.threads {
         if t.target.thread == thread && t.kind == .Bot {
             return t.discord_profile.clone().map { move dp => dp.value }
@@ -152,7 +150,7 @@ struct DiscordUploadError {
     message: str
 }
 
-fn Runtime.stat_discord_upload(r: Runtime, digest: viz.contract.BlobDigest) -> viz.contract.BlobRef needs { sql.Db } fails { DiscordUploadError } {
+fn Runtime.stat_discord_upload(r: Runtime, digest: viz.core.BlobDigest) -> viz.core.BlobRef needs { sql.Db } fails { DiscordUploadError } {
     if !digest.is_valid() {
         fail DiscordUploadError { message: "invalid attachment blob digest" }
     }
@@ -163,7 +161,7 @@ fn Runtime.stat_discord_upload(r: Runtime, digest: viz.contract.BlobDigest) -> v
     }
 }
 
-fn Runtime.read_discord_upload_bytes(r: Runtime, meta: viz.contract.BlobRef, max_bytes: u64) -> discord.FileUpload needs { std.sys.Fs } fails { DiscordUploadError } {
+fn Runtime.read_discord_upload_bytes(r: Runtime, meta: viz.core.BlobRef, max_bytes: u64) -> discord.FileUpload needs { std.sys.Fs } fails { DiscordUploadError } {
     if meta.size_bytes > max_bytes {
         fail DiscordUploadError { message: "attachment '${meta.filename}' exceeds size limit" }
     }
@@ -181,14 +179,14 @@ fn Runtime.read_discord_upload_bytes(r: Runtime, meta: viz.contract.BlobRef, max
     }
 }
 
-pub fn Runtime.write_peer_response(mut r: Runtime, id: viz.transport.PeerId, response: viz.transport.Response, mono_now_ns: u64 = 0u64) needs { std.sys.Net } {
+pub fn Runtime.write_peer_response(mut r: Runtime, id: viz.runtime.wire.PeerId, response: viz.runtime.wire.Response, mono_now_ns: u64 = 0u64) needs { std.sys.Net } {
     let wrote: Option<()> = try r.listener.write(id, response, mono_now_ns)
     if wrote.is_none() {
         r.listener.drop_peer(id)
     }
 }
 
-pub fn Runtime.turn_output_text(r: Runtime, op: viz.contract.Operation) -> Option<str> needs { sql.Db } {
+pub fn Runtime.turn_output_text(r: Runtime, op: viz.core.Operation) -> Option<str> needs { sql.Db } {
     for t in r.store.state.snapshot_view().turns {
         if t.id == op {
             if t.output_truncated {
@@ -204,13 +202,13 @@ pub fn Runtime.turn_output_text(r: Runtime, op: viz.contract.Operation) -> Optio
 
 pub fn Runtime.submit_internal(
     mut r: Runtime,
-    cmd: viz.contract.Command,
-    now: viz.contract.Timestamp,
-) -> viz.contract.Reply needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
+    cmd: viz.core.Command,
+    now: viz.core.Timestamp,
+) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { Error, viz.runtime.wire.Error } {
     if r.stopped { fail Error.Interrupted }
     let repeating_due = compute_repeating_due(cmd, now, mut r.zones, mut r.store.missing_zones)
     let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)
-    let blobs: viz.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
+    let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
     let proposal = prepare(r.store, canon_cmd, now, valid_directory(canon_cmd), repeating_due, blobs)?
     r.stopped = true
     let effects = try {
@@ -235,9 +233,9 @@ pub fn Runtime.submit_internal(
 
 pub fn Runtime.record_usage(
     mut r: Runtime,
-    target: viz.contract.Target,
-    move report: viz.server.UsageReport,
-) -> bool needs { sql.Db } fails { viz.server.CostError, Error } {
+    target: viz.core.Target,
+    move report: viz.core.server.UsageReport,
+) -> bool needs { sql.Db } fails { viz.core.server.CostError, Error } {
     if r.stopped { fail Error.Interrupted }
     if !r.store.state.snapshot_view().catalog.has_thread(target) { return false }
     let applied = r.store.state.record_usage(target, report.clone())?
@@ -247,18 +245,18 @@ pub fn Runtime.record_usage(
     applied
 }
 
-pub fn Runtime.peer_ids(r: Runtime) -> Vec<viz.transport.PeerId> {
+pub fn Runtime.peer_ids(r: Runtime) -> Vec<viz.runtime.wire.PeerId> {
     r.listener.connections()
 }
 
-pub fn Runtime.drop_peer(mut r: Runtime, id: viz.transport.PeerId) needs { std.sys.Net } {
+pub fn Runtime.drop_peer(mut r: Runtime, id: viz.runtime.wire.PeerId) needs { std.sys.Net } {
     r.listener.drop_peer(id)
 }
 
 pub fn Runtime.tick_timers(
     mut r: Runtime,
-    now: viz.contract.Timestamp,
-) -> Vec<(viz.contract.Target, viz.contract.TimerId)> needs { sql.Db, std.sys.Fs } fails { Error } {
+    now: viz.core.Timestamp,
+) -> Vec<(viz.core.Target, viz.core.TimerId)> needs { sql.Db, std.sys.Fs } fails { Error } {
     if r.stopped { fail .Interrupted }
     r.stopped = true
     let fired = r.store.tick_timers(now, mut r.zones)?
@@ -268,8 +266,8 @@ pub fn Runtime.tick_timers(
 
 pub fn Runtime.drain_wakeups(
     mut r: Runtime,
-    now: viz.contract.Timestamp,
-) -> Vec<viz.contract.Target> needs { sql.Db } fails { Error } {
+    now: viz.core.Timestamp,
+) -> Vec<viz.core.Target> needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     r.stopped = true
     let targets = r.store.drain_wakeups(now)?
@@ -282,24 +280,24 @@ pub fn Runtime.close(move r: Runtime) needs { std.sys.Net, std.sys.Fs } fails { 
     listener.close()?
 }
 
-pub fn Runtime.accept(mut r: Runtime, now_ns: u64 = 0u64) -> viz.transport.PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+pub fn Runtime.accept(mut r: Runtime, now_ns: u64 = 0u64) -> viz.runtime.wire.PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.runtime.wire.Error } {
     if r.stopped { fail .Closed }
     r.listener.accept(now_ns)?
 }
 
-pub fn Runtime.sweep_stalled_peers(mut r: Runtime, now_ns: u64) -> Vec<viz.transport.PeerId> needs { std.sys.Net } {
+pub fn Runtime.sweep_stalled_peers(mut r: Runtime, now_ns: u64) -> Vec<viz.runtime.wire.PeerId> needs { std.sys.Net } {
     r.listener.sweep_stalled(now_ns)
 }
 
-pub fn Runtime.snapshot(r: Runtime) -> viz.contract.Snapshot {
+pub fn Runtime.snapshot(r: Runtime) -> viz.core.Snapshot {
     r.store.state.snapshot()
 }
 
-pub fn Runtime.snapshot_view(r: Runtime) -> view viz.contract.Snapshot from { r } {
+pub fn Runtime.snapshot_view(r: Runtime) -> view viz.core.Snapshot from { r } {
     r.store.state.snapshot_view()
 }
 
-pub fn Runtime.work(r: Runtime, id: viz.contract.Operation) -> viz.contract.Command fails { NotFound } {
+pub fn Runtime.work(r: Runtime, id: viz.core.Operation) -> viz.core.Command fails { NotFound } {
     r.store.state.work(id)?
 }
 
@@ -307,13 +305,13 @@ pub fn Runtime.pending_count(r: Runtime) -> u64 {
     r.store.state.pending_count()
 }
 
-pub fn Runtime.attempted(r: Runtime, id: viz.contract.Operation) -> bool {
+pub fn Runtime.attempted(r: Runtime, id: viz.core.Operation) -> bool {
     r.store.state.attempted(id)
 }
 
 priv fn Runtime.commit_plan(
     mut r: Runtime,
-    move plan: viz.server.DeliveryPlan,
+    move plan: viz.core.server.DeliveryPlan,
     binding: Option<Binding> = .None,
 ) needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
@@ -324,7 +322,7 @@ priv fn Runtime.commit_plan(
     r.stopped = false
 }
 
-pub fn Runtime.ask_question(mut r: Runtime, target: viz.contract.Target, kind: viz.contract.QuestionKind, now: viz.contract.Timestamp) -> viz.contract.QuestionId needs { sql.Db } fails { Error } {
+pub fn Runtime.ask_question(mut r: Runtime, target: viz.core.Target, kind: viz.core.QuestionKind, now: viz.core.Timestamp) -> viz.core.QuestionId needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_ask_question(target, kind, now) else { fail .Unavailable }
     let .Some(q) = plan.asked_question() else { fail .Unavailable }
@@ -333,7 +331,7 @@ pub fn Runtime.ask_question(mut r: Runtime, target: viz.contract.Target, kind: v
     qid
 }
 
-pub fn Runtime.withdraw_question(mut r: Runtime, target: viz.contract.Target, id: viz.contract.QuestionId) needs { sql.Db } fails { Error } {
+pub fn Runtime.withdraw_question(mut r: Runtime, target: viz.core.Target, id: viz.core.QuestionId) needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_withdraw_question(target, id) else { return }
     r.commit_plan(move plan)?
@@ -345,19 +343,19 @@ pub fn Runtime.cancel_all_pending_questions(mut r: Runtime) needs { sql.Db } fai
     r.commit_plan(move plan)?
 }
 
-pub fn Runtime.dispatch_queued(mut r: Runtime, target: viz.contract.Target, id: viz.contract.QueueId, now: viz.contract.Timestamp) needs { sql.Db } fails { Error } {
+pub fn Runtime.dispatch_queued(mut r: Runtime, target: viz.core.Target, id: viz.core.QueueId, now: viz.core.Timestamp) needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_dispatch_queued(target, id, now) else { fail .Unavailable }
     r.commit_plan(move plan)?
 }
 
-pub fn Runtime.resolve_steering(mut r: Runtime, target: viz.contract.Target, id: viz.contract.QueueId, outcome: viz.server.SteeringOutcome, note: str = "") needs { sql.Db } fails { Error } {
+pub fn Runtime.resolve_steering(mut r: Runtime, target: viz.core.Target, id: viz.core.QueueId, outcome: viz.core.server.SteeringOutcome, note: str = "") needs { sql.Db } fails { Error } {
     if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_resolve_steering(target, id, outcome, note) else { fail .Unavailable }
     r.commit_plan(move plan)?
 }
 
-pub fn Runtime.attempt(mut r: Runtime, id: viz.contract.Operation) -> viz.contract.Command needs { sql.Db } fails { Error } {
+pub fn Runtime.attempt(mut r: Runtime, id: viz.core.Operation) -> viz.core.Command needs { sql.Db } fails { Error } {
     let .Ok(plan) = try r.store.state.plan_attempt(id) else { fail .Unavailable }
     let .Some(work) = plan.command() else { fail .Unavailable }
     r.commit_plan(move plan)?
@@ -369,8 +367,8 @@ priv fn handle_put_blob(
     bytes: [u8],
     filename: str,
     mime: Option<str>,
-    now: viz.contract.Timestamp,
-) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error } {
+    now: viz.core.Timestamp,
+) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
     match try blobs.put_bytes(bytes, filename, mime, now) {
         .Err(err) => .Refused(err)
         .Ok(stored) => {
@@ -382,8 +380,8 @@ priv fn handle_put_blob(
 
 priv fn handle_get_blob(
     blobs: BlobStore,
-    digest: viz.contract.BlobDigest,
-) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error } {
+    digest: viz.core.BlobDigest,
+) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
     if !digest.is_valid() {
         return .Refused(.InvalidDigest)
     }
@@ -401,8 +399,8 @@ priv fn handle_cleanup_blobs(
     store: Store,
     blobs: BlobStore,
     retention_ns: u64,
-    now: viz.contract.Timestamp,
-) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error } {
+    now: viz.core.Timestamp,
+) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error } {
     let referenced = store.state.referenced_blobs()
     let .Ok((removed_digests, retained)) = try delete_eligible_unreferenced_blobs(referenced, retention_ns, now) else { fail .Storage }
     for digest in removed_digests {
@@ -419,14 +417,14 @@ priv fn handle_cleanup_blobs(
 /// Authoritative request dispatcher shared by Unix socket peers (`Runtime.step`) and framed harnesses.
 pub fn Runtime.handle_request(
     mut r: Runtime,
-    req: viz.transport.Request,
-    now: viz.contract.Timestamp,
-    cursor: Option<viz.contract.SyncSeq> = .None,
-) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
+    req: viz.runtime.wire.Request,
+    now: viz.core.Timestamp,
+    cursor: Option<viz.core.SyncSeq> = .None,
+) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.runtime.wire.Error } {
     if r.stopped { fail Error.Interrupted }
     match req {
         .Hello(version) => {
-            if version != viz.transport.VERSION { return .Incompatible }
+            if version != viz.runtime.wire.VERSION { return .Incompatible }
             .Welcome(r.snapshot_view().machine, r.store.instance)
         }
         .Read(q) => {
@@ -436,7 +434,7 @@ pub fn Runtime.handle_request(
         }
         .Subscribe => .Snapshot(r.snapshot())
         .Next => {
-            let .Some(since) = cursor else { fail viz.transport.Error.OutOfOrder }
+            let .Some(since) = cursor else { fail viz.runtime.wire.Error.OutOfOrder }
             match r.store.state.deltas_since(since) {
                 .Some((_, deltas)) if deltas.is_empty() => .Idle
                 .Some((to_seq, deltas)) => .Events { from_seq: since, to_seq, deltas }
@@ -455,7 +453,7 @@ pub fn Runtime.handle_request(
             try {
                 .Reply(r.submit_internal(cmd, now)?)
             } catch {
-                viz.transport.Error.Limit => .Limit
+                viz.runtime.wire.Error.Limit => .Limit
                 err => fail err
             }
         }
@@ -464,15 +462,15 @@ pub fn Runtime.handle_request(
 
 // Pump a single peer without waiting for input or buffering output.
 // Any framing or write failure retires that peer only.
-pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.Timestamp, mono_now_ns: u64 = 0u64) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.transport.Error } {
+pub fn Runtime.step(mut r: Runtime, id: viz.runtime.wire.PeerId, now: viz.core.Timestamp, mono_now_ns: u64 = 0u64) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.runtime.wire.Error } {
     if r.stopped { fail .Interrupted }
     errdefer r.listener.drop_peer(id)
     let .Some(req) = r.listener.read(id, mono_now_ns)? else { return false }
-    let cursor: Option<viz.contract.SyncSeq> = if req is .Next { r.listener.peer_cursor(id)? } else { .None }
+    let cursor: Option<viz.core.SyncSeq> = if req is .Next { r.listener.peer_cursor(id)? } else { .None }
     let response = r.handle_request(req, now, cursor)?
     if response == .Incompatible {
         r.listener.write(id, .Incompatible, mono_now_ns)?
-        fail viz.transport.Error.Incompatible
+        fail viz.runtime.wire.Error.Incompatible
     }
     r.listener.write(id, response, mono_now_ns)?
     true
@@ -482,12 +480,12 @@ pub fn Runtime.step(mut r: Runtime, id: viz.transport.PeerId, now: viz.contract.
 /// asynchronously through `discord` without blocking the server event loop.
 pub fn Runtime.step_with_discord(
     mut r: Runtime,
-    id: viz.transport.PeerId,
+    id: viz.runtime.wire.PeerId,
     mut discord: DiscordDriver,
     ops: ServerOps,
-    now: viz.contract.Timestamp,
+    now: viz.core.Timestamp,
     mono_now_ns: u64 = 0u64,
-) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.transport.Error } {
+) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.runtime.wire.Error } {
     if r.stopped { fail .Interrupted }
     // Preserve strict per-peer request/response ordering: hold this peer's input while
     // it has an outstanding deferred Discord RPC so later responses can never overtake it.
@@ -500,22 +498,22 @@ pub fn Runtime.step_with_discord(
         }
         return true
     }
-    let cursor: Option<viz.contract.SyncSeq> = if req is .Next { r.listener.peer_cursor(id)? } else { .None }
+    let cursor: Option<viz.core.SyncSeq> = if req is .Next { r.listener.peer_cursor(id)? } else { .None }
     let response = r.handle_request(req, now, cursor)?
     if response == .Incompatible {
         r.listener.write(id, .Incompatible, mono_now_ns)?
-        fail viz.transport.Error.Incompatible
+        fail viz.runtime.wire.Error.Incompatible
     }
     r.listener.write(id, response, mono_now_ns)?
     true
 }
 
-pub fn Runtime.progress(mut r: Runtime, owner: viz.server.Finished, change: viz.server.Progress, now: viz.contract.Timestamp = viz.contract.Timestamp { value: 0 }, binding: Option<Binding> = .None) needs { sql.Db } fails { Error } {
+pub fn Runtime.progress(mut r: Runtime, owner: viz.core.server.Finished, change: viz.core.server.Progress, now: viz.core.Timestamp = viz.core.Timestamp { value: 0 }, binding: Option<Binding> = .None) needs { sql.Db } fails { Error } {
     let .Ok(plan) = try r.store.state.plan_advance(owner, change, now) else { fail .Unavailable }
     r.commit_plan(move plan, binding)?
 }
 
-priv fn valid_directory(cmd: viz.contract.Command) -> bool needs { std.sys.Fs } {
+priv fn valid_directory(cmd: viz.core.Command) -> bool needs { std.sys.Fs } {
     let path = match cmd.intent {
         .NewProject(_, cwd) => cwd.clone()
         .Move(cwd) => cwd.clone()

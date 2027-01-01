@@ -1,4 +1,4 @@
-namespace viz.cli
+namespace viz
 
 priv fn assert_usage_error(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .None) needs { std.r#test.Asserts } {
     let res = parse(args, caller, cwd)
@@ -990,7 +990,7 @@ test "worktree subcommands and run --worktree parse flags, defaults, and validat
 }
 
 test "P0-19: follow helpers never emit steered for --queue and match turns by operation" {
-    let client = viz.client.local(viz.client.session(7))
+    let client = viz.core.client.local(viz.core.client.session(7))
     assert(match_started_turn(client, 7, 1).is_none())
     assert(format_follow_queue_result(client, 7, 1, .Queue) == "queued\n")
     assert(!format_follow_queue_result(client, 7, 1, .Queue).contains("steered"))
@@ -998,7 +998,7 @@ test "P0-19: follow helpers never emit steered for --queue and match turns by op
 }
 
 test "Wave 1B: mutating command JSON formatters emit valid single-line JSON for send, answer, and stop" {
-    let client = viz.client.local(viz.client.session(7))
+    let client = viz.core.client.local(viz.core.client.session(7))
 
     // send queued / steered / detached JSON
     let queued_json = format_follow_queue_json(client, .Some(1), 2, 7, 1, .Queue)
@@ -1083,7 +1083,7 @@ test "P1-8: confirmed delete --json emits valid structured JSON for project and 
 }
 
 test "P1-9: plan_thread_target and validate_selection reject invalid targets and selections before mutation" {
-    let client = viz.client.local(viz.client.session(9))
+    let client = viz.core.client.local(viz.core.client.session(9))
 
     // Default (no --project) plans a clean projectless thread with empty optional title.
     let planned = plan_thread_target(client, .None, .None, .None)?
@@ -1152,7 +1152,7 @@ test "P1-11: invalid VIZ_THREAD does not break non-caller commands and fails exi
 }
 
 test "P1-12: viz wait detects deleted threads instead of reporting idle" {
-    let client = viz.client.local(viz.client.session(11))
+    let client = viz.core.client.local(viz.core.client.session(11))
     let deleted = wait_state_for(client, .None, 42)
     assert(deleted.status == "deleted")
     assert(deleted.ready)
@@ -1226,7 +1226,7 @@ test "P1-14: offline exit 2 validation for empty query/prompt, blank names, NUL 
 }
 
 test "Phase 2i: --machine, viz machines, --all-machines, conflicts, local-only rejections, and VIZ_THREAD safety" {
-    // 1. MachineArg validation delegates to viz.client.MachineName.parse.
+    // 1. MachineArg validation delegates to viz.core.client.MachineName.parse.
     assert(MachineArg.parse("local")? == MachineArg { value: "local" })
     assert(MachineArg.parse("remote")? == MachineArg { value: "remote" })
     assert(MachineArg.parse("gpu-01.prod_box")? == MachineArg { value: "gpu-01.prod_box" })

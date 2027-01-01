@@ -1,0 +1,212 @@
+namespace viz.core.server
+
+priv struct TimerDecision {
+    priv timers: Vec<viz.core.TimerInfo>
+    priv next_timer: u64
+    priv added_timer: Option<viz.core.TimerInfo> = .None
+    priv removed_timer: Option<viz.core.TimerId> = .None
+}
+
+priv fn compare_timers(a: viz.core.TimerInfo, b: viz.core.TimerInfo) -> Ordering {
+    if a.next_due.value != b.next_due.value {
+        return if a.next_due.value < b.next_due.value { .Less } else { .Greater }
+    }
+    if a.id.value != b.id.value {
+        return if a.id.value < b.id.value { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+fn sort_timers(mut items: Vec<viz.core.TimerInfo>) {
+    items.sort_by(compare_timers)
+}
+
+fn decide_add_timer_once(
+    s: State,
+    cmd: viz.core.Command,
+    due_at: viz.core.Timestamp,
+    prompt: str,
+) -> TimerDecision fails { viz.core.Refusal } {
+    s.check_thread_writable(cmd.target)?
+    if prompt.trim().is_empty() { fail .Invalid }
+    if s.next_timer == std.u64.MAX { fail .Capacity }
+    let id = viz.core.TimerId { value: s.next_timer }
+    let entry = viz.core.TimerInfo {
+        id,
+        target: cmd.target,
+        kind: .Once { due_at },
+        prompt: prompt.clone(),
+        next_due: due_at,
+        last_fired: .None,
+    }
+    let next_timers = s.snapshot.timers.clone()
+    next_timers.push(entry.clone())
+    sort_timers(mut next_timers)
+    TimerDecision {
+        timers: next_timers,
+        next_timer: s.next_timer + 1,
+        added_timer: .Some(entry),
+    }
+}
+
+struct RepeatingTimerInput {
+    name: viz.core.ScheduleName
+    cron: str
+    tz: str
+    prompt: str
+}
+
+fn decide_set_repeating_timer(
+    s: State,
+    cmd: viz.core.Command,
+    spec: RepeatingTimerInput,
+    next_due: Option<viz.core.Timestamp>,
+) -> TimerDecision fails { viz.core.Refusal } {
+    s.check_thread_writable(cmd.target)?
+    if !viz.core.is_valid_schedule_name(spec.name.value) { fail .Invalid }
+    if spec.prompt.trim().is_empty() { fail .Invalid }
+    if spec.cron.trim().is_empty() { fail .Invalid }
+    if spec.tz.trim().is_empty() { fail .Invalid }
+    let .Some(due) = next_due else { fail .Invalid }
+
+    let replaced: Option<viz.core.TimerId> = .None
+    let next_timers: Vec<viz.core.TimerInfo> = []
+    for item in s.snapshot.timers {
+        if item.target == cmd.target {
+            if item.kind is .Repeating { name: existing, .. } && existing == spec.name {
+                replaced = .Some(item.id)
+                continue
+            }
+        }
+        next_timers.push(item.clone())
+    }
+    if s.next_timer == std.u64.MAX { fail .Capacity }
+
+    let id = viz.core.TimerId { value: s.next_timer }
+    let entry = viz.core.TimerInfo {
+        id,
+        target: cmd.target,
+        kind: .Repeating {
+            name: spec.name.clone(),
+            cron: spec.cron.clone(),
+            tz: spec.tz.clone(),
+        },
+        prompt: spec.prompt.clone(),
+        next_due: due,
+        last_fired: .None,
+    }
+    next_timers.push(entry.clone())
+    sort_timers(mut next_timers)
+    TimerDecision {
+        timers: next_timers,
+        next_timer: s.next_timer + 1,
+        added_timer: .Some(entry),
+        removed_timer: replaced,
+    }
+}
+
+fn decide_cancel_timer(
+    s: State,
+    cmd: viz.core.Command,
+    id: viz.core.TimerId,
+) -> TimerDecision fails { viz.core.Refusal } {
+    if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
+    if id.value == 0 { fail .Invalid }
+    let matched = false
+    let next_timers: Vec<viz.core.TimerInfo> = []
+    for item in s.snapshot.timers {
+        if item.id == id && item.target == cmd.target {
+            matched = true
+        } else {
+            next_timers.push(item.clone())
+        }
+    }
+    if !matched { fail .Invalid }
+    TimerDecision {
+        timers: next_timers,
+        next_timer: s.next_timer,
+        removed_timer: .Some(id),
+    }
+}
+
+fn decide_cancel_named_timer(
+    s: State,
+    cmd: viz.core.Command,
+    name: viz.core.ScheduleName,
+) -> TimerDecision fails { viz.core.Refusal } {
+    if !s.snapshot.catalog.has_thread(cmd.target) { fail .UnknownThread }
+    if !viz.core.is_valid_schedule_name(name.value) { fail .Invalid }
+    let matched: Option<viz.core.TimerId> = .None
+    let next_timers: Vec<viz.core.TimerInfo> = []
+    for item in s.snapshot.timers {
+        if item.target == cmd.target {
+            if item.kind is .Repeating { name: existing, .. } && existing == name {
+                matched = .Some(item.id)
+                continue
+            }
+        }
+        next_timers.push(item.clone())
+    }
+    let .Some(removed_id) = matched else { fail .Invalid }
+    TimerDecision {
+        timers: next_timers,
+        next_timer: s.next_timer,
+        removed_timer: .Some(removed_id),
+    }
+}
+
+pub fn State.next_timer_id(s: State) -> u64 {
+    s.next_timer
+}
+
+/// Plans an atomic timer firing (updating/removing the timer and enqueueing or
+/// starting its prompt on an active writable thread, or advancing silently on an
+/// archived thread / skipped occurrence).
+pub fn State.plan_fire_timer(
+    s: State,
+    timer_id: viz.core.TimerId,
+    scheduled_at: viz.core.Timestamp,
+    next_entry: Option<viz.core.TimerInfo>,
+    now: viz.core.Timestamp,
+    enqueue: bool = true,
+) -> DeliveryPlan fails { NotFound } {
+    let found: Option<viz.core.TimerInfo> = .None
+    let next_timers: Vec<viz.core.TimerInfo> = []
+    for item in s.snapshot.timers {
+        if item.id == timer_id {
+            found = .Some(item.clone())
+        } else {
+            next_timers.push(item.clone())
+        }
+    }
+    let .Some(existing) = found else { fail NotFound {} }
+    if next_entry is .Some(updated) {
+        if updated.id != timer_id || updated.target != existing.target { fail NotFound {} }
+        next_timers.push(updated.clone())
+    }
+    sort_timers(mut next_timers)
+
+    let revision = s.snapshot.revision.next()
+    let dispatch = if enqueue {
+        s.plan_synthetic_dispatch(existing.target, existing.prompt, revision, now, true)?
+    } else {
+        SyntheticDispatch { next_queue_id: s.next_queue }
+    }
+
+    DeliveryPlan {
+        version: read_version(s),
+        action: .FireTimer(FireTimerAction {
+            timer_id,
+            target: existing.target,
+            scheduled_at,
+            revision,
+            record_firing: enqueue,
+            next_entry: next_entry.clone(),
+            next_timers,
+            new_turn: dispatch.new_turn,
+            evicted: dispatch.evicted,
+            next_queue: dispatch.next_queue,
+            next_queue_id: dispatch.next_queue_id,
+        }),
+    }
+}

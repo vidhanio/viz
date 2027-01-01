@@ -1,9 +1,0 @@
-Package {
-    name: "viz.connection"
-    caps: []
-    deps: [
-        Dep { name: "viz.client" }
-        Dep { name: "viz.contract" }
-        Dep { name: "viz.transport" }
-    ]
-}

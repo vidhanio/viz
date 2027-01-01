@@ -1,8 +1,0 @@
-Package {
-    name: "viz.cli"
-    caps: []
-    deps: [
-        Dep { name: "viz.client" }
-        Dep { name: "viz.connection" }
-    ]
-}

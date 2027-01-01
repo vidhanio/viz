@@ -1,7 +1,7 @@
 namespace viz.runtime
 
-priv fn blob_ts(seconds: u64) -> viz.contract.Timestamp {
-    viz.contract.Timestamp { value: seconds * 1_000_000_000u64 }
+priv fn blob_ts(seconds: u64) -> viz.core.Timestamp {
+    viz.core.Timestamp { value: seconds * 1_000_000_000u64 }
 }
 
 priv fn make_test_png(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
@@ -23,7 +23,7 @@ test "retrieve-a-saved-image" {
         let old_png_bytes = make_test_png(2u32, 2u32, 240u8, 50u8, 20u8)?
         let fresh_unreferenced_bytes = make_test_png(1u32, 1u32, 10u8, 200u8, 10u8)?
 
-        let limits = viz.contract.BlobLimits {
+        let limits = viz.core.BlobLimits {
             max_blob_bytes: 4096u64,
             retention_ns: 60u64 * 1_000_000_000u64,
         }
@@ -35,7 +35,7 @@ test "retrieve-a-saved-image" {
         assert saved.mime == "image/png"
         assert saved.size_bytes == png_bytes.len()
         assert saved.digest.is_valid()
-        assert saved.digest == viz.contract.BlobDigest.from_bytes(png_bytes)
+        assert saved.digest == viz.core.BlobDigest.from_bytes(png_bytes)
 
         let fetched = store.get_bytes(saved.digest)?
         assert fetched == png_bytes
@@ -70,7 +70,7 @@ test "blob store persists across real TempDir restart and enforces validation" {
         let blob_root = dir.join("blobs")?
         let png_bytes = make_test_png(3u32, 2u32, 90u8, 180u8, 45u8)?
 
-        let limits = viz.contract.BlobLimits {
+        let limits = viz.core.BlobLimits {
             max_blob_bytes: 1_048_576u64,
             retention_ns: 30u64 * 1_000_000_000u64,
         }
@@ -89,9 +89,9 @@ test "blob store persists across real TempDir restart and enforces validation" {
         // Verify empty input and invalid digest rejections.
         let empty: Vec<u8> = []
         assert (try store2.put_bytes(empty, "empty.txt", .None, blob_ts(101))) == .Err(.EmptyInput)
-        assert (try viz.contract.BlobDigest.parse("not-a-hex-digest")) == .Err(.InvalidDigest)
-        assert (try viz.contract.BlobDigest.parse(std.text.repeat("A", 64))) == .Err(.InvalidDigest)
-        assert (try store2.get_bytes(viz.contract.BlobDigest { value: "../escape" })) == .Err(.InvalidDigest)
+        assert (try viz.core.BlobDigest.parse("not-a-hex-digest")) == .Err(.InvalidDigest)
+        assert (try viz.core.BlobDigest.parse(std.text.repeat("A", 64))) == .Err(.InvalidDigest)
+        assert (try store2.get_bytes(viz.core.BlobDigest { value: "../escape" })) == .Err(.InvalidDigest)
     }
 }
 

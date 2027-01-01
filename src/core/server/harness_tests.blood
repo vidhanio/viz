@@ -1,0 +1,335 @@
+namespace viz.core.server
+
+priv fn sample_agents() -> viz.core.AgentCatalog {
+    let alpha = viz.core.HarnessSpec {
+        name: viz.core.HarnessName { value: "alpha" }
+        acp_version: .Some(2)
+        models: [
+            viz.core.ModelName { value: "m1" },
+            viz.core.ModelName { value: "m2" },
+        ]
+        efforts: [
+            viz.core.EffortLevel { value: "low" },
+            viz.core.EffortLevel { value: "high" },
+            viz.core.EffortLevel { value: "max" },
+        ]
+        default_model: .Some(viz.core.ModelName { value: "m1" })
+        default_effort: .Some(viz.core.EffortLevel { value: "low" })
+        available: true
+        generation: viz.core.ProbeGen { value: 1 }
+    }
+    let beta = viz.core.HarnessSpec {
+        name: viz.core.HarnessName { value: "beta" }
+        acp_version: .Some(1)
+        models: [
+            viz.core.ModelName { value: "b1" },
+        ]
+        efforts: [
+            viz.core.EffortLevel { value: "low" },
+            viz.core.EffortLevel { value: "high" },
+        ]
+        default_model: .Some(viz.core.ModelName { value: "b1" })
+        default_effort: .Some(viz.core.EffortLevel { value: "low" })
+        available: true
+        generation: viz.core.ProbeGen { value: 1 }
+    }
+    let fast = viz.core.PresetSpec {
+        name: viz.core.PresetName { value: "fast" }
+        selection: viz.core.AgentSelection {
+            harness: .Some(viz.core.HarnessName { value: "alpha" })
+            model: .Some(viz.core.ModelName { value: "m1" })
+            effort: .Some(viz.core.EffortLevel { value: "low" })
+        }
+    }
+    viz.core.AgentCatalog {
+        default_harness: .Some(viz.core.HarnessName { value: "alpha" })
+        harnesses: [alpha, beta]
+        presets: [fast]
+    }
+}
+
+priv fn setup_harness_state() -> State {
+    let state = State.new(MODEL_MACHINE)
+    state.set_agent_catalog(sample_agents())
+    let create = viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
+        machine: MODEL_MACHINE
+        target: viz.core.Target.all()
+        intent: .StartThread("", .None)
+    }
+    let plan = state.decide(create, viz.core.Timestamp { value: 1 })
+    let _ = state.commit(move plan)
+    state
+}
+
+priv fn select_cmd(seq: u64, sel: viz.core.AgentSelection) -> viz.core.Command {
+    viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq }
+        machine: MODEL_MACHINE
+        target: MODEL_TARGET
+        intent: .Select(sel.clone())
+    }
+}
+
+priv fn thread_of(state: State, target: viz.core.Target) -> viz.core.Conversation fails { NotFound } {
+    for t in state.snapshot_view().catalog.threads {
+        if t.target == target { return t.clone() }
+    }
+    fail NotFound {}
+}
+
+priv fn h_attempt(mut s: State, id: viz.core.Operation) -> viz.core.Command fails { NotFound } {
+    let plan = s.plan_attempt(id)?
+    let .Some(cmd) = plan.command() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    cmd
+}
+
+priv fn h_advance(mut s: State, owner: Finished, change: Progress) fails { NotFound } {
+    let plan = s.plan_advance(owner, change)?
+    let _ = s.commit_delivery(move plan)
+}
+
+test "discover-available-agents fences late probes by generation" {
+    let state = setup_harness_state()
+    let v0 = state.version()
+    let r0 = state.snapshot_view().revision
+    let seq0 = state.sync_seq()
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "newer_accepted")
+    rt.expect(.Sometimes, "stale_ignored")
+    rt.expect(.Sometimes, "equal_accepted")
+    rt.expect(.Sometimes, "inserted_new")
+
+    // Newer generation updates existing harness without bumping durable version/revision.
+    let gen3 = viz.core.HarnessSpec {
+        name: viz.core.HarnessName { value: "alpha" }
+        acp_version: .Some(2)
+        models: [viz.core.ModelName { value: "m3" }]
+        efforts: [viz.core.EffortLevel { value: "high" }]
+        available: true
+        generation: viz.core.ProbeGen { value: 3 }
+    }
+    let applied_new = state.sync_discovery(gen3)
+    assert(applied_new)
+    let _ = rt.sometimes("newer_accepted", applied_new)
+    assert(state.version() == v0)
+    assert(state.snapshot_view().revision == r0)
+    assert(state.sync_seq() == seq0.next())
+
+    // Late probe with lower generation is ignored and mutates nothing.
+    let late = viz.core.HarnessSpec {
+        name: viz.core.HarnessName { value: "alpha" }
+        acp_version: .Some(1)
+        models: [viz.core.ModelName { value: "old" }]
+        available: false
+        generation: viz.core.ProbeGen { value: 2 }
+    }
+    let applied_late = state.sync_discovery(late)
+    assert(!applied_late)
+    let _ = rt.sometimes("stale_ignored", !applied_late)
+    assert(state.version() == v0)
+    assert(state.snapshot_view().revision == r0)
+    assert(state.sync_seq() == seq0.next())
+    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "alpha" }) == .Some(gen3))
+
+    // Equal generation refreshes in place.
+    let gen3b = viz.core.HarnessSpec {
+        name: viz.core.HarnessName { value: "alpha" }
+        acp_version: .Some(2)
+        models: [viz.core.ModelName { value: "m3" }, viz.core.ModelName { value: "m4" }]
+        efforts: [viz.core.EffortLevel { value: "high" }]
+        available: true
+        generation: viz.core.ProbeGen { value: 3 }
+    }
+    let applied_eq = state.sync_discovery(gen3b)
+    assert(applied_eq)
+    let _ = rt.sometimes("equal_accepted", applied_eq)
+    assert(state.version() == v0)
+    assert(state.sync_seq() == seq0.next().next())
+    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "alpha" }) == .Some(gen3b))
+
+    // New harness is inserted cleanly.
+    let gamma = viz.core.HarnessSpec {
+        name: viz.core.HarnessName { value: "gamma" }
+        acp_version: .None
+        generation: viz.core.ProbeGen { value: 1 }
+    }
+    let applied_ins = state.sync_discovery(gamma)
+    assert(applied_ins)
+    let _ = rt.sometimes("inserted_new", applied_ins)
+    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "gamma" }) == .Some(gamma))
+
+    // Negotiated handshake version replaces unprobed None with Some(2).
+    let gamma_probed = viz.core.HarnessSpec {
+        name: viz.core.HarnessName { value: "gamma" }
+        acp_version: .Some(2)
+        generation: viz.core.ProbeGen { value: 2 }
+    }
+    assert(state.sync_discovery(gamma_probed))
+    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "gamma" }) == .Some(gamma_probed.clone()))
+    let gamma_stale = viz.core.HarnessSpec {
+        name: viz.core.HarnessName { value: "gamma" }
+        acp_version: .Some(1)
+        generation: viz.core.ProbeGen { value: 1 }
+    }
+    assert(!state.sync_discovery(gamma_stale))
+    assert(state.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "gamma" }) == .Some(gamma_probed))
+
+    rt.assert_all()
+}
+
+test "change-model-mid-turn isolates active from next selection, keeps effort, and skips no-ops" {
+    let state = setup_harness_state()
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "active_isolated")
+    rt.expect(.Sometimes, "effort_preserved")
+    rt.expect(.Sometimes, "effort_cleared_incompatible")
+    rt.expect(.Sometimes, "noop_recorded_without_rev_bump")
+
+    // Initial selection on alpha: m1 + high.
+    let p1 = state.decide(select_cmd(2, viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName { value: "alpha" })
+        model: .Some(viz.core.ModelName { value: "m1" })
+        effort: .Some(viz.core.EffortLevel { value: "high" })
+    }), viz.core.Timestamp { value: 2 })
+    assert(p1.records())
+    assert(state.commit(move p1).is_some())
+
+    // Identical no-op selection records a receipt without bumping revision or emitting an Update.
+    let v_before_noop = state.version()
+    let r_before_noop = state.snapshot_view().revision
+    let noop_cmd = select_cmd(3, viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName { value: "alpha" })
+        model: .Some(viz.core.ModelName { value: "m1" })
+        effort: .Some(viz.core.EffortLevel { value: "high" })
+    })
+    let p_noop = state.decide(noop_cmd, viz.core.Timestamp { value: 3 })
+    assert(p_noop.records())
+    assert(p_noop.reply().result == .Accepted(r_before_noop))
+    let _ = rt.sometimes("noop_recorded_without_rev_bump", p_noop.records() && p_noop.selected().is_some())
+    let .Some(c_noop) = state.commit(move p_noop) else { assert false; return }
+    assert(c_noop.deltas.is_empty())
+    assert(state.version() == v_before_noop + 1)
+    assert(state.snapshot_view().revision == r_before_noop)
+
+    // Retrying the identical no-op Select is idempotent; conflicting payload on the same op fails OperationConflict.
+    let p_noop_retry = state.decide(noop_cmd, viz.core.Timestamp { value: 3 })
+    assert(!p_noop_retry.records())
+    assert(p_noop_retry.reply() == c_noop.reply)
+    let conflict_cmd = select_cmd(3, viz.core.AgentSelection {
+        model: .Some(viz.core.ModelName { value: "m2" })
+    })
+    let p_noop_conflict = state.decide(conflict_cmd, viz.core.Timestamp { value: 3 })
+    assert(!p_noop_conflict.records())
+    assert(p_noop_conflict.reply().result == .Refused(.OperationConflict))
+
+    // Start a turn so active_selection is snapshotted from next_selection.
+    let send1 = viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 4 }
+        machine: MODEL_MACHINE
+        target: MODEL_TARGET
+        intent: .Send { prompt: "first" }
+    }
+    let ps1 = state.decide(send1, viz.core.Timestamp { value: 4 })
+    assert(state.commit(move ps1).is_some())
+    let _ = h_attempt(mut state, send1.id)?
+    let owner1 = Finished { machine: MODEL_MACHINE, target: MODEL_TARGET, id: send1.id }
+    h_advance(mut state, owner1, .Started)?
+
+    let running = thread_of(state, MODEL_TARGET)?
+    let expected_active = viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName { value: "alpha" })
+        model: .Some(viz.core.ModelName { value: "m1" })
+        effort: .Some(viz.core.EffortLevel { value: "high" })
+    }
+    assert(running.active_selection == .Some(expected_active.clone()))
+
+    // Change model mid-turn; active_selection stays on m1 and supported effort "high" is preserved.
+    let p_mid = state.decide(select_cmd(5, viz.core.AgentSelection {
+        model: .Some(viz.core.ModelName { value: "m2" })
+    }), viz.core.Timestamp { value: 5 })
+    assert(p_mid.records())
+    assert(state.commit(move p_mid).is_some())
+    let mid = thread_of(state, MODEL_TARGET)?
+    assert(mid.active_selection == .Some(expected_active))
+    assert(mid.next_selection.model == .Some(viz.core.ModelName { value: "m2" }))
+    assert(mid.next_selection.effort == .Some(viz.core.EffortLevel { value: "high" }))
+    let _ = rt.sometimes("active_isolated", mid.active_selection != .Some(mid.next_selection.clone()))
+    let _ = rt.sometimes("effort_preserved", mid.next_selection.effort == .Some(viz.core.EffortLevel { value: "high" }))
+
+    // Finish turn -> active_selection clears.
+    h_advance(mut state, owner1, .Completed)?
+    assert(thread_of(state, MODEL_TARGET)?.active_selection.is_none())
+
+    // Switch to effort "max" on alpha (valid on alpha, unsupported on beta).
+    let p_max = state.decide(select_cmd(6, viz.core.AgentSelection {
+        effort: .Some(viz.core.EffortLevel { value: "max" })
+    }), viz.core.Timestamp { value: 6 })
+    assert(state.commit(move p_max).is_some())
+    assert(thread_of(state, MODEL_TARGET)?.next_selection.effort == .Some(viz.core.EffortLevel { value: "max" }))
+
+    // Switch harness to beta: incompatible model "m2" and effort "max" are cleared cleanly.
+    let p_beta = state.decide(select_cmd(7, viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName { value: "beta" })
+    }), viz.core.Timestamp { value: 7 })
+    assert(state.commit(move p_beta).is_some())
+    let on_beta = thread_of(state, MODEL_TARGET)?.next_selection
+    assert(on_beta.harness == .Some(viz.core.HarnessName { value: "beta" }))
+    assert(on_beta.model.is_none())
+    assert(on_beta.effort.is_none())
+    let _ = rt.sometimes("effort_cleared_incompatible", on_beta.effort.is_none())
+
+    // Next turn snapshots beta's effective default model and effort.
+    let send2 = viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 8 }
+        machine: MODEL_MACHINE
+        target: MODEL_TARGET
+        intent: .Send { prompt: "second" }
+    }
+    let ps2 = state.decide(send2, viz.core.Timestamp { value: 8 })
+    assert(state.commit(move ps2).is_some())
+    let _ = h_attempt(mut state, send2.id)?
+    let owner2 = Finished { machine: MODEL_MACHINE, target: MODEL_TARGET, id: send2.id }
+    h_advance(mut state, owner2, .Started)?
+    assert(thread_of(state, MODEL_TARGET)?.active_selection == .Some(viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName { value: "beta" })
+        model: .Some(viz.core.ModelName { value: "b1" })
+        effort: .Some(viz.core.EffortLevel { value: "low" })
+    }))
+
+    // Explicit invalid harness/model/effort are refused with Invalid.
+    let bad_harness = state.decide(select_cmd(9, viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName { value: "missing" })
+    }), viz.core.Timestamp { value: 9 })
+    assert(bad_harness.reply().result == .Refused(.Invalid))
+
+    let bad_model = state.decide(select_cmd(10, viz.core.AgentSelection {
+        model: .Some(viz.core.ModelName { value: "nonexistent" })
+    }), viz.core.Timestamp { value: 10 })
+    assert(bad_model.reply().result == .Refused(.Invalid))
+
+    let bad_effort = state.decide(select_cmd(11, viz.core.AgentSelection {
+        effort: .Some(viz.core.EffortLevel { value: "max" })
+    }), viz.core.Timestamp { value: 11 })
+    assert(bad_effort.reply().result == .Refused(.Invalid))
+
+    // Selecting on a project target (thread 0) fails Invalid; missing thread fails UnknownThread.
+    let proj_sel = viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 12 }
+        machine: MODEL_MACHINE
+        target: viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 0 } }
+        intent: .Select(viz.core.AgentSelection { model: .Some(viz.core.ModelName { value: "b1" }) })
+    }
+    assert(state.decide(proj_sel, viz.core.Timestamp { value: 12 }).reply().result == .Refused(.Invalid))
+
+    let missing_sel = viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 13 }
+        machine: MODEL_MACHINE
+        target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 99 } }
+        intent: .Select(viz.core.AgentSelection { model: .Some(viz.core.ModelName { value: "b1" }) })
+    }
+    assert(state.decide(missing_sel, viz.core.Timestamp { value: 13 }).reply().result == .Refused(.UnknownThread))
+
+    rt.assert_all()
+}

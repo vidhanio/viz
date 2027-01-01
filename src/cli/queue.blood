@@ -1,4 +1,4 @@
-namespace viz.cli
+namespace viz
 
 @derive(std.Json)
 priv struct AttachmentSlotJson {
@@ -69,7 +69,7 @@ priv fn format_slots_suffix(slots: [AttachmentSlotJson]) -> str {
     "  [${std.text.join(parts, ", ")}]"
 }
 
-priv fn thread_meta(c: viz.client.Client, project_id: Option<u64>, thread_id: u64) -> (str, bool) {
+priv fn thread_meta(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64) -> (str, bool) {
     for conv in c.snapshot().catalog.threads {
         if conv.target.project_u64() == project_id && conv.target.thread.value == thread_id {
             return (conv.title.clone(), conv.halted)
@@ -78,9 +78,9 @@ priv fn thread_meta(c: viz.client.Client, project_id: Option<u64>, thread_id: u6
     ("Thread $thread_id", false)
 }
 
-priv fn queue_entries(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, filter_thread: bool) -> Vec<QueueEntryJson> {
+priv fn queue_entries(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64, filter_thread: bool) -> Vec<QueueEntryJson> {
     let items = if filter_thread {
-        c.queued_items(.Some(viz.client.destination(project_id, thread_id)))
+        c.queued_items(.Some(viz.core.client.destination(project_id, thread_id)))
     } else {
         c.queued_items(.None)
     }
@@ -149,17 +149,16 @@ enum StopScope {
 }
 
 fn write_stop_output(
-    c: viz.client.Client,
+    c: viz.core.client.Client,
     project_id: Option<u64>,
     thread_id: u64,
     scope: StopScope,
-    op_session: u64,
-    op_sequence: u64,
+    op: viz.core.Operation,
     json: bool,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let tree = scope == .Tree
     let halted_json: Vec<HaltedGroupJson> = []
-    for g in c.halted_by_raw(op_session, op_sequence) {
+    for g in c.halted_by(op) {
         let g_proj = g.target.project_u64()
         let g_tid = g.target.thread.value
         let (title, _) = thread_meta(c, g_proj, g_tid)
@@ -186,13 +185,7 @@ fn write_stop_output(
         halted_json.push(HaltedGroupJson { project: g_proj, thread: g_tid, title, items })
     }
     if json {
-        let encoded = std.json.encode(StopResultJson {
-            project: project_id,
-            thread: thread_id,
-            tree,
-            stopped: true,
-            halted: halted_json,
-        })
+        let encoded = format_stop_json(project_id, thread_id, tree, halted_json)
         std.sys.Stdio.write_out("$encoded\n")?
         return
     }
@@ -208,7 +201,7 @@ fn write_stop_output(
     out.finish()?
 }
 
-fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.PeerLink, mut c: viz.client.Client) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.connection.Failure, std.sys.IoError } {
+fn queue_command(action: QueueAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
     match action {
         .List { thread } => {
             let entries = match thread {
@@ -222,7 +215,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.PeerL
         }
         .Take { thread, id } => {
             let t = c.locate(thread.as_key())?
-            let qid = id.map { move p => viz.client.queue_id(p.value) }
+            let qid = id.map { move p => viz.core.QueueId { value: p.value } }
             let cmd = c.take_back(t, qid)
             link.perform(mut c, cmd)?
             let taken: Vec<TakenBackJson> = []
@@ -258,7 +251,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.PeerL
         }
         .Promote { thread, id } => {
             let t = c.locate(thread.as_key())?
-            let qid = id.map { move p => viz.client.queue_id(p.value) }
+            let qid = id.map { move p => viz.core.QueueId { value: p.value } }
             let cmd = c.promote(t, qid)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
@@ -272,7 +265,7 @@ fn queue_command(action: QueueAction, json: bool, mut link: viz.connection.PeerL
             let t = c.locate(thread.as_key())?
             let prompt = read_prompt(resolve_prompt(text.clone()))?
             let batch = ingest_attachments(attach.view_of(), mut link)?
-            let cmd = c.edit_queue_batch(t, viz.client.queue_id(id.value), prompt, batch)
+            let cmd = c.edit_queue_batch(t, viz.core.QueueId { value: id.value }, prompt, batch)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             if json {

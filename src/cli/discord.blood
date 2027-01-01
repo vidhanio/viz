@@ -1,4 +1,4 @@
-namespace viz.cli
+namespace viz
 
 @derive(std.Json)
 priv struct DiscordSentJson {
@@ -26,7 +26,7 @@ priv struct DiscordReactJson {
     priv reacted: bool
 }
 
-priv fn report_discord_failure(err: viz.connection.DiscordFailure) -> u8 needs { std.sys.Stdio } {
+priv fn report_discord_failure(err: viz.runtime.wire.DiscordFailure) -> u8 needs { std.sys.Stdio } {
     match err {
         .Error(msg) => {
             std.sys.Stdio.eprintln("discord error: $msg")
@@ -54,7 +54,7 @@ priv fn report_discord_failure(err: viz.connection.DiscordFailure) -> u8 needs {
 fn discord_send_command(
     args: DiscordSendArgs,
     json: bool,
-    mut link: viz.connection.PeerLink,
+    mut link: viz.runtime.wire.PeerLink,
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { Exit, std.sys.IoError } {
     let text = match args.prompt {
         .Stdin => read_prompt(.Stdin)?
@@ -153,7 +153,7 @@ priv fn render_discord_messages_human(items: [DiscordMessageJson]) -> str {
 fn discord_read_command(
     args: DiscordReadArgs,
     json: bool,
-    mut link: viz.connection.PeerLink,
+    mut link: viz.runtime.wire.PeerLink,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let profile: Option<str> = match args.profile {
         .Some(p) => .Some(p.value.clone())
@@ -194,7 +194,7 @@ fn discord_read_command(
 fn discord_react_command(
     args: DiscordReactArgs,
     json: bool,
-    mut link: viz.connection.PeerLink,
+    mut link: viz.runtime.wire.PeerLink,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let profile: Option<str> = match args.profile {
         .Some(p) => .Some(p.value.clone())

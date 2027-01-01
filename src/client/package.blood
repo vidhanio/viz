@@ -1,9 +1,0 @@
-Package {
-    name: "viz.client"
-    caps: []
-    deps: [
-        Dep { name: "decimal", source: .Blood }
-        Dep { name: "viz.contract" }
-    ]
-    test_deps: [Dep { name: "verify" }]
-}

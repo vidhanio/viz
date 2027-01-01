@@ -7,7 +7,7 @@ test "LoadedConfig.from_file reads TOML file from MemFs and rejects invalid conf
         let ok = LoadedConfig.from_file("/cfg/ok.toml")?
         assert ok.program() == "/bin/agent"
         assert ok.settings_view().version == .Some(.V2)
-        assert ok.settings_view().agents.default_harness == .Some(viz.contract.HarnessName { value: "default" })
+        assert ok.settings_view().agents.default_harness == .Some(viz.core.HarnessName { value: "default" })
         assert ok.settings_view().agents.harnesses[0].acp_version == .Some(2)
 
         let auto = parse_settings_toml("harness = \"/bin/single\"\n")?
@@ -75,20 +75,20 @@ model = "b1"
     assert s.program == "/bin/alpha"
     assert s.version.is_none()
     assert s.agents.harnesses[0].acp_version.is_none()
-    assert s.agents.default_harness == .Some(viz.contract.HarnessName { value: "alpha" })
+    assert s.agents.default_harness == .Some(viz.core.HarnessName { value: "alpha" })
     assert s.agents.harnesses.len() == 2
     assert s.agents.presets.len() == 2
-    let beta_ep = s.resolve_endpoint(viz.contract.AgentSelection {
-        harness: .Some(viz.contract.HarnessName { value: "beta" })
+    let beta_ep = s.resolve_endpoint(viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName { value: "beta" })
     })?
     assert beta_ep.program == "/bin/beta"
     assert beta_ep.version == .Some(.V1)
-    let .Some(fast) = s.agents.find_preset(viz.contract.PresetName { value: "fast" }) else {
+    let .Some(fast) = s.agents.find_preset(viz.core.PresetName { value: "fast" }) else {
         assert false
         return
     }
-    assert fast.selection.model == .Some(viz.contract.ModelName { value: "m1" })
-    assert fast.selection.effort == .Some(viz.contract.EffortLevel { value: "low" })
+    assert fast.selection.model == .Some(viz.core.ModelName { value: "m1" })
+    assert fast.selection.effort == .Some(viz.core.EffortLevel { value: "low" })
 
     // Invalid references and mixing legacy + multi-harness keys are rejected.
     let mixed = "harness = \"/bin/a\"\n[harnesses.alpha]\nprogram = \"/bin/a\"\n"
@@ -229,8 +229,8 @@ FOO = "bar"
 EMPTY_VAL = ""
 """
     let s = parse_settings_toml(toml)?
-    let ep = s.resolve_endpoint(viz.contract.AgentSelection {
-        harness: .Some(viz.contract.HarnessName { value: "codex" })
+    let ep = s.resolve_endpoint(viz.core.AgentSelection {
+        harness: .Some(viz.core.HarnessName { value: "codex" })
     })?
     assert ep.program == "codex"
     assert ep.args == ["--acp", "--model", "gpt-5"]
@@ -268,9 +268,9 @@ model = "fast"
 """
     let s = parse_settings_toml(toml)?
     assert s.agents.harnesses.len() == 1
-    assert s.agents.harnesses[0].name == viz.contract.HarnessName { value: "my-agent" }
+    assert s.agents.harnesses[0].name == viz.core.HarnessName { value: "my-agent" }
     assert s.agents.presets.len() == 1
-    assert s.agents.presets[0].name == viz.contract.PresetName { value: "fast-mode" }
+    assert s.agents.presets[0].name == viz.core.PresetName { value: "fast-mode" }
 
     assert (try parse_settings_toml("[harnesses.\"a.b\"]\nprogram = \"/bin/a\"\n")).is_err()
     assert (try parse_settings_toml("[harnesses.a]\nprogram = \"/bin/a\"\n[presets.\"empty\"]\n")).is_err()
@@ -279,11 +279,11 @@ model = "fast"
 }
 
 test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
-    let base = viz.contract.HarnessSpec {
-        name: viz.contract.HarnessName { value: "alpha" }
-        models: [viz.contract.ModelName { value: "m1" }]
-        default_model: .Some(viz.contract.ModelName { value: "m1" })
-        generation: viz.contract.ProbeGen { value: 2 }
+    let base = viz.core.HarnessSpec {
+        name: viz.core.HarnessName { value: "alpha" }
+        models: [viz.core.ModelName { value: "m1" }]
+        default_model: .Some(viz.core.ModelName { value: "m1" })
+        generation: viz.core.ProbeGen { value: 2 }
     }
     let arr: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>("""
 [
@@ -314,19 +314,19 @@ test "merge_discovered_harness extracts flat and grouped ACP configOptions" {
         return
     }
     assert merged.acp_version == .Some(2)
-    assert merged.generation == viz.contract.ProbeGen { value: 3 }
+    assert merged.generation == viz.core.ProbeGen { value: 3 }
     assert merged.models == [
-        viz.contract.ModelName { value: "m1" },
-        viz.contract.ModelName { value: "m-new" },
-        viz.contract.ModelName { value: "m-alt" },
+        viz.core.ModelName { value: "m1" },
+        viz.core.ModelName { value: "m-new" },
+        viz.core.ModelName { value: "m-alt" },
     ]
-    assert merged.default_model == .Some(viz.contract.ModelName { value: "m1" })
+    assert merged.default_model == .Some(viz.core.ModelName { value: "m1" })
     assert merged.efforts == [
-        viz.contract.EffortLevel { value: "low" },
-        viz.contract.EffortLevel { value: "medium" },
-        viz.contract.EffortLevel { value: "high" },
+        viz.core.EffortLevel { value: "low" },
+        viz.core.EffortLevel { value: "medium" },
+        viz.core.EffortLevel { value: "high" },
     ]
-    assert merged.default_effort == .Some(viz.contract.EffortLevel { value: "medium" })
+    assert merged.default_effort == .Some(viz.core.EffortLevel { value: "medium" })
 
     // Re-applying identical options produces no update and does not bump generation.
     assert merge_discovered_harness(merged, 2, arr.view_of()).is_none()
@@ -372,7 +372,7 @@ port = 2222
     assert s.discord[0].token_env == SecretRef { env_var: "VIZ_DISCORD_BOT_TOKEN" }
     assert s.machines.len() == 1
     assert s.machines[0].name == "devbox"
-    assert s.machines[0].id == viz.contract.Machine { value: 2 }
+    assert s.machines[0].id == viz.core.Machine { value: 2 }
 }
 
 test "unified single-parse config rejects bad [connectors.discord.*], bad [machines.*], and unknown top-level keys without leaking secrets" {
@@ -447,7 +447,7 @@ host = "-oProxyCommand=evil"
 test "Phase 2i: machine_id defaults to 1, validates positive integers, rejects remote ID/local-name collision, and load_configured_machines handles missing config" {
     // Default machine_id is 1.
     let s_default = parse_settings_toml("harness = \"/bin/agent\"\n")?
-    assert s_default.machine == viz.contract.Machine { value: 1u64 }
+    assert s_default.machine == viz.core.Machine { value: 1u64 }
 
     // Explicit positive machine_id with distinct remote machine ID succeeds.
     let s_custom = parse_settings_toml("""
@@ -458,9 +458,9 @@ harness = "/bin/agent"
 id = 1
 host = "primary.example.com"
 """)?
-    assert s_custom.machine == viz.contract.Machine { value: 2u64 }
+    assert s_custom.machine == viz.core.Machine { value: 2u64 }
     assert s_custom.machines.len() == 1
-    assert s_custom.machines[0].id == viz.contract.Machine { value: 1u64 }
+    assert s_custom.machines[0].id == viz.core.Machine { value: 1u64 }
     assert s_custom.machines[0].host_display() == "primary.example.com"
 
     // Invalid machine_id values (0, negative, string) rejected cleanly.
@@ -501,11 +501,11 @@ host = "box.example.com"
     // load_configured_machines returns (Machine 1, []) when config file is missing, and parses when present.
     provide { std.sys.MemFs } {
         let (missing_m, missing_remotes) = load_configured_machines("/does/not/exist.toml")?
-        assert missing_m == viz.contract.Machine { value: 1u64 }
+        assert missing_m == viz.core.Machine { value: 1u64 }
         assert missing_remotes.is_empty()
 
         let (empty_m, empty_remotes) = load_configured_machines("")?
-        assert empty_m == viz.contract.Machine { value: 1u64 }
+        assert empty_m == viz.core.Machine { value: 1u64 }
         assert empty_remotes.is_empty()
 
         std.sys.Fs.make_dir_all("/etc/viz")?
@@ -519,10 +519,10 @@ host = "remote.test"
 user = "ops"
 """)?
         let (loaded_m, loaded_remotes) = load_configured_machines("/etc/viz/config.toml")?
-        assert loaded_m == viz.contract.Machine { value: 3u64 }
+        assert loaded_m == viz.core.Machine { value: 3u64 }
         assert loaded_remotes.len() == 1
         assert loaded_remotes[0].name == "remote"
-        assert loaded_remotes[0].id == viz.contract.Machine { value: 4u64 }
+        assert loaded_remotes[0].id == viz.core.Machine { value: 4u64 }
         assert loaded_remotes[0].host_display() == "ops@remote.test"
     }
 }

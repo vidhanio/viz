@@ -218,7 +218,7 @@ pub fn load_discord_configs_file(path: str) -> Vec<DiscordTomlConfig> needs { st
 // --- Private TOML validation helpers (`dcfg_` prefix) ---
 
 priv fn dcfg_validate_slug(raw: str) -> str fails { DiscordConfigError } {
-    if !viz.contract.is_valid_discord_profile(raw) {
+    if !viz.core.is_valid_discord_profile(raw) {
         fail .InvalidSlug("connector name '$raw' must be non-empty ASCII slug characters ([A-Za-z0-9][A-Za-z0-9_-]*)")
     }
     raw.clone()

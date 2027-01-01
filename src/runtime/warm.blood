@@ -24,7 +24,7 @@ pub enum RetireReason { IdleTimeout, IdleLru, BackgroundLru, Moved, Deleted, Sto
 
 @derive(Copy, Eq)
 pub struct Retired {
-    pub target: viz.contract.Target
+    pub target: viz.core.Target
     pub reason: RetireReason
 }
 
@@ -33,31 +33,31 @@ pub struct Retired {
 // All time-aware operations accept explicit monotonic `now_ns: u64`.
 pub struct WarmPool {
     priv limits: WarmLimits
-    priv active: Set<viz.contract.Target> = Set.new<viz.contract.Target>()
-    priv idle: Option<cache.Cache<viz.contract.Target, u64>> = .None
-    priv idle_targets: Set<viz.contract.Target> = Set.new<viz.contract.Target>()
-    priv background: Option<cache.Lru<viz.contract.Target, u64>> = .None
-    priv bg_targets: Set<viz.contract.Target> = Set.new<viz.contract.Target>()
-    priv outputs: Map<viz.contract.Target, str> = Map.new<viz.contract.Target, str>()
+    priv active: Set<viz.core.Target> = Set.new<viz.core.Target>()
+    priv idle: Option<cache.Cache<viz.core.Target, u64>> = .None
+    priv idle_targets: Set<viz.core.Target> = Set.new<viz.core.Target>()
+    priv background: Option<cache.Lru<viz.core.Target, u64>> = .None
+    priv bg_targets: Set<viz.core.Target> = Set.new<viz.core.Target>()
+    priv outputs: Map<viz.core.Target, str> = Map.new<viz.core.Target, str>()
 }
 
 priv fn capped_entries(limit: u64) -> u64 { std.num.min(limit, cache.MAX_ENTRIES) }
 
-priv fn make_idle_cache(max_entries: u64, tti_ns: u64) -> Option<cache.Cache<viz.contract.Target, u64>> {
+priv fn make_idle_cache(max_entries: u64, tti_ns: u64) -> Option<cache.Cache<viz.core.Target, u64>> {
     if max_entries == 0 { return .None }
-    (try cache.Cache.new<viz.contract.Target, u64>(cache.Config { max_entries: capped_entries(max_entries), tti_ns, policy: .Lru })).ok()
+    (try cache.Cache.new<viz.core.Target, u64>(cache.Config { max_entries: capped_entries(max_entries), tti_ns, policy: .Lru })).ok()
 }
 
-priv fn make_bg_cache(max_entries: u64) -> Option<cache.Lru<viz.contract.Target, u64>> {
+priv fn make_bg_cache(max_entries: u64) -> Option<cache.Lru<viz.core.Target, u64>> {
     if max_entries == 0 { return .None }
-    (try cache.Lru.new<viz.contract.Target, u64>(capped_entries(max_entries))).ok()
+    (try cache.Lru.new<viz.core.Target, u64>(capped_entries(max_entries))).ok()
 }
 
-priv fn evict_target_output(mut p: WarmPool, target: viz.contract.Target) {
+priv fn evict_target_output(mut p: WarmPool, target: viz.core.Target) {
     let _ = p.outputs.remove(target)
 }
 
-priv fn drop_idle_target(mut p: WarmPool, target: viz.contract.Target) {
+priv fn drop_idle_target(mut p: WarmPool, target: viz.core.Target) {
     let _ = p.idle_targets.remove(target)
     if std.mem.replace(mut p.idle, .None) is .Some(c) {
         let idle = move c
@@ -66,7 +66,7 @@ priv fn drop_idle_target(mut p: WarmPool, target: viz.contract.Target) {
     }
 }
 
-priv fn drop_bg_target(mut p: WarmPool, target: viz.contract.Target) {
+priv fn drop_bg_target(mut p: WarmPool, target: viz.core.Target) {
     let _ = p.bg_targets.remove(target)
     if std.mem.replace(mut p.background, .None) is .Some(c) {
         let bg = move c
@@ -75,7 +75,7 @@ priv fn drop_bg_target(mut p: WarmPool, target: viz.contract.Target) {
     }
 }
 
-priv fn compare_targets(a: viz.contract.Target, b: viz.contract.Target) -> Ordering {
+priv fn compare_targets(a: viz.core.Target, b: viz.core.Target) -> Ordering {
     a.cmp(b)
 }
 
@@ -86,7 +86,7 @@ pub fn WarmPool.new(limits: WarmLimits) -> WarmPool {
 pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64) -> Vec<Retired> {
     let retired: Vec<Retired> = []
     if p.limits.idle_ttl_ns == 0 { return retired }
-    let expired: Vec<viz.contract.Target> = []
+    let expired: Vec<viz.core.Target> = []
     if p.idle is .Some(c) {
         for t in p.idle_targets.items_view() {
             if !c.contains_at(t, now_ns) { expired.push(t) }
@@ -107,13 +107,13 @@ pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64) -> Vec<Retired> {
     retired
 }
 
-pub fn WarmPool.mark_active(mut p: WarmPool, target: viz.contract.Target) {
+pub fn WarmPool.mark_active(mut p: WarmPool, target: viz.core.Target) {
     drop_idle_target(mut p, target)
     drop_bg_target(mut p, target)
     let _ = p.active.insert(target)
 }
 
-pub fn WarmPool.mark_idle(mut p: WarmPool, target: viz.contract.Target, now_ns: u64) -> Vec<Retired> {
+pub fn WarmPool.mark_idle(mut p: WarmPool, target: viz.core.Target, now_ns: u64) -> Vec<Retired> {
     let _ = p.active.remove(target)
     drop_bg_target(mut p, target)
     let retired = p.sweep(now_ns)
@@ -141,7 +141,7 @@ pub fn WarmPool.mark_idle(mut p: WarmPool, target: viz.contract.Target, now_ns: 
     retired
 }
 
-pub fn WarmPool.mark_background(mut p: WarmPool, target: viz.contract.Target, now_ns: u64) -> Vec<Retired> {
+pub fn WarmPool.mark_background(mut p: WarmPool, target: viz.core.Target, now_ns: u64) -> Vec<Retired> {
     let _ = p.active.remove(target)
     drop_idle_target(mut p, target)
     let retired: Vec<Retired> = []
@@ -169,7 +169,7 @@ pub fn WarmPool.mark_background(mut p: WarmPool, target: viz.contract.Target, no
     retired
 }
 
-pub fn WarmPool.retire(mut p: WarmPool, target: viz.contract.Target, reason: RetireReason) -> Option<Retired> {
+pub fn WarmPool.retire(mut p: WarmPool, target: viz.core.Target, reason: RetireReason) -> Option<Retired> {
     let seen = p.active.remove(target) || p.idle_targets.contains(target) || p.bg_targets.contains(target)
     drop_idle_target(mut p, target)
     drop_bg_target(mut p, target)
@@ -179,7 +179,7 @@ pub fn WarmPool.retire(mut p: WarmPool, target: viz.contract.Target, reason: Ret
 
 // Buffers unsolicited output emitted by a warm session so the runtime can drain
 // it before sending the next prompt. Prefix-bounded to MAX_BG_OUTPUT on a UTF-8 boundary.
-pub fn WarmPool.push_warm_output(mut p: WarmPool, target: viz.contract.Target, text: str) {
+pub fn WarmPool.push_warm_output(mut p: WarmPool, target: viz.core.Target, text: str) {
     if text.is_empty() { return }
     let existing = p.outputs.remove(target) ?? ""
     existing.push(text)
@@ -189,6 +189,6 @@ pub fn WarmPool.push_warm_output(mut p: WarmPool, target: viz.contract.Target, t
     p.outputs.insert(target, move existing)
 }
 
-pub fn WarmPool.take_warm_output(mut p: WarmPool, target: viz.contract.Target) -> str {
+pub fn WarmPool.take_warm_output(mut p: WarmPool, target: viz.core.Target) -> str {
     p.outputs.remove(target) ?? ""
 }

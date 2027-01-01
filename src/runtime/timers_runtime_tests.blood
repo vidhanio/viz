@@ -2,10 +2,10 @@ namespace viz.runtime
 
 priv fn rt_submit(
     mut store: Store,
-    cmd: viz.contract.Command,
-    now: viz.contract.Timestamp,
+    cmd: viz.core.Command,
+    now: viz.core.Timestamp,
     mut zones: Map<str, time.TimeZone>,
-) -> viz.contract.Reply needs { sql.Db, std.sys.Fs } fails { sql.Error, Error, viz.transport.Error } {
+) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { sql.Error, Error, viz.runtime.wire.Error } {
     let repeating_due = compute_repeating_due(cmd, now, mut zones, mut store.missing_zones)
     let proposal = prepare(store, cmd, now, true, repeating_due)?
     submit(mut store, move proposal)?
@@ -17,19 +17,19 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
-        let machine = viz.contract.Machine { value: 1 }
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        let machine = viz.core.Machine { value: 1 }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let t0 = utc_ts("2026-06-01T10:00:00Z")?
         let once_due = utc_ts("2026-06-01T10:15:00Z")?
         let rep_due = utc_ts("2026-06-01T11:00:00Z")?
 
-        let add_once_cmd = viz.contract.Command {
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 2 },
+        let add_once_cmd = viz.core.Command {
+            id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 2 },
             machine,
             target: t1,
             intent: .AddTimerOnce { due_at: once_due, prompt: "Check deploy" },
         }
-        let add_once_reply: Option<viz.contract.Reply> = .None
+        let add_once_reply: Option<viz.core.Reply> = .None
 
         // Boot 1: create thread, add one-shot + repeating timers, verify STRICT SQLite rows.
         {
@@ -39,10 +39,10 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 let store = open_store(lock.existed, machine, "/work")?
                 let zones = Map.new<str, time.TimeZone>()
 
-                let start_cmd = viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 1 },
+                let start_cmd = viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 1 },
                     machine,
-                    target: viz.contract.Target.all(),
+                    target: viz.core.Target.all(),
                     intent: .StartThread("Deploy", .None),
                 }
                 assert(rt_submit(mut store, start_cmd, t0, mut zones)?.result is .Accepted(_))
@@ -51,11 +51,11 @@ test "SQLite v7 timers persist, hydrate across restart, and never fire twice acr
                 assert(r1.result is .Accepted(_))
                 add_once_reply = .Some(r1)
 
-                let set_rep_cmd = viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 9 }, sequence: 3 },
+                let set_rep_cmd = viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: 3 },
                     machine,
                     target: t1,
-                    intent: .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "hourly" }, cron: "0 * * * *", tz: "UTC", prompt: "Hourly ping" },
+                    intent: .SetRepeatingTimer { name: viz.core.ScheduleName { value: "hourly" }, cron: "0 * * * *", tz: "UTC", prompt: "Hourly ping" },
                 }
                 assert(rt_submit(mut store, set_rep_cmd, t0, mut zones)?.result is .Accepted(_))
 
@@ -129,9 +129,9 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
-        let machine = viz.contract.Machine { value: 1 }
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
-        let t2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
+        let machine = viz.core.Machine { value: 1 }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
         let pre_dst = utc_ts("2026-03-07T12:00:00Z")?
         let dst_shifted = utc_ts("2026-03-08T07:00:00Z")?
 
@@ -144,76 +144,76 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
                 zones.insert("America/New_York", build_us_eastern_tzif()?)
 
                 // Create t1 and t2.
-                assert(rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 1 },
-                    machine, target: viz.contract.Target.all(), intent: .StartThread("One", .None),
+                assert(rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 1 },
+                    machine, target: viz.core.Target.all(), intent: .StartThread("One", .None),
                 }, pre_dst, mut zones)?.result is .Accepted(_))
-                assert(rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 2 },
-                    machine, target: viz.contract.Target.all(), intent: .StartThread("Two", .None),
+                assert(rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 2 },
+                    machine, target: viz.core.Target.all(), intent: .StartThread("Two", .None),
                 }, pre_dst, mut zones)?.result is .Accepted(_))
 
                 // Set named repeating timer across spring-forward DST gap in America/New_York.
-                assert(rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 3 },
+                assert(rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 3 },
                     machine, target: t1,
-                    intent: .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "standup" }, cron: "30 2 * * *", tz: "America/New_York", prompt: "Spring DST" },
+                    intent: .SetRepeatingTimer { name: viz.core.ScheduleName { value: "standup" }, cron: "30 2 * * *", tz: "America/New_York", prompt: "Spring DST" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(store.state.snapshot_view().timers.len() == 1)
                 assert(store.state.snapshot_view().timers[0].next_due == dst_shifted)
 
                 // Atomically replace named repeating timer "standup" on t1; partial unique index stays valid.
-                assert(rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 4 },
+                assert(rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 4 },
                     machine, target: t1,
-                    intent: .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "standup" }, cron: "0 10 * * *", tz: "UTC", prompt: "Replaced standup" },
+                    intent: .SetRepeatingTimer { name: viz.core.ScheduleName { value: "standup" }, cron: "0 10 * * *", tz: "UTC", prompt: "Replaced standup" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(store.state.snapshot_view().timers.len() == 1)
-                assert(store.state.snapshot_view().timers[0].id == viz.contract.TimerId { value: 2 })
+                assert(store.state.snapshot_view().timers[0].id == viz.core.TimerId { value: 2 })
                 assert(store.state.snapshot_view().timers[0].prompt == "Replaced standup")
                 assert(sql"SELECT COUNT(*) FROM timers WHERE thread_id=1 AND name='standup'".scalar<u64>()? == 1)
 
                 // Cancel-before-tick race: add two one-shots at same time, cancel first before tick.
                 let race_due = utc_ts("2026-03-07T13:00:00Z")?
-                assert(rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 5 },
+                assert(rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 5 },
                     machine, target: t1, intent: .AddTimerOnce { due_at: race_due, prompt: "Should NOT fire" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
-                assert(rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 6 },
+                assert(rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 6 },
                     machine, target: t1, intent: .AddTimerOnce { due_at: race_due, prompt: "Must fire once" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 // Cancel timer #3 ("Should NOT fire") before tick.
-                assert(rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 7 },
-                    machine, target: t1, intent: .CancelTimer(viz.contract.TimerId { value: 3 }),
+                assert(rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 7 },
+                    machine, target: t1, intent: .CancelTimer(viz.core.TimerId { value: 3 }),
                 }, pre_dst, mut zones)?.result is .Accepted(_))
 
                 assert(store.tick_timers(race_due, mut zones)?.len() == 1)
                 assert(store.state.snapshot_view().turns.len() == 1)
                 assert(store.state.snapshot_view().turns[0].prompt == "Must fire once")
                 // Late cancel of already-fired timer #4 is refused cleanly.
-                assert(rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 8 },
-                    machine, target: t1, intent: .CancelTimer(viz.contract.TimerId { value: 4 }),
+                assert(rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 8 },
+                    machine, target: t1, intent: .CancelTimer(viz.core.TimerId { value: 4 }),
                 }, race_due, mut zones)?.result == .Refused(.Invalid))
 
                 // Add timers on t2 (once + repeating), then delete t2 -> all t2 timers cleaned up in DB & state.
                 let t2_due = utc_ts("2026-03-07T14:00:00Z")?
-                assert(rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 9 },
+                assert(rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 9 },
                     machine, target: t2, intent: .AddTimerOnce { due_at: t2_due, prompt: "Orphan once" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
-                assert(rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 10 },
+                assert(rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 10 },
                     machine, target: t2,
-                    intent: .SetRepeatingTimer { name: viz.contract.ScheduleName { value: "orphan" }, cron: "0 * * * *", tz: "UTC", prompt: "Orphan rep" },
+                    intent: .SetRepeatingTimer { name: viz.core.ScheduleName { value: "orphan" }, cron: "0 * * * *", tz: "UTC", prompt: "Orphan rep" },
                 }, pre_dst, mut zones)?.result is .Accepted(_))
                 assert(sql"SELECT COUNT(*) FROM timers WHERE thread_id=2".scalar<u64>()? == 2)
 
                 let del_rev = store.state.snapshot_view().revision
-                assert(rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 3 }, sequence: 11 },
+                assert(rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 3 }, sequence: 11 },
                     machine, target: t2, intent: .Delete(del_rev),
                 }, pre_dst, mut zones)?.result is .Accepted(_))
 

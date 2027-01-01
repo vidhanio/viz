@@ -69,15 +69,15 @@ priv struct PendingUsage {
 }
 
 priv struct PendingTaskEvent {
-    priv kind: viz.contract.TaskKind
-    priv id: viz.contract.TaskId
+    priv kind: viz.core.TaskKind
+    priv id: viz.core.TaskId
     priv title: str
-    priv status: viz.contract.TaskStatus
+    priv status: viz.core.TaskStatus
     priv background: bool
 }
 
 priv struct PendingNoticeEvent {
-    priv severity: viz.contract.NoticeSeverity
+    priv severity: viz.core.NoticeSeverity
     priv title: str
     priv background: bool
 }
@@ -101,7 +101,7 @@ fn WorkerRoutingEnv.from_paths(state_dir: str, config_path: str) -> WorkerRoutin
 
 // One child per thread. No task or descriptor belongs to the submitting peer.
 priv linear struct Worker {
-    priv target: viz.contract.Target
+    priv target: viz.core.Target
     priv cwd: str
     priv program: str
     priv harness_name: str
@@ -111,16 +111,16 @@ priv linear struct Worker {
     priv config_req: Option<acp.RequestId> = .None
     priv instructions: str = ""
     priv opened_fresh: bool = false
-    priv session_gen: viz.contract.SessionGen
+    priv session_gen: viz.core.SessionGen
     priv version: acp.Version
     priv binding: Option<Binding>
     priv child: std.sys.IoChild
     priv protocol: acp.Client
-    priv active: Option<viz.server.Finished> = .None
+    priv active: Option<viz.core.server.Finished> = .None
     priv request: Option<acp.RequestId> = .None
     priv wire_prompt: str = ""
-    priv wire_attachments: Vec<viz.contract.AttachmentSlot> = []
-    priv wire_blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>> = Map.new()
+    priv wire_attachments: Vec<viz.core.AttachmentSlot> = []
+    priv wire_blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new()
     priv lost_session: bool = false
     priv session_opened: bool = false
     priv pending_bg: str = ""
@@ -128,17 +128,17 @@ priv linear struct Worker {
     priv pending_usage: Option<PendingUsage> = .None
     priv pending_inquiries: Vec<acp.Inquiry> = []
     priv pending_withdrawals: Vec<acp.Ticket> = []
-    priv active_tickets: Vec<(viz.contract.QuestionId, acp.Ticket)> = []
+    priv active_tickets: Vec<(viz.core.QuestionId, acp.Ticket)> = []
     priv pending_tasks: Vec<PendingTaskEvent> = []
     priv pending_notices: Vec<PendingNoticeEvent> = []
     priv pending_commands: Option<Vec<(str, str)>> = .None
-    priv cancelling_task: Option<(viz.contract.TaskId, viz.contract.TaskKind, acp.RequestId)> = .None
+    priv cancelling_task: Option<(viz.core.TaskId, viz.core.TaskKind, acp.RequestId)> = .None
     priv caps_steering: bool = false
     priv caps_image: bool = false
     priv discovered_caps: bool = false
-    priv steering: Option<(viz.contract.QueueId, acp.RequestId)> = .None
+    priv steering: Option<(viz.core.QueueId, acp.RequestId)> = .None
     priv steer_deadline: u64 = 0
-    priv pending_steer_result: Option<(viz.contract.QueueId, viz.server.SteeringOutcome, str)> = .None
+    priv pending_steer_result: Option<(viz.core.QueueId, viz.core.server.SteeringOutcome, str)> = .None
     priv stopping: bool = false
     priv cancel_sent: bool = false
     priv ready: bool = false
@@ -168,7 +168,7 @@ priv fn is_reserved_routing_env(key: str) -> bool {
 
 priv fn merge_worker_env(
     base: [(str, str)],
-    target: viz.contract.Target,
+    target: viz.core.Target,
     routing: WorkerRoutingEnv = WorkerRoutingEnv {},
     overrides: [(str, str)] = [],
 ) -> Vec<str> {
@@ -230,13 +230,13 @@ priv fn decode_rolling_stderr(buf: [u8]) -> str {
     std.text.from_utf8_lossy(buf[start..buf.len])
 }
 
-priv fn build_worker_env(target: viz.contract.Target, routing: WorkerRoutingEnv, overrides: [(str, str)] = []) -> Vec<str> needs { std.sys.Env } {
+priv fn build_worker_env(target: viz.core.Target, routing: WorkerRoutingEnv, overrides: [(str, str)] = []) -> Vec<str> needs { std.sys.Env } {
     merge_worker_env(std.sys.Env.vars().view_of(), target, routing, overrides)
 }
 
 fn Worker.launch(
     item: DispatchJob,
-    session_gen: viz.contract.SessionGen,
+    session_gen: viz.core.SessionGen,
     version: acp.Version,
     move binding: Option<Binding>,
     routing: WorkerRoutingEnv,
@@ -327,10 +327,10 @@ priv fn begin_stopping_deadline(mut stopping: bool, mut deadline: u64, now: u64)
 
 priv fn respond_ticket_into_buffer(
     mut protocol: acp.Client,
-    mut active_tickets: Vec<(viz.contract.QuestionId, acp.Ticket)>,
+    mut active_tickets: Vec<(viz.core.QuestionId, acp.Ticket)>,
     mut out: WriteProgress,
-    id: viz.contract.QuestionId,
-    val: viz.contract.AnswerValue,
+    id: viz.core.QuestionId,
+    val: viz.core.AnswerValue,
 ) -> bool fails { acp.Error } {
     let found_idx: Option<u64> = .None
     for i in 0..active_tickets.len() {
@@ -488,7 +488,7 @@ fn Worker.send_wire_prompt(mut w: Worker) fails { acp.Error } {
     w.queue(call.frame)?
 }
 
-fn Worker.steer(mut w: Worker, queue_id: viz.contract.QueueId, text: str, now: u64) fails { acp.Error } {
+fn Worker.steer(mut w: Worker, queue_id: viz.core.QueueId, text: str, now: u64) fails { acp.Error } {
     if w.steering.is_some() { fail .Busy }
     let call = w.protocol.steer(text)?
     w.steering = .Some((queue_id, call.id))
@@ -496,7 +496,7 @@ fn Worker.steer(mut w: Worker, queue_id: viz.contract.QueueId, text: str, now: u
     w.queue(call.frame)?
 }
 
-fn Worker.take_steer_result(mut w: Worker) -> Option<(viz.contract.QueueId, viz.server.SteeringOutcome, str)> {
+fn Worker.take_steer_result(mut w: Worker) -> Option<(viz.core.QueueId, viz.core.server.SteeringOutcome, str)> {
     std.mem.replace(mut w.pending_steer_result, .None)
 }
 
@@ -550,11 +550,11 @@ fn Worker.take_commands(mut w: Worker) -> Option<Vec<(str, str)>> {
     std.mem.replace(mut w.pending_commands, .None)
 }
 
-fn Worker.register_ticket(mut w: Worker, id: viz.contract.QuestionId, ticket: acp.Ticket) {
+fn Worker.register_ticket(mut w: Worker, id: viz.core.QuestionId, ticket: acp.Ticket) {
     w.active_tickets.push((id, ticket.clone()))
 }
 
-fn Worker.take_question_for_ticket(mut w: Worker, ticket: acp.Ticket) -> Option<viz.contract.QuestionId> {
+fn Worker.take_question_for_ticket(mut w: Worker, ticket: acp.Ticket) -> Option<viz.core.QuestionId> {
     for i in 0..w.active_tickets.len() {
         if w.active_tickets[i].1 == ticket {
             let qid = w.active_tickets[i].0
@@ -579,7 +579,7 @@ priv fn encode_form_fields_json(fields: [(str, str)]) -> str {
     b.to_str() ?? "{}"
 }
 
-fn Worker.respond_question(mut w: Worker, id: viz.contract.QuestionId, val: viz.contract.AnswerValue) -> bool fails { acp.Error } {
+fn Worker.respond_question(mut w: Worker, id: viz.core.QuestionId, val: viz.core.AnswerValue) -> bool fails { acp.Error } {
     respond_ticket_into_buffer(mut w.protocol, mut w.active_tickets, mut w.write, id, val)?
 }
 
@@ -588,7 +588,7 @@ fn Worker.decline_ticket(mut w: Worker, ticket: acp.Ticket) fails { acp.Error } 
     w.queue(frame)?
 }
 
-fn Worker.cancel_task(mut w: Worker, task_id: viz.contract.TaskId, kind: viz.contract.TaskKind) fails { acp.Error } {
+fn Worker.cancel_task(mut w: Worker, task_id: viz.core.TaskId, kind: viz.core.TaskKind) fails { acp.Error } {
     let ctrl: acp.Control = match kind {
         .Tool => .CancelTool(acp.ToolId { value: task_id.value.clone() })
         .Terminal => .CancelTerminal(acp.TerminalId { value: task_id.value.clone() })
@@ -608,24 +608,24 @@ priv fn record_change(mut w: Worker, change: acp.Change, background: bool) {
         .Usage(u) => record_usage_update(mut w, u)
         .Tokens(tok, _) => record_tokens_update(mut w, tok)
         .Tool(tool) => {
-            let id = viz.contract.TaskId { value: tool.tool_call_id.value.clone() }
+            let id = viz.core.TaskId { value: tool.tool_call_id.value.clone() }
             let title = tool.title.clone() ?? tool.name.clone() ?? tool.kind.clone() ?? id.value.clone()
-            let status: viz.contract.TaskStatus = match tool.status {
-                .Some(raw) => viz.contract.TaskStatus.from_acp_str(raw)
+            let status: viz.core.TaskStatus = match tool.status {
+                .Some(raw) => viz.core.TaskStatus.from_acp_str(raw)
                 .None => .Running
             }
             w.pending_tasks.push(PendingTaskEvent { kind: .Tool, id, title, status, background })
         }
         .Terminal(term) => {
-            let id = viz.contract.TaskId { value: term.terminal_id.value.clone() }
+            let id = viz.core.TaskId { value: term.terminal_id.value.clone() }
             let title = term.command.clone() ?? id.value.clone()
-            let status: viz.contract.TaskStatus = if term.exit_status.is_some() { .Completed } else { .Running }
+            let status: viz.core.TaskStatus = if term.exit_status.is_some() { .Completed } else { .Running }
             w.pending_tasks.push(PendingTaskEvent { kind: .Terminal, id, title, status, background })
         }
         .Notice(severity, title) => {
             if !title.is_empty() {
                 w.pending_notices.push(PendingNoticeEvent {
-                    severity: viz.contract.NoticeSeverity.from_acp_str(severity),
+                    severity: viz.core.NoticeSeverity.from_acp_str(severity),
                     title: title.clone(),
                     background,
                 })
@@ -670,8 +670,8 @@ fn Worker.reopen_fresh(
     mut w: Worker,
     prompt: str,
     now: u64,
-    attachments: Vec<viz.contract.AttachmentSlot> = [],
-    blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>> = Map.new(),
+    attachments: Vec<viz.core.AttachmentSlot> = [],
+    blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new(),
 ) fails { acp.Error } {
     w.wire_prompt = prompt.clone()
     w.wire_attachments = attachments.clone()
@@ -697,11 +697,11 @@ priv fn push_bg_text(mut w: Worker, text: str) {
 
 fn Worker.begin(
     mut w: Worker,
-    owner: viz.server.Finished,
+    owner: viz.core.server.Finished,
     prompt: str,
     now: u64,
-    attachments: Vec<viz.contract.AttachmentSlot> = [],
-    blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>> = Map.new(),
+    attachments: Vec<viz.core.AttachmentSlot> = [],
+    blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new(),
 ) fails { acp.Error } {
     w.active = .Some(owner)
     w.request = .None
@@ -722,7 +722,7 @@ fn Worker.begin(
     }
 }
 
-fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Option<viz.server.Progress> fails { acp.Error, std.sys.IoError } {
+fn Worker.poll(mut w: Worker, turn: Option<viz.core.Turn>, now: u64) -> Option<viz.core.server.Progress> fails { acp.Error, std.sys.IoError } {
     // Always pump stderr, stdin flush, and stdout together to prevent bidirectional
     // pipe deadlocks when writing large prompts while the child writes stdout/stderr.
     w.drain_errors()
@@ -880,7 +880,7 @@ fn Worker.poll(mut w: Worker, turn: Option<viz.contract.Turn>, now: u64) -> Opti
                     }
                     .Other(other) => {
                         if other == "missed" || other == "promptRequired" || other == "idle" {
-                            w.pending_steer_result = .Some((qid, .Missed, viz.server.NOTE_MISSED))
+                            w.pending_steer_result = .Some((qid, .Missed, viz.core.server.NOTE_MISSED))
                         } else {
                             w.pending_steer_result = .Some((qid, .Halted, "steering returned unknown outcome ($other)"))
                         }

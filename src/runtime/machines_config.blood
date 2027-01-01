@@ -11,15 +11,15 @@ pub enum MachinesConfigError {
     InvalidName(str)
     DuplicateName(str)
     InvalidMachineId { name: str, raw: i64 }
-    DuplicateMachineId { id: viz.contract.Machine, first: str, second: str }
+    DuplicateMachineId { id: viz.core.Machine, first: str, second: str }
     MissingField { name: str, field: str }
     InvalidFieldType { name: str, field: str }
     UnknownField { name: str, field: str }
-    InvalidSsh { name: str, error: viz.transport.SshError }
+    InvalidSsh { name: str, error: viz.runtime.wire.SshError }
     Io(std.sys.IoError)
 }
 
-priv fn mc_show_ssh_error(err: viz.transport.SshError) -> str {
+priv fn mc_show_ssh_error(err: viz.runtime.wire.SshError) -> str {
     match err {
         .InvalidHost => "invalid SSH host"
         .InvalidUser => "invalid SSH user"
@@ -57,14 +57,14 @@ impl std.Show for MachinesConfigError {
 /// Validated remote machine configuration parsed from `[machines.<name>]`.
 @derive(Eq)
 pub struct RemoteMachineConfig {
-    pub id: viz.contract.Machine
+    pub id: viz.core.Machine
     pub name: str
-    pub ssh: viz.transport.SshTarget
+    pub ssh: viz.runtime.wire.SshTarget
 }
 
 /// Builds the injection-safe `ssh` command for this remote machine configuration.
-pub fn RemoteMachineConfig.ssh_command(c: RemoteMachineConfig) -> std.sys.Command fails { viz.transport.SshError } {
-    viz.transport.build_ssh_command(c.ssh)?
+pub fn RemoteMachineConfig.ssh_command(c: RemoteMachineConfig) -> std.sys.Command fails { viz.runtime.wire.SshError } {
+    viz.runtime.wire.build_ssh_command(c.ssh)?
 }
 
 /// Returns the display destination (`host` or `user@host`) for this remote machine.
@@ -94,14 +94,14 @@ pub fn validate_machine_slug(raw: str) -> str fails { MachinesConfigError } {
     raw.clone()
 }
 
-priv fn mc_parse_port(name: str, val: toml.Value) -> viz.transport.SshPort fails { MachinesConfigError } {
+priv fn mc_parse_port(name: str, val: toml.Value) -> viz.runtime.wire.SshPort fails { MachinesConfigError } {
     let toml.Value.Int { v } = val else {
         fail .InvalidFieldType { name: name.clone(), field: "port" }
     }
     if v <= 0 || v > 65535 {
         fail .InvalidSsh { name: name.clone(), error: .InvalidPort }
     }
-    viz.transport.SshPort.parse("$v") catch {
+    viz.runtime.wire.SshPort.parse("$v") catch {
         err => fail .InvalidSsh { name: name.clone(), error: err }
     }
 }
@@ -140,10 +140,10 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
         fail .InvalidSection("machines.$name")
     }
 
-    let id_opt: Option<viz.contract.Machine> = .None
-    let host_opt: Option<viz.transport.SshHost> = .None
-    let user_opt: Option<viz.transport.SshUser> = .None
-    let port_opt: Option<viz.transport.SshPort> = .None
+    let id_opt: Option<viz.core.Machine> = .None
+    let host_opt: Option<viz.runtime.wire.SshHost> = .None
+    let user_opt: Option<viz.runtime.wire.SshUser> = .None
+    let port_opt: Option<viz.runtime.wire.SshPort> = .None
     let identity_opt: Option<str> = .None
     let bin_opt: Option<str> = .None
     let args_opt: Option<Vec<str>> = .None
@@ -158,13 +158,13 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
                 if v <= 0 {
                     fail .InvalidMachineId { name: name.clone(), raw: v }
                 }
-                id_opt = .Some(viz.contract.Machine { value: v.to_u64() })
+                id_opt = .Some(viz.core.Machine { value: v.to_u64() })
             }
             "host" => {
                 let toml.Value.Str { v } = field.value else {
                     fail .InvalidFieldType { name: name.clone(), field: "host" }
                 }
-                let host = viz.transport.SshHost.parse(v) catch {
+                let host = viz.runtime.wire.SshHost.parse(v) catch {
                     err => fail .InvalidSsh { name: name.clone(), error: err }
                 }
                 host_opt = .Some(host)
@@ -173,7 +173,7 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
                 let toml.Value.Str { v } = field.value else {
                     fail .InvalidFieldType { name: name.clone(), field: "user" }
                 }
-                let user = viz.transport.SshUser.parse(v) catch {
+                let user = viz.runtime.wire.SshUser.parse(v) catch {
                     err => fail .InvalidSsh { name: name.clone(), error: err }
                 }
                 user_opt = .Some(user)
@@ -209,7 +209,7 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
     let remote_args = args_opt ?? ["server", "stdio"]
     let extra_options = opts_opt ?? []
 
-    let ssh = viz.transport.SshTarget {
+    let ssh = viz.runtime.wire.SshTarget {
         user: user_opt
         host
         port: port_opt
@@ -218,7 +218,7 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
         remote_args
         extra_options
     }
-    let _ = viz.transport.build_ssh_command(ssh) catch {
+    let _ = viz.runtime.wire.build_ssh_command(ssh) catch {
         err => fail .InvalidSsh { name: name.clone(), error: err }
     }
 
@@ -232,7 +232,7 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
 /// Validates a collection of `RemoteMachineConfig` records for unique non-zero IDs,
 /// unique machine slugs, and injection-safe SSH target parameters.
 pub fn validate_machines(machines: [RemoteMachineConfig]) fails { MachinesConfigError } {
-    let seen_ids: Map<viz.contract.Machine, str> = Map.new()
+    let seen_ids: Map<viz.core.Machine, str> = Map.new()
     let seen_names: Set<str> = Set.new()
     for m in machines {
         let valid_name = validate_machine_slug(m.name)?
@@ -247,7 +247,7 @@ pub fn validate_machines(machines: [RemoteMachineConfig]) fails { MachinesConfig
             fail .DuplicateMachineId { id: m.id, first: first.to_owned(), second: valid_name }
         }
         seen_ids.insert(m.id, valid_name.clone())
-        let _ = viz.transport.build_ssh_command(m.ssh) catch {
+        let _ = viz.runtime.wire.build_ssh_command(m.ssh) catch {
             err => fail .InvalidSsh { name: valid_name, error: err }
         }
     }

@@ -1,0 +1,46 @@
+namespace viz.core
+
+pub const PAGE_SIZE: u64 = 200
+pub const LIVE_TURNS: u64 = 48
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Direction { Before, After, At, Turn }
+
+@derive(Eq, bind.Pack)
+pub struct Query {
+    pub scope: Target
+    pub term: str = ""
+    pub cursor: Cursor = Cursor { value: 0 }
+    pub direction: Direction = .Before
+    pub limit: u64 = PAGE_SIZE
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Kind { Prompt, Assistant, State(Status) }
+
+pub fn Kind.as_str(k: Kind) -> str {
+    match k {
+        .Prompt => "prompt"
+        .Assistant => "assistant"
+        .State(s) => s.as_str()
+    }
+}
+
+@derive(Eq, bind.Pack)
+pub struct Entry {
+    pub target: Target
+    pub project_name: str
+    pub title: str
+    pub turn: Revision
+    pub entry: EntryPos
+    pub cursor: Cursor
+    pub kind: Kind
+    pub text: str
+    pub attachments: Vec<AttachmentSlot> = []
+}
+
+@derive(Eq, bind.Pack)
+pub struct Page {
+    pub revision: Revision
+    pub entries: Vec<Entry> = []
+}

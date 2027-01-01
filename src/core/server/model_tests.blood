@@ -1,0 +1,299 @@
+namespace viz.core.server
+
+priv const MODEL_MACHINE: viz.core.Machine = viz.core.Machine { value: 1 }
+priv const MODEL_TARGET: viz.core.Target = viz.core.Target {
+    project: .None
+    thread: viz.core.Thread { value: 1 }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum CmdKind {
+    Create
+    SendA
+    SendB
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ModelAct {
+    priv slot: u8
+    priv kind: CmdKind
+}
+
+@derive(Copy, Eq, Hash)
+priv enum StoredOutcome {
+    Accepted(u64)
+    UnknownThread
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Receipt {
+    priv kind: CmdKind
+    priv outcome: StoredOutcome
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ObservedOutcome {
+    Accepted(u64)
+    UnknownThread
+    OperationConflict
+}
+
+@derive(Eq, Hash)
+priv struct RefState {
+    priv created_count: u64 = 0
+    priv revision: u64 = 0
+    priv turns: u64 = 0
+    priv r0: Option<Receipt> = .None
+    priv r1: Option<Receipt> = .None
+    priv last: Option<ObservedOutcome> = .None
+    priv last_replayed: bool = false
+}
+
+priv fn slot_get(s: RefState, slot: u8) -> Option<Receipt> {
+    if slot == 0 { s.r0 } else { s.r1 }
+}
+
+priv fn slot_set(mut s: RefState, slot: u8, r: Receipt) {
+    if slot == 0 { s.r0 = .Some(r) } else { s.r1 = .Some(r) }
+}
+
+priv fn stored_to_observed(o: StoredOutcome) -> ObservedOutcome {
+    match o {
+        .Accepted(rev) => .Accepted(rev)
+        .UnknownThread => .UnknownThread
+    }
+}
+
+priv fn op_for(slot: u8) -> viz.core.Operation {
+    viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: slot.to_u64() + 1 }
+}
+
+priv fn cmd_for(a: ModelAct) -> viz.core.Command {
+    let (target, intent): (viz.core.Target, viz.core.Intent) = match a.kind {
+        .Create => (viz.core.Target.all(), .StartThread("", .None))
+        .SendA => (MODEL_TARGET, .Send { prompt: "alpha" })
+        .SendB => (MODEL_TARGET, .Send { prompt: "beta" })
+    }
+    viz.core.Command { id: op_for(a.slot), machine: MODEL_MACHINE, target, intent }
+}
+
+priv fn ref_step(s: RefState, a: ModelAct) -> RefState {
+    let next = s.clone()
+    if slot_get(s, a.slot) is .Some(prev) {
+        if prev.kind == a.kind {
+            next.last = .Some(stored_to_observed(prev.outcome))
+            next.last_replayed = true
+        } else {
+            next.last = .Some(.OperationConflict)
+            next.last_replayed = false
+        }
+        return next
+    }
+    next.last_replayed = false
+    match a.kind {
+        .Create => {
+            next.created_count += 1
+            next.revision += 1
+            slot_set(mut next, a.slot, Receipt { kind: .Create, outcome: .Accepted(next.revision) })
+            next.last = .Some(.Accepted(next.revision))
+        }
+        .SendA | .SendB => {
+            if s.created_count == 0 {
+                slot_set(mut next, a.slot, Receipt { kind: a.kind, outcome: .UnknownThread })
+                next.last = .Some(.UnknownThread)
+            } else {
+                next.revision += 1
+                next.turns += 1
+                slot_set(mut next, a.slot, Receipt { kind: a.kind, outcome: .Accepted(next.revision) })
+                next.last = .Some(.Accepted(next.revision))
+            }
+        }
+    }
+    next
+}
+
+@derive(Copy)
+priv struct AdmissionModel {}
+
+impl verify.Named<ModelAct> for AdmissionModel {
+    fn action_name(_m: Self, a: ModelAct) -> str {
+        let kind = match a.kind {
+            .Create => "create"
+            .SendA => "send_a"
+            .SendB => "send_b"
+        }
+        "op${a.slot}.${kind}"
+    }
+}
+
+priv fn receipt_ok(r: Option<Receipt>, revision: u64, created_count: u64) -> bool {
+    let .Some(item) = r else { return true }
+    match item.outcome {
+        .Accepted(rev) => rev >= 1 && rev <= revision && created_count > 0
+        .UnknownThread => item.kind != .Create
+    }
+}
+
+impl verify.Model<RefState, ModelAct> for AdmissionModel {
+    fn init(_m: Self, mut out: Vec<RefState>) {
+        out.push(RefState {})
+    }
+
+    fn actions(_m: Self, _s: RefState, mut out: Vec<ModelAct>) {
+        for slot: u8 in 0..2 {
+            out.push(ModelAct { slot, kind: .Create })
+            out.push(ModelAct { slot, kind: .SendA })
+            out.push(ModelAct { slot, kind: .SendB })
+        }
+    }
+
+    fn step(_m: Self, s: RefState, a: ModelAct) -> Option<RefState> {
+        .Some(ref_step(s, a))
+    }
+
+    fn check(_m: Self, s: RefState, mut broken: Vec<verify.FailureId>) {
+        if s.created_count == 0 && (s.revision != 0 || s.turns != 0) {
+            broken.push(verify.FailureId.invariant("state", .Custom("uncreated-advanced")))
+        }
+        if s.revision != s.created_count + s.turns {
+            broken.push(verify.FailureId.invariant("state", .Custom("revision-turn-mismatch")))
+        }
+        if !receipt_ok(s.r0, s.revision, s.created_count) || !receipt_ok(s.r1, s.revision, s.created_count) {
+            broken.push(verify.FailureId.invariant("receipt", .Custom("receipt-invariant")))
+        }
+    }
+}
+
+priv struct ServerSut {
+    priv state: State
+    priv r0: Option<Receipt> = .None
+    priv r1: Option<Receipt> = .None
+    priv last: Option<ObservedOutcome> = .None
+    priv last_replayed: bool = false
+    priv broken_dedup: bool = false
+    priv next_fresh: u64 = 100
+}
+
+priv fn ServerSut.new(broken_dedup: bool = false) -> ServerSut {
+    ServerSut { state: State.new(MODEL_MACHINE), broken_dedup }
+}
+
+priv fn decision_to_observed(d: viz.core.Decision) -> Option<ObservedOutcome> {
+    match d {
+        .Accepted(rev) => .Some(.Accepted(rev.value))
+        .Refused(.UnknownThread) => .Some(.UnknownThread)
+        .Refused(.OperationConflict) => .Some(.OperationConflict)
+        .Refused(_) => .None
+    }
+}
+
+priv fn observed_to_stored(o: ObservedOutcome) -> Option<StoredOutcome> {
+    match o {
+        .Accepted(rev) => .Some(.Accepted(rev))
+        .UnknownThread => .Some(.UnknownThread)
+        .OperationConflict => .None
+    }
+}
+
+impl verify.Sut<RefState, ModelAct> for ServerSut {
+    fn reset(mut sut: Self) {
+        sut.state = State.new(MODEL_MACHINE)
+        sut.r0 = .None
+        sut.r1 = .None
+        sut.last = .None
+        sut.last_replayed = false
+        sut.next_fresh = 100
+    }
+
+    fn apply(mut sut: Self, a: ModelAct) fails { verify.Refused } {
+        let cmd = cmd_for(a)
+        let prev_receipt = if a.slot == 0 { sut.r0 } else { sut.r1 }
+        // Mutant: forget deduplication on an identical Send retry by assigning a fresh ID.
+        if sut.broken_dedup && a.kind != .Create && prev_receipt is .Some(r) && r.kind == a.kind {
+            cmd.id = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: sut.next_fresh }
+            sut.next_fresh += 1
+        }
+        let prev_version = sut.state.version()
+        let prev_rev = sut.state.snapshot().revision
+        let plan = sut.state.decide(cmd, viz.core.Timestamp { value: 10 })
+        let recorded = plan.records()
+        let .Some(committed) = sut.state.commit(move plan) else { fail verify.Refused {} }
+        if sut.state.snapshot().revision < prev_rev { fail verify.Refused {} }
+        let .Some(obs) = decision_to_observed(committed.reply.result) else { fail verify.Refused {} }
+        sut.last = .Some(obs)
+        let replayed = !recorded && obs != .OperationConflict
+        sut.last_replayed = replayed
+        if recorded {
+            if sut.state.version() != prev_version + 1 { fail verify.Refused {} }
+            let .Some(stored) = observed_to_stored(obs) else { fail verify.Refused {} }
+            let rec = Receipt { kind: a.kind, outcome: stored }
+            if a.slot == 0 { sut.r0 = .Some(rec) } else { sut.r1 = .Some(rec) }
+        }
+    }
+
+    fn observe(sut: Self) -> RefState {
+        let snap = sut.state.snapshot()
+        RefState {
+            created_count: snap.catalog.threads.len()
+            revision: snap.revision.value
+            turns: snap.turns.len()
+            r0: sut.r0
+            r1: sut.r1
+            last: sut.last
+            last_replayed: sut.last_replayed
+        }
+    }
+}
+
+test "server admission and receipt deduplication conform to reference model" {
+    let sp = verify.spec<AdmissionModel, RefState, ModelAct>(AdmissionModel {})
+    let space = sp.explore(.{ name: "server_admission", deadlock: false })
+    let sut = ServerSut.new()
+    sp.conform(space, mut sut, .{ name: "server_admission" })
+
+    // Prove every outcome kind and persistence rule is actually reached (non-vacuous).
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "accepted")
+    rt.expect(.Sometimes, "duplicate_replay")
+    rt.expect(.Sometimes, "operation_conflict")
+    rt.expect(.Sometimes, "unknown_thread")
+    rt.expect(.Sometimes, "multi_create")
+    rt.expect(.Sometimes, "unknown_survived_create")
+    for i in 0..space.states_len() {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        let _ = rt.sometimes("accepted", st.last is .Some(.Accepted(_)))
+        let _ = rt.sometimes("duplicate_replay", st.last_replayed)
+        let _ = rt.sometimes("operation_conflict", st.last == .Some(.OperationConflict))
+        let _ = rt.sometimes("unknown_thread", st.last == .Some(.UnknownThread))
+        let _ = rt.sometimes("multi_create", st.created_count >= 2)
+        let unknown_cached = (st.r0 is .Some(Receipt { outcome: .UnknownThread, .. }))
+            || (st.r1 is .Some(Receipt { outcome: .UnknownThread, .. }))
+        let _ = rt.sometimes("unknown_survived_create", st.created_count > 0 && unknown_cached && st.last == .Some(.UnknownThread) && st.last_replayed)
+    }
+    rt.assert_all()
+
+    // Explicit regression check: UnknownThread refusal survives later Create under the real State.
+    let state = State.new(MODEL_MACHINE)
+    let send_op = op_for(0)
+    let early = cmd_for(ModelAct { slot: 0, kind: .SendA })
+    let early_plan = state.decide(early, viz.core.Timestamp { value: 1 })
+    let .Some(early_committed) = state.commit(move early_plan) else { assert false; return }
+    assert early_committed.reply.result == .Refused(.UnknownThread)
+    let create_plan = state.decide(cmd_for(ModelAct { slot: 0, kind: .Create }), viz.core.Timestamp { value: 2 })
+    assert create_plan.reply().result == .Refused(.OperationConflict)
+    assert state.commit(move create_plan).is_some()
+    let real_create = state.decide(cmd_for(ModelAct { slot: 1, kind: .Create }), viz.core.Timestamp { value: 3 })
+    assert state.commit(move real_create).is_some()
+    let retry_plan = state.decide(early, viz.core.Timestamp { value: 4 })
+    assert !retry_plan.records()
+    assert retry_plan.reply() == early_committed.reply
+    assert state.receipts.contains(send_op)
+}
+
+test "conformance check catches broken send deduplication mutant" {
+    let sp = verify.spec<AdmissionModel, RefState, ModelAct>(AdmissionModel {})
+    let space = sp.explore(.{ name: "server_admission_mutant", deadlock: false })
+    let mutant = ServerSut.new(true)
+    let proof = sp.try_conform(space, mut mutant, .{ name: "server_admission_mutant" })
+    verify.breaks("broken_dedup", proof, kind: .Some(.ConformDrift)).assert_caught()
+}

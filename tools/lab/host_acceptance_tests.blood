@@ -14,9 +14,9 @@ namespace lab
 
 priv const ACC_MS: u64 = 1_000_000u64
 
-priv fn acc_utc_ts(rfc3339: str) -> viz.contract.Timestamp fails { std.Malformed } {
+priv fn acc_utc_ts(rfc3339: str) -> viz.core.Timestamp fails { std.Malformed } {
     let ts = std.time.parse_rfc3339(rfc3339)?
-    viz.contract.Timestamp { value: ts.ns.to_u64() }
+    viz.core.Timestamp { value: ts.ns.to_u64() }
 }
 
 priv fn acc_init_git_repo(cfg: ProcEnv, repo: str, marker_file: str, marker_text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -63,11 +63,11 @@ priv fn acc_wait_show_contains(
 
 priv fn acc_submit_unix_cmd(
     sock: str,
-    cmd: viz.contract.Command,
-) -> viz.contract.Reply needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError, viz.transport.Error } {
-    let stream = viz.transport.Stream.connect(sock)?
-    defer viz.transport.Stream.close(move stream)
-    stream.send(.Hello(viz.transport.VERSION))?
+    cmd: viz.core.Command,
+) -> viz.core.Reply needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError, viz.runtime.wire.Error } {
+    let stream = viz.runtime.wire.Stream.connect(sock)?
+    defer viz.runtime.wire.Stream.close(move stream)
+    stream.send(.Hello(viz.runtime.wire.VERSION))?
     let .Welcome(_, _) = stream.receive()? else { fail .OutOfOrder }
     stream.send(.Submit(cmd.clone()))?
     let .Reply(reply) = stream.receive()? else { fail .OutOfOrder }
@@ -76,11 +76,11 @@ priv fn acc_submit_unix_cmd(
 
 priv fn acc_submit_stdio_cmd(
     remote_cfg: ProcEnv,
-    cmd: viz.contract.Command,
-) -> viz.contract.Reply needs { std.sys.Process, std.sys.Clock } fails { viz.transport.SshError } {
-    let stream = viz.transport.SshStream.open_command(proc_stdio_cmd(remote_cfg))?
-    defer viz.transport.SshStream.close(move stream)
-    stream.send_request(.Hello(viz.transport.VERSION))?
+    cmd: viz.core.Command,
+) -> viz.core.Reply needs { std.sys.Process, std.sys.Clock } fails { viz.runtime.wire.SshError } {
+    let stream = viz.runtime.wire.SshStream.open_command(proc_stdio_cmd(remote_cfg))?
+    defer viz.runtime.wire.SshStream.close(move stream)
+    stream.send_request(.Hello(viz.runtime.wire.VERSION))?
     let .Welcome(_, _) = stream.receive_response()? else { fail .Transport(.OutOfOrder) }
     stream.send_request(.Submit(cmd.clone()))?
     let .Reply(reply) = stream.receive_response()? else { fail .Transport(.OutOfOrder) }
@@ -171,13 +171,13 @@ host = "remote.test"
         let remote_attach_path = std.path.join(cfg1.root, "remote-spec.bin")
         let local_attach_bytes = acc_binary_payload("local-attachment-durable-payload-v1")
         let remote_attach_bytes = acc_binary_payload("remote-attachment-durable-payload-v2")
-        let local_digest = viz.contract.BlobDigest.from_bytes(local_attach_bytes.view_of())
-        let remote_digest = viz.contract.BlobDigest.from_bytes(remote_attach_bytes.view_of())
+        let local_digest = viz.core.BlobDigest.from_bytes(local_attach_bytes.view_of())
+        let remote_digest = viz.core.BlobDigest.from_bytes(remote_attach_bytes.view_of())
         std.sys.Fs.write(local_attach_path, local_attach_bytes)?
         std.sys.Fs.write(remote_attach_path, remote_attach_bytes)?
 
-        let m1 = viz.contract.Machine { value: 1u64 }
-        let m2 = viz.contract.Machine { value: 2u64 }
+        let m1 = viz.core.Machine { value: 1u64 }
+        let m2 = viz.core.Machine { value: 2u64 }
 
         // State recorded across the dual server restart.
         let core_proj_id: u64 = 0u64
@@ -187,20 +187,20 @@ host = "remote.test"
         let remote_child_id: u64 = 0u64
         let expected_wt1 = ""
         let expected_wt2 = ""
-        let answer_cmd_1 = viz.contract.Command {
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 9101u64 }, sequence: 1u64 },
+        let answer_cmd_1 = viz.core.Command {
+            id: viz.core.Operation { session: viz.core.SessionId { value: 9101u64 }, sequence: 1u64 },
             machine: m1,
-            target: viz.contract.Target { project: .Some(viz.contract.Project { value: 1u64 }), thread: viz.contract.Thread { value: 1u64 } },
-            intent: .Answer(viz.contract.QuestionId { value: 1u64 }, .AllowOption("yes")),
+            target: viz.core.Target { project: .Some(viz.core.Project { value: 1u64 }), thread: viz.core.Thread { value: 1u64 } },
+            intent: .Answer(viz.core.QuestionId { value: 1u64 }, .AllowOption("yes")),
         }
-        let answer_cmd_2 = viz.contract.Command {
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 9202u64 }, sequence: 1u64 },
+        let answer_cmd_2 = viz.core.Command {
+            id: viz.core.Operation { session: viz.core.SessionId { value: 9202u64 }, sequence: 1u64 },
             machine: m2,
-            target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1u64 } },
-            intent: .Answer(viz.contract.QuestionId { value: 1u64 }, .AllowOption("yes")),
+            target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 1u64 } },
+            intent: .Answer(viz.core.QuestionId { value: 1u64 }, .AllowOption("yes")),
         }
-        let answer_reply_1: Option<viz.contract.Reply> = .None
-        let answer_reply_2: Option<viz.contract.Reply> = .None
+        let answer_reply_1: Option<viz.core.Reply> = .None
+        let answer_reply_2: Option<viz.core.Reply> = .None
 
         // --- Boot 1: Run both servers, delegate worktree+attachment children, answer with lost-ack retry ---
         let srv1_b1 = {
@@ -294,11 +294,11 @@ host = "remote.test"
                 assert(remote_dirs.contains(expected_wt2))
 
                 // 5. Connect independent second clients and answer BOTH questions with lost-ack + idempotent retry!
-                answer_cmd_1 = viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 9101u64 }, sequence: 1u64 },
+                answer_cmd_1 = viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 9101u64 }, sequence: 1u64 },
                     machine: m1,
-                    target: viz.contract.Target { project: .Some(viz.contract.Project { value: core_proj_id }), thread: viz.contract.Thread { value: local_child_id } },
-                    intent: .Answer(viz.contract.QuestionId { value: local_qid }, .AllowOption("yes")),
+                    target: viz.core.Target { project: .Some(viz.core.Project { value: core_proj_id }), thread: viz.core.Thread { value: local_child_id } },
+                    intent: .Answer(viz.core.QuestionId { value: local_qid }, .AllowOption("yes")),
                 }
                 let r1a = acc_submit_unix_cmd(cfg1.sock, answer_cmd_1)?
                 assert(r1a.result is .Accepted(_))
@@ -307,11 +307,11 @@ host = "remote.test"
                 assert(r1b == r1a)
                 answer_reply_1 = .Some(r1a)
 
-                answer_cmd_2 = viz.contract.Command {
-                    id: viz.contract.Operation { session: viz.contract.SessionId { value: 9202u64 }, sequence: 1u64 },
+                answer_cmd_2 = viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 9202u64 }, sequence: 1u64 },
                     machine: m2,
-                    target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: remote_child_id } },
-                    intent: .Answer(viz.contract.QuestionId { value: remote_qid }, .AllowOption("yes")),
+                    target: viz.core.Target { project: .None, thread: viz.core.Thread { value: remote_child_id } },
+                    intent: .Answer(viz.core.QuestionId { value: remote_qid }, .AllowOption("yes")),
                 }
                 let r2a = acc_submit_stdio_cmd(cfg2, answer_cmd_2)?
                 assert(r2a.result is .Accepted(_))
@@ -562,10 +562,10 @@ priv layer acc_MutableEnv(vars: std.sync.Shared<std.sync.Mutex<Map<str, str>>>):
     fn hostname() -> str fails { std.sys.IoError } { "acceptance-host" }
 }
 
-priv fn acc_cmd(seq: u64, target: viz.contract.Target, move intent: viz.contract.Intent) -> viz.contract.Command {
-    viz.contract.Command {
-        id: viz.contract.Operation { session: viz.contract.SessionId { value: 777u64 }, sequence: seq }
-        machine: viz.contract.Machine { value: 1u64 }
+priv fn acc_cmd(seq: u64, target: viz.core.Target, move intent: viz.core.Intent) -> viz.core.Command {
+    viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 777u64 }, sequence: seq }
+        machine: viz.core.Machine { value: 1u64 }
         target
         intent
     }
@@ -581,9 +581,9 @@ priv fn acc_fast_buckets() -> discord.BucketConfig {
 
 priv fn acc_fetch_connectors(
     mut r: viz.runtime.Runtime,
-    ts: viz.contract.Timestamp,
-) -> Vec<viz.contract.ConnectorInfo> needs { sql.Db, std.sys.Fs } {
-    let resp_opt: Option<viz.transport.Response> = try r.handle_request(.Connectors, ts)
+    ts: viz.core.Timestamp,
+) -> Vec<viz.core.ConnectorInfo> needs { sql.Db, std.sys.Fs } {
+    let resp_opt: Option<viz.runtime.wire.Response> = try r.handle_request(.Connectors, ts)
     let .Some(.Connectors(items)) = resp_opt else {
         assert(false)
         return []
@@ -632,7 +632,7 @@ priv fn acc_write_all(sock_fd: std.os.Fd, move raw: Vec<u8>) needs { std.sys.Net
     }
 }
 
-priv fn acc_read_response(sock_fd: std.os.Fd, mut buf: std.bytes.Bytes) -> viz.transport.Response needs { std.sys.Net } fails { std.sys.IoError, viz.transport.Error } {
+priv fn acc_read_response(sock_fd: std.os.Fd, mut buf: std.bytes.Bytes) -> viz.runtime.wire.Response needs { std.sys.Net } fails { std.sys.IoError, viz.runtime.wire.Error } {
     while buf.len() < 4u64 {
         let n = std.sys.Net.recv(sock_fd, mut buf)?
         if n == 0u64 { fail std.sys.io(.BrokenPipe, "eof") }
@@ -644,7 +644,7 @@ priv fn acc_read_response(sock_fd: std.os.Fd, mut buf: std.bytes.Bytes) -> viz.t
     }
     let body = buf.view_of()[4u64..4u64 + body_len].to_vec()
     buf.consume(4u64 + body_len)
-    viz.transport.decode_response(body.view_of())?
+    viz.runtime.wire.decode_response(body.view_of())?
 }
 
 @tag("host")
@@ -689,7 +689,7 @@ allowed_channels = ["300"]
     let t_rep = acc_utc_ts("2026-06-01T11:00:00Z")?
     let t_next_rep = acc_utc_ts("2026-06-01T12:00:00Z")?
     let t_rep_13 = acc_utc_ts("2026-06-01T13:00:00Z")?
-    let machine = viz.contract.Machine { value: 1u64 }
+    let machine = viz.core.Machine { value: 1u64 }
 
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.r#test.TempDir.with_prefix("va-")?
@@ -700,7 +700,7 @@ allowed_channels = ["300"]
         let cfg_path = std.path.join(state_dir, "c.toml")
         std.sys.write_text(cfg_path, cfg_toml)?
 
-        let bot_target = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }
+        let bot_target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 0u64 } }
         let now_ns: u64 = 1_000u64 * ACC_MS
 
         provide {
@@ -731,12 +731,12 @@ allowed_channels = ["300"]
                     let create_reply = r.submit_internal(
                         acc_cmd(
                             1u64,
-                            viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } },
+                            viz.core.Target { project: .None, thread: viz.core.Thread { value: 0u64 } },
                             .CreateBot {
                                 title: "Ops Bot",
                                 cwd: "",
                                 instructions: "Handle ops alerts",
-                                discord_profile: .Some(viz.contract.DiscordProfile { value: "ops" }),
+                                discord_profile: .Some(viz.core.DiscordProfile { value: "ops" }),
                             },
                         ),
                         t0,
@@ -759,7 +759,7 @@ allowed_channels = ["300"]
                     )?.result is .Accepted(_))
                     assert(r.submit_internal(
                         acc_cmd(3u64, bot_target, .SetRepeatingTimer {
-                            name: viz.contract.ScheduleName { value: "hourly" },
+                            name: viz.core.ScheduleName { value: "hourly" },
                             cron: "0 * * * *",
                             tz: "UTC",
                             prompt: "Hourly ops check",
@@ -876,7 +876,7 @@ allowed_channels = ["300"]
 
                     // Completing the turn NEVER auto-posts to Discord (autonomous CLI Discord model!).
                     let _ = r.attempt(routed_turn.id)?
-                    let job = viz.server.Finished { machine, target: bot_target, id: routed_turn.id }
+                    let job = viz.core.server.Finished { machine, target: bot_target, id: routed_turn.id }
                     r.progress(job, .Started, t_paused)?
                     r.progress(job, .Chunk("internal notes token=$tok_raw"), t_paused)?
                     r.progress(job, .Completed, t_paused)?
@@ -893,10 +893,10 @@ allowed_channels = ["300"]
                     let reply_id_raw = resume_msg_id.raw()
                     let bot_outcome = scope {
                         let bot_task = fork {
-                            let res: Option<(Vec<u64>, Vec<viz.contract.DiscordMessageView>)> = try {
-                                let client = viz.client.Client.new(viz.contract.SessionId { value: 77u64 }, machine)
-                                let link = viz.connection.PeerLink.open_unix(bot_sock)?
-                                defer viz.connection.PeerLink.close(move link, mut client)
+                            let res: Option<(Vec<u64>, Vec<viz.core.DiscordMessageView>)> = try {
+                                let client = viz.core.client.Client.new(viz.core.SessionId { value: 77u64 }, machine)
+                                let link = viz.runtime.wire.PeerLink.open_unix(bot_sock)?
+                                defer viz.runtime.wire.PeerLink.close(move link, mut client)
                                 let _ = link.receive(mut client)?
                                 let sent = link.discord_send(
                                     .None,
@@ -917,7 +917,7 @@ allowed_channels = ["300"]
                         for _ in 0u64..200_000u64 {
                             if bot_task.is_finished() { break }
                             if !accepted {
-                                let acc: Option<viz.transport.PeerId> = try r.accept(now_ns)
+                                let acc: Option<viz.runtime.wire.PeerId> = try r.accept(now_ns)
                                 if acc.is_some() { accepted = true }
                             }
                             for pid in r.peer_ids() {
@@ -977,20 +977,20 @@ allowed_channels = ["300"]
                                 let fd = std.sys.Unix.connect(ord_sock)?
                                 defer std.sys.Net.close_quiet(move fd)
                                 let rx_buf = std.bytes.Bytes.new()
-                                let hello_bytes = viz.transport.encode_request(.Hello(viz.transport.VERSION))?
+                                let hello_bytes = viz.runtime.wire.encode_request(.Hello(viz.runtime.wire.VERSION))?
                                 acc_write_all(fd, move hello_bytes)?
                                 let _ = acc_read_response(fd, mut rx_buf)?
 
                                 // Pipeline DiscordSend + Connectors back-to-back in a single burst!
-                                let f1 = viz.transport.encode_request(.DiscordSend {
+                                let f1 = viz.runtime.wire.encode_request(.DiscordSend {
                                     profile: .None,
-                                    caller: .Some(viz.contract.Thread { value: bot_tid }),
+                                    caller: .Some(viz.core.Thread { value: bot_tid }),
                                     channel_id: ch_id_raw,
                                     reply_to: .None,
                                     content: three_chunk_msg.clone(),
                                     attachments: [],
                                 })?
-                                let f2 = viz.transport.encode_request(.Connectors)?
+                                let f2 = viz.runtime.wire.encode_request(.Connectors)?
                                 let burst = f1.clone()
                                 for b in f2 { burst.push(b) }
                                 acc_write_all(fd, move burst)?
@@ -1015,7 +1015,7 @@ allowed_channels = ["300"]
                         for _ in 0u64..200_000u64 {
                             if ord_task.is_finished() { break }
                             if !ord_accepted {
-                                let acc: Option<viz.transport.PeerId> = try r.accept(now_ns)
+                                let acc: Option<viz.runtime.wire.PeerId> = try r.accept(now_ns)
                                 if acc.is_some() { ord_accepted = true }
                             }
                             for pid in r.peer_ids() {

@@ -5,14 +5,14 @@ namespace viz.runtime
 @derive(Eq, Show)
 pub struct BlobStore {
     pub root: str
-    pub limits: viz.contract.BlobLimits = viz.contract.BlobLimits {}
+    pub limits: viz.core.BlobLimits = viz.core.BlobLimits {}
 }
 
-pub fn BlobStore.new(root: str, limits: viz.contract.BlobLimits = viz.contract.BlobLimits {}) -> BlobStore {
+pub fn BlobStore.new(root: str, limits: viz.core.BlobLimits = viz.core.BlobLimits {}) -> BlobStore {
     BlobStore { root: root.clone(), limits }
 }
 
-priv fn map_io_error(err: std.sys.IoError) -> viz.contract.BlobError {
+priv fn map_io_error(err: std.sys.IoError) -> viz.core.BlobError {
     match err.kind {
         .NotFound => .NotFound
         _ => .Io
@@ -36,7 +36,7 @@ priv fn is_valid_mime_token_char(b: u8) -> bool {
         || b == '_'
 }
 
-priv fn validate_blob_filename(filename: str) -> str fails { viz.contract.BlobError } {
+priv fn validate_blob_filename(filename: str) -> str fails { viz.core.BlobError } {
     if filename == "." || filename == ".." || filename.contains("..") { fail .Io }
     let bytes: [u8] = filename
     for b in bytes {
@@ -47,7 +47,7 @@ priv fn validate_blob_filename(filename: str) -> str fails { viz.contract.BlobEr
     filename.clone()
 }
 
-priv fn validate_explicit_mime(raw: str) -> str fails { viz.contract.BlobError } {
+priv fn validate_explicit_mime(raw: str) -> str fails { viz.core.BlobError } {
     let cleaned = raw.trim()
     if cleaned.is_empty() { fail .Io }
     let slash_idx = std.text.find(cleaned, "/") catch { NotFound {} => fail .Io }
@@ -60,7 +60,7 @@ priv fn validate_explicit_mime(raw: str) -> str fails { viz.contract.BlobError }
     std.text.ascii_lower_str(cleaned)
 }
 
-priv fn detect_mime(bytes: [u8], filename: str, explicit_mime: Option<str>) -> str fails { viz.contract.BlobError } {
+priv fn detect_mime(bytes: [u8], filename: str, explicit_mime: Option<str>) -> str fails { viz.core.BlobError } {
     if explicit_mime is .Some(raw) {
         return validate_explicit_mime(raw)?
     }
@@ -76,10 +76,10 @@ priv fn detect_mime(bytes: [u8], filename: str, explicit_mime: Option<str>) -> s
 
 priv fn write_blob_temp_0600(
     dir: str,
-    digest: viz.contract.BlobDigest,
-    now: viz.contract.Timestamp,
+    digest: viz.core.BlobDigest,
+    now: viz.core.Timestamp,
     bytes: [u8],
-) -> str needs { std.sys.Fs } fails { viz.contract.BlobError } {
+) -> str needs { std.sys.Fs } fails { viz.core.BlobError } {
     let (pid, nonce) = std.sys.Fs.temp_seed(digest.value)
     for attempt in 0u64..64u64 {
         let tmp_path = std.path.join(dir, ".${digest.value}.tmp.${now.value}.${pid}.${nonce}.${attempt}")
@@ -104,12 +104,12 @@ priv fn write_blob_temp_0600(
     fail .Io
 }
 
-pub fn BlobStore.shard_dir(store: BlobStore, digest: viz.contract.BlobDigest) -> str fails { viz.contract.BlobError } {
+pub fn BlobStore.shard_dir(store: BlobStore, digest: viz.core.BlobDigest) -> str fails { viz.core.BlobError } {
     let shard = digest.shard()?
     std.path.join(store.root, shard)
 }
 
-pub fn BlobStore.blob_path(store: BlobStore, digest: viz.contract.BlobDigest) -> str fails { viz.contract.BlobError } {
+pub fn BlobStore.blob_path(store: BlobStore, digest: viz.core.BlobDigest) -> str fails { viz.core.BlobError } {
     let dir = store.shard_dir(digest)?
     std.path.join(dir, digest.value)
 }
@@ -120,14 +120,14 @@ pub fn BlobStore.put_bytes(
     bytes: [u8],
     filename: str,
     explicit_mime: Option<str>,
-    now: viz.contract.Timestamp,
-) -> viz.contract.BlobRef needs { std.sys.Fs } fails { viz.contract.BlobError } {
+    now: viz.core.Timestamp,
+) -> viz.core.BlobRef needs { std.sys.Fs } fails { viz.core.BlobError } {
     if bytes.len() == 0 { fail .EmptyInput }
     if bytes.len() > store.limits.max_blob_bytes { fail .TooLarge }
     let safe_filename = validate_blob_filename(filename)?
     let mime = detect_mime(bytes, safe_filename, explicit_mime)?
 
-    let digest = viz.contract.BlobDigest.from_bytes(bytes)
+    let digest = viz.core.BlobDigest.from_bytes(bytes)
     let dir = store.shard_dir(digest)?
     let path = std.path.join(dir, digest.value)
 
@@ -136,7 +136,7 @@ pub fn BlobStore.put_bytes(
     let already_exists = std.sys.Fs.exists(path) catch { _ => fail .Io }
     if already_exists {
         let existing = std.sys.Fs.read(path) catch { e => fail map_io_error(e) }
-        if viz.contract.BlobDigest.from_bytes(existing) != digest {
+        if viz.core.BlobDigest.from_bytes(existing) != digest {
             fail .DigestMismatch
         }
     } else {
@@ -146,7 +146,7 @@ pub fn BlobStore.put_bytes(
         let raced = std.sys.Fs.exists(path) catch { _ => fail .Io }
         if raced {
             let existing = std.sys.Fs.read(path) catch { e => fail map_io_error(e) }
-            if viz.contract.BlobDigest.from_bytes(existing) != digest {
+            if viz.core.BlobDigest.from_bytes(existing) != digest {
                 fail .DigestMismatch
             }
             let _ = remove_if_present(tmp_path)
@@ -155,7 +155,7 @@ pub fn BlobStore.put_bytes(
         }
     }
 
-    viz.contract.BlobRef {
+    viz.core.BlobRef {
         digest,
         size_bytes: bytes.len(),
         mime,
@@ -166,11 +166,11 @@ pub fn BlobStore.put_bytes(
 /// Retrieve stored bytes by digest and verify their SHA-256 matches `digest`.
 pub fn BlobStore.get_bytes(
     store: BlobStore,
-    digest: viz.contract.BlobDigest,
-) -> Vec<u8> needs { std.sys.Fs } fails { viz.contract.BlobError } {
+    digest: viz.core.BlobDigest,
+) -> Vec<u8> needs { std.sys.Fs } fails { viz.core.BlobError } {
     let path = store.blob_path(digest)?
     let bytes = std.sys.Fs.read(path) catch { e => fail map_io_error(e) }
-    if viz.contract.BlobDigest.from_bytes(bytes) != digest {
+    if viz.core.BlobDigest.from_bytes(bytes) != digest {
         fail .DigestMismatch
     }
     move bytes

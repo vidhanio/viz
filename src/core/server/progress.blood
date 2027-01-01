@@ -1,0 +1,544 @@
+namespace viz.core.server
+
+pub enum Progress {
+    Started
+    Chunk(str)
+    Completed
+    Cancelled
+    Interrupted(str)
+}
+
+pub struct FireTimerAction {
+    pub timer_id: viz.core.TimerId
+    pub target: viz.core.Target
+    pub scheduled_at: viz.core.Timestamp
+    pub revision: viz.core.Revision
+    pub record_firing: bool
+    pub next_entry: Option<viz.core.TimerInfo>
+    priv next_timers: Vec<viz.core.TimerInfo>
+    pub new_turn: Option<viz.core.Turn>
+    priv evicted: Option<viz.core.Operation>
+    pub next_queue: Option<Vec<viz.core.QueueItem>>
+    pub next_queue_id: u64
+}
+
+pub struct DeliverWakeupAction {
+    pub subscriber: viz.core.Target
+    pub revision: viz.core.Revision
+    pub keys: Vec<WakeupKey>
+    pub new_turn: Option<viz.core.Turn>
+    priv evicted: Option<viz.core.Operation>
+    pub next_queue: Option<Vec<viz.core.QueueItem>>
+    pub next_queue_id: u64
+}
+
+pub enum DeliveryAction {
+    Attempt(viz.core.Operation, viz.core.Command)
+    Finish(Finished)
+    Advance(Finished, Progress, viz.core.Status, Option<Vec<viz.core.QueueItem>>, bool, bool, Option<Vec<viz.core.WatchInfo>>)
+    DispatchQueued(viz.core.Target, viz.core.QueueId, viz.core.Turn, Option<viz.core.Operation>, Vec<viz.core.QueueItem>)
+    ResolveSteering(viz.core.Target, viz.core.QueueId, SteeringOutcome, Vec<viz.core.QueueItem>)
+    AskQuestion(viz.core.PendingQuestion, u64, Option<Vec<viz.core.WatchInfo>>)
+    WithdrawQuestion(viz.core.Target, viz.core.QuestionId)
+    CancelAllPendingQuestions
+    FireTimer(FireTimerAction)
+    DeliverWakeup(DeliverWakeupAction)
+}
+
+pub struct DeliveryPlan {
+    priv version: Version
+    priv action: DeliveryAction
+    priv planned_wakeups: Vec<WakeupItem> = []
+}
+
+pub fn DeliveryPlan.version(p: DeliveryPlan) -> u64 {
+    p.version.number
+}
+
+pub fn DeliveryPlan.action_view(p: DeliveryPlan) -> view DeliveryAction from { p } {
+    p.action
+}
+
+pub fn DeliveryPlan.planned_wakeups_view(p: DeliveryPlan) -> [WakeupItem] from { p } {
+    p.planned_wakeups.view_of()
+}
+
+pub fn DeliveryPlan.command(p: DeliveryPlan) -> Option<viz.core.Command> {
+    match p.action {
+        .Attempt(_, cmd) => .Some(cmd.clone())
+        _ => .None
+    }
+}
+
+pub fn DeliveryPlan.dispatched_turn(p: DeliveryPlan) -> Option<(viz.core.QueueId, viz.core.Turn)> {
+    match p.action {
+        .DispatchQueued(_, qid, turn, _, _) => .Some((qid, turn.clone()))
+        _ => .None
+    }
+}
+
+pub fn DeliveryPlan.asked_question(p: DeliveryPlan) -> Option<viz.core.PendingQuestion> {
+    match p.action {
+        .AskQuestion(q, _, _) => .Some(q.clone())
+        _ => .None
+    }
+}
+
+priv fn State.check_owner(s: State, owner: Finished) fails { NotFound } {
+    if !s.attempted.contains(owner.id) { fail NotFound {} }
+    let .Some(work) = s.pending.get_view(owner.id) else { fail NotFound {} }
+    if work.machine != owner.machine || work.target != owner.target { fail NotFound {} }
+}
+
+pub fn State.plan_attempt(s: State, id: viz.core.Operation) -> DeliveryPlan fails { NotFound } {
+    let cmd = s.work(id)?
+    if s.attempted.contains(id) { fail NotFound {} }
+    DeliveryPlan { version: read_version(s), action: .Attempt(id, cmd) }
+}
+
+pub fn State.plan_finish(s: State, done: Finished) -> DeliveryPlan fails { NotFound } {
+    s.check_owner(done)?
+    DeliveryPlan { version: read_version(s), action: .Finish(done) }
+}
+
+priv fn terminal_wakeup_info(target: viz.core.Target, change: Progress) -> Option<(viz.core.WakeupTrigger, str)> {
+    match change {
+        .Completed => .Some((.Completed, "Thread ${target.thread.value} completed"))
+        .Cancelled => .Some((.Cancelled, "Thread ${target.thread.value} cancelled"))
+        .Interrupted(reason) => {
+            let summary = if reason.is_empty() {
+                "Thread ${target.thread.value} interrupted"
+            } else {
+                "Thread ${target.thread.value} interrupted: $reason"
+            }
+            .Some((.Interrupted, summary))
+        }
+        _ => .None
+    }
+}
+
+pub fn State.plan_advance(s: State, owner: Finished, change: Progress, now: viz.core.Timestamp = viz.core.Timestamp { value: 0 }) -> DeliveryPlan fails { NotFound } {
+    s.check_owner(owner)?
+    let resolved_status: viz.core.Status = for turn in s.snapshot.turns {
+        if turn.id != owner.id { continue }
+        match change {
+            .Started => {
+                if !(turn.status is .Accepted | .Stopping) { fail NotFound {} }
+                break if turn.status == .Stopping { .Stopping } else { .Running }
+            }
+            .Chunk(text) => {
+                if !(turn.status is .Running | .Stopping) || text.is_empty() { fail NotFound {} }
+                break turn.status
+            }
+            .Completed => {
+                if !(turn.status is .Running | .Stopping) { fail NotFound {} }
+                break .Completed
+            }
+            .Cancelled => {
+                if !(turn.status is .Running | .Stopping) { fail NotFound {} }
+                break .Cancelled
+            }
+            .Interrupted(_) => {
+                break .Interrupted
+            }
+        }
+    } else {
+        fail NotFound {}
+    }
+    let next_queue: Option<Vec<viz.core.QueueItem>> = .None
+    let halts = false
+    let cancels_q = false
+    let updated_watches: Option<Vec<viz.core.WatchInfo>> = .None
+    let planned_wakeups: Vec<WakeupItem> = []
+    if terminal_wakeup_info(owner.target, change) is .Some((trig, summary)) {
+        cancels_q = s.questions.has_pending(owner.target)
+        let updated = s.snapshot.queue.clone()
+        let changed = false
+        let halted_waiting = false
+        for item in mut updated {
+            if item.target != owner.target { continue }
+            if item.state == .Steering {
+                item.state = .Halted
+                item.note = if change is .Completed { NOTE_STEER_FINISHED } else { NOTE_STEER_ENDED }
+                changed = true
+            } else if item.state == .Waiting && (change is .Cancelled | .Interrupted(_)) {
+                item.state = .Halted
+                changed = true
+                halted_waiting = true
+            }
+        }
+        if changed { next_queue = .Some(updated) }
+        if (change is .Cancelled || halted_waiting) && !s.thread_halted(owner.target) {
+            halts = true
+        }
+        let (ws, wakes) = s.subscriptions.plan_child_event(
+            s.snapshot.catalog,
+            owner.target,
+            s.snapshot.revision.next(),
+            trig,
+            summary,
+            now,
+        )
+        updated_watches = ws
+        planned_wakeups = wakes
+    }
+    DeliveryPlan {
+        version: read_version(s),
+        action: .Advance(owner, change.clone(), resolved_status, next_queue, halts, cancels_q, updated_watches),
+        planned_wakeups,
+    }
+}
+
+struct SyntheticDispatch {
+    new_turn: Option<viz.core.Turn> = .None
+    evicted: Option<viz.core.Operation> = .None
+    next_queue: Option<Vec<viz.core.QueueItem>> = .None
+    next_queue_id: u64
+}
+
+/// Plans starting a turn or queueing a synthetic prompt (timer firing or reactive wakeup)
+/// on `target` when it is writable, unpaused, and unhalted.
+fn State.plan_synthetic_dispatch(
+    s: State,
+    target: viz.core.Target,
+    prompt: str,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+    fail_on_queue_full: bool = false,
+) -> SyntheticDispatch fails { NotFound } {
+    let writable = (try s.check_thread_writable(target)).is_ok()
+    if !writable || s.thread_paused(target) || s.thread_halted(target) {
+        return SyntheticDispatch { next_queue_id: s.next_queue }
+    }
+    let op = viz.core.Operation {
+        session: viz.core.SessionId { value: 0 },
+        sequence: revision.value,
+    }
+    if !s.has_active_or_pending_turn(target) && !s.has_waiting_queue(target) && !s.questions.has_pending(target) && s.pending_count() < viz.core.LIVE_TURNS {
+        return SyntheticDispatch {
+            new_turn: .Some(viz.core.Turn {
+                target,
+                id: op,
+                prompt: prompt.clone(),
+                revision,
+                accepted_at: now,
+            }),
+            evicted: oldest_evictable_turn(s),
+            next_queue_id: s.next_queue,
+        }
+    }
+    if s.snapshot.queue.len() >= viz.core.MAX_QUEUE || s.next_queue == std.u64.MAX {
+        if fail_on_queue_full { fail NotFound {} }
+        return SyntheticDispatch { next_queue_id: s.next_queue }
+    }
+    let q = s.snapshot.queue.clone()
+    q.push(viz.core.QueueItem {
+        id: viz.core.QueueId { value: s.next_queue },
+        target,
+        operation: op,
+        prompt: prompt.clone(),
+        mode: .Queue,
+        state: .Waiting,
+        note: "",
+        accepted_at: now,
+    })
+    SyntheticDispatch {
+        next_queue: .Some(q),
+        next_queue_id: s.next_queue + 1,
+    }
+}
+
+priv fn State.commit_synthetic_dispatch(
+    mut s: State,
+    revision: viz.core.Revision,
+    move new_turn: Option<viz.core.Turn>,
+    evicted: Option<viz.core.Operation>,
+    move next_queue: Option<Vec<viz.core.QueueItem>>,
+    next_queue_id: u64,
+) -> (Option<viz.core.Delta>, bool) {
+    s.next_queue = std.num.max(s.next_queue, next_queue_id)
+    let new_turn_delta: Option<viz.core.Delta> = .None
+    if new_turn is .Some(turn) {
+        let work_cmd = viz.core.Command {
+            id: turn.id,
+            machine: s.snapshot.machine,
+            target: turn.target,
+            intent: .Send { prompt: turn.prompt.clone() },
+        }
+        s.pending.insert(turn.id, work_cmd)
+        if evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
+        s.bump_entries(turn.target, 3)
+        s.snapshot.turns.push(turn.clone())
+        new_turn_delta = .Some(.TurnUpsert { revision, turn, evicted })
+    }
+    let queue_changed = false
+    if next_queue is .Some(q) {
+        s.snapshot.queue = q
+        queue_changed = true
+    }
+    (new_turn_delta, queue_changed)
+}
+
+priv fn format_wakeup_prompt(pw: PendingWakeup) -> str {
+    if pw.items.len() == 1 {
+        let item = pw.items[0]
+        return "[Wakeup] ${item.summary}"
+    }
+    let out = "[Wakeups (${pw.items.len()})]\n"
+    for item in pw.items {
+        out.push("- ${item.summary}\n")
+    }
+    out.trim()
+}
+
+/// Plans atomic delivery of the next coalesced pending wakeup for a non-paused, non-archived
+/// subscriber.
+pub fn State.plan_deliver_wakeup(s: State, now: viz.core.Timestamp) -> DeliveryPlan fails { NotFound } {
+    let .Some(pw) = s.subscriptions.peek_next_wakeup_where(
+        s.snapshot.catalog,
+        { sub => !s.thread_archived(sub) },
+    ) else {
+        fail NotFound {}
+    }
+    let subscriber = pw.subscriber
+    let keys: Vec<WakeupKey> = []
+    for item in pw.items { keys.push(item.key) }
+    let prompt = format_wakeup_prompt(pw)
+    let revision = s.snapshot.revision.next()
+    let dispatch = s.plan_synthetic_dispatch(subscriber, prompt, revision, now, false)?
+
+    DeliveryPlan {
+        version: read_version(s),
+        action: .DeliverWakeup(DeliverWakeupAction {
+            subscriber,
+            revision,
+            keys,
+            new_turn: dispatch.new_turn,
+            evicted: dispatch.evicted,
+            next_queue: dispatch.next_queue,
+            next_queue_id: dispatch.next_queue_id,
+        }),
+    }
+}
+
+// A stale delivery plan mutates nothing. Re-read the current state and plan again.
+pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
+    if read_version(s) != plan.version { return false }
+    let DeliveryPlan { action, planned_wakeups, .. } = move plan
+    match move action {
+        .Attempt(id, _) => {
+            let _ = s.attempted.insert(id)
+            s.version += 1
+        }
+        .Finish(done) => {
+            let _ = s.pending.remove(done.id)
+            s.version += 1
+        }
+        .Advance(owner, change, resolved_status, next_queue, halts, cancels_q, updated_watches) => {
+            let started = false
+            let catalog_changed = false
+            let terminal = terminal_wakeup_info(owner.target, change).is_some()
+            let rev = s.snapshot.revision.next()
+            let turn_delta: Option<viz.core.Delta> = .None
+            for turn in mut s.snapshot.turns {
+                if turn.id != owner.id { continue }
+                match move change {
+                    .Started => {
+                        turn.status = resolved_status
+                        started = true
+                        turn_delta = .Some(.TurnStatus { revision: rev, id: owner.id, status: turn.status })
+                    }
+                    .Chunk(text) => {
+                        let piece = turn.append_preview(text)
+                        turn_delta = .Some(.TurnChunk {
+                            revision: rev,
+                            id: owner.id,
+                            text: piece,
+                            output_bytes: turn.output_bytes,
+                            output_truncated: turn.output_truncated,
+                        })
+                    }
+                    .Completed => {
+                        turn.status = .Completed
+                        turn_delta = .Some(.TurnStatus { revision: rev, id: owner.id, status: .Completed })
+                    }
+                    .Cancelled => {
+                        turn.status = .Cancelled
+                        turn_delta = .Some(.TurnStatus { revision: rev, id: owner.id, status: .Cancelled })
+                    }
+                    .Interrupted(reason) => {
+                        turn.status = .Interrupted
+                        turn.diagnostic = reason.clone()
+                        turn_delta = .Some(.TurnStatus { revision: rev, id: owner.id, status: .Interrupted, diagnostic: move reason })
+                    }
+                }
+                break
+            }
+            if started {
+                if s.set_active_selection(owner.target, true) { catalog_changed = true }
+            }
+            let queue_changed = false
+            if next_queue is .Some(q) {
+                s.snapshot.queue = q
+                queue_changed = true
+            }
+            if halts {
+                for conv in mut s.snapshot.catalog.threads {
+                    if conv.target == owner.target {
+                        if !conv.halted {
+                            conv.halted = true
+                            catalog_changed = true
+                        }
+                        break
+                    }
+                }
+            }
+            if cancels_q {
+                let _ = s.questions.cancel_thread(owner.target)
+                s.snapshot.questions = s.questions.all_pending()
+            }
+            s.snapshot.revision = rev
+            let watches_changed = false
+            if terminal {
+                if s.set_active_selection(owner.target, false) { catalog_changed = true }
+                let _ = s.pending.remove(owner.id)
+                let _ = s.subscriptions.apply_planned(updated_watches, planned_wakeups.view_of())
+                let next_w = s.subscriptions.watch_infos()
+                if next_w != s.snapshot.watches {
+                    s.snapshot.watches = next_w
+                    watches_changed = true
+                }
+            }
+            let emitted_rev = false
+            if catalog_changed {
+                s.push_delta(.Catalog { revision: rev, catalog: s.snapshot.catalog.clone() })
+                emitted_rev = true
+            }
+            if turn_delta is .Some(d) {
+                s.push_delta(move d)
+                emitted_rev = true
+            }
+            if queue_changed {
+                s.push_delta(.Queue { revision: rev, queue: s.snapshot.queue.clone() })
+                emitted_rev = true
+            }
+            if cancels_q {
+                s.push_delta(.Questions { revision: rev, questions: s.snapshot.questions.clone() })
+                emitted_rev = true
+            }
+            if watches_changed {
+                s.push_delta(.Watches { revision: rev, watches: s.snapshot.watches.clone() })
+                emitted_rev = true
+            }
+            if !emitted_rev {
+                s.push_delta(.Revision(rev))
+            }
+            s.version += 1
+        }
+        .DispatchQueued(target, _, turn, evicted, next_queue) => {
+            let work_cmd = viz.core.Command {
+                id: turn.id,
+                machine: s.snapshot.machine,
+                target,
+                intent: .Send { prompt: turn.prompt.clone(), attachments: turn.attachments.clone() },
+            }
+            s.pending.insert(turn.id, work_cmd)
+            if evicted is .Some(ev) { s.snapshot.turns = s.snapshot.turns.filter { t => t.id != ev } }
+            s.snapshot.turns.push(turn.clone())
+            s.bump_entries(target, 3)
+            s.snapshot.queue = next_queue
+            s.snapshot.revision = turn.revision
+            s.push_delta(.TurnUpsert { revision: turn.revision, turn, evicted })
+            s.push_delta(.Queue { revision: s.snapshot.revision, queue: s.snapshot.queue.clone() })
+            s.version += 1
+        }
+        .ResolveSteering(_, _, _, next_queue) => {
+            s.snapshot.queue = next_queue
+            s.snapshot.revision = s.snapshot.revision.next()
+            s.push_delta(.Queue { revision: s.snapshot.revision, queue: s.snapshot.queue.clone() })
+            s.version += 1
+        }
+        .AskQuestion(q, next_id, updated_watches) => {
+            s.questions.insert_planned(move q, next_id)
+            s.snapshot.questions = s.questions.all_pending()
+            s.snapshot.revision = s.snapshot.revision.next()
+            let _ = s.subscriptions.apply_planned(updated_watches, planned_wakeups.view_of())
+            let next_w = s.subscriptions.watch_infos()
+            let watches_changed = next_w != s.snapshot.watches
+            s.snapshot.watches = next_w
+            s.push_delta(.Questions { revision: s.snapshot.revision, questions: s.snapshot.questions.clone() })
+            if watches_changed {
+                s.push_delta(.Watches { revision: s.snapshot.revision, watches: s.snapshot.watches.clone() })
+            }
+            s.version += 1
+        }
+        .WithdrawQuestion(target, id) => {
+            let _ = s.questions.withdraw(target, id)
+            s.snapshot.questions = s.questions.all_pending()
+            s.snapshot.revision = s.snapshot.revision.next()
+            s.push_delta(.Questions { revision: s.snapshot.revision, questions: s.snapshot.questions.clone() })
+            s.version += 1
+        }
+        .CancelAllPendingQuestions => {
+            let _ = s.questions.cancel_all_pending()
+            s.snapshot.questions = s.questions.all_pending()
+            s.snapshot.revision = s.snapshot.revision.next()
+            s.push_delta(.Questions { revision: s.snapshot.revision, questions: s.snapshot.questions.clone() })
+            s.version += 1
+        }
+        .FireTimer(act) => {
+            s.snapshot.timers = act.next_timers
+            s.snapshot.revision = act.revision
+            let (new_turn_delta, queue_changed) = s.commit_synthetic_dispatch(
+                act.revision,
+                move act.new_turn,
+                act.evicted,
+                move act.next_queue,
+                act.next_queue_id,
+            )
+            s.push_delta(.Timers { revision: act.revision, timers: s.snapshot.timers.clone() })
+            if new_turn_delta is .Some(d) {
+                s.push_delta(move d)
+            }
+            if queue_changed {
+                s.push_delta(.Queue { revision: act.revision, queue: s.snapshot.queue.clone() })
+            }
+            s.version += 1
+        }
+        .DeliverWakeup(act) => {
+            let _ = s.subscriptions.drain_wakeups_for(s.snapshot.catalog, act.subscriber)
+            s.snapshot.revision = act.revision
+            let (new_turn_delta, queue_changed) = s.commit_synthetic_dispatch(
+                act.revision,
+                move act.new_turn,
+                act.evicted,
+                move act.next_queue,
+                act.next_queue_id,
+            )
+            let emitted_rev = false
+            if new_turn_delta is .Some(d) {
+                s.push_delta(move d)
+                emitted_rev = true
+            }
+            if queue_changed {
+                s.push_delta(.Queue { revision: act.revision, queue: s.snapshot.queue.clone() })
+                emitted_rev = true
+            }
+            if !emitted_rev {
+                s.push_delta(.Revision(act.revision))
+            }
+            s.version += 1
+        }
+    }
+    true
+}
+
+pub fn State.next_work(s: State, target: viz.core.Target) -> Option<viz.core.Operation> {
+    for turn in s.snapshot.turns {
+        if turn.target == target && s.pending.contains(turn.id) {
+            if s.attempted(turn.id) { return .None }
+            return .Some(turn.id)
+        }
+    }
+    .None
+}

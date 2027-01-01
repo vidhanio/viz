@@ -36,9 +36,9 @@ test "FrameQueue enforces max frame size and rejects malformed JSON or non-UTF-8
 }
 
 test "merge_worker_env enforces safe baseline allowlist, injects owning server routing env, and forces VIZ_THREAD" {
-    let target = viz.contract.Target {
+    let target = viz.core.Target {
         project: .None,
-        thread: viz.contract.Thread { value: 42 },
+        thread: viz.core.Thread { value: 42 },
     }
     let routing = WorkerRoutingEnv.from_paths("/srv/a/state/viz", "/etc/viz.toml")
     let entries = merge_worker_env(
@@ -199,8 +199,8 @@ test "respond_ticket_into_buffer removes active_tickets only after protocol.resp
         assert false
         return
     }
-    let qid = viz.contract.QuestionId { value: 1 }
-    let tickets: Vec<(viz.contract.QuestionId, acp.Ticket)> = [(qid, inq.ticket)]
+    let qid = viz.core.QuestionId { value: 1 }
+    let tickets: Vec<(viz.core.QuestionId, acp.Ticket)> = [(qid, inq.ticket)]
     let out = WriteProgress {}
 
     // Invalid option fails protocol.respond -> ticket MUST remain in active_tickets!

@@ -1,0 +1,46 @@
+namespace viz.core.client
+
+pub fn Client.queue(mut c: Client, target: viz.core.Target, prompt: str) -> viz.core.Command {
+    c.issue(target, .Queue { prompt: prompt.clone() })
+}
+
+pub fn Client.take_back(mut c: Client, target: viz.core.Target, id: Option<viz.core.QueueId> = .None) -> viz.core.Command {
+    c.issue(target, .TakeBack(id))
+}
+
+pub fn Client.promote(mut c: Client, target: viz.core.Target, id: Option<viz.core.QueueId> = .None) -> viz.core.Command {
+    c.issue(target, .Promote(id))
+}
+
+pub fn Client.edit_queue(
+    mut c: Client,
+    target: viz.core.Target,
+    id: viz.core.QueueId,
+    prompt: str,
+    attachments: Vec<viz.core.AttachmentSlot> = [],
+) -> viz.core.Command {
+    c.issue(target, .EditQueue { id, prompt: prompt.clone(), attachments: attachments.clone() })
+}
+
+pub fn Client.edit_queue_batch(
+    mut c: Client,
+    target: viz.core.Target,
+    id: viz.core.QueueId,
+    prompt: str,
+    batch: AttachmentBatch,
+) -> viz.core.Command {
+    c.edit_queue(target, id, prompt, batch.slots)
+}
+
+pub fn Client.stop_tree(mut c: Client, target: viz.core.Target) -> viz.core.Command {
+    c.issue(target, .StopTree)
+}
+
+pub fn Client.queued_items(c: Client, target: Option<viz.core.Target> = .None) -> Vec<viz.core.QueueItem> {
+    let out: Vec<viz.core.QueueItem> = []
+    for item in c.view.queue {
+        if target is .Some(t) && item.target != t { continue }
+        out.push(item.clone())
+    }
+    out
+}

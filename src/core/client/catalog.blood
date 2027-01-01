@@ -1,0 +1,111 @@
+namespace viz.core.client
+
+pub fn destination(project: Option<u64>, thread: u64) -> viz.core.Target {
+    let proj: Option<viz.core.Project> = match project {
+        .Some(p) => .Some(viz.core.Project { value: p })
+        .None => .None
+    }
+    viz.core.Target { project: proj, thread: viz.core.Thread { value: thread } }
+}
+
+pub fn Client.new_project(mut c: Client, id: Option<u64>, name: str, cwd: str) -> viz.core.Command {
+    c.issue(destination(id, 0), .NewProject(name.clone(), cwd.clone()))
+}
+
+pub fn Client.start(mut c: Client, target: viz.core.Target, title: str, parent: Option<viz.core.Thread> = .None) -> viz.core.Command {
+    c.issue(target, .StartThread(title.clone(), parent))
+}
+
+pub fn Client.rename(mut c: Client, target: viz.core.Target, name: str) -> viz.core.Command {
+    c.issue(target, .Rename(name.clone()))
+}
+
+pub fn Client.relocate(mut c: Client, target: viz.core.Target, cwd: str) -> viz.core.Command {
+    c.issue(target, .Move(cwd.clone()))
+}
+
+pub fn Client.select(mut c: Client, target: viz.core.Target, selection: viz.core.AgentSelection) -> viz.core.Command {
+    c.issue(target, .Select(selection.clone()))
+}
+
+/// Build an `AgentSelection` by resolving an optional preset name against the
+/// observed catalog and applying explicit harness/model/effort overrides.
+pub fn Client.resolve_selection(
+    c: Client,
+    preset: Option<str>,
+    harness: Option<str>,
+    model: Option<str>,
+    effort: Option<str>,
+) -> viz.core.AgentSelection fails { NotFound } {
+    let base: viz.core.AgentSelection = if preset is .Some(name) {
+        let .Some(found) = c.view.agents.find_preset(viz.core.PresetName { value: name.clone() }) else {
+            fail NotFound {}
+        }
+        found.selection
+    } else {
+        viz.core.AgentSelection {}
+    }
+    let over = viz.core.AgentSelection {
+        harness: if harness is .Some(h) { .Some(viz.core.HarnessName { value: h.clone() }) } else { .None },
+        model: if model is .Some(m) { .Some(viz.core.ModelName { value: m.clone() }) } else { .None },
+        effort: if effort is .Some(e) { .Some(viz.core.EffortLevel { value: e.clone() }) } else { .None },
+    }
+    viz.core.AgentSelection.merge(base, over)
+}
+
+pub fn Client.archive(mut c: Client, target: viz.core.Target) -> viz.core.Command {
+    c.issue(target, .Archive)
+}
+
+pub fn Client.restore(mut c: Client, target: viz.core.Target) -> viz.core.Command {
+    c.issue(target, .Restore)
+}
+
+pub fn Client.remove(mut c: Client, target: viz.core.Target) -> viz.core.Command {
+    c.issue(target, .Delete(c.view.revision))
+}
+
+// Resolve once against an observed catalog, then address the stable identity.
+// Include archived conversations in the ambiguity check.
+pub fn Client.locate(c: Client, key: str, project: bool = false) -> viz.core.Target fails { NotFound } {
+    let found: Option<viz.core.Target> = .None
+    if project {
+        for p in c.view.catalog.projects {
+            if key == "${p.id.value}" || key == p.name {
+                if found.is_some() { fail NotFound {} }
+                found = .Some(viz.core.Target.project_scope(p.id))
+            }
+        }
+    } else {
+        for t in c.view.catalog.threads {
+            if key == "${t.target.thread.value}" || key == t.title {
+                if found.is_some() { fail NotFound {} }
+                found = .Some(t.target)
+            }
+        }
+    }
+    let .Some(target) = found else { fail NotFound {} }
+    target
+}
+
+pub fn Client.review_key(c: Client, target: viz.core.Target) -> str {
+    let instance: u64 = if c.instance is .Some(id) { id.value } else { 0 }
+    let proj_part = match target.project {
+        .Some(p) => "${p.value}"
+        .None => "none"
+    }
+    "$instance-${c.view.revision.value}-$proj_part-${target.thread.value}"
+}
+
+fn catalog_lead_id(catalog: view viz.core.Catalog, project_id: u64) -> Option<u64> {
+    for t in catalog.threads {
+        if t.target.project == .Some(viz.core.Project { value: project_id }) && t.kind == .Lead {
+            return .Some(t.target.thread.value)
+        }
+    }
+    .None
+}
+
+pub fn Client.project_lead(c: Client, project_id: u64) -> Option<u64> {
+    catalog_lead_id(c.view.catalog, project_id)
+}

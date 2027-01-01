@@ -1,0 +1,124 @@
+namespace viz.core.server
+
+priv fn check_agent_name(text: str) fails { viz.core.Refusal } {
+    if text.trim().is_empty() || text.contains("\0") {
+        fail .Invalid
+    }
+}
+
+pub fn State.set_agent_catalog(mut s: State, catalog: viz.core.AgentCatalog) {
+    if s.snapshot.agents == catalog { return }
+    s.snapshot.agents = catalog.clone()
+    s.push_delta(.Agents(s.snapshot.agents.clone()))
+}
+
+priv fn upsert_harness(mut agents: viz.core.AgentCatalog, spec: viz.core.HarnessSpec) -> bool {
+    if (try check_agent_name(spec.name.value)).is_err() { return false }
+    for h in mut agents.harnesses {
+        if h.name == spec.name {
+            if h.generation > spec.generation { return false }
+            h = spec.clone()
+            return true
+        }
+    }
+    agents.harnesses.push(spec.clone())
+    true
+}
+
+/// Update ephemeral runtime discovery metadata (such as negotiated ACP version)
+/// fenced by `ProbeGen` without advancing the durable receipt `version` or
+/// transcript `revision`.
+pub fn State.sync_discovery(mut s: State, spec: viz.core.HarnessSpec) -> bool {
+    if !upsert_harness(mut s.snapshot.agents, spec) { return false }
+    s.push_delta(.Agents(s.snapshot.agents.clone()))
+    true
+}
+
+priv fn resolve_selection(
+    agents: view viz.core.AgentCatalog,
+    current: viz.core.AgentSelection,
+    requested: viz.core.AgentSelection,
+) -> viz.core.AgentSelection fails { viz.core.Refusal } {
+    if requested.harness is .Some(h) { check_agent_name(h.value)? }
+    if requested.model is .Some(m) { check_agent_name(m.value)? }
+    if requested.effort is .Some(e) { check_agent_name(e.value)? }
+
+    let harness_changed = requested.harness.is_some() && requested.harness != current.harness
+    if requested.harness is .Some(h) {
+        if agents.find_harness(h).is_none() { fail .Invalid }
+    }
+    let target_harness: Option<viz.core.HarnessName> = if requested.harness.is_some() {
+        requested.harness.clone()
+    } else {
+        current.harness.clone()
+    }
+    let lookup_harness: Option<viz.core.HarnessName> = if target_harness.is_some() {
+        target_harness.clone()
+    } else {
+        agents.default_harness.clone()
+    }
+    let spec: Option<viz.core.HarnessSpec> = if lookup_harness is .Some(h) {
+        agents.find_harness(h)
+    } else {
+        .None
+    }
+
+    let model: Option<viz.core.ModelName> = if requested.model is .Some(m) {
+        if spec is .Some(h) && !h.models.is_empty() && !h.models.contains(m) { fail .Invalid }
+        .Some(m.clone())
+    } else if harness_changed {
+        if current.model is .Some(cm) {
+            if spec is .Some(h) && (h.models.is_empty() || h.models.contains(cm)) {
+                .Some(cm.clone())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        current.model.clone()
+    }
+
+    let effort: Option<viz.core.EffortLevel> = if requested.effort is .Some(e) {
+        if spec is .Some(h) && !h.efforts.is_empty() && !h.efforts.contains(e) { fail .Invalid }
+        .Some(e.clone())
+    } else if harness_changed {
+        if current.effort is .Some(ce) {
+            if spec is .Some(h) && (h.efforts.is_empty() || h.efforts.contains(ce)) {
+                .Some(ce.clone())
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        current.effort.clone()
+    }
+
+    viz.core.AgentSelection { harness: target_harness, model, effort }
+}
+
+fn State.set_active_selection(mut s: State, target: viz.core.Target, active: bool) -> bool {
+    let resolved: Option<viz.core.AgentSelection> = if active {
+        let found: Option<viz.core.AgentSelection> = .None
+        for t in s.snapshot.catalog.threads {
+            if t.target == target {
+                found = .Some(s.snapshot.agents.effective_selection(t.next_selection))
+                break
+            }
+        }
+        found
+    } else {
+        .None
+    }
+    for t in mut s.snapshot.catalog.threads {
+        if t.target == target {
+            if t.active_selection == resolved { return false }
+            t.active_selection = resolved
+            return true
+        }
+    }
+    false
+}

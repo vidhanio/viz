@@ -1,4 +1,4 @@
-namespace viz.cli
+namespace viz
 
 priv const DEFAULT_FEDERATED_SEARCH_LIMIT: u64 = 24u64
 
@@ -85,7 +85,7 @@ priv fn fed_now_ns() -> u64 needs { std.sys.Clock } {
     if ns < 0i64 { 0u64 } else { ns.to_u64() }
 }
 
-priv fn fed_peer_reason(err: viz.connection.PeerError, stderr: str) -> str {
+priv fn fed_peer_reason(err: viz.runtime.wire.PeerError, stderr: str) -> str {
     let msg = std.text.show(err)
     if !stderr.is_empty() && !msg.contains(stderr) {
         if msg.is_empty() { stderr } else { "$msg ($stderr)" }
@@ -94,7 +94,7 @@ priv fn fed_peer_reason(err: viz.connection.PeerError, stderr: str) -> str {
     }
 }
 
-priv fn fed_missed_names(fed: viz.client.FederatedClient) -> Vec<str> {
+priv fn fed_missed_names(fed: viz.core.client.FederatedClient) -> Vec<str> {
     let missed: Vec<str> = []
     for peer in fed.peers() {
         if !(peer.status is .Online) {
@@ -104,7 +104,7 @@ priv fn fed_missed_names(fed: viz.client.FederatedClient) -> Vec<str> {
     missed
 }
 
-priv fn fed_any_online(fed: viz.client.FederatedClient) -> bool {
+priv fn fed_any_online(fed: viz.core.client.FederatedClient) -> bool {
     for peer in fed.peers() {
         if peer.status is .Online { return true }
     }
@@ -120,15 +120,15 @@ priv fn fed_warn_missed(missed: [str]) needs { std.sys.Stdio } {
 priv fn fed_open_endpoint(
     endpoint: MachineEndpoint,
     timeout_ns: u64,
-) -> viz.connection.PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock } fails { viz.connection.PeerError } {
+) -> viz.runtime.wire.PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock } fails { viz.runtime.wire.PeerError } {
     match endpoint {
-        .Local { socket } => viz.connection.PeerLink.open_unix(socket)?
-        .Remote { ssh_cmd, .. } => viz.connection.PeerLink.open_command(ssh_cmd, timeout_ns)?
+        .Local { socket } => viz.runtime.wire.PeerLink.open_unix(socket)?
+        .Remote { ssh_cmd, .. } => viz.runtime.wire.PeerLink.open_command(ssh_cmd, timeout_ns)?
     }
 }
 
 priv enum ProbeStep {
-    Ok(viz.connection.Delivery)
+    Ok(viz.runtime.wire.Delivery)
     Incompatible(str)
     Partitioned(str)
 }
@@ -143,14 +143,14 @@ priv enum PeerSearchStatus {
 
 priv enum PeerProbeOutcome {
     Online {
-        client: viz.client.Client
+        client: viz.core.client.Client
         search: PeerSearchStatus
     }
     Partitioned(str)
     Incompatible(str)
 }
 
-priv fn fed_count_named_projects(c: viz.client.Client, name: str) -> u64 {
+priv fn fed_count_named_projects(c: viz.core.client.Client, name: str) -> u64 {
     let count: u64 = 0u64
     for p in c.snapshot().catalog.projects {
         if p.name == name { count += 1u64 }
@@ -165,14 +165,14 @@ priv enum ProbeResultTag {
 }
 
 priv fn fed_probe_query(
-    mut link: viz.connection.PeerLink,
-    mut tmp: viz.client.Client,
+    mut link: viz.runtime.wire.PeerLink,
+    mut tmp: viz.core.client.Client,
     machine_name: str,
     s_args: SearchArgs,
 ) -> ProbeResultTag needs { std.sys.Net, std.sys.Clock } {
     let limit: u64 = if s_args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_LIMIT }
     let scope = match s_args.scope {
-        .All => viz.client.destination(.None, 0)
+        .All => viz.core.client.destination(.None, 0)
         .Project(ref_key) => {
             let pname = ref_key.as_key()
             let matches = fed_count_named_projects(tmp, pname)
@@ -186,7 +186,7 @@ priv fn fed_probe_query(
             found
         }
     }
-    let q = match (try viz.client.search(scope, s_args.term, 0u64, limit)) {
+    let q = match (try viz.core.client.search(scope, s_args.term, 0u64, limit)) {
         .Ok(query) => query
         .Err(_) => return .Online(.Refused("invalid search query (check term length and limits)")),
     }
@@ -214,16 +214,16 @@ priv fn fed_probe_one(
         .Err(.Incompatible) => return .Incompatible("protocol version incompatible")
         .Err(err) => return .Partitioned(std.text.show(err))
     }
-    let tmp = viz.client.for_machine(viz.client.session(sess_id), target.id)
+    let tmp = viz.core.client.for_machine(viz.core.client.session(sess_id), target.id)
     let tag: ProbeResultTag = {
-        defer viz.connection.PeerLink.close(move link, mut tmp)
+        defer viz.runtime.wire.PeerLink.close(move link, mut tmp)
 
         // 1. Hello -> Welcome handshake.
         let hello_step: ProbeStep = try {
             .Ok(link.receive(mut tmp)?)
         } catch {
-            viz.connection.Replaced.Store => .Incompatible("machine ID or store mismatch (expected id=${target.id})")
-            viz.connection.PeerError.Incompatible => .Incompatible("protocol version incompatible")
+            viz.runtime.wire.Replaced.Store => .Incompatible("machine ID or store mismatch (expected id=${target.id})")
+            viz.runtime.wire.PeerError.Incompatible => .Incompatible("protocol version incompatible")
             err => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
         }
         let hello_err: Option<ProbeResultTag> = match hello_step {
@@ -240,8 +240,8 @@ priv fn fed_probe_one(
                 link.subscribe()?
                 .Ok(link.receive(mut tmp)?)
             } catch {
-                viz.connection.Replaced.Store => .Incompatible("store replaced during subscribe")
-                viz.connection.PeerError.Incompatible => .Incompatible("protocol version incompatible")
+                viz.runtime.wire.Replaced.Store => .Incompatible("store replaced during subscribe")
+                viz.runtime.wire.PeerError.Incompatible => .Incompatible("protocol version incompatible")
                 err => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
             }
             let sub_err: Option<ProbeResultTag> = match sub_step {
@@ -269,8 +269,8 @@ priv fn fed_probe_one(
 }
 
 priv struct ProbeBatch {
-    priv fed: viz.client.FederatedClient
-    priv pages: viz.client.FederatedSearchPages
+    priv fed: viz.core.client.FederatedClient
+    priv pages: viz.core.client.FederatedSearchPages
     priv search_error: Option<str>
     priv matched_search_project: bool
 }
@@ -279,12 +279,12 @@ priv fn fed_probe_peers(
     targets: [MachineTarget],
     timeout_ns: u64,
     search_opt: Option<SearchArgs>,
-) -> ProbeBatch needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } fails { viz.client.RouteError } {
+) -> ProbeBatch needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } fails { viz.core.client.RouteError } {
     let base_seed: u64 = match (try std.sys.Random.bytes(8)) {
         .Ok(b) => std.bytes.load_u64_be(b, 0)
         .Err(_) => 1u64
     }
-    let now_ts = viz.client.timestamp(fed_now_ns())
+    let now_ts = viz.core.Timestamp { value: fed_now_ns() }
     let outcomes: Vec<PeerProbeOutcome> = scope {
         let tasks = Vec.new_linear()
         for idx in 0u64..targets.len {
@@ -298,15 +298,15 @@ priv fn fed_probe_peers(
         joined
     }
 
-    let fed = viz.client.FederatedClient.new()
-    let pages = viz.client.FederatedSearchPages.new()
+    let fed = viz.core.client.FederatedClient.new()
+    let pages = viz.core.client.FederatedSearchPages.new()
     let search_error: Option<str> = .None
     let matched_search_project = false
 
     for idx in 0u64..targets.len {
         let target = targets[idx]
-        let m = viz.client.machine(target.id)
-        let sess = viz.client.session(base_seed ^ (idx + 1u64))
+        let m = viz.core.client.machine(target.id)
+        let sess = viz.core.client.session(base_seed ^ (idx + 1u64))
         let is_local = target.endpoint is .Local { .. }
         if !fed.register_machine(m, target.name, is_local, sess) { continue }
 
@@ -319,7 +319,7 @@ priv fn fed_probe_peers(
                     continue
                 }
                 let snap = client.snapshot_owned()
-                let reconciled: Option<viz.client.ReconnectReport> = try fed.reconnect(m, store_id, snap)
+                let reconciled: Option<viz.core.client.ReconnectReport> = try fed.reconnect(m, store_id, snap)
                 if reconciled.is_none() {
                     fed.mark_incompatible(m, "snapshot machine mismatch")?
                     continue
@@ -349,7 +349,7 @@ priv fn fed_probe_peers(
 }
 
 priv fn write_machines_output(
-    fed: viz.client.FederatedClient,
+    fed: viz.core.client.FederatedClient,
     targets: [MachineTarget],
     json: bool,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -407,9 +407,9 @@ priv fn write_machines_output(
     out.finish()?
 }
 
-priv fn fed_peer_project_name(fed: viz.client.FederatedClient, machine_id: u64, project_id: Option<u64>) -> str {
+priv fn fed_peer_project_name(fed: viz.core.client.FederatedClient, machine_id: u64, project_id: Option<u64>) -> str {
     let .Some(pid) = project_id else { return "-" }
-    let .Some(snap) = fed.peer_snapshot(viz.client.machine(machine_id)) else { return "$pid" }
+    let .Some(snap) = fed.peer_snapshot(viz.core.client.machine(machine_id)) else { return "$pid" }
     for p in snap.catalog.projects {
         if p.id.value == pid { return p.name.clone() }
     }
@@ -425,7 +425,7 @@ priv enum ProjectFilterCheck {
 /// Validates a `--project NAME` filter across online peers: rejects ambiguity on any peer
 /// and returns `.NotFound` when at least one peer is online yet none holds the named project.
 priv fn fed_resolve_project_filter(
-    fed: viz.client.FederatedClient,
+    fed: viz.core.client.FederatedClient,
     project_name: str,
 ) -> ProjectFilterCheck {
     let matched_ids: Map<u64, u64> = Map.new()
@@ -454,7 +454,7 @@ priv fn fed_resolve_project_filter(
 }
 
 priv fn fed_collect_threads(
-    fed: viz.client.FederatedClient,
+    fed: viz.core.client.FederatedClient,
     project_filter: Option<Map<u64, u64>>,
 ) -> Vec<FederatedThreadJson> {
     let out: Vec<FederatedThreadJson> = []
@@ -509,7 +509,7 @@ priv fn fed_collect_threads(
 }
 
 priv fn write_federated_list(
-    fed: viz.client.FederatedClient,
+    fed: viz.core.client.FederatedClient,
     args: ListArgs,
     json: bool,
 ) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -558,7 +558,7 @@ priv fn write_federated_list(
 }
 
 priv fn write_federated_projects(
-    fed: viz.client.FederatedClient,
+    fed: viz.core.client.FederatedClient,
     json: bool,
 ) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let projects: Vec<FederatedProjectJson> = []
@@ -649,7 +649,7 @@ priv fn write_federated_search(
 
 /// Execute a multi-machine federated CLI command (`viz machines`, `viz list --all-machines`,
 /// `viz project list --all-machines`, `viz search --all-machines`) backed by `FederatedClient`.
-pub fn run_federated(
+fn run_federated(
     command: FederatedCommand,
     targets: Vec<MachineTarget>,
     json: bool = false,
@@ -657,36 +657,139 @@ pub fn run_federated(
     try {
         match command {
             .Machines => {
-                let batch = fed_probe_peers(targets.view_of(), viz.connection.SSH_PROBE_TIMEOUT_NS, .None)?
+                let batch = fed_probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
                 write_machines_output(batch.fed, targets.view_of(), json)?
                 0u8
             }
             .List(args) => {
-                let batch = fed_probe_peers(targets.view_of(), viz.connection.SSH_PROBE_TIMEOUT_NS, .None)?
+                let batch = fed_probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
                 write_federated_list(batch.fed, args, json)?
             }
             .ProjectList => {
-                let batch = fed_probe_peers(targets.view_of(), viz.connection.SSH_PROBE_TIMEOUT_NS, .None)?
+                let batch = fed_probe_peers(targets.view_of(), viz.runtime.wire.SSH_PROBE_TIMEOUT_NS, .None)?
                 write_federated_projects(batch.fed, json)?
             }
             .Search(args) => {
                 let limit = if args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_LIMIT }
-                if (try viz.client.search(viz.client.destination(.None, 0), args.term, 0u64, limit)).is_err() {
+                if (try viz.core.client.search(viz.core.client.destination(.None, 0), args.term, 0u64, limit)).is_err() {
                     std.sys.Stdio.eprintln("invalid search query (check term length and limits)")
                     return 3u8
                 }
-                let batch = fed_probe_peers(targets.view_of(), viz.connection.SSH_COMMAND_TIMEOUT_NS, .Some(args.clone()))?
+                let batch = fed_probe_peers(targets.view_of(), viz.runtime.wire.SSH_COMMAND_TIMEOUT_NS, .Some(args.clone()))?
                 write_federated_search(batch, args, json)?
             }
         }
     } catch {
-        viz.client.RouteError.UnknownMachine
-        | viz.client.RouteError.MachinePartitioned(_)
-        | viz.client.RouteError.MachineIncompatible(_)
-        | viz.client.RouteError.AmbiguousTarget => {
+        viz.core.client.RouteError.UnknownMachine
+        | viz.core.client.RouteError.MachinePartitioned(_)
+        | viz.core.client.RouteError.MachineIncompatible(_)
+        | viz.core.client.RouteError.AmbiguousTarget => {
             std.sys.Stdio.eprintln("internal federation routing error while probing machines")
             1u8
         }
         _ => ?
     }
+}
+
+// Multi-machine CLI routing and federation dispatch.
+
+/// Resolves the configured local machine ID for implicit local commands.
+/// Missing `config.toml` silently defaults to `1`; a malformed existing `config.toml`
+/// emits a concise stderr warning before falling back to `1` so local CLI commands can
+/// still reach a server running its preserved last-good config.
+fn resolve_local_machine_id(config_path: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    match (try viz.runtime.load_configured_machines(config_path)) {
+        .Ok((machine, _)) => machine.value
+        .Err(err) => {
+            std.sys.Stdio.eprintln("warning: ignoring malformed config in ${err.source} (${err.detail}); assuming machine_id=1")
+            1u64
+        }
+    }
+}
+
+/// Routes a server-backed CLI command to `"local"` (Unix socket) or a configured remote
+/// machine (`[machines.<name>]` over SSH `viz server stdio`). Fails cleanly on malformed
+/// `config.toml`, unknown machines (exit 2), or unreachable remotes (exit 4, never falling back).
+fn run_on_machine(
+    command: ClientCommand,
+    machine_arg: MachineArg,
+    json: bool,
+    state_dir: str,
+    config_path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let (local_machine, remotes) = match (try viz.runtime.load_configured_machines(config_path)) {
+        .Ok(pair) => pair
+        .Err(err) => {
+            std.sys.Stdio.eprintln("invalid config in ${err.source}: ${err.detail}")
+            return 1
+        }
+    }
+    let sock_path = std.path.join(state_dir, "viz.sock")
+    let lower_target = std.text.ascii_lower_str(machine_arg.value)
+    if lower_target == "local" {
+        return run_action(command, sock_path, json, local_machine.value)?
+    }
+    for remote in remotes {
+        if std.text.ascii_lower_str(remote.name) == lower_target {
+            let ssh_cmd = match (try remote.ssh_command()) {
+                .Ok(c) => c
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("invalid SSH configuration for machine '${remote.name}'")
+                    return 2
+                }
+            }
+            return run_action_ssh(command, ssh_cmd, remote.name, remote.id.value, json)?
+        }
+    }
+    std.sys.Stdio.eprintln("unknown machine '${machine_arg.value}' (configure [machines.${machine_arg.value}] in $config_path)")
+    2
+}
+
+/// Builds the full local + configured remote machine target list and dispatches federated
+/// commands (`viz machines`, `viz list --all-machines`, `viz project list --all-machines`,
+/// `viz search --all-machines`).
+fn run_federated_command(
+    command: FederatedCommand,
+    json: bool,
+    state_dir: str,
+    config_path: str,
+) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let (local_machine, remotes) = match (try viz.runtime.load_configured_machines(config_path)) {
+        .Ok(pair) => pair
+        .Err(err) => {
+            std.sys.Stdio.eprintln("invalid config in ${err.source}: ${err.detail}")
+            return 1
+        }
+    }
+    let sock_path = std.path.join(state_dir, "viz.sock")
+    let .Ok(local_name) = try viz.core.client.MachineName.parse("local") else {
+        std.sys.Stdio.eprintln("internal error: invalid local machine name")
+        return 1
+    }
+    let targets: Vec<MachineTarget> = [
+        MachineTarget {
+            id: local_machine.value,
+            name: local_name,
+            endpoint: .Local { socket: sock_path },
+        },
+    ]
+    for remote in remotes {
+        let .Ok(r_name) = try viz.core.client.MachineName.parse(remote.name) else {
+            std.sys.Stdio.eprintln("invalid machine name '${remote.name}'")
+            return 2
+        }
+        let ssh_cmd = match (try remote.ssh_command()) {
+            .Ok(c) => c
+            .Err(_) => {
+                std.sys.Stdio.eprintln("invalid SSH configuration for machine '${remote.name}'")
+                return 2
+            }
+        }
+        targets.push(MachineTarget {
+            id: remote.id.value,
+            name: r_name,
+            endpoint: .Remote { host: remote.host_display(), ssh_cmd },
+        })
+    }
+    run_federated(command, targets, json)?
 }

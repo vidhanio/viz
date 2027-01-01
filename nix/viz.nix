@@ -28,7 +28,6 @@ buildBloodPackage {
       ../package.blood
       ../package.lock
       ../workspace.blood
-      ../app
       ../pkg
       ../src
       ../tools/lab
@@ -46,7 +45,6 @@ buildBloodPackage {
   extraTestFlags = [
     "--skip-tag"
     "process"
-    "app"
     "pkg"
     "src"
     "tools/lab"

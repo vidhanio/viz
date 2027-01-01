@@ -77,10 +77,10 @@ pub fn LoadedConfig.from_file(path: str) -> LoadedConfig needs { std.sys.Fs } fa
 
 fn LoadedConfig.settings_view(c: LoadedConfig) -> view Settings from { c } { c.settings }
 pub fn LoadedConfig.source(c: LoadedConfig) -> view str from { c } { c.source }
-pub fn LoadedConfig.machine(c: LoadedConfig) -> viz.contract.Machine { c.settings.machine }
+pub fn LoadedConfig.machine(c: LoadedConfig) -> viz.core.Machine { c.settings.machine }
 pub fn LoadedConfig.program(c: LoadedConfig) -> view str from { c } { c.settings.program }
 pub fn LoadedConfig.warm_limits(c: LoadedConfig) -> WarmLimits { c.settings.warm }
-pub fn LoadedConfig.agents(c: LoadedConfig) -> view viz.contract.AgentCatalog from { c } { c.settings.agents }
+pub fn LoadedConfig.agents(c: LoadedConfig) -> view viz.core.AgentCatalog from { c } { c.settings.agents }
 pub fn LoadedConfig.discord(c: LoadedConfig) -> [DiscordTomlConfig] from { c } { c.settings.discord.view_of() }
 pub fn LoadedConfig.machines(c: LoadedConfig) -> [RemoteMachineConfig] from { c } { c.settings.machines.view_of() }
 
@@ -89,9 +89,9 @@ pub fn LoadedConfig.machines(c: LoadedConfig) -> [RemoteMachineConfig] from { c 
 /// zero-config local CLI invocations continue working seamlessly.
 pub fn load_configured_machines(
     config_path: str,
-) -> (viz.contract.Machine, Vec<RemoteMachineConfig>) needs { std.sys.Fs } fails { ConfigLoadError } {
+) -> (viz.core.Machine, Vec<RemoteMachineConfig>) needs { std.sys.Fs } fails { ConfigLoadError } {
     if config_path.is_empty() {
-        return (viz.contract.Machine { value: 1u64 }, [])
+        return (viz.core.Machine { value: 1u64 }, [])
     }
     let exists = std.sys.Fs.exists(config_path) catch {
         std.sys.IoError { .. } => fail ConfigLoadError {
@@ -99,7 +99,7 @@ pub fn load_configured_machines(
         }
     }
     if !exists {
-        return (viz.contract.Machine { value: 1u64 }, [])
+        return (viz.core.Machine { value: 1u64 }, [])
     }
     let cfg = LoadedConfig.from_file(config_path)?
     (cfg.machine(), cfg.machines().to_vec())
@@ -117,7 +117,7 @@ pub enum LogError { InvalidPath, InvalidRecord, Io }
 /// Callers log structured operational metadata only — never prompts, answers, or raw credentials.
 pub struct LogEvent {
     pub level: std.log.Level = .Info
-    pub thread_id: Option<viz.contract.Thread> = .None
+    pub thread_id: Option<viz.core.Thread> = .None
     pub component: str
     pub event: str
     pub detail: str = ""
@@ -139,14 +139,14 @@ priv fn ops_owned_as_field(f: std.log.OwnedField) -> std.log.Field {
 pub struct LogRecord {
     pub timestamp: std.time.Timestamp
     pub level: std.log.Level
-    pub thread_id: Option<viz.contract.Thread>
+    pub thread_id: Option<viz.core.Thread>
     pub component: str
     pub event: str
     pub detail: str
 }
 
 /// Computes `<state_dir>/logs/thread-<N>.jsonl` or `<state_dir>/logs/server.jsonl`.
-pub fn thread_log_path(state_dir: str, thread_id: Option<viz.contract.Thread>) -> str {
+pub fn thread_log_path(state_dir: str, thread_id: Option<viz.core.Thread>) -> str {
     let leaf = match thread_id {
         .Some(t) => "thread-${t.value}.jsonl"
         .None => "server.jsonl"
@@ -164,7 +164,7 @@ pub fn ThreadLogStore.new(state_dir: str, min_level: std.log.Level = .Trace) -> 
     ThreadLogStore { state_dir: state_dir.clone(), min_level }
 }
 
-pub fn ThreadLogStore.log_path(store: ThreadLogStore, thread_id: Option<viz.contract.Thread>) -> str {
+pub fn ThreadLogStore.log_path(store: ThreadLogStore, thread_id: Option<viz.core.Thread>) -> str {
     thread_log_path(store.state_dir, thread_id)
 }
 
@@ -256,7 +256,7 @@ priv fn ops_parse_level(raw: str) -> std.log.Level fails { LogError } {
     }
 }
 
-priv fn ops_parse_jsonl_record(line: str, fallback_thread: Option<viz.contract.Thread>) -> LogRecord fails { LogError } {
+priv fn ops_parse_jsonl_record(line: str, fallback_thread: Option<viz.core.Thread>) -> LogRecord fails { LogError } {
     let .Ok(val) = try std.json.Value.parse(line) else { fail .InvalidRecord }
     let .Some(ts_val) = val.get_view("ts") else { fail .InvalidRecord }
     let .Some(ts_str) = ts_val.as_str() else { fail .InvalidRecord }
@@ -268,10 +268,10 @@ priv fn ops_parse_jsonl_record(line: str, fallback_thread: Option<viz.contract.T
     let component: str = if val.get_view("target") is .Some(v) { v.as_str() ?? "" } else { "" }
     let event: str = if val.get_view("msg") is .Some(v) { v.as_str() ?? "" } else { "" }
     let detail: str = ""
-    let thread_id: Option<viz.contract.Thread> = fallback_thread
+    let thread_id: Option<viz.core.Thread> = fallback_thread
     if val.get_view("fields") is .Some(fields) {
         if fields.get_view("thread_id") is .Some(tv) && tv.as_u64() is .Some(n) {
-            thread_id = .Some(viz.contract.Thread { value: n })
+            thread_id = .Some(viz.core.Thread { value: n })
         }
         if fields.get_view("component") is .Some(cv) && cv.as_str() is .Some(s) { component = s }
         if fields.get_view("event") is .Some(ev) && ev.as_str() is .Some(s) { event = s }
@@ -312,7 +312,7 @@ priv fn ops_read_log_tail_bytes(path: str, max_bytes: u64) -> Option<(Vec<u8>, b
 
 priv fn ops_read_log_file_bounded(
     path: str,
-    fallback_thread: Option<viz.contract.Thread>,
+    fallback_thread: Option<viz.core.Thread>,
     limit: u64,
     max_bytes: u64,
 ) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
@@ -366,13 +366,13 @@ priv fn ops_read_log_file_bounded(
     all.slice(all.len() - limit, all.len())
 }
 
-priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.contract.Thread>, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
+priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
     ops_read_log_file_bounded(path, fallback_thread, limit, OPS_MAX_LOG_READ_BYTES)?
 }
 
 /// Offline reader for `<state_dir>/logs/thread-<N>.jsonl`; works with the server down and
 /// returns an empty `Vec` when no log file exists yet.
-pub fn read_thread_logs(state_dir: str, thread: viz.contract.Thread, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
+pub fn read_thread_logs(state_dir: str, thread: viz.core.Thread, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
     if state_dir.is_empty() || state_dir.contains("\0") { fail .InvalidPath }
     ops_read_log_file(thread_log_path(state_dir, .Some(thread)), .Some(thread), limit)?
 }

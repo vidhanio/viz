@@ -51,9 +51,9 @@ priv fn is_allowed_top_level_key(key: str) -> bool {
     }
 }
 
-priv fn parse_local_machine_id(root: toml.Value) -> viz.contract.Machine fails { ConfigError } {
+priv fn parse_local_machine_id(root: toml.Value) -> viz.core.Machine fails { ConfigError } {
     let .Some(val) = root.get("machine_id") else {
-        return viz.contract.Machine { value: 1u64 }
+        return viz.core.Machine { value: 1u64 }
     }
     let toml.Value.Int { v } = val else {
         fail .InvalidField { section: "root", field: "machine_id", detail: "expected positive integer (> 0)" }
@@ -61,7 +61,7 @@ priv fn parse_local_machine_id(root: toml.Value) -> viz.contract.Machine fails {
     if v <= 0 {
         fail .InvalidField { section: "root", field: "machine_id", detail: "must be a positive integer (> 0)" }
     }
-    viz.contract.Machine { value: v.to_u64() }
+    viz.core.Machine { value: v.to_u64() }
 }
 
 priv fn parse_duration_ms(raw: str) -> u64 fails { ConfigError } {
@@ -152,17 +152,17 @@ priv fn parse_sessions_limits(root: toml.Value) -> WarmLimits fails { ConfigErro
 }
 
 struct Settings {
-    priv machine: viz.contract.Machine = viz.contract.Machine { value: 1u64 }
+    priv machine: viz.core.Machine = viz.core.Machine { value: 1u64 }
     priv program: str
     priv version: Option<acp.Version>
     priv warm: WarmLimits = default_warm_limits()
-    priv agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {}
-    priv endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
+    priv agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}
+    priv endpoints: Map<viz.core.HarnessName, HarnessEndpoint> = Map.new()
     priv discord: Vec<DiscordTomlConfig> = []
     priv machines: Vec<RemoteMachineConfig> = []
 }
 
-fn Settings.resolve_endpoint(s: Settings, sel: viz.contract.AgentSelection) -> HarnessEndpoint fails { Error } {
+fn Settings.resolve_endpoint(s: Settings, sel: viz.core.AgentSelection) -> HarnessEndpoint fails { Error } {
     if s.agents.effective_harness(sel) is .Some(name) {
         if s.endpoints.lookup(name) is .Some(ep) {
             return ep
@@ -340,16 +340,16 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
         } else {
             .None
         }
-        let default_name = viz.contract.HarnessName { value: "default" }
-        let spec = viz.contract.HarnessSpec {
+        let default_name = viz.core.HarnessName { value: "default" }
+        let spec = viz.core.HarnessSpec {
             name: default_name.clone()
             acp_version: acp_ver_opt
             available: true
-            generation: viz.contract.ProbeGen { value: 0 }
+            generation: viz.core.ProbeGen { value: 0 }
         }
-        let endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
+        let endpoints: Map<viz.core.HarnessName, HarnessEndpoint> = Map.new()
         endpoints.insert(default_name.clone(), HarnessEndpoint { program: program.clone(), version })
-        let agents = viz.contract.AgentCatalog {
+        let agents = viz.core.AgentCatalog {
             default_harness: .Some(default_name)
             harnesses: [spec]
             presets: []
@@ -362,8 +362,8 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
     let .Some(harnesses_tbl) = root.get_table("harnesses") else {
         fail .InvalidField { section: "harnesses", field: "harnesses", detail: "expected TOML table" }
     }
-    let harnesses: Vec<viz.contract.HarnessSpec> = Vec.with_capacity(harness_names.len())
-    let endpoints: Map<viz.contract.HarnessName, HarnessEndpoint> = Map.new()
+    let harnesses: Vec<viz.core.HarnessSpec> = Vec.with_capacity(harness_names.len())
+    let endpoints: Map<viz.core.HarnessName, HarnessEndpoint> = Map.new()
     for raw_name in harness_names {
         let section = "harnesses.$raw_name"
         let .Some(h_tbl) = harnesses_tbl.get_table(raw_name) else {
@@ -379,7 +379,7 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
                 }
             }
         }
-        let name = viz.contract.HarnessName { value: raw_name.clone() }
+        let name = viz.core.HarnessName { value: raw_name.clone() }
         let .Some(prog_val) = h_tbl.get("program") else {
             fail .MissingField { section, field: "program" }
         }
@@ -395,17 +395,17 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
         } else {
             .None
         }
-        let models: Vec<viz.contract.ModelName> = []
+        let models: Vec<viz.core.ModelName> = []
         for m in read_name_list(h_tbl, section, "models")? {
-            models.push(viz.contract.ModelName { value: m.clone() })
+            models.push(viz.core.ModelName { value: m.clone() })
         }
-        let efforts: Vec<viz.contract.EffortLevel> = []
+        let efforts: Vec<viz.core.EffortLevel> = []
         for e in read_name_list(h_tbl, section, "efforts")? {
-            efforts.push(viz.contract.EffortLevel { value: e.clone() })
+            efforts.push(viz.core.EffortLevel { value: e.clone() })
         }
-        let default_model: Option<viz.contract.ModelName> = match parse_agent_string(h_tbl, section, "default_model")? {
+        let default_model: Option<viz.core.ModelName> = match parse_agent_string(h_tbl, section, "default_model")? {
             .Some(m) => {
-                let mn = viz.contract.ModelName { value: m }
+                let mn = viz.core.ModelName { value: m }
                 if !models.is_empty() && !models.contains(mn) {
                     fail .InvalidField { section, field: "default_model", detail: "not present in models list" }
                 }
@@ -413,9 +413,9 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             }
             .None => .None
         }
-        let default_effort: Option<viz.contract.EffortLevel> = match parse_agent_string(h_tbl, section, "default_effort")? {
+        let default_effort: Option<viz.core.EffortLevel> = match parse_agent_string(h_tbl, section, "default_effort")? {
             .Some(e) => {
-                let en = viz.contract.EffortLevel { value: e }
+                let en = viz.core.EffortLevel { value: e }
                 if !efforts.is_empty() && !efforts.contains(en) {
                     fail .InvalidField { section, field: "default_effort", detail: "not present in efforts list" }
                 }
@@ -424,7 +424,7 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             .None => .None
         }
         let avail_opt = parse_opt_bool(h_tbl, section, "available")?
-        harnesses.push(viz.contract.HarnessSpec {
+        harnesses.push(viz.core.HarnessSpec {
             name: name.clone()
             acp_version: ver_opt
             models
@@ -432,13 +432,13 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             default_model
             default_effort
             available: avail_opt ?? true
-            generation: viz.contract.ProbeGen { value: 0 }
+            generation: viz.core.ProbeGen { value: 0 }
         })
         endpoints.insert(name, HarnessEndpoint { program, args, env, version })
     }
     let default_harness = match parse_agent_string(root, "root", "default_harness")? {
         .Some(dh) => {
-            let name = viz.contract.HarnessName { value: dh }
+            let name = viz.core.HarnessName { value: dh }
             if !endpoints.contains(name) {
                 fail .InvalidField { section: "root", field: "default_harness", detail: "references unknown harness" }
             }
@@ -446,7 +446,7 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
         }
         .None => harnesses[0].name.clone()
     }
-    let agents = viz.contract.AgentCatalog {
+    let agents = viz.core.AgentCatalog {
         default_harness: .Some(default_harness.clone())
         harnesses
         presets: []
@@ -474,10 +474,10 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             if h_opt.is_none() && m_opt.is_none() && e_opt.is_none() {
                 fail .InvalidField { section, field: raw_preset.clone(), detail: "preset must specify harness, model, or effort" }
             }
-            let sel = viz.contract.AgentSelection {
-                harness: h_opt.map { move h => viz.contract.HarnessName { value: h } }
-                model: m_opt.map { move m => viz.contract.ModelName { value: m } }
-                effort: e_opt.map { move e => viz.contract.EffortLevel { value: e } }
+            let sel = viz.core.AgentSelection {
+                harness: h_opt.map { move h => viz.core.HarnessName { value: h } }
+                model: m_opt.map { move m => viz.core.ModelName { value: m } }
+                effort: e_opt.map { move e => viz.core.EffortLevel { value: e } }
             }
             if sel.harness is .Some(h) && agents.find_harness(h).is_none() {
                 fail .InvalidField { section, field: "harness", detail: "references unknown harness" }
@@ -490,8 +490,8 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
                     fail .InvalidField { section, field: "effort", detail: "effort not supported by target harness" }
                 }
             }
-            agents.presets.push(viz.contract.PresetSpec {
-                name: viz.contract.PresetName { value: raw_preset.clone() }
+            agents.presets.push(viz.core.PresetSpec {
+                name: viz.core.PresetName { value: raw_preset.clone() }
                 selection: sel
             })
         }

@@ -196,7 +196,7 @@ pub fn ConfigSyncState.is_waiting(s: ConfigSyncState) -> bool {
     s.phase is .WaitingModel | .WaitingEffort
 }
 
-priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, options: [std.json.Value], steering: bool = false) -> Option<viz.contract.HarnessSpec> {
+priv fn merge_discovered_harness(spec: viz.core.HarnessSpec, version: u64, options: [std.json.Value], steering: bool = false) -> Option<viz.core.HarnessSpec> {
     let next = spec.clone()
     let changed = false
     if next.acp_version != .Some(version) {
@@ -210,14 +210,14 @@ priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, o
     for opt in extract_config_options(options) {
         if opt.is_model {
             for val in opt.values {
-                let mn = viz.contract.ModelName { value: val.clone() }
+                let mn = viz.core.ModelName { value: val.clone() }
                 if !next.models.contains(mn) {
                     next.models.push(mn)
                     changed = true
                 }
             }
             if next.default_model.is_none() && opt.current is .Some(cur) && valid_discovered_name(cur) {
-                let mn = viz.contract.ModelName { value: cur.clone() }
+                let mn = viz.core.ModelName { value: cur.clone() }
                 if next.models.contains(mn) {
                     next.default_model = .Some(mn)
                     changed = true
@@ -225,14 +225,14 @@ priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, o
             }
         } else {
             for val in opt.values {
-                let en = viz.contract.EffortLevel { value: val.clone() }
+                let en = viz.core.EffortLevel { value: val.clone() }
                 if !next.efforts.contains(en) {
                     next.efforts.push(en)
                     changed = true
                 }
             }
             if next.default_effort.is_none() && opt.current is .Some(cur) && valid_discovered_name(cur) {
-                let en = viz.contract.EffortLevel { value: cur.clone() }
+                let en = viz.core.EffortLevel { value: cur.clone() }
                 if next.efforts.contains(en) {
                     next.default_effort = .Some(en)
                     changed = true
@@ -241,14 +241,14 @@ priv fn merge_discovered_harness(spec: viz.contract.HarnessSpec, version: u64, o
         }
     }
     if !changed { return .None }
-    next.generation = viz.contract.ProbeGen { value: spec.generation.value + 1 }
+    next.generation = viz.core.ProbeGen { value: spec.generation.value + 1 }
     .Some(next)
 }
 
 fn Runtime.record_discovered_version(mut r: Runtime, harness_name: str, version: u64, steering: bool, options: [std.json.Value]) {
-    let updated: Option<viz.contract.HarnessSpec> = {
+    let updated: Option<viz.core.HarnessSpec> = {
         let s = r.snapshot_view()
-        let name = viz.contract.HarnessName { value: harness_name.clone() }
+        let name = viz.core.HarnessName { value: harness_name.clone() }
         if s.agents.find_harness(name) is .Some(spec) {
             merge_discovered_harness(spec, version, options, steering)
         } else {

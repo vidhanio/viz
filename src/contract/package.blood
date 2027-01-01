@@ -1,4 +1,0 @@
-Package {
-    name: "viz.contract"
-    caps: []
-}

@@ -261,29 +261,29 @@ max_background = 2
 """
 }
 
-priv fn opsrt_ts(seconds: u64) -> viz.contract.Timestamp {
-    viz.contract.Timestamp { value: seconds * 1_000_000_000u64 }
+priv fn opsrt_ts(seconds: u64) -> viz.core.Timestamp {
+    viz.core.Timestamp { value: seconds * 1_000_000_000u64 }
 }
 
 priv fn opsrt_hello_via_socket(
-    mut stream: viz.transport.Stream,
+    mut stream: viz.runtime.wire.Stream,
     mut r: Runtime,
-    peer: viz.transport.PeerId,
-    now: viz.contract.Timestamp,
-) needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.transport.Error } {
-    stream.send(.Hello(viz.transport.VERSION))?
+    peer: viz.runtime.wire.PeerId,
+    now: viz.core.Timestamp,
+) needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.runtime.wire.Error } {
+    stream.send(.Hello(viz.runtime.wire.VERSION))?
     let handled = r.step(peer, now)?
     assert(handled)
     let .Welcome(_, _) = stream.receive()? else { fail .Unavailable }
 }
 
 priv fn opsrt_submit_via_socket(
-    mut stream: viz.transport.Stream,
+    mut stream: viz.runtime.wire.Stream,
     mut r: Runtime,
-    peer: viz.transport.PeerId,
-    move cmd: viz.contract.Command,
-    now: viz.contract.Timestamp,
-) -> viz.contract.Reply needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.transport.Error } {
+    peer: viz.runtime.wire.PeerId,
+    move cmd: viz.core.Command,
+    now: viz.core.Timestamp,
+) -> viz.core.Reply needs { sql.Db, std.sys.Net, std.sys.Fs } fails { Error, std.sys.IoError, viz.runtime.wire.Error } {
     stream.send(.Submit(move cmd))?
     let handled = r.step(peer, now)?
     assert(handled)
@@ -337,10 +337,10 @@ test "ops runtime: structured server and per-thread logs persist offline with ze
 
             std.sys.write_text(config_path, opsrt_config_v1(api_secret, quota_token))?
 
-            let machine = viz.contract.Machine { value: 1 }
-            let sess = viz.contract.SessionId { value: 42 }
-            let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
-            let t2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
+            let machine = viz.core.Machine { value: 1 }
+            let sess = viz.core.SessionId { value: 42 }
+            let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+            let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
             let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
 
             {
@@ -352,44 +352,44 @@ test "ops runtime: structured server and per-thread logs persist offline with ze
                     ops.notify_ready(1_000_000u64)
 
                     {
-                        let stream = viz.transport.Stream.connect(sock_path)?
-                        defer viz.transport.Stream.close(move stream)
+                        let stream = viz.runtime.wire.Stream.connect(sock_path)?
+                        defer viz.runtime.wire.Stream.close(move stream)
                         let peer = r.accept()?
                         opsrt_hello_via_socket(mut stream, mut r, peer, opsrt_ts(99))?
 
-                        let r_t1 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
-                            id: viz.contract.Operation { session: sess, sequence: 1 },
-                            machine, target: viz.contract.Target.all(), intent: .StartThread("Alpha", .None),
+                        let r_t1 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
+                            id: viz.core.Operation { session: sess, sequence: 1 },
+                            machine, target: viz.core.Target.all(), intent: .StartThread("Alpha", .None),
                         }, opsrt_ts(100))?
                         assert(r_t1.result is .Accepted(_))
 
-                        let r_t2 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
-                            id: viz.contract.Operation { session: sess, sequence: 2 },
-                            machine, target: viz.contract.Target.all(), intent: .StartThread("Watcher", .None),
+                        let r_t2 = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
+                            id: viz.core.Operation { session: sess, sequence: 2 },
+                            machine, target: viz.core.Target.all(), intent: .StartThread("Watcher", .None),
                         }, opsrt_ts(101))?
                         assert(r_t2.result is .Accepted(_))
 
-                        let r_watch = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
-                            id: viz.contract.Operation { session: sess, sequence: 3 },
+                        let r_watch = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
+                            id: viz.core.Operation { session: sess, sequence: 3 },
                             machine, target: t2, intent: .AddWatch { mode: .Any, targets: [t1] },
                         }, opsrt_ts(102))?
                         assert(r_watch.result is .Accepted(_))
 
-                        let send_op = viz.contract.Operation { session: sess, sequence: 4 }
-                        let r_send = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
+                        let send_op = viz.core.Operation { session: sess, sequence: 4 }
+                        let r_send = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
                             id: send_op, machine, target: t1, intent: .Send { prompt: user_prompt.clone() },
                         }, opsrt_ts(103))?
                         assert(r_send.result is .Accepted(_))
 
-                        let r_timer = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
-                            id: viz.contract.Operation { session: sess, sequence: 5 },
+                        let r_timer = opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
+                            id: viz.core.Operation { session: sess, sequence: 5 },
                             machine, target: t1, intent: .AddTimerOnce { due_at: opsrt_ts(200), prompt: timer_prompt.clone() },
                         }, opsrt_ts(104))?
                         assert(r_timer.result is .Accepted(_))
 
                         let _ = r.attempt(send_op)?
                         ops.log_worker_spawned(t1, "alpha", 1u64, 5101u32)
-                        let owner = viz.server.Finished { machine, target: t1, id: send_op }
+                        let owner = viz.core.server.Finished { machine, target: t1, id: send_op }
                         r.progress(owner, .Started, opsrt_ts(105))?
                         ops.log_turn_started(t1, send_op, "alpha")
 
@@ -472,7 +472,7 @@ test "ops runtime: startup ServerOps validates config and drives systemd notify/
                 let lock = StoreLock.acquire(db_path)?
                 defer StoreLock.release(move lock)
                 provide { sql.sqlite.Open(db_path, .{}) } {
-                    let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                    let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
                     defer Runtime.close(move r)?
 
                     let base_ns = 1_000_000_000u64
@@ -522,12 +522,12 @@ test "ops runtime: begin_server_shutdown notifies systemd, drops peers, removes 
                 let lock = StoreLock.acquire(db_path)?
                 defer StoreLock.release(move lock)
                 provide { sql.sqlite.Open(db_path, .{}) } {
-                    let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                    let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
                     defer Runtime.close(move r)?
                     ops.notify_ready(5_000_000u64)
 
-                    let client = viz.transport.Stream.connect(sock_path)?
-                    defer viz.transport.Stream.close(move client)
+                    let client = viz.runtime.wire.Stream.connect(sock_path)?
+                    defer viz.runtime.wire.Stream.close(move client)
                     let _ = r.accept()?
                     assert(r.peer_ids().len() == 1u64)
 
@@ -593,7 +593,7 @@ models = ["b1"]
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
                 defer Runtime.close(move r)?
 
                 // 1. All 5 transient accept errors return Ok(false) without crashing the daemon.
@@ -604,32 +604,32 @@ models = ["b1"]
                 assert((try try_accept_peer(mut r)) == .Err(.Unavailable))
 
                 // 2. Stale/already-resolved steering returns false cleanly instead of failing Error.Unavailable.
-                let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
-                assert(!(r.resolve_steering_if_active(t1, viz.contract.QueueId { value: 999 }, .Halted, "stale")?))
+                let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+                assert(!(r.resolve_steering_if_active(t1, viz.core.QueueId { value: 999 }, .Halted, "stale")?))
 
                 // 3. Discovery updates the worker's harness_name ("alpha"), NOT t.next_selection ("beta").
-                let sess = viz.contract.SessionId { value: 1 }
-                let stream = viz.transport.Stream.connect(sock_path)?
-                defer viz.transport.Stream.close(move stream)
+                let sess = viz.core.SessionId { value: 1 }
+                let stream = viz.runtime.wire.Stream.connect(sock_path)?
+                defer viz.runtime.wire.Stream.close(move stream)
                 let peer = r.accept()?
                 opsrt_hello_via_socket(mut stream, mut r, peer, opsrt_ts(1))?
-                assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 1 },
-                    machine: viz.contract.Machine { value: 1 }, target: viz.contract.Target.all(),
+                assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 1 },
+                    machine: viz.core.Machine { value: 1 }, target: viz.core.Target.all(),
                     intent: .StartThread("DiscTest", .None),
                 }, opsrt_ts(2))?.result is .Accepted(_))
-                assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 2 },
-                    machine: viz.contract.Machine { value: 1 }, target: t1,
-                    intent: .Select(viz.contract.AgentSelection { harness: .Some(viz.contract.HarnessName { value: "beta" }) }),
+                assert(opsrt_submit_via_socket(mut stream, mut r, peer, move viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 2 },
+                    machine: viz.core.Machine { value: 1 }, target: t1,
+                    intent: .Select(viz.core.AgentSelection { harness: .Some(viz.core.HarnessName { value: "beta" }) }),
                 }, opsrt_ts(3))?.result is .Accepted(_))
 
                 r.record_discovered_version("alpha", 2u64, true, [])
-                let .Some(alpha_spec) = r.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "alpha" }) else {
+                let .Some(alpha_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "alpha" }) else {
                     assert(false)
                     return
                 }
-                let .Some(beta_spec) = r.snapshot_view().agents.find_harness(viz.contract.HarnessName { value: "beta" }) else {
+                let .Some(beta_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName { value: "beta" }) else {
                     assert(false)
                     return
                 }
@@ -671,7 +671,7 @@ test "Runtime.open unlinks stale leftover socket after unclean exit and refuses 
                     defer StoreLock.release(move lock)
                     provide { sql.sqlite.Open(db_path, .{}) } {
                         // 1. Stale leftover socket (ECONNREFUSED) is unlinked and Runtime.open succeeds.
-                        let r = Runtime.open(lock, stale_sock, viz.contract.Machine { value: 1 }, viz.contract.AgentCatalog {}, .Some(blob_dir.clone()))?
+                        let r = Runtime.open(lock, stale_sock, viz.core.Machine { value: 1 }, viz.core.AgentCatalog {}, .Some(blob_dir.clone()))?
                         Runtime.close(move r)?
                     }
                 }
@@ -681,7 +681,7 @@ test "Runtime.open unlinks stale leftover socket after unclean exit and refuses 
                     provide { sql.sqlite.Open(db_path, .{}) } {
                         // 2. Live socket (connect succeeds) is NOT unlinked and Runtime.open fails cleanly.
                         let live_refused = try {
-                            let r2 = Runtime.open(lock2, live_sock, viz.contract.Machine { value: 1 }, viz.contract.AgentCatalog {}, .Some(blob_dir))?
+                            let r2 = Runtime.open(lock2, live_sock, viz.core.Machine { value: 1 }, viz.core.AgentCatalog {}, .Some(blob_dir))?
                             Runtime.close(move r2)?
                             false
                         } catch {
@@ -737,7 +737,7 @@ user = "bob"
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
                 defer Runtime.close(move r)?
                 let tf = r.tick_timers(opsrt_ts(100))?
                 assert(tf.is_empty())

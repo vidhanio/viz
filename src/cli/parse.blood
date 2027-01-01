@@ -1,19 +1,19 @@
-namespace viz.cli
+namespace viz
 
 priv const DEFAULT_GC_RETENTION_NS: u64 = 86_400_000_000_000u64
 
 /// Build the canonical CLI specification.
-pub fn spec() -> cli.Spec {
+fn spec() -> cli.Spec {
     cli.describe<Cli>("viz")
 }
 
 /// Render help text for the root command.
-pub fn help_text(level: cli.HelpLevel = .Long) -> str {
+fn help_text(level: cli.HelpLevel = .Long) -> str {
     cli.help(spec(), cli.ROOT_CMD, level)
 }
 
 /// Render a shell completion script from the single command definition.
-pub fn completion_script(shell: Shell) -> str {
+fn completion_script(shell: Shell) -> str {
     let target = match shell {
         .Bash => cli.Shell.Bash
         .Zsh => cli.Shell.Zsh
@@ -339,7 +339,7 @@ priv fn validate_worktree(s: cli.Spec, cmd: cli.CmdId, move action: WorktreeActi
 }
 
 /// Parse and validate command-line arguments without performing I/O.
-pub fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .None) -> Parsed {
+fn parse(args: Vec<str>, caller: CallerEnv = .Absent, cwd: Option<str> = .None) -> Parsed {
     let s = spec()
     let matched = match (try cli.matches(s, args)) {
         .Ok(m) => m

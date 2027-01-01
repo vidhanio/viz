@@ -1,0 +1,84 @@
+namespace viz.core.client
+
+pub fn Client.create_bot(
+    mut c: Client,
+    target: viz.core.Target,
+    title: str,
+    cwd: str = "",
+    instructions: str = "",
+    discord_profile: Option<viz.core.DiscordProfile> = .None,
+) -> viz.core.Command {
+    c.issue(target, .CreateBot {
+        title: title.clone(),
+        cwd: cwd.clone(),
+        instructions: instructions.clone(),
+        discord_profile: discord_profile.clone(),
+    })
+}
+
+pub fn Client.set_instructions(
+    mut c: Client,
+    target: viz.core.Target,
+    instructions: str,
+) -> viz.core.Command {
+    c.issue(target, .SetInstructions(instructions.clone()))
+}
+
+pub fn Client.update_bot(
+    mut c: Client,
+    target: viz.core.Target,
+    instructions: Option<str> = .None,
+    discord_profile: viz.core.DiscordBindingPatch = .Unchanged,
+) -> viz.core.Command {
+    c.issue(target, .UpdateBot {
+        instructions: instructions.clone(),
+        discord_profile: discord_profile.clone(),
+    })
+}
+
+pub fn Client.pause(mut c: Client, target: viz.core.Target) -> viz.core.Command {
+    c.issue(target, .Pause)
+}
+
+pub fn Client.resume(mut c: Client, target: viz.core.Target) -> viz.core.Command {
+    c.issue(target, .Resume)
+}
+
+pub fn Client.wipe(mut c: Client, target: viz.core.Target) -> viz.core.Command {
+    c.issue(target, .Wipe)
+}
+
+pub fn Client.add_watch(
+    mut c: Client,
+    subscriber: viz.core.Target,
+    mode: viz.core.WatchMode,
+    targets: Vec<viz.core.Target>,
+) -> viz.core.Command {
+    c.issue(subscriber, .AddWatch { mode, targets: targets.clone() })
+}
+
+pub fn Client.cancel_watch(
+    mut c: Client,
+    id: viz.core.SubscriptionId,
+    subscriber: viz.core.Target = viz.core.Target.all(),
+) -> viz.core.Command {
+    c.issue(subscriber, .CancelWatch(id))
+}
+
+pub fn Client.relay_message(
+    mut c: Client,
+    from: viz.core.Target,
+    to: viz.core.Target,
+    body: str,
+) -> viz.core.Command {
+    c.issue(from, .RelayMessage { to, body: body.clone() })
+}
+
+pub fn Client.watches(c: Client, subscriber: Option<viz.core.Target> = .None) -> Vec<viz.core.WatchInfo> {
+    let out: Vec<viz.core.WatchInfo> = []
+    for w in c.view.watches {
+        if subscriber is .Some(sub) && w.subscriber != sub { continue }
+        out.push(w.clone())
+    }
+    out
+}

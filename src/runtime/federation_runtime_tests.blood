@@ -7,30 +7,30 @@ namespace viz.runtime
 //   partition handling (hide remote threads, missed_machines, no silent local fallback),
 //   authoritative reconnect catch-up, and incompatible WireVersion rejection
 
-priv const FEDRT_M1: viz.contract.Machine = viz.contract.Machine { value: 1u64 }
-priv const FEDRT_M2: viz.contract.Machine = viz.contract.Machine { value: 2u64 }
-priv const FEDRT_T1: viz.contract.Target = viz.contract.Target {
+priv const FEDRT_M1: viz.core.Machine = viz.core.Machine { value: 1u64 }
+priv const FEDRT_M2: viz.core.Machine = viz.core.Machine { value: 2u64 }
+priv const FEDRT_T1: viz.core.Target = viz.core.Target {
     project: .None
-    thread: viz.contract.Thread { value: 1u64 }
+    thread: viz.core.Thread { value: 1u64 }
 }
-priv const FEDRT_P1: viz.contract.Target = viz.contract.Target {
+priv const FEDRT_P1: viz.core.Target = viz.core.Target {
     project: .None
-    thread: viz.contract.Thread { value: 0u64 }
+    thread: viz.core.Thread { value: 0u64 }
 }
 
-priv fn fedrt_ts(secs: u64) -> viz.contract.Timestamp {
-    viz.contract.Timestamp { value: secs * 1_000_000_000u64 }
+priv fn fedrt_ts(secs: u64) -> viz.core.Timestamp {
+    viz.core.Timestamp { value: secs * 1_000_000_000u64 }
 }
 
 priv fn fedrt_cmd(
-    machine: viz.contract.Machine,
+    machine: viz.core.Machine,
     session: u64,
     seq: u64,
-    target: viz.contract.Target,
-    intent: viz.contract.Intent,
-) -> viz.contract.Command {
-    viz.contract.Command {
-        id: viz.contract.Operation { session: viz.contract.SessionId { value: session }, sequence: seq }
+    target: viz.core.Target,
+    intent: viz.core.Intent,
+) -> viz.core.Command {
+    viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: session }, sequence: seq }
         machine
         target
         intent: intent.clone()
@@ -84,24 +84,24 @@ priv layer fedrt_StubNet(): std.sys.Net {
 }
 
 priv struct fedrt_Session {
-    priv framer: viz.transport.StreamFramer
+    priv framer: viz.runtime.wire.StreamFramer
     priv ready: bool = false
     priv closed: bool = false
     priv incompatible: bool = false
-    priv cursor: Option<viz.contract.SyncSeq> = .None
+    priv cursor: Option<viz.core.SyncSeq> = .None
 }
 
 priv fn fedrt_Session.new() -> fedrt_Session {
-    fedrt_Session { framer: viz.transport.StreamFramer.new() }
+    fedrt_Session { framer: viz.runtime.wire.StreamFramer.new() }
 }
 
 priv fn fedrt_Session.serve_bytes(
     mut s: fedrt_Session,
     mut rt: Runtime,
     bytes: [u8],
-    now: viz.contract.Timestamp,
-) -> Vec<Vec<u8>> needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
-    if s.closed { fail viz.transport.Error.Closed }
+    now: viz.core.Timestamp,
+) -> Vec<Vec<u8>> needs { sql.Db, std.sys.Fs } fails { Error, viz.runtime.wire.Error } {
+    if s.closed { fail viz.runtime.wire.Error.Closed }
     s.framer.push_bytes(bytes)
     let out: Vec<Vec<u8>> = []
     loop {
@@ -110,7 +110,7 @@ priv fn fedrt_Session.serve_bytes(
         let .Some(req) = next_req else { break }
         if s.ready == (req is .Hello(_)) {
             s.closed = true
-            fail viz.transport.Error.OutOfOrder
+            fail viz.runtime.wire.Error.OutOfOrder
         }
         let res = rt.handle_request(req, now, s.cursor) catch { err => { s.closed = true; fail err } }
         match res {
@@ -120,14 +120,14 @@ priv fn fedrt_Session.serve_bytes(
             .Events { to_seq, .. } => s.cursor = .Some(to_seq)
             _ => {}
         }
-        out.push(viz.transport.encode_response(move res)?)
+        out.push(viz.runtime.wire.encode_response(move res)?)
     }
     out
 }
 
-priv fn fedrt_decode_one(frames: Vec<Vec<u8>>) -> viz.transport.Response fails { viz.transport.Error } {
+priv fn fedrt_decode_one(frames: Vec<Vec<u8>>) -> viz.runtime.wire.Response fails { viz.runtime.wire.Error } {
     assert(frames.len() == 1)
-    let framer = viz.transport.StreamFramer.new()
+    let framer = viz.runtime.wire.StreamFramer.new()
     framer.push_bytes(frames[0].view_of())
     let .Some(res) = framer.next_response()? else { fail .Malformed }
     assert(framer.buffered_len() == 0)
@@ -137,10 +137,10 @@ priv fn fedrt_decode_one(frames: Vec<Vec<u8>>) -> viz.transport.Response fails {
 priv fn fedrt_roundtrip(
     mut bridge: fedrt_Session,
     mut rt: Runtime,
-    move req: viz.transport.Request,
-    now: viz.contract.Timestamp,
-) -> viz.transport.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
-    let raw = viz.transport.encode_request(move req)?
+    move req: viz.runtime.wire.Request,
+    now: viz.core.Timestamp,
+) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.runtime.wire.Error } {
+    let raw = viz.runtime.wire.encode_request(move req)?
     let out = bridge.serve_bytes(mut rt, raw.view_of(), now)?
     fedrt_decode_one(out)?
 }
@@ -151,28 +151,28 @@ priv fn fedrt_roundtrip(
 priv enum fedrt_PeerState { Online, Partitioned, Incompatible }
 
 priv struct fedrt_PeerView {
-    priv machine: viz.contract.Machine
-    priv store_id: Option<viz.contract.StoreId> = .None
+    priv machine: viz.core.Machine
+    priv store_id: Option<viz.core.StoreId> = .None
     priv state: fedrt_PeerState = .Online
-    priv snapshot: viz.contract.Snapshot
+    priv snapshot: viz.core.Snapshot
     priv next_seq: u64 = 1u64
 }
 
 priv struct fedrt_FedView {
-    priv peers: Map<viz.contract.Machine, fedrt_PeerView> = Map.new()
+    priv peers: Map<viz.core.Machine, fedrt_PeerView> = Map.new()
 }
 
 priv fn fedrt_FedView.new() -> fedrt_FedView { fedrt_FedView {} }
 
-priv fn fedrt_FedView.register(mut v: fedrt_FedView, machine: viz.contract.Machine) {
-    v.peers.insert(machine, fedrt_PeerView { machine, snapshot: viz.contract.Snapshot { machine } })
+priv fn fedrt_FedView.register(mut v: fedrt_FedView, machine: viz.core.Machine) {
+    v.peers.insert(machine, fedrt_PeerView { machine, snapshot: viz.core.Snapshot { machine } })
 }
 
 priv fn fedrt_FedView.attach_and_observe(
     mut v: fedrt_FedView,
-    machine: viz.contract.Machine,
-    store_id: viz.contract.StoreId,
-    snap: viz.contract.Snapshot,
+    machine: viz.core.Machine,
+    store_id: viz.core.StoreId,
+    snap: viz.core.Snapshot,
 ) -> u64 {
     let caught_up: u64 = 0u64
     let _ = v.peers.modify(machine) { mut p =>
@@ -185,16 +185,16 @@ priv fn fedrt_FedView.attach_and_observe(
     caught_up
 }
 
-priv fn fedrt_FedView.partition(mut v: fedrt_FedView, machine: viz.contract.Machine) {
+priv fn fedrt_FedView.partition(mut v: fedrt_FedView, machine: viz.core.Machine) {
     let _ = v.peers.modify(machine) { mut p => p.state = .Partitioned }
 }
 
-priv fn fedrt_FedView.mark_incompatible(mut v: fedrt_FedView, machine: viz.contract.Machine) {
+priv fn fedrt_FedView.mark_incompatible(mut v: fedrt_FedView, machine: viz.core.Machine) {
     let _ = v.peers.modify(machine) { mut p => p.state = .Incompatible }
 }
 
-priv fn fedrt_FedView.visible_threads(v: fedrt_FedView) -> Vec<(viz.contract.Machine, viz.contract.Conversation)> {
-    let out: Vec<(viz.contract.Machine, viz.contract.Conversation)> = []
+priv fn fedrt_FedView.visible_threads(v: fedrt_FedView) -> Vec<(viz.core.Machine, viz.core.Conversation)> {
+    let out: Vec<(viz.core.Machine, viz.core.Conversation)> = []
     for m in v.peers.keys_view() {
         let .Some(p) = v.peers.get_view(m) else { continue }
         if p.state != .Online { continue }
@@ -205,10 +205,10 @@ priv fn fedrt_FedView.visible_threads(v: fedrt_FedView) -> Vec<(viz.contract.Mac
 
 priv fn fedrt_FedView.route_send(
     mut v: fedrt_FedView,
-    machine: viz.contract.Machine,
-    target: viz.contract.Target,
+    machine: viz.core.Machine,
+    target: viz.core.Target,
     prompt: str,
-) -> Option<viz.contract.Command> {
+) -> Option<viz.core.Command> {
     let .Some(p) = v.peers.get_view(machine) else { return .None }
     if p.state != .Online { return .None }
     let seq: u64 = 0u64
@@ -221,10 +221,10 @@ priv fn fedrt_FedView.route_send(
 
 priv fn fedrt_FedView.merge_search(
     v: fedrt_FedView,
-    pages: [(viz.contract.Machine, viz.contract.Page)],
-) -> (Vec<(viz.contract.Machine, viz.contract.Entry)>, Vec<viz.contract.Machine>) {
-    let hits: Vec<(viz.contract.Machine, viz.contract.Entry)> = []
-    let missed: Vec<viz.contract.Machine> = []
+    pages: [(viz.core.Machine, viz.core.Page)],
+) -> (Vec<(viz.core.Machine, viz.core.Entry)>, Vec<viz.core.Machine>) {
+    let hits: Vec<(viz.core.Machine, viz.core.Entry)> = []
+    let missed: Vec<viz.core.Machine> = []
     for m in v.peers.keys_view() {
         if v.peers.get_view(m) is .Some(p) && p.state != .Online { missed.push(m) }
     }
@@ -262,14 +262,14 @@ IdentitiesOnly = "yes"
     assert(parsed[0].id == FEDRT_M2 && parsed[0].name == "gpu-box")
     assert(parsed[0].ssh.remote_bin == "/usr/local/bin/viz")
     assert(parsed[0].ssh.destination() == "deploy@gpu-01.prod.internal")
-    assert(parsed[0].ssh.port == .Some(viz.transport.SshPort { value: 2200u16 }))
+    assert(parsed[0].ssh.port == .Some(viz.runtime.wire.SshPort { value: 2200u16 }))
     let gpu_cmd = parsed[0].ssh_command()?
     assert(gpu_cmd.program == "ssh" && gpu_cmd.args.contains("--") && gpu_cmd.args.contains("deploy@gpu-01.prod.internal"))
 
-    assert(parsed[1].id == viz.contract.Machine { value: 3u64 } && parsed[1].name == "arm_node")
+    assert(parsed[1].id == viz.core.Machine { value: 3u64 } && parsed[1].name == "arm_node")
     assert(parsed[1].ssh.remote_bin == "viz")
     assert(parsed[1].ssh.remote_args == ["server", "stdio"])
-    assert(parsed[1].ssh.port == .Some(viz.transport.SshPort { value: 2222u16 }))
+    assert(parsed[1].ssh.port == .Some(viz.runtime.wire.SshPort { value: 2222u16 }))
 
     // Missing [machines] table yields an empty list cleanly.
     assert(parse_machines_toml("harness = \"/bin/agent\"\n")?.is_empty())
@@ -332,17 +332,17 @@ test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Subm
         let lock = StoreLock.acquire(db)?
         defer StoreLock.release(move lock)
         provide { sql.sqlite.Open(db, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-            let rt = Runtime.open(lock, sock, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs))?
+            let rt = Runtime.open(lock, sock, FEDRT_M1, viz.core.AgentCatalog {}, .Some(blobs))?
             defer { let _ = try rt.close() }
 
             // 1. Out-of-order request before Hello is rejected and closes the session.
             let bad_order = fedrt_Session.new()
-            let sub_bytes = viz.transport.encode_request(.Subscribe)?
+            let sub_bytes = viz.runtime.wire.encode_request(.Subscribe)?
             let got_ooo = try {
                 let _ = bad_order.serve_bytes(mut rt, sub_bytes.view_of(), fedrt_ts(1))?
                 false
             } catch {
-                viz.transport.Error.OutOfOrder => true
+                viz.runtime.wire.Error.OutOfOrder => true
                 _ => ?
             }
             assert(got_ooo)
@@ -350,27 +350,27 @@ test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Subm
 
             // 2. Partial byte-by-byte Hello + coalesced (Subscribe + Submit) frames.
             let bridge = fedrt_Session.new()
-            let hello_raw = viz.transport.encode_request(.Hello(viz.transport.VERSION))?
+            let hello_raw = viz.runtime.wire.encode_request(.Hello(viz.runtime.wire.VERSION))?
             let split = hello_raw.len() / 2u64
             let partial = bridge.serve_bytes(mut rt, hello_raw.slice(0u64, split).view_of(), fedrt_ts(10))?
             assert(partial.is_empty() && bridge.framer.buffered_len() == split)
             let welcome_frames = bridge.serve_bytes(mut rt, hello_raw.slice(split, hello_raw.len()).view_of(), fedrt_ts(10))?
             let welcome = fedrt_decode_one(welcome_frames)?
-            let (m_id, _) = viz.transport.check_welcome(welcome, .None)?
+            let (m_id, _) = viz.runtime.wire.check_welcome(welcome, .None)?
             assert(m_id == FEDRT_M1 && bridge.ready)
 
             // Coalesced Subscribe + StartThread + Send in a single buffer.
             let coalesced: Vec<u8> = []
-            for b in viz.transport.encode_request(.Subscribe)? { coalesced.push(b) }
-            for b in viz.transport.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Stdio One", .None))))? { coalesced.push(b) }
-            for b in viz.transport.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send { prompt: "hello over stdio" })))? { coalesced.push(b) }
+            for b in viz.runtime.wire.encode_request(.Subscribe)? { coalesced.push(b) }
+            for b in viz.runtime.wire.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Stdio One", .None))))? { coalesced.push(b) }
+            for b in viz.runtime.wire.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, FEDRT_T1, .Send { prompt: "hello over stdio" })))? { coalesced.push(b) }
             let batch_out = bridge.serve_bytes(mut rt, coalesced.view_of(), fedrt_ts(11))?
             assert(batch_out.len() == 3)
-            let rf = viz.transport.StreamFramer.new()
+            let rf = viz.runtime.wire.StreamFramer.new()
             for frame in batch_out { rf.push_bytes(frame.view_of()) }
             assert(rf.next_response()? is .Some(.Snapshot(_)))
-            assert(rf.next_response()? is .Some(.Reply(viz.contract.Reply { result: .Accepted(_), .. })))
-            assert(rf.next_response()? is .Some(.Reply(viz.contract.Reply { result: .Accepted(_), .. })))
+            assert(rf.next_response()? is .Some(.Reply(viz.core.Reply { result: .Accepted(_), .. })))
+            assert(rf.next_response()? is .Some(.Reply(viz.core.Reply { result: .Accepted(_), .. })))
 
             // 3. Next catches up to new revision, then returns Idle when current.
             let next_1 = fedrt_roundtrip(mut bridge, mut rt, .Next, fedrt_ts(12))?
@@ -378,7 +378,7 @@ test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Subm
             assert(fedrt_roundtrip(mut bridge, mut rt, .Next, fedrt_ts(12))? == .Idle)
 
             // 4. Read (History/search) finds the submitted prompt.
-            let q = viz.contract.Query { scope: FEDRT_T1, direction: .Before, cursor: viz.contract.Cursor { value: 0u64 }, limit: 10u64, term: "stdio" }
+            let q = viz.core.Query { scope: FEDRT_T1, direction: .Before, cursor: viz.core.Cursor { value: 0u64 }, limit: 10u64, term: "stdio" }
             let .Page(page) = fedrt_roundtrip(mut bridge, mut rt, .Read(q), fedrt_ts(13))? else { assert(false); return }
             assert(!page.entries.is_empty() && page.entries[0].text.contains("hello over stdio"))
 
@@ -409,20 +409,20 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
         fed.register(FEDRT_M1)
         fed.register(FEDRT_M2)
 
-        let store1 = viz.contract.StoreId { value: 0u64 }
-        let store2 = viz.contract.StoreId { value: 0u64 }
-        let m1_rev_before_remote = viz.contract.Revision { value: 0u64 }
-        let m2_rev_before_partition = viz.contract.Revision { value: 0u64 }
+        let store1 = viz.core.StoreId { value: 0u64 }
+        let store2 = viz.core.StoreId { value: 0u64 }
+        let m1_rev_before_remote = viz.core.Revision { value: 0u64 }
+        let m2_rev_before_partition = viz.core.Revision { value: 0u64 }
 
         // Phase 1: Boot Machine 1 and Machine 2 independently; both create Project 1, Thread 1.
         {
             let lock1 = StoreLock.acquire(db1)?
             defer StoreLock.release(move lock1)
             provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
+                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.core.AgentCatalog {}, .Some(blobs1.clone()))?
                 defer { let _ = try rt1.close() }
                 let b1 = fedrt_Session.new()
-                let (m, s) = viz.transport.check_welcome(fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(1))?, .None)?
+                let (m, s) = viz.runtime.wire.check_welcome(fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.runtime.wire.VERSION), fedrt_ts(1))?, .None)?
                 assert(m == FEDRT_M1)
                 store1 = s
                 let _ = fedrt_roundtrip(mut b1, mut rt1, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 1u64, FEDRT_P1, .StartThread("Local Thread One", .None))), fedrt_ts(2))?
@@ -436,10 +436,10 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
             let lock2 = StoreLock.acquire(db2)?
             defer StoreLock.release(move lock2)
             provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2.clone()))?
+                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.core.AgentCatalog {}, .Some(blobs2.clone()))?
                 defer { let _ = try rt2.close() }
                 let b2 = fedrt_Session.new()
-                let (m, s) = viz.transport.check_welcome(fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(1))?, .None)?
+                let (m, s) = viz.runtime.wire.check_welcome(fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.runtime.wire.VERSION), fedrt_ts(1))?, .None)?
                 assert(m == FEDRT_M2)
                 store2 = s
                 let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 2u64, 1u64, FEDRT_P1, .StartThread("Remote Thread One", .None))), fedrt_ts(2))?
@@ -463,11 +463,11 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
             let lock1 = StoreLock.acquire(db1)?
             defer StoreLock.release(move lock1)
             provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
+                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.core.AgentCatalog {}, .Some(blobs1.clone()))?
                 defer { let _ = try rt1.close() }
                 assert(rt1.snapshot_view().revision == m1_rev_before_remote)
                 let b1 = fedrt_Session.new()
-                let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(6))?
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.runtime.wire.VERSION), fedrt_ts(6))?
                 let wrong = fedrt_cmd(FEDRT_M2, 99u64, 1u64, FEDRT_T1, .Send { prompt: "must-not-hit-m1" })
                 let .Reply(refused) = fedrt_roundtrip(mut b1, mut rt1, .Submit(wrong), fedrt_ts(6))? else { assert(false); return }
                 assert(refused.result == .Refused(.WrongMachine))
@@ -481,19 +481,19 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
         assert(vis_part.len() == 1 && vis_part[0].0 == FEDRT_M1)
         assert(fed.route_send(FEDRT_M2, FEDRT_T1, "blocked-while-partitioned").is_none())
 
-        let m1_search_page = viz.contract.Page { revision: viz.contract.Revision { value: 0u64 } }
+        let m1_search_page = viz.core.Page { revision: viz.core.Revision { value: 0u64 } }
         {
             let lock1 = StoreLock.acquire(db1)?
             defer StoreLock.release(move lock1)
             provide { sql.sqlite.Open(db1, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.contract.AgentCatalog {}, .Some(blobs1.clone()))?
+                let rt1 = Runtime.open(lock1, sock1, FEDRT_M1, viz.core.AgentCatalog {}, .Some(blobs1.clone()))?
                 defer { let _ = try rt1.close() }
                 let b1 = fedrt_Session.new()
-                let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.transport.VERSION), fedrt_ts(10))?
+                let _ = fedrt_roundtrip(mut b1, mut rt1, .Hello(viz.runtime.wire.VERSION), fedrt_ts(10))?
                 let .Some(local_cmd) = fed.route_send(FEDRT_M1, FEDRT_T1, "shared-token local-during-partition") else { assert(false); return }
                 let .Reply(ok_local) = fedrt_roundtrip(mut b1, mut rt1, .Submit(local_cmd), fedrt_ts(11))? else { assert(false); return }
                 assert(ok_local.result is .Accepted(_))
-                let q = viz.contract.Query { scope: FEDRT_T1, direction: .Before, cursor: viz.contract.Cursor { value: 0u64 }, limit: 10u64, term: "shared-token" }
+                let q = viz.core.Query { scope: FEDRT_T1, direction: .Before, cursor: viz.core.Cursor { value: 0u64 }, limit: 10u64, term: "shared-token" }
                 let .Page(p1) = fedrt_roundtrip(mut b1, mut rt1, .Read(q), fedrt_ts(12))? else { assert(false); return }
                 m1_search_page = p1
                 let .Snapshot(snap1) = fedrt_roundtrip(mut b1, mut rt1, .Subscribe, fedrt_ts(12))? else { assert(false); return }
@@ -510,25 +510,25 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
             let lock2 = StoreLock.acquire(db2)?
             defer StoreLock.release(move lock2)
             provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2.clone()))?
+                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.core.AgentCatalog {}, .Some(blobs2.clone()))?
                 defer { let _ = try rt2.close() }
                 let b2 = fedrt_Session.new()
-                let _ = fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(15))?
+                let _ = fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.runtime.wire.VERSION), fedrt_ts(15))?
                 let _ = fedrt_roundtrip(mut b2, mut rt2, .Submit(fedrt_cmd(FEDRT_M2, 77u64, 1u64, FEDRT_T1, .Send { prompt: "missed-rev-while-partitioned" })), fedrt_ts(16))?
                 assert(rt2.snapshot_view().revision.value > m2_rev_before_partition.value)
             }
         }
 
         // Phase 3: Reconnect Machine 2 -> authoritative snapshot catches up missed revisions cleanly.
-        let m2_rev_after_reconnect = viz.contract.Revision { value: 0u64 }
+        let m2_rev_after_reconnect = viz.core.Revision { value: 0u64 }
         {
             let lock2 = StoreLock.acquire(db2)?
             defer StoreLock.release(move lock2)
             provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2.clone()))?
+                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.core.AgentCatalog {}, .Some(blobs2.clone()))?
                 defer { let _ = try rt2.close() }
                 let b2 = fedrt_Session.new()
-                let (rm, rs) = viz.transport.check_welcome(fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.transport.VERSION), fedrt_ts(20))?, .Some(store2))?
+                let (rm, rs) = viz.runtime.wire.check_welcome(fedrt_roundtrip(mut b2, mut rt2, .Hello(viz.runtime.wire.VERSION), fedrt_ts(20))?, .Some(store2))?
                 assert(rm == FEDRT_M2 && rs == store2)
                 let .Snapshot(snap2) = fedrt_roundtrip(mut b2, mut rt2, .Subscribe, fedrt_ts(21))? else { assert(false); return }
                 m2_rev_after_reconnect = snap2.revision
@@ -543,19 +543,19 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
             let lock2 = StoreLock.acquire(db2)?
             defer StoreLock.release(move lock2)
             provide { sql.sqlite.Open(db2, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.contract.AgentCatalog {}, .Some(blobs2))?
+                let rt2 = Runtime.open(lock2, sock2, FEDRT_M2, viz.core.AgentCatalog {}, .Some(blobs2))?
                 defer { let _ = try rt2.close() }
                 let bad_bridge = fedrt_Session.new()
-                let bad_ver = viz.transport.WireVersion { value: viz.transport.VERSION.value + 7u64 }
+                let bad_ver = viz.runtime.wire.Version { value: viz.runtime.wire.VERSION.value + 7u64 }
                 let res = fedrt_roundtrip(mut bad_bridge, mut rt2, .Hello(bad_ver), fedrt_ts(30))?
                 assert(res == .Incompatible)
-                assert((try viz.transport.check_welcome(res, .Some(store2))) == .Err(.Incompatible))
+                assert((try viz.runtime.wire.check_welcome(res, .Some(store2))) == .Err(.Incompatible))
                 assert(bad_bridge.closed && bad_bridge.incompatible && !bad_bridge.ready)
                 let got_closed = try {
-                    let _ = bad_bridge.serve_bytes(mut rt2, viz.transport.encode_request(.Subscribe)?.view_of(), fedrt_ts(31))?
+                    let _ = bad_bridge.serve_bytes(mut rt2, viz.runtime.wire.encode_request(.Subscribe)?.view_of(), fedrt_ts(31))?
                     false
                 } catch {
-                    viz.transport.Error.Closed => true
+                    viz.runtime.wire.Error.Closed => true
                     _ => ?
                 }
                 assert(got_closed)
@@ -577,10 +577,10 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
         let v1_lock = StoreLock.acquire(v1_db)?
         defer StoreLock.release(move v1_lock)
         provide { sql.sqlite.Open(v1_db, .{}), fedrt_StubUnix(), fedrt_StubNet() } {
-            let rt_v1 = Runtime.open(v1_lock, v1_sock, FEDRT_M1, viz.contract.AgentCatalog {}, .None)?
+            let rt_v1 = Runtime.open(v1_lock, v1_sock, FEDRT_M1, viz.core.AgentCatalog {}, .None)?
             defer { let _ = try rt_v1.close() }
             let sess = fedrt_Session.new()
-            let res = fedrt_roundtrip(mut sess, mut rt_v1, .Hello(viz.transport.WireVersion { value: 1u64 }), fedrt_ts(100))?
+            let res = fedrt_roundtrip(mut sess, mut rt_v1, .Hello(viz.runtime.wire.Version { value: 1u64 }), fedrt_ts(100))?
             assert(res == .Incompatible)
         }
     }

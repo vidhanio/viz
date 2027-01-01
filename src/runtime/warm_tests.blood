@@ -1,9 +1,9 @@
 namespace viz.runtime
 
-priv fn warm_target(project: u64, thread: u64) -> viz.contract.Target {
-    viz.contract.Target {
-        project: if project == 0 { .None } else { .Some(viz.contract.Project { value: project }) },
-        thread: viz.contract.Thread { value: thread },
+priv fn warm_target(project: u64, thread: u64) -> viz.core.Target {
+    viz.core.Target {
+        project: if project == 0 { .None } else { .Some(viz.core.Project { value: project }) },
+        thread: viz.core.Thread { value: thread },
     }
 }
 
@@ -113,7 +113,7 @@ test "warm pool simulation enforces idle/background caps and TTI expiry" {
     let ttl_s = 10i64
     let pool = WarmPool.new(WarmLimits { idle_ttl_ns: sec(ttl_s), max_idle, max_background: max_bg })
     let now_s = 0i64
-    let idle_since: Map<viz.contract.Target, i64> = Map.new<viz.contract.Target, i64>()
+    let idle_since: Map<viz.core.Target, i64> = Map.new<viz.core.Target, i64>()
 
     for step in 0u64..40u64 {
         now_s += 2

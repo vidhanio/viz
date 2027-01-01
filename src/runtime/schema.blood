@@ -239,7 +239,7 @@ CREATE INDEX by_turn ON entries(turn);
 CREATE VIRTUAL TABLE entries_fts USING fts5(body, content='entries', content_rowid='cursor');
 """
 
-fn status_from_str(text: str) -> viz.contract.Status fails { sql.Error } {
+fn status_from_str(text: str) -> viz.core.Status fails { sql.Error } {
     match text {
         "accepted" => .Accepted
         "running" => .Running
@@ -251,7 +251,7 @@ fn status_from_str(text: str) -> viz.contract.Status fails { sql.Error } {
     }
 }
 
-fn queue_intent_from_str(text: str) -> viz.contract.QueueIntent fails { sql.Error } {
+fn queue_intent_from_str(text: str) -> viz.core.QueueIntent fails { sql.Error } {
     match text {
         "steer" => .Steer
         "queue" => .Queue
@@ -259,7 +259,7 @@ fn queue_intent_from_str(text: str) -> viz.contract.QueueIntent fails { sql.Erro
     }
 }
 
-fn delivery_state_from_str(text: str) -> viz.contract.DeliveryState fails { sql.Error } {
+fn delivery_state_from_str(text: str) -> viz.core.DeliveryState fails { sql.Error } {
     match text {
         "waiting" => .Waiting
         "steering" => .Steering
@@ -268,7 +268,7 @@ fn delivery_state_from_str(text: str) -> viz.contract.DeliveryState fails { sql.
     }
 }
 
-fn question_status_from_str(text: str) -> viz.contract.QuestionStatus fails { sql.Error } {
+fn question_status_from_str(text: str) -> viz.core.QuestionStatus fails { sql.Error } {
     match text {
         "pending" => .Pending
         "answered" => .Answered
@@ -278,7 +278,7 @@ fn question_status_from_str(text: str) -> viz.contract.QuestionStatus fails { sq
     }
 }
 
-fn thread_kind_from_str(text: str) -> viz.contract.ThreadKind fails { sql.Error } {
+fn thread_kind_from_str(text: str) -> viz.core.ThreadKind fails { sql.Error } {
     match text {
         "thread" => .Thread
         "lead" => .Lead
@@ -287,7 +287,7 @@ fn thread_kind_from_str(text: str) -> viz.contract.ThreadKind fails { sql.Error 
     }
 }
 
-fn watch_mode_from_str(text: str) -> viz.contract.WatchMode fails { sql.Error } {
+fn watch_mode_from_str(text: str) -> viz.core.WatchMode fails { sql.Error } {
     match text {
         "all" => .All
         "any" => .Any
@@ -295,7 +295,7 @@ fn watch_mode_from_str(text: str) -> viz.contract.WatchMode fails { sql.Error } 
     }
 }
 
-fn wakeup_trigger_from_str(text: str) -> viz.contract.WakeupTrigger fails { sql.Error } {
+fn wakeup_trigger_from_str(text: str) -> viz.core.WakeupTrigger fails { sql.Error } {
     match text {
         "completed" => .Completed
         "cancelled" => .Cancelled
@@ -306,7 +306,7 @@ fn wakeup_trigger_from_str(text: str) -> viz.contract.WakeupTrigger fails { sql.
     }
 }
 
-fn answer_kind_name(val: viz.contract.AnswerValue) -> str {
+fn answer_kind_name(val: viz.core.AnswerValue) -> str {
     match val {
         .AllowOption(_) => "allow"
         .FormSubmit(_) => "form"
@@ -354,7 +354,7 @@ fn EntryKind.from_str(text: str) -> EntryKind fails { sql.Error } {
     }
 }
 
-fn EntryKind.to_contract(k: EntryKind) -> viz.contract.Kind {
+fn EntryKind.to_contract(k: EntryKind) -> viz.core.Kind {
     match k {
         .Prompt => .Prompt
         .Assistant => .Assistant

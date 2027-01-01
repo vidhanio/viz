@@ -1,4 +1,4 @@
-namespace viz.cli
+namespace viz
 
 @derive(std.Json)
 priv struct TimerJson {
@@ -23,11 +23,11 @@ priv struct TimerCancelJson {
     priv timers: Vec<TimerJson>
 }
 
-priv fn collect_timers(c: viz.client.Client, project_id: Option<u64>, thread_id: u64, filter: bool) -> Vec<TimerJson> {
-    let scope = if filter {
-        viz.client.timer_scope_thread(viz.client.destination(project_id, thread_id))
+priv fn collect_timers(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64, filter: bool) -> Vec<TimerJson> {
+    let scope: viz.core.TimerScope = if filter {
+        .Thread(viz.core.client.destination(project_id, thread_id))
     } else {
-        viz.client.timer_scope_all()
+        .All
     }
     let raw = c.timers(scope)
     let out: Vec<TimerJson> = []
@@ -96,9 +96,9 @@ priv fn write_single_timer(item: TimerJson, json: bool) needs { std.sys.Stdio } 
 fn timer_command(
     command: TimerCommand,
     json: bool,
-    mut link: viz.connection.PeerLink,
-    mut c: viz.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match command {
         .Add { thread, prompt, when } => {
             let t = c.locate(thread.as_key())?
@@ -112,7 +112,7 @@ fn timer_command(
                     now_ns + delta
                 }
             }
-            let cmd = c.add_timer_once(t, viz.client.timestamp(due_ns), prompt)
+            let cmd = c.add_timer_once(t, viz.core.Timestamp { value: due_ns }, prompt)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             let timers = collect_timers(c, t.project_u64(), t.thread.value, true)
@@ -134,7 +134,7 @@ fn timer_command(
         }
         .Set { thread, name, prompt, cron, tz } => {
             let t = c.locate(thread.as_key())?
-            let cmd = c.set_repeating_timer(t, viz.client.RepeatingTimerSpec {
+            let cmd = c.set_repeating_timer(t, viz.core.client.RepeatingTimerSpec {
                 name: name.value.clone(),
                 cron: cron.clone(),
                 tz: tz.clone(),
@@ -168,7 +168,7 @@ fn timer_command(
         .Cancel { thread, selector } => {
             let t = c.locate(thread.as_key())?
             let cmd = match selector {
-                .Id(tid) => c.cancel_timer(t, viz.client.timer_id(tid.value))
+                .Id(tid) => c.cancel_timer(t, viz.core.TimerId { value: tid.value })
                 .Name(tname) => c.cancel_named_timer(t, tname.value)
             }
             link.perform(mut c, cmd)?

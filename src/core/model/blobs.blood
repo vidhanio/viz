@@ -1,0 +1,78 @@
+namespace viz.core
+
+/// Maximum size for a single stored blob (20 MiB).
+pub const MAX_BLOB_BYTES: u64 = 20_971_520u64
+
+/// Retention window for unreferenced blobs (7 days in nanoseconds).
+pub const BLOB_RETENTION_NS: u64 = 604_800_000_000_000u64
+
+/// Expected length of a SHA-256 hex digest.
+pub const BLOB_DIGEST_HEX_LEN: u64 = 64u64
+
+/// Validated 64-character lowercase hexadecimal SHA-256 content digest.
+@derive(Eq, Ord, Hash, Show, bind.Pack)
+pub struct BlobDigest {
+    pub value: str
+}
+
+/// Content-addressed reference to an immutable stored blob.
+@derive(Eq, Ord, Hash, Show, bind.Pack)
+pub struct BlobRef {
+    pub digest: BlobDigest
+    pub size_bytes: u64
+    pub mime: str
+    pub filename: str
+}
+
+/// Ordered attachment slot preserving explicit position alongside its blob reference.
+@derive(Eq, Ord, Hash, Show, bind.Pack)
+pub struct AttachmentSlot {
+    pub position: u64
+    pub blob: BlobRef
+}
+
+/// Size and unreferenced retention bounds for blob storage.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct BlobLimits {
+    pub max_blob_bytes: u64 = MAX_BLOB_BYTES
+    pub retention_ns: u64 = BLOB_RETENTION_NS
+}
+
+/// Domain errors returned by content-addressed blob storage operations.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum BlobError {
+    TooLarge
+    NotFound
+    DigestMismatch
+    InvalidDigest
+    EmptyInput
+    UnsupportedImage
+    Io
+}
+
+pub fn BlobDigest.is_valid(d: BlobDigest) -> bool {
+    d.value.len() == BLOB_DIGEST_HEX_LEN && std.enc.is_lower_hex(d.value)
+}
+
+pub fn BlobDigest.parse(raw: str) -> BlobDigest fails { BlobError } {
+    if raw.len() != BLOB_DIGEST_HEX_LEN || !std.enc.is_lower_hex(raw) {
+        fail .InvalidDigest
+    }
+    BlobDigest { value: raw.clone() }
+}
+
+pub fn BlobDigest.from_bytes(bytes: [u8]) -> BlobDigest {
+    let raw = std.crypto.sha256(bytes)
+    BlobDigest { value: std.enc.hex_32(raw) }
+}
+
+pub fn BlobDigest.verify(expected: BlobDigest, bytes: [u8]) fails { BlobError } {
+    if !expected.is_valid() || BlobDigest.from_bytes(bytes) != expected {
+        fail .DigestMismatch
+    }
+}
+
+pub fn BlobDigest.shard(d: BlobDigest) -> str fails { BlobError } {
+    if !d.is_valid() { fail .InvalidDigest }
+    d.value[0..2].clone()
+}

@@ -1,7 +1,7 @@
 namespace viz.runtime
 
-priv fn rev(n: u64) -> viz.contract.Revision {
-    viz.contract.Revision { value: n }
+priv fn rev(n: u64) -> viz.core.Revision {
+    viz.core.Revision { value: n }
 }
 
 test "resume-or-rebuild-context" {

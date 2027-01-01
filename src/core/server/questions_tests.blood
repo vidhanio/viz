@@ -1,0 +1,849 @@
+namespace viz.core.server
+
+priv fn q_target(project: u64, thread: u64) -> viz.core.Target {
+    viz.core.Target {
+        project: if project == 0 { .None } else { .Some(viz.core.Project { value: project }) }
+        thread: viz.core.Thread { value: thread }
+    }
+}
+
+priv fn q_op(session: u64, seq: u64) -> viz.core.Operation {
+    viz.core.Operation {
+        session: viz.core.SessionId { value: session }
+        sequence: seq
+    }
+}
+
+priv fn q_ts(ns: u64) -> viz.core.Timestamp {
+    viz.core.Timestamp { value: ns }
+}
+
+priv fn perm_kind(title: str) -> viz.core.QuestionKind {
+    .Permission {
+        title: title.clone()
+        options: [
+            viz.core.PermissionChoice { id: "allow-once", label: "Allow once" }
+            viz.core.PermissionChoice { id: "allow-always", label: "Allow always" }
+        ]
+    }
+}
+
+priv fn q_ask(mut s: State, target: viz.core.Target, kind: viz.core.QuestionKind, now: viz.core.Timestamp) -> viz.core.QuestionId fails { NotFound } {
+    let plan = s.plan_ask_question(target, kind, now)?
+    let .Some(q) = plan.asked_question() else { fail NotFound {} }
+    let _ = s.commit_delivery(move plan)
+    q.id
+}
+
+priv fn q_withdraw(mut s: State, target: viz.core.Target, id: viz.core.QuestionId) -> bool {
+    let .Ok(plan) = try s.plan_withdraw_question(target, id) else { return false }
+    s.commit_delivery(move plan)
+}
+
+test "defer-a-question" {
+    let t1 = q_target(1, 1)
+    let t2 = q_target(1, 2)
+    let t3 = q_target(1, 3)
+
+    let book = QuestionBook.new()
+    assert(book.next_blocked_thread().is_none())
+    assert(book.all_pending().is_empty())
+
+    // Ask permission, form, and URL questions across threads and leave them pending.
+    let q_perm = book.ask(t2, perm_kind("Run cargo test"), q_ts(10))
+    let q_form = book.ask(t2, .Form { message: "Release target", schema_summary: "env:string,tag:string" }, q_ts(20))
+    let url_kind = viz.core.QuestionKind.url("Authorize OAuth", "https://example.com/auth")?
+    assert((try viz.core.QuestionKind.url("Bad URL", "not a url")).is_err())
+    let q_url = book.ask(t3, url_kind, q_ts(30))
+
+    assert(!book.has_pending(t1))
+    assert(book.has_pending(t2))
+    assert(book.has_pending(t3))
+    assert(book.pending_for(t2).len() == 2)
+    assert(book.all_pending().len() == 3)
+
+    // Find the next blocked thread deterministically while switching threads.
+    assert(book.next_blocked_thread() == .Some(t2))
+    assert(book.next_blocked_thread(.Some(t1)) == .Some(t2))
+    assert(book.next_blocked_thread(.Some(t2)) == .Some(t3))
+    assert(book.next_blocked_thread(.Some(t3)) == .Some(t2))
+
+    // Waiting scripts receive runnable CLI answer commands for every question kind.
+    let .Some(perm_rec) = book.get_cloned(q_perm) else { assert false; return }
+    let .Some(form_rec) = book.get_cloned(q_form) else { assert false; return }
+    let .Some(url_rec) = book.get_cloned(q_url) else { assert false; return }
+    assert(viz.core.format_answer_command(perm_rec) == "viz answer 2 1 --choose <allow-once|allow-always> | --decline")
+    assert(viz.core.format_answer_command(form_rec) == "viz answer 2 2 --field <key=value>... | --decline")
+    assert(viz.core.format_answer_command(url_rec) == "viz answer 3 3 --accept | --decline")
+
+    // Invalid permission choices and mismatched answer kinds are refused cleanly.
+    assert((try book.answer(q_op(1, 1), t2, q_perm, .AllowOption("bogus"))) == .Err(.InvalidChoice))
+    assert((try book.answer(q_op(1, 2), t2, q_perm, .AcceptUrl)) == .Err(.InvalidChoice))
+    assert((try book.answer(q_op(1, 3), t2, q_form, .AllowOption("allow-once"))) == .Err(.InvalidChoice))
+    assert((try book.answer(q_op(1, 4), t3, q_url, .FormSubmit([("k", "v")]))) == .Err(.InvalidChoice))
+    assert((try book.answer(q_op(1, 5), t1, q_perm, .AllowOption("allow-once"))) == .Err(.UnknownQuestion))
+
+    // Return to deferred questions and answer or decline them.
+    let d1 = book.answer(q_op(1, 10), t2, q_perm, .AllowOption("allow-once"))?
+    assert(d1 == .Answered)
+    assert(book.pending_for(t2).len() == 1)
+
+    let d2 = book.answer(q_op(1, 11), t2, q_form, .FormSubmit([("env", "staging"), ("tag", "v1")]))?
+    assert(d2 == .Answered)
+    assert(!book.has_pending(t2))
+    assert(book.next_blocked_thread(.Some(t1)) == .Some(t3))
+
+    let d3 = book.answer(q_op(1, 12), t3, q_url, .Decline)?
+    assert(d3 == .Declined)
+    assert(book.next_blocked_thread().is_none())
+
+    // Withdraw and cancel_thread clear only pending questions and never touch resolved ones.
+    let q_extra_1 = book.ask(t1, perm_kind("Extra 1"), q_ts(40))
+    let q_extra_2 = book.ask(t1, perm_kind("Extra 2"), q_ts(50))
+    assert(book.withdraw(t1, q_extra_1))
+    assert(!book.withdraw(t1, q_extra_1))
+    assert(!book.withdraw(t2, q_perm))
+    assert(book.cancel_thread(t1) == 1)
+    assert(!book.has_pending(t1))
+    let .Some(extra2) = book.get_cloned(q_extra_2) else { assert false; return }
+    assert(extra2.status == .Cancelled)
+}
+
+test "race-two-answers" {
+    let machine = viz.core.Machine { value: 1 }
+    let s = State.new(machine, "/work")
+    let create = viz.core.Command { id: q_op(9, 1), machine, target: viz.core.Target.all(), intent: .StartThread("Seven", .None) }
+    let .Some(created) = s.commit(s.decide(create, q_ts(1))) else { assert false; return }
+    let .Some(target) = created.reply.allocated else { assert false; return }
+    let qid = q_ask(mut s, target, perm_kind("Write file"), q_ts(100))?
+
+    let op_client_a = q_op(1, 1)
+    let op_client_b = q_op(2, 1)
+
+    // Client A wins the race; client B's concurrent distinct operation is rejected.
+    let cmd_a = viz.core.Command { id: op_client_a, machine, target, intent: .Answer(qid, .AllowOption("allow-once")) }
+    let cmd_b = viz.core.Command { id: op_client_b, machine, target, intent: .Answer(qid, .Decline) }
+    let .Some(win) = s.commit(s.decide(cmd_a, q_ts(101))) else { assert false; return }
+    assert(win.reply.result is .Accepted(_))
+    let .Some(lose) = s.commit(s.decide(cmd_b, q_ts(102))) else { assert false; return }
+    assert(lose.reply.result == .Refused(.NotRunning))
+
+    // Lost reply + retry: client A retries with the exact same operation and gets identical cached acceptance.
+    let retry_plan = s.decide(cmd_a, q_ts(103))
+    assert(!retry_plan.records())
+    assert(retry_plan.reply() == win.reply)
+
+    // Reusing client A's operation ID with a different answer, question, or target fails OperationConflict.
+    let diff_val = viz.core.Command { id: op_client_a, machine, target, intent: .Answer(qid, .Decline) }
+    let diff_qid = viz.core.Command { id: op_client_a, machine, target, intent: .Answer(viz.core.QuestionId { value: 99 }, .AllowOption("allow-once")) }
+    let diff_tgt = viz.core.Command { id: op_client_a, machine, target: q_target(0, 8), intent: .Answer(qid, .AllowOption("allow-once")) }
+    assert(s.decide(diff_val, q_ts(104)).reply().result == .Refused(.OperationConflict))
+    assert(s.decide(diff_qid, q_ts(105)).reply().result == .Refused(.OperationConflict))
+    assert(s.decide(diff_tgt, q_ts(106)).reply().result == .Refused(.OperationConflict))
+
+    let .Some(final_q) = s.question_by_id(qid) else { assert false; return }
+    assert(final_q.status == .Answered)
+    assert(final_q.answer == .Some(.AllowOption("allow-once")))
+    assert(final_q.answered_by == .Some(op_client_a))
+}
+
+test "State integrates QuestionBook, prevents plain-text approval, and tracks tasks/notices/commands" {
+    let machine = viz.core.Machine { value: 1 }
+    let s = State.new(machine, "/work")
+    let t1 = q_target(0, 1)
+    let t2 = q_target(0, 2)
+
+    let c1 = viz.core.Command { id: q_op(1, 1), machine, target: viz.core.Target.all(), intent: .StartThread("One", .None) }
+    assert(s.commit(s.decide(c1, q_ts(1))).is_some())
+    let c2 = viz.core.Command { id: q_op(1, 2), machine, target: viz.core.Target.all(), intent: .StartThread("Two", .None) }
+    assert(s.commit(s.decide(c2, q_ts(2))).is_some())
+
+    // Ask a question on t2 and verify snapshot projection + next_blocked_thread.
+    let qid = q_ask(mut s, t2, perm_kind("Run tests"), q_ts(3))?
+    assert(s.snapshot_view().questions.len() == 1)
+    assert(s.next_blocked_thread() == .Some(t2))
+
+    // Ordinary Send text while a question is pending MUST NOT approve it; it queues with NOTE_QUESTION_PENDING.
+    let plain = viz.core.Command { id: q_op(1, 3), machine, target: t2, intent: .Send { prompt: "allow-once" } }
+    let .Some(plain_res) = s.commit(s.decide(plain, q_ts(4))) else { assert false; return }
+    assert(plain_res.reply.result is .Accepted(_))
+    assert(s.has_pending_question(t2))
+    assert(s.snapshot_view().queue.len() == 1)
+    assert(s.snapshot_view().queue[0].note == NOTE_QUESTION_PENDING)
+
+    // Invalid choice is refused without resolving the question.
+    let bad = viz.core.Command { id: q_op(1, 4), machine, target: t2, intent: .Answer(qid, .AllowOption("nope")) }
+    let .Some(bad_res) = s.commit(s.decide(bad, q_ts(5))) else { assert false; return }
+    assert(bad_res.reply.result == .Refused(.Invalid))
+    assert(s.has_pending_question(t2))
+
+    // Two clients race to answer: A wins, B gets NotRunning, A retry replays exact acceptance, conflict fails OperationConflict.
+    let ans_a = viz.core.Command { id: q_op(2, 1), machine, target: t2, intent: .Answer(qid, .AllowOption("allow-once")) }
+    let ans_b = viz.core.Command { id: q_op(3, 1), machine, target: t2, intent: .Answer(qid, .Decline) }
+    let .Some(win_res) = s.commit(s.decide(ans_a, q_ts(6))) else { assert false; return }
+    assert(win_res.reply.result is .Accepted(_))
+    assert(!s.has_pending_question(t2))
+    assert(s.snapshot_view().questions.is_empty())
+
+    let .Some(lose_res) = s.commit(s.decide(ans_b, q_ts(7))) else { assert false; return }
+    assert(lose_res.reply.result == .Refused(.NotRunning))
+
+    let retry_plan = s.decide(ans_a, q_ts(8))
+    assert(!retry_plan.records())
+    assert(retry_plan.reply() == win_res.reply)
+
+    let conflict = viz.core.Command { id: q_op(2, 1), machine, target: t2, intent: .Answer(qid, .Decline) }
+    assert(s.decide(conflict, q_ts(9)).reply().result == .Refused(.OperationConflict))
+
+    // Background tasks, notices, commands, session provenance, and CancelTask.
+    s.record_task(viz.core.BackgroundTask {
+        id: viz.core.TaskId { value: "tool-1" }, target: t1, kind: .Tool, title: "cargo test", status: .Running,
+        harness: "alpha", model: .Some("m1"), session_gen: viz.core.SessionGen { value: 1 }, background: false, cancellable: true, updated_at: q_ts(10),
+    })
+    s.record_notice(viz.core.NoticeEntry {
+        target: t1, severity: .Warning, title: "old session output",
+        harness: "alpha", model: .Some("m1"), session_gen: viz.core.SessionGen { value: 1 }, background: true, created_at: q_ts(11),
+    })
+    s.set_commands(t1, "alpha", viz.core.SessionGen { value: 1 }, [("review", "Review code"), ("compact", "Compact context")])
+    assert(s.snapshot_view().tasks.len() == 1)
+    assert(s.snapshot_view().notices.len() == 1)
+    assert(s.snapshot_view().commands.len() == 2)
+
+    // Session change clears stale availableCommands while preserving original-session notice provenance.
+    s.clear_commands(t1)
+    assert(s.snapshot_view().commands.is_empty())
+    assert(s.snapshot_view().notices.len() == 1)
+    assert(s.snapshot_view().notices[0].model == .Some("m1"))
+    assert(s.snapshot_view().notices[0].session_gen == viz.core.SessionGen { value: 1 })
+
+    // CancelTask transitions running cancellable task to cancelling; repeating fails NotRunning.
+    let cancel_cmd = viz.core.Command { id: q_op(1, 5), machine, target: t1, intent: .CancelTask(viz.core.TaskId { value: "tool-1" }) }
+    let cancel_plan = s.decide(cancel_cmd, q_ts(12))
+    assert(cancel_plan.cancelled_task() == .Some((viz.core.TaskId { value: "tool-1" }, .Tool, viz.core.SessionGen { value: 1 })))
+    let .Some(cancel_res) = s.commit(move cancel_plan) else { assert false; return }
+    assert(cancel_res.reply.result is .Accepted(_))
+    assert(s.snapshot_view().tasks[0].status == .Cancelling)
+    assert(!s.snapshot_view().tasks[0].cancellable)
+
+    let cancel_again = viz.core.Command { id: q_op(1, 6), machine, target: t1, intent: .CancelTask(viz.core.TaskId { value: "tool-1" }) }
+    assert(s.decide(cancel_again, q_ts(13)).reply().result == .Refused(.NotRunning))
+}
+
+// --- Formal state-machine model and conformance proof for QuestionBook ---
+
+priv const MODEL_Q_TARGET: viz.core.Target = viz.core.Target {
+    project: .None
+    thread: viz.core.Thread { value: 1 }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ModelChoice {
+    Allow
+    Once
+    Decline
+    Bad
+}
+
+@derive(Copy, Eq, Hash)
+priv enum QModelAct {
+    Answer(u8, ModelChoice)
+    Withdraw
+}
+
+@derive(Copy, Eq, Hash)
+priv enum QObserved {
+    Accepted(viz.core.QuestionStatus)
+    AlreadyResolved
+    InvalidChoice
+    OperationConflict
+    Withdrawn(bool)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum QStoredOutcome {
+    Accepted(viz.core.QuestionStatus)
+    AlreadyResolved
+    InvalidChoice
+}
+
+@derive(Copy, Eq, Hash)
+priv struct QReceiptRef {
+    priv choice: ModelChoice
+    priv outcome: QStoredOutcome
+}
+
+@derive(Copy, Eq, Hash)
+priv struct QRefState {
+    priv status: viz.core.QuestionStatus = .Pending
+    priv winner: Option<ModelChoice> = .None
+    priv accepted_count: u8 = 0
+    priv r0: Option<QReceiptRef> = .None
+    priv r1: Option<QReceiptRef> = .None
+    priv last: Option<QObserved> = .None
+    priv last_replayed: bool = false
+}
+
+priv fn q_slot_get(s: QRefState, slot: u8) -> Option<QReceiptRef> {
+    if slot == 0 { s.r0 } else { s.r1 }
+}
+
+priv fn q_slot_set(mut s: QRefState, slot: u8, r: QReceiptRef) {
+    if slot == 0 { s.r0 = .Some(r) } else { s.r1 = .Some(r) }
+}
+
+priv fn q_stored_to_observed(o: QStoredOutcome) -> QObserved {
+    match o {
+        .Accepted(st) => .Accepted(st)
+        .AlreadyResolved => .AlreadyResolved
+        .InvalidChoice => .InvalidChoice
+    }
+}
+
+priv fn choice_to_value(c: ModelChoice) -> viz.core.AnswerValue {
+    match c {
+        .Allow => .AllowOption("allow-always")
+        .Once => .AllowOption("allow-once")
+        .Decline => .Decline
+        .Bad => .AllowOption("invalid")
+    }
+}
+
+priv fn q_ref_step(s: QRefState, a: QModelAct) -> QRefState {
+    let next = s
+    next.last_replayed = false
+    match a {
+        .Withdraw => {
+            if s.status == .Pending {
+                next.status = .Cancelled
+                next.last = .Some(.Withdrawn(true))
+            } else {
+                next.last = .Some(.Withdrawn(false))
+            }
+        }
+        .Answer(slot, choice) => {
+            if q_slot_get(s, slot) is .Some(prev) {
+                if prev.choice == choice {
+                    next.last = .Some(q_stored_to_observed(prev.outcome))
+                    next.last_replayed = true
+                } else {
+                    next.last = .Some(.OperationConflict)
+                }
+                return next
+            }
+            if s.status != .Pending {
+                q_slot_set(mut next, slot, QReceiptRef { choice, outcome: .AlreadyResolved })
+                next.last = .Some(.AlreadyResolved)
+                return next
+            }
+            if choice == .Bad {
+                q_slot_set(mut next, slot, QReceiptRef { choice, outcome: .InvalidChoice })
+                next.last = .Some(.InvalidChoice)
+                return next
+            }
+            let st: viz.core.QuestionStatus = if choice == .Decline { .Declined } else { .Answered }
+            next.status = st
+            next.winner = .Some(choice)
+            next.accepted_count += 1
+            q_slot_set(mut next, slot, QReceiptRef { choice, outcome: .Accepted(st) })
+            next.last = .Some(.Accepted(st))
+        }
+    }
+    next
+}
+
+@derive(Copy)
+priv struct QuestionModel {}
+
+impl verify.Named<QModelAct> for QuestionModel {
+    fn action_name(_m: Self, a: QModelAct) -> str {
+        match a {
+            .Withdraw => "withdraw"
+            .Answer(slot, choice) => {
+                let c = match choice {
+                    .Allow => "allow"
+                    .Once => "once"
+                    .Decline => "decline"
+                    .Bad => "bad"
+                }
+                "op${slot}.${c}"
+            }
+        }
+    }
+}
+
+impl verify.Model<QRefState, QModelAct> for QuestionModel {
+    fn init(_m: Self, mut out: Vec<QRefState>) {
+        out.push(QRefState {})
+    }
+
+    fn actions(_m: Self, _s: QRefState, mut out: Vec<QModelAct>) {
+        for slot: u8 in 0..2 {
+            out.push(.Answer(slot, .Allow))
+            out.push(.Answer(slot, .Once))
+            out.push(.Answer(slot, .Decline))
+            out.push(.Answer(slot, .Bad))
+        }
+        out.push(.Withdraw)
+    }
+
+    fn step(_m: Self, s: QRefState, a: QModelAct) -> Option<QRefState> {
+        .Some(q_ref_step(s, a))
+    }
+
+    fn check(_m: Self, s: QRefState, mut broken: Vec<verify.FailureId>) {
+        if s.accepted_count > 1 {
+            broken.push(verify.FailureId.invariant("question", .Custom("double-answer")))
+        }
+        let resolved = s.status == .Answered || s.status == .Declined
+        if resolved != (s.accepted_count == 1) || resolved != s.winner.is_some() {
+            broken.push(verify.FailureId.invariant("question", .Custom("status-winner-mismatch")))
+        }
+        let r0_acc = s.r0 is .Some(QReceiptRef { outcome: .Accepted(_), .. })
+        let r1_acc = s.r1 is .Some(QReceiptRef { outcome: .Accepted(_), .. })
+        if r0_acc && r1_acc {
+            broken.push(verify.FailureId.invariant("question", .Custom("two-winning-ops")))
+        }
+    }
+}
+
+priv struct QuestionSut {
+    priv state: State
+    priv qid: viz.core.QuestionId
+    priv winner: Option<ModelChoice> = .None
+    priv accepted_count: u8 = 0
+    priv r0: Option<QReceiptRef> = .None
+    priv r1: Option<QReceiptRef> = .None
+    priv last: Option<QObserved> = .None
+    priv last_replayed: bool = false
+    priv broken_double_answer: bool = false
+}
+
+priv fn q_sut_fresh_state() -> (State, viz.core.QuestionId) {
+    let s = State.new(MODEL_MACHINE, "/work")
+    let create = viz.core.Command {
+        id: q_op(99, 1)
+        machine: MODEL_MACHINE
+        target: viz.core.Target.all()
+        intent: .StartThread("One", .None)
+    }
+    let _ = s.commit(s.decide(create, q_ts(1)))
+    let qid = match try q_ask(mut s, MODEL_Q_TARGET, perm_kind("Run tool"), q_ts(2)) {
+        .Ok(id) => id
+        .Err(_) => viz.core.QuestionId { value: 1 }
+    }
+    (s, qid)
+}
+
+priv fn QuestionSut.new(broken_double_answer: bool = false) -> QuestionSut {
+    let (state, qid) = q_sut_fresh_state()
+    QuestionSut { state, qid, broken_double_answer }
+}
+
+impl verify.Sut<QRefState, QModelAct> for QuestionSut {
+    fn reset(mut sut: Self) {
+        let (state, qid) = q_sut_fresh_state()
+        sut.state = state
+        sut.qid = qid
+        sut.winner = .None
+        sut.accepted_count = 0
+        sut.r0 = .None
+        sut.r1 = .None
+        sut.last = .None
+        sut.last_replayed = false
+    }
+
+    fn apply(mut sut: Self, a: QModelAct) fails { verify.Refused } {
+        sut.last_replayed = false
+        match a {
+            .Withdraw => {
+                let did = q_withdraw(mut sut.state, MODEL_Q_TARGET, sut.qid)
+                sut.last = .Some(.Withdrawn(did))
+            }
+            .Answer(slot, choice) => {
+                let op = q_op(slot.to_u64() + 1, 1)
+                let prev_receipt = if slot == 0 { sut.r0 } else { sut.r1 }
+                // Mutant: broken lock lets a second distinct client overwrite an already-answered question.
+                if sut.broken_double_answer && prev_receipt.is_none() && sut.accepted_count == 1 && choice != .Bad {
+                    for q in mut sut.state.questions.questions {
+                        if q.id == sut.qid {
+                            q.status = .Pending
+                        }
+                    }
+                }
+                let cmd = viz.core.Command {
+                    id: op
+                    machine: MODEL_MACHINE
+                    target: MODEL_Q_TARGET
+                    intent: .Answer(sut.qid, choice_to_value(choice))
+                }
+                let plan = sut.state.decide(cmd, q_ts(10))
+                let recorded = plan.records()
+                let .Some(done) = sut.state.commit(move plan) else { fail verify.Refused {} }
+                match done.reply.result {
+                    .Accepted(_) => {
+                        let st: viz.core.QuestionStatus = if choice == .Decline { .Declined } else { .Answered }
+                        sut.last = .Some(.Accepted(st))
+                        if !recorded {
+                            sut.last_replayed = true
+                        } else {
+                            sut.accepted_count += 1
+                            sut.winner = .Some(choice)
+                            let rec = QReceiptRef { choice, outcome: .Accepted(st) }
+                            if slot == 0 { sut.r0 = .Some(rec) } else { sut.r1 = .Some(rec) }
+                        }
+                    }
+                    .Refused(.NotRunning) => {
+                        sut.last = .Some(.AlreadyResolved)
+                        if !recorded {
+                            sut.last_replayed = true
+                        } else {
+                            let rec = QReceiptRef { choice, outcome: .AlreadyResolved }
+                            if slot == 0 { sut.r0 = .Some(rec) } else { sut.r1 = .Some(rec) }
+                        }
+                    }
+                    .Refused(.Invalid) => {
+                        sut.last = .Some(.InvalidChoice)
+                        if !recorded {
+                            sut.last_replayed = true
+                        } else {
+                            let rec = QReceiptRef { choice, outcome: .InvalidChoice }
+                            if slot == 0 { sut.r0 = .Some(rec) } else { sut.r1 = .Some(rec) }
+                        }
+                    }
+                    .Refused(.OperationConflict) => {
+                        sut.last = .Some(.OperationConflict)
+                    }
+                    .Refused(_) => { fail verify.Refused {} }
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> QRefState {
+        let .Some(q) = sut.state.question_by_id(sut.qid) else {
+            return QRefState {}
+        }
+        QRefState {
+            status: q.status
+            winner: sut.winner
+            accepted_count: sut.accepted_count
+            r0: sut.r0
+            r1: sut.r1
+            last: sut.last
+            last_replayed: sut.last_replayed
+        }
+    }
+}
+
+test "question book answering and receipts conform to reference model" {
+    let sp = verify.spec<QuestionModel, QRefState, QModelAct>(QuestionModel {})
+    let space = sp.explore(.{ name: "question_book", deadlock: false })
+    let sut = QuestionSut.new()
+    sp.conform(space, mut sut, .{ name: "question_book" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "accepted_allow")
+    rt.expect(.Sometimes, "accepted_once")
+    rt.expect(.Sometimes, "accepted_decline")
+    rt.expect(.Sometimes, "retry_replayed")
+    rt.expect(.Sometimes, "already_resolved_race")
+    rt.expect(.Sometimes, "operation_conflict")
+    rt.expect(.Sometimes, "invalid_choice")
+    rt.expect(.Sometimes, "withdrawn_blocks_answer")
+    for i in 0..space.states_len() {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        let _ = rt.sometimes("accepted_allow", st.winner == .Some(.Allow) && !st.last_replayed)
+        let _ = rt.sometimes("accepted_once", st.winner == .Some(.Once) && !st.last_replayed)
+        let _ = rt.sometimes("accepted_decline", st.winner == .Some(.Decline) && !st.last_replayed)
+        let _ = rt.sometimes("retry_replayed", st.last_replayed)
+        let _ = rt.sometimes("already_resolved_race", st.accepted_count == 1 && st.last == .Some(.AlreadyResolved))
+        let _ = rt.sometimes("operation_conflict", st.last == .Some(.OperationConflict))
+        let _ = rt.sometimes("invalid_choice", st.last == .Some(.InvalidChoice))
+        let _ = rt.sometimes("withdrawn_blocks_answer", st.status == .Cancelled && st.last == .Some(.AlreadyResolved))
+    }
+    rt.assert_all()
+}
+
+test "conformance check catches broken double-answer lock mutant" {
+    let sp = verify.spec<QuestionModel, QRefState, QModelAct>(QuestionModel {})
+    let space = sp.explore(.{ name: "question_book_mutant", deadlock: false })
+    let mutant = QuestionSut.new(true)
+    let proof = sp.try_conform(space, mut mutant, .{ name: "question_book_mutant" })
+    verify.breaks("broken_double_answer", proof, kind: .Some(.ConformDrift)).assert_caught()
+}
+
+// --- Formal state-space model checking for task cancellation-generation validation ---
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TcSlotState { Absent, RunningCancellable, RunningNonCancellable, Cancelling, Completed }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TcCancelOutcome { Accepted(u64), RefusedNotRunning, RefusedInvalid }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TcRefState {
+    priv gen1_t1: TcSlotState = .Absent
+    priv gen2_t1: TcSlotState = .Absent
+    priv gen2_t2_present: bool = false
+    priv last_outcome: Option<TcCancelOutcome> = .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TcAct {
+    RecordGen1(TcSlotState)
+    RecordGen2(TcSlotState)
+    RecordGen2Other
+    CancelT1
+}
+
+@derive(Copy)
+priv struct TaskCancelModel {}
+
+impl verify.Named<TcAct> for TaskCancelModel {
+    fn action_name(_m: Self, a: TcAct) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TcRefState, TcAct> for TaskCancelModel {
+    fn init(_m: Self, mut out: Vec<TcRefState>) {
+        out.push(TcRefState {})
+    }
+
+    fn actions(_m: Self, s: TcRefState, mut out: Vec<TcAct>) {
+        if s.gen1_t1 == .Absent {
+            out.push(.RecordGen1(.RunningCancellable))
+            out.push(.RecordGen1(.RunningNonCancellable))
+            out.push(.RecordGen1(.Completed))
+        }
+        if s.gen2_t1 == .Absent {
+            out.push(.RecordGen2(.RunningCancellable))
+            out.push(.RecordGen2(.RunningNonCancellable))
+            out.push(.RecordGen2(.Completed))
+        }
+        if !s.gen2_t2_present {
+            out.push(.RecordGen2Other)
+        }
+        out.push(.CancelT1)
+    }
+
+    fn step(_m: Self, s: TcRefState, a: TcAct) -> Option<TcRefState> {
+        let next = s
+        match a {
+            .RecordGen1(st) => { next.gen1_t1 = st; next.last_outcome = .None }
+            .RecordGen2(st) => { next.gen2_t1 = st; next.last_outcome = .None }
+            .RecordGen2Other => { next.gen2_t2_present = true; next.last_outcome = .None }
+            .CancelT1 => {
+                let latest_gen: u64 = if s.gen2_t1 != .Absent || s.gen2_t2_present {
+                    2u64
+                } else if s.gen1_t1 != .Absent {
+                    1u64
+                } else {
+                    0u64
+                }
+                if latest_gen == 2u64 {
+                    match s.gen2_t1 {
+                        .RunningCancellable => { next.gen2_t1 = .Cancelling; next.last_outcome = .Some(.Accepted(2u64)) }
+                        .RunningNonCancellable => { next.last_outcome = .Some(.RefusedInvalid) }
+                        .Absent | .Cancelling | .Completed => { next.last_outcome = .Some(.RefusedNotRunning) }
+                    }
+                } else if latest_gen == 1u64 {
+                    match s.gen1_t1 {
+                        .RunningCancellable => { next.gen1_t1 = .Cancelling; next.last_outcome = .Some(.Accepted(1u64)) }
+                        .RunningNonCancellable => { next.last_outcome = .Some(.RefusedInvalid) }
+                        .Absent | .Cancelling | .Completed => { next.last_outcome = .Some(.RefusedNotRunning) }
+                    }
+                } else {
+                    next.last_outcome = .Some(.RefusedNotRunning)
+                }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: TcRefState, mut broken: Vec<verify.FailureId>) {
+        let gen2_exists = s.gen2_t1 != .Absent || s.gen2_t2_present
+        if gen2_exists && s.last_outcome == .Some(.Accepted(1u64)) {
+            broken.push(verify.FailureId.invariant("task_cancel", .Custom("stale-generation-cancelled")))
+        }
+    }
+}
+
+priv struct TaskCancelSut {
+    priv state: State
+    priv seq: u64 = 1u64
+    priv last_outcome: Option<TcCancelOutcome> = .None
+    priv broken_stale_fallback: bool = false
+}
+
+priv fn tc_make_state() -> State {
+    let s = State.new(MODEL_MACHINE, "/work")
+    let cmd = viz.core.Command {
+        id: q_op(99, 1)
+        machine: MODEL_MACHINE
+        target: viz.core.Target.all()
+        intent: .StartThread("TC", .None)
+    }
+    let _ = s.commit(s.decide(cmd, q_ts(1)))
+    s
+}
+
+priv fn tc_slot_to_status(st: TcSlotState) -> (viz.core.TaskStatus, bool) {
+    match st {
+        .RunningCancellable => (.Running, true)
+        .RunningNonCancellable => (.Running, false)
+        .Cancelling => (.Cancelling, true)
+        .Completed | .Absent => (.Completed, false)
+    }
+}
+
+priv fn tc_status_to_slot(task: viz.core.BackgroundTask) -> TcSlotState {
+    match task.status {
+        .Pending => .Absent
+        .Running => if task.cancellable { .RunningCancellable } else { .RunningNonCancellable }
+        .Cancelling => .Cancelling
+        .Completed | .Failed | .Cancelled => .Completed
+    }
+}
+
+impl verify.Sut<TcRefState, TcAct> for TaskCancelSut {
+    fn reset(mut sut: Self) {
+        sut.state = tc_make_state()
+        sut.seq = 10u64
+        sut.last_outcome = .None
+    }
+
+    fn apply(mut sut: Self, a: TcAct) fails { verify.Refused } {
+        match a {
+            .RecordGen1(st) => {
+                let (status, cancellable) = tc_slot_to_status(st)
+                sut.state.record_task(viz.core.BackgroundTask {
+                    id: viz.core.TaskId { value: "t1" },
+                    target: MODEL_Q_TARGET,
+                    kind: .Tool,
+                    title: "t1-g1",
+                    status,
+                    harness: "alpha",
+                    model: .None,
+                    session_gen: viz.core.SessionGen { value: 1u64 },
+                    background: false,
+                    cancellable,
+                    updated_at: q_ts(2),
+                })
+                sut.last_outcome = .None
+            }
+            .RecordGen2(st) => {
+                let (status, cancellable) = tc_slot_to_status(st)
+                sut.state.record_task(viz.core.BackgroundTask {
+                    id: viz.core.TaskId { value: "t1" },
+                    target: MODEL_Q_TARGET,
+                    kind: .Tool,
+                    title: "t1-g2",
+                    status,
+                    harness: "alpha",
+                    model: .None,
+                    session_gen: viz.core.SessionGen { value: 2u64 },
+                    background: false,
+                    cancellable,
+                    updated_at: q_ts(3),
+                })
+                sut.last_outcome = .None
+            }
+            .RecordGen2Other => {
+                sut.state.record_task(viz.core.BackgroundTask {
+                    id: viz.core.TaskId { value: "t2" },
+                    target: MODEL_Q_TARGET,
+                    kind: .Tool,
+                    title: "t2-g2",
+                    status: .Running,
+                    harness: "alpha",
+                    model: .None,
+                    session_gen: viz.core.SessionGen { value: 2u64 },
+                    background: false,
+                    cancellable: true,
+                    updated_at: q_ts(3),
+                })
+                sut.last_outcome = .None
+            }
+            .CancelT1 => {
+                if sut.broken_stale_fallback {
+                    // Mutant simulating old bug: falls back to gen 1 running task even after gen 2 exists.
+                    let found_gen: Option<u64> = .None
+                    for task in sut.state.snapshot_view().tasks {
+                        if task.target == MODEL_Q_TARGET && task.id.value == "t1" && task.status == .Running && task.cancellable {
+                            found_gen = .Some(task.session_gen.value)
+                        }
+                    }
+                    if found_gen is .Some(g) {
+                        sut.last_outcome = .Some(.Accepted(g))
+                        return
+                    }
+                }
+                sut.seq += 1u64
+                let cmd = viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 9 }, sequence: sut.seq },
+                    machine: MODEL_MACHINE,
+                    target: MODEL_Q_TARGET,
+                    intent: .CancelTask(viz.core.TaskId { value: "t1" }),
+                }
+                let plan = sut.state.decide(cmd, q_ts(5))
+                let cancelled_gen: Option<u64> = match plan.cancelled_task() {
+                    .Some((_, _, gen)) => .Some(gen.value)
+                    .None => .None
+                }
+                let .Some(done) = sut.state.commit(move plan) else { fail verify.Refused {} }
+                match done.reply.result {
+                    .Accepted(_) => {
+                        let .Some(g) = cancelled_gen else { fail verify.Refused {} }
+                        sut.last_outcome = .Some(.Accepted(g))
+                    }
+                    .Refused(.NotRunning) => sut.last_outcome = .Some(.RefusedNotRunning)
+                    .Refused(.Invalid) => sut.last_outcome = .Some(.RefusedInvalid)
+                    .Refused(_) => fail verify.Refused {}
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> TcRefState {
+        let obs = TcRefState { last_outcome: sut.last_outcome }
+        for task in sut.state.snapshot_view().tasks {
+            if task.target != MODEL_Q_TARGET { continue }
+            if task.id.value == "t1" && task.session_gen.value == 1u64 {
+                obs.gen1_t1 = tc_status_to_slot(task)
+            } else if task.id.value == "t1" && task.session_gen.value == 2u64 {
+                obs.gen2_t1 = tc_status_to_slot(task)
+            } else if task.id.value == "t2" && task.session_gen.value == 2u64 {
+                obs.gen2_t2_present = true
+            }
+        }
+        obs
+    }
+}
+
+test "task cancellation validates against latest session generation via verify.Spec" {
+    let sp = verify.spec<TaskCancelModel, TcRefState, TcAct>(TaskCancelModel {})
+    let space = sp.explore(.{ name: "task_cancel_gen", deadlock: false })
+    let sut = TaskCancelSut { state: tc_make_state() }
+    sp.conform(space, mut sut, .{ name: "task_cancel_gen" })
+
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "gen1_cancelled")
+    rt.expect(.Sometimes, "gen2_cancelled_over_gen1_completed")
+    rt.expect(.Sometimes, "stale_gen1_blocked_by_gen2_completed")
+    rt.expect(.Sometimes, "stale_gen1_blocked_by_gen2_other_task")
+    rt.expect(.Sometimes, "non_cancellable_refused")
+    rt.expect(.Sometimes, "double_cancel_refused")
+    for i in 0..space.states_len() {
+        let .Some(st) = space.get_cloned(i) else { continue }
+        let _ = rt.sometimes("gen1_cancelled", st.last_outcome == .Some(.Accepted(1u64)))
+        let _ = rt.sometimes("gen2_cancelled_over_gen1_completed", st.gen1_t1 == .Completed && st.last_outcome == .Some(.Accepted(2u64)))
+        let _ = rt.sometimes("stale_gen1_blocked_by_gen2_completed", st.gen1_t1 == .RunningCancellable && st.gen2_t1 == .Completed && st.last_outcome == .Some(.RefusedNotRunning))
+        let _ = rt.sometimes("stale_gen1_blocked_by_gen2_other_task", st.gen1_t1 == .RunningCancellable && st.gen2_t1 == .Absent && st.gen2_t2_present && st.last_outcome == .Some(.RefusedNotRunning))
+        let _ = rt.sometimes("non_cancellable_refused", st.last_outcome == .Some(.RefusedInvalid))
+        let _ = rt.sometimes("double_cancel_refused", (st.gen1_t1 == .Cancelling || st.gen2_t1 == .Cancelling) && st.last_outcome == .Some(.RefusedNotRunning))
+    }
+    rt.assert_all()
+
+    let mutant = TaskCancelSut { state: tc_make_state(), broken_stale_fallback: true }
+    let proof = sp.try_conform(space, mut mutant, .{ name: "task_cancel_gen_mutant" })
+    verify.breaks("stale_gen_cancel_mutant", proof, kind: .Some(.ConformDrift)).assert_caught()
+}

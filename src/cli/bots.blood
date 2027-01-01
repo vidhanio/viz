@@ -1,4 +1,4 @@
-namespace viz.cli
+namespace viz
 
 @derive(std.Json)
 priv struct ConnectorJson {
@@ -50,7 +50,7 @@ priv struct WaitResultJson {
     priv threads: Vec<WaitThreadJson>
 }
 
-priv fn collect_watches(c: viz.client.Client) -> Vec<WatchJson> {
+priv fn collect_watches(c: viz.core.client.Client) -> Vec<WatchJson> {
     let out: Vec<WatchJson> = []
     for w in c.watches() {
         let targets: Vec<u64> = []
@@ -103,11 +103,11 @@ priv enum ThreadOutputMode {
 }
 
 priv fn write_thread_output(
-    c: viz.client.Client,
+    c: viz.core.client.Client,
     project_id: Option<u64>,
     thread_id: u64,
     mode: ThreadOutputMode,
-) needs { std.sys.Stdio } fails { viz.connection.Failure, std.sys.IoError } {
+) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     match mode {
         .Json => {
             let items = thread_records(c, project_id, thread_id)
@@ -121,8 +121,8 @@ priv fn write_thread_output(
 
 fn connectors_command(
     json: bool,
-    mut link: viz.connection.PeerLink,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.connection.Failure, std.sys.IoError } {
+    mut link: viz.runtime.wire.PeerLink,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let items = link.connectors()?
     let rows: Vec<ConnectorJson> = Vec.with_capacity(items.len())
     for item in items {
@@ -170,9 +170,9 @@ fn connectors_command(
 fn bot_command(
     command: BotCommand,
     json: bool,
-    mut link: viz.connection.PeerLink,
-    mut c: viz.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match command {
         .Create { title, dir, instructions, discord, project } => {
             let project_id: Option<u64> = match project {
@@ -184,11 +184,11 @@ fn bot_command(
                 .None => ""
             }
             let cmd = c.create_bot(
-                viz.client.destination(project_id, 0),
+                viz.core.client.destination(project_id, 0),
                 title,
                 bot_dir,
                 instructions,
-                if discord is .Some(d) { .Some(viz.client.discord_profile(d.value)) } else { .None },
+                if discord is .Some(d) { .Some(viz.core.DiscordProfile { value: d.value.clone() }) } else { .None },
             )
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
@@ -205,10 +205,10 @@ fn bot_command(
             let cmd = if is_lead && discord is .Unchanged && instructions is .Some(instr) {
                 c.set_instructions(t, instr)
             } else {
-                let patch = match discord {
-                    .Unchanged => viz.client.discord_binding_unchanged()
-                    .Bind(profile) => viz.client.discord_binding_set(profile.value)
-                    .Unbind => viz.client.discord_binding_clear()
+                let patch: viz.core.DiscordBindingPatch = match discord {
+                    .Unchanged => .Unchanged
+                    .Bind(profile) => .Set(viz.core.DiscordProfile { value: profile.value.clone() })
+                    .Unbind => .Clear
                 }
                 c.update_bot(t, instructions, patch)
             }
@@ -243,9 +243,9 @@ fn bot_command(
 fn watch_command(
     command: WatchCommand,
     json: bool,
-    mut link: viz.connection.PeerLink,
-    mut c: viz.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match command {
         .Add { from, mode, targets } => {
             let subscriber = c.locate(from.as_key())?
@@ -253,9 +253,9 @@ fn watch_command(
             for key in targets {
                 resolved_targets.push(c.locate(key.as_key())?)
             }
-            let wire_mode = match mode {
-                .All => viz.client.watch_mode_all()
-                .Any => viz.client.watch_mode_any()
+            let wire_mode: viz.core.WatchMode = match mode {
+                .All => .All
+                .Any => .Any
             }
             let before_max: u64 = 0
             for w in c.watches() {
@@ -286,14 +286,14 @@ fn watch_command(
             write_watches(items.view_of(), json)?
         }
         .Cancel { id } => {
-            let subscriber = viz.client.destination(.None, 0)
+            let subscriber = viz.core.client.destination(.None, 0)
             for w in c.watches() {
                 if w.id.value == id.value {
                     subscriber = w.subscriber
                     break
                 }
             }
-            let cmd = c.cancel_watch(viz.client.subscription_id(id.value), subscriber)
+            let cmd = c.cancel_watch(viz.core.SubscriptionId { value: id.value }, subscriber)
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, c.outcome(cmd.id))?
             if json {
@@ -307,9 +307,9 @@ fn watch_command(
 fn message_command(
     args: MessageArgs,
     json: bool,
-    mut link: viz.connection.PeerLink,
-    mut c: viz.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let from_target = c.locate(args.from.as_key())?
     let to_target = c.locate(args.to.as_key())?
     let cmd = c.relay_message(from_target, to_target, args.text)
@@ -335,7 +335,7 @@ priv struct WaitThreadMeta {
     priv output_truncated: bool = false
 }
 
-priv fn wait_state_meta(c: viz.client.Client, project_id: Option<u64>, thread_id: u64) -> WaitThreadMeta {
+priv fn wait_state_meta(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64) -> WaitThreadMeta {
     let snap = c.snapshot()
     let exists = false
     let title = "$thread_id"
@@ -424,7 +424,7 @@ priv fn wait_state_meta(c: viz.client.Client, project_id: Option<u64>, thread_id
     }
 }
 
-priv fn wait_state_for(c: viz.client.Client, project_id: Option<u64>, thread_id: u64) -> WaitThreadJson {
+priv fn wait_state_for(c: viz.core.client.Client, project_id: Option<u64>, thread_id: u64) -> WaitThreadJson {
     wait_state_meta(c, project_id, thread_id).row
 }
 
@@ -496,9 +496,9 @@ fn wait_command(
     args: WaitArgs,
     json: bool,
     deadline_opt: Option<u64>,
-    mut link: viz.connection.PeerLink,
-    mut c: viz.client.Client,
-) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.connection.Failure, std.sys.IoError } {
+    mut link: viz.runtime.wire.PeerLink,
+    mut c: viz.core.client.Client,
+) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let resolved: Vec<(Option<u64>, u64)> = []
     for key in args.targets {
         let t = c.locate(key.as_key())?
@@ -525,8 +525,8 @@ fn wait_command(
             if !args.brief {
                 for i in 0u64..metas.len() {
                     if metas[i].output_truncated && metas[i].latest_rev > 0u64 {
-                        let target = viz.client.destination(states[i].project, states[i].thread)
-                        let query = viz.client.page(target, .Turn, metas[i].latest_rev, 3)
+                        let target = viz.core.client.destination(states[i].project, states[i].thread)
+                        let query = viz.core.client.page(target, .Turn, metas[i].latest_rev, 3)
                         match deadline {
                             .Some(end_ns) => {
                                 let now = std.sys.Clock.now()

@@ -5,19 +5,19 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Check declared dependencies, capabilities, pure-core invariants and imports
 check:
-    blood check --frozen app pkg src tools/lab
+    blood check --frozen pkg src tools/lab
 
 lint:
-    blood lint app pkg src tools/lab
+    blood lint pkg src tools/lab
 
 # Run Blood tests: pure (default), host, all, changed, or a path
 test target="pure":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{target}}" in
-      pure)    exec blood test --skip-tag host --skip-tag process app pkg src tools/lab ;;
-      host)    exec blood test --tag host app pkg src tools/lab ;;
-      all)     exec blood test --skip-tag process app pkg src tools/lab ;;
+      pure)    exec blood test --skip-tag host --skip-tag process pkg src tools/lab ;;
+      host)    exec blood test --tag host pkg src tools/lab ;;
+      all)     exec blood test --skip-tag process pkg src tools/lab ;;
       changed)
         mapfile -t files < <(git diff --name-only --diff-filter=d HEAD; git ls-files --others --exclude-standard)
         blood_files=()
@@ -31,7 +31,7 @@ test target="pure":
           blood_files+=("$f")
         done
         if [ "$manifest_changed" -eq 1 ] || [ "${#blood_files[@]}" -eq 0 ]; then
-          exec blood test --skip-tag host --skip-tag process app pkg src tools/lab
+          exec blood test --skip-tag host --skip-tag process pkg src tools/lab
         fi
         exec blood test --skip-tag process --all-reaching "${blood_files[@]}"
         ;;

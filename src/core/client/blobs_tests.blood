@@ -1,0 +1,58 @@
+namespace viz.core.client
+
+test "client attachment helpers build ordered SendAttached/QueueAttached and confirm via snapshot" {
+    let c = local(session(5))
+    let t = thread(1)
+    let raw = std.bytes.of_str("image-bytes")
+    let digest = viz.core.BlobDigest.from_bytes(raw)
+    assert((try viz.core.BlobDigest.parse(digest.value)).is_ok())
+    assert((try viz.core.BlobDigest.parse("not-hex")).is_err())
+    assert(viz.core.BlobDigest.parse(digest.value)? == digest)
+
+    let blob = viz.core.BlobRef {
+        digest: digest.clone(),
+        size_bytes: raw.len(),
+        mime: "image/png",
+        filename: "pic.png",
+    }
+
+    // Empty batch falls back cleanly to Send / Queue with empty attachments.
+    let empty_batch = AttachmentBatch.new()
+    assert(empty_batch.is_empty())
+    let plain_send = c.send_batch(t, "plain", empty_batch)
+    assert(plain_send.intent == .Send { prompt: "plain" })
+    let plain_q = c.queue_batch(t, "plain-q", empty_batch)
+    assert(plain_q.intent == .Queue { prompt: "plain-q" })
+
+    // Non-empty batch preserves order and positions.
+    let batch = AttachmentBatch.new()
+    batch.push(0, blob)
+    batch.push(3, blob)
+    assert(batch.len() == 2)
+
+    let send_cmd = c.send_batch(t, "with img", batch)
+    let expected_slots: Vec<viz.core.AttachmentSlot> = [
+        viz.core.AttachmentSlot { position: 0, blob: blob.clone() },
+        viz.core.AttachmentSlot { position: 3, blob: blob.clone() },
+    ]
+    assert(send_cmd.intent == .Send { prompt: "with img", attachments: expected_slots.clone() })
+
+    let queue_cmd = c.queue_batch(t, "queued img", batch)
+    assert(queue_cmd.intent == .Queue { prompt: "queued img", attachments: expected_slots.clone() })
+
+    // Observing a turn with matching prompt & attachments confirms the pending command.
+    let snap = viz.core.Snapshot {
+        machine: viz.core.Machine { value: 1 },
+        revision: viz.core.Revision { value: 2 },
+        turns: [viz.core.Turn {
+            target: t,
+            id: send_cmd.id,
+            prompt: "with img",
+            attachments: expected_slots,
+            revision: viz.core.Revision { value: 2 },
+            accepted_at: viz.core.Timestamp { value: 10 },
+        }],
+    }
+    c.observe(snap)
+    assert(c.outcome(send_cmd.id) == .Accepted(viz.core.Revision { value: 2 }))
+}

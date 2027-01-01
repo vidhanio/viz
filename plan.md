@@ -42,15 +42,12 @@ Enforced by Blood manifests and `blood check --frozen`:
 
 | Path & Package | Allowed App Deps | Caps | Owns |
 | --- | --- | --- | --- |
-| `src/contract` (`viz.contract`) | None | `[]` | Pure domain newtypes and shared `@derive(bind.Pack)` values |
-| `src/server` (`viz.server`) | Contract | `[]` | Pure decisions, `Plan`/`DeliveryPlan`, queue/steering/lifecycle rules |
-| `src/client` (`viz.client`) | Contract | `[]` | Public client API, pure projection, reconciliation, resync/retry policy |
-| `src/transport` (`viz.transport`) | Contract | `[]` | Framing, limits, `bind.Pack` over `viz.contract`, Unix socket & SSH streams |
-| `src/runtime` (`viz.runtime`) | Server, Contract, Transport, `acp` | Host subset | Persistent SQLite (`sql.Db`), locks, ACP workers, Git, blobs, timers, connectors |
-| `src/connection` (`viz.connection`) | Client, Contract, Transport | `[]` | Client connection driver delivering replies and ordered events |
-| `src/cli` (`viz.cli`) | Client, Connection | `[]` | Unified `@derive(cli.Command)` tree, `cli.Value` parsers, formatting, exit codes |
-| `app/` (`viz`) | Runtime, CLI (later TUI/Desktop) | Host | Root composition (`VIZ_STATE`, `VIZ_CONFIG`, `VIZ_THREAD`), live layers |
-| `tools/lab` (`lab`) | Both sides & drivers | Test/Host | Model/E2E tests and scripted agent |
+| `src/core` (`viz.core`) | None | `[]` | Pure domain model (`viz.core`), server decisions/plans (`viz.core.server`), and client projection/federation (`viz.core.client`) |
+| `src/runtime` (`viz.runtime`) | `viz.core`, `acp`, `discord` | Host subset | Wire protocol/codec/socket/SSH/PeerLink (`viz.runtime.wire`), persistent SQLite (`sql.Db`), locks, ACP workers, Git, blobs, timers, connectors |
+| `src/cli` (`viz`, root `.`) | `viz.core`, `viz.runtime` | Host | Root composition (`VIZ_STATE`, `VIZ_CONFIG`, `VIZ_THREAD`), unified `@derive(cli.Command)` tree, `cli.Value` parsers, formatting, exit codes |
+| `pkg/acp` (`acp`) | None | `[]` | Standalone ACP v1/v2 client protocol, streaming updates, permissions/forms/URLs, scripted agent double |
+| `pkg/discord` (`discord`) | None | `[]` | Standalone Discord v10 gateway & REST client, rate-limit buckets, typed models, local double |
+| `tools/lab` (`lab`) | `viz.core`, `viz.runtime`, `acp`, `discord` | Test/Host | Model/E2E tests and scripted agent |
 
 ### Standalone Libraries under `pkg/`
 
@@ -66,7 +63,7 @@ Reusable outside viz (no `viz.*` or `src/` deps even in tests; pure core with in
 Generated from one `@derive(cli.Command)` definition (`cli.parse`, `cli.help`, `cli.render_error`, `cli.complete`):
 
 - **Conventions:** Primary target/prompt positional; all modifiers/scopes/pagination as `--flags`; universal `--json`; stdout strictly data, stderr strictly diagnostics; auto-assigned IDs with optional `--id`; exit codes `0` ok, `1` failure, `2` usage/unavailable, `3` refused/question, `4` connection lost, `5` cancelled, `6` interrupted, `124` timeout.
-- **`VIZ_THREAD` caller identity:** Automatically injected into every ACP worker env, parsed once at `app/main.blood` into `Option<Thread>`:
+- **`VIZ_THREAD` caller identity:** Automatically injected into every ACP worker env, parsed once at `src/cli/main.blood` into `Option<Thread>`:
   - `viz run` / `viz thread create`: auto-defaults `--parent` to `VIZ_THREAD` and inherits its project (override with `--parent`, `--project`, or `--root`).
   - Read-only `viz show` / `viz thread show`: defaults `THREAD` to `VIZ_THREAD` when omitted.
   - Mutating/destructive commands (`send`, `stop`, `delete`, `archive`, `move`, `rename`): always require explicit `THREAD`.

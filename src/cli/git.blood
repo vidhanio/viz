@@ -1,0 +1,150 @@
+namespace viz
+
+// Local Git repository inspection and quoting dispatch for the viz CLI.
+
+@derive(std.Json)
+priv struct FilePatchJson {
+    priv path: str
+    priv kind: str
+    priv binary: bool
+    priv added_lines: u64
+    priv deleted_lines: u64
+    priv patch: str
+}
+
+@derive(std.Json)
+priv struct DiffResultJson {
+    priv scope: str
+    priv files: Vec<FilePatchJson>
+    priv unified: str
+}
+
+@derive(std.Json)
+priv struct QuotedChangeJson {
+    priv path: str
+    priv start_line: u64
+    priv end_line: u64
+    priv excerpt: str
+    priv prompt: str
+}
+
+priv fn diff_scope_label(scope: GitDiffScope) -> str {
+    match scope {
+        .WorkingTree => "working_tree"
+        .Staged => "staged"
+        .Unstaged => "unstaged"
+        .Commit(rev) => "commit:${rev.value}"
+        .BranchRange { base, head } => "range:${base.value}..${head.value}"
+    }
+}
+
+priv fn to_runtime_scope(scope: GitDiffScope) -> viz.runtime.DiffScope {
+    match scope {
+        .WorkingTree => .WorkingTree
+        .Staged => .Staged
+        .Unstaged => .Unstaged
+        .Commit(rev) => .Commit(rev.value.clone())
+        .BranchRange { base, head } => .BranchRange { base: base.value.clone(), head: head.value.clone() }
+    }
+}
+
+fn opt_branch_str(b: Option<viz.runtime.BranchName>) -> Option<str> {
+    match b {
+        .Some(v) => .Some(v.value.clone())
+        .None => .None
+    }
+}
+
+fn report_git_error(err: viz.runtime.GitError) -> u8 needs { std.sys.Stdio } {
+    match err {
+        .NotARepo { path } => { std.sys.Stdio.eprintln("not a git repository: $path"); 1 }
+        .BareRepo { path } => { std.sys.Stdio.eprintln("bare git repository is not supported: $path"); 1 }
+        .InvalidRef { name } => { std.sys.Stdio.eprintln("invalid git ref: $name"); 2 }
+        .InvalidScope { detail } => { std.sys.Stdio.eprintln("invalid diff scope: $detail"); 2 }
+        .InvalidLineRange { start_line, end_line, max_line } => {
+            std.sys.Stdio.eprintln("invalid line range ${start_line}..=${end_line} (file has ${max_line} line(s))")
+            1
+        }
+        .UnsafePath { path, detail } => {
+            std.sys.Stdio.eprintln("refused unsafe file path '$path': $detail")
+            2
+        }
+        .NotFound { path } => { std.sys.Stdio.eprintln("file not found: $path"); 1 }
+        .BinaryFile { path } => { std.sys.Stdio.eprintln("cannot quote binary file: $path"); 1 }
+        .Git { error } => { std.sys.Stdio.eprintln("git error: $error"); 1 }
+        .Io { kind, path } => { std.sys.Stdio.eprintln("I/O error ($kind): $path"); 1 }
+    }
+}
+
+fn write_json_line<T: std.Json>(value: T) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${std.json.encode(value)}\n")?
+}
+
+/// Dispatch local `viz git` inspection subcommands.
+fn run_git_command(cmd: GitCommand, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match cmd {
+        .Diff { dir, scope } => {
+            let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
+                .Ok(r) => r
+                .Err(e) => return report_git_error(e)
+            }
+            let label = diff_scope_label(scope)
+            let diff = match (try viz.runtime.compute_diff(root, to_runtime_scope(scope))) {
+                .Ok(d) => d
+                .Err(e) => return report_git_error(e)
+            }
+            if json {
+                let files: Vec<FilePatchJson> = []
+                for f in diff.files {
+                    let kind_str = match f.kind {
+                        .Added => "added"
+                        .Deleted => "deleted"
+                        .Modified => "modified"
+                        .TypeChanged => "type_changed"
+                    }
+                    files.push(FilePatchJson {
+                        path: f.path.clone(),
+                        kind: kind_str,
+                        binary: f.is_binary,
+                        added_lines: f.added_lines,
+                        deleted_lines: f.deleted_lines,
+                        patch: f.patch.clone(),
+                    })
+                }
+                write_json_line(DiffResultJson {
+                    scope: label,
+                    files: move files,
+                    unified: diff.unified,
+                })?
+                return 0
+            }
+            if !diff.unified.is_empty() {
+                std.sys.Stdio.write_out(diff.unified)?
+            }
+            0
+        }
+        .Quote { dir, file, start, end } => {
+            let root = match (try viz.runtime.RepoRoot.parse(dir.value)) {
+                .Ok(r) => r
+                .Err(e) => return report_git_error(e)
+            }
+            let quoted = match (try viz.runtime.quote_repo_file(root, file.value, start.value, end.value)) {
+                .Ok(q) => q
+                .Err(e) => return report_git_error(e)
+            }
+            let prompt = quoted.format_prompt()
+            if json {
+                write_json_line(QuotedChangeJson {
+                    path: quoted.path,
+                    start_line: quoted.start_line,
+                    end_line: quoted.end_line,
+                    excerpt: quoted.excerpt,
+                    prompt,
+                })?
+            } else {
+                std.sys.Stdio.write_out("$prompt\n")?
+            }
+            0
+        }
+    }
+}

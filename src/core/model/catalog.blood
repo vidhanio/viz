@@ -1,0 +1,140 @@
+namespace viz.core
+
+// The project number is also its permanent lead number. Thread zero addresses
+// the project itself. None parent denotes a root, empty cwd inherits the project.
+@derive(Eq, bind.Pack)
+pub struct Workspace {
+    pub id: Project
+    pub name: str
+    pub cwd: str
+}
+
+@derive(Eq, bind.Pack)
+pub struct Conversation {
+    pub target: Target
+    pub title: str
+    pub parent: Option<Thread> = .None
+    pub cwd: str = ""
+    pub kind: ThreadKind = .Thread
+    pub instructions: str = ""
+    pub discord_profile: Option<DiscordProfile> = .None
+    pub paused: bool = false
+    pub wipe_gen: WipeGeneration = WipeGeneration { value: 0 }
+    pub context_since: EntryPos = EntryPos { value: 0 }
+    pub archived: bool = false
+    pub halted: bool = false
+    pub next_selection: AgentSelection = AgentSelection {}
+    pub active_selection: Option<AgentSelection> = .None
+}
+
+@derive(Eq, bind.Pack)
+pub struct Catalog {
+    pub default_cwd: str = ""
+    pub projects: Vec<Workspace> = []
+    pub threads: Vec<Conversation> = []
+}
+
+pub fn Catalog.has_thread(c: Catalog, target: Target) -> bool {
+    for t in c.threads {
+        if t.target == target { return true }
+    }
+    false
+}
+
+pub fn Catalog.directory(c: Catalog, target: Target) -> str {
+    for t in c.threads {
+        if t.target == target && !t.cwd.is_empty() { return t.cwd.clone() }
+    }
+    if target.project is .Some(pid) {
+        for p in c.projects {
+            if p.id == pid { return p.cwd.clone() }
+        }
+    }
+    c.default_cwd.clone()
+}
+
+/// True when `conv` has no explicit per-thread working directory override and
+/// inherits its project directory (or the server's default directory when projectless).
+pub fn Conversation.inherits_directory(conv: Conversation) -> bool {
+    conv.cwd.is_empty()
+}
+
+pub fn Target.includes(scope: Target, t: Target) -> bool {
+    if scope.thread.value != 0 {
+        return scope == t
+    }
+    match scope.project {
+        .None => true
+        .Some(p) => t.project == .Some(p)
+    }
+}
+
+/// Cycle-safe BFS returning all thread targets in `root`'s subtree.
+/// When `root.thread.value == 0` and `root.project` is `.Some(p)`, returns every thread
+/// belonging to `p`. When both `root.project` is `.None` and `root.thread.value == 0`,
+/// returns empty.
+pub fn Catalog.subtree(c: Catalog, root: Target) -> Vec<Target> {
+    let result: Vec<Target> = []
+    let visited = Set.new<Target>()
+    if root.thread.value == 0 {
+        let .Some(pid) = root.project else { return result }
+        for conv in c.threads {
+            if conv.target.project == .Some(pid) && visited.insert(conv.target) {
+                result.push(conv.target)
+            }
+        }
+        return result
+    }
+    let queue: Vec<Target> = [root]
+    let _ = visited.insert(root)
+    let idx: u64 = 0
+    while idx < queue.len() {
+        let current = queue[idx]
+        idx += 1
+        result.push(current)
+        for conv in c.threads {
+            if conv.parent == .Some(current.thread) && conv.target.project == current.project {
+                if visited.insert(conv.target) {
+                    queue.push(conv.target)
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Prunes watches against `c`: drops watches whose subscriber or all targets
+/// were deleted, removes deleted targets/observations, and settles `.All` watches
+/// whose remaining targets have all been observed.
+pub fn Catalog.prune_watches(c: Catalog, watches: [WatchInfo]) -> Vec<WatchInfo> {
+    let out: Vec<WatchInfo> = []
+    for w in watches {
+        if !c.has_thread(w.subscriber) { continue }
+        let targets = w.targets.filter { t => c.has_thread(t) }
+        if targets.is_empty() { continue }
+        let observed = w.observed.filter { t => c.has_thread(t) }
+        let active = if w.active && w.mode == .All && observed.len() == targets.len() { false } else { w.active }
+        out.push(WatchInfo {
+            id: w.id,
+            subscriber: w.subscriber,
+            mode: w.mode,
+            targets,
+            observed,
+            active,
+        })
+    }
+    out
+}
+
+pub fn Snapshot.replace_catalog(mut s: Snapshot, catalog: Catalog) {
+    s.catalog = catalog.clone()
+    s.turns = s.turns.filter { turn => s.catalog.has_thread(turn.target) }
+    s.queue = s.queue.filter { item => s.catalog.has_thread(item.target) }
+    s.questions = s.questions.filter { q => s.catalog.has_thread(q.target) }
+    s.tasks = s.tasks.filter { task => s.catalog.has_thread(task.target) }
+    s.notices = s.notices.filter { notice => s.catalog.has_thread(notice.target) }
+    s.commands = s.commands.filter { cmd => s.catalog.has_thread(cmd.target) }
+    s.timers = s.timers.filter { timer => s.catalog.has_thread(timer.target) }
+    s.usage.threads = s.usage.threads.filter { entry => s.catalog.has_thread(entry.target) }
+    s.watches = s.catalog.prune_watches(s.watches.view_of())
+}

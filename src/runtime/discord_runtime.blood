@@ -64,7 +64,7 @@ priv enum RpcOpKind {
 
 priv struct RpcOp {
     priv id: DeliveryId
-    priv peer: viz.transport.PeerId
+    priv peer: viz.runtime.wire.PeerId
     priv bot_idx: u64
     priv channel_id: discord.ChannelId
     priv route: discord.RouteKey
@@ -83,9 +83,9 @@ pub struct DiscordDriver {
     priv bots: Vec<DiscordBot> = []
     priv bot_index: Map<str, u64> = Map.new<str, u64>()
     priv rpc_ops: Vec<RpcOp> = []
-    priv last_published_statuses: Vec<viz.contract.ConnectorInfo> = []
+    priv last_published_statuses: Vec<viz.core.ConnectorInfo> = []
     priv next_req_id: u64 = 1u64
-    priv op_session: viz.contract.SessionId
+    priv op_session: viz.core.SessionId
     priv next_op_seq: u64 = 1u64
 }
 
@@ -140,18 +140,18 @@ pub fn DiscordDriver.new(
     DiscordDriver {
         bots,
         bot_index,
-        op_session: viz.contract.SessionId { value: dr_rand_u64() },
+        op_session: viz.core.SessionId { value: dr_rand_u64() },
     }
 }
 
-pub fn DiscordDriver.has_pending_rpc_for_peer(d: DiscordDriver, peer: viz.transport.PeerId) -> bool {
+pub fn DiscordDriver.has_pending_rpc_for_peer(d: DiscordDriver, peer: viz.runtime.wire.PeerId) -> bool {
     for op in d.rpc_ops {
         if !op.peer_gone && op.peer == peer { return true }
     }
     false
 }
 
-priv fn dr_bot_state(bot: DiscordBot) -> viz.contract.ConnectorState {
+priv fn dr_bot_state(bot: DiscordBot) -> viz.core.ConnectorState {
     if bot.stopped.is_some() { return .Stopped }
     if bot.bot_user.is_some() && bot.ws_handle.is_some() {
         if bot.gateway is .Some(gw) && gw.phase() == .Ready {
@@ -163,8 +163,8 @@ priv fn dr_bot_state(bot: DiscordBot) -> viz.contract.ConnectorState {
     .Disconnected
 }
 
-pub fn DiscordDriver.connector_infos(d: DiscordDriver) -> Vec<viz.contract.ConnectorInfo> {
-    let out: Vec<viz.contract.ConnectorInfo> = Vec.with_capacity(d.bots.len())
+pub fn DiscordDriver.connector_infos(d: DiscordDriver) -> Vec<viz.core.ConnectorInfo> {
+    let out: Vec<viz.core.ConnectorInfo> = Vec.with_capacity(d.bots.len())
     for i in 0u64..d.bots.len() {
         let bot = d.bots[i]
         let unresolved: u64 = 0u64
@@ -177,7 +177,7 @@ pub fn DiscordDriver.connector_infos(d: DiscordDriver) -> Vec<viz.contract.Conne
             .Some(u) => .Some(u.id.raw())
             .None => .None
         }
-        out.push(viz.contract.ConnectorInfo {
+        out.push(viz.core.ConnectorInfo {
             name: bot.config.name.clone(),
             enabled: bot.config.enabled,
             state: dr_bot_state(bot),
@@ -211,7 +211,7 @@ priv fn dr_log(
     level: std.log.Level,
     event: str,
     detail: str,
-    thread_id: Option<viz.contract.Thread> = .None,
+    thread_id: Option<viz.core.Thread> = .None,
 ) needs { std.Log, std.sys.Fs, std.sys.Clock } {
     let _ = ops.log_event(LogEvent {
         level,
@@ -315,7 +315,7 @@ priv fn dr_handle_message_create(
     msg: discord.Message,
     mut r: Runtime,
     ops: ServerOps,
-    wall_now: viz.contract.Timestamp,
+    wall_now: viz.core.Timestamp,
 ) needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
     if !dr_remember_message(mut d.bots[bot_idx], msg.id) { return }
     if d.bots[bot_idx].bot_user is .Some(me) && msg.author.id == me.id { return }
@@ -350,15 +350,15 @@ priv fn dr_handle_message_create(
     }
     let seq = d.next_op_seq
     d.next_op_seq += 1u64
-    let op = viz.contract.Operation { session: d.op_session, sequence: seq }
+    let op = viz.core.Operation { session: d.op_session, sequence: seq }
     let prompt = dr_format_inbound_prompt(name, msg, quoted_ref)
-    let cmd = viz.contract.Command {
+    let cmd = viz.core.Command {
         id: op,
         machine: r.snapshot_view().machine,
         target: bot_target,
         intent: .Queue { prompt },
     }
-    let reply_opt: Option<viz.contract.Reply> = try {
+    let reply_opt: Option<viz.core.Reply> = try {
         .Some(r.submit_internal(cmd, wall_now)?)
     } catch {
         Error.Locked => fail Error.Locked
@@ -366,9 +366,9 @@ priv fn dr_handle_message_create(
         Error.Stale => fail Error.Stale
         Error.Storage => fail Error.Storage
         Error.Unavailable => fail Error.Unavailable
-        viz.transport.Error.Malformed | viz.transport.Error.Limit | viz.transport.Error.Truncated
-        | viz.transport.Error.Closed | viz.transport.Error.Incompatible | viz.transport.Error.Busy
-        | viz.transport.Error.OutOfOrder => .None
+        viz.runtime.wire.Error.Malformed | viz.runtime.wire.Error.Limit | viz.runtime.wire.Error.Truncated
+        | viz.runtime.wire.Error.Closed | viz.runtime.wire.Error.Incompatible | viz.runtime.wire.Error.Busy
+        | viz.runtime.wire.Error.OutOfOrder => .None
     }
     match reply_opt {
         .Some(reply) if reply.result is .Accepted(_) => {
@@ -391,7 +391,7 @@ priv fn dr_handle_gateway_event(
     mut r: Runtime,
     ops: ServerOps,
     now_ns: u64,
-    wall_now: viz.contract.Timestamp,
+    wall_now: viz.core.Timestamp,
 ) needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
     let name = d.bots[bot_idx].config.name.clone()
     match ev {
@@ -432,7 +432,7 @@ priv fn dr_handle_ws_closed(
     mut r: Runtime,
     ops: ServerOps,
     now_ns: u64,
-    wall_now: viz.contract.Timestamp,
+    wall_now: viz.core.Timestamp,
 ) needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let was_connecting = d.bots[bot_idx].ws_connecting_since_ns.is_some()
     d.bots[bot_idx].ws_handle = .None
@@ -460,7 +460,7 @@ priv fn dr_flush_gateway_output(
     mut r: Runtime,
     ops: ServerOps,
     now_ns: u64,
-    wall_now: viz.contract.Timestamp,
+    wall_now: viz.core.Timestamp,
 ) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let .Some(handle) = d.bots[bot_idx].ws_handle else { return false }
     let .Some(gw) = std.mem.take(mut d.bots[bot_idx].gateway) else { return false }
@@ -485,8 +485,8 @@ priv fn dr_flush_gateway_output(
 priv fn dr_resolve_bot_idx(
     d: DiscordDriver,
     r: Runtime,
-    explicit: Option<viz.contract.DiscordProfile>,
-    caller: Option<viz.contract.Thread>,
+    explicit: Option<viz.core.DiscordProfile>,
+    caller: Option<viz.core.Thread>,
 ) -> Result<u64, str> {
     if explicit is .Some(p) {
         let .Some(idx) = d.bot_index.lookup(p.value) else {
@@ -547,14 +547,14 @@ priv fn dr_clip_error(delivered_ids: [u64], raw_err: str) -> str {
     "$prefix$raw_err"
 }
 
-priv fn dr_message_to_view(msg: discord.Message) -> viz.contract.DiscordMessageView {
+priv fn dr_message_to_view(msg: discord.Message) -> viz.core.DiscordMessageView {
     let author_name = sanitize_discord_display_name(msg.author.display_name())
     let reply_to: Option<u64> = match msg.reply_to {
         .Some(ref_msg) => .Some(ref_msg.id.raw())
         .None => .None
     }
     let attachment_names: Vec<str> = [sanitize_discord_display_name(a.filename) for a in msg.attachments]
-    viz.contract.DiscordMessageView {
+    viz.core.DiscordMessageView {
         id: msg.id.raw(),
         channel_id: msg.channel_id.raw(),
         author_id: msg.author.id.raw(),
@@ -578,12 +578,12 @@ priv fn dr_op_delivered_ids(kind: RpcOpKind) -> Vec<u64> {
 /// asynchronously for completion in `DiscordDriver.step`.
 pub fn DiscordDriver.start_peer_rpc(
     mut d: DiscordDriver,
-    peer: viz.transport.PeerId,
-    req: viz.transport.Request,
+    peer: viz.runtime.wire.PeerId,
+    req: viz.runtime.wire.Request,
     r: Runtime,
     ops: ServerOps,
     now_ns: u64,
-) -> Option<viz.transport.Response> needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock } {
+) -> Option<viz.runtime.wire.Response> needs { sql.Db, std.Log, std.sys.Fs, std.sys.Clock } {
     let deadline_ns = std.u64.saturating_add(now_ns, DISCORD_RPC_TIMEOUT_NS)
     match req {
         .DiscordSend { profile, caller, channel_id, reply_to, content, attachments } => {
@@ -614,7 +614,7 @@ pub fn DiscordDriver.start_peer_rpc(
                 return .Some(.DiscordError("too many Discord attachments (maximum is ${discord.MAX_FILES_PER_MESSAGE})"))
             }
             // 3. Pre-check attachment metadata & aggregate 25 MiB limit BEFORE reading any bytes!
-            let metas: Vec<viz.contract.BlobRef> = Vec.with_capacity(attachments.len())
+            let metas: Vec<viz.core.BlobRef> = Vec.with_capacity(attachments.len())
             let total_bytes: u64 = 0u64
             for digest in attachments {
                 let meta = match (try r.stat_discord_upload(digest)) {
@@ -628,7 +628,7 @@ pub fn DiscordDriver.start_peer_rpc(
                 metas.push(move meta)
             }
             // 4. Read raw bytes once per distinct blob digest with bounded budget.
-            let cache = Map.new<viz.contract.BlobDigest, discord.FileUpload>()
+            let cache = Map.new<viz.core.BlobDigest, discord.FileUpload>()
             let files: Vec<discord.FileUpload> = Vec.with_capacity(metas.len())
             let remaining_budget = discord.MAX_FILE_BYTES
             for meta in metas {
@@ -750,7 +750,7 @@ priv fn dr_reply_err(
     ops: ServerOps,
     connector: str,
     mut r: Runtime,
-    peer: viz.transport.PeerId,
+    peer: viz.runtime.wire.PeerId,
     peer_gone: bool,
     delivered_ids: [u64],
     raw_err: str,
@@ -874,7 +874,7 @@ priv fn dr_complete_rpc(
         .Read { channel_id: req_ch, limit: req_limit, .. } => match (try discord.decode_history_response(resp)) {
             .Ok(raw_msgs) => {
                 if op.peer_gone { return .None }
-                let views: Vec<viz.contract.DiscordMessageView> = []
+                let views: Vec<viz.core.DiscordMessageView> = []
                 let valid = for m in raw_msgs {
                     if m.channel_id.raw() != req_ch { break false }
                     if views.len() < req_limit { views.push(dr_message_to_view(m)) }
@@ -917,7 +917,7 @@ pub fn DiscordDriver.step(
     mut r: Runtime,
     ops: ServerOps,
     now_ns: u64,
-    wall_now: viz.contract.Timestamp,
+    wall_now: viz.core.Timestamp,
 ) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
     if d.bots.is_empty() { return false }
     let did_work = false

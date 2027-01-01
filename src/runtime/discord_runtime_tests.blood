@@ -161,14 +161,14 @@ priv layer DrtEnvLayer(env: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): std
     fn hostname() -> str fails { std.sys.IoError } { "drt-host" }
 }
 
-priv fn drt_ts(sec: u64) -> viz.contract.Timestamp {
-    viz.contract.Timestamp { value: 1_700_000_000_000_000_000u64 + sec * 1_000_000_000u64 }
+priv fn drt_ts(sec: u64) -> viz.core.Timestamp {
+    viz.core.Timestamp { value: 1_700_000_000_000_000_000u64 + sec * 1_000_000_000u64 }
 }
 
-priv fn drt_cmd(seq: u64, target: viz.contract.Target, move intent: viz.contract.Intent) -> viz.contract.Command {
-    viz.contract.Command {
-        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1u64 }, sequence: seq },
-        machine: viz.contract.Machine { value: 1u64 },
+priv fn drt_cmd(seq: u64, target: viz.core.Target, move intent: viz.core.Intent) -> viz.core.Command {
+    viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1u64 }, sequence: seq },
+        machine: viz.core.Machine { value: 1u64 },
         target,
         intent,
     }
@@ -186,19 +186,19 @@ priv fn drt_handshake(mut d: DiscordDriver, mut r: Runtime, ops: ServerOps, mut 
     let _ = d.step(mut r, ops, now_ns, drt_ts(10u64))?
 }
 
-priv fn drt_bind_bot(mut r: Runtime, profile: str, paused: bool = false) -> viz.contract.Target needs { sql.Db, std.sys.Fs } fails { Error, viz.transport.Error } {
+priv fn drt_bind_bot(mut r: Runtime, profile: str, paused: bool = false) -> viz.core.Target needs { sql.Db, std.sys.Fs } fails { Error, viz.runtime.wire.Error } {
     let reply = r.submit_internal(
-        drt_cmd(1u64, viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
+        drt_cmd(1u64, viz.core.Target { project: .None, thread: viz.core.Thread { value: 0u64 } }, .CreateBot {
             title: "Ops Bot",
             cwd: "",
             instructions: "",
-            discord_profile: .Some(viz.contract.DiscordProfile { value: profile.clone() }),
+            discord_profile: .Some(viz.core.DiscordProfile { value: profile.clone() }),
         }),
         drt_ts(1u64),
     )?
     let .Some(target) = reply.allocated else {
         assert(false)
-        return viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0u64 } }
+        return viz.core.Target { project: .None, thread: viz.core.Thread { value: 0u64 } }
     }
     if paused {
         assert(r.submit_internal(drt_cmd(2u64, target, .Pause), drt_ts(2u64))?.result is .Accepted(_))
@@ -278,7 +278,7 @@ allowed_channels = ["300"]
         DrtLocalTransport(net_shared),
         sql.sqlite.Open(db_path, .{}),
     } {
-        let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1u64 })?
+        let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 })?
         defer { let _ = try Runtime.close(move r) }
         let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
         let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
@@ -289,8 +289,8 @@ allowed_channels = ["300"]
         assert(infos.len() == 1u64)
         assert(!infos[0].secret_present && infos[0].state == .Stopped && infos[0].unresolved_count == 0u64)
         let resp = d.start_peer_rpc(
-            viz.transport.PeerId { value: 9u64 },
-            .DiscordSend { profile: .Some(viz.contract.DiscordProfile { value: "ops" }), caller: .None, channel_id: 300u64, reply_to: .None, content: "hi", attachments: [] },
+            viz.runtime.wire.PeerId { value: 9u64 },
+            .DiscordSend { profile: .Some(viz.core.DiscordProfile { value: "ops" }), caller: .None, channel_id: 300u64, reply_to: .None, content: "hi", attachments: [] },
             r,
             ops,
             now_ns,
@@ -359,7 +359,7 @@ allow_dm = true
         DrtLocalTransport(net_shared),
         sql.sqlite.Open(db_path, .{}),
     } {
-        let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1u64 })?
+        let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 })?
         defer { let _ = try Runtime.close(move r) }
         let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
         let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
@@ -468,7 +468,7 @@ allowed_channels = ["300"]
         DrtLocalTransport(net_shared),
         sql.sqlite.Open(db_path, .{}),
     } {
-        let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1u64 })?
+        let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 })?
         defer { let _ = try Runtime.close(move r) }
         let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
         let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
@@ -533,7 +533,7 @@ allowed_channels = ["300"]
         DrtLocalTransport(net_shared),
         sql.sqlite.Open(db_path, .{}),
     } {
-        let r = Runtime.open(lock, sock_path, viz.contract.Machine { value: 1u64 }, viz.contract.AgentCatalog {}, .Some(blob_dir))?
+        let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 }, viz.core.AgentCatalog {}, .Some(blob_dir))?
         defer { let _ = try Runtime.close(move r) }
         let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
         let d = DiscordDriver.new(ops.discord(), drt_fast_buckets())
@@ -545,10 +545,10 @@ allowed_channels = ["300"]
         // Upload a small valid blob and test 25 MiB rejection BEFORE reading bytes.
         let small_ref = r.blobs.put_bytes(std.bytes.of_str("hello blob"), "note.txt", .Some("text/plain"), drt_ts(1u64))?
         sql"INSERT INTO blobs (digest, size, mime, filename, created_at) VALUES (${small_ref.digest.value}, ${small_ref.size_bytes}, ${small_ref.mime}, ${small_ref.filename}, 1)".exec()?
-        let big_digest = viz.contract.BlobDigest { value: std.text.repeat("a", 64u64) }
+        let big_digest = viz.core.BlobDigest { value: std.text.repeat("a", 64u64) }
         sql"INSERT INTO blobs (digest, size, mime, filename, created_at) VALUES (${big_digest.value}, ${discord.MAX_FILE_BYTES + 1u64}, 'application/octet-stream', 'huge.bin', 1)".exec()?
         let too_big = d.start_peer_rpc(
-            viz.transport.PeerId { value: 1u64 },
+            viz.runtime.wire.PeerId { value: 1u64 },
             .DiscordSend { profile: .None, caller: .None, channel_id: 300u64, reply_to: .None, content: "big", attachments: [big_digest] },
             r,
             ops,

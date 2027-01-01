@@ -2,11 +2,11 @@ namespace viz.runtime
 
 priv fn sub_rt_submit(
     mut store: Store,
-    cmd: viz.contract.Command,
-    now: viz.contract.Timestamp,
+    cmd: viz.core.Command,
+    now: viz.core.Timestamp,
     mut zones: Map<str, time.TimeZone>,
     dir_ok: bool = true,
-) -> viz.contract.Reply needs { sql.Db, std.sys.Fs } fails { sql.Error, Error, viz.transport.Error } {
+) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { sql.Error, Error, viz.runtime.wire.Error } {
     let repeating_due = compute_repeating_due(cmd, now, mut zones, mut store.missing_zones)
     let proposal = prepare(store, cmd, now, dir_ok, repeating_due)?
     submit(mut store, move proposal)?
@@ -14,13 +14,13 @@ priv fn sub_rt_submit(
 
 priv fn sub_rt_complete_turn(
     mut store: Store,
-    machine: viz.contract.Machine,
-    target: viz.contract.Target,
-    op: viz.contract.Operation,
+    machine: viz.core.Machine,
+    target: viz.core.Target,
+    op: viz.core.Operation,
     reply_text: str,
-    now: viz.contract.Timestamp,
+    now: viz.core.Timestamp,
 ) needs { sql.Db } fails { sql.Error, NotFound } {
-    let owner = viz.server.Finished { machine, target, id: op }
+    let owner = viz.core.server.Finished { machine, target, id: op }
     let ap = store.state.plan_attempt(op)?
     assert(persist_delivery_plan(store, ap)?)
     assert(store.state.commit_delivery(move ap))
@@ -42,15 +42,15 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
-        let machine = viz.contract.Machine { value: 1 }
-        let sess = viz.contract.SessionId { value: 42 }
+        let machine = viz.core.Machine { value: 1 }
+        let sess = viz.core.SessionId { value: 42 }
         let t0 = utc_ts("2026-06-01T10:00:00Z")?
         let t_due1 = utc_ts("2026-06-01T10:10:00Z")?
         let t_due2 = utc_ts("2026-06-01T10:20:00Z")?
 
-        let lead_target = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 1 } }
-        let bot_target = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }
-        let child_target = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 3 } }
+        let lead_target = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 1 } }
+        let bot_target = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 2 } }
+        let child_target = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 3 } }
 
         // Boot 1: create project with permanent lead, create bot with distinct cwd/instructions,
         // verify lead deletion refusal & SQLite threads_one_lead index, pause bot & add timer.
@@ -61,20 +61,20 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 let store = open_store(lock.existed, machine, "/work")?
                 let zones = Map.new<str, time.TimeZone>()
 
-                let proj_reply = sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 1 },
+                let proj_reply = sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 1 },
                     machine,
-                    target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0 } },
+                    target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 0 } },
                     intent: .NewProject("Atlas", "/work/atlas"),
                 }, t0, mut zones)?
                 assert(proj_reply.result is .Accepted(_))
-                assert(store.state.project_lead(viz.contract.Project { value: 1 }) == .Some(lead_target))
+                assert(store.state.project_lead(viz.core.Project { value: 1 }) == .Some(lead_target))
                 assert(sql"SELECT kind FROM threads WHERE id=1 AND project_id=1".scalar<str>()? == "lead")
 
                 // Permanent lead cannot be deleted individually.
                 let rev = store.state.snapshot_view().revision
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 2 },
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 2 },
                     machine,
                     target: lead_target,
                     intent: .Delete(rev),
@@ -86,10 +86,10 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 assert((try sql"INSERT INTO threads(id, project_id, title, kind) VALUES(998, NULL, 'OrphanLead', 'lead')".exec()).is_err())
 
                 // Create bot with distinct cwd & instructions.
-                let bot_reply = sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 3 },
+                let bot_reply = sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 3 },
                     machine,
-                    target: viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 0 } },
+                    target: viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 0 } },
                     intent: .CreateBot { title: "Ops Bot", cwd: "/work/atlas/ops", instructions: "Monitor alerts" },
                 }, t0, mut zones)?
                 assert(bot_reply.result is .Accepted(_))
@@ -99,25 +99,25 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 assert(sql"SELECT cwd FROM threads WHERE id=2".scalar<str>()? == "/work/atlas/ops")
 
                 // Create child thread parented to the bot.
-                let child_reply = sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 4 },
+                let child_reply = sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 4 },
                     machine,
-                    target: viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 0 } },
+                    target: viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 0 } },
                     intent: .StartThread("Ops Child", .Some(bot_target.thread)),
                 }, t0, mut zones)?
                 assert(child_reply.result is .Accepted(_))
                 assert(child_reply.allocated == .Some(child_target))
 
                 // Schedule timer due at t_due1 on the bot, then pause the bot.
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 5 },
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 5 },
                     machine,
                     target: bot_target,
                     intent: .AddTimerOnce { due_at: t_due1, prompt: "Suppressed while paused" },
                 }, t0, mut zones)?.result is .Accepted(_))
 
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 6 },
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 6 },
                     machine,
                     target: bot_target,
                     intent: .Pause,
@@ -126,8 +126,8 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 assert(sql"SELECT paused FROM threads WHERE id=2".scalar<u64>()? == 1)
 
                 // Pausing again is refused.
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 7 },
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 7 },
                     machine,
                     target: bot_target,
                     intent: .Pause,
@@ -144,7 +144,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 let store = open_store(lock.existed, machine, "")?
                 let zones = Map.new<str, time.TimeZone>()
                 assert(store.state.thread_paused(bot_target))
-                assert(store.state.project_lead(viz.contract.Project { value: 1 }) == .Some(lead_target))
+                assert(store.state.project_lead(viz.core.Project { value: 1 }) == .Some(lead_target))
 
                 // Tick timer at t_due1: timer advances/retires without starting a turn or queuing on paused bot!
                 let _ = store.tick_timers(t_due1, mut zones)?
@@ -152,8 +152,8 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 assert(store.state.snapshot_view().queue.is_empty())
 
                 // Child completes while bot is paused -> NO wakeup delivered to paused bot.
-                let child_send = viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 8 },
+                let child_send = viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 8 },
                     machine,
                     target: child_target,
                     intent: .Send { prompt: "Check disk" },
@@ -163,14 +163,14 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 assert(store.drain_wakeups(t_due1)?.is_empty())
 
                 // RelayMessage from lead to paused bot -> recorded in entries & searchable, does NOT wake bot.
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 9 },
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 9 },
                     machine,
                     target: lead_target,
                     intent: .RelayMessage { to: bot_target, body: "Status report requested" },
                 }, t_due1, mut zones)?.result is .Accepted(_))
                 assert(store.drain_wakeups(t_due1)?.is_empty())
-                let msg_hits = read_history(store.state.snapshot_view(), viz.contract.Query {
+                let msg_hits = read_history(store.state.snapshot_view(), viz.core.Query {
                     scope: bot_target,
                     term: "Status report",
                     limit: 10,
@@ -179,8 +179,8 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 assert(msg_hits.entries[0].text.contains("[from thread 1]"))
 
                 // Resume bot: suppressed events do NOT leak, and new timers/messages wake normally.
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 10 },
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 10 },
                     machine,
                     target: bot_target,
                     intent: .Resume,
@@ -188,8 +188,8 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                 assert(!store.state.thread_paused(bot_target))
                 assert(store.drain_wakeups(t_due1)?.is_empty())
 
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 11 },
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 11 },
                     machine,
                     target: bot_target,
                     intent: .AddTimerOnce { due_at: t_due2, prompt: "Active timer after resume" },
@@ -208,10 +208,10 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
-        let machine = viz.contract.Machine { value: 1 }
-        let sess = viz.contract.SessionId { value: 7 }
+        let machine = viz.core.Machine { value: 1 }
+        let sess = viz.core.SessionId { value: 7 }
         let t0 = utc_ts("2026-06-01T12:00:00Z")?
-        let bot = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        let bot = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
 
         // Boot 1: create projectless bot, complete a turn (3 entries + saved session), then Wipe.
         {
@@ -221,15 +221,15 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                 let store = open_store(lock.existed, machine, "/work")?
                 let zones = Map.new<str, time.TimeZone>()
 
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 1 },
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 1 },
                     machine,
-                    target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0 } },
+                    target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 0 } },
                     intent: .CreateBot { title: "Research Bot", cwd: "", instructions: "Deep research" },
                 }, t0, mut zones)?.result is .Accepted(_))
 
-                let send1 = viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 2 },
+                let send1 = viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 2 },
                     machine,
                     target: bot,
                     intent: .Send { prompt: "alpha legacy migration secret" },
@@ -239,8 +239,8 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                 assert(previous(bot, "/bin/agent", "/work")?.is_some())
 
                 // Wipe context -> increments wipe_gen, advances context_since to 4, deletes saved ACP session.
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 3 },
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 3 },
                     machine,
                     target: bot,
                     intent: .Wipe,
@@ -260,11 +260,11 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                 let store = open_store(lock.existed, machine, "")?
                 let zones = Map.new<str, time.TimeZone>()
                 let conv = store.state.snapshot_view().catalog.threads[0].clone()
-                assert(conv.wipe_gen == viz.contract.WipeGeneration { value: 1 })
-                assert(conv.context_since == viz.contract.EntryPos { value: 4 })
+                assert(conv.wipe_gen == viz.core.WipeGeneration { value: 1 })
+                assert(conv.context_since == viz.core.EntryPos { value: 4 })
 
-                let send2 = viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 4 },
+                let send2 = viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 4 },
                     machine,
                     target: bot,
                     intent: .Send { prompt: "fresh post-wipe task" },
@@ -279,12 +279,12 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
 
                 // Complete post-wipe turn, then verify next handoff sees ONLY post-wipe turn.
                 sub_rt_complete_turn(mut store, machine, bot, send2.id, "fresh answer", t0)?
-                let (goal_after, digests_after) = load_turn_digests(bot, viz.contract.Revision { value: 999 }, conv.context_since)?
+                let (goal_after, digests_after) = load_turn_digests(bot, viz.core.Revision { value: 999 }, conv.context_since)?
                 assert(goal_after == "fresh post-wipe task")
                 assert(digests_after.len() == 1 && digests_after[0].reply == "fresh answer")
 
                 // FTS5 search STILL finds older pre-wipe history entries!
-                let legacy_hits = read_history(store.state.snapshot_view(), viz.contract.Query {
+                let legacy_hits = read_history(store.state.snapshot_view(), viz.core.Query {
                     scope: bot,
                     term: "legacy baseline",
                     limit: 10,
@@ -302,16 +302,16 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
-        let machine = viz.contract.Machine { value: 1 }
-        let sess = viz.contract.SessionId { value: 15 }
+        let machine = viz.core.Machine { value: 1 }
+        let sess = viz.core.SessionId { value: 15 }
         let t0 = utc_ts("2026-06-01T14:00:00Z")?
 
-        let parent_a = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
-        let parent_b = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
-        let child_a1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 3 } }
-        let child_a2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 4 } }
-        let watcher_all = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 5 } }
-        let watcher_any = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 6 } }
+        let parent_a = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let parent_b = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+        let child_a1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 3 } }
+        let child_a2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 4 } }
+        let watcher_all = viz.core.Target { project: .None, thread: viz.core.Thread { value: 5 } }
+        let watcher_any = viz.core.Target { project: .None, thread: viz.core.Thread { value: 6 } }
 
         // Boot 1: register threads, add --all and --any watches, complete child_a1 and ask question on child_a2,
         // verify single coalesced parent wakeup for parent_a ONLY (never parent_b), watcher_any fires and disarms,
@@ -323,46 +323,46 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
                 let store = open_store(lock.existed, machine, "/work")?
                 let zones = Map.new<str, time.TimeZone>()
 
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 1 },
-                    machine, target: viz.contract.Target.all(), intent: .StartThread("Parent A", .None),
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 1 },
+                    machine, target: viz.core.Target.all(), intent: .StartThread("Parent A", .None),
                 }, t0, mut zones)?.result is .Accepted(_))
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 2 },
-                    machine, target: viz.contract.Target.all(), intent: .StartThread("Parent B", .None),
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 2 },
+                    machine, target: viz.core.Target.all(), intent: .StartThread("Parent B", .None),
                 }, t0, mut zones)?.result is .Accepted(_))
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 3 },
-                    machine, target: viz.contract.Target.all(), intent: .StartThread("Child A1", .Some(parent_a.thread)),
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 3 },
+                    machine, target: viz.core.Target.all(), intent: .StartThread("Child A1", .Some(parent_a.thread)),
                 }, t0, mut zones)?.result is .Accepted(_))
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 4 },
-                    machine, target: viz.contract.Target.all(), intent: .StartThread("Child A2", .Some(parent_a.thread)),
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 4 },
+                    machine, target: viz.core.Target.all(), intent: .StartThread("Child A2", .Some(parent_a.thread)),
                 }, t0, mut zones)?.result is .Accepted(_))
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 5 },
-                    machine, target: viz.contract.Target.all(), intent: .StartThread("Watcher All", .None),
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 5 },
+                    machine, target: viz.core.Target.all(), intent: .StartThread("Watcher All", .None),
                 }, t0, mut zones)?.result is .Accepted(_))
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 6 },
-                    machine, target: viz.contract.Target.all(), intent: .StartThread("Watcher Any", .None),
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 6 },
+                    machine, target: viz.core.Target.all(), intent: .StartThread("Watcher Any", .None),
                 }, t0, mut zones)?.result is .Accepted(_))
 
                 // Register WatchMode.All on [child_a1, child_a2] and WatchMode.Any on [child_a1, child_a2].
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 7 },
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 7 },
                     machine, target: watcher_all, intent: .AddWatch { mode: .All, targets: [child_a1, child_a2] },
                 }, t0, mut zones)?.result is .Accepted(_))
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 8 },
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 8 },
                     machine, target: watcher_any, intent: .AddWatch { mode: .Any, targets: [child_a1, child_a2] },
                 }, t0, mut zones)?.result is .Accepted(_))
                 assert(sql"SELECT COUNT(*) FROM watches WHERE active=1".scalar<u64>()? == 2)
                 assert(sql"SELECT COUNT(*) FROM watch_targets".scalar<u64>()? == 4)
 
                 // Complete child_a1 -> enqueues parent_a wakeup + fires watcher_any + partially observes watcher_all.
-                let s_a1 = viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 9 },
+                let s_a1 = viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 9 },
                     machine, target: child_a1, intent: .Send { prompt: "Run tests" },
                 }
                 assert(sub_rt_submit(mut store, s_a1, t0, mut zones)?.result is .Accepted(_))
@@ -407,21 +407,21 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
                 // fires watcher_all once, and watcher_any stays disarmed (no duplicate wakeup!).
                 let q_plan = store.state.plan_ask_question(child_a2, .Permission {
                     title: "Deploy?",
-                    options: [viz.contract.PermissionChoice { id: "yes", label: "Allow" }],
+                    options: [viz.core.PermissionChoice { id: "yes", label: "Allow" }],
                 }, t0)?
                 let .Some(q1) = q_plan.asked_question() else { fail sql.Error.Decode }
                 let q1_id = q1.id
                 assert(persist_delivery_plan(store, q_plan)?)
                 assert(store.state.commit_delivery(move q_plan))
 
-                let s_a2 = viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 10 },
+                let s_a2 = viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 10 },
                     machine, target: child_a2, intent: .Send { prompt: "Deploy" },
                 }
                 assert(sub_rt_submit(mut store, s_a2, t0, mut zones)?.result is .Accepted(_))
                 // Question cancelled when child_a2 finishes; let's answer or finish child_a2 directly.
-                let ans_cmd = viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 11 },
+                let ans_cmd = viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 11 },
                     machine, target: child_a2, intent: .Answer(q1_id, .AllowOption("yes")),
                 }
                 assert(sub_rt_submit(mut store, ans_cmd, t0, mut zones)?.result is .Accepted(_))
@@ -452,9 +452,9 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
                 assert(pa_q[0].prompt.contains("Thread 4 completed"))
 
                 // Cancel watch #2 and verify cleanup in SQLite.
-                assert(sub_rt_submit(mut store, viz.contract.Command {
-                    id: viz.contract.Operation { session: sess, sequence: 12 },
-                    machine, target: watcher_any, intent: .CancelWatch(viz.contract.SubscriptionId { value: 2 }),
+                assert(sub_rt_submit(mut store, viz.core.Command {
+                    id: viz.core.Operation { session: sess, sequence: 12 },
+                    machine, target: watcher_any, intent: .CancelWatch(viz.core.SubscriptionId { value: 2 }),
                 }, t0, mut zones)?.result is .Accepted(_))
                 assert(sql"SELECT COUNT(*) FROM watches".scalar<u64>()? == 1)
                 assert(sql"SELECT COUNT(*) FROM watch_targets WHERE watch_id=2".scalar<u64>()? == 0)

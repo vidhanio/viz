@@ -1,4 +1,4 @@
-namespace viz.cli
+namespace viz
 
 @derive(std.Json)
 priv struct BlobGetJson {
@@ -21,10 +21,10 @@ priv struct Exit {
     priv code: u8
 }
 
-priv fn report_blob_failure(err: viz.connection.BlobFailure, context: str) -> u8 needs { std.sys.Stdio } {
+priv fn report_blob_failure(err: viz.runtime.wire.BlobFailure, context: str) -> u8 needs { std.sys.Stdio } {
     match err {
         .TooLarge => {
-            std.sys.Stdio.eprintln("$context: blob exceeds maximum size limit (${viz.client.MAX_BLOB_BYTES} bytes)")
+            std.sys.Stdio.eprintln("$context: blob exceeds maximum size limit (${viz.core.MAX_BLOB_BYTES} bytes)")
             3
         }
         .EmptyInput => {
@@ -65,9 +65,9 @@ priv fn report_blob_failure(err: viz.connection.BlobFailure, context: str) -> u8
 /// Ingest each `--attach PATH` file into the server blob store in exact order.
 fn ingest_attachments(
     paths: [PathArg],
-    mut link: viz.connection.PeerLink,
-) -> viz.client.AttachmentBatch needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { Exit } {
-    let batch = viz.client.AttachmentBatch.new()
+    mut link: viz.runtime.wire.PeerLink,
+) -> viz.core.client.AttachmentBatch needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { Exit } {
+    let batch = viz.core.client.AttachmentBatch.new()
     for i in 0..paths.len {
         let path = paths[i].value
         let info = std.sys.Fs.stat(path) catch {
@@ -88,8 +88,8 @@ fn ingest_attachments(
             std.sys.Stdio.eprintln("cannot attach '$path': file is empty")
             fail Exit { code: 3 }
         }
-        if info.len > viz.client.MAX_BLOB_BYTES {
-            std.sys.Stdio.eprintln("cannot attach '$path': file is ${info.len} bytes (exceeds ${viz.client.MAX_BLOB_BYTES} byte limit)")
+        if info.len > viz.core.MAX_BLOB_BYTES {
+            std.sys.Stdio.eprintln("cannot attach '$path': file is ${info.len} bytes (exceeds ${viz.core.MAX_BLOB_BYTES} byte limit)")
             fail Exit { code: 3 }
         }
         let bytes = std.sys.Fs.read(path) catch {
@@ -113,11 +113,11 @@ fn ingest_attachments(
 fn blob_command(
     command: BlobCommand,
     json: bool,
-    mut link: viz.connection.PeerLink,
+    mut link: viz.runtime.wire.PeerLink,
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     match command {
         .Get { digest, out } => {
-            let .Ok(parsed) = try viz.client.parse_blob_digest(digest.value) else {
+            let .Ok(parsed) = try viz.core.BlobDigest.parse(digest.value) else {
                 std.sys.Stdio.eprintln("invalid blob digest '${digest.value}'")
                 return 2
             }

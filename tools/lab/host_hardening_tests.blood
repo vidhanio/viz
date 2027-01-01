@@ -268,7 +268,7 @@ test "H1: queue promotion at LIVE_TURNS capacity does not crash daemon and promo
 
             // Saturate all LIVE_TURNS active slots with detached held turns.
             let held_tids: Vec<u64> = []
-            for i in 1u64..=viz.contract.LIVE_TURNS {
+            for i in 1u64..=viz.core.LIVE_TURNS {
                 let res = proc_cli(cfg, ["run", "hold", "--title", "Hold-$i", "--detach", "--json"])?
                 held_tids.push(std.json.Cursor.new(res).field("thread")?.as_u64()?)
             }
@@ -285,7 +285,7 @@ test "H1: queue promotion at LIVE_TURNS capacity does not crash daemon and promo
             assert(proc_json_count(std.json.Cursor.new(q1))? == 1)
             assert(proc_json_count(std.json.Cursor.new(q2))? == 1)
             let list_at_cap = proc_cli(cfg, ["list", "--json"])?
-            assert(proc_json_count(std.json.Cursor.new(list_at_cap))? == viz.contract.LIVE_TURNS + 2u64)
+            assert(proc_json_count(std.json.Cursor.new(list_at_cap))? == viz.core.LIVE_TURNS + 2u64)
 
             // Free ONE active slot while TWO queued threads are ready: promote_ready_queued MUST cap
             // to available capacity instead of crashing, then promote the second once the first finishes!

@@ -1,0 +1,207 @@
+namespace viz.core.server
+
+/// Typed errors returned when answering or approving a question.
+@derive(Copy, Eq, Show)
+pub enum QuestionError {
+    UnknownQuestion
+    AlreadyResolved
+    InvalidChoice
+}
+
+/// Pure server-side book tracking pending and resolved questions.
+/// Operation idempotency and conflict detection are owned centrally by `State.receipts`.
+pub struct QuestionBook {
+    priv next_id: u64 = 1
+    priv questions: Vec<viz.core.PendingQuestion> = []
+}
+
+/// Creates an empty `QuestionBook`.
+pub fn QuestionBook.new() -> QuestionBook { QuestionBook {} }
+
+/// Rebuilds a `QuestionBook` from persisted question records and monotonic next ID.
+pub fn QuestionBook.hydrate(next_id: u64, move questions: Vec<viz.core.PendingQuestion>) -> QuestionBook {
+    let b = QuestionBook { next_id: std.num.max(1u64, next_id), questions }
+    for q in b.questions {
+        if q.id.value < std.u64.MAX {
+            b.next_id = std.num.max(b.next_id, q.id.value + 1)
+        }
+    }
+    b
+}
+
+/// Returns the next monotonic question ID that will be assigned.
+pub fn QuestionBook.next_id(b: QuestionBook) -> u64 { b.next_id }
+
+/// Records a new pending question for `target` and assigns a monotonic `QuestionId`.
+pub fn QuestionBook.ask(
+    mut b: QuestionBook,
+    target: viz.core.Target,
+    kind: viz.core.QuestionKind,
+    now: viz.core.Timestamp,
+) -> viz.core.QuestionId {
+    let id = viz.core.QuestionId { value: b.next_id }
+    b.next_id += 1
+    b.questions.push(viz.core.PendingQuestion { id, target, kind: kind.clone(), created_at: now })
+    id
+}
+
+/// Inserts a pre-allocated pending question record (used by two-phase delivery commit).
+fn QuestionBook.insert_planned(mut b: QuestionBook, move q: viz.core.PendingQuestion, next_id: u64) {
+    b.next_id = std.num.max(b.next_id, next_id)
+    b.questions.push(move q)
+}
+
+/// Returns whether `target` currently has at least one `.Pending` question.
+pub fn QuestionBook.has_pending(b: QuestionBook, target: viz.core.Target) -> bool {
+    for q in b.questions {
+        if q.target == target && q.status == .Pending { return true }
+    }
+    false
+}
+
+/// Returns whether any thread currently has a `.Pending` question.
+pub fn QuestionBook.has_any_pending(b: QuestionBook) -> bool {
+    for q in b.questions {
+        if q.status == .Pending { return true }
+    }
+    false
+}
+
+/// Returns the cloned question record for `id`, if known.
+pub fn QuestionBook.get_cloned(b: QuestionBook, id: viz.core.QuestionId) -> Option<viz.core.PendingQuestion> {
+    for q in b.questions {
+        if q.id == id { return .Some(q.clone()) }
+    }
+    .None
+}
+
+/// Returns all tracked questions in creation order.
+pub fn QuestionBook.all(b: QuestionBook) -> Vec<viz.core.PendingQuestion> {
+    b.questions.clone()
+}
+
+/// Returns all `.Pending` questions for `target` in creation order.
+pub fn QuestionBook.pending_for(b: QuestionBook, target: viz.core.Target) -> Vec<viz.core.PendingQuestion> {
+    let out: Vec<viz.core.PendingQuestion> = []
+    for q in b.questions {
+        if q.target == target && q.status == .Pending { out.push(q.clone()) }
+    }
+    out
+}
+
+/// Returns all `.Pending` questions across all threads in creation order.
+pub fn QuestionBook.all_pending(b: QuestionBook) -> Vec<viz.core.PendingQuestion> {
+    let out: Vec<viz.core.PendingQuestion> = []
+    for q in b.questions {
+        if q.status == .Pending { out.push(q.clone()) }
+    }
+    out
+}
+
+/// Finds the next thread with a `.Pending` question, cycling deterministically after `after`.
+pub fn QuestionBook.next_blocked_thread(b: QuestionBook, after: Option<viz.core.Target> = .None) -> Option<viz.core.Target> {
+    let blocked: Vec<viz.core.Target> = []
+    for q in b.questions {
+        if q.status == .Pending && !blocked.contains(q.target) { blocked.push(q.target) }
+    }
+    if blocked.is_empty() { return .None }
+    blocked.sort()
+    if after is .Some(cur) {
+        for t in blocked {
+            if t > cur { return .Some(t) }
+        }
+    }
+    .Some(blocked[0])
+}
+
+priv fn validate_answer(kind: viz.core.QuestionKind, value: viz.core.AnswerValue) -> viz.core.QuestionStatus fails { QuestionError } {
+    if value is .Decline { return .Declined }
+    match kind {
+        .Permission { options, .. } => {
+            let .AllowOption(chosen) = value else { fail .InvalidChoice }
+            for opt in options {
+                if opt.id == chosen { return .Answered }
+            }
+            fail .InvalidChoice
+        }
+        .Form { .. } => if value is .FormSubmit(_) { .Answered } else { fail .InvalidChoice }
+        .Url { .. } => if value is .AcceptUrl { .Answered } else { fail .InvalidChoice }
+    }
+}
+
+/// Purely validates answering `id` without mutating `b`.
+pub fn QuestionBook.validate_answer_plan(
+    b: QuestionBook,
+    target: viz.core.Target,
+    id: viz.core.QuestionId,
+    value: viz.core.AnswerValue,
+) -> viz.core.QuestionStatus fails { QuestionError } {
+    for q in b.questions {
+        if q.id != id { continue }
+        if q.target != target { fail .UnknownQuestion }
+        if q.status != .Pending { fail .AlreadyResolved }
+        return validate_answer(q.kind, value)?
+    }
+    fail .UnknownQuestion
+}
+
+/// Resolves a pending question and records the answering operation ID.
+pub fn QuestionBook.answer(
+    mut b: QuestionBook,
+    op: viz.core.Operation,
+    target: viz.core.Target,
+    id: viz.core.QuestionId,
+    value: viz.core.AnswerValue,
+) -> viz.core.QuestionStatus fails { QuestionError } {
+    for q in mut b.questions {
+        if q.id != id { continue }
+        if q.target != target { fail .UnknownQuestion }
+        if q.status != .Pending { fail .AlreadyResolved }
+        let next_status = validate_answer(q.kind, value)?
+        q.status = next_status
+        q.answer = .Some(value.clone())
+        q.answered_by = .Some(op)
+        return next_status
+    }
+    fail .UnknownQuestion
+}
+
+/// Cancels a single `.Pending` question (e.g. when the agent withdraws it).
+pub fn QuestionBook.withdraw(mut b: QuestionBook, target: viz.core.Target, id: viz.core.QuestionId) -> bool {
+    for q in mut b.questions {
+        if q.id == id && q.target == target && q.status == .Pending {
+            q.status = .Cancelled
+            return true
+        }
+    }
+    false
+}
+
+/// Cancels all `.Pending` questions on `target` (e.g. on turn stop or thread deletion).
+pub fn QuestionBook.cancel_thread(mut b: QuestionBook, target: viz.core.Target) -> u64 {
+    let cancelled: u64 = 0
+    for q in mut b.questions {
+        if q.target == target && q.status == .Pending {
+            q.status = .Cancelled
+            cancelled += 1
+        }
+    }
+    cancelled
+}
+
+/// Cancels all `.Pending` questions across all threads (e.g. on server restart recovery).
+pub fn QuestionBook.cancel_all_pending(mut b: QuestionBook) -> u64 {
+    let cancelled: u64 = 0
+    for q in mut b.questions {
+        if q.status == .Pending {
+            q.status = .Cancelled
+            cancelled += 1
+        }
+    }
+    cancelled
+}
+
+/// Drops all tracked questions belonging to a deleted project or thread scope.
+pub fn QuestionBook.delete_scope(mut b: QuestionBook, scope: viz.core.Target) {
+    b.questions = b.questions.filter { q => !scope.includes(q.target) }
+}

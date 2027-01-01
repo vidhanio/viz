@@ -8,10 +8,10 @@ pub enum HandoffReason {
 
 @derive(Eq)
 pub struct TurnDigest {
-    pub revision: viz.contract.Revision
+    pub revision: viz.core.Revision
     pub prompt: str
     pub reply: str
-    pub status: viz.contract.Status
+    pub status: viz.core.Status
 }
 
 pub struct HandoffInput {
@@ -164,10 +164,10 @@ priv struct TurnEntryRow {
     priv body: str
 }
 
-priv fn flush_turn(mut digests: Vec<TurnDigest>, mut goal: str, rev: u64, prompt: str, reply: str, status: viz.contract.Status) {
+priv fn flush_turn(mut digests: Vec<TurnDigest>, mut goal: str, rev: u64, prompt: str, reply: str, status: viz.core.Status) {
     if goal.is_empty() && !prompt.is_empty() { goal = prompt.clone() }
     digests.push(TurnDigest {
-        revision: viz.contract.Revision { value: rev },
+        revision: viz.core.Revision { value: rev },
         prompt: prompt.clone(),
         reply: reply.clone(),
         status,
@@ -178,9 +178,9 @@ priv fn flush_turn(mut digests: Vec<TurnDigest>, mut goal: str, rev: u64, prompt
 // (`entry >= context_since`) from the relational `entries` table, returning
 // `(original_goal, recent_turns)` in chronological order.
 fn load_turn_digests(
-    target: viz.contract.Target,
-    exclude_rev: viz.contract.Revision,
-    context_since: viz.contract.EntryPos = viz.contract.EntryPos { value: 0 },
+    target: viz.core.Target,
+    exclude_rev: viz.core.Revision,
+    context_since: viz.core.EntryPos = viz.core.EntryPos { value: 0 },
 ) -> (str, Vec<TurnDigest>) needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
     let exclude = exclude_rev.value
@@ -192,7 +192,7 @@ fn load_turn_digests(
     let cur_rev: u64 = 0
     let cur_prompt = ""
     let cur_reply = ""
-    let cur_status: viz.contract.Status = .Accepted
+    let cur_status: viz.core.Status = .Accepted
     for row in rows {
         if !has_cur || row.turn != cur_rev {
             if has_cur { flush_turn(mut digests, mut original_goal, cur_rev, cur_prompt, cur_reply, cur_status) }

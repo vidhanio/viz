@@ -1,4 +1,4 @@
-namespace viz.cli
+namespace viz
 
 /// A persistent workspace for coding agents.
 @derive(cli.Command)

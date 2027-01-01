@@ -1,10 +1,10 @@
 namespace viz.runtime
 
-priv fn same_durable_snapshot(a: view viz.contract.Snapshot, b: view viz.contract.Snapshot) -> bool {
+priv fn same_durable_snapshot(a: view viz.core.Snapshot, b: view viz.core.Snapshot) -> bool {
     let x = a.to_owned()
     let y = b.to_owned()
-    x.sync_seq = viz.contract.SyncSeq { value: 0 }
-    y.sync_seq = viz.contract.SyncSeq { value: 0 }
+    x.sync_seq = viz.core.SyncSeq { value: 0 }
+    y.sync_seq = viz.core.SyncSeq { value: 0 }
     x == y
 }
 
@@ -14,26 +14,26 @@ test "stale SQLite proposal rechecks a winning refusal and preserves its receipt
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("test.db")?
-        let machine = viz.contract.Machine { value: 7 }
-        let target = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
-        let cmd = viz.contract.Command { machine, target, id: viz.contract.Operation { session: viz.contract.SessionId { value: std.u64.MAX }, sequence: 1 }, intent: .Send { prompt: "Go" } }
+        let machine = viz.core.Machine { value: 7 }
+        let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let cmd = viz.core.Command { machine, target, id: viz.core.Operation { session: viz.core.SessionId { value: std.u64.MAX }, sequence: 1 }, intent: .Send { prompt: "Go" } }
         let reply = provide { sql.sqlite.Open(path, .{}) } {
             let store = open_store(false, machine, ".")?
-            let stale = prepare(store, cmd, viz.contract.Timestamp { value: 9 })?
-            let winner = prepare(store, cmd, viz.contract.Timestamp { value: 10 })?
+            let stale = prepare(store, cmd, viz.core.Timestamp { value: 9 })?
+            let winner = prepare(store, cmd, viz.core.Timestamp { value: 10 })?
             let reply = submit(mut store, move winner)?
             assert(reply.result == .Refused(.UnknownThread))
             assert(submit(mut store, move stale)? == reply)
-            let create = viz.contract.Command { machine, target: viz.contract.Target.all(), id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }, intent: .StartThread("", .None) }
-            let plan = prepare(store, create, viz.contract.Timestamp { value: 11 })?
-            assert(submit(mut store, move plan)?.result == .Accepted(viz.contract.Revision { value: 1 }))
+            let create = viz.core.Command { machine, target: viz.core.Target.all(), id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }, intent: .StartThread("", .None) }
+            let plan = prepare(store, create, viz.core.Timestamp { value: 11 })?
+            assert(submit(mut store, move plan)?.result == .Accepted(viz.core.Revision { value: 1 }))
             reply
         }
         provide { sql.sqlite.Open(path, .{}) } {
             let restored = open_store(true, machine, "")?
             assert(restored.state.version() == 2)
-            assert(restored.state.snapshot_view().revision == viz.contract.Revision { value: 1 })
-            let retry = prepare(restored, cmd, viz.contract.Timestamp { value: 12 })?
+            assert(restored.state.snapshot_view().revision == viz.core.Revision { value: 1 })
+            let retry = prepare(restored, cmd, viz.core.Timestamp { value: 12 })?
             assert(submit(mut restored, move retry)? == reply)
         }
     }
@@ -45,27 +45,27 @@ test "a stale create must be decided again against the durable winner" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         let path = dir.join("db")?
-        let machine = viz.contract.Machine { value: 7 }
-        let cmd = viz.contract.Command {
+        let machine = viz.core.Machine { value: 7 }
+        let cmd = viz.core.Command {
             machine,
-            target: viz.contract.Target.all(),
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 7 }, sequence: 1 },
-            intent: .CreateBot { title: "Ops", cwd: "", instructions: "", discord_profile: .Some(viz.contract.DiscordProfile { value: "ops" }) },
+            target: viz.core.Target.all(),
+            id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 1 },
+            intent: .CreateBot { title: "Ops", cwd: "", instructions: "", discord_profile: .Some(viz.core.DiscordProfile { value: "ops" }) },
         }
         provide { sql.sqlite.Open(path, .{}) } {
             let store = open_store(false, machine, ".")?
-            let stale = prepare(store, cmd, viz.contract.Timestamp { value: 9 })?
-            assert(stale.plan.reply().result == .Accepted(viz.contract.Revision { value: 1 }))
-            cmd.id.session = viz.contract.SessionId { value: 8 }
-            let winner = prepare(store, cmd, viz.contract.Timestamp { value: 10 })?
-            assert(submit(mut store, move winner)?.result == .Accepted(viz.contract.Revision { value: 1 }))
+            let stale = prepare(store, cmd, viz.core.Timestamp { value: 9 })?
+            assert(stale.plan.reply().result == .Accepted(viz.core.Revision { value: 1 }))
+            cmd.id.session = viz.core.SessionId { value: 8 }
+            let winner = prepare(store, cmd, viz.core.Timestamp { value: 10 })?
+            assert(submit(mut store, move winner)?.result == .Accepted(viz.core.Revision { value: 1 }))
             assert(submit(mut store, move stale)?.result == .Refused(.AlreadyCreated))
         }
         provide { sql.sqlite.Open(path, .{}) } {
             let restored = open_store(true, machine, "")?
-            assert(restored.state.snapshot_view().catalog.has_thread(viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }))
+            assert(restored.state.snapshot_view().catalog.has_thread(viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }))
             assert(restored.state.version() == 2)
-            assert(restored.state.snapshot_view().revision == viz.contract.Revision { value: 1 })
+            assert(restored.state.snapshot_view().revision == viz.core.Revision { value: 1 })
         }
     }
 }
@@ -81,12 +81,12 @@ test "never initialize over an unversioned or future-format SQLite database" {
         }
         let before = std.sys.Fs.read(path)?
         provide { sql.sqlite.Open(path, .{}) } {
-            assert((try open_store(true, viz.contract.Machine { value: 1 }, "")).is_err())
+            assert((try open_store(true, viz.core.Machine { value: 1 }, "")).is_err())
         }
         assert(before == std.sys.Fs.read(path)?)
 
         let future = dir.join("future.db")?
-        let machine = viz.contract.Machine { value: 1 }
+        let machine = viz.core.Machine { value: 1 }
         provide { sql.sqlite.Open(future, .{}) } {
             let _ = open_store(false, machine, ".")?
             sql.exec_script("UPDATE head SET format=999 WHERE singleton=1;")?
@@ -113,23 +113,23 @@ test "never initialize over an unversioned or future-format SQLite database" {
 
 test "in-memory store persists turns, history, and private session bindings without deliveries table" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 9 }
-        let target = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        let machine = viz.core.Machine { value: 9 }
+        let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         let store = open_store(false, machine, "/work")?
         assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='deliveries'".scalar<u64>()? == 0)
 
-        let create = viz.contract.Command { machine, target: viz.contract.Target.all(), id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 }, intent: .StartThread("", .None) }
-        let create_plan = prepare(store, create, viz.contract.Timestamp { value: 1 })?
-        assert(submit(mut store, move create_plan)?.result == .Accepted(viz.contract.Revision { value: 1 }))
+        let create = viz.core.Command { machine, target: viz.core.Target.all(), id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }, intent: .StartThread("", .None) }
+        let create_plan = prepare(store, create, viz.core.Timestamp { value: 1 })?
+        assert(submit(mut store, move create_plan)?.result == .Accepted(viz.core.Revision { value: 1 }))
 
-        let send = viz.contract.Command { machine, target, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }, intent: .Send { prompt: "hello" } }
-        let send_plan = prepare(store, send, viz.contract.Timestamp { value: 2 })?
-        assert(submit(mut store, move send_plan)?.result == .Accepted(viz.contract.Revision { value: 2 }))
+        let send = viz.core.Command { machine, target, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }, intent: .Send { prompt: "hello" } }
+        let send_plan = prepare(store, send, viz.core.Timestamp { value: 2 })?
+        assert(submit(mut store, move send_plan)?.result == .Accepted(viz.core.Revision { value: 2 }))
         assert(sql"SELECT status FROM turns WHERE revision=2".scalar<str>()? == "accepted")
         assert(sql"SELECT pending FROM turns WHERE revision=2".scalar<u64>()? == 1)
         assert(sql"SELECT attempted FROM turns WHERE revision=2".scalar<u64>()? == 0)
 
-        let owner = viz.server.Finished { machine, target, id: send.id }
+        let owner = viz.core.server.Finished { machine, target, id: send.id }
         let attempt_plan = store.state.plan_attempt(send.id)?
         assert(persist_delivery_plan(store, attempt_plan)?)
         assert(store.state.commit_delivery(move attempt_plan))
@@ -180,7 +180,7 @@ test "in-memory store persists turns, history, and private session bindings with
         assert(previous(target, "/bin/other", "/work")?.is_none())
         assert(previous(target, "/bin/agent", "/other")?.is_none())
 
-        let page = read_history(store.state.snapshot_view(), viz.contract.Query { scope: target, limit: 10 })?
+        let page = read_history(store.state.snapshot_view(), viz.core.Query { scope: target, limit: 10 })?
         assert(page.entries.len() == 3)
         assert(page.entries[0].kind == .Prompt)
         assert(page.entries[0].text == "hello")
@@ -200,13 +200,13 @@ test "in-memory store persists turns, history, and private session bindings with
 }
 
 test "EntryKind, Status, QueueIntent, DeliveryState, and Refusal round-trip exhaustively" {
-    let modes: Vec<viz.contract.QueueIntent> = [.Steer, .Queue]
+    let modes: Vec<viz.core.QueueIntent> = [.Steer, .Queue]
     for mode in modes {
         assert(queue_intent_from_str(mode.as_str())? == mode)
     }
     assert((try queue_intent_from_str("bogus")) is .Err(.Decode))
 
-    let states: Vec<viz.contract.DeliveryState> = [.Waiting, .Steering, .Halted]
+    let states: Vec<viz.core.DeliveryState> = [.Waiting, .Steering, .Halted]
     for st in states {
         assert(delivery_state_from_str(st.as_str())? == st)
     }
@@ -218,55 +218,55 @@ test "EntryKind, Status, QueueIntent, DeliveryState, and Refusal round-trip exha
     }
     assert((try EntryKind.from_str("bogus")) is .Err(.Decode))
 
-    let statuses: Vec<viz.contract.Status> = [.Accepted, .Running, .Stopping, .Completed, .Cancelled, .Interrupted]
+    let statuses: Vec<viz.core.Status> = [.Accepted, .Running, .Stopping, .Completed, .Cancelled, .Interrupted]
     for status in statuses {
         assert(status_from_str(status.as_str())? == status)
     }
     assert((try status_from_str("bogus")) is .Err(.Decode))
 
-    let refusals: Vec<viz.contract.Refusal> = [.Busy, .Invalid, .HasChildren, .Capacity, .Archived, .WrongMachine, .UnknownThread, .AlreadyCreated, .NotRunning, .OperationConflict]
+    let refusals: Vec<viz.core.Refusal> = [.Busy, .Invalid, .HasChildren, .Capacity, .Archived, .WrongMachine, .UnknownThread, .AlreadyCreated, .NotRunning, .OperationConflict]
     for reason in refusals {
         assert(refusal_from_str(refusal_name(reason))? == reason)
     }
     assert((try refusal_from_str("bogus")) is .Err(.Decode))
 }
 
-priv fn send_test_cmd(mut store: Store, machine: viz.contract.Machine, seq: u64, proj: u64, thread: u64, intent: viz.contract.Intent) -> viz.contract.Reply needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
-    let cmd = viz.contract.Command {
+priv fn send_test_cmd(mut store: Store, machine: viz.core.Machine, seq: u64, proj: u64, thread: u64, intent: viz.core.Intent) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
+    let cmd = viz.core.Command {
         machine,
-        target: viz.contract.Target {
-            project: if proj == 0 { .None } else { .Some(viz.contract.Project { value: proj }) },
-            thread: viz.contract.Thread { value: thread },
+        target: viz.core.Target {
+            project: if proj == 0 { .None } else { .Some(viz.core.Project { value: proj }) },
+            thread: viz.core.Thread { value: thread },
         },
-        id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: seq },
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
         intent: intent.clone(),
     }
-    let plan = prepare(store, cmd, viz.contract.Timestamp { value: seq })?
+    let plan = prepare(store, cmd, viz.core.Timestamp { value: seq })?
     submit(mut store, move plan)?
 }
 
-priv fn find_test_entries(store: Store, scope: viz.contract.Target, term: str) -> Vec<viz.contract.Entry> needs { sql.Db } fails { sql.Error } {
-    read_history(store.state.snapshot_view(), viz.contract.Query { scope, term: term.clone(), limit: 10 })?.entries
+priv fn find_test_entries(store: Store, scope: viz.core.Target, term: str) -> Vec<viz.core.Entry> needs { sql.Db } fails { sql.Error } {
+    read_history(store.state.snapshot_view(), viz.core.Query { scope, term: term.clone(), limit: 10 })?.entries
 }
 
 test "relational STRICT v3 tables hydrate directly, track hashed receipts and monotonic IDs via ON DELETE CASCADE" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 4 }
+        let machine = viz.core.Machine { value: 4 }
         let store = open_store(false, machine, "/root")?
         assert(sql"SELECT format FROM head WHERE singleton=1".scalar<u64>()? == 3)
         assert(sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1)
         assert(sql"SELECT COUNT(*) FROM projects".scalar<u64>()? == 0)
 
-        let p_cmd = viz.contract.Command {
+        let p_cmd = viz.core.Command {
             machine,
-            target: viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0 } },
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 },
+            target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 0 } },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
             intent: .NewProject("Atlas", "/atlas"),
         }
-        let p_plan = prepare(store, p_cmd, viz.contract.Timestamp { value: 1 })?
+        let p_plan = prepare(store, p_cmd, viz.core.Timestamp { value: 1 })?
         let p_reply = submit(mut store, move p_plan)?
         assert(p_reply.result is .Accepted(_))
-        assert(p_reply.allocated == .Some(viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 0 } }))
+        assert(p_reply.allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 0 } }))
         assert(sql"SELECT name FROM projects WHERE id=1 AND cwd='/atlas'".scalar<str>()? == "Atlas")
         assert(sql"SELECT kind FROM threads WHERE id=1 AND project_id=1".scalar<str>()? == "lead")
         assert(sql"SELECT allocated_project FROM receipts WHERE sequence='1'".scalar<u64>()? == 1)
@@ -277,10 +277,10 @@ test "relational STRICT v3 tables hydrate directly, track hashed receipts and mo
 
         let parent_reply = send_test_cmd(mut store, machine, 3, 1, 0, .StartThread("Parent", .None))?
         assert(parent_reply.result is .Accepted(_))
-        assert(parent_reply.allocated == .Some(viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 2 } }))
+        assert(parent_reply.allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 2 } }))
         assert(sql"SELECT title FROM threads WHERE id=2 AND project_id=1 AND parent_id IS NULL AND cwd IS NULL AND archived=0".scalar<str>()? == "Parent")
 
-        let child_reply = send_test_cmd(mut store, machine, 4, 1, 0, .StartThread("Child", .Some(viz.contract.Thread { value: 2 })))?
+        let child_reply = send_test_cmd(mut store, machine, 4, 1, 0, .StartThread("Child", .Some(viz.core.Thread { value: 2 })))?
         assert(child_reply.result is .Accepted(_))
         assert(sql"SELECT parent_id FROM threads WHERE id=3 AND project_id=1".scalar<u64>()? == 2)
 
@@ -296,15 +296,15 @@ test "relational STRICT v3 tables hydrate directly, track hashed receipts and mo
         assert(send_test_cmd(mut store, machine, 9, 1, 3, .Restore)?.result is .Accepted(_))
         assert(sql"SELECT archived FROM threads WHERE id=3".scalar<u64>()? == 0)
 
-        let child_target = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 3 } }
-        let send = viz.contract.Command {
+        let child_target = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 3 } }
+        let send = viz.core.Command {
             machine, target: child_target,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 10 },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 10 },
             intent: .Send { prompt: "keep track" },
         }
-        let sp = prepare(store, send, viz.contract.Timestamp { value: 10 })?
+        let sp = prepare(store, send, viz.core.Timestamp { value: 10 })?
         assert(submit(mut store, move sp)?.result is .Accepted(_))
-        let owner = viz.server.Finished { machine, target: child_target, id: send.id }
+        let owner = viz.core.server.Finished { machine, target: child_target, id: send.id }
         let ap = store.state.plan_attempt(send.id)?
         assert(persist_delivery_plan(store, ap)?)
         assert(store.state.commit_delivery(move ap))
@@ -314,19 +314,19 @@ test "relational STRICT v3 tables hydrate directly, track hashed receipts and mo
         assert(store.state.commit_delivery(move bp))
 
         // Stop updates turns.status to 'stopping' and survives reopen.
-        let stop_cmd = viz.contract.Command {
+        let stop_cmd = viz.core.Command {
             machine, target: child_target,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 11 },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 11 },
             intent: .Stop(.Some(send.id)),
         }
-        let stop_plan = prepare(store, stop_cmd, viz.contract.Timestamp { value: 11 })?
+        let stop_plan = prepare(store, stop_cmd, viz.core.Timestamp { value: 11 })?
         let stop_reply = submit(mut store, move stop_plan)?
         assert(stop_reply.result is .Accepted(_))
         assert(sql"SELECT status FROM turns WHERE session='1' AND sequence='10'".scalar<str>()? == "stopping")
 
         let reopened_stopping = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened_stopping.state.snapshot_view(), store.state.snapshot_view()))
-        let retry_stop = prepare(reopened_stopping, stop_cmd, viz.contract.Timestamp { value: 12 })?
+        let retry_stop = prepare(reopened_stopping, stop_cmd, viz.core.Timestamp { value: 12 })?
         assert(submit(mut reopened_stopping, move retry_stop)? == stop_reply)
 
         let cp = store.state.plan_advance(owner, .Cancelled)?
@@ -338,15 +338,15 @@ test "relational STRICT v3 tables hydrate directly, track hashed receipts and mo
         // while a mutated command reusing the same Operation ID is refused with OperationConflict!
         let reopened = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
-        let retry_p = prepare(reopened, p_cmd, viz.contract.Timestamp { value: 99 })?
+        let retry_p = prepare(reopened, p_cmd, viz.core.Timestamp { value: 99 })?
         assert(submit(mut reopened, move retry_p)? == p_reply)
-        let conflict_p = viz.contract.Command {
+        let conflict_p = viz.core.Command {
             machine,
             target: p_cmd.target,
             id: p_cmd.id,
             intent: .NewProject("ConflictingName", "/atlas"),
         }
-        let conflict_plan = prepare(reopened, conflict_p, viz.contract.Timestamp { value: 100 })?
+        let conflict_plan = prepare(reopened, conflict_p, viz.core.Timestamp { value: 100 })?
         assert(submit(mut reopened, move conflict_plan)?.result == .Refused(.OperationConflict))
 
         // Delete child then project; verify real row deletion + ON DELETE CASCADE wipes turns & sessions.
@@ -367,31 +367,31 @@ test "relational STRICT v3 tables hydrate directly, track hashed receipts and mo
         let after_delete = open_store(true, machine, "")?
         assert(same_durable_snapshot(after_delete.state.snapshot_view(), store.state.snapshot_view()))
         let next_p = send_test_cmd(mut after_delete, machine, 14, 0, 0, .NewProject("Nova", "/nova"))?
-        assert(next_p.allocated == .Some(viz.contract.Target { project: .Some(viz.contract.Project { value: 2 }), thread: viz.contract.Thread { value: 0 } }))
+        assert(next_p.allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 2 }), thread: viz.core.Thread { value: 0 } }))
         let next_t = send_test_cmd(mut after_delete, machine, 15, 2, 0, .StartThread("First", .None))?
-        assert(next_t.allocated == .Some(viz.contract.Target { project: .Some(viz.contract.Project { value: 2 }), thread: viz.contract.Thread { value: 5 } }))
+        assert(next_t.allocated == .Some(viz.core.Target { project: .Some(viz.core.Project { value: 2 }), thread: viz.core.Thread { value: 5 } }))
     }
 }
 
 test "FTS5 search handles phrases, chunks, status updates, punctuation, special syntax, and deletes" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 5 }
+        let machine = viz.core.Machine { value: 5 }
         let store = open_store(false, machine, "/work")?
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
-        let t2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
-        let all = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 0 } }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+        let all = viz.core.Target { project: .None, thread: viz.core.Thread { value: 0 } }
 
-        let c1 = viz.contract.Command { machine, target: all, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 1 }, intent: .StartThread("", .None) }
-        let p1 = prepare(store, c1, viz.contract.Timestamp { value: 1 })?
+        let c1 = viz.core.Command { machine, target: all, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }, intent: .StartThread("", .None) }
+        let p1 = prepare(store, c1, viz.core.Timestamp { value: 1 })?
         assert(submit(mut store, move p1)?.result is .Accepted(_))
-        let c2 = viz.contract.Command { machine, target: all, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 }, intent: .StartThread("", .None) }
-        let p2 = prepare(store, c2, viz.contract.Timestamp { value: 2 })?
+        let c2 = viz.core.Command { machine, target: all, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }, intent: .StartThread("", .None) }
+        let p2 = prepare(store, c2, viz.core.Timestamp { value: 2 })?
         assert(submit(mut store, move p2)?.result is .Accepted(_))
 
-        let s1 = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 3 }, intent: .Send { prompt: "alpha foo-bar %_ \"quotes\" foo*bar café résumé naïve foobar" } }
-        let sp1 = prepare(store, s1, viz.contract.Timestamp { value: 3 })?
+        let s1 = viz.core.Command { machine, target: t1, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }, intent: .Send { prompt: "alpha foo-bar %_ \"quotes\" foo*bar café résumé naïve foobar" } }
+        let sp1 = prepare(store, s1, viz.core.Timestamp { value: 3 })?
         assert(submit(mut store, move sp1)?.result is .Accepted(_))
-        let o1 = viz.server.Finished { machine, target: t1, id: s1.id }
+        let o1 = viz.core.server.Finished { machine, target: t1, id: s1.id }
         let a1 = store.state.plan_attempt(s1.id)?
         assert(persist_delivery_plan(store, a1)?)
         assert(store.state.commit_delivery(move a1))
@@ -415,8 +415,8 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
         assert(sql"SELECT indexed FROM entries WHERE session='1' AND sequence='3' AND kind='interrupted'".scalar<u64>()? == 1)
         assert(sql"SELECT diagnostic FROM turns WHERE session='1' AND sequence='3'".scalar<str>()? == "signal 9 boom")
 
-        let s2 = viz.contract.Command { machine, target: t2, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 4 }, intent: .Send { prompt: "other banana memo" } }
-        let sp2 = prepare(store, s2, viz.contract.Timestamp { value: 4 })?
+        let s2 = viz.core.Command { machine, target: t2, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 4 }, intent: .Send { prompt: "other banana memo" } }
+        let sp2 = prepare(store, s2, viz.core.Timestamp { value: 4 })?
         assert(submit(mut store, move sp2)?.result is .Accepted(_))
 
         assert(find_test_entries(store, all, "alpha")?.len() == 1)
@@ -439,8 +439,8 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
         assert(find_test_entries(store, all, "banana")?.len() == 2)
 
         let rev = store.state.snapshot_view().revision
-        let del = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 5 }, intent: .Delete(rev) }
-        let dp = prepare(store, del, viz.contract.Timestamp { value: 5 })?
+        let del = viz.core.Command { machine, target: t1, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 5 }, intent: .Delete(rev) }
+        let dp = prepare(store, del, viz.core.Timestamp { value: 5 })?
         assert(submit(mut store, move dp)?.result is .Accepted(_))
         assert(find_test_entries(store, all, "alpha")?.is_empty())
         assert(find_test_entries(store, all, "signal 9")?.is_empty())
@@ -454,39 +454,39 @@ test "FTS5 search handles phrases, chunks, status updates, punctuation, special 
 
 test "Intent.Select persists in relational columns on threads and receipts across reopen" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 6 }
-        let agents = viz.contract.AgentCatalog {
-            default_harness: .Some(viz.contract.HarnessName { value: "alpha" })
+        let machine = viz.core.Machine { value: 6 }
+        let agents = viz.core.AgentCatalog {
+            default_harness: .Some(viz.core.HarnessName { value: "alpha" })
             harnesses: [
-                viz.contract.HarnessSpec {
-                    name: viz.contract.HarnessName { value: "alpha" }
+                viz.core.HarnessSpec {
+                    name: viz.core.HarnessName { value: "alpha" }
                     acp_version: .Some(2)
-                    models: [viz.contract.ModelName { value: "m1" }, viz.contract.ModelName { value: "m2" }]
-                    efforts: [viz.contract.EffortLevel { value: "low" }, viz.contract.EffortLevel { value: "high" }, viz.contract.EffortLevel { value: "max" }]
+                    models: [viz.core.ModelName { value: "m1" }, viz.core.ModelName { value: "m2" }]
+                    efforts: [viz.core.EffortLevel { value: "low" }, viz.core.EffortLevel { value: "high" }, viz.core.EffortLevel { value: "max" }]
                 },
-                viz.contract.HarnessSpec {
-                    name: viz.contract.HarnessName { value: "beta" }
+                viz.core.HarnessSpec {
+                    name: viz.core.HarnessName { value: "beta" }
                     acp_version: .Some(1)
-                    models: [viz.contract.ModelName { value: "b1" }]
-                    efforts: [viz.contract.EffortLevel { value: "low" }]
+                    models: [viz.core.ModelName { value: "b1" }]
+                    efforts: [viz.core.EffortLevel { value: "low" }]
                 },
             ]
         }
         let store = open_store(false, machine, "/work", agents.clone())?
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("", .None))?.result is .Accepted(_))
 
-        let sel1 = viz.contract.AgentSelection {
-            harness: .Some(viz.contract.HarnessName { value: "alpha" })
-            model: .Some(viz.contract.ModelName { value: "m1" })
-            effort: .Some(viz.contract.EffortLevel { value: "max" })
+        let sel1 = viz.core.AgentSelection {
+            harness: .Some(viz.core.HarnessName { value: "alpha" })
+            model: .Some(viz.core.ModelName { value: "m1" })
+            effort: .Some(viz.core.EffortLevel { value: "max" })
         }
-        let sel_cmd = viz.contract.Command {
+        let sel_cmd = viz.core.Command {
             machine, target: t1,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
             intent: .Select(sel1.clone()),
         }
-        let sp = prepare(store, sel_cmd, viz.contract.Timestamp { value: 2 })?
+        let sp = prepare(store, sel_cmd, viz.core.Timestamp { value: 2 })?
         let sel_reply = submit(mut store, move sp)?
         assert(sel_reply.result is .Accepted(_))
         assert(sql"SELECT harness FROM threads WHERE id=1".scalar<str>()? == "alpha")
@@ -504,8 +504,8 @@ test "Intent.Select persists in relational columns on threads and receipts acros
         assert(sql"SELECT COUNT(*) FROM receipts".scalar<u64>()? == count_before + 1)
 
         // Switching to beta clears incompatible model/effort in threads while keeping raw receipt.
-        let sel_beta = viz.contract.AgentSelection {
-            harness: .Some(viz.contract.HarnessName { value: "beta" })
+        let sel_beta = viz.core.AgentSelection {
+            harness: .Some(viz.core.HarnessName { value: "beta" })
         }
         assert(send_test_cmd(mut store, machine, 4, 0, 1, .Select(sel_beta))?.result is .Accepted(_))
         assert(sql"SELECT harness FROM threads WHERE id=1".scalar<str>()? == "beta")
@@ -513,43 +513,43 @@ test "Intent.Select persists in relational columns on threads and receipts acros
 
         let reopened = open_store(true, machine, "", agents)?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
-        let retry_sel = prepare(reopened, sel_cmd, viz.contract.Timestamp { value: 99 })?
+        let retry_sel = prepare(reopened, sel_cmd, viz.core.Timestamp { value: 99 })?
         assert(submit(mut reopened, move retry_sel)? == sel_reply)
     }
 }
 
 test "direct hydration keeps older pending turn alongside latest live turns" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 11 }
+        let machine = viz.core.Machine { value: 11 }
         let store = open_store(false, machine, "/work")?
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
-        let t2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("", .None))?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 100, 0, 0, .StartThread("", .None))?.result is .Accepted(_))
 
-        let old_send = viz.contract.Command {
+        let old_send = viz.core.Command {
             machine, target: t1,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
             intent: .Send { prompt: "still pending" },
         }
-        let op = prepare(store, old_send, viz.contract.Timestamp { value: 2 })?
+        let op = prepare(store, old_send, viz.core.Timestamp { value: 2 })?
         assert(submit(mut store, move op)?.result is .Accepted(_))
         let ap = store.state.plan_attempt(old_send.id)?
         assert(persist_delivery_plan(store, ap)?)
         assert(store.state.commit_delivery(move ap))
 
         for i in 3..60 {
-            let cmd = viz.contract.Command {
+            let cmd = viz.core.Command {
                 machine, target: t2,
-                id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: i },
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: i },
                 intent: .Send { prompt: "turn $i" },
             }
-            let p = prepare(store, cmd, viz.contract.Timestamp { value: i })?
+            let p = prepare(store, cmd, viz.core.Timestamp { value: i })?
             assert(submit(mut store, move p)?.result is .Accepted(_))
             let a = store.state.plan_attempt(cmd.id)?
             assert(persist_delivery_plan(store, a)?)
             assert(store.state.commit_delivery(move a))
-            let o = viz.server.Finished { machine, target: t2, id: cmd.id }
+            let o = viz.core.server.Finished { machine, target: t2, id: cmd.id }
             let st = store.state.plan_advance(o, .Started)?
             assert(persist_delivery_plan(store, st)?)
             assert(store.state.commit_delivery(move st))
@@ -560,7 +560,7 @@ test "direct hydration keeps older pending turn alongside latest live turns" {
 
         let reopened = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
-        assert(reopened.state.snapshot_view().turns.len() == viz.contract.LIVE_TURNS)
+        assert(reopened.state.snapshot_view().turns.len() == viz.core.LIVE_TURNS)
         assert(reopened.state.pending_count() == 1)
         assert(reopened.state.attempted(old_send.id))
         assert(reopened.state.work(old_send.id)? == old_send)
@@ -569,20 +569,20 @@ test "direct hydration keeps older pending turn alongside latest live turns" {
 
 test "STRICT queue, edit, takeback, and halted state persist and hydrate across reopen" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 12 }
+        let machine = viz.core.Machine { value: 12 }
         let store = open_store(false, machine, "/work")?
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("Parent", .None))?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, 0, 0, .StartThread("Child", .Some(t1.thread)))?.result is .Accepted(_))
 
         // Start running turn on t1.
-        let s1 = viz.contract.Command { machine, target: t1, id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 3 }, intent: .Send { prompt: "active" } }
-        let sp1 = prepare(store, s1, viz.contract.Timestamp { value: 3 })?
+        let s1 = viz.core.Command { machine, target: t1, id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 }, intent: .Send { prompt: "active" } }
+        let sp1 = prepare(store, s1, viz.core.Timestamp { value: 3 })?
         assert(submit(mut store, move sp1)?.result is .Accepted(_))
         let ap1 = store.state.plan_attempt(s1.id)?
         assert(persist_delivery_plan(store, ap1)?)
         assert(store.state.commit_delivery(move ap1))
-        let o1 = viz.server.Finished { machine, target: t1, id: s1.id }
+        let o1 = viz.core.server.Finished { machine, target: t1, id: s1.id }
         let st1 = store.state.plan_advance(o1, .Started)?
         assert(persist_delivery_plan(store, st1)?)
         assert(store.state.commit_delivery(move st1))
@@ -623,28 +623,28 @@ test "STRICT queue, edit, takeback, and halted state persist and hydrate across 
 
 test "STRICT questions, choices, form answers, and receipts persist and recover cleanly across reopen" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 13 }
+        let machine = viz.core.Machine { value: 13 }
         let store = open_store(false, machine, "/work")?
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("Ask", .None))?.result is .Accepted(_))
 
         let perm_plan = store.state.plan_ask_question(t1, .Permission {
             title: "Run tests?",
             options: [
-                viz.contract.PermissionChoice { id: "yes", label: "Allow" }
-                viz.contract.PermissionChoice { id: "no", label: "Deny" }
+                viz.core.PermissionChoice { id: "yes", label: "Allow" }
+                viz.core.PermissionChoice { id: "no", label: "Deny" }
             ],
-        }, viz.contract.Timestamp { value: 10 })?
+        }, viz.core.Timestamp { value: 10 })?
         assert(persist_delivery_plan(store, perm_plan)?)
         assert(store.state.commit_delivery(move perm_plan))
 
-        let form_plan = store.state.plan_ask_question(t1, .Form { message: "Release?", schema_summary: "{}" }, viz.contract.Timestamp { value: 20 })?
+        let form_plan = store.state.plan_ask_question(t1, .Form { message: "Release?", schema_summary: "{}" }, viz.core.Timestamp { value: 20 })?
         let .Some(q2) = form_plan.asked_question() else { fail sql.Error.Decode }
         let q2_id = q2.id
         assert(persist_delivery_plan(store, form_plan)?)
         assert(store.state.commit_delivery(move form_plan))
 
-        let url_plan = store.state.plan_ask_question(t1, .Url { message: "Auth?", url: "https://example.invalid/" }, viz.contract.Timestamp { value: 30 })?
+        let url_plan = store.state.plan_ask_question(t1, .Url { message: "Auth?", url: "https://example.invalid/" }, viz.core.Timestamp { value: 30 })?
         assert(persist_delivery_plan(store, url_plan)?)
         assert(store.state.commit_delivery(move url_plan))
 
@@ -652,12 +652,12 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
         assert(sql"SELECT COUNT(*) FROM question_choices WHERE question_id=1".scalar<u64>()? == 2)
 
         // Answer form question (q2) with structured fields -> zero JSON blobs!
-        let ans_form_cmd = viz.contract.Command {
+        let ans_form_cmd = viz.core.Command {
             machine, target: t1,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
             intent: .Answer(q2_id, .FormSubmit([("env", "staging"), ("tag", "v2")])),
         }
-        let ans_form_plan = prepare(store, ans_form_cmd, viz.contract.Timestamp { value: 40 })?
+        let ans_form_plan = prepare(store, ans_form_cmd, viz.core.Timestamp { value: 40 })?
         let ans_form_reply = submit(mut store, move ans_form_plan)?
         assert(ans_form_reply.result is .Accepted(_))
         assert(sql"SELECT COUNT(*) FROM question_answer_fields WHERE question_id=2".scalar<u64>()? == 2)
@@ -672,7 +672,7 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
         assert(hydrated_q2.status == .Answered)
         assert(hydrated_q2.answer == .Some(.FormSubmit([("env", "staging"), ("tag", "v2")])))
         // Idempotent retry of form answer receipt after reopen replays exact acceptance!
-        let retry_form = prepare(reopened, ans_form_cmd, viz.contract.Timestamp { value: 99 })?
+        let retry_form = prepare(reopened, ans_form_cmd, viz.core.Timestamp { value: 99 })?
         assert(submit(mut reopened, move retry_form)? == ans_form_reply)
 
         // Restart recovery cancels remaining orphaned live-ticket pending questions cleanly.
@@ -686,7 +686,7 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
 
 test "open_store enables PRAGMA foreign_keys = ON and rejects oversized cwd before creating schema" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 21 }
+        let machine = viz.core.Machine { value: 21 }
         let too_long = ""
         for _ in 0..1025 { too_long.push("a") }
         assert((try open_store(false, machine, too_long)) is .Err(.Usage))
@@ -703,7 +703,7 @@ test "open_store enables PRAGMA foreign_keys = ON and rejects oversized cwd befo
 
 test "hydration orders projects and threads numerically by CAST(id AS INTEGER) ASC" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 22 }
+        let machine = viz.core.Machine { value: 22 }
         let store = open_store(false, machine, "/work")?
         let seq: u64 = 1
         // Create 11 projectless threads (IDs 1..11 so '10' and '11' sort before '2' lexicographically).
@@ -736,9 +736,9 @@ test "hydration orders projects and threads numerically by CAST(id AS INTEGER) A
 
 test "sessions key by harness_name so harnesses sharing npx never hijack each other" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 23 }
+        let machine = viz.core.Machine { value: 23 }
         let store = open_store(false, machine, "/work")?
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("SharedRunner", .None))?.result is .Accepted(_))
 
         let b_claude = Binding {
@@ -776,49 +776,49 @@ test "sessions key by harness_name so harnesses sharing npx never hijack each ot
 
 test "attachment slot metadata is canonicalized from SQLite blobs before persist and commit" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 24 }
+        let machine = viz.core.Machine { value: 24 }
         let store = open_store(false, machine, "/work")?
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("BlobCanon", .None))?.result is .Accepted(_))
 
-        let digest = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("hello world!"))
-        let canonical = save_blob_metadata(viz.contract.BlobRef {
+        let digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("hello world!"))
+        let canonical = save_blob_metadata(viz.core.BlobRef {
             digest: digest.clone(),
             size_bytes: 12,
             mime: "text/plain",
             filename: "note.txt",
-        }, viz.contract.Timestamp { value: 100 })?
+        }, viz.core.Timestamp { value: 100 })?
 
-        let spoofed = viz.contract.BlobRef {
+        let spoofed = viz.core.BlobRef {
             digest: digest.clone(),
             size_bytes: 999_999,
             mime: "application/x-evil",
             filename: "spoofed.exe",
         }
-        let send_cmd = viz.contract.Command {
+        let send_cmd = viz.core.Command {
             machine, target: t1,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 2 },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 5 }, sequence: 2 },
             intent: .Send {
                 prompt: "check spoof",
-                attachments: [viz.contract.AttachmentSlot { position: 0, blob: spoofed.clone() }],
+                attachments: [viz.core.AttachmentSlot { position: 0, blob: spoofed.clone() }],
             },
         }
-        let proposal = prepare(store, send_cmd, viz.contract.Timestamp { value: 101 })?
+        let proposal = prepare(store, send_cmd, viz.core.Timestamp { value: 101 })?
         let reply = submit(mut store, move proposal)?
         assert(reply.result is .Accepted(_))
         assert(store.state.snapshot_view().turns.len() == 1)
         assert(store.state.snapshot_view().turns[0].attachments[0].blob == canonical)
         assert(sql"SELECT length(command_hash) FROM receipts WHERE sequence='2'".scalar<u64>()? == 32)
 
-        let q_cmd = viz.contract.Command {
+        let q_cmd = viz.core.Command {
             machine, target: t1,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 5 }, sequence: 3 },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 5 }, sequence: 3 },
             intent: .Queue {
                 prompt: "queued spoof",
-                attachments: [viz.contract.AttachmentSlot { position: 3, blob: spoofed }],
+                attachments: [viz.core.AttachmentSlot { position: 3, blob: spoofed }],
             },
         }
-        let q_prop = prepare(store, q_cmd, viz.contract.Timestamp { value: 102 })?
+        let q_prop = prepare(store, q_cmd, viz.core.Timestamp { value: 102 })?
         assert(submit(mut store, move q_prop)?.result is .Accepted(_))
         assert(store.state.snapshot_view().queue[0].attachments[0].blob == canonical)
 
@@ -830,26 +830,26 @@ test "attachment slot metadata is canonicalized from SQLite blobs before persist
 
 test "undrained pending_wakeups survive crash before drain and deliver once after restart" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 25 }
+        let machine = viz.core.Machine { value: 25 }
         let store = open_store(false, machine, "/work")?
-        let parent = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
-        let child = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
-        let watcher = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 3 } }
-        let ts = viz.contract.Timestamp { value: 500 }
+        let parent = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let child = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+        let watcher = viz.core.Target { project: .None, thread: viz.core.Thread { value: 3 } }
+        let ts = viz.core.Timestamp { value: 500 }
 
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("Parent", .None))?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, 0, 0, .StartThread("Child", .Some(parent.thread)))?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 3, 0, 0, .StartThread("Watcher", .None))?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 4, 0, 3, .AddWatch { mode: .Any, targets: [child] })?.result is .Accepted(_))
 
-        let send_child = viz.contract.Command {
+        let send_child = viz.core.Command {
             machine, target: child,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 5 },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 5 },
             intent: .Send { prompt: "do work" },
         }
         let sp = prepare(store, send_child, ts)?
         assert(submit(mut store, move sp)?.result is .Accepted(_))
-        let owner = viz.server.Finished { machine, target: child, id: send_child.id }
+        let owner = viz.core.server.Finished { machine, target: child, id: send_child.id }
         let ap = store.state.plan_attempt(send_child.id)?
         assert(persist_delivery_plan(store, ap)?)
         assert(store.state.commit_delivery(move ap))
@@ -866,7 +866,7 @@ test "undrained pending_wakeups survive crash before drain and deliver once afte
 
         // Reboot directly from SQLite and drain recovered wakeups.
         let reopened = open_store(true, machine, "")?
-        assert(reopened.drain_wakeups(viz.contract.Timestamp { value: 600 })?.len() == 2)
+        assert(reopened.drain_wakeups(viz.core.Timestamp { value: 600 })?.len() == 2)
         assert(sql"SELECT COUNT(*) FROM pending_wakeups".scalar<u64>()? == 0)
         assert(sql"SELECT COUNT(*) FROM wakeup_deliveries".scalar<u64>()? == 2)
 
@@ -877,16 +877,16 @@ test "undrained pending_wakeups survive crash before drain and deliver once afte
 
         // Second restart drains 0 duplicate wakeups.
         let reopened2 = open_store(true, machine, "")?
-        assert(reopened2.drain_wakeups(viz.contract.Timestamp { value: 700 })?.is_empty())
+        assert(reopened2.drain_wakeups(viz.core.Timestamp { value: 700 })?.is_empty())
     }
 }
 
 test "tick_store_timers skips queue-full blocked timer instead of starving other threads" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 26 }
+        let machine = viz.core.Machine { value: 26 }
         let store = open_store(false, machine, "/work")?
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
-        let t2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
         let zones = Map.new<str, time.TimeZone>()
 
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("Busy", .None))?.result is .Accepted(_))
@@ -895,19 +895,19 @@ test "tick_store_timers skips queue-full blocked timer instead of starving other
         // Put a pending turn on t1 and fill the global queue to MAX_QUEUE so t1's timer cannot enqueue.
         assert(send_test_cmd(mut store, machine, 3, 0, 1, .Send { prompt: "busy" })?.result is .Accepted(_))
         let seq: u64 = 4
-        for i in 0..viz.contract.MAX_QUEUE {
+        for i in 0..viz.core.MAX_QUEUE {
             assert(send_test_cmd(mut store, machine, seq, 0, 1, .Queue { prompt: "q$i" })?.result is .Accepted(_))
             seq += 1
         }
-        assert(store.state.snapshot_view().queue.len() == viz.contract.MAX_QUEUE)
+        assert(store.state.snapshot_view().queue.len() == viz.core.MAX_QUEUE)
 
         // Schedule earlier timer on blocked t1 (due=100) and later timer on idle t2 (due=101).
-        assert(send_test_cmd(mut store, machine, seq, 0, 1, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 100 }, prompt: "blocked timer" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, seq, 0, 1, .AddTimerOnce { due_at: viz.core.Timestamp { value: 100 }, prompt: "blocked timer" })?.result is .Accepted(_))
         seq += 1
-        assert(send_test_cmd(mut store, machine, seq, 0, 2, .AddTimerOnce { due_at: viz.contract.Timestamp { value: 101 }, prompt: "ready timer" })?.result is .Accepted(_))
+        assert(send_test_cmd(mut store, machine, seq, 0, 2, .AddTimerOnce { due_at: viz.core.Timestamp { value: 101 }, prompt: "ready timer" })?.result is .Accepted(_))
 
         // Tick at t=200: t1's timer is skipped (preserved for retry) while t2's timer fires cleanly!
-        let fired = store.tick_timers(viz.contract.Timestamp { value: 200 }, mut zones)?.len()
+        let fired = store.tick_timers(viz.core.Timestamp { value: 200 }, mut zones)?.len()
         assert(fired == 1)
         let t2_turns = store.state.snapshot_view().turns.filter { t => t.target == t2 }
         assert(t2_turns.len() == 1 && t2_turns[0].prompt == "ready timer")
@@ -925,7 +925,7 @@ test "handle_cleanup_blobs deletes SQLite rows before unlinking files on disk" {
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("viz.db")?
         let blob_dir = dir.join("blobs")?
-        let machine = viz.contract.Machine { value: 1 }
+        let machine = viz.core.Machine { value: 1 }
 
         let lock = StoreLock.acquire(db_path)?
         defer StoreLock.release(move lock)
@@ -933,14 +933,14 @@ test "handle_cleanup_blobs deletes SQLite rows before unlinking files on disk" {
             let store = open_store(lock.existed, machine, "/work")?
             let blobs = BlobStore.new(blob_dir)
             let raw = std.bytes.of_str("orphan payload")
-            let .BlobStored(info) = handle_put_blob(blobs, raw.view_of(), "orphan.txt", .None, viz.contract.Timestamp { value: 10 })? else {
+            let .BlobStored(info) = handle_put_blob(blobs, raw.view_of(), "orphan.txt", .None, viz.core.Timestamp { value: 10 })? else {
                 assert(false)
                 return
             }
             // Remove the file manually beforehand -> DB row is still deleted cleanly (no NotFound failure)
             // and DB never retains a dangling row pointing to a missing file.
             std.sys.Fs.remove(blobs.blob_path(info.digest)?)?
-            let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(store, blobs, 10u64, viz.contract.Timestamp { value: 100 })? else {
+            let .BlobsCleaned { removed, retained } = handle_cleanup_blobs(store, blobs, 10u64, viz.core.Timestamp { value: 100 })? else {
                 assert(false)
                 return
             }
@@ -953,16 +953,16 @@ test "handle_cleanup_blobs deletes SQLite rows before unlinking files on disk" {
 
 test "STRICT thread_usage persists CostLedger across restart and cascades on thread delete" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 27 }
+        let machine = viz.core.Machine { value: 27 }
         let store = open_store(false, machine, "/work")?
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
-        let t2 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 2 } }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("One", .None))?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, 0, 0, .StartThread("Two", .None))?.result is .Accepted(_))
 
-        let usd = viz.server.CostAmount.parse_str("USD", "0.42")?
-        let rep1 = viz.server.UsageReport {
-            revision: viz.contract.Revision { value: 2 },
+        let usd = viz.core.server.CostAmount.parse_str("USD", "0.42")?
+        let rep1 = viz.core.server.UsageReport {
+            revision: viz.core.Revision { value: 2 },
             input_tokens: 1200,
             output_tokens: 350,
             cost: .Some(usd),
@@ -970,8 +970,8 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
         assert(store.state.record_usage(t1, rep1.clone())?)
         persist_thread_usage(t1, rep1)?
 
-        let rep2 = viz.server.UsageReport {
-            revision: viz.contract.Revision { value: 2 },
+        let rep2 = viz.core.server.UsageReport {
+            revision: viz.core.Revision { value: 2 },
             input_tokens: 500,
             output_tokens: 100,
             cost: .None,
@@ -983,7 +983,7 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
         let reopened = open_store(true, machine, "")?
         assert(same_durable_snapshot(reopened.state.snapshot_view(), store.state.snapshot_view()))
         assert(reopened.state.snapshot_view().usage.threads.len() == 2)
-        assert(reopened.state.snapshot_view().usage.threads[0].cost == .Some(viz.contract.CostView { currency: viz.contract.CurrencyCode { value: "USD" }, amount: "0.42" }))
+        assert(reopened.state.snapshot_view().usage.threads[0].cost == .Some(viz.core.CostView { currency: viz.core.CurrencyCode { value: "USD" }, amount: "0.42" }))
         assert(reopened.state.snapshot_view().usage.threads[1].cost.is_none())
 
         // Deleting t1 cascades to thread_usage automatically.
@@ -996,23 +996,23 @@ test "STRICT thread_usage persists CostLedger across restart and cascades on thr
 
 test "Wave 2B-2: bounded 32 KiB live turn preview on wire while SQLite Read(Query) stays untruncated" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 41 }
+        let machine = viz.core.Machine { value: 41 }
         let store = open_store(false, machine, "/work")?
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("BigStream", .None))?.result is .Accepted(_))
 
-        let send = viz.contract.Command {
+        let send = viz.core.Command {
             machine, target: t1,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 2 },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
             intent: .Send { prompt: "generate huge output" },
         }
-        let sp = prepare(store, send, viz.contract.Timestamp { value: 2 })?
+        let sp = prepare(store, send, viz.core.Timestamp { value: 2 })?
         assert(submit(mut store, move sp)?.result is .Accepted(_))
 
         let ap = store.state.plan_attempt(send.id)?
         assert(persist_delivery_plan(store, ap)?)
         assert(store.state.commit_delivery(move ap))
-        let owner = viz.server.Finished { machine, target: t1, id: send.id }
+        let owner = viz.core.server.Finished { machine, target: t1, id: send.id }
         let stp = store.state.plan_advance(owner, .Started)?
         assert(persist_delivery_plan(store, stp)?)
         assert(store.state.commit_delivery(move stp))
@@ -1036,17 +1036,17 @@ test "Wave 2B-2: bounded 32 KiB live turn preview on wire while SQLite Read(Quer
         assert(snap.turns.len() == 1)
         let live_turn = snap.turns[0]
         assert(live_turn.output.len() == 32_766)
-        assert(live_turn.output.len() <= viz.contract.MAX_LIVE_TURN_PREVIEW)
+        assert(live_turn.output.len() <= viz.core.MAX_LIVE_TURN_PREVIEW)
         assert(live_turn.output_truncated)
         assert(live_turn.output_bytes == expected_full.len())
-        let _encoded = viz.transport.encode_response(.Snapshot(snap.clone()))?
+        let _encoded = viz.runtime.wire.encode_response(.Snapshot(snap.clone()))?
 
         // SQLite turns.output and Read(Query) (`read_history`) hold the COMPLETE untruncated transcript!
         assert(sql"SELECT length(CAST(output AS BLOB)) FROM turns WHERE revision=2".scalar<u64>()? == expected_full.len())
-        let page = read_history(snap, viz.contract.Query {
+        let page = read_history(snap, viz.core.Query {
             scope: t1,
             direction: .Before,
-            cursor: viz.contract.Cursor { value: 0 },
+            cursor: viz.core.Cursor { value: 0 },
             limit: 10,
         })?
         let saw_full = false
@@ -1069,17 +1069,17 @@ test "Wave 2B-2: bounded 32 KiB live turn preview on wire while SQLite Read(Quer
 
 test "Wave 2B-2: Request.Usage and Snapshot return all 80 threads untruncated" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 42 }
+        let machine = viz.core.Machine { value: 42 }
         let store = open_store(false, machine, "/work")?
         let total: u64 = 80
         for i in 1..=total {
             assert(send_test_cmd(mut store, machine, i, 0, 0, .StartThread("T$i", .None))?.result is .Accepted(_))
-            let target = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: i } }
-            let rep = viz.server.UsageReport {
+            let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: i } }
+            let rep = viz.core.server.UsageReport {
                 revision: store.state.snapshot_view().revision,
                 input_tokens: i * 10,
                 output_tokens: i * 5,
-                cost: .Some(viz.server.CostAmount.parse_str("USD", "0.01")?),
+                cost: .Some(viz.core.server.CostAmount.parse_str("USD", "0.01")?),
             }
             assert(store.state.record_usage(target, rep)?)
         }
@@ -1092,10 +1092,10 @@ test "Wave 2B-2: Request.Usage and Snapshot return all 80 threads untruncated" {
         assert(full.threads.len() == total)
         assert(full.threads[0].target.thread.value == 1)
         assert(full.threads[79].target.thread.value == 80)
-        let _wire_usage = viz.transport.encode_response(.Usage(full))?
+        let _wire_usage = viz.runtime.wire.encode_response(.Usage(full))?
 
         // Scoped usage_report(.Some(t80)) returns thread 80 even though it was truncated from Snapshot!
-        let t80 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 80 } }
+        let t80 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 80 } }
         let scoped = store.state.usage_report(.Some(t80))
         assert(scoped.threads.len() == 1)
         assert(scoped.threads[0].target == t80)
@@ -1105,29 +1105,29 @@ test "Wave 2B-2: Request.Usage and Snapshot return all 80 threads untruncated" {
 
 test "hydration rejects cross-project parent_id and project delete cascades FTS5 and attachment_refs cleanly" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 43 }
+        let machine = viz.core.Machine { value: 43 }
         let store = open_store(false, machine, "/work")?
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .NewProject("One", "/one"))?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 2, 0, 0, .NewProject("Two", "/two"))?.result is .Accepted(_))
         // Project 1 lead is thread 1, Project 2 lead is thread 2.
-        let digest = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("proj-att"))
-        let blob = save_blob_metadata(viz.contract.BlobRef {
+        let digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("proj-att"))
+        let blob = save_blob_metadata(viz.core.BlobRef {
             digest: digest.clone(), size_bytes: 8, mime: "text/plain", filename: "a.txt",
-        }, viz.contract.Timestamp { value: 1 })?
-        let t1 = viz.contract.Target { project: .Some(viz.contract.Project { value: 1 }), thread: viz.contract.Thread { value: 1 } }
-        let send_cmd = viz.contract.Command {
+        }, viz.core.Timestamp { value: 1 })?
+        let t1 = viz.core.Target { project: .Some(viz.core.Project { value: 1 }), thread: viz.core.Thread { value: 1 } }
+        let send_cmd = viz.core.Command {
             machine, target: t1,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 3 },
-            intent: .Send { prompt: "project_one_secret_term", attachments: [viz.contract.AttachmentSlot { position: 0, blob }] },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 3 },
+            intent: .Send { prompt: "project_one_secret_term", attachments: [viz.core.AttachmentSlot { position: 0, blob }] },
         }
-        let sp = prepare(store, send_cmd, viz.contract.Timestamp { value: 3 })?
+        let sp = prepare(store, send_cmd, viz.core.Timestamp { value: 3 })?
         assert(submit(mut store, move sp)?.result is .Accepted(_))
         let rev = store.state.snapshot_view().revision
         // Complete turn so project 1 is not busy, then delete project 1 and verify zero orphaned FTS5 / attachment_refs!
         let ap = store.state.plan_attempt(send_cmd.id)?
         assert(persist_delivery_plan(store, ap)?)
         assert(store.state.commit_delivery(move ap))
-        let owner = viz.server.Finished { machine, target: t1, id: send_cmd.id }
+        let owner = viz.core.server.Finished { machine, target: t1, id: send_cmd.id }
         let stp = store.state.plan_advance(owner, .Started)?
         assert(persist_delivery_plan(store, stp)?)
         assert(store.state.commit_delivery(move stp))
@@ -1150,43 +1150,43 @@ test "hydration rejects cross-project parent_id and project delete cascades FTS5
 
 test "receipt_items persist TakeBack and Stop payloads + attachments across restart, replay, and GC" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
-        let machine = viz.contract.Machine { value: 44 }
+        let machine = viz.core.Machine { value: 44 }
         let store = open_store(false, machine, "/work")?
-        let t1 = viz.contract.Target { project: .None, thread: viz.contract.Thread { value: 1 } }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
         assert(send_test_cmd(mut store, machine, 1, 0, 0, .StartThread("QPersist", .None))?.result is .Accepted(_))
 
-        let d1 = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("takeback-blob"))
-        let b1 = save_blob_metadata(viz.contract.BlobRef {
+        let d1 = viz.core.BlobDigest.from_bytes(std.bytes.of_str("takeback-blob"))
+        let b1 = save_blob_metadata(viz.core.BlobRef {
             digest: d1.clone(), size_bytes: 13, mime: "text/plain", filename: "tb.txt",
-        }, viz.contract.Timestamp { value: 1 })?
-        let d2 = viz.contract.BlobDigest.from_bytes(std.bytes.of_str("halted-blob"))
-        let b2 = save_blob_metadata(viz.contract.BlobRef {
+        }, viz.core.Timestamp { value: 1 })?
+        let d2 = viz.core.BlobDigest.from_bytes(std.bytes.of_str("halted-blob"))
+        let b2 = save_blob_metadata(viz.core.BlobRef {
             digest: d2.clone(), size_bytes: 11, mime: "text/plain", filename: "halt.txt",
-        }, viz.contract.Timestamp { value: 1 })?
+        }, viz.core.Timestamp { value: 1 })?
 
         // Start a turn so follow-ups queue cleanly.
         assert(send_test_cmd(mut store, machine, 2, 0, 1, .Send { prompt: "holder" })?.result is .Accepted(_))
-        let att1: Vec<viz.contract.AttachmentSlot> = [viz.contract.AttachmentSlot { position: 2, blob: b1.clone() }]
-        let att2: Vec<viz.contract.AttachmentSlot> = [viz.contract.AttachmentSlot { position: 5, blob: b2.clone() }]
+        let att1: Vec<viz.core.AttachmentSlot> = [viz.core.AttachmentSlot { position: 2, blob: b1.clone() }]
+        let att2: Vec<viz.core.AttachmentSlot> = [viz.core.AttachmentSlot { position: 5, blob: b2.clone() }]
         assert(send_test_cmd(mut store, machine, 3, 0, 1, .Queue { prompt: "take-me", attachments: att1.clone() })?.result is .Accepted(_))
         assert(send_test_cmd(mut store, machine, 4, 0, 1, .Queue { prompt: "halt-me", attachments: att2.clone() })?.result is .Accepted(_))
 
         let q0_id = store.state.snapshot_view().queue[0].id
-        let take_cmd = viz.contract.Command {
+        let take_cmd = viz.core.Command {
             machine, target: t1,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 5 },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 5 },
             intent: .TakeBack(.Some(q0_id)),
         }
-        let take_reply = submit(mut store, prepare(store, take_cmd, viz.contract.Timestamp { value: 5 })?)?
+        let take_reply = submit(mut store, prepare(store, take_cmd, viz.core.Timestamp { value: 5 })?)?
         assert(take_reply.result is .Accepted(_) && take_reply.taken.len() == 1)
         assert(take_reply.taken[0].prompt == "take-me" && take_reply.taken[0].attachments == att1)
 
-        let stop_cmd = viz.contract.Command {
+        let stop_cmd = viz.core.Command {
             machine, target: t1,
-            id: viz.contract.Operation { session: viz.contract.SessionId { value: 1 }, sequence: 6 },
+            id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 6 },
             intent: .Stop(.None),
         }
-        let stop_reply = submit(mut store, prepare(store, stop_cmd, viz.contract.Timestamp { value: 6 })?)?
+        let stop_reply = submit(mut store, prepare(store, stop_cmd, viz.core.Timestamp { value: 6 })?)?
         assert(stop_reply.result is .Accepted(_) && stop_reply.halted.len() == 1)
         assert(stop_reply.halted[0].items.len() == 1 && stop_reply.halted[0].items[0].prompt == "halt-me")
         assert(stop_reply.halted[0].items[0].attachments == att2)
@@ -1195,22 +1195,22 @@ test "receipt_items persist TakeBack and Stop payloads + attachments across rest
         let (deleted_before, retained_before) = delete_eligible_unreferenced_blobs(
             store.state.referenced_blobs(),
             0u64,
-            viz.contract.Timestamp { value: 100 },
+            viz.core.Timestamp { value: 100 },
         )?
         assert(deleted_before.is_empty() && retained_before == 2u64)
 
         // Restart store from SQLite and replay BOTH identical Operations -> exact taken & halted + attachments returned!
         let reopened = open_store(true, machine, "")?
-        let replayed_take = submit(mut reopened, prepare(reopened, take_cmd, viz.contract.Timestamp { value: 50 })?)?
+        let replayed_take = submit(mut reopened, prepare(reopened, take_cmd, viz.core.Timestamp { value: 50 })?)?
         assert(replayed_take == take_reply)
-        let replayed_stop = submit(mut reopened, prepare(reopened, stop_cmd, viz.contract.Timestamp { value: 51 })?)?
+        let replayed_stop = submit(mut reopened, prepare(reopened, stop_cmd, viz.core.Timestamp { value: 51 })?)?
         assert(replayed_stop == stop_reply)
 
         // GC after restart STILL retains d1 via receipt_item attachment_refs and in-memory receipt refs!
         let (deleted_after, retained_after) = delete_eligible_unreferenced_blobs(
             reopened.state.referenced_blobs(),
             0u64,
-            viz.contract.Timestamp { value: 200 },
+            viz.core.Timestamp { value: 200 },
         )?
         assert(deleted_after.is_empty() && retained_after == 2u64)
     }

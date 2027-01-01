@@ -26,8 +26,8 @@ test "inspect_image and prepare_attachment handle multi-format, corrupt, missing
     let corrupt: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8]
     assert inspect_image(corrupt, "image/png") is .None
 
-    let corrupt_ref = viz.contract.BlobRef {
-        digest: viz.contract.BlobDigest.from_bytes(corrupt),
+    let corrupt_ref = viz.core.BlobRef {
+        digest: viz.core.BlobDigest.from_bytes(corrupt),
         size_bytes: corrupt.len(),
         mime: "image/png",
         filename: "broken.png",
@@ -37,8 +37,8 @@ test "inspect_image and prepare_attachment handle multi-format, corrupt, missing
     assert prepare_attachment(corrupt_ref, corrupt, false) == .FileFallback { blob: corrupt_ref.clone(), reason: IMAGE_UNSUPPORTED_FALLBACK }
 
     // Missing blob bytes in render_acp_prompt produce a safe fallback + notice.
-    let empty_map: Map<viz.contract.BlobDigest, Vec<u8>> = Map.new<viz.contract.BlobDigest, Vec<u8>>()
-    let missing_slots: Vec<viz.contract.AttachmentSlot> = [viz.contract.AttachmentSlot { position: 0u64, blob: corrupt_ref }]
+    let empty_map: Map<viz.core.BlobDigest, Vec<u8>> = Map.new<viz.core.BlobDigest, Vec<u8>>()
+    let missing_slots: Vec<viz.core.AttachmentSlot> = [viz.core.AttachmentSlot { position: 0u64, blob: corrupt_ref }]
     let (rendered, notices) = render_acp_prompt("inspect", missing_slots.view_of(), empty_map, true)
     assert rendered.len() == 1
     let .Text(msg) = rendered[0] else { assert(false); return }
@@ -49,8 +49,8 @@ test "inspect_image and prepare_attachment handle multi-format, corrupt, missing
 
 test "render_acp_prompt uses canonical web MIME from header, rejects spoofed/non-web MIME, and checks frame budget before base64" {
     let png = make_sample_png(2u32, 2u32)?
-    let png_digest = viz.contract.BlobDigest.from_bytes(png)
-    let spoofed_ref = viz.contract.BlobRef {
+    let png_digest = viz.core.BlobDigest.from_bytes(png)
+    let spoofed_ref = viz.core.BlobRef {
         digest: png_digest.clone(),
         size_bytes: png.len(),
         mime: "image/svg+xml",
@@ -58,21 +58,21 @@ test "render_acp_prompt uses canonical web MIME from header, rejects spoofed/non
     }
     let bmp_img = image.Image { w: 2u32, h: 2u32, pixels: Vec.filled<u8>(16u64, 200u8) }
     let bmp = image.bmp_encode(bmp_img)?
-    let bmp_digest = viz.contract.BlobDigest.from_bytes(bmp)
-    let bmp_ref = viz.contract.BlobRef {
+    let bmp_digest = viz.core.BlobDigest.from_bytes(bmp)
+    let bmp_ref = viz.core.BlobRef {
         digest: bmp_digest.clone(),
         size_bytes: bmp.len(),
         mime: "image/bmp",
         filename: "bitmap.bmp",
     }
 
-    let bytes_map: Map<viz.contract.BlobDigest, Vec<u8>> = Map.new<viz.contract.BlobDigest, Vec<u8>>()
+    let bytes_map: Map<viz.core.BlobDigest, Vec<u8>> = Map.new<viz.core.BlobDigest, Vec<u8>>()
     bytes_map.insert(png_digest.clone(), png)
     bytes_map.insert(bmp_digest.clone(), bmp)
 
-    let slots: Vec<viz.contract.AttachmentSlot> = [
-        viz.contract.AttachmentSlot { position: 0u64, blob: spoofed_ref },
-        viz.contract.AttachmentSlot { position: 1u64, blob: bmp_ref },
+    let slots: Vec<viz.core.AttachmentSlot> = [
+        viz.core.AttachmentSlot { position: 0u64, blob: spoofed_ref },
+        viz.core.AttachmentSlot { position: 1u64, blob: bmp_ref },
     ]
     let (blocks, notices) = render_acp_prompt("inspect", slots.view_of(), bytes_map, true)
 

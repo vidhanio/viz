@@ -1,0 +1,149 @@
+namespace viz.core
+
+pub const MAX_DISCORD_MESSAGES: u64 = 100
+
+/// Validated Discord connector profile slug (non-empty ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`).
+@derive(Eq, Ord, Hash, Show, bind.Pack)
+pub struct DiscordProfile { pub value: str }
+
+/// Atomic Discord profile binding update patch for `Intent.UpdateBot`.
+@derive(Eq, Show, bind.Pack)
+pub enum DiscordBindingPatch {
+    Unchanged
+    Set(DiscordProfile)
+    Clear
+}
+
+/// Returns whether `raw` is a valid Discord connector profile slug matching `[connectors.discord.<profile>]`.
+pub fn is_valid_discord_profile(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    let first = raw.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    for i in 1u64..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Live lifecycle state of a configured external connector.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum ConnectorState {
+    Disconnected
+    Connecting
+    Ready
+    Reconnecting
+    Stopped
+}
+
+pub fn ConnectorState.as_str(s: ConnectorState) -> str {
+    match s {
+        .Disconnected => "disconnected"
+        .Connecting => "connecting"
+        .Ready => "ready"
+        .Reconnecting => "reconnecting"
+        .Stopped => "stopped"
+    }
+}
+
+/// Redacted live status for one configured connector (zero secret values).
+@derive(Eq, bind.Pack)
+pub struct ConnectorInfo {
+    pub name: str
+    pub enabled: bool
+    pub state: ConnectorState
+    pub secret_present: bool
+    pub unresolved_count: u64
+    pub bot_user_id: Option<u64> = .None
+    pub bound_bot: Option<Target> = .None
+}
+
+/// Structured summary of one Discord channel message returned by `viz read discord:<channel_id>`.
+@derive(Eq, bind.Pack)
+pub struct DiscordMessageView {
+    pub id: u64
+    pub channel_id: u64
+    pub author_id: u64
+    pub author_name: str
+    pub timestamp: str = ""
+    pub content: str
+    pub reply_to: Option<u64> = .None
+    pub attachment_names: Vec<str> = []
+}
+
+/// Identity role of a thread within a project.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub enum ThreadKind { Thread, Lead, Bot }
+
+pub fn ThreadKind.as_str(k: ThreadKind) -> str {
+    match k {
+        .Thread => "thread"
+        .Lead => "lead"
+        .Bot => "bot"
+    }
+}
+
+/// Monotonic counter incremented each time a thread/bot's active context is wiped.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct WipeGeneration { pub value: u64 }
+
+pub fn WipeGeneration.next(g: WipeGeneration) -> WipeGeneration {
+    WipeGeneration { value: g.value + 1 }
+}
+
+/// Server-assigned identifier for an explicit watch subscription.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub struct SubscriptionId { pub value: u64 }
+
+/// Trigger policy for an explicit multi-target watch subscription.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub enum WatchMode { All, Any }
+
+pub fn WatchMode.as_str(m: WatchMode) -> str {
+    match m {
+        .All => "all"
+        .Any => "any"
+    }
+}
+
+/// Actionable event category that may produce a reactive wakeup.
+@derive(Copy, Eq, Ord, Hash, Show, bind.Pack)
+pub enum WakeupTrigger {
+    Completed
+    Cancelled
+    Interrupted
+    Question
+    DirectMessage
+}
+
+pub fn WakeupTrigger.as_str(t: WakeupTrigger) -> str {
+    match t {
+        .Completed => "completed"
+        .Cancelled => "cancelled"
+        .Interrupted => "interrupted"
+        .Question => "question"
+        .DirectMessage => "direct-message"
+    }
+}
+
+/// Returns whether `t` is a child-lifecycle transition that wakes parents and watches.
+pub fn WakeupTrigger.is_child_event(t: WakeupTrigger) -> bool {
+    t is .Completed | .Cancelled | .Interrupted | .Question
+}
+
+/// Projected explicit watch subscription shared across snapshots and updates.
+@derive(Eq, bind.Pack)
+pub struct WatchInfo {
+    pub id: SubscriptionId
+    pub subscriber: Target
+    pub mode: WatchMode
+    pub targets: Vec<Target> = []
+    pub observed: Vec<Target> = []
+    pub active: bool = true
+}

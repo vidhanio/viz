@@ -1,4 +1,4 @@
-namespace viz.cli
+namespace viz
 
 priv fn last_text(move texts: Vec<str>, expected: str) -> str fails { cli.ValueError } {
     if texts.is_empty() {
@@ -36,14 +36,14 @@ impl cli.Value for PositiveId {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Bounded page limit (`1..=viz.client.PAGE_SIZE`).
+/// Bounded page limit (`1..=viz.core.PAGE_SIZE`).
 @derive(Copy, Eq)
 pub struct PageLimit { pub value: u64 }
 
 pub fn PageLimit.parse(text: str) -> PageLimit fails { cli.ValueError } {
-    let expected = "an integer from 1 to ${viz.client.PAGE_SIZE}"
+    let expected = "an integer from 1 to ${viz.core.PAGE_SIZE}"
     let n = parse_unsigned(text, expected)?
-    if n == 0 || n > viz.client.PAGE_SIZE {
+    if n == 0 || n > viz.core.PAGE_SIZE {
         fail cli.ValueError { text: text.clone(), expected, detail: "" }
     }
     PageLimit { value: n }
@@ -52,7 +52,7 @@ pub fn PageLimit.parse(text: str) -> PageLimit fails { cli.ValueError } {
 impl cli.Value for PageLimit {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        PageLimit.parse(last_text(move texts, "an integer from 1 to ${viz.client.PAGE_SIZE}")?)?
+        PageLimit.parse(last_text(move texts, "an integer from 1 to ${viz.core.PAGE_SIZE}")?)?
     }
     fn choices() -> Vec<str> { [] }
 }
@@ -315,7 +315,7 @@ impl cli.Value for DurationArg {
 pub struct TimerNameArg { pub value: str }
 
 pub fn TimerNameArg.parse(text: str) -> TimerNameArg fails { cli.ValueError } {
-    if !viz.client.is_valid_schedule_name(text) {
+    if !viz.core.is_valid_schedule_name(text) {
         fail cli.ValueError { text: text.clone(), expected: "a valid schedule name (1-128 printable bytes, no leading/trailing spaces)", detail: "" }
     }
     TimerNameArg { value: text.clone() }
@@ -394,7 +394,7 @@ pub struct BlobDigestArg { pub value: str }
 
 pub fn BlobDigestArg.parse(text: str) -> BlobDigestArg fails { cli.ValueError } {
     let trimmed = text.trim()
-    if !viz.client.is_valid_blob_digest(trimmed) {
+    if (try viz.core.BlobDigest.parse(trimmed)).is_err() {
         fail cli.ValueError {
             text: text.clone(),
             expected: "a 64-character lowercase SHA-256 hex digest",
@@ -561,9 +561,9 @@ impl cli.Value for SendTarget {
 pub struct DiscordReadLimit { pub value: u64 }
 
 pub fn DiscordReadLimit.parse(text: str) -> DiscordReadLimit fails { cli.ValueError } {
-    let expected = "an integer from 1 to ${viz.client.MAX_DISCORD_MESSAGES}"
+    let expected = "an integer from 1 to ${viz.core.MAX_DISCORD_MESSAGES}"
     let n = parse_unsigned(text, expected)?
-    if n == 0 || n > viz.client.MAX_DISCORD_MESSAGES {
+    if n == 0 || n > viz.core.MAX_DISCORD_MESSAGES {
         fail cli.ValueError { text: text.clone(), expected, detail: "" }
     }
     DiscordReadLimit { value: n }
@@ -572,7 +572,7 @@ pub fn DiscordReadLimit.parse(text: str) -> DiscordReadLimit fails { cli.ValueEr
 impl cli.Value for DiscordReadLimit {
     fn kind() -> cli.Kind { .One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
-        DiscordReadLimit.parse(last_text(move texts, "an integer from 1 to ${viz.client.MAX_DISCORD_MESSAGES}")?)?
+        DiscordReadLimit.parse(last_text(move texts, "an integer from 1 to ${viz.core.MAX_DISCORD_MESSAGES}")?)?
     }
     fn choices() -> Vec<str> { [] }
 }
@@ -583,7 +583,7 @@ pub struct DiscordProfileArg { pub value: str }
 
 pub fn DiscordProfileArg.parse(text: str) -> DiscordProfileArg fails { cli.ValueError } {
     let trimmed = text.trim()
-    if !viz.client.is_valid_discord_profile(trimmed) {
+    if !viz.core.is_valid_discord_profile(trimmed) {
         fail cli.ValueError {
             text: text.clone(),
             expected: "a valid Discord profile slug (1-64 ASCII [A-Za-z0-9][A-Za-z0-9_-]*)",
@@ -601,18 +601,12 @@ impl cli.Value for DiscordProfileArg {
     fn choices() -> Vec<str> { [] }
 }
 
-/// Parses a validated machine name for constructing `MachineTarget` from `app/` without
-/// requiring `app/` to depend on `viz.client` directly.
-pub fn parse_machine_name(raw: str) -> viz.client.MachineName fails { std.Malformed } {
-    viz.client.MachineName.parse(raw)?
-}
-
 /// Validated machine name argument (`--machine NAME`, or `"local"`).
 @derive(Eq)
 pub struct MachineArg { pub value: str }
 
 pub fn MachineArg.parse(text: str) -> MachineArg fails { cli.ValueError } {
-    let parsed = viz.client.MachineName.parse(text) catch {
+    let parsed = viz.core.client.MachineName.parse(text) catch {
         std.Malformed { .. } => fail cli.ValueError {
             text: text.clone(),
             expected: "a valid machine name (1-64 ASCII [A-Za-z0-9][A-Za-z0-9._-]*)",

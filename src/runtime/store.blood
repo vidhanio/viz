@@ -1,14 +1,14 @@
 namespace viz.runtime
 
 struct Store {
-    priv instance: viz.contract.StoreId
+    priv instance: viz.core.StoreId
     priv server_cwd: str
-    priv state: viz.server.State
+    priv state: viz.core.server.State
     priv timers: TimerBook
     priv missing_zones: Set<str> = Set.new<str>()
 }
 
-fn Store.thread_directory(s: Store, target: viz.contract.Target) -> str {
+fn Store.thread_directory(s: Store, target: viz.core.Target) -> str {
     let dir = s.state.snapshot_view().catalog.directory(target)
     if !dir.is_empty() { dir } else { s.server_cwd.clone() }
 }
@@ -17,7 +17,7 @@ priv fn migrations() -> Vec<sql.Migration> {
     [sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }]
 }
 
-priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agents: viz.contract.AgentCatalog = viz.contract.AgentCatalog {}) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
+priv fn open_store(existed: bool, machine: viz.core.Machine, cwd: str, agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
     if !existed && cwd.len() > 1024 { fail .Usage }
     sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
     sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
@@ -30,11 +30,11 @@ priv fn open_store(existed: bool, machine: viz.contract.Machine, cwd: str, agent
         let _ = sql.migrate(migrations().view_of())?
         return hydrate_store(head, machine, agents)?
     }
-    let state = viz.server.State.new(machine, cwd)
+    let state = viz.core.server.State.new(machine, cwd)
     state.set_agent_catalog(agents)
     let _ = sql.migrate(migrations().view_of())?
     let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail .Internal }
-    let instance = viz.contract.StoreId { value: std.bytes.load_u64_be(bytes, 0) }
+    let instance = viz.core.StoreId { value: std.bytes.load_u64_be(bytes, 0) }
     let owner = "${machine.value}"
     let token = "${instance.value}"
     sql.tx_write(|mut tx: sql.Tx| {
@@ -57,8 +57,8 @@ priv struct DigestRow {
     priv digest: str
 }
 
-priv fn save_blob_metadata(info: viz.contract.BlobRef, created_at: viz.contract.Timestamp) -> viz.contract.BlobRef needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> viz.contract.BlobRef {
+priv fn save_blob_metadata(info: viz.core.BlobRef, created_at: viz.core.Timestamp) -> viz.core.BlobRef needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> viz.core.BlobRef {
         let d = info.digest.value
         let sz = info.size_bytes
         let m = info.mime
@@ -66,8 +66,8 @@ priv fn save_blob_metadata(info: viz.contract.BlobRef, created_at: viz.contract.
         let ts = created_at.value
         let _ = tx.exec(sql"INSERT OR IGNORE INTO blobs(digest, size, mime, filename, created_at) VALUES($d,$sz,$m,$fn_name,$ts)")?
         let .Some(row) = tx.query_opt<BlobMetaRow>(sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest=$d")? else { fail .Decode }
-        let .Ok(parsed) = try viz.contract.BlobDigest.parse(row.digest) else { fail .Decode }
-        viz.contract.BlobRef {
+        let .Ok(parsed) = try viz.core.BlobDigest.parse(row.digest) else { fail .Decode }
+        viz.core.BlobRef {
             digest: parsed,
             size_bytes: row.size,
             mime: row.mime.clone(),
@@ -76,13 +76,13 @@ priv fn save_blob_metadata(info: viz.contract.BlobRef, created_at: viz.contract.
     })?
 }
 
-priv fn load_blob_metadata(digest: viz.contract.BlobDigest) -> Option<viz.contract.BlobRef> needs { sql.Db } fails { sql.Error } {
+priv fn load_blob_metadata(digest: viz.core.BlobDigest) -> Option<viz.core.BlobRef> needs { sql.Db } fails { sql.Error } {
     let d = digest.value
     let .Some(row) = sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest=$d".query_opt<BlobMetaRow>()? else {
         return .None
     }
-    let .Ok(parsed) = try viz.contract.BlobDigest.parse(row.digest) else { fail .Decode }
-    .Some(viz.contract.BlobRef {
+    let .Ok(parsed) = try viz.core.BlobDigest.parse(row.digest) else { fail .Decode }
+    .Some(viz.core.BlobRef {
         digest: parsed,
         size_bytes: row.size,
         mime: row.mime.clone(),
@@ -90,21 +90,21 @@ priv fn load_blob_metadata(digest: viz.contract.BlobDigest) -> Option<viz.contra
     })
 }
 
-priv fn canonicalize_attachments(attachments: [viz.contract.AttachmentSlot]) -> Option<Vec<viz.contract.AttachmentSlot>> needs { sql.Db } {
-    let out: Vec<viz.contract.AttachmentSlot> = Vec.with_capacity(attachments.len)
+priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Option<Vec<viz.core.AttachmentSlot>> needs { sql.Db } {
+    let out: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(attachments.len)
     for slot in attachments {
         if !slot.blob.digest.is_valid() { return .None }
         let .Ok(meta_opt) = try load_blob_metadata(slot.blob.digest) else { return .None }
         let .Some(canonical_blob) = meta_opt else { return .None }
-        out.push(viz.contract.AttachmentSlot { position: slot.position, blob: canonical_blob })
+        out.push(viz.core.AttachmentSlot { position: slot.position, blob: canonical_blob })
     }
     .Some(out)
 }
 
-priv fn canonicalize_command_blobs(cmd: viz.contract.Command) -> (viz.contract.Command, bool) needs { sql.Db } {
+priv fn canonicalize_command_blobs(cmd: viz.core.Command) -> (viz.core.Command, bool) needs { sql.Db } {
     match cmd.intent {
         .Send { prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
-            .Some(canon) => (viz.contract.Command {
+            .Some(canon) => (viz.core.Command {
                 id: cmd.id,
                 machine: cmd.machine,
                 target: cmd.target,
@@ -113,7 +113,7 @@ priv fn canonicalize_command_blobs(cmd: viz.contract.Command) -> (viz.contract.C
             .None => (cmd.clone(), false)
         }
         .Queue { prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
-            .Some(canon) => (viz.contract.Command {
+            .Some(canon) => (viz.core.Command {
                 id: cmd.id,
                 machine: cmd.machine,
                 target: cmd.target,
@@ -122,7 +122,7 @@ priv fn canonicalize_command_blobs(cmd: viz.contract.Command) -> (viz.contract.C
             .None => (cmd.clone(), false)
         }
         .EditQueue { id, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of()) {
-            .Some(canon) => (viz.contract.Command {
+            .Some(canon) => (viz.core.Command {
                 id: cmd.id,
                 machine: cmd.machine,
                 target: cmd.target,
@@ -138,21 +138,21 @@ priv fn canonicalize_command_blobs(cmd: viz.contract.Command) -> (viz.contract.C
 // transaction FIRST, returning `(deleted_digests, remaining_count)` so the caller
 // can unlink files from disk afterward without ever leaving dangling DB rows.
 priv fn delete_eligible_unreferenced_blobs(
-    in_mem_refs: Set<viz.contract.BlobDigest>,
+    in_mem_refs: Set<viz.core.BlobDigest>,
     retention_ns: u64,
-    now: viz.contract.Timestamp,
-) -> (Vec<viz.contract.BlobDigest>, u64) needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> (Vec<viz.contract.BlobDigest>, u64) {
+    now: viz.core.Timestamp,
+) -> (Vec<viz.core.BlobDigest>, u64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> (Vec<viz.core.BlobDigest>, u64) {
         let referenced = in_mem_refs.clone()
         for row in (tx.query_as<DigestRow>(sql"SELECT DISTINCT digest FROM attachment_refs")?) {
-            if (try viz.contract.BlobDigest.parse(row.digest)) is .Ok(d) {
+            if (try viz.core.BlobDigest.parse(row.digest)) is .Ok(d) {
                 let _ = referenced.insert(move d)
             }
         }
         let rows = tx.query_as<BlobMetaRow>(sql"SELECT digest, size, mime, filename, created_at FROM blobs")?
-        let deleted: Vec<viz.contract.BlobDigest> = []
+        let deleted: Vec<viz.core.BlobDigest> = []
         for row in rows {
-            let .Ok(digest) = try viz.contract.BlobDigest.parse(row.digest) else { continue }
+            let .Ok(digest) = try viz.core.BlobDigest.parse(row.digest) else { continue }
             if referenced.contains(digest) { continue }
             if now.value < row.created_at { continue }
             if now.value - row.created_at < retention_ns { continue }
@@ -166,7 +166,7 @@ priv fn delete_eligible_unreferenced_blobs(
     })?
 }
 
-fn insert_attachment_refs(mut tx: sql.Tx, scope: str, owner_id: u64, attachments: [viz.contract.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
+fn insert_attachment_refs(mut tx: sql.Tx, scope: str, owner_id: u64, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
     for i in 0..attachments.len {
         let slot = attachments[i]
         let pos = slot.position
@@ -175,7 +175,7 @@ fn insert_attachment_refs(mut tx: sql.Tx, scope: str, owner_id: u64, attachments
     }
 }
 
-priv fn insert_turn_row(mut tx: sql.Tx, turn: view viz.contract.Turn) needs { sql.Db } fails { sql.Error } {
+priv fn insert_turn_row(mut tx: sql.Tx, turn: view viz.core.Turn) needs { sql.Db } fails { sql.Error } {
     let rev = turn.revision.value
     let tid = turn.target.thread.value
     let session = "${turn.id.session.value}"
@@ -186,7 +186,7 @@ priv fn insert_turn_row(mut tx: sql.Tx, turn: view viz.contract.Turn) needs { sq
     insert_attachment_refs(mut tx, "turn", rev, turn.attachments.view_of())?
 }
 
-priv fn delete_queue_row(mut tx: sql.Tx, qid: viz.contract.QueueId) needs { sql.Db } fails { sql.Error } {
+priv fn delete_queue_row(mut tx: sql.Tx, qid: viz.core.QueueId) needs { sql.Db } fails { sql.Error } {
     let id = qid.value
     let _ = tx.exec(sql"DELETE FROM attachment_refs WHERE scope='queue' AND owner_id=$id")?
     let _ = tx.exec(sql"DELETE FROM queue WHERE id=$id")?
@@ -198,7 +198,7 @@ priv struct QueueIdRow {
 }
 
 // Reconciles active queue rows in-place (insert new, update changed, delete removed).
-priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], edited: Option<viz.contract.QueueId>) needs { sql.Db } fails { sql.Error } {
+priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.core.QueueItem], edited: Option<viz.core.QueueId>) needs { sql.Db } fails { sql.Error } {
     let existing = Set.new<u64>()
     for row in (tx.query_as<QueueIdRow>(sql"SELECT id FROM queue")?) {
         let _ = existing.insert(row.id)
@@ -229,12 +229,12 @@ priv fn sync_queue_rows(mut tx: sql.Tx, items: [viz.contract.QueueItem], edited:
     }
     for id in existing.items_view() {
         if !kept.contains(id) {
-            delete_queue_row(mut tx, viz.contract.QueueId { value: id })?
+            delete_queue_row(mut tx, viz.core.QueueId { value: id })?
         }
     }
 }
 
-priv fn apply_halted_changes(mut tx: sql.Tx, changes: [(viz.contract.Target, bool)]) needs { sql.Db } fails { sql.Error } {
+priv fn apply_halted_changes(mut tx: sql.Tx, changes: [(viz.core.Target, bool)]) needs { sql.Db } fails { sql.Error } {
     for (target, halted) in changes {
         let tid = target.thread.value
         let flag: u64 = if halted { 1 } else { 0 }
@@ -242,7 +242,7 @@ priv fn apply_halted_changes(mut tx: sql.Tx, changes: [(viz.contract.Target, boo
     }
 }
 
-priv fn insert_question_row(mut tx: sql.Tx, q: view viz.contract.PendingQuestion) needs { sql.Db } fails { sql.Error } {
+priv fn insert_question_row(mut tx: sql.Tx, q: view viz.core.PendingQuestion) needs { sql.Db } fails { sql.Error } {
     let id = q.id.value
     let tid = q.target.thread.value
     let (kind_name, prompt, detail) = match q.kind {
@@ -264,10 +264,10 @@ priv fn insert_question_row(mut tx: sql.Tx, q: view viz.contract.PendingQuestion
 
 priv fn persist_question_answer(
     mut tx: sql.Tx,
-    op: viz.contract.Operation,
-    qid: viz.contract.QuestionId,
-    status: viz.contract.QuestionStatus,
-    val: view viz.contract.AnswerValue,
+    op: viz.core.Operation,
+    qid: viz.core.QuestionId,
+    status: viz.core.QuestionStatus,
+    val: view viz.core.AnswerValue,
 ) needs { sql.Db } fails { sql.Error } {
     let id = qid.value
     let st = status.as_str()
@@ -286,7 +286,7 @@ priv fn persist_question_answer(
     }
 }
 
-priv fn insert_timer_row(mut tx: sql.Tx, timer: view viz.contract.TimerInfo) needs { sql.Db } fails { sql.Error } {
+priv fn insert_timer_row(mut tx: sql.Tx, timer: view viz.core.TimerInfo) needs { sql.Db } fails { sql.Error } {
     let id = timer.id.value
     let tid = timer.target.thread.value
     let (kind, name, cron, tz, due_at): (str, str, str, str, u64) = match timer.kind {
@@ -299,7 +299,7 @@ priv fn insert_timer_row(mut tx: sql.Tx, timer: view viz.contract.TimerInfo) nee
     let _ = tx.exec(sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due, last_fired) VALUES($id,$tid,$kind,$name,$cron,$tz,$prompt,$due_at,$next_due,$last_fired)")?
 }
 
-priv fn insert_watch_row(mut tx: sql.Tx, w: view viz.contract.WatchInfo) needs { sql.Db } fails { sql.Error } {
+priv fn insert_watch_row(mut tx: sql.Tx, w: view viz.core.WatchInfo) needs { sql.Db } fails { sql.Error } {
     let wid = w.id.value
     let st = w.subscriber.thread.value
     let mode = w.mode.as_str()
@@ -313,7 +313,7 @@ priv fn insert_watch_row(mut tx: sql.Tx, w: view viz.contract.WatchInfo) needs {
 }
 
 // Updates active/observed flags on existing watch rows in place (no full-table wipe).
-priv fn sync_watch_observations(mut tx: sql.Tx, watches: [viz.contract.WatchInfo]) needs { sql.Db } fails { sql.Error } {
+priv fn sync_watch_observations(mut tx: sql.Tx, watches: [viz.core.WatchInfo]) needs { sql.Db } fails { sql.Error } {
     for w in watches {
         let wid = w.id.value
         let active: u64 = if w.active { 1 } else { 0 }
@@ -325,7 +325,7 @@ priv fn sync_watch_observations(mut tx: sql.Tx, watches: [viz.contract.WatchInfo
     }
 }
 
-priv fn insert_pending_wakeups(mut tx: sql.Tx, items: [viz.server.WakeupItem]) needs { sql.Db } fails { sql.Error } {
+priv fn insert_pending_wakeups(mut tx: sql.Tx, items: [viz.core.server.WakeupItem]) needs { sql.Db } fails { sql.Error } {
     for d in items {
         let st = d.key.subscriber.thread.value
         let src_t = d.key.source.thread.value
@@ -350,7 +350,7 @@ WHERE NOT EXISTS (
     }
 }
 
-priv fn mark_wakeups_delivered_tx(mut tx: sql.Tx, keys: [viz.server.WakeupKey]) needs { sql.Db } fails { sql.Error } {
+priv fn mark_wakeups_delivered_tx(mut tx: sql.Tx, keys: [viz.core.server.WakeupKey]) needs { sql.Db } fails { sql.Error } {
     for key in keys {
         let st = key.subscriber.thread.value
         let src_t = key.source.thread.value
@@ -361,7 +361,7 @@ priv fn mark_wakeups_delivered_tx(mut tx: sql.Tx, keys: [viz.server.WakeupKey]) 
     }
 }
 
-priv fn persist_thread_usage(target: viz.contract.Target, report: viz.server.UsageReport) needs { sql.Db } fails { sql.Error } {
+priv fn persist_thread_usage(target: viz.core.Target, report: viz.core.server.UsageReport) needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
     let rev = report.revision.value
     let in_tok = report.input_tokens
@@ -385,7 +385,7 @@ WHERE excluded.revision >= thread_usage.revision
     })?
 }
 
-priv fn persist_command_plan(s: Store, plan: viz.server.Plan) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn persist_command_plan(s: Store, plan: viz.core.server.Plan) -> bool needs { sql.Db } fails { sql.Error } {
     let token = "${s.instance.value}"
     let version = plan.version()
     let reply = plan.reply_view()
@@ -493,7 +493,7 @@ priv fn persist_command_plan(s: Store, plan: viz.server.Plan) -> bool needs { sq
 
 priv fn persist_delivery_plan(
     s: Store,
-    plan: viz.server.DeliveryPlan,
+    plan: viz.core.server.DeliveryPlan,
     binding: Option<Binding> = .None,
 ) -> bool needs { sql.Db } fails { sql.Error } {
     let token = "${s.instance.value}"
@@ -643,52 +643,52 @@ priv fn persist_delivery_plan(
 }
 
 priv struct Proposal {
-    priv plan: viz.server.Plan
-    priv now: viz.contract.Timestamp
+    priv plan: viz.core.server.Plan
+    priv now: viz.core.Timestamp
     priv directory_ok: bool
-    priv repeating_next_due: Option<viz.contract.Timestamp> = .None
-    priv blobs: viz.server.BlobCheck = .Available
+    priv repeating_next_due: Option<viz.core.Timestamp> = .None
+    priv blobs: viz.core.server.BlobCheck = .Available
 }
 
 priv fn prepare(
     s: Store,
-    cmd: viz.contract.Command,
-    now: viz.contract.Timestamp,
+    cmd: viz.core.Command,
+    now: viz.core.Timestamp,
     directory_ok: bool = true,
-    repeating_next_due: Option<viz.contract.Timestamp> = .None,
-    blobs: viz.server.BlobCheck = .Available,
-) -> Proposal fails { viz.transport.Error } {
-    let plan = s.state.decide(cmd, now, viz.server.DecideContext { directory_ok, repeating_next_due, blobs })
+    repeating_next_due: Option<viz.core.Timestamp> = .None,
+    blobs: viz.core.server.BlobCheck = .Available,
+) -> Proposal fails { viz.runtime.wire.Error } {
+    let plan = s.state.decide(cmd, now, viz.core.server.DecideContext { directory_ok, repeating_next_due, blobs })
     if plan.reply_view().result == .Refused(.Capacity) { fail .Limit }
     if plan.records() {
         if !plan.reply_view().taken.is_empty() || !plan.reply_view().halted.is_empty() {
-            viz.transport.check_reply_fits(plan.reply())?
+            viz.runtime.wire.check_reply_fits(plan.reply())?
         }
         if plan.queue_snapshot_view() is .Some(q) {
             let queued_bytes: u64 = 0u64
             for item in q {
                 queued_bytes = queued_bytes.saturating_add(item.prompt.len())
             }
-            if queued_bytes > viz.transport.MAX_FRAME / 2u64 { fail .Limit }
+            if queued_bytes > viz.runtime.wire.MAX_FRAME / 2u64 { fail .Limit }
         }
     }
     Proposal { plan, now, directory_ok, repeating_next_due, blobs }
 }
 
 priv struct SubmitEffects {
-    priv reply: viz.contract.Reply
-    priv answered: Option<(viz.contract.QuestionId, viz.contract.AnswerValue)> = .None
-    priv cancelled_task: Option<(viz.contract.TaskId, viz.contract.TaskKind, viz.contract.SessionGen)> = .None
-    priv wiped_target: Option<viz.contract.Target> = .None
+    priv reply: viz.core.Reply
+    priv answered: Option<(viz.core.QuestionId, viz.core.AnswerValue)> = .None
+    priv cancelled_task: Option<(viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = .None
+    priv wiped_target: Option<viz.core.Target> = .None
 }
 
-priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
+priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
     let proposal = move first
     {
         let first_cmd = proposal.plan.reply_view().command.clone()
         if first_cmd.intent is .Send { attachments, .. } | .Queue { attachments, .. } | .EditQueue { attachments, .. } && !attachments.is_empty() {
             let (canon_cmd, canon_ok) = canonicalize_command_blobs(first_cmd)
-            let canon_blobs: viz.server.BlobCheck = if canon_ok { .Available } else { .Missing }
+            let canon_blobs: viz.core.server.BlobCheck = if canon_ok { .Available } else { .Missing }
             if canon_cmd != first_cmd || canon_blobs != proposal.blobs {
                 proposal = prepare(s, canon_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, canon_blobs)?
             }
@@ -697,17 +697,17 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
     loop {
         let version = proposal.plan.version()
         if proposal.plan.records() {
-            let added_timer: Option<viz.contract.TimerInfo> = match proposal.plan.added_timer_view() {
+            let added_timer: Option<viz.core.TimerInfo> = match proposal.plan.added_timer_view() {
                 .Some(t) => .Some(t.to_owned())
                 .None => .None
             }
             let removed_timer = proposal.plan.removed_timer()
-            let answered: Option<(viz.contract.QuestionId, viz.contract.AnswerValue)> = match proposal.plan.answered_question_view() {
+            let answered: Option<(viz.core.QuestionId, viz.core.AnswerValue)> = match proposal.plan.answered_question_view() {
                 .Some(ans) => .Some((ans.0, ans.2.clone()))
                 .None => .None
             }
             let cancelled_task = proposal.plan.cancelled_task()
-            let wiped_target: Option<viz.contract.Target> = match proposal.plan.wiped_state() {
+            let wiped_target: Option<viz.core.Target> = match proposal.plan.wiped_state() {
                 .Some((t, _, _)) => .Some(t)
                 .None => .None
             }
@@ -738,16 +738,16 @@ priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects
     }
 }
 
-priv fn submit(mut s: Store, move first: Proposal) -> viz.contract.Reply needs { sql.Db } fails { sql.Error, Error, viz.transport.Error } {
+priv fn submit(mut s: Store, move first: Proposal) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
     submit_with_effects(mut s, move first)?.reply
 }
 
 priv fn compute_repeating_due(
-    cmd: viz.contract.Command,
-    now: viz.contract.Timestamp,
+    cmd: viz.core.Command,
+    now: viz.core.Timestamp,
     mut zones: Map<str, time.TimeZone>,
     mut missing_zones: Set<str>,
-) -> Option<viz.contract.Timestamp> needs { std.sys.Fs } {
+) -> Option<viz.core.Timestamp> needs { std.sys.Fs } {
     match cmd.intent {
         .SetRepeatingTimer { name, cron, tz, .. } => match load_timezone_cached(mut zones, mut missing_zones, tz) {
             .Some(zone) => compute_repeating_next_due(name.value, cron, tz, zone, now)
@@ -759,9 +759,9 @@ priv fn compute_repeating_due(
 
 fn Store.tick_timers(
     mut s: Store,
-    now: viz.contract.Timestamp,
+    now: viz.core.Timestamp,
     mut zones: Map<str, time.TimeZone>,
-) -> Vec<(viz.contract.Target, viz.contract.TimerId)> needs { sql.Db, std.sys.Fs } fails { Error } {
+) -> Vec<(viz.core.Target, viz.core.TimerId)> needs { sql.Db, std.sys.Fs } fails { Error } {
     let .Some(next_due) = s.timers.next_due() else { return [] }
     if next_due.value > now.value { return [] }
     let needed_tzs: Vec<str> = []
@@ -775,8 +775,8 @@ fn Store.tick_timers(
     for tz in needed_tzs {
         let _ = load_timezone_cached(mut zones, mut s.missing_zones, tz)
     }
-    let skipped = Set.new<viz.contract.TimerId>()
-    let fired: Vec<(viz.contract.Target, viz.contract.TimerId)> = []
+    let skipped = Set.new<viz.core.TimerId>()
+    let fired: Vec<(viz.core.Target, viz.core.TimerId)> = []
     loop {
         let .Some(fire_plan) = s.timers.next_fire_plan(now, zones, skipped) else { break }
         let .Ok(plan) = try s.state.plan_fire_timer(
@@ -803,8 +803,8 @@ fn Store.tick_timers(
     fired
 }
 
-fn Store.drain_wakeups(mut s: Store, now: viz.contract.Timestamp) -> Vec<viz.contract.Target> needs { sql.Db } fails { Error } {
-    let targets: Vec<viz.contract.Target> = []
+fn Store.drain_wakeups(mut s: Store, now: viz.core.Timestamp) -> Vec<viz.core.Target> needs { sql.Db } fails { Error } {
+    let targets: Vec<viz.core.Target> = []
     loop {
         let .Ok(plan) = try s.state.plan_deliver_wakeup(now) else { break }
         let subscriber = match plan.action_view() {

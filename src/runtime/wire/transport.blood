@@ -1,0 +1,81 @@
+namespace viz.runtime.wire
+
+@derive(Copy, Eq, Hash, bind.Pack)
+pub struct PeerId { pub value: u64 }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Version { pub value: u64 }
+
+pub const ENVELOPE_VERSION: u8 = 1u8
+pub const VERSION: Version = Version { value: 15 }
+pub const MAX_TURNS: u64 = viz.core.LIVE_TURNS
+pub const MAX_FRAME: u64 = viz.core.MAX_BLOB_BYTES + 1_048_576
+pub const MAX_STREAMS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Error { Malformed, Limit, Truncated, Closed, Incompatible, Busy, OutOfOrder }
+
+@derive(Eq, bind.Pack)
+pub enum Request {
+    Hello(Version)
+    Submit(viz.core.Command)
+    Subscribe
+    Read(viz.core.Query)
+    Next
+    Usage(Option<viz.core.Target>)
+    Connectors
+    DiscordSend {
+        profile: Option<viz.core.DiscordProfile> = .None
+        caller: Option<viz.core.Thread> = .None
+        channel_id: u64
+        reply_to: Option<u64> = .None
+        content: str = ""
+        attachments: Vec<viz.core.BlobDigest> = []
+    }
+    DiscordRead {
+        profile: Option<viz.core.DiscordProfile> = .None
+        caller: Option<viz.core.Thread> = .None
+        channel_id: u64
+        limit: u64 = 20
+        before: Option<u64> = .None
+    }
+    DiscordReact {
+        profile: Option<viz.core.DiscordProfile> = .None
+        caller: Option<viz.core.Thread> = .None
+        channel_id: u64
+        message_id: u64
+        emoji: str
+    }
+    PutBlob { bytes: Vec<u8>, filename: str, mime: Option<str> }
+    GetBlob(viz.core.BlobDigest)
+    CleanupBlobs { retention_ns: u64 }
+}
+
+@derive(Eq, bind.Pack)
+pub enum Response {
+    Welcome(viz.core.Machine, viz.core.StoreId)
+    Incompatible
+    Busy
+    Limit
+    Reply(viz.core.Reply)
+    Snapshot(viz.core.Snapshot)
+    Events { from_seq: viz.core.SyncSeq, to_seq: viz.core.SyncSeq, deltas: Vec<viz.core.Delta> }
+    Idle
+    Page(viz.core.Page)
+    Usage(viz.core.UsageSnapshot)
+    Connectors(Vec<viz.core.ConnectorInfo>)
+    DiscordSent { message_ids: Vec<u64> }
+    DiscordMessages(Vec<viz.core.DiscordMessageView>)
+    DiscordReacted
+    DiscordError(str)
+    BlobStored(viz.core.BlobRef)
+    BlobData { info: viz.core.BlobRef, bytes: Vec<u8> }
+    BlobsCleaned { removed: u64, retained: u64 }
+    Refused(viz.core.BlobError)
+}
+
+@derive(Eq, bind.Pack)
+priv enum Message {
+    Ask(Request)
+    Answer(Response)
+}

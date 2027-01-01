@@ -21,8 +21,8 @@ pub struct ImageInfo {
 @derive(Eq, Show)
 pub enum DeliveryPart {
     Text(str)
-    ImageBlob { blob: viz.contract.BlobRef, info: ImageInfo }
-    FileFallback { blob: viz.contract.BlobRef, reason: str }
+    ImageBlob { blob: viz.core.BlobRef, info: ImageInfo }
+    FileFallback { blob: viz.core.BlobRef, reason: str }
 }
 
 pub fn is_image_mime(mime: str) -> bool {
@@ -81,7 +81,7 @@ pub fn inspect_image(bytes: [u8], mime: str) -> Option<ImageInfo> {
 }
 
 /// Decide whether an attachment delivers as a validated image or a file reference with explanation.
-pub fn prepare_attachment(blob: viz.contract.BlobRef, bytes: [u8], target_supports_image: bool) -> DeliveryPart {
+pub fn prepare_attachment(blob: viz.core.BlobRef, bytes: [u8], target_supports_image: bool) -> DeliveryPart {
     if !is_image_mime(blob.mime) {
         return .FileFallback { blob: blob.clone(), reason: "" }
     }
@@ -100,7 +100,7 @@ pub fn prepare_attachment(blob: viz.contract.BlobRef, bytes: [u8], target_suppor
     }
 }
 
-priv fn blob_label(blob: viz.contract.BlobRef) -> str {
+priv fn blob_label(blob: viz.core.BlobRef) -> str {
     if blob.filename.trim().is_empty() {
         blob.digest.value.clone()
     } else {
@@ -108,7 +108,7 @@ priv fn blob_label(blob: viz.contract.BlobRef) -> str {
     }
 }
 
-priv fn format_file_fallback_line(blob: viz.contract.BlobRef, reason: str) -> str {
+priv fn format_file_fallback_line(blob: viz.core.BlobRef, reason: str) -> str {
     let label = blob_label(blob)
     if reason.is_empty() {
         "[Attachment: $label (${blob.mime}, ${blob.size_bytes} bytes, sha256:${blob.digest.value})]"
@@ -133,8 +133,8 @@ priv fn format_fallback_notice_header(notices: [str]) -> str {
 /// and the image decodes cleanly; otherwise clear fallback notices are prepended before delivery.
 pub fn render_acp_prompt(
     prompt: str,
-    attachments: [viz.contract.AttachmentSlot],
-    blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>>,
+    attachments: [viz.core.AttachmentSlot],
+    blob_bytes: Map<viz.core.BlobDigest, Vec<u8>>,
     target_supports_image: bool,
 ) -> (Vec<acp.PromptBlock>, Vec<str>) {
     if attachments.is_empty() {
@@ -237,8 +237,8 @@ pub fn render_acp_prompt(
 /// Render a prompt with attachments to plain text for steering calls (which only accept text).
 pub fn render_plain_prompt_with_attachments(
     prompt: str,
-    attachments: [viz.contract.AttachmentSlot],
-    blob_bytes: Map<viz.contract.BlobDigest, Vec<u8>>,
+    attachments: [viz.core.AttachmentSlot],
+    blob_bytes: Map<viz.core.BlobDigest, Vec<u8>>,
 ) -> (str, Vec<str>) {
     let (blocks, notices) = render_acp_prompt(prompt, attachments, blob_bytes, false)
     let out = ""

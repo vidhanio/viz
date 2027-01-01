@@ -1,0 +1,152 @@
+namespace viz.runtime.wire
+
+test "ProtocolState tracks last_batch_full across split >64-delta same-revision batches" {
+    let client = viz.core.client.for_machine(viz.core.client.session(1u64), 1u64)
+    let proto = ProtocolState.hello()
+    let machine = viz.core.Machine { value: 1u64 }
+    let store_id = viz.core.StoreId { value: 42u64 }
+
+    assert(proto.apply_response(.Hello, .Welcome(machine, store_id), mut client)? == .Connected)
+    assert(proto.apply_response(.Subscribe, .Snapshot(viz.core.Snapshot { machine, revision: viz.core.Revision { value: 1u64 } }), mut client)? == .Snapshot)
+    assert(!proto.last_batch_full)
+
+    // Batch 1: 64 deltas (MAX_DELTAS_PER_BATCH) at the SAME revision (2).
+    // Even though revision already reached 2 on the first batch, last_batch_full MUST be true!
+    let target = viz.core.Target { project: .Some(viz.core.Project { value: 1u64 }), thread: viz.core.Thread { value: 1u64 } }
+    let batch1: Vec<viz.core.Delta> = Vec.with_capacity(viz.core.MAX_DELTAS_PER_BATCH)
+    for i in 1u64..=viz.core.MAX_DELTAS_PER_BATCH {
+        batch1.push(.Notice(viz.core.NoticeEntry {
+            target,
+            severity: .Info,
+            title: "n-$i",
+            harness: "alpha",
+            model: .None,
+            session_gen: viz.core.SessionGen { value: 1u64 },
+            background: false,
+            created_at: viz.core.Timestamp { value: 10u64 },
+        }))
+    }
+    proto.mark_waiting(.Next)
+    assert(proto.apply_response(.Next, .Events {
+        from_seq: viz.core.SyncSeq { value: 0u64 },
+        to_seq: viz.core.SyncSeq { value: 64u64 },
+        deltas: batch1,
+    }, mut client)? == .Event)
+    assert(proto.last_batch_full)
+
+    // Batch 2: remaining 6 deltas (< 64) at the same revision -> last_batch_full clears to false!
+    let batch2: Vec<viz.core.Delta> = []
+    for i in 65u64..=70u64 {
+        batch2.push(.Notice(viz.core.NoticeEntry {
+            target,
+            severity: .Info,
+            title: "n-$i",
+            harness: "alpha",
+            model: .None,
+            session_gen: viz.core.SessionGen { value: 1u64 },
+            background: false,
+            created_at: viz.core.Timestamp { value: 10u64 },
+        }))
+    }
+    proto.mark_waiting(.Next)
+    assert(proto.apply_response(.Next, .Events {
+        from_seq: viz.core.SyncSeq { value: 64u64 },
+        to_seq: viz.core.SyncSeq { value: 70u64 },
+        deltas: batch2,
+    }, mut client)? == .Event)
+    assert(!proto.last_batch_full)
+    assert(client.snapshot().notices.len() == 64u64 || client.snapshot().notices.len() == 70u64)
+}
+
+test "ProtocolState.expect_ready refuses unready and in-flight requests" {
+    let client = viz.core.client.for_machine(viz.core.client.session(1u64), 1u64)
+    let proto = ProtocolState.hello()
+    assert((try proto.expect_ready()) == .Err(.OutOfOrder))
+
+    let machine = viz.core.Machine { value: 1u64 }
+    let store_id = viz.core.StoreId { value: 7u64 }
+    assert(proto.apply_response(.Hello, .Welcome(machine, store_id), mut client)? == .Connected)
+    assert((try proto.expect_ready()).is_ok())
+
+    proto.mark_waiting(.Subscribe)
+    assert((try proto.expect_ready()) == .Err(.Busy))
+}
+
+test "ProtocolState correlates Submit replies strictly by operation id and command hash" {
+    let client = viz.core.client.for_machine(viz.core.client.session(1u64), 1u64)
+    let proto = ProtocolState.hello()
+    let machine = viz.core.Machine { value: 1u64 }
+    let store_id = viz.core.StoreId { value: 7u64 }
+    assert(proto.apply_response(.Hello, .Welcome(machine, store_id), mut client)? == .Connected)
+
+    let cmd = client.create(viz.core.Target.all())
+    let other_op = viz.core.Command {
+        id: viz.core.Operation { session: cmd.id.session, sequence: cmd.id.sequence + 1 }
+        machine
+        target: cmd.target
+        intent: cmd.intent.clone()
+    }
+    let tampered_hash = viz.core.Command {
+        id: cmd.id
+        machine
+        target: cmd.target
+        intent: .StartThread("tampered", .None)
+    }
+
+    let expected = ExpectedReply.from_request(.Submit(cmd.clone()))
+    assert(try {
+        let _ = proto.apply_response(expected, .Reply(viz.core.Reply {
+            command: other_op
+            result: .Accepted(viz.core.Revision { value: 1 })
+        }), mut client)?
+        false
+    } catch {
+        Error.OutOfOrder => true
+        _ => ?
+    })
+    let expected2 = ExpectedReply.from_request(.Submit(cmd.clone()))
+    assert(try {
+        let _ = proto.apply_response(expected2, .Reply(viz.core.Reply {
+            command: tampered_hash
+            result: .Accepted(viz.core.Revision { value: 1 })
+        }), mut client)?
+        false
+    } catch {
+        Error.OutOfOrder => true
+        _ => ?
+    })
+    let expected3 = ExpectedReply.from_request(.Submit(cmd.clone()))
+    assert(proto.apply_response(expected3, .Reply(viz.core.Reply {
+        command: cmd
+        result: .Accepted(viz.core.Revision { value: 1 })
+    }), mut client)? == .Reply)
+}
+
+test "decode_get_blob verifies digest, size, and payload SHA-256 integrity" {
+    let good_bytes = std.bytes.of_str("authentic payload bytes")
+    let good_digest = viz.core.BlobDigest.from_bytes(good_bytes.view_of())
+    let other_digest = viz.core.BlobDigest.from_bytes(std.bytes.of_str("other bytes"))
+    let good_ref = viz.core.BlobRef {
+        digest: good_digest.clone(),
+        size_bytes: good_bytes.len(),
+        mime: "text/plain",
+        filename: "good.txt",
+    }
+
+    // Authentic response succeeds.
+    let got = decode_get_blob(good_digest, .BlobData { info: good_ref.clone(), bytes: good_bytes.clone() })?
+    assert(got.info == good_ref && got.bytes == good_bytes)
+
+    // Wrong metadata digest fails DigestMismatch.
+    let wrong_meta = viz.core.BlobRef { digest: other_digest.clone(), ..good_ref.clone() }
+    assert((try decode_get_blob(good_digest, .BlobData { info: wrong_meta, bytes: good_bytes.clone() })) is .Err(.DigestMismatch))
+
+    // Wrong metadata size_bytes fails DigestMismatch.
+    let wrong_size = viz.core.BlobRef { size_bytes: good_bytes.len() + 1u64, ..good_ref.clone() }
+    assert((try decode_get_blob(good_digest, .BlobData { info: wrong_size, bytes: good_bytes.clone() })) is .Err(.DigestMismatch))
+
+    // Tampered payload bytes with matching length and claimed digest fail DigestMismatch!
+    let tampered = std.bytes.of_str("TAMPERED! payload bytes")
+    assert(tampered.len() == good_bytes.len())
+    assert((try decode_get_blob(good_digest, .BlobData { info: good_ref, bytes: tampered })) is .Err(.DigestMismatch))
+}
