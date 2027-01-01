@@ -7,6 +7,7 @@ Do not write to `README.md` during the rebuild; keep [plan.md](plan.md) as the s
 
 - Follow `$blood` (`~/.agents/skills/blood/SKILL.md`); verify 0.0.30 APIs in `nix develop` with `blood guide`, `blood map --sig`, and `blood pkg search`.
 - Check Blood's stdlib and official packages before writing any helper or subsystem.
+- Reference Blood codebases for idiomatic design and style: [switchblade](https://github.com/anomalyco/switchblade), [bleed](https://github.com/anomalyco/bleed), [crypt](https://github.com/anomalyco/crypt), [blood-p2p](https://github.com/anomalyco/blood-p2p), and [blood-sound](https://github.com/anomalyco/blood-sound).
 - Commands live in [justfile](justfile). Finish every change with `just gate` (0 lint findings), plus `nix build .#default --no-link` when manifests, lockfiles, or Nix files change.
 
 ## How to Think About This Codebase
