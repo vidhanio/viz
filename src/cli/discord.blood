@@ -63,18 +63,9 @@ fn discord_send_command(
 ) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { Exit, std.sys.IoError } {
     let text = read_prompt(prompt, attachments.len > 0)?
     let batch = ingest_attachments(attachments, mut link)?
-    let profile: Option<str> = match profile_arg {
-        .Some(p) => .Some(p.value.clone())
-        .None => .None
-    }
-    let caller: Option<u64> = match caller_arg {
-        .Some(c) => .Some(c.value)
-        .None => .None
-    }
-    let reply_to: Option<u64> = match reply_arg {
-        .Some(r) => .Some(r.value)
-        .None => .None
-    }
+    let profile = profile_arg.clone().map { move p => p.value }
+    let caller = caller_arg.map { move c => c.value }
+    let reply_to = reply_arg.map { move r => r.value }
     let ids = link.discord_send(
         profile,
         caller,
@@ -161,18 +152,9 @@ fn discord_read_command(
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let profile: Option<str> = match profile_arg {
-        .Some(p) => .Some(p.value.clone())
-        .None => .None
-    }
-    let caller: Option<u64> = match caller_arg {
-        .Some(c) => .Some(c.value)
-        .None => .None
-    }
-    let before: Option<u64> = match before_arg {
-        .Some(b) => .Some(b.value)
-        .None => .None
-    }
+    let profile = profile_arg.clone().map { move p => p.value }
+    let caller = caller_arg.map { move c => c.value }
+    let before = before_arg.map { move b => b.value }
     let msgs = link.discord_read(profile, caller, place.channel_id, limit, before) catch {
         err => return report_discord_failure(err)
     }
@@ -206,14 +188,8 @@ fn discord_react_command(
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let profile: Option<str> = match profile_arg {
-        .Some(p) => .Some(p.value.clone())
-        .None => .None
-    }
-    let caller: Option<u64> = match caller_arg {
-        .Some(c) => .Some(c.value)
-        .None => .None
-    }
+    let profile = profile_arg.clone().map { move p => p.value }
+    let caller = caller_arg.map { move c => c.value }
     link.discord_react(profile, caller, place.channel_id, message.value, emoji) catch {
         err => return report_discord_failure(err)
     }

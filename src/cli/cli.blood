@@ -5,9 +5,11 @@ priv enum PromptReadError {
     InvalidUtf8 { at: u64 }
     Empty
     TooLarge
+    ContainsNul
 }
 
 priv fn validate_prompt_text(text: str, allow_empty: bool = false) -> str fails { PromptReadError } {
+    if text.contains("\0") { fail .ContainsNul }
     if !allow_empty && text.trim().is_empty() { fail .Empty }
     if text.len() > viz.core.MAX_PROMPT_BYTES { fail .TooLarge }
     text.clone()
@@ -43,6 +45,10 @@ priv fn read_prompt(prompt: PromptSource, allow_empty: bool = false) -> str need
                     std.sys.Stdio.eprintln("prompt on stdin exceeds maximum size (${viz.core.MAX_PROMPT_BYTES} bytes)")
                     fail Exit { code: EXIT_USAGE }
                 }
+                PromptReadError.ContainsNul => {
+                    std.sys.Stdio.eprintln("prompt on stdin must not contain NUL bytes")
+                    fail Exit { code: EXIT_USAGE }
+                }
             }
         }
         .Text(value) => {
@@ -55,42 +61,31 @@ priv fn read_prompt(prompt: PromptSource, allow_empty: bool = false) -> str need
                     std.sys.Stdio.eprintln("prompt exceeds maximum size (${viz.core.MAX_PROMPT_BYTES} bytes)")
                     fail Exit { code: EXIT_USAGE }
                 }
+                PromptReadError.ContainsNul => {
+                    std.sys.Stdio.eprintln("prompt must not contain NUL bytes")
+                    fail Exit { code: EXIT_USAGE }
+                }
                 PromptReadError.InvalidUtf8 { .. } => fail Exit { code: EXIT_USAGE }
             }
         }
     }
 }
 
-/// Validates and materializes `RunArgs.prompt` (reading stdin if `-`) BEFORE any
-/// network dial, attachment upload, worktree creation, or thread allocation occurs.
+/// Validates and materializes `RunArgs.prompt` (reading stdin if `-` and resolving
+/// slash escapes once) BEFORE any network dial, attachment upload, worktree creation,
+/// or thread allocation occurs.
 priv fn prevalidate_run_args(move args: RunArgs) -> RunArgs needs { std.sys.Stdio } fails { Exit, std.sys.IoError } {
     let raw_prompt = read_prompt(args.prompt)?
     let resolved = match resolve_run_prompt(raw_prompt, args.force_agent) {
         .Ok(p) => p
         .Err(code) => fail Exit { code }
     }
-    let validated = validate_prompt_text(resolved) catch {
-        PromptReadError.Empty => {
-            std.sys.Stdio.eprintln("prompt must be non-empty")
-            fail Exit { code: EXIT_USAGE }
-        }
-        PromptReadError.TooLarge => {
-            std.sys.Stdio.eprintln("prompt exceeds maximum size (${viz.core.MAX_PROMPT_BYTES} bytes)")
-            fail Exit { code: EXIT_USAGE }
-        }
-        PromptReadError.InvalidUtf8 { .. } => fail Exit { code: EXIT_USAGE }
+    if resolved.trim().is_empty() {
+        std.sys.Stdio.eprintln("prompt must be non-empty")
+        fail Exit { code: EXIT_USAGE }
     }
-    RunArgs {
-        prompt: .Text(validated),
-        project: args.project,
-        title: args.title,
-        parent: args.parent,
-        cwd: args.cwd,
-        selection: args.selection,
-        attachments: args.attachments,
-        force_agent: args.force_agent,
-        detach: args.detach,
-    }
+    args.prompt = .Text(move resolved)
+    move args
 }
 
 /// Loops `link.refresh` after `link.perform` until the server's delta batch is
@@ -185,7 +180,7 @@ priv fn execute(
         .Timer(action) => timer_command(action, json, mut link, mut client)?
         .Bot(action) => bot_command(action, json, mut link, mut client)?
         .Watch(action) => watch_command(action, json, mut link, mut client)?
-        .Wait { targets, mode, brief, timeout_ns } => return wait_command(targets, mode, brief, timeout_ns, if json { .Json } else { .Plain }, deadline, mut link, mut client)?
+        .Wait { targets, mode, brief, .. } => return wait_command(targets, mode, brief, if json { .Json } else { .Plain }, deadline, mut link, mut client)?
         .Message { from, to, text } => message_command(from, to, text, json, mut link, mut client)?
         .Blob(action) => return blob_command(action, json, mut link)?
         .Connectors => connectors_command(json, mut link)?
@@ -393,12 +388,7 @@ fn prepare_worktree_run(
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")
             .Err(EXIT_REFUSED)
         }
-        viz.runtime.wire.Failure.Incompatible(reason) => .Err(report_connection_failure(.Incompatible(reason), link.recent_stderr(), ""))
-        viz.runtime.wire.Failure.TimedOut => .Err(report_connection_failure(.TimedOut, link.recent_stderr(), ""))
-        viz.runtime.wire.Failure.Lost => .Err(report_connection_failure(.Lost, link.recent_stderr(), ""))
-        viz.runtime.wire.Failure.Denied(reason) => .Err(report_connection_failure(.Denied(reason), link.recent_stderr(), ""))
-        viz.runtime.wire.Failure.Capacity => .Err(report_connection_failure(.Capacity, link.recent_stderr(), ""))
-        viz.runtime.wire.Failure.Refused => .Err(report_connection_failure(.Refused, link.recent_stderr(), ""))
+        err => .Err(report_connection_failure(err, link.recent_stderr(), ""))
     }
     match move prep_res {
         .Ok((planned, project_cwd, batch)) => .Ok(PreparedWorktreeRun {
@@ -429,12 +419,7 @@ fn PreparedWorktreeRun.allocate_thread(
     let alloc_res: Result<(Option<u64>, u64), u8> = try {
         .Ok(commit_thread_target(planned, mut link, mut client)?)
     } catch {
-        viz.runtime.wire.Failure.Incompatible(reason) => .Err(report_connection_failure(.Incompatible(reason), link.recent_stderr(), ""))
-        viz.runtime.wire.Failure.TimedOut => .Err(report_connection_failure(.TimedOut, link.recent_stderr(), ""))
-        viz.runtime.wire.Failure.Lost => .Err(report_connection_failure(.Lost, link.recent_stderr(), ""))
-        viz.runtime.wire.Failure.Denied(reason) => .Err(report_connection_failure(.Denied(reason), link.recent_stderr(), ""))
-        viz.runtime.wire.Failure.Capacity => .Err(report_connection_failure(.Capacity, link.recent_stderr(), ""))
-        viz.runtime.wire.Failure.Refused => .Err(report_connection_failure(.Refused, link.recent_stderr(), ""))
+        err => .Err(report_connection_failure(err, link.recent_stderr(), ""))
     }
     match alloc_res {
         .Ok((project_id, thread_id)) => .Ok(AllocatedWorktreeRun {

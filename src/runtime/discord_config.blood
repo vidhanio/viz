@@ -137,7 +137,8 @@ pub fn DiscordTomlConfig.to_access_policy(c: DiscordTomlConfig) -> DiscordAccess
 /// (merging and deduping `owners`).
 fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> fails { ConfigError } {
     let .Some(connectors_val) = root.get("connectors") else { return [] }
-    let _ = toml_expect_table(connectors_val, "connectors", "connectors")?
+    let conn_entries = toml_expect_table(connectors_val, "connectors", "connectors")?
+    toml_check_allowed_keys(conn_entries, "connectors", ["discord"])?
     let .Some(discord_val) = connectors_val.get("discord") else { return [] }
     let section = "connectors.discord"
     let entries = toml_expect_table(discord_val, section, section)?

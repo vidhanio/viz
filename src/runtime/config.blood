@@ -282,17 +282,10 @@ priv fn parse_acp_version(section: str, raw: u64) -> acp.Version fails { ConfigE
     }
 }
 
-priv fn table_child_names(root: toml.Value, key: str) -> Vec<str> fails { ConfigError } {
-    let .Some(val) = root.get(key) else { return [] }
-    let entries = toml_expect_table(val, key, key)?
-    let names: Vec<str> = Vec.with_capacity(entries.len)
-    for entry in entries {
-        if entry.key.trim().is_empty() || entry.key.contains("\0") || entry.key.contains(".") {
-            fail .InvalidField { section: key.clone(), field: "name", detail: "invalid section entry name" }
-        }
-        names.push(entry.key.clone())
+priv fn validate_section_entry_name(section: str, name: str) fails { ConfigError } {
+    if name.trim().is_empty() || name.contains("\0") || name.contains(".") {
+        fail .InvalidField { section: section.clone(), field: "name", detail: "invalid section entry name" }
     }
-    names
 }
 
 priv fn read_harness_env(table: toml.Value, section: str) -> Vec<(str, str)> fails { ConfigError } {
@@ -339,11 +332,20 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             }
         }
     }
-    let harness_names = table_child_names(root, "harnesses")?
-    let preset_names = table_child_names(root, "presets")?
-    if harness_names.is_empty() {
-        if !preset_names.is_empty() {
+    let harness_entries: Vec<toml.Entry> = match root.get("harnesses") {
+        .Some(val) => toml_expect_table(val, "harnesses", "harnesses")?.to_vec()
+        .None => []
+    }
+    let preset_entries: Vec<toml.Entry> = match root.get("presets") {
+        .Some(val) => toml_expect_table(val, "presets", "presets")?.to_vec()
+        .None => []
+    }
+    if harness_entries.is_empty() {
+        if !preset_entries.is_empty() {
             fail .InvalidField { section: "presets", field: "presets", detail: "presets require at least one [harnesses.<name>] entry" }
+        }
+        if root.get("default_harness").is_some() {
+            fail .InvalidField { section: "root", field: "default_harness", detail: "default_harness requires [harnesses.*]" }
         }
         let .Some(harness_val) = root.get("harness") else {
             fail .MissingField { section: "root", field: "harness" }
@@ -374,16 +376,16 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
     if root.get("harness").is_some() {
         fail .InvalidField { section: "root", field: "harness", detail: "cannot mix top-level harness with [harnesses.*]" }
     }
-    let .Some(harnesses_tbl) = root.get_table("harnesses") else {
-        fail .InvalidField { section: "harnesses", field: "harnesses", detail: "expected TOML table" }
+    if root.get("acp_version").is_some() {
+        fail .InvalidField { section: "root", field: "acp_version", detail: "cannot mix top-level acp_version with [harnesses.*]; set acp_version per harness" }
     }
-    let harnesses: Vec<viz.core.HarnessSpec> = Vec.with_capacity(harness_names.len())
+    let harnesses: Vec<viz.core.HarnessSpec> = Vec.with_capacity(harness_entries.len())
     let endpoints: Map<viz.core.HarnessName, HarnessEndpoint> = Map.new()
-    for raw_name in harness_names {
+    for entry in harness_entries {
+        let raw_name = entry.key
+        validate_section_entry_name("harnesses", raw_name)?
         let section = "harnesses.$raw_name"
-        let .Some(h_val) = harnesses_tbl.get(raw_name) else {
-            fail .InvalidField { section, field: raw_name.clone(), detail: "expected TOML table" }
-        }
+        let h_val = entry.value
         let h_entries = toml_expect_table(h_val, section, raw_name)?
         toml_check_allowed_keys(h_entries, section, [
             "program", "args", "env", "acp_version",
@@ -463,44 +465,39 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
         harnesses
         presets: []
     }
-    if !preset_names.is_empty() {
-        let .Some(presets_tbl) = root.get_table("presets") else {
-            fail .InvalidField { section: "presets", field: "presets", detail: "expected TOML table" }
+    for entry in preset_entries {
+        let raw_preset = entry.key
+        validate_section_entry_name("presets", raw_preset)?
+        let section = "presets.$raw_preset"
+        let p_val = entry.value
+        let p_entries = toml_expect_table(p_val, section, raw_preset)?
+        toml_check_allowed_keys(p_entries, section, ["harness", "model", "effort"])?
+        let h_opt = toml_opt_non_empty_str(p_val, section, "harness")?
+        let m_opt = toml_opt_non_empty_str(p_val, section, "model")?
+        let e_opt = toml_opt_non_empty_str(p_val, section, "effort")?
+        if h_opt.is_none() && m_opt.is_none() && e_opt.is_none() {
+            fail .InvalidField { section, field: raw_preset.clone(), detail: "preset must specify harness, model, or effort" }
         }
-        for raw_preset in preset_names {
-            let section = "presets.$raw_preset"
-            let .Some(p_val) = presets_tbl.get(raw_preset) else {
-                fail .InvalidField { section, field: raw_preset.clone(), detail: "expected TOML table" }
-            }
-            let p_entries = toml_expect_table(p_val, section, raw_preset)?
-            toml_check_allowed_keys(p_entries, section, ["harness", "model", "effort"])?
-            let h_opt = toml_opt_non_empty_str(p_val, section, "harness")?
-            let m_opt = toml_opt_non_empty_str(p_val, section, "model")?
-            let e_opt = toml_opt_non_empty_str(p_val, section, "effort")?
-            if h_opt.is_none() && m_opt.is_none() && e_opt.is_none() {
-                fail .InvalidField { section, field: raw_preset.clone(), detail: "preset must specify harness, model, or effort" }
-            }
-            let sel = viz.core.AgentSelection {
-                harness: h_opt.map { move h => viz.core.HarnessName { value: h } }
-                model: m_opt.map { move m => viz.core.ModelName { value: m } }
-                effort: e_opt.map { move e => viz.core.EffortLevel { value: e } }
-            }
-            if sel.harness is .Some(h) && agents.find_harness(h).is_none() {
-                fail .InvalidField { section, field: "harness", detail: "references unknown harness" }
-            }
-            if agents.effective_harness(sel) is .Some(h) && agents.find_harness(h) is .Some(hs) {
-                if sel.model is .Some(m) && !hs.models.is_empty() && !hs.models.contains(m) {
-                    fail .InvalidField { section, field: "model", detail: "model not supported by target harness" }
-                }
-                if sel.effort is .Some(e) && !hs.efforts.is_empty() && !hs.efforts.contains(e) {
-                    fail .InvalidField { section, field: "effort", detail: "effort not supported by target harness" }
-                }
-            }
-            agents.presets.push(viz.core.PresetSpec {
-                name: viz.core.PresetName { value: raw_preset.clone() }
-                selection: sel
-            })
+        let sel = viz.core.AgentSelection {
+            harness: h_opt.map { move h => viz.core.HarnessName { value: h } }
+            model: m_opt.map { move m => viz.core.ModelName { value: m } }
+            effort: e_opt.map { move e => viz.core.EffortLevel { value: e } }
         }
+        if sel.harness is .Some(h) && agents.find_harness(h).is_none() {
+            fail .InvalidField { section, field: "harness", detail: "references unknown harness" }
+        }
+        if agents.effective_harness(sel) is .Some(h) && agents.find_harness(h) is .Some(hs) {
+            if sel.model is .Some(m) && !hs.models.is_empty() && !hs.models.contains(m) {
+                fail .InvalidField { section, field: "model", detail: "model not supported by target harness" }
+            }
+            if sel.effort is .Some(e) && !hs.efforts.is_empty() && !hs.efforts.contains(e) {
+                fail .InvalidField { section, field: "effort", detail: "effort not supported by target harness" }
+            }
+        }
+        agents.presets.push(viz.core.PresetSpec {
+            name: viz.core.PresetName { value: raw_preset.clone() }
+            selection: sel
+        })
     }
     let .Some(default_ep) = endpoints.lookup(default_harness) else {
         fail .InvalidField { section: "root", field: "default_harness", detail: "missing endpoint for default harness" }

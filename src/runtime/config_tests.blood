@@ -498,6 +498,22 @@ id = 2
 host = "box.example.com"
 """)) is .Err(.InvalidField { section: "machines.Local", field: "name", .. })
 
+    // Ignored / conflicting top-level settings and misspelled connectors fail fast.
+    assert (try parse_settings_toml("""
+harness = "/bin/agent"
+default_harness = "missing"
+""")) is .Err(.InvalidField { section: "root", field: "default_harness", .. })
+    assert (try parse_settings_toml("""
+acp_version = 99
+[harnesses.alpha]
+program = "/bin/alpha"
+""")) is .Err(.InvalidField { section: "root", field: "acp_version", .. })
+    assert (try parse_settings_toml("""
+harness = "/bin/agent"
+[connectors.disocrd.ops]
+token_env = "VIZ_TOKEN"
+""")) is .Err(.UnknownKey { section: "connectors", field: "disocrd" })
+
     // load_configured_machines returns (Machine 1, []) when config file is missing, and parses when present.
     provide { std.sys.MemFs } {
         let (missing_m, missing_remotes) = load_configured_machines("/does/not/exist.toml")?

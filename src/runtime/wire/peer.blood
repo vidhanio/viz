@@ -38,6 +38,7 @@ pub struct BlobCleanupResult {
 
 @derive(Copy, Eq, Show)
 pub enum BlobFailure {
+    TimedOut
     Lost
     Capacity
     TooLarge
@@ -812,6 +813,7 @@ pub fn PeerLink.put_blob(
         link.receive_response()?
     } catch {
         PeerError.Limit | PeerError.Busy => fail .Capacity
+        PeerError.TimedOut => fail .TimedOut
         _ => fail .Lost
     }
     decode_put_blob(move res)?
@@ -826,6 +828,7 @@ pub fn PeerLink.get_blob(
         link.receive_response()?
     } catch {
         PeerError.Limit | PeerError.Busy => fail .Capacity
+        PeerError.TimedOut => fail .TimedOut
         _ => fail .Lost
     }
     decode_get_blob(digest, move res)?
@@ -840,6 +843,7 @@ pub fn PeerLink.cleanup_blobs(
         link.receive_response()?
     } catch {
         PeerError.Limit | PeerError.Busy => fail .Capacity
+        PeerError.TimedOut => fail .TimedOut
         _ => fail .Lost
     }
     decode_cleanup_blobs(move res)?

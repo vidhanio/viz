@@ -492,9 +492,8 @@ fn wait_command(
     targets: Vec<TargetRef>,
     mode: WaitMode,
     brief: bool,
-    timeout_ns: Option<u64>,
     format: OutputFormat,
-    deadline_opt: Option<u64>,
+    deadline: Option<u64>,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
@@ -504,13 +503,6 @@ fn wait_command(
         let t = c.locate(key.as_key())?
         let pair = (t.project_u64(), t.thread.value)
         if !resolved.contains(pair) { resolved.push(pair) }
-    }
-    let deadline: Option<u64> = match deadline_opt {
-        .Some(end_ns) => .Some(end_ns)
-        .None => match timeout_ns {
-            .Some(dur) => .Some(std.u64.saturating_add(std.sys.Clock.now(), dur))
-            .None => .None
-        }
     }
     loop {
         let metas: Vec<WaitThreadMeta> = []

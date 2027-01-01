@@ -52,6 +52,10 @@ priv fn report_blob_failure(err: viz.runtime.wire.BlobFailure, context: str) -> 
             std.sys.Stdio.eprintln("$context: server busy or frame size limit exceeded")
             EXIT_REFUSED
         }
+        .TimedOut => {
+            std.sys.Stdio.eprintln("timed out while transferring blob")
+            EXIT_TIMEOUT
+        }
         .Lost => {
             std.sys.Stdio.eprintln("connection lost while transferring blob")
             EXIT_CONNECTION

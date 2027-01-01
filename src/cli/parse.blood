@@ -137,10 +137,11 @@ priv fn resolve_scope(move thread: Option<TargetRef>, move project: Option<Targe
     else { .All }
 }
 
-@derive(Copy, Eq)
-priv struct ParseContext {
-    priv is_remote: bool
-    priv json: bool
+priv fn is_remote_machine(machine: Option<MachineArg>) -> bool {
+    match machine {
+        .Some(m) => std.text.ascii_lower_str(m.value) != "local"
+        .None => false
+    }
 }
 
 priv fn validate_project(
@@ -148,20 +149,20 @@ priv fn validate_project(
     cmd: cli.CmdId,
     move action: ProjectAction,
     move machine: Option<MachineArg>,
-    ctx: ParseContext,
+    json: bool,
     cwd: Option<str>,
 ) -> Parsed fails { ParseError } {
     match move action {
         .List { all_machines: true } => {
             check_all_machines(s, cmd, machine, .None)?
-            .Federated { command: .ProjectList, json: ctx.json }
+            .Federated { command: .ProjectList, json }
         }
         .Create { dir, name } => {
             check_non_blank(s, cmd, name, "NAME")?
             let resolved_dir: DirArg = match dir {
                 .Some(d) => d
                 .None => {
-                    if ctx.is_remote { refuse(s, cmd, "missing --dir PATH (required when targeting a remote --machine)")? }
+                    if is_remote_machine(machine) { refuse(s, cmd, "missing --dir PATH (required when targeting a remote --machine)")? }
                     let .Some(path) = cwd else {
                         refuse(s, cmd, "missing --dir PATH (current directory is unavailable)")?
                         return .Serve
@@ -176,17 +177,17 @@ priv fn validate_project(
                 }
             }
             check_abs_dir(s, cmd, resolved_dir)?
-            .Client { machine, command: .Project(.Create { dir: .Some(resolved_dir), name }), json: ctx.json }
+            .Client { machine, command: .Project(.Create { dir: .Some(resolved_dir), name }), json }
         }
         .Rename { project, name } => {
             check_non_blank(s, cmd, name, "NAME")?
-            .Client { machine, command: .Project(.Rename { project, name }), json: ctx.json }
+            .Client { machine, command: .Project(.Rename { project, name }), json }
         }
         .Move { dir, project } => {
             check_abs_dir(s, cmd, dir)?
-            .Client { machine, command: .Project(.Move { dir, project }), json: ctx.json }
+            .Client { machine, command: .Project(.Move { dir, project }), json }
         }
-        other => .Client { machine, command: .Project(move other), json: ctx.json }
+        other => .Client { machine, command: .Project(move other), json }
     }
 }
 
@@ -230,10 +231,7 @@ priv fn validate_thread(
 priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: CallerEnv, cwd: Option<str>) -> Parsed fails { ParseError } {
     let json = decoded.json
     let machine = decoded.machine
-    let is_remote = match machine {
-        .Some(m) => std.text.ascii_lower_str(m.value) != "local"
-        .None => false
-    }
+    let is_remote = is_remote_machine(machine)
     let effective_caller: CallerEnv = if is_remote { .Absent } else { caller }
     match decoded.action {
         .Server { action } => match move action {
@@ -360,7 +358,7 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
         }
         .Models { harness } => .Client { machine, command: .Models { harness }, json }
         .Usage { thread, project } => .Client { machine, command: .Usage { scope: resolve_scope(move thread, move project) }, json }
-        .Project { action } => validate_project(s, cmd, move action, move machine, ParseContext { is_remote, json }, cwd)?
+        .Project { action } => validate_project(s, cmd, move action, move machine, json, cwd)?
         .Thread { action } => .Client { machine, command: .Thread(validate_thread(s, cmd, move action, is_remote, cwd, effective_caller)?), json }
         .Timer { action } => {
             match action {

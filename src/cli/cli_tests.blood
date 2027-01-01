@@ -1616,5 +1616,13 @@ test "centralized exit codes map communication timeouts to 124 and viz wait writ
         assert(pre_code == EXIT_USAGE)
         assert(std.sys.Stdio.Capture.stdout_text()?.is_empty())
         assert(std.sys.Stdio.Capture.stderr_text()?.contains("non-empty"))
+
+        // prevalidate_run_args resolves escaped leading slashes ONCE (not twice!) and rejects embedded NUL.
+        let escaped_stop = prevalidate_run_args(RunArgs { prompt: .Text("//stop"), project: .None, title: .None, parent: .None, detach: false })?
+        assert(escaped_stop.prompt == .Text("/stop"))
+        let escaped_unc = prevalidate_run_args(RunArgs { prompt: .Text("///server/share"), project: .None, title: .None, parent: .None, detach: false })?
+        assert(escaped_unc.prompt == .Text("//server/share"))
+        assert((try validate_prompt_text("hello\0world")) is .Err(.ContainsNul))
+        assert(report_blob_failure(.TimedOut, "upload") == EXIT_TIMEOUT)
     }
 }

@@ -423,14 +423,10 @@ priv fn project_cwd_of(c: viz.core.client.Client, project_id: u64) -> Option<str
 }
 
 fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
-    let raw_prompt = read_prompt(args.prompt)?
-    let prompt = match resolve_run_prompt(raw_prompt, args.force_agent) {
-        .Ok(p) => p
-        .Err(code) => return code
-    }
-    if prompt.trim().is_empty() {
-        std.sys.Stdio.eprintln("prompt must be non-empty")
-        return EXIT_USAGE
+    // Prompt was already read and slash-resolved once by `prevalidate_run_args`.
+    let prompt = match args.prompt {
+        .Text(p) => p.clone()
+        .Stdin => read_prompt(.Stdin)?
     }
     let planned = plan_thread_target(c, args.project, args.title, args.parent)?
     validate_selection(c, args.selection)?

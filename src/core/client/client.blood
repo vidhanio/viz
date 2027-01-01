@@ -50,6 +50,9 @@ pub fn Client.send(mut c: Client, thread: viz.core.Thread, prompt: str) -> viz.c
 pub fn Client.disconnect(mut c: Client) {
     c.connected = false
     c.resync = true
+    for id in c.answer_attempts.keys_view() {
+        let _ = c.outstanding.remove(id)
+    }
     c.answer_tracker = AnswerTracker.new()
     c.answer_attempts.clear()
 }

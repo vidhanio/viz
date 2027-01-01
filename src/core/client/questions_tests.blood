@@ -323,6 +323,8 @@ test "Client.disconnect resets pending answer attempts so reconnect can retry sa
     let .Some(first_cmd) = c.answer(t, q, .AllowOption("yes")) else { assert false; return }
     assert(c.answer(t, q, .Decline).is_none())
     c.disconnect()
+    // Superseded answer operation is retired so it cannot be retried after reconnect.
+    assert((try c.retry(first_cmd.id)).is_err())
     c.reconnect()
     c.observe(snap)
 
