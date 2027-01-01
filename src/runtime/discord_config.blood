@@ -8,12 +8,6 @@ namespace viz.runtime
 /// Default maximum consecutive bot-to-bot replies allowed per channel.
 pub const DISCORD_DEFAULT_MAX_BOT_HOPS: u64 = 3u64
 
-/// Maximum number of `[connectors.discord.<name>]` sections permitted in one config file.
-pub const DISCORD_MAX_CONNECTORS: u64 = 32u64
-
-/// Maximum byte length of a Discord connector slug (`<name>`).
-pub const DISCORD_MAX_SLUG_LEN: u64 = 64u64
-
 /// Maximum entries allowed in each snowflake allowlist (`owners`, `allowed_users`, `allowed_channels`).
 pub const DISCORD_MAX_ID_LIST: u64 = 256u64
 
@@ -122,8 +116,8 @@ pub fn parse_discord_configs_value(root: toml.Value) -> Vec<DiscordTomlConfig> f
             }
         }
     }
-    if profile_count > DISCORD_MAX_CONNECTORS {
-        fail .LimitExceeded("too many Discord connectors (max $DISCORD_MAX_CONNECTORS)")
+    if profile_count > viz.contract.MAX_CONNECTORS {
+        fail .LimitExceeded("too many Discord connectors (max ${viz.contract.MAX_CONNECTORS})")
     }
 
     let configs: Vec<DiscordTomlConfig> = []
@@ -153,7 +147,7 @@ pub fn load_discord_configs_file(path: str) -> Vec<DiscordTomlConfig> needs { st
 
 priv fn dcfg_validate_slug(raw: str) -> str fails { DiscordConfigError } {
     if !viz.contract.is_valid_discord_profile(raw) {
-        fail .InvalidSlug("connector name '$raw' must be 1..=$DISCORD_MAX_SLUG_LEN ASCII slug characters ([A-Za-z0-9][A-Za-z0-9_-]*)")
+        fail .InvalidSlug("connector name '$raw' must be 1..=${viz.contract.MAX_DISCORD_PROFILE} ASCII slug characters ([A-Za-z0-9][A-Za-z0-9_-]*)")
     }
     raw.clone()
 }

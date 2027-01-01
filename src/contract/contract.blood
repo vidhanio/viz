@@ -101,7 +101,7 @@ pub enum Intent {
     CancelNamedTimer(ScheduleName)
     CreateBot { title: str, cwd: str, instructions: str, discord_profile: Option<DiscordProfile> = .None }
     SetInstructions(str)
-    SetBotDiscord(Option<DiscordProfile>)
+    UpdateBot { instructions: Option<str> = .None, discord_profile: DiscordBindingPatch = .Unchanged }
     Pause
     Resume
     Wipe

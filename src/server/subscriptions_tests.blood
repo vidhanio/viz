@@ -1262,7 +1262,7 @@ impl verify.Sut<DpRefState, DpAct> for DpSut {
             }
             .BindB1A => {
                 let .Some(t) = sut.b1 else { return }
-                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.Some(dp_profile("ops"))))
+                let res = dp_apply_cmd(mut sut, t, .UpdateBot { discord_profile: .Set(dp_profile("ops")) })
                 match res.reply.result {
                     .Accepted(_) => {
                         sut.last = if sut.freed_a_by_delete { .ReboundAfterDelete }
@@ -1278,7 +1278,7 @@ impl verify.Sut<DpRefState, DpAct> for DpSut {
             .BindB1B => {
                 let .Some(t) = sut.b1 else { return }
                 let was_a = dp_slot_of(sut.state, sut.b1) == .BoundA
-                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.Some(dp_profile("alerts"))))
+                let res = dp_apply_cmd(mut sut, t, .UpdateBot { discord_profile: .Set(dp_profile("alerts")) })
                 match res.reply.result {
                     .Accepted(_) => {
                         if was_a { sut.freed_a_by_unbind = true }
@@ -1291,7 +1291,7 @@ impl verify.Sut<DpRefState, DpAct> for DpSut {
             .UnbindB1 => {
                 let .Some(t) = sut.b1 else { return }
                 let was_a = dp_slot_of(sut.state, sut.b1) == .BoundA
-                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.None))
+                let res = dp_apply_cmd(mut sut, t, .UpdateBot { discord_profile: .Clear })
                 if res.reply.result is .Accepted(_) {
                     if was_a { sut.freed_a_by_unbind = true }
                     sut.last = .Accepted
@@ -1306,7 +1306,7 @@ impl verify.Sut<DpRefState, DpAct> for DpSut {
                     sut.last = .Accepted
                     return
                 }
-                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.Some(dp_profile("ops"))))
+                let res = dp_apply_cmd(mut sut, t, .UpdateBot { discord_profile: .Set(dp_profile("ops")) })
                 match res.reply.result {
                     .Accepted(_) => {
                         sut.last = if sut.freed_a_by_delete { .ReboundAfterDelete }
@@ -1322,7 +1322,7 @@ impl verify.Sut<DpRefState, DpAct> for DpSut {
             .BindB2B => {
                 let .Some(t) = sut.b2 else { return }
                 let was_a = dp_slot_of(sut.state, sut.b2) == .BoundA
-                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.Some(dp_profile("alerts"))))
+                let res = dp_apply_cmd(mut sut, t, .UpdateBot { discord_profile: .Set(dp_profile("alerts")) })
                 match res.reply.result {
                     .Accepted(_) => {
                         if was_a { sut.freed_a_by_unbind = true }
@@ -1335,7 +1335,7 @@ impl verify.Sut<DpRefState, DpAct> for DpSut {
             .UnbindB2 => {
                 let .Some(t) = sut.b2 else { return }
                 let was_a = dp_slot_of(sut.state, sut.b2) == .BoundA
-                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.None))
+                let res = dp_apply_cmd(mut sut, t, .UpdateBot { discord_profile: .Clear })
                 if res.reply.result is .Accepted(_) {
                     if was_a { sut.freed_a_by_unbind = true }
                     sut.last = .Accepted
@@ -1364,16 +1364,16 @@ impl verify.Sut<DpRefState, DpAct> for DpSut {
                 }
             }
             .BindLeadA => {
-                let res = dp_apply_cmd(mut sut, sut.lead, .SetBotDiscord(.Some(dp_profile("ops"))))
+                let res = dp_apply_cmd(mut sut, sut.lead, .UpdateBot { discord_profile: .Set(dp_profile("ops")) })
                 if res.reply.result == .Refused(.Invalid) { sut.last = .NonBotRefused }
             }
             .BindThreadA => {
-                let res = dp_apply_cmd(mut sut, sut.regular, .SetBotDiscord(.Some(dp_profile("ops"))))
+                let res = dp_apply_cmd(mut sut, sut.regular, .UpdateBot { discord_profile: .Set(dp_profile("ops")) })
                 if res.reply.result == .Refused(.Invalid) { sut.last = .NonBotRefused }
             }
             .BindB1InvalidSlug => {
                 let .Some(t) = sut.b1 else { return }
-                let res = dp_apply_cmd(mut sut, t, .SetBotDiscord(.Some(dp_profile("-bad slug"))))
+                let res = dp_apply_cmd(mut sut, t, .UpdateBot { discord_profile: .Set(dp_profile("-bad slug")) })
                 if res.reply.result == .Refused(.Invalid) { sut.last = .InvalidSlugRefused }
             }
         }
@@ -1433,4 +1433,34 @@ test "conformance check catches duplicate DiscordProfile binding mutant" {
     let mutant = DpSut.new(.AllowDuplicateProfile)
     let proof = sp.try_conform(space, mut mutant, .{ name: "mutant_duplicate_profile" })
     verify.breaks("duplicate_profile_mutant", proof, kind: .Some(.ConformDrift)).assert_caught()
+}
+
+test "UpdateBot is atomic: duplicate DiscordProfile refusal never mutates instructions" {
+    let sut = DpSut.new()
+    let root = viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 0u64 } }
+    let r1 = dp_apply_cmd(mut sut, root, .CreateBot {
+        title: "Bot One"
+        cwd: ""
+        instructions: "One"
+        discord_profile: .Some(dp_profile("ops"))
+    })
+    assert(r1.reply.result is .Accepted(_))
+    let r2 = dp_apply_cmd(mut sut, root, .CreateBot {
+        title: "Bot Two"
+        cwd: ""
+        instructions: "Original instructions"
+        discord_profile: .None
+    })
+    let .Some(b2) = r2.reply.allocated else { assert(false); return }
+    let r_conflict = dp_apply_cmd(mut sut, b2, .UpdateBot {
+        instructions: .Some("SHOULD NOT APPLY")
+        discord_profile: .Set(dp_profile("ops"))
+    })
+    assert(r_conflict.reply.result == .Refused(.AlreadyCreated))
+    let kept = for t in sut.state.snapshot_view().catalog.threads {
+        if t.target == b2 { break t.instructions == "Original instructions" && t.discord_profile.is_none() }
+    } else {
+        false
+    }
+    assert(kept)
 }

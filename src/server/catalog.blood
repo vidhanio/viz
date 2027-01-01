@@ -140,16 +140,18 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
             if project { fail .Invalid }
             check_instructions(text)?
         }
-        .SetBotDiscord(profile) => {
+        .UpdateBot { instructions, discord_profile } => {
             if project { fail .Invalid }
+            if instructions.is_none() && discord_profile == .Unchanged { fail .Invalid }
             let is_bot = for t in s.snapshot.catalog.threads {
                 if t.target == target { break t.kind == .Bot }
             } else {
                 false
             }
             if !is_bot { fail .Invalid }
-            check_discord_profile(profile)?
-            if profile is .Some(p) {
+            if instructions is .Some(text) { check_instructions(text)? }
+            if discord_profile is .Set(p) {
+                check_discord_profile(.Some(p.clone()))?
                 check_discord_profile_unique(s.snapshot.catalog, p, .Some(target))?
             }
         }
@@ -198,9 +200,16 @@ fn State.edit(s: State, target: viz.contract.Target, intent: viz.contract.Intent
                 if t.target == target { t.instructions = text.clone() }
             }
         }
-        .SetBotDiscord(profile) => {
+        .UpdateBot { instructions, discord_profile } => {
             for t in mut c.threads {
-                if t.target == target { t.discord_profile = profile.clone() }
+                if t.target == target {
+                    if instructions is .Some(text) { t.instructions = text.clone() }
+                    match discord_profile {
+                        .Unchanged => {}
+                        .Set(p) => t.discord_profile = .Some(p.clone())
+                        .Clear => t.discord_profile = .None
+                    }
+                }
             }
         }
         .Pause => {

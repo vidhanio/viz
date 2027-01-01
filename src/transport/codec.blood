@@ -212,7 +212,11 @@ priv fn validate_command(cmd: viz.contract.Command) fails { Error } {
             validate_discord_profile(discord_profile)?
         }
         .SetInstructions(text) => check_len(text, viz.contract.MAX_INSTRUCTIONS)?
-        .SetBotDiscord(profile) => validate_discord_profile(profile)?
+        .UpdateBot { instructions, discord_profile } => {
+            if instructions.is_none() && discord_profile == .Unchanged { fail .Malformed }
+            if instructions is .Some(text) { check_len(text, viz.contract.MAX_INSTRUCTIONS)? }
+            if discord_profile is .Set(p) { validate_discord_profile(.Some(p.clone()))? }
+        }
         .AddWatch { targets, .. } => {
             if targets.is_empty() { fail .Malformed }
             if targets.len() > viz.contract.MAX_WATCH_TARGETS { fail .Limit }

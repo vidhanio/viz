@@ -35,7 +35,7 @@ pub struct DiscordBridge {
 
 impl std.Show for DiscordBridge {
     fn show(b: Self, mut out: str) {
-        let unresolved = b.connector.unresolved_deliveries().len()
+        let unresolved = b.connector.unresolved_delivery_count()
         out.push("DiscordBridge { name: ${b.config.name}, enabled: ${b.config.enabled}, phase: ${b.connector.phase()}, secret_present: ${b.secret_present}, unresolved: $unresolved }")
     }
 }
@@ -70,7 +70,7 @@ pub fn DiscordBridge.status_summary(b: DiscordBridge) -> ConnectorStatusView {
         enabled: b.config.enabled
         phase: b.connector.phase()
         secret_present: b.secret_present
-        unresolved_count: b.connector.unresolved_deliveries().len()
+        unresolved_count: b.connector.unresolved_delivery_count()
         bot_user_id
     }
 }
@@ -340,7 +340,92 @@ pub fn DiscordHub.scrub_text(h: DiscordHub, text: str) -> str {
     h.redactor.scrub(text)
 }
 
-pub fn connector_phase_to_state(phase: ConnectorPhase) -> viz.contract.ConnectorState {
+pub fn DiscordHub.bind_dm_channel(
+    mut h: DiscordHub,
+    name: str,
+    channel: discord.ChannelId,
+    recipient: discord.UserId,
+) fails { DiscordRuntimeError } {
+    let idx = dr_lookup_idx(h, name)?
+    h.bridges[idx].connector.bind_dm_channel(channel, recipient)
+}
+
+/// Reconciles `h` in place against `configs` by connector name:
+/// - Unchanged connectors continue running untouched.
+/// - Changed connectors update policy/config in place (preserving `dm_channels`, `seen_messages`,
+///   `deliveries`, `buckets`, and `redactor`), closing their WS handle only when disabled or `token_env` changed.
+/// - Removed connectors are disconnected and dropped; new connectors are added.
+/// Validates all incoming configs atomically before mutating `h`. Returns connector names whose
+/// open gateway handle should be closed.
+pub fn DiscordHub.reconcile_configs(
+    mut h: DiscordHub,
+    configs: [DiscordTomlConfig],
+    secrets: SecretProvider,
+    buckets: discord.BucketConfig = discord.BucketConfig {},
+) -> Vec<str> fails { DiscordRuntimeError } {
+    // 1. Validate all incoming configs up front so a bad config never leaves partial mutations.
+    let seen = Set.new<str>()
+    for cfg in configs {
+        if !seen.insert(cfg.name.clone()) {
+            fail .DuplicateConnector(cfg.name.clone())
+        }
+        dc_validate_config(cfg.to_connector_config(buckets)) catch {
+            err => fail .Connector(err)
+        }
+    }
+
+    // 2. Diff against existing bridges by name.
+    let incoming_by_name = Map.new<str, DiscordTomlConfig>()
+    for cfg in configs {
+        incoming_by_name.insert(cfg.name.clone(), cfg.clone())
+    }
+    let existing = std.mem.replace(mut h.bridges, [])
+    let existing_by_name = Map.new<str, DiscordBridge>()
+    let close_handles: Vec<str> = []
+    std.Vec.drain_with(move existing) { move bridge =>
+        let bname = bridge.config.name.clone()
+        if incoming_by_name.contains(bname) {
+            existing_by_name.insert(bname, move bridge)
+        } else {
+            bridge.disconnect("removed from config")
+            close_handles.push(bname)
+        }
+    }
+
+    let next_bridges: Vec<DiscordBridge> = []
+    let next_index = Map.new<str, u64>()
+    for cfg in configs {
+        let name = cfg.name.clone()
+        let bridge = match existing_by_name.remove(name) {
+            .Some(old_bridge) => {
+                if old_bridge.config != cfg {
+                    let token_changed = old_bridge.connector.update_config(cfg.to_connector_config(buckets)) catch {
+                        err => fail .Connector(err)
+                    }
+                    let was_enabled = old_bridge.config.enabled
+                    old_bridge.config = cfg.clone()
+                    if !cfg.enabled {
+                        if was_enabled { old_bridge.disconnect("disabled in config") }
+                        close_handles.push(name.clone())
+                    } else if token_changed {
+                        close_handles.push(name.clone())
+                    }
+                }
+                move old_bridge
+            }
+            .None => DiscordBridge.new(cfg, secrets, buckets)?
+        }
+        let idx = next_bridges.len()
+        next_index.insert(name, idx)
+        next_bridges.push(move bridge)
+    }
+    h.bridges = move next_bridges
+    h.index = move next_index
+    dr_sync_secrets(mut h, secrets)
+    close_handles
+}
+
+priv fn connector_phase_to_state(phase: ConnectorPhase) -> viz.contract.ConnectorState {
     match phase {
         .Disconnected => .Disconnected
         .Connecting => .Connecting
@@ -370,9 +455,10 @@ pub fn DiscordHub.to_connector_infos(h: DiscordHub) -> Vec<viz.contract.Connecto
     out
 }
 
-// --- Cohesive Discord Runtime Driver (wired into serve.blood over service DiscordTransport) ---
+// --- Cohesive Discord Runtime Driver (wired into serve.blood over non-blocking DiscordTransport) ---
 
 priv const DISCORD_RECONNECT_BACKOFF_NS: u64 = 5_000_000_000u64
+priv const DISCORD_SECRET_POLL_NS: u64 = 250_000_000u64
 priv const DISCORD_MAX_FRAMES_PER_TICK: u64 = 16u64
 priv const DISCORD_MAX_REST_PER_TICK: u64 = 8u64
 
@@ -380,12 +466,13 @@ priv struct DiscordReplyRoute {
     priv connector: str
     priv channel_id: discord.ChannelId
     priv reply_to: discord.MessageId
+    priv author_id: discord.UserId
     priv is_dm: bool
 }
 
-/// Drives `DiscordHub` against `DiscordTransport`, reconciling live config reloads and secrets,
-/// routing authorized inbound Discord messages to bound `.Bot` threads, and posting chunked,
-/// secret-scrubbed replies back to Discord when those turns complete or fail.
+/// Drives `DiscordHub` against non-blocking `DiscordTransport`, reconciling live config reloads
+/// and secrets, routing authorized inbound Discord messages to bound `.Bot` threads, and posting
+/// chunked, secret-scrubbed replies back to Discord when those turns complete or fail.
 pub struct DiscordDriver {
     priv configs: Vec<DiscordTomlConfig>
     priv hub: DiscordHub
@@ -393,6 +480,9 @@ pub struct DiscordDriver {
     priv handles: Map<str, GatewayHandle> = Map.new<str, GatewayHandle>()
     priv reply_routes: Map<(viz.contract.Target, viz.contract.Operation), DiscordReplyRoute> = Map.new<(viz.contract.Target, viz.contract.Operation), DiscordReplyRoute>()
     priv connect_retry_after: Map<str, u64> = Map.new<str, u64>()
+    priv last_secrets: SecretProvider = SecretProvider.new()
+    priv last_secret_poll_ns: u64 = 0u64
+    priv last_published_statuses: Vec<viz.contract.ConnectorInfo> = []
     priv next_delivery_id: u64 = 1u64
     priv op_session: viz.contract.SessionId
     priv next_op_seq: u64 = 1u64
@@ -436,6 +526,7 @@ pub fn DiscordDriver.new(
         configs: configs.to_vec(),
         hub,
         buckets,
+        last_secrets: secrets,
         op_session: viz.contract.SessionId { value: dr_rand_u64() },
     }
 }
@@ -444,8 +535,12 @@ pub fn DiscordDriver.connector_infos(d: DiscordDriver) -> Vec<viz.contract.Conne
     d.hub.to_connector_infos()
 }
 
-pub fn DiscordDriver.pending_reply_count(d: DiscordDriver) -> u64 {
-    d.reply_routes.len()
+priv fn dr_publish_statuses_if_changed(mut d: DiscordDriver, mut r: Runtime) {
+    let next = d.hub.to_connector_infos()
+    if next != d.last_published_statuses {
+        d.last_published_statuses = next.clone()
+        r.set_connector_statuses(move next)
+    }
 }
 
 priv fn dr_close_all_handles(mut d: DiscordDriver) needs { DiscordTransport } {
@@ -463,9 +558,10 @@ pub fn DiscordDriver.close(mut d: DiscordDriver) needs { DiscordTransport } {
     d.hub.disconnect_all("server shutting down")
 }
 
-/// Reconciles live `[connectors.discord.*]` configuration changes on reload: closes old
-/// gateway handles, rebuilds `DiscordHub` with fresh policy/secrets, drops reply routes for
-/// removed connectors, and updates `Runtime.set_connector_statuses`.
+/// Reconciles live `[connectors.discord.*]` configuration changes in place by connector name:
+/// leaves unchanged connectors running untouched, updates changed connectors in place (preserving
+/// `dm_channels`, `seen_messages`, `deliveries`, `buckets`, and `redactor`), tears down only
+/// removed/disabled/token-changed connectors, and never overwrites `d.configs` on validation error.
 pub fn DiscordDriver.reconcile_config(
     mut d: DiscordDriver,
     configs: [DiscordTomlConfig],
@@ -474,15 +570,33 @@ pub fn DiscordDriver.reconcile_config(
 ) needs { DiscordTransport, std.sys.Env, std.Log, std.sys.Fs, std.sys.Clock } {
     let next_configs = configs.to_vec()
     if d.configs == next_configs {
-        r.set_connector_statuses(d.hub.to_connector_infos())
+        dr_publish_statuses_if_changed(mut d, mut r)
         return
     }
-    dr_close_all_handles(mut d)
-    d.connect_retry_after = Map.new<str, u64>()
     let refs = dr_secret_refs(next_configs.view_of())
     let secrets = SecretProvider.from_env(refs.view_of())
-    d.hub = dr_build_hub(next_configs.view_of(), secrets, d.buckets)
+    let close_names = match try d.hub.reconcile_configs(next_configs.view_of(), secrets, d.buckets) {
+        .Ok(names) => names
+        .Err(err) => {
+            let _ = ops.log_event(LogEvent {
+                level: .Warn,
+                thread_id: .None,
+                component: "discord",
+                event: "discord_config_reconcile_failed",
+                detail: "error=${std.text.show(err)}",
+            })
+            return
+        }
+    }
+    for name in close_names {
+        if d.handles.remove(name) is .Some(h) {
+            DiscordTransport.ws_close(h)
+        }
+        let _ = d.connect_retry_after.remove(name)
+    }
     d.configs = next_configs
+    d.last_secrets = secrets
+    d.last_secret_poll_ns = 0u64
 
     // Retain reply routes only for connectors that still exist and remain enabled.
     let active_names = Set.new<str>()
@@ -500,7 +614,7 @@ pub fn DiscordDriver.reconcile_config(
     for k in stale_keys {
         let _ = d.reply_routes.remove(k)
     }
-    r.set_connector_statuses(d.hub.to_connector_infos())
+    dr_publish_statuses_if_changed(mut d, mut r)
     let _ = ops.log_event(LogEvent {
         level: .Info,
         thread_id: .None,
@@ -584,7 +698,7 @@ priv fn dr_handle_connector_event(
     mut r: Runtime,
     ops: ServerOps,
     wall_now: viz.contract.Timestamp,
-) needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock } {
+) needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock } fails { Error } {
     match ev {
         .Ready { bot_user, .. } => {
             dr_log(d, ops, name, .Info, "discord_ready", "user_id=${bot_user.id}")
@@ -631,7 +745,11 @@ priv fn dr_handle_connector_event(
             let reply_opt: Option<viz.contract.Reply> = try {
                 .Some(r.submit_internal(cmd, wall_now)?)
             } catch {
-                Error.Locked | Error.Interrupted | Error.Stale | Error.Storage | Error.Unavailable => .None
+                Error.Locked => fail Error.Locked
+                Error.Interrupted => fail Error.Interrupted
+                Error.Stale => fail Error.Stale
+                Error.Storage => fail Error.Storage
+                Error.Unavailable => fail Error.Unavailable
                 viz.transport.Error.Malformed | viz.transport.Error.Limit | viz.transport.Error.Truncated
                 | viz.transport.Error.Closed | viz.transport.Error.Incompatible | viz.transport.Error.Busy
                 | viz.transport.Error.OutOfOrder => .None
@@ -642,6 +760,7 @@ priv fn dr_handle_connector_event(
                         connector: name.clone(),
                         channel_id: im.message.channel_id,
                         reply_to: im.message.id,
+                        author_id: im.message.author.id,
                         is_dm: im.is_dm,
                     })
                     dr_log(d, ops, name, .Info, "discord_inbound_routed", "channel=${im.message.channel_id} op_seq=$seq", .Some(bot_target.thread))
@@ -651,7 +770,7 @@ priv fn dr_handle_connector_event(
                     dr_log(d, ops, name, .Warn, "discord_inbound_ignored", "reason=refused detail=$why", .Some(bot_target.thread))
                 }
                 .None => {
-                    dr_log(d, ops, name, .Warn, "discord_inbound_ignored", "reason=submit_error", .Some(bot_target.thread))
+                    dr_log(d, ops, name, .Warn, "discord_inbound_ignored", "reason=capacity", .Some(bot_target.thread))
                 }
             }
         }
@@ -662,6 +781,59 @@ priv fn dr_handle_connector_event(
         | .ReactionAdded { .. }
         | .ReactionRemoved { .. } => {}
     }
+}
+
+priv fn dr_enqueue_reply_chunks(
+    mut d: DiscordDriver,
+    r: Runtime,
+    ops: ServerOps,
+    target: viz.contract.Target,
+    route: DiscordReplyRoute,
+    text: str,
+    level: std.log.Level,
+    event_name: str,
+) -> bool needs { std.Log, std.sys.Fs, std.sys.Clock } {
+    // Mid-turn unbind/rebind/pause guard: re-verify this bot still owns route.connector and is not paused.
+    match r.find_bot_for_discord_profile(route.connector) {
+        .None => {
+            dr_log(d, ops, route.connector, .Info, "discord_reply_suppressed", "reason=unbound channel=${route.channel_id}", .Some(target.thread))
+            return false
+        }
+        .Some((bound_target, _)) if bound_target != target => {
+            dr_log(d, ops, route.connector, .Info, "discord_reply_suppressed", "reason=rebound channel=${route.channel_id}", .Some(target.thread))
+            return false
+        }
+        .Some((_, true)) => {
+            dr_log(d, ops, route.connector, .Info, "discord_reply_suppressed", "reason=paused channel=${route.channel_id}", .Some(target.thread))
+            return false
+        }
+        .Some((_, false)) => {}
+    }
+    if text.trim().is_empty() { return false }
+    if route.is_dm {
+        if (try d.hub.bind_dm_channel(route.connector, route.channel_id, route.author_id)) is .Err(err) {
+            dr_log(d, ops, route.connector, .Warn, "discord_reply_suppressed", "reason=unknown_connector detail=${std.text.show(err)}", .Some(target.thread))
+            return false
+        }
+    }
+    let first_id = DeliveryId { value: d.next_delivery_id }
+    let .Ok(ids) = try d.hub.enqueue_send_chunks(
+        route.connector,
+        first_id,
+        route.channel_id,
+        text,
+        .Some(route.reply_to),
+        route.is_dm,
+    ) else {
+        return false
+    }
+    if ids.is_empty() { return false }
+    let max_id = ids[ids.len() - 1u64].value
+    if max_id >= d.next_delivery_id {
+        d.next_delivery_id = max_id.saturating_add(1u64)
+    }
+    dr_log(d, ops, route.connector, level, event_name, "chunks=${ids.len()} channel=${route.channel_id}", .Some(target.thread))
+    true
 }
 
 priv fn dr_collect_completed_replies(
@@ -685,19 +857,8 @@ priv fn dr_collect_completed_replies(
             .Some((.Completed, _)) => {
                 let .Some(route) = d.reply_routes.remove(key) else { continue }
                 let body = r.turn_output_text(op) ?? ""
-                if !body.trim().is_empty() {
-                    if (try d.hub.enqueue_send_chunks(
-                        route.connector,
-                        DeliveryId { value: d.next_delivery_id },
-                        route.channel_id,
-                        body,
-                        .Some(route.reply_to),
-                        route.is_dm,
-                    )) is .Ok(ids) {
-                        d.next_delivery_id += ids.len()
-                        did_work = true
-                        dr_log(d, ops, route.connector, .Info, "discord_reply_enqueued", "chunks=${ids.len()} channel=${route.channel_id}", .Some(target.thread))
-                    }
+                if dr_enqueue_reply_chunks(mut d, r, ops, target, route, body, .Info, "discord_reply_enqueued") {
+                    did_work = true
                 }
             }
             .Some((.Interrupted, diag)) => {
@@ -707,17 +868,8 @@ priv fn dr_collect_completed_replies(
                 } else {
                     "Unable to complete request: $diag"
                 }
-                if (try d.hub.enqueue_send_chunks(
-                    route.connector,
-                    DeliveryId { value: d.next_delivery_id },
-                    route.channel_id,
-                    note,
-                    .Some(route.reply_to),
-                    route.is_dm,
-                )) is .Ok(ids) {
-                    d.next_delivery_id += ids.len()
+                if dr_enqueue_reply_chunks(mut d, r, ops, target, route, note, .Warn, "discord_reply_interrupted") {
                     did_work = true
-                    dr_log(d, ops, route.connector, .Warn, "discord_reply_interrupted", "chunks=${ids.len()} channel=${route.channel_id}", .Some(target.thread))
                 }
             }
             .Some((.Cancelled, _)) => {
@@ -739,21 +891,56 @@ priv fn dr_collect_completed_replies(
     did_work
 }
 
+priv fn dr_poll_secrets_if_due(mut d: DiscordDriver, now_ns: u64) -> SecretProvider needs { std.sys.Env } {
+    if d.last_secret_poll_ns == 0u64 || std.u64.saturating_sub(now_ns, d.last_secret_poll_ns) >= DISCORD_SECRET_POLL_NS {
+        let refs = dr_secret_refs(d.configs.view_of())
+        d.last_secrets = SecretProvider.from_env(refs.view_of())
+        d.last_secret_poll_ns = if now_ns == 0u64 { 1u64 } else { now_ns }
+    }
+    d.last_secrets.clone()
+}
+
 /// Runs one non-blocking tick of Discord connector management, inbound message routing,
-/// completed-turn reply queueing, outbound REST dispatch, and live status publishing.
+/// completed-turn reply queueing, asynchronous REST completion draining & submission,
+/// and change-only live status publishing.
 pub fn DiscordDriver.step(
     mut d: DiscordDriver,
     mut r: Runtime,
     ops: ServerOps,
     now_ns: u64,
     wall_now: viz.contract.Timestamp,
-) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if d.configs.is_empty() { return false }
     let did_work = false
-    let refs = dr_secret_refs(d.configs.view_of())
-    let secrets = SecretProvider.from_env(refs.view_of())
 
-    // 1. Immediately disconnect any connector whose secret was removed or rotated.
+    // 1. Drain completed asynchronous REST dispatches first (closing WS immediately on 401/.Stopped).
+    for _ in 0u64..DISCORD_MAX_REST_PER_TICK {
+        let .Some(done) = DiscordTransport.poll_rest() else { break }
+        did_work = true
+        match done.result {
+            .Ok(resp) => {
+                if (try d.hub.handle_rest_response(done.connector, done.id, resp, now_ns)) is .Err(err) {
+                    dr_log(d, ops, done.connector, .Warn, "discord_rest_response_error", std.text.show(err))
+                } else {
+                    let post_phase = (try d.hub.phase(done.connector)).ok() ?? .Disconnected
+                    if post_phase is .Stopped(_) {
+                        if d.handles.remove(done.connector) is .Some(h) {
+                            DiscordTransport.ws_close(h)
+                        }
+                    }
+                }
+            }
+            .Err(detail) => {
+                if (try d.hub.handle_rest_transport_error(done.connector, done.id, detail)) is .Err(hub_err) {
+                    dr_log(d, ops, done.connector, .Warn, "discord_rest_response_error", std.text.show(hub_err))
+                }
+                dr_log(d, ops, done.connector, .Warn, "discord_rest_transport_error", detail)
+            }
+        }
+    }
+
+    // 2. Rate-limited env secret poll & revocation check.
+    let secrets = dr_poll_secrets_if_due(mut d, now_ns)
     let revoked = d.hub.reconcile_secrets(secrets)
     for name in revoked {
         did_work = true
@@ -763,7 +950,7 @@ pub fn DiscordDriver.step(
         dr_log(d, ops, name, .Warn, "discord_secret_revoked", "disconnected after secret removal or rotation")
     }
 
-    // 2. Connect, poll, and tick each configured connector without blocking.
+    // 3. Connect, poll, and tick each configured connector without blocking.
     let cfg_list = d.configs.clone()
     for cfg in cfg_list {
         let name = cfg.name
@@ -790,7 +977,7 @@ pub fn DiscordDriver.step(
                 match try d.hub.connect(name, secrets, now_ns) {
                     .Ok(_) => {
                         let url = (try d.hub.connect_url(name)).ok() ?? discord.DEFAULT_GATEWAY_URL
-                        match try DiscordTransport.ws_open(url) {
+                        match try DiscordTransport.ws_open(name, url) {
                             .Ok(handle) => {
                                 d.handles.insert(name.clone(), handle)
                                 let _ = d.connect_retry_after.remove(name)
@@ -814,43 +1001,39 @@ pub fn DiscordDriver.step(
             if dr_flush_gateway_output(mut d, name, ops, now_ns) { did_work = true }
             for _ in 0u64..DISCORD_MAX_FRAMES_PER_TICK {
                 let .Some(handle) = d.handles.lookup(name) else { break }
-                match try DiscordTransport.ws_poll(handle) {
-                    .Ok(.Empty) => break
-                    .Ok(.Frame(text)) => {
+                match DiscordTransport.ws_poll(handle) {
+                    .Empty => break
+                    .Frame(text) => {
                         did_work = true
                         match try d.hub.receive_gateway_frame(name, text, secrets, now_ns, dr_rand_u64()) {
-                            .Ok(.Some(ev)) => dr_handle_connector_event(mut d, name, ev, mut r, ops, wall_now)
+                            .Ok(.Some(ev)) => dr_handle_connector_event(mut d, name, ev, mut r, ops, wall_now)?
                             .Ok(.None) => {}
                             .Err(err) => {
                                 dr_log(d, ops, name, .Warn, "discord_gateway_protocol_error", std.text.show(err))
+                                let post_err_phase = (try d.hub.phase(name)).ok() ?? .Disconnected
+                                if post_err_phase is .Reconnecting { .. } | .Stopped(_) {
+                                    if d.handles.remove(name) is .Some(h) {
+                                        DiscordTransport.ws_close(h)
+                                    }
+                                    break
+                                }
                             }
                         }
                         if dr_flush_gateway_output(mut d, name, ops, now_ns) { did_work = true }
                     }
-                    .Ok(.Closed(code)) => {
+                    .Closed(code) => {
                         did_work = true
                         let _ = d.handles.remove(name)
                         if dr_on_closed_quiet(mut d, name, code, now_ns, dr_rand_u64()) is .Some(ev) {
-                            dr_handle_connector_event(mut d, name, ev, mut r, ops, wall_now)
+                            dr_handle_connector_event(mut d, name, ev, mut r, ops, wall_now)?
                         }
-                        break
-                    }
-                    .Err(err) => {
-                        did_work = true
-                        if d.handles.remove(name) is .Some(h) {
-                            DiscordTransport.ws_close(h)
-                        }
-                        if dr_on_closed_quiet(mut d, name, .None, now_ns, dr_rand_u64()) is .Some(ev) {
-                            dr_handle_connector_event(mut d, name, ev, mut r, ops, wall_now)
-                        }
-                        dr_log(d, ops, name, .Warn, "discord_gateway_poll_error", err.detail)
                         break
                     }
                 }
             }
             if (try d.hub.tick(name, secrets, now_ns, dr_rand_u64())) is .Ok(.Some(ev)) {
                 did_work = true
-                dr_handle_connector_event(mut d, name, ev, mut r, ops, wall_now)
+                dr_handle_connector_event(mut d, name, ev, mut r, ops, wall_now)?
             }
             if dr_flush_gateway_output(mut d, name, ops, now_ns) { did_work = true }
             let post_phase = (try d.hub.phase(name)).ok() ?? .Disconnected
@@ -862,33 +1045,26 @@ pub fn DiscordDriver.step(
         }
     }
 
-    // 3. Enqueue scrubbed replies for any tracked Discord turns that completed or failed.
+    // 4. Enqueue scrubbed replies for any tracked Discord turns that completed or failed.
     if dr_collect_completed_replies(mut d, r, ops) { did_work = true }
 
-    // 4. Pump ready rate-limit-permitted REST dispatches through DiscordTransport.
+    // 5. Submit ready rate-limit-permitted REST dispatches asynchronously through DiscordTransport.
     for cfg in cfg_list {
         if !cfg.enabled { continue }
         for _ in 0u64..DISCORD_MAX_REST_PER_TICK {
             let .Ok(.Some(dispatch)) = try d.hub.next_rest_request(cfg.name, secrets, now_ns) else { break }
             did_work = true
-            match try DiscordTransport.execute_rest(dispatch.request) {
-                .Ok(resp) => {
-                    if (try d.hub.handle_rest_response(cfg.name, dispatch.delivery_id, resp, now_ns)) is .Err(err) {
-                        dr_log(d, ops, cfg.name, .Warn, "discord_rest_response_error", std.text.show(err))
-                    }
+            if (try DiscordTransport.submit_rest(cfg.name, dispatch.delivery_id, dispatch.request)) is .Err(err) {
+                if (try d.hub.handle_rest_transport_error(cfg.name, dispatch.delivery_id, err.detail)) is .Err(hub_err) {
+                    dr_log(d, ops, cfg.name, .Warn, "discord_rest_response_error", std.text.show(hub_err))
                 }
-                .Err(err) => {
-                    if (try d.hub.handle_rest_transport_error(cfg.name, dispatch.delivery_id, err.detail)) is .Err(hub_err) {
-                        dr_log(d, ops, cfg.name, .Warn, "discord_rest_response_error", std.text.show(hub_err))
-                    }
-                    dr_log(d, ops, cfg.name, .Warn, "discord_rest_transport_error", err.detail)
-                }
+                dr_log(d, ops, cfg.name, .Warn, "discord_rest_transport_error", err.detail)
             }
         }
     }
 
-    // 5. Publish fresh connector statuses to Runtime for `viz server connectors`.
-    r.set_connector_statuses(d.hub.to_connector_infos())
+    // 6. Publish connector statuses to Runtime only when changed.
+    dr_publish_statuses_if_changed(mut d, mut r)
     did_work
 }
 

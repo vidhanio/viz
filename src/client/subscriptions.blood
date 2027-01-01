@@ -3,7 +3,6 @@ namespace viz.client
 pub const MAX_INSTRUCTIONS: u64 = viz.contract.MAX_INSTRUCTIONS
 pub const MAX_WATCH_TARGETS: u64 = viz.contract.MAX_WATCH_TARGETS
 pub const MAX_MESSAGE_BODY: u64 = viz.contract.MAX_MESSAGE_BODY
-pub const MAX_DISCORD_PROFILE: u64 = viz.contract.MAX_DISCORD_PROFILE
 
 pub fn is_valid_discord_profile(raw: str) -> bool {
     viz.contract.is_valid_discord_profile(raw)
@@ -11,6 +10,18 @@ pub fn is_valid_discord_profile(raw: str) -> bool {
 
 pub fn discord_profile(value: str) -> viz.contract.DiscordProfile {
     viz.contract.DiscordProfile { value: value.clone() }
+}
+
+pub fn discord_binding_unchanged() -> viz.contract.DiscordBindingPatch {
+    .Unchanged
+}
+
+pub fn discord_binding_set(value: str) -> viz.contract.DiscordBindingPatch {
+    .Set(viz.contract.DiscordProfile { value: value.clone() })
+}
+
+pub fn discord_binding_clear() -> viz.contract.DiscordBindingPatch {
+    .Clear
 }
 
 pub fn subscription_id(value: u64) -> viz.contract.SubscriptionId {
@@ -49,12 +60,16 @@ pub fn Client.set_instructions(
     c.issue(target, .SetInstructions(instructions.clone()))
 }
 
-pub fn Client.set_bot_discord(
+pub fn Client.update_bot(
     mut c: Client,
     target: viz.contract.Target,
-    profile: Option<viz.contract.DiscordProfile>,
+    instructions: Option<str> = .None,
+    discord_profile: viz.contract.DiscordBindingPatch = .Unchanged,
 ) -> viz.contract.Command {
-    c.issue(target, .SetBotDiscord(profile.clone()))
+    c.issue(target, .UpdateBot {
+        instructions: instructions.clone(),
+        discord_profile: discord_profile.clone(),
+    })
 }
 
 pub fn Client.pause(mut c: Client, target: viz.contract.Target) -> viz.contract.Command {

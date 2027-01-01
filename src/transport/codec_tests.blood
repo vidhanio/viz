@@ -671,8 +671,8 @@ test "v9 bots, pause/wipe, watches, and relay messages round-trip and enforce bo
     let intents: Vec<viz.contract.Intent> = [
         .CreateBot { title: "Docs Bot", cwd: "/work/docs", instructions: "Keep docs fresh", discord_profile: .Some(viz.contract.DiscordProfile { value: "ops" }) },
         .SetInstructions("Updated instructions"),
-        .SetBotDiscord(.Some(viz.contract.DiscordProfile { value: "main" })),
-        .SetBotDiscord(.None),
+        .UpdateBot { instructions: .Some("New role"), discord_profile: .Set(viz.contract.DiscordProfile { value: "main" }) },
+        .UpdateBot { instructions: .None, discord_profile: .Clear },
         .Pause,
         .Resume,
         .Wipe,
@@ -707,7 +707,11 @@ test "v9 bots, pause/wipe, watches, and relay messages round-trip and enforce bo
     ])))?
     assert((try encode(.Ask(.Submit(viz.contract.Command {
         machine, target: dest, id,
-        intent: .SetBotDiscord(.Some(viz.contract.DiscordProfile { value: "-invalid" })),
+        intent: .UpdateBot { instructions: .None, discord_profile: .Set(viz.contract.DiscordProfile { value: "-invalid" }) },
+    })))) is .Err(.Malformed))
+    assert((try encode(.Ask(.Submit(viz.contract.Command {
+        machine, target: dest, id,
+        intent: .UpdateBot { instructions: .None, discord_profile: .Unchanged },
     })))) is .Err(.Malformed))
     assert((try encode(.Answer(.Connectors([
         viz.contract.ConnectorInfo {

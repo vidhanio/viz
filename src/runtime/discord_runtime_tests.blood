@@ -405,6 +405,8 @@ priv struct drt_LocalNet {
     priv closed_count: u64 = 0u64
     priv queues: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
     priv pending_close: Map<u64, Option<u16>> = Map.new<u64, Option<u16>>()
+    priv rest_done: Vec<RestCompletion> = []
+    priv fail_next_ws_open: bool = false
 }
 
 priv fn drt_LocalNet.new(move server: discord.LocalDiscord) -> drt_LocalNet {
@@ -422,26 +424,44 @@ priv fn drt_LocalNet.broadcast_pending(mut net: drt_LocalNet) {
 }
 
 priv layer LocalDiscordTransport(net: std.sync.Shared<std.sync.Mutex<drt_LocalNet>>): DiscordTransport {
-    fn execute_rest(req: discord.RestRequest) -> discord.RestResponse fails { DiscordTransportError } {
+    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest) fails { DiscordTransportError } {
         net.with_mutex { mut st =>
             let resp = st.server.execute_rest(req)
             st.broadcast_pending()
-            resp
+            st.rest_done.push(RestCompletion {
+                connector: connector.clone(),
+                id,
+                result: .Ok(resp),
+            })
         }
     }
 
-    fn ws_open(_url: str) -> GatewayHandle fails { DiscordTransportError } {
+    fn poll_rest() -> Option<RestCompletion> {
         net.with_mutex { mut st =>
+            st.rest_done.try_remove(0u64)
+        }
+    }
+
+    fn ws_open(_name: str, _url: str) -> GatewayHandle fails { DiscordTransportError } {
+        let opened: Option<GatewayHandle> = net.with_mutex { mut st =>
+            if st.fail_next_ws_open {
+                st.fail_next_ws_open = false
+                return .None
+            }
             let id = st.next_handle
             st.next_handle += 1u64
             let _ = st.open_handles.insert(id)
             let hello = st.server.connect_gateway(10_000u64)
             st.queues.insert(id, [hello])
-            GatewayHandle { id }
+            .Some(GatewayHandle { id })
         }
+        let .Some(handle) = opened else {
+            fail DiscordTransportError { detail: "local ws_open injected failure" }
+        }
+        handle
     }
 
-    fn ws_poll(handle: GatewayHandle) -> GatewayPoll fails { DiscordTransportError } {
+    fn ws_poll(handle: GatewayHandle) -> GatewayPoll {
         net.with_mutex { mut st =>
             if !st.open_handles.contains(handle.id) {
                 return .Closed(.None)
@@ -597,9 +617,9 @@ allowed_channels = ["300"]
         assert(create_reply.result is .Accepted(_))
 
         // Drive connection handshake (connect -> Hello -> Identify -> Ready).
-        assert(driver.step(mut r, ops, now_ns, wall))
+        assert(driver.step(mut r, ops, now_ns, wall)?)
         now_ns += 50u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)
+        let _ = driver.step(mut r, ops, now_ns, wall)?
 
         let infos_ready = drt_fetch_connectors(mut r, wall)
         assert(infos_ready.len() == 1u64)
@@ -614,7 +634,7 @@ allowed_channels = ["300"]
             (try st.server.script_message(owner_uid, ch_allowed, "<@100> summarize health", .Some(prior))).ok().unwrap_or(prior)
         }
         now_ns += 100u64 * DRT_MS
-        assert(driver.step(mut r, ops, now_ns, wall))
+        assert(driver.step(mut r, ops, now_ns, wall)?)
 
         // Verify the routed turn on bot_target has attributed prompt and neutralized quoted reference!
         let bot_turns = r.snapshot_view().turns.filter { t => t.target == bot_target }
@@ -632,11 +652,13 @@ allowed_channels = ["300"]
         r.progress(job, .Chunk(long_reply), wall)?
         r.progress(job, .Completed, wall)?
 
-        // Pump DiscordDriver to enqueue chunked replies and dispatch them through LocalDiscordTransport.
+        // Pump DiscordDriver to enqueue chunked replies and dispatch/drain them through LocalDiscordTransport.
         now_ns += 100u64 * DRT_MS
-        assert(driver.step(mut r, ops, now_ns, wall))
+        assert(driver.step(mut r, ops, now_ns, wall)?)
         now_ns += 100u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+        now_ns += 100u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
 
         let deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
         assert(deeds.len() >= 2u64)
@@ -660,7 +682,7 @@ allowed_channels = ["300"]
             let _ = try st.server.script_message(owner_uid, ch_other, "<@100> wrong channel")
         }
         now_ns += 100u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)
+        let _ = driver.step(mut r, ops, now_ns, wall)?
         assert(r.snapshot_view().turns.len() == turns_before_denied)
         assert(r.snapshot_view().queue.len() == queue_before_denied)
         let denied_deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
@@ -689,7 +711,7 @@ allowed_channels = ["300"]
             let _ = try st.server.script_message(owner_uid, ch_allowed, "<@100> ignored while paused")
         }
         now_ns += 100u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)
+        let _ = driver.step(mut r, ops, now_ns, wall)?
         assert(r.snapshot_view().turns.len() == turns_before_paused)
         let bot_logs = read_thread_logs("/state", bot_target.thread, 20u64)?
         let saw_paused_ignore = for rec in bot_logs {
@@ -705,10 +727,11 @@ allowed_channels = ["300"]
             let _ = try st.server.script_message(owner_uid, ch_allowed, "<@100> run after resume")
         }
         now_ns += 100u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)
+        let _ = driver.step(mut r, ops, now_ns, wall)?
         assert(r.snapshot_view().turns.len() == turns_before_paused + 1u64)
 
-        // 5. Live config reload changes global owners / allowed_channels -> old handle closes, new policy applies!
+        // 5. Live config reload changes global owners / allowed_channels in place -> active handle
+        //    stays open without disconnect, new policy applies immediately!
         let cfg_v2 = """
 harness = "/bin/agent"
 
@@ -726,13 +749,9 @@ allowed_channels = ["301"]
         let closed_before_reload = net_shared.with_mutex { st => st.closed_count }
         driver.reconcile_config(ops.discord(), mut r, ops)
         let closed_after_reload = net_shared.with_mutex { st => st.closed_count }
-        assert(closed_after_reload > closed_before_reload)
+        assert(closed_after_reload == closed_before_reload)
 
-        // Reconnect under v2 policy: old owner/channel 300 now denied, new owner 205 in channel 301 allowed!
-        now_ns += 100u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)
-        now_ns += 50u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)
+        // Under v2 policy (still Ready without reconnect): old owner/channel 300 denied, new owner 205 in channel 301 allowed!
         let turns_before_v2 = r.snapshot_view().turns.len()
         let queue_before_v2 = r.snapshot_view().queue.len()
         net_shared.with_mutex { mut st =>
@@ -740,23 +759,262 @@ allowed_channels = ["301"]
             let _ = try st.server.script_message(owner2_uid, ch_other, "<@100> new policy allowed")
         }
         now_ns += 100u64 * DRT_MS
-        let _ = driver.step(mut r, ops, now_ns, wall)
+        let _ = driver.step(mut r, ops, now_ns, wall)?
         // Only the new policy message was accepted (queued behind the running resume turn).
         assert(r.snapshot_view().turns.len() == turns_before_v2)
         assert(r.snapshot_view().queue.len() == queue_before_v2 + 1u64)
         assert(r.snapshot_view().queue[r.snapshot_view().queue.len() - 1u64].prompt.contains("new policy allowed"))
 
-        // 6. Revoke secret in env -> connector immediately disconnects and Request.Connectors updates!
+        // 6. Revoke secret in env -> after secret poll interval, connector disconnects and Request.Connectors updates!
         env_shared.with_mutex { mut m =>
             let _ = m.remove("OPS_DISCORD_TOKEN")
         }
-        now_ns += 100u64 * DRT_MS
-        assert(driver.step(mut r, ops, now_ns, wall))
+        now_ns += DISCORD_SECRET_POLL_NS
+        assert(driver.step(mut r, ops, now_ns, wall)?)
 
         let infos_revoked = drt_fetch_connectors(mut r, wall)
         assert(infos_revoked.len() == 1u64)
         assert(infos_revoked[0].name == "ops" && infos_revoked[0].state == .Stopped && !infos_revoked[0].secret_present)
         let open_after_revoke = net_shared.with_mutex { st => st.open_handles.len() }
         assert(open_after_revoke == 0u64)
+    }
+}
+
+test "Phase 2h review fixes: in-place reload preserves DM reply & dedup, mid-turn unbind/pause suppresses reply, ws_open recovers, REST 401 closes WS" {
+    let bot_uid = discord.UserId.new(800u64)
+    let owner_uid = discord.UserId.new(801u64)
+    let ch_ops = discord.ChannelId.new(810u64)
+    let ch_extra = discord.ChannelId.new(811u64)
+    let dm_ch = discord.ChannelId.new(812u64)
+    let tok_raw = "MTIzNDU2Nzg5.REVIEW_FIXES_TOKEN.abc999"
+    let tok2_raw = "OTg3NjU0MzIx.ALERTS_CONNECTOR_TOKEN.def888"
+
+    let local = discord.LocalDiscord.new()
+    local.add_bot(bot_uid, "ops-bot", discord.BotToken.parse(tok_raw)?)
+    local.add_user(owner_uid, "owner", .Some("Owner"))
+    local.add_channel(ch_ops, "ops")
+    local.add_channel(ch_extra, "extra")
+    local.add_direct_channel(dm_ch, owner_uid, bot_uid)
+
+    let net_shared = std.sync.Shared.new<std.sync.Mutex<drt_LocalNet>>(std.sync.Mutex.new(drt_LocalNet.new(move local)))
+    defer std.sync.Shared.release_mutex(move net_shared)
+    let env_map = Map.new<str, str>()
+    env_map.insert("OPS_TOKEN", tok_raw.clone())
+    env_map.insert("ALERTS_TOKEN", tok2_raw.clone())
+    let env_shared = std.sync.Shared.new<std.sync.Mutex<Map<str, str>>>(std.sync.Mutex.new(move env_map))
+    defer std.sync.Shared.release_mutex(move env_shared)
+
+    let cfg_v1 = """
+harness = "/bin/agent"
+
+[connectors.discord.ops]
+token_env = "OPS_TOKEN"
+owners = ["801"]
+allowed_channels = ["810"]
+allow_dm = true
+"""
+
+    provide {
+        std.Log.Null,
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.sys.SystemProcess,
+        drt_MutableEnv(env_shared),
+        fedrt_StubUnix(),
+        fedrt_StubNet(),
+        LocalDiscordTransport(net_shared),
+        sql.sqlite.Memory,
+    } {
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("/state/config.toml", cfg_v1)?
+
+        let lock = StoreLock.acquire("/state/viz.db")?
+        defer StoreLock.release(move lock)
+        let r = Runtime.open(lock, "/state/viz.sock", viz.contract.Machine { value: 1u64 })?
+        defer { let _ = try Runtime.close(move r) }
+
+        let ops = ServerOps.from_file("/state", "/state/config.toml", SystemdBridge.disabled())?
+        let driver = DiscordDriver.new(ops.discord(), drt_fast_buckets())
+        defer driver.close()
+
+        let now_ns: u64 = 1_000u64 * DRT_MS
+        let wall = viz.contract.Timestamp { value: 200u64 }
+
+        let create_reply = r.submit_internal(
+            drt_cmd(1u64, viz.contract.Target { project: viz.contract.Project { value: 1u64 }, thread: viz.contract.Thread { value: 0u64 } }, .CreateBot {
+                title: "Ops Bot",
+                cwd: "",
+                instructions: "Handle ops",
+                discord_profile: .Some(viz.contract.DiscordProfile { value: "ops" }),
+            }),
+            wall,
+        )?
+        let .Some(bot_target) = create_reply.allocated else { assert(false); return }
+
+        // 1. Inject initial ws_open failure -> transitions to .Reconnecting (NOT wedged in .Connecting!)
+        //    and recovers to .Ready after reconnect backoff!
+        net_shared.with_mutex { mut st => st.fail_next_ws_open = true }
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+        let infos_after_fail = drt_fetch_connectors(mut r, wall)
+        assert(infos_after_fail.len() == 1u64 && infos_after_fail[0].state == .Reconnecting)
+
+        now_ns += DISCORD_RECONNECT_BACKOFF_NS
+        assert(driver.step(mut r, ops, now_ns, wall)?)
+        now_ns += 50u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+        let infos_ready = drt_fetch_connectors(mut r, wall)
+        assert(infos_ready[0].state == .Ready)
+
+        // 2. In-place reconcile_config preserves in-flight DM reply AND seen_messages dedup!
+        let dm_msg_id = net_shared.with_mutex { mut st =>
+            (try st.server.script_message(owner_uid, dm_ch, "dm health check")).ok().unwrap_or(discord.MessageId.new(1u64))
+        }
+        now_ns += 100u64 * DRT_MS
+        assert(driver.step(mut r, ops, now_ns, wall)?)
+        let dm_turns = r.snapshot_view().turns.filter { t => t.target == bot_target }
+        assert(dm_turns.len() == 1u64)
+        let dm_turn = dm_turns[0].clone()
+
+        // Reload config: add unrelated "alerts" connector AND update "ops" allowed_channels.
+        let cfg_v2 = """
+harness = "/bin/agent"
+
+[connectors.discord.ops]
+token_env = "OPS_TOKEN"
+owners = ["801"]
+allowed_channels = ["810", "811"]
+allow_dm = true
+
+[connectors.discord.alerts]
+enabled = false
+token_env = "ALERTS_TOKEN"
+owners = ["801"]
+allowed_channels = ["811"]
+"""
+        std.sys.write_text("/state/config.toml", cfg_v2)?
+        let pool = WarmPool.new(ops.warm_limits())
+        let (reload_res, _) = reload_server_config(mut ops, mut r, mut pool, now_ns)
+        assert(reload_res.is_reloaded())
+        let closed_before = net_shared.with_mutex { st => st.closed_count }
+        driver.reconcile_config(ops.discord(), mut r, ops)
+        let closed_after = net_shared.with_mutex { st => st.closed_count }
+        // "ops" stayed connected in place (zero handle closes)!
+        assert(closed_after == closed_before)
+
+        // Replay the exact same DM message_id over the gateway -> seen_messages dedup still drops it!
+        let replay_frame = """
+{"op":0,"s":999,"t":"MESSAGE_CREATE","d":{"id":"$dm_msg_id","channel_id":"$dm_ch","author":{"id":"$owner_uid","username":"owner","bot":false},"content":"dm health check"}}
+"""
+        net_shared.with_mutex { mut st =>
+            for hid in st.open_handles.items_view() {
+                let q = st.queues.remove(hid) ?? []
+                q.push(replay_frame.clone())
+                st.queues.insert(hid, q)
+            }
+        }
+        now_ns += 50u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+        assert(r.snapshot_view().turns.len() == 1u64 && r.snapshot_view().queue.is_empty())
+
+        // Now complete the in-flight DM turn -> reply posts cleanly back into LocalDiscord DM channel!
+        let _ = r.attempt(dm_turn.id)?
+        let dm_job = viz.server.Finished { machine: viz.contract.Machine { value: 1u64 }, target: bot_target, id: dm_turn.id }
+        r.progress(dm_job, .Started, wall)?
+        r.progress(dm_job, .Chunk("DM status: green"), wall)?
+        r.progress(dm_job, .Completed, wall)?
+        now_ns += 50u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+        now_ns += 50u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+
+        let dm_deeds = net_shared.with_mutex { mut st => st.server.take_deeds() }
+        assert(dm_deeds.len() == 1u64)
+        let discord.Deed.Posted { channel: posted_ch, reply_to: posted_reply, content: posted_text, .. } = dm_deeds[0] else { assert(false); return }
+        assert(posted_ch == dm_ch && posted_reply == .Some(dm_msg_id) && posted_text == "DM status: green")
+
+        // 3. Mid-turn unbind (--no-discord) suppresses outbound Discord posting!
+        let _ = net_shared.with_mutex { mut st =>
+            (try st.server.script_message(owner_uid, ch_ops, "<@800> turn before unbind")).ok()
+        }
+        now_ns += 100u64 * DRT_MS
+        assert(driver.step(mut r, ops, now_ns, wall)?)
+        let unbind_turns = r.snapshot_view().turns.filter { t => t.target == bot_target && t.status != .Completed }
+        assert(unbind_turns.len() == 1u64)
+        let unbind_turn = unbind_turns[0].clone()
+
+        // Unbind "ops" mid-turn!
+        assert(r.submit_internal(drt_cmd(2u64, bot_target, .UpdateBot { discord_profile: .Clear }), wall)?.result is .Accepted(_))
+        let _ = r.attempt(unbind_turn.id)?
+        let unbind_job = viz.server.Finished { machine: viz.contract.Machine { value: 1u64 }, target: bot_target, id: unbind_turn.id }
+        r.progress(unbind_job, .Started, wall)?
+        r.progress(unbind_job, .Chunk("should never post"), wall)?
+        r.progress(unbind_job, .Completed, wall)?
+        now_ns += 100u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+        now_ns += 50u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+        assert(net_shared.with_mutex { mut st => st.server.take_deeds() }.is_empty())
+
+        // 4. Mid-turn pause suppresses outbound Discord posting!
+        assert(r.submit_internal(drt_cmd(3u64, bot_target, .UpdateBot { discord_profile: .Set(viz.contract.DiscordProfile { value: "ops" }) }), wall)?.result is .Accepted(_))
+        let _ = net_shared.with_mutex { mut st =>
+            (try st.server.script_message(owner_uid, ch_ops, "<@800> turn before pause")).ok()
+        }
+        now_ns += 100u64 * DRT_MS
+        assert(driver.step(mut r, ops, now_ns, wall)?)
+        let pause_turns = r.snapshot_view().turns.filter { t => t.target == bot_target && t.status != .Completed }
+        assert(pause_turns.len() == 1u64)
+        let pause_turn = pause_turns[0].clone()
+
+        assert(r.submit_internal(drt_cmd(4u64, bot_target, .Pause), wall)?.result is .Accepted(_))
+        let _ = r.attempt(pause_turn.id)?
+        let pause_job = viz.server.Finished { machine: viz.contract.Machine { value: 1u64 }, target: bot_target, id: pause_turn.id }
+        r.progress(pause_job, .Started, wall)?
+        r.progress(pause_job, .Chunk("should not post while paused"), wall)?
+        r.progress(pause_job, .Completed, wall)?
+        now_ns += 100u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+        now_ns += 50u64 * DRT_MS
+        let _ = driver.step(mut r, ops, now_ns, wall)?
+        assert(net_shared.with_mutex { mut st => st.server.take_deeds() }.is_empty())
+
+        let sup_logs = read_thread_logs("/state", bot_target.thread, 40u64)?
+        let saw_unbound_sup = for rec in sup_logs { if rec.event == "discord_reply_suppressed" && rec.detail.contains("reason=unbound") { break true } } else { false }
+        let saw_paused_sup = for rec in sup_logs { if rec.event == "discord_reply_suppressed" && rec.detail.contains("reason=paused") { break true } } else { false }
+        assert(saw_unbound_sup && saw_paused_sup)
+
+        // 5. REST 401 transitions to .Stopped(.InvalidToken) AND immediately closes open WS handle in the same tick!
+        assert(r.submit_internal(drt_cmd(5u64, bot_target, .Resume), wall)?.result is .Accepted(_))
+        let _ = net_shared.with_mutex { mut st =>
+            st.server.queue_rest_fault(.Refuse { status: 401, code: .None })
+            (try st.server.script_message(owner_uid, ch_ops, "<@800> trigger rest 401")).ok()
+        }
+        now_ns += 100u64 * DRT_MS
+        assert(driver.step(mut r, ops, now_ns, wall)?)
+        let t401_list = r.snapshot_view().turns.filter { t => t.target == bot_target && t.status != .Completed }
+        assert(t401_list.len() == 1u64)
+        let t401 = t401_list[0].clone()
+        let _ = r.attempt(t401.id)?
+        let j401 = viz.server.Finished { machine: viz.contract.Machine { value: 1u64 }, target: bot_target, id: t401.id }
+        r.progress(j401, .Started, wall)?
+        r.progress(j401, .Chunk("reply triggering 401"), wall)?
+        r.progress(j401, .Completed, wall)?
+
+        // Step 1 submits the REST request asynchronously (WS still open).
+        now_ns += 50u64 * DRT_MS
+        assert(driver.step(mut r, ops, now_ns, wall)?)
+        // Step 2 drains the 401 completion -> stops connector AND closes WS in this exact tick!
+        now_ns += 50u64 * DRT_MS
+        assert(driver.step(mut r, ops, now_ns, wall)?)
+        let open_after_401 = net_shared.with_mutex { st => st.open_handles.len() }
+        assert(open_after_401 == 0u64)
+        let infos_401 = drt_fetch_connectors(mut r, wall)
+        let ops_401: Option<viz.contract.ConnectorInfo> = for info in infos_401 {
+            if info.name == "ops" { break .Some(info.clone()) }
+        } else {
+            .None
+        }
+        assert(ops_401 is .Some(i) && i.state == .Stopped)
     }
 }

@@ -8,7 +8,11 @@ namespace viz.runtime
 /// Maximum diagnostic log lines retained per connector instance.
 pub const DISCORD_MAX_DIAGNOSTICS: u64 = 256u64
 
+/// Maximum time to wait for a Gateway op 10 HELLO frame while in `.Connecting`.
+pub const DISCORD_HELLO_TIMEOUT_NS: u64 = 15_000_000_000u64
+
 priv const DC_NS_PER_MS: u64 = 1_000_000u64
+priv const DC_PRE_HELLO_RECONNECT_MS: u64 = 5_000u64
 
 /// Client-assigned idempotency identifier for an outbound Discord operation.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -159,6 +163,7 @@ priv struct OutboundEntry {
 pub struct DiscordConnector {
     priv config: DiscordConnectorConfig
     priv phase: ConnectorPhase = .Disconnected
+    priv connecting_deadline_ns: u64 = 0u64
     priv active_token: Option<discord.BotToken> = .None
     priv gateway: Option<discord.GatewaySession> = .None
     priv bot_user: Option<discord.User> = .None
@@ -184,8 +189,7 @@ impl std.Show for DiscordConnector {
     }
 }
 
-/// Constructs a validated `DiscordConnector` from `config` (never holding raw tokens).
-pub fn DiscordConnector.new(config: DiscordConnectorConfig) -> DiscordConnector fails { DiscordConnectorError } {
+fn dc_validate_config(config: DiscordConnectorConfig) fails { DiscordConnectorError } {
     let _ = SecretRef.parse(config.token_secret.env_var)?
     for extra in config.extra_secrets {
         let _ = SecretRef.parse(extra.env_var)?
@@ -202,9 +206,31 @@ pub fn DiscordConnector.new(config: DiscordConnectorConfig) -> DiscordConnector 
     if config.max_deliveries == 0 {
         fail .InvalidConfig("max_deliveries must be positive")
     }
+}
+
+/// Constructs a validated `DiscordConnector` from `config` (never holding raw tokens).
+pub fn DiscordConnector.new(config: DiscordConnectorConfig) -> DiscordConnector fails { DiscordConnectorError } {
+    dc_validate_config(config)?
     let buckets = discord.BucketManager.new(config.buckets)
     let bot_chain = BotChainGuard.new(config.policy.max_bot_hops)
     DiscordConnector { config: config.clone(), buckets, bot_chain }
+}
+
+/// Updates connector policy/config in place, preserving `dm_channels`, `seen_messages`,
+/// `deliveries`, `buckets`, and `redactor`. Returns `true` if `token_secret` changed
+/// (stopping the active session so the caller tears down and reconnects with the new secret).
+pub fn DiscordConnector.update_config(
+    mut c: DiscordConnector,
+    next: DiscordConnectorConfig,
+) -> bool fails { DiscordConnectorError } {
+    dc_validate_config(next)?
+    let token_changed = c.config.token_secret != next.token_secret
+    c.config = next.clone()
+    c.bot_chain.set_max_hops(next.policy.max_bot_hops)
+    if token_changed {
+        dc_stop_with_reason(mut c, .SecretRemoved, "token_env changed on config reload")
+    }
+    token_changed
 }
 
 pub fn DiscordConnector.phase(c: DiscordConnector) -> ConnectorPhase { c.phase }
@@ -331,11 +357,13 @@ pub fn DiscordConnector.connect(
         c.gateway = .Some(discord.GatewaySession.new(token, c.config.intents))
     }
     c.phase = .Connecting
+    c.connecting_deadline_ns = now_ns.saturating_add(DISCORD_HELLO_TIMEOUT_NS)
     dc_log(mut c, "connecting using secret ${c.config.token_secret.env_var} at $now_ns")
 }
 
 /// Verifies the configured token secret is still present in `secrets`.
 /// If removed or invalidated, disconnects immediately while keeping old secrets in the redactor.
+/// Idempotent when already stopped for the same reason so diagnostic logs are never spammed.
 pub fn DiscordConnector.check_secret(mut c: DiscordConnector, secrets: SecretProvider) -> bool {
     secrets.register_all(mut c.redactor)
     for extra in c.config.extra_secrets {
@@ -345,7 +373,9 @@ pub fn DiscordConnector.check_secret(mut c: DiscordConnector, secrets: SecretPro
     }
     let resolved = secrets.resolve_token(c.config.token_secret) catch {
         DiscordConnectorError.InvalidToken => {
-            dc_stop_with_reason(mut c, .InvalidToken, "secret ${c.config.token_secret.env_var} became invalid")
+            if c.phase != .Stopped(.InvalidToken) {
+                dc_stop_with_reason(mut c, .InvalidToken, "secret ${c.config.token_secret.env_var} became invalid")
+            }
             return false
         }
         DiscordConnectorError.InvalidSecretRef(_)
@@ -353,12 +383,16 @@ pub fn DiscordConnector.check_secret(mut c: DiscordConnector, secrets: SecretPro
         | DiscordConnectorError.InvalidConfig(_)
         | DiscordConnectorError.NotConnected
         | DiscordConnectorError.Protocol(_) => {
-            dc_stop_with_reason(mut c, .SecretRemoved, "secret ${c.config.token_secret.env_var} unavailable")
+            if c.phase != .Stopped(.SecretRemoved) {
+                dc_stop_with_reason(mut c, .SecretRemoved, "secret ${c.config.token_secret.env_var} unavailable")
+            }
             return false
         }
     }
     let .Some(token) = resolved else {
-        dc_stop_with_reason(mut c, .SecretRemoved, "secret ${c.config.token_secret.env_var} removed")
+        if c.phase != .Stopped(.SecretRemoved) {
+            dc_stop_with_reason(mut c, .SecretRemoved, "secret ${c.config.token_secret.env_var} removed")
+        }
         return false
     }
     c.redactor.register_token(token)
@@ -403,6 +437,9 @@ pub fn DiscordConnector.receive_gateway_frame(
         .Ok(opt) => opt
         .Err(err) => {
             dc_log(mut c, "gateway protocol error: $err")
+            if c.phase == .Connecting {
+                let _ = dc_schedule_fresh_reconnect(mut c, now_ns, "protocol error during gateway handshake")
+            }
             fail .Protocol(err)
         }
     }
@@ -410,7 +447,7 @@ pub fn DiscordConnector.receive_gateway_frame(
     dc_handle_gateway_event(mut c, ev, now_ns)
 }
 
-/// Advances heartbeat and rate-limit timers to `now_ns`; immediately disconnects if secret was removed.
+/// Advances heartbeat, handshake, and rate-limit timers to `now_ns`; immediately disconnects if secret was removed.
 pub fn DiscordConnector.tick(
     mut c: DiscordConnector,
     secrets: SecretProvider,
@@ -421,6 +458,9 @@ pub fn DiscordConnector.tick(
         return .Some(.Disconnected { reason: dc_scrub(c, "secret ${c.config.token_secret.env_var} removed"), resumable: false })
     }
     let _ = c.buckets.prune_idle(now_ns)
+    if c.phase == .Connecting && c.connecting_deadline_ns > 0u64 && now_ns >= c.connecting_deadline_ns {
+        return .Some(dc_schedule_fresh_reconnect(mut c, now_ns, "gateway HELLO handshake timed out"))
+    }
     let .Some(gw) = std.mem.take(mut c.gateway) else { return .None }
     let ev_opt = gw.tick(now_ns, rand_u64)
     c.gateway = .Some(gw)
@@ -429,18 +469,31 @@ pub fn DiscordConnector.tick(
 }
 
 /// Handles a WebSocket close event, surfacing in-flight outbound deliveries as `.Uncertain`.
+/// Pre-HELLO closes and dial failures transition `.Connecting` cleanly into `.Reconnecting`.
 pub fn DiscordConnector.on_gateway_closed(
     mut c: DiscordConnector,
     code: Option<u16>,
     now_ns: u64,
     rand_u64: u64,
 ) -> Option<ConnectorEvent> {
+    let was_connecting = c.phase == .Connecting
+    c.connecting_deadline_ns = 0u64
     dc_mark_in_flight_uncertain(mut c, "gateway connection closed while delivery was in flight")
-    let .Some(gw) = std.mem.take(mut c.gateway) else { return .None }
+    let .Some(gw) = std.mem.take(mut c.gateway) else {
+        if was_connecting {
+            return .Some(dc_schedule_fresh_reconnect(mut c, now_ns, "gateway connection closed before HELLO"))
+        }
+        return .None
+    }
     let ev_opt = gw.closed(code, rand_u64)
     c.gateway = .Some(gw)
-    let .Some(ev) = ev_opt else { return .None }
-    dc_handle_gateway_event(mut c, ev, now_ns)
+    if ev_opt is .Some(ev) {
+        return dc_handle_gateway_event(mut c, ev, now_ns)
+    }
+    if was_connecting {
+        return .Some(dc_schedule_fresh_reconnect(mut c, now_ns, "gateway connection closed before HELLO"))
+    }
+    .None
 }
 
 /// Earliest monotonic timestamp (ns) when the caller should next tick or poll outbound REST.
@@ -448,6 +501,9 @@ pub fn DiscordConnector.next_deadline_ns(c: DiscordConnector) -> Option<u64> {
     let best: Option<u64> = match c.gateway {
         .Some(gw) => gw.next_deadline_ns()
         .None => .None
+    }
+    if c.phase == .Connecting && c.connecting_deadline_ns > 0u64 {
+        best = dc_min_opt(best, c.connecting_deadline_ns)
     }
     if c.phase is .Reconnecting { ready_at_ns, .. } {
         best = dc_min_opt(best, ready_at_ns)
@@ -526,10 +582,11 @@ pub fn DiscordConnector.enqueue_send_chunks(
         }
         candidate_ids.push(id)
     }
+    let enqueued_ids: Vec<DeliveryId> = []
     for i in 0u64..chunks.len() {
         let id = candidate_ids[i]
         let target_reply: Option<discord.MessageId> = if i == 0 { reply_to } else { .None }
-        let _ = c.enqueue(
+        let outcome = c.enqueue(
             id,
             .Send(discord.SendRequest {
                 channel_id
@@ -538,8 +595,17 @@ pub fn DiscordConnector.enqueue_send_chunks(
             }),
             is_dm,
         )
+        if outcome == .Pending {
+            // Count a multi-chunk reply as ONE bot hop in BotChainGuard (chunk 0 records the hop).
+            if !enqueued_ids.is_empty() {
+                if c.delivery_index.lookup(id) is .Some(didx) {
+                    c.deliveries[didx].counted_bot_hop = true
+                }
+            }
+            enqueued_ids.push(id)
+        }
     }
-    candidate_ids
+    enqueued_ids
 }
 
 pub fn DiscordConnector.enqueue_reply(
@@ -795,6 +861,15 @@ pub fn DiscordConnector.delivery_history(c: DiscordConnector, id: DeliveryId) ->
     .Some(c.deliveries[idx].history.clone())
 }
 
+/// Allocation-free count of outbound deliveries whose outcome is still `.Pending` or `.Uncertain`.
+pub fn DiscordConnector.unresolved_delivery_count(c: DiscordConnector) -> u64 {
+    let count: u64 = 0u64
+    for entry in c.deliveries {
+        if entry.outcome.is_unresolved() { count += 1u64 }
+    }
+    count
+}
+
 /// Returns every outbound delivery whose outcome is still `.Pending` or `.Uncertain`.
 pub fn DiscordConnector.unresolved_deliveries(c: DiscordConnector) -> Vec<DeliverySnapshot> {
     let out: Vec<DeliverySnapshot> = []
@@ -919,7 +994,20 @@ priv fn dc_mark_in_flight_uncertain(mut c: DiscordConnector, reason: str) {
     }
 }
 
+priv fn dc_schedule_fresh_reconnect(mut c: DiscordConnector, now_ns: u64, reason: str) -> ConnectorEvent {
+    c.connecting_deadline_ns = 0u64
+    c.gateway = match c.active_token.clone() {
+        .Some(token) => .Some(discord.GatewaySession.new(token, c.config.intents))
+        .None => .None
+    }
+    let wait_ns = DC_PRE_HELLO_RECONNECT_MS.saturating_mul(DC_NS_PER_MS)
+    c.phase = .Reconnecting { fresh: true, ready_at_ns: now_ns.saturating_add(wait_ns) }
+    dc_log(mut c, "$reason; scheduling fresh reconnect after ${DC_PRE_HELLO_RECONNECT_MS}ms")
+    .ReconnectScheduled { fresh: true, after_ms: DC_PRE_HELLO_RECONNECT_MS }
+}
+
 priv fn dc_stop_with_reason(mut c: DiscordConnector, stop: ConnectorStopReason, reason: str) {
+    c.connecting_deadline_ns = 0u64
     dc_mark_in_flight_uncertain(mut c, "disconnected: $reason")
     c.active_token = .None
     c.gateway = .None
@@ -946,12 +1034,14 @@ priv fn dc_handle_gateway_event(
 ) -> Option<ConnectorEvent> {
     match ev {
         .Ready(ready) => {
+            c.connecting_deadline_ns = 0u64
             c.bot_user = .Some(ready.user.clone())
             c.phase = .Ready
             dc_log(mut c, "gateway ready as user ${ready.user.id}")
             .Some(.Ready { bot_user: ready.user.clone(), session_id: ready.session_id.clone() })
         }
         .Resumed => {
+            c.connecting_deadline_ns = 0u64
             c.phase = .Ready
             dc_log(mut c, "gateway session resumed")
             .Some(.Resumed)

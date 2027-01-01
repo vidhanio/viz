@@ -133,7 +133,7 @@ pub fn run_action(
                 .Busy => "work is still pending, stop it or wait for completion"
                 .Archived => "restore this conversation before sending"
                 .HasChildren => "delete child conversations first"
-                .AlreadyCreated => "this number is in use or retired"
+                .AlreadyCreated => "this ID or Discord profile is already in use"
                 .Invalid => "check name, directory, parent, lifecycle state or deletion preview"
                 .NotRunning => "no matching running turn or waiting queued prompt (it may have already started)"
                 _ => std.text.show(reason)

@@ -309,6 +309,17 @@ allowed_channels = ["300"]
             let .Some(elr) = cr.next_elem()? else { assert(false); return }
             assert(elr.field("bound_bot")?.as_u64()? == bot1_id)
 
+            // 7. Atomic `viz bot set`: rejecting a duplicate `--discord main` on a second bot leaves its instructions untouched
+            //    and prints a clear refusal mentioning the Discord profile!
+            let bot2_json = proc_cli(cfg, ["bot", "create", "OpsBackup", "--instructions", "Original instructions", "--json"])?
+            let bot2_id = std.json.Cursor.new(bot2_json).field("thread")?.as_u64()?
+            let atomic_fail = proc_cli_raw(cfg, ["bot", "set", "$bot2_id", "--instructions", "SHOULD NOT APPLY", "--discord", "main", "--json"])?
+            assert(!atomic_fail.timed_out && atomic_fail.status == .Code { code: 3 })
+            assert(atomic_fail.stdout.is_empty() && atomic_fail.stderr.contains("Discord profile"))
+            let bot2_after = proc_cli(cfg, ["thread", "show", "$bot2_id", "--json"])?
+            assert(std.json.Cursor.new(bot2_after).field("instructions")?.as_str()? == "Original instructions")
+            std.json.Cursor.new(bot2_after).field("discord_profile")?.as_null()?
+
             server
         }
         proc_shutdown_server(move srv, cfg)?

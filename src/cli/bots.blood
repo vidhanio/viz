@@ -189,21 +189,13 @@ fn bot_command(
         }
         .Set { thread, instructions, discord } => {
             let t = c.locate(thread.as_key())?
-            if instructions is .Some(instr) {
-                let cmd = c.set_instructions(t, instr)
-                link.perform(mut c, cmd)?
+            let patch = match discord {
+                .Unchanged => viz.client.discord_binding_unchanged()
+                .Bind(profile) => viz.client.discord_binding_set(profile.value)
+                .Unbind => viz.client.discord_binding_clear()
             }
-            match discord {
-                .Unchanged => {}
-                .Bind(profile) => {
-                    let cmd = c.set_bot_discord(t, .Some(viz.client.discord_profile(profile.value)))
-                    link.perform(mut c, cmd)?
-                }
-                .Unbind => {
-                    let cmd = c.set_bot_discord(t, .None)
-                    link.perform(mut c, cmd)?
-                }
-            }
+            let cmd = c.update_bot(t, instructions, patch)
+            link.perform(mut c, cmd)?
             let _ = link.refresh(mut c)?
             write_thread_json_or_id(c, t.project.value, t.thread.value, json, false)?
         }

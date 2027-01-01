@@ -915,3 +915,102 @@ test "discord connector regressions: DM recipient binding, chunk overflow/collis
     // With preserved reconnect_attempts >= 1, exponential backoff keeps growing cleanly.
     assert(after2 >= 1_000)
 }
+
+test "discord connector: pre-HELLO close, HELLO timeout, protocol error, check_secret idempotence, and multi-chunk 1-hop counting" {
+    let bot_id = discord.UserId.new(700)
+    let owner = discord.UserId.new(701)
+    let ch = discord.ChannelId.new(710)
+    let denied_ch = discord.ChannelId.new(711)
+    let raw_tok = "MTIzNDU2.PRE_HELLO_RECOVERY_TOKEN.xyz123"
+    let tok = discord.BotToken.parse(raw_tok)?
+
+    let server = discord.LocalDiscord.new()
+    server.add_bot(bot_id, "recovery-bot", tok)
+    server.add_user(owner, "owner", .Some("Owner"))
+    server.add_channel(ch, "ops")
+    server.add_channel(denied_ch, "denied")
+
+    let tok_ref = SecretRef.parse("RECOVERY_BOT_TOKEN")?
+    let secrets = dc_secrets_with("RECOVERY_BOT_TOKEN", raw_tok)?
+    let policy = dc_policy([owner], [], [ch], false, 3)
+    let conn = DiscordConnector.new(DiscordConnectorConfig {
+        token_secret: tok_ref
+        policy
+        buckets: discord.BucketConfig {
+            global_per_sec: 50, global_burst: 50
+            default_route_per_sec: 20, default_route_burst: 20
+            max_retries: 3
+        }
+    })?
+
+    // 1. Reach Ready first so session_id / resume_url are populated.
+    let _ = dc_handshake(mut conn, mut server, secrets, 1_000 * DC_TEST_MS)?
+    assert(conn.phase() == .Ready && conn.can_resume())
+
+    // 2. Simulate resumable disconnect -> reconnect attempt that closes BEFORE HELLO arrives:
+    //    must transition .Connecting -> .Reconnecting { fresh: true } and clear stale resume state!
+    let _ = conn.on_gateway_closed(.Some(1001), 2_000 * DC_TEST_MS, 0)
+    assert(conn.phase() is .Reconnecting { fresh: false, .. } && conn.can_resume())
+
+    conn.connect(secrets, 10_000 * DC_TEST_MS)?
+    assert(conn.phase() == .Connecting)
+    let ev_pre_hello = conn.on_gateway_closed(.None, 10_100 * DC_TEST_MS, 0)
+    assert(ev_pre_hello is .Some(.ReconnectScheduled { fresh: true, .. }))
+    assert(conn.phase() is .Reconnecting { fresh: true, .. })
+    assert(!conn.can_resume())
+
+    // 3. Next reconnect attempt hangs without HELLO -> tick() past DISCORD_HELLO_TIMEOUT_NS schedules fresh reconnect!
+    let ready_at = match conn.phase() {
+        .Reconnecting { ready_at_ns, .. } => ready_at_ns
+        _ => { assert(false); return }
+    }
+    conn.connect(secrets, ready_at)?
+    assert(conn.phase() == .Connecting)
+    assert(conn.tick(secrets, ready_at + 1_000 * DC_TEST_MS, 0).is_none())
+    assert(conn.phase() == .Connecting)
+    let ev_timeout = conn.tick(secrets, ready_at + DISCORD_HELLO_TIMEOUT_NS, 0)
+    assert(ev_timeout is .Some(.ReconnectScheduled { fresh: true, .. }))
+    assert(conn.phase() is .Reconnecting { fresh: true, .. })
+
+    // 4. Protocol error (corrupt JSON) during .Connecting also escapes .Connecting into .Reconnecting!
+    let ready_at2 = match conn.phase() {
+        .Reconnecting { ready_at_ns, .. } => ready_at_ns
+        _ => { assert(false); return }
+    }
+    conn.connect(secrets, ready_at2)?
+    assert(conn.phase() == .Connecting)
+    let bad_frame_res = try conn.receive_gateway_frame("{not-json", secrets, ready_at2 + 100 * DC_TEST_MS, 0)
+    assert(bad_frame_res is .Err(.Protocol(_)))
+    assert(conn.phase() is .Reconnecting { fresh: true, .. })
+
+    // 5. Recovers cleanly to .Ready on the following connect + HELLO handshake!
+    let ready_at3 = match conn.phase() {
+        .Reconnecting { ready_at_ns, .. } => ready_at_ns
+        _ => { assert(false); return }
+    }
+    let _ = dc_handshake(mut conn, mut server, secrets, ready_at3)?
+    assert(conn.phase() == .Ready)
+
+    // 6. Multi-chunk enqueue_send_chunks counts as ONE bot hop and returns [] when refused by policy!
+    assert(conn.enqueue_send_chunks(DeliveryId { value: 10 }, denied_ch, "blocked channel").is_empty())
+    let long_msg = "${std.text.repeat("a", 1900)} ${std.text.repeat("b", 1900)}"
+    let chunk_ids = conn.enqueue_send_chunks(DeliveryId { value: 20 }, ch, long_msg)
+    assert(chunk_ids.len() == 2)
+    let t_send = ready_at3 + 2_000 * DC_TEST_MS
+    let .Some((id0, out0)) = dc_pump_one_rest(mut conn, mut server, secrets, t_send) else { assert(false); return }
+    let .Some((id1, out1)) = dc_pump_one_rest(mut conn, mut server, secrets, t_send + 100 * DC_TEST_MS) else { assert(false); return }
+    assert(id0 == chunk_ids[0] && out0.is_delivered())
+    assert(id1 == chunk_ids[1] && out1.is_delivered())
+    assert(conn.bot_chain_hops(ch) == 1u64)
+
+    // 7. Repeated check_secret calls when already .Stopped(.SecretRemoved) do NOT spam diagnostics!
+    let empty_secrets = SecretProvider.new()
+    assert(!conn.check_secret(empty_secrets))
+    assert(conn.phase() == .Stopped(.SecretRemoved))
+    let diag_after_first = conn.diagnostics().len()
+    for _ in 0u64..10u64 {
+        assert(!conn.check_secret(empty_secrets))
+    }
+    assert(conn.phase() == .Stopped(.SecretRemoved))
+    assert(conn.diagnostics().len() == diag_after_first)
+}

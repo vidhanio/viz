@@ -396,30 +396,12 @@ pub fn Runtime.handle_request(
         .GetBlob(digest) => handle_get_blob(r.blobs, digest)?
         .CleanupBlobs { retention_ns } => handle_cleanup_blobs(r.store, r.blobs, retention_ns, now)?
         .Submit(cmd) => {
-            let repeating_due = compute_repeating_due(cmd, now, mut r.zones)
-            let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd)
-            let .Ok(proposal) = try prepare(r.store, canon_cmd, now, valid_directory(canon_cmd), repeating_due, blobs_ok) else {
-                return .Limit
-            }
-            r.stopped = true
-            let effects = try {
-                submit_with_effects(mut r.store, move proposal)?
+            try {
+                .Reply(r.submit_internal(cmd, now)?)
             } catch {
-                Error.Interrupted => fail Error.Interrupted
-                Error.Stale => fail Error.Stale
-                _ => fail Error.Storage
+                viz.transport.Error.Limit => .Limit
+                err => fail err
             }
-            if effects.answered is .Some((qid, val)) {
-                r.pending_answers.push((effects.reply.command.target, qid, val))
-            }
-            if effects.cancelled_task is .Some((task_id, kind)) {
-                r.pending_cancels.push((effects.reply.command.target, task_id, kind))
-            }
-            if effects.wiped_target is .Some(wt) {
-                r.pending_wipes.push(wt)
-            }
-            r.stopped = false
-            .Reply(effects.reply)
         }
     }
 }

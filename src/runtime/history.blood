@@ -73,10 +73,24 @@ priv fn sync_catalog(mut tx: sql.Tx, plan: viz.server.Plan) needs { sql.Db } fai
             let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid AND project_id=$pid")?
             if n != 1 { fail .Decode }
         }
-        .SetBotDiscord(profile) => {
-            let dp: Option<str> = if profile is .Some(p) { .Some(p.value.clone()) } else { .None }
-            let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid AND project_id=$pid")?
-            if n != 1 { fail .Decode }
+        .UpdateBot { instructions, discord_profile } => {
+            if instructions is .Some(text) {
+                let n = tx.exec(sql"UPDATE threads SET instructions=$text WHERE id=$tid AND project_id=$pid")?
+                if n != 1 { fail .Decode }
+            }
+            match discord_profile {
+                .Unchanged => {}
+                .Set(p) => {
+                    let dp = p.value.clone()
+                    let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid AND project_id=$pid")?
+                    if n != 1 { fail .Decode }
+                }
+                .Clear => {
+                    let dp: Option<str> = .None
+                    let n = tx.exec(sql"UPDATE threads SET discord_profile=$dp WHERE id=$tid AND project_id=$pid")?
+                    if n != 1 { fail .Decode }
+                }
+            }
         }
         .Pause => {
             let n = tx.exec(sql"UPDATE threads SET paused=1 WHERE id=$tid AND project_id=$pid")?

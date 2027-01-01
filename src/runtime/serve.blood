@@ -1171,7 +1171,8 @@ priv fn run_serve_loop(
         if !workers.is_empty_linear() {
             if r.drive(mut workers, mut pool, now, wall_now, mut ops)? { did_work = true }
         }
-        if discord.step(mut r, ops, now, wall_now) { did_work = true }
+        if discord.step(mut r, ops, now, wall_now)? { did_work = true }
+        if r.stopped { fail .Storage }
         let fired_timers = r.tick_timers(wall_now)?
         if !fired_timers.is_empty() {
             did_work = true
@@ -1257,7 +1258,7 @@ priv fn open_store_and_serve(
     }
 }
 
-pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ReloadError, std.sys.IoError } {
+pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ReloadError, std.sys.IoError } {
     let systemd = SystemdBridge.from_current_process_or_disabled()
     let ops = ServerOps.from_file(state, config, move systemd)?
     let watch = std.sys.Signals.open([.Term, .Int])?
@@ -1271,7 +1272,35 @@ pub fn serve(state: str, config: str) needs { std.sys.Clock, std.sys.Dns, std.sy
     let blob_dir = std.path.join(state, "blobs")
     let lock = StoreLock.acquire(db_path)?
     defer StoreLock.release(move lock)
-    provide { std.Log.Null, tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), LiveDiscordTransport } {
-        open_store_and_serve(db_path, lock, sock_path, blob_dir, watch, mut ops)?
+    provide { std.Log.Null, tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let LiveDiscordSetup { bus, rest_in, rest_out_tx, ws_cmd_in } = live_discord_setup()
+        defer std.sync.Channel.release(move rest_in)
+        defer std.sync.Sink.release(move rest_out_tx)
+        defer live_ws_cmd_channel_release(move ws_cmd_in)
+        let exit_err: ServeExit = scope {
+            let rest_worker = fork { live_rest_worker(rest_in, rest_out_tx) }
+            let ws_worker = fork { live_ws_supervisor(ws_cmd_in) }
+            let res: ServeExit = provide { LiveDiscordTransport(move bus) } {
+                try {
+                    open_store_and_serve(db_path, lock, sock_path, blob_dir, watch, mut ops)?
+                    .Ok
+                } catch {
+                    Error.Locked => .Runtime(.Locked)
+                    Error.Interrupted => .Runtime(.Interrupted)
+                    Error.Stale => .Runtime(.Stale)
+                    Error.Storage => .Runtime(.Storage)
+                    Error.Unavailable => .Runtime(.Unavailable)
+                    std.sys.IoError { path, kind } => .Io(std.sys.IoError { path, kind })
+                }
+            }
+            std.tasks.Task.join_ok(move rest_worker)
+            std.tasks.Task.join_ok(move ws_worker)
+            res
+        }
+        match exit_err {
+            .Ok => {}
+            .Runtime(e) => fail e
+            .Io(io_err) => fail io_err
+        }
     }
 }

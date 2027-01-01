@@ -11,6 +11,14 @@ pub const MAX_CONNECTORS: u64 = 32
 @derive(Eq, Ord, Hash, Show, bind.Pack)
 pub struct DiscordProfile { pub value: str }
 
+/// Atomic Discord profile binding update patch for `Intent.UpdateBot`.
+@derive(Eq, Show, bind.Pack)
+pub enum DiscordBindingPatch {
+    Unchanged
+    Set(DiscordProfile)
+    Clear
+}
+
 /// Returns whether `raw` is a valid Discord connector profile slug matching `[connectors.discord.<profile>]`.
 pub fn is_valid_discord_profile(raw: str) -> bool {
     if raw.is_empty() || raw.len() > MAX_DISCORD_PROFILE { return false }

@@ -1,8 +1,10 @@
-/// Phase 2h Transport Seam: Blood `service DiscordTransport` and live `http` + `tls` layer.
+/// Phase 2h Transport Seam: Non-blocking Blood `service DiscordTransport` and live `http` + `tls` layer.
 ///
-/// Decouples `DiscordHub` and `serve.blood` from live sockets so production runs over
-/// `LiveDiscordTransport` (`http.ClientFetch` + `http.WsConn` + `tls.Unaudited`), while
-/// tests substitute a pure `LocalDiscordTransport` layer with zero production test flags.
+/// Every `DiscordTransport` operation is strictly non-blocking so `serve.blood`'s single-threaded
+/// main loop never stalls on DNS, TLS handshakes, HTTPS REST requests, or WebSocket I/O.
+/// Production runs `LiveDiscordTransport` backed by scoped `std.tasks` background workers over
+/// `http.ClientFetch` and `http.WsConn` + `tls.Unaudited`, while tests provide `LocalDiscordTransport`
+/// with zero production test flags.
 namespace viz.runtime
 
 priv const DISCORD_USER_AGENT: str = "viz (https://github.com/vidhanio/viz, 0.2.0)"
@@ -10,10 +12,10 @@ priv const DISCORD_REST_CONNECT_MS: u64 = 5_000u64
 priv const DISCORD_REST_HEADERS_MS: u64 = 10_000u64
 priv const DISCORD_REST_TOTAL_MS: u64 = 15_000u64
 priv const DISCORD_REST_IDLE_MS: u64 = 5_000u64
-priv const DISCORD_WS_CONNECT_MS: u64 = 5_000u64
-priv const DISCORD_WS_POLL_NS: u64 = 1_000_000u64
+priv const DISCORD_WS_CONNECT_MS: u64 = 10_000u64
+priv const DISCORD_WS_POLL_SLICE_NS: u64 = 20_000_000u64
 priv const DISCORD_WS_SEND_NS: u64 = 5_000_000_000u64
-priv const DISCORD_WS_CLOSE_MS: u64 = 500u64
+priv const DISCORD_WS_CLOSE_MS: u64 = 250u64
 
 /// Opaque handle to an open Discord Gateway WebSocket managed by a `DiscordTransport` layer.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -29,56 +31,130 @@ pub enum GatewayPoll {
     Closed(Option<u16>)
 }
 
-/// Redacted transport failure returned by `DiscordTransport`.
+/// Completed asynchronous Discord REST response or redacted transport error.
+@derive(Eq, Show)
+pub struct RestCompletion {
+    pub connector: str
+    pub id: DeliveryId
+    pub result: Result<discord.RestResponse, str>
+}
+
+/// Redacted transport failure returned when submitting work to `DiscordTransport`.
 @derive(Eq, Show)
 pub struct DiscordTransportError {
     pub detail: str
 }
 
-/// Minimal transport service for Discord REST and non-blocking Gateway WebSocket I/O.
+/// Strictly non-blocking transport service for Discord REST and Gateway WebSocket I/O.
 pub service DiscordTransport {
-    /// Executes one Discord v10 REST request over HTTPS and returns the raw HTTP response.
-    fn execute_rest(req: discord.RestRequest) -> discord.RestResponse fails { DiscordTransportError }
-    /// Opens a TLS WebSocket connection to the given `wss://` Discord Gateway URL.
-    fn ws_open(url: str) -> GatewayHandle fails { DiscordTransportError }
-    /// Performs a bounded non-blocking poll for the next Gateway text frame or close event.
-    fn ws_poll(handle: GatewayHandle) -> GatewayPoll fails { DiscordTransportError }
-    /// Sends one Gateway JSON text frame over an open handle.
+    /// Enqueues one Discord v10 REST request for asynchronous execution without blocking.
+    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest) fails { DiscordTransportError }
+    /// Non-blockingly drains the next completed REST response or error, if any.
+    fn poll_rest() -> Option<RestCompletion>
+    /// Initiates an asynchronous TLS WebSocket connection to `url` without blocking.
+    fn ws_open(name: str, url: str) -> GatewayHandle fails { DiscordTransportError }
+    /// Non-blockingly drains the next Gateway text frame or close event for `handle`.
+    fn ws_poll(handle: GatewayHandle) -> GatewayPoll
+    /// Non-blockingly enqueues one Gateway JSON text frame to send on `handle`.
     fn ws_send(handle: GatewayHandle, frame: str) fails { DiscordTransportError }
-    /// Closes and releases a Gateway handle (idempotent for already-closed handles).
+    /// Non-blockingly signals `handle` to close and releases its local queues.
     fn ws_close(handle: GatewayHandle)
 }
 
-priv struct LiveWsSlot {
+// --- Background live transport implementation (`http` + `tls` + `std.tasks`) ---
+
+priv struct LiveRestJob {
+    priv connector: str
+    priv id: DeliveryId
+    priv req: discord.RestRequest
+}
+
+priv linear struct LiveWsOpenCmd {
+    priv url: str
+    priv send_rx: std.sync.Channel<str>
+    priv ev_tx: std.sync.Sink<GatewayPoll>
+}
+
+priv linear struct LiveWsHandleSlot {
     priv id: u64
-    priv conn: http.WsConn
+    priv send_tx: std.sync.Sink<str>
+    priv ev_rx: std.sync.Channel<GatewayPoll>
 }
 
-priv struct LiveWsState {
+priv linear struct LiveWsHandleTable {
     priv next_id: u64 = 1u64
-    priv slots: Vec<LiveWsSlot>
+    priv slots: Vec<LiveWsHandleSlot>
 }
 
-priv fn live_ws_state_new() -> LiveWsState {
-    LiveWsState {
+priv fn live_ws_table_new() -> LiveWsHandleTable {
+    LiveWsHandleTable {
         next_id: 1u64,
-        slots: Vec.new_linear<LiveWsSlot>(),
+        slots: Vec.new_linear<LiveWsHandleSlot>(),
     }
 }
 
-priv fn live_ws_shutdown(move state: std.sync.Mutex<LiveWsState>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let inner = std.sync.Mutex.into_inner<LiveWsState>(move state)
-    let LiveWsState { slots, .. } = move inner
-    std.Vec.drain_with(move slots) { move slot =>
-        slot.conn.abort()
-    }
+priv fn live_ws_slot_release(move slot: LiveWsHandleSlot) {
+    let LiveWsHandleSlot { send_tx, ev_rx, .. } = move slot
+    std.sync.Sink.release(move send_tx)
+    std.sync.Channel.release(move ev_rx)
 }
 
-priv fn live_ws_find_index(slots: Vec<LiveWsSlot>, handle: GatewayHandle) -> Option<u64> {
+priv fn live_ws_open_cmd_release(move cmd: LiveWsOpenCmd) {
+    let LiveWsOpenCmd { send_rx, ev_tx, .. } = move cmd
+    std.sync.Channel.release(move send_rx)
+    std.sync.Sink.release(move ev_tx)
+}
+
+priv fn live_ws_table_find(slots: Vec<LiveWsHandleSlot>, handle: GatewayHandle) -> Option<u64> {
     for i in 0u64..slots.len_linear() {
         if slots[i].id == handle.id { return .Some(i) }
     }
     .None
+}
+
+priv fn live_ws_table_remove_at(mut slots: Vec<LiveWsHandleSlot>, idx: u64) {
+    let res = try slots.swap_remove(idx)
+    match move res {
+        .Ok(slot) => live_ws_slot_release(move slot)
+        .Err(_) => {}
+    }
+}
+
+priv fn live_ws_table_clear(mut table: LiveWsHandleTable) {
+    let slots = std.mem.replace(mut table.slots, Vec.new_linear<LiveWsHandleSlot>())
+    std.Vec.drain_with(move slots) { move slot => live_ws_slot_release(move slot) }
+}
+
+/// Shared non-blocking channel endpoints owned by `with_live_discord_transport` and borrowed by
+/// `LiveDiscordTransport`.
+pub linear struct LiveDiscordBus {
+    priv rest_tx: std.sync.Sink<LiveRestJob>
+    priv rest_rx: std.sync.Channel<RestCompletion>
+    priv ws_cmd_tx: std.sync.Sink<LiveWsOpenCmd>
+    priv ws_handles: std.sync.Mutex<LiveWsHandleTable>
+}
+
+fn live_bus_close_all(bus: LiveDiscordBus) {
+    std.sync.Sink.close(bus.rest_tx)
+    std.sync.Sink.close(bus.ws_cmd_tx)
+    bus.ws_handles.with { mut tbl =>
+        live_ws_table_clear(mut tbl)
+    }
+}
+
+fn live_bus_close_and_release(move bus: LiveDiscordBus) {
+    live_bus_close_all(bus)
+    let LiveDiscordBus { rest_tx, rest_rx, ws_cmd_tx, ws_handles } = move bus
+    std.sync.Sink.release(move rest_tx)
+    std.sync.Channel.release(move rest_rx)
+    std.sync.Sink.release(move ws_cmd_tx)
+    let tbl = std.sync.Mutex.into_inner<LiveWsHandleTable>(move ws_handles)
+    let LiveWsHandleTable { slots, .. } = move tbl
+    std.Vec.drain_with(move slots) { move slot => live_ws_slot_release(move slot) }
+}
+
+fn live_ws_cmd_channel_release(move ch: std.sync.Channel<LiveWsOpenCmd>) {
+    std.sync.Channel.close_drain(move ch) { move cmd => live_ws_open_cmd_release(move cmd) }
 }
 
 priv fn live_http_method(m: discord.HttpMethod) -> http.Method {
@@ -136,10 +212,14 @@ priv fn live_build_http_request(req: discord.RestRequest) -> http.ClientRequest 
     }
 }
 
-priv fn live_execute_rest(req: discord.RestRequest) -> discord.RestResponse needs { http.Client } fails { DiscordTransportError } {
-    let http_req = live_build_http_request(req)?
-    let resp = http.Client.execute(http_req) catch {
-        err => fail DiscordTransportError { detail: live_scrub_token(std.text.show(err), req.token) }
+priv fn live_execute_rest_blocking(req: discord.RestRequest) -> Result<discord.RestResponse, str> needs { http.Client } {
+    let http_req = match try live_build_http_request(req) {
+        .Ok(r) => r
+        .Err(err) => return .Err(err.detail)
+    }
+    let resp = match try http.Client.execute(http_req) {
+        .Ok(r) => r
+        .Err(err) => return .Err(live_scrub_token(std.text.show(err), req.token))
     }
     let headers: Vec<discord.Header> = []
     for entry in resp.headers.entries() {
@@ -150,148 +230,338 @@ priv fn live_execute_rest(req: discord.RestRequest) -> discord.RestResponse need
     let body = if resp.body.is_empty() {
         ""
     } else {
-        std.text.from_utf8_slice(resp.body.view_of()) catch {
-            std.Malformed { .. } => fail DiscordTransportError { detail: "Discord REST response body is not valid UTF-8" }
+        match try std.text.from_utf8_slice(resp.body.view_of()) {
+            .Ok(s) => s
+            .Err(_) => return .Err("Discord REST response body is not valid UTF-8")
         }
     }
-    discord.RestResponse {
+    .Ok(discord.RestResponse {
         status: resp.status,
         headers,
         body,
+    })
+}
+
+fn live_rest_worker(
+    rest_rx: std.sync.Channel<LiveRestJob>,
+    rest_out_tx: std.sync.Sink<RestCompletion>,
+) needs { http.Client } {
+    loop {
+        let job = rest_rx.recv() catch {
+            std.sync.ChannelClosed {} => break
+        }
+        let result = live_execute_rest_blocking(job.req)
+        let _ = rest_out_tx.try_send(RestCompletion {
+            connector: job.connector,
+            id: job.id,
+            result,
+        })
     }
 }
 
-priv fn live_ws_open(
-    state: std.sync.Mutex<LiveWsState>,
+priv fn live_ws_get_or_load_roots(
+    roots_cache: std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>,
+) -> Option<std.sync.Shared<tls.TrustStore>> needs { std.sys.TlsRoots } {
+    let existing: Option<std.sync.Shared<tls.TrustStore>> = roots_cache.with { slot =>
+        match slot {
+            .Some(r) => .Some(std.sync.Shared.share(r))
+            .None => .None
+        }
+    }
+    match move existing {
+        .Some(r) => return .Some(move r)
+        .None => {}
+    }
+    let loaded = match try tls.TrustStore.system() {
+        .Ok(store) => std.sync.Shared.new<tls.TrustStore>(move store)
+        .Err(_) => return .None
+    }
+    let out = std.sync.Shared.share(loaded)
+    let replaced: Option<std.sync.Shared<tls.TrustStore>> = roots_cache.with { mut slot =>
+        if slot is .Some(_) {
+            .Some(move loaded)
+        } else {
+            std.mem.replace(mut slot, .Some(move loaded))
+        }
+    }
+    if move replaced is .Some(extra) {
+        std.sync.Shared.release(move extra)
+    }
+    .Some(move out)
+}
+
+priv fn live_ws_dial_with_cached_roots(
     url: str,
-) -> GatewayHandle needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { DiscordTransportError } {
+    roots_opt: Option<std.sync.Shared<tls.TrustStore>>,
+) -> Result<http.WsConn, http.WsConnError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let dial_cfg = http.WsDialConfig {
         allow_insecure: false,
         allow_private_ips: false,
         connect_timeout_ms: DISCORD_WS_CONNECT_MS,
         client: http.WsClientConfig {},
     }
-    let conn = http.WsConn.connect(url, [("User-Agent", DISCORD_USER_AGENT)], .None, dial_cfg) catch {
-        err => fail DiscordTransportError { detail: "gateway connect failed: ${std.text.show(err)}" }
-    }
-    let id: u64 = 0u64
-    std.sync.Mutex.with<LiveWsState, ()>(state, |mut st: LiveWsState| {
-        id = st.next_id
-        st.next_id += 1u64
-        st.slots.push_linear(LiveWsSlot { id, conn })
-    })
-    GatewayHandle { id }
-}
-
-priv fn live_ws_abort_at(mut slots: Vec<LiveWsSlot>, idx: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let res = try slots.swap_remove(idx)
-    match move res {
-        .Ok(LiveWsSlot { conn, .. }) => conn.abort()
-        .Err(_) => {}
+    match roots_opt {
+        .Some(shared_roots) => shared_roots.with { roots =>
+            try http.WsConn.connect_with_roots(url, [("User-Agent", DISCORD_USER_AGENT)], .None, dial_cfg, roots)
+        }
+        .None => try http.WsConn.connect(url, [("User-Agent", DISCORD_USER_AGENT)], .None, dial_cfg)
     }
 }
 
-priv fn live_ws_poll(
-    state: std.sync.Mutex<LiveWsState>,
-    handle: GatewayHandle,
-) -> GatewayPoll needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { DiscordTransportError } {
-    let deadline = std.u64.saturating_add(std.sys.Clock.now(), DISCORD_WS_POLL_NS)
-    let result: Result<GatewayPoll, DiscordTransportError> = .Ok(.Closed(.None))
-    std.sync.Mutex.with<LiveWsState, ()>(state, |mut st: LiveWsState| {
-        let .Some(idx) = live_ws_find_index(st.slots, handle) else {
-            result = .Ok(.Closed(.None))
+priv fn live_ws_conn_task(
+    dispatch_ch: std.sync.Channel<LiveWsOpenCmd>,
+    roots_cache: std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let cmd = dispatch_ch.recv() catch {
+        std.sync.ChannelClosed {} => return
+    }
+    let LiveWsOpenCmd { url, send_rx, ev_tx } = move cmd
+    defer std.sync.Channel.release(move send_rx)
+    defer std.sync.Sink.release(move ev_tx)
+    let roots_opt: Option<std.sync.Shared<tls.TrustStore>> = if url.starts_with("wss://") {
+        live_ws_get_or_load_roots(roots_cache)
+    } else {
+        .None
+    }
+    let dial_res = live_ws_dial_with_cached_roots(url, roots_opt)
+    if move roots_opt is .Some(shared_roots) {
+        std.sync.Shared.release(move shared_roots)
+    }
+    let conn = match move dial_res {
+        .Ok(c) => c
+        .Err(_) => {
+            let _ = ev_tx.try_send(.Closed(.None))
             return
         }
-        match try st.slots[idx].conn.next_event(deadline) {
-            .Ok(.Some(.Message(.Text(text)))) => {
-                result = .Ok(.Frame(text))
-            }
-            .Ok(.Some(.Message(.Binary(_))))
-            | .Ok(.Some(.Ping(_)))
-            | .Ok(.Some(.Pong(_)))
-            | .Ok(.Some(.Opened { .. })) => {
-                result = .Ok(.Empty)
-            }
-            .Ok(.Some(.Closed(.Clean(.Status { code, .. })))) => {
-                live_ws_abort_at(mut st.slots, idx)
-                result = .Ok(.Closed(.Some(code)))
-            }
-            .Ok(.Some(.Closed(.Clean(.NoStatus))))
-            | .Ok(.Some(.Closed(.Abnormal)))
-            | .Ok(.None) => {
-                live_ws_abort_at(mut st.slots, idx)
-                result = .Ok(.Closed(.None))
-            }
-            .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => {
-                result = .Ok(.Empty)
-            }
-            .Err(err) => {
-                live_ws_abort_at(mut st.slots, idx)
-                result = .Err(DiscordTransportError { detail: "gateway read failed: ${std.text.show(err)}" })
-            }
-        }
-    })
-    match result {
-        .Ok(ev) => ev
-        .Err(err) => fail err
     }
-}
-
-priv fn live_ws_send(
-    state: std.sync.Mutex<LiveWsState>,
-    handle: GatewayHandle,
-    frame: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { DiscordTransportError } {
-    let deadline = std.u64.saturating_add(std.sys.Clock.now(), DISCORD_WS_SEND_NS)
-    let err_opt: Option<DiscordTransportError> = .None
-    std.sync.Mutex.with<LiveWsState, ()>(state, |mut st: LiveWsState| {
-        let .Some(idx) = live_ws_find_index(st.slots, handle) else {
-            err_opt = .Some(DiscordTransportError { detail: "gateway handle ${handle.id} is closed" })
+    loop {
+        if std.tasks.scope_cancelled() {
+            conn.abort()
             return
         }
-        if (try st.slots[idx].conn.send_text(frame, deadline)) is .Err(err) {
-            live_ws_abort_at(mut st.slots, idx)
-            err_opt = .Some(DiscordTransportError { detail: "gateway send failed: ${std.text.show(err)}" })
+        // 1. Drain all queued outbound Gateway frames; exit on ws_close (.Closed).
+        let closed_by_local = loop {
+            match send_rx.try_recv() {
+                .Ok(frame) => {
+                    let send_dl = std.u64.saturating_add(std.sys.Clock.now(), DISCORD_WS_SEND_NS)
+                    if (try conn.send_text(frame, send_dl)).is_err() {
+                        let _ = ev_tx.try_send(.Closed(.None))
+                        conn.abort()
+                        return
+                    }
+                }
+                .Err(.Empty) => break false
+                .Err(.Closed) => break true
+            }
         }
-    })
-    if err_opt is .Some(err) { fail err }
+        if closed_by_local {
+            conn.close(http.WsClose.normal(), DISCORD_WS_CLOSE_MS)
+            return
+        }
+        // 2. Poll inbound frames for up to 20ms, looping past Ping/Pong/Binary/Opened control events.
+        let slice_dl = std.u64.saturating_add(std.sys.Clock.now(), DISCORD_WS_POLL_SLICE_NS)
+        loop {
+            if std.tasks.scope_cancelled() {
+                conn.abort()
+                return
+            }
+            match try conn.next_event(slice_dl) {
+                .Ok(.Some(.Message(.Text(text)))) => {
+                    let _ = ev_tx.try_send(.Frame(text))
+                    break
+                }
+                .Ok(.Some(.Message(.Binary(_))))
+                | .Ok(.Some(.Ping(_)))
+                | .Ok(.Some(.Pong(_)))
+                | .Ok(.Some(.Opened { .. })) => {
+                    if std.sys.Clock.now() >= slice_dl { break }
+                    continue
+                }
+                .Ok(.Some(.Closed(.Clean(.Status { code, .. })))) => {
+                    let _ = ev_tx.try_send(.Closed(.Some(code)))
+                    conn.abort()
+                    return
+                }
+                .Ok(.Some(.Closed(.Clean(.NoStatus))))
+                | .Ok(.Some(.Closed(.Abnormal)))
+                | .Ok(.None) => {
+                    let _ = ev_tx.try_send(.Closed(.None))
+                    conn.abort()
+                    return
+                }
+                .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => break
+                .Err(_) => {
+                    let _ = ev_tx.try_send(.Closed(.None))
+                    conn.abort()
+                    return
+                }
+            }
+        }
+    }
 }
 
-priv fn live_ws_close(
-    state: std.sync.Mutex<LiveWsState>,
-    handle: GatewayHandle,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
-    let removed = std.sync.Mutex.with<LiveWsState, Option<http.WsConn>>(state, |mut st: LiveWsState| -> Option<http.WsConn> {
-        let .Some(idx) = live_ws_find_index(st.slots, handle) else { return .None }
-        let res = try st.slots.swap_remove(idx)
-        match move res {
-            .Ok(LiveWsSlot { conn, .. }) => .Some(conn)
-            .Err(_) => .None
+priv fn live_ws_reap_finished(mut tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    let i: u64 = 0u64
+    while i < tasks.len_linear() {
+        if std.tasks.Task.is_finished(tasks[i]) {
+            let res = try tasks.swap_remove(i)
+            match move res {
+                .Ok(done) => std.tasks.Task.join_ok(move done)
+                .Err(_) => {}
+            }
+        } else {
+            i += 1u64
         }
-    })
-    if move removed is .Some(conn) {
-        conn.close(http.WsClose.normal(), DISCORD_WS_CLOSE_MS)
     }
 }
 
-/// Production `DiscordTransport` layer backed by Blood's `http.Client` and `http.WsConn` over TLS 1.3.
-pub layer LiveDiscordTransport: DiscordTransport needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    let state: std.sync.Mutex<LiveWsState> = std.sync.Mutex.new<LiveWsState>(live_ws_state_new())
-    defer live_ws_shutdown(move state)
+fn live_ws_supervisor(
+    ws_cmd_rx: std.sync.Channel<LiveWsOpenCmd>,
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let dispatch_ch = std.sync.Channel.unbounded<LiveWsOpenCmd>()
+    defer std.sync.Channel.close_drain(move dispatch_ch) { move cmd => live_ws_open_cmd_release(move cmd) }
+    let roots_cache = std.sync.Mutex.new<Option<std.sync.Shared<tls.TrustStore>>>(.None)
+    defer {
+        let cached = std.sync.Mutex.into_inner<Option<std.sync.Shared<tls.TrustStore>>>(move roots_cache)
+        if move cached is .Some(r) { std.sync.Shared.release(move r) }
+    }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            live_ws_reap_finished(mut tasks)
+            let cmd = ws_cmd_rx.recv() catch {
+                std.sync.ChannelClosed {} => break
+            }
+            match dispatch_ch.try_send(move cmd) {
+                .Ok(_) => {
+                    let job = fork { live_ws_conn_task(dispatch_ch, roots_cache) }
+                    tasks.push_linear(move job)
+                }
+                .Err(.Full { item }) | .Err(.Closed { item }) => live_ws_open_cmd_release(move item)
+            }
+        }
+        std.sync.Channel.close(dispatch_ch)
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
 
-    fn execute_rest(req: discord.RestRequest) -> discord.RestResponse fails { DiscordTransportError } {
-        live_execute_rest(req)?
+/// Non-blocking production `DiscordTransport` layer backed by `LiveDiscordBus` background workers.
+pub layer LiveDiscordTransport(move bus: LiveDiscordBus): DiscordTransport {
+    defer live_bus_close_and_release(move bus)
+
+    fn submit_rest(connector: str, id: DeliveryId, req: discord.RestRequest) fails { DiscordTransportError } {
+        let sent = bus.rest_tx.try_send(LiveRestJob {
+            connector: connector.clone(),
+            id,
+            req: req.clone(),
+        })
+        if sent is .Err(_) {
+            fail DiscordTransportError { detail: "Discord REST worker queue closed" }
+        }
     }
-    fn ws_open(url: str) -> GatewayHandle fails { DiscordTransportError } {
-        live_ws_open(state, url)?
+
+    fn poll_rest() -> Option<RestCompletion> {
+        bus.rest_rx.try_recv().ok()
     }
-    fn ws_poll(handle: GatewayHandle) -> GatewayPoll fails { DiscordTransportError } {
-        live_ws_poll(state, handle)?
+
+    fn ws_open(_name: str, url: str) -> GatewayHandle fails { DiscordTransportError } {
+        let send_ch = std.sync.Channel.unbounded<str>()
+        let send_tx = send_ch.sink()
+        let ev_ch = std.sync.Channel.unbounded<GatewayPoll>()
+        let ev_tx = ev_ch.sink()
+        let id = bus.ws_handles.with { mut tbl =>
+            let assigned = tbl.next_id
+            tbl.next_id += 1u64
+            tbl.slots.push_linear(LiveWsHandleSlot { id: assigned, send_tx, ev_rx: ev_ch })
+            assigned
+        }
+        let send_res = bus.ws_cmd_tx.try_send(LiveWsOpenCmd {
+            url: url.clone(),
+            send_rx: send_ch,
+            ev_tx,
+        })
+        match move send_res {
+            .Ok(_) => GatewayHandle { id }
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                live_ws_open_cmd_release(move item)
+                bus.ws_handles.with { mut tbl =>
+                    if live_ws_table_find(tbl.slots, GatewayHandle { id }) is .Some(idx) {
+                        live_ws_table_remove_at(mut tbl.slots, idx)
+                    }
+                }
+                fail DiscordTransportError { detail: "Discord gateway worker queue closed" }
+            }
+        }
     }
+
+    fn ws_poll(handle: GatewayHandle) -> GatewayPoll {
+        bus.ws_handles.with { mut tbl =>
+            match live_ws_table_find(tbl.slots, handle) {
+                .None => .Closed(.None)
+                .Some(idx) => {
+                    let received = tbl.slots[idx].ev_rx.try_recv()
+                    match move received {
+                        .Ok(ev) => {
+                            if ev is .Closed(_) {
+                                live_ws_table_remove_at(mut tbl.slots, idx)
+                            }
+                            ev.clone()
+                        }
+                        .Err(.Empty) => .Empty
+                        .Err(.Closed) => {
+                            live_ws_table_remove_at(mut tbl.slots, idx)
+                            .Closed(.None)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn ws_send(handle: GatewayHandle, frame: str) fails { DiscordTransportError } {
-        live_ws_send(state, handle, frame)?
+        let ok = bus.ws_handles.with { mut tbl =>
+            let .Some(idx) = live_ws_table_find(tbl.slots, handle) else { return false }
+            match tbl.slots[idx].send_tx.try_send(frame.clone()) {
+                .Ok(_) => true
+                .Err(_) => {
+                    live_ws_table_remove_at(mut tbl.slots, idx)
+                    false
+                }
+            }
+        }
+        if !ok {
+            fail DiscordTransportError { detail: "gateway handle ${handle.id} is closed" }
+        }
     }
+
     fn ws_close(handle: GatewayHandle) {
-        live_ws_close(state, handle)
+        bus.ws_handles.with { mut tbl =>
+            if live_ws_table_find(tbl.slots, handle) is .Some(idx) {
+                live_ws_table_remove_at(mut tbl.slots, idx)
+            }
+        }
     }
+}
+
+linear struct LiveDiscordSetup {
+    bus: LiveDiscordBus
+    rest_in: std.sync.Channel<LiveRestJob>
+    rest_out_tx: std.sync.Sink<RestCompletion>
+    ws_cmd_in: std.sync.Channel<LiveWsOpenCmd>
+}
+
+fn live_discord_setup() -> LiveDiscordSetup {
+    let rest_in = std.sync.Channel.unbounded<LiveRestJob>()
+    let rest_tx = rest_in.sink()
+    let rest_out = std.sync.Channel.unbounded<RestCompletion>()
+    let rest_out_tx = rest_out.sink()
+    let ws_cmd_in = std.sync.Channel.unbounded<LiveWsOpenCmd>()
+    let ws_cmd_tx = ws_cmd_in.sink()
+    let bus = LiveDiscordBus {
+        rest_tx,
+        rest_rx: rest_out,
+        ws_cmd_tx,
+        ws_handles: std.sync.Mutex.new<LiveWsHandleTable>(live_ws_table_new()),
+    }
+    LiveDiscordSetup { bus, rest_in, rest_out_tx, ws_cmd_in }
 }
