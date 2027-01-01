@@ -23,9 +23,6 @@ test "bound-warm-sessions" {
     let p2_t1 = warm_target(2, 1)
 
     let limits = WarmLimits { idle_ttl_ns: sec(10), max_idle: 2, max_background: 2 }
-    assert (try limits.validate()).is_ok()
-    assert (try WarmLimits { idle_ttl_ns: 0, max_idle: cache.MAX_ENTRIES + 1, max_background: 0 }.validate()).is_err()
-
     let pool = WarmPool.new(limits)
 
     // Active sessions are never evicted by idle or background caps.
@@ -41,11 +38,12 @@ test "bound-warm-sessions" {
     let evicted = pool.mark_idle(t3, sec(4))
     assert evicted == [Retired { target: t2, reason: .IdleLru }]
     assert pool.take_warm_output(t2) == ""
-    assert !pool.idle_targets.contains(t2)
-    assert pool.idle_targets.contains(t1)
-    assert pool.idle_targets.contains(t3)
+    assert !pool.idle.contains(t2)
+    assert pool.idle.contains(t1)
+    assert pool.idle.contains(t3)
     assert pool.active.contains(act)
-    assert pool.idle_targets.len() == 2
+    assert pool.idle.len() == 2
+    assert pool.next_expiry_ns() == .Some(sec(13))
 
     // Read existing warm-session output before sending the next prompt.
     pool.push_warm_output(t1, "background build finished; ")
@@ -59,25 +57,27 @@ test "bound-warm-sessions" {
     assert pool.mark_background(b1, sec(7)).is_empty()
     let bg_evicted = pool.mark_background(b3, sec(8))
     assert bg_evicted == [Retired { target: b2, reason: .BackgroundLru }]
-    assert !pool.bg_targets.contains(b2)
-    assert pool.bg_targets.contains(b1)
-    assert pool.bg_targets.contains(b3)
-    assert pool.bg_targets.len() == 2
+    assert !pool.background.contains(b2)
+    assert pool.background.contains(b1)
+    assert pool.background.contains(b3)
+    assert pool.background.len() == 2
     assert pool.active.contains(act)
 
     // Advance past fixed 10s idle deadline (t1 last touched at 3s -> expires at 13s; t3 at 4s -> expires at 14s).
     assert pool.sweep(sec(12)).is_empty()
     assert pool.sweep(sec(13)) == [Retired { target: t1, reason: .IdleTimeout }]
-    assert !pool.idle_targets.contains(t1)
-    assert pool.idle_targets.contains(t3)
+    assert !pool.idle.contains(t1)
+    assert pool.idle.contains(t3)
+    assert pool.next_expiry_ns() == .Some(sec(14))
     assert pool.sweep(sec(14)) == [Retired { target: t3, reason: .IdleTimeout }]
-    assert pool.idle_targets.is_empty()
+    assert pool.idle.is_empty()
+    assert pool.next_expiry_ns().is_none()
 
     // Moving or deleting a thread retires its session (active, idle, or background) and output.
     assert pool.mark_idle(t4, sec(15)).is_empty()
     pool.push_warm_output(t4, "unsent")
     assert pool.retire(t4, .Moved) == .Some(Retired { target: t4, reason: .Moved })
-    assert !pool.idle_targets.contains(t4)
+    assert !pool.idle.contains(t4)
     assert pool.take_warm_output(t4) == ""
     assert pool.retire(t4, .Moved) is .None
 
@@ -87,11 +87,11 @@ test "bound-warm-sessions" {
     assert pool.retire(b3, .Deleted) == .Some(Retired { target: b3, reason: .Deleted })
     assert pool.retire(act, .Deleted) == .Some(Retired { target: act, reason: .Deleted })
     assert pool.active.is_empty()
-    assert !pool.bg_targets.contains(b3)
-    assert pool.bg_targets.contains(b1)
-    assert pool.bg_targets.len() == 1
+    assert !pool.background.contains(b3)
+    assert pool.background.contains(b1)
+    assert pool.background.len() == 1
     assert pool.take_warm_output(b3) == ""
-    assert pool.idle_targets.contains(p2_t1)
+    assert pool.idle.contains(p2_t1)
     assert pool.take_warm_output(p2_t1) == "p2 output"
 }
 
@@ -133,13 +133,13 @@ test "warm pool simulation enforces idle/background caps and TTI expiry" {
                 assert now_s - ts < ttl_s
             }
         }
-        assert pool.idle_targets.len() <= max_idle
-        assert pool.bg_targets.len() <= max_bg
+        assert pool.idle.len() <= max_idle
+        assert pool.background.len() <= max_bg
     }
     for tid in 1u64..=6u64 {
         let _ = pool.retire(warm_target(1, tid), .Stopped)
     }
     assert pool.active.is_empty()
-    assert pool.idle_targets.is_empty()
-    assert pool.bg_targets.is_empty()
+    assert pool.idle.is_empty()
+    assert pool.background.is_empty()
 }

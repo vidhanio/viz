@@ -50,11 +50,11 @@ priv fn hstd_wait_stdio_turn(
     mut client: viz.core.client.Client,
     target: viz.core.Target,
     expected_output: str,
-) needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure, std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
     let saw_progress = false
     loop {
-        let delivery = link.refresh(mut client)?
+        let delivery = link.refresh(mut client, 250u64)?
         if delivery == .Snapshot || delivery == .Event { saw_progress = true }
         if hstd_has_completed_turn(client.snapshot().turns.view_of(), target, expected_output) {
             assert(saw_progress)
@@ -63,7 +63,6 @@ priv fn hstd_wait_stdio_turn(
         if std.sys.Clock.now() > deadline {
             fail std.sys.io(.TimedOut, "stdio turn output: $expected_output")
         }
-        std.sys.Clock.sleep(std.time.millis(10))
     }
 }
 
@@ -79,11 +78,11 @@ priv fn hstd_unix_handshake_subscribe(
 
 priv fn hstd_stdio_handshake_subscribe(
     mut link: viz.runtime.wire.SshStream,
-) -> (viz.core.Machine, viz.core.StoreId, viz.core.Snapshot) needs { std.sys.Clock } fails { viz.runtime.wire.SshError } {
+) -> (viz.core.Machine, viz.core.StoreId, viz.core.Snapshot) needs { std.sys.Clock } fails { viz.runtime.wire.Error } {
     link.send_request(.Hello(viz.runtime.wire.VERSION))?
-    let .Welcome(machine, store_id) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
+    let .Welcome(machine, store_id) = link.receive_response()? else { fail .OutOfOrder }
     link.send_request(.Subscribe)?
-    let .Snapshot(snap) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
+    let .Snapshot(snap) = link.receive_response()? else { fail .OutOfOrder }
     (machine, store_id, snap)
 }
 
@@ -103,9 +102,9 @@ priv fn hstd_stdio_submit(
     mut client: viz.core.client.Client,
     wire_machine: viz.core.Machine,
     cmd: viz.core.Command,
-) -> viz.core.Reply needs { std.sys.Clock } fails { viz.runtime.wire.SshError } {
+) -> viz.core.Reply needs { std.sys.Clock } fails { viz.runtime.wire.Error } {
     link.send_request(.Submit(hstd_remap_cmd(cmd, wire_machine)))?
-    let .Reply(wire_reply) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
+    let .Reply(wire_reply) = link.receive_response()? else { fail .OutOfOrder }
     let reply = wire_reply.clone()
     reply.command_hash = cmd.hash()
     client.receive(reply)
@@ -120,7 +119,7 @@ priv fn hstd_unix_wait_turn(
 ) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, viz.runtime.wire.Error } {
     let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
     loop {
-        link.send(.Next)?
+        link.send(.Next { wait_ms: 250u64 })?
         match link.receive()? {
             .Snapshot(snap) => client.observe(snap)
             .Events { from_seq, to_seq, deltas } => client.apply_events(from_seq, to_seq, deltas.view_of())
@@ -129,7 +128,6 @@ priv fn hstd_unix_wait_turn(
         }
         if hstd_has_completed_turn(client.snapshot().turns.view_of(), target, expected_output) { return }
         if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "unix turn: $expected_output") }
-        std.sys.Clock.sleep(std.time.millis(10))
     }
 }
 
@@ -139,19 +137,18 @@ priv fn hstd_stdio_wait_client_turn(
     peer_machine: viz.core.Machine,
     target: viz.core.Target,
     expected_output: str,
-) needs { std.sys.Clock } fails { viz.runtime.wire.SshError, std.sys.IoError } {
+) needs { std.sys.Clock } fails { viz.runtime.wire.Error, std.sys.IoError } {
     let deadline = std.sys.Clock.now() + std.time.seconds(15).ns.to_u64()
     loop {
-        link.send_request(.Next)?
+        link.send_request(.Next { wait_ms: 250u64 })?
         match link.receive_response()? {
             .Snapshot(snap) => client.observe(hstd_remap_snapshot(snap, peer_machine))
             .Events { from_seq, to_seq, deltas } => client.apply_events(from_seq, to_seq, deltas.view_of())
             .Idle => {}
-            _ => fail viz.runtime.wire.SshError.Transport(.OutOfOrder)
+            _ => fail viz.runtime.wire.Error.OutOfOrder
         }
         if hstd_has_completed_turn(client.snapshot().turns.view_of(), target, expected_output) { return }
         if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "stdio turn: $expected_output") }
-        std.sys.Clock.sleep(std.time.millis(10))
     }
 }
 
@@ -167,9 +164,9 @@ priv fn hstd_unix_read(
 priv fn hstd_stdio_read(
     mut link: viz.runtime.wire.SshStream,
     q: viz.core.Query,
-) -> viz.core.Page needs { std.sys.Clock } fails { viz.runtime.wire.SshError } {
+) -> viz.core.Page needs { std.sys.Clock } fails { viz.runtime.wire.Error } {
     link.send_request(.Read(q.clone()))?
-    let .Page(page) = link.receive_response()? else { fail .Transport(.OutOfOrder) }
+    let .Page(page) = link.receive_response()? else { fail .OutOfOrder }
     page
 }
 
@@ -246,7 +243,7 @@ test "Phase 2i: viz server stdio proxy over PeerLink against live daemon" {
 priv fn hstd_run_federation_scenario(
     cfg1: ProcEnv,
     cfg2: ProcEnv,
-) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.Malformed, NotFound, viz.runtime.wire.Error, viz.runtime.wire.SshError, viz.core.client.RouteError } {
+) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, std.Malformed, NotFound, viz.runtime.wire.Error, viz.core.client.RouteError } {
     let m1 = viz.core.Machine { value: 1u64 }
     let m2 = viz.core.Machine { value: 2u64 }
     let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1u64 } }

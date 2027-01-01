@@ -167,7 +167,7 @@ test "load_turn_digests runs bounded SQL preserving original_goal and newest HAN
                 id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
                 intent: .Send { thread: t1.thread, prompt: "prompt-$i" },
             }
-            assert(submit(mut store, prepare(store, send, viz.core.Timestamp { value: seq })?)?.result is .Accepted(_))
+            assert(submit_cmd(mut store, send, viz.core.Timestamp { value: seq })?.result is .Accepted(_))
             let owner = viz.core.server.Finished { machine, target: t1, id: send.id }
             let ap = store.state.plan_attempt(send.id)?
             assert(persist_delivery_plan(store, ap)?)

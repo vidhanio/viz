@@ -54,8 +54,32 @@ priv fn run_main() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.s
                 viz.runtime.serve(state, config)?
                 EXIT_OK
             } catch {
-                viz.runtime.ConfigLoadError { source, detail, .. } => {
+                viz.runtime.ConfigError.ReadFailed { source, detail } => {
                     std.sys.Stdio.eprintln("invalid config in $source: $detail")
+                    EXIT_CONFIG
+                }
+                viz.runtime.ConfigError.InvalidToml { source, detail } => {
+                    std.sys.Stdio.eprintln("invalid config in $source: $detail")
+                    EXIT_CONFIG
+                }
+                viz.runtime.ConfigError.UnknownKey { section, field } => {
+                    std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.UnknownKey { section, field })}")
+                    EXIT_CONFIG
+                }
+                viz.runtime.ConfigError.MissingField { section, field } => {
+                    std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.MissingField { section, field })}")
+                    EXIT_CONFIG
+                }
+                viz.runtime.ConfigError.InvalidField { section, field, detail } => {
+                    std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.InvalidField { section, field, detail })}")
+                    EXIT_CONFIG
+                }
+                viz.runtime.ConfigError.RawTokenForbidden { section, field } => {
+                    std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.RawTokenForbidden { section, field })}")
+                    EXIT_CONFIG
+                }
+                viz.runtime.ConfigError.InvalidSsh { section, error } => {
+                    std.sys.Stdio.eprintln("invalid config in $config: ${std.text.show(viz.runtime.ConfigError.InvalidSsh { section, error })}")
                     EXIT_CONFIG
                 }
                 viz.runtime.SystemdStartupError.Protocol(msg) => {

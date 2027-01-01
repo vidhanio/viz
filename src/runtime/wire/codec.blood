@@ -88,3 +88,159 @@ priv fn decode(bytes: [u8]) -> Message fails { Error } {
     validate(msg)?
     msg
 }
+
+/// Shared incremental 4-byte big-endian length-prefixed wire frame decoder used across
+/// Unix sockets (`socket.blood`), SSH child pipes (`ssh.blood`), and `viz server stdio`.
+pub struct FrameDecoder {
+    priv buf: std.bytes.Bytes
+    priv eof: bool = false
+}
+
+pub fn FrameDecoder.new() -> FrameDecoder { FrameDecoder { buf: std.bytes.Bytes.new() } }
+pub fn FrameDecoder.push_bytes(mut d: FrameDecoder, chunk: [u8]) { d.buf.push_bytes(chunk) }
+pub fn FrameDecoder.mark_eof(mut d: FrameDecoder) { d.eof = true }
+pub fn FrameDecoder.is_eof(d: FrameDecoder) -> bool { d.eof }
+pub fn FrameDecoder.buffered_len(d: FrameDecoder) -> u64 { d.buf.len() }
+pub fn FrameDecoder.is_empty(d: FrameDecoder) -> bool { d.buf.is_empty() }
+
+/// Returns the exact number of bytes still needed to complete the next frame header or body
+/// (`0` when a complete frame is already buffered).
+fn FrameDecoder.bytes_needed(d: FrameDecoder) -> u64 {
+    if d.buf.len() < 4u64 {
+        return 4u64 - d.buf.len()
+    }
+    let total = 4u64 + std.bytes.load_u32_be(d.buf.view_of(), 0u64).to_u64()
+    if d.buf.len() >= total { 0u64 } else { total - d.buf.len() }
+}
+
+/// Pops one complete raw length-prefixed frame (`[u32_be_len || body]`) without decoding its payload.
+pub fn FrameDecoder.pop_raw_frame(mut d: FrameDecoder) -> Option<Vec<u8>> fails { Error } {
+    if d.buf.len() < 4u64 {
+        if d.eof && !d.buf.is_empty() { fail .Truncated }
+        return .None
+    }
+    let body_len = std.bytes.load_u32_be(d.buf.view_of(), 0u64).to_u64()
+    if body_len == 0u64 { fail .Malformed }
+    let total = 4u64 + body_len
+    if d.buf.len() < total {
+        if d.eof { fail .Truncated }
+        return .None
+    }
+    let raw = d.buf.view_of()[0u64..total].to_vec()
+    d.buf.consume(total)
+    .Some(raw)
+}
+
+/// Decodes and consumes the next complete wire `Message` from buffered bytes.
+fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<Message> fails { Error } {
+    if d.buf.len() < 4u64 {
+        if d.eof && !d.buf.is_empty() { fail .Truncated }
+        return .None
+    }
+    let total = 4u64 + std.bytes.load_u32_be(d.buf.view_of(), 0u64).to_u64()
+    if d.buf.len() < total {
+        if d.eof { fail .Truncated }
+        return .None
+    }
+    let msg = decode(d.buf.view_of()[4u64..total])?
+    d.buf.consume(total)
+    .Some(msg)
+}
+
+pub fn FrameDecoder.next_request(mut d: FrameDecoder) -> Option<Request> fails { Error } {
+    let .Some(msg) = d.next_frame()? else { return .None }
+    let .Ask(req) = msg else { fail .Malformed }
+    .Some(req)
+}
+
+pub fn FrameDecoder.next_response(mut d: FrameDecoder) -> Option<Response> fails { Error } {
+    let .Some(msg) = d.next_frame()? else { return .None }
+    let .Answer(res) = msg else { fail .Malformed }
+    .Some(res)
+}
+
+/// Reads at most the missing bytes for the next frame from `fd` so coalesced frames remain
+/// untouched in the kernel socket buffer.
+fn FrameDecoder.read_socket(mut d: FrameDecoder, fd: std.os.Fd) -> Option<Message> needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    loop {
+        let needed = d.bytes_needed()
+        if needed == 0u64 {
+            return d.next_frame()?
+        }
+        let count = try { std.sys.Net.recv_upto(fd, mut d.buf, needed)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return .None
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        if count == 0u64 {
+            if d.buf.is_empty() { fail .Closed("") }
+            fail .Truncated
+        }
+    }
+}
+
+priv fn FrameDecoder.read_socket_raw(mut d: FrameDecoder, fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    loop {
+        if d.buf.len() >= 4u64 && std.bytes.load_u32_be(d.buf.view_of(), 0u64) == 0u32 {
+            fail .Malformed
+        }
+        let needed = d.bytes_needed()
+        if needed == 0u64 {
+            return d.pop_raw_frame()?
+        }
+        let count = std.sys.Net.recv_upto(fd, mut d.buf, needed)?
+        if count == 0u64 {
+            if d.buf.is_empty() { return .None }
+            fail .Truncated
+        }
+    }
+}
+
+/// Failure modes for the `viz server stdio` Unix-socket bridge.
+@derive(Eq, Show)
+pub enum StdioError {
+    ConnectFailed(str)
+    Protocol(str)
+    ConnectionLost(str)
+}
+
+/// Bridges length-prefixed `viz.runtime.wire` frames between stdin/stdout and `<state_dir>/viz.sock`
+/// using the shared `FrameDecoder`.
+pub fn serve_stdio(state_dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { StdioError, std.sys.IoError } {
+    let sock_path = std.path.join(state_dir, "viz.sock")
+    let fd_opt: Option<std.os.Fd> = try std.sys.Unix.connect(sock_path)
+    let .Some(fd) = move fd_opt else {
+        fail .ConnectFailed("cannot connect to viz server at $sock_path")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let in_dec = FrameDecoder.new()
+    let resp_dec = FrameDecoder.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let frame = loop {
+            match (try in_dec.pop_raw_frame()) {
+                .Ok(.Some(raw)) => break raw
+                .Ok(.None) => {}
+                .Err(.Truncated) => fail .Protocol("truncated frame on stdin")
+                .Err(_) => fail .Protocol("invalid frame length on stdin")
+            }
+            if in_dec.is_eof() { return }
+            chunk.clear()
+            let got = std.sys.Stdio.read_in(mut chunk)?
+            if got == 0u64 {
+                in_dec.mark_eof()
+            } else {
+                in_dec.push_bytes(chunk.view_of())
+            }
+        }
+        let send_ok: Option<()> = try std.sys.Net.send(fd, frame.view_of())
+        if send_ok.is_none() {
+            fail .ConnectionLost("connection lost while forwarding stdio frame")
+        }
+        let resp_opt: Option<Option<Vec<u8>>> = try resp_dec.read_socket_raw(fd)
+        let .Some(.Some(resp_frame)) = resp_opt else {
+            fail .ConnectionLost("connection lost while reading server response frame")
+        }
+        std.sys.Stdio.write_out(resp_frame.view_of())?
+    }
+}

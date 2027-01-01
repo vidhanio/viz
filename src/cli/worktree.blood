@@ -71,16 +71,16 @@ priv fn report_worktree_error(err: viz.runtime.WorktreeError) -> u8 needs { std.
             std.sys.Stdio.eprintln("$command failed (exit $code): $stderr")
             EXIT_FAILURE
         }
-        .SetupFailed { path, code, stderr, cleaned_up } => {
-            std.sys.Stdio.eprintln("worktree setup failed for '$path' (exit $code, cleaned_up=$cleaned_up): $stderr")
+        .SetupFailed { path, code, stderr } => {
+            std.sys.Stdio.eprintln("worktree setup failed for '$path' (exit $code): $stderr")
             EXIT_FAILURE
         }
-        .SetupTimedOut { path, timeout_ms, cleaned_up } => {
-            std.sys.Stdio.eprintln("worktree setup timed out for '$path' after ${timeout_ms}ms (cleaned_up=$cleaned_up)")
+        .SetupTimedOut { path, timeout_ms } => {
+            std.sys.Stdio.eprintln("worktree setup timed out for '$path' after ${timeout_ms}ms")
             EXIT_TIMEOUT
         }
-        .SetupInterrupted { path, detail, cleaned_up } => {
-            std.sys.Stdio.eprintln("worktree setup interrupted for '$path' (cleaned_up=$cleaned_up): $detail")
+        .SetupInterrupted { path, detail } => {
+            std.sys.Stdio.eprintln("worktree setup interrupted for '$path': $detail")
             EXIT_INTERRUPTED
         }
         .CleanupIncomplete { path, cause, cleanup_error, manual_steps } => {
@@ -169,10 +169,11 @@ fn run_worktree_command(move action: WorktreeAction, json: bool) -> u8 needs { s
                 setup_cmd,
                 setup_timeout_ms: timeout_ms ?? (viz.runtime.WorktreeConfig {}).setup_timeout_ms,
             }
-            let created = match (try viz.runtime.create_worktree(repo_root, target_path, branch_name, start_point, cfg)) {
-                .Ok(c) => c
+            let token = match (try viz.runtime.create_unadmitted_worktree(repo_root, target_path, branch_name, start_point, cfg)) {
+                .Ok(t) => move t
                 .Err(e) => return report_worktree_error(e)
             }
+            let created = viz.runtime.UnadmittedWorktree.commit(move token)
             if json {
                 write_json_line(CreatedWorktreeJson {
                     repo_root: created.repo_root.path,
@@ -226,7 +227,7 @@ fn run_in_worktree(
     state_dir: str,
     socket: str,
     machine_id: u64 = 1u64,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let prepared = match prepare_worktree_run(run_args, socket, json, machine_id)? {
         .Ok(p) => move p
         .Err(code) => return code

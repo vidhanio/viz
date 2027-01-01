@@ -117,22 +117,22 @@ test "merge_worker_env enforces safe baseline allowlist, injects owning server r
     assert !entries.contains("VIZ_THREAD=777")
 }
 
-test "append_rolling_tail_bytes preserves split UTF-8 codepoints and retains last 512 bytes" {
-    let buf: Vec<u8> = []
+test "StderrTail preserves split UTF-8 codepoints and retains last 512 bytes" {
+    let tail = viz.runtime.wire.StderrTail.new(WORKER_STDERR_TAIL_BYTES)
     let banner = ""
     for _ in 0..600 { banner.push("A") }
-    append_rolling_tail_bytes(mut buf, banner, WORKER_STDERR_TAIL_BYTES)
-    assert decode_rolling_stderr(buf.view_of()).len() == WORKER_STDERR_TAIL_BYTES
-    append_rolling_tail_bytes(mut buf, "FATAL: crash at end", WORKER_STDERR_TAIL_BYTES)
-    let out2 = decode_rolling_stderr(buf.view_of())
+    tail.push(banner)
+    assert tail.text().len() == WORKER_STDERR_TAIL_BYTES
+    tail.push("FATAL: crash at end")
+    let out2 = tail.text()
     assert out2.len() == WORKER_STDERR_TAIL_BYTES
     assert out2.ends_with("FATAL: crash at end")
 
-    // Split 4-byte UTF-8 emoji 🔥 (F0 9F 94 A5) across two chunks must decode cleanly, NOT "[invalid utf8]".
-    let split_buf: Vec<u8> = []
-    append_rolling_tail_bytes(mut split_buf, [0x68u8, 0x69u8, 0x20u8, 0xF0u8, 0x9Fu8], WORKER_STDERR_TAIL_BYTES)
-    append_rolling_tail_bytes(mut split_buf, [0x94u8, 0xA5u8, 0x21u8], WORKER_STDERR_TAIL_BYTES)
-    assert decode_rolling_stderr(split_buf.view_of()) == "hi 🔥!"
+    // Split 4-byte UTF-8 emoji 🔥 (F0 9F 94 A5) across two chunks must decode cleanly.
+    let split_tail = viz.runtime.wire.StderrTail.new(WORKER_STDERR_TAIL_BYTES)
+    split_tail.push([0x68u8, 0x69u8, 0x20u8, 0xF0u8, 0x9Fu8])
+    split_tail.push([0x94u8, 0xA5u8, 0x21u8])
+    assert split_tail.text() == "hi 🔥!"
 }
 
 test "WriteProgress enforces write-stall timeout, resets deadline on progress, and appends without Busy deadlock" {

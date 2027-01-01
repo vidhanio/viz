@@ -3,4 +3,8 @@ Package {
     caps: []
     deps: [Dep { name: "ratelimit", source: .Blood }]
     test_deps: [Dep { name: "verify", source: .Blood }]
+    batches: [
+        Batch { name: "discord", include: ["pkg/discord/*.blood"], exclude: ["pkg/discord/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/discord/*_tests.blood"] }
+    ]
 }

@@ -542,19 +542,16 @@ test "create_worktree runs only viz setup and cleans up on setup failure, timeou
         defer std.sync.Shared.release_mutex(move state_none)
         let wt0_path = dir.join("wt-no-setup")?
         provide { git_WorktreeProc(state_none) } {
-            let created = create_worktree(repo_root, wt0_path, BranchName.parse("feat/no-setup")?, .Some("main"), WorktreeConfig {})?
+            let token = create_unadmitted_worktree(repo_root, wt0_path, BranchName.parse("feat/no-setup")?, .Some("main"), WorktreeConfig {})?
+            let created = UnadmittedWorktree.commit(move token)
             assert !created.setup_ran
             assert created.setup_stdout.is_empty()
             assert std.sys.Fs.exists(std.path.join(wt0_path, "app.txt"))?
         }
         state_none.with_mutex { mut s =>
-            assert s.recorded.len() == 3u64
+            assert s.recorded.len() == 1u64
             assert s.recorded[0].program == "git"
-            assert s.recorded[0].args.contains("config")
-            assert s.recorded[1].program == "git"
-            assert s.recorded[1].args.contains("worktree")
-            assert s.recorded[2].program == "git"
-            assert s.recorded[2].args.contains("rev-parse")
+            assert s.recorded[0].args.contains("worktree")
         }
 
         // 1. Success with viz-configured setup_cmd (and hooks/filters/ssh explicitly disabled on git worktree add).
@@ -569,25 +566,22 @@ test "create_worktree runs only viz setup and cleans up on setup failure, timeou
                 setup_cmd: .Some(["viz-setup", "--fast"]),
                 setup_timeout_ms: 5_000u64,
             }
-            let created = create_worktree(repo_root, wt1_path, BranchName.parse("feat/ok")?, .Some("main"), cfg)?
+            let token = create_unadmitted_worktree(repo_root, wt1_path, BranchName.parse("feat/ok")?, .Some("main"), cfg)?
+            let created = UnadmittedWorktree.commit(move token)
             assert created.setup_ran
             assert created.setup_stdout == "viz-setup-ok\n"
             assert std.sys.Fs.exists(std.path.join(wt1_path, "app.txt"))?
         }
         state_ok.with_mutex { mut s =>
-            assert s.recorded.len() == 4u64
+            assert s.recorded.len() == 2u64
             assert s.recorded[0].program == "git"
-            assert s.recorded[0].args.contains("config")
-            assert s.recorded[1].program == "git"
-            assert s.recorded[1].args.contains("core.hooksPath=/dev/null")
-            assert s.recorded[1].args.contains("core.fsmonitor=false")
-            assert s.recorded[1].args.contains("core.sshCommand=/bin/false")
-            assert s.recorded[1].args.contains("diff.external=")
-            assert s.recorded[2].program == "git"
-            assert s.recorded[2].args.contains("rev-parse")
-            assert s.recorded[3].program == "viz-setup"
-            assert s.recorded[3].cwd == std.path.normalize(wt1_path)
-            assert s.recorded[3].timeout_ns == 5_000_000_000u64
+            assert s.recorded[0].args.contains("core.hooksPath=/dev/null")
+            assert s.recorded[0].args.contains("core.fsmonitor=false")
+            assert s.recorded[0].args.contains("core.sshCommand=/bin/false")
+            assert s.recorded[0].args.contains("diff.external=")
+            assert s.recorded[1].program == "viz-setup"
+            assert s.recorded[1].cwd == std.path.normalize(wt1_path)
+            assert s.recorded[1].timeout_ns == 5_000_000_000u64
         }
 
         // 2. Setup exit failure triggers automatic cleanup of the failed worktree.
@@ -600,12 +594,11 @@ test "create_worktree runs only viz setup and cleans up on setup failure, timeou
         let wt2_path = dir.join("wt-fail")?
         provide { git_WorktreeProc(state_fail) } {
             let cfg = WorktreeConfig { setup_cmd: .Some(["viz-setup"]), setup_timeout_ms: 2_000u64 }
-            let err = try create_worktree(repo_root, wt2_path, BranchName.parse("feat/fail")?, .None, cfg)
+            let err = try test_create_wt(repo_root, wt2_path, BranchName.parse("feat/fail")?, .None, cfg)
             assert err == .Err(.SetupFailed {
                 path: std.path.normalize(wt2_path),
                 code: 2i32,
                 stderr: "setup boom",
-                cleaned_up: true,
             })
             assert !std.sys.Fs.exists(wt2_path)?
         }
@@ -620,11 +613,10 @@ test "create_worktree runs only viz setup and cleans up on setup failure, timeou
         let wt3_path = dir.join("wt-timeout")?
         provide { git_WorktreeProc(state_to) } {
             let cfg = WorktreeConfig { setup_cmd: .Some(["viz-setup"]), setup_timeout_ms: 150u64 }
-            let err = try create_worktree(repo_root, wt3_path, BranchName.parse("feat/timeout")?, .None, cfg)
+            let err = try test_create_wt(repo_root, wt3_path, BranchName.parse("feat/timeout")?, .None, cfg)
             assert err == .Err(.SetupTimedOut {
                 path: std.path.normalize(wt3_path),
                 timeout_ms: 150u64,
-                cleaned_up: true,
             })
             assert !std.sys.Fs.exists(wt3_path)?
         }
@@ -641,13 +633,24 @@ test "create_worktree runs only viz setup and cleans up on setup failure, timeou
         let wt4_path = dir.join("wt-incomplete")?
         provide { git_WorktreeProc(state_inc) } {
             let cfg = WorktreeConfig { setup_cmd: .Some(["viz-setup"]), setup_timeout_ms: 1_000u64 }
-            let res = try create_worktree(repo_root, wt4_path, BranchName.parse("feat/inc")?, .None, cfg)
+            let res = try test_create_wt(repo_root, wt4_path, BranchName.parse("feat/inc")?, .None, cfg)
             match res {
                 .Err(.CleanupIncomplete { manual_steps, .. }) => assert manual_steps.len() >= 2u64
                 _ => assert false
             }
         }
     }
+}
+
+priv fn test_create_wt(
+    repo_root: RepoRoot,
+    worktree_path: str,
+    branch: BranchName,
+    start_point: Option<str> = .None,
+    cfg: WorktreeConfig = WorktreeConfig {},
+) -> CreatedWorktree needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { WorktreeError } {
+    let token = create_unadmitted_worktree(repo_root, worktree_path, branch, start_point, cfg)?
+    UnadmittedWorktree.commit(move token)
 }
 
 @tag("host")
@@ -840,24 +843,24 @@ test "worktree creation validates flags/inputs before git, inserts --, saturates
 
         provide { git_WorktreeProc(state) } {
             // 1. Rejects leading '-' and NUL in worktree_path, and leading '-', whitespace, control, NUL in start_point.
-            assert (try create_worktree(repo_root, "-evil", BranchName.parse("feat/x")?)) is .Err(.InvalidPath { .. })
+            assert (try test_create_wt(repo_root, "-evil", BranchName.parse("feat/x")?)) is .Err(.InvalidPath { .. })
             let nul_path = str.from_utf8([97u8, 0u8, 98u8])?
-            assert (try create_worktree(repo_root, nul_path, BranchName.parse("feat/x")?)) is .Err(.InvalidPath { .. })
-            assert (try create_worktree(repo_root, dir.join("wt-sp1")?, BranchName.parse("feat/x")?, .Some("--orphan"))) is .Err(.Git { error: .InvalidRef { .. } })
-            assert (try create_worktree(repo_root, dir.join("wt-sp2")?, BranchName.parse("feat/x")?, .Some("main --exec"))) is .Err(.Git { error: .InvalidRef { .. } })
-            assert (try create_worktree(repo_root, dir.join("wt-sp3")?, BranchName.parse("feat/x")?, .Some("main\n"))) is .Err(.Git { error: .InvalidRef { .. } })
+            assert (try test_create_wt(repo_root, nul_path, BranchName.parse("feat/x")?)) is .Err(.InvalidPath { .. })
+            assert (try test_create_wt(repo_root, dir.join("wt-sp1")?, BranchName.parse("feat/x")?, .Some("--orphan"))) is .Err(.Git { error: .InvalidRef { .. } })
+            assert (try test_create_wt(repo_root, dir.join("wt-sp2")?, BranchName.parse("feat/x")?, .Some("main --exec"))) is .Err(.Git { error: .InvalidRef { .. } })
+            assert (try test_create_wt(repo_root, dir.join("wt-sp3")?, BranchName.parse("feat/x")?, .Some("main\n"))) is .Err(.Git { error: .InvalidRef { .. } })
 
             // 2. Empty setup_cmd fails BEFORE git worktree add (zero processes spawned!).
             let wt_empty = dir.join("wt-empty-cmd")?
             let empty_cfg = WorktreeConfig { setup_cmd: .Some(["   "]), setup_timeout_ms: 1000u64 }
-            assert (try create_worktree(repo_root, wt_empty, BranchName.parse("feat/empty")?, .None, empty_cfg)) is .Err(.SetupFailed { .. })
+            assert (try test_create_wt(repo_root, wt_empty, BranchName.parse("feat/empty")?, .None, empty_cfg)) is .Err(.SetupFailed { .. })
             state.with_mutex { s => assert s.recorded.is_empty() }
 
             // 3. Signal interruption during setup cleans up worktree and branch via Process layer.
             state.with_mutex { mut s => s.setup_behavior = .SignalInterrupt(15u8) }
             let wt_int = dir.join("wt-int")?
             let int_cfg = WorktreeConfig { setup_cmd: .Some(["viz-setup"]), setup_timeout_ms: 1000u64 }
-            assert (try create_worktree(repo_root, wt_int, BranchName.parse("feat/int")?, .None, int_cfg)) is .Err(.SetupInterrupted { cleaned_up: true, .. })
+            assert (try test_create_wt(repo_root, wt_int, BranchName.parse("feat/int")?, .None, int_cfg)) is .Err(.SetupInterrupted { .. })
             assert !std.sys.Fs.exists(wt_int)?
             assert !std.sys.Fs.exists(std.path.join(main_dir, ".git/refs/heads/feat/int"))?
             state.with_mutex { mut s =>
@@ -868,7 +871,7 @@ test "worktree creation validates flags/inputs before git, inserts --, saturates
             // 3. Saturated timeout does not trap and '--' precedes path operand in git worktree add.
             let wt_sat = dir.join("wt-sat")?
             let sat_cfg = WorktreeConfig { setup_cmd: .Some(["viz-setup"]), setup_timeout_ms: std.u64.MAX }
-            let _ = create_worktree(repo_root, wt_sat, BranchName.parse("feat/sat")?, .Some("main"), sat_cfg)?
+            let _ = test_create_wt(repo_root, wt_sat, BranchName.parse("feat/sat")?, .Some("main"), sat_cfg)?
             state.with_mutex { s =>
                 let saw_add_dd = false
                 let saw_sat_setup = false
@@ -894,7 +897,7 @@ test "worktree creation validates flags/inputs before git, inserts --, saturates
         let wt_fail_branch = dir.join("wt-fail-branch")?
         provide { git_WorktreeProc(fail_state) } {
             let cfg = WorktreeConfig { setup_cmd: .Some(["viz-setup"]), setup_timeout_ms: 1000u64 }
-            assert (try create_worktree(repo_root, wt_fail_branch, BranchName.parse("feat/cleanup-branch")?, .None, cfg)) is .Err(.SetupFailed { cleaned_up: true, .. })
+            assert (try test_create_wt(repo_root, wt_fail_branch, BranchName.parse("feat/cleanup-branch")?, .None, cfg)) is .Err(.SetupFailed { .. })
             assert !std.sys.Fs.exists(wt_fail_branch)?
             assert !std.sys.Fs.exists(std.path.join(main_dir, ".git/refs/heads/feat/cleanup-branch"))?
         }
@@ -996,7 +999,7 @@ test "worktree refuses repo-local filter config, rollback fails closed on moved 
         // 3. Repo-local executable filter config is refused BEFORE git worktree add runs!
         assert git_real_run(repo, ["config", "--local", "filter.evil.smudge", "echo pwned > pwned.txt"])?.status == .Code { code: 0u8 }
         let wt_filter = dir.join("wt-filter")?
-        let filter_res = try create_worktree(repo_root, wt_filter, BranchName.parse("feat/filter")?)
+        let filter_res = try test_create_wt(repo_root, wt_filter, BranchName.parse("feat/filter")?)
         assert filter_res is .Err(.GitCommandFailed { stderr, .. }) && stderr.contains("filter.evil.smudge")
         assert !std.sys.Fs.exists(wt_filter)?
     }

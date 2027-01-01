@@ -75,7 +75,7 @@ priv layer fedrt_StubNet(): std.sys.Net {
 }
 
 priv struct fedrt_Session {
-    priv framer: viz.runtime.wire.StreamFramer
+    priv framer: viz.runtime.wire.FrameDecoder
     priv ready: bool = false
     priv closed: bool = false
     priv incompatible: bool = false
@@ -83,7 +83,7 @@ priv struct fedrt_Session {
 }
 
 priv fn fedrt_Session.new() -> fedrt_Session {
-    fedrt_Session { framer: viz.runtime.wire.StreamFramer.new() }
+    fedrt_Session { framer: viz.runtime.wire.FrameDecoder.new() }
 }
 
 priv fn fedrt_Session.serve_bytes(
@@ -92,7 +92,7 @@ priv fn fedrt_Session.serve_bytes(
     bytes: [u8],
     now: viz.core.Timestamp,
 ) -> Vec<Vec<u8>> needs { sql.Db, std.sys.Fs } fails { Error, viz.runtime.wire.Error } {
-    if s.closed { fail viz.runtime.wire.Error.Closed }
+    if s.closed { fail viz.runtime.wire.Error.Closed("") }
     s.framer.push_bytes(bytes)
     let out: Vec<Vec<u8>> = []
     loop {
@@ -118,7 +118,7 @@ priv fn fedrt_Session.serve_bytes(
 
 priv fn fedrt_decode_one(frames: Vec<Vec<u8>>) -> viz.runtime.wire.Response fails { viz.runtime.wire.Error } {
     assert(frames.len() == 1)
-    let framer = viz.runtime.wire.StreamFramer.new()
+    let framer = viz.runtime.wire.FrameDecoder.new()
     framer.push_bytes(frames[0].view_of())
     let .Some(res) = framer.next_response()? else { fail .Malformed }
     assert(framer.buffered_len() == 0)
@@ -296,16 +296,16 @@ host = "b.example.com"
     assert((try test_parse_machines_toml("[machines.\"-bad\"]\nid = 2\nhost = \"a.local\"\n")) is .Err(.InvalidField { section: "machines", field: "-bad", .. }))
 
     // SSH option injection across host, user, port, identity_file, ssh_options, and remote_bin.
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidHost }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nuser = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidUser }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nuser = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = \"2222\"\n")) is .Err(.InvalidField { section: "machines.m", field: "port", .. }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 0\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidPort }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 70000\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidPort }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 0\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nport = 70000\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\ndefault_remote_bin = \"viz\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "default_remote_bin" }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.extra_options]\nConnectTimeout = \"5\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "extra_options" }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nidentity_file = \"-oProxyCommand=id\"\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidOption }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_bin = \"viz;rm -rf /\"\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidRemoteCommand }))
-    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nProxyCommand = \"id\"\n")) == .Err(.InvalidSsh { section: "machines.m", error: .InvalidOption }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nidentity_file = \"-oProxyCommand=id\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nremote_bin = \"viz;rm -rf /\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
+    assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\n[machines.m.ssh_options]\nProxyCommand = \"id\"\n")) is .Err(.InvalidSsh { section: "machines.m", error: .InvalidConfig(_) }))
     assert((try test_parse_machines_toml("[machines.m]\nid = 2\nhost = \"box.local\"\nunknown_key = \"x\"\n")) == .Err(.UnknownKey { section: "machines.m", field: "unknown_key" }))
 
     // File loading via MemFs through unified load_configured_machines.
@@ -364,16 +364,16 @@ test "fedrt: Runtime.handle_request + StreamFramer serves Hello, Subscribe, Subm
             for b in viz.runtime.wire.encode_request(.Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, .Send { thread: FEDRT_T1, prompt: "hello over stdio" })))? { coalesced.push(b) }
             let batch_out = bridge.serve_bytes(mut rt, coalesced.view_of(), fedrt_ts(11))?
             assert(batch_out.len() == 3)
-            let rf = viz.runtime.wire.StreamFramer.new()
+            let rf = viz.runtime.wire.FrameDecoder.new()
             for frame in batch_out { rf.push_bytes(frame.view_of()) }
             assert(rf.next_response()? is .Some(.Snapshot(_)))
             assert(rf.next_response()? is .Some(.Reply(viz.core.Reply { result: .Accepted(_), .. })))
             assert(rf.next_response()? is .Some(.Reply(viz.core.Reply { result: .Accepted(_), .. })))
 
             // 3. Next catches up to new revision, then returns Idle when current.
-            let next_1 = fedrt_roundtrip(mut bridge, mut rt, .Next, fedrt_ts(12))?
+            let next_1 = fedrt_roundtrip(mut bridge, mut rt, .Next {}, fedrt_ts(12))?
             assert(next_1 is .Snapshot(_) | .Events { .. })
-            assert(fedrt_roundtrip(mut bridge, mut rt, .Next, fedrt_ts(12))? == .Idle)
+            assert(fedrt_roundtrip(mut bridge, mut rt, .Next {}, fedrt_ts(12))? == .Idle)
 
             // 4. Read (History/search) finds the submitted prompt.
             let q = viz.core.Query { scope: .Thread(FEDRT_T1), kind: .Search { term: "stdio" }, limit: 10u64 }
@@ -547,13 +547,13 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
                 let bad_ver = viz.runtime.wire.Version { value: viz.runtime.wire.VERSION.value + 7u64 }
                 let res = fedrt_roundtrip(mut bad_bridge, mut rt2, .Hello(bad_ver), fedrt_ts(30))?
                 assert(res == .Incompatible)
-                assert((try viz.runtime.wire.check_welcome(res, .Some(store2))) == .Err(.Incompatible))
+                assert((try viz.runtime.wire.check_welcome(res, .Some(store2))) is .Err(.Incompatible(_)))
                 assert(bad_bridge.closed && bad_bridge.incompatible && !bad_bridge.ready)
                 let got_closed = try {
                     let _ = bad_bridge.serve_bytes(mut rt2, viz.runtime.wire.encode_request(.Subscribe)?.view_of(), fedrt_ts(31))?
                     false
                 } catch {
-                    viz.runtime.wire.Error.Closed => true
+                    viz.runtime.wire.Error.Closed(_) => true
                     _ => ?
                 }
                 assert(got_closed)
@@ -565,7 +565,7 @@ test "fedrt: two SQLite Runtimes over framed transport isolate Thread 1, survive
         assert(fed.route_send(FEDRT_M2, FEDRT_T1, "blocked-incompatible").is_none())
 
         // Bracketed IPv6 host `[::1]` is rejected cleanly.
-        assert((try test_parse_machines_toml("[machines.badv6]\nid = 9\nhost = \"[::1]\"\n")) == .Err(.InvalidSsh { section: "machines.badv6", error: .InvalidHost }))
+        assert((try test_parse_machines_toml("[machines.badv6]\nid = 9\nhost = \"[::1]\"\n")) is .Err(.InvalidSsh { section: "machines.badv6", error: .InvalidConfig(_) }))
 
         // H2: Client sending Hello(WireVersion { value: 1 }) against live Runtime receives Response.Incompatible!
         let v1_dir = std.r#test.TempDir.with_prefix("viz-v1neg-")?

@@ -78,11 +78,11 @@ fn refresh_to_sync(
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
     target_sync: viz.core.SyncSeq,
-) needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
     while c.snapshot().sync_seq < target_sync {
         let delivery = link.refresh(mut c)?
         if delivery == .Idle {
-            if c.snapshot().sync_seq < target_sync { fail .Lost }
+            if c.snapshot().sync_seq < target_sync { fail .Transport(.Closed("")) }
             return
         }
         if delivery == .Snapshot {
@@ -95,7 +95,7 @@ fn refresh_after_perform(
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
     id: viz.core.Operation,
-) needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
     let target_sync = c.sync_seq_of(id) ?? viz.core.SyncSeq { value: 0 }
     refresh_to_sync(mut link, mut c, target_sync)?
 }
@@ -112,15 +112,15 @@ priv fn execute(
     deadline: Option<u64>,
     mut link: viz.runtime.wire.PeerLink,
     mut client: viz.core.client.Client,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
     match wait_deadline_remaining(deadline) {
-        .Some(0u64) => fail viz.runtime.wire.Failure.TimedOut
+        .Some(0u64) => fail .Transport(.TimedOut)
         .Some(rem) => { let _ = link.exchange_within(mut client, rem)? }
         .None => { let _ = link.exchange(mut client)? }
     }
     if !(command is .Blob(_) | .Connectors | .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. }) {
         match wait_deadline_remaining(deadline) {
-            .Some(0u64) => fail viz.runtime.wire.Failure.TimedOut
+            .Some(0u64) => fail .Transport(.TimedOut)
             .Some(rem) => { let _ = link.refresh_within(mut client, rem)? }
             .None => { let _ = link.refresh(mut client)? }
         }
@@ -150,7 +150,7 @@ priv fn execute(
             let cmd = if tree {
                 client.issue(.StopTree(t.thread))
             } else {
-                let .Ok(c) = try client.stop(t.thread) else { fail .Refused }
+                let .Ok(c) = try client.stop(t.thread) else { fail .Denied(.NotRunning) }
                 c
             }
             link.perform(mut client, cmd)?
@@ -188,7 +188,7 @@ priv fn report_connection_failure(
     machine_label: str,
 ) -> u8 needs { std.sys.Stdio } {
     match err {
-        .Incompatible(reason) => {
+        .Transport(.Incompatible(reason)) => {
             if !machine_label.is_empty() {
                 std.sys.Stdio.eprintln("remote machine '$machine_label' is incompatible: $reason")
             } else {
@@ -196,7 +196,7 @@ priv fn report_connection_failure(
             }
             EXIT_CONNECTION
         }
-        .TimedOut => {
+        .Transport(.TimedOut) => {
             if !machine_label.is_empty() {
                 if remote_diag.is_empty() {
                     std.sys.Stdio.eprintln("timed out communicating with remote machine '$machine_label'")
@@ -208,7 +208,11 @@ priv fn report_connection_failure(
             }
             EXIT_TIMEOUT
         }
-        .Lost => {
+        .Transport(.Busy | .Limit) => {
+            std.sys.Stdio.eprintln("request refused, check thread, turn and limits")
+            EXIT_REFUSED
+        }
+        .Transport(_) => {
             if !machine_label.is_empty() {
                 if remote_diag.is_empty() {
                     std.sys.Stdio.eprintln("cannot reach remote machine '$machine_label' (connection lost)")
@@ -233,7 +237,7 @@ priv fn report_connection_failure(
             std.sys.Stdio.eprintln("request refused — $explanation")
             EXIT_REFUSED
         }
-        .Capacity | .Refused => {
+        .Blob(_) | .Discord { .. } => {
             std.sys.Stdio.eprintln("request refused, check thread, turn and limits")
             EXIT_REFUSED
         }
@@ -258,7 +262,7 @@ priv fn run_on_peer(
     machine_label: str,
     json: bool,
     wait_meta: Option<(u64, WaitMode, bool)> = .None,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let .Ok(seed) = try std.sys.Random.bytes(8) else {
         let dummy = viz.core.client.Client.new(viz.core.SessionId { value: 0 }, viz.core.Machine { value: machine_id })
         viz.runtime.wire.PeerLink.close(move link, mut dummy)
@@ -273,18 +277,17 @@ priv fn run_on_peer(
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")
             EXIT_REFUSED
         }
-        viz.runtime.wire.Failure.Incompatible(reason) => report_connection_failure(.Incompatible(reason), link.recent_stderr(), machine_label)
-        viz.runtime.wire.Failure.TimedOut => {
+        viz.runtime.wire.Failure.Transport(.TimedOut) => {
             if wait_meta is .Some((end_ns, mode, brief)) && std.sys.Clock.now() >= end_ns {
                 write_wait_output(mode, WaitOutputOptions { brief, json, timed_out: true }, [])?
                 return EXIT_TIMEOUT
             }
-            report_connection_failure(.TimedOut, link.recent_stderr(), machine_label)
+            report_connection_failure(.Transport(.TimedOut), link.recent_stderr(), machine_label)
         }
-        viz.runtime.wire.Failure.Lost => report_connection_failure(.Lost, link.recent_stderr(), machine_label)
+        viz.runtime.wire.Failure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), machine_label)
         viz.runtime.wire.Failure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), machine_label)
-        viz.runtime.wire.Failure.Capacity => report_connection_failure(.Capacity, link.recent_stderr(), machine_label)
-        viz.runtime.wire.Failure.Refused => report_connection_failure(.Refused, link.recent_stderr(), machine_label)
+        viz.runtime.wire.Failure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), machine_label)
+        viz.runtime.wire.Failure.Discord { kind, message } => report_connection_failure(.Discord { kind, message }, link.recent_stderr(), machine_label)
         _ => ?
     }
 }
@@ -337,7 +340,7 @@ fn prepare_worktree_run(
     socket: str,
     json: bool = false,
     machine_id: u64 = 1u64,
-) -> Result<PreparedWorktreeRun, u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> Result<PreparedWorktreeRun, u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_args = try {
         prevalidate_run_args(args.clone())?
     } catch {
@@ -401,7 +404,7 @@ fn prepare_worktree_run(
 /// caller still holds `UnadmittedWorktree` and may roll back safely.
 fn PreparedWorktreeRun.allocate_thread(
     move p: PreparedWorktreeRun,
-) -> Result<AllocatedWorktreeRun, u8> needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Process } {
+) -> Result<AllocatedWorktreeRun, u8> needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } {
     let PreparedWorktreeRun { link, client, prompt, planned, selection, attachments, detach, json, .. } = move p
     let alloc_res: Result<(Option<u64>, u64), u8> = try {
         .Ok(commit_thread_target(planned, mut link, mut client)?)
@@ -433,7 +436,7 @@ fn PreparedWorktreeRun.allocate_thread(
 fn AllocatedWorktreeRun.finish_admitted(
     move p: AllocatedWorktreeRun,
     worktree_path: str,
-) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let AllocatedWorktreeRun { link, client, project_id, thread_id, prompt, selection, attachments, detach, json } = move p
     defer viz.runtime.wire.PeerLink.close(move link, mut client)
     try {
@@ -459,12 +462,10 @@ fn AllocatedWorktreeRun.finish_admitted(
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")
             EXIT_REFUSED
         }
-        viz.runtime.wire.Failure.Incompatible(reason) => report_connection_failure(.Incompatible(reason), link.recent_stderr(), "")
-        viz.runtime.wire.Failure.TimedOut => report_connection_failure(.TimedOut, link.recent_stderr(), "")
-        viz.runtime.wire.Failure.Lost => report_connection_failure(.Lost, link.recent_stderr(), "")
+        viz.runtime.wire.Failure.Transport(err) => report_connection_failure(.Transport(err), link.recent_stderr(), "")
         viz.runtime.wire.Failure.Denied(reason) => report_connection_failure(.Denied(reason), link.recent_stderr(), "")
-        viz.runtime.wire.Failure.Capacity => report_connection_failure(.Capacity, link.recent_stderr(), "")
-        viz.runtime.wire.Failure.Refused => report_connection_failure(.Refused, link.recent_stderr(), "")
+        viz.runtime.wire.Failure.Blob(err) => report_connection_failure(.Blob(err), link.recent_stderr(), "")
+        viz.runtime.wire.Failure.Discord { kind, message } => report_connection_failure(.Discord { kind, message }, link.recent_stderr(), "")
         _ => ?
     }
 }
@@ -482,7 +483,7 @@ fn run_action(
     socket: str,
     json: bool = false,
     machine_id: u64 = 1u64,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_cmd = try {
         prepare_command_prompt(command.clone())?
     } catch {
@@ -522,7 +523,7 @@ fn run_action_ssh(
     machine_name: str,
     machine_id: u64,
     json: bool = false,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_cmd = try {
         prepare_command_prompt(command.clone())?
     } catch {

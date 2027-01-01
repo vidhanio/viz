@@ -639,7 +639,7 @@ priv fn hydrate_store(head: Head, machine: viz.core.Machine, agents: viz.core.Ag
             scheduled_at: viz.core.Timestamp { value: row.scheduled_at },
         })
     }
-    let .Ok(timer_book) = try hydrate_timers(timers, fired_keys) else { fail .Decode }
+    let .Ok(timer_book) = try hydrate_timers(timers.view_of(), fired_keys) else { fail .Decode }
 
     let targets_by_w = Map.new<u64, (Vec<viz.core.Target>, Vec<viz.core.Target>)>()
     for wt in (sql"SELECT wt.watch_id, t.project_id AS target_project, wt.target_thread, wt.observed FROM watch_targets wt JOIN threads t ON t.id = wt.target_thread ORDER BY wt.watch_id ASC, wt.target_thread ASC".query_as<WatchTargetRow>()?) {

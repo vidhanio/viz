@@ -1,9 +1,13 @@
 namespace viz.runtime
 
 // Lean systemd Type=notify and watchdog integration (zero FFI / no LISTEN_FDS).
+// Uses a bounded timeout plus exponential backoff on delivery failure so the daemon
+// hot loop is never stalled repeatedly if `systemd-notify` fails or is absent.
 
 priv const SUN_PATH_BYTES: u64 = 107
-priv const SYSTEMD_NOTIFY_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const SYSTEMD_NOTIFY_TIMEOUT_NS: u64 = 250_000_000u64
+priv const WATCHDOG_RETRY_BASE_USEC: u64 = 1_000_000u64
+priv const WATCHDOG_RETRY_CEILING_USEC: u64 = 30_000_000u64
 
 @derive(Copy, Eq, Show)
 pub enum SystemdPhase { Starting, Ready, Stopping }
@@ -27,6 +31,8 @@ pub struct SystemdBridge {
     priv notify_socket: Option<str> = .None
     priv watchdog: Option<WatchdogSchedule> = .None
     priv last_watchdog_usec: Option<u64> = .None
+    priv next_retry_usec: Option<u64> = .None
+    priv retry_backoff_usec: u64 = 0u64
     priv watchdog_pings: u64 = 0u64
 }
 
@@ -126,9 +132,25 @@ pub fn SystemdBridge.phase(b: SystemdBridge) -> SystemdPhase { b.phase }
 pub fn SystemdBridge.is_notify_enabled(b: SystemdBridge) -> bool { b.notify_socket.is_some() }
 pub fn SystemdBridge.watchdog_ping_count(b: SystemdBridge) -> u64 { b.watchdog_pings }
 
+/// Returns the next monotonic microsecond deadline at which a watchdog heartbeat or retry is due.
+pub fn SystemdBridge.next_watchdog_due_usec(b: SystemdBridge) -> Option<u64> {
+    if b.phase == .Stopping { return .None }
+    let .Some(sched) = b.watchdog else { return .None }
+    if b.next_retry_usec is .Some(retry_at) {
+        return .Some(retry_at)
+    }
+    match b.last_watchdog_usec {
+        .None => .Some(0u64)
+        .Some(last) => .Some(std.u64.saturating_add(last, sched.heartbeat_usec))
+    }
+}
+
 pub fn SystemdBridge.watchdog_due(b: SystemdBridge, now_usec: u64) -> bool {
     if b.phase == .Stopping { return false }
     let .Some(sched) = b.watchdog else { return false }
+    if b.next_retry_usec is .Some(retry_at) {
+        return now_usec >= retry_at
+    }
     match b.last_watchdog_usec {
         .None => true
         .Some(last) => std.u64.MAX - last >= sched.heartbeat_usec && now_usec >= last + sched.heartbeat_usec
@@ -138,6 +160,8 @@ pub fn SystemdBridge.watchdog_due(b: SystemdBridge, now_usec: u64) -> bool {
 pub fn SystemdBridge.confirm_watchdog_sent(mut b: SystemdBridge, now_usec: u64) {
     if b.phase == .Stopping || b.watchdog.is_none() { return }
     b.last_watchdog_usec = .Some(now_usec)
+    b.next_retry_usec = .None
+    b.retry_backoff_usec = 0u64
     b.watchdog_pings += 1u64
 }
 
@@ -181,5 +205,17 @@ pub fn SystemdBridge.notify_watchdog_if_due(mut b: SystemdBridge, now_usec: u64)
         b.confirm_watchdog_sent(now_usec)
         return true
     }
+    // Back off exponentially so a broken/missing `systemd-notify` never stalls the hot loop.
+    let cap = match b.watchdog {
+        .Some(sched) => std.num.max(sched.heartbeat_usec, WATCHDOG_RETRY_CEILING_USEC)
+        .None => WATCHDOG_RETRY_CEILING_USEC
+    }
+    let next_delay = if b.retry_backoff_usec == 0u64 {
+        WATCHDOG_RETRY_BASE_USEC
+    } else {
+        std.num.min(b.retry_backoff_usec.saturating_mul(2u64), cap)
+    }
+    b.retry_backoff_usec = next_delay
+    b.next_retry_usec = .Some(std.u64.saturating_add(now_usec, next_delay))
     false
 }

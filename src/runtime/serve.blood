@@ -5,7 +5,7 @@ namespace viz.runtime
 pub struct ServerOps {
     priv state_dir: str
     priv config_path: str
-    priv config: LoadedConfig
+    pub config: LoadedConfig
     priv logs: ThreadLogStore
     priv systemd: SystemdBridge
     priv stopping_logged: bool = false
@@ -25,7 +25,7 @@ pub fn ServerOps.from_file(
     state_dir: str,
     config_path: str,
     move systemd: SystemdBridge,
-) -> ServerOps needs { std.sys.Fs } fails { ConfigLoadError } {
+) -> ServerOps needs { std.sys.Fs } fails { ConfigError } {
     let config = LoadedConfig.from_file(config_path)?
     let logs = ThreadLogStore.new(state_dir)
     let resolved_state = abs_routing_path(state_dir)
@@ -42,13 +42,6 @@ pub fn ServerOps.from_file(
 priv fn ServerOps.routing_env(ops: ServerOps) -> WorkerRoutingEnv {
     WorkerRoutingEnv.from_paths(ops.state_dir, ops.config_path)
 }
-
-pub fn ServerOps.machine(ops: ServerOps) -> viz.core.Machine { ops.config.machine() }
-pub fn ServerOps.program(ops: ServerOps) -> view str from { ops } { ops.config.program() }
-pub fn ServerOps.warm_limits(ops: ServerOps) -> WarmLimits { ops.config.warm_limits() }
-pub fn ServerOps.agents(ops: ServerOps) -> view viz.core.AgentCatalog from { ops } { ops.config.agents() }
-pub fn ServerOps.discord(ops: ServerOps) -> [DiscordTomlConfig] from { ops } { ops.config.discord() }
-fn ServerOps.settings_view(ops: ServerOps) -> view Settings from { ops } { ops.config.settings_view() }
 
 pub fn ServerOps.log_event(ops: ServerOps, event: LogEvent) -> bool needs { std.Log, std.sys.Fs, std.sys.Clock } {
     try {
@@ -108,6 +101,10 @@ pub fn ServerOps.notify_ready(mut ops: ServerOps, now_ns: u64) needs { std.Log, 
 
 pub fn ServerOps.tick_watchdog(mut ops: ServerOps, now_ns: u64) -> bool needs { std.sys.Process } {
     ops.systemd.notify_watchdog_if_due(now_ns / 1_000u64)
+}
+
+pub fn ServerOps.next_watchdog_deadline_ns(ops: ServerOps) -> Option<u64> {
+    ops.systemd.next_watchdog_due_usec().map { move usec => usec.saturating_mul(1_000u64) }
 }
 
 priv fn project_log_label(target: viz.core.Target) -> str {
@@ -316,6 +313,8 @@ priv fn Runtime.recover(mut r: Runtime, wall_now: viz.core.Timestamp) needs { sq
     r.cancel_all_pending_questions()?
 }
 
+/// Promotes ready `.Waiting` queue items by scanning ONLY threads that actually have
+/// queued items (`s.queue`), never iterating the entire thread catalog.
 priv fn Runtime.promote_ready_queued(mut r: Runtime, now: viz.core.Timestamp) -> bool needs { sql.Db } fails { Error } {
     let ready: Vec<(viz.core.Target, viz.core.QueueId)> = []
     {
@@ -324,10 +323,12 @@ priv fn Runtime.promote_ready_queued(mut r: Runtime, now: viz.core.Timestamp) ->
         let pending = r.pending_count()
         if pending >= viz.core.LIVE_TURNS { return false }
         let cap = viz.core.LIVE_TURNS - pending
-        for conv in s.catalog.threads {
+        let seen = Set.new<viz.core.Target>()
+        for item in s.queue {
             if ready.len() >= cap { break }
-            if r.store.state.next_queued_work(conv.target) is .Some(qid) {
-                ready.push((conv.target, qid))
+            if item.state != .Waiting || !seen.insert(item.target) { continue }
+            if r.store.state.next_queued_work(item.target) is .Some(qid) {
+                ready.push((item.target, qid))
             }
         }
     }
@@ -435,6 +436,7 @@ priv fn load_attachment_bytes(blobs: BlobStore, attachments: [viz.core.Attachmen
     loaded
 }
 
+/// Dispatches pending unattempted turns by scanning ONLY `s.turns` (O(live turns), not O(catalog)).
 priv fn Runtime.dispatch(
     mut r: Runtime,
     mut workers: Vec<Worker>,
@@ -447,27 +449,37 @@ priv fn Runtime.dispatch(
     let ready: Vec<DispatchJob> = []
     {
         let s = r.snapshot_view()
-        let settings = ops.settings_view()
-        for conv in s.catalog.threads {
-            let target = conv.target
+        let seen_targets = Set.new<viz.core.Target>()
+        for turn in s.turns {
+            if !seen_targets.insert(turn.target) { continue }
+            let target = turn.target
             let .Some(id) = r.store.state.next_work(target) else { continue }
-            let revision = for t in s.turns {
-                if t.id == id { break t.revision }
+            let revision = if turn.id == id {
+                turn.revision
             } else {
-                viz.core.Revision { value: 0 }
+                for t in s.turns {
+                    if t.id == id { break t.revision }
+                } else {
+                    viz.core.Revision { value: 0 }
+                }
             }
-            let sel = conv.next_selection.clone()
+            let (sel, context_since, instructions) = for conv in s.catalog.threads {
+                if conv.target == target {
+                    break (conv.next_selection.clone(), conv.context_since, effective_conv_instructions(conv))
+                }
+            } else {
+                continue
+            }
             let eff = s.agents.effective_selection(sel)
-            let ep = settings.resolve_endpoint(sel)?
+            let ep = ops.config.resolve_endpoint(sel)?
             let harness_name = match s.agents.effective_harness(sel) {
                 .Some(h) => h.value.clone()
                 .None => ep.program.clone()
             }
-            let instructions = effective_conv_instructions(conv)
             let model_name: Option<str> = eff.model.map { move m => m.value }
             let effort_name: Option<str> = eff.effort.map { move e => e.value }
             ready.push(DispatchJob {
-                target, id, revision, context_since: conv.context_since, cwd: r.store.thread_directory(target),
+                target, id, revision, context_since, cwd: r.store.thread_directory(target),
                 program: ep.program, args: ep.args, env: ep.env,
                 harness_name, model_name, effort_name,
                 instructions, pinned: ep.version,
@@ -663,6 +675,122 @@ fn Runtime.resolve_steering_if_active(
     }
 }
 
+priv fn Runtime.drive_worker_controls(
+    mut r: Runtime,
+    mut worker: Worker,
+    dest: viz.core.Target,
+    active: Option<viz.core.server.Finished>,
+    now: u64,
+    wall_now: viz.core.Timestamp,
+) -> bool needs { sql.Db, std.sys.Fs } fails { Error } {
+    let did_work = false
+    if !worker.has_pending_write() {
+        if r.take_pending_answer_for(dest) is .Some((qid, val)) {
+            did_work = true
+            if (try Worker.respond_question(mut worker, qid, val)).is_err() {
+                r.store.state.record_notice(viz.core.NoticeEntry {
+                    target: dest,
+                    severity: .Warning,
+                    title: "failed to deliver answer for question #${qid.value}",
+                    harness: worker.harness_name.clone(),
+                    model: worker.model_name.clone(),
+                    session_gen: worker.session_gen,
+                    background: false,
+                    created_at: wall_now,
+                })
+            }
+        }
+    }
+    if !worker.has_pending_write() && worker.cancelling_task.is_none() && worker.steering.is_none() && worker.ready {
+        if r.take_pending_cancel_for(dest) is .Some((task_id, kind, cancel_gen)) {
+            did_work = true
+            if worker.session_gen == cancel_gen {
+                if (try Worker.cancel_task(mut worker, task_id, kind)).is_err() {
+                    r.store.state.record_task(viz.core.BackgroundTask {
+                        id: task_id.clone(),
+                        target: dest,
+                        kind,
+                        title: task_id.value.clone(),
+                        status: .Running,
+                        harness: worker.harness_name.clone(),
+                        model: worker.model_name.clone(),
+                        session_gen: cancel_gen,
+                        background: false,
+                        cancellable: worker.version == .V2,
+                        updated_at: wall_now,
+                    })
+                    r.store.state.record_notice(viz.core.NoticeEntry {
+                        target: dest,
+                        severity: .Warning,
+                        title: "failed to cancel task ${task_id.value}",
+                        harness: worker.harness_name.clone(),
+                        model: worker.model_name.clone(),
+                        session_gen: worker.session_gen,
+                        background: false,
+                        created_at: wall_now,
+                    })
+                }
+            } else {
+                r.store.state.record_task(viz.core.BackgroundTask {
+                    id: task_id.clone(),
+                    target: dest,
+                    kind,
+                    title: task_id.value.clone(),
+                    status: .Failed,
+                    harness: worker.harness_name.clone(),
+                    model: worker.model_name.clone(),
+                    session_gen: cancel_gen,
+                    background: false,
+                    cancellable: false,
+                    updated_at: wall_now,
+                })
+                r.store.state.record_notice(viz.core.NoticeEntry {
+                    target: dest,
+                    severity: .Warning,
+                    title: "task ${task_id.value} belongs to superseded session ${cancel_gen.value}; cancel aborted",
+                    harness: worker.harness_name.clone(),
+                    model: worker.model_name.clone(),
+                    session_gen: worker.session_gen,
+                    background: false,
+                    created_at: wall_now,
+                })
+            }
+        }
+    }
+    if active.is_some() && !worker.stopping && worker.steering.is_none() && !worker.has_pending_write() && worker.ready {
+        if r.store.state.next_steering_work(dest) is .Some(item) {
+            did_work = true
+            if worker.caps_steering {
+                let steer_text = if item.attachments.is_empty() {
+                    item.prompt.clone()
+                } else {
+                    let bmap = load_attachment_bytes(r.blobs, item.attachments.view_of())
+                    let (plain, notices) = render_plain_prompt_with_attachments(item.prompt, item.attachments.view_of(), bmap)
+                    for notice in notices {
+                        r.store.state.record_notice(viz.core.NoticeEntry {
+                            target: dest,
+                            severity: .Warning,
+                            title: notice.clone(),
+                            harness: worker.harness_name.clone(),
+                            model: worker.model_name.clone(),
+                            session_gen: worker.session_gen,
+                            background: false,
+                            created_at: wall_now,
+                        })
+                    }
+                    plain
+                }
+                if (try Worker.steer(mut worker, item.id, steer_text, now)).is_err() {
+                    let _ = r.resolve_steering_if_active(dest, item.id, .Halted, "cannot send steering request; outcome unknown")?
+                }
+            } else {
+                let _ = r.resolve_steering_if_active(dest, item.id, .Missed, viz.core.server.NOTE_STEERING_UNAVAILABLE)?
+            }
+        }
+    }
+    did_work
+}
+
 priv fn Runtime.drive(
     mut r: Runtime,
     mut workers: Vec<Worker>,
@@ -683,7 +811,6 @@ priv fn Runtime.drive(
         let turn_revision: Option<viz.core.Revision> = .None
         {
             let s = r.snapshot_view()
-            let settings = ops.settings_view()
             if active.is_none() {
                 if !s.catalog.has_thread(dest) {
                     retire_reason = .Some(.Deleted)
@@ -697,7 +824,7 @@ priv fn Runtime.drive(
                     }
                     if expected_instructions != workers[index].instructions {
                         retire_reason = .Some(.Stopped)
-                    } else if (try settings.resolve_endpoint(sel)) is .Ok(ep) {
+                    } else if (try ops.config.resolve_endpoint(sel)) is .Ok(ep) {
                         let expected_harness = match s.agents.effective_harness(sel) {
                             .Some(h) => h.value.clone()
                             .None => ep.program.clone()
@@ -728,44 +855,10 @@ priv fn Runtime.drive(
             Worker.close(move retired)
             continue
         }
-        let failure = ""
-        let coalesced_chunk = ""
-        let final_event: Option<viz.core.server.Progress> = .None
-        loop {
-            let had_buffered = !workers[index].frames.is_empty()
-            let polled = try {
-                Worker.poll(mut workers[index], turn_status, now)?
-            } catch {
-                std.sys.IoError { .. } => { failure = "agent pipe failed"; .None }
-                e => { failure = "ACP ${std.text.show(e)}"; .None }
-            }
-            if !failure.is_empty() {
-                did_work = true
-                break
-            }
-            if had_buffered { did_work = true }
-            match polled {
-                .Some(.Chunk(text)) => {
-                    coalesced_chunk.push(text)
-                    did_work = true
-                    if coalesced_chunk.len() >= 65_536u64 { break }
-                }
-                .Some(other) => {
-                    final_event = .Some(other)
-                    did_work = true
-                    break
-                }
-                .None => {}
-            }
-            if workers[index].lost_session
-                || workers[index].session_opened
-                || !workers[index].pending_inquiries.is_empty()
-                || !workers[index].pending_withdrawals.is_empty()
-            {
-                did_work = true
-                break
-            }
-            if workers[index].frames.is_empty() { break }
+
+        let (events, coalesced_chunk, failure) = Worker.drain_events(mut workers[index], turn_status, now)
+        if !events.is_empty() || !coalesced_chunk.is_empty() || !failure.is_empty() {
+            did_work = true
         }
         if !failure.is_empty() {
             r.store.state.clear_commands(dest)
@@ -792,248 +885,131 @@ priv fn Runtime.drive(
             }
             continue
         }
-        if Worker.take_session_opened(mut workers[index]) {
-            did_work = true
-            r.store.state.clear_commands(dest)
-        }
-        if Worker.take_discovered_caps(mut workers[index]) {
-            did_work = true
-            r.record_discovered_version(workers[index].harness_name, protocol_number(workers[index].version), workers[index].caps_steering, [])
-        }
+
         let harness_tag = workers[index].harness_name.clone()
         let model_tag = workers[index].model_name.clone()
         let session_gen = workers[index].session_gen
         let is_v2 = workers[index].version == .V2
-        let tasks = Worker.take_tasks(mut workers[index])
-        if !tasks.is_empty() { did_work = true }
-        for ev in tasks {
-            r.store.state.record_task(viz.core.BackgroundTask {
-                id: ev.id.clone(),
-                target: dest,
-                kind: ev.kind,
-                title: ev.title.clone(),
-                status: ev.status,
-                harness: harness_tag.clone(),
-                model: model_tag.clone(),
-                session_gen,
-                background: ev.background,
-                cancellable: is_v2,
-                updated_at: wall_now,
-            })
-        }
-        let notices = Worker.take_notices(mut workers[index])
-        if !notices.is_empty() { did_work = true }
-        for n in notices {
-            r.store.state.record_notice(viz.core.NoticeEntry {
-                target: dest,
-                severity: n.severity,
-                title: n.title.clone(),
-                harness: harness_tag.clone(),
-                model: model_tag.clone(),
-                session_gen,
-                background: n.background,
-                created_at: wall_now,
-            })
-        }
-        if Worker.take_commands(mut workers[index]) is .Some(cmds) {
-            did_work = true
-            r.store.state.set_commands(dest, harness_tag, session_gen, cmds.view_of())
-        }
-        let withdrawals = Worker.take_withdrawals(mut workers[index])
-        if !withdrawals.is_empty() { did_work = true }
-        for ticket in withdrawals {
-            if Worker.take_question_for_ticket(mut workers[index], ticket) is .Some(qid) {
-                r.withdraw_question(dest, qid)?
-            }
-        }
-        let inquiries = Worker.take_inquiries(mut workers[index])
-        if !inquiries.is_empty() { did_work = true }
-        for inq in inquiries {
-            match convert_inquiry(inq.question) {
-                .Some(kind) => {
-                    match try r.ask_question(dest, kind, wall_now) {
-                        .Ok(qid) => Worker.register_ticket(mut workers[index], qid, inq.ticket)
-                        .Err(Error.Unavailable) => {
-                            let declined = (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_ok()
-                            let title = if declined {
-                                "declined inquiry rejected by server state"
-                            } else {
-                                "failed to decline inquiry rejected by server state"
-                            }
-                            r.store.state.record_notice(viz.core.NoticeEntry {
-                                target: dest,
-                                severity: .Warning,
-                                title,
-                                harness: workers[index].harness_name.clone(),
-                                model: workers[index].model_name.clone(),
-                                session_gen: workers[index].session_gen,
-                                background: false,
-                                created_at: wall_now,
-                            })
-                        }
-                        .Err(err) => fail err
-                    }
+        let session_lost = false
+        let final_event: Option<viz.core.server.Progress> = .None
+        let bg_text = ""
+
+        for ev in move events {
+            match move ev {
+                .SessionOpened => r.store.state.clear_commands(dest)
+                .DiscoveredCaps { version, steering } => {
+                    r.record_discovered_version(harness_tag, protocol_number(version), steering, [])
                 }
-                .None => {
-                    if (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_err() {
-                        r.store.state.record_notice(viz.core.NoticeEntry {
-                            target: dest,
-                            severity: .Warning,
-                            title: "failed to decline unsupported inquiry",
-                            harness: workers[index].harness_name.clone(),
-                            model: workers[index].model_name.clone(),
-                            session_gen: workers[index].session_gen,
-                            background: false,
-                            created_at: wall_now,
-                        })
-                    }
+                .ConfigOptions(opts) => {
+                    r.record_discovered_version(harness_tag, protocol_number(workers[index].version), workers[index].caps_steering, opts.view_of())
                 }
-            }
-        }
-        if workers[index].write.offset == workers[index].write.output.len() {
-            if r.take_pending_answer_for(dest) is .Some((qid, val)) {
-                did_work = true
-                if (try Worker.respond_question(mut workers[index], qid, val)).is_err() {
-                    r.store.state.record_notice(viz.core.NoticeEntry {
-                        target: dest,
-                        severity: .Warning,
-                        title: "failed to deliver answer for question #${qid.value}",
-                        harness: workers[index].harness_name.clone(),
-                        model: workers[index].model_name.clone(),
-                        session_gen: workers[index].session_gen,
-                        background: false,
-                        created_at: wall_now,
-                    })
+                .Commands(cmds) => {
+                    r.store.state.set_commands(dest, harness_tag, session_gen, cmds.view_of())
                 }
-            }
-        }
-        if workers[index].write.offset == workers[index].write.output.len() && workers[index].cancelling_task.is_none() && workers[index].steering.is_none() && workers[index].ready {
-            if r.take_pending_cancel_for(dest) is .Some((task_id, kind, cancel_gen)) {
-                did_work = true
-                if workers[index].session_gen == cancel_gen {
-                    if (try Worker.cancel_task(mut workers[index], task_id, kind)).is_err() {
-                        r.store.state.record_task(viz.core.BackgroundTask {
-                            id: task_id.clone(),
-                            target: dest,
-                            kind,
-                            title: task_id.value.clone(),
-                            status: .Running,
-                            harness: workers[index].harness_name.clone(),
-                            model: workers[index].model_name.clone(),
-                            session_gen: cancel_gen,
-                            background: false,
-                            cancellable: workers[index].version == .V2,
-                            updated_at: wall_now,
-                        })
-                        r.store.state.record_notice(viz.core.NoticeEntry {
-                            target: dest,
-                            severity: .Warning,
-                            title: "failed to cancel task ${task_id.value}",
-                            harness: workers[index].harness_name.clone(),
-                            model: workers[index].model_name.clone(),
-                            session_gen: workers[index].session_gen,
-                            background: false,
-                            created_at: wall_now,
-                        })
-                    }
-                } else {
-                    // Explicitly resolve a stale-generation cancel so the task never remains stuck in `.Cancelling`.
+                .Task(tev) => {
                     r.store.state.record_task(viz.core.BackgroundTask {
-                        id: task_id.clone(),
+                        id: tev.id,
                         target: dest,
-                        kind,
-                        title: task_id.value.clone(),
-                        status: .Failed,
-                        harness: workers[index].harness_name.clone(),
-                        model: workers[index].model_name.clone(),
-                        session_gen: cancel_gen,
-                        background: false,
-                        cancellable: false,
+                        kind: tev.kind,
+                        title: tev.title,
+                        status: tev.status,
+                        harness: harness_tag.clone(),
+                        model: model_tag.clone(),
+                        session_gen,
+                        background: tev.background,
+                        cancellable: is_v2,
                         updated_at: wall_now,
                     })
+                }
+                .Notice(nev) => {
                     r.store.state.record_notice(viz.core.NoticeEntry {
                         target: dest,
-                        severity: .Warning,
-                        title: "task ${task_id.value} belongs to superseded session ${cancel_gen.value}; cancel aborted",
-                        harness: workers[index].harness_name.clone(),
-                        model: workers[index].model_name.clone(),
-                        session_gen: workers[index].session_gen,
-                        background: false,
+                        severity: nev.severity,
+                        title: nev.title,
+                        harness: harness_tag.clone(),
+                        model: model_tag.clone(),
+                        session_gen,
+                        background: nev.background,
                         created_at: wall_now,
                     })
                 }
-            }
-        }
-        if Worker.take_steer_result(mut workers[index]) is .Some((qid, outcome, note)) {
-            did_work = true
-            let _resolved = r.resolve_steering_if_active(dest, qid, outcome, note)?
-        }
-        if active.is_some() && !workers[index].stopping && workers[index].steering.is_none() && workers[index].write.offset == workers[index].write.output.len() && workers[index].ready {
-            if r.store.state.next_steering_work(dest) is .Some(item) {
-                did_work = true
-                if workers[index].caps_steering {
-                    let steer_text = if item.attachments.is_empty() {
-                        item.prompt.clone()
-                    } else {
-                        let bmap = load_attachment_bytes(r.blobs, item.attachments.view_of())
-                        let (plain, notices) = render_plain_prompt_with_attachments(item.prompt, item.attachments.view_of(), bmap)
-                        for notice in notices {
+                .Withdrawal(ticket) => {
+                    if Worker.take_question_for_ticket(mut workers[index], ticket) is .Some(qid) {
+                        r.withdraw_question(dest, qid)?
+                    }
+                }
+                .Inquiry(inq) => {
+                    match convert_inquiry(inq.question) {
+                        .Some(kind) => match try r.ask_question(dest, kind, wall_now) {
+                            .Ok(qid) => Worker.register_ticket(mut workers[index], qid, inq.ticket)
+                            .Err(Error.Unavailable) => {
+                                let declined = (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_ok()
+                                r.store.state.record_notice(viz.core.NoticeEntry {
+                                    target: dest,
+                                    severity: .Warning,
+                                    title: if declined { "declined inquiry rejected by server state" } else { "failed to decline inquiry rejected by server state" },
+                                    harness: harness_tag.clone(),
+                                    model: model_tag.clone(),
+                                    session_gen,
+                                    background: false,
+                                    created_at: wall_now,
+                                })
+                            }
+                            .Err(err) => fail err
+                        }
+                        .None => if (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_err() {
                             r.store.state.record_notice(viz.core.NoticeEntry {
                                 target: dest,
                                 severity: .Warning,
-                                title: notice.clone(),
-                                harness: workers[index].harness_name.clone(),
-                                model: workers[index].model_name.clone(),
-                                session_gen: workers[index].session_gen,
+                                title: "failed to decline unsupported inquiry",
+                                harness: harness_tag.clone(),
+                                model: model_tag.clone(),
+                                session_gen,
                                 background: false,
                                 created_at: wall_now,
                             })
                         }
-                        plain
                     }
-                    if (try Worker.steer(mut workers[index], item.id, steer_text, now)).is_err() {
-                        let _resolved = r.resolve_steering_if_active(dest, item.id, .Halted, "cannot send steering request; outcome unknown")?
+                }
+                .SteerResult { id: qid, outcome, note } => {
+                    let _ = r.resolve_steering_if_active(dest, qid, outcome, note)?
+                }
+                .Usage(u) => {
+                    let rev = r.snapshot_view().revision
+                    let cost: Option<viz.core.server.CostAmount> = match u.cost {
+                        .Some(c) => (try viz.core.server.CostAmount.from_f64(c.currency, c.amount)).ok()
+                        .None => .None
                     }
-                } else {
-                    let _resolved = r.resolve_steering_if_active(dest, item.id, .Missed, viz.core.server.NOTE_STEERING_UNAVAILABLE)?
+                    let _ = r.record_usage(dest, viz.core.server.UsageReport {
+                        revision: rev, input_tokens: u.input_tokens, output_tokens: u.output_tokens, cost,
+                    }) catch {
+                        viz.core.server.CostError.InvalidCurrency | viz.core.server.CostError.NegativeAmount | viz.core.server.CostError.Overflow => {
+                            std.Log.warn("ignored invalid thread usage report", [.Uint("thread", dest.thread.value)])
+                            false
+                        }
+                        Error.Locked | Error.Interrupted | Error.Stale | Error.Storage | Error.Unavailable => {
+                            std.Log.warn("failed to persist thread usage; retaining for retry", [.Uint("thread", dest.thread.value)])
+                            Worker.restore_usage_if_empty(mut workers[index], move u)
+                            false
+                        }
+                    }
                 }
+                .BackgroundOutput(text) => bg_text.push(text)
+                .SessionLost => session_lost = true
+                .Progress(change) => final_event = .Some(move change)
             }
         }
-        if Worker.take_config(mut workers[index]) is .Some(opts) {
+
+        if r.drive_worker_controls(mut workers[index], dest, active, now, wall_now)? {
             did_work = true
-            r.record_discovered_version(workers[index].harness_name, protocol_number(workers[index].version), workers[index].caps_steering, opts.view_of())
         }
-        if Worker.take_usage(mut workers[index]) is .Some(u) {
-            did_work = true
-            let rev = r.snapshot_view().revision
-            let cost: Option<viz.core.server.CostAmount> = match u.cost {
-                .Some(c) => (try viz.core.server.CostAmount.from_f64(c.currency, c.amount)).ok()
-                .None => .None
-            }
-            let _ = r.record_usage(dest, viz.core.server.UsageReport {
-                revision: rev, input_tokens: u.input_tokens, output_tokens: u.output_tokens, cost,
-            }) catch {
-                viz.core.server.CostError.InvalidCurrency | viz.core.server.CostError.NegativeAmount | viz.core.server.CostError.Overflow => {
-                    std.Log.warn("ignored invalid thread usage report", [.Uint("thread", dest.thread.value)])
-                    false
-                }
-                Error.Locked | Error.Interrupted | Error.Stale | Error.Storage | Error.Unavailable => {
-                    std.Log.warn("failed to persist thread usage; retaining for retry", [.Uint("thread", dest.thread.value)])
-                    Worker.restore_usage_if_empty(mut workers[index], move u)
-                    false
-                }
-            }
-        }
-        let bg = Worker.take_bg(mut workers[index])
-        if !bg.is_empty() {
-            did_work = true
-            pool.push_warm_output(dest, bg)
+        if !bg_text.is_empty() {
+            pool.push_warm_output(dest, bg_text)
             if active.is_none() {
                 for retired in pool.mark_background(dest, now) { to_close.push(retired) }
             }
         }
-        if Worker.take_session_lost(mut workers[index]) {
-            did_work = true
+        if session_lost {
             let .Some(job) = active else { fail .Unavailable }
             let .Some(rev) = turn_revision else { fail .Unavailable }
             let (full_prompt, full_attachments): (str, Vec<viz.core.AttachmentSlot>) = match (try r.store.state.work(job.id)) {
@@ -1166,6 +1142,98 @@ priv fn try_accept_peer(mut r: Runtime, now_ns: u64 = 0u64) -> bool needs { std.
     }
 }
 
+priv const POLL_TOKEN_LISTENER: u64 = 0u64
+priv const POLL_TOKEN_SIGNAL: u64 = 1u64
+priv const POLL_TOKEN_PEER_BASE: u64 = 16u64
+priv const IDLE_POLL_CEILING_NS: u64 = 60_000_000_000u64
+priv const ACTIVE_WORKER_POLL_NS: u64 = 5_000_000u64
+priv const FLUSH_WORKER_POLL_NS: u64 = 1_000_000u64
+
+priv fn sync_poll_peers(
+    mut poller: std.sys.Poller,
+    mut registered: Map<i32, bool>,
+    entries: [viz.runtime.wire.PeerPollEntry],
+) needs { std.sys.Poll } {
+    let live_fds = Set.new<i32>()
+    for e in entries {
+        let _ = live_fds.insert(e.fd)
+        let interest = if e.want_write {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        let token = std.sys.Token { raw: POLL_TOKEN_PEER_BASE + e.id.value }
+        match registered.lookup(e.fd) {
+            .None => {
+                if (try std.sys.Poll.register(mut poller, e.fd, token, interest)).is_ok() {
+                    registered.insert(e.fd, e.want_write)
+                }
+            }
+            .Some(prev_write) if prev_write != e.want_write => {
+                if (try std.sys.Poll.modify(mut poller, e.fd, token, interest)).is_ok() {
+                    registered.insert(e.fd, e.want_write)
+                }
+            }
+            .Some(_) => {}
+        }
+    }
+    let stale: Vec<i32> = []
+    for fd in registered.keys_view() {
+        if !live_fds.contains(fd) { stale.push(fd) }
+    }
+    for fd in stale {
+        let ok = try {
+            std.sys.Poll.deregister(mut poller, fd)?
+            true
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EBADF || code == std.os.ENOENT => true
+            std.sys.IoError { .. } => false
+        }
+        if ok { let _ = registered.remove(fd) }
+    }
+}
+
+priv fn min_wait_from_deadline(current: u64, deadline_ns: Option<u64>, now_ns: u64) -> u64 {
+    let .Some(dl) = deadline_ns else { return current }
+    if dl <= now_ns { return 0u64 }
+    std.num.min(current, dl - now_ns)
+}
+
+priv fn compute_poll_wait_ns(
+    r: Runtime,
+    workers: Vec<Worker>,
+    pool: WarmPool,
+    discord: DiscordDriver,
+    ops: ServerOps,
+    has_live_peers: bool,
+    now_ns: u64,
+    wall_now: viz.core.Timestamp,
+) -> u64 {
+    let wait_ns = IDLE_POLL_CEILING_NS
+    if has_live_peers {
+        wait_ns = std.num.min(wait_ns, viz.runtime.wire.PEER_FLUSH_TIMEOUT_NS)
+    }
+    if r.next_timer_due() is .Some(due) {
+        let timer_wait = if due.value <= wall_now.value { 0u64 } else { due.value - wall_now.value }
+        wait_ns = std.num.min(wait_ns, timer_wait)
+    }
+    wait_ns = min_wait_from_deadline(wait_ns, r.next_pending_next_deadline_ns(), now_ns)
+    wait_ns = min_wait_from_deadline(wait_ns, ops.next_watchdog_deadline_ns(), now_ns)
+    wait_ns = min_wait_from_deadline(wait_ns, discord.next_deadline_ns(now_ns), now_ns)
+    wait_ns = min_wait_from_deadline(wait_ns, pool.next_expiry_ns(), now_ns)
+    if !workers.is_empty_linear() {
+        let has_flush = for i in 0..workers.len_linear() {
+            if workers[i].has_pending_write() { break true }
+        } else {
+            false
+        }
+        let slice = if has_flush { FLUSH_WORKER_POLL_NS } else { ACTIVE_WORKER_POLL_NS }
+        wait_ns = std.num.min(wait_ns, slice)
+    }
+    wait_ns
+}
+
 priv fn run_serve_loop(
     mut r: Runtime,
     mut workers: Vec<Worker>,
@@ -1173,15 +1241,29 @@ priv fn run_serve_loop(
     mut discord: DiscordDriver,
     watch: std.sys.SignalWatcher,
     mut ops: ServerOps,
-) needs { DiscordTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+) needs { DiscordTransport, sql.Db, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
     r.listener.polling()?
     r.recover(clamped_wall_now())?
     r.set_connector_statuses(discord.connector_infos())
     ops.notify_ready(std.sys.Clock.now())
+
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, r.listener_fd(), std.sys.Token { raw: POLL_TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(watch) is .Some(sig_fd) {
+        std.sys.Poll.register_fd(mut poller, sig_fd, std.sys.Token { raw: POLL_TOKEN_SIGNAL }, std.sys.Interest.of(.Readable))?
+    }
+    let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let registered_peers = Map.new<i32, bool>()
     let next_session_gen: u64 = 1
+
     while std.sys.Signals.try_recv(watch)?.is_none() {
         let loop_now = std.sys.Clock.now()
-        let did_work = try_accept_peer(mut r, loop_now)?
+        let did_work = false
+        while try_accept_peer(mut r, loop_now)? {
+            did_work = true
+        }
         let wall_now = clamped_wall_now()
         let live_peers = r.peer_ids()
         if !live_peers.is_empty() {
@@ -1194,7 +1276,6 @@ priv fn run_serve_loop(
                     .Some(true) | .None => did_work = true
                     .Some(false) => {}
                 }
-                if r.stopped { fail .Storage }
             }
             let stalled = r.sweep_stalled_peers(std.sys.Clock.now())
             if !stalled.is_empty() { did_work = true }
@@ -1215,7 +1296,6 @@ priv fn run_serve_loop(
             if r.drive(mut workers, mut pool, now, wall_now, mut ops)? { did_work = true }
         }
         if discord.step(mut r, ops, now, wall_now)? { did_work = true }
-        if r.stopped { fail .Storage }
         let fired_timers = r.tick_timers(wall_now)?
         if !fired_timers.is_empty() {
             did_work = true
@@ -1234,7 +1314,24 @@ priv fn run_serve_loop(
         if r.pending_count() > 0 {
             if r.dispatch(mut workers, mut pool, now, wall_now, mut next_session_gen, mut ops)? { did_work = true }
         }
-        if !did_work { std.sys.Clock.sleep(std.time.millis(2)) }
+        // Wake any long-polling `.Next` clients immediately in the same tick!
+        if r.flush_pending_next(std.sys.Clock.now()) { did_work = true }
+
+        if !did_work {
+            let entries = r.peer_poll_entries()
+            sync_poll_peers(mut poller, mut registered_peers, entries.view_of())
+            let wait_ns = compute_poll_wait_ns(
+                r, workers, pool, discord, ops,
+                !entries.is_empty(), std.sys.Clock.now(), clamped_wall_now(),
+            )
+            if wait_ns > 0u64 {
+                let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ns)) catch {
+                    std.sys.IoError { kind: .WouldBlock | .TimedOut, .. } => 0u64
+                    std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINTR => 0u64
+                    e => fail e
+                }
+            }
+        }
     }
 }
 
@@ -1250,11 +1347,11 @@ priv fn serve_loop(
     blob_dir: str,
     watch: std.sys.SignalWatcher,
     mut ops: ServerOps,
-) needs { DiscordTransport, sql.Db, sql.sqlite.Sqlite, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
-    let r = Runtime.open(lock, sock_path, ops.machine(), ops.agents().to_owned(), .Some(blob_dir.clone()))?
+) needs { DiscordTransport, sql.Db, sql.sqlite.Sqlite, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+    let r = Runtime.open(lock, sock_path, ops.config.machine, ops.config.agents, .Some(blob_dir.clone()))?
     let workers = Vec.new_linear<Worker>()
-    let pool = WarmPool.new(ops.warm_limits())
-    let discord = DiscordDriver.new(ops.discord())
+    let pool = WarmPool.new(ops.config.warm)
+    let discord = DiscordDriver.new(ops.config.discord.view_of())
     defer DiscordDriver.close(move discord)
     let run_exit: ServeExit = try {
         run_serve_loop(mut r, mut workers, mut pool, mut discord, watch, mut ops)?
@@ -1285,7 +1382,7 @@ priv fn open_store_and_serve(
     blob_dir: str,
     watch: std.sys.SignalWatcher,
     mut ops: ServerOps,
-) needs { DiscordTransport, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
+) needs { DiscordTransport, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.Unix } fails { Error, std.sys.IoError } {
     try {
         provide { sql.sqlite.Open(db_path, .{}) } {
             serve_loop(lock, sock_path, blob_dir, watch, mut ops)?
@@ -1301,7 +1398,8 @@ priv fn open_store_and_serve(
     }
 }
 
-pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ConfigLoadError, SystemdStartupError, std.sys.IoError } {
+pub fn serve(state: str, config: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Net, std.sys.TlsRoots, std.sys.Unix } fails { Error, ConfigError, SystemdStartupError, std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
     let systemd = SystemdBridge.from_current_process()?
     let ops = ServerOps.from_file(state, config, move systemd)?
     let watch = std.sys.Signals.open([.Term, .Int])?

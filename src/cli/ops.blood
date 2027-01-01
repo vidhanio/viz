@@ -27,14 +27,6 @@ priv struct ServerValidateJson {
     priv warm_max_background: u64
 }
 
-priv fn ops_config_error_kind_str(kind: viz.runtime.ConfigLoadErrorKind) -> str {
-    match kind {
-        .ReadFailed => "read_failed"
-        .InvalidToml => "invalid_toml"
-        .InvalidConfig => "invalid_config"
-    }
-}
-
 priv fn ops_record_to_json(rec: viz.runtime.LogRecord) -> LogRecordJson {
     let thread_num: Option<u64> = match rec.thread_id {
         .Some(t) => .Some(t.value)
@@ -114,34 +106,17 @@ fn run_server_validate(config: Option<PathArg>, json: bool, default_config: str)
     let loaded = match (try viz.runtime.LoadedConfig.from_file(config_path)) {
         .Ok(cfg) => cfg
         .Err(err) => {
-            let kind = ops_config_error_kind_str(err.kind)
-            std.sys.Stdio.eprintln("invalid config ($kind) in ${err.source}: ${err.detail}")
+            let kind = err.kind_str()
+            std.sys.Stdio.eprintln("invalid config ($kind) in $config_path: ${std.text.show(err)}")
             return EXIT_FAILURE
         }
     }
-    let agents = loaded.agents()
-    let warm = loaded.warm_limits()
-    let discord_connectors: Vec<str> = []
-    for d in loaded.discord() {
-        discord_connectors.push(d.name.clone())
-    }
-    let machines: Vec<str> = []
-    for m in loaded.machines() {
-        machines.push(m.name.clone())
-    }
-    let default_harness: Option<str> = match agents.default_harness {
-        .Some(h) => .Some(h.value.clone())
-        .None => .None
-    }
-    let harnesses: Vec<str> = []
-    for h in agents.harnesses {
-        harnesses.push(h.name.value.clone())
-    }
-    let presets: Vec<str> = []
-    for p in agents.presets {
-        presets.push(p.name.value.clone())
-    }
-    let machine_id = loaded.machine().value
+    let discord_connectors: Vec<str> = [d.name.clone() for d in loaded.discord]
+    let machines: Vec<str> = [m.name.clone() for m in loaded.machines]
+    let default_harness: Option<str> = loaded.agents.default_harness.clone().map { move h => h.value }
+    let harnesses: Vec<str> = [h.name.value.clone() for h in loaded.agents.harnesses]
+    let presets: Vec<str> = [p.name.value.clone() for p in loaded.agents.presets]
+    let machine_id = loaded.machine.value
     if json {
         write_json_line(ServerValidateJson {
             config: config_path,
@@ -152,9 +127,9 @@ fn run_server_validate(config: Option<PathArg>, json: bool, default_config: str)
             presets,
             discord_connectors,
             machines,
-            warm_idle_ttl_ms: warm.idle_ttl_ns / 1_000_000u64,
-            warm_max_idle: warm.max_idle,
-            warm_max_background: warm.max_background,
+            warm_idle_ttl_ms: loaded.warm.idle_ttl_ns / 1_000_000u64,
+            warm_max_idle: loaded.warm.max_idle,
+            warm_max_background: loaded.warm.max_background,
         })?
         return 0
     }
@@ -163,91 +138,25 @@ fn run_server_validate(config: Option<PathArg>, json: bool, default_config: str)
     0
 }
 
-priv fn compact_in_buf(mut buf: std.bytes.Bytes, mut off: u64) {
-    if off == 0u64 { return }
-    let rem = buf.len() - off
-    if rem == 0u64 {
-        buf.clear()
-        off = 0u64
-        return
-    }
-    let tail = buf.view_of()[off..buf.len()].to_vec()
-    buf.clear()
-    buf.push_bytes(tail.view_of())
-    off = 0u64
-}
-
-priv fn recv_exact_frame(fd: std.os.Fd, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
-    out.clear()
-    while out.len() < 4u64 {
-        let got = std.sys.Net.recv_upto(fd, mut out, 4u64 - out.len())?
-        if got == 0u64 { return false }
-    }
-    let body_len = std.bytes.load_u32_be(out.view_of(), 0u64).to_u64()
-    if body_len == 0u64 { return false }
-    let total = 4u64 + body_len
-    while out.len() < total {
-        let got = std.sys.Net.recv_upto(fd, mut out, total - out.len())?
-        if got == 0u64 { return false }
-    }
-    true
-}
-
-/// Bridge length-prefixed `viz.runtime.wire` frames between stdin/stdout and the local server socket.
+/// Bridge length-prefixed `viz.runtime.wire` frames between stdin/stdout and the local server socket
+/// via the unified `viz.runtime.wire.serve_stdio` implementation.
 fn run_server_stdio(state_dir: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
-    let sock_path = std.path.join(state_dir, "viz.sock")
-    let fd_opt: Option<std.os.Fd> = try std.sys.Unix.connect(sock_path)
-    let .Some(fd) = move fd_opt else {
-        std.sys.Stdio.eprintln("cannot connect to viz server at $sock_path")
-        return EXIT_CONNECTION
-    }
-    defer std.sys.Net.close_quiet(move fd)
-
-    let in_buf = std.bytes.Bytes.new()
-    let in_off: u64 = 0u64
-    let resp_buf = std.bytes.Bytes.new()
-    loop {
-        while in_buf.len() - in_off < 4u64 {
-            compact_in_buf(mut in_buf, mut in_off)
-            let got = std.sys.Stdio.read_in(mut in_buf)?
-            if got == 0u64 {
-                if in_buf.len() > in_off {
-                    std.sys.Stdio.eprintln("truncated frame header on stdin")
-                    return EXIT_FAILURE
-                }
-                return EXIT_OK
-            }
+    try {
+        viz.runtime.wire.serve_stdio(state_dir)?
+        EXIT_OK
+    } catch {
+        viz.runtime.wire.StdioError.ConnectFailed(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            EXIT_CONNECTION
         }
-        let body_len = std.bytes.load_u32_be(in_buf.view_of(), in_off).to_u64()
-        if body_len == 0u64 {
-            std.sys.Stdio.eprintln("invalid frame length $body_len on stdin")
-            return EXIT_FAILURE
+        viz.runtime.wire.StdioError.Protocol(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            EXIT_FAILURE
         }
-        let total = 4u64 + body_len
-        while in_buf.len() - in_off < total {
-            compact_in_buf(mut in_buf, mut in_off)
-            let got = std.sys.Stdio.read_in(mut in_buf)?
-            if got == 0u64 {
-                std.sys.Stdio.eprintln("truncated frame payload on stdin")
-                return EXIT_FAILURE
-            }
+        viz.runtime.wire.StdioError.ConnectionLost(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            EXIT_CONNECTION
         }
-        let frame_end = in_off + total
-        let send_ok: Option<()> = try std.sys.Net.send(fd, in_buf.view_of()[in_off..frame_end])
-        if send_ok.is_none() {
-            std.sys.Stdio.eprintln("connection lost while forwarding stdio frame")
-            return EXIT_CONNECTION
-        }
-        in_off = frame_end
-        if in_off == in_buf.len() {
-            in_buf.clear()
-            in_off = 0u64
-        }
-        let recv_res: Option<bool> = try recv_exact_frame(fd, mut resp_buf)
-        let .Some(true) = recv_res else {
-            std.sys.Stdio.eprintln("connection lost while reading server response frame")
-            return EXIT_CONNECTION
-        }
-        std.sys.Stdio.write_out(resp_buf.view_of())?
+        _ => ?
     }
 }

@@ -8,4 +8,8 @@ Package {
         Dep { name: "viz.core" }
         Dep { name: "viz.runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
+    batches: [
+        Batch { name: "cli", include: ["src/cli/*.blood"], exclude: ["src/cli/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/cli/*_tests.blood"] }
+    ]
 }

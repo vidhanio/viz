@@ -1,98 +1,9 @@
 namespace viz.runtime
 
-// Phase 2k Core: startup-validated configuration loading, structured offline-readable
-// per-thread diagnostic logs built on `log` + `std.Log`, and deterministic graceful shutdown.
+// Structured offline-readable per-thread diagnostic logs built on `log` + `std.Log`,
+// with O(tail) backward chunk scanning for `read_thread_logs` / `read_server_logs`.
 
-// ---------------------------------------------------------------------------
-// 1. Startup-Only Validated Configuration Loading
-// ---------------------------------------------------------------------------
-
-/// Classification of a configuration loading/validation failure.
-@derive(Copy, Eq, Show)
-pub enum ConfigLoadErrorKind { ReadFailed, InvalidToml, InvalidConfig }
-
-/// Structured diagnostic describing why loading `config.toml` failed.
-@derive(Eq, Show)
-pub struct ConfigLoadError {
-    pub kind: ConfigLoadErrorKind
-    pub source: str
-    pub detail: str
-}
-
-priv fn ops_read_config_file(path: str) -> str needs { std.sys.Fs } fails { ConfigLoadError } {
-    // Follow legitimate config symlinks (e.g. Home Manager ~/.config/viz/config.toml -> /nix/store/...),
-    // while atomically rejecting FIFOs/devices via `read_regular_bounded` with no artificial size ceiling.
-    let raw = std.sys.Fs.read_regular_bounded(path, std.u64.MAX) catch {
-        std.sys.IoError { .. } => fail ConfigLoadError {
-            kind: .ReadFailed, source: path.clone(), detail: "unable to read configuration file"
-        }
-    }
-    std.text.from_utf8(std.bytes.Bytes.into_vec(raw)) catch {
-        std.Malformed { .. } => fail ConfigLoadError {
-            kind: .InvalidToml, source: path.clone(), detail: "configuration file is not valid UTF-8"
-        }
-    }
-}
-
-priv fn ops_parse_settings(raw_toml: str, source_name: str) -> Settings fails { ConfigLoadError } {
-    parse_settings_toml(raw_toml) catch {
-        ConfigError.InvalidToml(msg) => fail ConfigLoadError {
-            kind: .InvalidToml, source: source_name.clone(), detail: msg
-        }
-        err => fail ConfigLoadError {
-            kind: .InvalidConfig, source: source_name.clone(), detail: std.text.show(err)
-        }
-    }
-}
-
-/// Immutable validated runtime `Settings` loaded once at startup (or offline by `viz server validate`).
-pub struct LoadedConfig {
-    priv settings: Settings
-    priv source: str = "config.toml"
-}
-
-pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -> LoadedConfig fails { ConfigLoadError } {
-    let settings = ops_parse_settings(raw_toml, source_name)?
-    LoadedConfig { settings: move settings, source: source_name.clone() }
-}
-
-pub fn LoadedConfig.from_file(path: str) -> LoadedConfig needs { std.sys.Fs } fails { ConfigLoadError } {
-    LoadedConfig.from_toml(ops_read_config_file(path)?, path)?
-}
-
-fn LoadedConfig.settings_view(c: LoadedConfig) -> view Settings from { c } { c.settings }
-pub fn LoadedConfig.source(c: LoadedConfig) -> view str from { c } { c.source }
-pub fn LoadedConfig.machine(c: LoadedConfig) -> viz.core.Machine { c.settings.machine }
-pub fn LoadedConfig.program(c: LoadedConfig) -> view str from { c } { c.settings.program }
-pub fn LoadedConfig.warm_limits(c: LoadedConfig) -> WarmLimits { c.settings.warm }
-pub fn LoadedConfig.agents(c: LoadedConfig) -> view viz.core.AgentCatalog from { c } { c.settings.agents }
-pub fn LoadedConfig.discord(c: LoadedConfig) -> [DiscordTomlConfig] from { c } { c.settings.discord.view_of() }
-pub fn LoadedConfig.machines(c: LoadedConfig) -> [RemoteMachineConfig] from { c } { c.settings.machines.view_of() }
-
-/// Loads the configured local `Machine` ID and `[machines.*]` entries from `config_path`.
-/// Returns `(Machine { value: 1 }, [])` when `config_path` is empty or does not exist so
-/// zero-config local CLI invocations continue working seamlessly.
-pub fn load_configured_machines(
-    config_path: str,
-) -> (viz.core.Machine, Vec<RemoteMachineConfig>) needs { std.sys.Fs } fails { ConfigLoadError } {
-    if config_path.is_empty() {
-        return (viz.core.Machine { value: 1u64 }, [])
-    }
-    let exists = std.sys.Fs.exists(config_path) catch {
-        std.sys.IoError { .. } => fail ConfigLoadError {
-            kind: .ReadFailed, source: config_path.clone(), detail: "unable to stat configuration file"
-        }
-    }
-    if !exists {
-        return (viz.core.Machine { value: 1u64 }, [])
-    }
-    let cfg = LoadedConfig.from_file(config_path)?
-    (cfg.machine(), cfg.machines().to_vec())
-}
-
-// ---------------------------------------------------------------------------
-// 2. Offline-Readable Structured Thread Diagnostic Logs (`log` + `std.Log`)
-// ---------------------------------------------------------------------------
+priv const LOG_TAIL_CHUNK_BYTES: u64 = 16_384u64
 
 /// Errors produced when writing or reading structured thread diagnostic logs.
 @derive(Copy, Eq, Show)
@@ -265,6 +176,15 @@ priv fn ops_parse_jsonl_record(line: str, fallback_thread: Option<viz.core.Threa
     LogRecord { timestamp, level, thread_id, component, event, detail }
 }
 
+priv fn ops_try_parse_line(raw_line: [u8], fallback_thread: Option<viz.core.Thread>) -> Option<LogRecord> {
+    let .Ok(line_str) = try std.text.from_utf8_slice(raw_line) else { return .None }
+    let trimmed = line_str.trim()
+    if trimmed.is_empty() { return .None }
+    (try ops_parse_jsonl_record(trimmed, fallback_thread)).ok()
+}
+
+/// Scans backwards from EOF in fixed-size chunks via `read_exact_at`, decoding only enough
+/// trailing lines to satisfy `limit` (O(tail) instead of parsing the entire log file).
 priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, limit: u64) -> Vec<LogRecord> needs { std.sys.Fs } fails { LogError } {
     if limit == 0u64 { return [] }
     match (try std.sys.Fs.lstat(path)) {
@@ -272,41 +192,66 @@ priv fn ops_read_log_file(path: str, fallback_thread: Option<viz.core.Thread>, l
         .Err(std.sys.IoError { kind: .NotFound, .. }) => return []
         .Err(_) => fail .Io
     }
-    let raw_bytes = std.sys.Fs.read(path) catch {
+    let fd = std.sys.Fs.open(path, .Read) catch {
         std.sys.IoError { kind: .NotFound, .. } => return []
         _ => fail .Io
     }
-    if raw_bytes.is_empty() { return [] }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io }
+    if st.kind != .File { fail .InvalidPath }
+    if st.len == 0u64 { return [] }
 
-    let all: Vec<LogRecord> = []
-    let start: u64 = 0u64
-    for i in 0..raw_bytes.len() {
-        if raw_bytes[i] == '\n' {
-            if start < i {
-                if (try std.text.from_utf8_slice(raw_bytes.view_of()[start..i])) is .Ok(line_str) {
-                    let trimmed = line_str.trim()
-                    if !trimmed.is_empty() {
-                        if (try ops_parse_jsonl_record(trimmed, fallback_thread)) is .Ok(rec) {
-                            all.push(rec)
-                        }
+    let rev_records: Vec<LogRecord> = []
+    let pos = st.len
+    let carry: Vec<u8> = []
+    while pos > 0u64 && rev_records.len() < limit {
+        let take = std.num.min(pos, LOG_TAIL_CHUNK_BYTES)
+        let start = pos - take
+        let chunk = std.sys.Fs.read_exact_at(fd, start, take) catch { _ => fail .Io }
+        pos = start
+
+        let buf: Vec<u8> = if carry.is_empty() {
+            move chunk
+        } else {
+            let combined = Vec.with_capacity<u8>(chunk.len() + carry.len())
+            for b in chunk { combined.push(b) }
+            for b in carry { combined.push(b) }
+            carry.clear()
+            combined
+        }
+
+        // Walk lines right-to-left within `buf`.
+        let end = buf.len()
+        let i = buf.len()
+        while i > 0u64 && rev_records.len() < limit {
+            i -= 1u64
+            if buf[i] == '\n' {
+                let line_start = i + 1u64
+                if line_start < end {
+                    if ops_try_parse_line(buf.view_of()[line_start..end], fallback_thread) is .Some(rec) {
+                        rev_records.push(move rec)
                     }
                 }
+                end = i
             }
-            start = i + 1u64
         }
-    }
-    if start < raw_bytes.len() {
-        if (try std.text.from_utf8_slice(raw_bytes.view_of()[start..raw_bytes.len()])) is .Ok(line_str) {
-            let trimmed = line_str.trim()
-            if !trimmed.is_empty() {
-                if (try ops_parse_jsonl_record(trimmed, fallback_thread)) is .Ok(rec) {
-                    all.push(rec)
+        if rev_records.len() < limit && end > 0u64 {
+            if pos == 0u64 {
+                if ops_try_parse_line(buf.view_of()[0u64..end], fallback_thread) is .Some(rec) {
+                    rev_records.push(move rec)
                 }
+            } else {
+                carry = buf.slice(0u64, end)
             }
         }
     }
-    if all.len() <= limit { return all }
-    all.slice(all.len() - limit, all.len())
+
+    let out: Vec<LogRecord> = Vec.with_capacity(rev_records.len())
+    let n = rev_records.len()
+    for k in 0u64..n {
+        out.push(rev_records[n - 1u64 - k].clone())
+    }
+    out
 }
 
 /// Offline reader for `<state_dir>/logs/thread-<N>.jsonl`; works with the server down and

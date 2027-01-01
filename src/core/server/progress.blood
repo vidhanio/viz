@@ -33,7 +33,6 @@ pub struct DeliverWakeupAction {
 
 pub enum DeliveryAction {
     Attempt(viz.core.Operation, viz.core.Command)
-    Finish(Finished)
     Advance(Finished, Progress, viz.core.Status, Option<Vec<viz.core.QueueItem>>, bool, bool, Vec<viz.core.WatchInfo>)
     DispatchQueued(viz.core.Target, viz.core.QueueId, viz.core.Turn, Option<viz.core.Operation>, Vec<viz.core.QueueItem>)
     ResolveSteering(viz.core.Target, viz.core.QueueId, SteeringOutcome, Vec<viz.core.QueueItem>)
@@ -99,11 +98,6 @@ pub fn State.plan_attempt(s: State, id: viz.core.Operation) -> DeliveryPlan fail
     let cmd = s.work(id)?
     if s.attempted.contains(id) { fail NotFound {} }
     DeliveryPlan { version: read_version(s), action: .Attempt(id, cmd) }
-}
-
-pub fn State.plan_finish(s: State, done: Finished) -> DeliveryPlan fails { NotFound } {
-    s.check_owner(done)?
-    DeliveryPlan { version: read_version(s), action: .Finish(done) }
 }
 
 priv fn terminal_wakeup_info(target: viz.core.Target, change: Progress) -> Option<(viz.core.WakeupTrigger, str)> {
@@ -348,10 +342,6 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
     match move action {
         .Attempt(id, _) => {
             let _ = s.attempted.insert(id)
-            s.version += 1
-        }
-        .Finish(done) => {
-            let _ = s.pending.remove(done.id)
             s.version += 1
         }
         .Advance(owner, change, resolved_status, next_queue, halts, cancels_q, updated_watches) => {

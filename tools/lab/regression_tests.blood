@@ -21,12 +21,18 @@ test "external completion order is independent of acceptance order" {
     let p2 = s.plan_attempt(op_s2)?
     assert(s.commit_delivery(move p2))
     // Finish turn 2 before turn 1 (and repeat idempotently), then finish turn 1.
-    let f2 = s.plan_finish(viz.core.server.Finished { machine, target: t2, id: op_s2 })?
+    let job2 = viz.core.server.Finished { machine, target: t2, id: op_s2 }
+    let s2 = s.plan_advance(job2, .Started)?
+    assert(s.commit_delivery(move s2))
+    let f2 = s.plan_advance(job2, .Completed)?
     assert(s.commit_delivery(move f2))
     assert(s.pending_count() == 1)
-    assert((try s.plan_finish(viz.core.server.Finished { machine, target: t2, id: op_s2 })).is_err())
+    assert((try s.plan_advance(job2, .Completed)).is_err())
     assert(s.pending_count() == 1)
-    let f1 = s.plan_finish(viz.core.server.Finished { machine, target: t1, id: op_s1 })?
+    let job1 = viz.core.server.Finished { machine, target: t1, id: op_s1 }
+    let s1 = s.plan_advance(job1, .Started)?
+    assert(s.commit_delivery(move s1))
+    let f1 = s.plan_advance(job1, .Completed)?
     assert(s.commit_delivery(move f1))
     assert(s.pending_count() == 0)
     assert(s.snapshot_view().turns.len() == 2)

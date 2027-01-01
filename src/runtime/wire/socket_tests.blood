@@ -3,46 +3,46 @@ namespace viz.runtime.wire
 @tag("host")
 test "partial reads wait for the body and coalesced frames stay ordered" {
     provide { std.sys.Net.Live, std.sys.Unix.Live } {
-        let (a,b) = std.sys.Unix.pair_nonblocking()?
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
         defer std.sys.Net.close_quiet(move a)
         defer std.sys.Net.close_quiet(move b)
-        let input = std.bytes.Bytes.new()
+        let dec = FrameDecoder.new()
         let first = encode(.Ask(.Subscribe))?
-        let second = encode(.Ask(.Next))?
+        let second = encode(.Ask(.Next {}))?
         let combined = first.view_of().to_vec()
         for byte in second.view_of() { combined.push(byte) }
         std.sys.Net.send(a, combined[0..2])?
-        assert(read_frame(b, mut input)?.is_none())
-        assert(input.len() == 2)
+        assert(dec.read_socket(b)?.is_none())
+        assert(dec.buffered_len() == 2)
         std.sys.Net.send(a, combined[2..4])?
-        assert(read_frame(b, mut input)?.is_none())
+        assert(dec.read_socket(b)?.is_none())
         std.sys.Net.send(a, combined[4..combined.len()])?
-        assert(read_frame(b, mut input)? == .Some(.Ask(.Subscribe)))
-        assert(read_frame(b, mut input)? == .Some(.Ask(.Next)))
-        assert(input.is_empty())
+        assert(dec.read_socket(b)? == .Some(.Ask(.Subscribe)))
+        assert(dec.read_socket(b)? == .Some(.Ask(.Next {})))
+        assert(dec.is_empty())
     }
 }
 
 @tag("host")
 test "premature EOF fails cleanly with Truncated" {
     provide { std.sys.Net.Live, std.sys.Unix.Live } {
-        let samples: Vec<Vec<u8>> = [[0,0], [0,0,0,9,1]]
+        let samples: Vec<Vec<u8>> = [[0, 0], [0, 0, 0, 9, 1]]
         for bytes in samples {
-            let (a,b) = std.sys.Unix.pair()?
+            let (a, b) = std.sys.Unix.pair()?
             defer std.sys.Net.close_quiet(move b)
             let sent = try std.sys.Net.send(a, bytes)
             std.sys.Net.close_quiet(move a)
             sent?
-            let input = std.bytes.Bytes.new()
+            let dec = FrameDecoder.new()
             let error = try {
-                let _ = read_frame(b, mut input)?
-                Error.Closed
+                let _ = dec.read_socket(b)?
+                Error.Closed("")
             } catch {
                 Error.Truncated => Error.Truncated
                 _ => ?
             }
             assert(error == Error.Truncated)
-            assert(input.len() == bytes.len())
+            assert(dec.buffered_len() == bytes.len())
         }
     }
 }
@@ -134,11 +134,11 @@ test "P0-5: Listener.write buffers large frames and drains across ticks via send
         assert(test_pending_outbound(listener, peer_id) > 0)
 
         // Drain via alternating nonblocking client reads and listener.read/flush ticks.
-        let recv_buf = std.bytes.Bytes.new()
+        let recv_dec = FrameDecoder.new()
         let got: Option<Message> = .None
         for _ in 0u64..10000 {
             let _ = listener.read(peer_id)?
-            if read_frame(client_fd, mut recv_buf)? is .Some(msg) {
+            if recv_dec.read_socket(client_fd)? is .Some(msg) {
                 got = .Some(move msg)
                 break
             }
@@ -153,7 +153,7 @@ test "Stream.receive preserves waiting state and partial frame bytes across Woul
     provide { std.sys.Net.Live, std.sys.Unix.Live } {
         let (a, b) = std.sys.Unix.pair_nonblocking()?
         defer std.sys.Net.close_quiet(move a)
-        let stream = Stream { fd: move b, input: std.bytes.Bytes.new(), waiting: true }
+        let stream = Stream { fd: move b, decoder: FrameDecoder.new(), waiting: true }
         defer Stream.close(move stream)
 
         let expected = Response.Welcome(viz.core.Machine { value: 3u64 }, viz.core.StoreId { value: 9u64 })
@@ -166,10 +166,9 @@ test "Stream.receive preserves waiting state and partial frame bytes across Woul
             false
         } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => true
-            std.sys.IoError { .. } => false
-            Error.Closed | Error.Busy | Error.Malformed | Error.Limit | Error.Truncated | Error.OutOfOrder | Error.Incompatible => false
+            e => fail e
         }
-        assert(wb0 && stream.waiting && stream.input.is_empty())
+        assert(wb0 && stream.waiting && stream.decoder.is_empty())
 
         // 2. Partial frame (3 bytes) returns WouldBlock while keeping waiting == true and preserving all 3 bytes!
         std.sys.Net.send(a, raw[0..3])?
@@ -178,14 +177,13 @@ test "Stream.receive preserves waiting state and partial frame bytes across Woul
             false
         } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => true
-            std.sys.IoError { .. } => false
-            Error.Closed | Error.Busy | Error.Malformed | Error.Limit | Error.Truncated | Error.OutOfOrder | Error.Incompatible => false
+            e => fail e
         }
-        assert(wb1 && stream.waiting && stream.input.len() == 3u64)
+        assert(wb1 && stream.waiting && stream.decoder.buffered_len() == 3u64)
 
         // 3. Send remaining bytes -> retry completes the frame cleanly and clears waiting!
         std.sys.Net.send(a, raw[3..raw.len])?
         assert(stream.receive()? == expected)
-        assert(!stream.waiting && stream.input.is_empty())
+        assert(!stream.waiting && stream.decoder.is_empty())
     }
 }

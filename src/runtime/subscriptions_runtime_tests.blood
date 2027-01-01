@@ -8,8 +8,7 @@ priv fn sub_rt_submit(
     dir_ok: bool = true,
 ) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { sql.Error, Error, viz.runtime.wire.Error } {
     let repeating_due = compute_repeating_due(cmd, now, mut zones, mut store.missing_zones)
-    let proposal = prepare(store, cmd, now, dir_ok, repeating_due)?
-    submit(mut store, move proposal)?
+    submit_cmd(mut store, cmd, now, dir_ok, repeating_due)?
 }
 
 priv fn sub_rt_complete_turn(

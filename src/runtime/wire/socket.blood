@@ -1,38 +1,30 @@
 namespace viz.runtime.wire
 
-// Read only the missing bytes. Leave coalesced frames in the socket.
-// Nonblocking server reads retain at most one partial frame.
-priv fn read_frame(fd: std.os.Fd, mut b: std.bytes.Bytes) -> Option<Message> needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    loop {
-        let end: u64 = 4
-        if b.len() >= 4 {
-            let n = std.bytes.load_u32_be(b.view_of(), 0).to_u64()
-            end += n
-            if b.len() == end {
-                let msg = decode(b.view_of()[4..end])?
-                b.clear()
-                return .Some(msg)
-            }
-        }
-        let count = try { std.sys.Net.recv_upto(fd, mut b, end - b.len())? } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => return .None
-            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
-        }
-        if count == 0 {
-            if b.is_empty() { fail .Closed }
-            fail .Truncated
-        }
+priv fn poll_fd_ready(
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest)?
+    let ready = Vec.with_capacity<std.sys.PollEvent>(1u64)
+    let count = std.sys.Poll.wait(mut poller, mut ready, .Some(timeout_ns)) catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EINTR => return false
+        std.sys.IoError { kind: .WouldBlock | .TimedOut, .. } => return false
+        e => fail e
     }
+    count > 0u64
 }
 
 pub linear struct Stream {
     priv fd: std.os.Fd
-    priv input: std.bytes.Bytes
+    priv decoder: FrameDecoder
     priv waiting: bool = false
 }
 
 pub fn Stream.connect(path: str) -> Stream needs { std.sys.Unix } fails { std.sys.IoError } {
-    Stream { fd: std.sys.Unix.connect(path)?, input: std.bytes.Bytes.new() }
+    Stream { fd: std.sys.Unix.connect(path)?, decoder: FrameDecoder.new() }
 }
 
 pub fn Stream.close(move s: Stream) needs { std.sys.Net } {
@@ -47,7 +39,11 @@ pub fn Stream.send(mut s: Stream, move req: Request) needs { std.sys.Net } fails
     s.waiting = true
 }
 
-pub fn Stream.send_within(mut s: Stream, move req: Request, timeout_ns: u64) needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+pub fn Stream.send_within(
+    mut s: Stream,
+    move req: Request,
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     if s.waiting { fail .Busy }
     let frame = encode(.Ask(move req))?
     let start = std.sys.Clock.now()
@@ -64,8 +60,7 @@ pub fn Stream.send_within(mut s: Stream, move req: Request, timeout_ns: u64) nee
                 if now >= deadline {
                     fail std.sys.io(.TimedOut, "socket send")
                 }
-                let slice = std.num.min(deadline - now, 2_000_000u64)
-                std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+                let _ = poll_fd_ready(s.fd.borrow(), std.sys.Interest.of(.Writable), deadline - now)?
                 continue
             }
             e => fail e
@@ -80,7 +75,7 @@ pub fn Stream.send_within(mut s: Stream, move req: Request, timeout_ns: u64) nee
 
 priv fn Stream.read_frame_checked(mut s: Stream) -> Option<Message> needs { std.sys.Net } fails { Error, std.sys.IoError } {
     errdefer { s.waiting = false }
-    read_frame(s.fd, mut s.input)?
+    s.decoder.read_socket(s.fd)?
 }
 
 pub fn Stream.receive(mut s: Stream) -> Response needs { std.sys.Net } fails { Error, std.sys.IoError } {
@@ -98,7 +93,10 @@ pub fn Stream.receive(mut s: Stream) -> Response needs { std.sys.Net } fails { E
     }
 }
 
-pub fn Stream.receive_within(mut s: Stream, timeout_ns: u64) -> Response needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+pub fn Stream.receive_within(
+    mut s: Stream,
+    timeout_ns: u64,
+) -> Response needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     if !s.waiting { fail .OutOfOrder }
     let start = std.sys.Clock.now()
     let deadline = std.u64.saturating_add(start, timeout_ns)
@@ -123,9 +121,7 @@ pub fn Stream.receive_within(mut s: Stream, timeout_ns: u64) -> Response needs {
                     // so callers must either retry `receive_within` or close the stream.
                     fail std.sys.io(.TimedOut, "socket receive")
                 }
-                let rem = deadline - now
-                let slice = std.num.min(rem, 2_000_000u64)
-                std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+                let _ = poll_fd_ready(s.fd.borrow(), std.sys.Interest.of(.Readable), deadline - now)?
             }
         }
     }
@@ -133,6 +129,13 @@ pub fn Stream.receive_within(mut s: Stream, timeout_ns: u64) -> Response needs {
 
 pub const PEER_IDLE_TIMEOUT_NS: u64 = 300_000_000_000u64
 pub const PEER_FLUSH_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+@derive(Copy, Eq)
+pub struct PeerPollEntry {
+    pub id: PeerId
+    pub fd: i32
+    pub want_write: bool
+}
 
 pub linear struct Listener {
     priv fd: std.os.Fd
@@ -145,7 +148,7 @@ pub linear struct Listener {
 priv linear struct Peer {
     priv fd: std.os.Fd
     priv id: PeerId
-    priv input: std.bytes.Bytes
+    priv decoder: FrameDecoder
     priv output: std.bytes.Bytes
     priv output_offset: u64 = 0
     priv ready: bool = false
@@ -177,6 +180,39 @@ pub fn Listener.close(move l: Listener) needs { std.sys.Net, std.sys.Fs } fails 
 priv fn Peer.close(move p: Peer) needs { std.sys.Net } {
     let Peer { fd, .. } = move p
     std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Listener.listener_fd(l: Listener) -> std.os.BorrowedFd from { l } {
+    l.fd.borrow()
+}
+
+pub fn Listener.peer_poll_entries(l: Listener) -> Vec<PeerPollEntry> {
+    let entries: Vec<PeerPollEntry> = Vec.with_capacity(l.peers.len_linear())
+    for peer in l.peers {
+        entries.push(PeerPollEntry {
+            id: peer.id,
+            fd: peer.fd.borrow().raw_fd(),
+            want_write: peer.output_offset < peer.output.len(),
+        })
+    }
+    entries
+}
+
+pub fn Listener.is_peer_live(l: Listener, id: PeerId) -> bool {
+    for peer in l.peers {
+        if peer.id == id { return true }
+    }
+    false
+}
+
+pub fn Listener.touch_peer(mut l: Listener, id: PeerId, now_ns: u64) {
+    if now_ns == 0u64 { return }
+    for i in 0..l.peers.len_linear() {
+        if l.peers[i].id == id {
+            l.peers[i].last_activity_ns = now_ns
+            return
+        }
+    }
 }
 
 priv fn flush_peer_bytes(fd: std.os.Fd, mut output: std.bytes.Bytes, mut offset: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
@@ -213,7 +249,7 @@ pub fn Listener.accept(mut l: Listener, now_ns: u64 = 0u64) -> PeerId needs { st
     l.peers.push_linear(Peer {
         fd,
         id,
-        input: std.bytes.Bytes.new(),
+        decoder: FrameDecoder.new(),
         output: std.bytes.Bytes.new(),
         last_activity_ns: now_ns,
     })
@@ -235,7 +271,7 @@ pub fn Listener.flush(mut l: Listener, id: PeerId) -> bool needs { std.sys.Net }
         if l.peers[i].id != id { continue }
         return flush_peer_at(mut l.peers, i)?
     }
-    fail .Closed
+    fail .Closed("")
 }
 
 /// Drops peers that are stalled on outbound flushing, stuck mid-frame/pre-handshake,
@@ -272,7 +308,7 @@ pub fn Listener.sweep_stalled(mut l: Listener, now_ns: u64) -> Vec<PeerId> needs
         }
         if !should_drop {
             let elapsed = std.u64.saturating_sub(now_ns, l.peers[idx].last_activity_ns)
-            if (!l.peers[idx].ready || !l.peers[idx].input.is_empty()) && elapsed >= PEER_FLUSH_TIMEOUT_NS {
+            if (!l.peers[idx].ready || !l.peers[idx].decoder.is_empty()) && elapsed >= PEER_FLUSH_TIMEOUT_NS {
                 should_drop = true
             } else if elapsed >= PEER_IDLE_TIMEOUT_NS {
                 should_drop = true
@@ -305,11 +341,11 @@ pub fn Listener.read(mut l: Listener, id: PeerId, now_ns: u64 = 0u64) -> Option<
             return .None
         }
         l.peers[i].flush_stalled_since_ns = 0u64
-        let prev_in = l.peers[i].input.len()
-        let input = std.mem.replace(mut l.peers[i].input, std.bytes.Bytes.new())
-        let result = read_frame(l.peers[i].fd, mut input)?
-        let next_in = input.len()
-        l.peers[i].input = move input
+        let prev_in = l.peers[i].decoder.buffered_len()
+        let dec = std.mem.replace(mut l.peers[i].decoder, FrameDecoder.new())
+        let result = dec.read_socket(l.peers[i].fd)?
+        let next_in = dec.buffered_len()
+        l.peers[i].decoder = move dec
         if now_ns > 0u64 && (result.is_some() || next_in > prev_in) {
             l.peers[i].last_activity_ns = now_ns
         }
@@ -318,7 +354,7 @@ pub fn Listener.read(mut l: Listener, id: PeerId, now_ns: u64 = 0u64) -> Option<
         if l.peers[i].ready == (req is .Hello(_)) { fail .OutOfOrder }
         return .Some(req)
     }
-    fail .Closed
+    fail .Closed("")
 }
 
 pub fn Listener.write(mut l: Listener, id: PeerId, res: Response, now_ns: u64 = 0u64) needs { std.sys.Net } fails { std.sys.IoError, Error } {
@@ -345,7 +381,7 @@ pub fn Listener.write(mut l: Listener, id: PeerId, res: Response, now_ns: u64 = 
         }
         return
     }
-    fail .Closed
+    fail .Closed("")
 }
 
 pub fn Listener.peer_cursor(l: Listener, id: PeerId) -> Option<viz.core.SyncSeq> fails { Error } {
@@ -353,7 +389,7 @@ pub fn Listener.peer_cursor(l: Listener, id: PeerId) -> Option<viz.core.SyncSeq>
         if p.id != id { continue }
         return p.cursor
     }
-    fail .Closed
+    fail .Closed("")
 }
 
 pub fn Listener.polling(l: Listener) needs { std.sys.Net } fails { std.sys.IoError } {

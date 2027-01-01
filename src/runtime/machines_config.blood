@@ -24,7 +24,7 @@ priv fn validate_machine_slug(raw: str) -> str fails { ConfigError } {
 priv fn mc_parse_port(section: str, val: toml.Value) -> viz.runtime.wire.SshPort fails { ConfigError } {
     let v = toml_expect_i64(val, section, "port")?
     if v <= 0 || v > 65535 {
-        fail .InvalidSsh { section: section.clone(), error: .InvalidPort }
+        fail .InvalidSsh { section: section.clone(), error: .InvalidConfig("invalid SSH port") }
     }
     viz.runtime.wire.SshPort.new(v.to_u16()) catch {
         err => fail .InvalidSsh { section: section.clone(), error: err }
@@ -43,7 +43,7 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
     let identity_opt: Option<str> = .None
     let bin_opt: Option<str> = .None
     let args_opt: Option<Vec<str>> = .None
-    let opts_opt: Option<Vec<(str, str)>> = .None
+    let opts = viz.runtime.wire.SshOptions {}
 
     for field in entries {
         match field.key {
@@ -72,7 +72,12 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
             "identity_file" => identity_opt = .Some(toml_expect_str(field.value, section, "identity_file")?)
             "remote_bin" => bin_opt = .Some(toml_expect_str(field.value, section, "remote_bin")?)
             "remote_args" => args_opt = .Some(toml_expect_str_array(field.value, section, "remote_args", true)?)
-            "ssh_options" => opts_opt = .Some(toml_expect_str_map(field.value, section, "ssh_options")?)
+            "ssh_options" => {
+                let pairs = toml_expect_str_map(field.value, section, "ssh_options")?
+                opts = viz.runtime.wire.SshOptions.from_pairs(pairs.view_of()) catch {
+                    err => fail .InvalidSsh { section, error: err }
+                }
+            }
             other => fail .UnknownKey { section, field: other.clone() }
         }
     }
@@ -86,7 +91,7 @@ priv fn mc_parse_entry(raw_name: str, val: toml.Value) -> RemoteMachineConfig fa
         identity_file: identity_opt
         remote_bin: bin_opt ?? DEFAULT_REMOTE_BIN
         remote_args: args_opt ?? ["server", "stdio"]
-        extra_options: opts_opt ?? []
+        options: opts
     }
     let _ = viz.runtime.wire.build_ssh_command(ssh) catch {
         err => fail .InvalidSsh { section, error: err }

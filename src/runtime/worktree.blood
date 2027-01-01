@@ -47,9 +47,9 @@ pub enum WorktreeError {
     Git { error: GitError }
     Io { kind: std.sys.IoKind, path: str }
     GitCommandFailed { command: str, code: i32, stderr: str }
-    SetupFailed { path: str, code: i32, stderr: str, cleaned_up: bool }
-    SetupTimedOut { path: str, timeout_ms: u64, cleaned_up: bool }
-    SetupInterrupted { path: str, detail: str, cleaned_up: bool }
+    SetupFailed { path: str, code: i32, stderr: str }
+    SetupTimedOut { path: str, timeout_ms: u64 }
+    SetupInterrupted { path: str, detail: str }
     CleanupIncomplete { path: str, cause: str, cleanup_error: str, manual_steps: Vec<str> }
     UnsafeRemoval { preview: RemovalPreview }
 }
@@ -131,26 +131,18 @@ priv fn run_git_cmd(args: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.s
     out
 }
 
-priv fn resolve_branch_tip(repo_root: RepoRoot, branch: BranchName) -> Result<CommitOid, str> needs { std.sys.Env, std.sys.Process } {
-    let args: Vec<str> = [
-        "-C", repo_root.path.clone(),
-        "-c", "core.hooksPath=/dev/null",
-        "-c", "core.fsmonitor=false",
-        "-c", "init.templateDir=",
-        "rev-parse", "--verify", "--quiet", "refs/heads/${branch.value}",
-    ]
-    let out = match (try run_git_cmd(args)) {
-        .Ok(o) => o
-        .Err(e) => return .Err("git rev-parse failed: $e")
+/// Resolves `refs/heads/<branch>` directly via `git.refs.resolve_ref` without spawning a subprocess.
+priv fn resolve_branch_tip(repo_root: RepoRoot, branch: BranchName) -> Result<CommitOid, str> needs { std.sys.Fs } {
+    let (_, repo) = match (try open_repo(repo_root.path)) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err("failed to open repository: $e")
     }
-    match out.status {
-        .Code { code: 0u8 } => {
-            let oid = out.stdout.trim()
-            if oid.len() < 40u64 { return .Err("unexpected rev-parse output for branch '${branch.value}'") }
-            .Ok(CommitOid { value: oid })
-        }
-        _ => .Err("branch 'refs/heads/${branch.value}' not found (exit ${exit_code_i32(out.status)})")
+    let ref_name = "refs/heads/${branch.value}"
+    let oid = git.refs.resolve_ref(repo, ref_name) catch {
+        std.sys.IoError { kind, .. } => return .Err("branch '$ref_name' io error: ${kind.message()}")
+        err => return .Err("branch '$ref_name' not found: $err")
     }
+    .Ok(CommitOid.from_oid(oid))
 }
 
 priv fn worktree_owned_by_repo(repo_root: RepoRoot, worktree_path: str, branch: BranchName) -> Result<bool, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
@@ -199,55 +191,111 @@ priv fn worktree_owned_by_repo(repo_root: RepoRoot, worktree_path: str, branch: 
     .Ok(matched)
 }
 
-priv fn is_unsafe_repo_local_config_key(lower_key: str) -> bool {
-    if lower_key == "core.sshcommand" { return true }
-    if lower_key.starts_with("filter.")
-        && (lower_key.ends_with(".smudge") || lower_key.ends_with(".process") || lower_key.ends_with(".clean"))
+priv fn is_unsafe_repo_local_config(section_lower: str, has_sub: bool, key_lower: str) -> bool {
+    if section_lower == "core" && !has_sub && key_lower == "sshcommand" { return true }
+    if section_lower == "filter" && has_sub
+        && (key_lower == "smudge" || key_lower == "process" || key_lower == "clean")
     {
         return true
     }
-    if lower_key.starts_with("diff.")
-        && (lower_key.ends_with(".textconv") || lower_key.ends_with(".command") || lower_key.ends_with(".external"))
+    if section_lower == "diff"
+        && (key_lower == "textconv" || key_lower == "command" || key_lower == "external")
     {
         return true
     }
     false
 }
 
-priv fn check_repo_local_config_safe(repo_root: RepoRoot) needs { std.sys.Env, std.sys.Process } fails { WorktreeError } {
-    let args: Vec<str> = [
-        "-C", repo_root.path.clone(),
-        "-c", "core.hooksPath=/dev/null",
-        "-c", "core.fsmonitor=false",
-        "-c", "init.templateDir=",
-        "config", "--local", "--list",
-    ]
-    let out = run_git_cmd(args)?
-    if !(out.status is .Code { code: 0u8 }) {
-        // Exit 1 with empty stdout means no local config entries; anything else fails closed.
-        if !(out.status is .Code { code: 1u8 } && out.stderr.trim().is_empty()) {
-            fail .GitCommandFailed {
-                command: "git config --local --list",
-                code: exit_code_i32(out.status),
-                stderr: out.stderr.trim().clone(),
+/// Scans `<repo.common_dir>/config` directly with `git.config.next_item` (zero subprocess)
+/// to refuse repository-local executable config hooks (`core.sshCommand`, `filter.*`, `diff.*`).
+priv fn check_repo_local_config_safe(repo: git.Repo) needs { std.sys.Fs } fails { WorktreeError } {
+    let config_path = std.path.join(repo.common_dir, "config")
+    let data = std.sys.Fs.read(config_path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
+    }
+    let slice = data.view_of()
+    let at: u64 = 0u64
+    let cur_section = ""
+    let cur_label = ""
+    let cur_has_sub = false
+    let val_buf: Vec<u8> = []
+    loop {
+        let item_opt = git.config.next_item(slice, mut at) catch {
+            std.Malformed { .. } => fail .GitCommandFailed {
+                command: "git config",
+                code: 1i32,
+                stderr: "refused: malformed repository-local git config",
             }
         }
-        return
-    }
-    for line in out.stdout.lines() {
-        let eq_pos = match (try line.find("=")) {
-            .Ok(i) => i
-            .Err(_) => continue
-        }
-        let key = line[0u64..eq_pos].trim()
-        let val = line[(eq_pos + 1u64)..line.len()].trim()
-        if val.is_empty() { continue }
-        let lower_key = std.text.ascii_lower_str(key)
-        if is_unsafe_repo_local_config_key(lower_key) {
-            fail .GitCommandFailed {
-                command: "git worktree add",
-                code: 1i32,
-                stderr: "refused: repository-local git config defines executable key '$key'",
+        let .Some(item) = item_opt else { break }
+        match item {
+            .Section(sec) => {
+                let sec_str = std.text.from_utf8_slice(slice[sec.from..sec.to]) catch {
+                    std.Malformed { .. } => fail .GitCommandFailed {
+                        command: "git config",
+                        code: 1i32,
+                        stderr: "refused: non-UTF-8 section name in repository-local git config",
+                    }
+                }
+                cur_section = std.text.ascii_lower_str(sec_str)
+                cur_has_sub = sec.has_subsection
+                cur_label = cur_section.clone()
+                if sec.has_subsection && at > sec.to {
+                    let raw_sub = (try std.text.from_utf8_slice(slice[sec.to..at])).ok() ?? ""
+                    let trimmed = raw_sub.trim()
+                    let cleaned = (std.text.strip_suffix(trimmed, "]") ?? trimmed).trim()
+                    let sub_name = if (try std.text.strip_prefix(cleaned, ".")) is .Ok(dot_rest) {
+                        dot_rest.trim()
+                    } else if cleaned.starts_with("\"") && cleaned.ends_with("\"") && cleaned.len() >= 2u64 {
+                        cleaned[1u64..(cleaned.len() - 1u64)].clone()
+                    } else {
+                        cleaned
+                    }
+                    if !sub_name.is_empty() {
+                        cur_label = "${cur_section}.${sub_name}"
+                    }
+                }
+            }
+            .BareKey { from, to } => {
+                let key_str = std.text.from_utf8_slice(slice[from..to]) catch {
+                    std.Malformed { .. } => continue
+                }
+                let lower_key = std.text.ascii_lower_str(key_str)
+                if is_unsafe_repo_local_config(cur_section, cur_has_sub, lower_key) {
+                    fail .GitCommandFailed {
+                        command: "git worktree add",
+                        code: 1i32,
+                        stderr: "refused: repository-local git config defines executable key '${cur_label}.${lower_key}'",
+                    }
+                }
+            }
+            .Key { from, to } => {
+                val_buf.clear()
+                git.config.scan_value_into(slice, mut at, mut val_buf) catch {
+                    std.Malformed { .. } => fail .GitCommandFailed {
+                        command: "git config",
+                        code: 1i32,
+                        stderr: "refused: malformed value in repository-local git config",
+                    }
+                }
+                let has_val = for b in val_buf {
+                    if b != ' ' && b != '\t' && b != '\r' && b != '\n' { break true }
+                } else {
+                    false
+                }
+                if !has_val { continue }
+                let key_str = std.text.from_utf8_slice(slice[from..to]) catch {
+                    std.Malformed { .. } => continue
+                }
+                let lower_key = std.text.ascii_lower_str(key_str)
+                if is_unsafe_repo_local_config(cur_section, cur_has_sub, lower_key) {
+                    fail .GitCommandFailed {
+                        command: "git worktree add",
+                        code: 1i32,
+                        stderr: "refused: repository-local git config defines executable key '${cur_label}.${lower_key}'",
+                    }
+                }
             }
         }
     }
@@ -377,17 +425,17 @@ priv fn cleanup_or_incomplete(
     }
 }
 
-/// Creates a linked git worktree on a new branch without executing any repository hooks/scripts,
-/// then runs only the optional viz-configured `config.setup_cmd` with timeout/cancellation.
-/// Cleans up the worktree on setup failure/timeout/interruption, or fails with `CleanupIncomplete`
-/// carrying actionable manual cleanup commands if cleanup itself fails.
-pub fn create_worktree(
+/// Creates a linked git worktree wrapped in a linear `UnadmittedWorktree` token that
+/// captures its initial branch tip OID and gates rollback strictly before admission.
+/// Runs only the optional viz-configured `config.setup_cmd` (never repo hooks/scripts),
+/// cleaning up automatically on setup failure/timeout/interruption or returning `CleanupIncomplete`.
+pub fn create_unadmitted_worktree(
     repo_root: RepoRoot,
     worktree_path: str,
     branch: BranchName,
     start_point: Option<str> = .None,
     config: WorktreeConfig = WorktreeConfig {},
-) -> CreatedWorktree needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { WorktreeError } {
+) -> UnadmittedWorktree needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { WorktreeError } {
     let target_path = validate_worktree_path(worktree_path)?
     let valid_branch = BranchName.parse(branch.value) catch { e => fail .Git { error: e } }
     if valid_branch.value.starts_with("-") {
@@ -403,7 +451,6 @@ pub fn create_worktree(
                 path: target_path,
                 code: -1i32,
                 stderr: "setup_cmd must contain a non-empty program name",
-                cleaned_up: true,
             }
         }
     }
@@ -411,8 +458,8 @@ pub fn create_worktree(
     if path_present_lstat(target_path)? {
         fail .AlreadyExists { path: target_path }
     }
-    let _ = open_repo(repo_root.path) catch { e => fail .Git { error: e } }
-    check_repo_local_config_safe(repo_root)?
+    let (_, repo) = open_repo(repo_root.path) catch { e => fail .Git { error: e } }
+    check_repo_local_config_safe(repo)?
 
     // Explicitly disable repo hooks, fsmonitor, template dirs, external diff, and sshCommand so untrusted scripts never run.
     let add_args: Vec<str> = [
@@ -439,20 +486,21 @@ pub fn create_worktree(
     let base_oid = match resolve_branch_tip(repo_root, valid_branch) {
         .Ok(oid) => oid
         .Err(err) => fail .GitCommandFailed {
-            command: "git rev-parse",
+            command: "git refs",
             code: 1i32,
             stderr: err,
         }
     }
 
     let .Some(argv) = config.setup_cmd else {
-        return CreatedWorktree {
+        let created = CreatedWorktree {
             repo_root: repo_root.clone(),
             path: RepoRoot { path: target_path },
             branch: valid_branch,
             setup_ran: false,
             setup_stdout: "",
         }
+        return UnadmittedWorktree { repo_root: repo_root.clone(), created, base_oid }
     }
 
     let setup = std.sys.command(argv[0])
@@ -462,7 +510,7 @@ pub fn create_worktree(
     setup.cwd = target_path.clone()
     setup.timeout_ns = config.setup_timeout_ms.saturating_mul(1_000_000u64)
 
-    match (try std.sys.Process.run_status(setup)) {
+    let created = match (try std.sys.Process.run_status(setup)) {
         .Ok(out) => {
             if out.timed_out {
                 fail cleanup_or_incomplete(
@@ -471,7 +519,7 @@ pub fn create_worktree(
                     valid_branch,
                     base_oid,
                     "setup timed out after ${config.setup_timeout_ms}ms",
-                    .SetupTimedOut { path: target_path.clone(), timeout_ms: config.setup_timeout_ms, cleaned_up: true },
+                    .SetupTimedOut { path: target_path.clone(), timeout_ms: config.setup_timeout_ms },
                 )
             }
             match out.status {
@@ -490,7 +538,7 @@ pub fn create_worktree(
                         valid_branch,
                         base_oid,
                         "setup exited with code ${code}: ${stderr}",
-                        .SetupFailed { path: target_path.clone(), code: code.to_i64().to_i32(), stderr, cleaned_up: true },
+                        .SetupFailed { path: target_path.clone(), code: code.to_i64().to_i32(), stderr },
                     )
                 }
                 .Signal { number } => {
@@ -501,7 +549,7 @@ pub fn create_worktree(
                         valid_branch,
                         base_oid,
                         detail,
-                        .SetupInterrupted { path: target_path.clone(), detail: detail.clone(), cleaned_up: true },
+                        .SetupInterrupted { path: target_path.clone(), detail: detail.clone() },
                     )
                 }
                 .Unknown => {
@@ -512,7 +560,7 @@ pub fn create_worktree(
                         valid_branch,
                         base_oid,
                         detail,
-                        .SetupInterrupted { path: target_path.clone(), detail: detail.clone(), cleaned_up: true },
+                        .SetupInterrupted { path: target_path.clone(), detail: detail.clone() },
                     )
                 }
             }
@@ -524,7 +572,7 @@ pub fn create_worktree(
                 valid_branch,
                 base_oid,
                 "setup timed out after ${config.setup_timeout_ms}ms",
-                .SetupTimedOut { path: target_path.clone(), timeout_ms: config.setup_timeout_ms, cleaned_up: true },
+                .SetupTimedOut { path: target_path.clone(), timeout_ms: config.setup_timeout_ms },
             )
             _ => {
                 let msg = "failed to spawn setup command: ${io_err}"
@@ -534,29 +582,9 @@ pub fn create_worktree(
                     valid_branch,
                     base_oid,
                     msg,
-                    .SetupFailed { path: target_path.clone(), code: -1i32, stderr: msg.clone(), cleaned_up: true },
+                    .SetupFailed { path: target_path.clone(), code: -1i32, stderr: msg.clone() },
                 )
             }
-        }
-    }
-}
-
-/// Creates a linked git worktree wrapped in a linear `UnadmittedWorktree` token that
-/// captures its initial branch tip OID and gates rollback strictly before admission.
-pub fn create_unadmitted_worktree(
-    repo_root: RepoRoot,
-    worktree_path: str,
-    branch: BranchName,
-    start_point: Option<str> = .None,
-    config: WorktreeConfig = WorktreeConfig {},
-) -> UnadmittedWorktree needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { WorktreeError } {
-    let created = create_worktree(repo_root, worktree_path, branch, start_point, config)?
-    let base_oid = match resolve_branch_tip(repo_root, created.branch) {
-        .Ok(oid) => oid
-        .Err(err) => fail .GitCommandFailed {
-            command: "git rev-parse",
-            code: 1i32,
-            stderr: err,
         }
     }
     UnadmittedWorktree { repo_root: repo_root.clone(), created, base_oid }
@@ -573,7 +601,7 @@ priv fn collect_unmerged_commits(repo: git.Repo, head_branch: Option<BranchName>
         std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
         e => fail .Git { error: .Git { error: e } }
     }
-    let walk = git.rev.Walk.new(git.rev.WalkOptions { max_count: 256u64 })
+    let walk = git.rev.Walk.new(git.rev.WalkOptions { max_count: 0u64 })
     walk.push(head_oid)
 
     let current_full_ref: Option<str> = match head_branch {

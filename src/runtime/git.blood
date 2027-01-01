@@ -133,7 +133,7 @@ pub fn quote_repo_file(root: RepoRoot, file_arg: str, start_line: u64, end_line:
     let safe_rel = SafeRelPath.parse(rel_raw) catch {
         err => fail git_map_safe_quote_error(file_arg, err)
     }
-    let (_, raw_bytes) = read_safe_rel_file_bounded(repo_root.path, safe_rel, std.u64.MAX) catch {
+    let (_, raw_bytes) = read_safe_rel_file(repo_root.path, safe_rel) catch {
         err => fail git_map_safe_quote_error(safe_rel.value, err)
     }
     for b in raw_bytes.view_of() {
@@ -281,7 +281,7 @@ priv fn read_worktree_entry(root: str, rel_path: str) -> WorktreeEntry needs { s
         .Dir => .Directory
         .Other => .Missing
         .File => {
-            let (fd_st, data) = read_safe_rel_file_bounded(root, safe_rel, std.u64.MAX) catch {
+            let (fd_st, data) = read_safe_rel_file(root, safe_rel) catch {
                 SafePathError.NotFound(_) => return .Missing
                 SafePathError.NotADirectory(_) | SafePathError.NotARegularFile(_) | SafePathError.UnsafePath(_) => return .Missing
                 SafePathError.Io(std.sys.IoError { kind, path, .. }) => fail .Io { kind, path }

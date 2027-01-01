@@ -37,7 +37,7 @@ priv fn fed_now_ns() -> u64 needs { std.sys.Clock } {
     if ns < 0i64 { 0u64 } else { ns.to_u64() }
 }
 
-priv fn fed_peer_reason(err: viz.runtime.wire.PeerError, stderr: str) -> str {
+priv fn fed_peer_reason(err: viz.runtime.wire.Error, stderr: str) -> str {
     let msg = std.text.show(err)
     if !stderr.is_empty() && !msg.contains(stderr) {
         if msg.is_empty() { stderr } else { "$msg ($stderr)" }
@@ -72,7 +72,7 @@ priv fn fed_warn_missed(missed: [str]) needs { std.sys.Stdio } {
 priv fn fed_open_endpoint(
     endpoint: MachineEndpoint,
     timeout_ns: u64,
-) -> viz.runtime.wire.PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock } fails { viz.runtime.wire.PeerError } {
+) -> viz.runtime.wire.PeerLink needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock } fails { viz.runtime.wire.Error } {
     match endpoint {
         .Local { socket } => viz.runtime.wire.PeerLink.open_unix(socket)?
         .Remote { ssh_cmd, .. } => viz.runtime.wire.PeerLink.open_command(ssh_cmd, timeout_ns)?
@@ -121,7 +121,7 @@ priv fn fed_probe_query(
     mut tmp: viz.core.client.Client,
     machine_name: str,
     s_args: SearchArgs,
-) -> ProbeResultTag needs { std.sys.Net, std.sys.Clock } {
+) -> ProbeResultTag needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let limit: u64 = if s_args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_SIZE }
     let scope: viz.core.Scope = match s_args.scope {
         .All => .All
@@ -144,13 +144,14 @@ priv fn fed_probe_query(
     }
     match (try link.read(mut tmp, q)) {
         .Ok(page) => .Online(.Matched(move page))
-        .Err(.Lost | .TimedOut) => {
+        .Err(.Transport(.Incompatible(reason))) => .Incompatible(reason.clone())
+        .Err(.Transport(.Busy | .Limit)) => .Online(.Refused("search request refused on '$machine_name' (check query and limits)"))
+        .Err(.Transport(_)) => {
             let diag = link.recent_stderr()
             .Partitioned(if diag.is_empty() { "search read failed" } else { diag })
         }
-        .Err(.Incompatible(reason)) => .Incompatible(reason.clone())
-        .Err(.Capacity | .Refused) => .Online(.Refused("search request refused on '$machine_name' (check query and limits)"))
         .Err(.Denied(reason)) => .Online(.Refused("search request refused on '$machine_name': ${std.text.show(reason)}"))
+        .Err(.Blob(_) | .Discord { .. }) => .Online(.Refused("search request refused on '$machine_name'"))
     }
 }
 
@@ -159,11 +160,11 @@ priv fn fed_probe_one(
     sess_id: u64,
     timeout_ns: u64,
     search_opt: Option<SearchArgs>,
-) -> PeerProbeOutcome needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+) -> PeerProbeOutcome needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll } {
     let opened = try fed_open_endpoint(target.endpoint, timeout_ns)
     let link = match move opened {
         .Ok(l) => move l
-        .Err(.Incompatible) => return .Incompatible("protocol version incompatible")
+        .Err(.Incompatible(reason)) => return .Incompatible(reason.clone())
         .Err(err) => return .Partitioned(std.text.show(err))
     }
     let tmp = viz.core.client.Client.new(viz.core.SessionId { value: sess_id }, viz.core.Machine { value: target.id })
@@ -174,8 +175,7 @@ priv fn fed_probe_one(
         let hello_step: ProbeStep = try {
             .Ok(link.receive(mut tmp)?)
         } catch {
-            viz.runtime.wire.Replaced.Store => .Incompatible("machine ID or store mismatch (expected id=${target.id})")
-            viz.runtime.wire.PeerError.Incompatible => .Incompatible("protocol version incompatible")
+            viz.runtime.wire.Error.Incompatible(reason) => .Incompatible(reason)
             err => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
         }
         let hello_err: Option<ProbeResultTag> = match hello_step {
@@ -192,8 +192,7 @@ priv fn fed_probe_one(
                 link.subscribe()?
                 .Ok(link.receive(mut tmp)?)
             } catch {
-                viz.runtime.wire.Replaced.Store => .Incompatible("store replaced during subscribe")
-                viz.runtime.wire.PeerError.Incompatible => .Incompatible("protocol version incompatible")
+                viz.runtime.wire.Error.Incompatible(reason) => .Incompatible(reason)
                 err => .Partitioned(fed_peer_reason(err, link.recent_stderr()))
             }
             let sub_err: Option<ProbeResultTag> = match sub_step {
@@ -231,7 +230,7 @@ priv fn fed_probe_peers(
     targets: [MachineTarget],
     timeout_ns: u64,
     search_opt: Option<SearchArgs>,
-) -> ProbeBatch needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } fails { viz.core.client.RouteError } {
+) -> ProbeBatch needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { viz.core.client.RouteError } {
     let base_seed: u64 = match (try std.sys.Random.bytes(8)) {
         .Ok(b) => std.bytes.load_u64_be(b, 0)
         .Err(_) => 1u64
@@ -556,7 +555,7 @@ fn run_federated(
     command: FederatedCommand,
     targets: Vec<MachineTarget>,
     json: bool = false,
-) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     try {
         match command {
             .Machines => {
@@ -603,7 +602,7 @@ fn resolve_local_machine_id(config_path: str) -> u64 needs { std.sys.Fs, std.sys
     match (try viz.runtime.load_configured_machines(config_path)) {
         .Ok((machine, _)) => machine.value
         .Err(err) => {
-            std.sys.Stdio.eprintln("warning: ignoring malformed config in ${err.source} (${err.detail}); assuming machine_id=1")
+            std.sys.Stdio.eprintln("warning: ignoring malformed config in $config_path (${std.text.show(err)}); assuming machine_id=1")
             1u64
         }
     }
@@ -618,11 +617,11 @@ fn run_on_machine(
     json: bool,
     state_dir: str,
     config_path: str,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let (local_machine, remotes) = match (try viz.runtime.load_configured_machines(config_path)) {
         .Ok(pair) => pair
         .Err(err) => {
-            std.sys.Stdio.eprintln("invalid config in ${err.source}: ${err.detail}")
+            std.sys.Stdio.eprintln("invalid config in $config_path: ${std.text.show(err)}")
             return EXIT_FAILURE
         }
     }
@@ -655,11 +654,11 @@ fn run_federated_command(
     json: bool,
     state_dir: str,
     config_path: str,
-) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let (local_machine, remotes) = match (try viz.runtime.load_configured_machines(config_path)) {
         .Ok(pair) => pair
         .Err(err) => {
-            std.sys.Stdio.eprintln("invalid config in ${err.source}: ${err.detail}")
+            std.sys.Stdio.eprintln("invalid config in $config_path: ${std.text.show(err)}")
             return EXIT_FAILURE
         }
     }

@@ -154,5 +154,19 @@ test "ops_read_log_file tolerates truncated trailing JSONL line and bounds read 
         assert recs3.len() == 2u64
         assert recs3[0].event == "ev1"
         assert recs3[1].event == "ev2"
+
+        // 4. Backward chunked tail scan across a >32 KiB file returns exact latest records in chronological order.
+        let big = ""
+        let pad = std.text.repeat("x", 200)
+        for i in 1u64..=150u64 {
+            big.push("{\"ts\":\"2026-06-01T10:00:00Z\",\"level\":\"info\",\"target\":\"worker\",\"msg\":\"ev$i\",\"fields\":{\"component\":\"worker\",\"event\":\"ev$i\",\"detail\":\"$pad\"}}\n")
+        }
+        assert big.len() > 32_768u64
+        std.sys.write_text(path, big)?
+        let tail = read_thread_logs("/state", viz.core.Thread { value: 5u64 }, 3u64)?
+        assert tail.len() == 3u64
+        assert tail[0].event == "ev148"
+        assert tail[1].event == "ev149"
+        assert tail[2].event == "ev150"
     }
 }

@@ -136,14 +136,13 @@ pub fn verify_rel_path_no_symlinks(
     .None
 }
 
-/// Root-anchored, component-wise no-symlink open and bounded read of a regular file.
+/// Root-anchored, component-wise no-symlink open and read of a regular file.
 /// Verifies every intermediate directory and leaf via `lstat`, checks resolved containment
 /// beneath `root`, opens with `ReadNonBlockNoFollow` (`O_NOFOLLOW`), verifies `fstat` matches
-/// the verified `(dev, inode)` both before and after open, and reads bounded bytes from the fd.
-pub fn read_safe_rel_file_bounded(
+/// the verified `(dev, inode)` both before and after open, and reads all bytes from the fd.
+pub fn read_safe_rel_file(
     root: str,
     rel: SafeRelPath,
-    max_bytes: u64,
 ) -> (std.sys.Stat, std.bytes.Bytes) needs { std.sys.Fs } fails { SafePathError } {
     let resolved_root = std.sys.Fs.resolve(root) catch { e => fail .Io(e) }
     let .Some(pre_st) = verify_rel_path_no_symlinks(resolved_root, rel, true)? else {
@@ -174,6 +173,6 @@ pub fn read_safe_rel_file_bounded(
     if fd_st.dev != post_st.dev || fd_st.inode != post_st.inode {
         fail .UnsafePath(rel.value.clone())
     }
-    let data = std.sys.Fs.read_regular_bounded_fd(fd, max_bytes) catch { e => fail .Io(e) }
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, std.u64.MAX) catch { e => fail .Io(e) }
     (fd_st, move data)
 }

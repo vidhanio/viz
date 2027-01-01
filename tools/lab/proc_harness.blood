@@ -6,13 +6,13 @@ namespace lab
 
 priv layer ProcHost = {
     std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
-    std.sys.Clock.Live, std.sys.Random.Live,
+    std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live,
 }
 
 priv layer ProcNetHost = {
     std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
     std.sys.Clock.Live, std.sys.Random.Live,
-    std.sys.Net.Live, std.sys.Unix.Live,
+    std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live,
 }
 
 priv struct ProcEnv {

@@ -320,7 +320,7 @@ priv fn write_removal_preview(c: viz.core.client.Client, target: viz.core.Catalo
     out.finish()?
 }
 
-priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: CatalogEntityKind, format: OutputFormat, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: CatalogEntityKind, format: OutputFormat, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let (catalog_target, pid, tid): (viz.core.CatalogTarget, Option<u64>, u64) = match kind {
         .Project => {
             let p = c.locate_project(key.as_key())?
@@ -335,7 +335,7 @@ priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: Catalog
         write_removal_preview(c, catalog_target, format)?
         return
     }
-    if token.value != c.review_key(catalog_target) { fail .Refused }
+    if token.value != c.review_key(catalog_target) { fail .Denied(.Invalid) }
     let cmd = c.remove(catalog_target)
     link.perform(mut c, cmd)?
     if format == .Json {
@@ -375,7 +375,7 @@ priv fn plan_thread_target(
     }
     let resolved_title = match title {
         .Some(text) => {
-            if text.trim().is_empty() { fail .Refused }
+            if text.trim().is_empty() { fail .Denied(.Invalid) }
             text.clone()
         }
         .None => ""
@@ -387,26 +387,26 @@ priv fn commit_thread_target(
     planned: PlannedThread,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
-) -> (Option<u64>, u64) needs { std.sys.Net, std.sys.Clock } fails { viz.runtime.wire.Failure } {
+) -> (Option<u64>, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { viz.runtime.wire.Failure } {
     let proj_opt = planned.project_id.map { move p => viz.core.Project { value: p } }
     let parent_opt = planned.parent_thread.map { move pt => viz.core.Thread { value: pt } }
     let cmd = c.issue(.StartThread { project: proj_opt, title: planned.title.clone(), parent: parent_opt })
     link.perform(mut c, cmd)?
-    let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
+    let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
     refresh_to_sync(mut link, mut c, resolved.sync_seq)?
-    let .Some(.Thread(created)) = resolved.allocated else { fail .Lost }
+    let .Some(.Thread(created)) = resolved.allocated else { fail .Transport(.Closed("")) }
     (created.project.map { move p => p.value }, created.thread.value)
 }
 
 priv fn write_project_json(c: viz.core.client.Client, project_id: u64) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let items = project_records(c, .Some(project_id))
-    if items.is_empty() { fail .Lost }
+    if items.is_empty() { fail .Transport(.Closed("")) }
     std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
 }
 
 priv fn write_thread_json(c: viz.core.client.Client, thread_id: u64) needs { std.sys.Stdio } fails { viz.runtime.wire.Failure, std.sys.IoError } {
     let items = thread_records(c, .Thread(viz.core.Thread { value: thread_id }))
-    if items.is_empty() { fail .Lost }
+    if items.is_empty() { fail .Transport(.Closed("")) }
     std.sys.Stdio.write_out("${std.json.encode(items[0])}\n")?
 }
 
@@ -450,7 +450,7 @@ priv fn project_cwd_of(c: viz.core.client.Client, project_id: u64) -> Option<str
     .None
 }
 
-fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
+fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
     // Prompt was already read and slash-resolved once by `prevalidate_run_args`.
     let prompt = match args.prompt {
         .Text(p) => p.clone()
@@ -488,7 +488,7 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
     complete_submission(project_id, thread_id, cmd.id, json, mut link, mut c)?
 }
 
-fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match action {
         .List { .. } => write_projects(c, .None, json)?
         .Show { project } => {
@@ -502,12 +502,12 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire
             }
         }
         .Create { dir, name } => {
-            let .Some(resolved_dir) = dir else { fail .Refused }
+            let .Some(resolved_dir) = dir else { fail .Denied(.Invalid) }
             let cmd = c.issue(.NewProject { name: name.clone(), cwd: resolved_dir.value.clone() })
             link.perform(mut c, cmd)?
-            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
+            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
-            let .Some(.Project(proj_id)) = resolved.allocated else { fail .Lost }
+            let .Some(.Project(proj_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
             let pid = proj_id.value
             if json {
                 let encoded = std.json.encode(Project { project: pid, lead: c.project_lead(pid), name: name.clone(), cwd: resolved_dir.value.clone() })
@@ -538,7 +538,7 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire
     }
 }
 
-fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match action {
         .Show { thread } => {
             let .Some(target_ref) = thread else { fail NotFound {} }

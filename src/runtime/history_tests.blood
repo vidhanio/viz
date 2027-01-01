@@ -88,7 +88,7 @@ priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: base_seq },
         intent: .StartThread { title: "FtsDiff" },
     }
-    let start_reply = submit(mut store, prepare(store, start, viz.core.Timestamp { value: base_seq })?)?
+    let start_reply = submit_cmd(mut store, start, viz.core.Timestamp { value: base_seq })?
     let .Some(.Thread(t1)) = start_reply.allocated else { fail .Storage }
     let seq = base_seq + 1
     for doc in c.docs {
@@ -97,7 +97,7 @@ priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
             intent: .Send { thread: t1.thread, prompt: doc.clone() },
         }
-        let _ = submit(mut store, prepare(store, send, viz.core.Timestamp { value: seq })?)?
+        let _ = submit_cmd(mut store, send, viz.core.Timestamp { value: seq })?
         let owner = viz.core.server.Finished { machine, target: t1, id: send.id }
         let ap = store.state.plan_attempt(send.id)?
         let _ = persist_delivery_plan(store, ap)?
@@ -128,7 +128,7 @@ priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
         intent: .Delete { target: .Thread(t1.thread), seen: del_rev },
     }
-    let _ = submit(mut store, prepare(store, del, viz.core.Timestamp { value: seq })?)?
+    let _ = submit_cmd(mut store, del, viz.core.Timestamp { value: seq })?
     out
 }
 
@@ -184,7 +184,7 @@ test "SQLite v5 substring search handles infix, emoji, symbols, quotes, operator
                 id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
                 intent: .Send { thread: t1.thread, prompt: doc.clone() },
             }
-            let _ = submit(mut store, prepare(store, cmd, viz.core.Timestamp { value: seq })?)?
+            let _ = submit_cmd(mut store, cmd, viz.core.Timestamp { value: seq })?
             let owner = viz.core.server.Finished { machine, target: t1, id: cmd.id }
             let ap = store.state.plan_attempt(cmd.id)?
             assert(persist_delivery_plan(store, ap)?)

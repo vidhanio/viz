@@ -77,13 +77,13 @@ priv fn acc_submit_unix_cmd(
 priv fn acc_submit_stdio_cmd(
     remote_cfg: ProcEnv,
     cmd: viz.core.Command,
-) -> viz.core.Reply needs { std.sys.Process, std.sys.Clock } fails { viz.runtime.wire.SshError } {
+) -> viz.core.Reply needs { std.sys.Process, std.sys.Clock } fails { viz.runtime.wire.Error } {
     let stream = viz.runtime.wire.SshStream.open_command(proc_stdio_cmd(remote_cfg))?
     defer viz.runtime.wire.SshStream.close(move stream)
     stream.send_request(.Hello(viz.runtime.wire.VERSION))?
-    let .Welcome(_, _) = stream.receive_response()? else { fail .Transport(.OutOfOrder) }
+    let .Welcome(_, _) = stream.receive_response()? else { fail .OutOfOrder }
     stream.send_request(.Submit(cmd.clone()))?
-    let .Reply(reply) = stream.receive_response()? else { fail .Transport(.OutOfOrder) }
+    let .Reply(reply) = stream.receive_response()? else { fail .OutOfOrder }
     reply
 }
 
@@ -726,6 +726,7 @@ allowed_channels = ["300"]
             std.sys.Random.Fixed,
             std.sys.Unix.Live,
             std.sys.Net.Live,
+            std.sys.Poll.Live,
             std.tasks.PoolTasks,
             acc_MutableEnv(env_shared),
             acc_LocalDiscordTransport(net_shared),
@@ -739,7 +740,7 @@ allowed_channels = ["300"]
                     defer { let _ = try viz.runtime.Runtime.close(move r) }
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let driver = viz.runtime.DiscordDriver.new(ops.discord(), acc_fast_buckets())
+                    let driver = viz.runtime.DiscordDriver.new(ops.config.discord.view_of(), acc_fast_buckets())
                     defer viz.runtime.DiscordDriver.close(move driver)
 
                     // 1. Create persistent bot bound 1:1 to Discord profile "ops".
@@ -844,7 +845,7 @@ allowed_channels = ["300"]
                     defer { let _ = try viz.runtime.Runtime.close(move r) }
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let driver = viz.runtime.DiscordDriver.new(ops.discord(), acc_fast_buckets())
+                    let driver = viz.runtime.DiscordDriver.new(ops.config.discord.view_of(), acc_fast_buckets())
                     defer viz.runtime.DiscordDriver.close(move driver)
 
                     // 1. Assert paused state, 1:1 Discord binding, and repeating timer survived restart!
@@ -1015,7 +1016,7 @@ allowed_channels = ["300"]
                                 let second_resp = acc_read_response(fd, mut rx_buf)?
 
                                 match (first_resp, second_resp) {
-                                    (.DiscordError(err_msg), .Connectors(infos)) => .Some((err_msg, infos.len()))
+                                    (.DiscordError { message: err_msg, .. }, .Connectors(infos)) => .Some((err_msg, infos.len()))
                                     _ => .None
                                 }
                             }

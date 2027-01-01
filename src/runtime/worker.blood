@@ -75,6 +75,23 @@ priv struct PendingNoticeEvent {
     priv background: bool
 }
 
+/// Explicit event stream emitted by `Worker.drain_events` (replaces 13× `take_*` latches).
+priv enum WorkerEvent {
+    SessionOpened
+    DiscoveredCaps { version: acp.Version, steering: bool }
+    ConfigOptions(Vec<std.json.Value>)
+    Commands(Vec<(str, str)>)
+    Task(PendingTaskEvent)
+    Notice(PendingNoticeEvent)
+    Inquiry(acp.Inquiry)
+    Withdrawal(acp.Ticket)
+    SteerResult { id: viz.core.QueueId, outcome: viz.core.server.SteeringOutcome, note: str }
+    Usage(PendingUsage)
+    BackgroundOutput(str)
+    SessionLost
+    Progress(viz.core.server.Progress)
+}
+
 priv const WORKER_STDERR_TAIL_BYTES: u64 = 512
 priv const WORKER_WRITE_TIMEOUT_NS: u64 = 5_000_000_000u64
 
@@ -113,32 +130,22 @@ priv linear struct Worker {
     priv wire_prompt: str = ""
     priv wire_attachments: Vec<viz.core.AttachmentSlot> = []
     priv wire_blob_bytes: Map<viz.core.BlobDigest, Vec<u8>> = Map.new()
-    priv lost_session: bool = false
-    priv session_opened: bool = false
-    priv pending_bg: str = ""
-    priv pending_config: Option<Vec<std.json.Value>> = .None
-    priv pending_usage: Option<PendingUsage> = .None
-    priv pending_inquiries: Vec<acp.Inquiry> = []
-    priv pending_withdrawals: Vec<acp.Ticket> = []
     priv active_tickets: Vec<(viz.core.QuestionId, acp.Ticket)> = []
-    priv pending_tasks: Vec<PendingTaskEvent> = []
-    priv pending_notices: Vec<PendingNoticeEvent> = []
-    priv pending_commands: Option<Vec<(str, str)>> = .None
     priv cancelling_task: Option<(viz.core.TaskId, viz.core.TaskKind, acp.RequestId)> = .None
     priv caps_steering: bool = false
     priv caps_image: bool = false
-    priv discovered_caps: bool = false
     priv steering: Option<(viz.core.QueueId, acp.RequestId)> = .None
     priv steer_deadline: u64 = 0
-    priv pending_steer_result: Option<(viz.core.QueueId, viz.core.server.SteeringOutcome, str)> = .None
     priv stopping: bool = false
     priv cancel_sent: bool = false
     priv ready: bool = false
     priv frames: FrameQueue
     priv write: WriteProgress = WriteProgress {}
-    priv stderr_buf: Vec<u8> = []
+    priv stderr_tail: viz.runtime.wire.StderrTail
     priv stderr_eof: bool = false
     priv deadline: u64 = 0
+    priv pending_usage: Option<PendingUsage> = .None
+    priv events: Vec<WorkerEvent> = []
 }
 
 priv fn is_allowed_baseline_env(key: str) -> bool {
@@ -196,32 +203,6 @@ priv fn merge_worker_env(
     entries
 }
 
-priv fn append_rolling_tail_bytes(mut buf: Vec<u8>, chunk: [u8], max_bytes: u64) {
-    if chunk.is_empty() { return }
-    if chunk.len >= max_bytes {
-        buf.clear()
-        let start = chunk.len - max_bytes
-        for i in start..chunk.len { buf.push(chunk[i]) }
-        return
-    }
-    let total = buf.len() + chunk.len
-    if total > max_bytes {
-        let drop = total - max_bytes
-        buf = buf.slice(drop, buf.len())
-    }
-    for b in chunk { buf.push(b) }
-}
-
-priv fn decode_rolling_stderr(buf: [u8]) -> str {
-    let start: u64 = 0u64
-    // Skip any leading UTF-8 continuation bytes left over after front-trimming.
-    while start < buf.len && (buf[start] & 0xC0u8) == 0x80u8 {
-        start += 1u64
-    }
-    if start >= buf.len { return "" }
-    std.text.from_utf8_lossy(buf[start..buf.len])
-}
-
 priv fn build_worker_env(target: viz.core.Target, routing: WorkerRoutingEnv, overrides: [(str, str)] = []) -> Vec<str> needs { std.sys.Env } {
     merge_worker_env(std.sys.Env.vars().view_of(), target, routing, overrides)
 }
@@ -256,6 +237,7 @@ fn Worker.launch(
         child,
         protocol: acp.Client.new(),
         frames: FrameQueue.new(),
+        stderr_tail: viz.runtime.wire.StderrTail.new(WORKER_STDERR_TAIL_BYTES),
     }
 }
 
@@ -348,6 +330,10 @@ fn Worker.queue(mut w: Worker, frame: str) {
     w.write.enqueue(frame)
 }
 
+fn Worker.has_pending_write(w: Worker) -> bool {
+    w.write.offset < w.write.output.len()
+}
+
 fn Worker.flush(mut w: Worker, now: u64) fails { std.sys.IoError, acp.Error } {
     if w.write.offset == w.write.output.len() {
         w.write.output.clear()
@@ -373,7 +359,7 @@ fn Worker.drain_errors(mut w: Worker) {
             w.stderr_eof = true
         }
         .Ok(_) => {
-            append_rolling_tail_bytes(mut w.stderr_buf, bytes.view_of(), WORKER_STDERR_TAIL_BYTES)
+            w.stderr_tail.push(bytes.view_of())
         }
         .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => {}
         .Err(_) => {
@@ -395,8 +381,7 @@ fn Worker.diagnostic(mut w: Worker, reason: str) -> str {
         .Some(.Code { code }) => "exit $code"
         _ => "terminated"
     }
-    let stderr_text = decode_rolling_stderr(w.stderr_buf.view_of())
-    format_worker_diagnostic(reason, exit, stderr_text)
+    format_worker_diagnostic(reason, exit, w.stderr_tail.text())
 }
 
 fn Worker.line(mut w: Worker) -> Option<str> fails { std.sys.IoError, acp.Error } {
@@ -467,11 +452,11 @@ fn Worker.send_wire_prompt(mut w: Worker) fails { acp.Error } {
         w.caps_image,
     )
     for notice in notices {
-        w.pending_notices.push(PendingNoticeEvent {
+        w.events.push(.Notice(PendingNoticeEvent {
             severity: .Warning,
             title: notice.clone(),
             background: false,
-        })
+        }))
     }
     let call = w.protocol.prompt_blocks(blocks.view_of())?
     w.wire_blob_bytes.clear()
@@ -487,64 +472,10 @@ fn Worker.steer(mut w: Worker, queue_id: viz.core.QueueId, text: str, now: u64) 
     w.queue(call.frame)
 }
 
-fn Worker.take_steer_result(mut w: Worker) -> Option<(viz.core.QueueId, viz.core.server.SteeringOutcome, str)> {
-    std.mem.replace(mut w.pending_steer_result, .None)
-}
-
-fn Worker.take_discovered_caps(mut w: Worker) -> bool {
-    let found = w.discovered_caps
-    w.discovered_caps = false
-    found
-}
-
-fn Worker.take_session_lost(mut w: Worker) -> bool {
-    let lost = w.lost_session
-    w.lost_session = false
-    lost
-}
-
-fn Worker.take_bg(mut w: Worker) -> str {
-    std.mem.replace(mut w.pending_bg, "")
-}
-
-fn Worker.take_config(mut w: Worker) -> Option<Vec<std.json.Value>> {
-    std.mem.replace(mut w.pending_config, .None)
-}
-
-fn Worker.take_usage(mut w: Worker) -> Option<PendingUsage> {
-    std.mem.replace(mut w.pending_usage, .None)
-}
-
 fn Worker.restore_usage_if_empty(mut w: Worker, move u: PendingUsage) {
     if w.pending_usage.is_none() {
         w.pending_usage = .Some(move u)
     }
-}
-
-fn Worker.take_session_opened(mut w: Worker) -> bool {
-    let opened = w.session_opened
-    w.session_opened = false
-    opened
-}
-
-fn Worker.take_inquiries(mut w: Worker) -> Vec<acp.Inquiry> {
-    std.mem.replace(mut w.pending_inquiries, [])
-}
-
-fn Worker.take_withdrawals(mut w: Worker) -> Vec<acp.Ticket> {
-    std.mem.replace(mut w.pending_withdrawals, [])
-}
-
-fn Worker.take_tasks(mut w: Worker) -> Vec<PendingTaskEvent> {
-    std.mem.replace(mut w.pending_tasks, [])
-}
-
-fn Worker.take_notices(mut w: Worker) -> Vec<PendingNoticeEvent> {
-    std.mem.replace(mut w.pending_notices, [])
-}
-
-fn Worker.take_commands(mut w: Worker) -> Option<Vec<(str, str)>> {
-    std.mem.replace(mut w.pending_commands, .None)
 }
 
 fn Worker.register_ticket(mut w: Worker, id: viz.core.QuestionId, ticket: acp.Ticket) {
@@ -595,61 +526,6 @@ fn Worker.cancel_task(mut w: Worker, task_id: viz.core.TaskId, kind: viz.core.Ta
     w.queue(call.frame)
 }
 
-priv fn record_change(mut w: Worker, change: acp.Change, background: bool) {
-    match change.update {
-        .Config(opts) => {
-            let snap = extract_config_snapshot(opts.view_of())
-            w.config_sync.observe_offers(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
-            w.pending_config = .Some(opts.clone())
-        }
-        .Usage(u) => record_usage_update(mut w, u)
-        .Tokens(tok, _) => record_tokens_update(mut w, tok)
-        .Tool(tool) => {
-            let id = viz.core.TaskId { value: tool.tool_call_id.value.clone() }
-            let title = tool.title.clone() ?? tool.name.clone() ?? tool.kind.clone() ?? id.value.clone()
-            let status: viz.core.TaskStatus = match tool.status {
-                .Some(raw) => viz.core.TaskStatus.from_acp_str(raw)
-                .None => .Running
-            }
-            w.pending_tasks.push(PendingTaskEvent { kind: .Tool, id, title, status, background })
-        }
-        .Terminal(term) => {
-            let id = viz.core.TaskId { value: term.terminal_id.value.clone() }
-            let title = term.command.clone() ?? id.value.clone()
-            let status: viz.core.TaskStatus = if term.exit_status.is_some() { .Completed } else { .Running }
-            w.pending_tasks.push(PendingTaskEvent { kind: .Terminal, id, title, status, background })
-        }
-        .Notice(severity, title) => {
-            if !title.is_empty() {
-                w.pending_notices.push(PendingNoticeEvent {
-                    severity: viz.core.NoticeSeverity.from_acp_str(severity),
-                    title: title.clone(),
-                    background,
-                })
-                if background { push_bg_text(mut w, title) }
-            }
-        }
-        .Commands(cmds) => {
-            let list: Vec<(str, str)> = []
-            for c in cmds { list.push((c.name.clone(), c.description.clone())) }
-            w.pending_commands = .Some(list)
-        }
-        .Chunk(.Agent, _, block) if background && block.kind == "text" => {
-            if block.text is .Some(t) && !t.is_empty() {
-                push_bg_text(mut w, t)
-                w.pending_notices.push(PendingNoticeEvent { severity: .Info, title: t.clone(), background: true })
-            }
-        }
-        .Output(_, data) if background => {
-            if !data.is_empty() {
-                push_bg_text(mut w, data)
-                w.pending_notices.push(PendingNoticeEvent { severity: .Output, title: data.clone(), background: true })
-            }
-        }
-        _ => {}
-    }
-}
-
 priv fn record_usage_update(mut w: Worker, u: acp.Usage) {
     let cur = w.pending_usage.clone() ?? PendingUsage {}
     if u.cost is .Some(c) { cur.cost = .Some(c.clone()) }
@@ -661,6 +537,61 @@ priv fn record_tokens_update(mut w: Worker, tok: acp.Tokens) {
     cur.input_tokens = tok.input_tokens ?? tok.total_tokens
     cur.output_tokens = tok.output_tokens ?? 0
     w.pending_usage = .Some(cur)
+}
+
+priv fn record_change(mut w: Worker, change: acp.Change, background: bool) {
+    match change.update {
+        .Config(opts) => {
+            let snap = extract_config_snapshot(opts.view_of())
+            w.config_sync.observe_offers(snap.model_id, snap.effort_id, snap.current_model, snap.current_effort)
+            w.events.push(.ConfigOptions(opts.clone()))
+        }
+        .Usage(u) => record_usage_update(mut w, u)
+        .Tokens(tok, _) => record_tokens_update(mut w, tok)
+        .Tool(tool) => {
+            let id = viz.core.TaskId { value: tool.tool_call_id.value.clone() }
+            let title = tool.title.clone() ?? tool.name.clone() ?? tool.kind.clone() ?? id.value.clone()
+            let status: viz.core.TaskStatus = match tool.status {
+                .Some(raw) => viz.core.TaskStatus.from_acp_str(raw)
+                .None => .Running
+            }
+            w.events.push(.Task(PendingTaskEvent { kind: .Tool, id, title, status, background }))
+        }
+        .Terminal(term) => {
+            let id = viz.core.TaskId { value: term.terminal_id.value.clone() }
+            let title = term.command.clone() ?? id.value.clone()
+            let status: viz.core.TaskStatus = if term.exit_status.is_some() { .Completed } else { .Running }
+            w.events.push(.Task(PendingTaskEvent { kind: .Terminal, id, title, status, background }))
+        }
+        .Notice(severity, title) => {
+            if !title.is_empty() {
+                w.events.push(.Notice(PendingNoticeEvent {
+                    severity: viz.core.NoticeSeverity.from_acp_str(severity),
+                    title: title.clone(),
+                    background,
+                }))
+                if background { w.events.push(.BackgroundOutput(title.clone())) }
+            }
+        }
+        .Commands(cmds) => {
+            let list: Vec<(str, str)> = []
+            for c in cmds { list.push((c.name.clone(), c.description.clone())) }
+            w.events.push(.Commands(list))
+        }
+        .Chunk(.Agent, _, block) if background && block.kind == "text" => {
+            if block.text is .Some(t) && !t.is_empty() {
+                w.events.push(.BackgroundOutput(t.clone()))
+                w.events.push(.Notice(PendingNoticeEvent { severity: .Info, title: t.clone(), background: true }))
+            }
+        }
+        .Output(_, data) if background => {
+            if !data.is_empty() {
+                w.events.push(.BackgroundOutput(data.clone()))
+                w.events.push(.Notice(PendingNoticeEvent { severity: .Output, title: data.clone(), background: true }))
+            }
+        }
+        _ => {}
+    }
 }
 
 fn Worker.reopen_fresh(
@@ -683,11 +614,6 @@ fn Worker.reopen_fresh(
     w.queue(frame)
 }
 
-priv fn push_bg_text(mut w: Worker, text: str) {
-    if text.is_empty() { return }
-    w.pending_bg.push(text)
-}
-
 fn Worker.begin(
     mut w: Worker,
     owner: viz.core.server.Finished,
@@ -703,7 +629,6 @@ fn Worker.begin(
     w.wire_prompt = prompt.clone()
     w.wire_attachments = attachments.clone()
     w.wire_blob_bytes = blob_bytes.clone()
-    w.lost_session = false
     w.stopping = false
     w.cancel_sent = false
     w.deadline = now + std.time.seconds(10).ns.to_u64()
@@ -715,82 +640,96 @@ fn Worker.begin(
     }
 }
 
-fn Worker.poll(mut w: Worker, turn_status: Option<viz.core.Status>, now: u64) -> Option<viz.core.server.Progress> fails { acp.Error, std.sys.IoError } {
-    // Always pump stderr, stdin flush, and stdout together to prevent bidirectional
-    // pipe deadlocks when writing large prompts while the child writes stdout/stderr.
+/// Pumps one non-blocking step of the worker pipe and ACP state machine, returning
+/// `true` if a terminal/barrier event requires ending the current drain batch immediately.
+priv fn Worker.step_once(
+    mut w: Worker,
+    turn_status: Option<viz.core.Status>,
+    now: u64,
+    mut coalesced_chunk: str,
+) -> bool fails { acp.Error, std.sys.IoError } {
     w.drain_errors()
     w.flush(now)?
     if w.steering is .Some((qid, _)) && now > w.steer_deadline {
         w.steering = .None
-        w.pending_steer_result = .Some((qid, .Halted, "steering timed out; outcome unknown"))
+        w.events.push(.SteerResult { id: qid, outcome: .Halted, note: "steering timed out; outcome unknown" })
     }
     if turn_status is .Some(status) {
         if status == .Stopping && begin_stopping_deadline(mut w.stopping, mut w.deadline, now) {
-            if w.request.is_none() { return .Some(.Cancelled) }
+            if w.request.is_none() {
+                w.events.push(.Progress(.Cancelled))
+                return true
+            }
         }
-        if w.stopping && !w.cancel_sent && w.write.offset == w.write.output.len() {
-            let .Some(id) = w.request else { return .Some(.Cancelled) }
+        if w.stopping && !w.cancel_sent && !w.has_pending_write() {
+            let .Some(id) = w.request else {
+                w.events.push(.Progress(.Cancelled))
+                return true
+            }
             let frame = w.protocol.cancel(id)?
             w.queue(frame)
             w.cancel_sent = true
             w.flush(now)?
         }
         if (w.stopping || status == .Accepted) && now > w.deadline { fail acp.Error.Transport }
-        if status == .Accepted && w.request.is_some() && w.write.offset == w.write.output.len() {
-            return .Some(.Started)
+        if status == .Accepted && w.request.is_some() && !w.has_pending_write() {
+            w.events.push(.Progress(.Started))
+            return true
         }
     }
-    let .Some(line) = w.line()? else { return .None }
+    let .Some(line) = w.line()? else { return false }
     let received = try {
         w.protocol.receive(line)?
     } catch {
         acp.Error.SessionLost => {
             w.binding = .None
-            w.lost_session = true
-            return .None
+            w.events.push(.SessionLost)
+            return true
         }
         acp.Error.Cancelled => {
             if w.steering is .Some((qid, _)) && w.protocol.outstanding().is_some() {
                 w.steering = .None
-                w.pending_steer_result = .Some((qid, .Halted, "steering call cancelled; outcome unknown"))
-                return .None
+                w.events.push(.SteerResult { id: qid, outcome: .Halted, note: "steering call cancelled; outcome unknown" })
+                return false
             }
             if w.cancelling_task is .Some((task_id, kind, _)) && w.protocol.outstanding().is_some() {
                 let id_copy = task_id.clone()
                 let kind_copy = kind
                 w.cancelling_task = .None
-                w.pending_tasks.push(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Running, background: false })
-                return .None
+                w.events.push(.Task(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Running, background: false }))
+                return false
             }
             if turn_status.is_some() && w.ready && w.protocol.is_idle() {
                 w.active_tickets.clear()
                 w.config_req = .None
-                return .Some(.Cancelled)
+                w.events.push(.Progress(.Cancelled))
+                return true
             }
             fail acp.Error.Cancelled
         }
         e => {
             if (e is acp.Error.Refused) && w.steering is .Some((qid, _)) && w.protocol.outstanding().is_some() {
                 w.steering = .None
-                w.pending_steer_result = .Some((qid, .Halted, "steering call refused; outcome unknown"))
-                return .None
+                w.events.push(.SteerResult { id: qid, outcome: .Halted, note: "steering call refused; outcome unknown" })
+                return false
             }
             if (e is acp.Error.Refused) && w.cancelling_task is .Some((task_id, kind, _)) && w.protocol.outstanding().is_some() {
                 let id_copy = task_id.clone()
                 let kind_copy = kind
                 w.cancelling_task = .None
-                w.pending_tasks.push(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Running, background: false })
-                return .None
+                w.events.push(.Task(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Running, background: false }))
+                return false
             }
             fail e
         }
     }
+    let barrier = false
     match received {
         .Ready(caps) => {
             w.version = caps.version
             w.caps_steering = caps.steering
             w.caps_image = caps.image
-            w.discovered_caps = true
+            w.events.push(.DiscoveredCaps { version: caps.version, steering: caps.steering })
             let old: Option<acp.SessionId> = .None
             if w.binding is .Some(saved) && saved.version == protocol_number(caps.version) && (caps.resume || caps.load) {
                 old = .Some(saved.session.clone())
@@ -807,20 +746,18 @@ fn Worker.poll(mut w: Worker, turn_status: Option<viz.core.Status>, now: u64) ->
             })
             if turn_status.is_none() { fail acp.Error.Mismatch }
             w.ready = true
-            w.session_opened = true
+            w.events.push(.SessionOpened)
+            barrier = true
             if !w.protocol.offers.available_commands.is_empty() {
                 let list: Vec<(str, str)> = []
                 for c in w.protocol.offers.available_commands {
                     list.push((c.name.clone(), c.description.clone()))
                 }
-                w.pending_commands = .Some(list)
+                w.events.push(.Commands(list))
             }
-            // Capture initial session offers BEFORE applying per-thread model/effort overrides
-            // so harness-wide default discovery reflects the agent's true defaults.
             if !w.protocol.offers.config_options.is_empty() {
-                w.pending_config = .Some(w.protocol.offers.config_options.clone())
+                w.events.push(.ConfigOptions(w.protocol.offers.config_options.clone()))
             }
-            // Compose instructions once the actual open mode (fresh vs resumed) is known.
             if w.opened_fresh && !w.instructions.is_empty() {
                 w.wire_prompt = compose_instructions(w.instructions, w.wire_prompt)
             }
@@ -829,14 +766,17 @@ fn Worker.poll(mut w: Worker, turn_status: Option<viz.core.Status>, now: u64) ->
         .Text(text) => {
             let .Some(status) = turn_status else { fail acp.Error.Mismatch }
             if status == .Accepted || w.request.is_none() { fail acp.Error.Mismatch }
-            if !text.is_empty() { return .Some(.Chunk(text.clone())) }
+            if !text.is_empty() {
+                coalesced_chunk.push(text)
+                if coalesced_chunk.len() >= 65_536u64 { barrier = true }
+            }
         }
         .Ended(reason) => {
             if w.protocol.tokens is .Some(tok) { record_tokens_update(mut w, tok) }
             w.active_tickets.clear()
             match reason {
-                .Complete => return .Some(.Completed)
-                .Cancelled => return .Some(.Cancelled)
+                .Complete => { w.events.push(.Progress(.Completed)); return true }
+                .Cancelled => { w.events.push(.Progress(.Cancelled)); return true }
                 .Refusal | .Failed => fail acp.Error.Refused
                 .MaxTokens | .MaxTurnRequests | .Other(_) => fail acp.Error.Unsupported
             }
@@ -846,11 +786,13 @@ fn Worker.poll(mut w: Worker, turn_status: Option<viz.core.Status>, now: u64) ->
                 let reply = w.protocol.respond(q.ticket, .Decline)?
                 w.queue(reply)
             } else {
-                w.pending_inquiries.push(q)
+                w.events.push(.Inquiry(q))
+                barrier = true
             }
         }
         .Withdrawn(ticket) => {
-            w.pending_withdrawals.push(ticket)
+            w.events.push(.Withdrawal(ticket))
+            barrier = true
         }
         .Stream(change) => record_change(mut w, change, false)
         .Background(change) => record_change(mut w, change, true)
@@ -869,13 +811,13 @@ fn Worker.poll(mut w: Worker, turn_status: Option<viz.core.Status>, now: u64) ->
                 w.steering = .None
                 match res {
                     .Injected | .Started => {
-                        w.pending_steer_result = .Some((qid, .Confirmed, ""))
+                        w.events.push(.SteerResult { id: qid, outcome: .Confirmed, note: "" })
                     }
                     .Other(other) => {
                         if other == "missed" || other == "promptRequired" || other == "idle" {
-                            w.pending_steer_result = .Some((qid, .Missed, viz.core.server.NOTE_MISSED))
+                            w.events.push(.SteerResult { id: qid, outcome: .Missed, note: viz.core.server.NOTE_MISSED })
                         } else {
-                            w.pending_steer_result = .Some((qid, .Halted, "steering returned unknown outcome ($other)"))
+                            w.events.push(.SteerResult { id: qid, outcome: .Halted, note: "steering returned unknown outcome ($other)" })
                         }
                     }
                 }
@@ -886,12 +828,37 @@ fn Worker.poll(mut w: Worker, turn_status: Option<viz.core.Status>, now: u64) ->
                 let id_copy = task_id.clone()
                 let kind_copy = kind
                 w.cancelling_task = .None
-                w.pending_tasks.push(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Cancelled, background: false })
+                w.events.push(.Task(PendingTaskEvent { kind: kind_copy, id: id_copy, title: "", status: .Cancelled, background: false }))
             }
         }
         .Controlled(_, _) | .AuthChanged(_) | .ElicitationComplete(_) => {}
         .Listed(_) | .Closed | .Deleted | .Replay(_) | .Inserted(_) | .Unknown(_, _) => {}
     }
     w.flush(now)?
-    .None
+    barrier
+}
+
+/// Drains all ready worker events in one batch (coalescing consecutive text chunks),
+/// returning `(events, coalesced_chunk, failure_reason)`.
+fn Worker.drain_events(
+    mut w: Worker,
+    turn_status: Option<viz.core.Status>,
+    now: u64,
+) -> (Vec<WorkerEvent>, str, str) {
+    let coalesced = ""
+    let failure = ""
+    loop {
+        let stop = try {
+            w.step_once(turn_status, now, mut coalesced)?
+        } catch {
+            std.sys.IoError { .. } => { failure = "agent pipe failed"; true }
+            e => { failure = "ACP ${std.text.show(e)}"; true }
+        }
+        if stop || w.frames.is_empty() { break }
+    }
+    if std.mem.take(mut w.pending_usage) is .Some(u) {
+        w.events.push(.Usage(move u))
+    }
+    let drained = std.mem.replace(mut w.events, [])
+    (drained, coalesced, failure)
 }

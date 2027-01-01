@@ -253,7 +253,7 @@ fn questions_command(thread: Option<TargetRef>, next: bool, format: OutputFormat
     write_questions_human(items.view_of())?
 }
 
-fn answer_command(thread: TargetRef, question: PositiveId, choice: AnswerChoice, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn answer_command(thread: TargetRef, question: PositiveId, choice: AnswerChoice, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let t = c.locate(thread.as_key())?
     let pid = t.project_u64()
     let tid = t.thread.value
@@ -265,7 +265,7 @@ fn answer_command(thread: TargetRef, question: PositiveId, choice: AnswerChoice,
         .Decline => .Decline
     }
     let submitted = c.answer(t, viz.core.QuestionId { value: qid }, answer_val)
-    let .Some(cmd) = submitted else { fail .Refused }
+    let .Some(cmd) = submitted else { fail .Denied(.Invalid) }
     link.perform(mut c, cmd)?
     if json {
         std.sys.Stdio.write_out("${format_answer_json(pid, tid, qid, choice)}\n")?
@@ -361,7 +361,7 @@ priv fn write_tasks_human(data: TasksOutputJson) needs { std.sys.Stdio } fails {
     out.finish()?
 }
 
-fn tasks_command(thread: Option<TargetRef>, cancel: Option<str>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn tasks_command(thread: Option<TargetRef>, cancel: Option<str>, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     if cancel is .Some(task_id) {
         let .Some(thread_ref) = thread else { fail NotFound {} }
         let t = c.locate(thread_ref.as_key())?
@@ -459,7 +459,7 @@ fn resolve_cli_slash(
     options: FollowOptions,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
-) -> SlashAction needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
+) -> SlashAction needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, Exit, viz.runtime.wire.Failure, std.sys.IoError } {
     let target = viz.core.client.destination(project_id, thread_id)
     let agent_cmds = c.agent_commands_for(target)
     match decide_cli_slash(raw, agent_cmds.view_of(), options.force_agent) {
@@ -490,7 +490,7 @@ fn resolve_cli_slash(
                     let cmd = if tree {
                         c.issue(.StopTree(target.thread))
                     } else {
-                        let .Ok(sc) = try c.stop(target.thread) else { fail .Refused }
+                        let .Ok(sc) = try c.stop(target.thread) else { fail .Denied(.NotRunning) }
                         sc
                     }
                     link.perform(mut c, cmd)?

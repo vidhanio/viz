@@ -1407,11 +1407,11 @@ test "queue edit and autonomous CLI Discord (send/read/react) parse, validate fl
 
 test "centralized exit codes map communication timeouts to 124 and viz wait writes diagnostics strictly to stderr" {
     provide { std.sys.Stdio.Capture } {
-        assert(report_connection_failure(.TimedOut, "", "") == EXIT_TIMEOUT)
-        assert(report_connection_failure(.TimedOut, "ssh timeout", "remote") == EXIT_TIMEOUT)
-        assert(report_discord_failure(.TimedOut) == EXIT_TIMEOUT)
-        assert(report_connection_failure(.Lost, "", "") == EXIT_CONNECTION)
-        assert(report_connection_failure(.Refused, "", "") == EXIT_REFUSED)
+        assert(report_connection_failure(.Transport(.TimedOut), "", "") == EXIT_TIMEOUT)
+        assert(report_connection_failure(.Transport(.TimedOut), "ssh timeout", "remote") == EXIT_TIMEOUT)
+        assert(report_discord_failure(.Transport(.TimedOut)) == EXIT_TIMEOUT)
+        assert(report_connection_failure(.Transport(.Closed("")), "", "") == EXIT_CONNECTION)
+        assert(report_connection_failure(.Denied(.Invalid), "", "") == EXIT_REFUSED)
         assert(std.sys.Stdio.Capture.stdout_text()?.is_empty())
         assert(std.sys.Stdio.Capture.stderr_text()?.contains("timed out"))
 
@@ -1459,6 +1459,6 @@ test "centralized exit codes map communication timeouts to 124 and viz wait writ
         let escaped_unc = prevalidate_run_args(RunArgs { prompt: .Text("///server/share"), project: .None, title: .None, parent: .None, detach: false })?
         assert(escaped_unc.prompt == .Text("//server/share"))
         assert((try validate_prompt_text("hello\0world")) is .Err(.ContainsNul))
-        assert(report_blob_failure(.TimedOut, "upload") == EXIT_TIMEOUT)
+        assert(report_blob_failure(.Transport(.TimedOut), "upload") == EXIT_TIMEOUT)
     }
 }

@@ -7,12 +7,6 @@ priv fn lab_attempt(mut s: viz.core.server.State, id: viz.core.Operation) -> viz
     cmd
 }
 
-priv fn lab_finish(mut s: viz.core.server.State, done: viz.core.server.Finished) {
-    if (try s.plan_finish(done)) is .Ok(plan) {
-        let _ = s.commit_delivery(move plan)
-    }
-}
-
 priv fn lab_advance(mut s: viz.core.server.State, owner: viz.core.server.Finished, change: viz.core.server.Progress) fails { NotFound } {
     let plan = s.plan_advance(owner, change)?
     let _ = s.commit_delivery(move plan)
@@ -65,7 +59,9 @@ test "retry-after-lost-reply with only client and server values" {
     assert(s.pending_count() == 1)
     assert(!s.attempted(cmd.id))
     assert(lab_attempt(mut s, cmd.id)? == cmd)
-    lab_finish(mut s, viz.core.server.Finished { machine, target, id: cmd.id })
+    let job = viz.core.server.Finished { machine, target, id: cmd.id }
+    lab_advance(mut s, job, .Started)?
+    lab_advance(mut s, job, .Completed)?
     let second = a.issue(.Send { thread: target.thread, prompt: "Go" })
     assert(second.id != cmd.id)
     let plan = s.decide(second, viz.core.Timestamp { value: 14 })

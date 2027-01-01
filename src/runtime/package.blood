@@ -9,6 +9,7 @@ Package {
         Dep { name: "cache", source: .Blood }
         Dep { name: "discord" }
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "git.config", source: .Blood }
         Dep { name: "image", source: .Blood }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
@@ -19,5 +20,9 @@ Package {
         Dep { name: "viz.core" }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    batches: [
+        Batch { name: "runtime", include: ["src/runtime/*.blood"], exclude: ["src/runtime/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/runtime/*_tests.blood"] }
     ]
 }

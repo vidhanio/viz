@@ -49,7 +49,7 @@ test "bad header, tags, truncated body, trailing bytes, and invalid utf8 fail" {
     }
 
     // Invalid UTF-8 inside a packed string is rejected by bind.Pack.
-    let bad_utf8_frame = encode(.Answer(.DiscordError("a")))?
+    let bad_utf8_frame = encode(.Answer(.DiscordError { kind: .Refused, message: "a" }))?
     let bad_utf8 = bad_utf8_frame.view_of()[4..bad_utf8_frame.len()].to_vec()
     bad_utf8[bad_utf8.len() - 1] = 0xffu8
     assert((try decode(bad_utf8)) is .Err(.Malformed))
@@ -65,7 +65,8 @@ test "every key request and response variant round-trips" {
 
     round_trip(.Ask(.Hello(VERSION)))?
     round_trip(.Ask(.Subscribe))?
-    round_trip(.Ask(.Next))?
+    round_trip(.Ask(.Next {}))?
+    round_trip(.Ask(.Next { wait_ms: 2500u64 }))?
     round_trip(.Ask(.Usage(.All)))?
     round_trip(.Ask(.Usage(.Thread(t8))))?
     round_trip(.Ask(.Usage(.Project(p7))))?
@@ -154,7 +155,8 @@ test "every key request and response variant round-trips" {
         viz.core.DiscordMessageView { id: 1001, channel_id: 300, author_id: 200, author_name: "Owner", timestamp: "2026-06-01T10:00:00Z", content: "hi", reply_to: .Some(999), attachment_names: ["log.txt"] },
     ])))?
     round_trip(.Answer(.DiscordReacted))?
-    round_trip(.Answer(.DiscordError("channel disallowed")))?
+    round_trip(.Answer(.DiscordError { kind: .Refused, message: "channel disallowed" }))?
+    round_trip(.Answer(.DiscordError { kind: .Usage, message: "missing --profile" }))?
     round_trip(.Answer(.Events {
         from_seq: viz.core.SyncSeq { value: 0 },
         to_seq: viz.core.SyncSeq { value: 4 },
@@ -200,7 +202,7 @@ test "wire codec pins literal outer envelope byte 1u8 on golden frame, negotiate
     let decoded_v1 = decode(golden[4..golden.len()])?
     assert(decoded_v1 == .Ask(.Hello(Version { value: 1u64 })))
     let .Ask(req_v1) = decoded_v1 else { assert(false); return }
-    assert((try check_hello(req_v1)) == .Err(.Incompatible))
+    assert((try check_hello(req_v1)) is .Err(.Incompatible(_)))
 
     let prompts: Vec<str> = ["hello", "line1\nline2", "unicode ☃", ""]
     verify.property(.{ seed: 909, trials: 180, name: "wire_codec_roundtrip" }) { mut t =>

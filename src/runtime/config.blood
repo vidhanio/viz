@@ -1,36 +1,38 @@
 namespace viz.runtime
 
-/// Structured parsing and validation error for unified `config.toml` loading.
+/// Unified parsing, loading, and validation error for `config.toml`.
 /// Never echoes raw credential or field values.
 @derive(Eq)
 pub enum ConfigError {
-    InvalidToml(str)
+    ReadFailed { source: str, detail: str }
+    InvalidToml { source: str, detail: str }
     UnknownKey { section: str, field: str }
     MissingField { section: str, field: str }
     InvalidField { section: str, field: str, detail: str }
     RawTokenForbidden { section: str, field: str }
-    InvalidSsh { section: str, error: viz.runtime.wire.SshError }
+    InvalidSsh { section: str, error: viz.runtime.wire.Error }
 }
 
-priv fn show_ssh_error(err: viz.runtime.wire.SshError) -> str {
+pub fn ConfigError.kind_str(err: ConfigError) -> str {
     match err {
-        .InvalidHost => "invalid SSH host"
-        .InvalidUser => "invalid SSH user"
-        .InvalidPort => "invalid SSH port"
-        .InvalidOption => "invalid SSH option"
-        .InvalidRemoteCommand => "invalid remote command"
-        .SpawnFailed(msg) => "spawn failed: $msg"
-        .Closed => "closed"
-        .ClosedWithStderr(msg) => "closed: $msg"
-        .Transport(e) => "transport error: ${std.text.show(e)}"
-        .Io(e) => "io error: ${e.kind.message()}"
+        .ReadFailed { .. } => "read_failed"
+        .InvalidToml { .. } => "invalid_toml"
+        _ => "invalid_config"
+    }
+}
+
+pub fn ConfigError.source_path(err: ConfigError) -> str {
+    match err {
+        .ReadFailed { source, .. } | .InvalidToml { source, .. } => source.clone()
+        _ => "config.toml"
     }
 }
 
 impl std.Show for ConfigError {
     fn show(err: ConfigError, mut s: str) {
         match err {
-            .InvalidToml(msg) => s.push("invalid TOML: $msg")
+            .ReadFailed { detail, .. } => s.push(detail)
+            .InvalidToml { detail, .. } => s.push("invalid TOML: $detail")
             .UnknownKey { section, field } => {
                 if section == "root" {
                     s.push("unknown top-level config key '$field'")
@@ -44,7 +46,7 @@ impl std.Show for ConfigError {
                 s.push("raw credential field '$field' is forbidden in [$section]; use 'token_env' instead")
             }
             .InvalidSsh { section, error } => {
-                s.push("invalid SSH config in [$section]: ${show_ssh_error(error)}")
+                s.push("invalid SSH config in [$section]: ${std.text.show(error)}")
             }
         }
     }
@@ -52,9 +54,9 @@ impl std.Show for ConfigError {
 
 // --- Shared package-private TOML reading and validation helpers ---
 
-fn toml_parse_root(text: str) -> toml.Value fails { ConfigError } {
+fn toml_parse_root(text: str, source: str = "config.toml") -> toml.Value fails { ConfigError } {
     toml.parse(text) catch {
-        err => fail .InvalidToml("line ${err.line}, col ${err.col}: ${err.msg}")
+        err => fail .InvalidToml { source: source.clone(), detail: "line ${err.line}, col ${err.col}: ${err.msg}" }
     }
 }
 
@@ -156,19 +158,13 @@ fn toml_expect_str_map(val: toml.Value, section: str, field: str) -> Vec<(str, s
     out
 }
 
-// --- Settings and section parsers ---
+// --- Validated configuration and section parsers ---
 
 struct HarnessEndpoint {
     priv program: str
     priv args: Vec<str> = []
     priv env: Vec<(str, str)> = []
     priv version: Option<acp.Version>
-}
-
-priv const NS_PER_MS: u64 = 1_000_000u64
-
-priv fn default_warm_limits() -> WarmLimits {
-    WarmLimits {}
 }
 
 priv fn parse_local_machine_id(root: toml.Value) -> viz.core.Machine fails { ConfigError } {
@@ -183,7 +179,7 @@ priv fn parse_local_machine_id(root: toml.Value) -> viz.core.Machine fails { Con
 }
 
 priv fn parse_sessions_limits(root: toml.Value) -> WarmLimits fails { ConfigError } {
-    let .Some(tbl) = root.get("sessions") else { return default_warm_limits() }
+    let .Some(tbl) = root.get("sessions") else { return WarmLimits {} }
     let section = "sessions"
     let entries = toml_expect_table(tbl, section, section)?
     toml_check_allowed_keys(entries, section, ["idle_timeout", "max_idle", "max_background"])?
@@ -203,41 +199,40 @@ priv fn parse_sessions_limits(root: toml.Value) -> WarmLimits fails { ConfigErro
     }
     let idle_opt = toml_opt_u64(tbl, section, "max_idle")?
     let bg_opt = toml_opt_u64(tbl, section, "max_background")?
-    let limits = WarmLimits {
+    WarmLimits {
         idle_ttl_ns
         max_idle: idle_opt ?? defaults.max_idle
         max_background: bg_opt ?? defaults.max_background
     }
-    let .Ok(_) = try limits.validate() else {
-        fail .InvalidField { section, field: "sessions", detail: "warm session limits out of range" }
-    }
-    limits
 }
 
-struct Settings {
-    priv machine: viz.core.Machine = viz.core.Machine { value: 1u64 }
-    priv program: str
+/// Immutable startup-validated `config.toml` configuration (single representation shared
+/// across server startup, `viz server validate`, and remote machine routing).
+pub struct LoadedConfig {
+    pub source: str = "config.toml"
+    pub machine: viz.core.Machine = viz.core.Machine { value: 1u64 }
+    pub program: str
     priv version: Option<acp.Version>
-    priv warm: WarmLimits = default_warm_limits()
-    priv agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}
+    pub warm: WarmLimits = WarmLimits {}
+    pub agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}
     priv endpoints: Map<viz.core.HarnessName, HarnessEndpoint> = Map.new()
-    priv discord: Vec<DiscordTomlConfig> = []
-    priv machines: Vec<RemoteMachineConfig> = []
+    pub discord: Vec<DiscordTomlConfig> = []
+    pub machines: Vec<RemoteMachineConfig> = []
 }
 
-fn Settings.resolve_endpoint(s: Settings, sel: viz.core.AgentSelection) -> HarnessEndpoint fails { Error } {
-    if s.agents.effective_harness(sel) is .Some(name) {
-        if s.endpoints.lookup(name) is .Some(ep) {
+fn LoadedConfig.resolve_endpoint(c: LoadedConfig, sel: viz.core.AgentSelection) -> HarnessEndpoint fails { Error } {
+    if c.agents.effective_harness(sel) is .Some(name) {
+        if c.endpoints.lookup(name) is .Some(ep) {
             return ep
         }
     }
-    if s.agents.default_harness is .Some(def_name) {
-        if s.endpoints.lookup(def_name) is .Some(def_ep) {
+    if c.agents.default_harness is .Some(def_name) {
+        if c.endpoints.lookup(def_name) is .Some(def_ep) {
             return def_ep
         }
     }
-    if !s.program.is_empty() {
-        return HarnessEndpoint { program: s.program.clone(), version: s.version }
+    if !c.program.is_empty() {
+        return HarnessEndpoint { program: c.program.clone(), version: c.version }
     }
     fail .Unavailable
 }
@@ -270,11 +265,9 @@ priv fn read_harness_env(table: toml.Value, section: str) -> Vec<(str, str)> fai
     pairs
 }
 
-/// Parses and validates an entire `config.toml` document in a single `toml.parse` pass,
-/// producing the unified `Settings` tree (harnesses, presets, sessions, Discord connectors,
-/// and remote SSH machines).
-fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
-    let root = toml_parse_root(text)?
+/// Parses and validates an entire `config.toml` document in a single `toml.parse` pass.
+pub fn LoadedConfig.from_toml(raw_toml: str, source_name: str = "config.toml") -> LoadedConfig fails { ConfigError } {
+    let root = toml_parse_root(raw_toml, source_name)?
     let root_entries = toml_expect_table(root, "root", "root")?
     toml_check_allowed_keys(root_entries, "root", [
         "machine_id", "harness", "acp_version", "default_harness",
@@ -339,7 +332,7 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
             harnesses: [spec]
             presets: []
         }
-        return Settings { machine, program, version, warm, agents, endpoints, discord, machines }
+        return LoadedConfig { source: source_name.clone(), machine, program, version, warm, agents, endpoints, discord, machines }
     }
     if root.get("harness").is_some() {
         fail .InvalidField { section: "root", field: "harness", detail: "cannot mix top-level harness with [harnesses.*]" }
@@ -470,5 +463,45 @@ fn parse_settings_toml(text: str) -> Settings fails { ConfigError } {
     let .Some(default_ep) = endpoints.lookup(default_harness) else {
         fail .InvalidField { section: "root", field: "default_harness", detail: "missing endpoint for default harness" }
     }
-    Settings { machine, program: default_ep.program, version: default_ep.version, warm, agents, endpoints, discord, machines }
+    LoadedConfig { source: source_name.clone(), machine, program: default_ep.program, version: default_ep.version, warm, agents, endpoints, discord, machines }
+}
+
+pub fn LoadedConfig.from_file(path: str) -> LoadedConfig needs { std.sys.Fs } fails { ConfigError } {
+    // Follow legitimate config symlinks (e.g. Home Manager ~/.config/viz/config.toml -> /nix/store/...),
+    // while atomically rejecting FIFOs/devices via `read_regular_bounded` with no artificial size ceiling.
+    let raw = std.sys.Fs.read_regular_bounded(path, std.u64.MAX) catch {
+        std.sys.IoError { .. } => fail .ReadFailed {
+            source: path.clone(),
+            detail: "unable to read configuration file",
+        }
+    }
+    let text = std.text.from_utf8(std.bytes.Bytes.into_vec(raw)) catch {
+        std.Malformed { .. } => fail .InvalidToml {
+            source: path.clone(),
+            detail: "configuration file is not valid UTF-8",
+        }
+    }
+    LoadedConfig.from_toml(text, path)?
+}
+
+/// Loads the configured local `Machine` ID and `[machines.*]` entries from `config_path`.
+/// Returns `(Machine { value: 1 }, [])` when `config_path` is empty or does not exist so
+/// zero-config local CLI invocations continue working seamlessly.
+pub fn load_configured_machines(
+    config_path: str,
+) -> (viz.core.Machine, Vec<RemoteMachineConfig>) needs { std.sys.Fs } fails { ConfigError } {
+    if config_path.is_empty() {
+        return (viz.core.Machine { value: 1u64 }, [])
+    }
+    let exists = std.sys.Fs.exists(config_path) catch {
+        std.sys.IoError { .. } => fail .ReadFailed {
+            source: config_path.clone(),
+            detail: "unable to stat configuration file",
+        }
+    }
+    if !exists {
+        return (viz.core.Machine { value: 1u64 }, [])
+    }
+    let cfg = LoadedConfig.from_file(config_path)?
+    (cfg.machine, cfg.machines)
 }

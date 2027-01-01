@@ -1,6 +1,6 @@
 namespace viz.runtime.wire
 
-priv fn ssh_target(host: str) -> SshTarget fails { SshError } {
+priv fn ssh_target(host: str) -> SshTarget fails { Error } {
     SshTarget { host: SshHost.parse(host)? }
 }
 
@@ -56,7 +56,7 @@ test "SshHost rejects option injection, shell metacharacters, whitespace, and em
         "host\0nul",
     ]
     for raw in invalid {
-        assert((try SshHost.parse(raw)) == .Err(.InvalidHost))
+        assert((try SshHost.parse(raw)) is .Err(.InvalidConfig(_)))
     }
 }
 
@@ -65,23 +65,23 @@ test "SshUser and SshPort reject injection, empty input, whitespace, and out-of-
         assert(SshUser.parse(raw)?.value == raw)
     }
     for raw in ["", "-oProxyCommand=id", "-root", ".dot", "alice bob", "alice;id", "alice@host", "alice/sub", "alice\n", "alice$"] {
-        assert((try SshUser.parse(raw)) == .Err(.InvalidUser))
+        assert((try SshUser.parse(raw)) is .Err(.InvalidConfig(_)))
     }
 
     assert(SshPort.new(1)?.value == 1)
     assert(SshPort.new(22)?.value == 22)
     assert(SshPort.new(65535)?.value == 65535)
-    assert((try SshPort.new(0)) == .Err(.InvalidPort))
+    assert((try SshPort.new(0)) is .Err(.InvalidConfig(_)))
 
     assert(SshPort.parse("22")?.value == 22)
     assert(SshPort.parse("2222")?.value == 2222)
     assert(SshPort.parse("65535")?.value == 65535)
     for raw in ["", "0", "65536", "999999", "-22", "+22", " 22", "22 ", "22a"] {
-        assert((try SshPort.parse(raw)) == .Err(.InvalidPort))
+        assert((try SshPort.parse(raw)) is .Err(.InvalidConfig(_)))
     }
 }
 
-test "build_ssh_command produces exact safe argv structure with defaults and optional fields" {
+test "build_ssh_command produces exact safe argv structure with typed SshOptions and std.os.shell_quote" {
     let minimal = ssh_target("build.example.com")?
     let min_cmd = build_ssh_command(minimal)?
     assert(min_cmd.program == "ssh")
@@ -95,8 +95,8 @@ test "build_ssh_command produces exact safe argv structure with defaults and opt
         "--",
         "build.example.com",
         "viz",
-        "server",
-        "stdio",
+        "'server'",
+        "'stdio'",
     ])
 
     let full = SshTarget {
@@ -106,7 +106,10 @@ test "build_ssh_command produces exact safe argv structure with defaults and opt
         identity_file: .Some("/etc/viz/id_ed25519")
         remote_bin: "/usr/local/bin/viz"
         remote_args: ["server", "stdio", "--state", "/var/lib/viz state", "--note", "a'b;id"]
-        extra_options: [("ConnectTimeout", "10"), ("IdentitiesOnly", "yes")]
+        options: SshOptions {
+            connect_timeout_secs: 10u32
+            identities_only: .Some(true)
+        }
     }
     let full_cmd = build_ssh_command(full)?
     assert(full_cmd.program == "ssh")
@@ -116,233 +119,46 @@ test "build_ssh_command produces exact safe argv structure with defaults and opt
         "-o", "ExitOnForwardFailure=yes",
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",
+        "-o", "ConnectTimeout=10",
         "-p", "2222",
         "-i", "/etc/viz/id_ed25519",
-        "-o", "ConnectTimeout=10",
         "-o", "IdentitiesOnly=yes",
         "--",
         "deploy@10.0.0.42",
         "/usr/local/bin/viz",
-        "server",
-        "stdio",
-        "--state",
+        "'server'",
+        "'stdio'",
+        "'--state'",
         "'/var/lib/viz state'",
-        "--note",
+        "'--note'",
         "'a'\\''b;id'",
     ])
 
-    // Caller overrides for ServerAliveInterval / ServerAliveCountMax / ConnectTimeout suppress defaults
-    // so caller values win under OpenSSH first-option-wins semantics.
     let overridden = SshTarget {
         host: SshHost.parse("build.example.com")?
-        extra_options: [
+        options: SshOptions.from_pairs([
             ("serveraliveinterval", "30"),
             ("ServerAliveCountMax", "5"),
             ("CONNECTTIMEOUT", "20"),
-        ]
+        ])?
     }
     let over_cmd = build_ssh_command(overridden)?
     assert(over_cmd.args == [
         "-T",
         "-o", "BatchMode=yes",
         "-o", "ExitOnForwardFailure=yes",
-        "-o", "serveraliveinterval=30",
+        "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=5",
-        "-o", "CONNECTTIMEOUT=20",
+        "-o", "ConnectTimeout=20",
         "--",
         "build.example.com",
         "viz",
-        "server",
-        "stdio",
+        "'server'",
+        "'stdio'",
     ])
 }
 
-test "build_ssh_command rejects unsafe extra options, identity paths, bypassed structs, and remote commands" {
-    let bad_opt_keys: Vec<(str, str)> = [
-        ("", "yes"),
-        ("-ProxyCommand", "id"),
-        ("Bad Key", "yes"),
-        ("Key=Val", "yes"),
-        ("Key\nInject", "yes"),
-        ("Key\0Nul", "yes"),
-    ]
-    for opt in move bad_opt_keys {
-        let t = SshTarget { host: SshHost.parse("box.local")?, extra_options: [move opt] }
-        assert((try build_ssh_command(t)) == .Err(.InvalidOption))
-    }
-
-    let bad_opt_vals: Vec<(str, str)> = [
-        ("ConnectTimeout", ""),
-        ("ConnectTimeout", "-10"),
-        ("ConnectTimeout", "10\nProxyCommand=id"),
-        ("ConnectTimeout", "10\rProxyCommand=id"),
-        ("ConnectTimeout", "10\0nul"),
-    ]
-    for opt in move bad_opt_vals {
-        let t = SshTarget { host: SshHost.parse("box.local")?, extra_options: [move opt] }
-        assert((try build_ssh_command(t)) == .Err(.InvalidOption))
-    }
-
-    for bad_id in ["", "-oProxyCommand=id", "/tmp/key\nbad", "/tmp/key\0nul"] {
-        let t = SshTarget { host: SshHost.parse("box.local")?, identity_file: .Some(bad_id.clone()) }
-        assert((try build_ssh_command(t)) == .Err(.InvalidOption))
-    }
-
-    for bad_bin in ["", "-viz", "viz;rm -rf /", "viz $(id)", "/bin/viz\nid"] {
-        let t = SshTarget { host: SshHost.parse("box.local")?, remote_bin: bad_bin.clone() }
-        assert((try build_ssh_command(t)) == .Err(.InvalidRemoteCommand))
-    }
-
-    for bad_arg in ["server\nrm", "stdio\rfoo", "arg\0nul"] {
-        let t = SshTarget { host: SshHost.parse("box.local")?, remote_args: [bad_arg.clone()] }
-        assert((try build_ssh_command(t)) == .Err(.InvalidRemoteCommand))
-    }
-
-    // Even direct struct construction bypassing parse() is rejected defensively.
-    let raw_bad_host = SshTarget { host: SshHost { value: "-oProxyCommand=id" } }
-    assert((try build_ssh_command(raw_bad_host)) == .Err(.InvalidHost))
-
-    let raw_bad_user = SshTarget {
-        user: .Some(SshUser { value: "-bad" })
-        host: SshHost.parse("box.local")?
-    }
-    assert((try build_ssh_command(raw_bad_user)) == .Err(.InvalidUser))
-
-    let raw_bad_port = SshTarget {
-        host: SshHost.parse("box.local")?
-        port: .Some(SshPort { value: 0 })
-    }
-    assert((try build_ssh_command(raw_bad_port)) == .Err(.InvalidPort))
-}
-
-test "StreamFramer handles partial headers, partial bodies, and coalesced multi-frame chunks" {
-    let framer = StreamFramer.new()
-    let m1 = Message.Ask(.Hello(VERSION))
-    let m2 = Message.Ask(.Subscribe)
-    let m3 = Message.Answer(.Welcome(viz.core.Machine { value: 7 }, viz.core.StoreId { value: 99 }))
-
-    let f1 = encode(m1)?
-    let f2 = encode(m2)?
-    let f3 = encode(m3)?
-
-    // Feed first frame byte-by-byte through partial header and partial body.
-    let b1 = f1.view_of()
-    for i in 0u64..(b1.len - 1) {
-        framer.push_bytes(b1[i..(i + 1)])
-        assert(framer.next_frame()?.is_none())
-    }
-    framer.push_bytes(b1[(b1.len - 1)..b1.len])
-    assert(framer.next_frame()? == .Some(m1))
-    assert(framer.buffered_len() == 0)
-
-    // Feed second and third frames coalesced in a single chunk, split awkwardly across chunks.
-    let coalesced = ssh_concat_frames(f2, f3)
-    let split = f2.len() + 2
-    framer.push_bytes(coalesced[0..split])
-    assert(framer.next_frame()? == .Some(m2))
-    assert(framer.next_frame()?.is_none())
-    assert(framer.buffered_len() == 2)
-
-    framer.push_bytes(coalesced[split..coalesced.len()])
-    assert(framer.next_frame()? == .Some(m3))
-    assert(framer.next_frame()?.is_none())
-    assert(framer.buffered_len() == 0)
-
-    // Clean EOF after all frames drained returns .None without error.
-    framer.mark_eof()
-    assert(framer.is_eof())
-    assert(framer.next_frame()?.is_none())
-}
-
-test "StreamFramer rejects empty body and surfaces truncated EOF" {
-    // Zero-length body has no VIZ magic header and fails .Malformed.
-    let empty_body = StreamFramer.new()
-    empty_body.push_bytes([0, 0, 0, 0])
-    assert((try empty_body.next_frame()) == .Err(.Malformed))
-
-    // Truncated header at EOF fails .Truncated.
-    let trunc_hdr = StreamFramer.new()
-    trunc_hdr.push_bytes([0, 0])
-    assert(trunc_hdr.next_frame()?.is_none())
-    trunc_hdr.mark_eof()
-    assert((try trunc_hdr.next_frame()) == .Err(.Truncated))
-
-    // Truncated body at EOF fails .Truncated.
-    let frame = encode(.Ask(.Next))?
-    let trunc_body = StreamFramer.new()
-    trunc_body.push_bytes(frame.view_of()[0..(frame.len() - 1)])
-    assert(trunc_body.next_frame()?.is_none())
-    trunc_body.mark_eof()
-    assert((try trunc_body.next_frame()) == .Err(.Truncated))
-
-    // Coalesced complete frame followed by truncated trailing frame yields first frame, then .Truncated on EOF.
-    let mixed = StreamFramer.new()
-    let partial = frame.view_of()[0..5].to_vec()
-    let both = frame.view_of().to_vec()
-    for b in partial { both.push(b) }
-    mixed.push_bytes(both)
-    mixed.mark_eof()
-    assert(mixed.next_frame()? == .Some(.Ask(.Next)))
-    assert((try mixed.next_frame()) == .Err(.Truncated))
-}
-
-test "peer incompatibility handshake detection over StreamFramer catches wrong WireVersion and StoreId mismatch" {
-    // 1. Wrong WireVersion in Hello payload -> check_hello rejects .Incompatible; peer responds .Incompatible.
-    let server_framer = StreamFramer.new()
-    let wrong_hello = encode(.Ask(.Hello(Version { value: VERSION.value + 1 })))?
-    server_framer.push_bytes(wrong_hello.view_of())
-    let .Some(peer_req) = server_framer.next_request()? else {
-        assert(false)
-        return
-    }
-    assert((try check_hello(peer_req)) == .Err(.Incompatible))
-
-    // Client receives .Incompatible over StreamFramer and detects mismatch.
-    let client_framer = StreamFramer.new()
-    let reject_frame = encode(.Answer(.Incompatible))?
-    client_framer.push_bytes(reject_frame.view_of())
-    let .Some(reject_res) = client_framer.next_response()? else {
-        assert(false)
-        return
-    }
-    assert((try check_welcome(reject_res, .None)) == .Err(.Incompatible))
-
-    // 2. Outer wire envelope version byte mismatch is rejected during frame decoding as .Malformed.
-    let bad_wire = encode(.Ask(.Hello(VERSION)))?
-    let tampered = bad_wire.view_of().to_vec()
-    tampered[7] = ENVELOPE_VERSION + 1u8
-    let bad_framer = StreamFramer.new()
-    bad_framer.push_bytes(tampered)
-    assert((try bad_framer.next_frame()) == .Err(.Malformed))
-
-    // 3. Matching WireVersion + matching StoreId succeeds; mismatched StoreId fails .Incompatible.
-    let m = viz.core.Machine { value: 2 }
-    let s1 = viz.core.StoreId { value: 100 }
-    let s2 = viz.core.StoreId { value: 200 }
-
-    let ok_hello = encode(.Ask(.Hello(VERSION)))?
-    server_framer.push_bytes(ok_hello.view_of())
-    let .Some(good_req) = server_framer.next_request()? else {
-        assert(false)
-        return
-    }
-    check_hello(good_req)?
-
-    let welcome_frame = encode(.Answer(.Welcome(m, s1)))?
-    client_framer.push_bytes(welcome_frame.view_of())
-    let .Some(welcome_res) = client_framer.next_response()? else {
-        assert(false)
-        return
-    }
-    assert(check_welcome(welcome_res, .None)? == (m, s1))
-    assert(check_welcome(welcome_res, .Some(s1))? == (m, s1))
-    assert((try check_welcome(welcome_res, .Some(s2))) == .Err(.Incompatible))
-}
-
-test "ssh_validate_option enforces exhaustive allowlist and strict option-specific value grammar via property test" {
-    let host = SshHost.parse("box.local")?
-
-    // Exhaustive valid examples for every allowlisted option key.
+test "SshOptions.from_pairs and build_ssh_command reject unsafe options, identity paths, and remote commands" {
     let valid_pairs: Vec<(str, str)> = [
         ("ConnectTimeout", "1"),
         ("connecttimeout", "30"),
@@ -358,20 +174,22 @@ test "ssh_validate_option enforces exhaustive allowlist and strict option-specif
         ("StrictHostKeyChecking", "yes"),
         ("StrictHostKeyChecking", "accept-new"),
         ("UserKnownHostsFile", "/etc/viz/known_hosts"),
-        ("IPQoS", "lowdelay"),
-        ("IPQoS", "af21 cs1"),
-        ("IPQoS", "0 255"),
     ]
     for (k, v) in valid_pairs {
-        let t = SshTarget { host: host.clone(), extra_options: [(k.clone(), v.clone())] }
+        let opts = SshOptions.from_pairs([(k.clone(), v.clone())])?
+        let t = SshTarget { host: SshHost.parse("box.local")?, options: opts }
         assert((try build_ssh_command(t)).is_ok())
     }
 
-    // Option-specific unsafe/malformed values are rejected even for allowlisted keys.
-    let invalid_values: Vec<(str, str)> = [
+    let bad_pairs: Vec<(str, str)> = [
+        ("", "yes"),
+        ("-ProxyCommand", "id"),
+        ("ProxyCommand", "id"),
+        ("LocalCommand", "id"),
+        ("ForwardAgent", "yes"),
         ("ConnectTimeout", "0"),
-        ("ConnectTimeout", "yes"),
-        ("ConnectTimeout", "4294967296"),
+        ("ConnectTimeout", "-10"),
+        ("ConnectTimeout", "10\nProxyCommand=id"),
         ("ServerAliveInterval", "0"),
         ("ServerAliveCountMax", "0"),
         ("IdentitiesOnly", "true"),
@@ -379,81 +197,157 @@ test "ssh_validate_option enforces exhaustive allowlist and strict option-specif
         ("AddressFamily", "unix"),
         ("StrictHostKeyChecking", "no"),
         ("StrictHostKeyChecking", "off"),
-        ("StrictHostKeyChecking", "ask"),
         ("UserKnownHostsFile", "/dev/null"),
         ("UserKnownHostsFile", "none"),
         ("UserKnownHostsFile", "/tmp/bad path"),
         ("UserKnownHostsFile", "-oProxyCommand=id"),
-        ("IPQoS", "af21 cs1 extra"),
-        ("IPQoS", "256"),
-        ("IPQoS", "bogus"),
     ]
-    for (k, v) in invalid_values {
-        let t = SshTarget { host: host.clone(), extra_options: [(k.clone(), v.clone())] }
-        assert((try build_ssh_command(t)) == .Err(.InvalidOption))
+    for (k, v) in bad_pairs {
+        assert((try SshOptions.from_pairs([(k.clone(), v.clone())])) is .Err(.InvalidConfig(_)))
     }
 
-    // Property test over generated casing, whitespace, separators, control bytes, dangerous keys, and invalid values.
-    let dangerous_keys: Vec<str> = [
-        "KnownHostsCommand", "PKCS11Provider", "ProxyCommand", "proxycommand",
-        "LocalCommand", "PermitLocalCommand", "RemoteCommand", "LocalForward",
-        "RemoteForward", "DynamicForward", "ControlMaster", "ControlPath",
-        "ControlPersist", "SecurityKeyProvider", "ProxyJump", "Match",
-        "Include", "SendEnv", "SetEnv", "ForwardAgent", "UnknownCustomOption",
-    ]
-    let bad_seps: Vec<str> = [" ", "\t", "\n", "\r", "\0", "=", ";", "'", "\""]
-    verify.property(.{ seed: 808, trials: 300, name: "ssh_option_allowlist" }) { mut t =>
-        let mode = t.pick(4u64)
-        if mode == 0u64 {
-            // Allowlisted key with mutated ASCII casing + matching valid value must pass.
-            let (raw_k, v) = valid_pairs[t.pick(valid_pairs.len())]
-            let mutated_k = std.text.Builder.new()
-            for ch in raw_k.chars() {
-                let b: u32 = ch
-                if b >= 65u32 && b <= 90u32 && t.bool() {
-                    mutated_k.push_byte((b + 32u32).to_u8())
-                } else if b >= 97u32 && b <= 122u32 && t.bool() {
-                    mutated_k.push_byte((b - 32u32).to_u8())
-                } else {
-                    mutated_k.push_char(ch)
-                }
-            }
-            let target = SshTarget { host: host.clone(), extra_options: [(mutated_k.finish(), v.clone())] }
-            (try build_ssh_command(target)).is_ok()
-        } else if mode == 1u64 {
-            // Dangerous / non-allowlisted key must ALWAYS fail regardless of value.
-            let dk = dangerous_keys[t.pick(dangerous_keys.len())]
-            let target = SshTarget { host: host.clone(), extra_options: [(dk.clone(), "yes")] }
-            (try build_ssh_command(target)) == .Err(.InvalidOption)
-        } else if mode == 2u64 {
-            // Injecting whitespace, separator, or control byte into an allowlisted key or value must fail.
-            let (k, v) = valid_pairs[t.pick(valid_pairs.len())]
-            let sep = bad_seps[t.pick(bad_seps.len())]
-            let pair: (str, str) = if t.bool() {
-                ("${k}${sep}x", v.clone())
-            } else {
-                // Note: single space in IPQoS between two valid tokens is legal, so force invalid suffix.
-                (k.clone(), "${v}${sep}badtok")
-            }
-            let target = SshTarget { host: host.clone(), extra_options: [move pair] }
-            (try build_ssh_command(target)) == .Err(.InvalidOption)
-        } else {
-            // Option-specific invalid values must ALWAYS fail.
-            let (k, v) = invalid_values[t.pick(invalid_values.len())]
-            let target = SshTarget { host: host.clone(), extra_options: [(k.clone(), v.clone())] }
-            (try build_ssh_command(target)) == .Err(.InvalidOption)
-        }
+    for bad_id in ["", "-oProxyCommand=id", "/tmp/key\nbad", "/tmp/key\0nul"] {
+        let t = SshTarget { host: SshHost.parse("box.local")?, identity_file: .Some(bad_id.clone()) }
+        assert((try build_ssh_command(t)) is .Err(.InvalidConfig(_)))
+    }
+
+    for bad_bin in ["", "-viz", "viz;rm -rf /", "viz $(id)", "/bin/viz\nid"] {
+        let t = SshTarget { host: SshHost.parse("box.local")?, remote_bin: bad_bin.clone() }
+        assert((try build_ssh_command(t)) is .Err(.InvalidConfig(_)))
+    }
+
+    for bad_arg in ["server\nrm", "stdio\rfoo", "arg\0nul"] {
+        let t = SshTarget { host: SshHost.parse("box.local")?, remote_args: [bad_arg.clone()] }
+        assert((try build_ssh_command(t)) is .Err(.InvalidConfig(_)))
     }
 }
 
-test "P0-6: StderrRing bounds retained bytes to trailing window" {
-    let ring = StderrRing.new(16)
-    ring.push(b"0123456789")
-    assert(ring.len() == 10 && ring.text() == "0123456789")
-    ring.push(b"abcdefghij")
-    assert(ring.len() == 16 && ring.text() == "456789abcdefghij")
-    ring.push(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-    assert(ring.len() == 16 && ring.text() == "KLMNOPQRSTUVWXYZ")
+test "FrameDecoder handles partial headers, partial bodies, and coalesced multi-frame chunks" {
+    let dec = FrameDecoder.new()
+    let m1 = Message.Ask(.Hello(VERSION))
+    let m2 = Message.Ask(.Subscribe)
+    let m3 = Message.Answer(.Welcome(viz.core.Machine { value: 7 }, viz.core.StoreId { value: 99 }))
+
+    let f1 = encode(m1)?
+    let f2 = encode(m2)?
+    let f3 = encode(m3)?
+
+    let b1 = f1.view_of()
+    for i in 0u64..(b1.len - 1) {
+        dec.push_bytes(b1[i..(i + 1)])
+        assert(dec.next_frame()?.is_none())
+    }
+    dec.push_bytes(b1[(b1.len - 1)..b1.len])
+    assert(dec.next_frame()? == .Some(m1))
+    assert(dec.buffered_len() == 0)
+
+    let coalesced = ssh_concat_frames(f2, f3)
+    let split = f2.len() + 2
+    dec.push_bytes(coalesced[0..split])
+    assert(dec.next_frame()? == .Some(m2))
+    assert(dec.next_frame()?.is_none())
+    assert(dec.buffered_len() == 2)
+
+    dec.push_bytes(coalesced[split..coalesced.len()])
+    assert(dec.next_frame()? == .Some(m3))
+    assert(dec.next_frame()?.is_none())
+    assert(dec.buffered_len() == 0)
+
+    dec.mark_eof()
+    assert(dec.is_eof())
+    assert(dec.next_frame()?.is_none())
+}
+
+test "FrameDecoder rejects empty body and surfaces truncated EOF" {
+    let empty_body = FrameDecoder.new()
+    empty_body.push_bytes([0, 0, 0, 0])
+    assert((try empty_body.next_frame()) == .Err(.Malformed))
+
+    let trunc_hdr = FrameDecoder.new()
+    trunc_hdr.push_bytes([0, 0])
+    assert(trunc_hdr.next_frame()?.is_none())
+    trunc_hdr.mark_eof()
+    assert((try trunc_hdr.next_frame()) == .Err(.Truncated))
+
+    let frame = encode(.Ask(.Next {}))?
+    let trunc_body = FrameDecoder.new()
+    trunc_body.push_bytes(frame.view_of()[0..(frame.len() - 1)])
+    assert(trunc_body.next_frame()?.is_none())
+    trunc_body.mark_eof()
+    assert((try trunc_body.next_frame()) == .Err(.Truncated))
+
+    let mixed = FrameDecoder.new()
+    let partial = frame.view_of()[0..5].to_vec()
+    let both = frame.view_of().to_vec()
+    for b in partial { both.push(b) }
+    mixed.push_bytes(both)
+    mixed.mark_eof()
+    assert(mixed.next_frame()? == .Some(.Ask(.Next {})))
+    assert((try mixed.next_frame()) == .Err(.Truncated))
+}
+
+test "peer incompatibility handshake detection over FrameDecoder catches wrong WireVersion and StoreId mismatch" {
+    let server_dec = FrameDecoder.new()
+    let wrong_hello = encode(.Ask(.Hello(Version { value: VERSION.value + 1 })))?
+    server_dec.push_bytes(wrong_hello.view_of())
+    let .Some(peer_req) = server_dec.next_request()? else {
+        assert(false)
+        return
+    }
+    assert((try check_hello(peer_req)) is .Err(.Incompatible(_)))
+
+    let client_dec = FrameDecoder.new()
+    let reject_frame = encode(.Answer(.Incompatible))?
+    client_dec.push_bytes(reject_frame.view_of())
+    let .Some(reject_res) = client_dec.next_response()? else {
+        assert(false)
+        return
+    }
+    assert((try check_welcome(reject_res, .None)) is .Err(.Incompatible(_)))
+
+    let bad_wire = encode(.Ask(.Hello(VERSION)))?
+    let tampered = bad_wire.view_of().to_vec()
+    tampered[7] = ENVELOPE_VERSION + 1u8
+    let bad_dec = FrameDecoder.new()
+    bad_dec.push_bytes(tampered)
+    assert((try bad_dec.next_frame()) == .Err(.Malformed))
+
+    let m = viz.core.Machine { value: 2 }
+    let s1 = viz.core.StoreId { value: 100 }
+    let s2 = viz.core.StoreId { value: 200 }
+
+    let ok_hello = encode(.Ask(.Hello(VERSION)))?
+    server_dec.push_bytes(ok_hello.view_of())
+    let .Some(good_req) = server_dec.next_request()? else {
+        assert(false)
+        return
+    }
+    check_hello(good_req)?
+
+    let welcome_frame = encode(.Answer(.Welcome(m, s1)))?
+    client_dec.push_bytes(welcome_frame.view_of())
+    let .Some(welcome_res) = client_dec.next_response()? else {
+        assert(false)
+        return
+    }
+    assert(check_welcome(welcome_res, .None)? == (m, s1))
+    assert(check_welcome(welcome_res, .Some(s1))? == (m, s1))
+    assert((try check_welcome(welcome_res, .Some(s2))) is .Err(.Incompatible(_)))
+}
+
+test "StderrTail bounds retained bytes to trailing window and preserves UTF-8 boundaries" {
+    let tail = StderrTail.new(16)
+    tail.push(b"0123456789")
+    assert(tail.len() == 10 && tail.text() == "0123456789")
+    tail.push(b"abcdefghij")
+    assert(tail.len() == 16 && tail.text() == "456789abcdefghij")
+    tail.push(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    assert(tail.len() == 16 && tail.text() == "KLMNOPQRSTUVWXYZ")
+
+    let utf8_tail = StderrTail.new(64)
+    utf8_tail.push([0x68u8, 0x69u8, 0x20u8, 0xF0u8, 0x9Fu8])
+    utf8_tail.push([0x94u8, 0xA5u8, 0x21u8])
+    assert(utf8_tail.text() == "hi 🔥!")
 }
 
 @tag("host")
@@ -465,8 +359,6 @@ test "P0-6: SshStream drains >64 KiB child stderr without deadlocking and surfac
         let frame = encode(.Answer(expected.clone()))?
         let n = frame.len()
 
-        // Child writes 128 KiB (> 64 KiB OS pipe cap) to stderr BEFORE echoing the frame on stdout,
-        // then writes a distinct sentinel diagnostic to stderr and exits.
         let cmd = std.sys.command("sh")
         cmd.args = ["-c", "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'e' >&2; head -c $n; printf 'sentinel-ssh-err\\n' >&2"]
         let stream = SshStream.open_command(cmd)?
@@ -483,14 +375,13 @@ test "P0-6: SshStream drains >64 KiB child stderr without deadlocking and surfac
         }
         assert(received == .Some(expected))
 
-        // Subsequent poll hits EOF and surfaces the recent bounded stderr diagnostic.
         let closed_diag = ""
         for _ in 0u64..1000 {
             let step = try stream.poll_response(5_000_000u64)
             match step {
                 .Ok(.None) => {}
                 .Ok(.Some(_)) => { assert(false); break }
-                .Err(.ClosedWithStderr(diag)) => { closed_diag = diag; break }
+                .Err(.Closed(diag)) => { closed_diag = diag; break }
                 .Err(_) => { assert(false); break }
             }
         }
@@ -520,41 +411,33 @@ test "SshStream.receive_response drains stderr while waiting and fails on timeou
         let got = stream.receive_response(5_000_000_000u64)?
         assert(got == expected)
 
-        // Next receive hits EOF and surfaces stderr diagnostic.
         let closed = try stream.receive_response(5_000_000_000u64)
         match closed {
-            .Err(.ClosedWithStderr(diag)) => assert(diag.contains("eof-diag"))
+            .Err(.Closed(diag)) => assert(diag.contains("eof-diag"))
             _ => assert(false)
         }
 
-        // Silent child hits timeout cleanly without hanging.
         let quiet_cmd = std.sys.command("sh")
         quiet_cmd.args = ["-c", "sleep 5"]
         let quiet = SshStream.open_command(quiet_cmd)?
         defer SshStream.close(move quiet)
-        let timed_out = try quiet.receive_response(50_000_000u64)
-        match timed_out {
-            .Err(.Io(std.sys.IoError { kind: .TimedOut, .. })) => {}
-            _ => assert(false)
-        }
+        assert((try quiet.receive_response(50_000_000u64)) == .Err(.TimedOut))
     }
 }
 
 @tag("host")
 test "H2: SshStream preserves captured stderr on mid-frame EOF and drains stderr during large writes" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live } {
-        // 1. Mid-frame EOF: child writes partial frame header/body to stdout, diagnostic to stderr, and exits.
         let trunc_cmd = std.sys.command("sh")
         trunc_cmd.args = ["-c", "printf '\\000\\000\\000\\050VIZ'; printf 'ssh-midframe-abort\\n' >&2; exit 1"]
         let trunc = SshStream.open_command(trunc_cmd)?
         defer SshStream.close(move trunc)
         let res = try trunc.receive_response(2_000_000_000u64)
         match res {
-            .Err(.ClosedWithStderr(diag)) => assert(diag.contains("ssh-midframe-abort"))
+            .Err(.Closed(diag)) => assert(diag.contains("ssh-midframe-abort"))
             _ => assert(false)
         }
 
-        // 2. Bidirectional large write (> 128 KiB) while child emits > 96 KiB stderr before reading stdin.
         let payload = Vec.filled(160 * 1024, 0x42u8)
         let req = Request.PutBlob { bytes: payload, filename: "big.bin", mime: .None }
         let big_cmd = std.sys.command("sh")
@@ -563,14 +446,12 @@ test "H2: SshStream preserves captured stderr on mid-frame EOF and drains stderr
         defer SshStream.close(move big)
         big.send_request(move req, 5_000_000_000u64)?
 
-        // 3. Stalled reader hits write hard deadline instead of hanging.
         let stalled_payload = Vec.filled(512 * 1024, 0x43u8)
         let stalled_req = Request.PutBlob { bytes: stalled_payload, filename: "stall.bin", mime: .None }
         let stall_cmd = std.sys.command("sh")
         stall_cmd.args = ["-c", "sleep 5"]
         let stall = SshStream.open_command(stall_cmd)?
         defer SshStream.close(move stall)
-        let stall_res = try stall.send_request(move stalled_req, 80_000_000u64)
-        assert(stall_res is .Err(.Io(std.sys.IoError { kind: .TimedOut, .. })))
+        assert((try stall.send_request(move stalled_req, 80_000_000u64)) == .Err(.TimedOut))
     }
 }

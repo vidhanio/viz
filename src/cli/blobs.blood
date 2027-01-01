@@ -18,41 +18,41 @@ priv struct BlobGcJson {
     priv retained: u64
 }
 
-priv fn report_blob_failure(err: viz.runtime.wire.BlobFailure, context: str) -> u8 needs { std.sys.Stdio } {
+priv fn report_blob_failure(err: viz.runtime.wire.Failure, context: str) -> u8 needs { std.sys.Stdio } {
     match err {
-        .EmptyInput => {
+        .Blob(.EmptyInput) => {
             std.sys.Stdio.eprintln("$context: file is empty")
             EXIT_REFUSED
         }
-        .NotFound => {
+        .Blob(.NotFound) => {
             std.sys.Stdio.eprintln("$context: blob not found")
             EXIT_FAILURE
         }
-        .DigestMismatch => {
+        .Blob(.DigestMismatch) => {
             std.sys.Stdio.eprintln("$context: stored blob digest verification failed")
             EXIT_FAILURE
         }
-        .InvalidDigest => {
+        .Blob(.InvalidDigest) => {
             std.sys.Stdio.eprintln("$context: invalid SHA-256 digest")
             EXIT_USAGE
         }
-        .UnsupportedImage => {
+        .Blob(.UnsupportedImage) => {
             std.sys.Stdio.eprintln("$context: unsupported image format")
             EXIT_REFUSED
         }
-        .Io => {
+        .Blob(.Io) => {
             std.sys.Stdio.eprintln("$context: server blob storage I/O error")
             EXIT_FAILURE
         }
-        .Capacity => {
+        .Transport(.Busy | .Limit) => {
             std.sys.Stdio.eprintln("$context: server busy or frame size limit exceeded")
             EXIT_REFUSED
         }
-        .TimedOut => {
+        .Transport(.TimedOut) => {
             std.sys.Stdio.eprintln("timed out while transferring blob")
             EXIT_TIMEOUT
         }
-        .Lost => {
+        _ => {
             std.sys.Stdio.eprintln("connection lost while transferring blob")
             EXIT_CONNECTION
         }
@@ -63,7 +63,7 @@ priv fn report_blob_failure(err: viz.runtime.wire.BlobFailure, context: str) -> 
 fn ingest_attachments(
     paths: [PathArg],
     mut link: viz.runtime.wire.PeerLink,
-) -> Vec<viz.core.AttachmentSlot> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { Exit } {
+) -> Vec<viz.core.AttachmentSlot> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { Exit } {
     let slots: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(paths.len)
     for i in 0..paths.len {
         let path = paths[i].value
@@ -106,7 +106,7 @@ fn blob_command(
     action: BlobAction,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
     match action {
         .Get { digest, out } => {
             let payload = link.get_blob(digest.inner) catch {

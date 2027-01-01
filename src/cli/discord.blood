@@ -26,25 +26,24 @@ priv struct DiscordReactJson {
     priv reacted: bool
 }
 
-priv fn report_discord_failure(err: viz.runtime.wire.DiscordFailure) -> u8 needs { std.sys.Stdio } {
+priv fn report_discord_failure(err: viz.runtime.wire.Failure) -> u8 needs { std.sys.Stdio } {
     match err {
-        .Error(msg) => {
-            std.sys.Stdio.eprintln("discord error: $msg")
-            if msg.starts_with("missing --profile") || msg.starts_with("invalid Discord emoji") {
-                EXIT_USAGE
-            } else {
-                EXIT_REFUSED
+        .Discord { kind, message } => {
+            std.sys.Stdio.eprintln("discord error: $message")
+            match kind {
+                .Usage => EXIT_USAGE
+                .Refused => EXIT_REFUSED
             }
         }
-        .TimedOut => {
+        .Transport(.TimedOut) => {
             std.sys.Stdio.eprintln("timed out waiting for Discord response")
             EXIT_TIMEOUT
         }
-        .Capacity => {
+        .Transport(.Busy | .Limit) => {
             std.sys.Stdio.eprintln("server busy or frame size limit exceeded")
             EXIT_REFUSED
         }
-        .Lost => {
+        _ => {
             std.sys.Stdio.eprintln("connection lost while talking to Discord connector")
             EXIT_CONNECTION
         }
@@ -60,7 +59,7 @@ fn discord_send_command(
     attachments: [PathArg],
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { Exit, std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { Exit, std.sys.IoError } {
     let text = read_prompt(prompt, attachments.len > 0)?
     let slots = ingest_attachments(attachments, mut link)?
     let profile = profile_arg.clone().map { move p => p.inner.value }
@@ -152,7 +151,7 @@ fn discord_read_command(
     before_arg: Option<PositiveId>,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
-) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
     let profile = profile_arg.clone().map { move p => p.inner.value }
     let caller = caller_arg.map { move c => c.value }
     let before = before_arg.map { move b => b.value }
@@ -188,7 +187,7 @@ fn discord_react_command(
     emoji: str,
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
-) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
     let profile = profile_arg.clone().map { move p => p.inner.value }
     let caller = caller_arg.map { move c => c.value }
     link.discord_react(profile, caller, place.channel_id, message.value, emoji) catch {

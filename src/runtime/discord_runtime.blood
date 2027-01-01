@@ -146,6 +146,48 @@ pub fn DiscordDriver.has_pending_rpc_for_peer(d: DiscordDriver, peer: viz.runtim
     false
 }
 
+/// Returns the earliest monotonic deadline (ns) at which `DiscordDriver.step` needs to run.
+/// Returns `.None` when no bots are configured so idle daemons sleep cleanly in `Poll.wait`.
+pub fn DiscordDriver.next_deadline_ns(d: DiscordDriver, now_ns: u64) -> Option<u64> {
+    if d.bots.is_empty() { return .None }
+    let earliest: Option<u64> = .None
+    if d.rpc_ops.len_linear() > 0u64 {
+        earliest = .Some(now_ns.saturating_add(10_000_000u64))
+        for i in 0u64..d.rpc_ops.len_linear() {
+            let dl = d.rpc_ops[i].deadline_ns
+            earliest = match earliest {
+                .Some(prev) => .Some(std.num.min(prev, dl))
+                .None => .Some(dl)
+            }
+            if d.rpc_ops[i].next_attempt_ns > 0u64 {
+                let na = d.rpc_ops[i].next_attempt_ns
+                earliest = match earliest {
+                    .Some(prev) => .Some(std.num.min(prev, na))
+                    .None => .Some(na)
+                }
+            }
+        }
+    }
+    for bot in d.bots {
+        if !bot.config.enabled || bot.stopped.is_some() { continue }
+        if bot.ws_handle.is_some() {
+            // Active WebSocket channel: poll at 20ms responsiveness.
+            let slice = now_ns.saturating_add(20_000_000u64)
+            earliest = match earliest {
+                .Some(prev) => .Some(std.num.min(prev, slice))
+                .None => .Some(slice)
+            }
+        } else if bot.token.is_some() {
+            let retry = bot.reconnect_at_ns ?? now_ns
+            earliest = match earliest {
+                .Some(prev) => .Some(std.num.min(prev, retry))
+                .None => .Some(retry)
+            }
+        }
+    }
+    earliest
+}
+
 priv fn dr_bot_state(bot: DiscordBot) -> viz.core.ConnectorState {
     if bot.stopped.is_some() { return .Stopped }
     if bot.bot_user.is_some() && bot.ws_handle.is_some() {
@@ -347,8 +389,10 @@ priv fn dr_handle_message_create(
         Error.Storage => fail Error.Storage
         Error.Unavailable => fail Error.Unavailable
         viz.runtime.wire.Error.Malformed | viz.runtime.wire.Error.Limit | viz.runtime.wire.Error.Truncated
-        | viz.runtime.wire.Error.Closed | viz.runtime.wire.Error.Incompatible | viz.runtime.wire.Error.Busy
-        | viz.runtime.wire.Error.OutOfOrder => .None
+        | viz.runtime.wire.Error.Closed(_) | viz.runtime.wire.Error.Incompatible(_) | viz.runtime.wire.Error.Busy
+        | viz.runtime.wire.Error.OutOfOrder | viz.runtime.wire.Error.TimedOut
+        | viz.runtime.wire.Error.InvalidConfig(_) | viz.runtime.wire.Error.SpawnFailed(_)
+        | viz.runtime.wire.Error.Io(_) => .None
     }
     match reply_opt {
         .Some(reply) if reply.result is .Accepted(_) => {
@@ -468,23 +512,23 @@ priv fn dr_resolve_bot_idx(
     r: Runtime,
     explicit: Option<viz.core.DiscordProfile>,
     caller: Option<viz.core.Thread>,
-) -> Result<u64, str> {
+) -> Result<u64, (viz.runtime.wire.DiscordErrorKind, str)> {
     if explicit is .Some(p) {
         let .Some(idx) = d.bot_index.lookup(p.value) else {
-            return .Err("unknown Discord profile '${p.value}'")
+            return .Err((.Refused, "unknown Discord profile '${p.value}'"))
         }
         if !d.bots[idx].config.enabled {
-            return .Err("Discord profile '${p.value}' is disabled")
+            return .Err((.Refused, "Discord profile '${p.value}' is disabled"))
         }
         return .Ok(idx)
     }
     if caller is .Some(tid) {
         if r.find_discord_profile_for_thread(tid) is .Some(bound) {
             let .Some(idx) = d.bot_index.lookup(bound) else {
-                return .Err("bound Discord profile '$bound' is not configured")
+                return .Err((.Refused, "bound Discord profile '$bound' is not configured"))
             }
             if !d.bots[idx].config.enabled {
-                return .Err("bound Discord profile '$bound' is disabled")
+                return .Err((.Refused, "bound Discord profile '$bound' is disabled"))
             }
             return .Ok(idx)
         }
@@ -501,9 +545,9 @@ priv fn dr_resolve_bot_idx(
         if enabled_idx is .Some(idx) { return .Ok(idx) }
     }
     if enabled_count == 0u64 {
-        return .Err("missing --profile <NAME>: no enabled Discord profiles configured")
+        return .Err((.Usage, "missing --profile <NAME>: no enabled Discord profiles configured"))
     }
-    .Err("missing --profile <NAME>: multiple Discord profiles configured; specify --profile <NAME>")
+    .Err((.Usage, "missing --profile <NAME>: multiple Discord profiles configured; specify --profile <NAME>"))
 }
 
 priv fn dr_check_bot_ready(bot: DiscordBot) -> Result<(), str> {
@@ -570,17 +614,17 @@ pub fn DiscordDriver.start_peer_rpc(
         .DiscordSend { profile, caller, channel_id, reply_to, content, attachments } => {
             let bot_idx = match dr_resolve_bot_idx(d, r, profile, caller) {
                 .Ok(i) => i
-                .Err(msg) => return .Some(.DiscordError(msg))
+                .Err((kind, message)) => return .Some(.DiscordError { kind, message })
             }
-            if dr_check_bot_ready(d.bots[bot_idx]) is .Err(msg) {
-                return .Some(.DiscordError(msg))
+            if dr_check_bot_ready(d.bots[bot_idx]) is .Err(message) {
+                return .Some(.DiscordError { kind: .Refused, message })
             }
             let ch = discord.ChannelId.new(channel_id)
             let dm_recipient = d.bots[bot_idx].dm_channels.lookup(ch)
             // 1. Validate channel/DM authorization BEFORE touching SQLite blob metadata or disk!
             match d.bots[bot_idx].policy.allows_outbound_channel(ch, dm_recipient) {
                 .Allowed => {}
-                .Denied(denial) => return .Some(.DiscordError("channel policy refused outbound action: $denial"))
+                .Denied(denial) => return .Some(.DiscordError { kind: .Refused, message: "channel policy refused outbound action: $denial" })
             }
             // 2. Split message content into Discord-sized chunks.
             let chunks: Vec<str> = if content.trim().is_empty() {
@@ -589,10 +633,10 @@ pub fn DiscordDriver.start_peer_rpc(
                 discord.split_message(content)
             }
             if chunks.is_empty() && attachments.is_empty() {
-                return .Some(.DiscordError("Discord message must contain text or at least one attachment"))
+                return .Some(.DiscordError { kind: .Refused, message: "Discord message must contain text or at least one attachment" })
             }
             if attachments.len() > discord.MAX_FILES_PER_MESSAGE {
-                return .Some(.DiscordError("too many Discord attachments (maximum is ${discord.MAX_FILES_PER_MESSAGE})"))
+                return .Some(.DiscordError { kind: .Refused, message: "too many Discord attachments (maximum is ${discord.MAX_FILES_PER_MESSAGE})" })
             }
             // 3. Pre-check attachment metadata & aggregate 25 MiB limit BEFORE reading any bytes!
             let metas: Vec<viz.core.BlobRef> = Vec.with_capacity(attachments.len())
@@ -600,11 +644,11 @@ pub fn DiscordDriver.start_peer_rpc(
             for digest in attachments {
                 let meta = match (try r.stat_discord_upload(digest)) {
                     .Ok(m) => m
-                    .Err(err) => return .Some(.DiscordError(err.message))
+                    .Err(err) => return .Some(.DiscordError { kind: .Refused, message: err.message })
                 }
                 total_bytes = total_bytes.saturating_add(meta.size_bytes)
                 if total_bytes > discord.MAX_FILE_BYTES {
-                    return .Some(.DiscordError("total attachment size exceeds ${discord.MAX_FILE_BYTES} bytes (25 MiB) Discord limit"))
+                    return .Some(.DiscordError { kind: .Refused, message: "total attachment size exceeds ${discord.MAX_FILE_BYTES} bytes (25 MiB) Discord limit" })
                 }
                 metas.push(move meta)
             }
@@ -624,7 +668,7 @@ pub fn DiscordDriver.start_peer_rpc(
                 }
                 let upload = match (try r.read_discord_upload_bytes(meta, remaining_budget)) {
                     .Ok(u) => u
-                    .Err(err) => return .Some(.DiscordError(err.message))
+                    .Err(err) => return .Some(.DiscordError { kind: .Refused, message: err.message })
                 }
                 remaining_budget = remaining_budget.saturating_sub(upload.bytes.len())
                 if (counts.lookup(meta.digest) ?? 0u64) > 1u64 {
@@ -657,16 +701,16 @@ pub fn DiscordDriver.start_peer_rpc(
         .DiscordRead { profile, caller, channel_id, limit, before } => {
             let bot_idx = match dr_resolve_bot_idx(d, r, profile, caller) {
                 .Ok(i) => i
-                .Err(msg) => return .Some(.DiscordError(msg))
+                .Err((kind, message)) => return .Some(.DiscordError { kind, message })
             }
-            if dr_check_bot_ready(d.bots[bot_idx]) is .Err(msg) {
-                return .Some(.DiscordError(msg))
+            if dr_check_bot_ready(d.bots[bot_idx]) is .Err(message) {
+                return .Some(.DiscordError { kind: .Refused, message })
             }
             let ch = discord.ChannelId.new(channel_id)
             let dm_recipient = d.bots[bot_idx].dm_channels.lookup(ch)
             match d.bots[bot_idx].policy.allows_outbound_channel(ch, dm_recipient) {
                 .Allowed => {}
-                .Denied(denial) => return .Some(.DiscordError("channel policy refused outbound action: $denial"))
+                .Denied(denial) => return .Some(.DiscordError { kind: .Refused, message: "channel policy refused outbound action: $denial" })
             }
             let cursor: Option<discord.HistoryCursor> = before.map { move m => discord.HistoryCursor.Before(discord.MessageId.new(m)) }
             d.rpc_ops.push_linear(RpcOp {
@@ -683,19 +727,19 @@ pub fn DiscordDriver.start_peer_rpc(
         .DiscordReact { profile, caller, channel_id, message_id, emoji } => {
             let bot_idx = match dr_resolve_bot_idx(d, r, profile, caller) {
                 .Ok(i) => i
-                .Err(msg) => return .Some(.DiscordError(msg))
+                .Err((kind, message)) => return .Some(.DiscordError { kind, message })
             }
-            if dr_check_bot_ready(d.bots[bot_idx]) is .Err(msg) {
-                return .Some(.DiscordError(msg))
+            if dr_check_bot_ready(d.bots[bot_idx]) is .Err(message) {
+                return .Some(.DiscordError { kind: .Refused, message })
             }
             let ch = discord.ChannelId.new(channel_id)
             let dm_recipient = d.bots[bot_idx].dm_channels.lookup(ch)
             match d.bots[bot_idx].policy.allows_outbound_channel(ch, dm_recipient) {
                 .Allowed => {}
-                .Denied(denial) => return .Some(.DiscordError("channel policy refused outbound action: $denial"))
+                .Denied(denial) => return .Some(.DiscordError { kind: .Refused, message: "channel policy refused outbound action: $denial" })
             }
             let parsed_emoji = discord.Emoji.parse(emoji) catch {
-                discord.InvalidEmoji {} => return .Some(.DiscordError("invalid Discord emoji '$emoji' (expected single Unicode emoji or name:id)"))
+                discord.InvalidEmoji {} => return .Some(.DiscordError { kind: .Usage, message: "invalid Discord emoji '$emoji' (expected single Unicode emoji or name:id)" })
             }
             d.rpc_ops.push_linear(RpcOp {
                 id: DeliveryId { value: 0u64 },
@@ -708,7 +752,7 @@ pub fn DiscordDriver.start_peer_rpc(
             })
             .None
         }
-        _ => .Some(.DiscordError("unsupported Discord RPC request"))
+        _ => .Some(.DiscordError { kind: .Refused, message: "unsupported Discord RPC request" })
     }
 }
 
@@ -755,7 +799,7 @@ priv fn dr_reply_err(
     if peer_gone { return }
     let clipped = dr_clip_error(delivered_ids, raw_err)
     dr_log(ops, connector, .Warn, "discord_cli_rpc_error", clipped)
-    r.write_peer_response(peer, .DiscordError(clipped), now_ns)
+    r.write_peer_response(peer, .DiscordError { kind: .Refused, message: clipped }, now_ns)
 }
 
 priv fn dr_handle_rest_error(

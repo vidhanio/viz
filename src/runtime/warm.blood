@@ -7,12 +7,6 @@ pub struct WarmLimits {
     pub max_background: u64 = 4u64
 }
 
-pub fn WarmLimits.validate(limits: WarmLimits) fails { cache.Error } {
-    if limits.max_idle > cache.MAX_ENTRIES || limits.max_background > cache.MAX_ENTRIES {
-        fail cache.Error.InvalidConfig
-    }
-}
-
 @derive(Copy, Eq, Show)
 pub enum RetireReason { IdleTimeout, IdleLru, BackgroundLru, Moved, Deleted, Stopped }
 
@@ -22,51 +16,19 @@ pub struct Retired {
     pub reason: RetireReason
 }
 
-// Tracks warm-session residency, LRU eviction, TTI expiration, and bounded
-// unsolicited output per target without owning linear Worker handles.
+// Tracks warm-session residency, LRU eviction, TTI expiration, and unsolicited
+// output per target using `std.OrderedMap` (no shadow sets, no `cache` ceilings).
 // All time-aware operations accept explicit monotonic `now_ns: u64`.
 pub struct WarmPool {
     priv limits: WarmLimits
     priv active: Set<viz.core.Target> = Set.new<viz.core.Target>()
-    priv idle: Option<cache.Cache<viz.core.Target, u64>> = .None
-    priv idle_targets: Set<viz.core.Target> = Set.new<viz.core.Target>()
-    priv background: Option<cache.Lru<viz.core.Target, u64>> = .None
-    priv bg_targets: Set<viz.core.Target> = Set.new<viz.core.Target>()
+    priv idle: std.OrderedMap<viz.core.Target, u64> = std.OrderedMap.new<viz.core.Target, u64>()
+    priv background: std.OrderedMap<viz.core.Target, u64> = std.OrderedMap.new<viz.core.Target, u64>()
     priv outputs: Map<viz.core.Target, str> = Map.new<viz.core.Target, str>()
-}
-
-priv fn capped_entries(limit: u64) -> u64 { std.num.min(limit, cache.MAX_ENTRIES) }
-
-priv fn make_idle_cache(max_entries: u64, tti_ns: u64) -> Option<cache.Cache<viz.core.Target, u64>> {
-    if max_entries == 0 { return .None }
-    (try cache.Cache.new<viz.core.Target, u64>(cache.Config { max_entries: capped_entries(max_entries), tti_ns, policy: .Lru })).ok()
-}
-
-priv fn make_bg_cache(max_entries: u64) -> Option<cache.Lru<viz.core.Target, u64>> {
-    if max_entries == 0 { return .None }
-    (try cache.Lru.new<viz.core.Target, u64>(capped_entries(max_entries))).ok()
 }
 
 priv fn evict_target_output(mut p: WarmPool, target: viz.core.Target) {
     let _ = p.outputs.remove(target)
-}
-
-priv fn drop_idle_target(mut p: WarmPool, target: viz.core.Target) {
-    let _ = p.idle_targets.remove(target)
-    if std.mem.replace(mut p.idle, .None) is .Some(c) {
-        let idle = move c
-        let _ = idle.remove(target)
-        p.idle = .Some(move idle)
-    }
-}
-
-priv fn drop_bg_target(mut p: WarmPool, target: viz.core.Target) {
-    let _ = p.bg_targets.remove(target)
-    if std.mem.replace(mut p.background, .None) is .Some(c) {
-        let bg = move c
-        let _ = bg.remove(target)
-        p.background = .Some(move bg)
-    }
 }
 
 priv fn compare_targets(a: viz.core.Target, b: viz.core.Target) -> Ordering {
@@ -74,27 +36,40 @@ priv fn compare_targets(a: viz.core.Target, b: viz.core.Target) -> Ordering {
 }
 
 pub fn WarmPool.new(limits: WarmLimits) -> WarmPool {
-    WarmPool { limits, idle: make_idle_cache(limits.max_idle, limits.idle_ttl_ns), background: make_bg_cache(limits.max_background) }
+    WarmPool { limits }
+}
+
+/// Returns the earliest monotonic deadline (ns) at which an idle worker will expire, if any.
+pub fn WarmPool.next_expiry_ns(p: WarmPool) -> Option<u64> {
+    if p.limits.idle_ttl_ns == 0u64 || p.idle.is_empty() { return .None }
+    let earliest: Option<u64> = .None
+    for i in 0u64..p.idle.len() {
+        if (try p.idle.value_at(i)) is .Ok(last_ns) {
+            let exp = last_ns.saturating_add(p.limits.idle_ttl_ns)
+            earliest = match earliest {
+                .Some(prev) => .Some(std.num.min(prev, exp))
+                .None => .Some(exp)
+            }
+        }
+    }
+    earliest
 }
 
 pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64) -> Vec<Retired> {
     let retired: Vec<Retired> = []
-    if p.limits.idle_ttl_ns == 0 { return retired }
+    if p.limits.idle_ttl_ns == 0u64 || p.idle.is_empty() { return retired }
     let expired: Vec<viz.core.Target> = []
-    if p.idle is .Some(c) {
-        for t in p.idle_targets.items_view() {
-            if !c.contains_at(t, now_ns) { expired.push(t) }
+    for i in 0u64..p.idle.len() {
+        if (try p.idle.at_index(i)) is .Ok((t, last_ns)) {
+            if now_ns.saturating_sub(last_ns) >= p.limits.idle_ttl_ns {
+                expired.push(t)
+            }
         }
     }
     if expired.is_empty() { return retired }
     expired.sort_by(compare_targets)
-    if std.mem.replace(mut p.idle, .None) is .Some(c) {
-        let idle = move c
-        let _ = idle.purge_expired(now_ns)
-        p.idle = .Some(move idle)
-    }
     for t in expired {
-        let _ = p.idle_targets.remove(t)
+        let _ = p.idle.remove(t)
         evict_target_output(mut p, t)
         retired.push(Retired { target: t, reason: .IdleTimeout })
     }
@@ -102,71 +77,57 @@ pub fn WarmPool.sweep(mut p: WarmPool, now_ns: u64) -> Vec<Retired> {
 }
 
 pub fn WarmPool.mark_active(mut p: WarmPool, target: viz.core.Target) {
-    drop_idle_target(mut p, target)
-    drop_bg_target(mut p, target)
+    let _ = p.idle.remove(target)
+    let _ = p.background.remove(target)
     let _ = p.active.insert(target)
 }
 
 pub fn WarmPool.mark_idle(mut p: WarmPool, target: viz.core.Target, now_ns: u64) -> Vec<Retired> {
     let _ = p.active.remove(target)
-    drop_bg_target(mut p, target)
+    let _ = p.background.remove(target)
     let retired = p.sweep(now_ns)
-    if p.limits.max_idle == 0 {
-        drop_idle_target(mut p, target)
+    if p.limits.max_idle == 0u64 {
+        let _ = p.idle.remove(target)
         evict_target_output(mut p, target)
         retired.push(Retired { target, reason: .IdleLru })
         return retired
     }
-    let cap = capped_entries(p.limits.max_idle)
-    if std.mem.replace(mut p.idle, .None) is .Some(c) {
-        let idle = move c
-        if !idle.contains_at(target, now_ns) {
-            while idle.len() >= cap {
-                let .Some((v, _)) = idle.pop_victim() else { break }
-                let _ = p.idle_targets.remove(v)
-                evict_target_output(mut p, v)
-                retired.push(Retired { target: v, reason: .IdleLru })
-            }
-        }
-        let _ = idle.put_at(target, now_ns, now_ns)
-        let _ = p.idle_targets.insert(target)
-        p.idle = .Some(move idle)
+    let _ = p.idle.remove(target)
+    while p.idle.len() >= p.limits.max_idle {
+        let .Ok(victim) = try p.idle.key_at(0u64) else { break }
+        let _ = p.idle.remove(victim)
+        evict_target_output(mut p, victim)
+        retired.push(Retired { target: victim, reason: .IdleLru })
     }
+    p.idle.insert(target, now_ns)
     retired
 }
 
 pub fn WarmPool.mark_background(mut p: WarmPool, target: viz.core.Target, now_ns: u64) -> Vec<Retired> {
     let _ = p.active.remove(target)
-    drop_idle_target(mut p, target)
+    let _ = p.idle.remove(target)
     let retired: Vec<Retired> = []
-    if p.limits.max_background == 0 {
-        drop_bg_target(mut p, target)
+    if p.limits.max_background == 0u64 {
+        let _ = p.background.remove(target)
         evict_target_output(mut p, target)
         retired.push(Retired { target, reason: .BackgroundLru })
         return retired
     }
-    let cap = capped_entries(p.limits.max_background)
-    if std.mem.replace(mut p.background, .None) is .Some(c) {
-        let bg = move c
-        if !bg.contains(target) {
-            while bg.len() >= cap {
-                let .Some((v, _)) = bg.pop_lru() else { break }
-                let _ = p.bg_targets.remove(v)
-                evict_target_output(mut p, v)
-                retired.push(Retired { target: v, reason: .BackgroundLru })
-            }
-        }
-        let _ = bg.put(target, now_ns)
-        let _ = p.bg_targets.insert(target)
-        p.background = .Some(move bg)
+    let _ = p.background.remove(target)
+    while p.background.len() >= p.limits.max_background {
+        let .Ok(victim) = try p.background.key_at(0u64) else { break }
+        let _ = p.background.remove(victim)
+        evict_target_output(mut p, victim)
+        retired.push(Retired { target: victim, reason: .BackgroundLru })
     }
+    p.background.insert(target, now_ns)
     retired
 }
 
 pub fn WarmPool.retire(mut p: WarmPool, target: viz.core.Target, reason: RetireReason) -> Option<Retired> {
-    let seen = p.active.remove(target) || p.idle_targets.contains(target) || p.bg_targets.contains(target)
-    drop_idle_target(mut p, target)
-    drop_bg_target(mut p, target)
+    let seen = p.active.remove(target)
+        || p.idle.remove(target).is_some()
+        || p.background.remove(target).is_some()
     evict_target_output(mut p, target)
     if seen { .Some(Retired { target, reason }) } else { .None }
 }

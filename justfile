@@ -8,7 +8,17 @@ check:
     blood check --frozen pkg src tools/lab
 
 lint:
+    #!/usr/bin/env bash
+    set -euo pipefail
     blood lint pkg src tools/lab
+    tmpd=$(mktemp -d)
+    trap 'rm -rf "$tmpd"' EXIT
+    printf 'Package {\n    name: "viz_guard"\n    caps: [.Fs, .Stdio]\n}\n' > "$tmpd/package.blood"
+    cp tools/guard.blood "$tmpd/guard.blood"
+    (cd "$tmpd" && blood --db "$tmpd/.db" lint guard.blood)
+
+guard:
+    blood run tools/guard.blood
 
 # Run Blood tests: pure (default), host, all, changed, or a path
 test target="pure":
@@ -54,4 +64,4 @@ fmt:
 fmt-check:
     treefmt --walk filesystem --ci flake.nix nix
 
-gate: check lint (test "all") test-cli fmt-check
+gate: check lint guard (test "all") test-cli fmt-check

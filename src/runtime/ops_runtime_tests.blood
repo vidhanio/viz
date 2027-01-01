@@ -347,7 +347,7 @@ test "ops runtime: structured server and per-thread logs persist offline with ze
                 let lock = StoreLock.acquire(db_path)?
                 defer StoreLock.release(move lock)
                 provide { sql.sqlite.Open(db_path, .{}) } {
-                    let r = Runtime.open(lock, sock_path, machine, ops.agents().to_owned(), .Some(blob_dir))?
+                    let r = Runtime.open(lock, sock_path, machine, ops.config.agents, .Some(blob_dir))?
                     defer Runtime.close(move r)?
                     ops.notify_ready(1_000_000u64)
 
@@ -465,14 +465,14 @@ test "ops runtime: startup ServerOps validates config and drives systemd notify/
                 watchdog: .Some(WatchdogSchedule { timeout_usec: 20_000_000u64, heartbeat_usec: 10_000_000u64 }),
             }
             let ops = ServerOps.from_file(state_dir, config_path, move bridge)?
-            assert(ops.program() == "/bin/alpha")
-            assert(ops.warm_limits().max_idle == 4u64)
+            assert(ops.config.program == "/bin/alpha")
+            assert(ops.config.warm.max_idle == 4u64)
 
             {
                 let lock = StoreLock.acquire(db_path)?
                 defer StoreLock.release(move lock)
                 provide { sql.sqlite.Open(db_path, .{}) } {
-                    let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                    let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
                     defer Runtime.close(move r)?
 
                     let base_ns = 1_000_000_000u64
@@ -522,7 +522,7 @@ test "ops runtime: begin_server_shutdown notifies systemd, drops peers, removes 
                 let lock = StoreLock.acquire(db_path)?
                 defer StoreLock.release(move lock)
                 provide { sql.sqlite.Open(db_path, .{}) } {
-                    let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                    let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
                     defer Runtime.close(move r)?
                     ops.notify_ready(5_000_000u64)
 
@@ -593,7 +593,7 @@ models = ["b1"]
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
                 defer Runtime.close(move r)?
 
                 // 1. All 5 transient accept errors return Ok(false) without crashing the daemon.
@@ -727,7 +727,7 @@ user = "bob"
 """)?
 
             let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
-            let sv = ops.settings_view()
+            let sv = ops.config
             assert(sv.program == "/bin/alpha")
             assert(sv.discord.len() == 1u64)
             assert(sv.discord[0].name == "ops")
@@ -737,7 +737,7 @@ user = "bob"
             let lock = StoreLock.acquire(db_path)?
             defer StoreLock.release(move lock)
             provide { sql.sqlite.Open(db_path, .{}) } {
-                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.agents().to_owned(), .Some(blob_dir))?
+                let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
                 defer Runtime.close(move r)?
                 let tf = r.tick_timers(opsrt_ts(100))?
                 assert(tf.is_empty())
@@ -798,16 +798,17 @@ test "systemd bridge: status sanitization, env validation, ready failure, and wa
             assert(bridge.watchdog_due(12_000_000u64))
         }
 
-        // Failed watchdog tick does NOT advance last_watchdog_usec or ping count!
+        // Failed watchdog tick does NOT advance last_watchdog_usec or ping count, and backs off for 1s.
         provide { opsrt_MockNotifyProcess(1u8) } {
             assert(!bridge.notify_watchdog_if_due(12_000_000u64))
             assert(bridge.watchdog_ping_count() == 0u64)
-            assert(bridge.watchdog_due(12_000_000u64))
+            assert(!bridge.watchdog_due(12_500_000u64))
+            assert(bridge.watchdog_due(13_000_000u64))
         }
 
-        // Confirmed watchdog tick advances timestamp and ping count!
+        // Confirmed watchdog tick after backoff advances timestamp and ping count!
         provide { opsrt_MockNotifyProcess(0u8) } {
-            assert(bridge.notify_watchdog_if_due(12_000_000u64))
+            assert(bridge.notify_watchdog_if_due(13_000_000u64))
             assert(bridge.watchdog_ping_count() == 1u64)
             assert(!bridge.watchdog_due(15_000_000u64))
         }

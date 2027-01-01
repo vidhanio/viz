@@ -9,17 +9,17 @@ priv linear struct Local {
     priv id: viz.runtime.wire.PeerId
 }
 
-priv fn pump(mut server: viz.runtime.Runtime, mut peer: Local, mut client: viz.core.client.Client, now: u64 = 9) -> viz.runtime.wire.Delivery needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, viz.runtime.Error, viz.runtime.wire.Error, viz.runtime.wire.PeerError, viz.runtime.wire.Replaced } {
+priv fn pump(mut server: viz.runtime.Runtime, mut peer: Local, mut client: viz.core.client.Client, now: u64 = 9) -> viz.runtime.wire.Delivery needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, viz.runtime.Error, viz.runtime.wire.Error } {
     if !server.step(peer.id, viz.core.Timestamp { value: now })? { fail viz.runtime.wire.Error.OutOfOrder }
     peer.link.receive(mut client)?
 }
 
-priv fn pump_page(mut server: viz.runtime.Runtime, mut peer: Local, mut client: viz.core.client.Client, now: u64 = 9) -> viz.core.Page needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, viz.runtime.Error, viz.runtime.wire.Error, viz.runtime.wire.PeerError } {
+priv fn pump_page(mut server: viz.runtime.Runtime, mut peer: Local, mut client: viz.core.client.Client, now: u64 = 9) -> viz.core.Page needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, viz.runtime.Error, viz.runtime.wire.Error } {
     if !server.step(peer.id, viz.core.Timestamp { value: now })? { fail viz.runtime.wire.Error.OutOfOrder }
     peer.link.receive_page(mut client)?
 }
 
-priv fn connect(mut server: viz.runtime.Runtime, socket: str, mut client: viz.core.client.Client) -> Local needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, viz.runtime.Error, viz.runtime.wire.Error, viz.runtime.wire.PeerError, viz.runtime.wire.Replaced } {
+priv fn connect(mut server: viz.runtime.Runtime, socket: str, mut client: viz.core.client.Client) -> Local needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError, viz.runtime.Error, viz.runtime.wire.Error } {
     let link = viz.runtime.wire.PeerLink.open_unix(socket)?
     errdefer viz.runtime.wire.PeerLink.close(move link, mut client)
     let id = server.accept()?
@@ -35,7 +35,7 @@ priv fn detach(move peer: Local, mut client: viz.core.client.Client) needs { std
 
 priv layer LocalHost = {
     std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live,
-    std.sys.Net.Live, std.sys.Unix.Live,
+    std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live,
 }
 
 @derive(Copy, Eq)
@@ -219,7 +219,7 @@ test "SQLite rollback, committed before publication and published before reply" 
                         let _ = a.link.receive(mut alice)?
                         false
                     } catch {
-                        viz.runtime.wire.PeerError.Closed(_) => true
+                        viz.runtime.wire.Error.Closed(_) => true
                         _ => ?
                     }
                     assert(closed)
@@ -364,7 +364,7 @@ test "one unread snapshot, bounded lag, then ordered catch-up across the snapsho
                 b.link.next()?
                 false
             } catch {
-                viz.runtime.wire.PeerError.Busy => true
+                viz.runtime.wire.Error.Busy => true
                 _ => ?
             }
             assert(busy)
@@ -422,7 +422,7 @@ test "incompatible handshake and replacement store cannot settle outstanding ope
                     let _ = server.step(id, viz.core.Timestamp { value: 0 })?
                     false
                 } catch {
-                    viz.runtime.wire.Error.Incompatible => true
+                    viz.runtime.wire.Error.Incompatible(_) => true
                     _ => ?
                 }
                 assert(refused)
@@ -430,7 +430,7 @@ test "incompatible handshake and replacement store cannot settle outstanding ope
                     let _ = old.receive(mut alice)?
                     false
                 } catch {
-                    viz.runtime.wire.PeerError.Incompatible => true
+                    viz.runtime.wire.Error.Incompatible(_) => true
                     _ => ?
                 }
                 assert(incompatible)
@@ -454,7 +454,7 @@ test "incompatible handshake and replacement store cannot settle outstanding ope
                 let _ = link.receive(mut alice)?
                 false
             } catch {
-                viz.runtime.wire.Replaced.Store => true
+                viz.runtime.wire.Error.Incompatible(_) => true
                 _ => ?
             }
             assert(replaced)
@@ -564,7 +564,7 @@ test "a full pending queue stays readable and retries still resolve" {
                 let _ = pump(mut server, mut a, mut alice)?
                 false
             } catch {
-                viz.runtime.wire.PeerError.Limit => true
+                viz.runtime.wire.Error.Limit => true
                 _ => ?
             }
             assert(limited)
@@ -572,7 +572,7 @@ test "a full pending queue stays readable and retries still resolve" {
                 a.link.subscribe()?
                 false
             } catch {
-                viz.runtime.wire.PeerError.Protocol(_) => true
+                viz.runtime.wire.Error.OutOfOrder => true
                 _ => ?
             }
             assert(retired)
@@ -888,6 +888,59 @@ test "Wave S6: live subscriber streams 64 KiB past 32 KiB preview cap over Unix 
                 }
             }
             assert(saw_full)
+        }
+    }
+}
+
+@tag("host")
+test "Wave S7B: long-poll Request.Next holds until delta arrives or deadline expires" {
+    provide { LocalHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("longpoll.db")?
+        let socket = dir.join("longpoll.sock")?
+        let machine = viz.core.Machine { value: 71 }
+        let alice = viz.core.client.Client.new(viz.core.SessionId { value: 1 }, machine)
+        let bob = viz.core.client.Client.new(viz.core.SessionId { value: 2 }, machine)
+        let lock = viz.runtime.StoreLock.acquire(path)?
+        defer viz.runtime.StoreLock.release(move lock)
+        provide { sql.sqlite.Open(path, .{}) } {
+            let server = viz.runtime.Runtime.open(lock, socket, machine)?
+            defer viz.runtime.Runtime.close(move server)?
+            let a = connect(mut server, socket, mut alice)?
+            defer detach(move a, mut alice)
+            let b = connect(mut server, socket, mut bob)?
+            defer detach(move b, mut bob)
+
+            b.link.subscribe()?
+            assert(pump(mut server, mut b, mut bob)? == .Snapshot)
+
+            // 1. Long-poll Next(wait_ms = 500) parks when up-to-date and wakes immediately on delta!
+            let t0_ns: u64 = 1_000_000_000u64
+            b.link.next(500u64)?
+            assert(server.step(b.id, viz.core.Timestamp { value: 10 }, t0_ns)?)
+            assert(server.next_pending_next_deadline_ns() == .Some(t0_ns + 500_000_000u64))
+
+            // Before deadline with no new deltas, flushing keeps the long-poll parked.
+            assert(!server.flush_pending_next(t0_ns + 100_000_000u64))
+            assert(server.next_pending_next_deadline_ns() == .Some(t0_ns + 500_000_000u64))
+
+            // Alice commits a change -> flush wakes Bob immediately with .Event!
+            a.link.submit(alice.issue(.StartThread { title: "Woke" }))?
+            assert(pump(mut server, mut a, mut alice, 11)? == .Reply)
+            assert(server.flush_pending_next(t0_ns + 150_000_000u64))
+            assert(server.next_pending_next_deadline_ns().is_none())
+            assert(b.link.receive(mut bob)? == .Event)
+            assert(bob.snapshot().catalog.threads.len() == 1)
+
+            // 2. Long-poll Next(wait_ms = 200) expires with .Idle when deadline passes.
+            let t1_ns: u64 = 2_000_000_000u64
+            b.link.next(200u64)?
+            assert(server.step(b.id, viz.core.Timestamp { value: 12 }, t1_ns)?)
+            assert(server.next_pending_next_deadline_ns() == .Some(t1_ns + 200_000_000u64))
+            assert(server.flush_pending_next(t1_ns + 200_000_000u64))
+            assert(server.next_pending_next_deadline_ns().is_none())
+            assert(b.link.receive(mut bob)? == .Idle)
         }
     }
 }

@@ -21,6 +21,13 @@ pub fn StoreLock.release(move lock: StoreLock) needs { std.sys.Fs } {
     std.sys.Fs.Lock.release(move inner)
 }
 
+@derive(Copy, Eq)
+priv struct PendingNext {
+    priv peer: viz.runtime.wire.PeerId
+    priv cursor: viz.core.SyncSeq
+    priv deadline_ns: u64
+}
+
 pub linear struct Runtime {
     priv store: Store
     priv state_dir: str
@@ -30,8 +37,8 @@ pub linear struct Runtime {
     priv pending_answers: Vec<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = []
     priv pending_cancels: Vec<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = []
     priv pending_wipes: Vec<viz.core.Target> = []
+    priv pending_next: Vec<PendingNext> = []
     priv connector_statuses: Vec<viz.core.ConnectorInfo> = []
-    priv stopped: bool = false
 }
 
 priv fn cleanup_stale_socket(socket: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
@@ -182,7 +189,7 @@ fn Runtime.read_discord_upload_bytes(r: Runtime, meta: viz.core.BlobRef, max_byt
 pub fn Runtime.write_peer_response(mut r: Runtime, id: viz.runtime.wire.PeerId, response: viz.runtime.wire.Response, mono_now_ns: u64 = 0u64) needs { std.sys.Net } {
     let wrote: Option<()> = try r.listener.write(id, response, mono_now_ns)
     if wrote.is_none() {
-        r.listener.drop_peer(id)
+        r.drop_peer(id)
     }
 }
 
@@ -191,20 +198,17 @@ pub fn Runtime.submit_internal(
     cmd: viz.core.Command,
     now: viz.core.Timestamp,
 ) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { Error, viz.runtime.wire.Error } {
-    if r.stopped { fail Error.Interrupted }
     let raw_hash = cmd.hash()
     let repeating_due = compute_repeating_due(cmd, now, mut r.zones, mut r.store.missing_zones)
     let (canon_cmd, blobs_ok) = canonicalize_command_blobs(cmd) catch { _ => fail Error.Storage }
     let blobs: viz.core.server.BlobCheck = if blobs_ok { .Available } else { .Missing }
-    let next_entry_pos = compute_wipe_next_entry_pos(canon_cmd) catch { _ => fail Error.Storage }
-    let existing_receipt = lookup_existing_receipt(r.store, canon_cmd.id) catch { _ => fail Error.Storage }
-    let proposal = prepare_with_blobs(r.store, canon_cmd, now, valid_directory(canon_cmd), repeating_due, blobs, next_entry_pos, existing_receipt, .Some(raw_hash))?
-    r.stopped = true
+    let dir_ok = valid_directory(canon_cmd)
     let effects = try {
-        submit_with_effects(mut r.store, move proposal)?
+        submit_with_effects(mut r.store, canon_cmd, now, dir_ok, repeating_due, blobs, .Some(raw_hash))?
     } catch {
         Error.Interrupted => fail Error.Interrupted
         Error.Stale => fail Error.Stale
+        viz.runtime.wire.Error.Limit => fail viz.runtime.wire.Error.Limit
         _ => fail Error.Storage
     }
     if effects.answered is .Some((target, qid, val)) {
@@ -216,7 +220,6 @@ pub fn Runtime.submit_internal(
     if effects.wiped_target is .Some(wt) {
         r.pending_wipes.push(wt)
     }
-    r.stopped = false
     effects.reply
 }
 
@@ -225,7 +228,6 @@ pub fn Runtime.record_usage(
     target: viz.core.Target,
     move report: viz.core.server.UsageReport,
 ) -> bool needs { sql.Db } fails { viz.core.server.CostError, Error } {
-    if r.stopped { fail Error.Interrupted }
     r.store.record_usage(target, move report)?
 }
 
@@ -233,30 +235,58 @@ pub fn Runtime.peer_ids(r: Runtime) -> Vec<viz.runtime.wire.PeerId> {
     r.listener.connections()
 }
 
+pub fn Runtime.listener_fd(r: Runtime) -> std.os.BorrowedFd from { r } {
+    r.listener.listener_fd()
+}
+
+pub fn Runtime.peer_poll_entries(r: Runtime) -> Vec<viz.runtime.wire.PeerPollEntry> {
+    r.listener.peer_poll_entries()
+}
+
+priv fn Runtime.has_pending_next(r: Runtime, id: viz.runtime.wire.PeerId) -> bool {
+    for p in r.pending_next {
+        if p.peer == id { return true }
+    }
+    false
+}
+
+priv fn Runtime.clear_pending_next(mut r: Runtime, id: viz.runtime.wire.PeerId) {
+    if r.pending_next.is_empty() { return }
+    r.pending_next = r.pending_next.filter { p => p.peer != id }
+}
+
+pub fn Runtime.next_pending_next_deadline_ns(r: Runtime) -> Option<u64> {
+    let best: Option<u64> = .None
+    for p in r.pending_next {
+        best = match best {
+            .Some(prev) => .Some(std.num.min(prev, p.deadline_ns))
+            .None => .Some(p.deadline_ns)
+        }
+    }
+    best
+}
+
 pub fn Runtime.drop_peer(mut r: Runtime, id: viz.runtime.wire.PeerId) needs { std.sys.Net } {
+    r.clear_pending_next(id)
     r.listener.drop_peer(id)
+}
+
+pub fn Runtime.next_timer_due(r: Runtime) -> Option<viz.core.Timestamp> {
+    r.store.next_timer_due()
 }
 
 pub fn Runtime.tick_timers(
     mut r: Runtime,
     now: viz.core.Timestamp,
 ) -> Vec<(viz.core.Target, viz.core.TimerId)> needs { sql.Db, std.sys.Fs } fails { Error } {
-    if r.stopped { fail .Interrupted }
-    r.stopped = true
-    let fired = r.store.tick_timers(now, mut r.zones)?
-    r.stopped = false
-    fired
+    r.store.tick_timers(now, mut r.zones)?
 }
 
 pub fn Runtime.drain_wakeups(
     mut r: Runtime,
     now: viz.core.Timestamp,
 ) -> Vec<viz.core.Target> needs { sql.Db } fails { Error } {
-    if r.stopped { fail .Interrupted }
-    r.stopped = true
-    let targets = r.store.drain_wakeups(now)?
-    r.stopped = false
-    targets
+    r.store.drain_wakeups(now)?
 }
 
 pub fn Runtime.close(move r: Runtime) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
@@ -264,13 +294,20 @@ pub fn Runtime.close(move r: Runtime) needs { std.sys.Net, std.sys.Fs } fails { 
     listener.close()?
 }
 
-pub fn Runtime.accept(mut r: Runtime, now_ns: u64 = 0u64) -> viz.runtime.wire.PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.runtime.wire.Error } {
-    if r.stopped { fail .Closed }
+pub fn Runtime.accept(mut r: Runtime, now_ns: u64 = 0u64) -> viz.runtime.wire.PeerId needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     r.listener.accept(now_ns)?
 }
 
 pub fn Runtime.sweep_stalled_peers(mut r: Runtime, now_ns: u64) -> Vec<viz.runtime.wire.PeerId> needs { std.sys.Net } {
-    r.listener.sweep_stalled(now_ns)
+    // Keep peers currently waiting in long-poll `.Next` from being treated as idle zombies.
+    for p in r.pending_next {
+        r.listener.touch_peer(p.peer, now_ns)
+    }
+    let dropped = r.listener.sweep_stalled(now_ns)
+    for id in dropped {
+        r.clear_pending_next(id)
+    }
+    dropped
 }
 
 pub fn Runtime.snapshot(r: Runtime) -> viz.core.Snapshot {
@@ -298,16 +335,12 @@ priv fn Runtime.commit_plan(
     move plan: viz.core.server.DeliveryPlan,
     binding: Option<Binding> = .None,
 ) needs { sql.Db } fails { Error } {
-    if r.stopped { fail .Interrupted }
-    r.stopped = true
     let changed = persist_delivery_plan(r.store, plan, binding) catch { _ => fail .Storage }
     if !changed { fail .Stale }
     if !r.store.state.commit_delivery(move plan) { fail .Stale }
-    r.stopped = false
 }
 
 pub fn Runtime.ask_question(mut r: Runtime, target: viz.core.Target, kind: viz.core.QuestionKind, now: viz.core.Timestamp) -> viz.core.QuestionId needs { sql.Db } fails { Error } {
-    if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_ask_question(target, kind, now) else { fail .Unavailable }
     let .Some(q) = plan.asked_question() else { fail .Unavailable }
     let qid = q.id
@@ -316,25 +349,21 @@ pub fn Runtime.ask_question(mut r: Runtime, target: viz.core.Target, kind: viz.c
 }
 
 pub fn Runtime.withdraw_question(mut r: Runtime, target: viz.core.Target, id: viz.core.QuestionId) needs { sql.Db } fails { Error } {
-    if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_withdraw_question(target, id) else { return }
     r.commit_plan(move plan)?
 }
 
 pub fn Runtime.cancel_all_pending_questions(mut r: Runtime) needs { sql.Db } fails { Error } {
-    if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_cancel_all_pending_questions() else { return }
     r.commit_plan(move plan)?
 }
 
 pub fn Runtime.dispatch_queued(mut r: Runtime, target: viz.core.Target, id: viz.core.QueueId, now: viz.core.Timestamp) needs { sql.Db } fails { Error } {
-    if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_dispatch_queued(target, id, now) else { fail .Unavailable }
     r.commit_plan(move plan)?
 }
 
 pub fn Runtime.resolve_steering(mut r: Runtime, target: viz.core.Target, id: viz.core.QueueId, outcome: viz.core.server.SteeringOutcome, note: str = "") needs { sql.Db } fails { Error } {
-    if r.stopped { fail .Interrupted }
     let .Ok(plan) = try r.store.state.plan_resolve_steering(target, id, outcome, note) else { fail .Unavailable }
     r.commit_plan(move plan)?
 }
@@ -405,6 +434,41 @@ priv fn handle_cleanup_blobs(
     .BlobsCleaned { removed: unlinked, retained }
 }
 
+priv fn Runtime.poll_next_response(r: Runtime, since: viz.core.SyncSeq) -> viz.runtime.wire.Response {
+    match r.store.state.deltas_since(since) {
+        .Some((_, deltas)) if deltas.is_empty() => .Idle
+        .Some((to_seq, deltas)) => .Events { from_seq: since, to_seq, deltas }
+        .None => .Snapshot(r.snapshot())
+    }
+}
+
+/// Completes any held long-poll `.Next` requests whose deltas are now ready or whose
+/// wait deadline has elapsed. Returns `true` if any peer was answered or pruned.
+pub fn Runtime.flush_pending_next(mut r: Runtime, mono_now_ns: u64) -> bool needs { std.sys.Net } {
+    if r.pending_next.is_empty() { return false }
+    let remaining: Vec<PendingNext> = []
+    let progressed = false
+    let pending = std.mem.replace(mut r.pending_next, [])
+    for p in pending {
+        if !r.listener.is_peer_live(p.peer) {
+            progressed = true
+            continue
+        }
+        let resp = r.poll_next_response(p.cursor)
+        if !(resp is .Idle) {
+            r.write_peer_response(p.peer, resp, mono_now_ns)
+            progressed = true
+        } else if mono_now_ns >= p.deadline_ns {
+            r.write_peer_response(p.peer, .Idle, mono_now_ns)
+            progressed = true
+        } else {
+            remaining.push(p)
+        }
+    }
+    r.pending_next = remaining
+    progressed
+}
+
 /// Authoritative request dispatcher shared by Unix socket peers (`Runtime.step`) and framed harnesses.
 pub fn Runtime.handle_request(
     mut r: Runtime,
@@ -412,7 +476,6 @@ pub fn Runtime.handle_request(
     now: viz.core.Timestamp,
     cursor: Option<viz.core.SyncSeq> = .None,
 ) -> viz.runtime.wire.Response needs { sql.Db, std.sys.Fs } fails { Error, viz.runtime.wire.Error } {
-    if r.stopped { fail Error.Interrupted }
     match req {
         .Hello(version) => {
             if version != viz.runtime.wire.VERSION { return .Incompatible }
@@ -424,18 +487,14 @@ pub fn Runtime.handle_request(
             .Page(page)
         }
         .Subscribe => .Snapshot(r.snapshot())
-        .Next => {
+        .Next { .. } => {
             let .Some(since) = cursor else { fail viz.runtime.wire.Error.OutOfOrder }
-            match r.store.state.deltas_since(since) {
-                .Some((_, deltas)) if deltas.is_empty() => .Idle
-                .Some((to_seq, deltas)) => .Events { from_seq: since, to_seq, deltas }
-                .None => .Snapshot(r.snapshot())
-            }
+            r.poll_next_response(since)
         }
         .Usage(scope) => .Usage(r.store.state.usage_report(scope))
         .Connectors => .Connectors(r.connector_statuses())
         .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. } => {
-            .DiscordError("Discord connector unavailable on this server")
+            .DiscordError { kind: .Refused, message: "Discord connector unavailable on this server" }
         }
         .PutBlob { bytes, filename, mime } => handle_put_blob(r.blobs, bytes.view_of(), filename, mime, now)?
         .GetBlob(digest) => handle_get_blob(r.blobs, digest)?
@@ -451,24 +510,49 @@ pub fn Runtime.handle_request(
     }
 }
 
-// Pump a single peer without waiting for input or buffering output.
-// Any framing or write failure retires that peer only.
-pub fn Runtime.step(mut r: Runtime, id: viz.runtime.wire.PeerId, now: viz.core.Timestamp, mono_now_ns: u64 = 0u64) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.runtime.wire.Error } {
-    if r.stopped { fail .Interrupted }
-    errdefer r.listener.drop_peer(id)
-    let .Some(req) = r.listener.read(id, mono_now_ns)? else { return false }
-    let cursor: Option<viz.core.SyncSeq> = if req is .Next { r.listener.peer_cursor(id)? } else { .None }
+/// Shared single-peer request completion path (handles long-poll `.Next` holding,
+/// `Incompatible` rejection, and immediate wire response writes).
+priv fn Runtime.finish_peer_request(
+    mut r: Runtime,
+    id: viz.runtime.wire.PeerId,
+    req: viz.runtime.wire.Request,
+    now: viz.core.Timestamp,
+    mono_now_ns: u64,
+) needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.runtime.wire.Error } {
+    let wait_ms: u64 = if req is .Next { wait_ms: w } { w } else { 0u64 }
+    let cursor: Option<viz.core.SyncSeq> = if req is .Next { .. } { r.listener.peer_cursor(id)? } else { .None }
     let response = r.handle_request(req, now, cursor)?
+    if response is .Idle && wait_ms > 0u64 {
+        if cursor is .Some(since) {
+            let deadline_ns = std.u64.saturating_add(mono_now_ns, wait_ms.saturating_mul(1_000_000u64))
+            r.pending_next.push(PendingNext { peer: id, cursor: since, deadline_ns })
+            return
+        }
+    }
     if response == .Incompatible {
         r.listener.write(id, .Incompatible, mono_now_ns)?
-        fail viz.runtime.wire.Error.Incompatible
+        fail viz.runtime.wire.Error.Incompatible("protocol version incompatible")
     }
     r.listener.write(id, response, mono_now_ns)?
+}
+
+// Pump a single peer without waiting for input or buffering output.
+// Any framing or write failure retires that peer only.
+pub fn Runtime.step(
+    mut r: Runtime,
+    id: viz.runtime.wire.PeerId,
+    now: viz.core.Timestamp,
+    mono_now_ns: u64 = 0u64,
+) -> bool needs { sql.Db, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.runtime.wire.Error } {
+    if r.has_pending_next(id) { return false }
+    errdefer r.drop_peer(id)
+    let .Some(req) = r.listener.read(id, mono_now_ns)? else { return false }
+    r.finish_peer_request(id, req, now, mono_now_ns)?
     true
 }
 
 /// Pumps one peer request, routing explicit `DiscordSend`/`DiscordRead`/`DiscordReact` RPCs
-/// asynchronously through `discord` without blocking the server event loop.
+/// asynchronously through `discord` and sharing the exact `finish_peer_request` path for all other requests.
 pub fn Runtime.step_with_discord(
     mut r: Runtime,
     id: viz.runtime.wire.PeerId,
@@ -477,11 +561,8 @@ pub fn Runtime.step_with_discord(
     now: viz.core.Timestamp,
     mono_now_ns: u64 = 0u64,
 ) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Net, std.sys.Fs } fails { std.sys.IoError, Error, viz.runtime.wire.Error } {
-    if r.stopped { fail .Interrupted }
-    // Preserve strict per-peer request/response ordering: hold this peer's input while
-    // it has an outstanding deferred Discord RPC so later responses can never overtake it.
-    if discord.has_pending_rpc_for_peer(id) { return false }
-    errdefer r.listener.drop_peer(id)
+    if r.has_pending_next(id) || discord.has_pending_rpc_for_peer(id) { return false }
+    errdefer r.drop_peer(id)
     let .Some(req) = r.listener.read(id, mono_now_ns)? else { return false }
     if req is .DiscordSend { .. } | .DiscordRead { .. } | .DiscordReact { .. } {
         if discord.start_peer_rpc(id, req, r, ops, mono_now_ns) is .Some(immediate) {
@@ -489,13 +570,7 @@ pub fn Runtime.step_with_discord(
         }
         return true
     }
-    let cursor: Option<viz.core.SyncSeq> = if req is .Next { r.listener.peer_cursor(id)? } else { .None }
-    let response = r.handle_request(req, now, cursor)?
-    if response == .Incompatible {
-        r.listener.write(id, .Incompatible, mono_now_ns)?
-        fail viz.runtime.wire.Error.Incompatible
-    }
-    r.listener.write(id, response, mono_now_ns)?
+    r.finish_peer_request(id, req, now, mono_now_ns)?
     true
 }
 

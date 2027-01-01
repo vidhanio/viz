@@ -102,7 +102,7 @@ fn timer_command(
     json: bool,
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match action {
         .Add { at, after, thread, prompt } => {
             let t = c.locate(thread.as_key())?
@@ -112,16 +112,16 @@ fn timer_command(
                     let now_i64 = std.sys.Clock.wall().ns
                     let now_ns: u64 = if now_i64 < 0i64 { 0u64 } else { now_i64.to_u64() }
                     let max_ns = std.i64.MAX.to_u64()
-                    if dur.nanos > max_ns - now_ns { fail .Refused }
+                    if dur.nanos > max_ns - now_ns { fail .Denied(.Invalid) }
                     now_ns + dur.nanos
                 }
-                _ => fail .Refused
+                _ => fail .Denied(.Invalid)
             }
             let cmd = c.issue(.AddTimerOnce { thread: t.thread, due_at: viz.core.Timestamp { value: due_ns }, prompt: prompt.clone() })
             link.perform(mut c, cmd)?
-            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
+            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
-            let .Some(.Timer(timer_id)) = resolved.allocated else { fail .Lost }
+            let .Some(.Timer(timer_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
             let timers = collect_timers(c, .Some(t.thread.value))
             let created: Option<TimerJson> = for item in timers {
                 if item.id == timer_id.value { break .Some(item.clone()) }
@@ -145,9 +145,9 @@ fn timer_command(
                 prompt: prompt.clone(),
             })
             link.perform(mut c, cmd)?
-            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Lost }
+            let .Some(resolved) = c.take_outcome(cmd.id) else { fail .Transport(.Closed("")) }
             refresh_to_sync(mut link, mut c, resolved.sync_seq)?
-            let .Some(.Timer(timer_id)) = resolved.allocated else { fail .Lost }
+            let .Some(.Timer(timer_id)) = resolved.allocated else { fail .Transport(.Closed("")) }
             let timers = collect_timers(c, .Some(t.thread.value))
             let updated: Option<TimerJson> = for item in timers {
                 if item.id == timer_id.value { break .Some(item.clone()) }
@@ -175,7 +175,7 @@ fn timer_command(
             let cmd = match (id, name) {
                 (.Some(tid), .None) => c.issue(.CancelTimer { thread: t.thread, id: viz.core.TimerId { value: tid.value } })
                 (.None, .Some(tname)) => c.issue(.CancelNamedTimer { thread: t.thread, name: tname.inner.clone() })
-                _ => fail .Refused
+                _ => fail .Denied(.Invalid)
             }
             link.perform(mut c, cmd)?
             refresh_after_perform(mut link, mut c, cmd.id)?

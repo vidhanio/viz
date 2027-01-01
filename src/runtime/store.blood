@@ -750,7 +750,7 @@ priv fn persist_delivery_plan(
     let action = plan.action_view()
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         let changed = match action {
-            .Attempt(_, _) | .Finish(_) => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
+            .Attempt(_, _) => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
             .Advance(_, _, _, _, _, _, _) | .ResolveSteering(_, _, _, _) | .WithdrawQuestion(_, _) | .CancelAllPendingQuestions => {
                 tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND version=$version AND instance=$token")?
             }
@@ -778,12 +778,6 @@ priv fn persist_delivery_plan(
                 let session = "${op.session.value}"
                 let sequence = "${op.sequence}"
                 let n = tx.exec(sql"UPDATE turns SET attempted=1 WHERE session=$session AND sequence=$sequence")?
-                if n != 1 { fail .Decode }
-            }
-            .Finish(done) => {
-                let session = "${done.id.session.value}"
-                let sequence = "${done.id.sequence}"
-                let n = tx.exec(sql"UPDATE turns SET pending=0 WHERE session=$session AND sequence=$sequence")?
                 if n != 1 { fail .Decode }
             }
             .Advance(owner, change, resolved_status, next_queue, halts_target, cancels_q, updated_watches) => {
@@ -888,16 +882,6 @@ priv fn persist_delivery_plan(
     })?
 }
 
-priv struct Proposal {
-    priv command: viz.core.Command
-    priv command_hash: Option<viz.core.CommandHash> = .None
-    priv plan: viz.core.server.Plan
-    priv now: viz.core.Timestamp
-    priv directory_ok: bool
-    priv repeating_next_due: Option<viz.core.Timestamp> = .None
-    priv blobs: viz.core.server.BlobCheck = .Available
-}
-
 priv fn compute_wipe_next_entry_pos(cmd: viz.core.Command) -> Option<u64> needs { sql.Db } fails { sql.Error } {
     match cmd.intent {
         .Wipe(thread) => {
@@ -917,29 +901,6 @@ priv fn lookup_existing_receipt(s: Store, id: viz.core.Operation) -> Option<viz.
     load_receipt(id)?
 }
 
-priv fn prepare_with_blobs(
-    s: Store,
-    cmd: viz.core.Command,
-    now: viz.core.Timestamp,
-    directory_ok: bool,
-    repeating_next_due: Option<viz.core.Timestamp>,
-    blobs: viz.core.server.BlobCheck,
-    next_entry_pos: Option<u64> = .None,
-    existing_receipt: Option<viz.core.server.StoredReceipt> = .None,
-    command_hash: Option<viz.core.CommandHash> = .None,
-) -> Proposal fails { viz.runtime.wire.Error } {
-    let plan = s.state.decide(cmd, now, viz.core.server.DecideContext {
-        directory_ok,
-        repeating_next_due,
-        blobs,
-        next_entry_pos,
-        existing_receipt: existing_receipt.clone(),
-        command_hash,
-    })
-    if plan.reply_view().result == .Refused(.Capacity) { fail .Limit }
-    Proposal { command: cmd.clone(), command_hash, plan, now, directory_ok, repeating_next_due, blobs }
-}
-
 priv struct SubmitEffects {
     priv reply: viz.core.Reply
     priv answered: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = .None
@@ -947,58 +908,59 @@ priv struct SubmitEffects {
     priv wiped_target: Option<viz.core.Target> = .None
 }
 
-priv fn submit_with_effects(mut s: Store, move first: Proposal) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
-    let proposal = move first
-    loop {
-        let version = proposal.plan.version()
-        if proposal.plan.records() {
-            let deleted_scope: Option<viz.core.Scope> = .None
-            let added_timer: Option<viz.core.TimerInfo> = .None
-            let removed_timer: Option<viz.core.TimerId> = .None
-            let answered: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = .None
-            let cancelled_task: Option<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = .None
-            let wiped_target: Option<viz.core.Target> = .None
-            if proposal.plan.effect_view() is .Some(eff) {
-                match eff {
-                    .Delete { target, .. } => deleted_scope = .Some(target.to_scope())
-                    .UpsertTimer { timer, replaced, .. } => {
-                        added_timer = .Some(timer.clone())
-                        removed_timer = replaced
-                    }
-                    .CancelTimer { id, .. } => removed_timer = .Some(id)
-                    .AnswerQuestion { target, question, value, .. } => answered = .Some((target, question, value.clone()))
-                    .CancelTask { target, task, kind, session_gen, .. } => cancelled_task = .Some((target, task.clone(), kind, session_gen))
-                    .WipeThread { target, .. } => wiped_target = .Some(target)
-                    _ => {}
-                }
-            }
-            if persist_command_plan(s, proposal.plan)? {
-                let .Some(commit) = s.state.commit(move proposal.plan) else { fail .Stale }
-                if commit.reply.result is .Accepted(_) {
-                    if deleted_scope is .Some(scope) {
-                        s.timers.cancel_scope(scope)
-                    }
-                    if removed_timer is .Some(old_id) {
-                        let _ = s.timers.cancel(old_id)
-                    }
-                    if added_timer is .Some(timer) {
-                        s.timers.apply_upsert(timer) catch { _ => fail .Stale }
-                    }
-                    return SubmitEffects { reply: commit.reply, answered, cancelled_task, wiped_target }
-                }
-                return SubmitEffects { reply: commit.reply }
-            }
-        } else if version == s.state.version() {
-            return SubmitEffects { reply: proposal.plan.reply() }
-        }
-        // The exclusive writer owns the current committed projection.
-        // A database mismatch with no intervening local commit is fatal.
-        if version == s.state.version() { fail .Stale }
-        let retry_cmd = proposal.command.clone()
-        let next_entry_pos = compute_wipe_next_entry_pos(retry_cmd)?
-        let existing_receipt = lookup_existing_receipt(s, retry_cmd.id)?
-        proposal = prepare_with_blobs(s, retry_cmd, proposal.now, proposal.directory_ok, proposal.repeating_next_due, proposal.blobs, next_entry_pos, existing_receipt, proposal.command_hash)?
+/// Exclusive single-writer command submission (protected by `StoreLock`):
+/// pure `State.decide` -> atomic SQLite transaction -> `State.commit`.
+priv fn submit_with_effects(
+    mut s: Store,
+    cmd: viz.core.Command,
+    now: viz.core.Timestamp,
+    directory_ok: bool,
+    repeating_next_due: Option<viz.core.Timestamp>,
+    blobs: viz.core.server.BlobCheck,
+    command_hash: Option<viz.core.CommandHash> = .None,
+) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
+    let next_entry_pos = compute_wipe_next_entry_pos(cmd)?
+    let existing_receipt = lookup_existing_receipt(s, cmd.id)?
+    let plan = s.state.decide(cmd, now, viz.core.server.DecideContext {
+        directory_ok,
+        repeating_next_due,
+        blobs,
+        next_entry_pos,
+        existing_receipt,
+        command_hash,
+    })
+    if plan.reply_view().result == .Refused(.Capacity) { fail viz.runtime.wire.Error.Limit }
+    if !plan.records() {
+        return SubmitEffects { reply: plan.reply() }
     }
+    let prune_timers = false
+    let removed_timer: Option<viz.core.TimerId> = .None
+    let answered: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = .None
+    let cancelled_task: Option<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = .None
+    let wiped_target: Option<viz.core.Target> = .None
+    if plan.effect_view() is .Some(eff) {
+        match eff {
+            .Delete { .. } => prune_timers = true
+            .UpsertTimer { replaced, .. } => removed_timer = replaced
+            .CancelTimer { id, .. } => removed_timer = .Some(id)
+            .AnswerQuestion { target, question, value, .. } => answered = .Some((target, question, value.clone()))
+            .CancelTask { target, task, kind, session_gen, .. } => cancelled_task = .Some((target, task.clone(), kind, session_gen))
+            .WipeThread { target, .. } => wiped_target = .Some(target)
+            _ => {}
+        }
+    }
+    if !persist_command_plan(s, plan)? { fail Error.Stale }
+    let .Some(commit) = s.state.commit(move plan) else { fail Error.Stale }
+    if commit.reply.result is .Accepted(_) {
+        if removed_timer is .Some(old_id) {
+            s.timers.forget_timer(old_id)
+        }
+        if prune_timers {
+            s.timers.prune_absent(s.state.snapshot_view().timers.view_of())
+        }
+        return SubmitEffects { reply: commit.reply, answered, cancelled_task, wiped_target }
+    }
+    SubmitEffects { reply: commit.reply }
 }
 
 priv fn compute_repeating_due(
@@ -1016,12 +978,16 @@ priv fn compute_repeating_due(
     }
 }
 
+fn Store.next_timer_due(s: Store) -> Option<viz.core.Timestamp> {
+    next_timer_due_in(s.state.snapshot_view().timers.view_of())
+}
+
 fn Store.tick_timers(
     mut s: Store,
     now: viz.core.Timestamp,
     mut zones: Map<str, time.TimeZone>,
 ) -> Vec<(viz.core.Target, viz.core.TimerId)> needs { sql.Db, std.sys.Fs } fails { Error } {
-    let .Some(next_due) = s.timers.next_due() else { return [] }
+    let .Some(next_due) = s.next_timer_due() else { return [] }
     if next_due.value > now.value { return [] }
     let needed_tzs: Vec<str> = []
     for timer in s.state.snapshot_view().timers {
@@ -1042,7 +1008,8 @@ fn Store.tick_timers(
     }
     let fired: Vec<(viz.core.Target, viz.core.TimerId)> = []
     loop {
-        let .Some(fire_plan) = s.timers.next_fire_plan(now, zones, skipped) else { break }
+        let fire_plan_opt = s.timers.next_fire_plan(s.state.snapshot_view().timers.view_of(), now, zones, skipped)
+        let .Some(fire_plan) = fire_plan_opt else { break }
         let .Ok(plan) = try s.state.plan_fire_timer(
             fire_plan.key.timer,
             fire_plan.key.scheduled_at,

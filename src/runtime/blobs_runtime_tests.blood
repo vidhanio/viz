@@ -22,8 +22,7 @@ priv fn rt_blob_submit(
     cmd: viz.core.Command,
     now: viz.core.Timestamp,
 ) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error, viz.runtime.wire.Error } {
-    let proposal = prepare(store, cmd, now, true, .None)?
-    submit(mut store, move proposal)?
+    submit_cmd(mut store, cmd, now, true, .None)?
 }
 
 @tag("host")
