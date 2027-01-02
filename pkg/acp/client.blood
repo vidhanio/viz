@@ -68,7 +68,7 @@ pub struct Client {
     pub last_message: Option<MessageId> = .None
     pub tokens: Option<Tokens> = .None
     pub info: Option<Identity> = .None
-    priv session: str = ""
+    priv session: Option<SessionId> = .None
     priv cancelling: bool = false
 }
 
@@ -230,7 +230,8 @@ pub fn Client.prompt_blocks(mut c: Client, blocks: [PromptBlock]) -> Call fails 
         }
     }
     if wire.is_empty() { fail .Malformed }
-    let params = PromptBlocksParams { session_id: c.session.clone(), prompt: move wire }
+    let .Some(session) = c.session else { fail .Busy }
+    let params = PromptBlocksParams { session_id: session.value.clone(), prompt: move wire }
     let frame = c.request("session/prompt", params, .Working)?
     c.last_message = .None
     c.tokens = .None
@@ -241,7 +242,8 @@ pub fn Client.prompt_blocks(mut c: Client, blocks: [PromptBlock]) -> Call fails 
 pub fn Client.cancel(mut c: Client, request: RequestId) -> str fails { Error } {
     if request.value != c.primary || !(c.phase is .Working | .Inserted) { fail .Mismatch }
     if c.cancelling { fail .Busy }
-    let .Ok(note) = try jsonrpc.Notification.with_params("session/cancel", SessionParams { session_id: c.session.clone() }) else { fail .Malformed }
+    let .Some(session) = c.session else { fail .Mismatch }
+    let .Ok(note) = try jsonrpc.Notification.with_params("session/cancel", SessionParams { session_id: session.value.clone() }) else { fail .Malformed }
     let .Ok(frame) = try jsonrpc.encode_notification(note) else { fail .Malformed }
     c.pending.clear()
     c.cancelling = true
@@ -254,7 +256,7 @@ pub fn Client.disconnect(mut c: Client) -> Error {
     c.offers = Offers { modes: .None }
     c.last_message = .None
     c.tokens = .None
-    c.session = ""
+    c.session = .None
     c.cancelling = false
     c.phase = .Closed
     .Transport
@@ -288,7 +290,7 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
         }
         .Closing | .Deleting => {
             let closed = c.phase is .Closing
-            c.session = ""
+            c.session = .None
             c.pending.clear()
             c.offers = Offers { modes: .None }
             c.last_message = .None
@@ -313,7 +315,7 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
             if session.value.is_empty() { fail .Malformed }
             if opt_non_null_str(value, "sessionId")? is .Some(actual) && actual != session.value { fail .Mismatch }
             c.offers = value.decode<Offers>()?
-            c.session = session.value.clone()
+            c.session = .Some(session.clone())
             c.phase = .Idle
             .Opened(session)
         }
@@ -340,7 +342,8 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
         if id != old.value { fail .Mismatch }
         return .Replay(change)
     }
-    if id != c.session || id.is_empty() { fail .Mismatch }
+    let .Some(session) = c.session else { fail .Mismatch }
+    if id.is_empty() || id != session.value { fail .Mismatch }
     if change.update is .Config(opts) {
         c.offers.config_options = opts.clone()
     }

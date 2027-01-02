@@ -262,8 +262,9 @@ priv fn rollback_worktree_inner(
         }
     }
 
-    // 3. Remove exclusively through `git worktree remove --force` (never recursive `remove_tree`).
-    match (try run_git_cmd(["-C", repo_root.path.clone(), "worktree", "remove", "--force", "--", worktree_path.clone()])) {
+    // 3. Remove exclusively through `git worktree remove` without `--force` (never recursive `remove_tree`),
+    //    so dirty worktrees are preserved for recovery.
+    match (try run_git_cmd(["-C", repo_root.path.clone(), "worktree", "remove", "--", worktree_path.clone()])) {
         .Ok(out) => match out.status {
             .Code { code: 0u8 } => {}
             status => {
@@ -298,8 +299,9 @@ priv fn rollback_worktree_inner(
 }
 
 /// Safely rolls back an unadmitted worktree: verifies linked worktree ownership and
-/// unchanged branch tip OID, removes via `git worktree remove --force` (never `remove_tree`),
-/// and atomically deletes the branch only if its tip still equals `base_oid`.
+/// unchanged branch tip OID, removes via `git worktree remove` without `--force`
+/// (refusing dirty worktrees so uncommitted or untracked files are preserved, never
+/// `remove_tree`), and atomically deletes the branch only if its tip still equals `base_oid`.
 pub fn UnadmittedWorktree.rollback(move token: UnadmittedWorktree) needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { WorktreeRollbackError } {
     let UnadmittedWorktree { repo_root, created, base_oid } = move token
     rollback_worktree_inner(repo_root, created.path.path, created.branch, base_oid)?

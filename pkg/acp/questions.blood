@@ -81,7 +81,8 @@ fn Client.ask(mut c: Client, request: jsonrpc.Request) -> Event fails { Error, s
     let scope: Option<Scope> = .None
     if request.method == "session/request_permission" || request.method == "elicitation/create" {
         if opt_non_null_str(p, "sessionId")? is .Some(id) {
-            if id.is_empty() || id != c.session || opt_non_null(p, "requestId")?.is_some() { fail .Mismatch }
+            let .Some(session) = c.session else { fail .Mismatch }
+            if id.is_empty() || id != session.value || opt_non_null(p, "requestId")?.is_some() { fail .Mismatch }
             scope = .Some(.Session(SessionId { value: id.clone() }))
         } else {
             let id = p.field("requestId")?.as_i64()?

@@ -72,7 +72,11 @@ priv fn wt_git_must(cwd: str, args: [str]) -> str needs { std.sys.Env, std.sys.P
 @tag("host")
 test "worktree succeeds with LFS/SSH git config, resolves RepoRoot, and enforces rollback guards" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
-        let dir = std.r#test.TempDir.with_prefix("viz-wt-")?
+        let env_patch = std.sys.EnvPatch.new()
+            .set("GIT_CONFIG_NOSYSTEM", "1")?
+            .set("GIT_CONFIG_GLOBAL", "/dev/null")?
+        provide { std.sys.Env.Overlay(move env_patch) } {
+            let dir = std.r#test.TempDir.with_prefix("viz-wt-")?
         defer std.r#test.TempDir.close(move dir)?
 
         let repo = dir.join("repo")?
@@ -177,5 +181,84 @@ test "worktree succeeds with LFS/SSH git config, resolves RepoRoot, and enforces
         assert !std.sys.Fs.exists(wt_loser)?
         assert std.sys.Fs.exists(std.path.join(wt_ok, "asset.lfs"))?
         assert wt_git_run(repo, ["rev-parse", "--verify", "refs/heads/feat/lfs-ok"])?.status == .Code { code: 0u8 }
+
+        // 7. Dirty rollback refusals: modified tracked, staged, and untracked files must
+        //    all cause rollback to fail while preserving file contents, worktree dir, and branch.
+        // 7a. Modified tracked file.
+        let wt_mod = dir.join("wt-dirty-mod")?
+        let tok_mod = create_unadmitted_worktree(root_from_sub, wt_mod, BranchName.parse("feat/dirty-mod")?)?
+        let mod_file = std.path.join(wt_mod, "nested/sub/file.txt")
+        let mod_written = (try std.sys.write_text(mod_file, "modified-content\n")).is_ok()
+        let rb_mod = try UnadmittedWorktree.rollback(move tok_mod)
+        assert mod_written && rb_mod is .Err(_)
+        assert std.sys.Fs.read_text(mod_file)? == "modified-content\n"
+        assert std.sys.Fs.exists(wt_mod)?
+        assert wt_git_run(repo, ["rev-parse", "--verify", "refs/heads/feat/dirty-mod"])?.status == .Code { code: 0u8 }
+
+        // 7b. Staged change.
+        let wt_staged = dir.join("wt-dirty-staged")?
+        let tok_staged = create_unadmitted_worktree(root_from_sub, wt_staged, BranchName.parse("feat/dirty-staged")?)?
+        let staged_file = std.path.join(wt_staged, "staged.txt")
+        let staged_ok = match (try {
+            std.sys.write_text(staged_file, "staged-content\n")?
+            let a = wt_git_run(wt_staged, ["add", "staged.txt"])?
+            a.status == .Code { code: 0u8 }
+        }) {
+            .Ok(ok) => ok
+            .Err(_) => false
+        }
+        let rb_staged = try UnadmittedWorktree.rollback(move tok_staged)
+        assert staged_ok && rb_staged is .Err(_)
+        assert std.sys.Fs.read_text(staged_file)? == "staged-content\n"
+        assert std.sys.Fs.exists(wt_staged)?
+        assert wt_git_run(repo, ["rev-parse", "--verify", "refs/heads/feat/dirty-staged"])?.status == .Code { code: 0u8 }
+
+        // 7c. Untracked file.
+        let wt_untracked = dir.join("wt-dirty-untracked")?
+        let tok_untracked = create_unadmitted_worktree(root_from_sub, wt_untracked, BranchName.parse("feat/dirty-untracked")?)?
+        let untracked_file = std.path.join(wt_untracked, "untracked.txt")
+        let untracked_written = (try std.sys.write_text(untracked_file, "untracked-content\n")).is_ok()
+        let rb_untracked = try UnadmittedWorktree.rollback(move tok_untracked)
+        assert untracked_written && rb_untracked is .Err(_)
+        assert std.sys.Fs.read_text(untracked_file)? == "untracked-content\n"
+        assert std.sys.Fs.exists(wt_untracked)?
+        assert wt_git_run(repo, ["rev-parse", "--verify", "refs/heads/feat/dirty-untracked"])?.status == .Code { code: 0u8 }
+
+        // 8. A failing post-checkout hook that writes an untracked file into the new worktree
+        //    causes create_unadmitted_worktree to fail AND preserves the hook's file, worktree, and branch.
+        let hook_repo = dir.join("hook-repo")?
+        let hooks_dir = dir.join("hooks")?
+        std.sys.Fs.make_dir_all(hook_repo)?
+        std.sys.Fs.make_dir_all(hooks_dir)?
+        let _ = wt_git_must(hook_repo, ["init", "-b", "main"])?
+        std.sys.write_text(std.path.join(hook_repo, "README"), "hook test\n")?
+        let _ = wt_git_must(hook_repo, ["add", "-A"])?
+        let _ = wt_git_must(hook_repo, ["commit", "-m", "initial"])?
+
+        let hook_path = std.path.join(hooks_dir, "post-checkout")
+        std.sys.write_text(hook_path, "#!/bin/sh\nprintf 'hook-data\\n' > hook-artifact.txt\nexit 1\n")?
+        let hook_fd = std.sys.Fs.open(hook_path, .Read)?
+        let mode_res = try std.sys.set_file_mode(hook_fd, 0o755u32)
+        std.sys.Fs.close(move hook_fd)?
+        mode_res?
+        let _ = wt_git_must(hook_repo, ["config", "--local", "core.hooksPath", hooks_dir])?
+
+        let hook_root = RepoRoot.parse(hook_repo)?
+        let wt_hook = dir.join("wt-hook-fail")?
+        match (try create_unadmitted_worktree(hook_root, wt_hook, BranchName.parse("feat/hook-fail")?)) {
+            .Err(.GitCommandFailed { command, stderr, .. }) => {
+                assert command == "git worktree add"
+                assert stderr.contains("cleanup:")
+            }
+            .Err(_) => assert false
+            .Ok(tok) => {
+                let _ = UnadmittedWorktree.commit(move tok)
+                assert false
+            }
+        }
+        assert std.sys.Fs.exists(wt_hook)?
+        assert std.sys.Fs.read_text(std.path.join(wt_hook, "hook-artifact.txt"))? == "hook-data\n"
+        assert wt_git_run(hook_repo, ["rev-parse", "--verify", "refs/heads/feat/hook-fail"])?.status == .Code { code: 0u8 }
+        }
     }
 }

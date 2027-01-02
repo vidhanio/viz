@@ -26,8 +26,9 @@ pub fn Client.steer(mut c: Client, text: str) -> Call fails { Error } {
     if !c.capabilities.steering { fail .Unsupported }
     if !(c.phase is .Working) || c.cancelling { fail .Busy }
     if text.is_empty() { fail .Malformed }
+    let .Some(session) = c.session else { fail .Busy }
     let params = SteeringParams {
-        session_id: c.session.clone(),
+        session_id: session.value.clone(),
         prompt: [WirePromptBlock { kind: "text", text: .Some(text.clone()) }],
     }
     c.side_call("_session/steering", params, .Steering)?

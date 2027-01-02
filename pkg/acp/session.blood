@@ -116,7 +116,8 @@ pub fn Client.list(mut c: Client, cwd: Option<str> = .None, cursor: Option<str> 
 pub fn Client.close(mut c: Client) -> str fails { Error } {
     if !(c.phase is .Idle) { fail .Busy }
     if !c.capabilities.close { fail .Unsupported }
-    c.request("session/close", SessionParams { session_id: c.session.clone() }, .Closing)?
+    let .Some(session) = c.session else { fail .Busy }
+    c.request("session/close", SessionParams { session_id: session.value.clone() }, .Closing)?
 }
 
 pub fn Client.delete(mut c: Client, session: SessionId) -> str fails { Error } {

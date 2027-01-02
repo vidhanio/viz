@@ -366,7 +366,7 @@ impl verify.Sut<AcpObs, AcpAct> for AcpSut {
             side: sut.client.has_side_pending(),
             pending_q: !sut.client.pending.is_empty(),
             cancelling: sut.client.cancelling,
-            session_open: !sut.client.session.is_empty(),
+            session_open: sut.client.session.is_some(),
             ever_closed: sut.ever_closed,
             inv_ok: sut.inv_ok,
         }
