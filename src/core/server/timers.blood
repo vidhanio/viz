@@ -11,6 +11,7 @@ fn State.decide_add_timer_once(
     s.check_thread_writable(target)?
     if due_at.value > std.i64.MAX.to_u64() { fail .Invalid }
     if prompt.trim().is_empty() || prompt.contains("\0") { fail .Invalid }
+    if s.next_timer == std.u64.MAX { fail .Invalid }
     let id = viz.core.TimerId { value: s.next_timer }
     let timer = viz.core.TimerInfo {
         id,
@@ -51,6 +52,8 @@ fn State.decide_set_repeating_timer(
     if spec.cron.trim().is_empty() { fail .Invalid }
     if spec.tz.trim().is_empty() { fail .Invalid }
     let .Some(due) = next_due else { fail .Invalid }
+    if due.value > std.i64.MAX.to_u64() { fail .Invalid }
+    if s.next_timer == std.u64.MAX { fail .Invalid }
 
     let replaced: Option<viz.core.TimerId> = .None
     for item in s.snapshot.timers {
@@ -146,9 +149,9 @@ pub fn State.plan_fire_timer(
     if next_entry is .Some(updated) {
         if updated.id != timer_id || updated.target != existing.target { fail NotFound {} }
     }
-    // Defer one-shot timers on halted (non-archived) threads instead of silently deleting them
+    // Defer one-shot timers on halted or paused (non-archived) threads instead of silently deleting them
     // without dispatching; Store.tick_timers records them in its skipped set until the thread resumes.
-    if enqueue && existing.kind is .Once { .. } && !s.thread_archived(existing.target) && s.thread_halted(existing.target) {
+    if enqueue && existing.kind is .Once { .. } && !s.thread_archived(existing.target) && (s.thread_halted(existing.target) || s.snapshot.catalog.suppresses_wakeup(existing.target)) {
         fail NotFound {}
     }
 

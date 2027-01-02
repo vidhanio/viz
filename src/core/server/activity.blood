@@ -2,6 +2,7 @@ namespace viz.core.server
 
 /// Records or updates a live tool/terminal task tagged with session provenance.
 pub fn State.record_task(mut s: State, move task: viz.core.BackgroundTask) {
+    if !s.snapshot.catalog.has_thread(task.target) { return }
     let (stored, changed) = s.snapshot.upsert_task(move task)
     if changed {
         s.push_delta(.Task(stored))
@@ -77,7 +78,7 @@ pub fn State.retire_session_tasks(
 
 /// Appends an agent notice or unsolicited background output attributed to its originating session.
 pub fn State.record_notice(mut s: State, move notice: viz.core.NoticeEntry) {
-    if notice.title.is_empty() { return }
+    if notice.title.is_empty() || !s.snapshot.catalog.has_thread(notice.target) { return }
     s.snapshot.push_notice(notice.clone())
     s.push_delta(.Notice(move notice))
 }
@@ -90,6 +91,7 @@ pub fn State.set_commands(
     session_gen: viz.core.SessionGen,
     commands: [(str, str)],
 ) {
+    if !s.snapshot.catalog.has_thread(target) { return }
     let added: Vec<viz.core.AgentCommandInfo> = []
     for (name, description) in commands {
         if name.trim().is_empty() { continue }
@@ -185,9 +187,14 @@ fn State.validate_question_answer(
             }
             .Form { schema_summary, .. } => {
                 let .FormSubmit(fields) = value else { fail .Invalid }
+                let seen = Set.new<str>()
                 for (k, v) in fields {
                     if k.trim().is_empty() || k.contains("\0") { fail .Invalid }
+                    if !seen.insert(k.clone()) { fail .Invalid }
                     if !v.matches_schema_type(schema_summary, k) { fail .Invalid }
+                }
+                for req_key in viz.core.schema_required_fields(schema_summary) {
+                    if !seen.contains(req_key) { fail .Invalid }
                 }
                 .Answered
             }

@@ -995,4 +995,21 @@ test "P1-8: typed form parsing and server-side schema validation" {
     assert(s.has_pending_question(t1))
     assert(arch_apply(mut s, m, 3, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("count", .Int(3)), ("enabled", .Bool(true))]) }).result is .Accepted(_))
     assert(!s.has_pending_question(t1))
+
+    // Required fields and duplicate key rejection.
+    let req_schema = "{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"}},\"required\":[\"host\",\"port\"],\"additionalProperties\":false}"
+    let rqplan = s.plan_ask_question(t1, .Form { message: "Server", schema_summary: req_schema.clone() }, q_ts(4))?
+    let .Some(rq) = rqplan.asked_question() else { assert false; return }
+    assert(s.commit_delivery(move rqplan))
+    // Missing required field "port".
+    assert(arch_apply(mut s, m, 4, .Answer { thread: t1.thread, question: rq.id, value: .FormSubmit([("host", .Str("localhost"))]) }).result == .Refused(.Invalid))
+    // Duplicate key "host".
+    assert(arch_apply(mut s, m, 5, .Answer { thread: t1.thread, question: rq.id, value: .FormSubmit([("host", .Str("a")), ("host", .Str("b")), ("port", .Int(80))]) }).result == .Refused(.Invalid))
+    // Disallowed extra property when additionalProperties is false.
+    assert(arch_apply(mut s, m, 6, .Answer { thread: t1.thread, question: rq.id, value: .FormSubmit([("host", .Str("localhost")), ("port", .Int(80)), ("extra", .Str("x"))]) }).result == .Refused(.Invalid))
+    assert((try viz.core.FormValue.parse_fields_for_schema(req_schema, [("extra", "x")])).is_err())
+    assert(s.has_pending_question(t1))
+    // Complete valid submission succeeds.
+    assert(arch_apply(mut s, m, 7, .Answer { thread: t1.thread, question: rq.id, value: .FormSubmit([("host", .Str("localhost")), ("port", .Int(80))]) }).result is .Accepted(_))
+    assert(!s.has_pending_question(t1))
 }

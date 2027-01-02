@@ -166,7 +166,8 @@ priv fn State.enqueue_effect(
     note: str,
     revision: viz.core.Revision,
     now: viz.core.Timestamp,
-) -> PlanEffect {
+) -> PlanEffect fails { viz.core.Refusal } {
+    if s.next_queue == std.u64.MAX { fail .Invalid }
     let item = viz.core.QueueItem {
         id: viz.core.QueueId { value: s.next_queue },
         target,
@@ -195,25 +196,30 @@ fn State.decide_send(
     s.check_thread_writable(target)?
     validate_prompt_and_attachments(prompt, attachments.view_of(), blobs_ok)?
     if s.has_pending_question(target) {
-        return s.enqueue_effect(target, op, prompt, attachments, .Queue, .Waiting, NOTE_QUESTION_PENDING, revision, now)
+        let st: viz.core.DeliveryState = if !s.has_active_or_pending_turn(target) && s.thread_halted(target) {
+            .Halted
+        } else {
+            .Waiting
+        }
+        return s.enqueue_effect(target, op, prompt, attachments, .Queue, st, NOTE_QUESTION_PENDING, revision, now)?
     }
     if s.has_running_turn(target) {
         if s.harness_supports_steering(target) {
             if !s.has_steering_in_flight(target) {
-                return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Steering, "", revision, now)
+                return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Steering, "", revision, now)?
             }
-            return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_BUSY, revision, now)
+            return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_BUSY, revision, now)?
         }
-        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_UNAVAILABLE, revision, now)
+        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_UNAVAILABLE, revision, now)?
     }
     if s.has_stopping_turn(target) {
-        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, NOTE_STOPPING, revision, now)
+        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, NOTE_STOPPING, revision, now)?
     }
     if s.has_active_or_pending_turn(target) {
-        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)
+        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)?
     }
     if s.has_waiting_queue(target) && !s.thread_halted(target) {
-        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)
+        return s.enqueue_effect(target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)?
     }
     s.start_turn_effect(target, op, prompt, attachments, revision, now)
 }
@@ -239,7 +245,12 @@ fn State.decide_queue(
         return s.start_turn_effect(target, op, prompt, attachments, revision, now)
     }
     let note = if s.has_pending_question(target) { NOTE_QUESTION_PENDING } else { "" }
-    s.enqueue_effect(target, op, prompt, attachments, .Queue, .Waiting, note, revision, now)
+    let st: viz.core.DeliveryState = if s.has_pending_question(target) && !s.has_active_or_pending_turn(target) && s.thread_halted(target) {
+        .Halted
+    } else {
+        .Waiting
+    }
+    s.enqueue_effect(target, op, prompt, attachments, .Queue, st, note, revision, now)?
 }
 
 fn State.decide_take_back(
@@ -659,9 +670,14 @@ pub fn State.plan_resolve_steering(s: State, target: viz.core.Target, id: viz.co
     } else {
         .None
     }
+    let effective_outcome: viz.core.SteeringOutcome = if outcome == .Missed && s.thread_halted(target) {
+        .Halted
+    } else {
+        outcome
+    }
     DeliveryPlan {
         version: Version { machine: s.snapshot.machine, number: s.version },
-        action: .ResolveSteering(target, id, outcome, resolved_note, thread_queue, confirmed),
+        action: .ResolveSteering(target, id, effective_outcome, resolved_note, thread_queue, confirmed),
     }
 }
 

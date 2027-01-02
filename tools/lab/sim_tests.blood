@@ -8,7 +8,7 @@ namespace lab
 // Set `VIZ_SIM_REPLAY=<bt1_token>` to replay any shrunk failing trace strictly.
 
 priv const SIM_MACHINE: viz.core.Machine = viz.core.Machine { value: 1 }
-priv const SIM_OP_COUNT: u64 = 20u64
+priv const SIM_OP_COUNT: u64 = 24u64
 priv const SIM_FAULT_RING_OVERFLOW: u64 = 0u64
 priv const SIM_FAULT_DISCONNECT: u64 = 1u64
 priv const SIM_FAULT_GAP: u64 = 2u64
@@ -39,6 +39,10 @@ priv struct SimCoverage {
     priv disconnects_recovered: u64 = 0
     priv dual_client_synced: u64 = 0
     priv idempotent_retries: u64 = 0
+    priv tasks_observed: u64 = 0
+    priv tasks_cancelled: u64 = 0
+    priv tasks_cancel_reverted: u64 = 0
+    priv tasks_retired: u64 = 0
 }
 
 priv struct SimWorld {
@@ -46,6 +50,8 @@ priv struct SimWorld {
     priv c1: viz.core.client.Client
     priv c2: viz.core.client.Client
     priv now: u64 = 10
+    priv task_seq: u64 = 1
+    priv task_gens: Map<viz.core.Thread, u64>
     priv threads: Vec<viz.core.Target> = []
     priv active: Map<viz.core.Thread, viz.core.server.Finished>
     priv c2_disconnected: bool = false
@@ -74,6 +80,7 @@ priv fn SimWorld.new() -> SimWorld {
     c2.observe(server.snapshot())
     SimWorld {
         server, c1, c2,
+        task_gens: Map.new<viz.core.Thread, u64>(),
         active: Map.new<viz.core.Thread, viz.core.server.Finished>(),
     }
 }
@@ -239,24 +246,55 @@ priv fn sim_run_tape(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Che
             }
             5u64 => {
                 if sim_pick_target(w, i) is .Some(target) {
-                    if sim_submit(mut w, w.c1.issue(.Queue { thread: target.thread, prompt: "q-${w.now}" })) is .Err(f) {
-                        return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
+                    match sim_submit(mut w, w.c1.issue(.Queue { thread: target.thread, prompt: "q-${w.now}" })) {
+                        .Ok(c) => {
+                            if c.reply.disposition is .Some(.Started(op_id)) {
+                                if (try lab_attempt(mut w.server, op_id)).is_ok() {
+                                    let owner = viz.core.server.Finished { machine: SIM_MACHINE, target, id: op_id }
+                                    if (try lab_advance(mut w.server, owner, .Started)).is_ok() {
+                                        w.active.insert(target.thread, owner)
+                                    }
+                                }
+                            }
+                        }
+                        .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                     }
                 }
             }
             6u64 => {
-                if sim_pick_target(w, i) is .Some(target) {
-                    let qs = w.server.snapshot_view().queue_for(target)
-                    if !qs.is_empty() {
-                        let qid = qs[qs.len() - 1].id
-                        match sim_submit(mut w, w.c1.issue(.Promote { thread: target.thread, id: .Some(qid) })) {
-                            .Ok(c) => {
-                                if c.reply.result is .Accepted(_) && (try lab_resolve_steering(mut w.server, target, qid, .Missed)).is_ok() {
-                                    w.cov.queue_promoted += 1
+                let pick: Option<(viz.core.Target, viz.core.QueueId)> = .None
+                let snap = w.server.snapshot_view()
+                for item in snap.queue {
+                    if !item.state.is_editable() { continue }
+                    if w.active.contains(item.target.thread) && !w.server.has_pending_question(item.target) {
+                        pick = .Some((item.target, item.id))
+                        break
+                    }
+                    if pick.is_none() {
+                        pick = .Some((item.target, item.id))
+                    }
+                }
+                if pick is .Some((target, qid)) {
+                    match sim_submit(mut w, w.c1.issue(.Promote { thread: target.thread, id: .Some(qid) })) {
+                        .Ok(c) => {
+                            match c.reply.disposition {
+                                .Some(.Steering(sqid)) => {
+                                    if (try lab_resolve_steering(mut w.server, target, sqid, .Missed)).is_ok() {
+                                        w.cov.queue_promoted += 1
+                                    }
                                 }
+                                .Some(.Started(op_id)) => {
+                                    if (try lab_attempt(mut w.server, op_id)).is_ok() {
+                                        let owner = viz.core.server.Finished { machine: SIM_MACHINE, target, id: op_id }
+                                        if (try lab_advance(mut w.server, owner, .Started)).is_ok() {
+                                            w.active.insert(target.thread, owner)
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
-                            .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                         }
+                        .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                     }
                 }
             }
@@ -400,6 +438,73 @@ priv fn sim_run_tape(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Che
                     w.c2_gap_injected = true
                 }
             }
+            20u64 => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    let gen = w.task_gens.lookup(target.thread) ?? 1u64
+                    if (try viz.core.TaskId.parse("task-${w.task_seq}")) is .Ok(tid) {
+                        w.task_seq += 1
+                        w.now += 1
+                        w.server.record_task(viz.core.BackgroundTask {
+                            id: tid,
+                            target,
+                            kind: .Tool,
+                            title: "tool-${w.now}",
+                            status: .Running,
+                            session_gen: viz.core.SessionGen { value: gen },
+                            background: true,
+                            cancellable: true,
+                            updated_at: viz.core.Timestamp { value: w.now },
+                        })
+                        w.cov.tasks_observed += 1
+                    }
+                }
+            }
+            21u64 => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    let gen = w.task_gens.lookup(target.thread) ?? 1u64
+                    let pick: Option<(viz.core.TaskKind, viz.core.TaskId)> = for task in w.server.snapshot_view().tasks {
+                        if task.target == target && task.session_gen.value == gen && task.status == .Running && task.cancellable {
+                            break .Some((task.kind, task.id.clone()))
+                        }
+                    } else {
+                        .None
+                    }
+                    if pick is .Some((kind, tid)) {
+                        match sim_submit(mut w, w.c1.issue(.CancelTask { thread: target.thread, task: .Exact { kind, id: tid } })) {
+                            .Ok(c) => if c.reply.result is .Accepted(_) { w.cov.tasks_cancelled += 1 }
+                            .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
+                        }
+                    }
+                }
+            }
+            22u64 => {
+                let pick: Option<(viz.core.Target, viz.core.TaskKind, viz.core.TaskId, viz.core.SessionGen)> = for task in w.server.snapshot_view().tasks {
+                    if task.status == .Cancelling {
+                        break .Some((task.target, task.kind, task.id.clone(), task.session_gen))
+                    }
+                } else {
+                    .None
+                }
+                if pick is .Some((target, kind, tid, sgen)) {
+                    w.now += 1
+                    w.server.resolve_task_cancel(target, kind, tid, sgen, .Reverted { cancellable: true }, viz.core.Timestamp { value: w.now })
+                    w.cov.tasks_cancel_reverted += 1
+                }
+            }
+            23u64 => {
+                if sim_pick_target(w, i) is .Some(target) {
+                    let gen = w.task_gens.lookup(target.thread) ?? 1u64
+                    let has_live = w.server.snapshot_view().tasks.any({ task =>
+                        task.target == target && task.session_gen.value == gen && !task.status.is_terminal()
+                    })
+                    if has_live {
+                        w.now += 1
+                        w.server.retire_session_tasks(target, viz.core.SessionGen { value: gen }, viz.core.Timestamp { value: w.now })
+                        w.task_gens.insert(target.thread, gen + 1u64)
+                        w.cov.tasks_retired += 1
+                    }
+                }
+            }
             _ => return sim_fail(mut rt, "unknown_opcode", "unknown opcode $op at step $i")
         }
 
@@ -423,6 +528,10 @@ priv fn sim_run_tape(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Che
     let _ = rt.sometimes("disconnect_recovered", w.cov.disconnects_recovered > 0)
     let _ = rt.sometimes("dual_client_synced", w.cov.dual_client_synced > 0)
     let _ = rt.sometimes("idempotent_retry", w.cov.idempotent_retries > 0)
+    let _ = rt.sometimes("task_observed", w.cov.tasks_observed > 0)
+    let _ = rt.sometimes("task_cancelled", w.cov.tasks_cancelled > 0)
+    let _ = rt.sometimes("task_cancel_reverted", w.cov.tasks_cancel_reverted > 0)
+    let _ = rt.sometimes("task_retired", w.cov.tasks_retired > 0)
     .Pass
 }
 
@@ -464,6 +573,10 @@ test "verify.simulate_with verifies State + dual Clients across swarm-masked int
     rt.expect(.Sometimes, "disconnect_recovered")
     rt.expect(.Sometimes, "dual_client_synced")
     rt.expect(.Sometimes, "idempotent_retry")
+    rt.expect(.Sometimes, "task_observed")
+    rt.expect(.Sometimes, "task_cancelled")
+    rt.expect(.Sometimes, "task_cancel_reverted")
+    rt.expect(.Sometimes, "task_retired")
 
     let proof = verify.simulate_with(
         "viz_state_sim",
@@ -477,7 +590,7 @@ test "verify.simulate_with verifies State + dual Clients across swarm-masked int
         sim_run_tape,
     )
     match proof {
-        .Sampled { .. } | .Proved { .. } => assert(rt.sites_len() == 15u64)
+        .Sampled { .. } | .Proved { .. } => rt.assert_all()
         .Violated { detail, .. } => {
             let tok = verify.Proof.token(proof) ?? ""
             std.r#test.fail_msg("sim failed: $detail; replay with VIZ_SIM_REPLAY=$tok")

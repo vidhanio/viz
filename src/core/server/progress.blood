@@ -207,7 +207,11 @@ fn State.plan_synthetic_dispatch(
         session: viz.core.SessionId { value: 0 },
         sequence: revision.value,
     }
-    if !s.has_active_or_pending_turn(target) && !s.has_waiting_queue(target) && !s.has_pending_question(target) {
+    if !s.has_active_or_pending_turn(target)
+        && !s.has_waiting_queue(target)
+        && !s.has_pending_question(target)
+        && !s.has_steering_in_flight(target)
+    {
         return SyntheticDispatch {
             new_turn: .Some(viz.core.Turn {
                 target,
@@ -219,6 +223,9 @@ fn State.plan_synthetic_dispatch(
             evicted: s.evictable_turn_for(target),
             next_queue_id: s.next_queue,
         }
+    }
+    if s.next_queue == std.u64.MAX {
+        return SyntheticDispatch { next_queue_id: s.next_queue }
     }
     let q = s.snapshot.queue_for(target)
     q.push(viz.core.QueueItem {

@@ -177,7 +177,14 @@ pub fn State.hydrate(move data: PersistedState) -> State {
         }
     }
     for target in active_targets {
-        let _ = s.set_active_selection(target, true)
+        let already_set = for conv in s.snapshot.catalog.threads {
+            if conv.target == target { break conv.active_selection.is_some() }
+        } else {
+            false
+        }
+        if !already_set {
+            let _ = s.set_active_selection(target, true)
+        }
     }
     s
 }
@@ -227,6 +234,10 @@ pub fn State.snapshot_view(s: State) -> view viz.core.Snapshot from { s } {
 
 pub fn State.pending_count(s: State) -> u64 {
     s.pending.len()
+}
+
+pub fn State.has_pending(s: State, id: viz.core.Operation) -> bool {
+    s.pending.contains(id)
 }
 
 pub fn State.work(s: State, id: viz.core.Operation) -> viz.core.Command fails { NotFound } {
@@ -626,6 +637,7 @@ priv fn State.validate(
             }
             unique.sort()
             let nw = state.next_watch_id()
+            if nw == std.u64.MAX { fail .Invalid }
             let watch_id = viz.core.SubscriptionId { value: nw }
             let watch = viz.core.WatchInfo {
                 id: watch_id,

@@ -33,26 +33,50 @@ pub enum FormValue {
     Bool(bool)
 }
 
-priv fn schema_property_type(schema_json: str, key: str) -> Option<str> {
-    if schema_json.trim().is_empty() { return .None }
+priv enum SchemaPropKind {
+    Type(str)
+    Disallowed
+    Any
+}
+
+priv fn schema_property_type(schema_json: str, key: str) -> SchemaPropKind {
+    if schema_json.trim().is_empty() { return .Any }
     let root = std.json.Cursor.new(schema_json)
-    let .Ok(kind) = try root.kind() else { return .None }
-    if kind != .Object { return .None }
+    let .Ok(kind) = try root.kind() else { return .Any }
+    if kind != .Object { return .Any }
     let addl_false = (try root.opt_bool("additionalProperties")) == .Ok(.Some(false))
     let .Ok(.Some(props)) = try root.opt_field("properties") else {
-        return if addl_false { .Some("__disallowed__") } else { .None }
+        return if addl_false { .Disallowed } else { .Any }
     }
-    let .Ok(pk) = try props.kind() else { return .None }
-    if pk != .Object { return .None }
+    let .Ok(pk) = try props.kind() else { return .Any }
+    if pk != .Object { return .Any }
     let .Ok(.Some(prop)) = try props.opt_field(key) else {
-        return if addl_false { .Some("__disallowed__") } else { .None }
+        return if addl_false { .Disallowed } else { .Any }
     }
-    let .Ok(prk) = try prop.kind() else { return .None }
-    if prk != .Object { return .None }
+    let .Ok(prk) = try prop.kind() else { return .Any }
+    if prk != .Object { return .Any }
     match try prop.opt_str("type") {
-        .Ok(.Some(t)) => .Some(t)
-        _ => .None
+        .Ok(.Some(t)) => .Type(t)
+        _ => .Any
     }
+}
+
+/// Returns the required property names declared by a JSON Schema `"required": [...]` array.
+pub fn schema_required_fields(schema_json: str) -> Vec<str> {
+    if schema_json.trim().is_empty() { return [] }
+    let root = std.json.Cursor.new(schema_json)
+    let .Ok(kind) = try root.kind() else { return [] }
+    if kind != .Object { return [] }
+    let .Ok(.Some(req)) = try root.opt_field("required") else { return [] }
+    let .Ok(rk) = try req.kind() else { return [] }
+    if rk != .Array { return [] }
+    let out: Vec<str> = []
+    while (try req.next_elem()) is .Ok(.Some(elem)) {
+        if (try elem.as_str()) is .Ok(name) && !name.is_empty() {
+            out.push(name)
+        }
+    }
+    out
 }
 
 /// Parses raw CLI `--field key=value` string pairs according to `schema_json` (JSON Schema).
@@ -62,22 +86,22 @@ pub fn FormValue.parse_fields_for_schema(schema_json: str, raw_fields: [(str, st
     for (k, v) in raw_fields {
         if k.trim().is_empty() || k.contains("\0") { fail .Invalid }
         let parsed: FormValue = match schema_property_type(schema_json, k) {
-            .Some("string") | .None => .Str(v.clone())
-            .Some("integer") => {
+            .Type("string") | .Any => .Str(v.clone())
+            .Type("integer") => {
                 let n = std.num.parse_i64(v.trim()) catch { _ => fail .Invalid }
                 .Int(n)
             }
-            .Some("number") => {
+            .Type("number") => {
                 let f = std.num.parse_f64(v.trim()) catch { _ => fail .Invalid }
                 if !std.f64.is_finite(f) { fail .Invalid }
                 .Float(f)
             }
-            .Some("boolean") => match v.trim() {
+            .Type("boolean") => match v.trim() {
                 "true" => .Bool(true)
                 "false" => .Bool(false)
                 _ => fail .Invalid
             }
-            .Some(_) => fail .Invalid
+            .Type(_) | .Disallowed => fail .Invalid
         }
         out.push((k.clone(), parsed))
     }
@@ -87,16 +111,16 @@ pub fn FormValue.parse_fields_for_schema(schema_json: str, raw_fields: [(str, st
 /// Checks whether a typed `FormValue` conforms to `schema_json` for field `key`.
 pub fn FormValue.matches_schema_type(val: FormValue, schema_json: str, key: str) -> bool {
     match schema_property_type(schema_json, key) {
-        .Some("string") => val is .Str(_)
-        .Some("integer") => val is .Int(_)
-        .Some("number") => match val {
+        .Type("string") => val is .Str(_)
+        .Type("integer") => val is .Int(_)
+        .Type("number") => match val {
             .Float(f) => std.f64.is_finite(f)
             .Int(_) => true
             _ => false
         }
-        .Some("boolean") => val is .Bool(_)
-        .Some(_) => false
-        .None => match val {
+        .Type("boolean") => val is .Bool(_)
+        .Type(_) | .Disallowed => false
+        .Any => match val {
             .Float(f) => std.f64.is_finite(f)
             _ => true
         }
@@ -383,6 +407,29 @@ pub fn Snapshot.upsert_task(mut s: Snapshot, move task: BackgroundTask) -> (Back
     let stored = clean.clone()
     s.tasks.push(move clean)
     (stored, true)
+}
+
+/// Authoritatively replaces a task in `s.tasks` keyed by `(target, kind, id, session_gen)`,
+/// or appends it if missing. Used by clients applying server deltas so rejected cancellations
+/// (`.Cancelling` -> `.Running`, `cancellable: true`) converge identically with server snapshots.
+pub fn Snapshot.install_task(mut s: Snapshot, move task: BackgroundTask) {
+    for existing in mut s.tasks {
+        if existing.target == task.target
+            && existing.kind == task.kind
+            && existing.id == task.id
+            && existing.session_gen == task.session_gen
+        {
+            existing.title = task.title
+            existing.status = task.status
+            existing.background = task.background
+            existing.cancellable = task.cancellable
+            existing.updated_at = task.updated_at
+            existing.harness = task.harness
+            existing.model = task.model
+            return
+        }
+    }
+    s.tasks.push(move task)
 }
 
 /// Appends a notice entry to `s.notices`.

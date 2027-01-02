@@ -234,7 +234,8 @@ pub fn Client.needs_snapshot(c: Client) -> bool {
 
 pub fn Client.observe(mut c: Client, move snapshot: viz.core.Snapshot) {
     if !c.connected || snapshot.machine != c.view.machine || snapshot.revision < c.view.revision { return }
-    if !c.resync && snapshot.revision == c.view.revision && snapshot.sync_seq < c.view.sync_seq { return }
+    let server_restarted = snapshot.revision == c.view.revision && snapshot.sync_seq.value == 0u64 && c.view.sync_seq.value > 0u64
+    if !c.resync && !server_restarted && snapshot.revision == c.view.revision && snapshot.sync_seq < c.view.sync_seq { return }
     let rev = snapshot.revision
     c.streamed_chunks.clear()
     c.view = move snapshot
@@ -262,6 +263,12 @@ priv fn Client.apply_delta(mut c: Client, move delta: viz.core.Delta) {
         }
         .TurnUpsert { revision, turn, evicted } => {
             c.advance_revision(revision)
+            if evicted is .Some(ev_id) && ev_id != turn.id {
+                c.view.turns = c.view.turns.filter { t => t.id != ev_id }
+                if c.watched_chunks_op == .Some(ev_id) {
+                    c.streamed_chunks.clear()
+                }
+            }
             let replaced = false
             for item in mut c.view.turns {
                 if item.id == turn.id {
@@ -271,24 +278,25 @@ priv fn Client.apply_delta(mut c: Client, move delta: viz.core.Delta) {
                 }
             }
             if !replaced {
-                if evicted is .Some(id) {
-                    c.view.turns = c.view.turns.filter { t => t.id != id }
-                    if c.watched_chunks_op == .Some(id) {
-                        c.streamed_chunks.clear()
-                    }
-                }
                 c.view.turns.push(move turn)
             }
         }
         .TurnChunk { revision, id, offset, text } => {
             c.advance_revision(revision)
+            let matched = false
             for item in mut c.view.turns {
                 if item.id == id {
-                    if offset == item.output.len() && !text.is_empty() {
+                    matched = true
+                    if offset != item.output.len() {
+                        c.resync = true
+                    } else if !text.is_empty() {
                         item.output.push(text)
                     }
                     break
                 }
+            }
+            if !matched {
+                c.resync = true
             }
             c.push_streamed_chunk(id, offset, move text)
         }
@@ -339,7 +347,7 @@ priv fn Client.apply_delta(mut c: Client, move delta: viz.core.Delta) {
             c.view.agents = move agents
         }
         .Task(task) => {
-            let _ = c.view.upsert_task(move task)
+            c.view.install_task(move task)
         }
         .Notice(notice) => {
             c.view.push_notice(move notice)
@@ -357,14 +365,18 @@ pub fn Client.apply_events(
     move deltas: Vec<viz.core.Delta>,
 ) {
     if !c.connected || c.resync || to_seq <= c.view.sync_seq { return }
-    if from_seq != c.view.sync_seq {
+    if from_seq != c.view.sync_seq || deltas.len() != to_seq.value - from_seq.value {
         c.resync = true
         return
     }
     std.Vec.drain_with(move deltas) { move delta =>
-        c.apply_delta(move delta)
+        if !c.resync {
+            c.apply_delta(move delta)
+        }
     }
-    c.view.sync_seq = to_seq
+    if !c.resync {
+        c.view.sync_seq = to_seq
+    }
 }
 
 // A replacement store cannot vouch for the old store's receipts, even

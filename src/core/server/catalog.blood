@@ -3,7 +3,11 @@ namespace viz.core.server
 priv fn check_name(name: str) fails { viz.core.Refusal } {
     let number: Option<u64> = try std.num.parse_u64(name)
     if number.is_some() { fail .Invalid }
-    if name.trim().is_empty() || name.contains("\0") { fail .Invalid }
+    if name.trim().is_empty() { fail .Invalid }
+    let bytes: [u8] = name
+    for b in bytes {
+        if b < 32u8 || b == 127u8 { fail .Invalid }
+    }
 }
 
 priv fn check_path(path: str, valid: bool) fails { viz.core.Refusal } {
@@ -28,6 +32,7 @@ fn State.decide_new_project(
 ) -> (viz.core.Project, PlanEffect) fails { viz.core.Refusal } {
     check_name(name)?
     check_path(cwd, valid)?
+    if s.next_project == std.u64.MAX || s.next_thread == std.u64.MAX { fail .Invalid }
     let id = viz.core.Project { value: s.next_project }
     let lead_thread = viz.core.Thread { value: s.next_thread }
     let lead = viz.core.Conversation {
@@ -61,6 +66,7 @@ fn State.decide_start_thread(
     if project is .Some(pid) {
         if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
     }
+    if s.next_thread == std.u64.MAX { fail .Invalid }
     let resolved_number = s.next_thread
     let resolved = viz.core.Target { project, thread: viz.core.Thread { value: resolved_number } }
     let resolved_title = if title.is_empty() { "Thread $resolved_number" } else { title.clone() }
@@ -104,6 +110,7 @@ fn State.decide_create_bot(
     if project is .Some(pid) {
         if !s.snapshot.catalog.has_project(pid) { fail .Invalid }
     }
+    if s.next_thread == std.u64.MAX { fail .Invalid }
     let resolved_number = s.next_thread
     let resolved = viz.core.Target { project, thread: viz.core.Thread { value: resolved_number } }
     let resolved_title = if title.is_empty() { "Bot $resolved_number" } else { title.clone() }

@@ -172,3 +172,106 @@ test "Client.apply_events ignores deltas while awaiting resync snapshot" {
     assert(c.snapshot().sync_seq == viz.core.SyncSeq { value: 6 })
     assert(c.snapshot().revision == viz.core.Revision { value: 3 })
 }
+
+test "client delta validation, TurnChunk resync, TurnUpsert eviction, observe restart, install_task, and patch_page" {
+    let machine = viz.core.Machine { value: 1 }
+    let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+    let op1 = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 }
+    let op2 = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }
+    let t1 = viz.core.Turn {
+        target, id: op1, prompt: "one", output: "ab",
+        revision: viz.core.Revision { value: 1 }, accepted_at: viz.core.Timestamp { value: 1 },
+    }
+    let t2 = viz.core.Turn {
+        target, id: op2, prompt: "two",
+        revision: viz.core.Revision { value: 2 }, accepted_at: viz.core.Timestamp { value: 2 },
+    }
+    let c = Client.new(viz.core.SessionId { value: 1 }, machine)
+    c.observe(viz.core.Snapshot {
+        machine,
+        revision: viz.core.Revision { value: 2 },
+        sync_seq: viz.core.SyncSeq { value: 10 },
+        catalog: viz.core.Catalog { threads: [viz.core.Conversation { target, title: "T" }] },
+        turns: [t1.clone(), t2.clone()],
+    })
+    assert(!c.needs_snapshot())
+
+    // 1. Mismatched deltas.len() vs to_seq - from_seq triggers resync without advancing sync_seq.
+    c.apply_events(
+        viz.core.SyncSeq { value: 10 },
+        viz.core.SyncSeq { value: 12 },
+        [viz.core.Delta.Revision(viz.core.Revision { value: 3 })],
+    )
+    assert(c.needs_snapshot())
+    assert(c.snapshot().sync_seq == viz.core.SyncSeq { value: 10 })
+
+    // Re-sync cleanly.
+    c.observe(viz.core.Snapshot {
+        machine,
+        revision: viz.core.Revision { value: 2 },
+        sync_seq: viz.core.SyncSeq { value: 10 },
+        catalog: viz.core.Catalog { threads: [viz.core.Conversation { target, title: "T" }] },
+        turns: [t1.clone(), t2.clone()],
+    })
+    assert(!c.needs_snapshot())
+
+    // 2. TurnUpsert with evicted != turn.id evicts even when turn.id replaces an existing entry.
+    let t2_updated = viz.core.Turn {
+        target, id: op2, prompt: "two-updated",
+        revision: viz.core.Revision { value: 3 }, accepted_at: viz.core.Timestamp { value: 2 },
+    }
+    c.apply_events(
+        viz.core.SyncSeq { value: 10 },
+        viz.core.SyncSeq { value: 11 },
+        [viz.core.Delta.TurnUpsert { revision: viz.core.Revision { value: 3 }, turn: t2_updated, evicted: .Some(op1) }],
+    )
+    assert(!c.needs_snapshot())
+    assert(c.snapshot().turns.len() == 1)
+    assert(c.snapshot().turns[0].id == op2 && c.snapshot().turns[0].prompt == "two-updated")
+
+    // 3. Client.apply_delta(.Task) uses install_task so rejected cancel (.Cancelling -> .Running, cancellable: true) converges.
+    let tid = viz.core.TaskId.parse("bg-1")?
+    let cancelling = viz.core.BackgroundTask {
+        id: tid.clone(), target, kind: .Tool, title: "run", status: .Cancelling,
+        session_gen: viz.core.SessionGen { value: 1 }, cancellable: false, updated_at: viz.core.Timestamp { value: 4 },
+    }
+    let reverted = viz.core.BackgroundTask {
+        id: tid, target, kind: .Tool, title: "run", status: .Running,
+        session_gen: viz.core.SessionGen { value: 1 }, cancellable: true, updated_at: viz.core.Timestamp { value: 5 },
+    }
+    c.apply_events(viz.core.SyncSeq { value: 11 }, viz.core.SyncSeq { value: 12 }, [viz.core.Delta.Task(cancelling)])
+    c.apply_events(viz.core.SyncSeq { value: 12 }, viz.core.SyncSeq { value: 13 }, [viz.core.Delta.Task(reverted)])
+    assert(c.snapshot().tasks.len() == 1)
+    assert(c.snapshot().tasks[0].status == .Running && c.snapshot().tasks[0].cancellable)
+
+    // 4. TurnChunk with offset mismatch triggers resync without advancing sync_seq.
+    c.apply_events(
+        viz.core.SyncSeq { value: 13 },
+        viz.core.SyncSeq { value: 14 },
+        [viz.core.Delta.TurnChunk { revision: viz.core.Revision { value: 4 }, id: op2, offset: 5, text: "x" }],
+    )
+    assert(c.needs_snapshot())
+    assert(c.snapshot().sync_seq == viz.core.SyncSeq { value: 13 })
+
+    // 5. Client.observe accepts server restart at same revision with sync_seq reset to 0.
+    c.observe(viz.core.Snapshot {
+        machine,
+        revision: viz.core.Revision { value: 4 },
+        sync_seq: viz.core.SyncSeq { value: 13 },
+        catalog: viz.core.Catalog { threads: [viz.core.Conversation { target, title: "T" }] },
+    })
+    assert(!c.needs_snapshot())
+    c.observe(viz.core.Snapshot {
+        machine,
+        revision: viz.core.Revision { value: 4 },
+        sync_seq: viz.core.SyncSeq { value: 0 },
+        catalog: viz.core.Catalog { threads: [viz.core.Conversation { target, title: "Restarted" }] },
+    })
+    assert(c.snapshot().sync_seq == viz.core.SyncSeq { value: 0 })
+    assert(c.snapshot().catalog.threads[0].title == "Restarted")
+
+    // 6. patch_page advances page.revision to snap.revision.
+    let pg = viz.core.Page { revision: viz.core.Revision { value: 2 }, entries: [] }
+    patch_page(mut pg, c.snapshot())
+    assert(pg.revision == viz.core.Revision { value: 4 })
+}

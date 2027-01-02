@@ -29,11 +29,7 @@ fn State.resolve_selection(
     } else {
         current.harness.clone()
     }
-    let lookup_harness: Option<viz.core.HarnessName> = if target_harness.is_some() {
-        target_harness.clone()
-    } else {
-        agents.default_harness.clone()
-    }
+    let lookup_harness: Option<viz.core.HarnessName> = agents.effective_harness(viz.core.AgentSelection { harness: target_harness.clone() })
     let spec: Option<viz.core.HarnessSpec> = if lookup_harness is .Some(h) {
         agents.find_harness(h)
     } else {

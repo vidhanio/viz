@@ -828,8 +828,22 @@ impl verify.Sut<QModelState, QAct> for QueueServerSut {
             .SteerMiss => {
                 let .Some(item) = sut.state.next_steering_work(QM_TARGET) else { fail verify.Refused {} }
                 let was_halted = sut.state.thread_halted(QM_TARGET)
+                let before_seq = sut.state.sync_seq()
                 let .Ok(plan) = try sut.state.plan_resolve_steering(QM_TARGET, item.id, .Missed) else { fail verify.Refused {} }
                 if !sut.state.commit_delivery(move plan) { fail verify.Refused {} }
+                let want_outcome: viz.core.SteeringOutcome = if was_halted { .Halted } else { .Missed }
+                if sut.state.deltas_since(before_seq) is .Some((_, deltas)) {
+                    let saw = for d in deltas {
+                        if d is .SteeringResolved { outcome, .. } {
+                            break outcome == want_outcome
+                        }
+                    } else {
+                        false
+                    }
+                    assert(saw)
+                } else {
+                    assert(false)
+                }
                 sut.last = if was_halted { .SteerMissHalted } else { .SteerMiss }
                 sut.stop_halted_count = 0
             }
@@ -987,4 +1001,72 @@ test "P0-1: timers and attachment positions reject values above i64::MAX" {
         },
     }
     assert(s.decide(att_cmd, viz.core.Timestamp { value: 10 }).reply().result == .Refused(.Invalid))
+}
+
+test "halted idle thread with pending question enqueues send and queue as Halted, never Waiting" {
+    let sut = QueueServerSut.new()
+    // Start and run a turn so we can halt the thread cleanly.
+    let start_reply = sut.submit_cmd(.Send { thread: QM_TARGET.thread, prompt: "first" }) catch { _ => { assert false; return } }
+    let .Some(.Started(op)) = start_reply.disposition else { assert false; return }
+    let att = sut.state.plan_attempt(op) catch { _ => { assert false; return } }
+    assert(sut.state.commit_delivery(move att))
+    let owner = Finished { machine: QM_MACHINE, target: QM_TARGET, id: op }
+    let st = sut.state.plan_advance(owner, .Started) catch { _ => { assert false; return } }
+    assert(sut.state.commit_delivery(move st))
+
+    // Stop the turn and cancel it so the thread is idle AND halted.
+    let _ = sut.submit_cmd(.Stop { thread: QM_TARGET.thread, op: .None }) catch { _ => { assert false; return } }
+    let cancelled = sut.state.plan_advance(owner, .Cancelled) catch { _ => { assert false; return } }
+    assert(sut.state.commit_delivery(move cancelled))
+    assert(sut.state.thread_halted(QM_TARGET))
+    assert(sut.active_turn().is_none())
+
+    // Ask a question on the idle halted thread.
+    let qplan = sut.state.plan_ask_question(
+        QM_TARGET,
+        .Permission { title: "Approve?", options: [viz.core.PermissionChoice { id: "ok", label: "Ok" }] },
+        viz.core.Timestamp { value: 50 },
+    ) catch { _ => { assert false; return } }
+    assert(sut.state.commit_delivery(move qplan))
+    assert(sut.state.has_pending_question(QM_TARGET))
+
+    // Both Send and Queue MUST enqueue as .Halted (never .Waiting) so !(idle && halted && has_waiting) holds.
+    let _ = sut.submit_cmd(.Send { thread: QM_TARGET.thread, prompt: "send-while-halted" }) catch { _ => { assert false; return } }
+    let _ = sut.submit_cmd(.Queue { thread: QM_TARGET.thread, prompt: "queue-while-halted" }) catch { _ => { assert false; return } }
+    let q = sut.state.snapshot_view().queue
+    assert(q.len() == 2)
+    assert(q[0].state == .Halted && q[0].note == NOTE_QUESTION_PENDING)
+    assert(q[1].state == .Halted && q[1].note == NOTE_QUESTION_PENDING)
+    assert(!sut.state.has_waiting_queue(QM_TARGET))
+}
+
+test "steer_miss_on_halted emits Delta.SteeringResolved with outcome Halted" {
+    let sut = QueueServerSut.new()
+    let start_reply = sut.submit_cmd(.Send { thread: QM_TARGET.thread, prompt: "first" }) catch { _ => { assert false; return } }
+    let .Some(.Started(op)) = start_reply.disposition else { assert false; return }
+    let att = sut.state.plan_attempt(op) catch { _ => { assert false; return } }
+    assert(sut.state.commit_delivery(move att))
+    let owner = Finished { machine: QM_MACHINE, target: QM_TARGET, id: op }
+    let st = sut.state.plan_advance(owner, .Started) catch { _ => { assert false; return } }
+    assert(sut.state.commit_delivery(move st))
+
+    // Start in-flight steering, then stop the turn so thread is halted while steering is still in flight.
+    let steer_reply = sut.submit_cmd(.Send { thread: QM_TARGET.thread, prompt: "steer" }) catch { _ => { assert false; return } }
+    let .Some(.Steering(qid)) = steer_reply.disposition else { assert false; return }
+    let _ = sut.submit_cmd(.Stop { thread: QM_TARGET.thread, op: .None }) catch { _ => { assert false; return } }
+    assert(sut.state.thread_halted(QM_TARGET))
+
+    let before_seq = sut.state.sync_seq()
+    let plan = sut.state.plan_resolve_steering(QM_TARGET, qid, .Missed) catch { _ => { assert false; return } }
+    assert(sut.state.commit_delivery(move plan))
+    let .Some((_, deltas)) = sut.state.deltas_since(before_seq) else { assert false; return }
+    let resolved_halted = for d in deltas {
+        if d is .SteeringResolved { id, outcome, .. } {
+            break id == qid && outcome == .Halted
+        }
+    } else {
+        false
+    }
+    assert(resolved_halted)
+    assert(sut.state.snapshot_view().queue[0].state == .Halted)
 }

@@ -52,6 +52,7 @@ pub fn Client.validate_page(mut c: Client, q: viz.core.Query, page: view viz.cor
 /// truncating longer authoritative history bodies, and refreshes project/thread titles.
 pub fn patch_page(mut page: viz.core.Page, snap: view viz.core.Snapshot) {
     if page.revision > snap.revision { return }
+    page.revision = std.num.max(page.revision, snap.revision)
     page.entries = page.entries.filter { e => snap.catalog.has_thread(e.target) }
     for e in mut page.entries {
         for turn in snap.turns {
