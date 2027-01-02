@@ -164,6 +164,7 @@ pub fn GatewaySession.receive(
         }
         9 => handle_invalid_session(mut s, f.d, rand_u64)?
         10 => {
+            if s.phase is .Ready { return .None }
             handle_hello(mut s, f.d, now_ns, rand_u64)?
             .None
         }
@@ -197,6 +198,7 @@ pub fn GatewaySession.closed(mut s: GatewaySession, code: Option<u16>, rand_u64:
         s.session_id = .None
         s.seq = .None
         s.resume_url = .None
+        s.out.clear()
         return .Some(.Fatal(reason))
     }
     // Per Discord Gateway v10 spec & Serenity/Twilight, server close codes 1000, 1001,
@@ -207,14 +209,6 @@ pub fn GatewaySession.closed(mut s: GatewaySession, code: Option<u16>, rand_u64:
         | .Some(4007u16)
         | .Some(4008u16)
         | .Some(4009u16)
-    if s.phase is .Disconnected {
-        if fresh {
-            s.session_id = .None
-            s.seq = .None
-            s.resume_url = .None
-        }
-        return .None
-    }
     .Some(schedule_reconnect(mut s, fresh, 0, rand_u64))
 }
 
@@ -232,6 +226,7 @@ pub fn compute_backoff_ms(attempts: u64, rand_u64: u64) -> u64 {
 priv fn schedule_reconnect(mut s: GatewaySession, fresh: bool, min_wait_ms: u64, rand_u64: u64) -> GatewayEvent {
     s.phase = .Disconnected
     s.awaiting_ack = false
+    s.out.clear()
     if fresh {
         s.session_id = .None
         s.seq = .None
@@ -333,6 +328,7 @@ priv fn handle_dispatch(mut s: GatewaySession, f: GatewayFrame) -> Option<Gatewa
         s.reconnect_attempts = 0
         return .Some(.Resumed)
     }
+    if s.phase is .Disconnected { return .None }
     if f.s is .Some(seq) {
         let should_advance = match s.seq {
             .None => true

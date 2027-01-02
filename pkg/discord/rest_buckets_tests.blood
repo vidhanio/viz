@@ -403,3 +403,109 @@ test "BucketManager verify.Model conforms across 429 and bucket discovery" {
     let sut = BmSut.new()
     sp.conform(space, mut sut, .{ name: "discord_bucket_429" })
 }
+
+test "BucketManager fixes stale blocked_until_ns, aliased in-flight sum, out-of-order clobber, 429 bucket map, and route pruning" {
+    let key = std.crypto.SipKey.from_bytes([11u8; 16])
+
+    // 1. Stale `blocked_until_ns` cleared when next window reports `effective_rem > 0`.
+    {
+        let mgr = BucketManager.new(key, BucketConfig { global_per_sec: 50, global_burst: 50, default_route_per_sec: 10, default_route_burst: 10 })
+        let r = RouteKey.CreateMessage(ChannelId.new(10))
+        let t0 = 1_000_000_000u64
+        let p1 = mgr.acquire(r, t0)?
+        mgr.complete(move p1, BucketHeaders { bucket: .Some("b-stale"), remaining: .Some(0), reset_after_ms: .Some(1_000) }, t0)
+        assert(mgr.is_blocked(r, t0 + 500 * ratelimit.NS_PER_MS))
+        // After the old window elapses, next response with remaining=4 clears stale blocked_until_ns (even if clock dips back).
+        let t1 = t0 + 1_100 * ratelimit.NS_PER_MS
+        let p2 = mgr.acquire(r, t1)?
+        mgr.complete(move p2, BucketHeaders { bucket: .Some("b-stale"), remaining: .Some(4), reset_after_ms: .Some(1_000) }, t1)
+        assert(!mgr.is_blocked(r, t0 + 500 * ratelimit.NS_PER_MS))
+        // Also when a genuinely newer window arrives while an earlier remaining=0 lockout is still ahead of `now_ns`:
+        let t2 = t1 + 2_000 * ratelimit.NS_PER_MS
+        let p3 = mgr.acquire(r, t2)?
+        let p4 = match (try mgr.acquire(r, t2)) {
+            .Ok(p) => move p
+            .Err(e) => { mgr.cancel(move p3); fail e }
+        }
+        mgr.complete(move p3, BucketHeaders { bucket: .Some("b-stale"), remaining: .Some(0), reset_after_ms: .Some(1_000) }, t2)
+        assert(mgr.is_blocked(r, t2 + 200 * ratelimit.NS_PER_MS))
+        mgr.complete(move p4, BucketHeaders { bucket: .Some("b-stale"), remaining: .Some(3), reset_after_ms: .Some(2_000) }, t2 + 200 * ratelimit.NS_PER_MS)
+        assert(!mgr.is_blocked(r, t2 + 200 * ratelimit.NS_PER_MS))
+    }
+
+    // 2. Aliased route discovering an existing bucket sums in-flight permits across both keys.
+    {
+        let mgr = BucketManager.new(key, BucketConfig { global_per_sec: 50, global_burst: 50, default_route_per_sec: 10, default_route_burst: 10 })
+        let ch = ChannelId.new(20)
+        let r_create = RouteKey.CreateMessage(ch)
+        let r_edit = RouteKey.EditMessage(ch)
+        let t0 = 1_000_000_000u64
+        // Map r_create to bucket "shared" and leave 1 permit in-flight on target_key.
+        let pc0 = mgr.acquire(r_create, t0)?
+        mgr.complete(move pc0, BucketHeaders { bucket: .Some("shared"), remaining: .Some(5), reset_after_ms: .Some(2_000) }, t0)
+        let pc1 = mgr.acquire(r_create, t0)?
+        // Unmapped r_edit acquires 2 permits on route:edit:20 (so 1 remains in-flight after pe1 completes).
+        let pe1 = match (try mgr.acquire(r_edit, t0)) {
+            .Ok(p) => move p
+            .Err(e) => { mgr.cancel(move pc1); fail e }
+        }
+        let pe2 = match (try mgr.acquire(r_edit, t0)) {
+            .Ok(p) => move p
+            .Err(e) => { mgr.cancel(move pc1); mgr.cancel(move pe1); fail e }
+        }
+        // pe1 discovers "shared" reporting remaining=2; true in-flight is 1 (route:edit) + 1 (bucket:shared) = 2 -> effective_rem = 0!
+        mgr.complete(move pe1, BucketHeaders { bucket: .Some("shared"), remaining: .Some(2), reset_after_ms: .Some(2_000) }, t0)
+        assert(mgr.is_blocked(r_create, t0 + 100 * ratelimit.NS_PER_MS))
+        assert(mgr.is_blocked(r_edit, t0 + 100 * ratelimit.NS_PER_MS))
+        mgr.cancel(move pc1)
+        mgr.cancel(move pe2)
+    }
+
+    // 3. Out-of-order completion in same/older window must NOT raise `remaining`.
+    {
+        let mgr = BucketManager.new(key, BucketConfig { global_per_sec: 50, global_burst: 50, default_route_per_sec: 10, default_route_burst: 10 })
+        let r = RouteKey.CreateMessage(ChannelId.new(30))
+        let t0 = 1_000_000_000u64
+        let p_seed = mgr.acquire(r, t0)?
+        mgr.complete(move p_seed, BucketHeaders { bucket: .Some("b-ooo"), remaining: .Some(5), reset_after_ms: .Some(5_000) }, t0)
+        let p_old = mgr.acquire(r, t0)?
+        let p_new = match (try mgr.acquire(r, t0)) {
+            .Ok(p) => move p
+            .Err(e) => { mgr.cancel(move p_old); fail e }
+        }
+        // Newer response observes remaining=0 (reset at t0 + 5s); older response reports remaining=4 (reset at t0 + 4s <= t0 + 5s).
+        mgr.complete(move p_new, BucketHeaders { bucket: .Some("b-ooo"), remaining: .Some(0), reset_after_ms: .Some(5_000) }, t0)
+        mgr.complete(move p_old, BucketHeaders { bucket: .Some("b-ooo"), remaining: .Some(4), reset_after_ms: .Some(4_000) }, t0)
+        assert(mgr.is_blocked(r, t0 + 100 * ratelimit.NS_PER_MS))
+    }
+
+    // 4. `rate_limited` with `bucket: .Some(...)` maps `route_buckets` and blocks sibling routes on the same channel.
+    {
+        let mgr = BucketManager.new(key, BucketConfig { global_per_sec: 50, global_burst: 50, default_route_per_sec: 10, default_route_burst: 10 })
+        let ch = ChannelId.new(40)
+        let r1 = RouteKey.CreateMessage(ch)
+        let r2 = RouteKey.EditMessage(ch)
+        let t0 = 1_000_000_000u64
+        let seed = mgr.acquire(r2, t0)?
+        mgr.complete(move seed, BucketHeaders { bucket: .Some("b-429"), remaining: .Some(5), reset_after_ms: .Some(500) }, t0)
+        let p = mgr.acquire(r1, t0)?
+        let _ = mgr.rate_limited(move p, 3_000, .User, 0, t0, .Some("b-429"))
+        assert(mgr.is_blocked(r1, t0 + 1_000 * ratelimit.NS_PER_MS))
+        assert(mgr.is_blocked(r2, t0 + 1_000 * ratelimit.NS_PER_MS))
+        assert(mgr.route_bucket_count() == 2)
+    }
+
+    // 5. `prune_idle` cleans stale `route_buckets` whose scoped bucket entry was pruned.
+    {
+        let mgr = BucketManager.new(key, BucketConfig { global_per_sec: 50, global_burst: 50, default_route_per_sec: 10, default_route_burst: 10 })
+        let r = RouteKey.CreateMessage(ChannelId.new(50))
+        let t0 = 1_000_000_000u64
+        let p = mgr.acquire(r, t0)?
+        mgr.complete(move p, BucketHeaders { bucket: .Some("b-prune"), remaining: .Some(4), reset_after_ms: .Some(500) }, t0)
+        assert(mgr.route_bucket_count() == 1)
+        assert(mgr.bucket_count() >= 1)
+        let _ = mgr.prune_idle(t0 + 10_000 * ratelimit.NS_PER_MS)
+        assert(mgr.bucket_count() == 0)
+        assert(mgr.route_bucket_count() == 0)
+    }
+}

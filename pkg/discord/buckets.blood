@@ -286,7 +286,11 @@ pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers
         }
         if headers.remaining is .Some(rem) {
             let rem_u32 = std.num.min(rem, std.u32.MAX.to_u64()).to_u32()
-            let in_flight = std.num.max(remaining_in_flight, st.in_flight)
+            let in_flight = if bucket_key != target_key {
+                remaining_in_flight.saturating_add(st.in_flight)
+            } else {
+                remaining_in_flight
+            }
             let effective_rem = rem_u32.saturating_sub(in_flight)
             let wait_ns = if effective_rem == 0u32 {
                 clamp_retry_ms_to_ns(headers.reset_after_ms ?? 0, m.config.min_retry_ns, m.config.max_retry_ns)
@@ -298,12 +302,23 @@ pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers
                 }
             }
             let reset_at_ns = now_ns.saturating_add(wait_ns)
-            st.remaining = .Some(effective_rem)
-            st.reset_at_ns = reset_at_ns
-            if effective_rem == 0u32 {
-                st.blocked_until_ns = std.num.max(st.blocked_until_ns, reset_at_ns)
+            let prev_rem = st.remaining
+            let prev_reset = st.reset_at_ns
+            let is_stale_higher = match prev_rem {
+                .Some(pr) => reset_at_ns <= prev_reset && effective_rem > pr
+                .None => false
             }
-            changed = true
+            if !is_stale_higher {
+                st.remaining = .Some(effective_rem)
+                st.reset_at_ns = reset_at_ns
+                if effective_rem == 0u32 {
+                    st.blocked_until_ns = std.num.max(st.blocked_until_ns, reset_at_ns)
+                } else if now_ns >= st.blocked_until_ns
+                    || (prev_rem is .Some(_) && reset_at_ns > prev_reset && reset_at_ns > st.blocked_until_ns) {
+                    st.blocked_until_ns = 0u64
+                }
+                changed = true
+            }
         }
         if changed {
             m.buckets.insert(target_key, st)
@@ -327,6 +342,7 @@ pub fn BucketManager.rate_limited(
     scope: RateLimitScope,
     attempt: u64,
     now_ns: u64,
+    bucket: Option<str> = .None,
 ) -> RetryDecision {
     let Permit { route, bucket_key } = move permit
     let _ = m.dec_in_flight(bucket_key)
@@ -336,10 +352,24 @@ pub fn BucketManager.rate_limited(
     match scope {
         .Global => m.global_blocked_until_ns = std.num.max(m.global_blocked_until_ns, until)
         .User => {
-            let key = m.key_for(route)
-            let st = m.buckets.get_cloned_str(key) ?? BucketState {}
-            st.blocked_until_ns = std.num.max(st.blocked_until_ns, until)
-            m.buckets.insert(key, st)
+            let target_key = if bucket is .Some(b) && !b.is_empty() {
+                let scoped = scoped_bucket_key(b, route.channel_id())
+                m.route_buckets.insert(route, b.clone())
+                scoped
+            } else {
+                m.key_for(route)
+            }
+            let prev_blocked = if bucket_key != target_key {
+                match m.buckets.get_view_str(bucket_key) {
+                    .Some(prev) => prev.blocked_until_ns
+                    .None => 0u64
+                }
+            } else {
+                0u64
+            }
+            let st = m.buckets.get_cloned_str(target_key) ?? BucketState {}
+            st.blocked_until_ns = std.num.max(st.blocked_until_ns, std.num.max(prev_blocked, until))
+            m.buckets.insert(target_key, st)
         }
         .Shared => {}
     }
@@ -347,7 +377,8 @@ pub fn BucketManager.rate_limited(
     .RetryAfter { wait_ns, next_attempt: attempt + 1, global: scope == .Global }
 }
 
-/// Prunes expired bucket entries with no active window, backoff, or in-flight permits at `now_ns`.
+/// Prunes expired bucket entries with no active window, backoff, or in-flight permits at `now_ns`,
+/// and drops stale `route_buckets` mappings whose scoped bucket key is no longer present.
 pub fn BucketManager.prune_idle(mut m: BucketManager, now_ns: u64) -> u64 {
     let stale: Vec<str> = []
     for k in m.buckets.keys_view() {
@@ -364,6 +395,17 @@ pub fn BucketManager.prune_idle(mut m: BucketManager, now_ns: u64) -> u64 {
     let removed = 0u64
     for k in stale {
         if m.buckets.remove(k).is_some() { removed += 1u64 }
+    }
+    let stale_routes: Vec<RouteKey> = []
+    for r in m.route_buckets.keys_view() {
+        let keep = match m.route_buckets.get_view(r) {
+            .Some(bucket) => m.buckets.get_view_str(scoped_bucket_key(bucket.to_owned(), r.channel_id())).is_some()
+            .None => false
+        }
+        if !keep { stale_routes.push(r) }
+    }
+    for r in stale_routes {
+        let _ = m.route_buckets.remove(r)
     }
     removed
 }

@@ -561,3 +561,92 @@ test "side-RPC errors return ControlFailed and preserve active phase in Working,
     assert v2.receive(ok_resp(p3.id, "{\"messageId\":\"u3\"}")?)? is .Inserted(_)
     assert v2.phase is .Inserted
 }
+
+test "primary -32800 preserves live side RPC, v2 token_usage populates tokens, early idle avoids wedge, recoverable errors stay open, and cancel preserves side inquiries" {
+    // 1. Primary -32800 must NOT wipe live c.side; side RPC response still matches cleanly.
+    let v1 = Client.new()
+    let _ = init_with_caps(mut v1, .V1, V1_CAPS_JSON)?
+    let _ = v1.open("/work")?
+    let .Some(open1) = v1.outstanding() else { assert false; return }
+    let _ = v1.receive(ok_resp(open1, "{\"sessionId\":\"s1\"}")?)?
+    let p1 = v1.prompt("run")?
+    let side_login = v1.control(.Login(MethodId { value: "oauth" }))?
+    // Primary turn gets cancelled (-32800) while side RPC is still in-flight.
+    assert (try v1.receive(err_resp(p1.id, -32800, "cancelled")?)) is .Err(.Cancelled)
+    assert v1.is_idle()
+    assert v1.has_side_pending()
+    assert v1.receive(ok_resp(side_login.id, "{}")?)? == .Controlled(side_login.id, .LoggedIn)
+    assert !v1.has_side_pending()
+
+    // 2. Client.cancel keeps unrelated side-RPC inquiries alive while clearing session-scoped inquiries.
+    let p1b = v1.prompt("run2")?
+    let side_login2 = v1.control(.Login(MethodId { value: "oauth" }))?
+    let req_elicit = "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"elicitation/create\",\"params\":{\"requestId\":${side_login2.id.value},\"mode\":\"url\",\"message\":\"Login\",\"elicitationId\":\"e77\",\"url\":\"https://example.invalid\"}}"
+    let .Asked(side_inq) = v1.receive(req_elicit)? else { assert false; return }
+    let perm_frame = "{\"jsonrpc\":\"2.0\",\"id\":78,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"tc1\",\"title\":\"Allow?\"},\"options\":[{\"optionId\":\"yes\",\"name\":\"Yes\",\"kind\":\"allow_once\"}]}}"
+    let .Asked(sess_inq) = v1.receive(perm_frame)? else { assert false; return }
+    let _ = v1.cancel(p1b.id)?
+    assert (try v1.respond(sess_inq.ticket, .AllowOnce)) is .Err(.Mismatch)
+    let _ = v1.respond(side_inq.ticket, .AcceptUrl)?
+    assert v1.receive(ok_resp(side_login2.id, "{}")?)? == .Controlled(side_login2.id, .LoggedIn)
+    assert (try v1.receive(err_resp(p1b.id, -32800, "cancelled")?)) is .Err(.Cancelled)
+    assert v1.is_idle()
+
+    // 3. V1 non-cancel JSON-RPC error during .Working returns to .Idle (does NOT brick client to .Closed).
+    let p1c = v1.prompt("fail-me")?
+    assert (try v1.receive(err_resp(p1c.id, -32000, "backend error")?)) is .Err(.Refused)
+    assert v1.is_idle()
+    let p1d = v1.prompt("after-fail")?
+    assert v1.receive(ok_resp(p1d.id, "{\"stopReason\":\"end_turn\"}")?)? == .Ended(.Complete)
+    assert v1.is_idle()
+
+    // 4. Recoverable non-cancel errors in .Listing, .Deleting, and .Opening return to .Ready without bricking.
+    let rc = Client.new()
+    let _ = init_with_caps(mut rc, .V1, V1_CAPS_JSON)?
+    let _ = rc.list()?
+    let .Some(list_id) = rc.outstanding() else { assert false; return }
+    assert (try rc.receive(err_resp(list_id, -32000, "list failed")?)) is .Err(.Refused)
+    assert rc.phase is .Ready
+    let _ = rc.delete(SessionId { value: "old" })?
+    let .Some(del_id) = rc.outstanding() else { assert false; return }
+    assert (try rc.receive(err_resp(del_id, -32000, "delete failed")?)) is .Err(.Refused)
+    assert rc.phase is .Ready
+    let _ = rc.open("/work", .Some(SessionId { value: "bad" }))?
+    let .Some(open_err_id) = rc.outstanding() else { assert false; return }
+    assert (try rc.receive(err_resp(open_err_id, -32000, "open failed")?)) is .Err(.Refused)
+    assert rc.phase is .Ready && rc.session.is_none()
+    // Client is still fully usable after all three recoverable errors!
+    let _ = rc.open("/work")?
+    let .Some(open_ok_id) = rc.outstanding() else { assert false; return }
+    assert rc.receive(ok_resp(open_ok_id, "{\"sessionId\":\"ok\"}")?)? == .Opened(SessionId { value: "ok" })
+
+    // 5. V2 token_usage populates c.tokens.
+    let v2 = Client.new()
+    let _ = init_with_caps(mut v2, .V2, V2_CAPS_JSON)?
+    let _ = v2.open("/work")?
+    let .Some(o2) = v2.outstanding() else { assert false; return }
+    let _ = v2.receive(ok_resp(o2, "{\"sessionId\":\"s2\"}")?)?
+    let p2 = v2.prompt("tok")?
+    assert v2.receive(ok_resp(p2.id, "{\"messageId\":\"u1\"}")?)? is .Inserted(_)
+    let tok_note = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"token_usage\",\"usage\":{\"totalTokens\":42,\"inputTokens\":30,\"outputTokens\":12}}}}"
+    assert v2.receive(tok_note)? is .Stream(_)
+    assert v2.tokens is .Some(Tokens { total_tokens: 42, .. })
+    let idle2 = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}"
+    assert v2.receive(idle2)? == .Ended(.Complete)
+
+    // 6. V2 state_update: idle arriving in .Working (before messageId response) resolves cleanly on messageId.
+    let p3 = v2.prompt("fast-done")?
+    let early_idle_ok = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}"
+    assert v2.receive(early_idle_ok)? is .Stream(_)
+    assert v2.receive(ok_resp(p3.id, "{\"messageId\":\"u2\"}")?)? == .Ended(.Complete)
+    assert v2.is_idle()
+
+    // Early idle with error in .Working transitions cleanly to .Idle with .Refused on messageId (no brick!).
+    let p4 = v2.prompt("fast-err")?
+    let early_idle_err = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"error\":{\"message\":\"boom\"}}}}"
+    assert v2.receive(early_idle_err)? is .Stream(_)
+    assert (try v2.receive(ok_resp(p4.id, "{\"messageId\":\"u3\"}")?)) is .Err(.Refused)
+    assert v2.is_idle()
+    let p5 = v2.prompt("recovered")?
+    assert v2.receive(ok_resp(p5.id, "{\"messageId\":\"u4\"}")?)? is .Inserted(_)
+}

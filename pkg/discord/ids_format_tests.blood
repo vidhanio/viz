@@ -148,16 +148,47 @@ priv fn chunk_fences_balanced(chunk: str) -> bool {
     open_ticks == 0u64
 }
 
+priv fn non_ws_without_fences(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let open_ticks: u64 = 0u64
+    for line in text.lines() {
+        let ticks = leading_backticks(line)
+        if ticks >= 3u64 {
+            let tail = line[ticks..line.len()].trim()
+            if open_ticks > 0u64 && ticks >= open_ticks && tail.is_empty() {
+                open_ticks = 0u64
+                continue
+            }
+            if open_ticks == 0u64 && !tail.contains("`") {
+                open_ticks = ticks
+                continue
+            }
+        }
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+                out.push_byte(b)
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 priv fn check_split_invariants(input: str, chunks: [str], balanced_input: bool) -> bool {
     let has_non_ws = !input.trim_view().is_empty()
     if has_non_ws && chunks.is_empty() { return false }
     if !has_non_ws && !chunks.is_empty() { return false }
+    let rejoined: Vec<u8> = []
     for c in chunks {
         if c.trim_view().is_empty() { return false }
         if std.text.char_count(c) > MAX_MESSAGE_CHARS { return false }
         if (try std.bytes.validate_utf8(std.bytes.of_str(c).view_of())).is_err() { return false }
         if balanced_input && !chunk_fences_balanced(c) { return false }
+        for b in non_ws_without_fences(c) {
+            rejoined.push(b)
+        }
     }
+    if balanced_input && rejoined != non_ws_without_fences(input) { return false }
     true
 }
 

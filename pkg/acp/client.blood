@@ -56,6 +56,11 @@ priv enum Phase {
     Closed
 }
 
+priv enum EarlyIdle {
+    Ended(str)
+    Failed
+}
+
 pub struct Client {
     priv phase: Phase = .Fresh
     priv pending: Vec<Inquiry> = []
@@ -70,6 +75,7 @@ pub struct Client {
     pub info: Option<Identity> = .None
     priv session: Option<SessionId> = .None
     priv cancelling: bool = false
+    priv early_idle: Option<EarlyIdle> = .None
 }
 
 @derive(Copy, std.Json)
@@ -236,7 +242,23 @@ pub fn Client.prompt_blocks(mut c: Client, blocks: [PromptBlock]) -> Call fails 
     c.last_message = .None
     c.tokens = .None
     c.cancelling = false
+    c.early_idle = .None
     Call { id: RequestId { value: c.serial }, frame }
+}
+
+priv fn Client.clear_primary_pending(mut c: Client) {
+    match c.side {
+        .Some(p) => {
+            let kept: Vec<Inquiry> = []
+            for q in c.pending {
+                if q.scope == .Some(.Request(p.id)) {
+                    kept.push(q.clone())
+                }
+            }
+            c.pending = move kept
+        }
+        .None => c.pending.clear()
+    }
 }
 
 pub fn Client.cancel(mut c: Client, request: RequestId) -> str fails { Error } {
@@ -245,7 +267,7 @@ pub fn Client.cancel(mut c: Client, request: RequestId) -> str fails { Error } {
     let .Some(session) = c.session else { fail .Mismatch }
     let .Ok(note) = try jsonrpc.Notification.with_params("session/cancel", SessionParams { session_id: session.value.clone() }) else { fail .Malformed }
     let .Ok(frame) = try jsonrpc.encode_notification(note) else { fail .Malformed }
-    c.pending.clear()
+    c.clear_primary_pending()
     c.cancelling = true
     frame
 }
@@ -258,6 +280,7 @@ pub fn Client.disconnect(mut c: Client) -> Error {
     c.tokens = .None
     c.session = .None
     c.cancelling = false
+    c.early_idle = .None
     c.phase = .Closed
     .Transport
 }
@@ -265,6 +288,7 @@ pub fn Client.disconnect(mut c: Client) -> Error {
 priv fn Client.end(mut c: Client, reason: str) -> Event {
     c.pending.clear()
     c.cancelling = false
+    c.early_idle = .None
     c.phase = .Idle
     .Ended(match reason {
         "end_turn" => .Complete
@@ -296,6 +320,7 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
             c.last_message = .None
             c.tokens = .None
             c.cancelling = false
+            c.early_idle = .None
             c.phase = .Ready
             if closed { .Closed } else { .Deleted }
         }
@@ -326,8 +351,19 @@ priv fn Client.result(mut c: Client, value: std.json.Cursor) -> Event fails { Er
             }
             let message = value.field("messageId")?.as_str()?
             if message.is_empty() { fail .Malformed }
-            c.phase = .Inserted
-            .Inserted(MessageId { value: message })
+            match std.mem.replace(mut c.early_idle, .None) {
+                .None => {
+                    c.phase = .Inserted
+                    .Inserted(MessageId { value: message })
+                }
+                .Some(.Ended(reason)) => c.end(reason)
+                .Some(.Failed) => {
+                    c.clear_primary_pending()
+                    c.cancelling = false
+                    c.phase = .Idle
+                    fail .Refused
+                }
+            }
         }
         _ => fail .Mismatch
     }
@@ -347,6 +383,9 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
     if change.update is .Config(opts) {
         c.offers.config_options = opts.clone()
     }
+    if change.update is .Tokens(tok, _) {
+        c.tokens = .Some(tok.clone())
+    }
     if c.phase is .Idle | .Closing { return .Background(change) }
     if !(c.phase is .Working | .Inserted) { fail .Mismatch }
     match change.update {
@@ -354,12 +393,16 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
             c.last_message = message.clone()
             .Text(block.text.clone() ?? "")
         }
-        .State(.Idle) if c.phase is .Inserted => {
+        .State(.Idle) if c.phase is .Working | .Inserted => {
             let has_err = match u.opt_field("error")? {
                 .Some(err_val) => err_val.kind()? != .Null
                 .None => false
             }
             if has_err {
+                if c.phase is .Working {
+                    c.early_idle = .Some(.Failed)
+                    return .Stream(change)
+                }
                 c.pending.clear()
                 c.cancelling = false
                 c.phase = .Idle
@@ -369,11 +412,19 @@ priv fn Client.update(mut c: Client, raw: str) -> Event fails { Error, std.json.
                 .Ok(.Some(r)) => r
                 .Ok(.None) => "end_turn"
                 .Err(e) => {
+                    if c.phase is .Working {
+                        c.early_idle = .Some(.Failed)
+                        return .Stream(change)
+                    }
                     c.pending.clear()
                     c.cancelling = false
                     c.phase = .Idle
                     fail e
                 }
+            }
+            if c.phase is .Working {
+                c.early_idle = .Some(.Ended(reason))
+                return .Stream(change)
             }
             c.end(reason)
         }
@@ -413,29 +464,54 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
                 let opening_saved = c.phase is .Opening(.Some(_))
                 let in_session = c.phase is .Working | .Inserted | .Closing
                 let in_ready = c.phase is .Listing | .Deleting
-                c.pending.clear()
-                c.side = .None
+                let ready_or_idle: Phase = if c.session.is_some() { .Idle } else { .Ready }
                 c.cancelling = false
+                c.early_idle = .None
                 if response.error() is .Some(err) {
                     if err.code == -32800 {
                         if in_session {
+                            c.clear_primary_pending()
                             c.phase = .Idle
                         } else if in_ready {
-                            c.phase = .Ready
+                            c.clear_primary_pending()
+                            c.phase = ready_or_idle
                         } else {
+                            c.pending.clear()
+                            c.side = .None
                             c.phase = .Closed
                         }
                         fail .Cancelled
                     }
                     if err.code == -32022 {
+                        c.pending.clear()
+                        c.side = .None
                         c.phase = .Closed
                         fail .Unsupported
                     }
                     if opening_saved && is_session_lost(err.code) {
+                        c.clear_primary_pending()
                         c.phase = .Ready
                         fail .SessionLost
                     }
+                    if c.phase is .Listing | .Deleting {
+                        c.clear_primary_pending()
+                        c.phase = ready_or_idle
+                        fail .Refused
+                    }
+                    if c.phase is .Opening(_) {
+                        c.clear_primary_pending()
+                        c.session = .None
+                        c.phase = .Ready
+                        fail .Refused
+                    }
+                    if c.phase is .Working && c.capabilities.version == .V1 {
+                        c.clear_primary_pending()
+                        c.phase = .Idle
+                        fail .Refused
+                    }
                 }
+                c.pending.clear()
+                c.side = .None
                 c.phase = .Closed
                 fail .Refused
             }
@@ -443,10 +519,13 @@ priv fn Client.dispatch(mut c: Client, msg: jsonrpc.Message) -> Event fails { Er
                 c.result(std.json.Cursor.new(raw))?
             } catch {
                 err => {
+                    c.early_idle = .None
                     c.pending.clear()
-                    c.side = .None
                     c.cancelling = false
-                    c.phase = .Closed
+                    if !(c.phase is .Idle) {
+                        c.side = .None
+                        c.phase = .Closed
+                    }
                     fail err
                 }
             }

@@ -576,3 +576,81 @@ test "deterministic Emoji, keycap #️⃣, build_api_url traversal, resume host 
     let r_huge = RestResponse { status: 200, headers: [Header { name: "X-RateLimit-Reset-After", value: "1e30" }] }
     assert(r_huge.rate_limit_headers().reset_after_ms == .Some(std.i64.MAX / 1_000_000i64))
 }
+
+test "GatewaySession clears stale output, reconnects when closed while disconnected, and guards phase transitions" {
+    let tok = BotToken.parse("gw-phase-guard-token")?
+    let s = GatewaySession.new(tok, Intents.default_bot())
+
+    // Closing while Disconnected (e.g. TCP/TLS drop before HELLO) STILL schedules reconnect with exponential backoff.
+    let ev1 = s.closed(.None, 0)
+    assert(ev1 is .Some(.ReconnectRequired { fresh: false, .. }))
+    assert(s.reconnect_attempts() == 1)
+    let ev2 = s.closed(.Some(1000u16), 0)
+    assert(ev2 is .Some(.ReconnectRequired { fresh: true, .. }))
+    assert(s.reconnect_attempts() == 2)
+
+    // Pre-HELLO non-handshake Dispatch must NOT mutate s.seq.
+    assert(s.receive("{\"op\":0,\"s\":42,\"t\":\"MESSAGE_CREATE\",\"d\":{}}", 1_000_000, 0)?.is_none())
+    assert(s.seq().is_none())
+
+    // HELLO queues IDENTIFY; closing clears stale outbound frames so dead-socket frames never leak to next socket.
+    let _ = s.receive("{\"op\":10,\"d\":{\"heartbeat_interval\":1000}}", 2_000_000, 0)?
+    assert(s.phase() == .Connected)
+    let ev3 = s.closed(.Some(4000u16), 0)
+    assert(ev3 is .Some(.ReconnectRequired { fresh: false, .. }))
+    assert(s.take_output().is_empty())
+
+    // Connect -> READY, then stray op 10 HELLO is ignored without resetting phase/session or queuing IDENTIFY.
+    let _ = s.receive("{\"op\":10,\"d\":{\"heartbeat_interval\":1000}}", 3_000_000, 0)?
+    let _ = s.take_output()
+    let ready_frame = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"v\":10,\"user\":{\"id\":\"10\",\"username\":\"b\",\"bot\":true},\"session_id\":\"sess-ok\",\"resume_gateway_url\":\"wss://gateway-us-east1-b.discord.gg\"}}"
+    assert(s.receive(ready_frame, 3_000_000, 0)? is .Some(.Ready(_)))
+    assert(s.phase() == .Ready)
+    assert(s.receive("{\"op\":10,\"d\":{\"heartbeat_interval\":5000}}", 4_000_000, 0)?.is_none())
+    assert(s.phase() == .Ready)
+    assert(s.session_id() == .Some("sess-ok"))
+    assert(s.take_output().is_empty())
+
+    // Fatal close also clears any queued heartbeat output.
+    let _ = s.receive("{\"op\":1,\"d\":null}", 4_500_000, 0)?
+    let ev_fatal = s.closed(.Some(4004u16), 0)
+    assert(ev_fatal is .Some(.Fatal(.InvalidToken)))
+    assert(s.phase() == .Stopped)
+    assert(s.take_output().is_empty())
+}
+
+test "emoji_of_wire rejects deleted custom emoji and message_of_wire_update drops partial updates without content" {
+    assert(emoji_of_wire(WireEmoji { id: .Some(Snowflake.from_str("123456")?), name: .None }).is_none())
+    assert(emoji_of_wire(WireEmoji { id: .Some(Snowflake.from_str("123456")?), name: .Some("") }).is_none())
+    assert(emoji_of_wire(WireEmoji { id: .Some(Snowflake.from_str("123456")?), name: .Some("blob") }) is .Some(.Custom { name: "blob", .. }))
+    assert((try std.json.decode<Emoji>("{\"id\":\"123456\",\"name\":null}")).is_err())
+    assert((try std.json.decode<Emoji>("{\"id\":\"123456\",\"name\":\"\"}")).is_err())
+
+    // Partial MESSAGE_UPDATE (e.g. pin/embed unfurl) with author but missing/null content returns .None.
+    let partial_wire = WireMessageUpdate {
+        id: MessageId.new(1)
+        channel_id: ChannelId.new(2)
+        author: .Some(User { id: UserId.new(3), username: "alice" })
+        content: .None
+    }
+    assert(message_of_wire_update(move partial_wire).is_none())
+
+    let real_edit_wire = WireMessageUpdate {
+        id: MessageId.new(1)
+        channel_id: ChannelId.new(2)
+        author: .Some(User { id: UserId.new(3), username: "alice" })
+        content: .Some("edited text")
+    }
+    let .Some(edited) = message_of_wire_update(move real_edit_wire) else { assert(false); return }
+    assert(edited.content == "edited text")
+
+    // Empty string content (user genuinely erased message text) is still preserved.
+    let erased_wire = WireMessageUpdate {
+        id: MessageId.new(1)
+        channel_id: ChannelId.new(2)
+        author: .Some(User { id: UserId.new(3), username: "alice" })
+        content: .Some("")
+    }
+    let .Some(erased) = message_of_wire_update(move erased_wire) else { assert(false); return }
+    assert(erased.content == "")
+}
