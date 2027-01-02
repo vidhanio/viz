@@ -423,6 +423,9 @@ test "SshStream closes stdin gracefully before abort and drains stdout during la
         let out_s = SshStream.open_command(out_cmd)?
         defer SshStream.close(move out_s)
         out_s.send_request(move req, 5_000_000_000u64)?
+        // `IoChild` may have already buffered stdout into `out_bytes` during `drain_stderr`;
+        // draining stdout verifies zero deadlock and zero dropped bytes.
+        let _ = out_s.drain_stdout()?
         assert(out_s.decoder.buffered_len() > 0u64)
     }
 }

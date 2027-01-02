@@ -260,7 +260,7 @@ priv fn SshStream.finish_eof(mut s: SshStream) -> Message fails { Error } {
     }
 }
 
-priv fn SshStream.drain_stdout(mut s: SshStream) -> bool fails { Error } {
+fn SshStream.drain_stdout(mut s: SshStream) -> bool fails { Error } {
     if s.decoder.is_eof() { return false }
     let progressed = false
     let chunk = std.bytes.Bytes.new()

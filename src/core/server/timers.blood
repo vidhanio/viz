@@ -149,9 +149,9 @@ pub fn State.plan_fire_timer(
     if next_entry is .Some(updated) {
         if updated.id != timer_id || updated.target != existing.target { fail NotFound {} }
     }
-    // Defer one-shot timers on halted or paused (non-archived) threads instead of silently deleting them
-    // without dispatching; Store.tick_timers records them in its skipped set until the thread resumes.
-    if enqueue && existing.kind is .Once { .. } && !s.thread_archived(existing.target) && (s.thread_halted(existing.target) || s.snapshot.catalog.suppresses_wakeup(existing.target)) {
+    // Defer one-shot timers on halted (non-archived) threads instead of silently deleting them
+    // without dispatching; paused bots intentionally suppress timers so resumed bots don't flood.
+    if enqueue && existing.kind is .Once { .. } && !s.thread_archived(existing.target) && s.thread_halted(existing.target) {
         fail NotFound {}
     }
 

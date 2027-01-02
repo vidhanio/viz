@@ -183,20 +183,24 @@ test "plan_fire_timer defers one-shot timer on halted thread until resumed witho
     assert(s.snapshot_view().queue[0].prompt == "Deferred wake")
 }
 
-test "plan_fire_timer defers one-shot timer on paused thread and repeating timer rejects i64::MAX+" {
+test "plan_fire_timer suppresses one-shot timer on paused thread and repeating timer rejects i64::MAX+" {
     let m = viz.core.Machine { value: 4 }
     let t1 = viz.core.Thread { value: 1 }
     let s = State.new(m)
     assert(t_apply(mut s, 1, .StartThread { title: "PausedWork" })?.reply.result is .Accepted(_))
     assert(t_apply(mut s, 2, .AddTimerOnce { thread: t1, due_at: viz.core.Timestamp { value: 500 }, prompt: "Paused wake" })?.reply.result is .Accepted(_))
     assert(t_apply(mut s, 3, .Pause(t1))?.reply.result is .Accepted(_))
-    assert((try s.plan_fire_timer(
+    let plan = s.plan_fire_timer(
         viz.core.TimerId { value: 1 },
         viz.core.Timestamp { value: 500 },
         .None,
         viz.core.Timestamp { value: 500 },
-    )).is_err())
-    assert(s.snapshot_view().timers.len() == 1)
+    )?
+    let .FireTimer(eff) = plan.action_view() else { assert false; return }
+    assert(eff.new_turn.is_none() && eff.next_queue.is_none())
+    assert(s.commit_delivery(move plan))
+    assert(s.snapshot_view().timers.is_empty())
+    assert(s.snapshot_view().turns.is_empty() && s.snapshot_view().queue.is_empty())
 
     let too_big = std.i64.MAX.to_u64() + 1u64
     let rname = viz.core.ScheduleName.parse("daily")?
