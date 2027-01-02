@@ -54,7 +54,7 @@ fn index_confirmed_steering(mut tx: sql.Tx, item: view viz.core.QueueItem, turn_
     insert_attachments(mut tx, .Entry(prompt_cursor), item.attachments.view_of())?
 }
 
-fn index_relayed_message(mut tx: sql.Tx, op: viz.core.Operation, msg: view viz.core.server.RelayedMessage) needs { sql.Db } fails { sql.Error } {
+fn index_relayed_message(mut tx: sql.Tx, op: viz.core.Operation, msg: view RelayedMessage) needs { sql.Db } fails { sql.Error } {
     let rev = msg.revision.value
     let session = "${op.session.value}"
     let sequence = "${op.sequence}"
@@ -75,7 +75,7 @@ fn set_state_entry(mut tx: sql.Tx, session: str, sequence: str, kind: EntryKind,
     if n != 1 { fail .Decode }
 }
 
-fn index_progress(mut tx: sql.Tx, id: viz.core.Operation, change: view viz.core.server.Progress, resolved_status: viz.core.Status) needs { sql.Db } fails { sql.Error } {
+fn index_progress(mut tx: sql.Tx, id: viz.core.Operation, change: view Progress, resolved_status: viz.core.Status) needs { sql.Db } fails { sql.Error } {
     let session = "${id.session.value}"
     let sequence = "${id.sequence}"
     match change {

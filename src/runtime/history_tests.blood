@@ -82,7 +82,7 @@ priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.
     } else {
         Store.open(false, machine, "/work")?
     }
-    let base_seq = store.state.snapshot_view().revision.value * 10 + 1
+    let base_seq = store.revision()?.value * 10 + 1
     let start = viz.core.Command {
         machine,
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: base_seq },
@@ -98,20 +98,14 @@ priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.
             intent: .Send { thread: t1.thread, prompt: doc.clone() },
         }
         let _ = submit_cmd(mut store, send, viz.core.Timestamp { value: seq })?
-        let owner = viz.core.server.Finished { machine, target: t1, id: send.id }
-        let ap = store.state.plan_attempt(send.id)?
-        let _ = store.persist_delivery_plan(ap)?
-        let _ = store.state.commit_delivery(move ap)
-        let stp = store.state.plan_advance(owner, .Started)?
-        let _ = store.persist_delivery_plan(stp)?
-        let _ = store.state.commit_delivery(move stp)
-        let dp = store.state.plan_advance(owner, .Completed)?
-        let _ = store.persist_delivery_plan(dp)?
-        let _ = store.state.commit_delivery(move dp)
+        let owner = Finished { machine, target: t1, id: send.id }
+        let _ = store.attempt(send.id)?
+        store.advance(owner, .Started)?
+        store.advance(owner, .Completed)?
         seq += 1
     }
     let page = read_history(
-        store.state.snapshot_view(),
+        store.snapshot()?,
         viz.core.Query {
             scope: .Thread(t1.thread),
             kind: .Search { term: c.query.clone() },
@@ -122,7 +116,7 @@ priv fn fts_eval_sqlite_in_db(c: FtsSearchCase) -> Vec<str> needs { sql.Db, sql.
     for e in page.entries {
         out.push(e.text.clone())
     }
-    let del_rev = store.state.snapshot_view().revision
+    let del_rev = store.revision()?
     let del = viz.core.Command {
         machine,
         id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: seq },
@@ -185,16 +179,10 @@ test "SQLite v5 substring search handles infix, emoji, symbols, quotes, operator
                 intent: .Send { thread: t1.thread, prompt: doc.clone() },
             }
             let _ = submit_cmd(mut store, cmd, viz.core.Timestamp { value: seq })?
-            let owner = viz.core.server.Finished { machine, target: t1, id: cmd.id }
-            let ap = store.state.plan_attempt(cmd.id)?
-            assert(store.persist_delivery_plan(ap)?)
-            assert(store.state.commit_delivery(move ap))
-            let stp = store.state.plan_advance(owner, .Started)?
-            assert(store.persist_delivery_plan(stp)?)
-            assert(store.state.commit_delivery(move stp))
-            let dp = store.state.plan_advance(owner, .Completed)?
-            assert(store.persist_delivery_plan(dp)?)
-            assert(store.state.commit_delivery(move dp))
+            let owner = Finished { machine, target: t1, id: cmd.id }
+            let _ = store.attempt(cmd.id)?
+            store.advance(owner, .Started)?
+            store.advance(owner, .Completed)?
             seq += 1
         }
 
@@ -259,7 +247,7 @@ test "large transcript >500 prompt entries hydrates attachments cleanly in SQL_I
         })?
 
         let page = read_history(
-            store.state.snapshot_view(),
+            store.snapshot()?,
             viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 1000u64 },
         )?
         assert(page.entries.len() == total_prompts)

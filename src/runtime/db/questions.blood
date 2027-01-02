@@ -1,0 +1,237 @@
+namespace viz.runtime
+
+@derive(sql.Row)
+priv struct QuestionRow {
+    priv id: u64
+    priv project_id: Option<u64>
+    priv thread_id: u64
+    priv kind: str
+    priv prompt: str
+    priv detail: str
+    priv created_at: u64
+}
+
+@derive(sql.Row)
+priv struct QuestionChoiceRow {
+    priv question_id: u64
+    priv choice_id: str
+    priv label: str
+}
+
+fn load_pending_questions_tx(mut tx: sql.Tx) -> Vec<viz.core.PendingQuestion> needs { sql.Db } fails { sql.Error } {
+    let choices_by_q = Map.new<u64, Vec<viz.core.PermissionChoice>>()
+    for c in (tx.query_as<QuestionChoiceRow>(sql"SELECT qc.question_id, qc.choice_id, qc.label FROM question_choices qc JOIN questions q ON q.id = qc.question_id WHERE q.status = 'pending' ORDER BY qc.question_id ASC, qc.position ASC")?) {
+        let list = choices_by_q.remove(c.question_id) ?? []
+        list.push(viz.core.PermissionChoice { id: c.choice_id.clone(), label: c.label.clone() })
+        choices_by_q.insert(c.question_id, move list)
+    }
+    let out: Vec<viz.core.PendingQuestion> = []
+    for row in (tx.query_as<QuestionRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.status = 'pending' ORDER BY q.id ASC")?) {
+        let qid = row.id
+        let kind: viz.core.QuestionKind = match row.kind {
+            "permission" => .Permission { title: row.prompt.clone(), options: choices_by_q.remove(qid) ?? [] }
+            "form" => .Form { message: row.prompt.clone(), schema_summary: row.detail.clone() }
+            "url" => .Url { message: row.prompt.clone(), url: row.detail.clone() }
+            _ => fail .Decode
+        }
+        out.push(viz.core.PendingQuestion {
+            id: viz.core.QuestionId { value: qid },
+            target: target_from_cols(row.project_id, row.thread_id),
+            kind,
+            created_at: viz.core.Timestamp { value: row.created_at },
+        })
+    }
+    out
+}
+
+fn has_pending_question_tx(mut tx: sql.Tx, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
+    if !valid_sql_id(target.thread.value) { return false }
+    let tid = target.thread.value
+    tx.scalar<u64>(sql"SELECT COUNT(*) FROM questions WHERE thread_id=$tid AND status='pending'")? > 0
+}
+
+pub fn Store.has_pending_question(s: Store, target: viz.core.Target) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    if !valid_sql_id(target.thread.value) { return false }
+    let tid = target.thread.value
+    sql"SELECT COUNT(*) FROM questions WHERE thread_id=$tid AND status='pending'".scalar<u64>()? > 0
+}
+
+pub fn Store.next_question_id(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    sql"SELECT next_question FROM head WHERE singleton=1".scalar<u64>()?
+}
+
+pub fn Store.question_by_id(s: Store, id: viz.core.QuestionId) -> Option<viz.core.PendingQuestion> needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    if !valid_sql_id(id.value) { return .None }
+    sql.tx(|mut tx: sql.Tx| -> Option<viz.core.PendingQuestion> {
+        let qid = id.value
+        let .Some(row) = tx.query_opt<QuestionRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.kind, q.prompt, q.detail, q.created_at FROM questions q JOIN threads t ON t.id = q.thread_id WHERE q.id=$qid AND q.status='pending'")? else {
+            return .None
+        }
+        let kind: viz.core.QuestionKind = match row.kind {
+            "permission" => {
+                let options: Vec<viz.core.PermissionChoice> = []
+                for c in (tx.query_as<QuestionChoiceRow>(sql"SELECT question_id, choice_id, label FROM question_choices WHERE question_id=$qid ORDER BY position ASC")?) {
+                    options.push(viz.core.PermissionChoice { id: c.choice_id.clone(), label: c.label.clone() })
+                }
+                .Permission { title: row.prompt, options }
+            }
+            "form" => .Form { message: row.prompt, schema_summary: row.detail }
+            "url" => .Url { message: row.prompt, url: row.detail }
+            _ => fail .Decode
+        }
+        .Some(viz.core.PendingQuestion {
+            id,
+            target: target_from_cols(row.project_id, row.thread_id),
+            kind,
+            created_at: viz.core.Timestamp { value: row.created_at },
+        })
+    })?
+}
+
+priv fn tx_answer_question(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    qid: viz.core.QuestionId,
+    value: viz.core.AnswerValue,
+    revision: viz.core.Revision,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    let next_q = tx.scalar<u64>(sql"SELECT next_question FROM head WHERE singleton=1")?
+    if !valid_sql_id(qid.value) || qid.value >= next_q { fail viz.core.Refusal.Invalid }
+    let pending = load_pending_questions_tx(mut tx)?
+    let matched: Option<viz.core.PendingQuestion> = for q in pending {
+        if q.id == qid { break .Some(q.clone()) }
+    } else {
+        .None
+    }
+    let .Some(q) = matched else { fail viz.core.Refusal.NotRunning }
+    if q.target != target { fail viz.core.Refusal.Invalid }
+
+    let status: viz.core.QuestionStatus = if value is .Decline {
+        .Declined
+    } else {
+        match q.kind {
+            .Permission { options, .. } => {
+                let .AllowOption(chosen) = value else { fail viz.core.Refusal.Invalid }
+                let ok = for opt in options {
+                    if opt.id == chosen { break true }
+                } else {
+                    false
+                }
+                if !ok { fail viz.core.Refusal.Invalid }
+                .Answered
+            }
+            .Form { schema_summary, .. } => {
+                let .FormSubmit(fields) = value else { fail viz.core.Refusal.Invalid }
+                let seen = Set.new<str>()
+                for (k, v) in fields {
+                    if k.trim().is_empty() || k.contains("\0") { fail viz.core.Refusal.Invalid }
+                    if !seen.insert(k.clone()) { fail viz.core.Refusal.Invalid }
+                    if !v.matches_schema_type(schema_summary, k) { fail viz.core.Refusal.Invalid }
+                }
+                for req_key in viz.core.schema_required_fields(schema_summary) {
+                    if !seen.contains(req_key) { fail viz.core.Refusal.Invalid }
+                }
+                .Answered
+            }
+            .Url { .. } => if value is .AcceptUrl { .Answered } else { fail viz.core.Refusal.Invalid }
+        }
+    }
+
+    let id_val = qid.value
+    let st = status.as_str()
+    let changed = tx.exec(sql"UPDATE questions SET status=$st WHERE id=$id_val AND status='pending'")?
+    if changed != 1 { fail sql.Error.Decode }
+    let remaining = pending.filter { item => item.id != qid }
+    TxMutation {
+        deltas: [.Questions { revision, questions: remaining }],
+        side_effect: SubmitSideEffect { answered: .Some((target, qid, value.clone())) },
+    }
+}
+
+pub fn Store.ask_question(
+    mut s: Store,
+    target: viz.core.Target,
+    kind: viz.core.QuestionKind,
+    now: viz.core.Timestamp,
+) -> viz.core.QuestionId needs { sql.Db } fails { sql.Error, NotFound } {
+    if !valid_sql_id(target.thread.value) { fail NotFound {} }
+    let token = "${s.instance.value}"
+    let res = sql.tx_write(|mut tx: sql.Tx| -> Option<(viz.core.QuestionId, Vec<viz.core.Delta>)> {
+        let .Some(flags) = thread_flags_tx(mut tx, target)? else { return .None }
+        if flags.archived == 1 { return .None }
+        let next_q = tx.scalar<u64>(sql"SELECT next_question FROM head WHERE singleton=1")?
+        if next_q >= std.i64.MAX.to_u64() { return .None }
+        let qid = viz.core.QuestionId { value: next_q }
+        let nq1 = next_q + 1
+        let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1, next_question=$nq1 WHERE singleton=1 AND instance=$token")?
+        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+        let tid = target.thread.value
+        let (kind_name, prompt, detail) = match kind {
+            .Permission { title, .. } => ("permission", title.clone(), "")
+            .Form { message, schema_summary } => ("form", message.clone(), schema_summary.clone())
+            .Url { message, url } => ("url", message.clone(), url.clone())
+        }
+        let stamp = now.value
+        let _ = tx.exec(sql"INSERT INTO questions(id, thread_id, kind, prompt, detail, status, created_at) VALUES($next_q,$tid,$kind_name,$prompt,$detail,'pending',$stamp)")?
+        if kind is .Permission { options, .. } {
+            for i in 0..options.len() {
+                let cid = options[i].id
+                let label = options[i].label
+                let _ = tx.exec(sql"INSERT INTO question_choices(question_id, position, choice_id, label) VALUES($next_q,$i,$cid,$label)")?
+            }
+        }
+        let updated_watches = apply_child_events_tx(mut tx, [(target, rev, .Question, "Thread ${target.thread.value} asked question #${qid.value}", now)])?
+        let all_qs = load_pending_questions_tx(mut tx)?
+        let deltas: Vec<viz.core.Delta> = [.Questions { revision: rev, questions: all_qs }]
+        for w in move updated_watches {
+            deltas.push(.WatchUpsert { revision: rev, watch: move w })
+        }
+        .Some((qid, deltas))
+    })?
+    let .Some((qid, deltas)) = res else { fail NotFound {} }
+    let _ = s.events.push_all(move deltas)
+    qid
+}
+
+pub fn Store.withdraw_question(
+    mut s: Store,
+    target: viz.core.Target,
+    id: viz.core.QuestionId,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if !valid_sql_id(target.thread.value) || !valid_sql_id(id.value) { return false }
+    let token = "${s.instance.value}"
+    let tid = target.thread.value
+    let qid = id.value
+    let delta_opt = sql.tx_write(|mut tx: sql.Tx| -> Option<viz.core.Delta> {
+        let changed = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE id=$qid AND thread_id=$tid AND status='pending'")?
+        if changed == 0 { return .None }
+        let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token")?
+        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+        .Some(.Questions { revision: rev, questions: load_pending_questions_tx(mut tx)? })
+    })?
+    if delta_opt is .Some(d) {
+        let _ = s.events.push(move d)
+        return true
+    }
+    false
+}
+
+pub fn Store.cancel_all_pending_questions(mut s: Store) -> bool needs { sql.Db } fails { sql.Error } {
+    let token = "${s.instance.value}"
+    let delta_opt = sql.tx_write(|mut tx: sql.Tx| -> Option<viz.core.Delta> {
+        let changed = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE status='pending'")?
+        if changed == 0 { return .None }
+        let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token")?
+        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+        .Some(.Questions { revision: rev, questions: [] })
+    })?
+    if delta_opt is .Some(d) {
+        let _ = s.events.push(move d)
+        return true
+    }
+    false
+}

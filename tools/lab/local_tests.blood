@@ -96,9 +96,9 @@ test "retry-after-lost-reply over Unix and SQLite" {
                     // Drop the socket with the committed reply still unread.
                 }
                 assert(alice.outcome(first.id) == .Unknown)
-                assert(server.snapshot().turns.len() == 1)
-                assert(server.pending_count() == 1)
-                assert(!server.attempted(first.id))
+                assert(server.snapshot()?.turns.len() == 1)
+                assert(server.pending_count()? == 1)
+                assert(!server.attempted(first.id)?)
                 let a = connect(mut server, socket, mut alice)?
                 defer detach(move a, mut alice)
                 a.link.submit(alice.retry(first.id)?)?
@@ -113,12 +113,12 @@ test "retry-after-lost-reply over Unix and SQLite" {
                 assert(alice.snapshot().turns[0].accepted_at == viz.core.Timestamp { value: 9 })
                 assert(alice.snapshot().turns[0].prompt == "Go")
                 assert(server.attempt(first.id)? == first)
-                assert(server.attempted(first.id))
-                assert(server.pending_count() == 1)
-                let first_job = viz.core.server.Finished { machine, target, id: first.id }
+                assert(server.attempted(first.id)?)
+                assert(server.pending_count()? == 1)
+                let first_job = viz.runtime.Finished { machine, target, id: first.id }
                 server.progress(first_job, .Started)?
                 server.progress(first_job, .Completed)?
-                assert(server.pending_count() == 0)
+                assert(server.pending_count()? == 0)
                 let second = alice.issue(.Send { thread: target.thread, prompt: "Go" })
                 assert(second.id != first.id)
                 a.link.submit(second)?
@@ -149,7 +149,7 @@ test "retry-after-lost-reply over Unix and SQLite" {
             pre_alice.sync_seq = viz.core.SyncSeq { value: 0 }
             assert(fresh.snapshot() == pre_bob)
             assert(fresh.snapshot() == pre_alice)
-            assert(server.pending_count() == 1)
+            assert(server.pending_count()? == 1)
             assert(server.attempt(fresh.snapshot().turns[0].id)?.id == fresh.snapshot().turns[0].id)
         }
     }
@@ -210,7 +210,8 @@ test "SQLite rollback, committed before publication and published before reply" 
                         }
                     }
                     assert(interrupted)
-                    assert(server.snapshot().turns.len() == if fault == .BeforeReply { 1 } else { 0 })
+                    // With SQLite as SSOT, AfterCommit is immediately visible in snapshot (no stale RAM mirror).
+                    assert(server.snapshot()?.turns.len() == if fault == .BeforeCommit { 0 } else { 1 })
                     let closed = try {
                         let _ = a.link.receive(mut alice)?
                         false
@@ -228,9 +229,9 @@ test "SQLite rollback, committed before publication and published before reply" 
                 let server = viz.runtime.Runtime.open(lock, socket, machine)?
                 defer viz.runtime.Runtime.close(move server)?
                 let expected: u64 = if fault == .BeforeCommit { 0 } else { 1 }
-                assert(server.snapshot().turns.len() == expected)
-                assert(server.pending_count() == expected)
-                assert((try server.work(cmd.id)).is_ok() == (expected == 1))
+                assert(server.snapshot()?.turns.len() == expected)
+                assert(server.pending_count()? == expected)
+                assert(server.has_pending(cmd.id)? == (expected == 1))
                 let a = connect(mut server, socket, mut alice)?
                 defer detach(move a, mut alice)
                 assert(alice.outcome(cmd.id) == .Unknown)
@@ -258,7 +259,7 @@ test "SQLite rollback, committed before publication and published before reply" 
                 let page = pump_page(mut server, mut b, mut fresh)?
                 assert(page.entries.len() == 3)
                 assert(page.entries[0].text == "Go")
-                assert(server.pending_count() == 1)
+                assert(server.pending_count()? == 1)
                 assert(server.attempt(cmd.id)? == cmd)
             }
         }
@@ -300,7 +301,7 @@ test "a vanished client cannot cancel, repeat or resurrect an external attempt" 
                     _ => ?
                 }
                 assert(lost)
-                assert(server.pending_count() == 1)
+                assert(server.pending_count()? == 1)
                 assert(server.attempt(cmd.id)? == cmd)
             }
         }
@@ -310,11 +311,11 @@ test "a vanished client cannot cancel, repeat or resurrect an external attempt" 
             provide { sql.sqlite.Open(path, .{}) } {
                 let server = viz.runtime.Runtime.open(lock, socket, machine)?
                 defer viz.runtime.Runtime.close(move server)?
-                assert(server.pending_count() == 1)
-                assert(server.attempted(cmd.id))
+                assert(server.pending_count()? == 1)
+                assert(server.attempted(cmd.id)?)
                 assert(server.work(cmd.id)? == cmd)
                 assert((try server.attempt(cmd.id)).is_err())
-                let cmd_job = viz.core.server.Finished { machine, target, id: cmd.id }
+                let cmd_job = viz.runtime.Finished { machine, target, id: cmd.id }
                 server.progress(cmd_job, .Started)?
                 server.progress(cmd_job, .Completed)?
             }
@@ -329,7 +330,7 @@ test "a vanished client cannot cancel, repeat or resurrect an external attempt" 
             a.link.submit(alice.retry(cmd.id)?)?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
             assert(alice.outcome(cmd.id) == .Accepted(viz.core.Revision { value: 2 }))
-            assert(server.pending_count() == 0)
+            assert(server.pending_count()? == 0)
             assert((try server.attempt(cmd.id)).is_err())
         }
     }
@@ -390,7 +391,7 @@ test "one unread snapshot, bounded lag, then ordered catch-up across the snapsho
             a.link.subscribe()?
             assert(pump(mut server, mut a, mut alice)? == .Snapshot)
             assert(alice.snapshot() == bob.snapshot())
-            assert(server.snapshot() == bob.snapshot())
+            assert(server.snapshot()? == bob.snapshot())
         }
     }
 }
@@ -497,7 +498,7 @@ test "writer exclusion precedes bind even for another live socket" {
                 defer detach(move a, mut alice)
                 a.link.submit(alice.issue(.StartThread { title: "" }))?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
-                assert(server.snapshot().revision == viz.core.Revision { value: 1 })
+                assert(server.snapshot()?.revision == viz.core.Revision { value: 1 })
             }
         }
         assert(!std.sys.Fs.exists(socket)?)
@@ -563,19 +564,20 @@ test "anti-cap: 60 concurrent active turns across 60 threads succeed with zero r
             assert(pump(mut server, mut b, mut fresh)? == .Snapshot)
             assert(fresh.snapshot().turns.len() == 60u64)
             assert(fresh.snapshot().queue.len() == 1u64)
-            assert(fresh.snapshot() == server.snapshot())
+            assert(fresh.snapshot() == server.snapshot()?)
 
             // Complete thread 1's active turn and promote its queued prompt while 59 other turns remain active.
             let .Some(s1) = first_send else { assert(false); return }
             let _ = server.attempt(s1.id)?
-            let job = viz.core.server.Finished { machine, target: t1, id: s1.id }
+            let job = viz.runtime.Finished { machine, target: t1, id: s1.id }
             server.progress(job, .Started)?
             server.progress(job, .Completed)?
-            let qid = server.snapshot().queue[0].id
+            let qid = server.snapshot()?.queue[0].id
             server.dispatch_queued(t1, qid, viz.core.Timestamp { value: 999 })?
-            assert(server.snapshot().turns.len() == 60u64)
-            assert(server.snapshot().queue.is_empty())
-            assert(server.snapshot().turns.any { t => t.target == t1 && t.prompt == "promoted-at-60" && t.status == .Accepted })
+            let after_snap = server.snapshot()?
+            assert(after_snap.turns.len() == 60u64)
+            assert(after_snap.queue.is_empty())
+            assert(after_snap.turns.any { t => t.target == t1 && t.prompt == "promoted-at-60" && t.status == .Accepted })
         }
     }
 }
@@ -605,7 +607,7 @@ test "anti-cap: reading 250+ history entries in a single page succeeds without l
                 peer.link.submit(cmd)?
                 assert(pump(mut server, mut peer, mut a)? == .Reply)
                 let _ = server.attempt(cmd.id)?
-                let job = viz.core.server.Finished { id: cmd.id, target: t, machine }
+                let job = viz.runtime.Finished { id: cmd.id, target: t, machine }
                 server.progress(job, .Started)?
                 server.progress(job, .Chunk("reply-$i"))?
                 server.progress(job, .Completed)?
@@ -700,7 +702,7 @@ test "find-an-old-turn beyond live projection during a stream over Unix and SQLi
                 peer.link.submit(cmd)?
                 assert(pump(mut server, mut peer, mut a)? == .Reply)
                 let _ = server.attempt(cmd.id)?
-                let job = viz.core.server.Finished { id: cmd.id, target: t, machine }
+                let job = viz.runtime.Finished { id: cmd.id, target: t, machine }
                 server.progress(job, .Started)?
                 if i == 69 {
                     peer.link.query(viz.core.client.page(t.thread, .Before, 0, 9))?
@@ -724,7 +726,7 @@ test "find-an-old-turn beyond live projection during a stream over Unix and SQLi
                 }
                 server.progress(job, .Completed)?
             }
-            assert(server.snapshot().turns.len() == 1)
+            assert(server.snapshot()?.turns.len() == 1)
             peer.link.query(viz.core.client.search(.Thread(t.thread), "MESSAGE 0")?)?
             let search_page = pump_page(mut server, mut peer, mut a)?
             let hit = search_page.entries[0].clone()
@@ -772,7 +774,7 @@ test "delete-with-clear-consequences survives lost reply and retires another rea
                 a.link.submit(send)?
                 assert(pump(mut server, mut a, mut alice)? == .Reply)
                 let _ = server.attempt(send.id)?
-                let owner = viz.core.server.Finished { machine, target, id: send.id }
+                let owner = viz.runtime.Finished { machine, target, id: send.id }
                 server.progress(owner, .Started)?
                 server.progress(owner, .Completed)?
                 a.link.subscribe()?
@@ -855,8 +857,8 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC retur
                 let target = local_target(i)
                 a.link.submit(alice.issue(.StartThread { title: "T$i" }))?
                 assert(pump(mut server, mut a, mut alice, i)? == .Reply)
-                assert(server.record_usage(target, viz.core.server.UsageReport {
-                    revision: server.snapshot_view().revision,
+                assert(server.record_usage(target, viz.runtime.UsageReport {
+                    revision: server.revision()?,
                     input_tokens: i * 10,
                     output_tokens: i * 5,
                     cost: .Some(viz.core.CostView.parse_str("USD", "0.01")?),
@@ -869,19 +871,19 @@ test "Wave 2B-2: socket ring overflow falls back to Snapshot and Usage RPC retur
                 a.link.submit(alice.issue(.Rename { target: .Thread(t1.thread), name: "T1-r$j" }))?
                 assert(pump(mut server, mut a, mut alice, 100 + j)? == .Reply)
             }
-            assert(server.snapshot_view().sync_seq.value > viz.core.DELTA_RING_CAPACITY)
+            assert(server.snapshot()?.sync_seq.value > viz.core.DELTA_RING_CAPACITY)
 
             // Bob's .Next hits ring overflow -> falls back cleanly to .Snapshot!
             b.link.next()?
             assert(pump(mut server, mut b, mut bob)? == .Snapshot)
-            assert(bob.snapshot() == server.snapshot())
+            assert(bob.snapshot() == server.snapshot()?)
 
             // After fallback, subsequent mutation streams as .Event delta!
             a.link.submit(alice.issue(.Rename { target: .Thread(t1.thread), name: "T1-after-fallback" }))?
             assert(pump(mut server, mut a, mut alice, 999)? == .Reply)
             b.link.next()?
             assert(pump(mut server, mut b, mut bob)? == .Event)
-            assert(bob.snapshot() == server.snapshot())
+            assert(bob.snapshot() == server.snapshot()?)
             b.link.next()?
             assert(pump(mut server, mut b, mut bob)? == .Idle)
 
@@ -935,7 +937,7 @@ test "live subscriber streams 64 KiB over Unix socket before turn completion" {
             let send = alice.issue(.Send { thread: t1.thread, prompt: "stream-64k" })
             a.link.submit(send)?
             assert(pump(mut server, mut a, mut alice)? == .Reply)
-            let owner = viz.core.server.Finished { machine, target: t1, id: send.id }
+            let owner = viz.runtime.Finished { machine, target: t1, id: send.id }
             let _ = server.attempt(send.id)?
             server.progress(owner, .Started)?
             b.link.next()?
@@ -1075,7 +1077,7 @@ priv fn cut_setup_store(db_path: str, sock_path: str) needs { std.sys.Fs, std.sy
         defer { let _ = try viz.runtime.Runtime.close(move r) }
         let p_reply = r.submit_internal(cut_cmd(1u64, .NewProject { name: "SeedProj", cwd: proj_dir }), viz.core.Timestamp { value: 1u64 })?
         let .Some(.Project(pid)) = p_reply.allocated else { fail viz.runtime.Error.Storage }
-        let lead = for t in r.snapshot_view().catalog.threads {
+        let lead = for t in r.catalog()?.threads {
             if t.target.project == .Some(pid) && t.kind == .Lead { break t.target }
         } else {
             fail viz.runtime.Error.Storage
@@ -1093,7 +1095,7 @@ priv fn cut_run_commits(db_path: str, sock_path: str) needs { std.sys.Fs, std.sy
         defer { let _ = try viz.runtime.Runtime.close(move r) }
         let p_reply = r.submit_internal(cut_cmd(3u64, .NewProject { name: "CutProj", cwd: "/cut-proj" }), viz.core.Timestamp { value: 3u64 })?
         let .Some(.Project(pid)) = p_reply.allocated else { fail viz.runtime.Error.Storage }
-        let cut_lead = for t in r.snapshot_view().catalog.threads {
+        let cut_lead = for t in r.catalog()?.threads {
             if t.target.project == .Some(pid) && t.kind == .Lead { break t.target }
         } else {
             fail viz.runtime.Error.Storage
@@ -1123,7 +1125,7 @@ priv fn cut_verify_store(db_path: str, sock_path: str) -> bool needs { std.sys.F
             if ic != "ok" { return false }
             let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 77u64 })?
             defer { let _ = try viz.runtime.Runtime.close(move r) }
-            let snap = r.snapshot_view()
+            let snap = r.snapshot()?
 
             // Baseline state from setup() must ALWAYS survive intact.
             let has_seed_proj = snap.catalog.projects.any { p => p.name == "SeedProj" }

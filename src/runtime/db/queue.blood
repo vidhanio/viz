@@ -1,0 +1,993 @@
+namespace viz.runtime
+
+@derive(sql.Row)
+priv struct QueueRow {
+    priv id: u64
+    priv project_id: Option<u64>
+    priv thread_id: u64
+    priv session: str
+    priv sequence: str
+    priv prompt: str
+    priv mode: str
+    priv state: str
+    priv note: str
+    priv accepted_at: u64
+}
+
+@derive(Copy, sql.Row)
+priv struct QueueIdRow {
+    priv id: u64
+}
+
+@derive(Copy, sql.Row)
+priv struct ReadyQueueRow {
+    priv project_id: Option<u64>
+    priv thread_id: u64
+    priv queue_id: u64
+}
+
+@derive(sql.Row)
+priv struct StopTurnRow {
+    priv project_id: Option<u64>
+    priv thread_id: u64
+    priv session: str
+    priv sequence: str
+    priv status: str
+    priv pending: u64
+    priv attempted: u64
+}
+
+priv fn load_queue_attachments_tx(mut tx: sql.Tx, queue_ids: [u64]) -> Map<u64, Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
+    let atts = Map.new<u64, Vec<viz.core.AttachmentSlot>>()
+    if queue_ids.is_empty() { return atts }
+    let off: u64 = 0
+    while off < queue_ids.len {
+        let end = std.num.min(off + SQL_IN_CHUNK, queue_ids.len)
+        let chunk = queue_ids[off..end]
+        let in_ids = sql.list(chunk)
+        for row in (tx.query_as<OwnerAttachmentRow>(sql"SELECT r.queue_id AS owner_id, r.position, r.digest, b.size, r.mime, r.filename FROM queue_attachments r JOIN blobs b ON r.digest = b.digest WHERE r.queue_id IN $in_ids ORDER BY r.queue_id ASC, r.ord ASC")?) {
+            push_owner_attachment(mut atts, row)?
+        }
+        off = end
+    }
+    atts
+}
+
+priv fn decode_queue_rows(
+    mut tx: sql.Tx,
+    rows: Vec<QueueRow>,
+) -> Vec<viz.core.QueueItem> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<u64> = Vec.with_capacity(rows.len())
+    for r in rows { ids.push(r.id) }
+    let atts = load_queue_attachments_tx(mut tx, ids.view_of())?
+    let out: Vec<viz.core.QueueItem> = Vec.with_capacity(rows.len())
+    for row in rows {
+        out.push(viz.core.QueueItem {
+            id: viz.core.QueueId { value: row.id },
+            target: target_from_cols(row.project_id, row.thread_id),
+            operation: viz.core.Operation {
+                session: viz.core.SessionId { value: unsigned(row.session)? },
+                sequence: unsigned(row.sequence)?,
+            },
+            prompt: row.prompt.clone(),
+            attachments: atts.remove(row.id) ?? [],
+            mode: queue_intent_from_str(row.mode)?,
+            state: delivery_state_from_str(row.state)?,
+            note: row.note.clone(),
+            accepted_at: viz.core.Timestamp { value: row.accepted_at },
+        })
+    }
+    out
+}
+
+fn load_all_queue_tx(mut tx: sql.Tx) -> Vec<viz.core.QueueItem> needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<QueueRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.session, q.sequence, q.prompt, q.mode, q.state, q.note, q.accepted_at FROM queue q JOIN threads t ON t.id = q.thread_id ORDER BY q.thread_id ASC, q.position ASC, q.id ASC")?
+    decode_queue_rows(mut tx, rows)?
+}
+
+fn load_thread_queue_tx(mut tx: sql.Tx, target: viz.core.Target) -> Vec<viz.core.QueueItem> needs { sql.Db } fails { sql.Error } {
+    let tid = target.thread.value
+    let rows = tx.query_as<QueueRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.session, q.sequence, q.prompt, q.mode, q.state, q.note, q.accepted_at FROM queue q JOIN threads t ON t.id = q.thread_id WHERE q.thread_id=$tid ORDER BY q.position ASC, q.id ASC")?
+    decode_queue_rows(mut tx, rows)?
+}
+
+fn sync_thread_queue_tx(
+    mut tx: sql.Tx,
+    target: viz.core.Target,
+    items: [viz.core.QueueItem],
+    edited: Option<viz.core.QueueId> = .None,
+) needs { sql.Db } fails { sql.Error } {
+    let tid = target.thread.value
+    let existing = Set.new<u64>()
+    for row in (tx.query_as<QueueIdRow>(sql"SELECT id FROM queue WHERE thread_id=$tid")?) {
+        let _ = existing.insert(row.id)
+    }
+    let kept = Set.new<u64>()
+    for i in 0..items.len {
+        let item = items[i]
+        let id = item.id.value
+        let _ = kept.insert(id)
+        let mode = item.mode.as_str()
+        let state = item.state.as_str()
+        let note = item.note
+        let prompt = item.prompt
+        if existing.contains(id) {
+            if edited == .Some(item.id) {
+                let _ = tx.exec(sql"UPDATE queue SET prompt=$prompt, mode=$mode, state=$state, note=$note, position=$i WHERE id=$id")?
+                let _ = tx.exec(sql"DELETE FROM queue_attachments WHERE queue_id=$id")?
+                insert_attachments(mut tx, .Queue(id), item.attachments.view_of())?
+            } else {
+                let _ = tx.exec(sql"UPDATE queue SET mode=$mode, state=$state, note=$note, position=$i WHERE id=$id")?
+            }
+        } else {
+            let session = "${item.operation.session.value}"
+            let sequence = "${item.operation.sequence}"
+            let stamp = item.accepted_at.value
+            let _ = tx.exec(sql"INSERT INTO queue(id, thread_id, session, sequence, prompt, mode, state, note, accepted_at, position) VALUES($id,$tid,$session,$sequence,$prompt,$mode,$state,$note,$stamp,$i)")?
+            insert_attachments(mut tx, .Queue(id), item.attachments.view_of())?
+        }
+    }
+    for id in existing.items_view() {
+        if !kept.contains(id) {
+            let _ = tx.exec(sql"DELETE FROM queue WHERE id=$id")?
+        }
+    }
+}
+
+priv fn has_running_turn_tx(mut tx: sql.Tx, tid: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<u64>(sql"SELECT COUNT(*) FROM turns WHERE thread_id=$tid AND status='running'")? > 0
+}
+
+priv fn has_stopping_turn_tx(mut tx: sql.Tx, tid: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<u64>(sql"SELECT COUNT(*) FROM turns WHERE thread_id=$tid AND status='stopping'")? > 0
+}
+
+fn has_active_or_pending_turn_tx(mut tx: sql.Tx, tid: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<u64>(sql"SELECT COUNT(*) FROM turns WHERE thread_id=$tid AND (status IN ('running','stopping') OR (status='accepted' AND pending=1))")? > 0
+}
+
+fn has_waiting_queue_tx(mut tx: sql.Tx, tid: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<u64>(sql"SELECT COUNT(*) FROM queue WHERE thread_id=$tid AND state='waiting'")? > 0
+}
+
+fn has_steering_in_flight_tx(mut tx: sql.Tx, tid: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<u64>(sql"SELECT COUNT(*) FROM queue WHERE thread_id=$tid AND state='steering'")? > 0
+}
+
+priv fn harness_supports_steering_tx(
+    mut tx: sql.Tx,
+    agents: view viz.core.AgentCatalog,
+    ephemeral: view EphemeralActivity,
+    target: viz.core.Target,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(conv) = load_thread_tx(mut tx, target.thread.value, ephemeral)? else { return false }
+    let sel = conv.active_selection.clone() ?? agents.effective_selection(conv.next_selection)
+    let .Some(harness) = agents.effective_harness(sel) else { return false }
+    let .Some(spec) = agents.find_harness(harness) else { return false }
+    spec.steering
+}
+
+priv fn place_at_front(items: [viz.core.QueueItem], move promoted: viz.core.QueueItem, before_steering: bool) -> Vec<viz.core.QueueItem> {
+    let out: Vec<viz.core.QueueItem> = Vec.with_capacity(items.len + 1)
+    let inserted = false
+    for item in items {
+        if !inserted && (before_steering || item.state != .Steering) {
+            out.push(promoted.clone())
+            inserted = true
+        }
+        out.push(item.clone())
+    }
+    if !inserted { out.push(promoted) }
+    out
+}
+
+priv fn collect_halted_groups(items: [viz.core.QueueItem], targets: Set<viz.core.Target>) -> Vec<viz.core.HaltedGroup> {
+    let groups: Vec<viz.core.HaltedGroup> = []
+    for item in items {
+        if !targets.contains(item.target) || item.state != .Halted { continue }
+        let found = for g in mut groups {
+            if g.target == item.target {
+                g.items.push(item.to_taken())
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            groups.push(viz.core.HaltedGroup { target: item.target, items: [item.to_taken()] })
+        }
+    }
+    groups
+}
+
+priv fn validate_prompt_and_attachments(
+    prompt: str,
+    attachments: [viz.core.AttachmentSlot],
+    blobs_ok: bool,
+) fails { viz.core.Refusal } {
+    if (prompt.trim().is_empty() && attachments.is_empty()) || prompt.contains("\0") {
+        fail .Invalid
+    }
+    if attachments.is_empty() { return }
+    if !blobs_ok { fail .Invalid }
+    for slot in attachments {
+        if slot.blob.size_bytes == 0 || slot.position > std.i64.MAX.to_u64() { fail .Invalid }
+    }
+}
+
+priv fn start_turn_tx(
+    mut tx: sql.Tx,
+    target: viz.core.Target,
+    op: viz.core.Operation,
+    prompt: str,
+    attachments: Vec<viz.core.AttachmentSlot>,
+    revision: viz.core.Revision,
+    accepted_at: viz.core.Timestamp,
+    ephemeral: view EphemeralActivity,
+    removed_queue: Option<viz.core.QueueId> = .None,
+) -> TxMutation needs { sql.Db } fails { sql.Error } {
+    let deltas: Vec<viz.core.Delta> = []
+    if thread_halted_tx(mut tx, target)? {
+        let tid = target.thread.value
+        let _ = tx.exec(sql"UPDATE threads SET halted=0 WHERE id=$tid")?
+        if load_thread_tx(mut tx, tid, ephemeral)? is .Some(conv) {
+            deltas.push(.ThreadUpsert { revision, thread: conv })
+        }
+    }
+    let turn = viz.core.Turn {
+        target,
+        id: op,
+        prompt: prompt.clone(),
+        attachments: attachments.clone(),
+        revision,
+        accepted_at,
+    }
+    let evicted = insert_turn_and_index_tx(mut tx, turn)?
+    deltas.push(.TurnUpsert { revision, turn, evicted })
+    if removed_queue is .Some(qid) {
+        let remaining = load_thread_queue_tx(mut tx, target)?.filter { item => item.id != qid }
+        sync_thread_queue_tx(mut tx, target, remaining.view_of())?
+        deltas.push(.QueueSet { revision, target, items: move remaining })
+    }
+    TxMutation {
+        disposition: .Some(.Started(op)),
+        deltas,
+    }
+}
+
+priv fn enqueue_tx(
+    mut tx: sql.Tx,
+    target: viz.core.Target,
+    op: viz.core.Operation,
+    prompt: str,
+    attachments: Vec<viz.core.AttachmentSlot>,
+    mode: viz.core.QueueIntent,
+    state: viz.core.DeliveryState,
+    note: str,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let next_q = tx.scalar<u64>(sql"SELECT next_queue FROM head WHERE singleton=1")?
+    if next_q >= std.i64.MAX.to_u64() { fail viz.core.Refusal.Invalid }
+    let qid = viz.core.QueueId { value: next_q }
+    let nq1 = next_q + 1
+    let _ = tx.exec(sql"UPDATE head SET next_queue=$nq1 WHERE singleton=1")?
+    let tq = load_thread_queue_tx(mut tx, target)?
+    tq.push(viz.core.QueueItem {
+        id: qid,
+        target,
+        operation: op,
+        prompt: prompt.clone(),
+        attachments: attachments.clone(),
+        mode,
+        state,
+        note: note.clone(),
+        accepted_at: now,
+    })
+    sync_thread_queue_tx(mut tx, target, tq.view_of())?
+    let disp: viz.core.SubmissionDisposition = if state == .Steering { .Steering(qid) } else { .Queued(qid) }
+    TxMutation {
+        disposition: .Some(disp),
+        deltas: [.QueueSet { revision, target, items: move tq }],
+    }
+}
+
+priv fn tx_send(
+    mut tx: sql.Tx,
+    agents: view viz.core.AgentCatalog,
+    op: viz.core.Operation,
+    thread: viz.core.Thread,
+    prompt: str,
+    attachments: Vec<viz.core.AttachmentSlot>,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+    blobs_ok: bool,
+    ephemeral: view EphemeralActivity,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    check_thread_writable_tx(mut tx, target)?
+    validate_prompt_and_attachments(prompt, attachments.view_of(), blobs_ok)?
+    let tid = target.thread.value
+    if has_pending_question_tx(mut tx, target)? {
+        let st: viz.core.DeliveryState = if !has_active_or_pending_turn_tx(mut tx, tid)? && thread_halted_tx(mut tx, target)? {
+            .Halted
+        } else {
+            .Waiting
+        }
+        return enqueue_tx(mut tx, target, op, prompt, attachments, .Queue, st, NOTE_QUESTION_PENDING, revision, now)?
+    }
+    if has_running_turn_tx(mut tx, tid)? {
+        if harness_supports_steering_tx(mut tx, agents, ephemeral, target)? {
+            if !has_steering_in_flight_tx(mut tx, tid)? {
+                return enqueue_tx(mut tx, target, op, prompt, attachments, .Steer, .Steering, "", revision, now)?
+            }
+            return enqueue_tx(mut tx, target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_BUSY, revision, now)?
+        }
+        return enqueue_tx(mut tx, target, op, prompt, attachments, .Steer, .Waiting, NOTE_STEERING_UNAVAILABLE, revision, now)?
+    }
+    if has_stopping_turn_tx(mut tx, tid)? {
+        return enqueue_tx(mut tx, target, op, prompt, attachments, .Steer, .Waiting, NOTE_STOPPING, revision, now)?
+    }
+    if has_active_or_pending_turn_tx(mut tx, tid)? {
+        return enqueue_tx(mut tx, target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)?
+    }
+    if has_waiting_queue_tx(mut tx, tid)? && !thread_halted_tx(mut tx, target)? {
+        return enqueue_tx(mut tx, target, op, prompt, attachments, .Steer, .Waiting, "", revision, now)?
+    }
+    start_turn_tx(mut tx, target, op, prompt, attachments, revision, now, ephemeral)?
+}
+
+priv fn tx_queue(
+    mut tx: sql.Tx,
+    op: viz.core.Operation,
+    thread: viz.core.Thread,
+    prompt: str,
+    attachments: Vec<viz.core.AttachmentSlot>,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+    blobs_ok: bool,
+    ephemeral: view EphemeralActivity,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    check_thread_writable_tx(mut tx, target)?
+    validate_prompt_and_attachments(prompt, attachments.view_of(), blobs_ok)?
+    let tid = target.thread.value
+    let pending_q = has_pending_question_tx(mut tx, target)?
+    if !has_active_or_pending_turn_tx(mut tx, tid)?
+        && !has_waiting_queue_tx(mut tx, tid)?
+        && !pending_q
+        && !has_steering_in_flight_tx(mut tx, tid)?
+    {
+        return start_turn_tx(mut tx, target, op, prompt, attachments, revision, now, ephemeral)?
+    }
+    let note = if pending_q { NOTE_QUESTION_PENDING } else { "" }
+    let st: viz.core.DeliveryState = if pending_q && !has_active_or_pending_turn_tx(mut tx, tid)? && thread_halted_tx(mut tx, target)? {
+        .Halted
+    } else {
+        .Waiting
+    }
+    enqueue_tx(mut tx, target, op, prompt, attachments, .Queue, st, note, revision, now)?
+}
+
+priv fn tx_take_back(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    chosen: Option<viz.core.QueueId>,
+    revision: viz.core.Revision,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    let tq = load_thread_queue_tx(mut tx, target)?
+    let removed: Vec<viz.core.QueueId> = []
+    let taken: Vec<viz.core.TakenBackItem> = []
+    match chosen {
+        .Some(qid) => {
+            if !valid_sql_id(qid.value) { fail viz.core.Refusal.Invalid }
+            let qv = qid.value
+            let owner_tid = tx.scalar_opt<u64>(sql"SELECT thread_id FROM queue WHERE id=$qv")?
+            let .Some(otid) = owner_tid else { fail viz.core.Refusal.NotRunning }
+            if otid != target.thread.value { fail viz.core.Refusal.Invalid }
+            let matched = false
+            for item in tq {
+                if item.id == qid {
+                    if !item.state.is_editable() { fail viz.core.Refusal.NotRunning }
+                    matched = true
+                    removed.push(qid)
+                    taken.push(item.to_taken())
+                    break
+                }
+            }
+            if !matched { fail viz.core.Refusal.NotRunning }
+        }
+        .None => {
+            for item in tq {
+                if item.state.is_editable() {
+                    removed.push(item.id)
+                    taken.push(item.to_taken())
+                }
+            }
+            if taken.is_empty() { fail viz.core.Refusal.NotRunning }
+        }
+    }
+    let remaining = tq.filter { item => !removed.contains(item.id) }
+    sync_thread_queue_tx(mut tx, target, remaining.view_of())?
+    TxMutation {
+        taken,
+        taken_target: .Some(target),
+        deltas: [.QueueSet { revision, target, items: move remaining }],
+    }
+}
+
+priv fn tx_edit_queue(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    id: viz.core.QueueId,
+    prompt: str,
+    attachments: Vec<viz.core.AttachmentSlot>,
+    revision: viz.core.Revision,
+    blobs_ok: bool,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    check_thread_writable_tx(mut tx, target)?
+    if !valid_sql_id(id.value) { fail viz.core.Refusal.Invalid }
+    validate_prompt_and_attachments(prompt, attachments.view_of(), blobs_ok)?
+    let qv = id.value
+    let .Some(otid) = tx.scalar_opt<u64>(sql"SELECT thread_id FROM queue WHERE id=$qv")? else {
+        fail viz.core.Refusal.NotRunning
+    }
+    if otid != target.thread.value { fail viz.core.Refusal.Invalid }
+    let tq = load_thread_queue_tx(mut tx, target)?
+    let matched = for item in mut tq {
+        if item.id == id {
+            if !item.state.is_editable() { fail viz.core.Refusal.NotRunning }
+            item.prompt = prompt.clone()
+            item.attachments = attachments.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !matched { fail viz.core.Refusal.NotRunning }
+    sync_thread_queue_tx(mut tx, target, tq.view_of(), .Some(id))?
+    TxMutation {
+        deltas: [.QueueSet { revision, target, items: move tq }],
+    }
+}
+
+priv fn tx_promote(
+    mut tx: sql.Tx,
+    agents: view viz.core.AgentCatalog,
+    thread: viz.core.Thread,
+    chosen: Option<viz.core.QueueId>,
+    revision: viz.core.Revision,
+    ephemeral: view EphemeralActivity,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    check_thread_writable_tx(mut tx, target)?
+    let tid = target.thread.value
+    if has_stopping_turn_tx(mut tx, tid)? { fail viz.core.Refusal.Busy }
+    let tq = load_thread_queue_tx(mut tx, target)?
+    let chosen_id: viz.core.QueueId = match chosen {
+        .Some(qid) => {
+            if !valid_sql_id(qid.value) { fail viz.core.Refusal.Invalid }
+            let qv = qid.value
+            let .Some(otid) = tx.scalar_opt<u64>(sql"SELECT thread_id FROM queue WHERE id=$qv")? else {
+                fail viz.core.Refusal.NotRunning
+            }
+            if otid != tid { fail viz.core.Refusal.Invalid }
+            let ok = for item in tq {
+                if item.id == qid {
+                    if !item.state.is_editable() { fail viz.core.Refusal.NotRunning }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !ok { fail viz.core.Refusal.NotRunning }
+            qid
+        }
+        .None => {
+            let oldest: Option<viz.core.QueueId> = .None
+            for item in tq {
+                if item.state.is_editable() {
+                    if oldest is .Some(prev) {
+                        if item.id.value < prev.value { oldest = .Some(item.id) }
+                    } else {
+                        oldest = .Some(item.id)
+                    }
+                }
+            }
+            let .Some(qid) = oldest else { fail viz.core.Refusal.NotRunning }
+            qid
+        }
+    }
+
+    let picked: Option<viz.core.QueueItem> = .None
+    let others: Vec<viz.core.QueueItem> = []
+    for item in tq {
+        if item.id == chosen_id {
+            picked = .Some(item.clone())
+        } else {
+            others.push(item.clone())
+        }
+    }
+    let .Some(item) = picked else { fail viz.core.Refusal.NotRunning }
+
+    let pending_q = has_pending_question_tx(mut tx, target)?
+    let steering_in_flight = has_steering_in_flight_tx(mut tx, tid)?
+    if !has_active_or_pending_turn_tx(mut tx, tid)? && !pending_q && !steering_in_flight {
+        return start_turn_tx(mut tx, target, item.operation, item.prompt, item.attachments, revision, item.accepted_at, ephemeral, .Some(chosen_id))?
+    }
+
+    let deltas: Vec<viz.core.Delta> = []
+    if thread_halted_tx(mut tx, target)? {
+        let _ = tx.exec(sql"UPDATE threads SET halted=0 WHERE id=$tid")?
+        if load_thread_tx(mut tx, tid, ephemeral)? is .Some(conv) {
+            deltas.push(.ThreadUpsert { revision, thread: conv })
+        }
+    }
+    let supports_steer = harness_supports_steering_tx(mut tx, agents, ephemeral, target)?
+    if has_running_turn_tx(mut tx, tid)? && supports_steer && !steering_in_flight && !pending_q {
+        let steered = item.clone()
+        steered.mode = .Steer
+        steered.state = .Steering
+        steered.note = ""
+        let next_q = place_at_front(others.view_of(), move steered, true)
+        sync_thread_queue_tx(mut tx, target, next_q.view_of())?
+        deltas.push(.QueueSet { revision, target, items: move next_q })
+        return TxMutation {
+            disposition: .Some(.Steering(chosen_id)),
+            deltas,
+        }
+    }
+
+    let promoted = item.clone()
+    promoted.state = .Waiting
+    promoted.note = if pending_q {
+        NOTE_QUESTION_PENDING
+    } else if !supports_steer {
+        NOTE_PROMOTED_NO_STEER
+    } else {
+        NOTE_PROMOTED_NEXT
+    }
+    let next_q = place_at_front(others.view_of(), move promoted, false)
+    sync_thread_queue_tx(mut tx, target, next_q.view_of())?
+    deltas.push(.QueueSet { revision, target, items: move next_q })
+    TxMutation {
+        disposition: .Some(.Queued(chosen_id)),
+        deltas,
+    }
+}
+
+priv fn apply_stop_tx(
+    mut tx: sql.Tx,
+    stopping_turns: [viz.core.Operation],
+    cancelled_turns: [(viz.core.Operation, viz.core.Target)],
+    halted_targets: [viz.core.Target],
+    updated_queues: Vec<(viz.core.Target, Vec<viz.core.QueueItem>)>,
+    halted_groups: Vec<viz.core.HaltedGroup>,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+    ephemeral: view EphemeralActivity,
+) -> TxMutation needs { sql.Db } fails { sql.Error } {
+    let updated_threads: Vec<viz.core.Target> = []
+    let clear_active: Vec<viz.core.Target> = []
+    for ht in halted_targets {
+        let tid = ht.thread.value
+        let _ = tx.exec(sql"UPDATE threads SET halted=1 WHERE id=$tid")?
+        if !updated_threads.contains(ht) { updated_threads.push(ht) }
+    }
+    let status_deltas: Vec<viz.core.Delta> = []
+    for op in stopping_turns {
+        let s_str = "${op.session.value}"
+        let q_str = "${op.sequence}"
+        let n = tx.exec(sql"UPDATE turns SET status='stopping' WHERE session=$s_str AND sequence=$q_str")?
+        if n != 1 { fail .Decode }
+        set_state_entry(mut tx, s_str, q_str, .Stopping, "")?
+        status_deltas.push(.TurnStatus { revision, id: op, status: .Stopping })
+    }
+    let questions_changed = false
+    let cancel_events: Vec<(viz.core.Target, viz.core.Revision, viz.core.WakeupTrigger, str, viz.core.Timestamp)> = []
+    for (op, target) in cancelled_turns {
+        let s_str = "${op.session.value}"
+        let q_str = "${op.sequence}"
+        let tid = target.thread.value
+        let cq = tx.exec(sql"UPDATE questions SET status='cancelled' WHERE thread_id=$tid AND status='pending'")?
+        if cq > 0 { questions_changed = true }
+        let n = tx.exec(sql"UPDATE turns SET status='cancelled', pending=0 WHERE session=$s_str AND sequence=$q_str")?
+        if n != 1 { fail .Decode }
+        set_state_entry(mut tx, s_str, q_str, .Cancelled, "")?
+        status_deltas.push(.TurnStatus { revision, id: op, status: .Cancelled })
+        if ephemeral.active_selection(target).is_some() {
+            clear_active.push(target)
+            if !updated_threads.contains(target) { updated_threads.push(target) }
+        }
+        cancel_events.push((target, revision, .Cancelled, "Thread ${target.thread.value} cancelled", now))
+    }
+    let updated_watches = apply_child_events_tx(mut tx, cancel_events.view_of())?
+    let deltas: Vec<viz.core.Delta> = []
+    for ut in updated_threads {
+        if load_thread_tx(mut tx, ut.thread.value, ephemeral)? is .Some(conv) {
+            if clear_active.contains(ut) { conv.active_selection = .None }
+            deltas.push(.ThreadUpsert { revision, thread: conv })
+        }
+    }
+    for d in move status_deltas { deltas.push(move d) }
+    for (target, items) in updated_queues {
+        sync_thread_queue_tx(mut tx, target, items.view_of())?
+        deltas.push(.QueueSet { revision, target, items: items.clone() })
+    }
+    if questions_changed {
+        deltas.push(.Questions { revision, questions: load_pending_questions_tx(mut tx)? })
+    }
+    for w in move updated_watches {
+        deltas.push(.WatchUpsert { revision, watch: move w })
+    }
+    if deltas.is_empty() {
+        deltas.push(.Revision(revision))
+    }
+    TxMutation {
+        halted: halted_groups.clone(),
+        deltas,
+        post_commit: if clear_active.is_empty() { .Noop } else { .ClearActiveSelection(clear_active) },
+    }
+}
+
+priv fn tx_stop(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    stop_id: Option<viz.core.Operation>,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+    ephemeral: view EphemeralActivity,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    let tid = target.thread.value
+    let stopping_turns: Vec<viz.core.Operation> = []
+    let cancelled_turns: Vec<(viz.core.Operation, viz.core.Target)> = []
+    let rows = tx.query_as<StopTurnRow>(sql"SELECT t.project_id, tu.thread_id, tu.session, tu.sequence, tu.status, tu.pending, tu.attempted FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.thread_id=$tid AND (tu.status='running' OR (tu.status='accepted' AND tu.pending=1)) ORDER BY tu.revision ASC")?
+
+    match stop_id {
+        .None => {
+            let any_work = false
+            for r in rows {
+                let op = viz.core.Operation {
+                    session: viz.core.SessionId { value: unsigned(r.session)? },
+                    sequence: unsigned(r.sequence)?,
+                }
+                if r.status == "running" {
+                    stopping_turns.push(op)
+                    any_work = true
+                } else if r.status == "accepted" && r.pending == 1 {
+                    if r.attempted == 1 {
+                        stopping_turns.push(op)
+                    } else {
+                        cancelled_turns.push((op, target))
+                    }
+                    any_work = true
+                }
+            }
+            if !any_work && !has_waiting_queue_tx(mut tx, tid)? { fail viz.core.Refusal.NotRunning }
+        }
+        .Some(target_op) => {
+            let matched = for r in rows {
+                let op = viz.core.Operation {
+                    session: viz.core.SessionId { value: unsigned(r.session)? },
+                    sequence: unsigned(r.sequence)?,
+                }
+                if op != target_op { continue }
+                if r.status == "running" {
+                    stopping_turns.push(op)
+                    break true
+                } else if r.status == "accepted" && r.pending == 1 {
+                    if r.attempted == 1 {
+                        stopping_turns.push(op)
+                    } else {
+                        cancelled_turns.push((op, target))
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched { fail viz.core.Refusal.NotRunning }
+        }
+    }
+
+    let tq = load_thread_queue_tx(mut tx, target)?
+    let q_changed = false
+    for item in mut tq {
+        if item.state == .Waiting {
+            item.state = .Halted
+            q_changed = true
+        }
+    }
+    let affected = Set.new<viz.core.Target>()
+    let _ = affected.insert(target)
+    let halted_groups = collect_halted_groups(tq.view_of(), affected)
+    let updated_queues: Vec<(viz.core.Target, Vec<viz.core.QueueItem>)> = if q_changed { [(target, move tq)] } else { [] }
+    let halted_targets: Vec<viz.core.Target> = if !thread_halted_tx(mut tx, target)? { [target] } else { [] }
+    apply_stop_tx(mut tx, stopping_turns.view_of(), cancelled_turns.view_of(), halted_targets.view_of(), updated_queues, halted_groups, revision, now, ephemeral)?
+}
+
+priv fn tx_stop_tree(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+    ephemeral: view EphemeralActivity,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(root) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    let subtree_list = subtree_targets_tx(mut tx, .Thread(root.thread))?
+    let subtree = Set.new<viz.core.Target>()
+    for t in subtree_list { let _ = subtree.insert(t) }
+
+    let halted_targets: Vec<viz.core.Target> = []
+    let stopping_turns: Vec<viz.core.Operation> = []
+    let cancelled_turns: Vec<(viz.core.Operation, viz.core.Target)> = []
+    let updated_queues: Vec<(viz.core.Target, Vec<viz.core.QueueItem>)> = []
+    let halted_all: Vec<viz.core.QueueItem> = []
+
+    let sorted_subtree = subtree_list.clone()
+    sorted_subtree.sort()
+    for target in sorted_subtree {
+        if !thread_halted_tx(mut tx, target)? {
+            halted_targets.push(target)
+        }
+        let tid = target.thread.value
+        for r in (tx.query_as<StopTurnRow>(sql"SELECT t.project_id, tu.thread_id, tu.session, tu.sequence, tu.status, tu.pending, tu.attempted FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.thread_id=$tid AND (tu.status='running' OR (tu.status='accepted' AND tu.pending=1)) ORDER BY tu.revision ASC")?) {
+            let op = viz.core.Operation {
+                session: viz.core.SessionId { value: unsigned(r.session)? },
+                sequence: unsigned(r.sequence)?,
+            }
+            if r.status == "running" {
+                stopping_turns.push(op)
+            } else if r.status == "accepted" && r.pending == 1 {
+                if r.attempted == 1 {
+                    stopping_turns.push(op)
+                } else {
+                    cancelled_turns.push((op, target))
+                }
+            }
+        }
+        let tq = load_thread_queue_tx(mut tx, target)?
+        let changed = false
+        for item in mut tq {
+            if item.state == .Waiting {
+                item.state = .Halted
+                changed = true
+            }
+            if item.state == .Halted {
+                halted_all.push(item.clone())
+            }
+        }
+        if changed {
+            updated_queues.push((target, move tq))
+        }
+    }
+    let halted_groups = collect_halted_groups(halted_all.view_of(), subtree)
+    apply_stop_tx(mut tx, stopping_turns.view_of(), cancelled_turns.view_of(), halted_targets.view_of(), updated_queues, halted_groups, revision, now, ephemeral)?
+}
+
+// --- Direct-SQLite queue & steering delivery operations ---
+
+pub fn Store.next_steering_work(s: Store, target: viz.core.Target) -> Option<viz.core.QueueItem> needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    if !valid_sql_id(target.thread.value) { return .None }
+    sql.tx(|mut tx: sql.Tx| -> Option<viz.core.QueueItem> {
+        let tid = target.thread.value
+        let rows = tx.query_as<QueueRow>(sql"SELECT q.id, t.project_id, q.thread_id, q.session, q.sequence, q.prompt, q.mode, q.state, q.note, q.accepted_at FROM queue q JOIN threads t ON t.id = q.thread_id WHERE q.thread_id=$tid AND q.state='steering' ORDER BY q.position ASC, q.id ASC LIMIT 1")?
+        let decoded = decode_queue_rows(mut tx, rows)?
+        if decoded.is_empty() { .None } else { .Some(decoded[0].clone()) }
+    })?
+}
+
+pub fn Store.next_queued_work(s: Store, target: viz.core.Target) -> Option<viz.core.QueueId> needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    if !valid_sql_id(target.thread.value) { return .None }
+    sql.tx(|mut tx: sql.Tx| -> Option<viz.core.QueueId> {
+        let .Some(flags) = thread_flags_tx(mut tx, target)? else { return .None }
+        if flags.archived == 1 || flags.halted == 1 { return .None }
+        let tid = target.thread.value
+        if has_active_or_pending_turn_tx(mut tx, tid)?
+            || has_steering_in_flight_tx(mut tx, tid)?
+            || has_pending_question_tx(mut tx, target)?
+        {
+            return .None
+        }
+        tx.scalar_opt<u64>(sql"SELECT id FROM queue WHERE thread_id=$tid AND state='waiting' ORDER BY position ASC, id ASC LIMIT 1")?.map { move id => viz.core.QueueId { value: id } }
+    })?
+}
+
+pub fn Store.ready_queued_work(s: Store) -> Vec<(viz.core.Target, viz.core.QueueId)> needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    let rows = sql"""
+SELECT t.project_id, q.thread_id, q.id AS queue_id
+FROM queue q
+JOIN threads t ON t.id = q.thread_id
+WHERE q.state = 'waiting'
+  AND t.archived = 0
+  AND t.halted = 0
+  AND NOT EXISTS (SELECT 1 FROM turns tu WHERE tu.thread_id = q.thread_id AND (tu.status IN ('running','stopping') OR (tu.status='accepted' AND tu.pending=1)))
+  AND NOT EXISTS (SELECT 1 FROM queue qs WHERE qs.thread_id = q.thread_id AND qs.state = 'steering')
+  AND NOT EXISTS (SELECT 1 FROM questions qu WHERE qu.thread_id = q.thread_id AND qu.status = 'pending')
+ORDER BY q.thread_id ASC, q.position ASC, q.id ASC
+""".query_as<ReadyQueueRow>()?
+    let seen = Set.new<u64>()
+    let out: Vec<(viz.core.Target, viz.core.QueueId)> = []
+    for r in rows {
+        if seen.insert(r.thread_id) {
+            out.push((target_from_cols(r.project_id, r.thread_id), viz.core.QueueId { value: r.queue_id }))
+        }
+    }
+    out
+}
+
+pub fn Store.next_queue_id(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    sql"SELECT next_queue FROM head WHERE singleton=1".scalar<u64>()?
+}
+
+pub fn Store.dispatch_queued(
+    mut s: Store,
+    target: viz.core.Target,
+    id: viz.core.QueueId,
+    _now: viz.core.Timestamp,
+) needs { sql.Db } fails { sql.Error, NotFound } {
+    if !valid_sql_id(target.thread.value) || !valid_sql_id(id.value) { fail NotFound {} }
+    let token = "${s.instance.value}"
+    let deltas_opt = sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<viz.core.Delta>> {
+        let .Some(flags) = thread_flags_tx(mut tx, target)? else { return .None }
+        if flags.archived == 1 || flags.halted == 1 { return .None }
+        let tid = target.thread.value
+        if has_active_or_pending_turn_tx(mut tx, tid)?
+            || has_steering_in_flight_tx(mut tx, tid)?
+            || has_pending_question_tx(mut tx, target)?
+        {
+            return .None
+        }
+        let first_waiting = tx.scalar_opt<u64>(sql"SELECT id FROM queue WHERE thread_id=$tid AND state='waiting' ORDER BY position ASC, id ASC LIMIT 1")?
+        if first_waiting != .Some(id.value) { return .None }
+        let tq = load_thread_queue_tx(mut tx, target)?
+        let picked: Option<viz.core.QueueItem> = .None
+        let remaining: Vec<viz.core.QueueItem> = []
+        for item in tq {
+            if item.id == id && item.state == .Waiting {
+                picked = .Some(item.clone())
+            } else {
+                remaining.push(item.clone())
+            }
+        }
+        let .Some(item) = picked else { return .None }
+        let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token")?
+        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+        let turn = viz.core.Turn {
+            target,
+            id: item.operation,
+            prompt: item.prompt,
+            attachments: item.attachments,
+            revision: rev,
+            accepted_at: item.accepted_at,
+        }
+        let evicted = insert_turn_and_index_tx(mut tx, turn)?
+        sync_thread_queue_tx(mut tx, target, remaining.view_of())?
+        .Some([
+            .TurnUpsert { revision: rev, turn, evicted },
+            .QueueSet { revision: rev, target, items: move remaining },
+        ])
+    })?
+    let .Some(deltas) = deltas_opt else { fail NotFound {} }
+    let _ = s.events.push_all(move deltas)
+}
+
+pub fn Store.resolve_steering(
+    mut s: Store,
+    target: viz.core.Target,
+    id: viz.core.QueueId,
+    outcome: viz.core.SteeringOutcome,
+    note: str = "",
+) needs { sql.Db } fails { sql.Error, NotFound } {
+    if !valid_sql_id(target.thread.value) || !valid_sql_id(id.value) { fail NotFound {} }
+    let token = "${s.instance.value}"
+    let deltas_opt = sql.tx_write(|mut tx: sql.Tx| -> Option<Vec<viz.core.Delta>> {
+        let tq = load_thread_queue_tx(mut tx, target)?
+        let found: Option<viz.core.QueueItem> = .None
+        let others: Vec<viz.core.QueueItem> = []
+        let all_thread: Vec<viz.core.QueueItem> = []
+        for item in tq {
+            all_thread.push(item.clone())
+            if item.id == id && item.state == .Steering {
+                found = .Some(item.clone())
+            } else {
+                others.push(item.clone())
+            }
+        }
+        let .Some(item) = found else { return .None }
+        let halted = thread_halted_tx(mut tx, target)?
+        let (next_q, resolved_note): (Vec<viz.core.QueueItem>, str) = match outcome {
+            .Confirmed => (others, "")
+            .Missed => {
+                let final_note = if note.is_empty() { NOTE_MISSED } else { note.clone() }
+                let missed = item.clone()
+                missed.state = if halted { .Halted } else { .Waiting }
+                missed.note = final_note.clone()
+                (place_at_front(others.view_of(), move missed, false), final_note)
+            }
+            .Halted => {
+                let final_note = if note.is_empty() { NOTE_STEER_FINISHED } else { note.clone() }
+                for q in mut all_thread {
+                    if q.id == id {
+                        q.state = .Halted
+                        q.note = final_note.clone()
+                    }
+                }
+                (all_thread, final_note)
+            }
+        }
+        let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token")?
+        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+        if outcome == .Confirmed {
+            let tid = target.thread.value
+            let turn_rev_u64 = tx.scalar_opt<u64>(sql"SELECT revision FROM turns WHERE thread_id=$tid AND status IN ('running','stopping','accepted') ORDER BY revision DESC LIMIT 1")? ?? (rev.value - 1)
+            index_confirmed_steering(mut tx, item, viz.core.Revision { value: turn_rev_u64 })?
+        }
+        sync_thread_queue_tx(mut tx, target, next_q.view_of())?
+        let effective_outcome: viz.core.SteeringOutcome = if outcome == .Missed && halted { .Halted } else { outcome }
+        .Some([
+            .SteeringResolved { revision: rev, target, id, outcome: effective_outcome, note: resolved_note },
+            .QueueSet { revision: rev, target, items: move next_q },
+        ])
+    })?
+    let .Some(deltas) = deltas_opt else { fail NotFound {} }
+    let _ = s.events.push_all(move deltas)
+}
+
+/// Shared synthetic prompt dispatch (timers & reactive wakeups) inside an active write transaction.
+/// Returns emitted deltas (`TurnUpsert` or `QueueSet`) if dispatched, or empty if thread is
+/// archived, paused, or halted.
+fn dispatch_synthetic_tx(
+    mut tx: sql.Tx,
+    target: viz.core.Target,
+    prompt: str,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+) -> Vec<viz.core.Delta> needs { sql.Db } fails { sql.Error } {
+    let .Some(flags) = thread_flags_tx(mut tx, target)? else { return [] }
+    if flags.archived == 1 || flags.paused == 1 || flags.halted == 1 { return [] }
+    let tid = target.thread.value
+    let op = viz.core.Operation {
+        session: viz.core.SessionId { value: 0 },
+        sequence: revision.value,
+    }
+    if !has_active_or_pending_turn_tx(mut tx, tid)?
+        && !has_waiting_queue_tx(mut tx, tid)?
+        && !has_pending_question_tx(mut tx, target)?
+        && !has_steering_in_flight_tx(mut tx, tid)?
+    {
+        let turn = viz.core.Turn {
+            target,
+            id: op,
+            prompt: prompt.clone(),
+            revision,
+            accepted_at: now,
+        }
+        let evicted = insert_turn_and_index_tx(mut tx, turn)?
+        return [.TurnUpsert { revision, turn, evicted }]
+    }
+    let next_q = tx.scalar<u64>(sql"SELECT next_queue FROM head WHERE singleton=1")?
+    if next_q >= std.i64.MAX.to_u64() { return [] }
+    let nq1 = next_q + 1
+    let _ = tx.exec(sql"UPDATE head SET next_queue=$nq1 WHERE singleton=1")?
+    let tq = load_thread_queue_tx(mut tx, target)?
+    tq.push(viz.core.QueueItem {
+        id: viz.core.QueueId { value: next_q },
+        target,
+        operation: op,
+        prompt: prompt.clone(),
+        mode: .Queue,
+        state: .Waiting,
+        note: "",
+        accepted_at: now,
+    })
+    sync_thread_queue_tx(mut tx, target, tq.view_of())?
+    [.QueueSet { revision, target, items: move tq }]
+}

@@ -98,22 +98,14 @@ test "load_turn_digests preserves original_goal and all completed turns chronolo
                 intent: .Send { thread: t1.thread, prompt: "prompt-$i" },
             }
             assert(submit_cmd(mut store, send, viz.core.Timestamp { value: seq })?.result is .Accepted(_))
-            let owner = viz.core.server.Finished { machine, target: t1, id: send.id }
-            let ap = store.state.plan_attempt(send.id)?
-            assert(store.persist_delivery_plan(ap)?)
-            assert(store.state.commit_delivery(move ap))
-            let stp = store.state.plan_advance(owner, .Started)?
-            assert(store.persist_delivery_plan(stp)?)
-            assert(store.state.commit_delivery(move stp))
-            let ch = store.state.plan_advance(owner, .Chunk("reply-$i"))?
-            assert(store.persist_delivery_plan(ch)?)
-            assert(store.state.commit_delivery(move ch))
-            let dp = store.state.plan_advance(owner, .Completed)?
-            assert(store.persist_delivery_plan(dp)?)
-            assert(store.state.commit_delivery(move dp))
+            let owner = Finished { machine, target: t1, id: send.id }
+            let _ = store.attempt(send.id)?
+            store.advance(owner, .Started)?
+            store.advance(owner, .Chunk("reply-$i"))?
+            store.advance(owner, .Completed)?
         }
 
-        let exclude_rev = viz.core.Revision { value: store.state.snapshot_view().revision.value + 1 }
+        let exclude_rev = viz.core.Revision { value: store.revision()?.value + 1 }
         let (goal, digests) = load_turn_digests(t1, exclude_rev)?
         assert(goal == "prompt-1")
         assert(digests.len() == total_turns)

@@ -279,12 +279,12 @@ priv fn clamped_wall_now() -> viz.core.Timestamp needs { std.sys.Clock } {
 }
 
 priv fn Runtime.recover(mut r: Runtime, wall_now: viz.core.Timestamp) needs { sql.Db } fails { Error } {
-    let stuck: Vec<viz.core.server.Finished> = []
+    let stuck: Vec<Finished> = []
     {
-        let s = r.snapshot_view()
+        let s = r.snapshot()?
         for turn in s.turns {
-            if r.attempted(turn.id) && (try r.work(turn.id)).is_ok() {
-                stuck.push(viz.core.server.Finished { machine: s.machine, target: turn.target, id: turn.id })
+            if r.attempted(turn.id)? && r.has_pending(turn.id)? {
+                stuck.push(Finished { machine: s.machine, target: turn.target, id: turn.id })
             }
         }
     }
@@ -293,7 +293,7 @@ priv fn Runtime.recover(mut r: Runtime, wall_now: viz.core.Timestamp) needs { sq
     }
     let inflight_steer: Vec<(viz.core.Target, viz.core.QueueId)> = []
     {
-        let s = r.snapshot_view()
+        let s = r.snapshot()?
         for item in s.queue {
             if item.state == .Steering {
                 inflight_steer.push((item.target, item.id))
@@ -306,21 +306,9 @@ priv fn Runtime.recover(mut r: Runtime, wall_now: viz.core.Timestamp) needs { sq
     r.cancel_all_pending_questions()?
 }
 
-/// Promotes ready `.Waiting` queue items by scanning ONLY threads that actually have
-/// queued items (`s.queue`), never iterating the entire thread catalog.
+/// Promotes ready `.Waiting` queue items directly from SQLite.
 priv fn Runtime.promote_ready_queued(mut r: Runtime, now: viz.core.Timestamp) -> bool needs { sql.Db } fails { Error } {
-    let ready: Vec<(viz.core.Target, viz.core.QueueId)> = []
-    {
-        let s = r.snapshot_view()
-        if s.queue.is_empty() { return false }
-        let seen = Set.new<viz.core.Target>()
-        for item in s.queue {
-            if item.state != .Waiting || !seen.insert(item.target) { continue }
-            if r.store.state.next_queued_work(item.target) is .Some(qid) {
-                ready.push((item.target, qid))
-            }
-        }
-    }
+    let ready = r.store.ready_queued_work() catch { _ => fail Error.Storage }
     if ready.is_empty() { return false }
     let promoted = false
     for (target, qid) in ready {
@@ -360,17 +348,7 @@ priv enum PlannedDispatch {
 }
 
 priv fn retire_all_target_tasks(mut r: Runtime, target: viz.core.Target, wall_now: viz.core.Timestamp) {
-    let gens: Vec<viz.core.SessionGen> = []
-    for task in r.store.state.snapshot_view().tasks {
-        if task.target == target && (!task.status.is_terminal() || task.cancellable) {
-            if !gens.contains(task.session_gen) {
-                gens.push(task.session_gen)
-            }
-        }
-    }
-    for gen in gens {
-        r.store.state.retire_session_tasks(target, gen, wall_now)
-    }
+    r.store.retire_all_target_tasks(target, wall_now)
 }
 
 /// Single worker-eviction funnel ensuring active tasks are retired, pending idle questions
@@ -390,7 +368,7 @@ fn Runtime.evict_worker(
     let target = workers[index].core.target
     let ticket_qids = workers[index].core.drain_ticket_ids()
     retire_all_target_tasks(mut r, target, wall_now)
-    r.store.state.clear_commands(target)
+    r.store.clear_commands(target)
     r.drop_pending_controls_for(target)
     let _ = pool.retire(target, retire_reason)
     let .Ok(stale) = try workers.swap_remove(index) else { fail .Unavailable }
@@ -417,7 +395,7 @@ priv fn Runtime.evict_worker_for_target(
             return
         }
     }
-    r.store.state.clear_commands(target)
+    r.store.clear_commands(target)
     r.drop_pending_controls_for(target)
     let _ = pool.retire(target, retire_reason)
 }
@@ -482,15 +460,15 @@ fn Runtime.dispatch(
 ) -> bool needs { sql.Db, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
     let ready: Vec<PlannedDispatch> = []
     {
-        let s = r.snapshot_view()
+        let s = r.snapshot()?
         let seen_targets = Set.new<viz.core.Target>()
         let pending_by_target = Map.new<viz.core.Target, (viz.core.Operation, viz.core.Revision)>()
         for turn in s.turns {
             if seen_targets.contains(turn.target) { continue }
             if !(turn.status is .Accepted | .Running | .Stopping) { continue }
-            if !r.has_pending(turn.id) { continue }
+            if !r.has_pending(turn.id)? { continue }
             let _ = seen_targets.insert(turn.target)
-            if r.attempted(turn.id) { continue }
+            if r.attempted(turn.id)? { continue }
             pending_by_target.insert(turn.target, (turn.id, turn.revision))
         }
         if !pending_by_target.is_empty() {
@@ -519,7 +497,7 @@ fn Runtime.dispatch(
                 let model_name: Option<str> = eff.model.clone().map { move m => m.value }
                 let effort_name: Option<str> = eff.effort.clone().map { move e => e.value }
                 ready.push(.Launch(DispatchJob {
-                    target, id, revision, context_since, cwd: r.store.thread_directory(target),
+                    target, id, revision, context_since, cwd: s.catalog.directory(target),
                     program: ep.program, args: ep.args, env: ep.env,
                     harness_name, model_name, effort_name,
                     effective_selection: eff,
@@ -537,7 +515,7 @@ fn Runtime.dispatch(
             .Unavailable { target, id, missing_harness } => {
                 progressed = true
                 let work = r.attempt(id)?
-                let job = viz.core.server.Finished { machine: work.machine, target, id }
+                let job = Finished { machine: work.machine, target, id }
                 r.evict_worker_for_target(mut workers, mut pool, mut ops, target, .Stopped, "harness_unavailable", wall_now)?
                 r.progress(job, .Interrupted("configured harness '$missing_harness' is not available"), wall_now)?
                 ops.log_turn_finished(target, id, "interrupted")
@@ -550,7 +528,7 @@ fn Runtime.dispatch(
         }
         progressed = true
         let work = r.attempt(item.id)?
-        let job = viz.core.server.Finished { machine: work.machine, target: item.target, id: item.id }
+        let job = Finished { machine: work.machine, target: item.target, id: item.id }
         let (prompt, attachments): (str, Vec<viz.core.AttachmentSlot>) = match work.intent {
             .Send { prompt: p, attachments: atts, .. } => (p, atts)
             _ => fail .Unavailable
@@ -574,8 +552,8 @@ fn Runtime.dispatch(
                 .Reuse { model_changed, effort_changed } => {
                     if model_changed {
                         let old_gen = workers[index].core.session_gen
-                        r.store.state.retire_session_tasks(item.target, old_gen, wall_now)
-                        r.store.state.clear_commands(item.target)
+                        r.store.retire_session_tasks(item.target, old_gen, wall_now)
+                        r.store.clear_commands(item.target)
                         workers[index].core.session_gen = viz.core.SessionGen { value: next_session_gen }
                         next_session_gen += 1
                         session_switched = true
@@ -722,7 +700,7 @@ priv fn Runtime.drive_worker_controls(
     mut r: Runtime,
     mut worker: Worker,
     dest: viz.core.Target,
-    active: Option<viz.core.server.Finished>,
+    active: Option<Finished>,
     now: u64,
     wall_now: viz.core.Timestamp,
 ) -> bool needs { sql.Db, std.sys.Fs } fails { Error } {
@@ -735,7 +713,7 @@ priv fn Runtime.drive_worker_controls(
             match (try Worker.respond_question(mut worker, qid, val)) {
                 .Ok(true) => {}
                 .Ok(false) => {
-                    r.store.state.record_notice(viz.core.NoticeEntry {
+                    r.store.record_notice(viz.core.NoticeEntry {
                         target: dest,
                         severity: .Warning,
                         title: "answer for question #${qid.value} could not be delivered: agent inquiry ticket is no longer active",
@@ -744,10 +722,10 @@ priv fn Runtime.drive_worker_controls(
                         session_gen: worker.core.session_gen,
                         background: false,
                         created_at: wall_now,
-                    })
+                    }) catch { _ => fail Error.Storage }
                 }
                 .Err(err) => {
-                    r.store.state.record_notice(viz.core.NoticeEntry {
+                    r.store.record_notice(viz.core.NoticeEntry {
                         target: dest,
                         severity: .Warning,
                         title: "failed to deliver answer for question #${qid.value} (${std.text.show(err)})",
@@ -756,7 +734,7 @@ priv fn Runtime.drive_worker_controls(
                         session_gen: worker.core.session_gen,
                         background: false,
                         created_at: wall_now,
-                    })
+                    }) catch { _ => fail Error.Storage }
                 }
             }
         }
@@ -766,8 +744,8 @@ priv fn Runtime.drive_worker_controls(
             did_work = true
             if worker.core.session_gen == cancel_gen {
                 if (try Worker.cancel_task(mut worker, task_id, kind, now)).is_err() {
-                    r.store.state.resolve_task_cancel(dest, kind, task_id, cancel_gen, .Reverted { cancellable: worker.core.version == .V2 }, wall_now)
-                    r.store.state.record_notice(viz.core.NoticeEntry {
+                    r.store.resolve_task_cancel(dest, kind, task_id, cancel_gen, .Reverted { cancellable: worker.core.version == .V2 }, wall_now)
+                    r.store.record_notice(viz.core.NoticeEntry {
                         target: dest,
                         severity: .Warning,
                         title: "failed to cancel task ${task_id.value}",
@@ -776,11 +754,11 @@ priv fn Runtime.drive_worker_controls(
                         session_gen: worker.core.session_gen,
                         background: false,
                         created_at: wall_now,
-                    })
+                    }) catch { _ => fail Error.Storage }
                 }
             } else {
-                r.store.state.retire_session_tasks(dest, cancel_gen, wall_now)
-                r.store.state.record_notice(viz.core.NoticeEntry {
+                r.store.retire_session_tasks(dest, cancel_gen, wall_now)
+                r.store.record_notice(viz.core.NoticeEntry {
                     target: dest,
                     severity: .Warning,
                     title: "task ${task_id.value} belongs to superseded session ${cancel_gen.value}; cancel aborted",
@@ -789,12 +767,13 @@ priv fn Runtime.drive_worker_controls(
                     session_gen: worker.core.session_gen,
                     background: false,
                     created_at: wall_now,
-                })
+                }) catch { _ => fail Error.Storage }
             }
         }
     }
     if active.is_some() && !worker.core.stopping && !worker.has_pending_write() && worker.core.ready {
-        if r.store.state.next_steering_work(dest) is .Some(item) {
+        let next_steer = r.store.next_steering_work(dest) catch { _ => fail Error.Storage }
+        if next_steer is .Some(item) {
             did_work = true
             if worker.core.caps_steering {
                 let steer_text = if item.attachments.is_empty() {
@@ -803,7 +782,7 @@ priv fn Runtime.drive_worker_controls(
                     let bmap = load_attachment_bytes(r.blobs, item.attachments.view_of())
                     let (plain, notices) = render_plain_prompt_with_attachments(item.prompt, item.attachments.view_of(), bmap)
                     for notice in notices {
-                        r.store.state.record_notice(viz.core.NoticeEntry {
+                        r.store.record_notice(viz.core.NoticeEntry {
                             target: dest,
                             severity: .Warning,
                             title: notice.clone(),
@@ -812,7 +791,7 @@ priv fn Runtime.drive_worker_controls(
                             session_gen: worker.core.session_gen,
                             background: false,
                             created_at: wall_now,
-                        })
+                        }) catch { _ => fail Error.Storage }
                     }
                     plain
                 }
@@ -820,7 +799,7 @@ priv fn Runtime.drive_worker_controls(
                     let _ = r.resolve_steering_if_active(dest, item.id, .Halted, "cannot send steering request; outcome unknown")?
                 }
             } else {
-                let _ = r.resolve_steering_if_active(dest, item.id, .Missed, viz.core.server.NOTE_STEERING_UNAVAILABLE)?
+                let _ = r.resolve_steering_if_active(dest, item.id, .Missed, NOTE_STEERING_UNAVAILABLE)?
             }
         }
     }
@@ -846,11 +825,11 @@ fn Runtime.drive(
         let turn_status: Option<viz.core.Status> = .None
         let turn_revision: Option<viz.core.Revision> = .None
         {
-            let s = r.snapshot_view()
+            let s = r.snapshot()?
             if active.is_none() {
                 if !s.catalog.has_thread(dest) {
                     retire_reason = .Some(.Deleted)
-                } else if r.store.thread_directory(dest) != workers[index].core.cwd {
+                } else if s.catalog.directory(dest) != workers[index].core.cwd {
                     retire_reason = .Some(.Moved)
                 } else {
                     let (sel, expected_instructions) = for t in s.catalog.threads {
@@ -871,7 +850,7 @@ fn Runtime.drive(
                             let expected_model: Option<str> = eff.model.clone().map { move m => m.value }
                             let expected_effort: Option<str> = eff.effort.clone().map { move e => e.value }
                             if workers[index].core.compatibility(
-                                expected_harness, ep.program, r.store.thread_directory(dest), ep.version,
+                                expected_harness, ep.program, s.catalog.directory(dest), ep.version,
                                 expected_instructions, expected_model, expected_effort,
                             ) is .Evict(_) {
                                 retire_reason = .Some(.Stopped)
@@ -910,7 +889,7 @@ fn Runtime.drive(
         let session_gen = workers[index].core.session_gen
         let is_v2 = workers[index].core.version == .V2
         let session_lost = false
-        let final_event: Option<viz.core.server.Progress> = .None
+        let final_event: Option<Progress> = .None
         let bg_text = ""
 
         // Apply already-decoded events BEFORE handling any terminal failure so steering
@@ -918,16 +897,17 @@ fn Runtime.drive(
         for ev in move events {
             match move ev {
                 .SessionOpened => {
-                    r.store.state.clear_commands(dest)
+                    r.store.clear_commands(dest)
                     if workers[index].core.needs_binding_save {
-                        let current_instr = for conv in r.snapshot_view().catalog.threads {
+                        let cat = r.catalog()?
+                        let current_instr = for conv in cat.threads {
                             if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
                         } else {
                             ""
                         }
                         if current_instr == workers[index].core.instructions {
                             if workers[index].core.current_binding() is .Some(save_binding) {
-                                let ver = r.store.state.version()
+                                let ver = r.store.version() catch { _ => fail Error.Storage }
                                 let saved: Result<(), sql.Error> = try {
                                     sql.tx_write(|mut tx: sql.Tx| {
                                         save_session(mut tx, dest, save_binding, ver)?
@@ -946,10 +926,10 @@ fn Runtime.drive(
                     r.record_discovered_version(harness_tag, protocol_number(workers[index].core.version), workers[index].core.caps_steering, opts.view_of())
                 }
                 .Commands(cmds) => {
-                    r.store.state.set_commands(dest, harness_opt, session_gen, cmds.view_of())
+                    r.store.set_commands(dest, harness_opt, session_gen, cmds.view_of()) catch { _ => fail Error.Storage }
                 }
                 .Task(tev) => {
-                    r.store.state.record_task(viz.core.BackgroundTask {
+                    r.store.record_task(viz.core.BackgroundTask {
                         id: tev.id,
                         target: dest,
                         kind: tev.kind,
@@ -961,18 +941,18 @@ fn Runtime.drive(
                         background: tev.background,
                         cancellable: is_v2,
                         updated_at: wall_now,
-                    })
+                    }) catch { _ => fail Error.Storage }
                 }
                 .TaskCancelResult { kind, id, succeeded } => {
-                    let outcome: viz.core.server.TaskCancelResolution = if succeeded {
+                    let outcome: TaskCancelResolution = if succeeded {
                         .Cancelled
                     } else {
                         .Reverted { cancellable: is_v2 }
                     }
-                    r.store.state.resolve_task_cancel(dest, kind, id, session_gen, outcome, wall_now)
+                    r.store.resolve_task_cancel(dest, kind, id, session_gen, outcome, wall_now)
                 }
                 .Notice(nev) => {
-                    r.store.state.record_notice(viz.core.NoticeEntry {
+                    r.store.record_notice(viz.core.NoticeEntry {
                         target: dest,
                         severity: nev.severity,
                         title: nev.title,
@@ -981,7 +961,7 @@ fn Runtime.drive(
                         session_gen,
                         background: nev.background,
                         created_at: wall_now,
-                    })
+                    }) catch { _ => fail Error.Storage }
                 }
                 .Withdrawal(ticket) => {
                     if workers[index].core.take_question_for_ticket(ticket) is .Some(qid) {
@@ -995,7 +975,7 @@ fn Runtime.drive(
                             .Ok(qid) => workers[index].core.register_ticket(qid, inq.ticket)
                             .Err(Error.Unavailable) => {
                                 let declined = (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_ok()
-                                r.store.state.record_notice(viz.core.NoticeEntry {
+                                r.store.record_notice(viz.core.NoticeEntry {
                                     target: dest,
                                     severity: .Warning,
                                     title: if declined { "declined inquiry rejected by server state" } else { "failed to decline inquiry rejected by server state" },
@@ -1004,12 +984,12 @@ fn Runtime.drive(
                                     session_gen,
                                     background: false,
                                     created_at: wall_now,
-                                })
+                                }) catch { _ => fail Error.Storage }
                             }
                             .Err(err) => fail err
                         }
                         .None => if (try Worker.decline_ticket(mut workers[index], inq.ticket)).is_err() {
-                            r.store.state.record_notice(viz.core.NoticeEntry {
+                            r.store.record_notice(viz.core.NoticeEntry {
                                 target: dest,
                                 severity: .Warning,
                                 title: "failed to decline unsupported inquiry",
@@ -1018,7 +998,7 @@ fn Runtime.drive(
                                 session_gen,
                                 background: false,
                                 created_at: wall_now,
-                            })
+                            }) catch { _ => fail Error.Storage }
                         }
                     }
                 }
@@ -1026,13 +1006,13 @@ fn Runtime.drive(
                     let _ = r.resolve_steering_if_active(dest, qid, outcome, note)?
                 }
                 .Usage(u) => {
-                    let rev = r.snapshot_view().revision
+                    let rev = r.revision()?
                     let cost: Option<viz.core.CostView> = match u.cost {
                         .Some(c) => (try viz.core.CostView.from_f64(c.currency, c.amount)).ok()
                         .None => .None
                     }
                     try {
-                        let _ = r.record_usage(dest, viz.core.server.UsageReport {
+                        let _ = r.record_usage(dest, UsageReport {
                             revision: rev, input_tokens: u.input_tokens, output_tokens: u.output_tokens, cost,
                         })?
                     } catch {
@@ -1105,19 +1085,21 @@ fn Runtime.drive(
         if session_lost {
             let .Some(job) = active else { fail .Unavailable }
             let .Some(rev) = turn_revision else { fail .Unavailable }
-            let (full_prompt, full_attachments): (str, Vec<viz.core.AttachmentSlot>) = match (try r.store.state.work(job.id)) {
-                .Ok(work) => match work.intent {
-                    .Send { prompt: p, attachments: atts, .. } => (p, atts)
-                    _ => fail .Unavailable
-                }
-                .Err(_) => fail .Unavailable
+            let work = r.work(job.id) catch {
+                NotFound {} => fail .Unavailable
+                err => fail err
+            }
+            let (full_prompt, full_attachments): (str, Vec<viz.core.AttachmentSlot>) = match work.intent {
+                .Send { prompt: p, attachments: atts, .. } => (p, atts)
+                _ => fail .Unavailable
             }
             if !coalesced_chunk.is_empty() {
                 r.progress(job, .Chunk(coalesced_chunk), wall_now)?
             }
             let .Ok(_) = try delete_session(dest, workers[index].core.harness_name) else { fail .Storage }
             let to_harness = workers[index].core.harness_name.clone()
-            let (ctx_since, conv_instr) = for conv in r.snapshot_view().catalog.threads {
+            let cat = r.catalog()?
+            let (ctx_since, conv_instr) = for conv in cat.threads {
                 if conv.target == dest {
                     let instr = if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" }
                     break (conv.context_since, instr)
@@ -1151,7 +1133,8 @@ fn Runtime.drive(
                 let .Some(current_b) = workers[index].core.current_binding() else { fail .Unavailable }
                 let discovered_ver = protocol_number(workers[index].core.version)
                 let dispatched_sel = workers[index].core.dispatched_selection.clone()
-                let current_instr = for conv in r.snapshot_view().catalog.threads {
+                let cat = r.catalog()?
+                let current_instr = for conv in cat.threads {
                     if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
                 } else {
                     ""
@@ -1176,12 +1159,13 @@ fn Runtime.drive(
             }
             if change is .Completed | .Cancelled {
                 workers[index].core.active = .None
-                let current_instr = for conv in r.snapshot_view().catalog.threads {
+                let cat = r.catalog()?
+                let current_instr = for conv in cat.threads {
                     if conv.target == dest { break if conv.kind is .Bot | .Lead { conv.instructions.trim().clone() } else { "" } }
                 } else {
                     ""
                 }
-                let current_cwd = r.store.thread_directory(dest)
+                let current_cwd = cat.directory(dest)
                 if workers[index].core.post_turn_evict_reason(current_instr, current_cwd) is .Some(evict_reason) {
                     let evict_retire: RetireReason = if evict_reason == "moved" { .Moved } else { .Stopped }
                     r.evict_worker(mut workers, mut pool, mut ops, index, evict_retire, evict_reason, wall_now)?
@@ -1404,7 +1388,7 @@ priv fn compute_poll_wait_ns(
     accept_backoff_until_ns: u64,
     now_ns: u64,
     wall_now: viz.core.Timestamp,
-) -> u64 {
+) -> u64 needs { sql.Db } {
     let wait_ns = IDLE_POLL_CEILING_NS
     if has_live_peers {
         wait_ns = std.num.min(wait_ns, viz.runtime.wire.PEER_FLUSH_TIMEOUT_NS)
@@ -1608,7 +1592,7 @@ priv fn run_serve_loop(
             }
         }
         if r.promote_ready_queued(wall_now)? { did_work = true }
-        if r.pending_count() > 0 {
+        if r.pending_count()? > 0 {
             if r.dispatch(mut workers, mut pool, wall_now, mut next_session_gen, mut ops)? { did_work = true }
         }
         // Wake any long-polling `.Next` clients immediately in the same tick!

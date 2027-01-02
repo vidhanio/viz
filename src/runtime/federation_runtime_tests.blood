@@ -183,9 +183,9 @@ test "fedrt: real Unix socket Runtime serves Hello, Subscribe, Submit, Next, His
             assert(fedrt_send_recv(mut stream, mut rt, peer, .Submit(fedrt_cmd(FEDRT_M1, 1u64, 2u64, .Send { thread: FEDRT_T1, prompt: "hello over socket" })), fedrt_ts(13))? is .Reply(viz.core.Reply { result: .Accepted(_), .. }))
 
             // Server-side machine guard refuses commands addressed to Machine 2 without advancing revision.
-            let rev_before = rt.snapshot_view().revision
+            let rev_before = rt.revision()?
             let .Reply(wrong) = fedrt_send_recv(mut stream, mut rt, peer, .Submit(fedrt_cmd(FEDRT_M2, 99u64, 1u64, .Send { thread: FEDRT_T1, prompt: "must-not-hit-m1" })), fedrt_ts(14))? else { assert(false); return }
-            assert(wrong.result == .Refused(.WrongMachine) && rt.snapshot_view().revision == rev_before)
+            assert(wrong.result == .Refused(.WrongMachine) && rt.revision()? == rev_before)
 
             // Next catches up to new revision, then returns Idle when current.
             assert(fedrt_send_recv(mut stream, mut rt, peer, .Next {}, fedrt_ts(15))? is .Snapshot(_) | .Events { .. })

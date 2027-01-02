@@ -1,0 +1,885 @@
+namespace viz.runtime
+
+// SQLite-as-SSOT transactional server store.
+// Only genuinely ephemeral state (agents, live ACP activity, delta ring, cron/tz caches)
+// and immutable store identity (`machine`, `instance`, `cwd`) live in RAM.
+pub struct Store {
+    priv machine: viz.core.Machine
+    priv instance: viz.core.StoreId
+    priv cwd: str
+    priv agents: viz.core.AgentCatalog = viz.core.AgentCatalog {}
+    priv ephemeral: EphemeralActivity = EphemeralActivity {}
+    priv events: EventLog = EventLog {}
+    priv crons: Map<viz.core.TimerId, schedule.CronSchedule> = Map.new()
+    priv missing_zones: Set<str> = Set.new()
+}
+
+@derive(sql.Row)
+priv struct HeadIdentityRow {
+    priv machine: str
+    priv instance: str
+    priv cwd: str
+}
+
+@derive(sql.Row)
+priv struct ActiveTurnSelRow {
+    priv project_id: Option<u64>
+    priv thread_id: u64
+    priv harness: Option<str>
+    priv model: Option<str>
+    priv effort: Option<str>
+}
+
+@derive(sql.Row)
+priv struct ReceiptRow {
+    priv command_hash: Vec<u8>
+    priv revision: Option<u64>
+    priv refusal: Option<str>
+    priv allocated_kind: Option<str>
+    priv allocated_project: Option<u64>
+    priv allocated_id: Option<u64>
+    priv disposition_kind: Option<str>
+    priv disposition_session: Option<str>
+    priv disposition_sequence: Option<str>
+    priv disposition_queue_id: Option<u64>
+}
+
+@derive(sql.Row)
+priv struct ReceiptItemRow {
+    priv id: u64
+    priv kind: str
+    priv group_ord: u64
+    priv target_project: Option<u64>
+    priv target_thread: u64
+    priv queue_id: u64
+    priv prompt: str
+}
+
+@derive(sql.Row)
+priv struct BlobMetaRow {
+    priv digest: str
+    priv size: u64
+    priv mime: str
+    priv filename: str
+    priv created_at: u64
+}
+
+@derive(sql.Row)
+priv struct DigestRow {
+    priv digest: str
+}
+
+priv fn is_recoverable_empty_viz_db() -> bool needs { sql.Db } fails { sql.Error } {
+    let table_count = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'".scalar<u64>()?
+    if table_count == 0 { return true }
+    let has_head = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 1
+    let has_migs = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'".scalar<u64>()? == 1
+    if !has_head || !has_migs { return false }
+    let matched_mig = sql"SELECT COUNT(*) FROM schema_migrations WHERE name=$MIGRATION_NAME".scalar<u64>()?
+    if matched_mig != 1 { return false }
+    let total_rows = sql"""
+SELECT
+    (SELECT COUNT(*) FROM head)
+    + (SELECT COUNT(*) FROM projects)
+    + (SELECT COUNT(*) FROM threads)
+    + (SELECT COUNT(*) FROM turns)
+    + (SELECT COUNT(*) FROM receipts)
+    + (SELECT COUNT(*) FROM blobs)
+""".scalar<u64>()?
+    total_rows == 0
+}
+
+/// O(1) SQLite store startup: validates `head` format & machine without hydrating any tables.
+pub fn Store.open(
+    existed: bool,
+    machine: viz.core.Machine,
+    cwd: str,
+    agents: viz.core.AgentCatalog = viz.core.AgentCatalog {},
+) -> Store needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("busy_timeout = 5000")?
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
+    if existed {
+        let has_head = sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 1
+        if has_head {
+            if sql"SELECT machine, instance, cwd FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT".query_opt<HeadIdentityRow>()? is .Some(head) {
+                if unsigned(head.machine)? != machine.value { fail .Usage }
+                let instance = viz.core.StoreId { value: unsigned(head.instance)? }
+                sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+                sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
+                let _ = sql.migrate([sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }])?
+                let ephemeral = EphemeralActivity {}
+                for row in (sql"SELECT t.project_id, tu.thread_id, t.harness, t.model, t.effort FROM turns tu JOIN threads t ON t.id = tu.thread_id WHERE tu.status IN ('running', 'stopping')".query_as<ActiveTurnSelRow>()?) {
+                    let target = target_from_cols(row.project_id, row.thread_id)
+                    let next_sel = parse_selection_cols(row.harness, row.model, row.effort)?
+                    let _ = ephemeral.set_active_selection(target, .Some(agents.effective_selection(next_sel)))
+                }
+                return Store {
+                    machine,
+                    instance,
+                    cwd: head.cwd,
+                    agents: agents.clone(),
+                    ephemeral,
+                }
+            }
+        }
+        if !is_recoverable_empty_viz_db()? { fail .Decode }
+    }
+    let .Ok(bytes) = try std.sys.Random.bytes(8) else { fail .Internal }
+    let instance = viz.core.StoreId { value: std.bytes.load_u64_be(bytes, 0) }
+    let owner = "${machine.value}"
+    let token = "${instance.value}"
+    sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+    sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
+    let _ = sql.migrate([sql.Migration { version: 1, name: MIGRATION_NAME, up: SCHEMA }])?
+    sql.tx_write(|mut tx: sql.Tx| {
+        let _ = tx.exec(sql"INSERT INTO head(singleton, format, cwd, machine, instance, version, revision, next_project, next_thread, next_queue, next_question, next_timer, next_watch) VALUES(1, $SCHEMA_FORMAT, $cwd, $owner, $token, 0, 0, 1, 1, 1, 1, 1, 1)")?
+        let count = tx.scalar<u64>(sql"SELECT COUNT(*) FROM head WHERE singleton=1 AND format=$SCHEMA_FORMAT")?
+        if count != 1 { fail .Decode }
+    })?
+    Store {
+        machine,
+        instance,
+        cwd: cwd.clone(),
+        agents: agents.clone(),
+    }
+}
+
+pub fn Store.machine(s: Store) -> viz.core.Machine { s.machine }
+pub fn Store.instance(s: Store) -> viz.core.StoreId { s.instance }
+pub fn Store.sync_seq(s: Store) -> viz.core.SyncSeq { s.events.seq() }
+pub fn Store.agents_view(s: Store) -> view viz.core.AgentCatalog from { s } { s.agents }
+pub fn Store.tasks_view(s: Store) -> [viz.core.BackgroundTask] from { s } { s.ephemeral.tasks_view() }
+pub fn Store.notices_view(s: Store) -> [viz.core.NoticeEntry] from { s } { s.ephemeral.notices_view() }
+pub fn Store.commands_view(s: Store) -> [viz.core.AgentCommandInfo] from { s } { s.ephemeral.commands_view() }
+
+pub fn Store.events_since(s: Store, since: viz.core.SyncSeq) -> Option<(viz.core.SyncSeq, Vec<viz.core.Delta>)> {
+    s.events.since(since)
+}
+
+pub fn Store.set_agent_catalog(mut s: Store, catalog: viz.core.AgentCatalog) {
+    if s.agents == catalog { return }
+    s.agents = catalog.clone()
+    let _ = s.events.push(.Agents(s.agents.clone()))
+}
+
+pub fn Store.sync_discovery(mut s: Store, spec: viz.core.HarnessSpec) -> bool {
+    if !s.agents.upsert_harness(spec) { return false }
+    let _ = s.events.push(.Agents(s.agents.clone()))
+    true
+}
+
+pub fn Store.version(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    sql"SELECT version FROM head WHERE singleton=1".scalar<u64>()?
+}
+
+pub fn Store.revision(s: Store) -> viz.core.Revision needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    viz.core.Revision { value: sql"SELECT revision FROM head WHERE singleton=1".scalar<u64>()? }
+}
+
+/// Projects a consistent `Snapshot` directly from SQLite overlaid with ephemeral RAM activity.
+pub fn Store.snapshot(s: Store) -> viz.core.Snapshot needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> viz.core.Snapshot {
+        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+        let catalog = load_catalog_tx(mut tx, s.cwd, s.ephemeral)?
+        let turns = load_snapshot_turns_tx(mut tx)?
+        let queue = load_all_queue_tx(mut tx)?
+        let questions = load_pending_questions_tx(mut tx)?
+        let timers = load_all_timers_tx(mut tx)?
+        let watches = load_all_watches_tx(mut tx)?
+        viz.core.Snapshot {
+            catalog,
+            agents: s.agents.clone(),
+            machine: s.machine,
+            revision: rev,
+            sync_seq: s.events.seq(),
+            turns,
+            queue,
+            questions,
+            tasks: s.ephemeral.tasks_view().to_vec(),
+            notices: s.ephemeral.notices_view().to_vec(),
+            commands: s.ephemeral.commands_view().to_vec(),
+            timers,
+            watches,
+        }
+    })?
+}
+
+pub fn Store.record_task(mut s: Store, move task: viz.core.BackgroundTask) needs { sql.Db } fails { sql.Error } {
+    if !thread_exists(task.target)? { return }
+    if s.ephemeral.record_task(move task) is .Some(d) {
+        let _ = s.events.push(move d)
+    }
+}
+
+pub fn Store.resolve_task_cancel(
+    mut s: Store,
+    target: viz.core.Target,
+    kind: viz.core.TaskKind,
+    id: viz.core.TaskId,
+    session_gen: viz.core.SessionGen,
+    outcome: TaskCancelResolution,
+    wall_now: viz.core.Timestamp,
+) {
+    if s.ephemeral.resolve_task_cancel(target, kind, id, session_gen, outcome, wall_now) is .Some(d) {
+        let _ = s.events.push(move d)
+    }
+}
+
+pub fn Store.retire_session_tasks(
+    mut s: Store,
+    target: viz.core.Target,
+    session_gen: viz.core.SessionGen,
+    wall_now: viz.core.Timestamp,
+) {
+    let _ = s.events.push_all(s.ephemeral.retire_session_tasks(target, session_gen, wall_now))
+}
+
+pub fn Store.retire_all_target_tasks(
+    mut s: Store,
+    target: viz.core.Target,
+    wall_now: viz.core.Timestamp,
+) {
+    let _ = s.events.push_all(s.ephemeral.retire_all_target_tasks(target, wall_now))
+}
+
+pub fn Store.record_notice(mut s: Store, move notice: viz.core.NoticeEntry) needs { sql.Db } fails { sql.Error } {
+    if notice.title.is_empty() || !thread_exists(notice.target)? { return }
+    if s.ephemeral.record_notice(move notice) is .Some(d) {
+        let _ = s.events.push(move d)
+    }
+}
+
+pub fn Store.set_commands(
+    mut s: Store,
+    target: viz.core.Target,
+    harness: Option<viz.core.HarnessName>,
+    session_gen: viz.core.SessionGen,
+    commands: [(str, str)],
+) needs { sql.Db } fails { sql.Error } {
+    if !thread_exists(target)? { return }
+    let _ = s.events.push(s.ephemeral.set_commands(target, harness, session_gen, commands))
+}
+
+pub fn Store.clear_commands(mut s: Store, target: viz.core.Target) {
+    if s.ephemeral.clear_commands(target) is .Some(d) {
+        let _ = s.events.push(move d)
+    }
+}
+
+pub fn Store.allows_query(s: Store, q: viz.core.Query) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    let max_pos = std.i64.MAX.to_u64()
+    if q.limit == 0 || q.limit > max_pos { return false }
+    match q.scope {
+        .All => {}
+        .Project(pid) => if !project_exists(pid)? { return false }
+        .Thread(tid) => if resolve_thread_db(tid)?.is_none() { return false }
+    }
+    match q.kind {
+        .Page { direction, cursor } => {
+            if !(q.scope is .Thread(_)) || cursor.value > max_pos { return false }
+            cursor.value != 0 || direction is .Before | .After
+        }
+        .Search { term, before } => {
+            if term.is_empty() || before.value > max_pos { return false }
+            true
+        }
+    }
+}
+
+// --- Receipt loading & recording inside atomic write transactions ---
+
+priv fn decode_allocated_resource(
+    kind: Option<str>,
+    proj: Option<u64>,
+    id: Option<u64>,
+) -> Option<viz.core.AllocatedResource> fails { sql.Error } {
+    match kind {
+        .None => {
+            if proj.is_some() || id.is_some() { fail .Decode }
+            .None
+        }
+        .Some("project") => {
+            let .Some(pid) = id else { fail .Decode }
+            if proj.is_some() { fail .Decode }
+            .Some(.Project(viz.core.Project { value: pid }))
+        }
+        .Some("thread") => {
+            let .Some(tid) = id else { fail .Decode }
+            .Some(.Thread(target_from_cols(proj, tid)))
+        }
+        .Some("timer") => {
+            let .Some(tid) = id else { fail .Decode }
+            if proj.is_some() { fail .Decode }
+            .Some(.Timer(viz.core.TimerId { value: tid }))
+        }
+        .Some("watch") => {
+            let .Some(wid) = id else { fail .Decode }
+            if proj.is_some() { fail .Decode }
+            .Some(.Watch(viz.core.SubscriptionId { value: wid }))
+        }
+        _ => fail .Decode
+    }
+}
+
+priv fn decode_disposition(
+    kind: Option<str>,
+    sess: Option<str>,
+    seq: Option<str>,
+    qid: Option<u64>,
+) -> Option<viz.core.SubmissionDisposition> fails { sql.Error } {
+    match kind {
+        .None => {
+            if sess.is_some() || seq.is_some() || qid.is_some() { fail .Decode }
+            .None
+        }
+        .Some("started") => {
+            let .Some(s) = sess else { fail .Decode }
+            let .Some(q) = seq else { fail .Decode }
+            if qid.is_some() { fail .Decode }
+            .Some(.Started(viz.core.Operation {
+                session: viz.core.SessionId { value: unsigned(s)? },
+                sequence: unsigned(q)?,
+            }))
+        }
+        .Some("queued") => {
+            let .Some(id) = qid else { fail .Decode }
+            if sess.is_some() || seq.is_some() { fail .Decode }
+            .Some(.Queued(viz.core.QueueId { value: id }))
+        }
+        .Some("steering") => {
+            let .Some(id) = qid else { fail .Decode }
+            if sess.is_some() || seq.is_some() { fail .Decode }
+            .Some(.Steering(viz.core.QueueId { value: id }))
+        }
+        _ => fail .Decode
+    }
+}
+
+priv fn load_receipt_tx(mut tx: sql.Tx, op: viz.core.Operation) -> Option<viz.core.Reply> needs { sql.Db } fails { sql.Error } {
+    let session = "${op.session.value}"
+    let sequence = "${op.sequence}"
+    let .Some(row) = tx.query_opt<ReceiptRow>(sql"SELECT command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id FROM receipts WHERE session=$session AND sequence=$sequence")? else {
+        return .None
+    }
+    let .Some(command_hash) = viz.core.CommandHash.from_bytes(row.command_hash.view_of()) else { fail .Decode }
+    let allocated = decode_allocated_resource(row.allocated_kind, row.allocated_project, row.allocated_id)?
+    let disposition = decode_disposition(row.disposition_kind, row.disposition_session, row.disposition_sequence, row.disposition_queue_id)?
+    let result: viz.core.Decision = match (row.revision, row.refusal) {
+        (.Some(rev), .None) => .Accepted(viz.core.Revision { value: rev })
+        (.None, .Some(reason)) => .Refused(refusal_from_str(reason)?)
+        _ => fail .Decode
+    }
+    let item_rows = tx.query_as<ReceiptItemRow>(sql"SELECT id, kind, group_ord, target_project, target_thread, queue_id, prompt FROM receipt_items WHERE session=$session AND sequence=$sequence ORDER BY kind ASC, group_ord ASC, item_ord ASC")?
+    let atts_by_item = Map.new<u64, Vec<viz.core.AttachmentSlot>>()
+    if !item_rows.is_empty() {
+        let item_ids: Vec<u64> = Vec.with_capacity(item_rows.len())
+        for r in item_rows { item_ids.push(r.id) }
+        let off: u64 = 0
+        while off < item_ids.len() {
+            let end = std.num.min(off + SQL_IN_CHUNK, item_ids.len())
+            let chunk = item_ids.slice(off, end)
+            let in_ids = sql.list(chunk.view_of())
+            for att_row in (tx.query_as<OwnerAttachmentRow>(sql"SELECT receipt_item_id AS owner_id, position, digest, size, mime, filename FROM receipt_item_attachments WHERE receipt_item_id IN $in_ids ORDER BY receipt_item_id ASC, ord ASC")?) {
+                push_owner_attachment(mut atts_by_item, att_row)?
+            }
+            off = end
+        }
+    }
+    let taken: Vec<viz.core.TakenBackItem> = []
+    let halted: Vec<viz.core.HaltedGroup> = []
+    for ir in item_rows {
+        let item = viz.core.TakenBackItem {
+            id: viz.core.QueueId { value: ir.queue_id },
+            prompt: ir.prompt.clone(),
+            attachments: atts_by_item.remove(ir.id) ?? [],
+        }
+        match ir.kind {
+            "taken" => taken.push(move item)
+            "halted" => {
+                let tgt = target_from_cols(ir.target_project, ir.target_thread)
+                let added = for g in mut halted {
+                    if g.target == tgt {
+                        g.items.push(item.clone())
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !added {
+                    halted.push(viz.core.HaltedGroup { target: tgt, items: [move item] })
+                }
+            }
+            _ => fail .Decode
+        }
+    }
+    .Some(viz.core.Reply {
+        id: op,
+        command_hash,
+        allocated,
+        disposition,
+        taken,
+        halted,
+        result,
+    })
+}
+
+priv fn insert_receipt_tx(
+    mut tx: sql.Tx,
+    reply: view viz.core.Reply,
+    taken_target: Option<viz.core.Target> = .None,
+) needs { sql.Db } fails { sql.Error } {
+    let session = "${reply.id.session.value}"
+    let sequence = "${reply.id.sequence}"
+    let hash_bytes = reply.command_hash.to_vec()
+    let (rev_opt, refusal_opt): (Option<u64>, Option<str>) = match reply.result {
+        .Accepted(n) => (.Some(n.value), .None)
+        .Refused(r) => (.None, .Some(refusal_name(r)))
+    }
+    let (alloc_kind, alloc_p, alloc_id): (Option<str>, Option<u64>, Option<u64>) = match reply.allocated {
+        .Some(.Project(p)) => (.Some("project"), .None, .Some(p.value))
+        .Some(.Thread(t)) => (.Some("thread"), t.project_u64(), .Some(t.thread.value))
+        .Some(.Timer(tid)) => (.Some("timer"), .None, .Some(tid.value))
+        .Some(.Watch(wid)) => (.Some("watch"), .None, .Some(wid.value))
+        .None => (.None, .None, .None)
+    }
+    let (disp_kind, disp_sess, disp_seq, disp_qid): (Option<str>, Option<str>, Option<str>, Option<u64>) = match reply.disposition {
+        .Some(.Started(op)) => (.Some("started"), .Some("${op.session.value}"), .Some("${op.sequence}"), .None)
+        .Some(.Queued(qid)) => (.Some("queued"), .None, .None, .Some(qid.value))
+        .Some(.Steering(qid)) => (.Some("steering"), .None, .None, .Some(qid.value))
+        .None => (.None, .None, .None, .None)
+    }
+    let _ = tx.exec(sql"INSERT INTO receipts(session, sequence, command_hash, revision, refusal, allocated_kind, allocated_project, allocated_id, disposition_kind, disposition_session, disposition_sequence, disposition_queue_id) VALUES($session,$sequence,$hash_bytes,$rev_opt,$refusal_opt,$alloc_kind,$alloc_p,$alloc_id,$disp_kind,$disp_sess,$disp_seq,$disp_qid)")?
+    for item_ord in 0u64..reply.taken.len() {
+        let item = reply.taken[item_ord]
+        let (tp, tt): (Option<u64>, u64) = match taken_target {
+            .Some(t) => (t.project_u64(), t.thread.value)
+            .None => (.None, 0u64)
+        }
+        let qid = item.id.value
+        let prompt = item.prompt
+        let row_id = tx.scalar<u64>(sql"INSERT INTO receipt_items(session, sequence, kind, group_ord, item_ord, target_project, target_thread, queue_id, prompt) VALUES($session,$sequence,'taken',0,$item_ord,$tp,$tt,$qid,$prompt) RETURNING id")?
+        insert_attachments(mut tx, .ReceiptItem(row_id), item.attachments.view_of())?
+    }
+    for group_ord in 0u64..reply.halted.len() {
+        let grp = reply.halted[group_ord]
+        let tp = grp.target.project_u64()
+        let tt = grp.target.thread.value
+        for item_ord in 0u64..grp.items.len() {
+            let item = grp.items[item_ord]
+            let qid = item.id.value
+            let prompt = item.prompt
+            let row_id = tx.scalar<u64>(sql"INSERT INTO receipt_items(session, sequence, kind, group_ord, item_ord, target_project, target_thread, queue_id, prompt) VALUES($session,$sequence,'halted',$group_ord,$item_ord,$tp,$tt,$qid,$prompt) RETURNING id")?
+            insert_attachments(mut tx, .ReceiptItem(row_id), item.attachments.view_of())?
+        }
+    }
+}
+
+// --- Post-commit RAM hook returned from atomic `Store.submit` transaction ---
+
+enum PostCommit {
+    Noop
+    RetainCatalog(viz.core.Catalog)
+    ClearActiveSelection(Vec<viz.core.Target>)
+    CancelTask {
+        revision: viz.core.Revision
+        target: viz.core.Target
+        kind: viz.core.TaskKind
+        id: viz.core.TaskId
+        session_gen: viz.core.SessionGen
+    }
+    ForgetTimer(viz.core.TimerId)
+}
+
+struct TxMutation {
+    allocated: Option<viz.core.AllocatedResource> = .None
+    disposition: Option<viz.core.SubmissionDisposition> = .None
+    taken: Vec<viz.core.TakenBackItem> = []
+    taken_target: Option<viz.core.Target> = .None
+    halted: Vec<viz.core.HaltedGroup> = []
+    deltas: Vec<viz.core.Delta> = []
+    side_effect: SubmitSideEffect = SubmitSideEffect {}
+    post_commit: PostCommit = .Noop
+    noop: bool = false
+}
+
+priv struct SubmitTxResult {
+    priv reply: viz.core.Reply
+    priv deltas: Vec<viz.core.Delta> = []
+    priv side_effect: SubmitSideEffect = SubmitSideEffect {}
+    priv post_commit: PostCommit = .Noop
+}
+
+/// Exclusive single-writer atomic command submission directly against SQLite.
+pub fn Store.submit(
+    mut s: Store,
+    cmd: viz.core.Command,
+    now: viz.core.Timestamp,
+    directory_ok: bool = true,
+    repeating_next_due: Option<viz.core.Timestamp> = .None,
+    blobs: BlobCheck = .Available,
+    command_hash: Option<viz.core.CommandHash> = .None,
+) -> SubmitOutcome needs { sql.Db } fails { sql.Error } {
+    let hash = command_hash ?? cmd.hash()
+    let id = cmd.id
+    let cur_seq = s.events.seq()
+    if id.session.value == 0 || id.sequence == 0 {
+        return SubmitOutcome {
+            reply: viz.core.Reply { id, command_hash: hash, sync_seq: cur_seq, result: .Refused(.Invalid) },
+            from_seq: cur_seq,
+            to_seq: cur_seq,
+        }
+    }
+
+    let token = "${s.instance.value}"
+    let blobs_ok = blobs == .Available
+    let tx_res = sql.tx_write(|mut tx: sql.Tx| -> SubmitTxResult {
+        if load_receipt_tx(mut tx, id)? is .Some(stored) {
+            if stored.command_hash == hash {
+                return SubmitTxResult { reply: move stored }
+            }
+            return SubmitTxResult {
+                reply: viz.core.Reply { id, command_hash: hash, result: .Refused(.OperationConflict) },
+            }
+        }
+
+        let current_rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1 AND instance=$token")? }
+        if cmd.machine != s.machine {
+            let _ = tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND instance=$token")?
+            let reply = viz.core.Reply { id, command_hash: hash, result: .Refused(.WrongMachine) }
+            insert_receipt_tx(mut tx, reply)?
+            return SubmitTxResult { reply }
+        }
+
+        let new_rev = current_rev.next()
+        let executed: Result<TxMutation, viz.core.Refusal> = try {
+            .Ok(match cmd.intent {
+                .NewProject { name, cwd } =>
+                    tx_new_project(mut tx, s.cwd, name, cwd, new_rev, directory_ok, s.ephemeral)?
+                .StartThread { project, title, parent, cwd, selection } =>
+                    tx_start_thread(mut tx, s.cwd, s.agents, project, title, parent, cwd, selection, new_rev, directory_ok, s.ephemeral)?
+                .CreateBot { project, title, cwd, instructions, connectors } =>
+                    tx_create_bot(mut tx, s.cwd, project, title, cwd, instructions, connectors, new_rev, directory_ok, s.ephemeral)?
+                .Rename { target, name } =>
+                    tx_rename(mut tx, s.cwd, target, name, new_rev, s.ephemeral)?
+                .MoveProject { project, cwd } =>
+                    tx_move_project(mut tx, s.cwd, project, cwd, new_rev, directory_ok, s.ephemeral)?
+                .MoveThread { thread, cwd } =>
+                    tx_move_thread(mut tx, thread, cwd, new_rev, directory_ok, s.ephemeral)?
+                .Archive(thread) =>
+                    tx_set_archived(mut tx, thread, true, new_rev, s.ephemeral)?
+                .Restore(thread) =>
+                    tx_set_archived(mut tx, thread, false, new_rev, s.ephemeral)?
+                .Delete { target, seen } =>
+                    tx_delete(mut tx, s.cwd, target, seen, current_rev, new_rev, s.ephemeral)?
+                .Select { thread, selection } =>
+                    tx_select(mut tx, s.agents, thread, selection, new_rev, s.ephemeral)?
+                .Send { thread, prompt, attachments } =>
+                    tx_send(mut tx, s.agents, id, thread, prompt, attachments, new_rev, now, blobs_ok, s.ephemeral)?
+                .Queue { thread, prompt, attachments } =>
+                    tx_queue(mut tx, id, thread, prompt, attachments, new_rev, now, blobs_ok, s.ephemeral)?
+                .TakeBack { thread, id: qid_opt } =>
+                    tx_take_back(mut tx, thread, qid_opt, new_rev)?
+                .Promote { thread, id: qid_opt } =>
+                    tx_promote(mut tx, s.agents, thread, qid_opt, new_rev, s.ephemeral)?
+                .EditQueue { thread, id: qid, prompt, attachments } =>
+                    tx_edit_queue(mut tx, thread, qid, prompt, attachments, new_rev, blobs_ok)?
+                .Stop { thread, op } =>
+                    tx_stop(mut tx, thread, op, new_rev, now, s.ephemeral)?
+                .StopTree(thread) =>
+                    tx_stop_tree(mut tx, thread, new_rev, now, s.ephemeral)?
+                .Answer { thread, question, value } =>
+                    tx_answer_question(mut tx, thread, question, value, new_rev)?
+                .CancelTask { thread, task } => {
+                    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+                    let (task_id, kind, session_gen) = s.ephemeral.validate_cancel_task(target, task)?
+                    TxMutation {
+                        side_effect: SubmitSideEffect { cancelled_task: .Some((target, task_id.clone(), kind, session_gen)) },
+                        post_commit: .CancelTask { revision: new_rev, target, kind, id: task_id, session_gen },
+                    }
+                }
+                .AddTimerOnce { thread, due_at, prompt } =>
+                    tx_add_timer_once(mut tx, thread, due_at, prompt, new_rev)?
+                .SetRepeatingTimer { thread, name, cron, tz, prompt } =>
+                    tx_set_repeating_timer(mut tx, thread, name, cron, tz, prompt, repeating_next_due, new_rev)?
+                .CancelTimer { thread, id: tid } =>
+                    tx_cancel_timer(mut tx, thread, tid, new_rev)?
+                .CancelNamedTimer { thread, name } =>
+                    tx_cancel_named_timer(mut tx, thread, name, new_rev)?
+                .UpdateBot { thread, instructions, connector } =>
+                    tx_update_bot(mut tx, thread, instructions, connector, new_rev, s.ephemeral)?
+                .Pause(thread) =>
+                    tx_set_paused(mut tx, thread, true, new_rev, s.ephemeral)?
+                .Resume(thread) =>
+                    tx_set_paused(mut tx, thread, false, new_rev, s.ephemeral)?
+                .Wipe(thread) =>
+                    tx_wipe(mut tx, thread, new_rev, s.ephemeral)?
+                .AddWatch { subscriber, mode, targets } =>
+                    tx_add_watch(mut tx, subscriber, mode, targets, new_rev)?
+                .CancelWatch(sid) =>
+                    tx_cancel_watch(mut tx, sid, new_rev)?
+                .RelayMessage { from, to, body } =>
+                    tx_relay_message(mut tx, id, from, to, body, new_rev, now)?
+            })
+        } catch {
+            viz.core.Refusal.WrongMachine => .Err(.WrongMachine)
+            viz.core.Refusal.AlreadyCreated => .Err(.AlreadyCreated)
+            viz.core.Refusal.UnknownThread => .Err(.UnknownThread)
+            viz.core.Refusal.OperationConflict => .Err(.OperationConflict)
+            viz.core.Refusal.NotRunning => .Err(.NotRunning)
+            viz.core.Refusal.Invalid => .Err(.Invalid)
+            viz.core.Refusal.Busy => .Err(.Busy)
+            viz.core.Refusal.Archived => .Err(.Archived)
+            viz.core.Refusal.HasChildren => .Err(.HasChildren)
+            err => fail err
+        }
+
+        match move executed {
+            .Err(reason) => {
+                let _ = tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND instance=$token")?
+                let reply = viz.core.Reply { id, command_hash: hash, result: .Refused(reason) }
+                insert_receipt_tx(mut tx, reply)?
+                SubmitTxResult { reply }
+            }
+            .Ok(m) if m.noop => {
+                let _ = tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND instance=$token")?
+                let reply = viz.core.Reply { id, command_hash: hash, result: .Accepted(current_rev) }
+                insert_receipt_tx(mut tx, reply)?
+                SubmitTxResult { reply }
+            }
+            .Ok(m) => {
+                let r = new_rev.value
+                let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=$r WHERE singleton=1 AND instance=$token")?
+                let reply = viz.core.Reply {
+                    id,
+                    command_hash: hash,
+                    allocated: m.allocated,
+                    disposition: m.disposition,
+                    taken: m.taken,
+                    halted: m.halted,
+                    result: .Accepted(new_rev),
+                }
+                insert_receipt_tx(mut tx, reply, m.taken_target)?
+                SubmitTxResult {
+                    reply,
+                    deltas: m.deltas,
+                    side_effect: m.side_effect,
+                    post_commit: m.post_commit,
+                }
+            }
+        }
+    })?
+
+    let deltas = move tx_res.deltas
+    match move tx_res.post_commit {
+        .Noop => {}
+        .RetainCatalog(catalog) => {
+            s.ephemeral.retain_catalog(catalog)
+        }
+        .ClearActiveSelection(targets) => {
+            for target in targets {
+                let _ = s.ephemeral.set_active_selection(target, .None)
+            }
+        }
+        .CancelTask { revision, target, kind, id: task_id, session_gen } => {
+            let task_deltas = s.ephemeral.mark_task_cancelling(target, kind, task_id, session_gen)
+            for d in move task_deltas { deltas.push(move d) }
+            deltas.push(.Revision(revision))
+        }
+        .ForgetTimer(old_id) => {
+            let _ = s.crons.remove(old_id)
+        }
+    }
+
+    let (from_seq, to_seq) = s.events.push_all(move deltas)
+    let reply = move tx_res.reply
+    reply.sync_seq = to_seq
+    SubmitOutcome {
+        reply,
+        from_seq,
+        to_seq,
+        side_effect: tx_res.side_effect,
+    }
+}
+
+// --- Blob metadata & SQLite attachment canonicalization / GC helpers ---
+
+fn save_blob_metadata(info: viz.core.BlobRef, created_at: viz.core.Timestamp) -> viz.core.BlobRef needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> viz.core.BlobRef {
+        let d: str = info.digest.value
+        let sz = info.size_bytes
+        let m = info.mime
+        let fn_name = info.filename
+        let ts = created_at.value
+        let _ = tx.exec(sql"INSERT INTO blobs(digest, size, mime, filename, created_at) VALUES($d,$sz,$m,$fn_name,$ts) ON CONFLICT(digest) DO UPDATE SET created_at = excluded.created_at")?
+        let .Some(row) = tx.query_opt<BlobMetaRow>(sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest=$d")? else { fail .Decode }
+        let .Ok(parsed) = try viz.core.BlobDigest.parse(row.digest) else { fail .Decode }
+        viz.core.BlobRef {
+            digest: parsed,
+            size_bytes: row.size,
+            mime: row.mime.clone(),
+            filename: row.filename.clone(),
+        }
+    })?
+}
+
+fn load_blob_metadata(digest: viz.core.BlobDigest) -> Option<viz.core.BlobRef> needs { sql.Db } fails { sql.Error } {
+    let d: str = digest.value
+    let .Some(row) = sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest=$d".query_opt<BlobMetaRow>()? else {
+        return .None
+    }
+    let .Ok(parsed) = try viz.core.BlobDigest.parse(row.digest) else { fail .Decode }
+    .Some(viz.core.BlobRef {
+        digest: parsed,
+        size_bytes: row.size,
+        mime: row.mime.clone(),
+        filename: row.filename.clone(),
+    })
+}
+
+priv fn canonicalize_attachments(attachments: [viz.core.AttachmentSlot]) -> Option<Vec<viz.core.AttachmentSlot>> needs { sql.Db } fails { sql.Error } {
+    if attachments.is_empty() { return .Some([]) }
+    let digests: Vec<str> = []
+    for slot in attachments {
+        let dv: str = slot.blob.digest.value
+        if !digests.contains(dv) {
+            digests.push(dv.clone())
+        }
+    }
+    let by_digest = Map.new<str, viz.core.BlobRef>()
+    let off: u64 = 0
+    while off < digests.len() {
+        let end = std.num.min(off + SQL_IN_CHUNK, digests.len())
+        let chunk = digests.slice(off, end)
+        let in_digests = sql.list(chunk.view_of())
+        for row in (sql"SELECT digest, size, mime, filename, created_at FROM blobs WHERE digest IN $in_digests".query_as<BlobMetaRow>()?) {
+            let .Ok(parsed) = try viz.core.BlobDigest.parse(row.digest) else { fail .Decode }
+            by_digest.insert(row.digest.clone(), viz.core.BlobRef {
+                digest: parsed,
+                size_bytes: row.size,
+                mime: row.mime.clone(),
+                filename: row.filename.clone(),
+            })
+        }
+        off = end
+    }
+    let out: Vec<viz.core.AttachmentSlot> = Vec.with_capacity(attachments.len)
+    for slot in attachments {
+        let .Some(canonical_blob) = by_digest.lookup(slot.blob.digest.value) else { return .None }
+        let filename = if slot.blob.filename.is_empty() {
+            canonical_blob.filename.clone()
+        } else {
+            let .Ok(valid_name) = try validate_blob_filename(slot.blob.filename) else { return .None }
+            valid_name
+        }
+        let mime = if slot.blob.mime.is_empty() {
+            canonical_blob.mime.clone()
+        } else {
+            let .Ok(valid_mime) = try validate_explicit_mime(slot.blob.mime) else { return .None }
+            valid_mime
+        }
+        out.push(viz.core.AttachmentSlot {
+            position: slot.position,
+            blob: viz.core.BlobRef {
+                digest: canonical_blob.digest,
+                size_bytes: canonical_blob.size_bytes,
+                mime,
+                filename,
+            },
+        })
+    }
+    .Some(out)
+}
+
+fn command_has_attachments(cmd: viz.core.Command) -> bool {
+    match cmd.intent {
+        .Send { attachments, .. } | .Queue { attachments, .. } | .EditQueue { attachments, .. } => !attachments.is_empty()
+        _ => false
+    }
+}
+
+fn canonicalize_command_blobs(cmd: viz.core.Command) -> (viz.core.Command, bool) needs { sql.Db } fails { sql.Error } {
+    match cmd.intent {
+        .Send { thread, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of())? {
+            .Some(canon) => (viz.core.Command {
+                id: cmd.id,
+                machine: cmd.machine,
+                intent: .Send { thread, prompt: prompt.clone(), attachments: canon },
+            }, true)
+            .None => (cmd.clone(), false)
+        }
+        .Queue { thread, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of())? {
+            .Some(canon) => (viz.core.Command {
+                id: cmd.id,
+                machine: cmd.machine,
+                intent: .Queue { thread, prompt: prompt.clone(), attachments: canon },
+            }, true)
+            .None => (cmd.clone(), false)
+        }
+        .EditQueue { thread, id, prompt, attachments } if !attachments.is_empty() => match canonicalize_attachments(attachments.view_of())? {
+            .Some(canon) => (viz.core.Command {
+                id: cmd.id,
+                machine: cmd.machine,
+                intent: .EditQueue { thread, id, prompt: prompt.clone(), attachments: canon },
+            }, true)
+            .None => (cmd.clone(), false)
+        }
+        _ => (cmd.clone(), true)
+    }
+}
+
+fn list_eligible_unreferenced_blobs(
+    retention_ns: u64,
+    now: viz.core.Timestamp,
+) -> (Vec<viz.core.BlobDigest>, u64) needs { sql.Db } fails { sql.Error } {
+    let referenced = Set.new<viz.core.BlobDigest>()
+    for row in (sql"""
+SELECT digest FROM entry_attachments
+UNION SELECT digest FROM turn_attachments
+UNION SELECT digest FROM queue_attachments
+""".query_as<DigestRow>()?) {
+        if (try viz.core.BlobDigest.parse(row.digest)) is .Ok(d) {
+            let _ = referenced.insert(move d)
+        }
+    }
+    let rows = sql"SELECT digest, size, mime, filename, created_at FROM blobs".query_as<BlobMetaRow>()?
+    let eligible: Vec<viz.core.BlobDigest> = []
+    for row in rows {
+        let .Ok(digest) = try viz.core.BlobDigest.parse(row.digest) else { continue }
+        if referenced.contains(digest) { continue }
+        if now.value < row.created_at { continue }
+        if now.value - row.created_at < retention_ns { continue }
+        eligible.push(move digest)
+    }
+    eligible.sort()
+    let retained_est = if rows.len() >= eligible.len() { rows.len() - eligible.len() } else { 0u64 }
+    (eligible, retained_est)
+}
+
+fn delete_blob_metadata_rows(digests: [viz.core.BlobDigest]) needs { sql.Db } fails { sql.Error } {
+    if digests.is_empty() { return }
+    sql.tx_write(|mut tx: sql.Tx| {
+        for digest in digests {
+            let dv: str = digest.value
+            let _ = tx.exec(sql"""
+DELETE FROM blobs
+WHERE digest=$dv
+  AND NOT EXISTS (SELECT 1 FROM entry_attachments WHERE digest=$dv)
+  AND NOT EXISTS (SELECT 1 FROM turn_attachments WHERE digest=$dv)
+  AND NOT EXISTS (SELECT 1 FROM queue_attachments WHERE digest=$dv)
+""")?
+        }
+    })?
+}
+
+fn load_all_blob_digests() -> Set<viz.core.BlobDigest> needs { sql.Db } fails { sql.Error } {
+    let known = Set.new<viz.core.BlobDigest>()
+    for row in (sql"SELECT digest FROM blobs".query_as<DigestRow>()?) {
+        if (try viz.core.BlobDigest.parse(row.digest)) is .Ok(d) {
+            let _ = known.insert(move d)
+        }
+    }
+    known
+}

@@ -12,7 +12,7 @@ priv fn rt_blob_submit(
     mut store: Store,
     cmd: viz.core.Command,
     now: viz.core.Timestamp,
-) -> viz.core.Reply needs { sql.Db } fails { sql.Error, Error } {
+) -> viz.core.Reply needs { sql.Db } fails { sql.Error } {
     submit_cmd(mut store, cmd, now, true, .None)?
 }
 
@@ -161,7 +161,7 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
                 assert(rt_blob_submit(mut r.store, q_cmd2, rt_blob_ts(19))?.result is .Accepted(_))
                 assert(sql"SELECT COUNT(*) FROM queue_attachments".scalar<u64>()? == 4)
 
-                let q1_id = r.store.state.snapshot_view().queue[0].id
+                let q1_id = r.store.snapshot()?.queue[0].id
                 let tb_cmd = viz.core.Command {
                     id: viz.core.Operation { session: viz.core.SessionId { value: 7 }, sequence: 6 },
                     machine, intent: .TakeBack { thread: t1.thread, id: .Some(q1_id) },
@@ -172,7 +172,7 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
                 assert(sql"SELECT COUNT(*) FROM queue_attachments".scalar<u64>()? == 2)
 
                 // Read transcript history and verify prompt entry preserves ordered attachments.
-                let page = read_history(r.store.state.snapshot_view(), viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
+                let page = read_history(r.store.snapshot()?, viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
                 assert(page.entries.len() == 3)
                 assert(page.entries[0].kind == .Prompt)
                 assert(page.entries[0].attachments == turn_slots)
@@ -210,7 +210,7 @@ test "end-to-end blob store, source deletion, SQLite v6 refs, GC, and restart su
                 defer { let _ = try Runtime.close(move r) }
 
                 // Hydrated snapshot retains ordered turn and queued attachments.
-                let snap = r.store.state.snapshot_view()
+                let snap = r.store.snapshot()?
                 assert(snap.turns.len() == 1)
                 assert(snap.turns[0].attachments.len() == 3)
                 assert(snap.turns[0].attachments[0].position == 0 && snap.turns[0].attachments[0].blob == png_ref)
@@ -379,8 +379,9 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
                     intent: .Queue { thread: target.thread, prompt: "q3", attachments: [viz.core.AttachmentSlot { position: 3, blob: b_dsp.clone() }] },
                 }, rt_blob_ts(9))?.result is .Accepted(_))
 
-                let q1_id = r.store.state.snapshot_view().queue[0].id
-                let q2_id = r.store.state.snapshot_view().queue[1].id
+                let q_snap = r.store.snapshot()?
+                let q1_id = q_snap.queue[0].id
+                let q2_id = q_snap.queue[1].id
 
                 assert(rt_blob_submit(mut r.store, viz.core.Command {
                     id: mk_op(6), machine,
@@ -398,23 +399,19 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
                 take_cmd_opt = .Some(take_cmd)
                 take_reply_opt = .Some(take_reply)
 
-                let q3_id = r.store.state.snapshot_view().queue[1].id
+                let q3_id = r.store.snapshot()?.queue[1].id
                 assert(rt_blob_submit(mut r.store, viz.core.Command {
                     id: mk_op(9), machine, intent: .Promote { thread: target.thread, id: .Some(q3_id) },
                 }, rt_blob_ts(13))?.result is .Accepted(_))
 
                 // Complete holder turn and dispatch promoted q3 (now front of queue!) into a turn!
-                let ap = r.store.state.plan_attempt(holder_op)?
-                assert(r.store.persist_delivery_plan(ap)? && r.store.state.commit_delivery(move ap))
-                let owner = viz.core.server.Finished { machine, target, id: holder_op }
-                let st = r.store.state.plan_advance(owner, .Started)?
-                assert(r.store.persist_delivery_plan(st)? && r.store.state.commit_delivery(move st))
-                let dn = r.store.state.plan_advance(owner, .Completed)?
-                assert(r.store.persist_delivery_plan(dn)? && r.store.state.commit_delivery(move dn))
-                let .Some(next_qid) = r.store.state.next_queued_work(target) else { assert(false); return }
+                let _ = r.store.attempt(holder_op)?
+                let owner = Finished { machine, target, id: holder_op }
+                r.store.advance(owner, .Started)?
+                r.store.advance(owner, .Completed)?
+                let .Some(next_qid) = r.store.next_queued_work(target)? else { assert(false); return }
                 assert(next_qid == q3_id)
-                let dp = r.store.state.plan_dispatch_queued(target, next_qid, rt_blob_ts(14))?
-                assert(r.store.persist_delivery_plan(dp)? && r.store.state.commit_delivery(move dp))
+                r.store.dispatch_queued(target, next_qid, rt_blob_ts(14))?
 
                 // GC with 0 retention: b_rep (replaced), b_clr (cleared), and b_pro (taken back;
                 // receipt_item_attachments does not pin unreferenced blobs) MUST be collected;
@@ -465,7 +462,7 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
                 assert(replayed.taken[0].attachments[0].blob == b_pro)
                 assert(replayed.taken[0].attachments[0].blob.filename == "pro.txt")
                 assert(replayed.taken[0].attachments[0].blob.mime == "text/plain")
-                assert(r.store.state.snapshot_view().turns.any({ t => t.prompt == "q3" && t.attachments.len() == 1 && t.attachments[0].blob == b_dsp }))
+                assert(r.store.snapshot()?.turns.any({ t => t.prompt == "q3" && t.attachments.len() == 1 && t.attachments[0].blob == b_dsp }))
                 // GC collects the newly re-uploaded unreferenced blob while keeping b_dsp.
                 let .BlobsCleaned { removed, retained } = r.cleanup_blobs(0u64, rt_blob_ts(100))? else {
                     assert(false)
@@ -638,7 +635,7 @@ test "identical bytes preserve per-occurrence filename and MIME across show, que
                     machine, intent: .Queue { thread: t1.thread, prompt: "queued compare", attachments: [viz.core.AttachmentSlot { position: 0, blob: q_ref }] },
                 }, rt_blob_ts(5))?.result is .Accepted(_))
 
-                let page = read_history(r.store.state.snapshot_view(), viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
+                let page = read_history(r.store.snapshot()?, viz.core.Query { scope: .Thread(t1.thread), kind: .Page { direction: .Before }, limit: 10 })?
                 assert(page.entries[0].attachments.len() == 3)
                 assert(page.entries[0].attachments[0].blob.filename == "before.txt")
                 assert(page.entries[0].attachments[0].blob.mime == "text/plain")
@@ -659,7 +656,7 @@ test "identical bytes preserve per-occurrence filename and MIME across show, que
                 let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir))?
                 defer { let _ = try Runtime.close(move r) }
 
-                let snap = r.store.state.snapshot_view()
+                let snap = r.store.snapshot()?
                 assert(snap.turns[0].attachments[0].blob.filename == "before.txt")
                 assert(snap.turns[0].attachments[0].blob.mime == "text/plain")
                 assert(snap.turns[0].attachments[1].blob.filename == "after.md")

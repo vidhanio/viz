@@ -241,9 +241,9 @@ priv fn merge_discovered_harness(spec: viz.core.HarnessSpec, version: u64, optio
 
 fn Runtime.record_discovered_version(mut r: Runtime, harness_name: str, version: u64, steering: bool, options: [std.json.Value]) {
     let updated: Option<viz.core.HarnessSpec> = {
-        let s = r.snapshot_view()
+        let agents = r.store.agents_view()
         if (try viz.core.HarnessName.parse(harness_name)).ok() is .Some(name) {
-            if s.agents.find_harness(name) is .Some(spec) {
+            if agents.find_harness(name) is .Some(spec) {
                 merge_discovered_harness(spec, version, options, steering)
             } else {
                 .None
@@ -253,6 +253,6 @@ fn Runtime.record_discovered_version(mut r: Runtime, harness_name: str, version:
         }
     }
     if updated is .Some(spec) {
-        let _ = r.store.state.sync_discovery(spec)
+        let _ = r.store.sync_discovery(spec)
     }
 }

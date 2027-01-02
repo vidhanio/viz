@@ -281,7 +281,7 @@ allowed_channels = ["300"]
         defer viz.runtime.DiscordDriver.close(move d)
         let now_ns: u64 = 1_000u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(1u64))?
-        let infos = d.connector_infos(r.snapshot_view().catalog)
+        let infos = d.connector_infos(r.catalog()?)
         assert(infos.len() == 1u64)
         assert(!infos[0].secret_present && infos[0].state == .Stopped && infos[0].unresolved_count == 0u64)
         let resp = d.start_peer_rpc(
@@ -364,7 +364,7 @@ allow_dm = true
         let bot_target = drt_bind_bot(mut r, "ops", true)?
         let now_ns: u64 = 1_000u64 * DRT_MS
         drt_handshake(mut d, mut r, ops, mut now_ns)?
-        let infos = d.connector_infos(r.snapshot_view().catalog)
+        let infos = d.connector_infos(r.catalog()?)
         assert(infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].secret_present && infos[0].identity == .Some(viz.core.ExternalUserId.parse("100")?) && infos[0].bound_thread == .Some(bot_target))
 
         // While paused: authorized msg is ignored (not queued).
@@ -376,7 +376,8 @@ allow_dm = true
         }
         now_ns += 50u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
-        assert(r.snapshot_view().turns.is_empty() && r.snapshot_view().queue.is_empty())
+        let paused_snap = r.snapshot()?
+        assert(paused_snap.turns.is_empty() && paused_snap.queue.is_empty())
 
         // Resume bot and send owner, allowed user, stranger, wrong channel, self, owner DM, stranger DM, and untrusted quote.
         assert(r.submit_internal(drt_cmd(3u64, .Resume(bot_target.thread)), drt_ts(12u64))?.result is .Accepted(_))
@@ -392,8 +393,9 @@ allow_dm = true
         }
         now_ns += 100u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(13u64))?
-        assert(r.snapshot_view().turns.len() + r.snapshot_view().queue.len() == 3u64)
-        let first_prompt = r.snapshot_view().turns[0].prompt
+        let resumed_snap = r.snapshot()?
+        assert(resumed_snap.turns.len() + resumed_snap.queue.len() == 3u64)
+        let first_prompt = resumed_snap.turns[0].prompt
         assert(first_prompt.contains("from:OwnerBadName") && first_prompt.contains("Referenced message (untrusted quote):") && first_prompt.contains("quoted prior context"))
 
         // Trigger op 7 Reconnect -> closes WS with WsCloseMode.Reconnect (4000) and resumes with op 6!
@@ -406,14 +408,15 @@ allow_dm = true
         let _ = d.step(mut r, ops, now_ns, drt_ts(14u64))?
         let close_modes = net_shared.with_mutex { st => st.close_modes.clone() }
         assert(close_modes.contains(.Reconnect))
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Reconnecting)
+        assert(d.connector_infos(r.catalog()?)[0].state == .Reconnecting)
 
         now_ns += 65_000u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(79u64))?
         now_ns += 50u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(80u64))?
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Ready)
-        assert(r.snapshot_view().turns.len() + r.snapshot_view().queue.len() == 3u64)
+        assert(d.connector_infos(r.catalog()?)[0].state == .Ready)
+        let after_resume_snap = r.snapshot()?
+        assert(after_resume_snap.turns.len() + after_resume_snap.queue.len() == 3u64)
         let srv_logs = viz.runtime.read_server_logs(state_dir, 40u64)?
         let saw_denied = for rec in srv_logs {
             if rec.event == "discord_inbound_denied" { break true }
@@ -470,18 +473,18 @@ allowed_channels = ["300"]
         net_shared.with_mutex { mut st => st.suppress_hello = true }
         let now_ns: u64 = 1_000u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(1u64))?
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Connecting)
+        assert(d.connector_infos(r.catalog()?)[0].state == .Connecting)
 
         now_ns += viz.runtime.DISCORD_HELLO_TIMEOUT_NS
         let _ = d.step(mut r, ops, now_ns, drt_ts(16u64))?
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Reconnecting)
+        assert(d.connector_infos(r.catalog()?)[0].state == .Reconnecting)
         let modes = net_shared.with_mutex { st => st.close_modes.clone() }
         assert(modes.contains(.Reconnect))
 
         net_shared.with_mutex { mut st => st.suppress_hello = false }
         now_ns += 6_000u64 * DRT_MS
         drt_handshake(mut d, mut r, ops, mut now_ns)?
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Ready)
+        assert(d.connector_infos(r.catalog()?)[0].state == .Ready)
     }
     }
 }
@@ -596,17 +599,17 @@ allowed_channels = ["300"]
             now_ns,
         )
         assert(queued.is_none())
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].unresolved_count == 1u64)
+        assert(d.connector_infos(r.catalog()?)[0].unresolved_count == 1u64)
 
         let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
         now_ns += 50u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].unresolved_count == 1u64)
+        assert(d.connector_infos(r.catalog()?)[0].unresolved_count == 1u64)
         now_ns += 300u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(12u64))?
         now_ns += 50u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(12u64))?
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].unresolved_count == 0u64)
+        assert(d.connector_infos(r.catalog()?)[0].unresolved_count == 0u64)
 
         let deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
         assert(deeds.len() == 1u64)
@@ -672,7 +675,7 @@ allowed_channels = ["300"]
 
         let now_ns: u64 = 1_000u64 * DRT_MS
         drt_handshake(mut d, mut r, ops, mut now_ns)?
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Ready)
+        assert(d.connector_infos(r.catalog()?)[0].state == .Ready)
 
         // Advance past the initial jittered first heartbeat + ACK so the full 41.25s cadence is armed.
         let .Some(first_hb_ns) = d.next_deadline_ns(now_ns) else { assert(false); return }
@@ -748,7 +751,7 @@ allowed_channels = ["300"]
 
         let proj_reply = r.submit_internal(drt_cmd(1u64, .NewProject { name: "OpsLeadProj", cwd: state_dir.clone() }), drt_ts(1u64))?
         let .Some(.Project(pid)) = proj_reply.allocated else { assert(false); return }
-        let lead = for t in r.snapshot_view().catalog.threads {
+        let lead = for t in r.catalog()?.threads {
             if t.target.project == .Some(pid) && t.kind == .Lead { break t.target }
         } else {
             assert(false)
@@ -762,7 +765,7 @@ allowed_channels = ["300"]
 
         let now_ns: u64 = 1_000u64 * DRT_MS
         drt_handshake(mut d, mut r, ops, mut now_ns)?
-        let infos = d.connector_infos(r.snapshot_view().catalog)
+        let infos = d.connector_infos(r.catalog()?)
         assert(infos[0].bound_thread == .Some(lead))
 
         // Inbound message routes to the bound project Lead!
@@ -771,7 +774,7 @@ allowed_channels = ["300"]
         }
         now_ns += 50u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
-        let turns = r.snapshot_view().turns.filter { t => t.target == lead }
+        let turns = r.snapshot()?.turns.filter { t => t.target == lead }
         assert(turns.len() == 1u64 && turns[0].prompt.contains("ping lead"))
 
         // Outbound RPC with profile=.None and caller=.Some(lead.thread) auto-resolves "ops"!
@@ -871,7 +874,7 @@ allowed_channels = ["300"]
             }
         }
         let _ = d.step(mut r, ops, now_ns, drt_ts(11u64))?
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Reconnecting)
+        assert(d.connector_infos(r.catalog()?)[0].state == .Reconnecting)
 
         // Advance past the RPC's expired next_attempt_ns while still before reconnect_at_ns!
         // REST is decoupled from Gateway readiness, so the retry submits while Reconnecting.
@@ -881,7 +884,7 @@ allowed_channels = ["300"]
         assert(d.step(mut r, ops, now_ns, drt_ts(12u64))?)
         now_ns += 50u64 * DRT_MS
         let _ = d.step(mut r, ops, now_ns, drt_ts(12u64))?
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].unresolved_count == 0u64)
+        assert(d.connector_infos(r.catalog()?)[0].unresolved_count == 0u64)
         let deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
         assert(deeds.len() == 1u64)
     }
@@ -1182,7 +1185,7 @@ allowed_channels = ["300"]
             }
         }
         let _ = d.step(mut r, ops, now_ns, drt_ts(12u64))?
-        assert(d.connector_infos(r.snapshot_view().catalog)[0].state == .Reconnecting)
+        assert(d.connector_infos(r.catalog()?)[0].state == .Reconnecting)
 
         let client_fd = std.sys.Unix.connect(sock_path)?
         defer std.sys.Net.close_quiet(move client_fd)

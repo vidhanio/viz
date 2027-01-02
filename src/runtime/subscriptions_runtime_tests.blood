@@ -6,7 +6,7 @@ priv fn sub_rt_submit(
     now: viz.core.Timestamp,
     mut zones: Map<str, time.TimeZone>,
     dir_ok: bool = true,
-) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { sql.Error, Error } {
+) -> viz.core.Reply needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     let repeating_due = compute_repeating_due(cmd, now, mut zones, mut store.missing_zones)
     submit_cmd(mut store, cmd, now, dir_ok, repeating_due)?
 }
@@ -19,20 +19,12 @@ priv fn sub_rt_complete_turn(
     reply_text: str,
     now: viz.core.Timestamp,
 ) needs { sql.Db } fails { sql.Error, NotFound } {
-    let owner = viz.core.server.Finished { machine, target, id: op }
-    let ap = store.state.plan_attempt(op)?
-    assert(store.persist_delivery_plan(ap)?)
-    assert(store.state.commit_delivery(move ap))
-    let sp = store.state.plan_advance(owner, .Started, now)?
+    let owner = Finished { machine, target, id: op }
+    let _ = store.attempt(op)?
     let binding = Binding { harness: "agent", program: "/bin/agent", cwd: "/work", version: 2, session: acp.SessionId { value: "sess-${target.thread.value}-${op.sequence}" } }
-    assert(store.persist_delivery_plan(sp, .Some(binding))?)
-    assert(store.state.commit_delivery(move sp))
-    let cp = store.state.plan_advance(owner, .Chunk(reply_text.clone()), now)?
-    assert(store.persist_delivery_plan(cp)?)
-    assert(store.state.commit_delivery(move cp))
-    let dp = store.state.plan_advance(owner, .Completed, now)?
-    assert(store.persist_delivery_plan(dp)?)
-    assert(store.state.commit_delivery(move dp))
+    store.advance(owner, .Started, now, .Some(binding))?
+    store.advance(owner, .Chunk(reply_text.clone()), now)?
+    store.advance(owner, .Completed, now)?
 }
 
 @tag("host")
@@ -66,11 +58,11 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                     intent: .NewProject { name: "Atlas", cwd: "/work/atlas" },
                 }, t0, mut zones)?
                 assert(proj_reply.result is .Accepted(_))
-                assert(store.state.project_lead(viz.core.Project { value: 1 }) == .Some(lead_target))
+                assert(store.project_lead(viz.core.Project { value: 1 })? == .Some(lead_target))
                 assert(sql"SELECT kind FROM threads WHERE id=1 AND project_id=1".scalar<str>()? == "lead")
 
                 // Permanent lead cannot be deleted individually.
-                let rev = store.state.snapshot_view().revision
+                let rev = store.revision()?
                 assert(sub_rt_submit(mut store, viz.core.Command {
                     id: viz.core.Operation { session: sess, sequence: 2 },
                     machine,
@@ -115,7 +107,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                     machine,
                     intent: .Pause(bot_target.thread),
                 }, t0, mut zones)?.result is .Accepted(_))
-                assert(store.state.thread_paused(bot_target))
+                assert(store.thread_paused(bot_target)?)
                 assert(sql"SELECT paused FROM threads WHERE id=2".scalar<u64>()? == 1)
 
                 // Pausing again is refused.
@@ -135,13 +127,13 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
             provide { sql.sqlite.Open(db_path, .{}) } {
                 let store = Store.open(lock.existed, machine, "")?
                 let zones = Map.new<str, time.TimeZone>()
-                assert(store.state.thread_paused(bot_target))
-                assert(store.state.project_lead(viz.core.Project { value: 1 }) == .Some(lead_target))
+                assert(store.thread_paused(bot_target)?)
+                assert(store.project_lead(viz.core.Project { value: 1 })? == .Some(lead_target))
 
                 // Tick timer at t_due1: timer advances/retires without starting a turn or queuing on paused bot!
                 let _ = store.tick_timers(t_due1, mut zones)?
-                assert(store.state.snapshot_view().turns.is_empty())
-                assert(store.state.snapshot_view().queue.is_empty())
+                assert(store.snapshot()?.turns.is_empty())
+                assert(store.snapshot()?.queue.is_empty())
 
                 // Child completes while bot is paused -> NO wakeup delivered to paused bot.
                 let child_send = viz.core.Command {
@@ -160,7 +152,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                     intent: .RelayMessage { from: lead_target.thread, to: bot_target.thread, body: "Status report requested" },
                 }, t_due1, mut zones)?.result is .Accepted(_))
                 assert(store.drain_wakeups(t_due1)?.is_empty())
-                let msg_hits = read_history(store.state.snapshot_view(), viz.core.Query {
+                let msg_hits = read_history(store.snapshot()?, viz.core.Query {
                     scope: .Thread(bot_target.thread),
                     kind: .Search { term: "Status report" },
                     limit: 10,
@@ -174,7 +166,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                     machine,
                     intent: .Resume(bot_target.thread),
                 }, t_due1, mut zones)?.result is .Accepted(_))
-                assert(!store.state.thread_paused(bot_target))
+                assert(!store.thread_paused(bot_target)?)
                 assert(store.drain_wakeups(t_due1)?.is_empty())
 
                 assert(sub_rt_submit(mut store, viz.core.Command {
@@ -183,7 +175,7 @@ test "SQLite v9 permanent lead protection, bot create/pause/restart-while-paused
                     intent: .AddTimerOnce { thread: bot_target.thread, due_at: t_due2, prompt: "Active timer after resume" },
                 }, t_due1, mut zones)?.result is .Accepted(_))
                 assert(store.tick_timers(t_due2, mut zones)?.len() == 1)
-                let woke_turns = store.state.snapshot_view().turns.filter { t => t.target == bot_target }
+                let woke_turns = store.snapshot()?.turns.filter { t => t.target == bot_target }
                 assert(woke_turns.len() == 1 && woke_turns[0].prompt == "Active timer after resume")
             }
         }
@@ -246,7 +238,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
             provide { sql.sqlite.Open(db_path, .{}) } {
                 let store = Store.open(lock.existed, machine, "")?
                 let zones = Map.new<str, time.TimeZone>()
-                let conv = store.state.snapshot_view().catalog.threads[0].clone()
+                let conv = store.snapshot()?.catalog.threads[0].clone()
                 assert(conv.wipe_gen == viz.core.WipeGeneration { value: 1 })
                 assert(conv.context_since == viz.core.EntryPos { value: 5 })
 
@@ -256,7 +248,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                     intent: .Send { thread: bot.thread, prompt: "fresh post-wipe task" },
                 }
                 assert(sub_rt_submit(mut store, send2, t0, mut zones)?.result is .Accepted(_))
-                let new_rev = store.state.snapshot_view().revision
+                let new_rev = store.revision()?
 
                 // Handoff digest using context_since=4 MUST NOT see pre-wipe turn 1!
                 let (goal_before_new, digests_before_new) = load_turn_digests(bot, new_rev, conv.context_since)?
@@ -270,7 +262,7 @@ test "SQLite v9 bot wipe advances context_since and clears session while FTS5 se
                 assert(digests_after.len() == 1 && digests_after[0].reply == "fresh answer")
 
                 // FTS5 search STILL finds older pre-wipe history entries!
-                let legacy_hits = read_history(store.state.snapshot_view(), viz.core.Query {
+                let legacy_hits = read_history(store.snapshot()?, viz.core.Query {
                     scope: .Thread(bot.thread),
                     kind: .Search { term: "legacy baseline" },
                     limit: 10,
@@ -356,10 +348,11 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
 
                 // Before draining, drain_store_wakeups delivers ONE batch for parent_a and ONE for watcher_any (never parent_b, never watcher_all yet).
                 assert(store.drain_wakeups(t0)?.len() == 2)
-                let pa_turns = store.state.snapshot_view().turns.filter { t => t.target == parent_a }
-                let pb_turns = store.state.snapshot_view().turns.filter { t => t.target == parent_b }
-                let wany_turns = store.state.snapshot_view().turns.filter { t => t.target == watcher_any }
-                let wall_turns = store.state.snapshot_view().turns.filter { t => t.target == watcher_all }
+                let snap1 = store.snapshot()?
+                let pa_turns = snap1.turns.filter { t => t.target == parent_a }
+                let pb_turns = snap1.turns.filter { t => t.target == parent_b }
+                let wany_turns = snap1.turns.filter { t => t.target == watcher_any }
+                let wall_turns = snap1.turns.filter { t => t.target == watcher_all }
                 assert(pa_turns.len() == 1 && pa_turns[0].prompt.contains("Thread 3 completed"))
                 assert(pb_turns.is_empty())
                 assert(wany_turns.len() == 1)
@@ -383,22 +376,19 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
                 let store = Store.open(lock.existed, machine, "")?
                 let zones = Map.new<str, time.TimeZone>()
 
-                assert(store.state.snapshot_view().watches.len() == 2)
-                assert(store.state.snapshot_view().watches[0].active)
-                assert(store.state.snapshot_view().watches[0].observed == [child_a1])
-                assert(!store.state.snapshot_view().watches[1].active)
-                assert(store.state.delivered_wakeup_count() == 2)
+                let snap2 = store.snapshot()?
+                assert(snap2.watches.len() == 2)
+                assert(snap2.watches[0].active)
+                assert(snap2.watches[0].observed == [child_a1])
+                assert(!snap2.watches[1].active)
+                assert(store.delivered_wakeup_count()? == 2)
 
                 // Child A2 asks a question AND completes before drain -> coalesced into ONE batch for parent_a,
                 // fires watcher_all once, and watcher_any stays disarmed (no duplicate wakeup!).
-                let q_plan = store.state.plan_ask_question(child_a2, .Permission {
+                let q1_id = store.ask_question(child_a2, .Permission {
                     title: "Deploy?",
                     options: [viz.core.PermissionChoice { id: "yes", label: "Allow" }],
                 }, t0)?
-                let .Some(q1) = q_plan.asked_question() else { fail sql.Error.Decode }
-                let q1_id = q1.id
-                assert(store.persist_delivery_plan(q_plan)?)
-                assert(store.state.commit_delivery(move q_plan))
 
                 let s_a2 = viz.core.Command {
                     id: viz.core.Operation { session: sess, sequence: 10 },
@@ -411,9 +401,7 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
                     machine, intent: .Answer { thread: child_a2.thread, question: q1_id, value: .AllowOption("yes") },
                 }
                 assert(sub_rt_submit(mut store, ans_cmd, t0, mut zones)?.result is .Accepted(_))
-                let dq = store.state.plan_dispatch_queued(child_a2, store.state.snapshot_view().queue[0].id, t0)?
-                assert(store.persist_delivery_plan(dq)?)
-                assert(store.state.commit_delivery(move dq))
+                store.dispatch_queued(child_a2, store.snapshot()?.queue[0].id, t0)?
                 sub_rt_complete_turn(mut store, machine, child_a2, s_a2.id, "deployed", t0)?
 
                 // Drain: parent_a gets ONE coalesced wakeup (containing both Question + Completed!) and watcher_all gets ONE wakeup!
@@ -423,15 +411,16 @@ test "SQLite v9 coalesced parent wakeups and --all/--any watches survive restart
                 // watcher_all is now disarmed in SQLite and watcher_any STILL has only its 1 original wakeup!
                 assert(sql"SELECT active FROM watches WHERE id=1".scalar<u64>()? == 0)
                 assert(sql"SELECT observed FROM watch_targets WHERE watch_id=1 AND target_thread=4".scalar<u64>()? == 1)
-                let wany_turns = store.state.snapshot_view().turns.filter { t => t.target == watcher_any }
+                let snap3 = store.snapshot()?
+                let wany_turns = snap3.turns.filter { t => t.target == watcher_any }
                 assert(wany_turns.len() == 1)
-                let wall_turns = store.state.snapshot_view().turns.filter { t => t.target == watcher_all }
+                let wall_turns = snap3.turns.filter { t => t.target == watcher_all }
                 assert(wall_turns.len() == 1)
-                let pb_turns = store.state.snapshot_view().turns.filter { t => t.target == parent_b }
+                let pb_turns = snap3.turns.filter { t => t.target == parent_b }
                 assert(pb_turns.is_empty())
 
                 // Parent A received its 2nd wakeup (queued behind its uncompleted 1st wakeup) as a SINGLE coalesced item with 2 lines!
-                let pa_q = store.state.snapshot_view().queue.filter { q => q.target == parent_a }
+                let pa_q = snap3.queue.filter { q => q.target == parent_a }
                 assert(pa_q.len() == 1)
                 assert(pa_q[0].prompt.contains("[Wakeups (2)]"))
                 assert(pa_q[0].prompt.contains("asked question #1"))

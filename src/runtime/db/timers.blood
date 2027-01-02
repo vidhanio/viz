@@ -1,0 +1,431 @@
+namespace viz.runtime
+
+@derive(sql.Row)
+priv struct TimerRow {
+    priv id: u64
+    priv project_id: Option<u64>
+    priv thread_id: u64
+    priv kind: str
+    priv name: Option<str>
+    priv cron: Option<str>
+    priv tz: Option<str>
+    priv prompt: str
+    priv due_at: Option<u64>
+    priv next_due: u64
+    priv last_fired: Option<u64>
+}
+
+@derive(sql.Row)
+priv struct TimerWaitRow {
+    priv kind: str
+    priv tz: Option<str>
+    priv next_due: u64
+    priv halted: u64
+}
+
+@derive(sql.Row)
+priv struct TzNameRow {
+    priv tz: str
+}
+
+priv fn decode_timer_row(row: TimerRow) -> viz.core.TimerInfo fails { sql.Error } {
+    let kind: viz.core.TimerKind = match row.kind {
+        "once" => {
+            let .Some(due_at) = row.due_at else { fail .Decode }
+            if row.name.is_some() || row.cron.is_some() || row.tz.is_some() { fail .Decode }
+            .Once { due_at: viz.core.Timestamp { value: due_at } }
+        }
+        "repeating" => {
+            let .Some(name) = row.name else { fail .Decode }
+            let .Some(cron) = row.cron else { fail .Decode }
+            let .Some(tz) = row.tz else { fail .Decode }
+            if row.due_at.is_some() { fail .Decode }
+            let .Ok(parsed_name) = try viz.core.ScheduleName.parse(name) else { fail .Decode }
+            .Repeating { name: move parsed_name, cron: cron.clone(), tz: tz.clone() }
+        }
+        _ => fail .Decode
+    }
+    viz.core.TimerInfo {
+        id: viz.core.TimerId { value: row.id },
+        target: target_from_cols(row.project_id, row.thread_id),
+        kind,
+        prompt: row.prompt.clone(),
+        next_due: viz.core.Timestamp { value: row.next_due },
+        last_fired: row.last_fired.map { move v => viz.core.Timestamp { value: v } },
+    }
+}
+
+fn load_all_timers_tx(mut tx: sql.Tx) -> Vec<viz.core.TimerInfo> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<viz.core.TimerInfo> = []
+    for row in (tx.query_as<TimerRow>(sql"SELECT tm.id, t.project_id, tm.thread_id, tm.kind, tm.name, tm.cron, tm.tz, tm.prompt, tm.due_at, tm.next_due, tm.last_fired FROM timers tm JOIN threads t ON t.id = tm.thread_id ORDER BY tm.next_due ASC, tm.id ASC")?) {
+        out.push(decode_timer_row(row)?)
+    }
+    out
+}
+
+priv fn insert_timer_row_tx(mut tx: sql.Tx, timer: view viz.core.TimerInfo) needs { sql.Db } fails { sql.Error } {
+    let id = timer.id.value
+    let tid = timer.target.thread.value
+    let (kind, name, cron, tz, due_at): (str, Option<str>, Option<str>, Option<str>, Option<u64>) = match timer.kind {
+        .Once { due_at } => ("once", .None, .None, .None, .Some(due_at.value))
+        .Repeating { name, cron, tz } => ("repeating", .Some(name.value.clone()), .Some(cron.clone()), .Some(tz.clone()), .None)
+    }
+    let prompt = timer.prompt
+    let next_due = timer.next_due.value
+    let last_fired: Option<u64> = timer.last_fired.map { move ts => ts.value }
+    let _ = tx.exec(sql"INSERT INTO timers(id, thread_id, kind, name, cron, tz, prompt, due_at, next_due, last_fired) VALUES($id,$tid,$kind,$name,$cron,$tz,$prompt,$due_at,$next_due,$last_fired)")?
+}
+
+priv fn tx_add_timer_once(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    due_at: viz.core.Timestamp,
+    prompt: str,
+    revision: viz.core.Revision,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    check_thread_writable_tx(mut tx, target)?
+    if due_at.value > std.i64.MAX.to_u64() { fail viz.core.Refusal.Invalid }
+    if prompt.trim().is_empty() || prompt.contains("\0") { fail viz.core.Refusal.Invalid }
+    let next_t = tx.scalar<u64>(sql"SELECT next_timer FROM head WHERE singleton=1")?
+    if next_t >= std.i64.MAX.to_u64() { fail viz.core.Refusal.Invalid }
+    let id = viz.core.TimerId { value: next_t }
+    let nt1 = next_t + 1
+    let _ = tx.exec(sql"UPDATE head SET next_timer=$nt1 WHERE singleton=1")?
+    let timer = viz.core.TimerInfo {
+        id,
+        target,
+        kind: .Once { due_at },
+        prompt: prompt.clone(),
+        next_due: due_at,
+        last_fired: .None,
+    }
+    insert_timer_row_tx(mut tx, timer)?
+    TxMutation {
+        allocated: .Some(.Timer(id)),
+        deltas: [.TimerUpsert { revision, timer }],
+    }
+}
+
+priv fn tx_set_repeating_timer(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    name: viz.core.ScheduleName,
+    cron: str,
+    tz: str,
+    prompt: str,
+    next_due: Option<viz.core.Timestamp>,
+    revision: viz.core.Revision,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    check_thread_writable_tx(mut tx, target)?
+    if prompt.trim().is_empty() || prompt.contains("\0") { fail viz.core.Refusal.Invalid }
+    if cron.trim().is_empty() || tz.trim().is_empty() { fail viz.core.Refusal.Invalid }
+    let .Some(due) = next_due else { fail viz.core.Refusal.Invalid }
+    if due.value > std.i64.MAX.to_u64() { fail viz.core.Refusal.Invalid }
+    let next_t = tx.scalar<u64>(sql"SELECT next_timer FROM head WHERE singleton=1")?
+    if next_t >= std.i64.MAX.to_u64() { fail viz.core.Refusal.Invalid }
+
+    let tid = target.thread.value
+    let name_str: str = name.value
+    let replaced_u64 = tx.scalar_opt<u64>(sql"SELECT id FROM timers WHERE thread_id=$tid AND kind='repeating' AND name=$name_str")?
+    let deltas: Vec<viz.core.Delta> = []
+    let post_commit: PostCommit = .Noop
+    if replaced_u64 is .Some(old_val) {
+        let old_id = viz.core.TimerId { value: old_val }
+        let _ = tx.exec(sql"DELETE FROM timers WHERE id=$old_val")?
+        deltas.push(.TimerRemove { revision, id: old_id })
+        post_commit = .ForgetTimer(old_id)
+    }
+
+    let id = viz.core.TimerId { value: next_t }
+    let nt1 = next_t + 1
+    let _ = tx.exec(sql"UPDATE head SET next_timer=$nt1 WHERE singleton=1")?
+    let timer = viz.core.TimerInfo {
+        id,
+        target,
+        kind: .Repeating { name: name.clone(), cron: cron.clone(), tz: tz.clone() },
+        prompt: prompt.clone(),
+        next_due: due,
+        last_fired: .None,
+    }
+    insert_timer_row_tx(mut tx, timer)?
+    deltas.push(.TimerUpsert { revision, timer })
+    TxMutation {
+        allocated: .Some(.Timer(id)),
+        deltas,
+        post_commit,
+    }
+}
+
+priv fn tx_cancel_timer(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    id: viz.core.TimerId,
+    revision: viz.core.Revision,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    if !valid_sql_id(id.value) { fail viz.core.Refusal.Invalid }
+    let oid = id.value
+    let tid = target.thread.value
+    let n = tx.exec(sql"DELETE FROM timers WHERE id=$oid AND thread_id=$tid")?
+    if n != 1 { fail viz.core.Refusal.Invalid }
+    TxMutation {
+        deltas: [.TimerRemove { revision, id }],
+        post_commit: .ForgetTimer(id),
+    }
+}
+
+priv fn tx_cancel_named_timer(
+    mut tx: sql.Tx,
+    thread: viz.core.Thread,
+    name: viz.core.ScheduleName,
+    revision: viz.core.Revision,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(target) = resolve_thread_tx(mut tx, thread)? else { fail viz.core.Refusal.UnknownThread }
+    let tid = target.thread.value
+    let name_str: str = name.value
+    let .Some(oid) = tx.scalar_opt<u64>(sql"SELECT id FROM timers WHERE thread_id=$tid AND kind='repeating' AND name=$name_str")? else {
+        fail viz.core.Refusal.Invalid
+    }
+    let _ = tx.exec(sql"DELETE FROM timers WHERE id=$oid")?
+    let id = viz.core.TimerId { value: oid }
+    TxMutation {
+        deltas: [.TimerRemove { revision, id }],
+        post_commit: .ForgetTimer(id),
+    }
+}
+
+pub fn Store.repeating_timer_zones(s: Store) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    let out: Vec<str> = []
+    for row in (sql"SELECT DISTINCT tz FROM timers WHERE kind='repeating' AND tz IS NOT NULL".query_as<TzNameRow>()?) {
+        out.push(row.tz.clone())
+    }
+    out
+}
+
+pub fn Store.next_timer_due(s: Store) -> Option<viz.core.Timestamp> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT tm.kind, tm.tz, tm.next_due, t.halted FROM timers tm JOIN threads t ON t.id = tm.thread_id ORDER BY tm.next_due ASC, tm.id ASC".query_as<TimerWaitRow>()?
+    for row in rows {
+        if row.kind == "once" && row.halted == 1 { continue }
+        if row.kind == "repeating" && row.tz is .Some(tz) && s.missing_zones.contains(tz) { continue }
+        return .Some(viz.core.Timestamp { value: row.next_due })
+    }
+    .None
+}
+
+pub fn Store.next_timer_wait_ns(
+    s: Store,
+    mono_now_ns: u64,
+    wall_now: viz.core.Timestamp,
+    zones: Map<str, time.TimeZone>,
+    tz_retry_after: Map<str, u64>,
+) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT tm.kind, tm.tz, tm.next_due, t.halted FROM timers tm JOIN threads t ON t.id = tm.thread_id ORDER BY tm.next_due ASC, tm.id ASC".query_as<TimerWaitRow>()?
+    let best: Option<u64> = .None
+    for row in rows {
+        let wait: u64 = if row.kind == "once" {
+            if row.halted == 1 { continue }
+            if row.next_due <= wall_now.value { 0u64 } else { row.next_due - wall_now.value }
+        } else {
+            let tz = row.tz ?? ""
+            if s.missing_zones.contains(tz) { continue }
+            let due_wait = if row.next_due <= wall_now.value { 0u64 } else { row.next_due - wall_now.value }
+            if tz_retry_after.lookup(tz) is .Some(retry_at) && !zones.contains(tz) {
+                let retry_wait = if retry_at <= mono_now_ns { 0u64 } else { retry_at - mono_now_ns }
+                std.num.max(due_wait, retry_wait)
+            } else {
+                due_wait
+            }
+        }
+        best = match best {
+            .Some(prev) => .Some(std.num.min(prev, wait))
+            .None => .Some(wait)
+        }
+    }
+    best
+}
+
+priv fn advance_repeating_cron(
+    cron: schedule.CronSchedule,
+    first_due: viz.core.Timestamp,
+    now: viz.core.Timestamp,
+    zone: time.TimeZone,
+) -> (viz.core.Timestamp, Option<viz.core.Timestamp>) {
+    let first_after = next_cron_due(cron, first_due, zone)
+    let .Some(c1) = first_after else {
+        return (first_due, .None)
+    }
+    if c1.value > now.value {
+        return (first_due, .Some(c1))
+    }
+    let last_due = c1
+    let lo = c1.value
+    let hi = now.value
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match next_cron_due(cron, viz.core.Timestamp { value: mid }, zone) {
+            .Some(ts) if ts.value <= now.value => {
+                last_due = ts
+                lo = ts.value
+            }
+            _ => {
+                hi = mid
+            }
+        }
+    }
+    let next_after = next_cron_due(cron, now, zone)
+    (last_due, next_after)
+}
+
+/// Fires one due timer atomically against SQLite `timers` + `timer_firings`.
+/// Returns `.Some((target, dispatched))` if committed, or `.None` if skipped/deferred/missing.
+pub fn Store.fire_timer(
+    mut s: Store,
+    timer_id: viz.core.TimerId,
+    scheduled_at: viz.core.Timestamp,
+    next_entry: Option<viz.core.TimerInfo>,
+    now: viz.core.Timestamp,
+    enqueue: bool = true,
+) -> Option<(viz.core.Target, bool)> needs { sql.Db } fails { sql.Error } {
+    if !valid_sql_id(timer_id.value) { return .None }
+    let tid_val = timer_id.value
+    let sched = scheduled_at.value
+    let token = "${s.instance.value}"
+    let res = sql.tx_write(|mut tx: sql.Tx| -> Option<(viz.core.Target, bool, Vec<viz.core.Delta>)> {
+        let .Some(row) = tx.query_opt<TimerRow>(sql"SELECT tm.id, t.project_id, tm.thread_id, tm.kind, tm.name, tm.cron, tm.tz, tm.prompt, tm.due_at, tm.next_due, tm.last_fired FROM timers tm JOIN threads t ON t.id = tm.thread_id WHERE tm.id=$tid_val")? else {
+            return .None
+        }
+        let existing = decode_timer_row(row)?
+        if next_entry is .Some(updated) {
+            if updated.id != timer_id || updated.target != existing.target { return .None }
+        }
+        // Defer one-shot timers on halted (non-archived) threads instead of silently deleting them;
+        // paused bots intentionally suppress timers so resumed bots don't flood.
+        if enqueue && existing.kind is .Once { .. } && !thread_archived_tx(mut tx, existing.target)? && thread_halted_tx(mut tx, existing.target)? {
+            return .None
+        }
+
+        let already_fired = tx.scalar<u64>(sql"SELECT COUNT(*) FROM timer_firings WHERE timer_id=$tid_val AND scheduled_at=$sched")? > 0
+        let should_fire = enqueue && !already_fired
+        if should_fire {
+            let inserted = tx.exec(sql"INSERT OR IGNORE INTO timer_firings(timer_id, scheduled_at) VALUES($tid_val, $sched)")?
+            if inserted != 1 { fail .Decode }
+            let _ = tx.exec(sql"DELETE FROM timer_firings WHERE timer_id=$tid_val AND scheduled_at < $sched")?
+        }
+
+        let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token")?
+        let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+
+        let deltas: Vec<viz.core.Delta> = []
+        match next_entry {
+            .Some(updated) => {
+                let effective_lf: Option<viz.core.Timestamp> = if should_fire { .Some(scheduled_at) } else { existing.last_fired }
+                let final_timer = viz.core.TimerInfo {
+                    id: updated.id,
+                    target: updated.target,
+                    kind: updated.kind.clone(),
+                    prompt: updated.prompt.clone(),
+                    next_due: updated.next_due,
+                    last_fired: effective_lf,
+                }
+                let nd = final_timer.next_due.value
+                let lf: Option<u64> = effective_lf.map { move ts => ts.value }
+                let n = tx.exec(sql"UPDATE timers SET next_due=$nd, last_fired=$lf WHERE id=$tid_val")?
+                if n != 1 { fail .Decode }
+                deltas.push(.TimerUpsert { revision: rev, timer: final_timer })
+            }
+            .None => {
+                let n = tx.exec(sql"DELETE FROM timers WHERE id=$tid_val")?
+                if n != 1 { fail .Decode }
+                deltas.push(.TimerRemove { revision: rev, id: timer_id })
+            }
+        }
+        let dispatched = false
+        if should_fire {
+            let dispatch_deltas = dispatch_synthetic_tx(mut tx, existing.target, existing.prompt, rev, now)?
+            if !dispatch_deltas.is_empty() { dispatched = true }
+            for d in move dispatch_deltas { deltas.push(move d) }
+        }
+        .Some((existing.target, dispatched, deltas))
+    })?
+
+    let .Some((target, dispatched, deltas)) = res else { return .None }
+    if next_entry.is_none() {
+        let _ = s.crons.remove(timer_id)
+    }
+    let _ = s.events.push_all(move deltas)
+    .Some((target, dispatched))
+}
+
+/// Ticks all due timers directly against SQLite `timers` + `timer_firings`.
+pub fn Store.tick_timers(
+    mut s: Store,
+    now: viz.core.Timestamp,
+    mut zones: Map<str, time.TimeZone>,
+) -> Vec<(viz.core.Target, viz.core.TimerId)> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let .Some(earliest) = s.next_timer_due()? else { return [] }
+    if earliest.value > now.value { return [] }
+
+    let now_val = now.value
+    let due_rows = sql"SELECT tm.id, t.project_id, tm.thread_id, tm.kind, tm.name, tm.cron, tm.tz, tm.prompt, tm.due_at, tm.next_due, tm.last_fired FROM timers tm JOIN threads t ON t.id = tm.thread_id WHERE tm.next_due <= $now_val ORDER BY tm.next_due ASC, tm.id ASC".query_as<TimerRow>()?
+    if due_rows.is_empty() { return [] }
+
+    let needed_tzs: Vec<str> = []
+    for r in due_rows {
+        if r.kind == "repeating" && r.tz is .Some(tz) {
+            if tz != "UTC" && tz != "Etc/UTC" && !zones.contains(tz) && !s.missing_zones.contains(tz) && !needed_tzs.contains(tz) {
+                needed_tzs.push(tz.clone())
+            }
+        }
+    }
+    for tz in needed_tzs {
+        let _ = load_timezone_cached(mut zones, mut s.missing_zones, tz)
+    }
+
+    let utc = time.TimeZone.utc()
+    let fired: Vec<(viz.core.Target, viz.core.TimerId)> = []
+    for row in due_rows {
+        let entry = decode_timer_row(row)?
+        match entry.kind {
+            .Once { due_at } => {
+                if s.fire_timer(entry.id, due_at, .None, now, true)? is .Some((target, dispatched)) {
+                    if dispatched { fired.push((target, entry.id)) }
+                }
+            }
+            .Repeating { name, cron, tz } => {
+                let parsed = match s.crons.lookup(entry.id) {
+                    .Some(cached) => cached
+                    .None => {
+                        let .Ok(p) = try parse_cron_expr(cron) else { continue }
+                        s.crons.insert(entry.id, p)
+                        p
+                    }
+                }
+                let (last_due, next_after) = match zones.get_view(tz) {
+                    .Some(z) => advance_repeating_cron(parsed, entry.next_due, now, z)
+                    .None => if tz == "UTC" || tz == "Etc/UTC" {
+                        advance_repeating_cron(parsed, entry.next_due, now, utc)
+                    } else {
+                        continue
+                    }
+                }
+                let next_entry: Option<viz.core.TimerInfo> = next_after.map { move next_due =>
+                    viz.core.TimerInfo {
+                        id: entry.id,
+                        target: entry.target,
+                        kind: .Repeating { name: name.clone(), cron: cron.clone(), tz: tz.clone() },
+                        prompt: entry.prompt.clone(),
+                        next_due,
+                        last_fired: entry.last_fired,
+                    }
+                }
+                if s.fire_timer(entry.id, last_due, next_entry, now, true)? is .Some((target, dispatched)) {
+                    if dispatched { fired.push((target, entry.id)) }
+                }
+            }
+        }
+    }
+    fired
+}

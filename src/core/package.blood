@@ -9,7 +9,6 @@ Package {
     ]
     batches: [
         Batch { name: "model", include: ["src/core/model/*.blood"], exclude: ["src/core/*_tests.blood"] }
-        Batch { name: "server", include: ["src/core/server/*.blood"], exclude: ["src/core/*_tests.blood"] }
         Batch { name: "client", include: ["src/core/client/*.blood"], exclude: ["src/core/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/core/*_tests.blood"] }
     ]

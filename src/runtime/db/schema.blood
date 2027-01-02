@@ -1,17 +1,7 @@
 namespace viz.runtime
 
 // Direct relational STRICT SQLite schema v8 (`viz_relational_v8`).
-// Uniform INTEGER server-assigned IDs, optional projects (nullable threads.project_id),
-// normalized connector_bindings (1:1 per kind/profile on persistent Lead/Bot threads),
-// normalized child tables deriving project ownership strictly via JOIN threads through
-// FOREIGN KEY ... ON DELETE CASCADE, owner-specific FK attachment tables (preserving per-occurrence
-// mime/filename with non-blocking receipt_item_attachments digests so taken-back/halted blobs can
-// be GC'd), session continuity watermarks (last_turn, instructions_delivered), single-write
-// streaming (entries is the authoritative assistant output store with monotonic cursor),
-// partial unique active-turn index, XOR receipt CHECK with typed allocated/disposition,
-// thread_usage persistence, lean 3-state queue, and direct SQLite substring search.
-// Decimal TEXT is kept only for caller-supplied u64 IDs (machine, instance, session, sequence)
-// that can exceed i64::MAX.
+// SQLite is the Single Source of Truth for all durable server state.
 priv const SCHEMA_FORMAT: u64 = 8
 priv const MIGRATION_NAME: str = "viz_relational_v8"
 
@@ -127,6 +117,7 @@ CREATE TABLE timers (
     )
 ) STRICT;
 CREATE INDEX timers_by_thread ON timers(thread_id, next_due, id);
+CREATE INDEX timers_by_due ON timers(next_due, id);
 CREATE UNIQUE INDEX timers_repeating_name ON timers(thread_id, name) WHERE kind = 'repeating';
 CREATE TABLE timer_firings (
     timer_id INTEGER NOT NULL REFERENCES timers(id) ON DELETE CASCADE,
@@ -291,6 +282,101 @@ CREATE INDEX by_thread ON entries(thread_id, cursor);
 CREATE INDEX by_turn ON entries(turn);
 """
 
+pub const NOTE_STEERING_UNAVAILABLE: str = "steering unavailable; queued to run next"
+pub const NOTE_STEERING_BUSY: str = "steering in flight; queued to run next"
+pub const NOTE_STOPPING: str = "turn stopping; queued to run next"
+pub const NOTE_MISSED: str = "steering missed active turn; queued to run next"
+pub const NOTE_PROMOTED_NO_STEER: str = "promoted to run next (steering unavailable)"
+pub const NOTE_PROMOTED_NEXT: str = "promoted to run next"
+pub const NOTE_STEER_FINISHED: str = "turn finished while steering outcome was unknown"
+pub const NOTE_STEER_ENDED: str = "turn ended while steering outcome was unknown"
+pub const NOTE_QUESTION_PENDING: str = "question pending; ordinary text cannot approve it; queued to run next"
+pub const NOTE_TURN_STOPPED: str = "turn stopped; promote or take back"
+
+/// Ownership token identifying an active turn driven by a worker.
+@derive(Copy, Eq)
+pub struct Finished {
+    pub machine: viz.core.Machine
+    pub target: viz.core.Target
+    pub id: viz.core.Operation
+}
+
+/// Worker turn lifecycle progression events.
+pub enum Progress {
+    Started
+    Chunk(str)
+    Completed
+    Cancelled
+    Interrupted(str)
+}
+
+/// A thread's usage report at a specific server revision.
+@derive(Eq)
+pub struct UsageReport {
+    pub revision: viz.core.Revision
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cost: Option<viz.core.CostView>
+}
+
+/// Outcome of resolving an in-flight task cancellation request.
+@derive(Copy, Eq)
+pub enum TaskCancelResolution {
+    Cancelled
+    Reverted { cancellable: bool }
+}
+
+/// Attributed inter-thread message committed by `Intent.RelayMessage`.
+@derive(Eq)
+pub struct RelayedMessage {
+    pub from: viz.core.Target
+    pub to: viz.core.Target
+    pub revision: viz.core.Revision
+    pub body: str
+    pub at: viz.core.Timestamp
+}
+
+/// Availability check for blobs referenced by `Send` / `Queue` / `EditQueue` attachments.
+@derive(Copy, Eq)
+pub enum BlobCheck {
+    Available
+    Missing
+}
+
+/// Side effects produced by a committed `Store.submit` command for live worker control.
+pub struct SubmitSideEffect {
+    pub answered: Option<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = .None
+    pub cancelled_task: Option<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = .None
+    pub wiped_target: Option<viz.core.Target> = .None
+}
+
+/// Result of a single atomic `Store.submit` call.
+pub struct SubmitOutcome {
+    pub reply: viz.core.Reply
+    pub from_seq: viz.core.SyncSeq
+    pub to_seq: viz.core.SyncSeq
+    pub side_effect: SubmitSideEffect = SubmitSideEffect {}
+}
+
+priv const SQL_IN_CHUNK: u64 = 500u64
+
+fn valid_sql_id(val: u64) -> bool {
+    val != 0u64 && val <= std.i64.MAX.to_u64()
+}
+
+fn unsigned(text: str) -> u64 fails { sql.Error } {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(n) = parsed else { fail .Decode }
+    n
+}
+
+fn target_from_cols(project_id: Option<u64>, thread_id: u64) -> viz.core.Target {
+    viz.core.Target {
+        project: project_id.map { move p => viz.core.Project { value: p } },
+        thread: viz.core.Thread { value: thread_id },
+    }
+}
+
 fn status_from_str(text: str) -> viz.core.Status fails { sql.Error } {
     match text {
         "accepted" => .Accepted
@@ -348,8 +434,37 @@ fn wakeup_trigger_from_str(text: str) -> viz.core.WakeupTrigger fails { sql.Erro
     }
 }
 
+fn refusal_name(reason: viz.core.Refusal) -> str {
+    match reason {
+        .Busy => "busy"
+        .Invalid => "invalid"
+        .HasChildren => "children"
+        .Archived => "archived"
+        .WrongMachine => "wrong-machine"
+        .UnknownThread => "unknown-thread"
+        .AlreadyCreated => "already-created"
+        .NotRunning => "not-running"
+        .OperationConflict => "conflict"
+    }
+}
+
+fn refusal_from_str(text: str) -> viz.core.Refusal fails { sql.Error } {
+    match text {
+        "busy" => .Busy
+        "invalid" => .Invalid
+        "children" => .HasChildren
+        "archived" => .Archived
+        "wrong-machine" => .WrongMachine
+        "unknown-thread" => .UnknownThread
+        "already-created" => .AlreadyCreated
+        "not-running" => .NotRunning
+        "conflict" => .OperationConflict
+        _ => fail .Decode
+    }
+}
+
 @derive(Copy, Eq)
-priv enum EntryKind {
+enum EntryKind {
     Prompt
     Assistant
     Accepted
@@ -398,4 +513,89 @@ fn EntryKind.to_contract(k: EntryKind) -> viz.core.Kind {
         .Cancelled => .State(.Cancelled)
         .Interrupted => .State(.Interrupted)
     }
+}
+
+@derive(sql.Row)
+struct OwnerAttachmentRow {
+    owner_id: u64
+    position: u64
+    digest: str
+    size: u64
+    mime: str
+    filename: str
+}
+
+@derive(Copy, Eq)
+enum AttachmentOwner {
+    Entry(u64)
+    Turn(u64)
+    Queue(u64)
+    ReceiptItem(u64)
+}
+
+fn push_owner_attachment(
+    mut map: Map<u64, Vec<viz.core.AttachmentSlot>>,
+    row: OwnerAttachmentRow,
+) fails { sql.Error } {
+    let .Ok(digest) = try viz.core.BlobDigest.parse(row.digest) else { fail .Decode }
+    let slot = viz.core.AttachmentSlot {
+        position: row.position,
+        blob: viz.core.BlobRef {
+            digest,
+            size_bytes: row.size,
+            mime: row.mime.clone(),
+            filename: row.filename.clone(),
+        },
+    }
+    let list = map.remove(row.owner_id) ?? []
+    list.push(move slot)
+    map.insert(row.owner_id, move list)
+}
+
+fn insert_attachments(mut tx: sql.Tx, owner: AttachmentOwner, attachments: [viz.core.AttachmentSlot]) needs { sql.Db } fails { sql.Error } {
+    for i in 0..attachments.len {
+        let slot = attachments[i]
+        let pos = slot.position
+        let d: str = slot.blob.digest.value
+        let m = slot.blob.mime
+        let fn_name = slot.blob.filename
+        let _ = match owner {
+            .Entry(owner_id) => tx.exec(sql"INSERT INTO entry_attachments(entry_cursor, ord, position, digest, mime, filename) VALUES($owner_id,$i,$pos,$d,$m,$fn_name)")?
+            .Turn(owner_id) => tx.exec(sql"INSERT INTO turn_attachments(turn_revision, ord, position, digest, mime, filename) VALUES($owner_id,$i,$pos,$d,$m,$fn_name)")?
+            .Queue(owner_id) => tx.exec(sql"INSERT INTO queue_attachments(queue_id, ord, position, digest, mime, filename) VALUES($owner_id,$i,$pos,$d,$m,$fn_name)")?
+            .ReceiptItem(owner_id) => {
+                let sz = slot.blob.size_bytes
+                tx.exec(sql"INSERT INTO receipt_item_attachments(receipt_item_id, ord, position, digest, size, mime, filename) VALUES($owner_id,$i,$pos,$d,$sz,$m,$fn_name)")?
+            }
+        }
+    }
+}
+
+fn parse_selection_cols(
+    harness_opt: Option<str>,
+    model_opt: Option<str>,
+    effort_opt: Option<str>,
+) -> viz.core.AgentSelection fails { sql.Error } {
+    let harness: Option<viz.core.HarnessName> = match harness_opt {
+        .Some(h) => {
+            let .Ok(parsed) = try viz.core.HarnessName.parse(h) else { fail .Decode }
+            .Some(parsed)
+        }
+        .None => .None
+    }
+    let model: Option<viz.core.ModelName> = match model_opt {
+        .Some(m) => {
+            let .Ok(parsed) = try viz.core.ModelName.parse(m) else { fail .Decode }
+            .Some(parsed)
+        }
+        .None => .None
+    }
+    let effort: Option<viz.core.EffortLevel> = match effort_opt {
+        .Some(e) => {
+            let .Ok(parsed) = try viz.core.EffortLevel.parse(e) else { fail .Decode }
+            .Some(parsed)
+        }
+        .None => .None
+    }
+    viz.core.AgentSelection { harness, model, effort }
 }

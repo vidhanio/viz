@@ -187,11 +187,11 @@ models = ["b1"]
             }, opsrt_ts(3))?.result is .Accepted(_))
 
             r.record_discovered_version("alpha", 2u64, true, [])
-            let .Some(alpha_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName.parse("alpha")?) else {
+            let .Some(alpha_spec) = r.agents_view().find_harness(viz.core.HarnessName.parse("alpha")?) else {
                 assert(false)
                 return
             }
-            let .Some(beta_spec) = r.snapshot_view().agents.find_harness(viz.core.HarnessName.parse("beta")?) else {
+            let .Some(beta_spec) = r.agents_view().find_harness(viz.core.HarnessName.parse("beta")?) else {
                 assert(false)
                 return
             }
@@ -438,26 +438,26 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
             }, viz.core.Timestamp { value: 2 })?.result is .Accepted(_))
 
             let alpha_h = viz.core.HarnessName.parse("alpha")?
-            r.store.state.set_commands(t1, .Some(alpha_h.clone()), gen1, [("plan", "create plan"), ("review", "review code")])
-            r.store.state.set_commands(t2, .Some(alpha_h.clone()), gen2, [("keep", "untouched")])
-            r.store.state.record_task(viz.core.BackgroundTask {
+            r.store.set_commands(t1, .Some(alpha_h.clone()), gen1, [("plan", "create plan"), ("review", "review code")])?
+            r.store.set_commands(t2, .Some(alpha_h.clone()), gen2, [("keep", "untouched")])?
+            r.store.record_task(viz.core.BackgroundTask {
                 id: viz.core.TaskId.parse("task-stale-gen0")?,
                 target: t1, kind: .Tool, title: "Stale previous gen job", status: .Running,
                 harness: .Some(alpha_h.clone()), model: .None, session_gen: viz.core.SessionGen { value: 0 },
                 background: true, cancellable: true, updated_at: viz.core.Timestamp { value: 9 },
-            })
-            r.store.state.record_task(viz.core.BackgroundTask {
+            })?
+            r.store.record_task(viz.core.BackgroundTask {
                 id: viz.core.TaskId.parse("task-active-1")?,
                 target: t1, kind: .Tool, title: "Running job", status: .Running,
                 harness: .Some(alpha_h.clone()), model: .None, session_gen: gen1,
                 background: true, cancellable: true, updated_at: viz.core.Timestamp { value: 10 },
-            })
-            r.store.state.record_task(viz.core.BackgroundTask {
+            })?
+            r.store.record_task(viz.core.BackgroundTask {
                 id: viz.core.TaskId.parse("task-active-2")?,
                 target: t2, kind: .Tool, title: "Other thread job", status: .Running,
                 harness: .Some(alpha_h.clone()), model: .None, session_gen: gen2,
                 background: true, cancellable: true, updated_at: viz.core.Timestamp { value: 10 },
-            })
+            })?
             let q1 = r.ask_question(t1, .Url { message: "Idle OAuth", url: "https://example.invalid/auth" }, viz.core.Timestamp { value: 11 })?
             let q2 = r.ask_question(t2, .Url { message: "Keep Q2", url: "https://example.invalid/keep" }, viz.core.Timestamp { value: 12 })?
             r.pending_answers.push((t1, viz.core.QuestionId { value: 10 }, .Decline))
@@ -502,7 +502,8 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
 
             r.evict_worker(mut workers, mut pool, mut ops, 0u64, .Stopped, "test_evict", viz.core.Timestamp { value: 100 })?
             assert(workers.is_empty_linear())
-            assert(r.snapshot_view().commands.len() == 1u64 && r.snapshot_view().commands[0].target == t2 && r.snapshot_view().commands[0].name == "keep")
+            let ev_snap = r.snapshot()?
+            assert(ev_snap.commands.len() == 1u64 && ev_snap.commands[0].target == t2 && ev_snap.commands[0].name == "keep")
             assert(r.pending_answers.len() == 1u64 && r.pending_answers[0].0 == t2)
             assert(r.pending_cancels.len() == 1u64 && r.pending_cancels[0].0 == t2)
 
@@ -511,7 +512,7 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
             let retired_t1_gen0 = false
             let retired_t1 = false
             let running_t2 = false
-            for task in r.snapshot_view().tasks {
+            for task in ev_snap.tasks {
                 if task.id == viz.core.TaskId.parse("task-stale-gen0")? {
                     assert(task.status == .Failed && !task.cancellable)
                     retired_t1_gen0 = true
@@ -525,7 +526,7 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
             }
             assert(retired_t1_gen0 && retired_t1 && running_t2)
             // Orphaned idle pending question q1 MUST be withdrawn from State & SQLite while q2 remains pending!
-            assert(r.snapshot_view().questions.len() == 1u64 && r.snapshot_view().questions[0].id == q2)
+            assert(ev_snap.questions.len() == 1u64 && ev_snap.questions[0].id == q2)
             let q1_id = q1.value
             assert(sql"SELECT status FROM questions WHERE id=$q1_id".scalar<str>()? == "cancelled")
 
@@ -574,7 +575,7 @@ test "Runtime.drive isolates worker usage persistence failures without aborting 
                 id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 10u64 },
                 revision: viz.core.Revision { value: 10u64 },
                 context_since: viz.core.EntryPos { value: 0 },
-                cwd: r.store.thread_directory(t1),
+                cwd: r.store.thread_directory(t1)?,
                 program: "sh",
                 args: ["-c", "sleep 30"],
                 env: [],
@@ -590,7 +591,7 @@ test "Runtime.drive isolates worker usage persistence failures without aborting 
                 id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 11u64 },
                 revision: viz.core.Revision { value: 11u64 },
                 context_since: viz.core.EntryPos { value: 0 },
-                cwd: r.store.thread_directory(t2),
+                cwd: r.store.thread_directory(t2)?,
                 program: "sh",
                 args: ["-c", "sleep 30"],
                 env: [],
@@ -662,7 +663,7 @@ test "Runtime.dispatch sends new prompt concurrently during idle task cancel and
                 machine, intent: .StartThread { title: "IdleCancel" },
             }, viz.core.Timestamp { value: 1 })?.result is .Accepted(_))
 
-            let thread_cwd = r.store.thread_directory(t1)
+            let thread_cwd = r.store.thread_directory(t1)?
             let job = DispatchJob {
                 target: t1,
                 id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
@@ -711,7 +712,7 @@ test "Runtime.dispatch sends new prompt concurrently during idle task cancel and
             let next_gen: u64 = 2u64
             // With concurrent request map, dispatch proceeds immediately on the same warm worker!
             assert(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 3 }, mut next_gen, mut ops)?)
-            assert(r.attempted(send_op))
+            assert(r.attempted(send_op)?)
             assert(workers.len_linear() == 1u64 && workers[0].core.active.is_some())
             assert(workers[0].core.pending_rpcs.len() == 1 && workers[0].core.protocol.has_in_flight())
 
@@ -730,7 +731,7 @@ test "Runtime.dispatch sends new prompt concurrently during idle task cancel and
             workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"ok\"}}}}\n")?
             workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}\n")?
             let _ = r.drive(mut workers, mut pool, 6_000u64, viz.core.Timestamp { value: 6 }, mut ops)?
-            assert(r.snapshot_view().turns[0].status == .Completed)
+            assert(r.snapshot()?.turns[0].status == .Completed)
         }
     }
 }
@@ -842,7 +843,7 @@ test "unanswered idle tool_call/cancel times out, retires wedged worker and task
                 machine, intent: .StartThread { title: "CancelTimeout" },
             }, viz.core.Timestamp { value: 1 })?.result is .Accepted(_))
 
-            let thread_cwd = r.store.thread_directory(t1)
+            let thread_cwd = r.store.thread_directory(t1)?
             let gen1 = viz.core.SessionGen { value: 1 }
             let job = DispatchJob {
                 target: t1,
@@ -878,7 +879,7 @@ test "unanswered idle tool_call/cancel times out, retires wedged worker and task
             })
 
             let bg_id = viz.core.TaskId.parse("bg-hang")?
-            r.store.state.record_task(viz.core.BackgroundTask {
+            r.store.record_task(viz.core.BackgroundTask {
                 id: bg_id.clone(),
                 target: t1,
                 kind: .Tool,
@@ -890,7 +891,7 @@ test "unanswered idle tool_call/cancel times out, retires wedged worker and task
                 background: true,
                 cancellable: true,
                 updated_at: viz.core.Timestamp { value: 2 },
-            })
+            })?
 
             let t0: u64 = 10_000_000_000u64
             workers[0].cancel_task(bg_id, .Tool, t0)?
@@ -911,12 +912,12 @@ test "unanswered idle tool_call/cancel times out, retires wedged worker and task
             // After 5s cancel timeout expires with NO response: worker is evicted and task is retired!
             let _ = r.drive(mut workers, mut pool, t0 + 6_000_000_000u64, viz.core.Timestamp { value: 6 }, mut ops)?
             assert(workers.is_empty_linear())
-            let tasks = r.snapshot_view().tasks
+            let tasks = r.snapshot()?.tasks
             assert(tasks.len() == 1u64 && tasks[0].id == bg_id && tasks[0].status == .Failed && !tasks[0].cancellable)
 
             // Newly submitted prompt now dispatches cleanly on a fresh worker!
             assert(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 7 }, mut next_gen, mut ops)?)
-            assert(r.attempted(send_op))
+            assert(r.attempted(send_op)?)
             assert(workers.len_linear() == 1u64 && workers[0].core.session_gen.value == 2u64 && workers[0].core.active.is_some())
         }
     }

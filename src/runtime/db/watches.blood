@@ -1,0 +1,341 @@
+namespace viz.runtime
+
+@derive(sql.Row)
+priv struct WatchRow {
+    priv id: u64
+    priv subscriber_project: Option<u64>
+    priv subscriber_thread: u64
+    priv mode: str
+    priv active: u64
+}
+
+@derive(Copy, sql.Row)
+priv struct WatchTargetRow {
+    priv watch_id: u64
+    priv target_project: Option<u64>
+    priv target_thread: u64
+    priv observed: u64
+}
+
+@derive(Copy, sql.Row)
+priv struct ParentInfoRow {
+    priv parent_id: Option<u64>
+    priv project_id: Option<u64>
+}
+
+@derive(sql.Row)
+priv struct ActiveWatchMatchRow {
+    priv id: u64
+    priv subscriber_project: Option<u64>
+    priv subscriber_thread: u64
+    priv mode: str
+    priv observed: u64
+}
+
+@derive(Copy, sql.Row)
+priv struct PendingSubRow {
+    priv project_id: Option<u64>
+    priv subscriber_thread: u64
+}
+
+@derive(sql.Row)
+priv struct PendingWakeupRow {
+    priv source_thread: u64
+    priv revision: u64
+    priv trigger_kind: str
+    priv summary: str
+}
+
+fn load_all_watches_tx(mut tx: sql.Tx) -> Vec<viz.core.WatchInfo> needs { sql.Db } fails { sql.Error } {
+    let targets_by_w = Map.new<u64, (Vec<viz.core.Target>, Vec<viz.core.Target>)>()
+    for wt in (tx.query_as<WatchTargetRow>(sql"SELECT wt.watch_id, t.project_id AS target_project, wt.target_thread, wt.observed FROM watch_targets wt JOIN threads t ON t.id = wt.target_thread ORDER BY wt.watch_id ASC, wt.target_thread ASC")?) {
+        let (ts, obs) = targets_by_w.remove(wt.watch_id) ?? ([], [])
+        let tgt = target_from_cols(wt.target_project, wt.target_thread)
+        ts.push(tgt)
+        if wt.observed == 1 { obs.push(tgt) }
+        targets_by_w.insert(wt.watch_id, (ts, obs))
+    }
+    let out: Vec<viz.core.WatchInfo> = []
+    for row in (tx.query_as<WatchRow>(sql"SELECT w.id, t.project_id AS subscriber_project, w.subscriber_thread, w.mode, w.active FROM watches w JOIN threads t ON t.id = w.subscriber_thread ORDER BY w.id ASC")?) {
+        let (targets, observed) = targets_by_w.remove(row.id) ?? ([], [])
+        out.push((viz.core.WatchInfo {
+            id: viz.core.SubscriptionId { value: row.id },
+            subscriber: target_from_cols(row.subscriber_project, row.subscriber_thread),
+            mode: watch_mode_from_str(row.mode)?,
+            targets,
+            observed,
+            active: row.active == 1,
+        }).normalized())
+    }
+    out
+}
+
+priv fn load_watch_tx(mut tx: sql.Tx, wid: u64) -> Option<viz.core.WatchInfo> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = tx.query_opt<WatchRow>(sql"SELECT w.id, t.project_id AS subscriber_project, w.subscriber_thread, w.mode, w.active FROM watches w JOIN threads t ON t.id = w.subscriber_thread WHERE w.id=$wid")? else {
+        return .None
+    }
+    let targets: Vec<viz.core.Target> = []
+    let observed: Vec<viz.core.Target> = []
+    for wt in (tx.query_as<WatchTargetRow>(sql"SELECT wt.watch_id, t.project_id AS target_project, wt.target_thread, wt.observed FROM watch_targets wt JOIN threads t ON t.id = wt.target_thread WHERE wt.watch_id=$wid ORDER BY wt.target_thread ASC")?) {
+        let tgt = target_from_cols(wt.target_project, wt.target_thread)
+        targets.push(tgt)
+        if wt.observed == 1 { observed.push(tgt) }
+    }
+    .Some((viz.core.WatchInfo {
+        id: viz.core.SubscriptionId { value: row.id },
+        subscriber: target_from_cols(row.subscriber_project, row.subscriber_thread),
+        mode: watch_mode_from_str(row.mode)?,
+        targets,
+        observed,
+        active: row.active == 1,
+    }).normalized())
+}
+
+priv fn enqueue_wakeup_if_eligible_tx(
+    mut tx: sql.Tx,
+    subscriber: viz.core.Target,
+    source: viz.core.Target,
+    revision: viz.core.Revision,
+    trigger: viz.core.WakeupTrigger,
+    watch_id: Option<u64>,
+    summary: str,
+    at: viz.core.Timestamp,
+) needs { sql.Db } fails { sql.Error } {
+    let .Some(flags) = thread_flags_tx(mut tx, subscriber)? else { return }
+    if flags.paused == 1 || flags.archived == 1 { return }
+    let st = subscriber.thread.value
+    let src_t = source.thread.value
+    let rev = revision.value
+    let trig = trigger.as_str()
+    let ts = at.value
+    let _ = tx.exec(sql"""
+INSERT OR IGNORE INTO pending_wakeups(
+    subscriber_thread, source_thread, revision, trigger_kind, watch_id, summary, created_at
+)
+SELECT $st, $src_t, $rev, $trig, $watch_id, $summary, $ts
+WHERE NOT EXISTS (
+    SELECT 1 FROM wakeup_deliveries
+    WHERE subscriber_thread=$st AND source_thread=$src_t AND revision=$rev AND trigger_kind=$trig
+)
+""")?
+}
+
+/// Applies child/lifecycle events directly against SQLite `watches`, `watch_targets`,
+/// and `pending_wakeups`, returning all modified `WatchInfo` rows in deterministic ID order.
+fn apply_child_events_tx(
+    mut tx: sql.Tx,
+    events: [(viz.core.Target, viz.core.Revision, viz.core.WakeupTrigger, str, viz.core.Timestamp)],
+) -> Vec<viz.core.WatchInfo> needs { sql.Db } fails { sql.Error } {
+    if events.is_empty() { return [] }
+    let dirty_watch_ids: Vec<u64> = []
+    for (source, revision, trigger, summary, at) in events {
+        if resolve_thread_tx(mut tx, source.thread)? != .Some(source) { continue }
+        if !trigger.is_child_event() {
+            enqueue_wakeup_if_eligible_tx(mut tx, source, source, revision, trigger, .None, summary, at)?
+            continue
+        }
+        let src_tid = source.thread.value
+        if tx.query_opt<ParentInfoRow>(sql"SELECT parent_id, project_id FROM threads WHERE id=$src_tid")? is .Some(pinfo) {
+            if pinfo.parent_id is .Some(parent_tid) {
+                let parent_target = target_from_cols(pinfo.project_id, parent_tid)
+                enqueue_wakeup_if_eligible_tx(mut tx, parent_target, source, revision, trigger, .None, summary, at)?
+            }
+        }
+        let matches = tx.query_as<ActiveWatchMatchRow>(sql"SELECT w.id, sub.project_id AS subscriber_project, w.subscriber_thread, w.mode, wt.observed FROM watches w JOIN watch_targets wt ON wt.watch_id = w.id JOIN threads sub ON sub.id = w.subscriber_thread WHERE w.active = 1 AND wt.target_thread = $src_tid ORDER BY w.id ASC")?
+        for m in matches {
+            let wid = m.id
+            let changed = false
+            if m.observed == 0 {
+                let _ = tx.exec(sql"UPDATE watch_targets SET observed=1 WHERE watch_id=$wid AND target_thread=$src_tid")?
+                changed = true
+            }
+            let mode = watch_mode_from_str(m.mode)?
+            let fires = match mode {
+                .Any => true
+                .All => tx.scalar<u64>(sql"SELECT COUNT(*) FROM watch_targets WHERE watch_id=$wid AND observed=0")? == 0
+            }
+            if fires {
+                let _ = tx.exec(sql"UPDATE watches SET active=0 WHERE id=$wid")?
+                changed = true
+                let sub_target = target_from_cols(m.subscriber_project, m.subscriber_thread)
+                enqueue_wakeup_if_eligible_tx(mut tx, sub_target, source, revision, trigger, .Some(wid), summary, at)?
+            }
+            if changed && !dirty_watch_ids.contains(wid) {
+                dirty_watch_ids.push(wid)
+            }
+        }
+    }
+    dirty_watch_ids.sort()
+    let out: Vec<viz.core.WatchInfo> = []
+    for wid in dirty_watch_ids {
+        if load_watch_tx(mut tx, wid)? is .Some(w) {
+            out.push(move w)
+        }
+    }
+    out
+}
+
+priv fn tx_add_watch(
+    mut tx: sql.Tx,
+    subscriber: viz.core.Thread,
+    mode: viz.core.WatchMode,
+    targets: Vec<viz.core.Thread>,
+    revision: viz.core.Revision,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(sub_target) = resolve_thread_tx(mut tx, subscriber)? else { fail viz.core.Refusal.UnknownThread }
+    check_thread_writable_tx(mut tx, sub_target)?
+    if targets.is_empty() { fail viz.core.Refusal.Invalid }
+    let unique: Vec<viz.core.Target> = []
+    for tid in targets {
+        let .Some(t) = resolve_thread_tx(mut tx, tid)? else { fail viz.core.Refusal.UnknownThread }
+        if t == sub_target { fail viz.core.Refusal.Invalid }
+        if !unique.contains(t) { unique.push(t) }
+    }
+    unique.sort()
+    let next_w = tx.scalar<u64>(sql"SELECT next_watch FROM head WHERE singleton=1")?
+    if next_w >= std.i64.MAX.to_u64() { fail viz.core.Refusal.Invalid }
+    let nw1 = next_w + 1
+    let _ = tx.exec(sql"UPDATE head SET next_watch=$nw1 WHERE singleton=1")?
+    let wid = viz.core.SubscriptionId { value: next_w }
+    let st = sub_target.thread.value
+    let mode_str = mode.as_str()
+    let _ = tx.exec(sql"INSERT INTO watches(id, subscriber_thread, mode, active) VALUES($next_w,$st,$mode_str,1)")?
+    for tgt in unique {
+        let tt = tgt.thread.value
+        let _ = tx.exec(sql"INSERT INTO watch_targets(watch_id, target_thread, observed) VALUES($next_w,$tt,0)")?
+    }
+    let watch = viz.core.WatchInfo {
+        id: wid,
+        subscriber: sub_target,
+        mode,
+        targets: unique,
+        observed: [],
+        active: true,
+    }
+    TxMutation {
+        allocated: .Some(.Watch(wid)),
+        deltas: [.WatchUpsert { revision, watch }],
+    }
+}
+
+priv fn tx_cancel_watch(
+    mut tx: sql.Tx,
+    sid: viz.core.SubscriptionId,
+    revision: viz.core.Revision,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    if !valid_sql_id(sid.value) { fail viz.core.Refusal.Invalid }
+    let wid = sid.value
+    let n = tx.exec(sql"DELETE FROM watches WHERE id=$wid")?
+    if n != 1 { fail viz.core.Refusal.Invalid }
+    TxMutation {
+        deltas: [.WatchRemove { revision, id: sid }],
+    }
+}
+
+priv fn tx_relay_message(
+    mut tx: sql.Tx,
+    op: viz.core.Operation,
+    from: viz.core.Thread,
+    to: viz.core.Thread,
+    body: str,
+    revision: viz.core.Revision,
+    now: viz.core.Timestamp,
+) -> TxMutation needs { sql.Db } fails { sql.Error, viz.core.Refusal } {
+    let .Some(from_target) = resolve_thread_tx(mut tx, from)? else { fail viz.core.Refusal.UnknownThread }
+    check_thread_writable_tx(mut tx, from_target)?
+    let .Some(to_target) = resolve_thread_tx(mut tx, to)? else { fail viz.core.Refusal.UnknownThread }
+    check_thread_writable_tx(mut tx, to_target)?
+    if from_target == to_target { fail viz.core.Refusal.Invalid }
+    if body.trim().is_empty() || body.contains("\0") { fail viz.core.Refusal.Invalid }
+    let msg = RelayedMessage {
+        from: from_target,
+        to: to_target,
+        revision,
+        body: body.clone(),
+        at: now,
+    }
+    index_relayed_message(mut tx, op, msg)?
+    enqueue_wakeup_if_eligible_tx(mut tx, to_target, from_target, revision, .DirectMessage, .None, body, now)?
+    TxMutation {
+        deltas: [.Revision(revision)],
+    }
+}
+
+pub fn Store.pending_wakeup_count(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    sql"SELECT COUNT(DISTINCT subscriber_thread) FROM pending_wakeups".scalar<u64>()?
+}
+
+pub fn Store.delivered_wakeup_count(s: Store) -> u64 needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    sql"SELECT COUNT(*) FROM wakeup_deliveries".scalar<u64>()?
+}
+
+pub fn Store.has_pending_wakeups(s: Store) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = s.machine
+    sql"""
+SELECT COUNT(*)
+FROM pending_wakeups pw
+JOIN threads t ON t.id = pw.subscriber_thread
+WHERE t.archived = 0 AND t.paused = 0 AND t.halted = 0
+""".scalar<u64>()? > 0
+}
+
+priv fn format_wakeup_batch(rows: [PendingWakeupRow]) -> str {
+    if rows.is_empty() { return "" }
+    if rows.len == 1 {
+        return "[Wakeup] ${rows[0].summary}"
+    }
+    let out = "[Wakeups (${rows.len})]\n"
+    for r in rows {
+        out.push("- ${r.summary}\n")
+    }
+    out.trim().clone()
+}
+
+/// Drains all deliverable pending wakeups directly from SQLite `pending_wakeups`,
+/// coalescing per subscriber and atomically moving them into `wakeup_deliveries`
+/// + dispatching their synthetic prompt.
+pub fn Store.drain_wakeups(mut s: Store, now: viz.core.Timestamp) -> Vec<viz.core.Target> needs { sql.Db } fails { sql.Error } {
+    let token = "${s.instance.value}"
+    let delivered_subs: Vec<viz.core.Target> = []
+    loop {
+        let next_res = sql.tx_write(|mut tx: sql.Tx| -> Option<(viz.core.Target, Vec<viz.core.Delta>)> {
+            let .Some(sub_row) = tx.query_opt<PendingSubRow>(sql"""
+SELECT t.project_id, pw.subscriber_thread
+FROM pending_wakeups pw
+JOIN threads t ON t.id = pw.subscriber_thread
+WHERE t.archived = 0 AND t.paused = 0 AND t.halted = 0
+ORDER BY pw.id ASC
+LIMIT 1
+""")? else {
+                return .None
+            }
+            let subscriber = target_from_cols(sub_row.project_id, sub_row.subscriber_thread)
+            let st = sub_row.subscriber_thread
+            let items = tx.query_as<PendingWakeupRow>(sql"SELECT source_thread, revision, trigger_kind, summary FROM pending_wakeups WHERE subscriber_thread=$st ORDER BY id ASC")?
+            if items.is_empty() { return .None }
+            let prompt = format_wakeup_batch(items.view_of())
+
+            let _ = tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND instance=$token")?
+            let rev = viz.core.Revision { value: tx.scalar<u64>(sql"SELECT revision FROM head WHERE singleton=1")? }
+
+            let dispatch_deltas = dispatch_synthetic_tx(mut tx, subscriber, prompt, rev, now)?
+            if dispatch_deltas.is_empty() {
+                fail .Internal
+            }
+            for item in items {
+                let src = item.source_thread
+                let irev = item.revision
+                let trig = item.trigger_kind
+                let _ = tx.exec(sql"INSERT OR IGNORE INTO wakeup_deliveries(subscriber_thread, source_thread, revision, trigger_kind) VALUES($st,$src,$irev,$trig)")?
+                let _ = tx.exec(sql"DELETE FROM pending_wakeups WHERE subscriber_thread=$st AND source_thread=$src AND revision=$irev AND trigger_kind=$trig")?
+            }
+            .Some((subscriber, dispatch_deltas))
+        })?
+        let .Some((subscriber, deltas)) = next_res else { break }
+        let _ = s.events.push_all(move deltas)
+        delivered_subs.push(subscriber)
+    }
+    delivered_subs
+}

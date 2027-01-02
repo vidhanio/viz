@@ -18,7 +18,7 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     batches: [
-        Batch { name: "runtime", include: ["src/runtime/*.blood"], exclude: ["src/runtime/*_tests.blood"] }
+        Batch { name: "runtime", include: ["src/runtime/*.blood", "src/runtime/db/*.blood"], exclude: ["src/runtime/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/runtime/*_tests.blood"] }
     ]
 }

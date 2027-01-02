@@ -403,7 +403,7 @@ priv fn DiscordDriver.handle_message_create(
     let prompt = format_inbound_prompt(name, msg, quoted_ref)
     let cmd = viz.core.Command {
         id: op,
-        machine: r.snapshot_view().machine,
+        machine: r.machine(),
         intent: .Queue { thread: bot_target.thread, prompt },
     }
     let reply = r.submit_internal(cmd, wall_now)?
@@ -518,7 +518,7 @@ priv fn DiscordDriver.resolve_bot_idx(
     r: Runtime,
     explicit: Option<viz.core.ConnectorProfile>,
     caller: Option<viz.core.Thread>,
-) -> Result<u64, (viz.runtime.wire.ConnectorErrorKind, str)> {
+) -> Result<u64, (viz.runtime.wire.ConnectorErrorKind, str)> needs { sql.Db } {
     if explicit is .Some(p) {
         let .Some(idx) = d.bot_index.lookup(p.value) else {
             return .Err((.Refused, "unknown Discord profile '${p.value}'"))

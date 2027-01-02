@@ -1,6 +1,6 @@
 namespace viz.runtime
 
-// Derived cron/dedup scheduler cache paired with `viz.core.server.State.snapshot.timers`
+// Derived cron/dedup scheduler helpers paired with SQLite `timers` / `timer_firings`
 // as the single source of truth for timer definitions. All time-aware operations accept
 // explicit UTC timestamps and loaded `time.TimeZone`s; never reads the live wall clock.
 

@@ -1,0 +1,332 @@
+namespace viz.runtime
+
+priv struct DeltaEntry {
+    priv seq: viz.core.SyncSeq
+    priv delta: viz.core.Delta
+}
+
+/// Bounded in-memory event ring buffer assigning monotonic `SyncSeq` cursors for incremental sync.
+pub struct EventLog {
+    priv seq: viz.core.SyncSeq = viz.core.SyncSeq { value: 0 }
+    priv ring: std.VecDeque<DeltaEntry> = std.VecDeque.new()
+}
+
+pub fn EventLog.seq(log: EventLog) -> viz.core.SyncSeq {
+    log.seq
+}
+
+pub fn EventLog.push(mut log: EventLog, move delta: viz.core.Delta) -> viz.core.SyncSeq {
+    let next = log.seq.next()
+    log.seq = next
+    while log.ring.len() >= viz.core.DELTA_RING_CAPACITY {
+        let _ = log.ring.pop_front()
+    }
+    log.ring.push_back(DeltaEntry { seq: next, delta })
+    next
+}
+
+pub fn EventLog.push_all(mut log: EventLog, move deltas: Vec<viz.core.Delta>) -> (viz.core.SyncSeq, viz.core.SyncSeq) {
+    let from_seq = log.seq
+    std.Vec.drain_with(move deltas) { move d =>
+        let _ = log.push(move d)
+    }
+    (from_seq, log.seq)
+}
+
+/// Returns all buffered deltas strictly after `since`.
+/// Returns `.Some((since, []))` if up to date, `.Some((to_seq, batch))` when all needed
+/// deltas remain in the ring, or `.None` on ring overflow or ahead cursor.
+pub fn EventLog.since(log: EventLog, since: viz.core.SyncSeq) -> Option<(viz.core.SyncSeq, Vec<viz.core.Delta>)> {
+    let current = log.seq.value
+    if since.value > current { return .None }
+    if since.value == current { return .Some((since, [])) }
+    let .Some(oldest) = log.ring.front() else { return .None }
+    let oldest_seq = oldest.seq.value
+    let needed_start = since.value + 1
+    if needed_start < oldest_seq { return .None }
+    let skip = needed_start - oldest_seq
+    let available = current - since.value
+    let out: Vec<viz.core.Delta> = Vec.with_capacity(available)
+    for i in 0..available {
+        let .Some(entry) = log.ring.get(skip + i) else { return .None }
+        out.push(entry.delta.clone())
+    }
+    .Some((viz.core.SyncSeq { value: current }, out))
+}
+
+/// Genuinely ephemeral in-RAM ACP-session state (live tasks, notices, advertised commands,
+/// and active turn agent selections). Never persisted to SQLite.
+pub struct EphemeralActivity {
+    priv tasks: Vec<viz.core.BackgroundTask> = []
+    priv notices: Vec<viz.core.NoticeEntry> = []
+    priv commands: Vec<viz.core.AgentCommandInfo> = []
+    priv active_selections: Map<viz.core.Target, viz.core.AgentSelection> = Map.new()
+}
+
+pub fn EphemeralActivity.tasks_view(a: EphemeralActivity) -> [viz.core.BackgroundTask] from { a } {
+    a.tasks.view_of()
+}
+
+pub fn EphemeralActivity.notices_view(a: EphemeralActivity) -> [viz.core.NoticeEntry] from { a } {
+    a.notices.view_of()
+}
+
+pub fn EphemeralActivity.commands_view(a: EphemeralActivity) -> [viz.core.AgentCommandInfo] from { a } {
+    a.commands.view_of()
+}
+
+pub fn EphemeralActivity.active_selection(a: EphemeralActivity, target: viz.core.Target) -> Option<viz.core.AgentSelection> {
+    a.active_selections.lookup(target)
+}
+
+pub fn EphemeralActivity.set_active_selection(
+    mut a: EphemeralActivity,
+    target: viz.core.Target,
+    move selection: Option<viz.core.AgentSelection>,
+) -> bool {
+    let prev = a.active_selections.lookup(target)
+    if prev == selection { return false }
+    match move selection {
+        .Some(sel) => a.active_selections.insert(target, move sel)
+        .None => { let _ = a.active_selections.remove(target) }
+    }
+    true
+}
+
+/// Inserts or updates a live task keyed by `(target, kind, id, session_gen)` with monotonic
+/// terminal states, returning the emitted `Delta.Task` if anything changed.
+pub fn EphemeralActivity.record_task(mut a: EphemeralActivity, move task: viz.core.BackgroundTask) -> Option<viz.core.Delta> {
+    let incoming_cancellable = task.cancellable && !task.status.is_terminal()
+    for existing in mut a.tasks {
+        if existing.target == task.target
+            && existing.kind == task.kind
+            && existing.id == task.id
+            && existing.session_gen == task.session_gen
+        {
+            let next_title = if !task.title.is_empty() { task.title.clone() } else { existing.title.clone() }
+            let next_bg = existing.background || task.background
+            let (next_status, next_cancellable): (viz.core.TaskStatus, bool) = if existing.status.is_terminal() {
+                (existing.status, false)
+            } else if existing.status == .Cancelling && !task.status.is_terminal() {
+                (.Cancelling, false)
+            } else {
+                (task.status, incoming_cancellable)
+            }
+            let changed = existing.title != next_title
+                || existing.status != next_status
+                || existing.background != next_bg
+                || existing.cancellable != next_cancellable
+            if !changed { return .None }
+            existing.title = next_title
+            existing.status = next_status
+            existing.background = next_bg
+            existing.cancellable = next_cancellable
+            existing.updated_at = task.updated_at
+            return .Some(.Task(existing.clone()))
+        }
+    }
+    let clean = viz.core.BackgroundTask {
+        id: task.id,
+        target: task.target,
+        kind: task.kind,
+        title: task.title,
+        status: task.status,
+        harness: task.harness,
+        model: task.model,
+        session_gen: task.session_gen,
+        background: task.background,
+        cancellable: incoming_cancellable,
+        updated_at: task.updated_at,
+    }
+    let stored = clean.clone()
+    a.tasks.push(move clean)
+    .Some(.Task(stored))
+}
+
+/// Validates a `CancelTask` request against live tracked tasks for `target` in the
+/// thread's latest session generation.
+pub fn EphemeralActivity.validate_cancel_task(
+    a: EphemeralActivity,
+    target: viz.core.Target,
+    selector: viz.core.TaskSelector,
+) -> (viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen) fails { viz.core.Refusal } {
+    let latest_gen: u64 = 0u64
+    let has_any = false
+    for task in a.tasks {
+        if task.target != target { continue }
+        if !has_any || task.session_gen.value > latest_gen {
+            latest_gen = task.session_gen.value
+            has_any = true
+        }
+    }
+    if !has_any { fail .NotRunning }
+    match selector {
+        .Exact { kind, id } => {
+            for task in a.tasks {
+                if task.target != target || task.kind != kind || task.id != id { continue }
+                if task.session_gen.value != latest_gen { continue }
+                if task.status.is_terminal() || task.status == .Cancelling { fail .NotRunning }
+                if !task.cancellable { fail .Invalid }
+                return (task.id.clone(), task.kind, task.session_gen)
+            }
+            fail .NotRunning
+        }
+        .ById(id) => {
+            let matched: Option<(viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen, viz.core.TaskStatus, bool)> = .None
+            for task in a.tasks {
+                if task.target != target || task.id != id { continue }
+                if task.session_gen.value != latest_gen { continue }
+                if matched.is_some() { fail .Invalid }
+                matched = .Some((task.id.clone(), task.kind, task.session_gen, task.status, task.cancellable))
+            }
+            let .Some((task_id, kind, gen, status, cancellable)) = matched else { fail .NotRunning }
+            if status.is_terminal() || status == .Cancelling { fail .NotRunning }
+            if !cancellable { fail .Invalid }
+            (task_id, kind, gen)
+        }
+    }
+}
+
+pub fn EphemeralActivity.mark_task_cancelling(
+    mut a: EphemeralActivity,
+    target: viz.core.Target,
+    kind: viz.core.TaskKind,
+    id: viz.core.TaskId,
+    session_gen: viz.core.SessionGen,
+) -> Vec<viz.core.Delta> {
+    let deltas: Vec<viz.core.Delta> = []
+    for item in mut a.tasks {
+        if item.target == target && item.kind == kind && item.id == id && item.session_gen == session_gen {
+            item.status = .Cancelling
+            item.cancellable = false
+            deltas.push(.Task(item.clone()))
+        }
+    }
+    deltas
+}
+
+pub fn EphemeralActivity.resolve_task_cancel(
+    mut a: EphemeralActivity,
+    target: viz.core.Target,
+    kind: viz.core.TaskKind,
+    id: viz.core.TaskId,
+    session_gen: viz.core.SessionGen,
+    outcome: TaskCancelResolution,
+    wall_now: viz.core.Timestamp,
+) -> Option<viz.core.Delta> {
+    for item in mut a.tasks {
+        if item.target != target || item.kind != kind || item.id != id || item.session_gen != session_gen {
+            continue
+        }
+        if item.status != .Cancelling { return .None }
+        match outcome {
+            .Cancelled => {
+                item.status = .Cancelled
+                item.cancellable = false
+            }
+            .Reverted { cancellable } => {
+                item.status = .Running
+                item.cancellable = cancellable
+            }
+        }
+        item.updated_at = wall_now
+        return .Some(.Task(item.clone()))
+    }
+    .None
+}
+
+pub fn EphemeralActivity.retire_session_tasks(
+    mut a: EphemeralActivity,
+    target: viz.core.Target,
+    session_gen: viz.core.SessionGen,
+    wall_now: viz.core.Timestamp,
+) -> Vec<viz.core.Delta> {
+    let deltas: Vec<viz.core.Delta> = []
+    for task in mut a.tasks {
+        if task.target != target || task.session_gen != session_gen { continue }
+        if task.status.is_terminal() && !task.cancellable { continue }
+        if !task.status.is_terminal() {
+            task.status = .Failed
+        }
+        task.cancellable = false
+        task.updated_at = wall_now
+        deltas.push(.Task(task.clone()))
+    }
+    deltas
+}
+
+pub fn EphemeralActivity.retire_all_target_tasks(
+    mut a: EphemeralActivity,
+    target: viz.core.Target,
+    wall_now: viz.core.Timestamp,
+) -> Vec<viz.core.Delta> {
+    let gens: Vec<viz.core.SessionGen> = []
+    for task in a.tasks {
+        if task.target == target && (!task.status.is_terminal() || task.cancellable) {
+            if !gens.contains(task.session_gen) {
+                gens.push(task.session_gen)
+            }
+        }
+    }
+    let deltas: Vec<viz.core.Delta> = []
+    for gen in gens {
+        let batch = a.retire_session_tasks(target, gen, wall_now)
+        std.Vec.drain_with(move batch) { move d => deltas.push(move d) }
+    }
+    deltas
+}
+
+pub fn EphemeralActivity.record_notice(mut a: EphemeralActivity, move notice: viz.core.NoticeEntry) -> Option<viz.core.Delta> {
+    if notice.title.is_empty() { return .None }
+    a.notices.push(notice.clone())
+    .Some(.Notice(move notice))
+}
+
+pub fn EphemeralActivity.set_commands(
+    mut a: EphemeralActivity,
+    target: viz.core.Target,
+    harness: Option<viz.core.HarnessName>,
+    session_gen: viz.core.SessionGen,
+    commands: [(str, str)],
+) -> viz.core.Delta {
+    let added: Vec<viz.core.AgentCommandInfo> = []
+    for (name, description) in commands {
+        if name.trim().is_empty() { continue }
+        added.push(viz.core.AgentCommandInfo {
+            target,
+            name: name.trim().clone(),
+            description: description.clone(),
+            harness: harness.clone(),
+            session_gen,
+        })
+    }
+    let kept: Vec<viz.core.AgentCommandInfo> = []
+    for existing in a.commands {
+        if existing.target != target { kept.push(existing.clone()) }
+    }
+    for cmd in added {
+        kept.push(cmd.clone())
+    }
+    a.commands = kept
+    .Commands { target, commands: added }
+}
+
+pub fn EphemeralActivity.clear_commands(mut a: EphemeralActivity, target: viz.core.Target) -> Option<viz.core.Delta> {
+    let has_any = a.commands.any({ c => c.target == target })
+    if !has_any { return .None }
+    a.commands = a.commands.filter { c => c.target != target }
+    .Some(.Commands { target, commands: [] })
+}
+
+pub fn EphemeralActivity.retain_catalog(mut a: EphemeralActivity, catalog: view viz.core.Catalog) {
+    a.tasks = a.tasks.filter { t => catalog.has_thread(t.target) }
+    a.notices = a.notices.filter { n => catalog.has_thread(n.target) }
+    a.commands = a.commands.filter { c => catalog.has_thread(c.target) }
+    let drop_keys: Vec<viz.core.Target> = []
+    for k in a.active_selections.keys_view() {
+        if !catalog.has_thread(k) { drop_keys.push(k) }
+    }
+    for k in drop_keys {
+        let _ = a.active_selections.remove(k)
+    }
+}

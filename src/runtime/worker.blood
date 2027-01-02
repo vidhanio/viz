@@ -293,7 +293,7 @@ fn Worker.line(mut w: Worker, allow_pipe_read: bool) -> (Option<str>, bool) fail
 
 fn Worker.begin(
     mut w: Worker,
-    owner: viz.core.server.Finished,
+    owner: Finished,
     move prompt: str,
     rev: u64 = 0,
     warm_output: str = "",

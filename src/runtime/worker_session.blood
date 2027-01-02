@@ -42,7 +42,7 @@ pub enum WorkerEvent {
     Usage(PendingUsage)
     BackgroundOutput(str)
     SessionLost
-    Progress(viz.core.server.Progress)
+    Progress(Progress)
 }
 
 pub enum WorkerCompat {
@@ -88,7 +88,7 @@ pub struct WorkerSession {
     pub version: acp.Version
     pub binding: Option<Binding>
     pub protocol: acp.Client
-    pub active: Option<viz.core.server.Finished> = .None
+    pub active: Option<Finished> = .None
     pub request: Option<acp.RequestId> = .None
     pub wire_prompt: str = ""
     pub wire_attachments: Vec<viz.core.AttachmentSlot> = []
@@ -495,7 +495,7 @@ priv fn WorkerSession.record_change(mut s: WorkerSession, change: acp.Change, ba
 
 pub fn WorkerSession.begin(
     mut s: WorkerSession,
-    owner: viz.core.server.Finished,
+    owner: Finished,
     move prompt: str,
     rev: u64 = 0,
     warm_output: str = "",
@@ -751,7 +751,7 @@ pub fn WorkerSession.receive_line(
                     }
                     .Other(other) => {
                         if other == "missed" || other == "promptRequired" || other == "idle" {
-                            s.events.push(.SteerResult { id: qid, outcome: .Missed, note: viz.core.server.NOTE_MISSED })
+                            s.events.push(.SteerResult { id: qid, outcome: .Missed, note: NOTE_MISSED })
                         } else {
                             s.events.push(.SteerResult { id: qid, outcome: .Halted, note: "steering returned unknown outcome ($other)" })
                         }

@@ -559,7 +559,7 @@ allowed_channels = ["300"]
                     assert(connectors.step(mut r, ops, now_ns, t0)?)
                     now_ns += 50u64 * ACC_MS
                     let _ = connectors.step(mut r, ops, now_ns, t0)?
-                    let infos = connectors.connector_infos(r.snapshot_view().catalog)
+                    let infos = connectors.connector_infos(r.catalog()?)
                     assert(infos.len() == 1u64 && infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].bound_thread == .Some(bot_target))
 
                     // 2. Attach one-shot reminder timer AND named repeating cron schedule, then pause bot.
@@ -584,11 +584,12 @@ allowed_channels = ["300"]
                     //    tick_timers returns empty AND zero firings recorded.
                     assert(r.tick_timers(t_paused)?.is_empty())
                     assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 0u64)
-                    assert(r.snapshot_view().turns.is_empty())
-                    assert(r.snapshot_view().queue.is_empty())
+                    let s1 = r.snapshot()?
+                    assert(s1.turns.is_empty())
+                    assert(s1.queue.is_empty())
                     // Repeating timer stays scheduled for 11:00Z.
-                    assert(r.snapshot_view().timers.len() == 1u64)
-                    assert(r.snapshot_view().timers[0].next_due == t_rep)
+                    assert(s1.timers.len() == 1u64)
+                    assert(s1.timers[0].next_due == t_rep)
 
                     // 4. Deliver authorized (+exact DuplicateLast +untrusted quote) AND unauthorized messages while paused.
                     let prior_res: Result<discord.MessageId, discord.Error> = net_shared.with_mutex { mut st =>
@@ -605,8 +606,9 @@ allowed_channels = ["300"]
                     let _ = connectors.step(mut r, ops, now_ns, t_paused)?
 
                     // While paused: zero turns started, zero queue items, zero outbound replies, zero protocol errors!
-                    assert(r.snapshot_view().turns.is_empty())
-                    assert(r.snapshot_view().queue.is_empty())
+                    let s2 = r.snapshot()?
+                    assert(s2.turns.is_empty())
+                    assert(s2.queue.is_empty())
                     assert(net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }.is_empty())
                     acc_assert_no_protocol_errors(state_dir)?
 
@@ -645,16 +647,17 @@ allowed_channels = ["300"]
 
                     // 1. Assert paused state, 1:1 Discord binding, and repeating timer survived restart!
                     assert(r.find_thread_for_connector(ops_ref) == .Some((bot_target, true)))
-                    assert(r.snapshot_view().turns.is_empty())
-                    assert(r.snapshot_view().timers.len() == 1u64)
-                    assert(r.snapshot_view().timers[0].next_due == t_rep)
+                    let s3 = r.snapshot()?
+                    assert(s3.turns.is_empty())
+                    assert(s3.timers.len() == 1u64)
+                    assert(s3.timers[0].next_due == t_rep)
 
                     // Reconnect ConnectorHub to LocalDiscordTransport.
                     now_ns += 100u64 * ACC_MS
                     assert(connectors.step(mut r, ops, now_ns, t_paused)?)
                     now_ns += 50u64 * ACC_MS
                     let _ = connectors.step(mut r, ops, now_ns, t_paused)?
-                    let infos_b2 = connectors.connector_infos(r.snapshot_view().catalog)
+                    let infos_b2 = connectors.connector_infos(r.catalog()?)
                     assert(infos_b2.len() == 1u64 && infos_b2[0].state == .Ready && infos_b2[0].bound_thread == .Some(bot_target))
 
                     // 2. Resume bot and deliver authorized message (with untrusted quote + exact DuplicateLast replay).
@@ -678,8 +681,9 @@ allowed_channels = ["300"]
 
                     // Exactly one turn routed (exact DuplicateLast dropped), with actionable Discord metadata
                     // and neutralized untrusted quote context!
-                    let routed_turns = r.snapshot_view().turns.filter { t => t.target == bot_target }
-                    assert(routed_turns.len() == 1u64 && r.snapshot_view().queue.is_empty())
+                    let s4 = r.snapshot()?
+                    let routed_turns = s4.turns.filter { t => t.target == bot_target }
+                    assert(routed_turns.len() == 1u64 && s4.queue.is_empty())
                     let routed_turn = routed_turns[0].clone()
                     assert(routed_turn.prompt.contains("[discord:ops channel:${ch_ops.raw()} message:${resume_msg_id.raw()}"))
                     assert(routed_turn.prompt.contains("generate health report"))
@@ -688,7 +692,7 @@ allowed_channels = ["300"]
 
                     // Completing the turn NEVER auto-posts to Discord (autonomous CLI Discord model!).
                     let _ = r.attempt(routed_turn.id)?
-                    let job = viz.core.server.Finished { machine, target: bot_target, id: routed_turn.id }
+                    let job = viz.runtime.Finished { machine, target: bot_target, id: routed_turn.id }
                     r.progress(job, .Started, t_paused)?
                     r.progress(job, .Chunk("internal notes token=$tok_raw"), t_paused)?
                     r.progress(job, .Completed, t_paused)?
@@ -865,15 +869,16 @@ allowed_channels = ["300"]
                     // 3. Advance explicit time to repeating timer deadline (11:00Z): fires EXACTLY ONCE!
                     let fired1 = r.tick_timers(t_rep)?
                     assert(fired1.len() == 1u64)
-                    assert(r.snapshot_view().turns.len() == 1u64)
-                    assert(r.snapshot_view().turns[0].prompt == "Hourly ops check")
-                    assert(r.snapshot_view().timers.len() == 1u64)
-                    assert(r.snapshot_view().timers[0].next_due == t_next_rep)
+                    let s5 = r.snapshot()?
+                    assert(s5.turns.len() == 1u64)
+                    assert(s5.turns[0].prompt == "Hourly ops check")
+                    assert(s5.timers.len() == 1u64)
+                    assert(s5.timers[0].next_due == t_next_rep)
                     assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
 
                     // Stepping again at the same timestamp produces ZERO duplicate timer firings!
                     assert(r.tick_timers(t_rep)?.is_empty())
-                    assert(r.snapshot_view().turns.len() == 1u64)
+                    assert(r.snapshot()?.turns.len() == 1u64)
                 }
             }
 
@@ -886,29 +891,32 @@ allowed_channels = ["300"]
                     defer { let _ = try viz.runtime.Runtime.close(move r) }
 
                     assert(r.find_thread_for_connector(viz.core.ConnectorRef.parse("discord:ops")?) == .Some((bot_target, false)))
-                    assert(r.snapshot_view().turns.len() == 1u64)
-                    assert(r.snapshot_view().queue.is_empty())
-                    assert(r.snapshot_view().timers.len() == 1u64)
-                    assert(r.snapshot_view().timers[0].next_due == t_next_rep)
+                    let s6 = r.snapshot()?
+                    assert(s6.turns.len() == 1u64)
+                    assert(s6.queue.is_empty())
+                    assert(s6.timers.len() == 1u64)
+                    assert(s6.timers[0].next_due == t_next_rep)
                     assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
 
                     // Ticking past both old deadlines produces ZERO duplicate firings after restart!
                     assert(r.tick_timers(t_once)?.is_empty())
                     assert(r.tick_timers(t_rep)?.is_empty())
-                    assert(r.snapshot_view().turns.len() == 1u64)
-                    assert(r.snapshot_view().queue.is_empty())
+                    let s7 = r.snapshot()?
+                    assert(s7.turns.len() == 1u64)
+                    assert(s7.queue.is_empty())
                     assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
 
                     // Advancing to the next repeating deadline (12:00Z) fires ONCE, advances next_due to 13:00Z,
                     // prunes the superseded timer_firings row so count stays O(1) (=1 at t_next_rep), and re-ticking 12:00Z is empty!
                     let fired2 = r.tick_timers(t_next_rep)?
                     assert(fired2.len() == 1u64)
-                    assert(r.snapshot_view().timers.len() == 1u64)
-                    assert(r.snapshot_view().timers[0].next_due == t_rep_13)
+                    let s8 = r.snapshot()?
+                    assert(s8.timers.len() == 1u64)
+                    assert(s8.timers[0].next_due == t_rep_13)
                     assert(sql"SELECT COUNT(*) FROM timer_firings".scalar<u64>()? == 1u64)
                     assert(sql"SELECT scheduled_at FROM timer_firings".scalar<u64>()? == t_next_rep.value)
-                    assert(r.snapshot_view().queue.len() == 1u64)
-                    assert(r.snapshot_view().queue[0].prompt == "Hourly ops check")
+                    assert(s8.queue.len() == 1u64)
+                    assert(s8.queue[0].prompt == "Hourly ops check")
                     assert(r.tick_timers(t_next_rep)?.is_empty())
                 }
             }
