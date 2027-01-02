@@ -77,6 +77,8 @@ pub fn compute_repeating_next_due(
     next_cron_due(parsed, now, zone, gap, fold)
 }
 
+pub const TZ_TRANSIENT_RETRY_NS: u64 = 5_000_000_000u64
+
 /// Loads `tz` with a negative cache so definitively missing/invalid zone names
 /// never hammer disk, while transient I/O errors are NOT cached.
 pub fn load_timezone_cached(

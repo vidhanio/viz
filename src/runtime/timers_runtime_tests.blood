@@ -285,3 +285,126 @@ test "named replacement, DST zone tick, cancel-before-tick race, and thread dele
         }
     }
 }
+
+priv fn minimal_utc_tzif_bytes() -> Vec<u8> {
+    let w: Vec<u8> = []
+    let ver: u8 = '2'
+    push_tzif_header(mut w, ver, 0u32, 1u32, 4u32)
+    w.push_u32_be(0u32)
+    w.push(0u8)
+    w.push(0u8)
+    w.push_bytes("UTC\0")
+    push_tzif_header(mut w, ver, 0u32, 1u32, 4u32)
+    w.push_u32_be(0u32)
+    w.push(0u8)
+    w.push(0u8)
+    w.push_bytes("UTC\0")
+    w.push_bytes("\nUTC0\n")
+    w
+}
+
+priv layer TransientZoneFs(fail_eio: bool, zone_dir: str, zone_file: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path.starts_with(time.DEFAULT_ZONEINFO_DIR) {
+            if fail_eio {
+                fail std.sys.IoError { path: path.clone(), kind: .Other { code: std.os.EIO } }
+            }
+            return path.clone()
+        }
+        std.sys.Fs.resolve(path)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == time.DEFAULT_ZONEINFO_DIR {
+            if fail_eio {
+                fail std.sys.IoError { path: path.clone(), kind: .Other { code: std.os.EIO } }
+            }
+            return std.sys.Fs.stat(zone_dir)?
+        }
+        std.sys.Fs.stat(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.starts_with(time.DEFAULT_ZONEINFO_DIR) {
+            if fail_eio {
+                fail std.sys.IoError { path: path.clone(), kind: .Other { code: std.os.EIO } }
+            }
+            return std.sys.Fs.open(zone_file, how)?
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+@tag("host")
+test "Runtime.tick_timers backs off overdue repeating timer on transient EIO and fires once cleared" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live } {
+        let dir = std.r#test.TempDir.with_prefix("vt-eio-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("viz.db")?
+        let sock_path = dir.join("s")?
+        let blob_dir = dir.join("blobs")?
+        let zone_file = dir.join("tzif")?
+        let tzif_bytes = minimal_utc_tzif_bytes()
+        let _ = time.TimeZone.parse(tzif_bytes.view_of())?
+        std.sys.Fs.write(zone_file, tzif_bytes)?
+
+        let machine = viz.core.Machine { value: 1 }
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        let t0 = utc_ts("2026-06-01T10:00:00Z")?
+        let due = utc_ts("2026-06-01T11:00:00Z")?
+        let tz = "Test/Transient"
+        let mono0: u64 = 10_000_000_000u64
+
+        let lock = StoreLock.acquire(db_path)?
+        defer StoreLock.release(move lock)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let r = Runtime.open(lock, sock_path, machine, viz.core.AgentCatalog {}, .Some(blob_dir))?
+            defer Runtime.close(move r)?
+
+            assert(r.submit_internal(viz.core.Command {
+                id: viz.core.Operation { session: viz.core.SessionId { value: 5 }, sequence: 1 },
+                machine, intent: .StartThread { title: "TransientTz" },
+            }, t0)?.result is .Accepted(_))
+
+            // Create repeating timer while zone file is readable, then drop it from `r.zones`
+            // so the next overdue tick must reload from disk.
+            provide { TransientZoneFs(false, dir.path(), zone_file) } {
+                assert(r.submit_internal(viz.core.Command {
+                    id: viz.core.Operation { session: viz.core.SessionId { value: 5 }, sequence: 2 },
+                    machine,
+                    intent: .SetRepeatingTimer {
+                        thread: t1.thread,
+                        name: viz.core.ScheduleName.parse("hourly")?,
+                        cron: "0 * * * *",
+                        tz: tz.clone(),
+                        prompt: "Transient ping",
+                    },
+                }, t0)?.result is .Accepted(_))
+            }
+            let _ = r.zones.remove(tz)
+            assert(!r.store.missing_zones.contains(tz))
+
+            // Inject transient EIO: overdue timer is NOT poisoned into missing_zones,
+            // records a 5s monotonic retry deadline, and reports wait_ns > 0 (no 0ms spin).
+            provide { TransientZoneFs(true, dir.path(), zone_file) } {
+                assert(r.tick_timers(due, mono0)?.is_empty())
+                assert(!r.store.missing_zones.contains(tz))
+                assert(r.next_timer_wait_ns(mono0, due) == .Some(TZ_TRANSIENT_RETRY_NS))
+                assert(r.next_timer_wait_ns(mono0 + 2_000_000_000u64, due) == .Some(TZ_TRANSIENT_RETRY_NS - 2_000_000_000u64))
+
+                // Calling tick_timers before backoff expires must not extend the retry deadline.
+                assert(r.tick_timers(due, mono0 + 2_000_000_000u64)?.is_empty())
+                assert(r.next_timer_wait_ns(mono0 + 2_000_000_000u64, due) == .Some(TZ_TRANSIENT_RETRY_NS - 2_000_000_000u64))
+            }
+
+            // Once backoff expires and FS error clears, the overdue timer fires cleanly once.
+            provide { TransientZoneFs(false, dir.path(), zone_file) } {
+                let fired = r.tick_timers(due, mono0 + TZ_TRANSIENT_RETRY_NS)?
+                assert(fired.len() == 1 && fired[0].0 == t1)
+                assert(r.zones.contains(tz))
+                assert(!r.tz_retry_after.contains(tz))
+                assert(r.snapshot_view().turns.len() == 1)
+                assert(r.snapshot_view().turns[0].prompt == "Transient ping")
+            }
+        }
+    }
+}

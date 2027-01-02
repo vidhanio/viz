@@ -33,6 +33,7 @@ pub linear struct Runtime {
     priv blobs: BlobStore
     priv listener: viz.runtime.wire.Listener
     priv zones: Map<str, time.TimeZone>
+    priv tz_retry_after: Map<str, u64> = Map.new<str, u64>()
     priv pending_answers: Vec<(viz.core.Target, viz.core.QuestionId, viz.core.AnswerValue)> = []
     priv pending_cancels: Vec<(viz.core.Target, viz.core.TaskId, viz.core.TaskKind, viz.core.SessionGen)> = []
     priv pending_wipes: Vec<viz.core.Target> = []
@@ -259,11 +260,84 @@ pub fn Runtime.next_timer_due(r: Runtime) -> Option<viz.core.Timestamp> {
     r.store.next_timer_due()
 }
 
+pub fn Runtime.next_timer_wait_ns(r: Runtime, mono_now_ns: u64, wall_now: viz.core.Timestamp) -> Option<u64> {
+    let best: Option<u64> = .None
+    for timer in r.store.state.snapshot_view().timers {
+        let wait: u64 = match timer.kind {
+            .Once { .. } => {
+                if r.store.state.thread_halted(timer.target) { continue }
+                if timer.next_due.value <= wall_now.value { 0u64 } else { timer.next_due.value - wall_now.value }
+            }
+            .Repeating { tz, .. } => {
+                if r.store.missing_zones.contains(tz) { continue }
+                let due_wait = if timer.next_due.value <= wall_now.value { 0u64 } else { timer.next_due.value - wall_now.value }
+                if r.tz_retry_after.lookup(tz) is .Some(retry_at) && !r.zones.contains(tz) {
+                    let retry_wait = if retry_at <= mono_now_ns { 0u64 } else { retry_at - mono_now_ns }
+                    std.num.max(due_wait, retry_wait)
+                } else {
+                    due_wait
+                }
+            }
+        }
+        best = match best {
+            .Some(prev) => .Some(std.num.min(prev, wait))
+            .None => .Some(wait)
+        }
+    }
+    best
+}
+
 pub fn Runtime.tick_timers(
     mut r: Runtime,
     now: viz.core.Timestamp,
+    mono_now_ns: u64 = 0u64,
 ) -> Vec<(viz.core.Target, viz.core.TimerId)> needs { sql.Db, std.sys.Fs } fails { Error } {
-    r.store.tick_timers(now, mut r.zones)?
+    let .Some(next_due) = r.store.next_timer_due() else { return [] }
+    if next_due.value > now.value { return [] }
+    let needed_tzs: Vec<str> = []
+    for timer in r.store.state.snapshot_view().timers {
+        if timer.kind is .Repeating { tz, .. } {
+            if tz == "UTC" || tz == "Etc/UTC" || r.zones.contains(tz) || r.store.missing_zones.contains(tz) {
+                continue
+            }
+            if r.tz_retry_after.lookup(tz) is .Some(retry_at) && mono_now_ns < retry_at {
+                continue
+            }
+            if !needed_tzs.contains(tz) {
+                needed_tzs.push(tz.clone())
+            }
+        }
+    }
+    for tz in needed_tzs {
+        match load_timezone_cached(mut r.zones, mut r.store.missing_zones, tz) {
+            .Some(_) => {
+                let _ = r.tz_retry_after.remove(tz)
+            }
+            .None => {
+                if r.store.missing_zones.contains(tz) {
+                    let _ = r.tz_retry_after.remove(tz)
+                } else {
+                    r.tz_retry_after.insert(tz.clone(), mono_now_ns.saturating_add(TZ_TRANSIENT_RETRY_NS))
+                }
+            }
+        }
+    }
+    let backed_off: Vec<str> = []
+    for tz in r.tz_retry_after.keys_view() {
+        if r.tz_retry_after.lookup(tz) is .Some(retry_at) && mono_now_ns < retry_at {
+            if !r.store.missing_zones.contains(tz) {
+                backed_off.push(tz.clone())
+            }
+        }
+    }
+    for tz in backed_off {
+        let _ = r.store.missing_zones.insert(tz.clone())
+    }
+    let res = try r.store.tick_timers(now, mut r.zones)
+    for tz in backed_off {
+        let _ = r.store.missing_zones.remove(tz)
+    }
+    res?
 }
 
 pub fn Runtime.drain_wakeups(

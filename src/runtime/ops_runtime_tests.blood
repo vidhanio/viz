@@ -441,6 +441,12 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
             r.store.state.set_commands(t1, .Some(alpha_h.clone()), gen1, [("plan", "create plan"), ("review", "review code")])
             r.store.state.set_commands(t2, .Some(alpha_h.clone()), gen2, [("keep", "untouched")])
             r.store.state.record_task(viz.core.BackgroundTask {
+                id: viz.core.TaskId.parse("task-stale-gen0")?,
+                target: t1, kind: .Tool, title: "Stale previous gen job", status: .Running,
+                harness: .Some(alpha_h.clone()), model: .None, session_gen: viz.core.SessionGen { value: 0 },
+                background: true, cancellable: true, updated_at: viz.core.Timestamp { value: 9 },
+            })
+            r.store.state.record_task(viz.core.BackgroundTask {
                 id: viz.core.TaskId.parse("task-active-1")?,
                 target: t1, kind: .Tool, title: "Running job", status: .Running,
                 harness: .Some(alpha_h.clone()), model: .None, session_gen: gen1,
@@ -500,11 +506,16 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
             assert(r.pending_answers.len() == 1u64 && r.pending_answers[0].0 == t2)
             assert(r.pending_cancels.len() == 1u64 && r.pending_cancels[0].0 == t2)
 
-            // Evicted worker's active task MUST be retired (.Failed, non-cancellable) while t2's stays running & cancellable.
+            // Evicted worker's active tasks across ALL generations MUST be retired (.Failed, non-cancellable)
+            // while t2's stays running & cancellable.
+            let retired_t1_gen0 = false
             let retired_t1 = false
             let running_t2 = false
             for task in r.snapshot_view().tasks {
-                if task.id == viz.core.TaskId.parse("task-active-1")? {
+                if task.id == viz.core.TaskId.parse("task-stale-gen0")? {
+                    assert(task.status == .Failed && !task.cancellable)
+                    retired_t1_gen0 = true
+                } else if task.id == viz.core.TaskId.parse("task-active-1")? {
                     assert(task.status == .Failed && !task.cancellable)
                     retired_t1 = true
                 } else if task.id == viz.core.TaskId.parse("task-active-2")? {
@@ -512,7 +523,7 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
                     running_t2 = true
                 }
             }
-            assert(retired_t1 && running_t2)
+            assert(retired_t1_gen0 && retired_t1 && running_t2)
             // Orphaned idle pending question q1 MUST be withdrawn from State & SQLite while q2 remains pending!
             assert(r.snapshot_view().questions.len() == 1u64 && r.snapshot_view().questions[0].id == q2)
             let q1_id = q1.value
@@ -521,6 +532,206 @@ test "evict_worker funnel clears pending answers, pending cancels, advertised co
             let t1_logs = read_thread_logs(state_dir, t1.thread, 10u64)?
             assert(t1_logs.len() == 1u64)
             assert(t1_logs[0].event == "worker_evicted" && t1_logs[0].detail.contains("reason=test_evict"))
+        }
+    }
+}
+
+@tag("host")
+test "Runtime.drive isolates worker usage persistence failures without aborting unrelated workers" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("vo-usg-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let state_dir = dir.join("st")?
+        std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+        let db_path = std.path.join(state_dir, "viz.db")
+        let sock_path = std.path.join(state_dir, "s")
+        let blob_dir = std.path.join(state_dir, "blobs")
+        let config_path = dir.join("config.toml")?
+        std.sys.write_text(config_path, "[harnesses.alpha]\nprogram = \"sh\"\nargs = [\"-c\", \"sleep 30\"]\nacp_version = 2\n")?
+
+        let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+        let lock = StoreLock.acquire(db_path)?
+        defer StoreLock.release(move lock)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
+            defer Runtime.close(move r)?
+
+            let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+            let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
+            let machine = viz.core.Machine { value: 1 }
+            let alpha_h = viz.core.HarnessName.parse("alpha")?
+            assert(r.submit_internal(viz.core.Command {
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+                machine, intent: .StartThread { title: "UsageFail" },
+            }, viz.core.Timestamp { value: 1 })?.result is .Accepted(_))
+            assert(r.submit_internal(viz.core.Command {
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
+                machine, intent: .StartThread { title: "Healthy" },
+            }, viz.core.Timestamp { value: 2 })?.result is .Accepted(_))
+
+            let job1 = DispatchJob {
+                target: t1,
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 10u64 },
+                revision: viz.core.Revision { value: 10u64 },
+                context_since: viz.core.EntryPos { value: 0 },
+                cwd: r.store.thread_directory(t1),
+                program: "sh",
+                args: ["-c", "sleep 30"],
+                env: [],
+                harness_name: "alpha",
+                model_name: .None,
+                effort_name: .None,
+                effective_selection: viz.core.AgentSelection { harness: .Some(alpha_h.clone()) },
+                instructions: "",
+                pinned: .Some(.V2),
+            }
+            let job2 = DispatchJob {
+                target: t2,
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 11u64 },
+                revision: viz.core.Revision { value: 11u64 },
+                context_since: viz.core.EntryPos { value: 0 },
+                cwd: r.store.thread_directory(t2),
+                program: "sh",
+                args: ["-c", "sleep 30"],
+                env: [],
+                harness_name: "alpha",
+                model_name: .None,
+                effort_name: .None,
+                effective_selection: viz.core.AgentSelection { harness: .Some(alpha_h) },
+                instructions: "",
+                pinned: .Some(.V2),
+            }
+            let workers = Vec.new_linear<Worker>()
+            defer std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
+            let w1 = Worker.launch(job1, viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, WorkerRoutingEnv {})?
+            workers.push_linear(move w1)
+            let w2 = Worker.launch(job2, viz.core.SessionGen { value: 2 }, acp.Version.V2, .None, WorkerRoutingEnv {})?
+            workers.push_linear(move w2)
+            workers[0].record_tokens(acp.Tokens {
+                total_tokens: 15,
+                input_tokens: .Some(10),
+                output_tokens: .Some(5),
+                thought_tokens: .None,
+                cached_read_tokens: .None,
+                cached_write_tokens: .None,
+            })
+            let pool = WarmPool.new(60_000_000_000u64)
+
+            // Force record_usage to fail with Error.Storage.
+            sql"DROP TABLE thread_usage".exec()?
+            let _ = r.drive(mut workers, mut pool, 1_000u64, viz.core.Timestamp { value: 10 }, mut ops)?
+            assert(workers.len_linear() == 2u64)
+
+            let t1_logs = read_thread_logs(state_dir, t1.thread, 10u64)?
+            let saw_warn = false
+            for rec in t1_logs {
+                if rec.event == "usage_persist_failed" && rec.level == .Warn {
+                    saw_warn = true
+                }
+            }
+            assert(saw_warn)
+        }
+    }
+}
+
+@tag("host")
+test "Runtime.dispatch defers new prompt during idle task cancel until side RPC finishes and completes cleanly" {
+    provide { std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("vo-p12-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let state_dir = dir.join("st")?
+        std.sys.Fs.create_dir_mode(state_dir, 0o700)?
+        let db_path = std.path.join(state_dir, "viz.db")
+        let sock_path = std.path.join(state_dir, "s")
+        let blob_dir = std.path.join(state_dir, "blobs")
+        let config_path = dir.join("config.toml")?
+        std.sys.write_text(config_path, "[harnesses.alpha]\nprogram = \"sh\"\nargs = [\"-c\", \"sleep 30\"]\nacp_version = 2\n")?
+
+        let ops = ServerOps.from_file(state_dir, config_path, SystemdBridge.disabled())?
+        let lock = StoreLock.acquire(db_path)?
+        defer StoreLock.release(move lock)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let r = Runtime.open(lock, sock_path, viz.core.Machine { value: 1 }, ops.config.agents, .Some(blob_dir))?
+            defer Runtime.close(move r)?
+
+            let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+            let machine = viz.core.Machine { value: 1 }
+            let alpha_h = viz.core.HarnessName.parse("alpha")?
+            assert(r.submit_internal(viz.core.Command {
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+                machine, intent: .StartThread { title: "IdleCancel" },
+            }, viz.core.Timestamp { value: 1 })?.result is .Accepted(_))
+
+            let thread_cwd = r.store.thread_directory(t1)
+            let job = DispatchJob {
+                target: t1,
+                id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+                revision: viz.core.Revision { value: 1 },
+                context_since: viz.core.EntryPos { value: 0 },
+                cwd: thread_cwd.clone(),
+                program: "sh",
+                args: ["-c", "sleep 30"],
+                env: [],
+                harness_name: "alpha",
+                model_name: .None,
+                effort_name: .None,
+                effective_selection: viz.core.AgentSelection { harness: .Some(alpha_h) },
+                instructions: "",
+                pinned: .Some(.V2),
+            }
+            let workers = Vec.new_linear<Worker>()
+            defer std.Vec.drain_with(move workers) { move worker => Worker.close(move worker) }
+            let w = Worker.launch(job, viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, WorkerRoutingEnv {})?
+            workers.push_linear(move w)
+            let _ = workers[0].protocol.initialize(.V2)?
+            let _ = workers[0].protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"info\":{\"name\":\"t\",\"version\":\"2\"},\"capabilities\":{\"session\":{}}}}")?
+            let _ = workers[0].protocol.open(thread_cwd, .None)?
+            let _ = workers[0].protocol.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")?
+            workers[0].ready = true
+            workers[0].binding = .Some(Binding {
+                program: "sh",
+                cwd: thread_cwd,
+                version: 2u64,
+                session: acp.SessionId { value: "s1" },
+                harness: "alpha",
+            })
+            // Start an idle background task cancellation side RPC (delayed response).
+            workers[0].cancel_task(viz.core.TaskId.parse("bg-1")?, .Tool)?
+            assert(workers[0].cancelling_task.is_some() && workers[0].protocol.has_side_pending())
+            let pool = WarmPool.new(60_000_000_000u64)
+
+            // Submit a new prompt while the idle task cancel RPC is still in flight.
+            let send_op = viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 }
+            assert(r.submit_internal(viz.core.Command {
+                id: send_op,
+                machine,
+                intent: .Send { thread: t1.thread, prompt: "after-cancel" },
+            }, viz.core.Timestamp { value: 2 })?.result is .Accepted(_))
+
+            let next_gen: u64 = 2u64
+            // MUST defer without attempting, evicting, or interrupting!
+            assert(!(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 3 }, mut next_gen, mut ops)?))
+            assert(!(r.attempted(send_op)))
+            assert(workers.len_linear() == 1u64)
+            assert(r.snapshot_view().turns[0].status == .Accepted)
+
+            // Delayed cancel response arrives -> side RPC clears cleanly.
+            workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n")?
+            let _ = r.drive(mut workers, mut pool, 4_000u64, viz.core.Timestamp { value: 4 }, mut ops)?
+            assert(workers[0].cancelling_task.is_none() && !(workers[0].protocol.has_side_pending()))
+
+            // Now dispatch proceeds on the same warm worker and completes cleanly!
+            assert(r.dispatch(mut workers, mut pool, viz.core.Timestamp { value: 5 }, mut next_gen, mut ops)?)
+            assert(r.attempted(send_op))
+            assert(workers.len_linear() == 1u64 && workers[0].active.is_some())
+
+            workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"messageId\":\"u1\"}}\n")?
+            workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}}}\n")?
+            let _ = r.drive(mut workers, mut pool, 5_500u64, viz.core.Timestamp { value: 5 }, mut ops)?
+            workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"ok\"}}}}\n")?
+            workers[0].frames.feed("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}\n")?
+            let _ = r.drive(mut workers, mut pool, 6_000u64, viz.core.Timestamp { value: 6 }, mut ops)?
+            assert(r.snapshot_view().turns[0].status == .Completed)
         }
     }
 }

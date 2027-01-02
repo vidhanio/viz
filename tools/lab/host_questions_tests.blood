@@ -142,3 +142,88 @@ test "questions, deferral, background tasks, cancellation, provenance, and liter
         proc_shutdown_server(move s2, cfg, "")?
     }
 }
+
+@tag("process")
+test "model switch from m1 to m2 retires previous generation tasks before worker eviction" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vb-gen-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+        let bash = proc_bash()?
+
+        let persist_agent = std.path.join(cfg.root, "persist-agent")
+        let script = "#!$bash\n"
+        script.push("""
+while IFS= read -r line; do
+  id=$$(printf '%s' "$$line" | sed -n 's/.*"id":\\([0-9]*\\).*/\\1/p')
+  case "$$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":2,"info":{"name":"persist","version":"1"},"capabilities":{"session":{}}}}\\n' "$$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","configOptions":[{"id":"model","category":"model","name":"Model","type":"select","currentValue":"m1","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]}]}}\\n' "$$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      val=$$(printf '%s' "$$line" | sed -n 's/.*"value":"\\([^"]*\\)".*/\\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","category":"model","name":"Model","type":"select","currentValue":"%s","options":[{"value":"m1","name":"M1"},{"value":"m2","name":"M2"}]}]}}\\n' "$$id" "$$val"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"messageId":"u1"}}\\n' "$$id"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"running"}}}\\n'
+      case "$$line" in
+        *start-bg*)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"tool-m1","title":"Long bg task","status":"running"}}}\\n'
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"started"}}}}\\n'
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"switched"}}}}\\n'
+          ;;
+      esac
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}\\n'
+      ;;
+  esac
+done
+""")
+        proc_write_exec(persist_agent, script)?
+        let enc_agent = std.json.encode(persist_agent)
+        std.sys.write_text(
+            cfg.config,
+            "default_harness = \"alpha\"\n\n[sessions]\nidle_timeout = \"500ms\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nacp_version = 2\nmodels = [\"m1\", \"m2\"]\ndefault_model = \"m1\"\n",
+        )?
+
+        let s = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            let t1 = proc_cli(cfg, ["thread", "create", "ModelRetire", "--model", "m1"])?.trim()
+            assert(proc_cli(cfg, ["send", t1.clone(), "start-bg"])? == "started\n")
+
+            // Verify background task is running and cancellable on m1.
+            proc_wait_cancellable_tool(cfg, t1, "tool-m1")?
+
+            // Switch to m2 with no new tasks, then wait for idle eviction.
+            let _ = proc_cli(cfg, ["thread", "set", t1.clone(), "--model", "m2"])?
+            assert(proc_cli(cfg, ["send", t1.clone(), "on-m2"])? == "switched\n")
+
+            let log_path = std.path.join(cfg.state, "logs/thread-$t1.jsonl")
+            let evicted = std.r#test.wait_until(std.time.seconds(5), std.time.millis(25)) {
+                let raw: Option<str> = try std.sys.Fs.read_text(log_path)
+                if raw is .Some(text) { text.contains("worker_evicted") } else { false }
+            }
+            assert(evicted)
+
+            // Zero running or cancellable tasks remain after switching model and evicting worker.
+            let tasks_json = proc_cli(cfg, ["tasks", t1.clone(), "--json"])?
+            let tc = std.json.Cursor.new(tasks_json).field("tasks")?
+            let saw_task = false
+            while tc.next_elem()? is .Some(el) {
+                saw_task = true
+                assert(el.field("status")?.as_str()? != "running")
+                assert(!(el.field("cancellable")?.as_bool()?))
+            }
+            assert(saw_task)
+            server
+        }
+        proc_shutdown_server(move s, cfg, "")?
+    }
+}
