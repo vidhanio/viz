@@ -1029,3 +1029,174 @@ test "Wave S7B: long-poll Request.Next holds until delta arrives or deadline exp
         }
     }
 }
+
+priv shareable service CutHostFs {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError };
+    fn remove(path: str) fails { std.sys.IoError };
+}
+
+priv layer HostFsAdapter(): CutHostFs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+}
+
+priv layer SplitCutFs(sock_dir: str): std.sys.Fs needs { std.sys.Fs, CutHostFs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.starts_with(sock_dir) { CutHostFs.stat(path)? } else { std.sys.Fs.stat(path)? }
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.starts_with(sock_dir) { CutHostFs.remove(path)? } else { std.sys.Fs.remove(path)? }
+    }
+    ..
+}
+
+priv fn cut_io_err(path: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Other { code: std.sim.CUT_ERRNO }, path: path.clone() }
+}
+
+priv fn cut_cmd(seq: u64, move intent: viz.core.Intent) -> viz.core.Command {
+    viz.core.Command {
+        id: viz.core.Operation { session: viz.core.SessionId { value: 77u64 }, sequence: seq },
+        machine: viz.core.Machine { value: 77u64 },
+        intent,
+    }
+}
+
+priv fn cut_setup_store(db_path: str, sock_path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.runtime.Error, sql.Error } {
+    let proj_dir = "/cut-proj"
+    if (try std.path.parent(db_path)) is .Ok(db_dir) {
+        std.sys.Fs.make_dir_all(db_dir)?
+    }
+    std.sys.Fs.make_dir_all(proj_dir)?
+    let lock = viz.runtime.StoreLock.acquire(db_path)?
+    defer viz.runtime.StoreLock.release(move lock)
+    provide { sql.sqlite.Open(db_path, .{ busy_ms: 0u64, trusted: true }) } {
+        let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 77u64 })?
+        defer { let _ = try viz.runtime.Runtime.close(move r) }
+        let p_reply = r.submit_internal(cut_cmd(1u64, .NewProject { name: "SeedProj", cwd: proj_dir }), viz.core.Timestamp { value: 1u64 })?
+        let .Some(.Project(pid)) = p_reply.allocated else { fail viz.runtime.Error.Storage }
+        let lead = for t in r.snapshot_view().catalog.threads {
+            if t.target.project == .Some(pid) && t.kind == .Lead { break t.target }
+        } else {
+            fail viz.runtime.Error.Storage
+        }
+        let s_reply = r.submit_internal(cut_cmd(2u64, .Send { thread: lead.thread, prompt: "seed-prompt" }), viz.core.Timestamp { value: 2u64 })?
+        if !(s_reply.result is .Accepted(_)) { fail viz.runtime.Error.Storage }
+    }
+}
+
+priv fn cut_run_commits(db_path: str, sock_path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, viz.runtime.Error, sql.Error, std.Malformed } {
+    let lock = viz.runtime.StoreLock.acquire(db_path)?
+    defer viz.runtime.StoreLock.release(move lock)
+    provide { sql.sqlite.Open(db_path, .{ busy_ms: 0u64, trusted: true }) } {
+        let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 77u64 })?
+        defer { let _ = try viz.runtime.Runtime.close(move r) }
+        let p_reply = r.submit_internal(cut_cmd(3u64, .NewProject { name: "CutProj", cwd: "/cut-proj" }), viz.core.Timestamp { value: 3u64 })?
+        let .Some(.Project(pid)) = p_reply.allocated else { fail viz.runtime.Error.Storage }
+        let cut_lead = for t in r.snapshot_view().catalog.threads {
+            if t.target.project == .Some(pid) && t.kind == .Lead { break t.target }
+        } else {
+            fail viz.runtime.Error.Storage
+        }
+        let s_reply = r.submit_internal(cut_cmd(4u64, .Send { thread: cut_lead.thread, prompt: "cut-turn" }), viz.core.Timestamp { value: 4u64 })?
+        if !(s_reply.result is .Accepted(_)) { fail viz.runtime.Error.Storage }
+        let ops_ref = viz.core.ConnectorRef { kind: .Discord, profile: viz.core.ConnectorProfile.parse("ops")? }
+        let b_reply = r.submit_internal(cut_cmd(5u64, .CreateBot {
+            project: .None,
+            title: "CutBot",
+            cwd: "",
+            instructions: "cut-ops",
+            connectors: [ops_ref],
+        }), viz.core.Timestamp { value: 5u64 })?
+        if !(b_reply.result is .Accepted(_)) { fail viz.runtime.Error.Storage }
+    }
+}
+
+priv fn cut_verify_store(db_path: str, sock_path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net } {
+    let lock_opt: Option<viz.runtime.StoreLock> = try viz.runtime.StoreLock.acquire(db_path)
+    let .Some(lock) = lock_opt else { return false }
+    defer viz.runtime.StoreLock.release(move lock)
+    let ok: Option<bool> = try {
+        // Untrusted open runs bsqlite's full B-tree/freelist admission walk, plus explicit integrity_check.
+        provide { sql.sqlite.Open(db_path, .{ busy_ms: 0u64 }) } {
+            let ic = sql"PRAGMA integrity_check".scalar<str>()?
+            if ic != "ok" { return false }
+            let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 77u64 })?
+            defer { let _ = try viz.runtime.Runtime.close(move r) }
+            let snap = r.snapshot_view()
+
+            // Baseline state from setup() must ALWAYS survive intact.
+            let has_seed_proj = snap.catalog.projects.any { p => p.name == "SeedProj" }
+            let has_seed_turn = snap.turns.any { t => t.prompt == "seed-prompt" }
+            if !has_seed_proj || !has_seed_turn { return false }
+
+            // Each commit in run() is an atomic SQLite transaction, so recovered state must
+            // be an exact consistent prefix of: Seed -> CutProj(+Lead) -> cut-turn -> CutBot+discord:ops.
+            let has_cut_proj = snap.catalog.projects.any { p => p.name == "CutProj" }
+            let has_cut_turn = snap.turns.any { t => t.prompt == "cut-turn" }
+            let has_cut_bot = snap.catalog.threads.any { t => t.title == "CutBot" && t.kind == .Bot }
+            let .Ok(ops_ref) = try viz.core.ConnectorRef.parse("discord:ops") else { return false }
+            let ops_binding = r.find_thread_for_connector(ops_ref)
+
+            let n_proj = snap.catalog.projects.len()
+            let n_threads = snap.catalog.threads.len()
+            let n_turns = snap.turns.len()
+            if has_cut_bot != ops_binding.is_some() { return false }
+            if n_proj == 1u64 {
+                return !has_cut_proj && !has_cut_turn && !has_cut_bot && n_threads == 1u64 && n_turns == 1u64
+            }
+            if n_proj != 2u64 || !has_cut_proj { return false }
+            if !has_cut_turn {
+                return !has_cut_bot && n_threads == 2u64 && n_turns == 1u64
+            }
+            if !has_cut_bot {
+                return n_threads == 2u64 && n_turns == 2u64
+            }
+            let .Some((bound_target, _)) = ops_binding else { return false }
+            let bound_is_cut_bot = snap.catalog.threads.any { t => t.target == bound_target && t.title == "CutBot" && t.kind == .Bot }
+            n_threads == 3u64 && n_turns == 2u64 && bound_is_cut_bot
+        }
+    }
+    ok ?? false
+}
+
+priv layer RuntimeCutTarget(db_path: str, sock_path: str): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net } {
+    fn setup() fails { std.sys.IoError } {
+        let ok: Option<()> = try cut_setup_store(db_path, sock_path)
+        if ok.is_none() { fail cut_io_err(db_path) }
+    }
+    fn run() fails { std.sys.IoError } {
+        let ok: Option<()> = try cut_run_commits(db_path, sock_path)
+        if ok.is_none() { fail cut_io_err(db_path) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        cut_verify_store(db_path, sock_path)
+    }
+}
+
+@tag("host")
+@timeout(ms: 120_000)
+test "SQLite Runtime commits recover cleanly across every SimDisk crash cut" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Unix.Live, std.sys.Net.Live } {
+        let dir = std.r#test.TempDir.with_prefix("vsc-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sock_dir = dir.path()
+        let sock_path = dir.join("s")?
+        let db_path = "/cut-sqlite/viz.db"
+        provide { HostFsAdapter() } {
+            provide { std.sim.SimDisk() } {
+                provide { std.sys.SimFs } {
+                    provide { SplitCutFs(sock_dir) } {
+                        provide { RuntimeCutTarget(db_path, sock_path) } {
+                            let sweep = std.sim.sim_fs_cut_sweep()?
+                            assert sweep.baseline()
+                            assert sweep.edges() > 0u64
+                            assert sweep.checks() > 0u64
+                            assert sweep.passed()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

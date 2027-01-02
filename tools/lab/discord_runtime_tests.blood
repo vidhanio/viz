@@ -150,17 +150,6 @@ priv layer DrtLocalTransport(net: std.sync.Shared<std.sync.Mutex<DrtLocalNet>>):
     }
 }
 
-priv layer DrtEnvLayer(env: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): std.sys.Env {
-    fn var(name: str) -> Option<str> { env.with_mutex { st => st.lookup(name) } }
-    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
-        env.with_mutex { st => st.lookup(name).map { move v => std.bytes.Bytes.from_vec(std.bytes.of_str(v)) } }
-    }
-    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
-    fn arg(_i: u64) -> Option<str> { .None }
-    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
-    fn hostname() -> str fails { std.sys.IoError } { "drt-host" }
-}
-
 priv fn drt_ts(sec: u64) -> viz.core.Timestamp {
     viz.core.Timestamp { value: 1_700_000_000_000_000_000u64 + sec * 1_000_000_000u64 }
 }
@@ -171,12 +160,6 @@ priv fn drt_cmd(seq: u64, move intent: viz.core.Intent) -> viz.core.Command {
         machine: viz.core.Machine { value: 1u64 },
         intent,
     }
-}
-
-priv fn drt_make_env(pairs: [(str, str)]) -> std.sync.Shared<std.sync.Mutex<Map<str, str>>> {
-    let env_map = Map.new<str, str>()
-    for (k, v) in pairs { env_map.insert(k.clone(), v.clone()) }
-    std.sync.Shared.new<std.sync.Mutex<Map<str, str>>>(std.sync.Mutex.new(move env_map))
 }
 
 priv fn drt_handshake(mut d: viz.runtime.DiscordDriver, mut r: viz.runtime.Runtime, ops: viz.runtime.ServerOps, mut now_ns: u64) needs { viz.runtime.DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { viz.runtime.Error } {
@@ -254,9 +237,6 @@ test "discord driver: missing token degrades cleanly and refuses RPCs" {
     let local = ld_new()
     let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
-    let env_shared = drt_make_env([])
-    defer std.sync.Shared.release_mutex(move env_shared)
-
     let cfg = """
 harness = "/bin/agent"
 [connectors.discord.ops]
@@ -279,7 +259,7 @@ allowed_channels = ["300"]
         std.sys.Random.Fixed,
         std.sys.Unix.Live,
         std.sys.Net.Live,
-        DrtEnvLayer(env_shared),
+        std.sys.Env.Test,
         DrtLocalTransport(net_shared),
         sql.sqlite.Open(db_path, .{}),
     } {
@@ -332,9 +312,6 @@ test "discord driver: gateway handshake, op7 close 4000 resume, dedup, access po
 
     let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
-    let env_shared = drt_make_env([("OPS_TOKEN", tok_raw)])
-    defer std.sync.Shared.release_mutex(move env_shared)
-
     let cfg = """
 harness = "/bin/agent"
 [connectors.discord]
@@ -362,10 +339,11 @@ allow_dm = true
         std.sys.Random.Fixed,
         std.sys.Unix.Live,
         std.sys.Net.Live,
-        DrtEnvLayer(env_shared),
+        std.sys.Env.Test,
         DrtLocalTransport(net_shared),
         sql.sqlite.Open(db_path, .{}),
     } {
+        std.sys.Env.Test.set("OPS_TOKEN", tok_raw)
         let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 })?
         defer { let _ = try viz.runtime.Runtime.close(move r) }
         let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
@@ -444,8 +422,6 @@ test "discord driver: handshake timeout closes with Reconnect (4000) and reconne
     ld_add_bot(mut local, bot_uid, "ops-bot", tok)
     let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
-    let env_shared = drt_make_env([("OPS_TOKEN", tok.expose().to_owned())])
-    defer std.sync.Shared.release_mutex(move env_shared)
 
     let cfg = """
 harness = "/bin/agent"
@@ -469,10 +445,11 @@ allowed_channels = ["300"]
         std.sys.Random.Fixed,
         std.sys.Unix.Live,
         std.sys.Net.Live,
-        DrtEnvLayer(env_shared),
+        std.sys.Env.Test,
         DrtLocalTransport(net_shared),
         sql.sqlite.Open(db_path, .{}),
     } {
+        std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
         let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 })?
         defer { let _ = try viz.runtime.Runtime.close(move r) }
         let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
@@ -508,8 +485,6 @@ test "discord driver: explicit RPCs handle shared 429 retry, attachment upload, 
     ld_add_channel(mut local, ch_ops, "ops")
     let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
-    let env_shared = drt_make_env([("OPS_TOKEN", tok.expose().to_owned())])
-    defer std.sync.Shared.release_mutex(move env_shared)
 
     let cfg = """
 harness = "/bin/agent"
@@ -534,10 +509,11 @@ allowed_channels = ["300"]
         std.sys.Random.Fixed,
         std.sys.Unix.Live,
         std.sys.Net.Live,
-        DrtEnvLayer(env_shared),
+        std.sys.Env.Test,
         DrtLocalTransport(net_shared),
         sql.sqlite.Open(db_path, .{}),
     } {
+        std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
         let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 }, viz.core.AgentCatalog {}, .Some(blob_dir))?
         defer { let _ = try viz.runtime.Runtime.close(move r) }
         let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
@@ -645,8 +621,6 @@ test "discord driver: idle Ready session has 41.25s heartbeat deadline (not 20ms
     ld_add_channel(mut local, ch_ops, "ops")
     let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
-    let env_shared = drt_make_env([("OPS_TOKEN", tok.expose().to_owned())])
-    defer std.sync.Shared.release_mutex(move env_shared)
 
     let cfg = """
 harness = "/bin/agent"
@@ -670,10 +644,11 @@ allowed_channels = ["300"]
         std.sys.Random.Fixed,
         std.sys.Unix.Live,
         std.sys.Net.Live,
-        DrtEnvLayer(env_shared),
+        std.sys.Env.Test,
         DrtLocalTransport(net_shared),
         sql.sqlite.Open(db_path, .{}),
     } {
+        std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
         let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 })?
         defer { let _ = try viz.runtime.Runtime.close(move r) }
         let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
@@ -725,8 +700,6 @@ test "discord driver: project Lead binds connector, receives inbound messages, a
     ld_add_channel(mut local, ch_ops, "ops")
     let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
-    let env_shared = drt_make_env([("OPS_TOKEN", tok.expose().to_owned())])
-    defer std.sync.Shared.release_mutex(move env_shared)
 
     let cfg = """
 harness = "/bin/agent"
@@ -751,10 +724,11 @@ allowed_channels = ["300"]
         std.sys.Random.Fixed,
         std.sys.Unix.Live,
         std.sys.Net.Live,
-        DrtEnvLayer(env_shared),
+        std.sys.Env.Test,
         DrtLocalTransport(net_shared),
         sql.sqlite.Open(db_path, .{}),
     } {
+        std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
         let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 })?
         defer { let _ = try viz.runtime.Runtime.close(move r) }
         let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
@@ -826,8 +800,6 @@ test "discord driver: expired RPC retry while bot is disconnected does not busy-
     ld_add_channel(mut local, ch_ops, "ops")
     let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
     defer std.sync.Shared.release_mutex(move net_shared)
-    let env_shared = drt_make_env([("OPS_TOKEN", tok.expose().to_owned())])
-    defer std.sync.Shared.release_mutex(move env_shared)
 
     let cfg = """
 harness = "/bin/agent"
@@ -851,10 +823,11 @@ allowed_channels = ["300"]
         std.sys.Random.Fixed,
         std.sys.Unix.Live,
         std.sys.Net.Live,
-        DrtEnvLayer(env_shared),
+        std.sys.Env.Test,
         DrtLocalTransport(net_shared),
         sql.sqlite.Open(db_path, .{}),
     } {
+        std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
         let r = viz.runtime.Runtime.open(lock, sock_path, viz.core.Machine { value: 1u64 })?
         defer { let _ = try viz.runtime.Runtime.close(move r) }
         let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?

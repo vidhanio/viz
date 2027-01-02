@@ -479,9 +479,6 @@ test "Phase 3a Scenario 2: persistent SQLite timer + paused bot + LocalDiscordTr
     )
     defer std.sync.Shared.release_mutex(move net_shared)
 
-    let env_shared = drt_make_env([("OPS_DISCORD_TOKEN", tok_raw.clone())])
-    defer std.sync.Shared.release_mutex(move env_shared)
-
     let cfg_toml = """
 harness = "/bin/agent"
 
@@ -523,9 +520,10 @@ allowed_channels = ["300"]
             std.sys.Net.Live,
             std.sys.Poll.Live,
             std.tasks.PoolTasks,
-            DrtEnvLayer(env_shared),
+            std.sys.Env.Test,
             DrtLocalTransport(net_shared),
         } {
+            std.sys.Env.Test.set("OPS_DISCORD_TOKEN", tok_raw)
             // --- Boot 1: Bind bot 1:1 to Discord ops, attach one-shot & repeating timers, pause, verify suppression ---
             {
                 let lock = viz.runtime.StoreLock.acquire(db_path)?

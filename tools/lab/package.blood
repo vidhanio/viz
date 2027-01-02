@@ -1,7 +1,7 @@
 Package {
     name: "lab"
-    caps: [.Env, .Stdio, .Fs]
-    test_caps: [.Net, .Clock, .Random, .Process, .Scheduler]
+    caps: [.Env, .Stdio, .Fs, .Clock, .Random]
+    test_caps: [.Net, .Process, .Scheduler]
     test_deps: [
         Dep { name: "verify", source: .Blood }
         Dep { name: "discord" }

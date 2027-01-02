@@ -1,13 +1,22 @@
 namespace lab
 
-// Switchblade-style replayable, delta-shrinking ASCII-opcode simulator driving REAL
-// `viz.core.server.State` + 2 `viz.core.client.Client`s across create/send/chunk/queue/
-// steer/stop/complete/question/answer/timer/wipe/delete/disconnect/gap/ring-overflow/sync.
+// Replayable, ShortLex-shrinking simulation driving REAL `viz.core.server.State` + 2
+// `viz.core.client.Client`s via `verify.simulate_with`, `std.Tape`, `ReachTracker`, and
+// `verify.swarm_fault_mask` across create/send/chunk/queue/steer/stop/complete/question/
+// answer/timer/wipe/delete/disconnect/gap/ring-overflow/sync.
 //
-// Set `VIZ_SIM_REPLAY=<opcodes>` to replay any shrunk failing trace deterministically!
+// Set `VIZ_SIM_REPLAY=<bt1_token>` to replay any shrunk failing trace strictly.
 
-priv const SIM_OPCODES: str = "CSKEXQPTUAVMWDNO12BG"
 priv const SIM_MACHINE: viz.core.Machine = viz.core.Machine { value: 1 }
+priv const SIM_OP_COUNT: u64 = 20u64
+priv const SIM_FAULT_RING_OVERFLOW: u64 = 0u64
+priv const SIM_FAULT_DISCONNECT: u64 = 1u64
+priv const SIM_FAULT_GAP: u64 = 2u64
+priv const SIM_FAULT_IDEMPOTENT_RETRY: u64 = 3u64
+priv const SIM_FAULT_COUNT: u64 = 4u64
+priv const SIM_TRIALS: u64 = 128u64
+priv const SIM_STEPS: u64 = 48u64
+priv const SIM_SEED: u64 = 0x7125_51A8_2026u64
 
 @derive(Eq)
 priv struct SimFailure {
@@ -143,31 +152,38 @@ priv fn sim_check_invariants(w: SimWorld, prev_rev: u64, prev_seq: u64) -> Optio
     .None
 }
 
-priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
+priv fn sim_fail(mut rt: verify.ReachTracker, kind: str, move detail: str) -> verify.Check {
+    let _ = rt.always("no_invariant_violation", false)
+    .Fail { op: kind.clone(), kind: .Custom(kind.clone()), detail }
+}
+
+priv fn sim_run_tape(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let faults = verify.swarm_fault_mask(mut t, SIM_FAULT_COUNT)
     let w = SimWorld.new()
-    for i in 0u64..script.len() {
-        let op = script.byte(i)
+    for i in 0u64..SIM_STEPS {
+        let op = t.pick(SIM_OP_COUNT)
         let prev_rev = w.server.snapshot_view().revision.value
         let prev_seq = w.server.snapshot_view().sync_seq.value
 
         match op {
-            'C' => {
+            0u64 => {
                 if w.threads.len() < 3 {
                     let cmd = w.c1.issue(.StartThread { title: "T-${w.now}" })
-                    match sim_submit(mut w, cmd, i % 2 == 0) {
+                    let check_retry = faults.enabled(SIM_FAULT_IDEMPOTENT_RETRY) && i % 2 == 0
+                    match sim_submit(mut w, cmd, check_retry) {
                         .Ok(c) => {
                             let alloc = c.reply.allocated
                             w.c1.receive(move c.reply)
-                            if alloc is .Some(.Thread(t)) { w.threads.push(t) }
+                            if alloc is .Some(.Thread(th)) { w.threads.push(th) }
                         }
-                        .Err(f) => return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
+                        .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                     }
                 }
             }
-            'S' => {
+            1u64 => {
                 if sim_pick_target(w, i) is .Some(target) {
                     let cmd = w.c1.issue(.Send { thread: target.thread, prompt: "p-${w.now}" })
-                    match sim_submit(mut w, cmd.clone(), true) {
+                    match sim_submit(mut w, cmd.clone(), faults.enabled(SIM_FAULT_IDEMPOTENT_RETRY)) {
                         .Ok(c) => {
                             let disp = c.reply.disposition
                             w.c1.receive(move c.reply)
@@ -180,16 +196,16 @@ priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
                                 }
                             }
                         }
-                        .Err(f) => return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
+                        .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                     }
                 }
             }
-            'K' => {
+            2u64 => {
                 if sim_pick_target(w, i) is .Some(target) {
                     if w.active.lookup(target.thread) is .Some(owner) {
                         if (try lab_advance(mut w.server, owner, .Chunk(std.text.repeat("z", 40_000)))).is_ok() {
-                            for t in w.server.snapshot_view().turns {
-                                if t.id == owner.id && t.output.len() >= 40_000 {
+                            for tr in w.server.snapshot_view().turns {
+                                if tr.id == owner.id && tr.output.len() >= 40_000 {
                                     w.cov.chunks_truncated += 1
                                     break
                                 }
@@ -198,7 +214,7 @@ priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
                     }
                 }
             }
-            'E' => {
+            3u64 => {
                 if sim_pick_target(w, i) is .Some(target) {
                     if w.active.remove(target.thread) is .Some(owner) {
                         if (try lab_advance(mut w.server, owner, .Completed)).is_ok() {
@@ -207,7 +223,7 @@ priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
                     }
                 }
             }
-            'X' => {
+            4u64 => {
                 if sim_pick_target(w, i) is .Some(target) {
                     if w.active.remove(target.thread) is .Some(owner) {
                         match sim_submit(mut w, w.c1.issue(.Stop { thread: target.thread })) {
@@ -216,19 +232,19 @@ priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
                                     w.cov.turns_stopped += 1
                                 }
                             }
-                            .Err(f) => return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
+                            .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                         }
                     }
                 }
             }
-            'Q' => {
+            5u64 => {
                 if sim_pick_target(w, i) is .Some(target) {
                     if sim_submit(mut w, w.c1.issue(.Queue { thread: target.thread, prompt: "q-${w.now}" })) is .Err(f) {
-                        return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
+                        return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                     }
                 }
             }
-            'P' => {
+            6u64 => {
                 if sim_pick_target(w, i) is .Some(target) {
                     let qs = w.server.snapshot_view().queue_for(target)
                     if !qs.is_empty() {
@@ -239,19 +255,19 @@ priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
                                     w.cov.queue_promoted += 1
                                 }
                             }
-                            .Err(f) => return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
+                            .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                         }
                     }
                 }
             }
-            'T' => {
+            7u64 => {
                 if sim_pick_target(w, i) is .Some(target) {
                     if sim_submit(mut w, w.c1.issue(.TakeBack { thread: target.thread, id: .None })) is .Err(f) {
-                        return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
+                        return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                     }
                 }
             }
-            'U' => {
+            8u64 => {
                 if sim_pick_target(w, i) is .Some(target) {
                     w.now += 1
                     let _ = try lab_ask_question(mut w.server, target, .Permission {
@@ -260,19 +276,19 @@ priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
                     }, viz.core.Timestamp { value: w.now })
                 }
             }
-            'A' => {
+            9u64 => {
                 let qs = w.server.snapshot_view().questions
                 for q in qs {
                     if w.c1.answer(q.target, q.id, .AllowOption("yes")) is .Some(cmd) {
-                        match sim_submit(mut w, cmd, true) {
+                        match sim_submit(mut w, cmd, faults.enabled(SIM_FAULT_IDEMPOTENT_RETRY)) {
                             .Ok(c) => if c.reply.result is .Accepted(_) { w.cov.questions_answered += 1 }
-                            .Err(f) => return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
+                            .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                         }
                     }
                     break
                 }
             }
-            'V' => {
+            10u64 => {
                 let qs = w.server.snapshot_view().questions
                 for q in qs {
                     if (try w.server.plan_withdraw_question(q.target, q.id)) is .Ok(plan) {
@@ -281,7 +297,7 @@ priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
                     break
                 }
             }
-            'M' => {
+            11u64 => {
                 if sim_pick_target(w, i) is .Some(target) {
                     let due = viz.core.Timestamp { value: w.now + 5 }
                     match sim_submit(mut w, w.c1.issue(.AddTimerOnce { thread: target.thread, due_at: due, prompt: "tick" })) {
@@ -292,31 +308,31 @@ priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
                                 }
                             }
                         }
-                        .Err(f) => return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
+                        .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                     }
                 }
             }
-            'W' => {
+            12u64 => {
                 if sim_pick_target(w, i) is .Some(target) && !w.active.contains(target.thread) {
                     match sim_submit(mut w, w.c1.issue(.Wipe(target.thread))) {
                         .Ok(c) => if c.reply.result is .Accepted(_) { w.cov.threads_wiped += 1 }
-                        .Err(f) => return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
+                        .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                     }
                 }
             }
-            'D' => {
+            13u64 => {
                 if sim_pick_target(w, i) is .Some(target) && !w.active.contains(target.thread) {
                     let rev = w.server.snapshot_view().revision
                     match sim_submit(mut w, w.c1.issue(.Delete { target: .Thread(target.thread), seen: rev })) {
                         .Ok(c) => if c.reply.result is .Accepted(_) {
-                            w.threads = w.threads.filter { t => t != target }
+                            w.threads = w.threads.filter { th => th != target }
                             w.cov.threads_deleted += 1
                         }
-                        .Err(f) => return (.Some(SimFailure { kind: f.kind, detail: "${f.detail} at step $i" }), w.cov)
+                        .Err(f) => return sim_fail(mut rt, f.kind, "${f.detail} at step $i")
                     }
                 }
             }
-            'N' => {
+            14u64 => {
                 if sim_pick_target(w, i) is .Some(target) {
                     w.now += 1
                     w.server.record_notice(viz.core.NoticeEntry {
@@ -324,22 +340,24 @@ priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
                     })
                 }
             }
-            'O' => {
-                if sim_pick_target(w, i) is .Some(target) {
-                    for k in 0..(viz.core.DELTA_RING_CAPACITY + 2) {
-                        w.now += 1
-                        w.server.record_notice(viz.core.NoticeEntry {
-                            target, severity: .Output, title: "ov-$k", created_at: viz.core.Timestamp { value: w.now },
-                        })
+            15u64 => {
+                if faults.enabled(SIM_FAULT_RING_OVERFLOW) {
+                    if sim_pick_target(w, i) is .Some(target) {
+                        for k in 0..(viz.core.DELTA_RING_CAPACITY + 2) {
+                            w.now += 1
+                            w.server.record_notice(viz.core.NoticeEntry {
+                                target, severity: .Output, title: "ov-$k", created_at: viz.core.Timestamp { value: w.now },
+                            })
+                        }
                     }
                 }
             }
-            '1' => {
+            16u64 => {
                 if !sim_sync_client(w, mut w.c1, mut w.cov) {
-                    return (.Some(SimFailure { kind: "c1_sync_failed", detail: "c1 sync failed at step $i" }), w.cov)
+                    return sim_fail(mut rt, "c1_sync_failed", "c1 sync failed at step $i")
                 }
             }
-            '2' => {
+            17u64 => {
                 let was_disconnected = w.c2_disconnected
                 let was_gap = w.c2_gap_injected
                 if was_disconnected {
@@ -347,7 +365,7 @@ priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
                     w.c2_disconnected = false
                 }
                 if !sim_sync_client(w, mut w.c2, mut w.cov) {
-                    return (.Some(SimFailure { kind: "c2_sync_failed", detail: "c2 sync failed at step $i" }), w.cov)
+                    return sim_fail(mut rt, "c2_sync_failed", "c2 sync failed at step $i")
                 }
                 if was_disconnected { w.cov.disconnects_recovered += 1 }
                 if was_gap {
@@ -356,84 +374,77 @@ priv fn sim_run_script(script: str) -> (Option<SimFailure>, SimCoverage) {
                 }
                 if !w.c1.needs_snapshot() && w.c1.snapshot().sync_seq == w.c2.snapshot().sync_seq {
                     if w.c1.snapshot() != w.c2.snapshot() {
-                        return (.Some(SimFailure { kind: "dual_client_drift", detail: "c1 != c2 at equal sync_seq at step $i" }), w.cov)
+                        return sim_fail(mut rt, "dual_client_drift", "c1 != c2 at equal sync_seq at step $i")
                     }
                     w.cov.dual_client_synced += 1
                 }
             }
-            'B' => {
-                if !w.c2_disconnected {
+            18u64 => {
+                if faults.enabled(SIM_FAULT_DISCONNECT) && !w.c2_disconnected {
                     w.c2.disconnect()
                     w.c2_disconnected = true
                     w.c2_gap_injected = false
                     if !w.c2.needs_snapshot() {
-                        return (.Some(SimFailure { kind: "disconnect_no_resync", detail: "disconnect did not mark needs_snapshot at step $i" }), w.cov)
+                        return sim_fail(mut rt, "disconnect_no_resync", "disconnect did not mark needs_snapshot at step $i")
                     }
                 }
             }
-            'G' => {
-                if !w.c2_disconnected && !w.c2.needs_snapshot() {
+            19u64 => {
+                if faults.enabled(SIM_FAULT_GAP) && !w.c2_disconnected && !w.c2.needs_snapshot() {
                     let cur = w.c2.snapshot().sync_seq
                     let rev = w.c2.snapshot().revision.next()
                     w.c2.apply_events(viz.core.SyncSeq { value: cur.value + 2 }, viz.core.SyncSeq { value: cur.value + 3 }, [viz.core.Delta.Revision(rev)])
                     if !w.c2.needs_snapshot() {
-                        return (.Some(SimFailure { kind: "gap_no_resync", detail: "gap did not mark needs_snapshot at step $i" }), w.cov)
+                        return sim_fail(mut rt, "gap_no_resync", "gap did not mark needs_snapshot at step $i")
                     }
                     w.c2_gap_injected = true
                 }
             }
-            _ => return (.Some(SimFailure { kind: "unknown_opcode", detail: "unknown opcode byte $op at step $i" }), w.cov)
+            _ => return sim_fail(mut rt, "unknown_opcode", "unknown opcode $op at step $i")
         }
 
         if sim_check_invariants(w, prev_rev, prev_seq) is .Some(err) {
-            return (.Some(SimFailure { kind: err.kind, detail: "${err.detail} at step $i" }), w.cov)
+            return sim_fail(mut rt, err.kind, "${err.detail} at step $i")
         }
     }
-    (.None, w.cov)
+
+    let _ = rt.always("no_invariant_violation", true)
+    let _ = rt.sometimes("turn_completed", w.cov.turns_completed > 0)
+    let _ = rt.sometimes("turn_stopped", w.cov.turns_stopped > 0)
+    let _ = rt.sometimes("chunk_truncated", w.cov.chunks_truncated > 0)
+    let _ = rt.sometimes("queue_promoted", w.cov.queue_promoted > 0)
+    let _ = rt.sometimes("question_answered", w.cov.questions_answered > 0)
+    let _ = rt.sometimes("question_withdrawn", w.cov.questions_withdrawn > 0)
+    let _ = rt.sometimes("timer_fired", w.cov.timers_fired > 0)
+    let _ = rt.sometimes("thread_wiped", w.cov.threads_wiped > 0)
+    let _ = rt.sometimes("thread_deleted", w.cov.threads_deleted > 0)
+    let _ = rt.sometimes("ring_overflow_recovered", w.cov.ring_overflows > 0)
+    let _ = rt.sometimes("gap_recovered", w.cov.gaps_recovered > 0)
+    let _ = rt.sometimes("disconnect_recovered", w.cov.disconnects_recovered > 0)
+    let _ = rt.sometimes("dual_client_synced", w.cov.dual_client_synced > 0)
+    let _ = rt.sometimes("idempotent_retry", w.cov.idempotent_retries > 0)
+    .Pass
 }
 
-/// Delta-shrinks a failing ASCII opcode script down to a minimal reproduction preserving the same failure kind.
-priv fn sim_shrink_script(script: str, expected_kind: str) -> (str, SimFailure) {
-    let cur = script.clone()
-    let last_fail = SimFailure { kind: expected_kind.clone(), detail: expected_kind.clone() }
-    let step = cur.len() / 2
-    while step > 0 {
-        let i: u64 = 0
-        while i < cur.len() {
-            let end = std.num.min(i + step, cur.len())
-            let cand = "${cur[0..i]}${cur[end..cur.len()]}"
-            if !cand.is_empty() {
-                if sim_run_script(cand).0 is .Some(f) && f.kind == expected_kind {
-                    cur = move cand
-                    last_fail = move f
-                    continue
+test "verify.simulate_with verifies State + dual Clients across swarm-masked interleavings" {
+    provide { std.sys.SystemEnv } {
+        if std.sys.Env.var("VIZ_SIM_REPLAY") is .Some(token) && !token.is_empty() {
+            let replay_rt = verify.ReachTracker.new()
+            match verify.replay_simulate(token, mut replay_rt, sim_run_tape) {
+                .Ok(.Pass) => return
+                .Ok(.Reject) => {
+                    std.r#test.fail_msg("VIZ_SIM_REPLAY=$token rejected")
+                    return
+                }
+                .Ok(.Fail { op, detail, .. }) => {
+                    std.r#test.fail_msg("VIZ_SIM_REPLAY=$token failed ($op: $detail)")
+                    return
+                }
+                .Err(why) => {
+                    std.r#test.fail_msg("VIZ_SIM_REPLAY=$token error: $why")
+                    return
                 }
             }
-            i += step
-        }
-        step = step / 2
-    }
-    (cur, last_fail)
-}
-
-priv fn sim_gen_script(mut rng: std.rand.Rng, len: u64) -> str {
-    let out = ""
-    let n = SIM_OPCODES.len()
-    for _ in 0u64..len {
-        let b = SIM_OPCODES.byte(rng.below(n))
-        out.push(str.from_utf8([b]) ?? "1")
-    }
-    out
-}
-
-test "switchblade-style replayable shrunk simulator verifies State + dual Clients across random interleavings" {
-    provide { std.sys.SystemEnv } {
-        if std.sys.Env.var("VIZ_SIM_REPLAY") is .Some(replay) && !replay.is_empty() {
-            let (err, _) = sim_run_script(replay)
-            if err is .Some(f) {
-                std.r#test.fail_msg("VIZ_SIM_REPLAY=$replay failed (${f.kind}: ${f.detail})")
-            }
-            return
         }
     }
 
@@ -454,33 +465,26 @@ test "switchblade-style replayable shrunk simulator verifies State + dual Client
     rt.expect(.Sometimes, "dual_client_synced")
     rt.expect(.Sometimes, "idempotent_retry")
 
-    let rng = std.rand.seeded(0x7125_51A8_2026u64)
-    for trial in 0u64..90u64 {
-        let script = sim_gen_script(mut rng, 48u64)
-        let (err, cov) = sim_run_script(script)
-        if err is .Some(f) {
-            let (shrunk, shrunk_f) = sim_shrink_script(script, f.kind)
-            std.r#test.fail_msg("sim trial $trial failed (${shrunk_f.kind}: ${shrunk_f.detail}); replay with VIZ_SIM_REPLAY=$shrunk")
-            let _ = rt.always("no_invariant_violation", false)
-            return
+    let proof = verify.simulate_with(
+        "viz_state_sim",
+        verify.CampaignOptions {
+            seed: SIM_SEED,
+            trials: SIM_TRIALS,
+            max_steps: SIM_STEPS,
+            shrink_replays: 256u64,
+        },
+        mut rt,
+        sim_run_tape,
+    )
+    match proof {
+        .Sampled { .. } | .Proved { .. } => assert(rt.sites_len() == 15u64)
+        .Violated { detail, .. } => {
+            let tok = verify.Proof.token(proof) ?? ""
+            std.r#test.fail_msg("sim failed: $detail; replay with VIZ_SIM_REPLAY=$tok")
         }
-        let _ = rt.always("no_invariant_violation", true)
-        let _ = rt.sometimes("turn_completed", cov.turns_completed > 0)
-        let _ = rt.sometimes("turn_stopped", cov.turns_stopped > 0)
-        let _ = rt.sometimes("chunk_truncated", cov.chunks_truncated > 0)
-        let _ = rt.sometimes("queue_promoted", cov.queue_promoted > 0)
-        let _ = rt.sometimes("question_answered", cov.questions_answered > 0)
-        let _ = rt.sometimes("question_withdrawn", cov.questions_withdrawn > 0)
-        let _ = rt.sometimes("timer_fired", cov.timers_fired > 0)
-        let _ = rt.sometimes("thread_wiped", cov.threads_wiped > 0)
-        let _ = rt.sometimes("thread_deleted", cov.threads_deleted > 0)
-        let _ = rt.sometimes("ring_overflow_recovered", cov.ring_overflows > 0)
-        let _ = rt.sometimes("gap_recovered", cov.gaps_recovered > 0)
-        let _ = rt.sometimes("disconnect_recovered", cov.disconnects_recovered > 0)
-        let _ = rt.sometimes("dual_client_synced", cov.dual_client_synced > 0)
-        let _ = rt.sometimes("idempotent_retry", cov.idempotent_retries > 0)
+        .Bounded { .. } | .Unknown { .. } => proof.assert_ok()
     }
-    rt.assert_all()
+    assert(proof is .Sampled { .. } | .Proved { .. })
 }
 
 priv fn sim_apply_sync(mut s: viz.core.server.State, mut b: viz.core.client.Client, cmd: viz.core.Command) -> viz.core.Decision needs { std.r#test.Asserts } fails { NotFound } {
