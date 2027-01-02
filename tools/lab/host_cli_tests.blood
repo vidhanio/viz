@@ -287,8 +287,22 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slas
                     stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
                 })?
                 errdefer child.abort()
-                // Confirm viz wait is actively blocked before deleting victim_tid.
-                assert(child.wait_within(std.time.millis(150).ns.to_u64())?.is_none())
+                // Deterministically wait until `viz wait` has established its live SSE connection
+                // to `cfg.sock` (zero hardcoded sleep race!).
+                let settled_polls: u64 = 0u64
+                let connected = std.r#test.wait_until(std.time.seconds(5), std.time.millis(10)) {
+                    assert(child.try_wait()?.is_none())
+                    let unix_tbl = (try std.sys.Fs.read_text("/proc/net/unix")).ok() ?? ""
+                    let active_conns: u64 = 0u64
+                    for line in unix_tbl.lines() {
+                        if line.contains(cfg.sock) && line.contains(" 00000000 0001 03 ") {
+                            active_conns += 1u64
+                        }
+                    }
+                    if active_conns >= 1u64 { settled_polls += 1u64 } else { settled_polls = 0u64 }
+                    settled_polls >= 2u64
+                }?
+                assert(connected)
 
                 // Delete victim_tid while viz wait is actively waiting for busy_tid + victim_tid.
                 proc_confirm_delete(cfg, "thread", "$victim_tid")?
@@ -531,10 +545,17 @@ test "CLI viz mcp stdio bridge works end-to-end against live daemon for both 202
             let cap_out = proc_cli_stdin(cfg, ["mcp", "--thread", "$cap_tid"], cap_input)?
             let cap_lines: Vec<str> = cap_out.lines().filter { l => !l.trim().is_empty() }
             assert(cap_lines.len() == 4u64)
-            assert(std.json.Cursor.new(cap_lines[0]).field("result")?.field("protocolVersion")?.as_str()? == "2025-11-25")
-            assert(cap_lines[1].contains("\"message_user\"") && cap_lines[1].contains("\"anthropic/alwaysLoad\":true"))
-            assert(cap_lines[2].contains("Status updated."))
-            assert(cap_lines[3].contains("Sent to the user"))
+            let cap_by_id = Map.new<u64, str>()
+            for ln in cap_lines {
+                let rid = std.json.Cursor.new(ln).field("id")?.as_u64()?
+                cap_by_id.insert(rid, ln.clone())
+            }
+            let cap_init = cap_by_id.get(1u64)?
+            assert(std.json.Cursor.new(cap_init).field("result")?.field("protocolVersion")?.as_str()? == "2025-11-25")
+            let cap_list = cap_by_id.get(2u64)?
+            assert(cap_list.contains("\"message_user\"") && cap_list.contains("\"anthropic/alwaysLoad\":true"))
+            assert(cap_by_id.get(3u64)?.contains("Status updated."))
+            assert(cap_by_id.get(4u64)?.contains("Sent to the user"))
 
             // `viz show` on a Captain thread displays CaptainMessage (`All systems green`),
             // and `viz show --activity` runs cleanly with internal activity enabled.
@@ -556,10 +577,16 @@ test "CLI viz mcp stdio bridge works end-to-end against live daemon for both 202
             assert(wrk_out.stderr.is_empty())
             let wrk_lines: Vec<str> = wrk_out.stdout.lines().filter { l => !l.trim().is_empty() }
             assert(wrk_lines.len() == 4u64)
-            assert(std.json.Cursor.new(wrk_lines[0]).field("result")?.field("resultType")?.as_str()? == "complete")
-            assert(!wrk_lines[1].contains("\"message_user\""))
-            assert(wrk_lines[2].contains("This thread is not a captain"))
-            assert(wrk_lines[3].contains("Watching CI"))
+            let wrk_by_id = Map.new<u64, str>()
+            for ln in wrk_lines {
+                let rid = std.json.Cursor.new(ln).field("id")?.as_u64()?
+                wrk_by_id.insert(rid, ln.clone())
+            }
+            let wrk_disc = wrk_by_id.get(10u64)?
+            assert(std.json.Cursor.new(wrk_disc).field("result")?.field("resultType")?.as_str()? == "complete")
+            assert(!wrk_by_id.get(11u64)?.contains("\"message_user\""))
+            assert(wrk_by_id.get(12u64)?.contains("This thread is not a captain"))
+            assert(wrk_by_id.get(13u64)?.contains("Watching CI"))
 
             server
         }

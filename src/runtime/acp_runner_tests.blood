@@ -121,66 +121,49 @@ test "encode_form_fields_json emits native JSON numbers, booleans, and strings" 
     assert c.field("note")?.as_str()? == "hi \"there\""
 }
 
-priv fn launch_dummy_usage_runner(cwd: str) -> AcpRunner needs { AcpTransport, std.sys.Env } fails { std.sys.IoError } {
-    let job = DispatchJob {
+priv fn make_usage_session() -> AcpSession {
+    AcpSession.new(AcpSessionConfig {
         target: viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } },
-        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
-        revision: viz.core.Revision { value: 1 },
-        context_since: viz.core.EntryPos { value: 0 },
-        cwd: cwd.clone(), program: "sh", args: ["-c", "sleep 30"], env: [],
-        harness_name: "alpha", model_name: .None, effort_name: .None,
-        effective_selection: viz.core.AgentSelection { harness: (try viz.core.HarnessName.parse("alpha")).ok() },
-        pinned: .None,
-    }
-    AcpRunner.launch(job, viz.core.SessionGen { value: 1 }, acp.Version.V2, .None, AcpRoutingEnv {})?
+        cwd: "/work",
+        program: "/bin/agent",
+        harness_name: "alpha",
+        dispatched_selection: viz.core.AgentSelection {},
+        session_gen: viz.core.SessionGen { value: 1 },
+        version: acp.Version.V2,
+    })
 }
 
-@tag("host")
 test "usage fragmentation invariance: cost and token updates produce identical usage across single vs separate drains" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
-        let acp_state = ProcessAcpState.new()
-        defer acp_state.release()
-        provide { ProcessAcpTransport(acp_state) } {
-            let dir = std.r#test.TempDir.with_prefix("viz-usage-frag-")?
-            defer std.r#test.TempDir.close(move dir)?
-
-            let u_cost = acp.Usage { used: .Some(3), size: .Some(10), cost: .Some(acp.Cost { currency: "USD", amount: 0.42 }) }
-            let u_tok = acp.Tokens {
-                total_tokens: 150, input_tokens: .Some(100), output_tokens: .Some(50),
-                thought_tokens: .None, cached_read_tokens: .None, cached_write_tokens: .None,
-            }
-
-            let w_single = launch_dummy_usage_runner(dir.path())?
-            defer AcpRunner.close(move w_single)
-            w_single.core.record_usage(u_cost)
-            w_single.core.record_tokens(u_tok)
-            let (evs_a, _, fail_a) = AcpRunner.drain_events(mut w_single, .None, 0u64)
-            assert fail_a.is_empty() && evs_a.len() == 1
-            let .Usage(final_a) = evs_a[0] else { assert false; return }
-
-            let w_ct = launch_dummy_usage_runner(dir.path())?
-            defer AcpRunner.close(move w_ct)
-            w_ct.core.record_usage(u_cost)
-            let (evs_b1, _, _) = AcpRunner.drain_events(mut w_ct, .None, 0u64)
-            assert evs_b1.len() == 1
-            w_ct.core.record_tokens(u_tok)
-            let (evs_b2, _, _) = AcpRunner.drain_events(mut w_ct, .None, 0u64)
-            assert evs_b2.len() == 1
-            let .Usage(final_b) = evs_b2[0] else { assert false; return }
-
-            let w_tc = launch_dummy_usage_runner(dir.path())?
-            defer AcpRunner.close(move w_tc)
-            w_tc.core.record_tokens(u_tok)
-            let (evs_c1, _, _) = AcpRunner.drain_events(mut w_tc, .None, 0u64)
-            assert evs_c1.len() == 1
-            w_tc.core.record_usage(u_cost)
-            let (evs_c2, _, _) = AcpRunner.drain_events(mut w_tc, .None, 0u64)
-            assert evs_c2.len() == 1
-            let .Usage(final_c) = evs_c2[0] else { assert false; return }
-
-            assert final_a.input_tokens == 100 && final_a.output_tokens == 50 && final_a.cost == u_cost.cost
-            assert final_b.input_tokens == final_a.input_tokens && final_b.output_tokens == final_a.output_tokens && final_b.cost == final_a.cost
-            assert final_c.input_tokens == final_a.input_tokens && final_c.output_tokens == final_a.output_tokens && final_c.cost == final_a.cost
-        }
+    let u_cost = acp.Usage { used: .Some(3), size: .Some(10), cost: .Some(acp.Cost { currency: "USD", amount: 0.42 }) }
+    let u_tok = acp.Tokens {
+        total_tokens: 150, input_tokens: .Some(100), output_tokens: .Some(50),
+        thought_tokens: .None, cached_read_tokens: .None, cached_write_tokens: .None,
     }
+
+    let s_single = make_usage_session()
+    s_single.record_usage(u_cost)
+    s_single.record_tokens(u_tok)
+    let evs_a = s_single.finish_drain_events()
+    assert evs_a.len() == 1
+    let .Usage(final_a) = evs_a[0] else { assert false; return }
+
+    let s_ct = make_usage_session()
+    s_ct.record_usage(u_cost)
+    assert s_ct.finish_drain_events().len() == 1
+    s_ct.record_tokens(u_tok)
+    let evs_b2 = s_ct.finish_drain_events()
+    assert evs_b2.len() == 1
+    let .Usage(final_b) = evs_b2[0] else { assert false; return }
+
+    let s_tc = make_usage_session()
+    s_tc.record_tokens(u_tok)
+    assert s_tc.finish_drain_events().len() == 1
+    s_tc.record_usage(u_cost)
+    let evs_c2 = s_tc.finish_drain_events()
+    assert evs_c2.len() == 1
+    let .Usage(final_c) = evs_c2[0] else { assert false; return }
+
+    assert final_a.input_tokens == 100 && final_a.output_tokens == 50 && final_a.cost == u_cost.cost
+    assert final_b.input_tokens == final_a.input_tokens && final_b.output_tokens == final_a.output_tokens && final_b.cost == final_a.cost
+    assert final_c.input_tokens == final_a.input_tokens && final_c.output_tokens == final_a.output_tokens && final_c.cost == final_a.cost
 }

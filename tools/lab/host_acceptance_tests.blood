@@ -2,12 +2,12 @@ namespace lab
 
 // Phase 3a end-to-end headless acceptance & cross-feature recovery tests:
 // - Scenario 1 (@tag("process")): Multi-server cross-feature recovery across
-//   project lead, linked Git worktrees, deleted-source binary attachments + GC,
+//   project captain, linked Git worktrees, deleted-source binary attachments + GC,
 //   client disconnect, live deferred questions, lost-ack idempotent retry,
-//   deterministic single lead wakeup, watched remote completion, dual restart,
+//   deterministic single captain wakeup, watched remote completion, dual restart,
 //   and federated --all-machines list & search.
 // - Scenario 2 (@tag("host")): Real persistent SQLite + Runtime + DiscordDriver
-//   + private LocalDiscordTransport layer recovery across restart for paused bot,
+//   + private LocalDiscordTransport layer recovery across restart for paused captain,
 //   one-shot & repeating timers, exact LocalDiscord duplicate-event replay,
 //   inbound auth/quote-neutralization, outbound chunking & secret scrubbing,
 //   and post-restart repeating timer advancement with zero duplicate firings.
@@ -182,7 +182,7 @@ priv fn acc_same_durable_reply(a: viz.core.Reply, b: viz.core.Reply) -> bool {
 }
 
 @tag("process")
-test "Phase 3a Scenario 1: multi-server lead + worktree + deleted attachment + question retry + single wakeup + dual restart" {
+test "Phase 3a Scenario 1: multi-server captain + worktree + deleted attachment + question retry + single wakeup + dual restart" {
     provide { ProcNetHost } {
         let dir1 = std.r#test.TempDir.with_prefix("va1-")?
         defer std.r#test.TempDir.close_quiet(move dir1)
@@ -230,7 +230,7 @@ token_env = "VIZ_API_TOKEN"
 
         // State recorded across the dual server restart.
         let core_proj_id: u64 = 0u64
-        let lead_id: u64 = 0u64
+        let cap_id: u64 = 0u64
         let local_child_id: u64 = 0u64
         let remote_watcher_id: u64 = 0u64
         let remote_child_id: u64 = 0u64
@@ -258,21 +258,21 @@ token_env = "VIZ_API_TOKEN"
                 let s2 = proc_start_server(cfg2)?
                 errdefer proc_abort_server(move s2)
 
-                // 1. Create project Core with its permanent Project Lead on Server 1.
-                // Pause the lead while the child asks its question so the lead wakes deterministically
+                // 1. Create project Core with its permanent Project Captain on Server 1.
+                // Pause the captain while the child asks its question so the captain wakes deterministically
                 // ONCE upon completion after resume (zero race between question & completion wakeups).
                 let proj_json = proc_cli(cfg1, ["project", "create", "Core", "--dir", repo1.clone(), "--json"])?
                 let pj = std.json.Cursor.new(proj_json)
                 core_proj_id = pj.field("id")?.as_u64()?
-                lead_id = pj.field("captain")?.as_u64()?
-                assert(core_proj_id == 1u64 && lead_id == 1u64)
-                let _ = proc_cli(cfg1, ["captain", "pause", "$lead_id", "--json"])?
+                cap_id = pj.field("captain")?.as_u64()?
+                assert(core_proj_id == 1u64 && cap_id == 1u64)
+                let _ = proc_cli(cfg1, ["captain", "pause", "$cap_id", "--json"])?
 
-                // 2. Delegate child on Server 1 under Project Lead with linked worktree + attachment + detach.
+                // 2. Delegate child on Server 1 under Project Captain with linked worktree + attachment + detach.
                 let local_run_json = proc_cli(cfg1, [
                     "run", "permission",
                     "--project", "Core",
-                    "--parent", "$lead_id",
+                    "--parent", "$cap_id",
                     "--title", "recovery-local-worker",
                     "--worktree",
                     "--branch", "feat-local-acc",
@@ -321,9 +321,9 @@ token_env = "VIZ_API_TOKEN"
                 let local_qid = acc_wait_pending_question(cfg1, ["questions", "$local_child_id", "--json"])?
                 let remote_qid = acc_wait_pending_question(cfg1, ["--machine", "remote", "questions", "$remote_child_id", "--json"])?
 
-                // Lead remained suppressed while paused (0 prompts), then resume before child completes.
-                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == 0u64)
-                let _ = proc_cli(cfg1, ["captain", "resume", "$lead_id", "--json"])?
+                // Captain remained suppressed while paused (0 prompts), then resume before child completes.
+                assert(acc_count_prompts(cfg1, ["show", "$cap_id", "--json"])? == 0u64)
+                let _ = proc_cli(cfg1, ["captain", "resume", "$cap_id", "--json"])?
 
                 // Register durable watch on Server 2 after question is pending so watch fires on completion.
                 let watch_reply = acc_submit_http_cmd(remote_url, acc_tok, viz.core.Command {
@@ -360,19 +360,19 @@ token_env = "VIZ_API_TOKEN"
                 assert(r2b.sync_seq >= r2a.sync_seq && acc_same_durable_reply(r2a, r2b))
                 answer_reply_2 = .Some(r2a)
 
-                // 6. Verify both children complete and lead + remote watcher each wake EXACTLY ONCE!
+                // 6. Verify both children complete and captain + remote watcher each wake EXACTLY ONCE!
                 proc_wait_cli_contains(cfg1, ["show", "$local_child_id"], "started yes\n[completed]")?
                 proc_wait_cli_contains(cfg1, ["--machine", "remote", "show", "$remote_child_id"], "started yes\n[completed]")?
 
                 let local_done_needle = "Thread $local_child_id completed"
                 let remote_done_needle = "Thread $remote_child_id completed"
-                proc_wait_cli_contains(cfg1, ["show", "$lead_id"], local_done_needle)?
-                acc_wait_idle_turns(cfg1, ["show", "$lead_id", "--json"])?
+                proc_wait_cli_contains(cfg1, ["show", "$cap_id"], local_done_needle)?
+                acc_wait_idle_turns(cfg1, ["show", "$cap_id", "--json"])?
                 proc_wait_cli_contains(cfg1, ["--machine", "remote", "show", "$remote_watcher_id"], remote_done_needle)?
                 acc_wait_idle_turns(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"])?
 
-                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == 1u64)
-                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"], local_done_needle)? == 1u64)
+                assert(acc_count_prompts(cfg1, ["show", "$cap_id", "--json"])? == 1u64)
+                assert(acc_count_prompts(cfg1, ["show", "$cap_id", "--json"], local_done_needle)? == 1u64)
                 assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"])? == 1u64)
                 assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"], remote_done_needle)? == 1u64)
 
@@ -392,15 +392,15 @@ token_env = "VIZ_API_TOKEN"
                 let s2 = proc_start_server(cfg2)?
                 errdefer proc_abort_server(move s2)
 
-                // 1. Project, lead, both children, and linked worktree cwds survive restart intact.
+                // 1. Project, captain, both children, and linked worktree cwds survive restart intact.
                 let proj_after = proc_cli(cfg1, ["project", "show", "Core", "--json"])?
                 let paj = std.json.Cursor.new(proj_after)
                 assert(paj.field("id")?.as_u64()? == core_proj_id)
-                assert(paj.field("captain")?.as_u64()? == lead_id)
+                assert(paj.field("captain")?.as_u64()? == cap_id)
 
                 let local_t_after = proc_cli(cfg1, ["thread", "show", "$local_child_id", "--json"])?
                 let lta = std.json.Cursor.new(local_t_after)
-                assert(lta.field("parent")?.as_u64()? == lead_id)
+                assert(lta.field("parent")?.as_u64()? == cap_id)
                 assert(lta.field("cwd")?.as_str()? == expected_wt1)
 
                 let remote_t_after = proc_cli(cfg1, ["--machine", "remote", "thread", "show", "$remote_child_id", "--json"])?
@@ -441,8 +441,8 @@ token_env = "VIZ_API_TOKEN"
                 }
                 assert(saw_m1 && saw_m2)
 
-                // 5. Zero duplicate wakeups fire on Server 1 lead OR Server 2 watcher after restart!
-                assert(acc_count_prompts(cfg1, ["show", "$lead_id", "--json"])? == 1u64)
+                // 5. Zero duplicate wakeups fire on Server 1 captain OR Server 2 watcher after restart!
+                assert(acc_count_prompts(cfg1, ["show", "$cap_id", "--json"])? == 1u64)
                 assert(acc_count_prompts(cfg1, ["--machine", "remote", "show", "$remote_watcher_id", "--json"])? == 1u64)
 
                 s2
@@ -454,7 +454,7 @@ token_env = "VIZ_API_TOKEN"
     }
 }
 
-// --- Scenario 2 (@tag("host")): Timer + Paused Bot + DrtLocalTransport recovery across restart ---
+// --- Scenario 2 (@tag("host")): Timer + Paused Captain + DrtLocalTransport recovery across restart ---
 
 priv fn acc_cmd(seq: u64, move intent: viz.core.Intent) -> viz.core.Command {
     viz.core.Command {
@@ -496,7 +496,7 @@ priv fn acc_assert_no_protocol_errors(state_dir: str) needs { std.sys.Fs } fails
 }
 
 @tag("host")
-test "Phase 3a Scenario 2: persistent SQLite timer + paused bot + LocalDiscordTransport recovery across restart" {
+test "Phase 3a Scenario 2: persistent SQLite timer + paused captain + LocalDiscordTransport recovery across restart" {
     let bot_uid = discord.UserId.new(100u64)
     let owner_uid = discord.UserId.new(200u64)
     let stranger_uid = discord.UserId.new(299u64)
@@ -542,7 +542,7 @@ allowed_channels = ["300"]
         let cfg_path = std.path.join(state_dir, "c.toml")
         std.sys.write_text(cfg_path, cfg_toml)?
 
-        let bot_target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 0u64 } }
+        let cap_target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 0u64 } }
         let now_ns: u64 = 1_000u64 * ACC_MS
 
         provide {
@@ -559,7 +559,7 @@ allowed_channels = ["300"]
             DrtLocalTransport(net_shared),
         } {
             std.sys.Env.Test.set("OPS_DISCORD_TOKEN", tok_raw)
-            // --- Boot 1: Bind bot 1:1 to Discord ops, attach one-shot & repeating timers, pause, verify suppression ---
+            // --- Boot 1: Bind captain 1:1 to Discord ops, attach one-shot & repeating timers, pause, verify suppression ---
             {
                 let lock = viz.runtime.StoreLock.acquire(db_path)?
                 defer viz.runtime.StoreLock.release(move lock)
@@ -567,10 +567,10 @@ allowed_channels = ["300"]
                     let r = viz.runtime.Runtime.open(lock, state_dir, machine)?
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let connectors = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-                    defer viz.runtime.PlatformHub.close(move connectors)
+                    let platforms = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+                    defer viz.runtime.PlatformHub.close(move platforms)
 
-                    // 1. Create persistent bot bound 1:1 to Discord profile "ops".
+                    // 1. Create persistent captain bound 1:1 to Discord profile "ops".
                     let ops_ref = viz.core.PlatformRef.parse("discord:ops")?
                     let create_reply = r.submit_internal(
                         acc_cmd(
@@ -585,26 +585,26 @@ allowed_channels = ["300"]
                         ),
                         t0,
                     )?
-                    let .Some(.Thread(created_bot)) = create_reply.allocated else { assert(false); return }
+                    let .Some(.Thread(created_cap)) = create_reply.allocated else { assert(false); return }
                     assert(create_reply.result is .Accepted(_))
-                    bot_target = created_bot
-                    connectors.sync_bindings(r.catalog()?)
+                    cap_target = created_cap
+                    platforms.sync_bindings(r.catalog()?)
 
-                    // Handshake ConnectorHub -> Ready with 1:1 binding.
-                    assert(connectors.step(mut r, ops, now_ns, t0)?)
+                    // Handshake PlatformHub -> Ready with 1:1 binding.
+                    assert(platforms.step(mut r, ops, now_ns, t0)?)
                     now_ns += 50u64 * ACC_MS
-                    let _ = connectors.step(mut r, ops, now_ns, t0)?
-                    let infos = connectors.platform_infos(r.catalog()?)
-                    assert(infos.len() == 1u64 && infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].bound_thread == .Some(bot_target))
+                    let _ = platforms.step(mut r, ops, now_ns, t0)?
+                    let infos = platforms.platform_infos(r.catalog()?)
+                    assert(infos.len() == 1u64 && infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].bound_thread == .Some(cap_target))
 
-                    // 2. Attach one-shot reminder timer AND named repeating cron schedule, then pause bot.
+                    // 2. Attach one-shot reminder timer AND named repeating cron schedule, then pause captain.
                     assert(r.submit_internal(
-                        acc_cmd(2u64, .AddTimerOnce { thread: bot_target.thread, due_at: t_once, prompt: "Paused one-shot check" }),
+                        acc_cmd(2u64, .AddTimerOnce { thread: cap_target.thread, due_at: t_once, prompt: "Paused one-shot check" }),
                         t0,
                     )?.result is .Accepted(_))
                     assert(r.submit_internal(
                         acc_cmd(3u64, .SetRepeatingTimer {
-                            thread: bot_target.thread,
+                            thread: cap_target.thread,
                             name: viz.core.ScheduleName.parse("hourly")?,
                             cron: "0 * * * *",
                             tz: "UTC",
@@ -612,8 +612,8 @@ allowed_channels = ["300"]
                         }),
                         t0,
                     )?.result is .Accepted(_))
-                    assert(r.submit_internal(acc_cmd(4u64, .Pause(bot_target.thread)), t0)?.result is .Accepted(_))
-                    assert(r.find_thread_for_platform(ops_ref)? == .Some((bot_target, true)))
+                    assert(r.submit_internal(acc_cmd(4u64, .Pause(cap_target.thread)), t0)?.result is .Accepted(_))
+                    assert(r.find_thread_for_platform(ops_ref)? == .Some((cap_target, true)))
 
                     // 3. Advance explicit time past the one-shot deadline while paused:
                     //    tick_timers returns empty AND zero firings recorded.
@@ -638,7 +638,7 @@ allowed_channels = ["300"]
                     let _ = unauth_res?
 
                     now_ns += 100u64 * ACC_MS
-                    let _ = connectors.step(mut r, ops, now_ns, t_paused)?
+                    let _ = platforms.step(mut r, ops, now_ns, t_paused)?
 
                     // While paused: zero turns started, zero queue items, zero outbound replies, zero protocol errors!
                     let s2 = r.snapshot()?
@@ -648,9 +648,9 @@ allowed_channels = ["300"]
                     acc_assert_no_protocol_errors(state_dir)?
 
                     // Exactly 1 paused-ignore entry proves the DuplicateLast replay was deduplicated cleanly!
-                    let bot_logs = viz.runtime.read_thread_logs(state_dir, bot_target.thread, 20u64)?
+                    let cap_logs = viz.runtime.read_thread_logs(state_dir, cap_target.thread, 20u64)?
                     let paused_ignores: u64 = 0u64
-                    for rec in bot_logs {
+                    for rec in cap_logs {
                         if rec.event == "discord_inbound_ignored" && rec.detail.contains("reason=paused") {
                             paused_ignores += 1u64
                         }
@@ -667,7 +667,7 @@ allowed_channels = ["300"]
                 }
             }
 
-            // --- Boot 2: Restart Runtime + Store + ConnectorHub from exact same SQLite DB ---
+            // --- Boot 2: Restart Runtime + Store + PlatformHub from exact same SQLite DB ---
             {
                 let lock = viz.runtime.StoreLock.acquire(db_path)?
                 defer viz.runtime.StoreLock.release(move lock)
@@ -675,31 +675,31 @@ allowed_channels = ["300"]
                     let r = viz.runtime.Runtime.open(lock, state_dir, machine)?
 
                     let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-                    let connectors = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-                    defer viz.runtime.PlatformHub.close(move connectors)
-                    connectors.sync_bindings(r.catalog()?)
-                    let wh = connectors.worker_hub()
+                    let platforms = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+                    defer viz.runtime.PlatformHub.close(move platforms)
+                    platforms.sync_bindings(r.catalog()?)
+                    let wh = platforms.worker_hub()
                     defer wh.release()
                     let ops_ref = viz.core.PlatformRef.parse("discord:ops")?
 
                     // 1. Assert paused state, 1:1 Discord binding, and repeating timer survived restart!
-                    assert(r.find_thread_for_platform(ops_ref)? == .Some((bot_target, true)))
+                    assert(r.find_thread_for_platform(ops_ref)? == .Some((cap_target, true)))
                     let s3 = r.snapshot()?
                     assert(s3.turns.is_empty())
                     assert(s3.timers.len() == 1u64)
                     assert(s3.timers[0].next_due == t_rep)
 
-                    // Reconnect ConnectorHub to LocalDiscordTransport.
+                    // Reconnect PlatformHub to LocalDiscordTransport.
                     now_ns += 100u64 * ACC_MS
-                    assert(connectors.step(mut r, ops, now_ns, t_paused)?)
+                    assert(platforms.step(mut r, ops, now_ns, t_paused)?)
                     now_ns += 50u64 * ACC_MS
-                    let _ = connectors.step(mut r, ops, now_ns, t_paused)?
-                    let infos_b2 = connectors.platform_infos(r.catalog()?)
-                    assert(infos_b2.len() == 1u64 && infos_b2[0].state == .Ready && infos_b2[0].bound_thread == .Some(bot_target))
+                    let _ = platforms.step(mut r, ops, now_ns, t_paused)?
+                    let infos_b2 = platforms.platform_infos(r.catalog()?)
+                    assert(infos_b2.len() == 1u64 && infos_b2[0].state == .Ready && infos_b2[0].bound_thread == .Some(cap_target))
 
-                    // 2. Resume bot and deliver authorized message (with untrusted quote + exact DuplicateLast replay).
-                    assert(r.submit_internal(acc_cmd(5u64, .Resume(bot_target.thread)), t_paused)?.result is .Accepted(_))
-                    assert(r.find_thread_for_platform(ops_ref)? == .Some((bot_target, false)))
+                    // 2. Resume captain and deliver authorized message (with untrusted quote + exact DuplicateLast replay).
+                    assert(r.submit_internal(acc_cmd(5u64, .Resume(cap_target.thread)), t_paused)?.result is .Accepted(_))
+                    assert(r.find_thread_for_platform(ops_ref)? == .Some((cap_target, false)))
 
                     let quoted_res: Result<discord.MessageId, discord.Error> = net_shared.with_mutex { mut st =>
                         try ld_script_message(mut st.server, owner_uid, ch_ops, "quoted mention <@200> history")
@@ -713,13 +713,13 @@ allowed_channels = ["300"]
                         .Some(quoted_prior),
                     )?
                     now_ns += 100u64 * ACC_MS
-                    assert(connectors.step(mut r, ops, now_ns, t_paused)?)
+                    assert(platforms.step(mut r, ops, now_ns, t_paused)?)
                     acc_assert_no_protocol_errors(state_dir)?
 
                     // Exactly one turn routed (exact DuplicateLast dropped), with actionable Discord metadata
                     // and neutralized untrusted quote context!
                     let s4 = r.snapshot()?
-                    let routed_turns = s4.turns.filter { t => t.target == bot_target }
+                    let routed_turns = s4.turns.filter { t => t.target == cap_target }
                     assert(routed_turns.len() == 1u64 && s4.queue.is_empty())
                     let routed_turn = routed_turns[0].clone()
                     assert(routed_turn.prompt.contains("[discord:ops channel:${ch_ops.raw()} message:${resume_msg_id.raw()}"))
@@ -730,41 +730,41 @@ allowed_channels = ["300"]
                     // Completing the turn NEVER auto-posts to Discord (autonomous CLI Discord model!),
                     // and triggers the one-shot anti-silence reminder turn (origin=system) since no CaptainMessage was sent.
                     let _ = r.attempt(routed_turn.id)?
-                    let job = viz.runtime.Finished { machine, target: bot_target, id: routed_turn.id }
+                    let job = viz.runtime.Finished { machine, target: cap_target, id: routed_turn.id }
                     r.progress(job, .Started, t_paused)?
                     r.progress(job, .Chunk("internal notes token=$tok_raw"), t_paused)?
                     r.progress(job, .Completed, t_paused)?
                     // Complete the one-shot system reminder turn cleanly (must NOT spawn a second reminder).
                     let s_rem = r.snapshot()?
-                    let rem_turns = s_rem.turns.filter { t => t.target == bot_target && t.origin == .System }
+                    let rem_turns = s_rem.turns.filter { t => t.target == cap_target && t.origin == .System }
                     assert(rem_turns.len() == 1u64 && rem_turns[0].prompt == viz.runtime.UNANSWERED_PROMPT)
                     let _ = r.attempt(rem_turns[0].id)?
-                    let rem_job = viz.runtime.Finished { machine, target: bot_target, id: rem_turns[0].id }
+                    let rem_job = viz.runtime.Finished { machine, target: cap_target, id: rem_turns[0].id }
                     r.progress(rem_job, .Started, t_paused)?
                     r.progress(rem_job, .Completed, t_paused)?
                     assert(!r.snapshot()?.turns.any { t => t.status is .Accepted | .Running | .Stopping })
                     now_ns += 50u64 * ACC_MS
-                    let _ = connectors.step(mut r, ops, now_ns, t_paused)?
+                    let _ = platforms.step(mut r, ops, now_ns, t_paused)?
                     assert(net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }.is_empty())
 
-                    // Autonomous bot explicitly sends chunked reply, reacts, and reads history
-                    // via straight-line DiscordRestHub (auto-resolving "ops" via caller=bot_target.thread)!
+                    // Autonomous captain explicitly sends chunked reply, reacts, and reads history
+                    // via straight-line DiscordRestHub (auto-resolving "ops" via caller=cap_target.thread)!
                     let chunked_reply = "Header ${std.text.repeat("a", 1800u64)} Middle Footer ${std.text.repeat("b", 450u64)}"
-                    let bot_tid = bot_target.thread.value
+                    let cap_tid = cap_target.thread.value
                     let ch_id = viz.core.DiscordChannelId.parse(ch_ops.raw())?
                     let reply_id = viz.core.DiscordMessageId.parse(resume_msg_id.raw())?
                     let react_emoji = viz.core.ReactionEmoji.parse("✅")?
                     let read_limit = viz.core.DiscordReadLimit.parse(10u64)?
                     let sent_ids = wh.discord.send(
                         .None,
-                        .Some(viz.core.Thread { value: bot_tid }),
+                        .Some(viz.core.Thread { value: cap_tid }),
                         ch_id,
                         .Some(reply_id),
                         chunked_reply,
                         [],
                     )?
-                    wh.discord.react(.None, .Some(viz.core.Thread { value: bot_tid }), ch_id, reply_id, react_emoji)?
-                    let read_msgs = wh.discord.read(.None, .Some(viz.core.Thread { value: bot_tid }), ch_id, read_limit, .None)?
+                    wh.discord.react(.None, .Some(viz.core.Thread { value: cap_tid }), ch_id, reply_id, react_emoji)?
+                    let read_msgs = wh.discord.read(.None, .Some(viz.core.Thread { value: cap_tid }), ch_id, read_limit, .None)?
                     assert(sent_ids.len() >= 2u64)
                     assert(read_msgs.len() >= 4u64)
 
@@ -789,7 +789,7 @@ allowed_channels = ["300"]
                     }
                     assert(first_reply_to == .Some(resume_msg_id) && saw_react)
                     assert(combined.contains("Header") && combined.contains("Middle") && combined.contains("Footer"))
-                    // Read history contains the bot's reply!
+                    // Read history contains the captain's reply!
                     let saw_reply_in_read = for m in read_msgs {
                         if m.content.contains("Header") { break true }
                     } else {
@@ -806,7 +806,7 @@ allowed_channels = ["300"]
                     }
                     let partial_res = try wh.discord.send(
                         .None,
-                        .Some(viz.core.Thread { value: bot_tid }),
+                        .Some(viz.core.Thread { value: cap_tid }),
                         ch_id,
                         .None,
                         three_chunk_msg,
@@ -817,7 +817,7 @@ allowed_channels = ["300"]
                         return
                     }
                     assert(partial_err.contains("partial send") && partial_err.contains("remaining chunks cancelled"))
-                    assert(connectors.platform_infos(r.catalog()?).len() == 1u64)
+                    assert(platforms.platform_infos(r.catalog()?).len() == 1u64)
                     // Chunk 1 posted, chunk 2 failed 403, chunk 3 was CANCELLED and never posted!
                     let partial_deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
                     assert(partial_deeds.len() == 1u64)
@@ -847,7 +847,7 @@ allowed_channels = ["300"]
                 provide { sql.sqlite.Open(db_path, .{}) } {
                     let r = viz.runtime.Runtime.open(lock, state_dir, machine)?
 
-                    assert(r.find_thread_for_platform(viz.core.PlatformRef.parse("discord:ops")?)? == .Some((bot_target, false)))
+                    assert(r.find_thread_for_platform(viz.core.PlatformRef.parse("discord:ops")?)? == .Some((cap_target, false)))
                     let s6 = r.snapshot()?
                     assert(s6.turns.len() == 1u64)
                     assert(s6.queue.is_empty())

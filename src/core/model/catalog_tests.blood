@@ -108,7 +108,7 @@ test "Catalog.subtree traverses project, nested subtree, and cyclic parents safe
     assert(catalog.subtree(.All).len() == 7)
 }
 
-test "sealed label newtypes reject empty, untrimmed, and control bytes across parse, JSON, and Pack" {
+test "sealed label newtypes reject empty, untrimmed, and control bytes across parse and JSON" {
     for bad in ["", "  ", " alpha", "alpha ", "a\0b", "a\nb", "a\x7fb"] {
         assert((try HarnessName.parse(bad)).is_err())
         assert((try PresetName.parse(bad)).is_err())
@@ -118,7 +118,7 @@ test "sealed label newtypes reject empty, untrimmed, and control bytes across pa
     }
 
     assert((try std.json.decode<HarnessName>("\"\"")).is_err())
-    assert((try std.json.decode<ModelName>("\" lead \"")).is_err())
+    assert((try std.json.decode<ModelName>("\" cap \"")).is_err())
     assert((try std.json.decode<TaskId>("\"a\\u0000b\"")).is_err())
 
     let sel = AgentSelection {

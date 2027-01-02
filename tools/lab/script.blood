@@ -491,7 +491,7 @@ priv fn script_run_http_mcp_e2e(mcp_servers_json: str) -> Result<str, str> needs
         return .Err("HTTP MCP set_status failed: status=$st_code body=$st_txt")
     }
 
-    let (msg_code, _, msg_txt) = script_http_call(.Post, url, sess_hdrs.view_of(), .Some(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"message_user","arguments":{"message":"Hello from live HTTP MCP!"}}}"#))?
+    let (msg_code, _, msg_txt) = script_http_call(.Post, url, sess_hdrs.view_of(), .Some(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"message_user","arguments":{"message":"Hello from live HTTP MCP!","question":{"text":"Proceed with rollout?","choices":["Yes","No"]}}}}"#))?
     if msg_code != 200u16 || msg_txt.contains("\"isError\":true") || !msg_txt.contains("Sent to the user") {
         return .Err("HTTP MCP message_user failed: status=$msg_code body=$msg_txt")
     }

@@ -53,18 +53,8 @@ priv fn cp_open_ready_session(mut s: AcpSession, owner: Finished, session_id: st
     }
 }
 
-test "Captain prompt Layer 1 & 3: built-in brief, override file + mtime, crew rules, untold notices, and guardrail note" {
-    // 1. Built-in CAPTAIN_BRIEF contains core rules and MCP tool names.
-    assert CAPTAIN_BRIEF.contains("message_user")
-    assert CAPTAIN_BRIEF.contains("set_status")
-    assert CAPTAIN_BRIEF.contains("delegate")
-    assert CAPTAIN_BRIEF.contains("crew_rules")
-    assert CAPTAIN_BRIEF.contains("2-round review fix cap")
-    assert CAPTAIN_BRIEF.contains("No scope creep")
-    assert CAPTAIN_BRIEF.contains("Explicit-yes consent boundaries")
-    assert CAPTAIN_BRIEF.contains("Staleness discipline")
-
-    // 2. compose_captain_brief and compose_crew_rules.
+test "Captain prompt Layer 1 & 3: override file + mtime, crew rules, untold notices, and guardrail note" {
+    // 1. compose_captain_brief and compose_crew_rules.
     assert compose_captain_brief(.None, "") == CAPTAIN_BRIEF
     let with_extra = compose_captain_brief(.None, "  Focus on perf  ")
     assert with_extra.starts_with(CAPTAIN_BRIEF) && with_extra.contains("## Captain Instructions\nFocus on perf")

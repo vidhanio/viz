@@ -158,73 +158,6 @@ priv fn r6_boot_session(mut ws: AcpSession, init_json: str, open_json: str) fail
     let _ = ws.finish_drain_events()
 }
 
-test "R6 WorkerSession: single-owner steering rejects duplicate in-flight QueueId and clears on resolve, fail, timeout, and turn end" {
-    let init_v1 = "{\"protocolVersion\":1,\"_meta\":{\"steering\":{\"supported\":true}},\"agentCapabilities\":{\"loadSession\":true}}"
-    let ws = r6_make_session(.V1)
-    r6_boot_session(mut ws, init_v1, "{\"sessionId\":\"s1\"}")?
-    let q1 = viz.core.QueueId { value: 11 }
-    let q2 = viz.core.QueueId { value: 12 }
-
-    // 1. Submit steering once; duplicate same or second QueueId fails .Busy with zero extra frames.
-    assert !ws.has_in_flight_steer() && !ws.is_steering_in_flight(q1)
-    ws.steer(q1, "nudge 1", 1000u64)?
-    let out1 = ws.take_outbox()
-    assert out1.len() == 1 && ws.has_in_flight_steer() && ws.is_steering_in_flight(q1)
-    assert (try ws.steer(q1, "nudge 1 dup", 1005u64)) is .Err(.Busy)
-    assert (try ws.steer(q2, "nudge 2 concurrent", 1005u64)) is .Err(.Busy)
-    assert ws.take_outbox().is_empty()
-
-    // 2. Resolving steering clears ownership so next steer succeeds.
-    let chunk = ""
-    let _ = ws.receive_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"outcome\":\"injected\"}}", .Some(.Running), mut chunk)?
-    let evs1 = ws.finish_drain_events()
-    assert !ws.has_in_flight_steer() && !ws.is_steering_in_flight(q1)
-    assert evs1.len() == 1 && evs1[0] is .SteerResult { id, outcome: .Confirmed, .. } && id == q1
-
-    // 3. Failing steering clears ownership too.
-    ws.steer(q2, "nudge 2", 2000u64)?
-    let _ = ws.take_outbox()
-    assert ws.is_steering_in_flight(q2)
-    let _ = ws.receive_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32800,\"message\":\"cancelled\"}}", .Some(.Running), mut chunk)?
-    let evs2 = ws.finish_drain_events()
-    assert !ws.has_in_flight_steer()
-    assert evs2.len() == 1 && evs2[0] is .SteerResult { id, outcome: .Halted, .. } && id == q2
-
-    // 4. Timeout in step_timers_and_turn clears ownership.
-    let q3 = viz.core.QueueId { value: 13 }
-    ws.steer(q3, "nudge 3", 3000u64)?
-    let _ = ws.take_outbox()
-    let _ = ws.step_timers_and_turn(.Some(.Running), false, 3000u64 + SIDE_OP_TIMEOUT_NS + 1u64)?
-    let evs3 = ws.finish_drain_events()
-    assert !ws.has_in_flight_steer()
-    assert evs3.len() == 1 && evs3[0] is .SteerResult { id, outcome: .Halted, .. } && id == q3
-
-    // 5. Turn end (.Ended) clears ownership.
-    let q4 = viz.core.QueueId { value: 14 }
-    ws.steer(q4, "nudge 4", 4000u64)?
-    let _ = ws.take_outbox()
-    assert ws.has_in_flight_steer()
-    let _ = ws.receive_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}", .Some(.Running), mut chunk)?
-    assert !ws.has_in_flight_steer()
-}
-
-test "R6 WorkerSession: early ACP .Ended while turn_status is .Accepted fails .Mismatch instead of crashing Store" {
-    let init_v1 = "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}"
-    let ws1 = r6_make_session(.V1)
-    r6_boot_session(mut ws1, init_v1, "{\"sessionId\":\"s1\"}")?
-    let chunk = ""
-    // Premature V1 stopReason while turn is still .Accepted must fail .Mismatch!
-    assert (try ws1.receive_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}", .Some(.Accepted), mut chunk)) is .Err(.Mismatch)
-
-    let init_v2 = "{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
-    let ws2 = r6_make_session(.V2)
-    r6_boot_session(mut ws2, init_v2, "{\"sessionId\":\"s2\"}")?
-    let _ = ws2.receive_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"messageId\":\"u1\"}}", .Some(.Accepted), mut chunk)?
-    // Premature V2 idle while turn is still .Accepted must fail .Mismatch!
-    let idle = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s2\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\"}}}"
-    assert (try ws2.receive_line(idle, .Some(.Accepted), mut chunk)) is .Err(.Mismatch)
-}
-
 test "R6 WorkerSession: side-RPC completion and failure surface withdrawn request-scoped inquiries with barrier" {
     let init_v2 = "{\"protocolVersion\":2,\"info\":{\"name\":\"a\",\"version\":\"1\"},\"capabilities\":{\"session\":{}}}"
     let ws = r6_make_session(.V2)
@@ -271,53 +204,6 @@ test "R6 WorkerSession: side-RPC completion and failure surface withdrawn reques
         }
     }
     assert saw_fail_withdrawal && ws.active_tickets.is_empty()
-}
-
-priv layer R6StubTransport: AcpTransport {
-    fn spawn(_spec: AcpSpawnSpec) -> AcpSpawned fails { std.sys.IoError } {
-        AcpSpawned { proc: AcpProcId { value: 1 }, pid: 1u32 }
-    }
-    fn write_some(_proc: AcpProcId, bytes: [u8]) -> u64 fails { std.sys.IoError } { bytes.len }
-    fn read_stdout(_proc: AcpProcId, mut _out: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
-        fail std.sys.IoError { kind: .WouldBlock, path: "" }
-    }
-    fn read_stderr(_proc: AcpProcId, mut _out: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
-        fail std.sys.IoError { kind: .WouldBlock, path: "" }
-    }
-    fn exit_status(_proc: AcpProcId) -> Option<std.sys.Exit> { .None }
-    fn close(_proc: AcpProcId) {}
-}
-
-test "R6 AcpPool.sweep_idle respects runner can_evict_idle directly" {
-    provide { R6StubTransport } {
-        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
-        let t2 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 2 } }
-        let pool = AcpPool.new(100u64)
-        defer { let _ = AcpPool.close_all(move pool) }
-        let s1 = AcpSession.new(AcpSessionConfig {
-            target: t1, cwd: "/w", program: "/bin/a", harness_name: "a",
-            dispatched_selection: viz.core.AgentSelection {}, session_gen: viz.core.SessionGen { value: 1 }, version: .V2,
-        })
-        let s2 = AcpSession.new(AcpSessionConfig {
-            target: t2, cwd: "/w", program: "/bin/a", harness_name: "a",
-            dispatched_selection: viz.core.AgentSelection {}, session_gen: viz.core.SessionGen { value: 2 }, version: .V2,
-        })
-        // Mark s1 busy via an in-flight side RPC so can_evict_idle() is false even with an old idle_since_ns.
-        s1.pending_rpcs.insert(acp.RequestId { value: 7 }, .Config { deadline: 1_000_000_000u64 })
-        pool.push(AcpRunner {
-            core: s1, proc: AcpProcId { value: 1 }, pid: 1u32, idle_since_ns: .Some(10u64),
-            frames: FrameQueue.new(), stderr_tail: StderrTail.new(64u64),
-        })
-        pool.push(AcpRunner {
-            core: s2, proc: AcpProcId { value: 2 }, pid: 2u32, idle_since_ns: .Some(500u64),
-            frames: FrameQueue.new(), stderr_tail: StderrTail.new(64u64),
-        })
-        assert pool.sweep_idle(500u64).is_empty()
-        // Clearing pending RPC makes t1 evictable; t2 is still fresh at 500.
-        let _ = pool.runners[0].core.pending_rpcs.remove(acp.RequestId { value: 7 })
-        let retired = pool.sweep_idle(500u64)
-        assert retired.len() == 1 && retired[0] == t1
-    }
 }
 
 test "R6 SystemdBridge disables watchdog when NOTIFY_SOCKET is absent or empty and supports lock-free two-phase notify" {

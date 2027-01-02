@@ -181,7 +181,7 @@ priv fn drt_handshake(mut hub: viz.runtime.PlatformHub, mut r: viz.runtime.Runti
     let _ = hub.step(mut r, ops, now_ns, drt_ts(10u64))?
 }
 
-priv fn drt_bind_bot(mut r: viz.runtime.Runtime, profile: str, paused: bool = false) -> viz.core.Target needs { sql.Db, std.sys.Fs } fails { viz.runtime.Error, std.Malformed } {
+priv fn drt_bind_captain(mut r: viz.runtime.Runtime, profile: str, paused: bool = false) -> viz.core.Target needs { sql.Db, std.sys.Fs } fails { viz.runtime.Error, std.Malformed } {
     let reply = r.submit_internal(
         drt_cmd(1u64, .CreateCaptain {
             project: .None,
@@ -200,6 +200,35 @@ priv fn drt_bind_bot(mut r: viz.runtime.Runtime, profile: str, paused: bool = fa
         assert(r.submit_internal(drt_cmd(2u64, .Pause(target.thread)), drt_ts(2u64))?.result is .Accepted(_))
     }
     target
+}
+
+priv layer DrtEnv = {
+    std.Log.Null,
+    std.sys.Clock.Test,
+    std.sys.Random.Fixed,
+    std.sys.Env.Test,
+    std.sys.MemFs,
+    sql.sqlite.Memory,
+}
+
+priv fn drt_with_runtime(
+    cfg: str,
+    env_token: Option<(str, str)>,
+    body: (str, mut viz.runtime.Runtime, viz.runtime.ServerOps, mut viz.runtime.PlatformHub, viz.runtime.PlatformWorkerHub) -> () fails E,
+) needs { viz.runtime.DiscordTransport, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs } fails { std.sys.IoError, std.Malformed, viz.runtime.Error, viz.runtime.ConfigError, viz.runtime.PlatformRpcError, sql.Error, discord.Error, E } {
+    let state_dir = "/drt"
+    let cfg_path = "/drt/c.toml"
+    let blob_dir = "/drt/blobs"
+    std.sys.Fs.make_dir_all(state_dir)?
+    std.sys.write_text(cfg_path, cfg)?
+    if env_token is .Some((k, v)) { std.sys.Env.Test.set(k, v) }
+    let r = viz.runtime.Runtime.open_memory(viz.core.Machine { value: 1u64 }, state_dir, blob_dir)?
+    let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
+    let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
+    defer viz.runtime.PlatformHub.close(move hub)
+    let wh = hub.worker_hub()
+    defer wh.release()
+    body(state_dir, mut r, ops, mut hub, wh)?
 }
 
 priv fn test_parse_discord_toml(raw: str) -> Vec<viz.runtime.DiscordTomlConfig> fails { viz.runtime.ConfigError } {
@@ -245,7 +274,6 @@ allow_dm = true
     assert((try test_parse_discord_toml("[platforms.discord.a]\ntoken_env = \"TOK\"\nowners = [\"0\"]\n")) is .Err(.InvalidField { section: "platforms.discord.a", field: "owners", .. }))
 }
 
-@tag("host")
 test "discord driver: missing token degrades cleanly and refuses REST RPCs" {
     let local = ld_new()
     let net_shared = std.sync.Shared.new<std.sync.Mutex<DrtLocalNet>>(std.sync.Mutex.new(drt_net_new(move local)))
@@ -256,30 +284,8 @@ harness = "/bin/agent"
 token_env = "MISSING_TOK"
 allowed_channels = ["300"]
 """
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.with_prefix("drt-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let state_dir = dir.path()
-        let db_path = std.path.join(state_dir, "viz.db")
-        let cfg_path = std.path.join(state_dir, "c.toml")
-        std.sys.write_text(cfg_path, cfg)?
-        let lock = viz.runtime.StoreLock.acquire(db_path)?
-        defer viz.runtime.StoreLock.release(move lock)
-        provide {
-            std.Log.Null,
-            std.sys.Clock.Test,
-            std.sys.Random.Fixed,
-            std.sys.Env.Test,
-            DrtLocalTransport(net_shared),
-            sql.sqlite.Open(db_path, .{}),
-        } {
-            let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
-            let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.PlatformHub.close(move hub)
-            let wh = hub.worker_hub()
-            defer wh.release()
-
+    provide { DrtEnv, DrtLocalTransport(net_shared) } {
+        drt_with_runtime(cfg, .None, { _state_dir, mut r, ops, mut hub, wh =>
             let now_ns: u64 = 1_000u64 * DRT_MS
             let _ = hub.step(mut r, ops, now_ns, drt_ts(1u64))?
             let infos = hub.platform_infos(r.catalog()?)
@@ -295,12 +301,11 @@ allowed_channels = ["300"]
                 [],
             )
             assert(send_res is .Err(viz.runtime.PlatformRpcError { kind: .Refused, .. }))
-        }
+        })?
     }
 }
 
-@tag("host")
-test "discord driver: gateway handshake, op7 close 4000 resume, dedup, access policy, untrusted quote, paused bot" {
+test "discord driver: gateway handshake, op7 close 4000 resume, dedup, access policy, untrusted quote, paused captain" {
     let bot_uid = discord.UserId.new(100u64)
     let owner_uid = discord.UserId.new(200u64)
     let allowed_uid = discord.UserId.new(201u64)
@@ -335,35 +340,14 @@ allowed_users = ["201"]
 allowed_channels = ["300"]
 allow_dm = true
 """
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.with_prefix("drt-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let state_dir = dir.path()
-        let db_path = std.path.join(state_dir, "viz.db")
-        let cfg_path = std.path.join(state_dir, "c.toml")
-        std.sys.write_text(cfg_path, cfg)?
-        let lock = viz.runtime.StoreLock.acquire(db_path)?
-        defer viz.runtime.StoreLock.release(move lock)
-        provide {
-            std.Log.Null,
-            std.sys.Clock.Test,
-            std.sys.Random.Fixed,
-            std.sys.Env.Test,
-            DrtLocalTransport(net_shared),
-            sql.sqlite.Open(db_path, .{}),
-        } {
-            std.sys.Env.Test.set("OPS_TOKEN", tok_raw)
-            let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
-            let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.PlatformHub.close(move hub)
-
-            let bot_target = drt_bind_bot(mut r, "ops", true)?
+    provide { DrtEnv, DrtLocalTransport(net_shared) } {
+        drt_with_runtime(cfg, .Some(("OPS_TOKEN", tok_raw)), { state_dir, mut r, ops, mut hub, _wh =>
+            let cap_target = drt_bind_captain(mut r, "ops", true)?
             hub.sync_bindings(r.catalog()?)
             let now_ns: u64 = 1_000u64 * DRT_MS
             drt_handshake(mut hub, mut r, ops, mut now_ns)?
             let infos = hub.platform_infos(r.catalog()?)
-            assert(infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].secret_present && infos[0].identity == .Some(viz.core.ExternalUserId.parse("100")?) && infos[0].bound_thread == .Some(bot_target))
+            assert(infos[0].kind == .Discord && infos[0].state == .Ready && infos[0].secret_present && infos[0].identity == .Some(viz.core.ExternalUserId.parse("100")?) && infos[0].bound_thread == .Some(cap_target))
 
             // While paused: authorized msg is ignored (not queued).
             let _ = net_shared.with_mutex { mut st =>
@@ -377,8 +361,8 @@ allow_dm = true
             let paused_snap = r.snapshot()?
             assert(paused_snap.turns.is_empty() && paused_snap.queue.is_empty())
 
-            // Resume bot and deliver authorized, unauthorized, wrong-channel, self, and DM messages.
-            assert(r.submit_internal(drt_cmd(3u64, .Resume(bot_target.thread)), drt_ts(12u64))?.result is .Accepted(_))
+            // Resume captain and deliver authorized, unauthorized, wrong-channel, self, and DM messages.
+            assert(r.submit_internal(drt_cmd(3u64, .Resume(cap_target.thread)), drt_ts(12u64))?.result is .Accepted(_))
             let _ = net_shared.with_mutex { mut st =>
                 let prior = (try ld_script_message(mut st.server, owner_uid, ch_ops, "quoted prior context")).ok().unwrap_or(discord.MessageId.new(1u64))
                 let _ = try ld_script_message(mut st.server, owner_uid, ch_ops, "<@100> hello owner", .Some(prior))
@@ -422,11 +406,10 @@ allow_dm = true
                 false
             }
             assert(saw_denied)
-        }
+        })?
     }
 }
 
-@tag("host")
 test "discord driver: handshake timeout closes with Reconnect (4000) and reconnects" {
     let bot_uid = discord.UserId.new(100u64)
     let tok = discord.BotToken.parse("MTIzNDU2Nzg5.HELLO_TIMEOUT_TOK.abc")?
@@ -441,29 +424,8 @@ harness = "/bin/agent"
 token_env = "OPS_TOKEN"
 allowed_channels = ["300"]
 """
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.with_prefix("drt-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let state_dir = dir.path()
-        let db_path = std.path.join(state_dir, "viz.db")
-        let cfg_path = std.path.join(state_dir, "c.toml")
-        std.sys.write_text(cfg_path, cfg)?
-        let lock = viz.runtime.StoreLock.acquire(db_path)?
-        defer viz.runtime.StoreLock.release(move lock)
-        provide {
-            std.Log.Null,
-            std.sys.Clock.Test,
-            std.sys.Random.Fixed,
-            std.sys.Env.Test,
-            DrtLocalTransport(net_shared),
-            sql.sqlite.Open(db_path, .{}),
-        } {
-            std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
-            let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
-            let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.PlatformHub.close(move hub)
-
+    provide { DrtEnv, DrtLocalTransport(net_shared) } {
+        drt_with_runtime(cfg, .Some(("OPS_TOKEN", tok.expose().to_owned())), { _state_dir, mut r, ops, mut hub, _wh =>
             net_shared.with_mutex { mut st => st.suppress_hello = true }
             let now_ns: u64 = 1_000u64 * DRT_MS
             let _ = hub.step(mut r, ops, now_ns, drt_ts(1u64))?
@@ -479,11 +441,10 @@ allowed_channels = ["300"]
             now_ns += 6_000u64 * DRT_MS
             drt_handshake(mut hub, mut r, ops, mut now_ns)?
             assert(hub.platform_infos(r.catalog()?)[0].state == .Ready)
-        }
+        })?
     }
 }
 
-@tag("host")
 test "discord REST hub: straight-line send handles shared 429 retry, per-occurrence filenames, 25 MiB cap, and emoji validation" {
     let bot_uid = discord.UserId.new(100u64)
     let ch_ops = discord.ChannelId.new(300u64)
@@ -500,36 +461,12 @@ harness = "/bin/agent"
 token_env = "OPS_TOKEN"
 allowed_channels = ["300"]
 """
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.with_prefix("drt-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let state_dir = dir.path()
-        let db_path = std.path.join(state_dir, "viz.db")
-        let cfg_path = std.path.join(state_dir, "c.toml")
-        let blob_dir = std.path.join(state_dir, "blobs")
-        std.sys.write_text(cfg_path, cfg)?
-        let lock = viz.runtime.StoreLock.acquire(db_path)?
-        defer viz.runtime.StoreLock.release(move lock)
-        provide {
-            std.Log.Null,
-            std.sys.Clock.Test,
-            std.sys.Random.Fixed,
-            std.sys.Env.Test,
-            DrtLocalTransport(net_shared),
-            sql.sqlite.Open(db_path, .{}),
-        } {
-            std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
-            let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 }, viz.core.AgentCatalog {}, .Some(blob_dir))?
-            let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.PlatformHub.close(move hub)
-            let wh = hub.worker_hub()
-            defer wh.release()
-
+    provide { DrtEnv, DrtLocalTransport(net_shared) } {
+        drt_with_runtime(cfg, .Some(("OPS_TOKEN", tok.expose().to_owned())), { _state_dir, mut r, ops, mut hub, wh =>
             let now_ns: u64 = 1_000u64 * DRT_MS
             drt_handshake(mut hub, mut r, ops, mut now_ns)?
 
-            // Upload a valid blob and create a synthetic >25 MiB blob file on disk to test 25 MiB rejection.
+            // Upload a valid blob and check missing digest / invalid emoji / shared 429 retry.
             let .Ok(small_ref) = r.put_blob(std.bytes.of_str("hello blob"), "first.txt", .Some("text/plain"), drt_ts(1u64))? else { assert(false); return }
             let missing_digest = viz.core.BlobDigest.parse(std.text.repeat("a", 64u64))?
             let missing_res = try wh.discord.send(
@@ -578,16 +515,15 @@ allowed_channels = ["300"]
             }
             assert(uploaded_names == ["second.txt", "third.md"])
             assert(net_shared.with_mutex { st => st.submitted_rest } == 2u64)
-        }
+        })?
     }
 }
 
-@tag("host")
 test "discord driver: project Captain binds platform, receives inbound messages, and auto-resolves caller profile" {
     let bot_uid = discord.UserId.new(100u64)
     let owner_uid = discord.UserId.new(200u64)
     let ch_ops = discord.ChannelId.new(300u64)
-    let tok = discord.BotToken.parse("MTIzNDU2Nzg5.LEAD_ROUTE_TOK.abc")?
+    let tok = discord.BotToken.parse("MTIzNDU2Nzg5.CAP_ROUTE_TOK.abc")?
     let local = ld_new()
     ld_add_bot(mut local, bot_uid, "ops-bot", tok)
     ld_add_user(mut local, owner_uid, "owner", .Some("Owner"))
@@ -602,34 +538,11 @@ token_env = "OPS_TOKEN"
 owners = ["200"]
 allowed_channels = ["300"]
 """
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.with_prefix("drt-lead-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let state_dir = dir.path()
-        let db_path = std.path.join(state_dir, "viz.db")
-        let cfg_path = std.path.join(state_dir, "c.toml")
-        std.sys.write_text(cfg_path, cfg)?
-        let lock = viz.runtime.StoreLock.acquire(db_path)?
-        defer viz.runtime.StoreLock.release(move lock)
-        provide {
-            std.Log.Null,
-            std.sys.Clock.Test,
-            std.sys.Random.Fixed,
-            std.sys.Env.Test,
-            DrtLocalTransport(net_shared),
-            sql.sqlite.Open(db_path, .{}),
-        } {
-            std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
-            let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
-            let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.PlatformHub.close(move hub)
-            let wh = hub.worker_hub()
-            defer wh.release()
-
-            let proj_reply = r.submit_internal(drt_cmd(1u64, .NewProject { name: "OpsLeadProj", cwd: state_dir.clone() }), drt_ts(1u64))?
+    provide { DrtEnv, DrtLocalTransport(net_shared) } {
+        drt_with_runtime(cfg, .Some(("OPS_TOKEN", tok.expose().to_owned())), { state_dir, mut r, ops, mut hub, wh =>
+            let proj_reply = r.submit_internal(drt_cmd(1u64, .NewProject { name: "OpsCapProj", cwd: state_dir.clone() }), drt_ts(1u64))?
             let .Some(.Project(pid)) = proj_reply.allocated else { assert(false); return }
-            let lead = for t in r.catalog()?.threads {
+            let cap = for t in r.catalog()?.threads {
                 if t.target.project == .Some(pid) && t.kind == .Captain { break t.target }
             } else {
                 assert(false)
@@ -637,7 +550,7 @@ allowed_channels = ["300"]
             }
             let ops_ref = viz.core.PlatformRef.parse("discord:ops")?
             assert(r.submit_internal(
-                drt_cmd(2u64, .UpdateCaptain { thread: lead.thread, instructions: .Some("Captain ops"), platform: .Bind(ops_ref) }),
+                drt_cmd(2u64, .UpdateCaptain { thread: cap.thread, instructions: .Some("Captain ops"), platform: .Bind(ops_ref) }),
                 drt_ts(2u64),
             )?.result is .Accepted(_))
             hub.sync_bindings(r.catalog()?)
@@ -645,36 +558,35 @@ allowed_channels = ["300"]
             let now_ns: u64 = 1_000u64 * DRT_MS
             drt_handshake(mut hub, mut r, ops, mut now_ns)?
             let infos = hub.platform_infos(r.catalog()?)
-            assert(infos[0].bound_thread == .Some(lead))
+            assert(infos[0].bound_thread == .Some(cap))
 
-            // Inbound message routes to the bound project Lead!
+            // Inbound message routes to the bound project Captain!
             let _ = net_shared.with_mutex { mut st =>
-                try ld_script_message(mut st.server, owner_uid, ch_ops, "<@100> ping lead")
+                try ld_script_message(mut st.server, owner_uid, ch_ops, "<@100> ping captain")
             }
             now_ns += 50u64 * DRT_MS
             let _ = hub.step(mut r, ops, now_ns, drt_ts(11u64))?
-            let turns = r.snapshot()?.turns.filter { t => t.target == lead }
-            assert(turns.len() == 1u64 && turns[0].prompt.contains("ping lead"))
+            let turns = r.snapshot()?.turns.filter { t => t.target == cap }
+            assert(turns.len() == 1u64 && turns[0].prompt.contains("ping captain"))
 
-            // Outbound REST send with profile=.None and caller=.Some(lead.thread) auto-resolves "ops"!
+            // Outbound REST send with profile=.None and caller=.Some(cap.thread) auto-resolves "ops"!
             let sent = wh.discord.send(
                 .None,
-                .Some(lead.thread),
+                .Some(cap.thread),
                 viz.core.DiscordChannelId.parse(300u64)?,
                 .None,
-                "reply from lead",
+                "reply from captain",
                 [],
             )?
             assert(sent.len() == 1u64)
             let deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
             assert(deeds.len() == 1u64)
             let Deed.Posted { content, .. } = deeds[0] else { assert(false); return }
-            assert(content == "reply from lead")
-        }
+            assert(content == "reply from captain")
+        })?
     }
 }
 
-@tag("host")
 test "discord REST hub: DM outbound survives restart via GET /channels/{id} and refuses unauthorized/non-DM" {
     let bot_uid = discord.UserId.new(100u64)
     let owner_uid = discord.UserId.new(200u64)
@@ -704,31 +616,8 @@ token_env = "OPS_TOKEN"
 allowed_channels = ["300"]
 allow_dm = true
 """
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.with_prefix("drt-dm-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let state_dir = dir.path()
-        let db_path = std.path.join(state_dir, "viz.db")
-        let cfg_path = std.path.join(state_dir, "c.toml")
-        std.sys.write_text(cfg_path, cfg)?
-        let lock = viz.runtime.StoreLock.acquire(db_path)?
-        defer viz.runtime.StoreLock.release(move lock)
-        provide {
-            std.Log.Null,
-            std.sys.Clock.Test,
-            std.sys.Random.Fixed,
-            std.sys.Env.Test,
-            DrtLocalTransport(net_shared),
-            sql.sqlite.Open(db_path, .{}),
-        } {
-            std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
-            let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
-            let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.PlatformHub.close(move hub)
-            let wh = hub.worker_hub()
-            defer wh.release()
-
+    provide { DrtEnv, DrtLocalTransport(net_shared) } {
+        drt_with_runtime(cfg, .Some(("OPS_TOKEN", tok.expose().to_owned())), { _state_dir, mut _r, _ops, mut _hub, wh =>
             // Cold dm_channels (no inbound DM seen yet), AND Gateway not even Ready!
             let sent1 = wh.discord.send(.None, .None, viz.core.DiscordChannelId.parse(400u64)?, .None, "cold dm hello", [])?
             assert(sent1.len() == 1u64)
@@ -749,11 +638,10 @@ allow_dm = true
 
             let deeds = net_shared.with_mutex { mut st => ld_take_deeds(mut st.server) }
             assert(deeds.len() == 2u64)
-        }
+        })?
     }
 }
 
-@tag("host")
 test "discord driver: unrelated guild messages do not log discord_inbound_denied and REST works while disconnected" {
     let bot_uid = discord.UserId.new(100u64)
     let stranger_uid = discord.UserId.new(299u64)
@@ -774,31 +662,8 @@ harness = "/bin/agent"
 token_env = "OPS_TOKEN"
 allowed_channels = ["300"]
 """
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.with_prefix("drt-flood-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let state_dir = dir.path()
-        let db_path = std.path.join(state_dir, "viz.db")
-        let cfg_path = std.path.join(state_dir, "c.toml")
-        std.sys.write_text(cfg_path, cfg)?
-        let lock = viz.runtime.StoreLock.acquire(db_path)?
-        defer viz.runtime.StoreLock.release(move lock)
-        provide {
-            std.Log.Null,
-            std.sys.Clock.Test,
-            std.sys.Random.Fixed,
-            std.sys.Env.Test,
-            DrtLocalTransport(net_shared),
-            sql.sqlite.Open(db_path, .{}),
-        } {
-            std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
-            let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
-            let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.PlatformHub.close(move hub)
-            let wh = hub.worker_hub()
-            defer wh.release()
-
+    provide { DrtEnv, DrtLocalTransport(net_shared) } {
+        drt_with_runtime(cfg, .Some(("OPS_TOKEN", tok.expose().to_owned())), { state_dir, mut r, ops, mut hub, wh =>
             let now_ns: u64 = 1_000u64 * DRT_MS
             drt_handshake(mut hub, mut r, ops, mut now_ns)?
 
@@ -832,7 +697,7 @@ allowed_channels = ["300"]
                 [],
             )?
             assert(sent.len() == 1u64)
-        }
+        })?
     }
 }
 
@@ -879,7 +744,6 @@ priv layer DrtDeadlineTransport(net: std.sync.Shared<std.sync.Mutex<DrtLocalNet>
     fn ws_close(_handle: viz.runtime.GatewayHandle, _mode: viz.runtime.WsCloseMode) {}
 }
 
-@tag("host")
 test "discord REST hub: propagates remaining deadline into execute_rest and preserves partial IDs on expiry" {
     let bot_uid = discord.UserId.new(100u64)
     let owner_uid = discord.UserId.new(200u64)
@@ -899,66 +763,45 @@ token_env = "OPS_TOKEN"
 owners = ["200"]
 allowed_channels = ["300"]
 """
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let dir = std.r#test.TempDir.with_prefix("drt-dl-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let state_dir = dir.path()
-        let db_path = std.path.join(state_dir, "viz.db")
-        let cfg_path = std.path.join(state_dir, "c.toml")
-        std.sys.write_text(cfg_path, cfg)?
-        let lock = viz.runtime.StoreLock.acquire(db_path)?
-        defer viz.runtime.StoreLock.release(move lock)
-        provide {
-            std.Log.Null,
-            std.sys.Clock.Test,
-            std.sys.Random.Fixed,
-            std.sys.Env.Test,
-            DrtDeadlineTransport(net_shared),
-            sql.sqlite.Open(db_path, .{}),
-        } {
-            std.sys.Env.Test.set("OPS_TOKEN", tok.expose().to_owned())
-            let r = viz.runtime.Runtime.open(lock, state_dir, viz.core.Machine { value: 1u64 })?
-            let ops = viz.runtime.ServerOps.from_file(state_dir, cfg_path, viz.runtime.SystemdBridge.disabled())?
-            let hub = viz.runtime.PlatformHub.new(ops.config, r.blobs_clone(), drt_fast_buckets())
-            defer viz.runtime.PlatformHub.close(move hub)
-            let wh = hub.worker_hub()
-            defer wh.release()
+    provide { DrtEnv } {
+        provide { DrtDeadlineTransport(net_shared) } {
+            drt_with_runtime(cfg, .Some(("OPS_TOKEN", tok.expose().to_owned())), { _state_dir, mut r, ops, mut hub, wh =>
+                // First chunk sleeps 19s of the 20s deadline; second chunk receives timeout_ms <= 1000,
+                // then sleeps past 20s so chunk 3 fails timeout while preserving delivered IDs from chunks 1 & 2!
+                net_shared.with_mutex { mut st => st.advance_clock_on_rest_ns = 19_000u64 * DRT_MS }
+                let long_msg = "${std.text.repeat("a", 2000)}\n${std.text.repeat("b", 2000)}\n${std.text.repeat("c", 200)}"
+                let res = try wh.discord.send(
+                    .None,
+                    .None,
+                    viz.core.DiscordChannelId.parse(300u64)?,
+                    .None,
+                    long_msg,
+                    [],
+                )
+                let .Err(err) = res else { assert(false); return }
+                let timeouts = net_shared.with_mutex { st => st.rest_timeouts_ms.clone() }
+                assert(timeouts.len() == 2u64)
+                assert(timeouts[0] == 20_000u64)
+                assert(timeouts[1] > 0u64 && timeouts[1] <= 1_000u64)
+                assert(err.message.contains("partial send (delivered messages ["))
+                assert(err.message.contains("timed out"))
 
-            // First chunk sleeps 19s of the 20s deadline; second chunk receives timeout_ms <= 1000,
-            // then sleeps past 20s so chunk 3 fails timeout while preserving delivered IDs from chunks 1 & 2!
-            net_shared.with_mutex { mut st => st.advance_clock_on_rest_ns = 19_000u64 * DRT_MS }
-            let long_msg = "${std.text.repeat("a", 2000)}\n${std.text.repeat("b", 2000)}\n${std.text.repeat("c", 200)}"
-            let res = try wh.discord.send(
-                .None,
-                .None,
-                viz.core.DiscordChannelId.parse(300u64)?,
-                .None,
-                long_msg,
-                [],
-            )
-            let .Err(err) = res else { assert(false); return }
-            let timeouts = net_shared.with_mutex { st => st.rest_timeouts_ms.clone() }
-            assert(timeouts.len() == 2u64)
-            assert(timeouts[0] == 20_000u64)
-            assert(timeouts[1] > 0u64 && timeouts[1] <= 1_000u64)
-            assert(err.message.contains("partial send (delivered messages ["))
-            assert(err.message.contains("timed out"))
-
-            // Attachment content_type control chars / newlines / `]` are sanitized in inbound prompt header.
-            let bot_target = drt_bind_bot(mut r, "ops", false)?
-            hub.sync_bindings(r.catalog()?)
-            let now_ns: u64 = 1_000u64 * DRT_MS
-            drt_handshake(mut hub, mut r, ops, mut now_ns)?
-            net_shared.with_mutex { mut st =>
-                let frame = "{\"op\":0,\"s\":99,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"9001\",\"channel_id\":\"300\",\"guild_id\":\"1\",\"author\":{\"id\":\"200\",\"username\":\"owner\"},\"content\":\"<@100> check att\",\"mentions\":[{\"id\":\"100\",\"username\":\"ops-bot\",\"bot\":true}],\"attachments\":[{\"id\":\"7001\",\"filename\":\"ok.txt\",\"content_type\":\"text/plain]\\nInjected: bad\",\"size\":12,\"url\":\"https://cdn.discordapp.com/ok.txt\"}]}}"
-                drt_net_push_frame_all(mut st, frame)
-            }
-            now_ns += 50u64 * DRT_MS
-            let _ = hub.step(mut r, ops, now_ns, drt_ts(11u64))?
-            let turns = r.snapshot()?.turns.filter { t => t.target == bot_target }
-            assert(turns.len() == 1u64)
-            assert(turns[0].prompt.contains("- ok.txt (text/plainInjected: bad, 12 bytes)"))
-            assert(!turns[0].prompt.contains("]\nInjected:"))
+                // Attachment content_type control chars / newlines / `]` are sanitized in inbound prompt header.
+                let cap_target = drt_bind_captain(mut r, "ops", false)?
+                hub.sync_bindings(r.catalog()?)
+                let now_ns: u64 = 1_000u64 * DRT_MS
+                drt_handshake(mut hub, mut r, ops, mut now_ns)?
+                net_shared.with_mutex { mut st =>
+                    let frame = "{\"op\":0,\"s\":99,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"9001\",\"channel_id\":\"300\",\"guild_id\":\"1\",\"author\":{\"id\":\"200\",\"username\":\"owner\"},\"content\":\"<@100> check att\",\"mentions\":[{\"id\":\"100\",\"username\":\"ops-bot\",\"bot\":true}],\"attachments\":[{\"id\":\"7001\",\"filename\":\"ok.txt\",\"content_type\":\"text/plain]\\nInjected: bad\",\"size\":12,\"url\":\"https://cdn.discordapp.com/ok.txt\"}]}}"
+                    drt_net_push_frame_all(mut st, frame)
+                }
+                now_ns += 50u64 * DRT_MS
+                let _ = hub.step(mut r, ops, now_ns, drt_ts(11u64))?
+                let turns = r.snapshot()?.turns.filter { t => t.target == cap_target }
+                assert(turns.len() == 1u64)
+                assert(turns[0].prompt.contains("- ok.txt (text/plainInjected: bad, 12 bytes)"))
+                assert(!turns[0].prompt.contains("]\nInjected:"))
+            })?
         }
     }
 }

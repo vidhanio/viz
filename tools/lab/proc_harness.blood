@@ -6,7 +6,7 @@ namespace lab
 
 priv layer ProcHost = {
     std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
-    std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live,
+    std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live,
 }
 
 priv layer ProcNetHost = {
@@ -161,10 +161,13 @@ priv fn proc_cli_stdin(cfg: ProcEnv, args: [str], stdin_text: str) -> str needs 
     out.stdout
 }
 
-priv fn proc_wait_sock(sock: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn proc_wait_sock(sock: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let ok = std.r#test.wait_until(std.time.seconds(15), std.time.millis(10)) {
-        std.sys.Fs.exists(sock)?
-    }?
+        match (try std.sys.Unix.connect(sock)) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); true }
+            .Err(_) => false
+        }
+    }
     if !ok { fail std.sys.io(.TimedOut, sock) }
 }
 
@@ -184,7 +187,7 @@ priv fn proc_show_contains(cfg: ProcEnv, thread: str, needle: str) needs { std.s
     proc_wait_cli_contains(cfg, ["show", thread.clone()], needle)?
 }
 
-priv fn proc_start_server(cfg: ProcEnv) -> ProcServer needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn proc_start_server(cfg: ProcEnv) -> ProcServer needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let cmd = proc_build_cmd(cfg, ["server", "run"])
     cmd.timeout_ns = 0
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
@@ -355,23 +358,6 @@ priv fn proc_expected_worktree_path(cfg: ProcEnv, repo_dir: str, branch_dir: str
     for i in 0u64..8u64 { prefix.push(digest[i]) }
     let repo_hash = std.enc.hex_str(prefix.view_of())
     std.sys.Fs.resolve(std.path.join(std.path.join(std.path.join(cfg.state, "worktrees"), repo_hash), branch_dir))?
-}
-
-priv fn proc_prepend_path(cfg: ProcEnv, bin_dir: str) -> ProcEnv {
-    let out = cfg.clone()
-    let updated: Vec<str> = []
-    let found = false
-    for entry in cfg.env {
-        if (try std.text.strip_prefix(entry, "PATH=")) is .Ok(rest) {
-            updated.push("PATH=$bin_dir:$rest")
-            found = true
-        } else {
-            updated.push(entry.clone())
-        }
-    }
-    if !found { updated.push("PATH=$bin_dir") }
-    out.env = updated
-    out
 }
 
 priv fn proc_free_tcp_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {

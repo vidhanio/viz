@@ -121,7 +121,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
             let _ = proc_cli(cfg, ["answer", "2", form_qid, "--field", "name=ada"])?
             proc_show_contains(cfg, "2", "started accept\n[completed]")?
 
-            // URL question: exits 3, decline completes with "started decline".
+            // URL question: exits 3, decline completes with "started decline"; second URL question accepts with --accept!
             let url_res = proc_cli_raw(cfg, ["send", "2", "url"])?
             assert(!url_res.timed_out && url_res.status == .Code { code: 3 })
             assert(url_res.stderr.contains("viz answer 2 ") && url_res.stderr.contains("--accept"))
@@ -129,6 +129,13 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
             let url_qid = "${std.json.Cursor.new(url_qs).index(0)?.field("id")?.as_u64()?}"
             let _ = proc_cli(cfg, ["answer", "2", url_qid, "--decline"])?
             proc_show_contains(cfg, "2", "started decline\n[completed]")?
+
+            let url_acc_res = proc_cli_raw(cfg, ["send", "2", "url"])?
+            assert(!url_acc_res.timed_out && url_acc_res.status == .Code { code: 3 })
+            let url_acc_qs = proc_cli(cfg, ["questions", "2", "--json"])?
+            let url_acc_qid = "${std.json.Cursor.new(url_acc_qs).index(0)?.field("id")?.as_u64()?}"
+            let _ = proc_cli(cfg, ["answer", "2", url_acc_qid, "--accept"])?
+            proc_show_contains(cfg, "2", "started accept\n[completed]")?
 
             let usage_raw = acp_http_usage(cfg.sock, .Thread(viz.core.Thread { value: 2u64 }))?
             let usage_snap = acp_http_snapshot(cfg.sock)?
@@ -309,6 +316,10 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         assert(proc_cli(cfg, ["show", "6"])? == before)
         let _ = proc_cli(cfg, ["send", "2", "hold", "--detach"])?
         proc_show_contains(cfg, "2", "started\n[running]")?
+        // Leave an orphaned pending URL question on thread 7 across restart (must cancel cleanly on recovery).
+        let orph_q = proc_cli_raw(cfg, ["send", "7", "url"])?
+        assert(!orph_q.timed_out && orph_q.status == .Code { code: 3 })
+        assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["questions", "7", "--json"])?))? == 1)
         server
     }
     proc_shutdown_server(move s1, cfg)?
@@ -317,6 +328,10 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
     let s2 = {
         let server = proc_start_server(cfg)?
         errdefer proc_abort_server(move server)
+
+        // Orphaned pending question on thread 7 is cancelled cleanly on daemon restart!
+        assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["questions", "--json"])?))? == 0)
+        assert(proc_json_val(proc_cli(cfg, ["questions", "--next", "--json"])?)? == .Null)
 
         assert(proc_cli(cfg, ["show", "1"])? == transcript)
         assert(proc_cli(cfg, ["show", "2"])?.contains("delivery outcome unknown"))
@@ -339,11 +354,11 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
         let atlas_tree = proc_cli(cfg, ["list", "--project", "Atlas", "--tree", "--json"])?
         let at_cur = std.json.Cursor.new(atlas_tree)
         assert(proc_json_count(at_cur)? == 3)
-        let lead_cur = at_cur.index(0)?
+        let cap_cur = at_cur.index(0)?
         let parent_cur = at_cur.index(1)?
         let child_cur = at_cur.index(2)?
         let parent_val = parent_cur.decode<std.json.Value>()?
-        assert(lead_cur.field("thread")?.as_u64()? == 4 && lead_cur.field("kind")?.as_str()? == "captain")
+        assert(cap_cur.field("thread")?.as_u64()? == 4 && cap_cur.field("kind")?.as_str()? == "captain")
         assert(parent_cur.field("thread")?.as_u64()? == 5 && child_cur.field("parent")?.as_u64()? == 5)
         assert(parent_cur.field("cwd")?.as_str()? == new_dir && child_cur.field("cwd")?.as_str()? == new_dir)
         assert(child_cur.field("archived")?.as_bool()?)
@@ -951,8 +966,8 @@ test "slash commands defer instructions, POSIX paths deliver instructions, and i
         std.sys.write_text(before_file, "same content for both files\n")?
         std.sys.write_text(after_file, "same content for both files\n")?
 
-        let bot_warm = ""
-        let bot_restart = ""
+        let cap_warm = ""
+        let cap_restart = ""
         let att_thread = ""
 
         let s1 = {
@@ -961,36 +976,36 @@ test "slash commands defer instructions, POSIX paths deliver instructions, and i
 
             // (a) Warm captain: first prompt `/review` stays untouched; second ordinary prompt gets Captain brief + instructions.
             // Captain `viz send` NEVER leaks raw `.Assistant` reasoning; inspect `--activity` for internal wire output.
-            let bw_json = proc_cli(cfg, ["captain", "create", "WarmSlash", "--dir", cfg.root.clone(), "--instructions", "WARM-ROLE", "--json"])?
-            bot_warm = "${std.json.Cursor.new(bw_json).field("thread")?.as_u64()?}"
-            assert(proc_cli(cfg, ["send", bot_warm.clone(), "/review"])? == "")
-            assert(proc_cli(cfg, ["show", bot_warm.clone(), "--activity"])?.contains("started /review"))
-            let warm_second_pub = proc_cli(cfg, ["send", bot_warm.clone(), "explain"])?
+            let cw_json = proc_cli(cfg, ["captain", "create", "WarmSlash", "--dir", cfg.root.clone(), "--instructions", "WARM-ROLE", "--json"])?
+            cap_warm = "${std.json.Cursor.new(cw_json).field("thread")?.as_u64()?}"
+            assert(proc_cli(cfg, ["send", cap_warm.clone(), "/review"])? == "")
+            assert(proc_cli(cfg, ["show", cap_warm.clone(), "--activity"])?.contains("started /review"))
+            let warm_second_pub = proc_cli(cfg, ["send", cap_warm.clone(), "explain"])?
             assert(!warm_second_pub.contains("# Captain Operating Brief") && !warm_second_pub.contains("WARM-ROLE"))
-            let warm_second_act = proc_cli(cfg, ["show", bot_warm.clone(), "--activity"])?
+            let warm_second_act = proc_cli(cfg, ["show", cap_warm.clone(), "--activity"])?
             assert(warm_second_act.contains("# Captain Operating Brief") && warm_second_act.contains("## Captain Instructions\nWARM-ROLE") && warm_second_act.contains("explain"))
             // Wait for the one-shot anti-silence reminder turn to finish before sending third turn.
-            let _ = proc_cli(cfg, ["wait", bot_warm.clone(), "--brief", "--timeout", "10s"])?
+            let _ = proc_cli(cfg, ["wait", cap_warm.clone(), "--brief", "--timeout", "10s"])?
             // Third turn does not repeat Captain brief/instructions (only per-message guardrail note).
-            let warm_third_json = proc_cli(cfg, ["send", bot_warm.clone(), "again", "--json"])?
+            let warm_third_json = proc_cli(cfg, ["send", cap_warm.clone(), "again", "--json"])?
             let wt_cur = std.json.Cursor.new(warm_third_json)
             assert(wt_cur.field("output")?.as_str()? == "")
             let wt_turn = "${wt_cur.field("turn")?.as_u64()?}"
-            let warm_third_page = proc_cli(cfg, ["show", bot_warm.clone(), "--turn", wt_turn, "--activity"])?
+            let warm_third_page = proc_cli(cfg, ["show", cap_warm.clone(), "--turn", wt_turn, "--activity"])?
             assert(!warm_third_page.contains("# Captain Operating Brief") && !warm_third_page.contains("## Captain Instructions") && warm_third_page.contains("again"))
 
             // (a2) Restart captain: first prompt `/review` before restart leaves brief_rev=0 in SQLite.
-            let br_json = proc_cli(cfg, ["captain", "create", "RestartSlash", "--dir", cfg.root.clone(), "--instructions", "RESTART-ROLE", "--json"])?
-            bot_restart = "${std.json.Cursor.new(br_json).field("thread")?.as_u64()?}"
-            assert(proc_cli(cfg, ["send", bot_restart.clone(), "/review"])? == "")
-            assert(proc_cli(cfg, ["show", bot_restart.clone(), "--activity"])?.contains("started /review"))
+            let cr_json = proc_cli(cfg, ["captain", "create", "RestartSlash", "--dir", cfg.root.clone(), "--instructions", "RESTART-ROLE", "--json"])?
+            cap_restart = "${std.json.Cursor.new(cr_json).field("thread")?.as_u64()?}"
+            assert(proc_cli(cfg, ["send", cap_restart.clone(), "/review"])? == "")
+            assert(proc_cli(cfg, ["show", cap_restart.clone(), "--activity"])?.contains("started /review"))
 
             // (b) Captain whose first prompt begins with a POSIX path delivers brief + instructions immediately on turn 1.
-            let bp_json = proc_cli(cfg, ["captain", "create", "PathCaptain", "--dir", cfg.root.clone(), "--instructions", "PATH-ROLE", "--json"])?
-            let bot_path = "${std.json.Cursor.new(bp_json).field("thread")?.as_u64()?}"
-            let path_first_pub = proc_cli(cfg, ["send", bot_path.clone(), "/tmp/report.txt needs analysis"])?
+            let cp_json = proc_cli(cfg, ["captain", "create", "PathCaptain", "--dir", cfg.root.clone(), "--instructions", "PATH-ROLE", "--json"])?
+            let cap_path = "${std.json.Cursor.new(cp_json).field("thread")?.as_u64()?}"
+            let path_first_pub = proc_cli(cfg, ["send", cap_path.clone(), "/tmp/report.txt needs analysis"])?
             assert(!path_first_pub.contains("# Captain Operating Brief") && !path_first_pub.contains("PATH-ROLE"))
-            let path_first_act = proc_cli(cfg, ["show", bot_path, "--activity"])?
+            let path_first_act = proc_cli(cfg, ["show", cap_path, "--activity"])?
             assert(path_first_act.contains("# Captain Operating Brief") && path_first_act.contains("## Captain Instructions\nPATH-ROLE") && path_first_act.contains("/tmp/report.txt needs analysis"))
 
             // (c) Identical bytes attached as before.txt and after.txt preserve BOTH filenames across show & queue.
@@ -1012,15 +1027,15 @@ test "slash commands defer instructions, POSIX paths deliver instructions, and i
         }
         proc_shutdown_server(move s1, cfg)?
 
-        // Restart: verify bot_restart STILL delivers instructions on its first ordinary turn,
+        // Restart: verify cap_restart STILL delivers instructions on its first ordinary turn,
         // and BOTH attachment filenames persist in show and server snapshot queue!
         let s2 = {
             let server = proc_start_server(cfg)?
             errdefer proc_abort_server(move server)
 
-            let restart_second_pub = proc_cli(cfg, ["send", bot_restart.clone(), "after-restart"])?
+            let restart_second_pub = proc_cli(cfg, ["send", cap_restart.clone(), "after-restart"])?
             assert(!restart_second_pub.contains("# Captain Operating Brief") && !restart_second_pub.contains("RESTART-ROLE"))
-            let restart_second_act = proc_cli(cfg, ["show", bot_restart, "--activity"])?
+            let restart_second_act = proc_cli(cfg, ["show", cap_restart, "--activity"])?
             assert(restart_second_act.contains("# Captain Operating Brief") && restart_second_act.contains("## Captain Instructions\nRESTART-ROLE") && restart_second_act.contains("after-restart"))
 
             let show2 = proc_cli(cfg, ["show", att_thread.clone(), "--json"])?
@@ -1086,6 +1101,19 @@ acp_version = 2
                 }
             }
             assert(saw_status)
+
+            // Non-blocking CaptainAsk attached via HTTP MCP message_user is visible via `viz questions`,
+            // and `viz answer` wakes the Captain with `[Answer to question #...]`!
+            let ask_qs = proc_cli(cfg, ["questions", cap_tid.clone(), "--json"])?
+            assert(proc_json_count(std.json.Cursor.new(ask_qs))? == 1)
+            let ask_q0 = std.json.Cursor.new(ask_qs).index(0)?
+            let ask_qid = "${ask_q0.field("id")?.as_u64()?}"
+            assert(ask_q0.field("kind")?.field("kind")?.as_str()? == "captain_ask")
+            let _ = proc_cli(cfg, ["answer", cap_tid.clone(), ask_qid.clone(), "--choose", "Yes"])?
+            let _ = proc_cli(cfg, ["wait", cap_tid.clone(), "--brief", "--timeout", "10s"])?
+            assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["questions", cap_tid.clone(), "--json"])?))? == 0)
+            let woke_act = proc_cli(cfg, ["show", cap_tid.clone(), "--activity"])?
+            assert(woke_act.contains("[Answer to question #$ask_qid]") && woke_act.contains("Yes"))
             server
         }
         proc_shutdown_server(move s1, cfg, "")?

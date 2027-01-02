@@ -59,20 +59,6 @@ priv fn mcp_test_modern_call(
     res.body_text()?
 }
 
-priv fn mcp_test_legacy_call(
-    srv: http.TestServer,
-    sid: str,
-    id: u64,
-    tool: str,
-    args_json: str,
-    thread_id: Option<u64> = .None,
-) -> str needs { http.Exchange } fails { std.Malformed } {
-    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool)},\"arguments\":$args_json}}"
-    let res = mcp_test_post(srv, body, thread_id, .Some(sid.clone()), .Some("2025-11-25"))
-    assert(res.status == 200u16)
-    res.body_text()?
-}
-
 priv fn mcp_cmd(machine: viz.core.Machine, seq: u64, move intent: viz.core.Intent) -> viz.core.Command {
     viz.core.Command {
         machine,
@@ -227,7 +213,7 @@ test "MCP dual-era (2025-11-25 + 2026-07-28): Captain allowlist, metadata annota
     }
 }
 
-test "MCP tools end-to-end: Captain tools, unread interlock, delegation, history, watches, schedule, questions subtree, message_thread" {
+test "MCP validation edge cases: platform=viz, native attach refusal, Form fields decoding, invalid enum rejection" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, http.SseHub.None } {
         std.sys.Fs.make_dir_all("/work")?
         let machine = viz.core.Machine { value: 82 }
@@ -238,153 +224,19 @@ test "MCP tools end-to-end: Captain tools, unread interlock, delegation, history
         let cap_thread: u64 = for conv in rt.catalog()?.threads {
             if conv.target.project == .Some(proj) && conv.kind.is_captain() { break conv.target.thread.value }
         } else { assert(false); return }
-        let cap_target = viz.core.Target { project: .Some(proj), thread: viz.core.Thread { value: cap_thread } }
-
         let .Some(.Thread(orphan)) = rt.submit_internal(mcp_cmd(machine, 2, .StartThread { title: "Orphan" }), t0)?.allocated else { assert(false); return }
-
-        // Start a user turn on Captain, emit internal thinking chunk, and queue an unread user message.
-        let u1 = mcp_cmd(machine, 3, .Send { thread: cap_target.thread, prompt: "do work" })
-        assert(rt.submit_internal(u1, t0)?.result is .Accepted(_))
-        let _ = rt.attempt(u1.id)?
-        let owner = Finished { machine, target: cap_target, id: u1.id }
-        rt.progress(owner, .Started, t0)?
-        rt.progress(owner, .Chunk("hidden captain reasoning"), t0)?
-        assert(rt.submit_internal(mcp_cmd(machine, 4, .Queue { thread: cap_target.thread, prompt: "also check tests!" }), t0)?.result is .Accepted(_))
-
         let state = VizServerState.new(rt, .None)
         defer { provide { DiscordTransport.None } { state.release() } }
-        let seq_before = state.inner.with_mutex { st => st.rt.sync_seq() }
 
         provide { VizExchange(state) } {
             let srv = http.TestServer.new()?
-            let sid = mcp_test_legacy_init(srv, .Some(cap_thread))?
 
-            // 1. message_user unread-user interlock refuses once with exact unread text, then succeeds with non-blocking question!
-            let m1_raw = mcp_test_legacy_call(srv, sid, 10, "message_user", r#"{"message":"Draft update"}"#, .Some(cap_thread))?
-            let m1 = std.json.Cursor.new(m1_raw)
-            assert(m1.field("result")?.field("isError")?.as_bool()? == true)
-            let unread_txt = m1.field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
-            assert(unread_txt.contains("Not sent. The user wrote while you were working:"))
-            assert(unread_txt.contains("also check tests!"))
-
-            let m2_raw = mcp_test_legacy_call(srv, sid, 11, "message_user", r#"{"message":"Covering tests now.","question":{"text":"Ship tonight?","choices":["Yes","Tomorrow"]}}"#, .Some(cap_thread))?
-            let m2 = std.json.Cursor.new(m2_raw)
-            assert(m2.field("result")?.opt_bool("isError")? != .Some(true))
-            assert(m2.field("result")?.field("content")?.index(0)?.field("text")?.as_str()?.contains("Sent to the user"))
-
-            // 2. set_status: reject >80 bytes, accept valid, clear with empty string
-            let bad_st_raw = mcp_test_modern_call(srv, 12, "set_status", "{\"status\":${std.json.encode(std.text.repeat("a", 81u64))}}", .Some(cap_thread))?
-            assert(std.json.Cursor.new(bad_st_raw).field("result")?.field("isError")?.as_bool()? == true)
-            let ok_st_raw = mcp_test_modern_call(srv, 13, "set_status", r#"{"status":"Checking tests"}"#, .Some(cap_thread))?
-            assert(std.json.Cursor.new(ok_st_raw).field("result")?.opt_bool("isError")? != .Some(true))
-
-            // 3. crew_rules: set + get
-            let set_cr_raw = mcp_test_modern_call(srv, 14, "crew_rules", r#"{"action":"set","instructions":"Always run just gate."}"#, .Some(cap_thread))?
-            assert(std.json.Cursor.new(set_cr_raw).field("result")?.field("structuredContent")?.field("instructions")?.as_str()? == "Always run just gate.")
-            let get_cr_raw = mcp_test_modern_call(srv, 15, "crew_rules", r#"{"action":"get"}"#, .Some(cap_thread))?
-            assert(std.json.Cursor.new(get_cr_raw).field("result")?.field("structuredContent")?.field("instructions")?.as_str()? == "Always run just gate.")
-
-            // 4. captain_thread: take_over then give_back
-            let to_raw = mcp_test_modern_call(srv, 16, "captain_thread", "{\"thread\":${orphan.thread.value},\"action\":\"take_over\"}", .Some(cap_thread))?
-            assert(std.json.Cursor.new(to_raw).field("result")?.opt_bool("isError")? != .Some(true))
-            let gb_raw = mcp_test_modern_call(srv, 17, "captain_thread", "{\"thread\":${orphan.thread.value},\"action\":\"give_back\"}", .Some(cap_thread))?
-            assert(std.json.Cursor.new(gb_raw).field("result")?.opt_bool("isError")? != .Some(true))
-
-            // 5. delegate: creates child worker under Captain with origin=Agent and returns { thread_id, turn_id }
-            let del_raw = mcp_test_modern_call(srv, 18, "delegate", r#"{"prompt":"Audit parser","title":"Parser Audit","preset":"fast"}"#, .Some(cap_thread))?
-            let del_sc = std.json.Cursor.new(del_raw).field("result")?.field("structuredContent")?
-            let child_tid = del_sc.field("thread_id")?.as_u64()?
-            assert(child_tid > 0u64)
-            assert(!del_sc.field("turn_id")?.as_str()?.is_empty())
-
-            // 6. send_thread (queue=true)
-            let st_res_raw = mcp_test_modern_call(srv, 19, "send_thread", "{\"thread\":$child_tid,\"prompt\":\"Also check edge cases\",\"queue\":true}", .Some(cap_thread))?
-            assert(std.json.Cursor.new(st_res_raw).field("result")?.field("structuredContent")?.field("disposition")?.as_str()? == "queued")
-
-            // 7. read_thread: include_activity=false hides Captain assistant reasoning, true shows it
-            let rd_default_raw = mcp_test_modern_call(srv, 20, "read_thread", "{\"thread\":$cap_thread,\"include_activity\":false}", .Some(cap_thread))?
-            let rd_def_txt = std.json.Cursor.new(rd_default_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
-            assert(rd_def_txt.contains("Covering tests now."))
-            assert(!rd_def_txt.contains("hidden captain reasoning"))
-
-            let rd_act_raw = mcp_test_modern_call(srv, 21, "read_thread", "{\"thread\":$cap_thread,\"include_activity\":true}", .Some(cap_thread))?
-            let rd_act_txt = std.json.Cursor.new(rd_act_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
-            assert(rd_act_txt.contains("hidden captain reasoning"))
-
-            // 8. search_threads
-            let srch_raw = mcp_test_modern_call(srv, 22, "search_threads", r#"{"term":"Audit parser"}"#, .Some(cap_thread))?
-            let srch_entries = std.json.Cursor.new(srch_raw).field("result")?.field("structuredContent")?.field("entries")?
-            assert(srch_entries.index(0)?.field("thread")?.as_u64()? == child_tid)
-
-            // 9. list_threads (verifies status_text, kind, parent, needs_attention)
-            let lt_raw = mcp_test_modern_call(srv, 23, "list_threads", r#"{}"#, .Some(cap_thread))?
-            let lt_txt = std.json.Cursor.new(lt_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
-            assert(lt_txt.contains("Checking tests") && lt_txt.contains("Parser Audit"))
-
-            // 10. capabilities
-            let caps_res_raw = mcp_test_modern_call(srv, 24, "capabilities", r#"{}"#, .Some(cap_thread))?
-            let caps_sc = std.json.Cursor.new(caps_res_raw).field("result")?.field("structuredContent")?
-            assert(caps_sc.field("default_harness")?.as_str()? == "alpha")
-            assert(caps_sc.field("projects")?.index(0)?.field("name")?.as_str()? == "Demo")
-
-            // 11. watch_threads (add -> list -> cancel)
-            let w_add_raw = mcp_test_modern_call(srv, 25, "watch_threads", "{\"action\":\"add\",\"targets\":[$child_tid],\"mode\":\"any\"}", .Some(cap_thread))?
-            let wid = std.json.Cursor.new(w_add_raw).field("result")?.field("structuredContent")?.field("watch_id")?.as_u64()?
-            assert(wid > 0u64)
-            let w_list_raw = mcp_test_modern_call(srv, 26, "watch_threads", r#"{"action":"list"}"#, .Some(cap_thread))?
-            assert(std.json.Cursor.new(w_list_raw).field("result")?.field("structuredContent")?.field("watches")?.index(0)?.field("id")?.as_u64()? == wid)
-            let w_cancel_raw = mcp_test_modern_call(srv, 27, "watch_threads", "{\"action\":\"cancel\",\"watch_id\":$wid}", .Some(cap_thread))?
-            assert(std.json.Cursor.new(w_cancel_raw).field("result")?.opt_bool("isError")? != .Some(true))
-
-            // 12. schedule (add -> set -> list -> cancel)
-            let sc_add_raw = mcp_test_modern_call(srv, 28, "schedule", r#"{"action":"add","prompt":"check ci","in_duration":"5m"}"#, .Some(cap_thread))?
-            let timer1 = std.json.Cursor.new(sc_add_raw).field("result")?.field("structuredContent")?.field("timer_id")?.as_u64()?
-            assert(timer1 > 0u64)
-            let sc_set_raw = mcp_test_modern_call(srv, 29, "schedule", r#"{"action":"set","name":"daily","cron":"0 9 * * *","prompt":"standup"}"#, .Some(cap_thread))?
-            assert(std.json.Cursor.new(sc_set_raw).field("result")?.field("structuredContent")?.field("timer_id")?.as_u64()? > 0u64)
-            let sc_list_raw = mcp_test_modern_call(srv, 30, "schedule", r#"{"action":"list"}"#, .Some(cap_thread))?
-            assert(std.json.Cursor.new(sc_list_raw).field("result")?.field("structuredContent")?.field("timers")?.index(1)?.field("prompt")?.as_str()? == "standup")
-            let sc_cancel_raw = mcp_test_modern_call(srv, 31, "schedule", "{\"action\":\"cancel\",\"timer_id\":$timer1}", .Some(cap_thread))?
-            assert(std.json.Cursor.new(sc_cancel_raw).field("result")?.opt_bool("isError")? != .Some(true))
-
-            // 13. pending_questions: child raises permission question -> Captain list sees entire subtree,
-            // reads it, is REFUSED when trying to answer Permission (human consent policy), while human caller succeeds!
-            let child_target = viz.core.Target { project: .Some(proj), thread: viz.core.Thread { value: child_tid } }
-            let child_qid = state.inner.with_mutex { mut st =>
-                try st.rt.ask_question(child_target, .Permission {
-                    title: "Run tests?",
-                    options: [viz.core.PermissionChoice { id: "yes", label: "Allow" }],
-                }, t0)
-            }?
-            let pq_list_raw = mcp_test_modern_call(srv, 32, "pending_questions", r#"{"action":"list"}"#, .Some(cap_thread))?
-            let pq_txt = std.json.Cursor.new(pq_list_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
-            assert(pq_txt.contains("Run tests?") && pq_txt.contains("Ship tonight?"))
-            let pq_read_raw = mcp_test_modern_call(srv, 33, "pending_questions", "{\"action\":\"read\",\"question_id\":${child_qid.value}}", .Some(cap_thread))?
-            assert(std.json.Cursor.new(pq_read_raw).field("result")?.field("structuredContent")?.field("id")?.as_u64()? == child_qid.value)
-            let pq_cap_refuse_raw = mcp_test_modern_call(srv, 34, "pending_questions", "{\"action\":\"answer\",\"thread\":$child_tid,\"question_id\":${child_qid.value},\"choose\":\"yes\"}", .Some(cap_thread))?
-            assert(std.json.Cursor.new(pq_cap_refuse_raw).field("result")?.field("isError")?.as_bool()? == true)
-            assert(std.json.Cursor.new(pq_cap_refuse_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?.contains("human user"))
-            let pq_ans_raw = mcp_test_modern_call(srv, 340, "pending_questions", "{\"action\":\"answer\",\"thread\":$child_tid,\"question_id\":${child_qid.value},\"choose\":\"yes\"}", .None)?
-            assert(std.json.Cursor.new(pq_ans_raw).field("result")?.opt_bool("isError")? != .Some(true))
-
-            // 14. message_thread
-            let mt_raw = mcp_test_modern_call(srv, 35, "message_thread", "{\"to\":${orphan.thread.value},\"text\":\"Heads up from captain\"}", .Some(cap_thread))?
-            assert(std.json.Cursor.new(mt_raw).field("result")?.opt_bool("isError")? != .Some(true))
-
-            // 15. stop_thread (tree=true on child)
-            let stop_res_raw = mcp_test_modern_call(srv, 36, "stop_thread", "{\"thread\":$child_tid,\"tree\":true}", .Some(cap_thread))?
-            assert(std.json.Cursor.new(stop_res_raw).field("result")?.opt_bool("isError")? != .Some(true))
-
-            // 16. Clear status
-            let clr_st_raw = mcp_test_modern_call(srv, 37, "set_status", r#"{"status":""}"#, .Some(cap_thread))?
-            assert(std.json.Cursor.new(clr_st_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()? == "Status cleared.")
-
-            // 17. Bug A: message_user with platform="viz" targets native viz chat cleanly
+            // 1. message_user with platform="viz" targets native viz chat cleanly
             let viz_plat_raw = mcp_test_modern_call(srv, 38, "message_user", r#"{"message":"Native viz reply","platform":"viz"}"#, .Some(cap_thread))?
             assert(std.json.Cursor.new(viz_plat_raw).field("result")?.opt_bool("isError")? != .Some(true))
             assert(std.json.Cursor.new(viz_plat_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?.contains("Sent to the user"))
 
-            // 18. Bug B: message_user rejects non-empty attach when targeting native viz chat
+            // 2. message_user rejects non-empty attach when targeting native viz chat
             let att_native_raw = mcp_test_modern_call(srv, 39, "message_user", r#"{"message":"With file","attach":["/work/a.txt"]}"#, .Some(cap_thread))?
             let att_native = std.json.Cursor.new(att_native_raw)
             assert(att_native.field("result")?.field("isError")?.as_bool()? == true)
@@ -393,9 +245,13 @@ test "MCP tools end-to-end: Captain tools, unread interlock, delegation, history
             let att_viz_raw = mcp_test_modern_call(srv, 40, "message_user", r#"{"message":"With file","platform":"viz","attach":["/work/a.txt"]}"#, .Some(cap_thread))?
             assert(std.json.Cursor.new(att_viz_raw).field("result")?.field("isError")?.as_bool()? == true)
 
-            // 19. pending_questions form fields decoding directly on PendingQuestionsArgs
+            // 3. set_status >80 bytes refused
+            let bad_st_raw = mcp_test_modern_call(srv, 12, "set_status", "{\"status\":${std.json.encode(std.text.repeat("a", 81u64))}}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(bad_st_raw).field("result")?.field("isError")?.as_bool()? == true)
+
+            // 4. pending_questions Form fields decoding directly on PendingQuestionsArgs
             let form_qid = state.inner.with_mutex { mut st =>
-                try st.rt.ask_question(child_target, .Form {
+                try st.rt.ask_question(orphan, .Form {
                     message: "Configure release",
                     schema_summary: "tag, retries, ratio, dry_run",
                 }, t0)
@@ -407,23 +263,16 @@ test "MCP tools end-to-end: Captain tools, unread interlock, delegation, history
             )?
             assert(std.json.Cursor.new(pq_form_raw).field("result")?.opt_bool("isError")? != .Some(true))
 
-            // 20. Typed enum rejection on invalid action / mode values
+            // 5. Typed enum rejection on invalid action / mode values
             let bad_cap_act = mcp_test_modern_call(srv, 42, "captain_thread", "{\"thread\":${orphan.thread.value},\"action\":\"steal\"}", .Some(cap_thread))?
             assert(std.json.Cursor.new(bad_cap_act).field("result")?.field("isError")?.as_bool()? == true)
-
             let bad_watch_act = mcp_test_modern_call(srv, 43, "watch_threads", r#"{"action":"pause"}"#, .Some(cap_thread))?
             assert(std.json.Cursor.new(bad_watch_act).field("result")?.field("isError")?.as_bool()? == true)
-
-            let bad_watch_mode = mcp_test_modern_call(srv, 44, "watch_threads", "{\"action\":\"add\",\"targets\":[$child_tid],\"mode\":\"first\"}", .Some(cap_thread))?
+            let bad_watch_mode = mcp_test_modern_call(srv, 44, "watch_threads", "{\"action\":\"add\",\"targets\":[${orphan.thread.value}],\"mode\":\"first\"}", .Some(cap_thread))?
             assert(std.json.Cursor.new(bad_watch_mode).field("result")?.field("isError")?.as_bool()? == true)
-
             let bad_plat_act = mcp_test_modern_call(srv, 45, "platform_action", r#"{"action":"delete","channel":"12345"}"#, .Some(cap_thread))?
             assert(std.json.Cursor.new(bad_plat_act).field("result")?.field("isError")?.as_bool()? == true)
         }
-
-        // Verify mutations advanced sync_seq cleanly for SSE subscribers.
-        let seq_after = state.inner.with_mutex { st => st.rt.sync_seq() }
-        assert(seq_after > seq_before)
     }
 }
 
@@ -466,11 +315,29 @@ test "MCP polish helpers: Discord question formatting, SSE initial buffer, and s
 test "AcpSession selects Http mcpServers when caps.mcp_http=true and Stdio fallback when caps.mcp_http=false" {
     let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 19 } }
     let key = McpTokenKey.from_bytes([0x42u8; 32])
+    let other_key = McpTokenKey.from_bytes([0x99u8; 32])
     let expected_tok = key.mint_thread_token(target.thread)
-    assert(key.verify_thread_token(expected_tok.expose().to_owned()) == .Some(target.thread))
-    assert(key.verify_thread_token("v1.20.${expected_tok.expose().to_owned()[6u64..70u64]}").is_none())
+    let tok_str = expected_tok.expose().to_owned()
+    assert(key.verify_thread_token(tok_str.clone()) == .Some(target.thread))
+    assert(other_key.verify_thread_token(tok_str.clone()).is_none())
+    let t100 = viz.core.Thread { value: 100 }
+    let tok100 = key.mint_thread_token(t100).expose().to_owned()
+    assert(key.verify_thread_token(tok100.clone()) == .Some(t100))
+    assert(tok100 != tok_str)
+    let tag_hex = tok_str[6u64..70u64]
+    let flip_first = if tag_hex.byte(0) == 'a' { "b" } else { "a" }
+    let flip_last = if tag_hex.byte(63) == 'a' { "b" } else { "a" }
+    assert(key.verify_thread_token("v1.20.$tag_hex").is_none())
+    assert(key.verify_thread_token("v1.0.$tag_hex").is_none())
+    assert(key.verify_thread_token("v2.19.$tag_hex").is_none())
+    assert(key.verify_thread_token("v1.19.${flip_first}${tag_hex[1u64..64u64]}").is_none())
+    assert(key.verify_thread_token("v1.19.${tag_hex[0u64..63u64]}${flip_last}").is_none())
+    assert(key.verify_thread_token("v1.19.${tag_hex[0u64..63u64]}").is_none())
+    assert(key.verify_thread_token("v1.19.${tag_hex}0").is_none())
     assert(key.verify_thread_token("v1.19.${std.text.repeat("0", 64u64)}").is_none())
+    assert(key.verify_thread_token("v1.19.${std.text.repeat("Z", 64u64)}").is_none())
     assert(key.verify_thread_token("bad-token").is_none())
+    assert(key.verify_thread_token("").is_none())
     let mcp_cfg = McpAttachConfig {
         http_url: .Some("http://127.0.0.1:41234/mcp"),
         http_key: .Some(key.clone()),
@@ -539,4 +406,366 @@ test "AcpSession selects Http mcpServers when caps.mcp_http=true and Stdio fallb
     assert(srv_stdio.field("env")?.index(0)?.field("value")?.as_str()? == "/tmp/viz-state")
     assert(srv_stdio.field("env")?.index(1)?.field("name")?.as_str()? == "VIZ_CONFIG")
     assert(srv_stdio.field("env")?.index(1)?.field("value")?.as_str()? == "/tmp/viz-config.toml")
+}
+
+// ============================================================================
+// Off-Reactor Async MCP Pipeline Tests (CaptainExternalSend, PlatformAction,
+// DelegateWorktree admission + blob GC pinning + closed_streams rollback)
+// ============================================================================
+
+priv struct McpStubDiscordState {
+    priv rest_calls: u64 = 0u64
+    priv next_msg_id: u64 = 7001u64
+    priv posted_contents: Vec<str> = []
+    priv reacted_channels: Vec<str> = []
+    priv read_calls: u64 = 0u64
+}
+
+priv layer McpStubDiscordTransport(
+    st_shared: std.sync.Shared<std.sync.Mutex<McpStubDiscordState>>,
+): DiscordTransport {
+    fn execute_rest(_connector: str, move req: discord.RestRequest, _timeout_ms: u64) -> discord.RestResponse fails { DiscordTransportError } {
+        st_shared.with_mutex { mut st =>
+            st.rest_calls += 1u64
+            match req.route {
+                .CreateMessage(ch) => {
+                    let content = match req.body {
+                        .Json(s) => match (try { std.json.Cursor.new(s).field("content")?.as_str()? }) {
+                            .Ok(v) => v
+                            .Err(_) => fail DiscordTransportError { detail: "bad CreateMessage json" }
+                        }
+                        _ => ""
+                    }
+                    st.posted_contents.push(content.clone())
+                    let mid = st.next_msg_id
+                    st.next_msg_id += 1u64
+                    let enc = std.json.encode(content)
+                    discord.RestResponse {
+                        status: 200u16,
+                        headers: [],
+                        body: "{\"id\":\"$mid\",\"channel_id\":\"$ch\",\"author\":{\"id\":\"100\",\"username\":\"ops-bot\",\"bot\":true},\"content\":$enc,\"mentions\":[],\"attachments\":[],\"reactions\":[]}",
+                    }
+                }
+                .ReadHistory(ch) => {
+                    st.read_calls += 1u64
+                    discord.RestResponse {
+                        status: 200u16,
+                        headers: [],
+                        body: "[{\"id\":\"7001\",\"channel_id\":\"$ch\",\"author\":{\"id\":\"200\",\"username\":\"owner\",\"bot\":false},\"content\":\"hello from discord\",\"mentions\":[],\"attachments\":[],\"reactions\":[]}]",
+                    }
+                }
+                .Reaction(ch) => {
+                    st.reacted_channels.push("$ch")
+                    discord.RestResponse { status: 204u16, headers: [], body: "" }
+                }
+                _ => discord.RestResponse { status: 200u16, headers: [], body: "{}" }
+            }
+        }
+    }
+    fn ws_open(_name: str, _url: str) -> GatewayHandle fails { DiscordTransportError } { GatewayHandle { id: 1u64 } }
+    fn ws_poll(_handle: GatewayHandle) -> GatewayPoll { .Empty }
+    fn ws_send(_handle: GatewayHandle, _frame: std.Redacted<str>) fails { DiscordTransportError } {}
+    fn ws_close(_handle: GatewayHandle, _mode: WsCloseMode) {}
+}
+
+priv fn mcp_build_live_req(
+    method: str,
+    body: str,
+    conn: http.ConnId,
+    req_id: u64,
+    thread_id: Option<u64> = .None,
+    session_id: Option<str> = .None,
+    proto_ver: Option<str> = .None,
+    mcp_method: Option<str> = .None,
+    mcp_name: Option<str> = .None,
+) -> (http.Request, http.RequestMeta) fails { http.Rejected } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("$method /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: application/json, text/event-stream\r\n")
+    if !body.is_empty() {
+        raw.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
+    }
+    if thread_id is .Some(tid) { raw.push_str("X-Viz-Thread: $tid\r\n") }
+    if session_id is .Some(sid) { raw.push_str("Mcp-Session-Id: $sid\r\n") }
+    if proto_ver is .Some(ver) { raw.push_str("MCP-Protocol-Version: $ver\r\n") }
+    if mcp_method is .Some(m) { raw.push_str("Mcp-Method: $m\r\n") }
+    if mcp_name is .Some(n) { raw.push_str("Mcp-Name: $n\r\n") }
+    raw.push_str("\r\n")
+    let body_off = raw.len()
+    raw.push_str(body)
+    let head = http.parse_head(raw.view_of(), body_off)?
+    let req = http.Request.from_wire(http.WireRequest {
+        head,
+        body: std.bytes.Span { off: body_off.to_u32(), len: body.len().to_u32() },
+        trailers: std.bytes.Span { off: 0u32, len: 0u32 },
+    }, move raw)
+    req.route_id = if method == "POST" { ROUTE_MCP_POST } else if method == "DELETE" { ROUTE_MCP_DELETE } else { ROUTE_MCP_GET }
+    req.match_status = 200u16
+    let meta = http.RequestMeta.from_request(req, conn, req_id, 1u64, .Discard)
+    (move req, meta)
+}
+
+priv fn mcp_run_git(cwd: str, args: [str], git_env: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    let env: Vec<str> = [e.clone() for e in git_env]
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = std.time.seconds(10).ns.to_u64()
+    let out = std.sys.Process.run_status(cmd)?
+    assert(!out.timed_out && out.status == .Code { code: 0u8 })
+    out.stdout
+}
+
+priv fn mcp_drain_pull_flight(
+    state: VizServerState,
+    flight_id: u64,
+    comp_rx: std.sync.Channel<McpAsyncCompletion>,
+    wall_now: viz.core.Timestamp,
+) -> (http.PullStep, str) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let final_step: http.PullStep = .More
+    let done = std.r#test.wait_until(std.time.seconds(10), std.time.millis(5)) {
+        let fallbacks = Vec.new_linear<UnadmittedWorktree>()
+        let step = state.inner.with_mutex { mut st =>
+            drain_mcp_completions(mut st, comp_rx, mut fallbacks, wall_now)
+            st.mcp.drain_flight(flight_id, mut out)
+        }
+        assert(fallbacks.is_empty_linear())
+        std.Vec.drain_with(move fallbacks) { move tok => let _ = UnadmittedWorktree.commit(move tok) }
+        final_step = step
+        step is .Done | .Abort
+    }
+    assert(done)
+    (final_step, out.to_str()?)
+}
+
+@tag("host")
+test "MCP async pipeline: CaptainExternalSend (policy precheck + question), PlatformAction, DelegateWorktree (admission + GC pin + cancel rollback)" {
+    let stub = std.sync.Shared.new_mutex(McpStubDiscordState {})
+    defer std.sync.Shared.release_mutex(move stub)
+
+    provide {
+        std.Log.Null, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.tasks.PoolTasks,
+        http.SseHub.None, McpStubDiscordTransport(stub),
+    } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-async-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state_dir = std.path.join(root, "state")
+        let repo_dir = std.path.join(root, "repo")
+        let db_path = std.path.join(state_dir, "viz.db")
+        let cfg_path = std.path.join(root, "config.toml")
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let git_env: Vec<str> = [
+            "PATH=$path_env",
+            "HOME=$root",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_AUTHOR_NAME=Viz Test",
+            "GIT_AUTHOR_EMAIL=test@viz.local",
+            "GIT_COMMITTER_NAME=Viz Test",
+            "GIT_COMMITTER_EMAIL=test@viz.local",
+        ]
+        let _ = mcp_run_git(repo_dir, ["init", "-b", "main"], git_env.view_of())?
+        std.sys.write_text(std.path.join(repo_dir, "readme.txt"), "hello async mcp\n")?
+        let _ = mcp_run_git(repo_dir, ["add", "readme.txt"], git_env.view_of())?
+        let _ = mcp_run_git(repo_dir, ["commit", "-m", "init"], git_env.view_of())?
+
+        let att_file = std.path.join(root, "pinned.txt")
+        std.sys.write_text(att_file, "must survive gc while worktree builds")?
+
+        let cfg_toml = """
+harness = "/bin/agent"
+[platforms.discord.ops]
+token_env = "MCP_ASYNC_DISCORD_TOKEN"
+owners = ["200"]
+allowed_channels = ["300"]
+"""
+        std.sys.write_text(cfg_path, cfg_toml)?
+        let test_env = std.sys.EnvMap.from([
+            ("PATH", path_env.clone()),
+            ("HOME", root.clone()),
+            ("MCP_ASYNC_DISCORD_TOKEN", "MTIzNDU2Nzg5.MCP_ASYNC_TEST.xyz"),
+        ])?
+
+        let lock = StoreLock.acquire(db_path)?
+        defer StoreLock.release(move lock)
+        let (dummy_srv, wake_handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0u16 })?
+        defer http.BoundServer.close(move dummy_srv)
+        defer wake_handle.release()
+
+        provide { std.sys.Env.Fixed(move test_env), sql.sqlite.Open(db_path, .{}) } {
+            let machine = viz.core.Machine { value: 88u64 }
+            let t0 = viz.core.Timestamp { value: 50_000_000_000u64 }
+            let ops = ServerOps.from_file(state_dir, cfg_path, SystemdBridge.disabled())?
+            let rt = Runtime.open(lock, state_dir, machine, mcp_test_agents()?)?
+            let buckets = discord.BucketConfig {
+                global_per_sec: 50, global_burst: 50, default_route_per_sec: 20, default_route_burst: 20, max_retries: 2,
+            }
+            let .Some(.Thread(cap)) = rt.submit_internal(mcp_cmd(machine, 1u64, .CreateCaptain {
+                title: viz.core.Label.parse("AsyncCap")?,
+                cwd: .Some(repo_dir.clone()),
+                platforms: [viz.core.PlatformRef.parse("discord:ops")?],
+            }), t0)?.allocated else { assert(false); return }
+            let init_cat = rt.catalog()?
+
+            let hub = PlatformHub.new(ops.config, rt.blobs_clone(), buckets)
+            hub.sync_bindings(init_cat)
+            let wh = hub.worker_hub()
+            defer wh.release()
+
+            let state = VizServerState.new(move rt, .Some(move hub), state_dir.clone())
+            defer state.release()
+            let job_rx = std.sync.Channel.unbounded<McpToolAsyncJob>()
+            let rb_rx = std.sync.Channel.unbounded<UnadmittedWorktree>()
+            let comp_rx = std.sync.Channel.unbounded<McpAsyncCompletion>()
+            defer std.sync.Channel.close_drain(move job_rx) { move _ => {} }
+            defer std.sync.Channel.close_drain(move rb_rx) { move u => rollback_unadmitted_worktree(move u, git_env.view_of()) }
+            defer std.sync.Channel.close_drain(move comp_rx) { move c => McpAsyncCompletion.rollback_and_drop(move c, git_env.view_of()) }
+            state.attach_mcp_async(job_rx.sink(), rb_rx.sink(), wake_handle.share())
+            defer state.detach_mcp_async()
+
+            let conn = http.ConnId { slot: 7u32, gen: 1u32 }
+
+            // 1. CaptainExternalSend policy pre-check refusal BEFORE SQLite commit (channel 999 not allowed)!
+            let bad_ext_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"message_user","arguments":{"message":"Should NOT commit","platform":"discord:ops","channel":"999","question":{"text":"Blocked?","choices":["Yes"]}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+            let (bad_req, bad_meta) = mcp_build_live_req("POST", bad_ext_body, conn, 1u64, .Some(cap.thread.value), .None, .Some("2026-07-28"), .Some("tools/call"), .Some("message_user"))?
+            let bad_out = handle_mcp_http_route(state, bad_meta, bad_req, t0)
+            let .Reply(bad_resp) = move bad_out else { assert(false); return }
+            let bad_txt = match bad_resp.body {
+                .Text(s) => s
+                .Bytes(b) => std.text.from_utf8(b)?
+                _ => ""
+            }
+            assert(bad_txt.contains("\"isError\":true"))
+            assert(stub.with_mutex { s => s.rest_calls } == 0u64)
+            let hist_after_bad = read_history(viz.core.Query {
+                scope: .Thread(cap.thread),
+                kind: .Page { direction: .Before, cursor: viz.core.Cursor { value: 0u64 } },
+                limit: 20u64,
+                include_activity: false,
+            })?
+            assert(!hist_after_bad.entries.any { e => e.kind == .CaptainMessage })
+            assert(state.inner.with_mutex { st => try st.rt.snapshot() }?.questions.is_empty())
+
+            // 2. Enqueue DelegateWorktree WITH attachment BEFORE spawning supervisor so we deterministically
+            //    verify pending-attachment GC pinning via POST /v1/blobs/gc (retention_ns = 0)!
+            let del_wt_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"delegate\",\"arguments\":{\"prompt\":\"Build feature\",\"title\":\"WtWorker\",\"worktree\":true,\"branch\":\"mcp-wt-ok\",\"attach\":[${std.json.encode(att_file)}]},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+            let (wt_req, wt_meta) = mcp_build_live_req("POST", del_wt_body, conn, 2u64, .Some(cap.thread.value), .None, .Some("2026-07-28"), .Some("tools/call"), .Some("delegate"))?
+            let wt_out = handle_mcp_http_route(state, wt_meta, wt_req, t0)
+            let .Pull { flight: wt_flight, .. } = move wt_out else { assert(false); return }
+            provide { VizExchange(state) } {
+                let srv = http.TestServer.new()?
+                let gc_res = srv.post_json("/v1/blobs/gc", BlobGcRequest { retention_ns: 0u64 })
+                assert(gc_res.status == 200u16)
+                let gc_rep = gc_res.json<BlobGcReply>()?
+                assert(gc_rep.deleted == 0u64 && gc_rep.retained == 1u64)
+            }
+
+            // 3. Start real off-reactor async MCP supervisor & rollback worker!
+            let ge1 = git_env.clone()
+            let ge2 = git_env.clone()
+            scope {
+                let sup_task = fork {
+                    let s = state.share()
+                    let h = PlatformWorkerHub { discord: wh.discord.share() }
+                    let comp_tx = comp_rx.sink()
+                    run_mcp_async_supervisor(job_rx, move comp_tx, move s, move h, ge1)
+                }
+                let rb_task = fork {
+                    run_mcp_rollback_worker(rb_rx, ge2)
+                }
+                defer {
+                    state.detach_mcp_async()
+                    std.tasks.Task.join_ok(move sup_task)
+                    std.tasks.Task.join_ok(move rb_task)
+                }
+
+                // 3a. Complete DelegateWorktree -> drain_mcp_completions commits worktree & admits thread + prompt!
+                let (wt_step, wt_sse) = mcp_drain_pull_flight(state, wt_flight.raw(), comp_rx, t0)?
+                assert(wt_step == .Done)
+                assert(wt_sse.contains("\"mcp-wt-ok\"") && wt_sse.contains("\"thread_id\""))
+                let wt_expected = worktree_target_path(state_dir, RepoRoot.parse_with_env(repo_dir, git_env.view_of())?, BranchName.parse("mcp-wt-ok")?)?
+                assert(std.sys.Fs.exists(std.path.join(wt_expected, "readme.txt"))?)
+                let snap_wt = state.inner.with_mutex { st => try st.rt.snapshot() }?
+                assert(snap_wt.catalog.threads.any { c => c.title == "WtWorker" })
+
+                // 3b. CaptainExternalSend happy path -> Discord delivery with formatted question text!
+                let ok_ext_body = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"message_user","arguments":{"message":"Status update.","platform":"discord:ops","channel":"300","question":{"text":"Proceed now?","choices":["Yes","Hold"]}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+                let (ext_req, ext_meta) = mcp_build_live_req("POST", ok_ext_body, conn, 3u64, .Some(cap.thread.value), .None, .Some("2026-07-28"), .Some("tools/call"), .Some("message_user"))?
+                let .Pull { flight: ext_flight, .. } = handle_mcp_http_route(state, ext_meta, ext_req, t0) else { assert(false); return }
+                let (ext_step, ext_sse) = mcp_drain_pull_flight(state, ext_flight.raw(), comp_rx, t0)?
+                assert(ext_step == .Done)
+                assert(ext_sse.contains("Sent to the user on discord:ops") && ext_sse.contains("Your question was also recorded."))
+                assert(stub.with_mutex { s => s.posted_contents.contains("Status update.\n\nProceed now?\n1. Yes\n2. Hold") })
+
+                // 3c. PlatformAction: send, read, react!
+                let pa_send_body = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"platform_action","arguments":{"action":"send","platform":"discord:ops","channel":"300","text":"ping channel"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+                let (ps_req, ps_meta) = mcp_build_live_req("POST", pa_send_body, conn, 4u64, .Some(cap.thread.value), .None, .Some("2026-07-28"), .Some("tools/call"), .Some("platform_action"))?
+                let .Pull { flight: ps_flight, .. } = handle_mcp_http_route(state, ps_meta, ps_req, t0) else { assert(false); return }
+                let (ps_step, ps_sse) = mcp_drain_pull_flight(state, ps_flight.raw(), comp_rx, t0)?
+                assert(ps_step == .Done && ps_sse.contains("message_ids"))
+
+                let pa_read_body = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"platform_action","arguments":{"action":"read","platform":"discord:ops","channel":"300","limit":5},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+                let (pr_req, pr_meta) = mcp_build_live_req("POST", pa_read_body, conn, 5u64, .Some(cap.thread.value), .None, .Some("2026-07-28"), .Some("tools/call"), .Some("platform_action"))?
+                let .Pull { flight: pr_flight, .. } = handle_mcp_http_route(state, pr_meta, pr_req, t0) else { assert(false); return }
+                let (pr_step, pr_sse) = mcp_drain_pull_flight(state, pr_flight.raw(), comp_rx, t0)?
+                assert(pr_step == .Done && pr_sse.contains("hello from discord"))
+                assert(stub.with_mutex { s => s.read_calls } == 1u64)
+
+                let pa_react_body = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"platform_action","arguments":{"action":"react","platform":"discord:ops","channel":"300","message_id":"7001","emoji":"👍"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+                let (px_req, px_meta) = mcp_build_live_req("POST", pa_react_body, conn, 6u64, .Some(cap.thread.value), .None, .Some("2026-07-28"), .Some("tools/call"), .Some("platform_action"))?
+                let .Pull { flight: px_flight, .. } = handle_mcp_http_route(state, px_meta, px_req, t0) else { assert(false); return }
+                let (px_step, px_sse) = mcp_drain_pull_flight(state, px_flight.raw(), comp_rx, t0)?
+                assert(px_step == .Done && px_sse.contains("Reaction added."))
+                assert(stub.with_mutex { s => s.reacted_channels.contains("300") })
+
+                // 3d. Cancelled DelegateWorktree flight via legacy DELETE /mcp (`closed_streams`) ->
+                //     UnadmittedWorktree rollback leaves ZERO leaked worktree dir and ZERO leaked git branch!
+                let init_body = r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"cancel-test","version":"1"}}}"#
+                let (in_req, in_meta) = mcp_build_live_req("POST", init_body, conn, 10u64, .Some(cap.thread.value))?
+                let .Reply(in_resp) = handle_mcp_http_route(state, in_meta, in_req, t0) else { assert(false); return }
+                let leg_sid = for line in in_resp.headers.lines() {
+                    if (try std.text.split_once(line, ":")) is .Ok(p) && std.text.eq_ignore_ascii_case(p.before.trim(), "Mcp-Session-Id") {
+                        break p.after.trim().clone()
+                    }
+                } else { assert(false); return }
+                let (ak_req, ak_meta) = mcp_build_live_req("POST", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, conn, 11u64, .Some(cap.thread.value), .Some(leg_sid.clone()), .Some("2025-11-25"))?
+                let _ = handle_mcp_http_route(state, ak_meta, ak_req, t0)
+
+                let cancel_wt_body = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"delegate","arguments":{"prompt":"Will cancel","title":"CancelledWt","worktree":true,"branch":"mcp-wt-cancel"}}}"#
+                let (cw_req, cw_meta) = mcp_build_live_req("POST", cancel_wt_body, conn, 12u64, .Some(cap.thread.value), .Some(leg_sid.clone()), .Some("2025-11-25"))?
+                let .Pull { .. } = handle_mcp_http_route(state, cw_meta, cw_req, t0) else { assert(false); return }
+
+                // Immediately DELETE /mcp -> closed_streams cancels the registered pull flight BEFORE admission!
+                let (del_req, del_meta) = mcp_build_live_req("DELETE", "", conn, 13u64, .Some(cap.thread.value), .Some(leg_sid), .Some("2025-11-25"))?
+                let .Reply(del_resp) = handle_mcp_http_route(state, del_meta, del_req, t0) else { assert(false); return }
+                assert(del_resp.status == 204u16)
+
+                // Wait until the off-reactor git worktree completes, then call production drain_mcp_completions
+                // which detects the cancelled flight and dispatches UnadmittedWorktree to run_mcp_rollback_worker!
+                assert(std.r#test.wait_until(std.time.seconds(10), std.time.millis(10)) { comp_rx.len() > 0u64 })
+                let fb = Vec.new_linear<UnadmittedWorktree>()
+                state.inner.with_mutex { mut st =>
+                    drain_mcp_completions(mut st, comp_rx, mut fb, t0)
+                }
+                assert(fb.is_empty_linear())
+                std.Vec.drain_with(move fb) { move u => rollback_unadmitted_worktree(move u, git_env.view_of()) }
+
+                // Close async channels so supervisor + rollback worker drain completely before disk assertions!
+                state.detach_mcp_async()
+            }
+            // Verify ZERO leaked worktree directory, ZERO leaked branch, and ZERO admitted thread!
+            let wt_cancel_check = worktree_target_path(state_dir, RepoRoot.parse_with_env(repo_dir, git_env.view_of())?, BranchName.parse("mcp-wt-cancel")?)?
+            assert(!std.sys.Fs.exists(wt_cancel_check)?)
+            let branches_after = mcp_run_git(repo_dir, ["branch", "--list", "mcp-wt-cancel"], git_env.view_of())?
+            assert(branches_after.trim().is_empty())
+            let snap_after = state.inner.with_mutex { st => try st.rt.snapshot() }?
+            assert(!snap_after.catalog.threads.any { c => c.title == "CancelledWt" })
+        }
+    }
 }

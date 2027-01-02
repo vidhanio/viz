@@ -304,12 +304,12 @@ priv fn cut_setup_store(db_path: str) needs { std.sys.Fs, std.sys.Clock, std.sys
         let r = viz.runtime.Runtime.open(lock, "/cut-sqlite", viz.core.Machine { value: 77u64 })?
         let p_reply = r.submit_internal(cut_cmd(1u64, .NewProject { name: "SeedProj", cwd: proj_dir }), viz.core.Timestamp { value: 1u64 })?
         let .Some(.Project(pid)) = p_reply.allocated else { fail viz.runtime.Error.Storage }
-        let lead = for t in r.catalog()?.threads {
+        let cap = for t in r.catalog()?.threads {
             if t.target.project == .Some(pid) && t.kind == .Captain { break t.target }
         } else {
             fail viz.runtime.Error.Storage
         }
-        let s_reply = r.submit_internal(cut_cmd(2u64, .Send { thread: lead.thread, prompt: "seed-prompt" }), viz.core.Timestamp { value: 2u64 })?
+        let s_reply = r.submit_internal(cut_cmd(2u64, .Send { thread: cap.thread, prompt: "seed-prompt" }), viz.core.Timestamp { value: 2u64 })?
         if !(s_reply.result is .Accepted(_)) { fail viz.runtime.Error.Storage }
     }
 }
@@ -321,12 +321,12 @@ priv fn cut_run_commits(db_path: str) needs { std.sys.Fs, std.sys.Clock, std.sys
         let r = viz.runtime.Runtime.open(lock, "/cut-sqlite", viz.core.Machine { value: 77u64 })?
         let p_reply = r.submit_internal(cut_cmd(3u64, .NewProject { name: "CutProj", cwd: "/cut-proj" }), viz.core.Timestamp { value: 3u64 })?
         let .Some(.Project(pid)) = p_reply.allocated else { fail viz.runtime.Error.Storage }
-        let cut_lead = for t in r.catalog()?.threads {
+        let cut_cap = for t in r.catalog()?.threads {
             if t.target.project == .Some(pid) && t.kind == .Captain { break t.target }
         } else {
             fail viz.runtime.Error.Storage
         }
-        let s_reply = r.submit_internal(cut_cmd(4u64, .Send { thread: cut_lead.thread, prompt: "cut-turn" }), viz.core.Timestamp { value: 4u64 })?
+        let s_reply = r.submit_internal(cut_cmd(4u64, .Send { thread: cut_cap.thread, prompt: "cut-turn" }), viz.core.Timestamp { value: 4u64 })?
         if !(s_reply.result is .Accepted(_)) { fail viz.runtime.Error.Storage }
         let ops_ref = viz.core.PlatformRef { kind: .Discord, profile: viz.core.PlatformProfile.parse("ops")? }
         let b_reply = r.submit_internal(cut_cmd(5u64, .CreateCaptain {

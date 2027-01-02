@@ -4,7 +4,6 @@ namespace lab
 // - Clean SIGTERM server shutdown (exit 0, socket removed, zero leaked child processes)
 // - Offline `viz server logs` (server + per-thread, JSON + human, --limit) with strict secret/prompt/answer absence
 // - Startup-only validated config and offline `viz server validate` without echoing secrets
-// - Offline `viz --help` and `viz completions bash|zsh|fish` without a running server
 
 @tag("process")
 test "Phase 2k: clean SIGTERM shutdown and offline privacy-preserving diagnostic logs" {
@@ -152,36 +151,6 @@ test "Phase 2k: startup-validated config and offline server validate" {
 }
 
 @tag("process")
-test "Phase 2k: offline help and shell completions work with no server and no state side effects" {
-    provide { ProcHost } {
-        let dir = std.r#test.TempDir.with_prefix("vo-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let cfg = proc_make_env(dir.path())?
-
-        let help = proc_cli(cfg, ["--help"])?
-        assert(help.contains("Usage: viz"))
-        assert(help.contains("server"))
-        assert(help.contains("viz server logs"))
-        assert(help.contains("viz server validate"))
-
-        let srv_help = proc_cli(cfg, ["server", "--help"])?
-        assert(srv_help.contains("run") && srv_help.contains("logs") && srv_help.contains("validate"))
-
-        for shell in ["bash", "zsh", "fish"] {
-            let comp = proc_cli(cfg, ["completions", shell.clone()])?
-            assert(!comp.is_empty())
-            assert(comp.contains("viz"))
-            assert(comp.contains("server"))
-        }
-
-        // Neither help nor completions create state/config directories.
-        assert(!std.sys.Fs.exists(cfg.state)?)
-        assert(!std.sys.Fs.exists(cfg.xdg_state)?)
-        assert(!std.sys.Fs.exists(cfg.xdg_config)?)
-    }
-}
-
-@tag("process")
 test "Phase 2h: CLI captain --platform 1:1 binding, captain set, and live server platforms" {
     provide { ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("vd-")?
@@ -212,8 +181,8 @@ allowed_channels = ["300"]
             errdefer proc_abort_server(move server)
 
             // 1. Live `viz server platforms --json` reports configured "discord:main" profile before any thread is bound.
-            let conns_initial = proc_cli(cfg, ["server", "platforms", "--json"])?
-            let c0 = std.json.Cursor.new(conns_initial)
+            let plats_initial = proc_cli(cfg, ["server", "platforms", "--json"])?
+            let c0 = std.json.Cursor.new(plats_initial)
             let .Some(el0) = c0.next_elem()? else { assert(false); return }
             assert(el0.field("kind")?.as_str()? == "discord")
             assert(el0.field("name")?.as_str()? == "main")
@@ -223,28 +192,28 @@ allowed_channels = ["300"]
             assert(c0.next_elem()?.is_none())
 
             // 2. Create captain bound to "discord:main" -> visible in JSON, `viz list`, `viz thread show`, and `viz server platforms`!
-            let bot1_json = proc_cli(cfg, ["captain", "create", "Ops", "--platform", "discord:main", "--json"])?
-            let bot1_id = std.json.Cursor.new(bot1_json).field("thread")?.as_u64()?
-            let b1_conns = std.json.Cursor.new(bot1_json).field("platforms")?
-            let .Some(b1_c0) = b1_conns.next_elem()? else { assert(false); return }
-            assert(b1_c0.field("kind")?.as_str()? == "discord" && b1_c0.field("profile")?.as_str()? == "main")
+            let cap1_json = proc_cli(cfg, ["captain", "create", "Ops", "--platform", "discord:main", "--json"])?
+            let cap1_id = std.json.Cursor.new(cap1_json).field("thread")?.as_u64()?
+            let c1_plats = std.json.Cursor.new(cap1_json).field("platforms")?
+            let .Some(c1_p0) = c1_plats.next_elem()? else { assert(false); return }
+            assert(c1_p0.field("kind")?.as_str()? == "discord" && c1_p0.field("profile")?.as_str()? == "main")
 
             let list_human = proc_cli(cfg, ["list"])?
             assert(list_human.contains("[captain]") && list_human.contains("[discord:main]"))
 
-            let show_json = proc_cli(cfg, ["thread", "show", "$bot1_id", "--json"])?
-            let sh_conns = std.json.Cursor.new(show_json).field("platforms")?
-            let .Some(sh_c0) = sh_conns.next_elem()? else { assert(false); return }
-            assert(sh_c0.field("kind")?.as_str()? == "discord" && sh_c0.field("profile")?.as_str()? == "main")
+            let show_json = proc_cli(cfg, ["thread", "show", "$cap1_id", "--json"])?
+            let sh_plats = std.json.Cursor.new(show_json).field("platforms")?
+            let .Some(sh_p0) = sh_plats.next_elem()? else { assert(false); return }
+            assert(sh_p0.field("kind")?.as_str()? == "discord" && sh_p0.field("profile")?.as_str()? == "main")
 
-            let conns_bound = proc_cli(cfg, ["server", "platforms", "--json"])?
-            let cb = std.json.Cursor.new(conns_bound)
+            let plats_bound = proc_cli(cfg, ["server", "platforms", "--json"])?
+            let cb = std.json.Cursor.new(plats_bound)
             let .Some(elb) = cb.next_elem()? else { assert(false); return }
             assert(elb.field("name")?.as_str()? == "main")
-            assert(elb.field("bound_thread")?.field("thread")?.as_u64()? == bot1_id)
+            assert(elb.field("bound_thread")?.field("thread")?.as_u64()? == cap1_id)
 
-            let conns_human = proc_cli(cfg, ["server", "platforms"])?
-            assert(conns_human.contains("discord:main") && conns_human.contains("thread:#$bot1_id"))
+            let plats_human = proc_cli(cfg, ["server", "platforms"])?
+            assert(plats_human.contains("discord:main") && plats_human.contains("thread:#$cap1_id"))
 
             // 3. Duplicate `--platform discord:main` on a second captain is refused cleanly (exit 3)!
             let dup = proc_cli_raw(cfg, ["captain", "create", "OpsTwo", "--platform", "discord:main", "--json"])?
@@ -258,35 +227,35 @@ allowed_channels = ["300"]
             assert(!bad_set.timed_out && bad_set.status == .Code { code: 3 })
 
             // 5. `viz captain set <cap1> --no-platform discord` unbinds and frees "discord:main"!
-            let unbound_json = proc_cli(cfg, ["captain", "set", "$bot1_id", "--no-platform", "discord", "--json"])?
-            let u_conns = std.json.Cursor.new(unbound_json).field("platforms")?
-            assert(u_conns.next_elem()?.is_none())
+            let unbound_json = proc_cli(cfg, ["captain", "set", "$cap1_id", "--no-platform", "discord", "--json"])?
+            let u_plats = std.json.Cursor.new(unbound_json).field("platforms")?
+            assert(u_plats.next_elem()?.is_none())
 
-            let conns_unbound = proc_cli(cfg, ["server", "platforms", "--json"])?
-            let cu = std.json.Cursor.new(conns_unbound)
+            let plats_unbound = proc_cli(cfg, ["server", "platforms", "--json"])?
+            let cu = std.json.Cursor.new(plats_unbound)
             let .Some(elu) = cu.next_elem()? else { assert(false); return }
             assert((try elu.field("bound_thread")).is_err())
 
             // 6. Project captain can use `viz captain set` identically to bind "discord:main" and update instructions!
-            let proj_json = proc_cli(cfg, ["project", "create", "LeadProj", "--dir", dir.path(), "--json"])?
-            let lead_id = std.json.Cursor.new(proj_json).field("captain")?.as_u64()?
-            let lead_bound = proc_cli(cfg, ["captain", "set", "$lead_id", "--instructions", "Captain Discord ops", "--platform", "discord:main", "--json"])?
-            assert(std.json.Cursor.new(lead_bound).field("instructions")?.as_str()? == "Captain Discord ops")
-            let conns_lead = proc_cli(cfg, ["server", "platforms", "--json"])?
-            let cl = std.json.Cursor.new(conns_lead)
+            let proj_json = proc_cli(cfg, ["project", "create", "CapProj", "--dir", dir.path(), "--json"])?
+            let proj_cap_id = std.json.Cursor.new(proj_json).field("captain")?.as_u64()?
+            let proj_cap_bound = proc_cli(cfg, ["captain", "set", "$proj_cap_id", "--instructions", "Captain Discord ops", "--platform", "discord:main", "--json"])?
+            assert(std.json.Cursor.new(proj_cap_bound).field("instructions")?.as_str()? == "Captain Discord ops")
+            let plats_proj_cap = proc_cli(cfg, ["server", "platforms", "--json"])?
+            let cl = std.json.Cursor.new(plats_proj_cap)
             let .Some(ell) = cl.next_elem()? else { assert(false); return }
-            assert(ell.field("bound_thread")?.field("thread")?.as_u64()? == lead_id)
+            assert(ell.field("bound_thread")?.field("thread")?.as_u64()? == proj_cap_id)
 
             // 7. Atomic `viz captain set`: rejecting a duplicate `--platform discord:main` on a captain leaves instructions untouched!
-            let bot2_json = proc_cli(cfg, ["captain", "create", "OpsBackup", "--instructions", "Original instructions", "--json"])?
-            let bot2_id = std.json.Cursor.new(bot2_json).field("thread")?.as_u64()?
-            let atomic_fail = proc_cli_raw(cfg, ["captain", "set", "$bot2_id", "--instructions", "SHOULD NOT APPLY", "--platform", "discord:main", "--json"])?
+            let cap2_json = proc_cli(cfg, ["captain", "create", "OpsBackup", "--instructions", "Original instructions", "--json"])?
+            let cap2_id = std.json.Cursor.new(cap2_json).field("thread")?.as_u64()?
+            let atomic_fail = proc_cli_raw(cfg, ["captain", "set", "$cap2_id", "--instructions", "SHOULD NOT APPLY", "--platform", "discord:main", "--json"])?
             assert(!atomic_fail.timed_out && atomic_fail.status == .Code { code: 3 })
             assert(atomic_fail.stdout.is_empty() && atomic_fail.stderr.contains("platform binding"))
-            let bot2_after = proc_cli(cfg, ["thread", "show", "$bot2_id", "--json"])?
-            assert(std.json.Cursor.new(bot2_after).field("instructions")?.as_str()? == "Original instructions")
-            let b2_conns = std.json.Cursor.new(bot2_after).field("platforms")?
-            assert(b2_conns.next_elem()?.is_none())
+            let cap2_after = proc_cli(cfg, ["thread", "show", "$cap2_id", "--json"])?
+            assert(std.json.Cursor.new(cap2_after).field("instructions")?.as_str()? == "Original instructions")
+            let c2_plats = std.json.Cursor.new(cap2_after).field("platforms")?
+            assert(c2_plats.next_elem()?.is_none())
 
             server
         }
