@@ -106,6 +106,7 @@ priv linear struct VizServerInner {
     priv published_seq: viz.core.SyncSeq
     priv pending_sse_req: Map<u64, PendingSseReq>
     priv platforms: Vec<PlatformHub>
+    priv mcp: McpHostState
     priv fatal_error: Option<Error> = .None
 }
 
@@ -115,7 +116,11 @@ pub struct VizServerState {
     priv inner: std.sync.Shared<std.sync.Mutex<VizServerInner>>
 }
 
-pub fn VizServerState.new(move rt: Runtime, move platforms: Option<PlatformHub> = .None) -> VizServerState {
+pub fn VizServerState.new(
+    move rt: Runtime,
+    move platforms: Option<PlatformHub> = .None,
+    state_dir: str = "",
+) -> VizServerState needs { std.sys.Random } {
     let published_seq = rt.sync_seq()
     let hubs = Vec.new_linear<PlatformHub>()
     if move platforms is .Some(hub) {
@@ -127,6 +132,7 @@ pub fn VizServerState.new(move rt: Runtime, move platforms: Option<PlatformHub> 
             published_seq,
             pending_sse_req: Map.new(),
             platforms: hubs,
+            mcp: McpHostState.new(state_dir),
         }),
     }
 }
@@ -168,8 +174,25 @@ pub fn VizServerState.complete_turn(
 pub fn VizServerState.release(move s: VizServerState) needs { DiscordTransport } {
     let VizServerState { inner } = move s
     std.sync.Shared.release_mutex_with(move inner) { move st =>
-        let VizServerInner { platforms, .. } = move st
+        let VizServerInner { platforms, mcp, .. } = move st
+        McpHostState.release(move mcp)
         std.Vec.drain_with(move platforms) { move hub => PlatformHub.close(move hub) }
+    }
+}
+
+fn VizServerState.attach_mcp_async(
+    s: VizServerState,
+    move job_tx: std.sync.Sink<McpAsyncJob>,
+    move wake: http.ServerHandle,
+) {
+    s.inner.with_mutex { mut st =>
+        st.mcp.attach_async(move job_tx, move wake)
+    }
+}
+
+fn VizServerState.detach_mcp_async(s: VizServerState) {
+    s.inner.with_mutex { mut st =>
+        st.mcp.detach_async()
     }
 }
 
@@ -322,6 +345,7 @@ pub fn register_viz_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     b.add_with_plan(.Post, "/v1/platforms/discord/send", ROUTE_DISCORD_SEND, .Worker {})?
     b.add_with_plan(.Post, "/v1/platforms/discord/read", ROUTE_DISCORD_READ, .Worker {})?
     b.add_with_plan(.Post, "/v1/platforms/discord/react", ROUTE_DISCORD_REACT, .Worker {})?
+    mcp.http.register_routes(mut b, "/mcp", ROUTE_MCP_POST, ROUTE_MCP_GET, ROUTE_MCP_DELETE)?
 }
 
 /// Handles offloaded `/v1/platforms/discord/{send,read,react}` requests on `http.WorkerLane.FromPool`.
@@ -393,9 +417,9 @@ pub layer VizWorkerHandler(hub: PlatformWorkerHub): http.WorkerHandler needs { D
     }
 }
 
-/// Main `http.Exchange` serving `/v1/...` HTTP/1.1 + SSE directly over SQLite (`Runtime`) and `SseHub`.
+/// Main `http.Exchange` serving `/v1/...` HTTP/1.1 + SSE and `/mcp` directly over SQLite (`Runtime`) and `SseHub`.
 /// Directly reusable with both `http.BoundServer` and zero-socket `http.TestServer`!
-pub layer VizExchange(state: VizServerState): http.Exchange needs { http.SseHub, sql.Db, std.sys.Clock, std.sys.Fs } {
+pub layer VizExchange(state: VizServerState): http.Exchange needs { http.SseHub, sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_viz_routes(mut b)?
     }
@@ -582,6 +606,9 @@ pub layer VizExchange(state: VizServerState): http.Exchange needs { http.SseHub,
             ROUTE_DISCORD_SEND | ROUTE_DISCORD_READ | ROUTE_DISCORD_REACT => {
                 .Reply(api_err_response(503u16, "platform_error", "external platforms unavailable on this server", .None, .Some(.Refused)))
             }
+            ROUTE_MCP_POST | ROUTE_MCP_GET | ROUTE_MCP_DELETE => {
+                handle_mcp_http_route(state, meta, req, now)
+            }
             _ => .Reply(api_err_response(404u16, "not_found", "route not found"))
         }
         publish_pending_events(state)
@@ -657,39 +684,49 @@ pub layer VizExchange(state: VizServerState): http.Exchange needs { http.SseHub,
         }
     }
 
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        state.inner.with_mutex { mut st =>
+            st.mcp.drain_flight(flight.raw(), mut out)
+        }
+    }
+
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         if meta.conn_id.raw() == 0u64 { return }
         state.inner.with_mutex { mut st =>
             let _ = st.pending_sse_req.remove(meta.conn_id.raw())
+            st.mcp.cancel_conn(meta.conn_id.raw())
         }
         http.SseHub.unsubscribe_all(meta.conn_id)
     }
 }
 
-// --- Optional TCP Bearer-Auth Proxy (`[server] listen` + `token_env`) ---
+// --- Optional TCP Bearer-Auth Proxy (`[server] listen` + `token_env` and loopback MCP proxy) ---
 // Offloads ALL routes onto `http.WorkerPool` (zero blocking on the TCP reactor) and streams
 // `/v1/events` via `Outcome.Pull` + `PullPipe` without `http.SseHub`.
 
-priv struct PullPipeInner {
-    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    priv eof: bool = false
-    priv err: bool = false
-    priv cancelled: bool = false
+@derive(Copy, Eq)
+enum TcpProxyScope { Full, McpOnly }
+
+struct PullPipeInner {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    eof: bool = false
+    err: bool = false
+    cancelled: bool = false
 }
 
-priv struct PullPipe {
-    priv inner: std.sync.Shared<std.sync.Mutex<PullPipeInner>>
+struct PullPipe {
+    inner: std.sync.Shared<std.sync.Mutex<PullPipeInner>>
 }
 
-priv fn PullPipe.new() -> PullPipe {
+fn PullPipe.new() -> PullPipe {
     PullPipe { inner: std.sync.Shared.new_mutex(PullPipeInner {}) }
 }
 
-priv fn PullPipe.share(p: PullPipe) -> PullPipe {
+fn PullPipe.share(p: PullPipe) -> PullPipe {
     PullPipe { inner: std.sync.Shared.share(p.inner) }
 }
 
-priv fn PullPipe.release(move p: PullPipe) {
+fn PullPipe.release(move p: PullPipe) {
     let PullPipe { inner } = move p
     std.sync.Shared.release_mutex(move inner)
 }
@@ -893,7 +930,10 @@ priv fn build_unix_forward_req(
             total_ms: 0u64,
             idle_ms: 60_000u64,
         })
-    for hname in ["Content-Type", "X-Viz-Filename", "X-Viz-Mime", "Last-Event-ID", "Idempotency-Key"] {
+    for hname in [
+        "Accept", "Content-Type", "X-Viz-Filename", "X-Viz-Mime", "Last-Event-ID", "Idempotency-Key",
+        "X-Viz-Thread", "Mcp-Session-Id", "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name", "Origin",
+    ] {
         if req.header(hname) is .Some(val) {
             let next = out.clone()
             if (try next.with_header(hname, val)) is .Ok(updated) {
@@ -931,7 +971,10 @@ priv fn proxy_unix_once(
         let status = stream.status()
         let ct = stream.header("Content-Type") ?? "application/octet-stream"
         let extra_headers: Vec<(str, str)> = []
-        for hname in ["X-Viz-Digest", "X-Viz-Filename", "X-Viz-Size"] {
+        for hname in [
+            "X-Viz-Digest", "X-Viz-Filename", "X-Viz-Size",
+            "Mcp-Session-Id", "Cache-Control", "X-Accel-Buffering", "Allow",
+        ] {
             if stream.header(hname) is .Some(v) {
                 extra_headers.push((hname.clone(), v))
             }
@@ -1047,21 +1090,26 @@ priv layer TcpProxyWorkerHandler(state: TcpProxyState): http.WorkerHandler needs
     }
 }
 
-priv layer TcpProxyExchange(state: TcpProxyState, token: Option<std.Redacted<str>>): http.Exchange {
+priv layer TcpProxyExchange(state: TcpProxyState, token: Option<std.Redacted<str>>, scope: TcpProxyScope): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add_with_plan(.Get, "/v1/health", ROUTE_HEALTH, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Get, "/v1/snapshot", ROUTE_SNAPSHOT, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Get, "/v1/events", ROUTE_EVENTS, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Post, "/v1/commands", ROUTE_COMMANDS, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Post, "/v1/history", ROUTE_HISTORY, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Get, "/v1/usage", ROUTE_USAGE, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Post, "/v1/blobs", ROUTE_BLOBS_PUT, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Get, "/v1/blobs/{digest}", ROUTE_BLOBS_GET, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Post, "/v1/blobs/gc", ROUTE_BLOBS_GC, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Get, "/v1/platforms", ROUTE_PLATFORMS, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Post, "/v1/platforms/discord/send", ROUTE_DISCORD_SEND, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Post, "/v1/platforms/discord/read", ROUTE_DISCORD_READ, .Worker { max_bytes: .None })?
-        b.add_with_plan(.Post, "/v1/platforms/discord/react", ROUTE_DISCORD_REACT, .Worker { max_bytes: .None })?
+        if scope == .Full {
+            b.add_with_plan(.Get, "/v1/health", ROUTE_HEALTH, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Get, "/v1/snapshot", ROUTE_SNAPSHOT, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Get, "/v1/events", ROUTE_EVENTS, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Post, "/v1/commands", ROUTE_COMMANDS, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Post, "/v1/history", ROUTE_HISTORY, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Get, "/v1/usage", ROUTE_USAGE, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Post, "/v1/blobs", ROUTE_BLOBS_PUT, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Get, "/v1/blobs/{digest}", ROUTE_BLOBS_GET, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Post, "/v1/blobs/gc", ROUTE_BLOBS_GC, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Get, "/v1/platforms", ROUTE_PLATFORMS, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Post, "/v1/platforms/discord/send", ROUTE_DISCORD_SEND, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Post, "/v1/platforms/discord/read", ROUTE_DISCORD_READ, .Worker { max_bytes: .None })?
+            b.add_with_plan(.Post, "/v1/platforms/discord/react", ROUTE_DISCORD_REACT, .Worker { max_bytes: .None })?
+        }
+        b.add_with_plan(.Post, "/mcp", ROUTE_MCP_POST, .Worker { max_bytes: .None })?
+        b.add_with_plan(.Get, "/mcp", ROUTE_MCP_GET, .Worker { max_bytes: .None })?
+        b.add_with_plan(.Delete, "/mcp", ROUTE_MCP_DELETE, .Worker { max_bytes: .None })?
     }
 
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -1194,6 +1242,7 @@ fn run_tcp_proxy(
     bound_ch: std.sync.Channel<http.BoundServer>,
     sock_path: str,
     token: Option<std.Redacted<str>>,
+    scope: TcpProxyScope = .Full,
 ) needs { std.Log, std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let bound = bound_ch.recv() catch {
         std.sync.ChannelClosed {} => return
@@ -1238,7 +1287,7 @@ fn run_tcp_proxy(
                 let pool_task = fork { worker_pool.run() }
                 let relay_task = fork { proxy_pull_supervisor(relay_rx) }
                 let dialer_task = fork { proxy_unix_dialer_task(dial_rx, sock_path) }
-                provide { http.WorkerLane.FromPool(worker_pool), http.PipeLane.None, http.Ticker.None, TcpProxyExchange(ex_state, token.clone()) } {
+                provide { http.WorkerLane.FromPool(worker_pool), http.PipeLane.None, http.Ticker.None, TcpProxyExchange(ex_state, token.clone(), scope) } {
                     try {
                         bound.run()?
                     } catch {

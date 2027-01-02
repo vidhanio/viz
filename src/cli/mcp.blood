@@ -1,0 +1,325 @@
+/// `viz mcp [--thread <id>]` — newline-delimited JSON-RPC stdio bridge forwarding verbatim
+/// to the daemon's canonical Streamable HTTP `/mcp` endpoint over `HttpClient`.
+namespace viz
+
+priv const MCP_DELETE_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const BASE64_HEADER_PREFIX: str = "=?base64?"
+priv const BASE64_HEADER_SUFFIX: str = "?="
+
+priv struct FrameMeta {
+    priv method: Option<str> = .None
+    priv mcp_name: Option<str> = .None
+    priv meta_protocol_version: Option<str> = .None
+    priv has_id: bool = false
+    priv id_raw: str = "null"
+}
+
+priv fn extract_frame_meta(line: [u8]) -> FrameMeta {
+    let meta = FrameMeta {}
+    let cur = std.json.Cursor.new(line)
+    if (try cur.kind()) != .Ok(.Object) { return meta }
+    if (try cur.opt_field("id")) is .Ok(.Some(id_cur)) {
+        if (try id_cur.raw()) is .Ok(raw_id) {
+            if (try std.text.from_utf8_slice(raw_id)) is .Ok(id_str) {
+                meta.has_id = true
+                meta.id_raw = id_str
+            }
+        }
+    }
+    if (try cur.opt_str("method")) is .Ok(.Some(m)) {
+        meta.method = .Some(m.clone())
+        if (try cur.opt_field("params")) is .Ok(.Some(params)) && (try params.kind()) == .Ok(.Object) {
+            if m == "tools/call" || m == "prompts/get" {
+                if (try params.opt_str("name")) is .Ok(.Some(n)) {
+                    meta.mcp_name = .Some(n)
+                }
+            } else if m == "resources/read" {
+                if (try params.opt_str("uri")) is .Ok(.Some(u)) {
+                    meta.mcp_name = .Some(u)
+                }
+            }
+            if (try params.opt_field("_meta")) is .Ok(.Some(mobj)) && (try mobj.kind()) == .Ok(.Object) {
+                if (try mobj.opt_str("io.modelcontextprotocol/protocolVersion")) is .Ok(.Some(v)) && !v.is_empty() {
+                    meta.meta_protocol_version = .Some(v)
+                }
+            }
+        }
+    }
+    meta
+}
+
+priv fn extract_result_protocol_version(line: [u8]) -> Option<str> {
+    let cur = std.json.Cursor.new(line)
+    if (try cur.kind()) != .Ok(.Object) { return .None }
+    let .Ok(.Some(res)) = try cur.opt_field("result") else { return .None }
+    if (try res.kind()) != .Ok(.Object) { return .None }
+    match (try res.opt_str("protocolVersion")) {
+        .Ok(.Some(v)) if !v.is_empty() => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn encode_routing_header_value(value: str) -> str {
+    let bytes: [u8] = value
+    let plain = value.trim() == value
+        && !(value.starts_with(BASE64_HEADER_PREFIX) && value.ends_with(BASE64_HEADER_SUFFIX))
+    if plain {
+        for i in 0u64..bytes.len() {
+            let b = bytes[i]
+            if b < 0x20u8 || b > 0x7Eu8 {
+                plain = false
+                break
+            }
+        }
+    }
+    if plain { return value.clone() }
+    "${BASE64_HEADER_PREFIX}${std.enc.base64_str(bytes, .Standard)}${BASE64_HEADER_SUFFIX}"
+}
+
+priv fn is_event_stream_content_type(ct: str) -> bool {
+    std.text.ascii_lower_str(ct).contains("text/event-stream")
+}
+
+priv fn write_stdout_line(line: [u8], mut out_buf: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    out_buf.clear()
+    out_buf.reserve(line.len() + 1u64)
+    out_buf.push_bytes(line)
+    out_buf.push_byte('\n')
+    std.sys.Stdio.write_out_no_sigpipe(out_buf.view_of()) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn write_bridge_rpc_error(id_raw: str, code: i32, message: str, mut out_buf: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    let payload = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+    write_stdout_line(std.bytes.of_str(payload).view_of(), mut out_buf)
+}
+
+priv struct McpBridgeState {
+    priv thread: Option<PositiveId>
+    priv session_id: Option<str> = .None
+    priv protocol_version: Option<str> = .None
+    priv out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn McpBridgeState.forward_line(
+    mut st: McpBridgeState,
+    mut link: viz.runtime.HttpClient,
+    line: [u8],
+) -> bool needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio } {
+    let meta = extract_frame_meta(line)
+    if meta.method == .Some("initialize") {
+        st.session_id = .None
+        st.protocol_version = .None
+    }
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json, text/event-stream"),
+    ]
+    if st.thread is .Some(tid) {
+        headers.push(("X-Viz-Thread", "${tid.value}"))
+    }
+    if st.session_id is .Some(sid) {
+        headers.push(("Mcp-Session-Id", sid.clone()))
+    }
+    let eff_ver: Option<str> = match meta.meta_protocol_version {
+        .Some(mv) => .Some(mv.clone())
+        .None => st.protocol_version.clone()
+    }
+    if eff_ver is .Some(v) {
+        headers.push(("MCP-Protocol-Version", v))
+    }
+    if meta.meta_protocol_version.is_some() {
+        if meta.method is .Some(m) {
+            headers.push(("Mcp-Method", m.clone()))
+        }
+        if meta.mcp_name is .Some(n) {
+            headers.push(("Mcp-Name", encode_routing_header_value(n)))
+        }
+    }
+
+    let body = line.to_vec()
+    let stream = match (try link.open_mcp_request(.Post, headers.view_of(), .Some(move body))) {
+        .Ok(s) => move s
+        .Err(err) => {
+            if meta.has_id {
+                return write_bridge_rpc_error(meta.id_raw, -32603i32, "viz MCP bridge failed: ${std.text.show(err)}", mut st.out_buf)
+            }
+            return true
+        }
+    }
+    defer http.HttpStream.close(move stream)
+
+    let status = stream.status()
+    if stream.header("Mcp-Session-Id") is .Some(new_sid) && !new_sid.trim().is_empty() {
+        st.session_id = .Some(new_sid.trim().clone())
+    }
+    let ct = stream.header("Content-Type") ?? ""
+
+    if status == 202u16 || status == 204u16 {
+        let _drain = stream.read_all_bytes() catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => [] }
+        return true
+    }
+
+    if is_event_stream_content_type(ct) {
+        let decoder = match (try mcp.http.SseDecoder.new()) {
+            .Ok(d) => d
+            .Err(_) => {
+                if meta.has_id {
+                    return write_bridge_rpc_error(meta.id_raw, -32603i32, "failed to initialize SSE decoder", mut st.out_buf)
+                }
+                return true
+            }
+        }
+        loop {
+            match (try stream.next_chunk()) {
+                .Ok(.Some(chunk)) => {
+                    if chunk.is_empty() { continue }
+                    let events = match (try decoder.feed(chunk.view_of())) {
+                        .Ok(evs) => evs
+                        .Err(err) => {
+                            if meta.has_id {
+                                return write_bridge_rpc_error(meta.id_raw, -32603i32, "SSE decode error: ${err.message}", mut st.out_buf)
+                            }
+                            return true
+                        }
+                    }
+                    for ev in move events {
+                        let data = ev.data.trim()
+                        if data.is_empty() { continue }
+                        if extract_result_protocol_version(std.bytes.of_str(data).view_of()) is .Some(ver) {
+                            st.protocol_version = .Some(ver)
+                        }
+                        if !write_stdout_line(std.bytes.of_str(data).view_of(), mut st.out_buf) {
+                            return false
+                        }
+                    }
+                }
+                .Ok(.None) => break
+                .Err(err) => {
+                    if meta.has_id {
+                        return write_bridge_rpc_error(meta.id_raw, -32603i32, "SSE stream error: ${std.text.show(err)}", mut st.out_buf)
+                    }
+                    break
+                }
+            }
+        }
+        return true
+    }
+
+    let raw_bytes = match (try stream.read_all_bytes()) {
+        .Ok(b) => move b
+        .Err(err) => {
+            if meta.has_id {
+                return write_bridge_rpc_error(meta.id_raw, -32603i32, "HTTP response read failed: ${std.text.show(err)}", mut st.out_buf)
+            }
+            return true
+        }
+    }
+    if raw_bytes.is_empty() {
+        if (status < 200u16 || status >= 300u16) && meta.has_id {
+            return write_bridge_rpc_error(meta.id_raw, -32603i32, "viz MCP endpoint returned HTTP $status", mut st.out_buf)
+        }
+        return true
+    }
+    let text = match (try std.text.from_utf8(raw_bytes)) {
+        .Ok(t) => t
+        .Err(_) => {
+            if meta.has_id {
+                return write_bridge_rpc_error(meta.id_raw, -32603i32, "viz MCP endpoint returned non-UTF-8 response", mut st.out_buf)
+            }
+            return true
+        }
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return true }
+    let trimmed_bytes = std.bytes.of_str(trimmed)
+    if extract_result_protocol_version(trimmed_bytes.view_of()) is .Some(ver) {
+        st.protocol_version = .Some(ver)
+    }
+    write_stdout_line(trimmed_bytes.view_of(), mut st.out_buf)
+}
+
+priv fn McpBridgeState.best_effort_delete(
+    st: McpBridgeState,
+    mut link: viz.runtime.HttpClient,
+) needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let .Some(sid) = st.session_id else { return }
+    let headers: Vec<(str, str)> = [("Mcp-Session-Id", sid.clone())]
+    if st.thread is .Some(tid) {
+        headers.push(("X-Viz-Thread", "${tid.value}"))
+    }
+    if st.protocol_version is .Some(v) {
+        headers.push(("MCP-Protocol-Version", v.clone()))
+    }
+    if (try link.open_mcp_request(.Delete, headers.view_of(), .None, MCP_DELETE_TIMEOUT_NS)) is .Ok(stream) {
+        let _drain = stream.read_all_bytes() catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => [] }
+        http.HttpStream.close(move stream)
+    }
+}
+
+/// Runs the `viz mcp [--thread <id>]` stdio bridge against `link`.
+/// Never writes to stderr unless a fatal startup configuration error occurs.
+fn run_mcp_stdio_bridge(
+    thread: Option<PositiveId>,
+    move link: viz.runtime.HttpClient,
+) -> u8 needs { http.Tls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Stdio } {
+    defer viz.runtime.HttpClient.close(move link)
+    let framer = match (try mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES)) {
+        .Ok(f) => f
+        .Err(err) => {
+            std.sys.Stdio.eprintln("viz mcp: failed to initialize line framer: ${err.message}")
+            return EXIT_FAILURE
+        }
+    }
+    let state = McpBridgeState { thread }
+    let read_buf = std.bytes.Bytes.new()
+    let read_pos: u64 = 0u64
+    let line_buf = std.bytes.Bytes.new()
+    let broken_pipe = false
+
+    loop {
+        while read_pos < read_buf.len() {
+            let step = framer.feed(read_buf.view_range(read_pos, read_buf.len()), mut line_buf)
+            match step {
+                .Line(consumed) => {
+                    read_pos += consumed
+                    if !state.forward_line(mut link, line_buf.view_of()) {
+                        broken_pipe = true
+                        break
+                    }
+                }
+                .TooLong(consumed) => {
+                    read_pos += consumed
+                    if !write_bridge_rpc_error("null", -32600i32, "message exceeds max_message_bytes", mut state.out_buf) {
+                        broken_pipe = true
+                        break
+                    }
+                }
+                .NeedMore => {
+                    read_pos = read_buf.len()
+                    break
+                }
+            }
+        }
+        if broken_pipe { break }
+        read_buf.clear()
+        read_pos = 0u64
+
+        let n = std.sys.Stdio.read_in_max(mut read_buf, mcp.stdio.DEFAULT_READ_CHUNK_BYTES) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0u64 {
+            match framer.finish_into(mut line_buf) {
+                .Line => { let _ = state.forward_line(mut link, line_buf.view_of()) }
+                .TooLong => { let _ = write_bridge_rpc_error("null", -32600i32, "message exceeds max_message_bytes", mut state.out_buf) }
+                .Empty => {}
+            }
+            break
+        }
+    }
+
+    state.best_effort_delete(mut link)
+    EXIT_OK
+}

@@ -50,6 +50,15 @@ pub enum AcpCompat {
     Evict(str)
 }
 
+/// Configuration for attaching the daemon's canonical `/mcp` server to ACP sessions.
+pub struct McpAttachConfig {
+    pub http_url: str = ""
+    pub http_token: Option<std.Redacted<str>> = .None
+    pub viz_bin_path: str = ""
+    pub state_dir: str = ""
+    pub config_path: str = ""
+}
+
 pub struct AcpSessionConfig {
     pub target: viz.core.Target
     pub cwd: str
@@ -68,6 +77,7 @@ pub struct AcpSessionConfig {
     pub version: acp.Version
     pub binding: Option<Binding> = .None
     pub pending_handoff: Option<HandoffSummary> = .None
+    pub mcp: McpAttachConfig = McpAttachConfig {}
 }
 
 /// Pure, non-linear ACP/handoff/instructions/config-sync/side-RPC state machine.
@@ -112,6 +122,8 @@ pub struct AcpSession {
     pub needs_binding_save: bool = false
     pub caps_steering: bool = false
     pub caps_image: bool = false
+    pub caps_mcp_http: bool = false
+    pub mcp: McpAttachConfig = McpAttachConfig {}
     pub stopping: bool = false
     pub cancel_sent: bool = false
     pub ready: bool = false
@@ -153,8 +165,43 @@ pub fn AcpSession.new(config: AcpSessionConfig) -> AcpSession {
         session_gen: config.session_gen,
         version: config.version,
         binding: config.binding.clone(),
+        mcp: config.mcp.clone(),
         protocol: acp.Client.new(),
     }
+}
+
+/// Selects the ACP `mcpServers` entry for `s` based on negotiated `caps.mcp_http`:
+/// prefers the authenticated loopback HTTP `/mcp` listener when supported, otherwise
+/// falls back to the `viz mcp --thread <id>` stdio bridge when `viz_bin_path` is known.
+pub fn AcpSession.select_mcp_servers(s: AcpSession) -> Vec<acp.McpServer> {
+    if s.caps_mcp_http && !s.mcp.http_url.is_empty() {
+        if s.mcp.http_token is .Some(tok) {
+            return [.Http {
+                name: "viz",
+                url: s.mcp.http_url.clone(),
+                headers: [
+                    ("Authorization", "Bearer ${tok.expose()}"),
+                    ("X-Viz-Thread", "${s.target.thread.value}"),
+                ],
+            }]
+        }
+    }
+    if !s.mcp.viz_bin_path.is_empty() {
+        let env: Vec<(str, str)> = []
+        if !s.mcp.state_dir.is_empty() {
+            env.push(("VIZ_STATE", s.mcp.state_dir.clone()))
+        }
+        if !s.mcp.config_path.is_empty() {
+            env.push(("VIZ_CONFIG", s.mcp.config_path.clone()))
+        }
+        return [.Stdio {
+            name: "viz",
+            command: s.mcp.viz_bin_path.clone(),
+            args: ["mcp", "--thread", "${s.target.thread.value}"],
+            env,
+        }]
+    }
+    []
 }
 
 pub fn AcpSession.set_prompt_context(
@@ -655,7 +702,8 @@ pub fn AcpSession.reopen_fresh(
     s.config_sync.begin_turn(s.model_name.clone(), s.effort_name.clone())
     s.deadline = 0u64
     s.reset_turn_usage()
-    let frame = s.protocol.open(s.cwd, .None)?
+    let servers = s.select_mcp_servers()
+    let frame = s.protocol.open(s.cwd, .None, false, servers.view_of())?
     s.queue(frame)
 }
 
@@ -766,11 +814,13 @@ pub fn AcpSession.receive_line(
             s.version = caps.version
             s.caps_steering = caps.steering
             s.caps_image = caps.image
+            s.caps_mcp_http = caps.mcp_http
             s.events.push(.DiscoveredCaps { version: caps.version, steering: caps.steering })
+            let servers = s.select_mcp_servers()
             if s.binding is .Some(saved) {
                 if saved.version == protocol_number(caps.version) && (caps.resume || caps.load) {
                     s.opened_fresh = false
-                    let frame = s.protocol.open(s.cwd, .Some(saved.session.clone()))?
+                    let frame = s.protocol.open(s.cwd, .Some(saved.session.clone()), false, servers.view_of())?
                     s.queue(frame)
                 } else {
                     s.binding = .None
@@ -779,7 +829,7 @@ pub fn AcpSession.receive_line(
                 }
             } else {
                 s.opened_fresh = true
-                let frame = s.protocol.open(s.cwd, .None)?
+                let frame = s.protocol.open(s.cwd, .None, false, servers.view_of())?
                 s.queue(frame)
             }
         }

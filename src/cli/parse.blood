@@ -46,6 +46,7 @@ pub enum FederatedCommand {
 /// Outcome of parsing a command line (dispatches directly off `Action`).
 pub enum Parsed {
     Serve
+    Mcp { thread: Option<PositiveId> }
     ServerLogs { thread: Option<PositiveId>, limit: u64, json: bool }
     ServerValidate { config: Option<PathArg>, json: bool }
     Client { machine: Option<viz.core.MachineName>, action: Action, caller: Option<PositiveId> = .None, json: bool }
@@ -158,6 +159,15 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             }
             .Validate { config } => { check_local_only(s, cmd, machine)?; .ServerValidate { config, json } }
             .Platforms => .Client { machine, action: .Server { action: .Platforms }, json }
+        }
+        .Mcp { thread } => {
+            check_local_only(s, cmd, machine)?
+            if json { refuse(s, cmd, "--json cannot be used with `mcp`")? }
+            let resolved_thread: Option<PositiveId> = match thread {
+                .Some(id) => .Some(id)
+                .None => resolve_caller_id(eff_caller)?
+            }
+            .Mcp { thread: resolved_thread }
         }
         .Machines => { check_local_only(s, cmd, machine)?; .Federated { command: .Machines, json } }
         .Completions { shell } => {

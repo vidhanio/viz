@@ -87,6 +87,11 @@ priv fn run_main() -> u8 needs { http.Tls, std.tasks.Tasks, std.sys.Env, std.sys
                 }
             }
         }
+        .Mcp { thread } => {
+            let state = resolve_path(.State)?
+            let link = viz.runtime.HttpClient.open_unix(std.path.join(state, "viz.sock"))
+            run_mcp_stdio_bridge(thread, move link)
+        }
         .ServerLogs { thread, limit, json } => run_server_logs(thread, limit, json, resolve_path(.State)?)?
         .ServerValidate { config, json } => {
             let default_cfg = if config.is_some() { "" } else { resolve_path(.Config)? }

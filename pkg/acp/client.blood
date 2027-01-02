@@ -125,20 +125,102 @@ priv struct ReplayFrom {
     @std.Json(rename: "type") priv kind: str = "start"
 }
 
+@derive(Eq)
+pub enum McpServer {
+    Http { name: str, url: str, headers: Vec<(str, str)> }
+    Stdio { name: str, command: str, args: Vec<str>, env: Vec<(str, str)> }
+}
+
 @derive(std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct ResumeReplayParams {
-    priv cwd: str
-    priv session_id: str
-    priv replay_from: ReplayFrom = ReplayFrom {}
+priv struct WireNameValue {
+    priv name: str
+    priv value: str
+}
+
+@derive(std.Json)
+priv struct WireMcpHttp {
+    @std.Json(rename: "type") priv kind: str = "http"
+    priv name: str
+    priv url: str
+    priv headers: Vec<WireNameValue>
+}
+
+@derive(std.Json)
+priv struct WireMcpStdio {
+    priv name: str
+    priv command: str
+    priv args: Vec<str>
+    priv env: Vec<WireNameValue>
+}
+
+priv enum WireMcpServer {
+    Http(WireMcpHttp)
+    Stdio(WireMcpStdio)
+}
+
+impl std.Json for WireMcpServer {
+    fn to_json(x: WireMcpServer, mut out: [u8], mut at: u64) {
+        match x {
+            .Http(h) => std.Json.to_json(h, mut out, mut at)
+            .Stdio(s) => std.Json.to_json(s, mut out, mut at)
+        }
+    }
+
+    fn from_json(_bytes: [u8], mut at: u64) -> WireMcpServer fails { std.json.Bad } {
+        fail std.json.Bad { at, expected: "outbound-only", found: .Null }
+    }
+
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> WireMcpServer fails { std.json.Bad } {
+        fail std.json.Bad { at, expected: "outbound-only", found: .Null }
+    }
+
+    fn absent() -> WireMcpServer fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "outbound-only", found: .Missing }
+    }
+}
+
+priv fn encode_name_values(pairs: [(str, str)]) -> Vec<WireNameValue> fails { Error } {
+    let out: Vec<WireNameValue> = Vec.with_capacity(pairs.len())
+    for (name, value) in pairs {
+        if name.is_empty() { fail .Malformed }
+        out.push(WireNameValue { name: name.clone(), value: value.clone() })
+    }
+    out
+}
+
+priv fn encode_mcp_servers(servers: [McpServer]) -> Vec<WireMcpServer> fails { Error } {
+    let out: Vec<WireMcpServer> = Vec.with_capacity(servers.len())
+    for srv in servers {
+        match srv {
+            .Http { name, url, headers } => {
+                if name.is_empty() || url.is_empty() { fail .Malformed }
+                out.push(.Http(WireMcpHttp {
+                    name: name.clone(),
+                    url: url.clone(),
+                    headers: encode_name_values(headers.view_of())?,
+                }))
+            }
+            .Stdio { name, command, args, env } => {
+                if name.is_empty() || command.is_empty() { fail .Malformed }
+                out.push(.Stdio(WireMcpStdio {
+                    name: name.clone(),
+                    command: command.clone(),
+                    args: args.clone(),
+                    env: encode_name_values(env.view_of())?,
+                }))
+            }
+        }
+    }
+    out
 }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct OpenSessionParams {
     priv cwd: str
-    priv mcp_servers: Vec<Empty> = []
+    priv mcp_servers: Vec<WireMcpServer> = []
     @std.Json(omit_empty) priv session_id: Option<str> = .None
+    @std.Json(omit_empty) priv replay_from: Option<ReplayFrom> = .None
 }
 
 @derive(Eq)
@@ -187,22 +269,38 @@ pub fn Client.initialize(mut c: Client, version: Version) -> str fails { Error }
     }
 }
 
-pub fn Client.open(mut c: Client, cwd: str, resume: Option<SessionId> = .None, replay: bool = false) -> str fails { Error } {
+pub fn Client.open(
+    mut c: Client,
+    cwd: str,
+    resume: Option<SessionId> = .None,
+    replay: bool = false,
+    mcp_servers: [McpServer] = [],
+) -> str fails { Error } {
     if !(c.phase is .Ready) { fail .Busy }
     if !std.path.is_abs_in(.Posix, cwd) { fail .Malformed }
+    let wire_servers = encode_mcp_servers(mcp_servers)?
     if resume is .Some(session) {
         if !c.capabilities.resume && !c.capabilities.load { fail .Unsupported }
         if session.value.is_empty() { fail .Malformed }
         if replay && c.capabilities.version == .V2 {
-            let params = ResumeReplayParams { cwd: cwd.clone(), session_id: session.value.clone() }
+            let params = OpenSessionParams {
+                cwd: cwd.clone(),
+                mcp_servers: move wire_servers,
+                session_id: .Some(session.value.clone()),
+                replay_from: .Some(ReplayFrom {}),
+            }
             return c.request("session/resume", params, .Opening(resume.clone()))?
         }
         if replay && !c.capabilities.load { fail .Unsupported }
         let method = if replay || !c.capabilities.resume { "session/load" } else { "session/resume" }
-        let params = OpenSessionParams { cwd: cwd.clone(), session_id: .Some(session.value.clone()) }
+        let params = OpenSessionParams {
+            cwd: cwd.clone(),
+            mcp_servers: move wire_servers,
+            session_id: .Some(session.value.clone()),
+        }
         return c.request(method, params, .Opening(resume.clone()))?
     }
-    c.request("session/new", OpenSessionParams { cwd: cwd.clone() }, .Opening(.None))?
+    c.request("session/new", OpenSessionParams { cwd: cwd.clone(), mcp_servers: move wire_servers }, .Opening(.None))?
 }
 
 pub fn Client.supports_image(c: Client) -> bool {

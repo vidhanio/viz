@@ -1,0 +1,426 @@
+namespace viz.runtime
+
+priv fn mcp_test_post(
+    srv: http.TestServer,
+    body: str,
+    thread_id: Option<u64> = .None,
+    session_id: Option<str> = .None,
+    protocol_version: Option<str> = .None,
+    mcp_method: Option<str> = .None,
+    mcp_name: Option<str> = .None,
+) -> http.TestRes needs { http.Exchange } {
+    let req = http.TestReq.post("/mcp")
+        .host("127.0.0.1")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .body_json(body)
+    if thread_id is .Some(tid) {
+        req = req.header("X-Viz-Thread", "$tid")
+    }
+    if session_id is .Some(sid) {
+        req = req.header("Mcp-Session-Id", sid)
+    }
+    if protocol_version is .Some(ver) {
+        req = req.header("MCP-Protocol-Version", ver)
+    }
+    if mcp_method is .Some(m) {
+        req = req.header("Mcp-Method", m)
+    }
+    if mcp_name is .Some(n) {
+        req = req.header("Mcp-Name", n)
+    }
+    srv.call(req)
+}
+
+priv fn mcp_test_legacy_init(srv: http.TestServer, thread_id: Option<u64>) -> str needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0.1"}}}"#
+    let res = mcp_test_post(srv, init_body, thread_id)
+    assert(res.status == 200u16)
+    let .Some(sid_view) = res.header("Mcp-Session-Id") else { assert(false); return "" }
+    let sid = sid_view.to_owned()
+    let c = std.json.Cursor.new(res.body_text()?)
+    assert(c.field("result")?.field("protocolVersion")?.as_str()? == "2025-11-25")
+    let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    let ack = mcp_test_post(srv, note, thread_id, .Some(sid.clone()), .Some("2025-11-25"))
+    assert(ack.status == 202u16)
+    sid
+}
+
+priv fn mcp_test_modern_call(
+    srv: http.TestServer,
+    id: u64,
+    tool: str,
+    args_json: str,
+    thread_id: Option<u64> = .None,
+) -> str needs { http.Exchange } fails { std.Malformed } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool)},\"arguments\":$args_json,\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    let res = mcp_test_post(srv, body, thread_id, .None, .Some("2026-07-28"), .Some("tools/call"), .Some(tool.clone()))
+    assert(res.status == 200u16)
+    res.body_text()?
+}
+
+priv fn mcp_test_legacy_call(
+    srv: http.TestServer,
+    sid: str,
+    id: u64,
+    tool: str,
+    args_json: str,
+    thread_id: Option<u64> = .None,
+) -> str needs { http.Exchange } fails { std.Malformed } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool)},\"arguments\":$args_json}}"
+    let res = mcp_test_post(srv, body, thread_id, .Some(sid.clone()), .Some("2025-11-25"))
+    assert(res.status == 200u16)
+    res.body_text()?
+}
+
+priv fn mcp_cmd(machine: viz.core.Machine, seq: u64, move intent: viz.core.Intent) -> viz.core.Command {
+    viz.core.Command {
+        machine,
+        id: viz.core.Operation { session: viz.core.SessionId { value: 404 }, sequence: seq },
+        intent,
+    }
+}
+
+priv fn mcp_test_agents() -> viz.core.AgentCatalog fails { std.Malformed } {
+    let h = viz.core.HarnessName.parse("alpha")?
+    let m1 = viz.core.ModelName.parse("m1")?
+    let e1 = viz.core.EffortLevel.parse("low")?
+    viz.core.AgentCatalog {
+        default_harness: .Some(h.clone()),
+        harnesses: [viz.core.HarnessSpec {
+            name: h.clone(),
+            models: [m1.clone()],
+            efforts: [e1.clone()],
+            default_model: .Some(m1.clone()),
+            default_effort: .Some(e1.clone()),
+        }],
+        presets: [viz.core.PresetSpec {
+            name: viz.core.PresetName.parse("fast")?,
+            selection: viz.core.AgentSelection { harness: .Some(h), model: .Some(m1), effort: .Some(e1) },
+        }],
+    }
+}
+
+test "MCP dual-era (2025-11-25 + 2026-07-28): Captain allowlist, metadata annotations, and non-Captain refusal" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, http.SseHub.None } {
+        let machine = viz.core.Machine { value: 81 }
+        let rt = Runtime.open_memory(machine, "/work", "/blobs", mcp_test_agents()?)?
+        let t0 = viz.core.Timestamp { value: 1_000_000_000u64 }
+
+        let .Some(.Thread(cap)) = rt.submit_internal(mcp_cmd(machine, 1, .CreateCaptain {
+            title: viz.core.Label.parse("OpsCap")?,
+        }), t0)?.allocated else { assert(false); return }
+        let .Some(.Thread(worker)) = rt.submit_internal(mcp_cmd(machine, 2, .StartThread {
+            title: "Worker1",
+        }), t0)?.allocated else { assert(false); return }
+
+        let state = VizServerState.new(rt, .None)
+        defer { provide { DiscordTransport.None } { state.release() } }
+        provide { VizExchange(state) } {
+            let srv = http.TestServer.new()?
+
+            // 1. Modern 2026-07-28 server/discover + tools/list for Captain vs Worker
+            let disc_body = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+            let disc_res = mcp_test_post(srv, disc_body, .Some(cap.thread.value), .None, .Some("2026-07-28"), .Some("server/discover"))
+            assert(disc_res.status == 200u16)
+            assert(std.json.Cursor.new(disc_res.body_text()?).field("result")?.field("resultType")?.as_str()? == "complete")
+
+            let list_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+            let cap_list_res = mcp_test_post(srv, list_body, .Some(cap.thread.value), .None, .Some("2026-07-28"), .Some("tools/list"))
+            assert(cap_list_res.status == 200u16)
+            let cap_tools = std.json.Cursor.new(cap_list_res.body_text()?).field("result")?.field("tools")?
+            let cap_names: Vec<str> = []
+            let saw_msg_meta = false
+            let saw_status_meta = false
+            while cap_tools.next_elem()? is .Some(t) {
+                let name = t.field("name")?.as_str()?
+                cap_names.push(name.clone())
+                if name == "message_user" {
+                    assert(t.field("annotations")?.field("readOnlyHint")?.as_bool()? == true)
+                    assert(t.field("_meta")?.field("anthropic/alwaysLoad")?.as_bool()? == true)
+                    saw_msg_meta = true
+                }
+                if name == "set_status" {
+                    assert(t.field("annotations")?.field("readOnlyHint")?.as_bool()? == true)
+                    assert(t.field("_meta")?.field("anthropic/alwaysLoad")?.as_bool()? == true)
+                    saw_status_meta = true
+                }
+            }
+            assert(cap_names.len() == 16u64)
+            assert(saw_msg_meta && saw_status_meta)
+            for req_name in ["message_user", "set_status", "captain_thread", "crew_rules", "delegate", "send_thread", "read_thread", "search_threads", "list_threads", "capabilities", "stop_thread", "watch_threads", "schedule", "pending_questions", "platform_action", "message_thread"] {
+                assert(cap_names.contains(req_name))
+            }
+
+            // Worker tools/list hides Captain-only tools (12 tools listed)
+            let wrk_list_res = mcp_test_post(srv, list_body, .Some(worker.thread.value), .None, .Some("2026-07-28"), .Some("tools/list"))
+            assert(wrk_list_res.status == 200u16)
+            let wrk_tools = std.json.Cursor.new(wrk_list_res.body_text()?).field("result")?.field("tools")?
+            let wrk_names: Vec<str> = []
+            while wrk_tools.next_elem()? is .Some(t) {
+                wrk_names.push(t.field("name")?.as_str()?)
+            }
+            assert(wrk_names.len() == 12u64)
+            for hidden in ["message_user", "set_status", "captain_thread", "crew_rules"] {
+                assert(!wrk_names.contains(hidden))
+            }
+
+            // Calling Captain-only tools from a non-Captain returns exact refusal with isError: true
+            let refuse_msg_raw = mcp_test_modern_call(srv, 10, "message_user", r#"{"message":"hi"}"#, .Some(worker.thread.value))?
+            let refuse_msg = std.json.Cursor.new(refuse_msg_raw)
+            assert(refuse_msg.field("result")?.field("isError")?.as_bool()? == true)
+            assert(refuse_msg.field("result")?.field("content")?.index(0)?.field("text")?.as_str()? == NOT_CAPTAIN_REFUSAL)
+
+            let refuse_st_raw = mcp_test_modern_call(srv, 11, "set_status", r#"{"status":"busy"}"#, .Some(worker.thread.value))?
+            let refuse_st = std.json.Cursor.new(refuse_st_raw)
+            assert(refuse_st.field("result")?.field("isError")?.as_bool()? == true)
+            assert(refuse_st.field("result")?.field("content")?.index(0)?.field("text")?.as_str()? == NOT_CAPTAIN_REFUSAL)
+
+            // Outside client (no X-Viz-Thread) also gets Worker catalog and Captain refusal
+            let out_res_raw = mcp_test_modern_call(srv, 12, "crew_rules", r#"{"action":"get"}"#, .None)?
+            let out_res = std.json.Cursor.new(out_res_raw)
+            assert(out_res.field("result")?.field("isError")?.as_bool()? == true)
+            assert(out_res.field("result")?.field("content")?.index(0)?.field("text")?.as_str()? == NOT_CAPTAIN_REFUSAL)
+
+            // 2. Legacy 2025-11-25 handshake + tools/list + DELETE /mcp
+            let sid = mcp_test_legacy_init(srv, .Some(cap.thread.value))?
+            let leg_list = mcp_test_post(srv, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, .Some(cap.thread.value), .Some(sid.clone()), .Some("2025-11-25"))
+            assert(leg_list.status == 200u16)
+            assert(leg_list.body_text()?.contains("\"message_user\""))
+
+            let del_req = http.TestReq.delete("/mcp")
+                .host("127.0.0.1")
+                .header("Mcp-Session-Id", sid.clone())
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .header("X-Viz-Thread", "${cap.thread.value}")
+            assert(srv.call(del_req).status == 204u16)
+        }
+    }
+}
+
+test "MCP tools end-to-end: Captain tools, unread interlock, delegation, history, watches, schedule, questions subtree, message_thread" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, http.SseHub.None } {
+        std.sys.Fs.make_dir_all("/work")?
+        let machine = viz.core.Machine { value: 82 }
+        let rt = Runtime.open_memory(machine, "/work", "/blobs", mcp_test_agents()?)?
+        let t0 = viz.core.Timestamp { value: 10_000_000_000u64 }
+
+        let .Some(.Project(proj)) = rt.submit_internal(mcp_cmd(machine, 1, .NewProject { name: "Demo", cwd: "/work" }), t0)?.allocated else { assert(false); return }
+        let cap_thread: u64 = for conv in rt.catalog()?.threads {
+            if conv.target.project == .Some(proj) && conv.kind.is_captain() { break conv.target.thread.value }
+        } else { assert(false); return }
+        let cap_target = viz.core.Target { project: .Some(proj), thread: viz.core.Thread { value: cap_thread } }
+
+        let .Some(.Thread(orphan)) = rt.submit_internal(mcp_cmd(machine, 2, .StartThread { title: "Orphan" }), t0)?.allocated else { assert(false); return }
+
+        // Start a user turn on Captain, emit internal thinking chunk, and queue an unread user message.
+        let u1 = mcp_cmd(machine, 3, .Send { thread: cap_target.thread, prompt: "do work" })
+        assert(rt.submit_internal(u1, t0)?.result is .Accepted(_))
+        let _ = rt.attempt(u1.id)?
+        let owner = Finished { machine, target: cap_target, id: u1.id }
+        rt.progress(owner, .Started, t0)?
+        rt.progress(owner, .Chunk("hidden captain reasoning"), t0)?
+        assert(rt.submit_internal(mcp_cmd(machine, 4, .Queue { thread: cap_target.thread, prompt: "also check tests!" }), t0)?.result is .Accepted(_))
+
+        let state = VizServerState.new(rt, .None)
+        defer { provide { DiscordTransport.None } { state.release() } }
+        let seq_before = state.inner.with_mutex { st => st.rt.sync_seq() }
+
+        provide { VizExchange(state) } {
+            let srv = http.TestServer.new()?
+            let sid = mcp_test_legacy_init(srv, .Some(cap_thread))?
+
+            // 1. message_user unread-user interlock refuses once with exact unread text, then succeeds with non-blocking question!
+            let m1_raw = mcp_test_legacy_call(srv, sid, 10, "message_user", r#"{"message":"Draft update"}"#, .Some(cap_thread))?
+            let m1 = std.json.Cursor.new(m1_raw)
+            assert(m1.field("result")?.field("isError")?.as_bool()? == true)
+            let unread_txt = m1.field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+            assert(unread_txt.contains("Not sent. The user wrote while you were working:"))
+            assert(unread_txt.contains("also check tests!"))
+
+            let m2_raw = mcp_test_legacy_call(srv, sid, 11, "message_user", r#"{"message":"Covering tests now.","question":{"text":"Ship tonight?","choices":["Yes","Tomorrow"]}}"#, .Some(cap_thread))?
+            let m2 = std.json.Cursor.new(m2_raw)
+            assert(m2.field("result")?.opt_bool("isError")? != .Some(true))
+            assert(m2.field("result")?.field("content")?.index(0)?.field("text")?.as_str()?.contains("Sent to the user"))
+
+            // 2. set_status: reject >80 bytes, accept valid, clear with empty string
+            let bad_st_raw = mcp_test_modern_call(srv, 12, "set_status", "{\"status\":${std.json.encode(std.text.repeat("a", 81u64))}}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(bad_st_raw).field("result")?.field("isError")?.as_bool()? == true)
+            let ok_st_raw = mcp_test_modern_call(srv, 13, "set_status", r#"{"status":"Checking tests"}"#, .Some(cap_thread))?
+            assert(std.json.Cursor.new(ok_st_raw).field("result")?.opt_bool("isError")? != .Some(true))
+
+            // 3. crew_rules: set + get
+            let set_cr_raw = mcp_test_modern_call(srv, 14, "crew_rules", r#"{"action":"set","instructions":"Always run just gate."}"#, .Some(cap_thread))?
+            assert(std.json.Cursor.new(set_cr_raw).field("result")?.field("structuredContent")?.field("instructions")?.as_str()? == "Always run just gate.")
+            let get_cr_raw = mcp_test_modern_call(srv, 15, "crew_rules", r#"{"action":"get"}"#, .Some(cap_thread))?
+            assert(std.json.Cursor.new(get_cr_raw).field("result")?.field("structuredContent")?.field("instructions")?.as_str()? == "Always run just gate.")
+
+            // 4. captain_thread: take_over then give_back
+            let to_raw = mcp_test_modern_call(srv, 16, "captain_thread", "{\"thread\":${orphan.thread.value},\"action\":\"take_over\"}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(to_raw).field("result")?.opt_bool("isError")? != .Some(true))
+            let gb_raw = mcp_test_modern_call(srv, 17, "captain_thread", "{\"thread\":${orphan.thread.value},\"action\":\"give_back\"}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(gb_raw).field("result")?.opt_bool("isError")? != .Some(true))
+
+            // 5. delegate: creates child worker under Captain with origin=Agent and returns { thread_id, turn_id }
+            let del_raw = mcp_test_modern_call(srv, 18, "delegate", r#"{"prompt":"Audit parser","title":"Parser Audit","preset":"fast"}"#, .Some(cap_thread))?
+            let del_sc = std.json.Cursor.new(del_raw).field("result")?.field("structuredContent")?
+            let child_tid = del_sc.field("thread_id")?.as_u64()?
+            assert(child_tid > 0u64)
+            assert(!del_sc.field("turn_id")?.as_str()?.is_empty())
+
+            // 6. send_thread (queue=true)
+            let st_res_raw = mcp_test_modern_call(srv, 19, "send_thread", "{\"thread\":$child_tid,\"prompt\":\"Also check edge cases\",\"queue\":true}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(st_res_raw).field("result")?.field("structuredContent")?.field("disposition")?.as_str()? == "queued")
+
+            // 7. read_thread: include_activity=false hides Captain assistant reasoning, true shows it
+            let rd_default_raw = mcp_test_modern_call(srv, 20, "read_thread", "{\"thread\":$cap_thread,\"include_activity\":false}", .Some(cap_thread))?
+            let rd_def_txt = std.json.Cursor.new(rd_default_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+            assert(rd_def_txt.contains("Covering tests now."))
+            assert(!rd_def_txt.contains("hidden captain reasoning"))
+
+            let rd_act_raw = mcp_test_modern_call(srv, 21, "read_thread", "{\"thread\":$cap_thread,\"include_activity\":true}", .Some(cap_thread))?
+            let rd_act_txt = std.json.Cursor.new(rd_act_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+            assert(rd_act_txt.contains("hidden captain reasoning"))
+
+            // 8. search_threads
+            let srch_raw = mcp_test_modern_call(srv, 22, "search_threads", r#"{"term":"Audit parser"}"#, .Some(cap_thread))?
+            let srch_entries = std.json.Cursor.new(srch_raw).field("result")?.field("structuredContent")?.field("entries")?
+            assert(srch_entries.index(0)?.field("thread")?.as_u64()? == child_tid)
+
+            // 9. list_threads (verifies status_text, kind, parent, needs_attention)
+            let lt_raw = mcp_test_modern_call(srv, 23, "list_threads", r#"{}"#, .Some(cap_thread))?
+            let lt_txt = std.json.Cursor.new(lt_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+            assert(lt_txt.contains("Checking tests") && lt_txt.contains("Parser Audit"))
+
+            // 10. capabilities
+            let caps_res_raw = mcp_test_modern_call(srv, 24, "capabilities", r#"{}"#, .Some(cap_thread))?
+            let caps_sc = std.json.Cursor.new(caps_res_raw).field("result")?.field("structuredContent")?
+            assert(caps_sc.field("default_harness")?.as_str()? == "alpha")
+            assert(caps_sc.field("projects")?.index(0)?.field("name")?.as_str()? == "Demo")
+
+            // 11. watch_threads (add -> list -> cancel)
+            let w_add_raw = mcp_test_modern_call(srv, 25, "watch_threads", "{\"action\":\"add\",\"targets\":[$child_tid],\"mode\":\"any\"}", .Some(cap_thread))?
+            let wid = std.json.Cursor.new(w_add_raw).field("result")?.field("structuredContent")?.field("watch_id")?.as_u64()?
+            assert(wid > 0u64)
+            let w_list_raw = mcp_test_modern_call(srv, 26, "watch_threads", r#"{"action":"list"}"#, .Some(cap_thread))?
+            assert(std.json.Cursor.new(w_list_raw).field("result")?.field("structuredContent")?.field("watches")?.index(0)?.field("id")?.as_u64()? == wid)
+            let w_cancel_raw = mcp_test_modern_call(srv, 27, "watch_threads", "{\"action\":\"cancel\",\"watch_id\":$wid}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(w_cancel_raw).field("result")?.opt_bool("isError")? != .Some(true))
+
+            // 12. schedule (add -> set -> list -> cancel)
+            let sc_add_raw = mcp_test_modern_call(srv, 28, "schedule", r#"{"action":"add","prompt":"check ci","in_duration":"5m"}"#, .Some(cap_thread))?
+            let timer1 = std.json.Cursor.new(sc_add_raw).field("result")?.field("structuredContent")?.field("timer_id")?.as_u64()?
+            assert(timer1 > 0u64)
+            let sc_set_raw = mcp_test_modern_call(srv, 29, "schedule", r#"{"action":"set","name":"daily","cron":"0 9 * * *","prompt":"standup"}"#, .Some(cap_thread))?
+            assert(std.json.Cursor.new(sc_set_raw).field("result")?.field("structuredContent")?.field("timer_id")?.as_u64()? > 0u64)
+            let sc_list_raw = mcp_test_modern_call(srv, 30, "schedule", r#"{"action":"list"}"#, .Some(cap_thread))?
+            assert(std.json.Cursor.new(sc_list_raw).field("result")?.field("structuredContent")?.field("timers")?.index(1)?.field("prompt")?.as_str()? == "standup")
+            let sc_cancel_raw = mcp_test_modern_call(srv, 31, "schedule", "{\"action\":\"cancel\",\"timer_id\":$timer1}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(sc_cancel_raw).field("result")?.opt_bool("isError")? != .Some(true))
+
+            // 13. pending_questions: child raises permission question -> Captain list (no thread arg) sees entire subtree, reads, answers!
+            let child_target = viz.core.Target { project: .Some(proj), thread: viz.core.Thread { value: child_tid } }
+            let child_qid = state.inner.with_mutex { mut st =>
+                try st.rt.ask_question(child_target, .Permission {
+                    title: "Run tests?",
+                    options: [viz.core.PermissionChoice { id: "yes", label: "Allow" }],
+                }, t0)
+            }?
+            let pq_list_raw = mcp_test_modern_call(srv, 32, "pending_questions", r#"{"action":"list"}"#, .Some(cap_thread))?
+            let pq_txt = std.json.Cursor.new(pq_list_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+            assert(pq_txt.contains("Run tests?") && pq_txt.contains("Ship tonight?"))
+            let pq_read_raw = mcp_test_modern_call(srv, 33, "pending_questions", "{\"action\":\"read\",\"question_id\":${child_qid.value}}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(pq_read_raw).field("result")?.field("structuredContent")?.field("id")?.as_u64()? == child_qid.value)
+            let pq_ans_raw = mcp_test_modern_call(srv, 34, "pending_questions", "{\"action\":\"answer\",\"thread\":$child_tid,\"question_id\":${child_qid.value},\"choose\":\"yes\"}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(pq_ans_raw).field("result")?.opt_bool("isError")? != .Some(true))
+
+            // 14. message_thread
+            let mt_raw = mcp_test_modern_call(srv, 35, "message_thread", "{\"to\":${orphan.thread.value},\"text\":\"Heads up from captain\"}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(mt_raw).field("result")?.opt_bool("isError")? != .Some(true))
+
+            // 15. stop_thread (tree=true on child)
+            let stop_res_raw = mcp_test_modern_call(srv, 36, "stop_thread", "{\"thread\":$child_tid,\"tree\":true}", .Some(cap_thread))?
+            assert(std.json.Cursor.new(stop_res_raw).field("result")?.opt_bool("isError")? != .Some(true))
+
+            // 16. Clear status
+            let clr_st_raw = mcp_test_modern_call(srv, 37, "set_status", r#"{"status":""}"#, .Some(cap_thread))?
+            assert(std.json.Cursor.new(clr_st_raw).field("result")?.field("content")?.index(0)?.field("text")?.as_str()? == "Status cleared.")
+        }
+
+        // Verify mutations advanced sync_seq cleanly for SSE subscribers.
+        let seq_after = state.inner.with_mutex { st => st.rt.sync_seq() }
+        assert(seq_after > seq_before)
+    }
+}
+
+test "AcpSession selects Http mcpServers when caps.mcp_http=true and Stdio fallback when caps.mcp_http=false" {
+    let target = viz.core.Target { project: .None, thread: viz.core.Thread { value: 19 } }
+    let mcp_cfg = McpAttachConfig {
+        http_url: "http://127.0.0.1:41234/mcp",
+        http_token: .Some(std.Redacted.new("tok-256bit")),
+        viz_bin_path: "/nix/store/demo/bin/viz",
+        state_dir: "/tmp/viz-state",
+        config_path: "/tmp/viz-config.toml",
+    }
+    let job = Finished {
+        machine: viz.core.Machine { value: 1 },
+        target,
+        id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 1 },
+    }
+
+    // 1. caps.mcp_http == true -> Http McpServer with Authorization + X-Viz-Thread headers
+    let s_http = AcpSession.new(AcpSessionConfig {
+        target,
+        cwd: "/work",
+        program: "agent",
+        harness_name: "alpha",
+        dispatched_selection: viz.core.AgentSelection {},
+        session_gen: viz.core.SessionGen { value: 1 },
+        version: .V2,
+        mcp: mcp_cfg.clone(),
+    })
+    s_http.begin(job, "hello")?
+    let _ = s_http.take_outbox()
+    let chunk = ""
+    let ready_http = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{"mcp":{"http":{}}}}}}"#
+    let _ = s_http.receive_line(ready_http, .Some(.Accepted), mut chunk)?
+    let out_http = s_http.take_outbox()
+    assert(out_http.len() == 1u64)
+    let srv_http = std.json.Cursor.new(out_http[0]).field("params")?.field("mcpServers")?.index(0)?
+    assert(srv_http.field("type")?.as_str()? == "http")
+    assert(srv_http.field("name")?.as_str()? == "viz")
+    assert(srv_http.field("url")?.as_str()? == "http://127.0.0.1:41234/mcp")
+    assert(srv_http.field("headers")?.index(0)?.field("name")?.as_str()? == "Authorization")
+    assert(srv_http.field("headers")?.index(0)?.field("value")?.as_str()? == "Bearer tok-256bit")
+    assert(srv_http.field("headers")?.index(1)?.field("name")?.as_str()? == "X-Viz-Thread")
+    assert(srv_http.field("headers")?.index(1)?.field("value")?.as_str()? == "19")
+
+    // 2. caps.mcp_http == false -> Stdio McpServer fallback (`viz mcp --thread 19` + VIZ_STATE/VIZ_CONFIG)
+    let s_stdio = AcpSession.new(AcpSessionConfig {
+        target,
+        cwd: "/work",
+        program: "agent",
+        harness_name: "alpha",
+        dispatched_selection: viz.core.AgentSelection {},
+        session_gen: viz.core.SessionGen { value: 2 },
+        version: .V2,
+        mcp: mcp_cfg,
+    })
+    s_stdio.begin(job, "hello")?
+    let _ = s_stdio.take_outbox()
+    let ready_no_http = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}}}}"#
+    let _ = s_stdio.receive_line(ready_no_http, .Some(.Accepted), mut chunk)?
+    let out_stdio = s_stdio.take_outbox()
+    assert(out_stdio.len() == 1u64)
+    let srv_stdio = std.json.Cursor.new(out_stdio[0]).field("params")?.field("mcpServers")?.index(0)?
+    assert(srv_stdio.opt_field("type")?.is_none())
+    assert(srv_stdio.field("name")?.as_str()? == "viz")
+    assert(srv_stdio.field("command")?.as_str()? == "/nix/store/demo/bin/viz")
+    assert(srv_stdio.field("args")?.index(0)?.as_str()? == "mcp")
+    assert(srv_stdio.field("args")?.index(1)?.as_str()? == "--thread")
+    assert(srv_stdio.field("args")?.index(2)?.as_str()? == "19")
+    assert(srv_stdio.field("env")?.index(0)?.field("name")?.as_str()? == "VIZ_STATE")
+    assert(srv_stdio.field("env")?.index(0)?.field("value")?.as_str()? == "/tmp/viz-state")
+    assert(srv_stdio.field("env")?.index(1)?.field("name")?.as_str()? == "VIZ_CONFIG")
+    assert(srv_stdio.field("env")?.index(1)?.field("value")?.as_str()? == "/tmp/viz-config.toml")
+}

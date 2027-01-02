@@ -1,11 +1,12 @@
 namespace viz.runtime
 
 /// Live server operational state tying together startup-validated configuration,
-/// structured diagnostic logging, and systemd readiness/watchdog notifications.
+/// structured diagnostic logging, MCP attachment info, and systemd notifications.
 pub struct ServerOps {
     priv state_dir: str
     priv config_path: str
     pub config: LoadedConfig
+    pub mcp_attach: McpAttachConfig = McpAttachConfig {}
     priv logs: ThreadLogStore
     priv systemd: SystemdBridge
     priv stopping_logged: bool = false
@@ -39,8 +40,34 @@ pub fn ServerOps.from_file(
     }
 }
 
+priv fn resolve_viz_bin_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Process.self_path()) is .Ok(exe) && !exe.is_empty() {
+        return exe
+    }
+    if std.sys.Env.arg(0u64) is .Some(arg0) && !arg0.is_empty() {
+        if (try std.sys.Fs.resolve(arg0)) is .Ok(resolved) && !resolved.is_empty() {
+            return resolved
+        }
+        if std.path.is_abs_in(.Posix, arg0) {
+            return std.path.normalize(arg0)
+        }
+    }
+    ""
+}
+
+priv fn mint_mcp_bearer_token() -> Option<std.Redacted<str>> needs { std.sys.Random } {
+    match (try std.sys.Random.bytes(32u64)) {
+        .Ok(raw) => .Some(std.Redacted.new(std.enc.hex_str(raw.view_of())))
+        .Err(_) => .None
+    }
+}
+
 priv fn ServerOps.routing_env(ops: ServerOps) -> AcpRoutingEnv {
     AcpRoutingEnv.from_paths(ops.state_dir, ops.config_path)
+}
+
+priv fn ServerOps.set_mcp_attach(mut ops: ServerOps, move attach: McpAttachConfig) {
+    ops.mcp_attach = move attach
 }
 
 priv fn ServerOps.enable_ambient_server_log(mut ops: ServerOps) {
@@ -617,7 +644,7 @@ pub fn Runtime.dispatch(
                 }
                 let gen = viz.core.SessionGen { value: next_session_gen }
                 next_session_gen += 1
-                let .Ok(runner) = try AcpRunner.launch(item, gen, offer, move saved, routing, move pending_handoff) else {
+                let .Ok(runner) = try AcpRunner.launch(item, gen, offer, move saved, routing, move pending_handoff, ops.mcp_attach) else {
                     r.progress(job, .Interrupted("agent launch failed"), wall_now)?
                     ops.log_turn_finished(item.target, item.id, "interrupted")
                     continue
@@ -1201,6 +1228,7 @@ priv layer VizTicker(
         let stop = state.inner.with_mutex { mut st =>
             ticker_core.with_mutex { mut tc =>
                 let step_res: Result<(), Error> = try {
+                    drain_mcp_completions(mut st, wall_now)
                     let _ = st.rt.evict_idle(mut tc.pool, now, mut tc.ops, wall_now)?
                     let _ = st.rt.evict_wiped(mut tc.pool, mut tc.ops, wall_now)?
                     if !tc.pool.is_empty() {
@@ -1332,14 +1360,51 @@ priv fn serve_loop(
         .None => .None
     }
 
+    // Bind automatic ephemeral loopback HTTP MCP listener (`127.0.0.1:0`) with per-boot 256-bit bearer token.
+    let mcp_loopback_token = mint_mcp_bearer_token()
+    let mcp_loopback_cfg = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: 0u16,
+        config: http.Config {
+            max_body: std.u64.MAX,
+            max_chunked_wire: std.u64.MAX,
+            idle_ms: 60_000u64,
+            write_ms: 30_000u64,
+            max_requests: 0u64,
+        },
+        drain_ms: SERVER_DRAIN_MS,
+    }
+    let (mcp_loopback_srv, mcp_loopback_h) = http.BoundServer.bind(mcp_loopback_cfg) catch {
+        err => {
+            unix_server.close()
+            if move tcp_pair is .Some((ts, th)) {
+                ts.close()
+                th.release()
+            }
+            fail err
+        }
+    }
+    let mcp_http_url = "http://127.0.0.1:${mcp_loopback_srv.port()}/mcp"
+    let mcp_loopback_pair: Option<(http.BoundServer, http.ServerHandle)> = .Some((move mcp_loopback_srv, move mcp_loopback_h))
+    let attach_cfg = McpAttachConfig {
+        http_url: mcp_http_url,
+        http_token: mcp_loopback_token.clone(),
+        viz_bin_path: resolve_viz_bin_path(),
+        state_dir: ops.state_dir.clone(),
+        config_path: ops.config_path.clone(),
+    }
+    ops.set_mcp_attach(move attach_cfg)
+
     let platforms = PlatformHub.new(ops.config, r.blobs_clone())
     platforms.sync_bindings(init_cat)
     let worker_hub = platforms.worker_hub()
     defer worker_hub.release()
+    let mcp_worker_hub = PlatformWorkerHub { discord: worker_hub.discord.share() }
+    defer mcp_worker_hub.release()
 
     let sse_hub_cfg = http.SseHubConfig { max_pending_per_conn: 1024u64 }
     let sse_key = make_sse_hub_key()
-    let state = VizServerState.new(r, .Some(move platforms))
+    let state = VizServerState.new(r, .Some(move platforms), state_dir)
     let acp_state = ProcessAcpState.new()
     defer acp_state.release()
     let ticker_core = std.sync.Shared.new_mutex(TickerCore {
@@ -1359,6 +1424,10 @@ priv fn serve_loop(
                     ts.close()
                     th.release()
                 }
+                if move mcp_loopback_pair is .Some((ms, mh)) {
+                    ms.close()
+                    mh.release()
+                }
                 state.release()
                 std.sync.Shared.release_mutex_with(move ticker_core) { move tc =>
                     let TickerCore { pool, ops: final_ops, .. } = move tc
@@ -1372,22 +1441,51 @@ priv fn serve_loop(
         discord_wake.set(.Some(unix_handle.share()))
         defer discord_wake.set(.None)
 
+        let mcp_job_rx = std.sync.Channel.unbounded<McpAsyncJob>()
+        defer std.sync.Channel.close_drain(move mcp_job_rx) { move j => McpAsyncJob.discard(move j) }
+        state.attach_mcp_async(mcp_job_rx.sink(), unix_handle.share())
+        defer state.detach_mcp_async()
+
         let tcp_bound_ch = std.sync.Channel.new<http.BoundServer>(1u64)
         defer std.sync.Channel.close_drain(move tcp_bound_ch) { move b => b.close() }
+        let mcp_bound_ch = std.sync.Channel.new<http.BoundServer>(1u64)
+        defer std.sync.Channel.close_drain(move mcp_bound_ch) { move b => b.close() }
         let tcp_sock_arg = sock_path.clone()
         let tcp_tok_arg = tcp_token.clone()
+        let mcp_sock_arg = sock_path.clone()
+        let mcp_tok_arg = mcp_loopback_token.clone()
+        let git_env = snapshot_sanitized_git_env()
         scope {
             let pool_task = fork { worker_pool.run() }
+            let mcp_async_task = fork {
+                let s = state.share()
+                let h = PlatformWorkerHub { discord: mcp_worker_hub.discord.share() }
+                run_mcp_async_supervisor(mcp_job_rx, move s, move h, git_env)
+            }
             let tcp_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             let tcp_handle_opt: Option<http.ServerHandle> = match move tcp_pair {
                 .Some((tcp_srv, tcp_h)) => match tcp_bound_ch.try_send(move tcp_srv) {
                     .Ok(_) => {
-                        tcp_tasks.push_linear(fork { run_tcp_proxy(tcp_bound_ch, tcp_sock_arg, tcp_tok_arg) })
+                        tcp_tasks.push_linear(fork { run_tcp_proxy(tcp_bound_ch, tcp_sock_arg, tcp_tok_arg, .Full) })
                         .Some(tcp_h)
                     }
                     .Err(.Full { item }) | .Err(.Closed { item }) => {
                         item.close()
                         tcp_h.release()
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            let mcp_handle_opt: Option<http.ServerHandle> = match move mcp_loopback_pair {
+                .Some((mcp_srv, mcp_h)) => match mcp_bound_ch.try_send(move mcp_srv) {
+                    .Ok(_) => {
+                        tcp_tasks.push_linear(fork { run_tcp_proxy(mcp_bound_ch, mcp_sock_arg, mcp_tok_arg, .McpOnly) })
+                        .Some(mcp_h)
+                    }
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        item.close()
+                        mcp_h.release()
                         .None
                     }
                 }
@@ -1429,7 +1527,13 @@ priv fn serve_loop(
                 th.shutdown()
                 th.release()
             }
+            if move mcp_handle_opt is .Some(mh) {
+                mh.shutdown()
+                mh.release()
+            }
             std.Vec.drain_with(move tcp_tasks) { move t => std.tasks.Task.join_ok(move t) }
+            state.detach_mcp_async()
+            std.tasks.Task.join_ok(move mcp_async_task)
             worker_pool.close()
             std.tasks.Task.join_ok(move pool_task)
             unix_res

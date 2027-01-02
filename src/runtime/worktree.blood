@@ -47,7 +47,9 @@ pub enum WorktreeError {
     GitCommandFailed { command: str, code: i32, stderr: str }
 }
 
-priv fn sanitized_git_env() -> Vec<str> needs { std.sys.Env } {
+/// Snapshots the current process environment with `GIT_*` override variables stripped,
+/// so background worker tasks can run `git` without touching thread-unsafe `std.sys.Env`.
+pub fn snapshot_sanitized_git_env() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     for (k, v) in std.sys.Env.vars() {
         let is_override = match k {
@@ -65,10 +67,10 @@ priv fn sanitized_git_env() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-priv fn run_git_cmd(move args: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { WorktreeError } {
+priv fn run_git_cmd_with_env(move args: Vec<str>, git_env: [str]) -> std.sys.Output needs { std.sys.Process } fails { WorktreeError } {
     let cmd = std.sys.command("git")
     cmd.args = move args
-    cmd.env = .Some(sanitized_git_env())
+    cmd.env = .Some(git_env.to_vec())
     cmd.timeout_ns = DEFAULT_GIT_TIMEOUT_MS * 1_000_000u64
     let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
@@ -79,14 +81,13 @@ priv fn run_git_cmd(move args: Vec<str>) -> std.sys.Output needs { std.sys.Env, 
     out
 }
 
-/// Resolves `raw` to its Git repository top-level directory via `git -C <dir> rev-parse --show-toplevel`,
-/// refusing non-repositories and bare repositories.
-pub fn RepoRoot.parse(raw: str) -> RepoRoot needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { WorktreeError } {
+/// Resolves `raw` to its Git repository top-level directory using a pre-sanitized environment.
+pub fn RepoRoot.parse_with_env(raw: str, git_env: [str]) -> RepoRoot needs { std.sys.Fs, std.sys.Process } fails { WorktreeError } {
     if raw.is_empty() || raw.contains("\0") {
         fail .NotARepo { path: raw.clone() }
     }
     let dir_arg = if raw.starts_with("-") { "./$raw" } else { raw.clone() }
-    let out = run_git_cmd(["-C", dir_arg.clone(), "rev-parse", "--show-toplevel"])?
+    let out = run_git_cmd_with_env(["-C", dir_arg.clone(), "rev-parse", "--show-toplevel"], git_env)?
     if out.status is .Code { code: 0u8 } {
         let no_lf = std.text.strip_suffix(out.stdout, "\n") ?? out.stdout
         let top = std.text.strip_suffix(no_lf, "\r") ?? no_lf
@@ -95,13 +96,20 @@ pub fn RepoRoot.parse(raw: str) -> RepoRoot needs { std.sys.Env, std.sys.Fs, std
             return RepoRoot { path: resolved }
         }
     }
-    let bare_out = run_git_cmd(["-C", dir_arg, "rev-parse", "--is-bare-repository"])?
+    let bare_out = run_git_cmd_with_env(["-C", dir_arg, "rev-parse", "--is-bare-repository"], git_env)?
     let bare_no_lf = std.text.strip_suffix(bare_out.stdout, "\n") ?? bare_out.stdout
     let bare_text = std.text.strip_suffix(bare_no_lf, "\r") ?? bare_no_lf
     if bare_out.status is .Code { code: 0u8 } && bare_text == "true" {
         fail .BareRepo { path: raw.clone() }
     }
     fail .NotARepo { path: raw.clone() }
+}
+
+/// Resolves `raw` to its Git repository top-level directory via `git -C <dir> rev-parse --show-toplevel`,
+/// refusing non-repositories and bare repositories.
+pub fn RepoRoot.parse(raw: str) -> RepoRoot needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { WorktreeError } {
+    let git_env = snapshot_sanitized_git_env()
+    RepoRoot.parse_with_env(raw, git_env.view_of())?
 }
 
 /// Validates a safe Git branch name per `git-check-ref-format --branch` plus no leading `-`.
@@ -161,9 +169,9 @@ priv fn validate_worktree_path(raw: str) -> str fails { WorktreeError } {
     target_path
 }
 
-priv fn RepoRoot.resolve_branch_tip(repo_root: RepoRoot, branch: BranchName) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+priv fn RepoRoot.resolve_branch_tip(repo_root: RepoRoot, branch: BranchName, git_env: [str]) -> Result<str, str> needs { std.sys.Process } {
     let ref_name = "refs/heads/${branch.value}"
-    let out = match (try run_git_cmd(["-C", repo_root.path.clone(), "rev-parse", "--verify", ref_name.clone()])) {
+    let out = match (try run_git_cmd_with_env(["-C", repo_root.path.clone(), "rev-parse", "--verify", ref_name.clone()], git_env)) {
         .Ok(o) => o
         .Err(e) => return .Err("git rev-parse failed for '$ref_name': $e")
     }
@@ -178,7 +186,7 @@ priv fn RepoRoot.resolve_branch_tip(repo_root: RepoRoot, branch: BranchName) -> 
     .Ok(oid)
 }
 
-priv fn RepoRoot.owns_worktree(repo_root: RepoRoot, worktree_path: str, branch: BranchName) -> Result<bool, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+priv fn RepoRoot.owns_worktree(repo_root: RepoRoot, worktree_path: str, branch: BranchName, git_env: [str]) -> Result<bool, str> needs { std.sys.Process, std.sys.Fs } {
     match (try std.sys.Fs.lstat(worktree_path)) {
         .Ok(st) if st.kind == .Dir => {}
         .Ok(_) => return .Err("worktree path '$worktree_path' is not a real directory")
@@ -190,7 +198,7 @@ priv fn RepoRoot.owns_worktree(repo_root: RepoRoot, worktree_path: str, branch: 
     if resolved_wt == resolved_repo {
         return .Err("refused: worktree path resolves to main repository")
     }
-    let out = match (try run_git_cmd(["-C", repo_root.path.clone(), "worktree", "list", "--porcelain"])) {
+    let out = match (try run_git_cmd_with_env(["-C", repo_root.path.clone(), "worktree", "list", "--porcelain"], git_env)) {
         .Ok(o) => o
         .Err(e) => return .Err("git worktree list failed: $e")
     }
@@ -247,9 +255,10 @@ priv fn rollback_worktree_inner(
     worktree_path: str,
     branch: BranchName,
     base_oid: str,
-) needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { WorktreeRollbackError } {
+    git_env: [str],
+) needs { std.sys.Process, std.sys.Fs } fails { WorktreeRollbackError } {
     // 1. Fail closed if branch tip diverged from the created base OID.
-    let current_oid = match repo_root.resolve_branch_tip(branch) {
+    let current_oid = match repo_root.resolve_branch_tip(branch, git_env) {
         .Ok(oid) => oid
         .Err(err) => fail WorktreeRollbackError { message: "refused rollback: $err" }
     }
@@ -260,7 +269,7 @@ priv fn rollback_worktree_inner(
     }
 
     // 2. Fail closed unless worktree_path is still a real linked worktree owned by repo_root on this branch.
-    let owned = match repo_root.owns_worktree(worktree_path, branch) {
+    let owned = match repo_root.owns_worktree(worktree_path, branch, git_env) {
         .Ok(v) => v
         .Err(err) => fail WorktreeRollbackError { message: "refused rollback: $err" }
     }
@@ -272,7 +281,7 @@ priv fn rollback_worktree_inner(
 
     // 3. Remove exclusively through `git worktree remove` without `--force` (never recursive `remove_tree`),
     //    so dirty worktrees are preserved for recovery.
-    match (try run_git_cmd(["-C", repo_root.path.clone(), "worktree", "remove", "--", worktree_path.clone()])) {
+    match (try run_git_cmd_with_env(["-C", repo_root.path.clone(), "worktree", "remove", "--", worktree_path.clone()], git_env)) {
         .Ok(out) => match out.status {
             .Code { code: 0u8 } => {}
             status => {
@@ -292,7 +301,7 @@ priv fn rollback_worktree_inner(
     }
 
     // 4. Atomically compare-and-delete the branch ref only if it still points at `base_oid`.
-    match (try run_git_cmd(["-C", repo_root.path.clone(), "update-ref", "-d", "refs/heads/${branch.value}", base_oid.clone()])) {
+    match (try run_git_cmd_with_env(["-C", repo_root.path.clone(), "update-ref", "-d", "refs/heads/${branch.value}", base_oid.clone()], git_env)) {
         .Ok(out) => match out.status {
             .Code { code: 0u8 } => {}
             status => {
@@ -306,13 +315,19 @@ priv fn rollback_worktree_inner(
     }
 }
 
+/// Safely rolls back an unadmitted worktree using a pre-sanitized environment.
+pub fn UnadmittedWorktree.rollback_with_env(move token: UnadmittedWorktree, git_env: [str]) needs { std.sys.Process, std.sys.Fs } fails { WorktreeRollbackError } {
+    let UnadmittedWorktree { repo_root, created, base_oid } = move token
+    rollback_worktree_inner(repo_root, created.path.path, created.branch, base_oid, git_env)?
+}
+
 /// Safely rolls back an unadmitted worktree: verifies linked worktree ownership and
 /// unchanged branch tip OID, removes via `git worktree remove` without `--force`
 /// (refusing dirty worktrees so uncommitted or untracked files are preserved, never
 /// `remove_tree`), and atomically deletes the branch only if its tip still equals `base_oid`.
 pub fn UnadmittedWorktree.rollback(move token: UnadmittedWorktree) needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { WorktreeRollbackError } {
-    let UnadmittedWorktree { repo_root, created, base_oid } = move token
-    rollback_worktree_inner(repo_root, created.path.path, created.branch, base_oid)?
+    let git_env = snapshot_sanitized_git_env()
+    UnadmittedWorktree.rollback_with_env(move token, git_env.view_of())?
 }
 
 priv fn cleanup_empty_claimed_dir(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -325,9 +340,9 @@ priv fn cleanup_empty_claimed_dir(path: str) -> Option<str> needs { std.sys.Fs }
     }
 }
 
-priv fn run_git_cleanup(move args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+priv fn run_git_cleanup(move args: Vec<str>, git_env: [str]) -> Option<str> needs { std.sys.Process } {
     try {
-        let out = run_git_cmd(move args)?
+        let out = run_git_cmd_with_env(move args, git_env)?
         if out.status is .Code { code: 0u8 } { .None } else { .Some(out.stderr.trim()) }
     } catch {
         err => .Some(std.text.show(err))
@@ -339,16 +354,17 @@ priv fn rollback_partial_worktree_add(
     target_path: str,
     branch: BranchName,
     preexisting_branch: bool,
-) -> Vec<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    git_env: [str],
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
     let notes: Vec<str> = []
-    if run_git_cleanup(["-C", repo_root.path.clone(), "worktree", "remove", "--force", "--", target_path.clone()]) is .Some(n) && !n.is_empty() {
+    if run_git_cleanup(["-C", repo_root.path.clone(), "worktree", "remove", "--force", "--", target_path.clone()], git_env) is .Some(n) && !n.is_empty() {
         notes.push(n)
     }
-    if run_git_cleanup(["-C", repo_root.path.clone(), "worktree", "prune"]) is .Some(n) && !n.is_empty() {
+    if run_git_cleanup(["-C", repo_root.path.clone(), "worktree", "prune"], git_env) is .Some(n) && !n.is_empty() {
         notes.push(n)
     }
     if !preexisting_branch {
-        if run_git_cleanup(["-C", repo_root.path.clone(), "branch", "-D", "--", branch.value.clone()]) is .Some(n) && !n.is_empty() {
+        if run_git_cleanup(["-C", repo_root.path.clone(), "branch", "-D", "--", branch.value.clone()], git_env) is .Some(n) && !n.is_empty() {
             notes.push(n)
         }
     }
@@ -363,15 +379,14 @@ priv fn rollback_partial_worktree_add(
     notes
 }
 
-/// Creates a linked git worktree wrapped in a linear `UnadmittedWorktree` token that
-/// captures the intended starting HEAD commit OID BEFORE creation, atomically claims
-/// `worktree_path` via `mkdir` (`Fs.create_dir`) to eliminate concurrent creation races,
-/// and gates rollback strictly before admission.
-pub fn create_unadmitted_worktree(
+/// Creates a linked git worktree wrapped in a linear `UnadmittedWorktree` token using a
+/// pre-sanitized environment (safe for background worker tasks).
+pub fn create_unadmitted_worktree_with_env(
     repo_root: RepoRoot,
     worktree_path: str,
     branch: BranchName,
-) -> UnadmittedWorktree needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { WorktreeError } {
+    git_env: [str],
+) -> UnadmittedWorktree needs { std.sys.Process, std.sys.Fs } fails { WorktreeError } {
     let target_path = validate_worktree_path(worktree_path)?
     let present = match (try std.sys.Fs.lstat(target_path)) {
         .Ok(_) => true
@@ -383,7 +398,7 @@ pub fn create_unadmitted_worktree(
     }
     // Resolve HEAD commit BEFORE creation so unborn repos fail cleanly without leaving
     // a stray worktree, and post-checkout hooks cannot alter the rollback baseline OID.
-    let head_out = run_git_cmd(["-C", repo_root.path.clone(), "rev-parse", "--verify", "HEAD^{commit}"])?
+    let head_out = run_git_cmd_with_env(["-C", repo_root.path.clone(), "rev-parse", "--verify", "HEAD^{commit}"], git_env)?
     if !(head_out.status is .Code { code: 0u8 }) {
         let code = match head_out.status { .Code { code: c } => c.to_i64().to_i32(), .Signal { number } => -(number.to_i64().to_i32()), .Unknown => -1i32 }
         fail .GitCommandFailed {
@@ -413,13 +428,13 @@ pub fn create_unadmitted_worktree(
         std.sys.IoError { kind: .Exists, .. } => fail .AlreadyExists { path: target_path }
         std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
     }
-    let preexisting_branch = repo_root.resolve_branch_tip(branch).is_ok()
-    let add_out = run_git_cmd([
+    let preexisting_branch = repo_root.resolve_branch_tip(branch, git_env).is_ok()
+    let add_out = run_git_cmd_with_env([
         "-C", repo_root.path.clone(),
         "worktree", "add", "-b", branch.value.clone(), "--", target_path.clone(), base_oid.clone(),
-    ]) catch {
+    ], git_env) catch {
         err => {
-            let _ = rollback_partial_worktree_add(repo_root, target_path, branch, preexisting_branch)
+            let _ = rollback_partial_worktree_add(repo_root, target_path, branch, preexisting_branch, git_env)
             fail err
         }
     }
@@ -429,9 +444,9 @@ pub fn create_unadmitted_worktree(
         // AND git actually registered OUR `target_path` as a linked worktree on `branch`
         // (e.g., failing post-checkout hook). Otherwise only remove our own empty dir.
         let registered_ours = !preexisting_branch
-            && repo_root.owns_worktree(target_path, branch) == .Ok(true)
+            && repo_root.owns_worktree(target_path, branch, git_env) == .Ok(true)
         if registered_ours {
-            if (try rollback_worktree_inner(repo_root, target_path, branch, base_oid)) is .Err(rb_err) {
+            if (try rollback_worktree_inner(repo_root, target_path, branch, base_oid, git_env)) is .Err(rb_err) {
                 stderr = if stderr.is_empty() { rb_err.message } else { "$stderr (cleanup: ${rb_err.message})" }
             }
         } else if cleanup_empty_claimed_dir(target_path) is .Some(note) {
@@ -451,4 +466,65 @@ pub fn create_unadmitted_worktree(
         branch: branch.clone(),
     }
     UnadmittedWorktree { repo_root: repo_root.clone(), created, base_oid }
+}
+
+/// Creates a linked git worktree wrapped in a linear `UnadmittedWorktree` token that
+/// captures the intended starting HEAD commit OID BEFORE creation, atomically claims
+/// `worktree_path` via `mkdir` (`Fs.create_dir`) to eliminate concurrent creation races,
+/// and gates rollback strictly before admission.
+pub fn create_unadmitted_worktree(
+    repo_root: RepoRoot,
+    worktree_path: str,
+    branch: BranchName,
+) -> UnadmittedWorktree needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { WorktreeError } {
+    let git_env = snapshot_sanitized_git_env()
+    create_unadmitted_worktree_with_env(repo_root, worktree_path, branch, git_env.view_of())?
+}
+
+priv fn sanitize_branch_dir(branch: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = branch
+    let prev_dash = false
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let is_safe = std.text.is_ascii_alnum(b) || b == '_' || b == '.'
+        if is_safe {
+            if b == '.' && out.is_empty() { continue }
+            out.push_byte(b)
+            prev_dash = false
+        } else if !out.is_empty() && !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    let trimmed = text.trim()
+    let cleaned = if trimmed.ends_with("-") {
+        trimmed[0u64..(trimmed.len() - 1u64)].clone()
+    } else {
+        trimmed
+    }
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." { "worktree" } else { cleaned }
+}
+
+pub fn repo_hash_dir(repo_root_path: str) -> str {
+    let digest = std.hash.blake3(repo_root_path)
+    std.enc.hex_str(digest[0..8])
+}
+
+/// Computes the canonical `<state_dir>/worktrees/<repo-hash>/<sanitized-branch>` destination path
+/// and ensures its parent directory exists.
+pub fn worktree_target_path(
+    state_dir: str,
+    repo_root: RepoRoot,
+    branch: BranchName,
+) -> str needs { std.sys.Fs } fails { WorktreeError } {
+    let wt_repo_base = std.path.join(std.path.join(state_dir, "worktrees"), repo_hash_dir(repo_root.path))
+    std.sys.Fs.make_dir_all(wt_repo_base) catch {
+        std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
+    }
+    let abs_base = std.sys.Fs.resolve(wt_repo_base) catch {
+        std.sys.IoError { kind, path, .. } => fail .Io { kind, path }
+    }
+    std.path.join(abs_base, sanitize_branch_dir(branch.value))
 }

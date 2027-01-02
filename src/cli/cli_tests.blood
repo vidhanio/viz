@@ -330,7 +330,7 @@ test "uncertain worktree admission preserves worktree when server drops after St
         assert(stderr_out.contains("feat/uncertain-drop"))
 
         // Worktree directory and branch MUST still exist (never rolled back on uncertain admission!).
-        let wt_base = std.path.join(std.path.join(state, "worktrees"), repo_hash_dir(std.sys.Fs.resolve(repo)?))
+        let wt_base = std.path.join(std.path.join(state, "worktrees"), viz.runtime.repo_hash_dir(std.sys.Fs.resolve(repo)?))
         let wt_dir = std.path.join(wt_base, "feat-uncertain-drop")
         assert(std.sys.Fs.exists(std.path.join(wt_dir, "file.txt"))?)
     }

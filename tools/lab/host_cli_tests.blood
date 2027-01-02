@@ -462,3 +462,67 @@ test "viz run --worktree --branch runs worker inside the created linked worktree
         proc_shutdown_server(move server, cfg, "")?
     }
 }
+
+@tag("process")
+test "CLI viz mcp stdio bridge works end-to-end against live daemon for both 2025-11-25 and 2026-07-28" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vc-mcp-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+
+        // Offline validation: --json refused with exit 2.
+        cli_proc_assert_unavailable(cfg, ["mcp", "--json"])?
+
+        let enc_agent = std.json.encode(cfg.agent_bin)
+        let cfg_text = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
+        std.sys.write_text(cfg.config, cfg_text)?
+
+        let done_srv = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            let cap_json = proc_cli(cfg, ["captain", "create", "Ops", "--json"])?
+            let cap_tid = std.json.Cursor.new(cap_json).field("thread")?.as_u64()?
+            let wrk_json = proc_cli(cfg, ["thread", "create", "Worker", "--json"])?
+            let wrk_tid = std.json.Cursor.new(wrk_json).field("thread")?.as_u64()?
+
+            // 1. Legacy 2025-11-25 session as Captain via `viz mcp --thread <cap_tid>`
+            let cap_input = std.text.join([
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e","version":"0.1"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"set_status","arguments":{"status":"Watching CI"}}}"#,
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"message_user","arguments":{"message":"All systems green"}}}"#,
+            ], "\n")
+            cap_input.push("\n")
+            let cap_out = proc_cli_stdin(cfg, ["mcp", "--thread", "$cap_tid"], cap_input)?
+            let cap_lines: Vec<str> = cap_out.lines().filter { l => !l.trim().is_empty() }
+            assert(cap_lines.len() == 4u64)
+            assert(std.json.Cursor.new(cap_lines[0]).field("result")?.field("protocolVersion")?.as_str()? == "2025-11-25")
+            assert(cap_lines[1].contains("\"message_user\"") && cap_lines[1].contains("\"anthropic/alwaysLoad\":true"))
+            assert(cap_lines[2].contains("Status updated."))
+            assert(cap_lines[3].contains("Sent to the user"))
+
+            // 2. Modern 2026-07-28 stateless requests as Worker via VIZ_THREAD env default (`viz mcp`)
+            let wrk_input = std.text.join([
+                r#"{"jsonrpc":"2.0","id":10,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+                r#"{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+                r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"message_user","arguments":{"message":"nope"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+                r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"list_threads","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+            ], "\n")
+            wrk_input.push("\n")
+            let wrk_out = proc_cli_bytes_stdin(cfg, ["mcp"], std.bytes.of_str(wrk_input).view_of(), [("VIZ_THREAD", "$wrk_tid")])?
+            assert(!wrk_out.timed_out && wrk_out.status == .Code { code: 0 })
+            assert(wrk_out.stderr.is_empty())
+            let wrk_lines: Vec<str> = wrk_out.stdout.lines().filter { l => !l.trim().is_empty() }
+            assert(wrk_lines.len() == 4u64)
+            assert(std.json.Cursor.new(wrk_lines[0]).field("result")?.field("resultType")?.as_str()? == "complete")
+            assert(!wrk_lines[1].contains("\"message_user\""))
+            assert(wrk_lines[2].contains("This thread is not a captain"))
+            assert(wrk_lines[3].contains("Watching CI"))
+
+            server
+        }
+        proc_shutdown_server(move done_srv, cfg, "")?
+    }
+}

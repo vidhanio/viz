@@ -96,3 +96,83 @@ test "list, reopen and close without confusing history with new output" {
         assert(c.receive(test_ok(5, "{\"sessionId\":\"s2\"}"))? is .Opened(_))
     }
 }
+
+priv fn assert_wire_mcp_servers(frame: str, expected_method: str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(frame)
+    assert(root.field("method")?.as_str()? == expected_method)
+    let servers = root.field("params")?.field("mcpServers")?
+    let http_srv = servers.index(0)?
+    assert(http_srv.field("type")?.as_str()? == "http")
+    assert(http_srv.field("name")?.as_str()? == "viz")
+    assert(http_srv.field("url")?.as_str()? == "http://127.0.0.1:4321/mcp")
+    let h0 = http_srv.field("headers")?.index(0)?
+    assert(h0.field("name")?.as_str()? == "Authorization")
+    assert(h0.field("value")?.as_str()? == "Bearer secret")
+    let h1 = http_srv.field("headers")?.index(1)?
+    assert(h1.field("name")?.as_str()? == "X-Viz-Thread")
+    assert(h1.field("value")?.as_str()? == "7")
+
+    let stdio_srv = servers.index(1)?
+    assert(stdio_srv.opt_field("type")?.is_none())
+    assert(stdio_srv.field("name")?.as_str()? == "viz-stdio")
+    assert(stdio_srv.field("command")?.as_str()? == "/usr/bin/viz")
+    assert(stdio_srv.field("args")?.index(0)?.as_str()? == "mcp")
+    assert(stdio_srv.field("args")?.index(1)?.as_str()? == "--thread")
+    assert(stdio_srv.field("args")?.index(2)?.as_str()? == "7")
+    let e0 = stdio_srv.field("env")?.index(0)?
+    assert(e0.field("name")?.as_str()? == "VIZ_STATE")
+    assert(e0.field("value")?.as_str()? == "/tmp/viz")
+}
+
+test "open encodes Http and Stdio mcpServers on session/new, session/load, and session/resume" {
+    let servers: Vec<McpServer> = [
+        .Http {
+            name: "viz",
+            url: "http://127.0.0.1:4321/mcp",
+            headers: [("Authorization", "Bearer secret"), ("X-Viz-Thread", "7")],
+        },
+        .Stdio {
+            name: "viz-stdio",
+            command: "/usr/bin/viz",
+            args: ["mcp", "--thread", "7"],
+            env: [("VIZ_STATE", "/tmp/viz")],
+        },
+    ]
+
+    // session/new (v1)
+    let c1 = Client.new()
+    let _ = c1.initialize(.V1)?
+    assert(c1.receive(test_ok(1, TEST_V1_INIT))? is .Ready(_))
+    let new_frame = c1.open("/work", .None, false, servers.view_of())?
+    assert_wire_mcp_servers(new_frame, "session/new")?
+    assert(c1.receive(test_ok(2, "{\"sessionId\":\"s1\"}"))? is .Opened(_))
+    let _ = c1.close()?
+    assert(c1.receive(test_ok(3, "{}"))? == .Closed)
+
+    // session/load (v1 with loadSession: true)
+    let load_frame = c1.open("/work", .Some(SessionId { value: "s1" }), false, servers.view_of())?
+    assert_wire_mcp_servers(load_frame, "session/load")?
+    assert(c1.receive(test_ok(4, "{}"))? == .Opened(SessionId { value: "s1" }))
+
+    // session/resume (v2 without replay and with replay)
+    let c2 = Client.new()
+    let _ = c2.initialize(.V2)?
+    assert(c2.receive(test_ok(1, TEST_V2_INIT))? is .Ready(_))
+    let resume_frame = c2.open("/work", .Some(SessionId { value: "s2" }), false, servers.view_of())?
+    assert_wire_mcp_servers(resume_frame, "session/resume")?
+    assert(c2.receive(test_ok(2, "{}"))? == .Opened(SessionId { value: "s2" }))
+    let _ = c2.close()?
+    assert(c2.receive(test_ok(3, "{}"))? == .Closed)
+
+    let replay_frame = c2.open("/work", .Some(SessionId { value: "s2" }), true, servers.view_of())?
+    assert_wire_mcp_servers(replay_frame, "session/resume")?
+    assert(std.json.Cursor.new(replay_frame).field("params")?.field("replayFrom")?.field("type")?.as_str()? == "start")
+
+    // Empty fields rejected as Malformed on a Ready client
+    let c3 = Client.new()
+    let _ = c3.initialize(.V2)?
+    assert(c3.receive(test_ok(1, TEST_V2_INIT))? is .Ready(_))
+    assert((try c3.open("/work", .None, false, [.Http { name: "", url: "http://127.0.0.1/mcp", headers: [] }])) is .Err(.Malformed))
+    assert((try c3.open("/work", .None, false, [.Stdio { name: "x", command: "", args: [], env: [] }])) is .Err(.Malformed))
+    assert((try c3.open("/work", .None, false, [.Http { name: "x", url: "http://127.0.0.1/mcp", headers: [("", "v")] }])) is .Err(.Malformed))
+}

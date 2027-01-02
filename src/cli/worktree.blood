@@ -35,37 +35,6 @@ priv fn report_worktree_error(err: viz.runtime.WorktreeError) -> u8 needs { std.
     }
 }
 
-priv fn sanitize_branch_dir(branch: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let bytes: [u8] = branch
-    let prev_dash = false
-    for i in 0u64..bytes.len() {
-        let b = bytes[i]
-        let is_safe = std.text.is_ascii_alnum(b) || b == '_' || b == '.'
-        if is_safe {
-            if b == '.' && out.is_empty() { continue }
-            out.push_byte(b)
-            prev_dash = false
-        } else if !out.is_empty() && !prev_dash {
-            out.push_byte('-')
-            prev_dash = true
-        }
-    }
-    let text = std.text.from_utf8_lossy(out.view_of())
-    let trimmed = text.trim()
-    let cleaned = if trimmed.ends_with("-") {
-        trimmed[0u64..(trimmed.len() - 1u64)].clone()
-    } else {
-        trimmed
-    }
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." { "worktree" } else { cleaned }
-}
-
-priv fn repo_hash_dir(repo_root_path: str) -> str {
-    let digest = std.hash.blake3(repo_root_path)
-    std.enc.hex_str(digest[0..8])
-}
-
 /// Create a fresh linked worktree under `<VIZ_STATE>/worktrees/<repo-hash>/<sanitized-branch>`
 /// and run a thread in it. Resolves `--project` to that project's repository root when set.
 /// Uses linear `UnadmittedWorktree` ownership so rollback can ONLY happen before server
@@ -112,19 +81,13 @@ fn run_in_worktree(
             }
         }
     }
-    let wt_repo_base = std.path.join(std.path.join(state_dir, "worktrees"), repo_hash_dir(repo_root.path))
-    if (try std.sys.Fs.make_dir_all(wt_repo_base)) is .Err(std.sys.IoError { kind, path, .. }) {
-        PreparedWorktreeRun.abort(move prepared)
-        return report_worktree_error(.Io { kind, path })
-    }
-    let abs_base = match (try std.sys.Fs.resolve(wt_repo_base)) {
+    let target_path = match (try viz.runtime.worktree_target_path(state_dir, repo_root, branch)) {
         .Ok(p) => p
-        .Err(std.sys.IoError { kind, path, .. }) => {
+        .Err(e) => {
             PreparedWorktreeRun.abort(move prepared)
-            return report_worktree_error(.Io { kind, path })
+            return report_worktree_error(e)
         }
     }
-    let target_path = std.path.join(abs_base, sanitize_branch_dir(branch.value))
     let token = match (try viz.runtime.create_unadmitted_worktree(repo_root, target_path, branch)) {
         .Ok(tok) => move tok
         .Err(e) => {

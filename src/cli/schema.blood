@@ -138,6 +138,11 @@ pub enum TimerCancelTarget {
 pub enum Action {
     /// Manage the local server.
     Server { action: ServerAction }
+    /// Run a newline-delimited JSON-RPC MCP stdio bridge to the local server's /mcp endpoint.
+    Mcp {
+        @cli.Command(value_name: "ID", help: "Caller thread ID (defaults to VIZ_THREAD if set)")
+        thread: Option<PositiveId>
+    }
     /// Create a thread and send a prompt in one step.
     Run {
         @cli.Command(value_name: "PROJECT", help: "Project ID or unique exact name (omit for projectless thread)")

@@ -369,6 +369,7 @@ fn AcpRunner.launch(
     move binding: Option<Binding>,
     routing: AcpRoutingEnv,
     move pending_handoff: Option<HandoffSummary> = .None,
+    mcp: McpAttachConfig = McpAttachConfig {},
 ) -> AcpRunner needs { AcpTransport, std.sys.Env } fails { std.sys.IoError } {
     let spawned = AcpTransport.spawn(AcpSpawnSpec {
         target: item.target,
@@ -397,6 +398,7 @@ fn AcpRunner.launch(
         version,
         binding,
         pending_handoff,
+        mcp: mcp.clone(),
     })
     AcpRunner {
         core,

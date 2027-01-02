@@ -166,7 +166,7 @@ priv fn execute(
         }
         .Blob { action: bl } => return blob_command(bl, json, mut link)?
         .Server { action: .Platforms } => platforms_command(json, mut link)?
-        .Server { .. } | .Machines | .Completions { .. } => fail .Denied(.Invalid)
+        .Server { .. } | .Mcp { .. } | .Machines | .Completions { .. } => fail .Denied(.Invalid)
     }
     EXIT_OK
 }

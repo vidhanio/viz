@@ -386,6 +386,25 @@ priv fn HttpClient.request_json<T: std.Json>(
     decode_json_response<T>(status, bytes)?
 }
 
+/// Opens a raw Streamable HTTP `/mcp` request (`POST`, `GET`, or `DELETE`) over this client.
+pub fn HttpClient.open_mcp_request(
+    mut c: HttpClient,
+    method: http.Method,
+    headers: [(str, str)],
+    move body: Option<Vec<u8>>,
+    timeout_ns: u64 = 0u64,
+) -> http.HttpStream needs { http.Tls, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { HttpClientError } {
+    let conn_ms = ns_to_ms_ceil(HTTP_COMMAND_TIMEOUT_NS)
+    let total_ms = if timeout_ns == 0u64 { 0u64 } else { ns_to_ms_ceil(timeout_ns) }
+    let timeout = http.ClientTimeout {
+        connect_ms: conn_ms,
+        headers_ms: conn_ms,
+        total_ms,
+        idle_ms: 0u64,
+    }
+    c.open_stream(method, "/mcp", headers, move body, timeout, .Some(std.u64.MAX))?
+}
+
 /// Calls `GET /v1/health`.
 pub fn HttpClient.health(
     mut c: HttpClient,
