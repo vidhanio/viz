@@ -58,7 +58,7 @@ Exit codes:
   0    ok
   1    failure
   2    usage or unavailable command
-  3    refused, capacity, or question pending
+  3    refused or question pending
   4    connection lost
   5    cancelled
   6    interrupted

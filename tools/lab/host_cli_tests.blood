@@ -59,7 +59,7 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
         cli_proc_assert_unavailable(cfg, ["project", "create", "   ", "--dir", "/tmp"])?
         cli_proc_assert_unavailable(cfg, ["project", "create", "demo", "--dir", "relative/dir"])?
         cli_proc_assert_unavailable(cfg, ["thread", "move", "1", "--dir", "relative/dir"])?
-        cli_proc_assert_unavailable(cfg, ["bot", "create", "Ops", "--cwd", "relative/dir"])?
+        cli_proc_assert_unavailable(cfg, ["bot", "create", "Ops", "--dir", "relative/dir"])?
         cli_proc_assert_unavailable(cfg, ["server", "logs", "0"])?
         cli_proc_assert_unavailable(cfg, ["server", "logs", "--limit", "0"])?
         cli_proc_assert_unavailable(cfg, ["server", "validate", "--config", ""])?
@@ -82,6 +82,10 @@ test "CLI help, completions, unavailable commands, and no state side effects" {
             assert(!out.timed_out && out.status == .Code { code: 2 })
             assert(out.stdout.is_empty() && out.stderr.contains("invalid VIZ_THREAD"))
         }
+        // Explicit --profile bypasses invalid VIZ_THREAD (fails exit 4 on absent server, never exit 2 invalid VIZ_THREAD).
+        let disc_out = proc_cli_raw(cfg, ["discord", "send", "--profile", "ops", "123456", "hi"], "", bad_env.view_of())?
+        assert(!disc_out.timed_out && disc_out.status == .Code { code: 4 })
+        assert(!disc_out.stderr.contains("invalid VIZ_THREAD"))
 
         // [P0-21] Broken pipe exits cleanly without aborting with an unhandled IoError.
         let sh = std.sys.which("sh", .BinaryOnly) ?? "/bin/sh"
@@ -115,7 +119,7 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slas
         let cfg = proc_make_env(dir.path())?
 
         let enc_agent = std.json.encode(cfg.agent_bin)
-        let cfg_text = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nmodels = [\"m1\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n"
+        let cfg_text = "default_harness = \"alpha\"\n\n[harnesses.alpha]\nprogram = $enc_agent\nmodels = [\"m1\", \"alpha-only\"]\nefforts = [\"low\"]\ndefault_model = \"m1\"\ndefault_effort = \"low\"\n\n[harnesses.beta]\nprogram = $enc_agent\nmodels = [\"b1\", \"b2\"]\nefforts = [\"high\"]\ndefault_model = \"b1\"\ndefault_effort = \"high\"\n"
         std.sys.write_text(cfg.config, cfg_text)?
 
         let done_srv = {
@@ -177,6 +181,15 @@ test "CLI P0/P1 end-to-end: delete --json, pre-validation no leaks, literal slas
             assert(q_out.starts_with("queued"))
             let _ = proc_cli(cfg, ["stop", "$base_tid"])?
             let _ = proc_cli(cfg, ["queue", "take", "$base_tid"])?
+
+            // [Neon P0 #8] viz thread set --model validates against the thread's own harness, not default_harness.
+            let beta_create = proc_cli(cfg, ["thread", "create", "Beta", "--harness", "beta", "--json"])?
+            let beta_tid = std.json.Cursor.new(beta_create).field("thread")?.as_u64()?
+            let beta_set = proc_cli(cfg, ["thread", "set", "$beta_tid", "--model", "b2", "--json"])?
+            let beta_sel = std.json.Cursor.new(beta_set).field("next_selection")?
+            assert(beta_sel.field("harness")?.as_str()? == "beta")
+            assert(beta_sel.field("model")?.as_str()? == "b2")
+            let _ = proc_cli_expect(cfg, ["thread", "set", "$beta_tid", "--model", "alpha-only"], 3)?
 
             // [P1-8] Confirmed delete --json emits valid JSON for both thread and project.
             let proj_dir = std.path.join(cfg.root, "proj")
@@ -326,6 +339,47 @@ test "viz run --worktree --branch runs worker inside the created linked worktree
             assert(wt_a != wt_b)
             assert(std.sys.Fs.exists(std.path.join(wt_a, "readme.txt"))?)
             assert(std.sys.Fs.exists(std.path.join(wt_b, "second.txt"))?)
+
+            // Child thread inheriting RepoA via VIZ_THREAD resolves RepoA's repo root from a non-repo CWD.
+            let parent_a_json = proc_cli(cfg, ["thread", "create", "ParentA", "--project", "RepoA", "--json"])?
+            let parent_a_tid = std.json.Cursor.new(parent_a_json).field("thread")?.as_u64()?
+            let child_env: Vec<(str, str)> = [("VIZ_THREAD", "$parent_a_tid")]
+            let run_child = proc_cli_raw(cfg, [
+                "run", "from inherited proj",
+                "--worktree",
+                "--branch", "inherited-br",
+                "--detach",
+                "--json",
+            ], "", child_env.view_of())?
+            assert(!run_child.timed_out && run_child.status == .Code { code: 0 })
+            let tid_child = std.json.Cursor.new(run_child.stdout).field("thread")?.as_u64()?
+            proc_show_contains(cfg, "$tid_child", "started from inherited proj\n[completed]")?
+            let wt_child = proc_expected_worktree_path(cfg, repo, "inherited-br")?
+            assert(std.sys.Fs.exists(std.path.join(wt_child, "readme.txt"))?)
+
+            // Failed worktree creation uploads zero blobs (both RepoRoot.parse failure and git worktree add failure).
+            let wt_att = std.path.join(cfg.root, "wt_att.txt")
+            std.sys.write_text(wt_att, "should never be uploaded\n")?
+            let gc_before = proc_cli(cfg, ["blob", "gc", "--retention", "0s", "--json"])?
+            assert(std.json.Cursor.new(gc_before).field("removed")?.as_u64()? == 0)
+            assert(std.json.Cursor.new(gc_before).field("retained")?.as_u64()? == 0)
+            let fail_nonrepo = proc_cli_raw(cfg, [
+                "run", "fail nonrepo",
+                "--worktree",
+                "--branch", "fail-nonrepo-br",
+                "--attach", wt_att.clone(),
+            ], cfg.root)?
+            assert(!fail_nonrepo.timed_out && fail_nonrepo.status != .Code { code: 0 })
+            let fail_existing = proc_cli_raw(cfg, [
+                "run", "fail existing",
+                "--worktree",
+                "--branch", "feat-test",
+                "--attach", wt_att,
+            ], repo)?
+            assert(!fail_existing.timed_out && fail_existing.status != .Code { code: 0 })
+            let gc_after = proc_cli(cfg, ["blob", "gc", "--retention", "0s", "--json"])?
+            assert(std.json.Cursor.new(gc_after).field("removed")?.as_u64()? == 0)
+            assert(std.json.Cursor.new(gc_after).field("retained")?.as_u64()? == 0)
 
             // Post-admission exit 3 (pending question) preserves worktree & branch and prints path on stderr.
             let q_out = proc_cli_raw(cfg, [

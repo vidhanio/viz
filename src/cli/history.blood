@@ -171,6 +171,15 @@ priv fn live_turn_index(c: viz.core.client.Client, target: viz.core.Target, turn
     .None
 }
 
+priv fn find_turn_by_id(c: viz.core.client.Client, target: viz.core.Target, op: viz.core.Operation) -> Option<viz.core.Revision> {
+    for turn in c.snapshot().turns {
+        if turn.target == target && turn.id == op {
+            return .Some(turn.revision)
+        }
+    }
+    .None
+}
+
 priv fn status_exit_code(status: viz.core.Status) -> Option<u8> {
     match status {
         .Accepted | .Running | .Stopping => .None
@@ -350,6 +359,10 @@ fn follow_sent(
     let offset: u64 = 0
     let full_output = ""
     loop {
+        if !c.snapshot().catalog.has_thread(target) {
+            std.sys.Stdio.eprintln("thread ${target.thread.value} was deleted")
+            return EXIT_INTERRUPTED
+        }
         let chunks = c.take_streamed_chunks(op)
         if live_turn_index(c, target, turn) is .Some(idx) {
             let exit_code: Option<u8> = status_exit_code(c.snapshot().turns[idx].status)
@@ -422,12 +435,37 @@ fn complete_submission(
                         return write_steering_resolved(target, qid, .Halted, note, json)?
                     }
                     .None => {
-                        if json {
-                            write_disposition_json(c, target, disp)?
-                        } else {
-                            std.sys.Stdio.write_out(format_disposition_text(c, disp))?
+                        if !c.snapshot().catalog.has_thread(target) {
+                            let diag = "thread ${target.thread.value} no longer exists"
+                            if json {
+                                write_json_line(SendQueuedJson {
+                                    project: target.project_u64(),
+                                    thread: target.thread.value,
+                                    status: "halted",
+                                    queue_id: .Some(qid.value),
+                                    note: diag.clone(),
+                                })?
+                            }
+                            std.sys.Stdio.eprintln("steering failed: $diag")
+                            return EXIT_INTERRUPTED
                         }
-                        return EXIT_OK
+                        if find_turn_by_id(c, target, cmd_id) is .Some(rev) {
+                            return follow_sent(target, cmd_id, rev, json, mut link, mut c, machine)?
+                        }
+                        let note = "outcome unknown after resync"
+                        if json {
+                            write_json_line(SendQueuedJson {
+                                project: target.project_u64(),
+                                thread: target.thread.value,
+                                status: "unknown",
+                                queue_id: .Some(qid.value),
+                                note: note.clone(),
+                            })?
+                        } else {
+                            std.sys.Stdio.write_out("steering #${qid.value} ($note)\n")?
+                        }
+                        std.sys.Stdio.eprintln("steering #${qid.value}: $note")
+                        return EXIT_INTERRUPTED
                     }
                 }
                 let _ = link.refresh(mut c, FOLLOW_LONG_POLL_MS)?

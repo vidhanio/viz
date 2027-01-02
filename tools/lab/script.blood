@@ -4,6 +4,7 @@ namespace lab
 pub struct Script {
     priv asking: str = ""
     priv held: Option<jsonrpc.Id> = .None
+    priv deferred_steer: Option<jsonrpc.Id> = .None
     priv opened: str = ""
     priv v2: bool = false
     priv steering: bool = false
@@ -62,7 +63,12 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
         let .Some(id) = a.held.clone() else { return [] }
         a.asking = ""
         a.held = .None
-        return [a.stop(id, "cancelled")?]
+        let frames: Vec<str> = [a.stop(id, "cancelled")?]
+        if a.deferred_steer.clone() is .Some(steer_id) {
+            a.deferred_steer = .None
+            frames.push(answer(steer_id, "{\"outcome\":\"promptRequired\"}")?)
+        }
+        return frames
     }
     let .Request { request } = msg else { fail NotFound {} }
     let params = std.json.Cursor.new(frame).field("params")?
@@ -89,6 +95,9 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
                     [chunk(" [steered: $text]")?, answer(id, "{\"outcome\":\"injected\"}")?, a.stop(held_id, "end_turn")?]
                 } else if text.starts_with("miss:") {
                     [answer(id, "{\"outcome\":\"promptRequired\"}")?]
+                } else if text.starts_with("hold-miss:") {
+                    a.deferred_steer = .Some(id)
+                    []
                 } else if text.starts_with("refuse:") {
                     [jsonrpc.encode_response(jsonrpc.Response.err(id, jsonrpc.RpcError.invalid_params("steering refused")))?]
                 } else if text.starts_with("silent:") {

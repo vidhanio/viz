@@ -582,7 +582,7 @@ fn run_federated(
             .Search(args) => {
                 let limit = if args.limit is .Some(l) { l.value } else { DEFAULT_FEDERATED_SEARCH_SIZE }
                 if (try viz.core.client.search(.All, args.term, 0u64, limit)).is_err() {
-                    std.sys.Stdio.eprintln("invalid search query (check term length and limits)")
+                    std.sys.Stdio.eprintln("invalid search query (term must be non-empty)")
                     return EXIT_REFUSED
                 }
                 let batch = probe_peers(targets.view_of(), viz.runtime.wire.SSH_COMMAND_TIMEOUT_NS, .Some(args.clone()))?

@@ -30,6 +30,7 @@ priv fn format_named_list(items: Vec<str>, default_item: Option<str>) -> str {
 fn resolve_validated_selection(
     c: viz.core.client.Client,
     args: SelectionArgs,
+    current_harness: Option<str> = .None,
 ) -> Option<viz.core.AgentSelection> fails { NotFound, viz.runtime.wire.Failure } {
     if args.is_empty() { return .None }
     let sel = c.resolve_selection(
@@ -41,7 +42,20 @@ fn resolve_validated_selection(
     let agents = c.snapshot().agents
     let sel_harness: Option<str> = if sel.harness is .Some(h) { .Some(h.value.clone()) } else { .None }
     let default_harness: Option<str> = if agents.default_harness is .Some(h) { .Some(h.value.clone()) } else { .None }
-    let lookup_harness: Option<str> = if sel_harness.is_some() { sel_harness.clone() } else { default_harness }
+    let first_harness: Option<str> = if !agents.harnesses.is_empty() {
+        .Some(agents.harnesses[0].name.value.clone())
+    } else {
+        .None
+    }
+    let lookup_harness: Option<str> = if sel_harness.is_some() {
+        sel_harness.clone()
+    } else if current_harness.is_some() {
+        current_harness.clone()
+    } else if default_harness.is_some() {
+        default_harness
+    } else {
+        first_harness
+    }
     let found_harness = false
     let matched_models: Vec<str> = []
     let matched_efforts: Vec<str> = []
@@ -73,7 +87,19 @@ fn apply_selection(
     mut link: viz.runtime.wire.PeerLink,
     mut c: viz.core.client.Client,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure } {
-    let .Some(sel) = resolve_validated_selection(c, args)? else { return }
+    let current_harness: Option<str> = {
+        let found: Option<str> = .None
+        for conv in c.snapshot().catalog.threads {
+            if conv.target.thread.value == thread_id {
+                if conv.next_selection.harness is .Some(h) {
+                    found = .Some(h.value.clone())
+                }
+                break
+            }
+        }
+        found
+    }
+    let .Some(sel) = resolve_validated_selection(c, args, current_harness)? else { return }
     let cmd = c.issue(.Select { thread: viz.core.Thread { value: thread_id }, selection: sel })
     link.perform(mut c, cmd)?
     refresh_after_perform(mut link, mut c, cmd.id)?

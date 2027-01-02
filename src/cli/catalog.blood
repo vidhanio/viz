@@ -238,7 +238,7 @@ priv fn write_threads(c: viz.core.client.Client, scope: viz.core.Scope, opts: Th
     write_thread_rows(rows, opts)?
 }
 
-priv fn write_removal_preview(c: viz.core.client.Client, target: viz.core.CatalogTarget, format: OutputFormat) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn write_removal_preview(c: viz.core.client.Client, target: viz.core.CatalogTarget, format: OutputFormat, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if format == .Json {
         let (projects, scope): (Vec<Project>, viz.core.Scope) = match target {
             .Project(p) => (project_records(c, .Some(p)), .Project(p))
@@ -267,12 +267,16 @@ priv fn write_removal_preview(c: viz.core.client.Client, target: viz.core.Catalo
         let state = if t.conversation.archived { " [archived]" } else { "" }
         out.write_str("thread ${t.conversation.target.thread.value} (${t.conversation.title})$state\n")?
     }
+    let prefix = match machine {
+        .Some(m) => "viz --machine ${viz.core.shell_quote(m.value)}"
+        .None => "viz"
+    }
     out.write_str("Effect: Remove listed identities and transcripts from viz. Keep the retry journal and all files, including working directories.\n")?
-    out.write_str("Confirm: viz $label delete $target_num --confirm $confirm\n")?
+    out.write_str("Confirm: $prefix $label delete $target_num --confirm $confirm\n")?
     out.finish()?
 }
 
-priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: CatalogEntityKind, format: OutputFormat, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: CatalogEntityKind, format: OutputFormat, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     let (catalog_target, pid, tid): (viz.core.CatalogTarget, Option<u64>, u64) = match kind {
         .Project => {
             let p = c.locate_project(key.as_key())?
@@ -284,7 +288,7 @@ priv fn delete_target(key: TargetRef, confirm: Option<ConfirmKey>, kind: Catalog
         }
     }
     let .Some(token) = confirm else {
-        write_removal_preview(c, catalog_target, format)?
+        write_removal_preview(c, catalog_target, format, machine)?
         return
     }
     if token.value != c.review_key(catalog_target) { fail .Denied(.Invalid) }
@@ -423,7 +427,7 @@ fn run_command(args: RunArgs, json: bool, mut link: viz.runtime.wire.PeerLink, m
     complete_submission(target, cmd.id, json, mut link, mut c, machine)?
 }
 
-fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match action {
         .List { .. } => write_projects(c, .None, json)?
         .Show { project } => {
@@ -467,11 +471,11 @@ fn project_command(action: ProjectAction, json: bool, mut link: viz.runtime.wire
                 write_project_json(c, proj)?
             }
         }
-        .Delete { project, confirm } => delete_target(project, confirm, .Project, if json { .Json } else { .Plain }, mut link, mut c)?
+        .Delete { project, confirm } => delete_target(project, confirm, .Project, if json { .Json } else { .Plain }, mut link, mut c, machine)?
     }
 }
 
-fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
+fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.PeerLink, mut c: viz.core.client.Client, machine: Option<viz.core.MachineName> = .None) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { NotFound, viz.runtime.wire.Failure, std.sys.IoError } {
     match action {
         .Show { thread } => {
             let .Some(target_ref) = thread else { fail NotFound {} }
@@ -553,6 +557,6 @@ fn thread_command(action: ThreadAction, json: bool, mut link: viz.runtime.wire.P
                 write_thread_json(c, t.thread)?
             }
         }
-        .Delete { thread, confirm } => delete_target(thread, confirm, .Thread, if json { .Json } else { .Plain }, mut link, mut c)?
+        .Delete { thread, confirm } => delete_target(thread, confirm, .Thread, if json { .Json } else { .Plain }, mut link, mut c, machine)?
     }
 }

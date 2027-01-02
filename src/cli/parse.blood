@@ -231,11 +231,11 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
         .Discord { action } => match move action {
             .Send { reply, attach, profile, channel, text } => {
                 if text.trim().is_empty() && attach.is_empty() { refuse(s, cmd, "TEXT must be non-empty (or supply --attach)")? }
-                let caller_id = resolve_caller_id(effective_caller)?
+                let caller_id: Option<PositiveId> = if profile.is_some() { .None } else { resolve_caller_id(effective_caller)? }
                 .Client { machine, command: .DiscordSend { channel, profile, caller: caller_id, reply, prompt: resolve_prompt(move text), attachments: attach }, json }
             }
             .Read { limit, before, profile, channel } => {
-                let caller_id = resolve_caller_id(effective_caller)?
+                let caller_id: Option<PositiveId> = if profile.is_some() { .None } else { resolve_caller_id(effective_caller)? }
                 let effective_limit = match limit {
                     .Some(n) => n.inner
                     .None => viz.core.DiscordReadLimit.default_page()
@@ -243,7 +243,7 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
                 .Client { machine, command: .DiscordRead { channel, profile, caller: caller_id, limit: effective_limit, before }, json }
             }
             .React { profile, channel, message, emoji } => {
-                let caller_id = resolve_caller_id(effective_caller)?
+                let caller_id: Option<PositiveId> = if profile.is_some() { .None } else { resolve_caller_id(effective_caller)? }
                 .Client { machine, command: .DiscordReact { channel, profile, caller: caller_id, message, emoji }, json }
             }
         }
@@ -310,12 +310,10 @@ priv fn validate_cli(s: cli.Spec, cmd: cli.CmdId, move decoded: Cli, caller: Cal
             match action {
                 .Add { at, after, prompt, .. } => {
                     if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
-                    if at.is_some() && after.is_some() { refuse(s, cmd, "cannot combine --at and --in")? }
                     if at.is_none() && after.is_none() { refuse(s, cmd, "expected either --at WHEN or --in DURATION")? }
                 }
                 .Set { prompt, .. } => if prompt.trim().is_empty() { refuse(s, cmd, "PROMPT must be non-empty")? }
                 .Cancel { id, name, .. } => {
-                    if id.is_some() && name.is_some() { refuse(s, cmd, "cannot combine --id and --name")? }
                     if id.is_none() && name.is_none() { refuse(s, cmd, "expected either --id ID or --name NAME")? }
                 }
                 .List { .. } => {}

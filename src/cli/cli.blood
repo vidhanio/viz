@@ -154,8 +154,8 @@ priv fn execute(
         .List(args) => list_command(args, json, mut client)?
         .Models { harness } => models_command(harness, json, mut client)?
         .Usage { scope } => usage_command(scope, json, mut link, mut client)?
-        .Project(action) => project_command(action, json, mut link, mut client)?
-        .Thread(action) => thread_command(action, json, mut link, mut client)?
+        .Project(action) => project_command(action, json, mut link, mut client, machine)?
+        .Thread(action) => thread_command(action, json, mut link, mut client, machine)?
         .Timer(action) => timer_command(action, json, mut link, mut client)?
         .Bot(action) => bot_command(action, json, mut link, mut client)?
         .Watch(action) => watch_command(action, json, mut link, mut client)?
@@ -231,7 +231,7 @@ priv fn report_connection_failure(
             EXIT_REFUSED
         }
         .Blob(_) | .Connector { .. } => {
-            std.sys.Stdio.eprintln("request refused, check thread, turn and limits")
+            std.sys.Stdio.eprintln("request refused, check thread, turn, blob or connector")
             EXIT_REFUSED
         }
     }
@@ -302,7 +302,7 @@ linear struct PreparedWorktreeRun {
     priv planned: PlannedThread
     priv project_cwd: Option<str>
     priv selection: Option<viz.core.AgentSelection>
-    priv attachments: Vec<viz.core.AttachmentSlot>
+    priv attachment_paths: Vec<PathArg>
     priv detach: bool
     priv json: bool
 }
@@ -329,7 +329,7 @@ linear enum WorktreeAllocation {
     Uncertain(u8)
 }
 
-/// Returns the resolved `--project` directory when `--project` was explicitly specified.
+/// Returns the resolved project directory when the run targets a project (explicit or inherited).
 fn PreparedWorktreeRun.project_dir(p: PreparedWorktreeRun) -> Option<str> {
     p.project_cwd.clone()
 }
@@ -341,13 +341,14 @@ fn PreparedWorktreeRun.abort(move p: PreparedWorktreeRun) needs { std.sys.Net, s
 }
 
 /// Validates prompt (including stdin) before connecting to the local viz server, then
-/// validates project/selection and ingests attachments before a worktree is created.
+/// validates project/selection and resolves project directory before a worktree is created.
+/// Attachments are uploaded only after the worktree exists (in `allocate_thread`).
 fn prepare_worktree_run(
     args: RunArgs,
     socket: str,
     json: bool = false,
     expected_machine: Option<viz.core.Machine> = .None,
-) -> Result<PreparedWorktreeRun, u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+) -> Result<PreparedWorktreeRun, u8> needs { std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let ready_args = try {
         prevalidate_run_args(args.clone())?
     } catch {
@@ -368,19 +369,17 @@ fn prepare_worktree_run(
         return .Err(EXIT_FAILURE)
     }
     let client = make_cli_client(viz.core.SessionId { value: std.bytes.load_u64_be(seed, 0) }, expected_machine)
-    let prep_res: Result<(PlannedThread, Option<str>, Option<viz.core.AgentSelection>, Vec<viz.core.AttachmentSlot>), u8> = try {
+    let prep_res: Result<(PlannedThread, Option<str>, Option<viz.core.AgentSelection>), u8> = try {
         let _ = link.exchange(mut client)?
         let _ = link.refresh(mut client)?
         let planned = plan_thread_target(client, ready_args.project, ready_args.title, ready_args.parent)?
         let selection = resolve_validated_selection(client, ready_args.selection)?
-        let attachments = ingest_attachments(ready_args.attachments.view_of(), mut link)?
         let project_cwd: Option<str> = match planned.project_id {
-            .Some(pid) if ready_args.project.is_some() => project_cwd_of(client, viz.core.Project { value: pid })
-            _ => .None
+            .Some(pid) => project_cwd_of(client, viz.core.Project { value: pid })
+            .None => .None
         }
-        .Ok((planned, project_cwd, selection, attachments))
+        .Ok((planned, project_cwd, selection))
     } catch {
-        Exit { code } => .Err(code)
         NotFound {} => {
             std.sys.Stdio.eprintln("unknown or ambiguous target, or invalid number. Use a unique name or a positive ID")
             .Err(EXIT_REFUSED)
@@ -388,14 +387,14 @@ fn prepare_worktree_run(
         err => .Err(report_connection_failure(err, link.recent_stderr(), .None))
     }
     match move prep_res {
-        .Ok((planned, project_cwd, selection, attachments)) => .Ok(PreparedWorktreeRun {
+        .Ok((planned, project_cwd, selection)) => .Ok(PreparedWorktreeRun {
             link: move link,
             client: move client,
             prompt: prompt_text,
             planned,
             project_cwd,
             selection,
-            attachments,
+            attachment_paths: ready_args.attachments,
             detach: ready_args.detach,
             json,
         })
@@ -406,18 +405,25 @@ fn prepare_worktree_run(
     }
 }
 
-/// Consumes `PreparedWorktreeRun` to atomically allocate the thread on the server with
-/// `worktree_path` and `selection` prior to admitting worktree ownership.
+/// Consumes `PreparedWorktreeRun` after worktree creation to upload attachments and
+/// atomically allocate the thread on the server with `worktree_path` and `selection`.
 /// - `.Admitted`: server returned `.Accepted`; caller MUST immediately consume
 ///   `UnadmittedWorktree.commit` before any subsequent refresh or send.
-/// - `.DefinitiveRefusal`: server definitively refused `.StartThread` (`.Denied`); safe to roll back.
+/// - `.DefinitiveRefusal`: attachment upload failed or server definitively refused
+///   `.StartThread` (`.Denied`); safe to roll back.
 /// - `.Uncertain`: transport dropped after sending `.StartThread`; server may have committed
 ///   the thread, so caller MUST consume/preserve the worktree and NEVER roll it back.
 fn PreparedWorktreeRun.allocate_thread(
     move p: PreparedWorktreeRun,
     worktree_path: str,
-) -> WorktreeAllocation needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } {
-    let PreparedWorktreeRun { link, client, prompt, planned, selection, attachments, detach, json, .. } = move p
+) -> WorktreeAllocation needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Process } {
+    let PreparedWorktreeRun { link, client, prompt, planned, selection, attachment_paths, detach, json, .. } = move p
+    let attachments = ingest_attachments(attachment_paths.view_of(), mut link) catch {
+        Exit { code } => {
+            viz.runtime.wire.PeerLink.close(move link, mut client)
+            return .DefinitiveRefusal(code)
+        }
+    }
     match (try perform_start_thread(planned, .Some(worktree_path.clone()), selection, mut link, mut client)) {
         .Ok((target, start_sync_seq)) => .Admitted(AllocatedWorktreeRun {
             link: move link,

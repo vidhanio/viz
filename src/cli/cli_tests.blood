@@ -102,7 +102,10 @@ test "VIZ_THREAD defaults read/spawn commands, rejects mutations without target,
     let bad = CallerEnv.from_raw(.Some("invalid"))
     assert(CallerEnv.from_raw(.None) == .Absent && CallerEnv.from_raw(.Some("")) == .Absent)
     assert(parse(["show", "6"], bad) is .Client { command: .Show { thread: .Id(6), .. }, .. })
-    let consulted_cmds: Vec<Vec<str>> = [["show"], ["run", "hi"], ["run", "hi", "--worktree"], ["watch", "3"], ["message", "2", "hi"]]
+    assert(parse(["discord", "send", "--profile", "ops", "123", "hi"], bad) is .Client { command: .DiscordSend { caller: .None, .. }, .. })
+    assert(parse(["discord", "read", "--profile", "ops", "123"], bad) is .Client { command: .DiscordRead { caller: .None, .. }, .. })
+    assert(parse(["discord", "react", "--profile", "ops", "123", "456", "ok"], bad) is .Client { command: .DiscordReact { caller: .None, .. }, .. })
+    let consulted_cmds: Vec<Vec<str>> = [["show"], ["run", "hi"], ["run", "hi", "--worktree"], ["watch", "3"], ["message", "2", "hi"], ["discord", "send", "123", "hi"], ["discord", "read", "123"], ["discord", "react", "123", "456", "ok"]]
     for consulted in consulted_cmds {
         let .Output { code, stdout, stderr } = parse(consulted, bad) else { assert(false); return }
         assert(code == 2 && stdout.is_empty() && stderr.contains("invalid VIZ_THREAD 'invalid'"))
@@ -414,10 +417,35 @@ test "format_answer_command and CLI question outputs propagate --machine label" 
         // Remote check_pending_question_exit propagates --machine prod in both JSON stdout and stderr.
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
-        assert(check_pending_question_exit(client, target3, viz.core.Revision { value: 5 }, "partial", true, .Some(prod))?)
+        assert(check_pending_question_exit(client, target3, viz.core.Revision { value: 5 }, "partial", true, .Some(prod.clone()))?)
         let exit_json = std.sys.Stdio.Capture.stdout_text()?
         let exit_err = std.sys.Stdio.Capture.stderr_text()?
         assert(exit_json.contains("\"answer_command\":\"viz --machine prod answer 3 2 --field key=value\""))
         assert(exit_err.contains("Answer: viz --machine prod answer 3 2 --field key=value"))
+
+        // Removal preview omits --machine locally and includes --machine prod remotely.
+        let proj = viz.core.Project { value: 9 }
+        client.observe(viz.core.Snapshot {
+            machine,
+            catalog: viz.core.Catalog {
+                projects: [viz.core.Workspace { id: proj, name: "Ops", cwd: "/work/ops" }],
+                threads: [viz.core.Conversation { target: target2, title: "Deploy" }],
+            },
+        })
+        std.sys.Stdio.Capture.clear_stdout()
+        write_removal_preview(client, .Thread(target2.thread), .Plain)?
+        let local_del_t = std.sys.Stdio.Capture.stdout_text()?
+        assert(local_del_t.contains("Confirm: viz thread delete 2 --confirm "))
+        assert(!local_del_t.contains("--machine"))
+
+        std.sys.Stdio.Capture.clear_stdout()
+        write_removal_preview(client, .Thread(target2.thread), .Plain, .Some(prod.clone()))?
+        let remote_del_t = std.sys.Stdio.Capture.stdout_text()?
+        assert(remote_del_t.contains("Confirm: viz --machine prod thread delete 2 --confirm "))
+
+        std.sys.Stdio.Capture.clear_stdout()
+        write_removal_preview(client, .Project(proj), .Plain, .Some(prod))?
+        let remote_del_p = std.sys.Stdio.Capture.stdout_text()?
+        assert(remote_del_p.contains("Confirm: viz --machine prod project delete 9 --confirm "))
     }
 }
