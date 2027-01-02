@@ -303,6 +303,16 @@ test "mention and untrusted quote sanitization neutralizes pings and code fences
     assert(!quoted.contains("@here"))
     assert(!quoted.contains("```"))
     assert(quoted.starts_with("> "))
+
+    // Any run of 3+ backticks (including 3k+2 such as 5 backticks) must be neutralized with zero "```" left.
+    for n in [3u64, 4u64, 5u64, 6u64, 8u64, 11u64, 14u64] {
+        let ticks = std.text.repeat("`", n)
+        let q = quote_untrusted("u$ticks", "before ${ticks}sh\nbody\n$ticks after")
+        assert(!q.contains("```"))
+        assert(q.starts_with("> "))
+    }
+    // Single and double inline backticks remain untouched.
+    assert(quote_untrusted("alice", "use `x` and ``y``").contains("`x` and ``y``"))
 }
 
 test "emoji parsing and RFC 3986 path encoding" {

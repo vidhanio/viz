@@ -203,10 +203,41 @@ pub fn sanitize_mentions(text: str) -> str {
     out
 }
 
+priv fn neutralize_backtick_runs(text: str) -> str {
+    if !text.contains("```") { return text.clone() }
+    let out = ""
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == '`' {
+            let start = i
+            while i < text.len() && text.byte(i) == '`' {
+                i += 1u64
+            }
+            let run = i - start
+            if run >= 3u64 {
+                for j in 0u64..run {
+                    if j > 0u64 { out.push(ZWS) }
+                    out.push("`")
+                }
+            } else {
+                out.push(text[start..i])
+            }
+        } else {
+            let next = i + 1u64
+            while next < text.len() && text.byte(next) != '`' {
+                next += 1u64
+            }
+            out.push(text[i..next])
+            i = next
+        }
+    }
+    out
+}
+
 /// Formats untrusted message content as a safe Markdown quote with neutralized mentions and code fences.
 pub fn quote_untrusted(author: str, text: str) -> str {
-    let safe_author = sanitize_mentions(author).replace("\r", " ").replace("\n", " ")
-    let safe_body = sanitize_mentions(text).replace("```", "`${ZWS}`${ZWS}`")
+    let safe_author = neutralize_backtick_runs(sanitize_mentions(author).replace("\r", " ").replace("\n", " "))
+    let safe_body = neutralize_backtick_runs(sanitize_mentions(text))
     let out = "> $safe_author:"
     for line in safe_body.lines() {
         out.push("\n> ")

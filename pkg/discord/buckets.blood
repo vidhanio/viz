@@ -99,6 +99,7 @@ pub struct RateLimitWait {
 pub linear struct Permit {
     pub route: RouteKey
     priv bucket_key: str
+    priv gen: u64
 }
 
 /// Result of recording a 429 rate-limit response at `now_ns`.
@@ -133,6 +134,7 @@ priv fn clamp_wait_ns(raw_ns: u64, min_ns: u64, max_ns: u64) -> u64 {
 /// in-flight reservations, and default unmapped-route pacing limiter.
 @derive(Eq)
 priv struct BucketState {
+    gen: u64 = 0
     remaining: Option<u32> = .None
     reset_at_ns: u64 = 0
     blocked_until_ns: u64 = 0
@@ -209,6 +211,7 @@ pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64)
         if now_ns >= st.reset_at_ns {
             st.remaining = .None
             st.reset_at_ns = 0
+            st.gen = st.gen.saturating_add(1u64)
         } else if rem == 0u32 {
             fail RateLimitWait {
                 wait_ns: clamp_wait_ns(st.reset_at_ns - now_ns, m.config.min_retry_ns, m.config.max_retry_ns),
@@ -230,8 +233,9 @@ pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64)
     if st.remaining is .Some(rem) {
         st.remaining = .Some(rem - 1u32)
         st.in_flight = st.in_flight.saturating_add(1u32)
+        let permit_gen = st.gen
         m.buckets.insert(key.clone(), st)
-        return Permit { route, bucket_key: key }
+        return Permit { route, bucket_key: key, gen: permit_gen }
     }
 
     let lim = st.limiter ?? ratelimit.Limiter.new(
@@ -241,8 +245,9 @@ pub fn BucketManager.acquire(mut m: BucketManager, route: RouteKey, now_ns: u64)
         .Allowed => {
             st.limiter = .Some(lim)
             st.in_flight = st.in_flight.saturating_add(1u32)
+            let permit_gen = st.gen
             m.buckets.insert(key.clone(), st)
-            Permit { route, bucket_key: key }
+            Permit { route, bucket_key: key, gen: permit_gen }
         }
         .Denied { retry_after_ns } => {
             m.global_limiter.cancel(now_ns, gres)
@@ -264,18 +269,18 @@ pub fn BucketManager.cancel(mut m: BucketManager, move permit: Permit) {
 /// Consumes an acquired permit upon receiving a non-429 response and updates fixed-window state
 /// from Discord's `X-RateLimit-*` headers, subtracting still-outstanding in-flight permits.
 pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers: BucketHeaders, now_ns: u64) {
-    let Permit { route, bucket_key } = move permit
+    let Permit { route, bucket_key, gen: permit_gen } = move permit
     let remaining_in_flight = m.dec_in_flight(bucket_key)
 
     if headers.bucket is .Some(bucket) && !bucket.is_empty() {
         let target_key = scoped_bucket_key(bucket, route.channel_id())
-        let prev_blocked_until: u64 = if bucket_key != target_key {
+        let (prev_blocked_until, prev_gen): (u64, u64) = if bucket_key != target_key {
             match m.buckets.get_view_str(bucket_key) {
-                .Some(prev) => prev.blocked_until_ns
-                .None => 0u64
+                .Some(prev) => (prev.blocked_until_ns, prev.gen)
+                .None => (0u64, 0u64)
             }
         } else {
-            0u64
+            (0u64, 0u64)
         }
         m.route_buckets.insert(route, bucket.clone())
         let st = m.buckets.get_cloned_str(target_key) ?? BucketState {}
@@ -304,8 +309,15 @@ pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers
             let reset_at_ns = now_ns.saturating_add(wait_ns)
             let prev_rem = st.remaining
             let prev_reset = st.reset_at_ns
-            let is_stale_higher = match prev_rem {
-                .Some(pr) => reset_at_ns <= prev_reset && effective_rem > pr
+            let is_stale_gen = if bucket_key == target_key {
+                permit_gen < st.gen
+            } else {
+                permit_gen < prev_gen
+                    || now_ns < st.blocked_until_ns
+                    || (prev_rem == .Some(0u32) && now_ns < prev_reset)
+            }
+            let is_stale_higher = is_stale_gen || match prev_rem {
+                .Some(pr) => (now_ns < prev_reset || reset_at_ns <= prev_reset) && effective_rem > pr
                 .None => false
             }
             if !is_stale_higher {
@@ -313,8 +325,8 @@ pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers
                 st.reset_at_ns = reset_at_ns
                 if effective_rem == 0u32 {
                     st.blocked_until_ns = std.num.max(st.blocked_until_ns, reset_at_ns)
-                } else if now_ns >= st.blocked_until_ns
-                    || (prev_rem is .Some(_) && reset_at_ns > prev_reset && reset_at_ns > st.blocked_until_ns) {
+                    st.gen = st.gen.saturating_add(1u64)
+                } else if now_ns >= st.blocked_until_ns {
                     st.blocked_until_ns = 0u64
                 }
                 changed = true
@@ -328,6 +340,7 @@ pub fn BucketManager.complete(mut m: BucketManager, move permit: Permit, headers
         let until = now_ns.saturating_add(wait_ns)
         let st = m.buckets.get_cloned_str(bucket_key) ?? BucketState {}
         st.blocked_until_ns = std.num.max(st.blocked_until_ns, until)
+        st.gen = st.gen.saturating_add(1u64)
         m.buckets.insert(bucket_key, st)
     }
 }
@@ -344,8 +357,8 @@ pub fn BucketManager.rate_limited(
     now_ns: u64,
     bucket: Option<str> = .None,
 ) -> RetryDecision {
-    let Permit { route, bucket_key } = move permit
-    let _ = m.dec_in_flight(bucket_key)
+    let Permit { route, bucket_key, .. } = move permit
+    let remaining_in_flight = m.dec_in_flight(bucket_key)
 
     let wait_ns = clamp_retry_ms_to_ns(retry_after_ms, m.config.min_retry_ns, m.config.max_retry_ns)
     let until = now_ns.saturating_add(wait_ns)
@@ -360,15 +373,27 @@ pub fn BucketManager.rate_limited(
                 m.key_for(route)
             }
             let prev_blocked = if bucket_key != target_key {
-                match m.buckets.get_view_str(bucket_key) {
-                    .Some(prev) => prev.blocked_until_ns
-                    .None => 0u64
+                if remaining_in_flight > 0u32 {
+                    if m.buckets.get_cloned_str(bucket_key) is .Some(prev) {
+                        let pb = prev.blocked_until_ns
+                        prev.gen = prev.gen.saturating_add(1u64)
+                        m.buckets.insert(bucket_key, prev)
+                        pb
+                    } else {
+                        0u64
+                    }
+                } else {
+                    match m.buckets.get_view_str(bucket_key) {
+                        .Some(prev) => prev.blocked_until_ns
+                        .None => 0u64
+                    }
                 }
             } else {
                 0u64
             }
             let st = m.buckets.get_cloned_str(target_key) ?? BucketState {}
             st.blocked_until_ns = std.num.max(st.blocked_until_ns, std.num.max(prev_blocked, until))
+            st.gen = st.gen.saturating_add(1u64)
             m.buckets.insert(target_key, st)
         }
         .Shared => {}

@@ -420,7 +420,7 @@ test "BucketManager fixes stale blocked_until_ns, aliased in-flight sum, out-of-
         let p2 = mgr.acquire(r, t1)?
         mgr.complete(move p2, BucketHeaders { bucket: .Some("b-stale"), remaining: .Some(4), reset_after_ms: .Some(1_000) }, t1)
         assert(!mgr.is_blocked(r, t0 + 500 * ratelimit.NS_PER_MS))
-        // Also when a genuinely newer window arrives while an earlier remaining=0 lockout is still ahead of `now_ns`:
+        // Active lockout ahead of `now_ns` MUST NOT be cleared by a concurrent out-of-order 2xx response.
         let t2 = t1 + 2_000 * ratelimit.NS_PER_MS
         let p3 = mgr.acquire(r, t2)?
         let p4 = match (try mgr.acquire(r, t2)) {
@@ -430,7 +430,8 @@ test "BucketManager fixes stale blocked_until_ns, aliased in-flight sum, out-of-
         mgr.complete(move p3, BucketHeaders { bucket: .Some("b-stale"), remaining: .Some(0), reset_after_ms: .Some(1_000) }, t2)
         assert(mgr.is_blocked(r, t2 + 200 * ratelimit.NS_PER_MS))
         mgr.complete(move p4, BucketHeaders { bucket: .Some("b-stale"), remaining: .Some(3), reset_after_ms: .Some(2_000) }, t2 + 200 * ratelimit.NS_PER_MS)
-        assert(!mgr.is_blocked(r, t2 + 200 * ratelimit.NS_PER_MS))
+        assert(mgr.is_blocked(r, t2 + 200 * ratelimit.NS_PER_MS))
+        assert(mgr.is_blocked(r, t2 + 999 * ratelimit.NS_PER_MS))
     }
 
     // 2. Aliased route discovering an existing bucket sums in-flight permits across both keys.
@@ -507,5 +508,70 @@ test "BucketManager fixes stale blocked_until_ns, aliased in-flight sum, out-of-
         let _ = mgr.prune_idle(t0 + 10_000 * ratelimit.NS_PER_MS)
         assert(mgr.bucket_count() == 0)
         assert(mgr.route_bucket_count() == 0)
+    }
+}
+
+test "BucketManager rejects out-of-order completions with equal reset_after and during active 429 backoff" {
+    let key = std.crypto.SipKey.from_bytes([13u8; 16])
+
+    // (a) Reversed completion order with equal relative reset_after durations (1s):
+    // newer response reports remaining=0, older arrives 100ms later reporting remaining=4.
+    {
+        let mgr = BucketManager.new(key, BucketConfig { global_per_sec: 50, global_burst: 50, default_route_per_sec: 10, default_route_burst: 10 })
+        let r = RouteKey.CreateMessage(ChannelId.new(60))
+        let t0 = 2_000_000_000u64
+        let p_seed = mgr.acquire(r, t0)?
+        mgr.complete(move p_seed, BucketHeaders { bucket: .Some("b-eq"), remaining: .Some(5), reset_after_ms: .Some(1_000) }, t0)
+        let p_old = mgr.acquire(r, t0)?
+        let p_new = match (try mgr.acquire(r, t0)) {
+            .Ok(p) => move p
+            .Err(e) => { mgr.cancel(move p_old); fail e }
+        }
+        mgr.complete(move p_new, BucketHeaders { bucket: .Some("b-eq"), remaining: .Some(0), reset_after_ms: .Some(1_000) }, t0)
+        let t_late = t0 + 100 * ratelimit.NS_PER_MS
+        assert(mgr.is_blocked(r, t_late))
+        mgr.complete(move p_old, BucketHeaders { bucket: .Some("b-eq"), remaining: .Some(4), reset_after_ms: .Some(1_000) }, t_late)
+        assert(mgr.is_blocked(r, t_late))
+        assert(mgr.is_blocked(r, t0 + 999 * ratelimit.NS_PER_MS))
+        match (try mgr.acquire(r, t_late)) {
+            .Ok(p) => { mgr.cancel(move p); assert(false) }
+            .Err(w) => assert(!w.global)
+        }
+        let p_after = mgr.acquire(r, t0 + 1_000 * ratelimit.NS_PER_MS)?
+        mgr.cancel(move p_after)
+    }
+
+    // (b) Out-of-order 2xx arriving during an active HTTP 429 .User backoff must NOT wipe backoff or raise remaining.
+    {
+        let mgr = BucketManager.new(key, BucketConfig { global_per_sec: 50, global_burst: 50, default_route_per_sec: 10, default_route_burst: 10 })
+        let r = RouteKey.CreateMessage(ChannelId.new(61))
+        let t0 = 5_000_000_000u64
+        let p_seed = mgr.acquire(r, t0)?
+        mgr.complete(move p_seed, BucketHeaders { bucket: .Some("b-429-ooo"), remaining: .Some(5), reset_after_ms: .Some(1_000) }, t0)
+        let p_2xx = mgr.acquire(r, t0)?
+        let p_429 = match (try mgr.acquire(r, t0)) {
+            .Ok(p) => move p
+            .Err(e) => { mgr.cancel(move p_2xx); fail e }
+        }
+        let t_429 = t0 + 50 * ratelimit.NS_PER_MS
+        let _ = mgr.rate_limited(move p_429, 5_000, .User, 0, t_429, .Some("b-429-ooo"))
+        let t_2xx = t0 + 150 * ratelimit.NS_PER_MS
+        assert(mgr.is_blocked(r, t_2xx))
+        mgr.complete(move p_2xx, BucketHeaders { bucket: .Some("b-429-ooo"), remaining: .Some(4), reset_after_ms: .Some(10_000) }, t_2xx)
+        assert(mgr.is_blocked(r, t_2xx))
+        assert(mgr.is_blocked(r, t_429 + 4_999 * ratelimit.NS_PER_MS))
+        match (try mgr.acquire(r, t_429 + 1_000 * ratelimit.NS_PER_MS)) {
+            .Ok(p) => { mgr.cancel(move p); assert(false) }
+            .Err(w) => assert(!w.global)
+        }
+    }
+
+    // Empty / whitespace-only Unicode reaction emojis rejected on outbound add/remove.
+    {
+        let tok = BotToken.parse("empty-uni-token")?
+        for bad in ["", " ", "   \t\n"] {
+            assert((try build_add_reaction(API_BASE, tok, ChannelId.new(1), MessageId.new(2), .Unicode(bad.clone()))) is .Err(.Malformed(_)))
+            assert((try build_remove_reaction(API_BASE, tok, ChannelId.new(1), MessageId.new(2), .Unicode(bad.clone()))) is .Err(.Malformed(_)))
+        }
     }
 }

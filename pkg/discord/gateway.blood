@@ -164,7 +164,7 @@ pub fn GatewaySession.receive(
         }
         9 => handle_invalid_session(mut s, f.d, rand_u64)?
         10 => {
-            if s.phase is .Ready { return .None }
+            if !(s.phase is .Disconnected) { return .None }
             handle_hello(mut s, f.d, now_ns, rand_u64)?
             .None
         }

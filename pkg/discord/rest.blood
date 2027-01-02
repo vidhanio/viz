@@ -400,8 +400,10 @@ priv fn build_reaction_request(
     message_id: MessageId,
     emoji: Emoji,
 ) -> RestRequest fails { Error } {
-    if emoji is .Custom { name, .. } && name.is_empty() {
-        fail .Malformed("custom reaction emoji requires a non-empty name")
+    match emoji {
+        .Custom { name, .. } if name.is_empty() => fail .Malformed("custom reaction emoji requires a non-empty name")
+        .Unicode(s) if s.trim_view().is_empty() => fail .Malformed("unicode reaction emoji requires a non-empty value")
+        _ => {}
     }
     let encoded = encode_emoji_path(emoji)
     let path = "/channels/$channel_id/messages/$message_id/reactions/$encoded/@me"

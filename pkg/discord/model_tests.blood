@@ -600,6 +600,20 @@ test "GatewaySession clears stale output, reconnects when closed while disconnec
     assert(ev3 is .Some(.ReconnectRequired { fresh: false, .. }))
     assert(s.take_output().is_empty())
 
+    // Duplicate op 10 HELLO while `.Connected` is ignored without emitting duplicate IDENTIFY/RESUME or clearing awaiting_ack.
+    let _ = s.receive("{\"op\":10,\"d\":{\"heartbeat_interval\":1000}}", 2_500_000, 0)?
+    assert(s.phase() == .Connected)
+    let _ = s.take_output()
+    let _ = s.receive("{\"op\":1,\"d\":null}", 2_600_000, 0)?
+    let _ = s.take_output()
+    assert(s.awaiting_ack())
+    let prev_tick = s.next_tick_ns()
+    assert(s.receive("{\"op\":10,\"d\":{\"heartbeat_interval\":9000}}", 2_700_000, 0)?.is_none())
+    assert(s.phase() == .Connected)
+    assert(s.awaiting_ack())
+    assert(s.next_tick_ns() == prev_tick)
+    assert(s.take_output().is_empty())
+
     // Connect -> READY, then stray op 10 HELLO is ignored without resetting phase/session or queuing IDENTIFY.
     let _ = s.receive("{\"op\":10,\"d\":{\"heartbeat_interval\":1000}}", 3_000_000, 0)?
     let _ = s.take_output()

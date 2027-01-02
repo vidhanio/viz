@@ -14,6 +14,7 @@ priv const DISCORD_NS_PER_MS: u64 = 1_000_000u64
 priv const DISCORD_RECONNECT_BACKOFF_NS: u64 = 5_000_000_000u64
 priv const DISCORD_RPC_TIMEOUT_NS: u64 = 20_000_000_000u64
 priv const DISCORD_WAIT_SLICE_NS: u64 = 50_000_000u64
+priv const DISCORD_PRUNE_INTERVAL_NS: u64 = 1_000_000_000u64
 priv const SEEN_MESSAGES_CAP: u64 = 4096u64
 
 priv struct SeenMessageRing {
@@ -126,6 +127,7 @@ pub linear struct DiscordDriver {
     priv rest: DiscordRestHub
     priv op_session: viz.core.SessionId
     priv next_op_seq: u64 = 1u64
+    priv last_prune_ns: Option<u64> = .None
 }
 
 priv fn rand_u64() -> u64 needs { std.sys.Random } {
@@ -313,7 +315,8 @@ priv fn format_inbound_prompt(connector: str, msg: discord.Message, quoted_ref: 
     if !msg.attachments.is_empty() {
         out.push("Attachments:\n")
         for att in msg.attachments {
-            let ct = att.content_type ?? "application/octet-stream"
+            let safe_ct = sanitize_discord_display_name(att.content_type ?? "application/octet-stream")
+            let ct = if safe_ct.is_empty() { "application/octet-stream" } else { safe_ct }
             let safe_name = sanitize_discord_display_name(att.filename)
             out.push("- $safe_name ($ct, ${att.size} bytes)\n")
         }
@@ -461,7 +464,7 @@ priv fn DiscordDriver.flush_gateway_output(
     d.bots[bot_idx].gateway = .Some(gw)
     if frames.is_empty() { return false }
     for frame in frames {
-        if (try DiscordTransport.ws_send(handle, frame.expose().to_owned())) is .Err(err) {
+        if (try DiscordTransport.ws_send(handle, frame)) is .Err(err) {
             DiscordTransport.ws_close(handle, .Reconnect)
             d.handle_ws_closed(bot_idx, .None, mut r, ops, now_ns, wall_now)?
             log_discord(ops, d.bots[bot_idx].name, .Warn, "discord_gateway_send_error", err.detail)
@@ -480,12 +483,26 @@ pub fn DiscordDriver.step(
     wall_now: viz.core.Timestamp,
 ) -> bool needs { DiscordTransport, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if d.bots.is_empty() { return false }
+    let should_prune = match d.last_prune_ns {
+        .None => true
+        .Some(last) => now_ns.saturating_sub(last) >= DISCORD_PRUNE_INTERVAL_NS
+    }
+    if should_prune {
+        d.last_prune_ns = .Some(now_ns)
+    }
     let did_work = false
     for i in 0u64..d.bots.len() {
-        let name = d.bots[i].name.clone()
+        let needs_connect = d.bots[i].ws_handle.is_none() && now_ns >= (d.bots[i].reconnect_at_ns ?? 0u64)
         let (enabled, stopped, tok_opt) = d.bots[i].shared.with_mutex { mut sb =>
-            let _ = sb.buckets.prune_idle(now_ns)
-            (sb.config.enabled, sb.stopped.is_some(), sb.token.clone())
+            if should_prune {
+                let _ = sb.buckets.prune_idle(now_ns)
+            }
+            let tok: Option<discord.BotToken> = if needs_connect && sb.config.enabled && sb.stopped.is_none() {
+                sb.token.clone()
+            } else {
+                .None
+            }
+            (sb.config.enabled, sb.stopped.is_some(), tok)
         }
         if !enabled || stopped {
             if d.bots[i].ws_handle is .Some(h) {
@@ -507,7 +524,7 @@ pub fn DiscordDriver.step(
                     .Some(gw) => gw.connect_url(discord.GATEWAY_URL)
                     .None => discord.GATEWAY_URL
                 }
-                match (try DiscordTransport.ws_open(name, url)) {
+                match (try DiscordTransport.ws_open(d.bots[i].name, url)) {
                     .Ok(handle) => {
                         d.bots[i].ws_handle = .Some(handle)
                         d.bots[i].ws_connecting_since_ns = .Some(now_ns)
@@ -516,7 +533,7 @@ pub fn DiscordDriver.step(
                     }
                     .Err(err) => {
                         d.bots[i].schedule_reconnect(false, DISCORD_RECONNECT_BACKOFF_NS, now_ns, .KeepOpen)
-                        log_discord(ops, name, .Warn, "discord_connect_failed", err.detail)
+                        log_discord(ops, d.bots[i].name, .Warn, "discord_connect_failed", err.detail)
                     }
                 }
             }
@@ -541,7 +558,7 @@ pub fn DiscordDriver.step(
                             .Ok(.Some(ev)) => d.handle_gateway_event(i, ev, mut r, ops, now_ns, wall_now)?
                             .Ok(.None) => {}
                             .Err(err) => {
-                                log_discord(ops, name, .Warn, "discord_gateway_protocol_error", std.text.show(err))
+                                log_discord(ops, d.bots[i].name, .Warn, "discord_gateway_protocol_error", std.text.show(err))
                                 if d.bots[i].ws_connecting_since_ns.is_some() {
                                     if d.bots[i].ws_handle is .Some(h) {
                                         DiscordTransport.ws_close(h, .Shutdown)
@@ -566,7 +583,7 @@ pub fn DiscordDriver.step(
                     DiscordTransport.ws_close(h, .Reconnect)
                 }
                 d.handle_ws_closed(i, .None, mut r, ops, now_ns, wall_now)?
-                log_discord(ops, name, .Warn, "discord_reconnect_scheduled", "reason=handshake_timeout")
+                log_discord(ops, d.bots[i].name, .Warn, "discord_reconnect_scheduled", "reason=handshake_timeout")
             } else if d.bots[i].ws_handle.is_some() {
                 let tick_ev: Option<discord.GatewayEvent> = match std.mem.take(mut d.bots[i].gateway) {
                     .Some(gw) => {
@@ -588,21 +605,6 @@ pub fn DiscordDriver.step(
 }
 
 // --- Straight-line concurrent Discord REST execution (`http.WorkerLane` / `std.tasks`) ---
-
-priv fn parse_dm_channel_recipient(body: str) -> Option<discord.UserId> {
-    let root = std.json.Cursor.new(body)
-    let kind_res: Result<Option<u64>, std.json.Bad> = try root.opt_u64("type")
-    let .Ok(.Some(1u64)) = kind_res else { return .None }
-    let recips_res: Result<Option<std.json.Cursor>, std.json.Bad> = try root.opt_field("recipients")
-    let .Ok(.Some(recips)) = recips_res else { return .None }
-    let first_res: Result<Option<std.json.Cursor>, std.json.Bad> = try recips.next_elem()
-    let .Ok(.Some(first)) = first_res else { return .None }
-    let id_res: Result<Option<str>, std.json.Bad> = try first.opt_str("id")
-    let .Ok(.Some(id_str)) = id_res else { return .None }
-    let sf_res: Result<discord.Snowflake, discord.InvalidId> = try discord.Snowflake.from_str(id_str)
-    let .Ok(sf) = sf_res else { return .None }
-    .Some(discord.UserId.from_snowflake(sf))
-}
 
 priv fn parse_reaction_emoji(raw: str) -> discord.Emoji fails { ConnectorRpcError } {
     discord.Emoji.parse(raw.trim()) catch {
@@ -752,8 +754,15 @@ priv fn DiscordRestHub.execute_request(
                 fail ConnectorRpcError { kind: .Refused, message: "failed to build Discord REST request: $err" }
             }
         }
+        let call_now_ns = std.sys.Clock.now()
+        if call_now_ns >= deadline_ns {
+            bot_shared.with_mutex { mut sb => sb.buckets.cancel(move permit) }
+            fail ConnectorRpcError { kind: .Refused, message: "Discord request timed out" }
+        }
+        let rem_ns = deadline_ns - call_now_ns
+        let timeout_ms = std.num.max(1u64, rem_ns.saturating_add(DISCORD_NS_PER_MS - 1u64) / DISCORD_NS_PER_MS)
         let resp = try {
-            DiscordTransport.execute_rest(bot_name, move req)?
+            DiscordTransport.execute_rest(bot_name, move req, timeout_ms)?
         } catch {
             DiscordTransportError { detail } => {
                 bot_shared.with_mutex { mut sb => sb.buckets.cancel(move permit) }
@@ -820,12 +829,14 @@ priv fn DiscordRestHub.ensure_channel_allowed(
     let resp = h.execute_request(bot_idx, .GetChannel(ch), deadline_ns) { tok =>
         try discord.build_get_channel(discord.API_BASE, tok, ch)
     }?
-    let _ = discord.classify_response(resp) catch {
+    let channel = discord.decode_channel_response(resp) catch {
         err => fail ConnectorRpcError { kind: .Refused, message: "failed to resolve channel ${ch.raw()}: $err" }
     }
-    let .Some(recipient) = parse_dm_channel_recipient(resp.body) else {
+    let recipient_ids = channel.recipient_ids()
+    if channel.kind != .Direct || recipient_ids.is_empty() {
         fail ConnectorRpcError { kind: .Refused, message: "channel policy refused outbound action: DisallowedChannel" }
     }
+    let recipient = recipient_ids[0]
     let after_lookup: AccessDecision = h.bots[bot_idx].with_mutex { mut sb =>
         sb.dm_channels.insert(ch, recipient)
         sb.policy.allows_outbound_channel(ch, .Some(recipient))
