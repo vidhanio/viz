@@ -140,7 +140,14 @@ fn load_turn_digests(
             cur_status = .Accepted
         }
         match EntryKind.from_str(row.kind)? {
-            .Prompt => cur_prompt = row.body.clone()
+            .Prompt => {
+                if cur_prompt.is_empty() {
+                    cur_prompt = row.body.clone()
+                } else if !row.body.is_empty() {
+                    cur_prompt.push(" | ")
+                    cur_prompt.push(row.body)
+                }
+            }
             .Assistant => cur_reply = row.body.clone()
             kind => if EntryKind.to_contract(kind) is .State(st) { cur_status = st }
         }

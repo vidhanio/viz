@@ -35,7 +35,7 @@ pub enum DeliveryAction {
     Attempt(viz.core.Operation, viz.core.Command)
     Advance(Finished, Progress, viz.core.Status, Option<viz.core.AgentSelection>, Option<Vec<viz.core.QueueItem>>, bool, bool, Vec<viz.core.WatchInfo>)
     DispatchQueued(viz.core.Target, viz.core.QueueId, viz.core.Turn, Option<viz.core.Operation>, Vec<viz.core.QueueItem>)
-    ResolveSteering(viz.core.Target, viz.core.QueueId, SteeringOutcome, Vec<viz.core.QueueItem>)
+    ResolveSteering(viz.core.Target, viz.core.QueueId, SteeringOutcome, Vec<viz.core.QueueItem>, Option<(viz.core.QueueItem, viz.core.Revision)>)
     AskQuestion(viz.core.PendingQuestion, u64, Vec<viz.core.WatchInfo>)
     WithdrawQuestion(viz.core.Target, viz.core.QuestionId)
     CancelAllPendingQuestions
@@ -97,14 +97,7 @@ priv fn Progress.wakeup_info(change: Progress, target: viz.core.Target) -> Optio
     match change {
         .Completed => .Some((.Completed, "Thread ${target.thread.value} completed"))
         .Cancelled => .Some((.Cancelled, "Thread ${target.thread.value} cancelled"))
-        .Interrupted(reason) => {
-            let summary = if reason.is_empty() {
-                "Thread ${target.thread.value} interrupted"
-            } else {
-                "Thread ${target.thread.value} interrupted: $reason"
-            }
-            .Some((.Interrupted, summary))
-        }
+        .Interrupted(_) => .Some((.Interrupted, "Thread ${target.thread.value} interrupted"))
         _ => .None
     }
 }
@@ -153,19 +146,23 @@ pub fn State.plan_advance(
         let thread_queue = s.snapshot.queue_for(owner.target)
         let changed = false
         let halted_waiting = false
+        let thread_halted = s.thread_halted(owner.target)
         for item in mut thread_queue {
             if item.state == .Steering {
                 item.state = .Halted
                 item.note = if change is .Completed { NOTE_STEER_FINISHED } else { NOTE_STEER_ENDED }
                 changed = true
-            } else if item.state == .Waiting && (change is .Cancelled | .Interrupted(_)) {
+            } else if item.state == .Waiting && (change is .Cancelled | .Interrupted(_) || thread_halted) {
                 item.state = .Halted
+                if thread_halted && (item.note.is_empty() || item.note == NOTE_STOPPING) {
+                    item.note = NOTE_TURN_STOPPED
+                }
                 changed = true
                 halted_waiting = true
             }
         }
         if changed { next_queue = .Some(thread_queue) }
-        if (change is .Cancelled || halted_waiting) && !s.thread_halted(owner.target) {
+        if (change is .Cancelled || halted_waiting) && !thread_halted {
             halts = true
         }
         let (ws, wakes) = s.subscriptions.plan_child_event(
@@ -451,7 +448,7 @@ pub fn State.commit_delivery(mut s: State, move plan: DeliveryPlan) -> bool {
             s.push_delta(.QueueSet { revision: rev, target, items: move thread_queue })
             s.version += 1
         }
-        .ResolveSteering(target, _, _, thread_queue) => {
+        .ResolveSteering(target, _, _, thread_queue, _) => {
             s.snapshot.replace_thread_queue(target, thread_queue.view_of())
             let rev = s.snapshot.revision.next()
             s.snapshot.revision = rev

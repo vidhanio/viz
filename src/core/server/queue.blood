@@ -9,6 +9,7 @@ pub const NOTE_PROMOTED_NEXT: str = "promoted to run next"
 pub const NOTE_STEER_FINISHED: str = "turn finished while steering outcome was unknown"
 pub const NOTE_STEER_ENDED: str = "turn ended while steering outcome was unknown"
 pub const NOTE_QUESTION_PENDING: str = "question pending; ordinary text cannot approve it; queued to run next"
+pub const NOTE_TURN_STOPPED: str = "turn stopped; promote or take back"
 
 @derive(Copy, Eq)
 pub enum SteeringOutcome {
@@ -130,7 +131,7 @@ priv fn validate_prompt_and_attachments(
     if attachments.is_empty() { return }
     if !blobs_ok { fail .Invalid }
     for slot in attachments {
-        if slot.blob.size_bytes == 0 { fail .Invalid }
+        if slot.blob.size_bytes == 0 || slot.position > std.i64.MAX.to_u64() { fail .Invalid }
     }
 }
 
@@ -651,9 +652,21 @@ pub fn State.plan_resolve_steering(s: State, target: viz.core.Target, id: viz.co
             all_thread
         }
     }
+    let confirmed: Option<(viz.core.QueueItem, viz.core.Revision)> = if outcome == .Confirmed {
+        let turn_rev: viz.core.Revision = for turn in s.snapshot.turns {
+            if turn.target == target && (turn.status is .Running | .Stopping | .Accepted) {
+                break turn.revision
+            }
+        } else {
+            s.snapshot.revision
+        }
+        .Some((item.clone(), turn_rev))
+    } else {
+        .None
+    }
     DeliveryPlan {
         version: Version { machine: s.snapshot.machine, number: s.version },
-        action: .ResolveSteering(target, id, outcome, thread_queue),
+        action: .ResolveSteering(target, id, outcome, thread_queue, confirmed),
     }
 }
 

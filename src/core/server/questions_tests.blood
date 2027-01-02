@@ -77,15 +77,47 @@ test "defer-a-question" {
     let .Some(perm_rec) = s.question_by_id(q_perm) else { assert false; return }
     let .Some(form_rec) = s.question_by_id(q_form) else { assert false; return }
     let .Some(url_rec) = s.question_by_id(q_url) else { assert false; return }
-    assert(viz.core.format_answer_command(perm_rec) == "viz answer 2 1 --choose <allow-once|allow-always> | --decline")
-    assert(viz.core.format_answer_command(form_rec) == "viz answer 2 2 --field <key=value>... | --decline")
-    assert(viz.core.format_answer_command(url_rec) == "viz answer 3 3 --accept | --decline")
+    assert(viz.core.format_answer_command(perm_rec) == "viz answer 2 1 --choose allow-once")
+    assert(viz.core.format_answer_commands(perm_rec) == [
+        "viz answer 2 1 --choose allow-once",
+        "viz answer 2 1 --choose allow-always",
+        "viz answer 2 1 --decline",
+    ])
+    assert(viz.core.format_answer_command(form_rec) == "viz answer 2 2 --field key=value")
+    assert(viz.core.format_answer_commands(form_rec) == [
+        "viz answer 2 2 --field key=value",
+        "viz answer 2 2 --decline",
+    ])
+    assert(viz.core.format_answer_command(url_rec) == "viz answer 3 3 --accept")
+    assert(viz.core.format_answer_commands(url_rec) == [
+        "viz answer 3 3 --accept",
+        "viz answer 3 3 --decline",
+    ])
+
+    // Option IDs containing spaces or shell metacharacters are single-quoted safely.
+    let unsafe_perm = viz.core.PendingQuestion {
+        id: q_perm,
+        target: t2,
+        kind: .Permission {
+            title: "Dangerous",
+            options: [
+                viz.core.PermissionChoice { id: "yes; rm -rf /", label: "Unsafe" },
+                viz.core.PermissionChoice { id: "it's ok", label: "Quote" },
+            ],
+        },
+        created_at: q_ts(11),
+    }
+    assert(viz.core.format_answer_commands(unsafe_perm) == [
+        "viz answer 2 1 --choose 'yes; rm -rf /'",
+        "viz answer 2 1 --choose 'it'\\''s ok'",
+        "viz answer 2 1 --decline",
+    ])
 
     // Invalid permission choices and mismatched answer kinds are refused cleanly.
     assert(s.decide(viz.core.Command { id: q_op(1, 1), machine, intent: .Answer { thread: t2.thread, question: q_perm, value: .AllowOption("bogus") } }, q_ts(31)).reply().result == .Refused(.Invalid))
     assert(s.decide(viz.core.Command { id: q_op(1, 2), machine, intent: .Answer { thread: t2.thread, question: q_perm, value: .AcceptUrl } }, q_ts(32)).reply().result == .Refused(.Invalid))
     assert(s.decide(viz.core.Command { id: q_op(1, 3), machine, intent: .Answer { thread: t2.thread, question: q_form, value: .AllowOption("allow-once") } }, q_ts(33)).reply().result == .Refused(.Invalid))
-    assert(s.decide(viz.core.Command { id: q_op(1, 4), machine, intent: .Answer { thread: t3.thread, question: q_url, value: .FormSubmit([("k", "v")]) } }, q_ts(34)).reply().result == .Refused(.Invalid))
+    assert(s.decide(viz.core.Command { id: q_op(1, 4), machine, intent: .Answer { thread: t3.thread, question: q_url, value: .FormSubmit([("k", .Str("v"))]) } }, q_ts(34)).reply().result == .Refused(.Invalid))
     assert(s.decide(viz.core.Command { id: q_op(1, 5), machine, intent: .Answer { thread: t1.thread, question: q_perm, value: .AllowOption("allow-once") } }, q_ts(35)).reply().result == .Refused(.Invalid))
 
     // Return to deferred questions and answer or decline them.
@@ -93,7 +125,7 @@ test "defer-a-question" {
     assert(r1.reply.result is .Accepted(_))
     assert(s.has_pending_question(t2))
 
-    let .Some(r2) = s.commit(s.decide(viz.core.Command { id: q_op(1, 11), machine, intent: .Answer { thread: t2.thread, question: q_form, value: .FormSubmit([("env", "staging"), ("tag", "v1")]) } }, q_ts(37))) else { assert false; return }
+    let .Some(r2) = s.commit(s.decide(viz.core.Command { id: q_op(1, 11), machine, intent: .Answer { thread: t2.thread, question: q_form, value: .FormSubmit([("env", .Str("staging")), ("tag", .Str("v1"))]) } }, q_ts(37))) else { assert false; return }
     assert(r2.reply.result is .Accepted(_))
     assert(!s.has_pending_question(t2))
     assert(s.next_blocked_thread(.Some(t1)) == .Some(t3))
@@ -603,10 +635,10 @@ test "archived threads refuse mutating commands and questions, while Restore/Del
     let qplan = s.plan_ask_question(t1, .Form { message: "config", schema_summary: "k=v" }, viz.core.Timestamp { value: 4 })?
     let .Some(asked) = qplan.asked_question() else { assert false; return }
     assert(s.commit_delivery(move qplan))
-    assert(arch_apply(mut s, m, 4, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("", "v")]) }).result == .Refused(.Invalid))
-    assert(arch_apply(mut s, m, 5, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("   ", "v")]) }).result == .Refused(.Invalid))
-    assert(arch_apply(mut s, m, 6, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("a\0b", "v")]) }).result == .Refused(.Invalid))
-    assert(arch_apply(mut s, m, 7, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("env", "prod")]) }).result is .Accepted(_))
+    assert(arch_apply(mut s, m, 4, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("", .Str("v"))]) }).result == .Refused(.Invalid))
+    assert(arch_apply(mut s, m, 5, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("   ", .Str("v"))]) }).result == .Refused(.Invalid))
+    assert(arch_apply(mut s, m, 6, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("a\0b", .Str("v"))]) }).result == .Refused(.Invalid))
+    assert(arch_apply(mut s, m, 7, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("env", .Str("prod"))]) }).result is .Accepted(_))
 
     // Archive both regular thread and bot.
     assert(arch_apply(mut s, m, 8, .Archive(t1.thread)).result is .Accepted(_))
@@ -632,4 +664,27 @@ test "archived threads refuse mutating commands and questions, while Restore/Del
     assert(arch_apply(mut s, m, 23, .Restore(t1.thread)).result is .Accepted(_))
     let del_rev = s.snapshot_view().revision
     assert(arch_apply(mut s, m, 24, .Delete { target: .Thread(bot.thread), seen: del_rev }).result is .Accepted(_))
+}
+
+test "P1-8: typed form parsing and server-side schema validation" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"},\"ratio\":{\"type\":\"number\"},\"enabled\":{\"type\":\"boolean\"},\"name\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\"}}}"
+    let parsed = viz.core.FormValue.parse_fields_for_schema(schema, [("count", "3"), ("ratio", "1.5"), ("enabled", "true"), ("name", "ada")])?
+    assert(parsed == [("count", .Int(3)), ("ratio", .Float(1.5)), ("enabled", .Bool(true)), ("name", .Str("ada"))])
+    assert((try viz.core.FormValue.parse_fields_for_schema(schema, [("count", "nope")])).is_err())
+    assert((try viz.core.FormValue.parse_fields_for_schema(schema, [("enabled", "yes")])).is_err())
+    assert((try viz.core.FormValue.parse_fields_for_schema(schema, [("ratio", "nan")])).is_err())
+    assert((try viz.core.FormValue.parse_fields_for_schema(schema, [("tags", "a,b")])).is_err())
+
+    let m = viz.core.Machine { value: 12 }
+    let s = State.new(m, "/work")
+    let .Some(.Thread(t1)) = arch_apply(mut s, m, 1, .StartThread { title: "TypedForm" }).allocated else { assert false; return }
+    let qplan = s.plan_ask_question(t1, .Form { message: "Params", schema_summary: schema }, q_ts(2))?
+    let .Some(asked) = qplan.asked_question() else { assert false; return }
+    assert(s.commit_delivery(move qplan))
+
+    // Wrong type sent directly to server is refused .Invalid and leaves question pending.
+    assert(arch_apply(mut s, m, 2, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("count", .Str("abc"))]) }).result == .Refused(.Invalid))
+    assert(s.has_pending_question(t1))
+    assert(arch_apply(mut s, m, 3, .Answer { thread: t1.thread, question: asked.id, value: .FormSubmit([("count", .Int(3)), ("enabled", .Bool(true))]) }).result is .Accepted(_))
+    assert(!s.has_pending_question(t1))
 }

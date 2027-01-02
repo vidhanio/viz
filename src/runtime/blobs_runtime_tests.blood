@@ -483,3 +483,32 @@ test "unique queue-only blobs across EditQueue replacement/clear, Promote, Dispa
         }
     }
 }
+
+@tag("host")
+test "P1-9: sweep_orphan_files removes digest files absent from SQLite metadata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("viz-blob-orphan-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let blob_dir = dir.join("blobs")?
+        let blobs = BlobStore.new(blob_dir)
+        let _store = Store.open(false, viz.core.Machine { value: 33 }, "/work")?
+
+        let tracked_ref = blobs.put_bytes(std.bytes.of_str("tracked"), "tracked.txt", .Some("text/plain"))?
+        let _ = save_blob_metadata(tracked_ref, viz.core.Timestamp { value: 10 })?
+        let orphan_ref = blobs.put_bytes(std.bytes.of_str("orphan"), "orphan.txt", .Some("text/plain"))?
+
+        let known = load_all_blob_digests()?
+        assert(known.contains(tracked_ref.digest))
+        assert(!known.contains(orphan_ref.digest))
+
+        // Non-digest file in shard directory is left untouched.
+        let stray = std.path.join(blobs.shard_dir(orphan_ref.digest), "README.txt")
+        std.sys.write_text(stray, "keep")?
+
+        let swept = blobs.sweep_orphan_files(known)
+        assert(swept == 1u64)
+        assert(std.sys.Fs.exists(blobs.blob_path(tracked_ref.digest))?)
+        assert(!(std.sys.Fs.exists(blobs.blob_path(orphan_ref.digest))?))
+        assert(std.sys.Fs.exists(stray)?)
+    }
+}

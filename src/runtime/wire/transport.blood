@@ -7,7 +7,7 @@ pub struct PeerId { pub value: u64 }
 pub struct Version { pub value: u64 }
 
 pub const ENVELOPE_VERSION: u8 = 1u8
-pub const VERSION: Version = Version { value: 23 }
+pub const VERSION: Version = Version { value: 24 }
 
 /// Typed classification for external connector RPC rejections (eliminates English-prefix CLI matching).
 @derive(Copy, Eq, Show, bind.Pack)

@@ -42,6 +42,18 @@ fn index_new_turn(mut tx: sql.Tx, turn: view viz.core.Turn) needs { sql.Db } fai
     insert_attachments(mut tx, .Entry(prompt_cursor), turn.attachments.view_of())?
 }
 
+fn index_confirmed_steering(mut tx: sql.Tx, item: view viz.core.QueueItem, turn_rev: viz.core.Revision) needs { sql.Db } fails { sql.Error } {
+    let rev = turn_rev.value
+    let session = "${item.operation.session.value}"
+    let sequence = "${item.operation.sequence}"
+    let tid = item.target.thread.value
+    let text = item.prompt
+    let prompt_k = EntryKind.as_str(.Prompt)
+    let next_entry = tx.scalar<u64>(sql"SELECT COALESCE(MAX(entry), 0) + 1 FROM entries WHERE thread_id=$tid")?
+    let prompt_cursor = tx.scalar<u64>(sql"INSERT INTO entries(thread_id, turn, entry, kind, body, session, sequence) VALUES($tid, $rev, $next_entry, $prompt_k, $text, $session, $sequence) RETURNING cursor")?
+    insert_attachments(mut tx, .Entry(prompt_cursor), item.attachments.view_of())?
+}
+
 fn index_relayed_message(mut tx: sql.Tx, op: viz.core.Operation, msg: view viz.core.server.RelayedMessage) needs { sql.Db } fails { sql.Error } {
     let rev = msg.revision.value
     let session = "${op.session.value}"
@@ -154,27 +166,28 @@ priv fn Hit.entry_value(
 }
 
 fn read_history(s: viz.core.Snapshot, q: viz.core.Query) -> viz.core.Page needs { sql.Db } fails { sql.Error } {
-    let (pid, tid): (Option<u64>, u64) = match q.scope {
-        .All => (.None, 0u64)
-        .Project(p) => (.Some(p.value), 0u64)
-        .Thread(t) => (.None, t.value)
+    let (pid, tid): (Option<u64>, Option<u64>) = match q.scope {
+        .All => (.None, .None)
+        .Project(p) => (.Some(p.value), .None)
+        .Thread(t) => (.None, .Some(t.value))
     }
     let n = q.limit
     let page = viz.core.Page { revision: s.revision }
     let (hits, reverse) = match q.kind {
         .Search { term, before } => {
             let end: u64 = if before.value == 0 { std.i64.MAX.to_u64() } else { before.value }
-            let rows = sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE ($tid=0 OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
+            let rows = sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE ($tid IS NULL OR e.thread_id=$tid) AND ($pid IS NULL OR t.project_id=$pid) AND e.cursor<$end AND instr(lower(e.body), lower($term))>0 ORDER BY e.cursor DESC LIMIT $n".query_as<Hit>()?
             (rows, false)
         }
         .Page { direction, cursor } => {
+            let .Some(page_tid) = tid else { fail .Usage }
             let pos = cursor.value
             let end: u64 = if pos == 0 { std.i64.MAX.to_u64() } else { pos }
             let rows = match direction {
-                .Before => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry<$end ORDER BY e.entry DESC LIMIT $n".query_as<Hit>()?
-                .After => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry>$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
-                .At => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.entry>=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
-                .Turn => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$tid AND e.turn=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
+                .Before => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$page_tid AND e.entry<$end ORDER BY e.entry DESC LIMIT $n".query_as<Hit>()?
+                .After => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$page_tid AND e.entry>$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
+                .At => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$page_tid AND e.entry>=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
+                .Turn => sql"SELECT t.project_id, e.thread_id, e.turn, e.entry, e.cursor, e.kind, e.body FROM entries e JOIN threads t ON t.id = e.thread_id WHERE e.thread_id=$page_tid AND e.turn=$pos ORDER BY e.entry LIMIT $n".query_as<Hit>()?
             }
             (rows, direction == .Before)
         }

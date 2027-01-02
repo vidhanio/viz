@@ -479,7 +479,7 @@ fn Worker.take_question_for_ticket(mut w: Worker, ticket: acp.Ticket) -> Option<
     .None
 }
 
-priv fn encode_form_fields_json(fields: [(str, str)]) -> str {
+priv fn encode_form_fields_json(fields: [(str, viz.core.FormValue)]) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{")
     for i in 0..fields.len {
@@ -487,7 +487,12 @@ priv fn encode_form_fields_json(fields: [(str, str)]) -> str {
         let (k, v) = fields[i]
         b.push_str(std.json.encode(k))
         b.push_str(":")
-        b.push_str(std.json.encode(v))
+        match v {
+            .Str(s) => b.push_str(std.json.encode(s))
+            .Int(n) => b.push_i64(n)
+            .Float(f) => b.push_str(std.json.encode(f))
+            .Bool(flag) => b.push_str(if flag { "true" } else { "false" })
+        }
     }
     b.push_str("}")
     b.to_str() ?? "{}"
@@ -520,6 +525,9 @@ priv fn Worker.reset_turn_usage(mut w: Worker) {
 }
 
 fn Worker.record_usage(mut w: Worker, u: acp.Usage) {
+    let max_i64 = std.i64.MAX.to_u64()
+    w.turn_input_tokens = std.num.min(w.turn_input_tokens, max_i64)
+    w.turn_output_tokens = std.num.min(w.turn_output_tokens, max_i64)
     if u.cost is .Some(c) {
         w.turn_cost = .Some(c.clone())
         w.usage_dirty = true
@@ -527,8 +535,9 @@ fn Worker.record_usage(mut w: Worker, u: acp.Usage) {
 }
 
 fn Worker.record_tokens(mut w: Worker, tok: acp.Tokens) {
-    w.turn_input_tokens = tok.input_tokens ?? tok.total_tokens
-    w.turn_output_tokens = tok.output_tokens ?? 0
+    let max_i64 = std.i64.MAX.to_u64()
+    w.turn_input_tokens = std.num.min(tok.input_tokens ?? tok.total_tokens, max_i64)
+    w.turn_output_tokens = std.num.min(tok.output_tokens ?? 0u64, max_i64)
     w.usage_dirty = true
 }
 

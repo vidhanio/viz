@@ -209,16 +209,16 @@ priv fn write_disposition_json(
     target: viz.core.Target,
     disp: viz.core.SubmissionDisposition,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (status, qid, note) = match disp {
-        .Steering(id) => ("steered", id, lookup_queue_note(c, id))
-        .Queued(id) => ("queued", id, lookup_queue_note(c, id))
-        .Started(_) => ("started", viz.core.QueueId { value: 0 }, "")
+    let (status, queue_id, note): (str, Option<u64>, str) = match disp {
+        .Steering(id) => ("steered", .Some(id.value), lookup_queue_note(c, id))
+        .Queued(id) => ("queued", .Some(id.value), lookup_queue_note(c, id))
+        .Started(_) => ("started", .None, "")
     }
     write_json_line(SendQueuedJson {
         project: target.project_u64(),
         thread: target.thread.value,
         status,
-        queue_id: .Some(qid.value),
+        queue_id,
         note,
     })?
 }

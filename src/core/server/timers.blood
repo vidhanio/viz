@@ -9,6 +9,7 @@ fn State.decide_add_timer_once(
 ) -> (viz.core.TimerId, PlanEffect) fails { viz.core.Refusal } {
     let .Some(target) = s.snapshot.catalog.resolve_thread(thread) else { fail .UnknownThread }
     s.check_thread_writable(target)?
+    if due_at.value > std.i64.MAX.to_u64() { fail .Invalid }
     if prompt.trim().is_empty() || prompt.contains("\0") { fail .Invalid }
     let id = viz.core.TimerId { value: s.next_timer }
     let timer = viz.core.TimerInfo {

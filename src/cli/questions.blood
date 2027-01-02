@@ -5,6 +5,7 @@ priv struct QuestionJson {
     @std.Json(flatten) priv question: viz.core.PendingQuestion
     priv title: str
     priv answer_command: str
+    priv answer_commands: Vec<str>
 }
 
 @derive(std.Json)
@@ -45,8 +46,11 @@ priv fn collect_questions(c: viz.core.client.Client, target: Option<viz.core.Tar
     let items: Vec<QuestionJson> = []
     for q in c.pending_questions(target) {
         let (title, _) = thread_meta(c, q.target)
+        let cmds = viz.core.format_answer_commands(q, machine)
+        let primary = if cmds.is_empty() { "" } else { cmds[0].clone() }
         items.push(QuestionJson {
-            answer_command: viz.core.format_answer_command(q, machine),
+            answer_command: primary,
+            answer_commands: cmds,
             question: q.clone(),
             title,
         })
@@ -54,21 +58,32 @@ priv fn collect_questions(c: viz.core.client.Client, target: Option<viz.core.Tar
     items
 }
 
+priv fn format_answer_lines(cmds: [str], indent: str = "") -> str {
+    if cmds.is_empty() { return "" }
+    let lines: Vec<str> = Vec.with_capacity(cmds.len)
+    for i in 0..cmds.len {
+        let label = if i == 0 { "Answer:" } else { "Or:    " }
+        lines.push("$indent$label ${cmds[i]}\n")
+    }
+    std.text.join(lines, "")
+}
+
 priv fn format_question_stderr(item: QuestionJson) -> str {
     let q = item.question
+    let ans_block = format_answer_lines(item.answer_commands.view_of())
     match q.kind {
         .Permission { title, options } => {
             let opt_parts: Vec<str> = []
             for o in options { opt_parts.push("${o.id} (${o.label})") }
             let opts_line = if opt_parts.is_empty() { "" } else { "\noptions: ${std.text.join(opt_parts, ", ")}" }
-            "question #${q.id.value} pending on thread ${q.target.thread.value} (permission): $title$opts_line\nAnswer: ${item.answer_command}\n"
+            "question #${q.id.value} pending on thread ${q.target.thread.value} (permission): $title$opts_line\n$ans_block"
         }
         .Form { message, schema_summary } => {
             let schema_line = if schema_summary.is_empty() { "" } else { "\nschema: $schema_summary" }
-            "question #${q.id.value} pending on thread ${q.target.thread.value} (form): $message$schema_line\nAnswer: ${item.answer_command}\n"
+            "question #${q.id.value} pending on thread ${q.target.thread.value} (form): $message$schema_line\n$ans_block"
         }
         .Url { message, url } => {
-            "question #${q.id.value} pending on thread ${q.target.thread.value} (url): $message\nurl: $url\nAnswer: ${item.answer_command}\n"
+            "question #${q.id.value} pending on thread ${q.target.thread.value} (url): $message\nurl: $url\n$ans_block"
         }
     }
 }
@@ -120,7 +135,7 @@ priv fn write_questions_human(items: [QuestionJson]) needs { std.sys.Stdio } fai
         if !detail.is_empty() {
             out.write_str("    $detail\n")?
         }
-        out.write_str("    Answer: ${item.answer_command}\n")?
+        out.write_str(format_answer_lines(item.answer_commands.view_of(), "    "))?
     }
     out.finish()?
 }
@@ -166,7 +181,20 @@ fn answer_command(thread: TargetRef, question: PositiveId, choice: AnswerChoice,
     let t = c.locate(thread.as_key())?
     let (answer_val, kind): (viz.core.AnswerValue, str) = match choice {
         .Choose(opt) => (.AllowOption(opt.clone()), "choose")
-        .Fields(pairs) => (.FormSubmit(pairs.clone()), "form")
+        .Fields(pairs) => {
+            let schema = for q in c.pending_questions(.Some(t)) {
+                if q.id.value == question.value {
+                    if q.kind is .Form { schema_summary, .. } { break schema_summary.clone() }
+                    break ""
+                }
+            } else {
+                ""
+            }
+            let typed = viz.core.FormValue.parse_fields_for_schema(schema, pairs.view_of()) catch {
+                r => fail viz.runtime.wire.Failure.Denied(r)
+            }
+            (.FormSubmit(typed), "form")
+        }
         .Accept => (.AcceptUrl, "accept")
         .Decline => (.Decline, "decline")
     }

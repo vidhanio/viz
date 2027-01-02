@@ -60,7 +60,7 @@ test "steering, queueing, promote, takeback, and tree-stop" {
                 holder
             }
             proc_wait_stream_code(move holder_done, 0)?
-            proc_show_contains(cfg, t_steer, "[steered: finish]\n[completed]\n> Write docs\nstarted Write docs\n[completed]\n> Write docs\nstarted Write docs\n[completed]")?
+            proc_show_contains(cfg, t_steer, "[steered: finish]\n[completed]\n> Keep public API\n> finish\n> Write docs\nstarted Write docs\n[completed]\n> Write docs\nstarted Write docs\n[completed]")?
             assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", t_steer.clone(), "--json"])?))? == 0)
 
             // 2. Non-steering fallback + edit + promote + takeback (with attachments) + stale promote refusal + promote-halted.
@@ -165,6 +165,75 @@ test "steering, queueing, promote, takeback, and tree-stop" {
             let c_rec = proc_cli(cfg, ["queue", "take", child.clone(), "--json"])?
             assert(proc_json_strs(std.json.Cursor.new(c_rec), "prompt")? == ["child-queued-1", "child-queued-2"])
             assert(proc_json_count(std.json.Cursor.new(proc_cli(cfg, ["queue", "list", "--json"])?))? == 0)
+            server
+        }
+        proc_shutdown_server(move s2, cfg, "")?
+    }
+}
+
+@tag("process")
+test "P1-4: non-echoing confirmed steering persists across restart in show, search, and handoff" {
+    provide { ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("vq-steer-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = proc_make_env(dir.path())?
+        let bash = proc_bash()?
+
+        let steer_agent = std.path.join(cfg.root, "steer-agent")
+        let plain_agent = std.path.join(cfg.root, "plain-agent")
+        proc_write_exec(steer_agent, "#!$bash\nexec \"${cfg.agent_bin}\" --steer\n")?
+        proc_write_exec(plain_agent, "#!$bash\nexec \"${cfg.agent_bin}\"\n")?
+        let enc_steer = std.json.encode(steer_agent)
+        let enc_plain = std.json.encode(plain_agent)
+        std.sys.write_text(
+            cfg.config,
+            "default_harness = \"steerable\"\n\n[harnesses.steerable]\nprogram = $enc_steer\nacp_version = 1\n\n[harnesses.plain]\nprogram = $enc_plain\nacp_version = 1\n",
+        )?
+
+        let marker = "NON-ECHO-STEER-42"
+        let tid = ""
+        let s1 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+
+            tid = proc_cli(cfg, ["thread", "create", "SilentSteer", "--harness", "steerable"])?.trim()
+            let att_file = std.path.join(cfg.root, "steer_att.txt")
+            std.sys.write_text(att_file, "attached to silent steer\n")?
+            let holder_done = {
+                let holder = proc_follow(cfg, tid)?
+                errdefer proc_abort_stream(move holder)
+                let steer_out = proc_cli(cfg, ["send", tid.clone(), "silent:$marker", "--attach", att_file])?
+                assert(steer_out.starts_with("steered"))
+                // Wait until steering item is confirmed and removed from queue.
+                proc_wait_queue_len(cfg, tid, 0)?
+                let _ = proc_cli(cfg, ["send", tid.clone(), "finish"])?
+                holder
+            }
+            proc_wait_stream_code(move holder_done, 0)?
+            // Confirm show & search see the non-echoed steering text before restart, and the attachment is preserved.
+            let show_json = proc_cli(cfg, ["show", tid.clone(), "--json"])?
+            assert(show_json.contains("silent:$marker"))
+            assert(show_json.contains("steer_att.txt"))
+            let search_json = proc_cli(cfg, ["search", marker.clone(), "--thread", tid.clone(), "--json"])?
+            assert(proc_json_count(std.json.Cursor.new(search_json))? == 1)
+            server
+        }
+        proc_shutdown_server(move s1, cfg, "")?
+
+        // Restart: confirmed steering survives in show, search, AND cross-harness handoff!
+        let s2 = {
+            let server = proc_start_server(cfg)?
+            errdefer proc_abort_server(move server)
+            let show_after = proc_cli(cfg, ["show", tid.clone(), "--json"])?
+            assert(show_after.contains("silent:$marker"))
+            assert(show_after.contains("steer_att.txt"))
+            let search_after = proc_cli(cfg, ["search", marker.clone(), "--thread", tid.clone(), "--json"])?
+            assert(proc_json_count(std.json.Cursor.new(search_after))? == 1)
+
+            // Switch harness to plain -> handoff digest must include the confirmed non-echoed steering text!
+            let _ = proc_cli(cfg, ["thread", "set", tid.clone(), "--harness", "plain"])?
+            let handoff_reply = proc_cli(cfg, ["send", tid.clone(), "continue"])?
+            assert(handoff_reply.contains("silent:$marker"))
             server
         }
         proc_shutdown_server(move s2, cfg, "")?

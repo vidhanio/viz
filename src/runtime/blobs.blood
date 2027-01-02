@@ -165,3 +165,33 @@ pub fn BlobStore.sweep_temp_files(store: BlobStore) -> u64 needs { std.sys.Fs } 
     }
     removed
 }
+
+/// Sweeps orphaned 64-hex digest files under non-symlink 2-lowercase-hex shard directories
+/// that are absent from `known_digests` (reconciling files left behind without a SQLite row).
+pub fn BlobStore.sweep_orphan_files(store: BlobStore, known_digests: Set<viz.core.BlobDigest>) -> u64 needs { std.sys.Fs } {
+    let .Ok(root_st) = try std.sys.Fs.lstat(store.root) else { return 0u64 }
+    if !(root_st.kind is .Dir) { return 0u64 }
+    let .Ok(top_entries) = try std.sys.Fs.list(store.root) else { return 0u64 }
+    let removed: u64 = 0u64
+    for entry in top_entries {
+        if !(entry.kind is .Dir) || entry.name.len() != 2u64 { continue }
+        if !(std.text.is_ascii_hexdigit(entry.name.byte(0)) && !std.text.is_ascii_upper(entry.name.byte(0))
+            && std.text.is_ascii_hexdigit(entry.name.byte(1)) && !std.text.is_ascii_upper(entry.name.byte(1))) {
+            continue
+        }
+        let shard_path = std.path.join(store.root, entry.name)
+        let .Ok(shard_st) = try std.sys.Fs.lstat(shard_path) else { continue }
+        if !(shard_st.kind is .Dir) { continue }
+        let .Ok(shard_entries) = try std.sys.Fs.list(shard_path) else { continue }
+        for child in shard_entries {
+            if !(child.kind is .File) { continue }
+            let .Ok(digest) = try viz.core.BlobDigest.parse(child.name) else { continue }
+            if digest.shard() != entry.name || known_digests.contains(digest) { continue }
+            let file_path = std.path.join(shard_path, child.name)
+            if (try std.sys.Fs.remove(file_path)) is .Ok(_) {
+                removed += 1u64
+            }
+        }
+    }
+    removed
+}

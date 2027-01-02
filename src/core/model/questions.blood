@@ -24,11 +24,90 @@ pub fn QuestionKind.url(message: str, raw_url: str) -> QuestionKind fails { std.
     .Url { message: message.clone(), url: parsed.href() }
 }
 
+/// Typed field value submitted in response to a form question.
+@derive(Eq, bind.Pack, std.Json)
+pub enum FormValue {
+    Str(str)
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+}
+
+priv fn schema_property_type(schema_json: str, key: str) -> Option<str> {
+    if schema_json.trim().is_empty() { return .None }
+    let root = std.json.Cursor.new(schema_json)
+    let .Ok(kind) = try root.kind() else { return .None }
+    if kind != .Object { return .None }
+    let addl_false = (try root.opt_bool("additionalProperties")) == .Ok(.Some(false))
+    let .Ok(.Some(props)) = try root.opt_field("properties") else {
+        return if addl_false { .Some("__disallowed__") } else { .None }
+    }
+    let .Ok(pk) = try props.kind() else { return .None }
+    if pk != .Object { return .None }
+    let .Ok(.Some(prop)) = try props.opt_field(key) else {
+        return if addl_false { .Some("__disallowed__") } else { .None }
+    }
+    let .Ok(prk) = try prop.kind() else { return .None }
+    if prk != .Object { return .None }
+    match try prop.opt_str("type") {
+        .Ok(.Some(t)) => .Some(t)
+        _ => .None
+    }
+}
+
+/// Parses raw CLI `--field key=value` string pairs according to `schema_json` (JSON Schema).
+/// Fails `.Invalid` for empty/NUL keys, unsupported schema types, or values failing type parsing.
+pub fn FormValue.parse_fields_for_schema(schema_json: str, raw_fields: [(str, str)]) -> Vec<(str, FormValue)> fails { Refusal } {
+    let out: Vec<(str, FormValue)> = Vec.with_capacity(raw_fields.len)
+    for (k, v) in raw_fields {
+        if k.trim().is_empty() || k.contains("\0") { fail .Invalid }
+        let parsed: FormValue = match schema_property_type(schema_json, k) {
+            .Some("string") | .None => .Str(v.clone())
+            .Some("integer") => {
+                let n = std.num.parse_i64(v.trim()) catch { _ => fail .Invalid }
+                .Int(n)
+            }
+            .Some("number") => {
+                let f = std.num.parse_f64(v.trim()) catch { _ => fail .Invalid }
+                if !std.f64.is_finite(f) { fail .Invalid }
+                .Float(f)
+            }
+            .Some("boolean") => match v.trim() {
+                "true" => .Bool(true)
+                "false" => .Bool(false)
+                _ => fail .Invalid
+            }
+            .Some(_) => fail .Invalid
+        }
+        out.push((k.clone(), parsed))
+    }
+    out
+}
+
+/// Checks whether a typed `FormValue` conforms to `schema_json` for field `key`.
+pub fn FormValue.matches_schema_type(val: FormValue, schema_json: str, key: str) -> bool {
+    match schema_property_type(schema_json, key) {
+        .Some("string") => val is .Str(_)
+        .Some("integer") => val is .Int(_)
+        .Some("number") => match val {
+            .Float(f) => std.f64.is_finite(f)
+            .Int(_) => true
+            _ => false
+        }
+        .Some("boolean") => val is .Bool(_)
+        .Some(_) => false
+        .None => match val {
+            .Float(f) => std.f64.is_finite(f)
+            _ => true
+        }
+    }
+}
+
 /// Typed answer submitted by a user, client, or script.
 @derive(Eq, bind.Pack)
 pub enum AnswerValue {
     AllowOption(str)
-    FormSubmit(Vec<(str, str)>)
+    FormSubmit(Vec<(str, FormValue)>)
     AcceptUrl
     Decline
 }
@@ -55,28 +134,63 @@ pub struct PendingQuestion {
     pub created_at: Timestamp
 }
 
-/// Formats a runnable CLI command a waiting script can invoke to answer `q`.
+/// POSIX single-quotes `s` when needed so generated CLI commands stay shell-safe.
+/// Safe ASCII `[A-Za-z0-9._:/@-]+` passes through unquoted.
+pub fn shell_quote(s: str) -> str {
+    if s.is_empty() { return "''" }
+    let bytes: [u8] = s
+    let safe = for b in bytes {
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == ':' || b == '/' || b == '@' || b == '-') {
+            break false
+        }
+    } else {
+        true
+    }
+    if safe { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 2u64)
+    out.push_byte('\'')
+    for b in bytes {
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? ""
+}
+
+/// Formats individually runnable, shell-safe CLI commands a waiting script can invoke to answer `q`.
 /// When `machine` is `.Some(m)`, prefixes `--machine <m>` so remote suggestions remain runnable.
-pub fn format_answer_command(q: PendingQuestion, machine: Option<MachineName> = .None) -> str {
+pub fn format_answer_commands(q: PendingQuestion, machine: Option<MachineName> = .None) -> Vec<str> {
     let prefix = match machine {
-        .Some(m) => "viz --machine ${m.value} answer ${q.target.thread.value} ${q.id.value}"
+        .Some(m) => "viz --machine ${shell_quote(m.value)} answer ${q.target.thread.value} ${q.id.value}"
         .None => "viz answer ${q.target.thread.value} ${q.id.value}"
     }
+    let cmds: Vec<str> = []
     match q.kind {
         .Permission { options, .. } => {
-            if options.is_empty() {
-                "${prefix} --decline"
-            } else if options.len() == 1 {
-                "${prefix} --choose ${options[0].id} | --decline"
-            } else {
-                let ids: Vec<str> = []
-                for opt in options { ids.push(opt.id.clone()) }
-                "${prefix} --choose <${std.text.join(ids, "|")}> | --decline"
+            for opt in options {
+                cmds.push("${prefix} --choose ${shell_quote(opt.id)}")
             }
+            cmds.push("${prefix} --decline")
         }
-        .Form { .. } => "${prefix} --field <key=value>... | --decline"
-        .Url { .. } => "${prefix} --accept | --decline"
+        .Form { .. } => {
+            cmds.push("${prefix} --field key=value")
+            cmds.push("${prefix} --decline")
+        }
+        .Url { .. } => {
+            cmds.push("${prefix} --accept")
+            cmds.push("${prefix} --decline")
+        }
     }
+    cmds
+}
+
+/// Formats a single runnable, shell-safe CLI command to answer `q`.
+pub fn format_answer_command(q: PendingQuestion, machine: Option<MachineName> = .None) -> str {
+    let cmds = format_answer_commands(q, machine)
+    if cmds.is_empty() { "" } else { cmds[0].clone() }
 }
 
 /// Kind of live background task reported by an agent worker.

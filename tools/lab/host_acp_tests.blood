@@ -82,7 +82,7 @@ priv fn proc_exercise_acp(cfg: ProcEnv, version: u64) needs { std.sys.Env, std.s
             // ordinary send text cannot approve it; questions --next finds thread 2; answer completes turn.
             let perm_res = proc_cli_raw(cfg, ["send", "2", "permission"])?
             assert(!perm_res.timed_out && perm_res.status == .Code { code: 3 })
-            assert(perm_res.stderr.contains("viz answer 2 ") && perm_res.stderr.contains("--choose <yes|no>"))
+            assert(perm_res.stderr.contains("viz answer 2 ") && perm_res.stderr.contains("--choose yes"))
             let plain_attempt = proc_cli(cfg, ["send", "2", "yes"])?
             assert(plain_attempt.contains("question pending; ordinary text cannot approve it"))
             let blocked_next = proc_cli(cfg, ["questions", "--next", "--json"])?

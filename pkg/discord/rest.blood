@@ -240,7 +240,7 @@ pub fn build_send_message(
         }
         metas.push(move meta)
     }
-    let safe_boundary = derive_safe_boundary("discord-blood-boundary", payload_json, req.files.view_of())?
+    let safe_boundary = derive_safe_boundary("discord-blood-boundary", payload_json, req.files.view_of())
     let mp = build_multipart(payload_json, req.files.view_of(), metas.view_of(), safe_boundary)
     RestRequest {
         method: .Post
@@ -281,7 +281,7 @@ priv fn derive_safe_boundary(
     requested: str,
     payload_json: str,
     files: [FileUpload],
-) -> str fails { Error } {
+) -> str {
     if !boundary_collides(requested, payload_json, files) {
         return requested.clone()
     }
@@ -297,13 +297,23 @@ priv fn derive_safe_boundary(
     let tag = digest_hex[0u64..16u64].clone()
     let prefix_len = std.num.min(requested.len(), 40u64)
     let prefix = requested[0u64..prefix_len].clone()
-    for n in 0u64..1024u64 {
+    let n: u64 = 0u64
+    loop {
         let candidate = if n == 0u64 { "$prefix-$tag" } else { "$prefix-$tag-$n" }
-        if candidate.len() <= 70u64 && !boundary_collides(candidate, payload_json, files) {
-            return candidate
+        let final_candidate = if candidate.len() <= 70u64 {
+            candidate
+        } else {
+            let next_seed = std.bytes.Bytes.new()
+            next_seed.push_str(digest_hex)
+            next_seed.push_u64_le(n)
+            digest_hex = std.enc.hex_str(std.hash.blake3(next_seed.view_of()))
+            digest_hex[0u64..64u64].clone()
         }
+        if !boundary_collides(final_candidate, payload_json, files) {
+            return final_candidate
+        }
+        n += 1u64
     }
-    fail .Malformed("could not derive collision-free multipart boundary")
 }
 
 priv fn build_multipart(payload_json: str, files: [FileUpload], metas: [(str, str)], boundary: str) -> Vec<u8> {

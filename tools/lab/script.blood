@@ -85,6 +85,8 @@ priv fn Script.play(mut a: Script, frame: str) -> Vec<str> fails { jsonrpc.Error
                 if text == "finish" {
                     a.held = .None
                     [chunk(" [steered: $text]")?, answer(id, "{\"outcome\":\"injected\"}")?, a.stop(held_id, "end_turn")?]
+                } else if text.starts_with("silent:") {
+                    [answer(id, "{\"outcome\":\"injected\"}")?]
                 } else {
                     [chunk(" [steered: $text]")?, answer(id, "{\"outcome\":\"injected\"}")?]
                 }

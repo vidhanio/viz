@@ -190,46 +190,77 @@ priv fn canonicalize_command_blobs(cmd: viz.core.Command) -> (viz.core.Command, 
     }
 }
 
-// Deletes eligible unreferenced rows from SQLite `blobs` inside a single write
-// transaction FIRST, returning `(deleted_digests, remaining_count)` so the caller
-// can unlink files from disk afterward without ever leaving dangling DB rows.
-priv fn delete_eligible_unreferenced_blobs(
+// Lists unreferenced blobs eligible for GC (older than `retention_ns` relative to `now`)
+// WITHOUT deleting SQLite metadata yet, returning `(eligible_sorted_digests, retained_estimate)`.
+priv fn list_eligible_unreferenced_blobs(
     in_mem_refs: Set<viz.core.BlobDigest>,
     retention_ns: u64,
     now: viz.core.Timestamp,
 ) -> (Vec<viz.core.BlobDigest>, u64) needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> (Vec<viz.core.BlobDigest>, u64) {
-        let referenced = in_mem_refs.clone()
-        for row in (tx.query_as<DigestRow>(sql"""
+    let referenced = in_mem_refs.clone()
+    for row in (sql"""
 SELECT digest FROM entry_attachments
 UNION SELECT digest FROM turn_attachments
 UNION SELECT digest FROM queue_attachments
-""")?) {
-            if (try viz.core.BlobDigest.parse(row.digest)) is .Ok(d) {
-                let _ = referenced.insert(move d)
-            }
+""".query_as<DigestRow>()?) {
+        if (try viz.core.BlobDigest.parse(row.digest)) is .Ok(d) {
+            let _ = referenced.insert(move d)
         }
-        let rows = tx.query_as<BlobMetaRow>(sql"SELECT digest, size, mime, filename, created_at FROM blobs")?
-        let deleted: Vec<viz.core.BlobDigest> = []
-        for row in rows {
-            let .Ok(digest) = try viz.core.BlobDigest.parse(row.digest) else { continue }
-            if referenced.contains(digest) { continue }
-            if now.value < row.created_at { continue }
-            if now.value - row.created_at < retention_ns { continue }
+    }
+    let rows = sql"SELECT digest, size, mime, filename, created_at FROM blobs".query_as<BlobMetaRow>()?
+    let eligible: Vec<viz.core.BlobDigest> = []
+    for row in rows {
+        let .Ok(digest) = try viz.core.BlobDigest.parse(row.digest) else { continue }
+        if referenced.contains(digest) { continue }
+        if now.value < row.created_at { continue }
+        if now.value - row.created_at < retention_ns { continue }
+        eligible.push(move digest)
+    }
+    eligible.sort()
+    let retained_est = if rows.len() >= eligible.len() { rows.len() - eligible.len() } else { 0u64 }
+    (eligible, retained_est)
+}
+
+// Deletes SQLite `blobs` metadata rows for digests confirmed unlinked (or already missing) on disk,
+// re-checking attachment FK tables inside the write transaction.
+priv fn delete_blob_metadata_rows(digests: [viz.core.BlobDigest]) needs { sql.Db } fails { sql.Error } {
+    if digests.is_empty() { return }
+    sql.tx_write(|mut tx: sql.Tx| {
+        for digest in digests {
             let dv: str = digest.value
-            let n = tx.exec(sql"""
+            let _ = tx.exec(sql"""
 DELETE FROM blobs
 WHERE digest=$dv
   AND NOT EXISTS (SELECT 1 FROM entry_attachments WHERE digest=$dv)
   AND NOT EXISTS (SELECT 1 FROM turn_attachments WHERE digest=$dv)
   AND NOT EXISTS (SELECT 1 FROM queue_attachments WHERE digest=$dv)
 """)?
-            if n > 0 { deleted.push(move digest) }
         }
-        deleted.sort()
-        let retained = tx.scalar<u64>(sql"SELECT COUNT(*) FROM blobs")?
-        (deleted, retained)
     })?
+}
+
+// Loads every digest currently recorded in SQLite `blobs` for orphan-file reconciliation.
+priv fn load_all_blob_digests() -> Set<viz.core.BlobDigest> needs { sql.Db } fails { sql.Error } {
+    let known = Set.new<viz.core.BlobDigest>()
+    for row in (sql"SELECT digest FROM blobs".query_as<DigestRow>()?) {
+        if (try viz.core.BlobDigest.parse(row.digest)) is .Ok(d) {
+            let _ = known.insert(move d)
+        }
+    }
+    known
+}
+
+// Deletes eligible unreferenced rows from SQLite `blobs` inside a single write
+// transaction, returning `(deleted_digests, remaining_count)`.
+priv fn delete_eligible_unreferenced_blobs(
+    in_mem_refs: Set<viz.core.BlobDigest>,
+    retention_ns: u64,
+    now: viz.core.Timestamp,
+) -> (Vec<viz.core.BlobDigest>, u64) needs { sql.Db } fails { sql.Error } {
+    let (eligible, _) = list_eligible_unreferenced_blobs(in_mem_refs, retention_ns, now)?
+    delete_blob_metadata_rows(eligible.view_of())?
+    let retained = sql"SELECT COUNT(*) FROM blobs".scalar<u64>()?
+    (eligible, retained)
 }
 
 @derive(Copy, Eq)
@@ -455,8 +486,9 @@ priv fn mark_wakeups_delivered_tx(mut tx: sql.Tx, keys: [viz.core.server.WakeupK
 priv fn persist_thread_usage(target: viz.core.Target, report: view viz.core.server.UsageReport) needs { sql.Db } fails { sql.Error } {
     let tid = target.thread.value
     let rev = report.revision.value
-    let in_tok = report.input_tokens
-    let out_tok = report.output_tokens
+    let max_i64 = std.i64.MAX.to_u64()
+    let in_tok = std.num.min(report.input_tokens, max_i64)
+    let out_tok = std.num.min(report.output_tokens, max_i64)
     let (currency, amount): (Option<str>, Option<str>) = match report.cost {
         .Some(c) => (.Some(c.currency.value.clone()), .Some(c.amount.to_str()))
         .None => (.None, .None)
@@ -756,7 +788,7 @@ fn Store.persist_delivery_plan(
     sql.tx_write(|mut tx: sql.Tx| -> bool {
         let changed = match action {
             .Attempt(_, _) => tx.exec(sql"UPDATE head SET version=version+1 WHERE singleton=1 AND version=$version AND instance=$token")?
-            .Advance(_, _, _, _, _, _, _, _) | .ResolveSteering(_, _, _, _) | .WithdrawQuestion(_, _) | .CancelAllPendingQuestions => {
+            .Advance(_, _, _, _, _, _, _, _) | .ResolveSteering(_, _, _, _, _) | .WithdrawQuestion(_, _) | .CancelAllPendingQuestions => {
                 tx.exec(sql"UPDATE head SET version=version+1, revision=revision+1 WHERE singleton=1 AND version=$version AND instance=$token")?
             }
             .DispatchQueued(_, _, turn, _, _) => {
@@ -826,7 +858,10 @@ fn Store.persist_delivery_plan(
                 sync_thread_queue_rows(mut tx, target, thread_queue.view_of())?
                 index_new_turn(mut tx, turn)?
             }
-            .ResolveSteering(target, _, _, thread_queue) => {
+            .ResolveSteering(target, _, _, thread_queue, confirmed) => {
+                if confirmed is .Some((item, turn_rev)) {
+                    index_confirmed_steering(mut tx, item, turn_rev)?
+                }
                 sync_thread_queue_rows(mut tx, target, thread_queue.view_of())?
             }
             .AskQuestion(q, _, updated_watches) => {
@@ -887,9 +922,15 @@ fn Store.persist_delivery_plan(
     })?
 }
 
-priv fn compute_wipe_next_entry_pos(cmd: viz.core.Command) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+priv fn compute_wipe_next_entry_pos(state: viz.core.server.State, cmd: viz.core.Command) -> Option<u64> needs { sql.Db } fails { sql.Error } {
     match cmd.intent {
         .Wipe(thread) => {
+            if thread.value == 0u64 || thread.value > std.i64.MAX.to_u64() {
+                return .None
+            }
+            if state.snapshot_view().catalog.resolve_thread(thread).is_none() {
+                return .None
+            }
             let tid = thread.value
             let max_entry = sql"SELECT COALESCE(MAX(entry), 0) FROM entries WHERE thread_id=$tid".scalar<u64>()?
             .Some(if max_entry == 0u64 { 0u64 } else { max_entry + 1u64 })
@@ -923,7 +964,7 @@ fn Store.submit_with_effects(
     blobs: viz.core.server.BlobCheck,
     command_hash: Option<viz.core.CommandHash> = .None,
 ) -> SubmitEffects needs { sql.Db } fails { sql.Error, Error } {
-    let next_entry_pos = compute_wipe_next_entry_pos(cmd)?
+    let next_entry_pos = compute_wipe_next_entry_pos(s.state, cmd)?
     let existing_receipt = lookup_existing_receipt(cmd.id)?
     let plan = s.state.decide(cmd, now, viz.core.server.DecideContext {
         directory_ok,

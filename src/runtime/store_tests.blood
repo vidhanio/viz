@@ -562,7 +562,7 @@ test "STRICT questions, choices, form answers, and receipts persist and recover 
         let ans_form_cmd = viz.core.Command {
             machine,
             id: viz.core.Operation { session: viz.core.SessionId { value: 1 }, sequence: 2 },
-            intent: .Answer { thread: t1.thread, question: q2_id, value: .FormSubmit([("env", "staging"), ("tag", "v2")]) },
+            intent: .Answer { thread: t1.thread, question: q2_id, value: .FormSubmit([("env", .Str("staging")), ("tag", .Str("v2"))]) },
         }
         let ans_form_reply = submit_cmd(mut store, ans_form_cmd, viz.core.Timestamp { value: 40 })?
         assert(ans_form_reply.result is .Accepted(_))
@@ -1218,5 +1218,27 @@ test "open_store recovers interrupted first-start DB while refusing foreign DBs 
             assert((try Store.open(true, viz.core.Machine { value: 1 }, "/nope")) is .Err(.Decode))
             assert(sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='head'".scalar<u64>()? == 0)
         }
+    }
+}
+
+test "P0-1: Store rejects out-of-range Wipe as UnknownThread and clamps overflowing usage tokens" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let machine = viz.core.Machine { value: 46 }
+        let store = Store.open(false, machine, "/work")?
+        let t1 = viz.core.Target { project: .None, thread: viz.core.Thread { value: 1 } }
+        assert(send_test_cmd(mut store, machine, 1, .StartThread { title: "Clamp" })?.result is .Accepted(_))
+
+        let too_big = viz.core.Thread { value: std.i64.MAX.to_u64() + 1u64 }
+        assert(send_test_cmd(mut store, machine, 2, .Wipe(too_big))?.result == .Refused(.UnknownThread))
+
+        let rep = viz.core.server.UsageReport {
+            revision: store.state.snapshot_view().revision,
+            input_tokens: std.u64.MAX,
+            output_tokens: std.u64.MAX,
+            cost: .None,
+        }
+        assert(store.record_usage(t1, rep)?)
+        assert(sql"SELECT input_tokens FROM thread_usage WHERE thread_id=1".scalar<i64>()? == std.i64.MAX)
+        assert(sql"SELECT output_tokens FROM thread_usage WHERE thread_id=1".scalar<i64>()? == std.i64.MAX)
     }
 }

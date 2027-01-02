@@ -814,7 +814,6 @@ pub fn State.commit(mut s: State, move plan: Plan) -> Option<Committed> {
                 }
                 next_catalog.threads = next_catalog.threads.filter { t => !scope.includes(t.target) }
                 s.snapshot.replace_catalog(next_catalog)
-                s.clear_activity_for_scope(scope)
                 s.subscriptions.retain_catalog(s.snapshot.catalog)
                 let _ = s.costs.retain_catalog(s.snapshot.catalog)
                 s.push_delta(.Catalog { revision, catalog: s.snapshot.catalog.clone() })

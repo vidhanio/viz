@@ -85,13 +85,6 @@ pub fn State.clear_commands(mut s: State, target: viz.core.Target) {
     s.push_delta(.Commands { target, commands: [] })
 }
 
-/// Clears live activity state for a deleted project or thread scope.
-fn State.clear_activity_for_scope(mut s: State, scope: viz.core.Scope) {
-    s.snapshot.tasks = s.snapshot.tasks.filter { t => !scope.includes(t.target) }
-    s.snapshot.notices = s.snapshot.notices.filter { n => !scope.includes(n.target) }
-    s.snapshot.commands = s.snapshot.commands.filter { c => !scope.includes(c.target) }
-}
-
 /// Validates a `CancelTask` request against live tracked tasks for `target` in the
 /// thread's current (latest) session generation, so a stale older running task from a
 /// superseded generation can never be cancelled after a newer generation has taken over.
@@ -136,10 +129,11 @@ fn State.validate_question_answer(
                 }
                 fail .Invalid
             }
-            .Form { .. } => {
+            .Form { schema_summary, .. } => {
                 let .FormSubmit(fields) = value else { fail .Invalid }
-                for (k, _) in fields {
+                for (k, v) in fields {
                     if k.trim().is_empty() || k.contains("\0") { fail .Invalid }
+                    if !v.matches_schema_type(schema_summary, k) { fail .Invalid }
                 }
                 .Answered
             }
